@@ -1,0 +1,36 @@
+# V3 live inventory — 2026-09-19
+
+This report records the live pre-migration state for Codex Homelab V3. It is
+an observation, not an authorization to mutate any resource.
+
+## Guests
+
+| Type | ID | Name | State | V3 disposition |
+| --- | ---: | --- | --- | --- |
+| VM | 101 | `codex-runner-01` | running | Reconcile as the future special-runner candidate; normal work must not use it. |
+| LXC | 100 | `tailscale-alt` | running | Protected; do not modify. |
+| LXC | 110 | `gpt-oss-cpu-bench` | running | Protected; do not modify. |
+| LXC | 200 | `grafana-monitor` | running | Protected; do not modify. |
+| LXC | 210 | `codex-control` | running | Existing V2 control guest; rebuild only after V3 readiness gates. |
+
+The V2 allowlist (101, 102, 104–109, 9701, 103, and the former LXC210)
+was already destroyed before V3 began. V3 therefore proceeds from the actual
+state above; it does not assert that a pre-destruction gate can be replayed.
+
+## Proxmox capacity and bootstrap inputs
+
+- `vmbr0` is up at `192.0.2.187/24`.
+- `local` and `pool` storage are active with substantial available capacity.
+- Ubuntu 24.04 LXC and cloud-image artifacts are available.
+- Recovery assets exist on the Proxmox host. Their contents are not inspected
+  or recorded here.
+- `<litellm-key-file>` exists and is non-empty, but its mode is `0644`.
+  V3 phase P6 must change this to `0600` and verify root ownership before any
+  CC Hub profile is enabled.
+
+## Windows bootstrap
+
+`C:\WebCodexBootstrap` remains present and independent of legacy WebCodex.
+The V3 freeze marker is present. Its `rebuild.ps1` hash matches the V3 source
+freeze guard at the time of this inventory.
+
