@@ -5,10 +5,12 @@ The controller runtime uses a narrow Proxmox identity limited to dynamic VMIDs
 or host storage. Static migration uses separately protected administration
 credentials.
 
-`<litellm-key-file>` is a root-owned `0600` deployment source only. Bootstrap
-creates a scoped Kubernetes Secret when a CC Hub ModelProfile needs it. Keys,
-OpenAI authentication, GitHub tokens, Proxmox credentials, and private SSH
-keys are absent from Git, worker templates, images, logs, and task worktrees.
+The CC Hub key host, key path, and dashboard URL belong only in private runtime
+configuration. The source file is root-owned `0600`; the dashboard is not
+assumed to be the API Base URL. Bootstrap creates a scoped Kubernetes Secret
+when a CC Hub ModelProfile needs it. Keys, OpenAI authentication, GitHub tokens,
+Proxmox credentials, and private SSH keys are absent from Git, worker templates,
+images, logs, and task worktrees.
 
 Every task has a clean worktree and attempt-specific `CODEX_HOME`. Windows is
 limited to `C:\WebCodexWorkspace`; it is administration and recovery, not
