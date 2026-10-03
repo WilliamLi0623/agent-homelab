@@ -129,14 +129,11 @@ func hostKeyMarkersFromCommand(command string) ([6]string, bool) {
 	if !ok {
 		return markers, false
 	}
-	start, end := strings.IndexByte(encoded, '\''), strings.LastIndexByte(encoded, '\'')
-	if start < 0 || end <= start {
-		return markers, false
-	}
-	script, err := base64.StdEncoding.DecodeString(encoded[start+1 : end])
+	decoded, _, err := decodeConsoleScriptCommandForTest(encoded)
 	if err != nil {
 		return markers, false
 	}
+	script := []byte(decoded)
 	re := regexp.MustCompile(`'(__CODEX_HOSTKEY_[A-Za-z0-9_-]+__)'`)
 	matches := re.FindAllStringSubmatch(string(script), -1)
 	if len(matches) != len(markers) {
@@ -168,8 +165,7 @@ func TestProbeBootstrapHostKeyReadsFixedPublicKeyAndReturnsIdentityProof(t *test
 	}
 	commandFrame := strings.TrimPrefix(options.output, "0:")
 	_, encoded, _ := strings.Cut(commandFrame, ":")
-	start, end := strings.IndexByte(encoded, '\''), strings.LastIndexByte(encoded, '\'')
-	script, decodeErr := base64.StdEncoding.DecodeString(encoded[start+1 : end])
+	script, _, decodeErr := decodeConsoleScriptCommandForTest(encoded)
 	if decodeErr != nil || !strings.Contains(string(script), "cat -- /etc/ssh/ssh_host_p28_ed25519_key.pub") {
 		t.Fatalf("probe did not read the fixed production public-key path")
 	}

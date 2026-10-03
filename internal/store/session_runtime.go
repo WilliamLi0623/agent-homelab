@@ -690,7 +690,7 @@ func validSessionRuntimeTransition(from, to string) bool {
 	allowed := map[string]map[string]bool{
 		"ALLOCATING": {"CREATING": true, "UNKNOWN": true, "FAILED": true},
 		"CREATING":   {"STARTING": true, "UNKNOWN": true, "FAILED": true},
-		"STARTING":   {"READY": true, "UNKNOWN": true, "FAILED": true},
+		"STARTING":   {"READY": true, "STOPPING": true, "STOPPED": true, "UNKNOWN": true, "FAILED": true},
 		"READY":      {"STOPPING": true, "UNKNOWN": true},
 		"STOPPING":   {"STOPPED": true, "UNKNOWN": true},
 		"STOPPED":    {"RESUMING": true, "DELETING": true, "UNKNOWN": true},

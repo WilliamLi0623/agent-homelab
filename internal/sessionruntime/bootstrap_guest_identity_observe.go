@@ -70,7 +70,7 @@ func makeBootstrapGuestIdentityObserveCommand(binding store.SessionRuntimeBindin
 		"printf '%s\\n' '" + markers[8] + "'; printf '%s\\n' \"$effective\" | awk '$1 == \"hostkey\" || $1 == \"passwordauthentication\" || $1 == \"kbdinteractiveauthentication\" || $1 == \"pubkeyauthentication\"'\n" +
 		"printf '%s\\n' '" + markers[9] + "'\n"
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	return markers, "printf %s '" + encoded + "' | base64 -d | bash\n", expectedMarker, nil
+	return markers, consoleScriptCommandEncoded(encoded, "bash"), expectedMarker, nil
 }
 
 // ObserveBootstrapGuestIdentity reconciles the guest's installed identity

@@ -309,7 +309,7 @@ func makeConsoleProbeCommand() ([4]string, string, error) {
 	markers = [4]string{base + "_BEGIN__", base + "_OS__", base + "_HOST__", base + "_END__"}
 	script := "printf '%s\\n' '" + markers[0] + "'; id -u; printf '%s\\n' '" + markers[1] + "'; uname -s; printf '%s\\n' '" + markers[2] + "'; hostname; printf '%s\\n' '" + markers[3] + "'"
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	return markers, "printf %s '" + encoded + "' | base64 -d | sh\n", nil
+	return markers, consoleScriptCommandEncoded(encoded, "sh"), nil
 }
 
 type consoleProbeOutputParser struct {
@@ -404,4 +404,34 @@ func classifyConsoleSocketError(ctx context.Context, err error) error {
 		return ErrConsoleOutputLimit
 	}
 	return ErrConsoleDisconnected
+}
+
+// consoleScriptTerminator ends the here-document carrying a console script.
+// It cannot occur in base64 output.
+const consoleScriptTerminator = "__CODEX_P28_SCRIPT_END__"
+
+// consoleScriptLineLength keeps every terminal input line far below the
+// 4095-byte canonical-mode limit. A longer line is truncated by the tty and
+// leaves the persistent (dtach) console shell stuck in a continuation prompt,
+// which was observed live on LXC4003 with a single-line base64 script.
+const consoleScriptLineLength = 76
+
+// consoleScriptCommandEncoded types a fixed base64-encoded script into the
+// console shell as a here-document of short lines, after disabling echo so
+// the script body does not count against the bounded console output.
+func consoleScriptCommandEncoded(encoded, interpreter string) string {
+	var command strings.Builder
+	command.WriteString("stty -echo 2>/dev/null\n")
+	command.WriteString("base64 -d <<'" + consoleScriptTerminator + "' | " + interpreter + "\n")
+	for len(encoded) > 0 {
+		size := consoleScriptLineLength
+		if len(encoded) < size {
+			size = len(encoded)
+		}
+		command.WriteString(encoded[:size])
+		command.WriteString("\n")
+		encoded = encoded[size:]
+	}
+	command.WriteString(consoleScriptTerminator + "\n")
+	return command.String()
 }

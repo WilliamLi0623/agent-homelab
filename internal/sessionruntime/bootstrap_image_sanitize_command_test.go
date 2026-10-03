@@ -2,7 +2,6 @@ package sessionruntime
 
 import (
 	"context"
-	"encoding/base64"
 	"regexp"
 	"strings"
 	"testing"
@@ -169,13 +168,9 @@ func TestBootstrapImageSanitationObserverIsReadOnlyAndRequiresAllV2RootsAbsent(t
 
 func decodeFixedBootstrapCommand(t *testing.T, command string) string {
 	t.Helper()
-	start, end := strings.IndexByte(command, '\''), strings.LastIndexByte(command, '\'')
-	if start < 0 || end <= start {
-		t.Fatalf("fixed command has no single-quoted encoded script: %q", command)
-	}
-	decoded, err := base64.StdEncoding.DecodeString(command[start+1 : end])
+	decoded, _, err := decodeConsoleScriptCommandForTest(command)
 	if err != nil {
 		t.Fatalf("decode fixed command: %v", err)
 	}
-	return string(decoded)
+	return decoded
 }

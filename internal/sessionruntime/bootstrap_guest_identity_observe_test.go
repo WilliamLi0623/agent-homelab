@@ -319,15 +319,14 @@ func guestIdentityObserveScriptFromFrame(frame string) (string, bool) {
 	}
 	lengthText, command, ok := strings.Cut(strings.TrimPrefix(frame, "0:"), ":")
 	length, err := strconv.Atoi(lengthText)
-	if !ok || err != nil || length != len([]byte(command)) || !strings.HasPrefix(command, "printf %s '") || !strings.HasSuffix(command, "' | base64 -d | bash\n") {
+	if !ok || err != nil || length != len([]byte(command)) {
 		return "", false
 	}
-	encoded := strings.TrimSuffix(strings.TrimPrefix(command, "printf %s '"), "' | base64 -d | bash\n")
-	script, err := base64.StdEncoding.Strict().DecodeString(encoded)
-	if err != nil {
+	script, interpreter, err := decodeConsoleScriptCommandForTest(command)
+	if err != nil || interpreter != "bash" {
 		return "", false
 	}
-	return string(script), true
+	return script, true
 }
 
 func validGuestIdentitySSHDOutput() string {
