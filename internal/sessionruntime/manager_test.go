@@ -451,9 +451,9 @@ func TestReconcileRunningSessionRequiresReadinessForEveryPendingOperation(t *tes
 			if err != nil {
 				t.Fatal(err)
 			}
-			states := []string{"ALLOCATING"}
+			states := []string{"ALLOCATING", "CREATING"}
 			if pending != "create" {
-				states = append(states, "CREATING", "STARTING")
+				states = append(states, "STARTING")
 			}
 			if pending == "stop" {
 				states = append(states, "READY", "STOPPING")
@@ -986,5 +986,54 @@ func TestConcurrentReconcileDuringInFlightReplaceCompletesOnceWithoutClone(t *te
 	}
 	if history, err := db.ListSessionRuntimeBindingHistory(ctx, "session-a", "epoch-a"); err != nil || len(history) != 1 {
 		t.Fatalf("history = %+v, %v; want exactly one archived generation", history, err)
+	}
+}
+
+func TestReplaceAllocationUnknownBeforeCloneIsRecoverableWithoutCloneReplay(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	original := createReadyRuntime(t, manager)
+	// The old guest is deleted and the replacement completed, but the read-only
+	// VMID preflight for the new generation fails before any clone is issued.
+	runtime.availableErr = errors.New("Proxmox nextid unavailable")
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("Replace() error = %v, want unknown outcome", err)
+	}
+	stalled, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a")
+	if err != nil || stalled.State != "UNKNOWN" || stalled.PendingOperation != "allocate" || stalled.Generation != "gen-2" {
+		t.Fatalf("stalled binding = %+v, %v; want UNKNOWN allocate of gen-2", stalled, err)
+	}
+	runtime.availableErr = nil
+	before, observes := runtime.calls(), runtime.observeCalls
+	reconciled, err := manager.Reconcile(ctx, "session-a", "epoch-a")
+	if err != nil || reconciled.State != "ALLOCATING" || reconciled.PendingOperation != "allocate" || reconciled.Generation != "gen-2" || reconciled.VMID != original.VMID {
+		t.Fatalf("Reconcile() = %+v, %v; want ALLOCATING gen-2 on VMID %d", reconciled, err, original.VMID)
+	}
+	if after := runtime.calls(); after != before || runtime.observeCalls != observes {
+		t.Fatalf("Reconcile(allocate) issued runtime calls %+v -> %+v; want none (nothing was issued)", before, after)
+	}
+	replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+	if err != nil || replaced.State != "READY" || replaced.Generation != "gen-2" || replaced.VMID != original.VMID {
+		t.Fatalf("Replace(retry) = %+v, %v; want READY gen-2", replaced, err)
+	}
+	if runtime.cloneCalls != 2 || runtime.deleteCalls != 1 || runtime.detachCalls != 1 {
+		t.Fatalf("clone/delete/detach = %d/%d/%d, want 2/1/1", runtime.cloneCalls, runtime.deleteCalls, runtime.detachCalls)
+	}
+}
+
+func TestReconcileUnknownCreateAfterCloneRequestStillRefusesCloneRetry(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true, cloneErr: ErrOutcomeUnknown, state: RuntimeMissing}
+	db, manager := setupManager(t, runtime)
+	if _, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("Create() error = %v, want unknown outcome", err)
+	}
+	if _, err := manager.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrReconciliationNeeded) {
+		t.Fatalf("Reconcile() error = %v, want fail-closed after possible clone", err)
+	}
+	binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a")
+	if err != nil || binding.State != "UNKNOWN" || binding.PendingOperation != "create" || runtime.cloneCalls != 1 {
+		t.Fatalf("binding = %+v, %v clones=%d; want UNKNOWN create retained and one clone", binding, err, runtime.cloneCalls)
 	}
 }

@@ -516,6 +516,14 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 	if binding.PendingOperation == "replace" {
 		return m.reconcileReplacement(ctx, binding)
 	}
+	if binding.State == "UNKNOWN" && binding.PendingOperation == "allocate" {
+		// Only read-only preflight can fail in ALLOCATING; no clone was ever
+		// requested, so the reserved generation may safely await provisioning.
+		if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "UNKNOWN", "ALLOCATING", "", m.clock()); err != nil {
+			return m.currentBindingWithError(ctx, binding, err)
+		}
+		return m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
+	}
 	if binding.State != "UNKNOWN" || binding.PendingOperation == "" {
 		return binding, fmt.Errorf("session runtime has no reconcilable pending operation: %w", ErrReconciliationNeeded)
 	}

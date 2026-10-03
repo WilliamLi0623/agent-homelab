@@ -57,7 +57,7 @@ func (s *Store) CreateSessionRuntimeBinding(ctx context.Context, binding Session
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO session_runtime_bindings (id, session_id, epoch_id, runtime_id, vmid, generation, state, created_at, updated_at, pending_operation)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'create')`, binding.ID, binding.SessionID, binding.EpochID, nullableString(binding.RuntimeID), binding.VMID, binding.Generation, binding.State, formatSessionTime(binding.CreatedAt), formatSessionTime(binding.UpdatedAt)); err != nil {
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'allocate')`, binding.ID, binding.SessionID, binding.EpochID, nullableString(binding.RuntimeID), binding.VMID, binding.Generation, binding.State, formatSessionTime(binding.CreatedAt), formatSessionTime(binding.UpdatedAt)); err != nil {
 		return fmt.Errorf("insert session runtime binding: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE session_epochs SET runtime_binding_id = ? WHERE id = ? AND session_id = ?`, binding.ID, binding.EpochID, binding.SessionID); err != nil {
@@ -82,7 +82,7 @@ func (s *Store) ReserveSessionRuntimeBinding(ctx context.Context, binding Sessio
 	}
 	defer func() { _ = tx.Rollback() }()
 	result, err := tx.ExecContext(ctx, `INSERT INTO session_runtime_bindings (id, session_id, epoch_id, runtime_id, vmid, generation, state, created_at, updated_at, pending_operation)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'create')
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'allocate')
 		ON CONFLICT(vmid) WHERE vmid IS NOT NULL AND state != 'DELETED' DO NOTHING`, binding.ID, binding.SessionID, binding.EpochID, nullableString(binding.RuntimeID), binding.VMID, binding.Generation, binding.State, formatSessionTime(binding.CreatedAt), formatSessionTime(binding.UpdatedAt))
 	if err != nil {
 		return SessionRuntimeBinding{}, fmt.Errorf("reserve exact Session VMID %d: %w", binding.VMID, err)
@@ -148,7 +148,7 @@ func (s *Store) AllocateSessionRuntimeBinding(ctx context.Context, binding Sessi
 		}
 		binding.VMID = vmid
 		_, err = tx.ExecContext(ctx, `INSERT INTO session_runtime_bindings (id, session_id, epoch_id, runtime_id, vmid, generation, state, created_at, updated_at, pending_operation)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'create')`, binding.ID, binding.SessionID, binding.EpochID, nullableString(binding.RuntimeID), binding.VMID, binding.Generation, binding.State, formatSessionTime(binding.CreatedAt), formatSessionTime(binding.UpdatedAt))
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'allocate')`, binding.ID, binding.SessionID, binding.EpochID, nullableString(binding.RuntimeID), binding.VMID, binding.Generation, binding.State, formatSessionTime(binding.CreatedAt), formatSessionTime(binding.UpdatedAt))
 		if err != nil {
 			return SessionRuntimeBinding{}, fmt.Errorf("reserve session VMID %d: %w", vmid, err)
 		}
@@ -270,7 +270,7 @@ func (s *Store) UpdateSessionRuntimeBindingState(ctx context.Context, id, expect
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE session_runtime_bindings SET state = ?, runtime_id = CASE WHEN ? = '' THEN runtime_id ELSE ? END,
 		pending_operation = CASE WHEN ? = 'UNKNOWN' THEN pending_operation ELSE ? END, updated_at = ?
-		WHERE id = ? AND state = ? AND (pending_operation != 'replace' OR ? = 'UNKNOWN')`, nextState, runtimeID, runtimeID, nextState, pendingOperationForState(nextState), formatSessionTime(updatedAt), id, expectedState, nextState)
+		WHERE id = ? AND state = ? AND (pending_operation != 'replace' OR ? = 'UNKNOWN') AND (? != 'ALLOCATING' OR pending_operation = 'allocate')`, nextState, runtimeID, runtimeID, nextState, pendingOperationForState(nextState), formatSessionTime(updatedAt), id, expectedState, nextState, nextState)
 	if err != nil {
 		return fmt.Errorf("update session runtime binding state: %w", err)
 	}
@@ -290,7 +290,8 @@ func (s *Store) UpdateSessionRuntimeBindingState(ctx context.Context, id, expect
 func pendingOperationForState(state string) string {
 	switch state {
 	case "ALLOCATING":
-		return "create"
+		// No clone has been requested for this generation yet.
+		return "allocate"
 	case "CREATING":
 		return "create"
 	case "STARTING", "RESUMING":
@@ -458,7 +459,7 @@ func (s *Store) CompleteSessionRuntimeReplacement(ctx context.Context, id, sourc
 		VALUES (?, ?, ?, ?, ?, ?, 'DELETED', ?, ?)`, binding.ID, binding.SessionID, binding.EpochID, runtimeID, binding.VMID, binding.Generation, createdAt, formatSessionTime(updatedAt)); err != nil {
 		return fmt.Errorf("archive replaced Session runtime generation: %w", err)
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE session_runtime_bindings SET generation = ?, runtime_id = NULL, state = 'ALLOCATING', pending_operation = 'create', updated_at = ?
+	result, err := tx.ExecContext(ctx, `UPDATE session_runtime_bindings SET generation = ?, runtime_id = NULL, state = 'ALLOCATING', pending_operation = 'allocate', updated_at = ?
 		WHERE id = ? AND state = ? AND pending_operation = 'replace' AND generation = ?`, targetGeneration, formatSessionTime(updatedAt), id, binding.State, sourceGeneration)
 	if err != nil {
 		return fmt.Errorf("reserve Session VMID for replacement: %w", err)
@@ -516,7 +517,7 @@ func validSessionRuntimeTransition(from, to string) bool {
 		"STOPPED":    {"RESUMING": true, "REPLACING": true, "DELETING": true, "UNKNOWN": true},
 		"RESUMING":   {"READY": true, "STOPPED": true, "UNKNOWN": true, "FAILED": true},
 		"REPLACING":  {"CREATING": true, "UNKNOWN": true, "FAILED": true},
-		"UNKNOWN":    {"CREATING": true, "STARTING": true, "READY": true, "STOPPING": true, "STOPPED": true, "REPLACING": true, "FAILED": true, "DELETING": true, "DELETED": true},
+		"UNKNOWN":    {"ALLOCATING": true, "CREATING": true, "STARTING": true, "READY": true, "STOPPING": true, "STOPPED": true, "REPLACING": true, "FAILED": true, "DELETING": true, "DELETED": true},
 		"FAILED":     {"DELETING": true},
 		"DELETING":   {"DELETED": true, "UNKNOWN": true},
 	}
