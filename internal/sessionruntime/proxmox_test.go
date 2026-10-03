@@ -268,26 +268,45 @@ func TestProxmoxCloneRequiresConfiguredSourceToBeATemplate(t *testing.T) {
 	}
 }
 
-func TestObserveDoesNotTreatAuthorizationFailureAsMissingRuntime(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api2/json/nodes/pve-node/lxc/4002/status/current":
-			http.Error(w, "permission denied", http.StatusForbidden)
-		case "/api2/json/cluster/resources":
-			_, _ = w.Write([]byte(`{"data":[]}`))
-		default:
-			t.Errorf("unexpected request %s", r.URL.Path)
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-	runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "token", Client: server.Client()})
-	if err != nil {
-		t.Fatalf("NewProxmoxRuntime() error = %v", err)
-	}
-	state, err := runtime.Observe(context.Background(), 4002)
-	if err == nil || state == RuntimeMissing {
-		t.Fatalf("Observe() = %s, %v; authorization failure must not imply missing runtime", state, err)
+// A Session token's VM.Audit comes from pool membership, so a destroyed guest
+// answers 403 (observed on PVE 9.2.21 after destroying LXC4002).
+// Authorization failure alone never implies absence; only the global nextid
+// check proving the VMID free does.
+func TestObserveTreatsAuthorizationFailureAsMissingOnlyWhenVMIDIsGloballyFree(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		nextid    func(http.ResponseWriter)
+		wantState RuntimeState
+		wantErr   bool
+	}{
+		{name: "VMID globally free", nextid: func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"data":"4002"}`)) }, wantState: RuntimeMissing},
+		{name: "VMID still occupied", nextid: func(w http.ResponseWriter) {
+			http.Error(w, `{"data":null,"errors":{"vmid":"VM 4002 already exists"}}`, http.StatusBadRequest)
+		}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api2/json/nodes/pve-node/lxc/4002/status/current":
+					http.Error(w, `{"message":"Permission check failed (/vms/4002, VM.Audit)
+","data":null}`, http.StatusForbidden)
+				case "/api2/json/cluster/nextid":
+					tc.nextid(w)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "token", Client: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := runtime.Observe(context.Background(), 4002)
+			if tc.wantErr != (err != nil) || (!tc.wantErr && state != tc.wantState) || (tc.wantErr && state == RuntimeMissing) {
+				t.Fatalf("Observe() = %s, %v; want %s (error %t)", state, err, tc.wantState, tc.wantErr)
+			}
+		})
 	}
 }
 

@@ -630,7 +630,10 @@ func (r *ProxmoxRuntime) Observe(ctx context.Context, vmid int) (RuntimeState, e
 		}
 	} else {
 		var statusErr *proxmoxHTTPError
-		if !errors.As(err, &statusErr) || (statusErr.StatusCode != http.StatusNotFound && statusErr.StatusCode != http.StatusInternalServerError) {
+		// A pool-scoped token gets 403 for a destroyed guest (its VM.Audit came
+		// from pool membership). Neither status implies absence by itself; the
+		// global nextid check below must prove the VMID free.
+		if !errors.As(err, &statusErr) || (statusErr.StatusCode != http.StatusNotFound && statusErr.StatusCode != http.StatusInternalServerError && statusErr.StatusCode != http.StatusForbidden) {
 			return RuntimeUnknown, err
 		}
 	}
