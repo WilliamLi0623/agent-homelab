@@ -433,6 +433,10 @@ func bootstrapTLSArchiveScriptFromCommand(t *testing.T, command string) string {
 	if !ok {
 		t.Fatal("console command is not a termproxy input frame")
 	}
+	// Skip any frame length fields before the fixed envelope.
+	if start := strings.Index(encoded, "stty -echo"); start > 0 {
+		encoded = encoded[start:]
+	}
 	script, _, err := decodeConsoleScriptCommandForTest(encoded)
 	if err != nil {
 		t.Fatalf("decode console script: %v", err)

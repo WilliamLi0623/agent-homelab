@@ -325,9 +325,8 @@ func (parser *consoleProbeOutputParser) consume(chunk []byte) (ConsoleProbeResul
 			parser.line = append(parser.line, value)
 			continue
 		}
-		line := parser.line
+		line := normalizeConsoleLine(parser.line)
 		parser.line = nil
-		line = bytes.TrimRight(line, "\r")
 		if !utf8.Valid(line) {
 			return ConsoleProbeResult{}, false, errors.New("terminal output line is not UTF-8")
 		}
@@ -434,4 +433,31 @@ func consoleScriptCommandEncoded(encoded, interpreter string) string {
 	}
 	command.WriteString(consoleScriptTerminator + "\n")
 	return command.String()
+}
+
+// normalizeConsoleLine returns the visible text of one terminal output line.
+// Output reaches us through stacked PTYs (PVE termproxy -> dtach -> guest
+// lxc-attach), observed live to end every line in "\r\r\n" and to prefix the
+// first output line with bash's bracketed-paste reset "\x1b[?2004l\r". CSI
+// control sequences are removed, trailing carriage returns trimmed, and only
+// the text after the last remaining carriage return is kept, matching what a
+// terminal displays.
+func normalizeConsoleLine(line []byte) []byte {
+	cleaned := make([]byte, 0, len(line))
+	for index := 0; index < len(line); index++ {
+		if line[index] == 0x1b && index+1 < len(line) && line[index+1] == '[' {
+			end := index + 2
+			for end < len(line) && (line[end] < 0x40 || line[end] > 0x7e) {
+				end++
+			}
+			index = end
+			continue
+		}
+		cleaned = append(cleaned, line[index])
+	}
+	cleaned = bytes.TrimRight(cleaned, "\r")
+	if last := bytes.LastIndexByte(cleaned, '\r'); last >= 0 {
+		cleaned = cleaned[last+1:]
+	}
+	return cleaned
 }

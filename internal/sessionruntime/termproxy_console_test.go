@@ -520,3 +520,20 @@ func TestConsoleScriptCommandKeepsEveryLineShortAndRoundTrips(t *testing.T) {
 		t.Fatalf("round trip = %d bytes, %q, %v", len(decoded), interpreter, err)
 	}
 }
+
+// Observed live through PVE termproxy -> dtach -> lxc-attach (LXC4003): every
+// output line ends in "\r\r\n" and the first output line after a command can
+// carry bash's bracketed-paste reset "\x1b[?2004l\r" before the text.
+func TestNormalizeConsoleLineHandlesStackedPTYOutput(t *testing.T) {
+	for raw, want := range map[string]string{
+		"__MARKER__\r\r":                 "__MARKER__",
+		"\x1b[?2004l\r__MARKER__\r\r":    "__MARKER__",
+		"\x1b[?2004h> \x1b[?2004l\r\r\r": "> ",
+		"plain":                          "plain",
+		"0\r":                            "0",
+	} {
+		if got := string(normalizeConsoleLine([]byte(raw))); got != want {
+			t.Errorf("normalizeConsoleLine(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}

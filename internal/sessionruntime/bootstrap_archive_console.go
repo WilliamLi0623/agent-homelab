@@ -292,7 +292,7 @@ func (identity *bootstrapArchiveConsoleIdentity) consume(chunk []byte) error {
 			identity.line = append(identity.line, value)
 			continue
 		}
-		line := strings.TrimSuffix(string(identity.line), "\r")
+		line := string(normalizeConsoleLine(identity.line))
 		identity.line = identity.line[:0]
 		switch identity.state {
 		case 0:
