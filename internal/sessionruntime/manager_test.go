@@ -54,12 +54,19 @@ type fakeRuntime struct {
 	// workspaceOwner the VMID whose config references it (0: none).
 	workspaceVolumeID string
 	workspaceOwner    int
-	cloneCalls        int
-	startCalls        int
-	stopCalls         int
-	deleteCalls       int
-	verifyCalls       int
-	lastClone         RuntimeRequest
+	// workspaceKey is the config key referencing the workspace ("mp0", or
+	// "unusedN" after a legacy detach). PVE can reassign an unused volume only
+	// to an unused key, so such a move needs a separate attach to mp0.
+	workspaceKey string
+	attachErr    error
+	attachCalls  int
+	lockedVMIDs  map[int]bool
+	cloneCalls   int
+	startCalls   int
+	stopCalls    int
+	deleteCalls  int
+	verifyCalls  int
+	lastClone    RuntimeRequest
 	// onCall runs at the start of every state-changing call (clone, move,
 	// delete) so tests can read durable state at that instant.
 	onCall func(string)
@@ -116,8 +123,15 @@ func (r *fakeRuntime) Clone(_ context.Context, request RuntimeRequest) (string, 
 	return r.workspaceVolumeID, nil
 }
 
+func (r *fakeRuntime) key() string {
+	if r.workspaceKey == "" {
+		return "mp0"
+	}
+	return r.workspaceKey
+}
+
 func (r *fakeRuntime) WorkspaceVolume(_ context.Context, vmid int) (string, error) {
-	if r.workspaceOwner != vmid || r.workspaceVolumeID == "" {
+	if r.workspaceOwner != vmid || r.workspaceVolumeID == "" || r.key() != "mp0" {
 		return "", errors.New("Session workspace mount mp0 is missing")
 	}
 	return r.workspaceVolumeID, nil
@@ -127,9 +141,12 @@ func (r *fakeRuntime) WorkspaceReferences(_ context.Context, vmid int) (map[stri
 	if r.referencesErr != nil {
 		return nil, r.referencesErr
 	}
+	if r.lockedVMIDs[vmid] {
+		return nil, ErrGuestLocked
+	}
 	references := map[string]string{}
 	if r.workspaceOwner == vmid && r.workspaceVolumeID != "" {
-		references["mp0"] = r.workspaceVolumeID
+		references[r.key()] = r.workspaceVolumeID
 	}
 	for key, volume := range r.extraReferences[vmid] {
 		references[key] = volume
@@ -151,7 +168,26 @@ func (r *fakeRuntime) MoveWorkspace(_ context.Context, source int, volumeID stri
 	if r.moveErr != nil {
 		return "", r.moveErr
 	}
+	if r.key() != "mp0" {
+		r.workspaceKey = "unused0"
+		if err := r.AttachWorkspace(context.Background(), target, r.workspaceVolumeID); err != nil {
+			return "", fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
+		}
+	}
 	return r.workspaceVolumeID, nil
+}
+
+func (r *fakeRuntime) AttachWorkspace(_ context.Context, vmid int, volumeID string) error {
+	r.called("attach")
+	r.attachCalls++
+	if r.workspaceOwner != vmid || volumeID != r.workspaceVolumeID || r.key() == "mp0" {
+		return errors.New("attach precondition failed")
+	}
+	if r.attachErr != nil {
+		return r.attachErr
+	}
+	r.workspaceKey = "mp0"
+	return nil
 }
 
 func (r *fakeRuntime) WorkspaceVolumeExists(_ context.Context, volumeID string) (bool, error) {
@@ -816,10 +852,10 @@ func TestReplaceAmbiguousStepSurvivesRestartWithoutReplay(t *testing.T) {
 	}
 }
 
-// A request that was lost before it took effect is never re-issued; the
-// replacement holds for an operator decision with the workspace intact.
+// A clone or destroy that was lost before it took effect is never re-issued;
+// the replacement holds for an operator decision with the workspace intact.
 func TestReplaceLostStepIsNeverReissued(t *testing.T) {
-	for _, step := range []string{"clone", "move", "delete"} {
+	for _, step := range []string{"clone", "delete"} {
 		t.Run(step, func(t *testing.T) {
 			ctx := context.Background()
 			runtime := &fakeRuntime{available: true}
@@ -1280,5 +1316,97 @@ func TestReplaceReservedPhaseProvesSourceAndWorkspaceBeforeCloning(t *testing.T)
 	}
 	if intent, err := db.GetPendingSessionRuntimeReplacement(ctx, created.ID); err != nil || intent.TargetVMID != 0 {
 		t.Fatalf("intent = %+v, %v; want no target reserved", intent, err)
+	}
+}
+
+// A workspace move that observation proves never happened (source still holds
+// the existing volume, target holds nothing, neither config is locked) is a
+// proven-safe next step, not a replay: Reconcile clears UNKNOWN and a retry
+// re-issues it.
+func TestReplaceRetriesMoveOnlyWhenObservationProvesItDidNotHappen(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	created := createReadyRuntime(t, manager)
+	runtime.moveErr = ErrOutcomeUnknown
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("Replace() error = %v, want unknown outcome", err)
+	}
+	runtime.moveErr = nil
+	runtime.lockedVMIDs = map[int]bool{created.VMID: true}
+	if _, err := manager.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrGuestLocked) {
+		t.Fatalf("Reconcile() on a locked guest error = %v, want hold", err)
+	}
+	if binding, _ := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); binding.State != "UNKNOWN" {
+		t.Fatalf("binding = %+v; want UNKNOWN held while locked", binding)
+	}
+	runtime.lockedVMIDs = nil
+	reconciled, err := manager.Reconcile(ctx, "session-a", "epoch-a")
+	if err != nil || reconciled.State != "REPLACING" || runtime.moveCalls != 1 {
+		t.Fatalf("Reconcile() = %+v, %v moves=%d; want REPLACING with no move", reconciled, err, runtime.moveCalls)
+	}
+	replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+	if err != nil || replaced.State != "READY" || replaced.VMID != 4001 || runtime.moveCalls != 2 || runtime.deleteCalls != 1 {
+		t.Fatalf("Replace(retry) = %+v, %v move/delete=%d/%d; want READY after one re-issued move", replaced, err, runtime.moveCalls, runtime.deleteCalls)
+	}
+}
+
+func TestReplaceHoldsWhenWorkspaceVanishedFromSourceWithoutArriving(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	createReadyRuntime(t, manager)
+	runtime.moveErr = ErrOutcomeUnknown
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("Replace() error = %v, want unknown outcome", err)
+	}
+	runtime.moveErr = nil
+	runtime.workspaceMissing = true // the referenced source volume no longer exists
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) {
+		t.Fatalf("Replace(retry) error = %v, want hold", err)
+	}
+	if runtime.moveCalls != 1 {
+		t.Fatalf("move calls = %d, want no re-issue without proof", runtime.moveCalls)
+	}
+	if binding, _ := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); binding.State != "UNKNOWN" {
+		t.Fatalf("binding = %+v; want UNKNOWN held", binding)
+	}
+}
+
+// Legacy v14 intents detached the workspace to unusedN. PVE only reassigns an
+// unused volume to an unused key, so the move lands as unused and is then
+// attached as mp0; an interrupted attach is completed from observation.
+func TestReplaceMovesLegacyUnusedWorkspaceAndAttachesIt(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("attach interrupted=%t", interrupted), func(t *testing.T) {
+			ctx := context.Background()
+			runtime := &fakeRuntime{available: true}
+			db, manager := setupManager(t, runtime)
+			createReadyRuntime(t, manager)
+			if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
+				t.Fatal(err)
+			}
+			runtime.workspaceKey = "unused0"
+			if interrupted {
+				runtime.attachErr = errors.New("connection reset")
+			}
+			replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+			if interrupted {
+				if !errors.Is(err, ErrOutcomeUnknown) || runtime.workspaceKey != "unused0" || runtime.workspaceOwner != 4001 {
+					t.Fatalf("Replace() = %v key %s owner %d; want moved but unattached", err, runtime.workspaceKey, runtime.workspaceOwner)
+				}
+				runtime.attachErr = nil
+				replaced, err = manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+			}
+			if err != nil || replaced.State != "READY" || replaced.VMID != 4001 {
+				t.Fatalf("Replace() = %+v, %v; want READY on 4001", replaced, err)
+			}
+			if runtime.workspaceKey != "mp0" || runtime.workspaceOwner != 4001 || runtime.moveCalls != 1 || runtime.deleteCalls != 1 {
+				t.Fatalf("workspace %s on %d, move/delete=%d/%d; want mp0 on 4001 after one move", runtime.workspaceKey, runtime.workspaceOwner, runtime.moveCalls, runtime.deleteCalls)
+			}
+			if session, err := db.GetSession(ctx, "session-a"); err != nil || session.WorkspaceVolumeID != "pool:subvol-4001-disk-0" {
+				t.Fatalf("Session workspace = %q, %v", session.WorkspaceVolumeID, err)
+			}
+		})
 	}
 }

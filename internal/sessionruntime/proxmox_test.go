@@ -511,6 +511,7 @@ type fakePVEGuests struct {
 	t       *testing.T
 	configs map[int]map[string]any
 	moves   []url.Values
+	puts    []url.Values
 	deletes []url.Values
 }
 
@@ -539,15 +540,38 @@ func (f *fakePVEGuests) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		key := r.Form.Get("volume")
+		if strings.HasPrefix(key, "unused") && !strings.HasPrefix(r.Form.Get("target-volume"), "unused") {
+			// Observed on PVE 9.2.21 for unused -> mp0.
+			http.Error(w, `{"message":"Moving an unused volume to a used one is not possible
+","data":null}`, http.StatusInternalServerError)
+			return
+		}
 		mount := fmt.Sprint(source[key])
 		delete(source, key)
 		renamed := fmt.Sprintf("pool:subvol-%s-disk-0", r.Form.Get("target-vmid"))
 		if strings.HasPrefix(key, "mp") {
 			target[r.Form.Get("target-volume")] = strings.Replace(mount, volumeIDFromMount(mount), renamed, 1)
 		} else {
-			target[r.Form.Get("target-volume")] = renamed + ",mp=/workspace"
+			target[r.Form.Get("target-volume")] = renamed
 		}
+		target["digest"] = fmt.Sprint(target["digest"]) + "+moved"
 		_, _ = w.Write([]byte(`{"data":"UPID:node:move"}`))
+	case strings.HasSuffix(r.URL.Path, "/config") && r.Method == http.MethodPut:
+		_ = r.ParseForm()
+		f.puts = append(f.puts, r.Form)
+		config := f.configs[vmid]
+		if r.Form.Get("digest") != config["digest"] {
+			http.Error(w, "digest mismatch", http.StatusInternalServerError)
+			return
+		}
+		attached := volumeIDFromMount(r.Form.Get("mp0"))
+		for key, value := range config {
+			if strings.HasPrefix(key, "unused") && fmt.Sprint(value) == attached {
+				delete(config, key)
+			}
+		}
+		config["mp0"] = r.Form.Get("mp0")
+		_, _ = w.Write([]byte(`{"data":null}`))
 	case r.Method == http.MethodDelete:
 		f.deletes = append(f.deletes, r.URL.Query())
 		delete(f.configs, vmid)
@@ -594,7 +618,14 @@ func TestProxmoxMoveWorkspaceReassignsExactVolumeWithDigestGuards(t *testing.T) 
 				t.Fatalf("move requests = %d, want exactly 1", len(fake.moves))
 			}
 			form := fake.moves[0]
-			if form.Get("volume") != sourceKey || form.Get("target-vmid") != "4003" || form.Get("target-volume") != "mp0" || form.Get("digest") != "source-digest" || form.Get("target-digest") != "target-digest" || form.Get("delete") != "" || form.Get("storage") != "" {
+			wantTarget := "mp0"
+			if sourceKey == "unused0" {
+				wantTarget = "unused0"
+				if len(fake.puts) != 1 || fake.puts[0].Get("mp0") != "pool:subvol-4003-disk-0,mp=/workspace,backup=1" || fake.puts[0].Get("digest") != "target-digest+moved" {
+					t.Fatalf("attach requests = %v; want one digest-guarded mp0 attach", fake.puts)
+				}
+			}
+			if form.Get("volume") != sourceKey || form.Get("target-vmid") != "4003" || form.Get("target-volume") != wantTarget || form.Get("digest") != "source-digest" || form.Get("target-digest") != "target-digest" || form.Get("delete") != "" || form.Get("storage") != "" {
 				t.Fatalf("move form = %v", form)
 			}
 			references, err := runtime.WorkspaceReferences(context.Background(), 4002)
