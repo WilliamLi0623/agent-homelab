@@ -341,7 +341,7 @@ func TestCompleteSessionRuntimeReplacementKeepsVMIDReserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSessionRuntimeBinding() error = %v", err)
 	}
-	if replacement.VMID != binding.VMID || replacement.Generation != "gen-2" || replacement.State != "ALLOCATING" || replacement.PendingOperation != "create" {
+	if replacement.VMID != binding.VMID || replacement.Generation != "gen-2" || replacement.State != "ALLOCATING" || replacement.PendingOperation != "allocate" {
 		t.Fatalf("replacement = %+v, want same VMID held for new generation", replacement)
 	}
 	other, err := store.AllocateSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-2", SessionID: "session-2", EpochID: "epoch-2", Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
@@ -538,7 +538,7 @@ func TestSessionRuntimeReplacementIntentSurvivesRestartAndCannotBeDropped(t *tes
 		t.Fatalf("repeat completion error = %v, want conflict", err)
 	}
 	binding, err = s.GetSessionRuntimeBinding(ctx, "session-1", "epoch-1")
-	if err != nil || binding.State != "ALLOCATING" || binding.PendingOperation != "create" || binding.Generation != "gen-2" || binding.VMID != 4002 {
+	if err != nil || binding.State != "ALLOCATING" || binding.PendingOperation != "allocate" || binding.Generation != "gen-2" || binding.VMID != 4002 {
 		t.Fatalf("completed binding = %+v, %v; want ALLOCATING gen-2 on same VMID", binding, err)
 	}
 	completed, err := s.GetSessionRuntimeReplacement(ctx, "binding-1", "gen-2")
@@ -675,5 +675,42 @@ func TestMigrationV14PreservesPriorSessionRuntimeRowsExactly(t *testing.T) {
 				t.Fatalf("migration synthesized a replacement intent: %v", err)
 			}
 		})
+	}
+}
+
+func TestOnlyUnknownAllocationWithoutCloneCanReturnToAllocating(t *testing.T) {
+	ctx := context.Background()
+	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "sessions.sqlite"))
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Now().UTC()
+	if err := s.CreateSession(ctx, Session{ID: "session-2", Title: "alloc", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("CreateSession() error = %v", err)
+	}
+	if err := s.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-2", SessionID: "session-2", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "ACTIVE", StartedAt: now}); err != nil {
+		t.Fatalf("CreateSessionEpoch() error = %v", err)
+	}
+	allocated, err := s.ReserveSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-2", SessionID: "session-2", EpochID: "epoch-2", VMID: 4003, Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		t.Fatalf("ReserveSessionRuntimeBinding() error = %v", err)
+	}
+	if got, err := s.GetSessionRuntimeBinding(ctx, "session-2", "epoch-2"); err != nil || got.PendingOperation != "allocate" {
+		t.Fatalf("reserved binding = %+v, %v; want pending allocate", got, err)
+	}
+	for _, step := range [][2]string{{"ALLOCATING", "UNKNOWN"}, {"UNKNOWN", "ALLOCATING"}} {
+		if err := s.UpdateSessionRuntimeBindingState(ctx, allocated.ID, step[0], step[1], "", now); err != nil {
+			t.Fatalf("%s -> %s for unissued allocation error = %v", step[0], step[1], err)
+		}
+	}
+	// Once CREATING is persisted a clone may have been requested.
+	for _, step := range [][2]string{{"ALLOCATING", "CREATING"}, {"CREATING", "UNKNOWN"}} {
+		if err := s.UpdateSessionRuntimeBindingState(ctx, allocated.ID, step[0], step[1], "", now); err != nil {
+			t.Fatalf("%s -> %s error = %v", step[0], step[1], err)
+		}
+	}
+	if err := s.UpdateSessionRuntimeBindingState(ctx, allocated.ID, "UNKNOWN", "ALLOCATING", "", now); !errors.Is(err, ErrSessionRuntimeBindingConflict) {
+		t.Fatalf("UNKNOWN create -> ALLOCATING error = %v, want conflict", err)
+	}
+	if got, err := s.GetSessionRuntimeBinding(ctx, "session-2", "epoch-2"); err != nil || got.State != "UNKNOWN" || got.PendingOperation != "create" {
+		t.Fatalf("binding = %+v, %v; want retained UNKNOWN create", got, err)
 	}
 }
