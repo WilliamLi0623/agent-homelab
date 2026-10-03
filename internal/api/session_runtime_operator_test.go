@@ -1,0 +1,343 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
+	"github.com/WilliamLi0623/codex-homelab/internal/store"
+)
+
+const testSessionOperatorToken = "fedcba9876543210fedcba9876543210"
+
+// operatorFakeRuntime is a deterministic Proxmox boundary. It records every
+// call and refuses to act on a cancelled context, so tests can prove that a
+// dropped HTTP client does not cancel an in-flight infrastructure operation.
+type operatorFakeRuntime struct {
+	mu        sync.Mutex
+	state     sessionruntime.RuntimeState
+	workspace string
+	cloneErr  error
+	calls     []string
+}
+
+func (r *operatorFakeRuntime) record(ctx context.Context, call string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, call)
+	return ctx.Err()
+}
+
+func (r *operatorFakeRuntime) count(call string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	total := 0
+	for _, got := range r.calls {
+		if got == call {
+			total++
+		}
+	}
+	return total
+}
+
+func (r *operatorFakeRuntime) TargetAvailable(ctx context.Context, _ int) (bool, error) {
+	return true, r.record(ctx, "available")
+}
+func (r *operatorFakeRuntime) Clone(ctx context.Context, request sessionruntime.RuntimeRequest) (string, error) {
+	if err := r.record(ctx, "clone"); err != nil {
+		return "", err
+	}
+	if r.cloneErr != nil {
+		return "", r.cloneErr
+	}
+	if request.WorkspaceVolumeID != "" {
+		r.workspace = request.WorkspaceVolumeID
+	} else {
+		r.workspace = fmt.Sprintf("pool:subvol-%d-disk-1", request.VMID)
+	}
+	r.state = sessionruntime.RuntimeStopped
+	return r.workspace, nil
+}
+func (r *operatorFakeRuntime) WorkspaceVolume(ctx context.Context, _ int) (string, error) {
+	return r.workspace, r.record(ctx, "workspace")
+}
+func (r *operatorFakeRuntime) DetachWorkspace(ctx context.Context, _ int, _ string) error {
+	return r.record(ctx, "detach")
+}
+func (r *operatorFakeRuntime) WorkspaceVolumeExists(ctx context.Context, _ string) (bool, error) {
+	return r.workspace != "", r.record(ctx, "workspace-exists")
+}
+func (r *operatorFakeRuntime) Start(ctx context.Context, _ int) error {
+	if err := r.record(ctx, "start"); err != nil {
+		return err
+	}
+	r.state = sessionruntime.RuntimeRunning
+	return nil
+}
+func (r *operatorFakeRuntime) Stop(ctx context.Context, _ int) error {
+	if err := r.record(ctx, "stop"); err != nil {
+		return err
+	}
+	r.state = sessionruntime.RuntimeStopped
+	return nil
+}
+func (r *operatorFakeRuntime) Observe(ctx context.Context, _ int) (sessionruntime.RuntimeState, error) {
+	return r.state, r.record(ctx, "observe")
+}
+func (r *operatorFakeRuntime) VerifyIdentity(ctx context.Context, _ store.SessionRuntimeBinding) error {
+	return r.record(ctx, "verify")
+}
+func (r *operatorFakeRuntime) CheckReady(ctx context.Context, _ store.SessionRuntimeBinding) error {
+	return r.record(ctx, "ready")
+}
+func (r *operatorFakeRuntime) Delete(ctx context.Context, _ int) error {
+	if err := r.record(ctx, "delete"); err != nil {
+		return err
+	}
+	r.state = sessionruntime.RuntimeMissing
+	return nil
+}
+
+func newSessionOperatorServer(t *testing.T, runtime *operatorFakeRuntime) (*Server, *store.Store) {
+	t.Helper()
+	database, err := store.Open(t.TempDir() + "/operator.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	manager, err := sessionruntime.NewManager(database, runtime, sessionruntime.Config{TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, nil, nil, nil, nil, testRoutingToken, modelrouter.RouteConfig{}, false, manager)
+	if err := server.EnableSessionRuntimeOperator(testSessionOperatorToken); err != nil {
+		t.Fatalf("EnableSessionRuntimeOperator() error = %v", err)
+	}
+	return server, database
+}
+
+func operatorRequest(t *testing.T, server *Server, ctx context.Context, method, path, token string, body any) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	var reader *bytes.Reader
+	if body == nil {
+		reader = bytes.NewReader(nil)
+	} else if raw, ok := body.(string); ok {
+		reader = bytes.NewReader([]byte(raw))
+	} else {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	request := httptest.NewRequest(method, path, reader).WithContext(ctx)
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	if strings.Contains(recorder.Body.String(), testSessionOperatorToken) || strings.Contains(recorder.Body.String(), testRoutingToken) {
+		t.Fatalf("response disclosed an operator token: %s", recorder.Body.String())
+	}
+	var decoded map[string]any
+	_ = json.Unmarshal(recorder.Body.Bytes(), &decoded)
+	return recorder, decoded
+}
+
+func createRuntimeBody() map[string]string {
+	return map[string]string{"session_id": "session-a", "epoch_id": "epoch-a", "binding_id": "binding-a", "generation": "gen-1", "title": "Operator acceptance", "backend": "codex-a", "identity_id": "identity-a"}
+}
+
+func runtimeField(t *testing.T, body map[string]any, field string) any {
+	t.Helper()
+	runtime, ok := body["runtime"].(map[string]any)
+	if !ok {
+		t.Fatalf("response has no runtime object: %v", body)
+	}
+	return runtime[field]
+}
+
+func TestSessionRuntimeOperatorRoutesRequireManagerAndDedicatedToken(t *testing.T) {
+	database, err := store.Open(t.TempDir() + "/operator.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	withoutManager := NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, nil, nil, nil, nil, testRoutingToken, modelrouter.RouteConfig{}, false, nil)
+	if err := withoutManager.EnableSessionRuntimeOperator(testSessionOperatorToken); err == nil {
+		t.Fatal("operator routes enabled without a Session runtime manager")
+	}
+	runtime := &operatorFakeRuntime{}
+	manager, err := sessionruntime.NewManager(database, runtime, sessionruntime.Config{TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, nil, nil, nil, nil, testRoutingToken, modelrouter.RouteConfig{}, false, manager)
+	for _, token := range []string{"", "too-short", testRoutingToken} {
+		if err := server.EnableSessionRuntimeOperator(token); err == nil {
+			t.Fatalf("operator token %q accepted, want rejection (empty, short, or shared with routing state)", token)
+		}
+	}
+	recorder, _ := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("disabled operator route status = %d, want 404", recorder.Code)
+	}
+	if len(runtime.calls) != 0 {
+		t.Fatalf("disabled route reached runtime: %v", runtime.calls)
+	}
+}
+
+func TestSessionRuntimeOperatorRejectsUnauthenticatedRequestsBeforeAnyEffect(t *testing.T) {
+	runtime := &operatorFakeRuntime{}
+	server, database := newSessionOperatorServer(t, runtime)
+	for _, token := range []string{"", "wrong-token-wrong-token-wrong-token", testRoutingToken} {
+		for _, path := range []string{"/internal/v1/session-runtimes", "/internal/v1/session-runtimes/session-a/epoch-a/stop", "/internal/v1/session-runtimes/session-a/epoch-a/reconcile"} {
+			recorder, _ := operatorRequest(t, server, context.Background(), http.MethodPost, path, token, createRuntimeBody())
+			if recorder.Code != http.StatusUnauthorized {
+				t.Fatalf("%s with token %q: status = %d, want 401", path, token, recorder.Code)
+			}
+		}
+		recorder, _ := operatorRequest(t, server, context.Background(), http.MethodGet, "/internal/v1/session-runtimes/session-a/epoch-a", token, nil)
+		if recorder.Code != http.StatusUnauthorized {
+			t.Fatalf("read with token %q: status = %d, want 401", token, recorder.Code)
+		}
+	}
+	if len(runtime.calls) != 0 {
+		t.Fatalf("unauthenticated requests reached runtime: %v", runtime.calls)
+	}
+	if _, err := database.GetSession(context.Background(), "session-a"); !errors.Is(err, store.ErrSessionNotFound) {
+		t.Fatalf("unauthenticated create persisted a Session: %v", err)
+	}
+}
+
+func TestSessionRuntimeOperatorRejectsInvalidCreateBeforeAnyEffect(t *testing.T) {
+	runtime := &operatorFakeRuntime{}
+	server, _ := newSessionOperatorServer(t, runtime)
+	for name, mutate := range map[string]func(map[string]string){
+		"unknown backend":    func(b map[string]string) { b["backend"] = "openai-direct" },
+		"blank session":      func(b map[string]string) { b["session_id"] = "" },
+		"padded generation":  func(b map[string]string) { b["generation"] = " gen-1" },
+		"missing identity":   func(b map[string]string) { b["identity_id"] = "" },
+		"control characters": func(b map[string]string) { b["epoch_id"] = "epoch\n-a" },
+	} {
+		body := createRuntimeBody()
+		mutate(body)
+		recorder, _ := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, body)
+		if recorder.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", name, recorder.Code)
+		}
+	}
+	for name, raw := range map[string]string{
+		"unknown field":  `{"session_id":"s","epoch_id":"e","binding_id":"b","generation":"g","title":"t","backend":"codex-a","identity_id":"i","vmid":4000}`,
+		"trailing value": `{"session_id":"s","epoch_id":"e","binding_id":"b","generation":"g","title":"t","backend":"codex-a","identity_id":"i"} {}`,
+	} {
+		recorder, _ := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, raw)
+		if recorder.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", name, recorder.Code)
+		}
+	}
+	if len(runtime.calls) != 0 {
+		t.Fatalf("invalid requests reached runtime: %v", runtime.calls)
+	}
+}
+
+func TestSessionRuntimeOperatorDrivesFullLifecycleIdempotently(t *testing.T) {
+	runtime := &operatorFakeRuntime{}
+	server, database := newSessionOperatorServer(t, runtime)
+	ctx := context.Background()
+	recorder, body := operatorRequest(t, server, ctx, http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+	if recorder.Code != http.StatusOK || runtimeField(t, body, "state") != "READY" || runtimeField(t, body, "vmid") != float64(4000) || runtimeField(t, body, "generation") != "gen-1" {
+		t.Fatalf("create = %d %v, want READY gen-1 on 4000", recorder.Code, body)
+	}
+	session, err := database.GetSession(ctx, "session-a")
+	if err != nil || session.PreferredBackend != "codex-a" || session.Title != "Operator acceptance" {
+		t.Fatalf("persisted Session = %+v, %v", session, err)
+	}
+	epochs, err := database.ListSessionEpochs(ctx, "session-a")
+	if err != nil || len(epochs) != 1 || epochs[0].ID != "epoch-a" || epochs[0].Backend != "codex-a" || epochs[0].IdentityID != "identity-a" {
+		t.Fatalf("persisted epochs = %+v, %v", epochs, err)
+	}
+	// An identical retry returns the same READY runtime without another clone.
+	recorder, body = operatorRequest(t, server, ctx, http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+	if recorder.Code != http.StatusOK || runtimeField(t, body, "state") != "READY" || runtime.count("clone") != 1 {
+		t.Fatalf("idempotent create = %d %v clones=%d", recorder.Code, body, runtime.count("clone"))
+	}
+	conflicting := createRuntimeBody()
+	conflicting["identity_id"] = "identity-b"
+	if recorder, _ = operatorRequest(t, server, ctx, http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, conflicting); recorder.Code != http.StatusConflict || runtime.count("clone") != 1 {
+		t.Fatalf("conflicting create status = %d clones=%d, want 409 and no clone", recorder.Code, runtime.count("clone"))
+	}
+	base := "/internal/v1/session-runtimes/session-a/epoch-a"
+	for _, step := range []struct {
+		path, state string
+		body        any
+	}{
+		{base + "/stop", "STOPPED", nil},
+		{base + "/resume", "READY", nil},
+		{base + "/replace", "READY", map[string]string{"generation": "gen-2"}},
+		{base + "/stop", "STOPPED", nil},
+		{base + "/delete", "DELETED", nil},
+	} {
+		recorder, body = operatorRequest(t, server, ctx, http.MethodPost, step.path, testSessionOperatorToken, step.body)
+		if recorder.Code != http.StatusOK || runtimeField(t, body, "state") != step.state {
+			t.Fatalf("%s = %d %v, want %s", step.path, recorder.Code, body, step.state)
+		}
+	}
+	recorder, body = operatorRequest(t, server, ctx, http.MethodGet, base, testSessionOperatorToken, nil)
+	if recorder.Code != http.StatusOK || runtimeField(t, body, "state") != "DELETED" || runtimeField(t, body, "generation") != "gen-2" || runtimeField(t, body, "vmid") != float64(4000) {
+		t.Fatalf("read = %d %v", recorder.Code, body)
+	}
+	history, ok := body["history"].([]any)
+	if !ok || len(history) != 2 {
+		t.Fatalf("history = %v, want archived gen-1 and gen-2", body["history"])
+	}
+	if runtime.count("clone") != 2 || runtime.count("delete") != 2 || runtime.count("detach") != 2 {
+		t.Fatalf("clone/delete/detach = %d/%d/%d, want 2/2/2", runtime.count("clone"), runtime.count("delete"), runtime.count("detach"))
+	}
+}
+
+func TestSessionRuntimeOperatorSurfacesUnknownAndReconcilesReadOnly(t *testing.T) {
+	runtime := &operatorFakeRuntime{cloneErr: errors.New("lost acknowledgement")}
+	server, _ := newSessionOperatorServer(t, runtime)
+	ctx := context.Background()
+	recorder, body := operatorRequest(t, server, ctx, http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+	if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" || runtimeField(t, body, "state") != "UNKNOWN" || runtimeField(t, body, "pending_operation") != "create" {
+		t.Fatalf("ambiguous create = %d %v, want 202 outcome_unknown with UNKNOWN create", recorder.Code, body)
+	}
+	if strings.Contains(recorder.Body.String(), "lost acknowledgement") {
+		t.Fatalf("response leaked raw infrastructure error: %s", recorder.Body.String())
+	}
+	runtime.cloneErr = nil
+	recorder, body = operatorRequest(t, server, ctx, http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+	if recorder.Code != http.StatusConflict || runtime.count("clone") != 1 {
+		t.Fatalf("create retry over UNKNOWN = %d %v clones=%d, want 409 and no clone replay", recorder.Code, body, runtime.count("clone"))
+	}
+	recorder, body = operatorRequest(t, server, ctx, http.MethodPost, "/internal/v1/session-runtimes/session-a/epoch-a/reconcile", testSessionOperatorToken, nil)
+	if recorder.Code != http.StatusConflict || body["error"] != "reconciliation_needed" || runtime.count("clone") != 1 {
+		t.Fatalf("reconcile of missing ambiguous clone = %d %v, want 409 reconciliation_needed and no clone", recorder.Code, body)
+	}
+	recorder, _ = operatorRequest(t, server, ctx, http.MethodPost, "/internal/v1/session-runtimes/session-a/missing/reconcile", testSessionOperatorToken, nil)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("reconcile of unknown epoch = %d, want 404", recorder.Code)
+	}
+}
+
+func TestSessionRuntimeOperatorDoesNotCancelInfrastructureWhenClientDisconnects(t *testing.T) {
+	runtime := &operatorFakeRuntime{}
+	server, _ := newSessionOperatorServer(t, runtime)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	recorder, body := operatorRequest(t, server, cancelled, http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+	if recorder.Code != http.StatusOK || runtimeField(t, body, "state") != "READY" {
+		t.Fatalf("create with disconnected client = %d %v, want completed READY runtime", recorder.Code, body)
+	}
+}
