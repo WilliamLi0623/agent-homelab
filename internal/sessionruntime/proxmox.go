@@ -206,6 +206,13 @@ func (r *ProxmoxRuntime) configureNetworkAndWorkspace(ctx context.Context, reque
 		} else {
 			_ = json.Unmarshal(raw, &actual)
 		}
+		if strings.HasPrefix(key, "net") {
+			// PVE canonicalises option order on readback; compare options.
+			if !sameProxmoxOptions(actual, expected[0]) {
+				return fmt.Errorf("%w: bootstrap isolation readback mismatch for %s", ErrOutcomeUnknown, key)
+			}
+			continue
+		}
 		if actual != expected[0] {
 			return fmt.Errorf("%w: bootstrap isolation readback mismatch for %s", ErrOutcomeUnknown, key)
 		}
@@ -324,6 +331,39 @@ func hasMountPoint(mount, expected string) bool {
 		}
 	}
 	return false
+}
+
+// sameProxmoxOptions compares two comma-separated key=value property strings
+// independent of order. Malformed or duplicate options never match.
+func sameProxmoxOptions(actual, expected string) bool {
+	parse := func(value string) (map[string]string, bool) {
+		options := make(map[string]string)
+		for _, option := range strings.Split(value, ",") {
+			name, setting, ok := strings.Cut(option, "=")
+			if !ok || name == "" {
+				return nil, false
+			}
+			if _, duplicate := options[name]; duplicate {
+				return nil, false
+			}
+			options[name] = setting
+		}
+		return options, true
+	}
+	left, ok := parse(actual)
+	if !ok {
+		return false
+	}
+	right, ok := parse(expected)
+	if !ok || len(left) != len(right) {
+		return false
+	}
+	for name, setting := range right {
+		if got, exists := left[name]; !exists || got != setting {
+			return false
+		}
+	}
+	return true
 }
 
 func withDHCP(network string) string {

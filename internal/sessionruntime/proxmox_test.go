@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strings"
 	"testing"
 
@@ -456,5 +457,68 @@ func TestDetachWorkspaceRejectsSimilarButDifferentMountPath(t *testing.T) {
 	}
 	if putCalls != 0 {
 		t.Fatalf("workspace detach API calls = %d, want zero for a mismatched mount path", putCalls)
+	}
+}
+
+// Real PVE canonicalises network option order on readback (observed live on
+// 2026-10-03: link_down moved before type). Readback must compare options,
+// not strings, while still rejecting a semantic difference.
+func TestProxmoxCloneReadbackComparesNetworkOptionsNotOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		readback func(string) string
+		wantErr  bool
+	}{
+		{name: "PVE canonical order", readback: func(sent string) string {
+			parts := strings.Split(sent, ",")
+			sort.Strings(parts)
+			return strings.Join(parts, ",")
+		}},
+		{name: "link_down dropped", readback: func(sent string) string {
+			return strings.Replace(sent, ",link_down=1", "", 1)
+		}, wantErr: true},
+		{name: "different bridge", readback: func(sent string) string {
+			return strings.Replace(sent, "bridge=vmbr0", "bridge=vmbr1", 1)
+		}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sentNet string
+			attached := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/lxc/3900/config":
+					_, _ = w.Write([]byte(`{"data":{"template":1}}`))
+				case r.Method == http.MethodPost && r.URL.Path == "/api2/json/nodes/pve-node/lxc/3900/clone":
+					_, _ = w.Write([]byte(`{"data":"UPID:node:task"}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/tasks/UPID:node:task/status":
+					_, _ = w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"OK"}}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/lxc/4002/config":
+					if attached {
+						_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"net0": tc.readback(sentNet), "cmode": "shell", "onboot": 0, "mp0": "pool:subvol-4002-disk-0,mp=/workspace,backup=1,size=32G"}})
+					} else {
+						_, _ = w.Write([]byte(`{"data":{"net0":"name=eth0,bridge=vmbr0,hwaddr=BC:24:11:B5:75:13,ip=dhcp,type=veth"}}`))
+					}
+				case r.Method == http.MethodPut && r.URL.Path == "/api2/json/nodes/pve-node/lxc/4002/config":
+					_ = r.ParseForm()
+					sentNet = r.Form.Get("net0")
+					attached = true
+					_, _ = w.Write([]byte(`{"data":null}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "PVEAPIToken=test-token", Client: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = runtime.Clone(context.Background(), RuntimeRequest{VMID: 4002, SessionID: "s", EpochID: "e", Generation: "g", TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32, Hostname: "codex-session-x"})
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("Clone() error = %v, wantErr %t (sent %q)", err, tc.wantErr, sentNet)
+			}
+			if tc.wantErr && !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("Clone() error = %v, want ErrOutcomeUnknown for semantic mismatch", err)
+			}
+		})
 	}
 }
