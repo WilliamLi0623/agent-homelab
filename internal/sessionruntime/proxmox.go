@@ -19,6 +19,10 @@ import (
 
 const SessionPoolName = "codex-sessions"
 
+// ErrWorkspaceStillReferenced means destroying the guest would also destroy a
+// persistent workspace volume; nothing was sent to Proxmox.
+var ErrWorkspaceStillReferenced = errors.New("refusing to destroy a Session LXC that still references a workspace volume")
+
 type ProxmoxConfig struct {
 	BaseURL string
 	Node    string
@@ -412,10 +416,20 @@ func (r *ProxmoxRuntime) Delete(ctx context.Context, vmid int) error {
 	if !validSessionVMID(vmid) {
 		return fmt.Errorf("VMID %d outside interactive Session range", vmid)
 	}
-	upid, err := r.requestTask(ctx, http.MethodDelete, "/nodes/"+url.PathEscape(r.node)+"/lxc/"+strconv.Itoa(vmid), url.Values{
-		"destroy-unreferenced-disks": {"0"},
-		"purge":                      {"0"},
-	})
+	// PVE destroys every mp*/unused* volume with the guest (include_unused),
+	// so a referenced workspace volume would be lost. Refuse before acting.
+	config, err := r.containerConfig(ctx, vmid)
+	if err != nil {
+		return err
+	}
+	for key, value := range config {
+		if (strings.HasPrefix(key, "mp") || strings.HasPrefix(key, "unused")) && strings.HasPrefix(volumeIDFromMount(value), "pool:") {
+			return fmt.Errorf("%w: %s references %s", ErrWorkspaceStillReferenced, key, volumeIDFromMount(value))
+		}
+	}
+	// PVE rejects a DELETE request body (501); options go in the query.
+	options := url.Values{"destroy-unreferenced-disks": {"0"}, "purge": {"0"}}
+	upid, err := r.requestTask(ctx, http.MethodDelete, "/nodes/"+url.PathEscape(r.node)+"/lxc/"+strconv.Itoa(vmid)+"?"+options.Encode(), nil)
 	if err != nil {
 		return err
 	}
