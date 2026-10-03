@@ -67,10 +67,12 @@ type Server struct {
 	routingStateToken string
 	// sessionOperatorToken gates the operator-only Session runtime routes.
 	sessionOperatorToken string
-	routeConfig          modelrouter.RouteConfig
-	requireRoute         bool
-	sessionRuntime       *sessionruntime.Manager
-	mux                  *http.ServeMux
+	// sessionOperatorTimeout bounds one operator lifecycle operation.
+	sessionOperatorTimeout time.Duration
+	routeConfig            modelrouter.RouteConfig
+	requireRoute           bool
+	sessionRuntime         *sessionruntime.Manager
+	mux                    *http.ServeMux
 }
 
 type createTaskRequest struct {

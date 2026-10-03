@@ -61,6 +61,10 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 	}
 
 	config, configErr := loadEnvironmentConfig()
+	if configErr != nil && os.Getenv("CODEX_SESSION_OPERATOR_TOKEN") != "" {
+		closeStore()
+		return nil, nil, fmt.Errorf("Session runtime operator token is set but the Controller environment is invalid: %w", configErr)
+	}
 	if configErr != nil {
 		return api.NewServerWithRoutingStateAndRoutes(database, nil, nil, nil, nil, routingStateTokenFromEnvironment(), modelrouter.RouteConfig{}, true), closeStore, nil
 	}

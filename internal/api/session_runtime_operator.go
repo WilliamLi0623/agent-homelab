@@ -24,6 +24,8 @@ const sessionOperatorTimeout = 30 * time.Minute
 
 const minimumOperatorTokenLength = 32
 
+const operatorReadTimeout = 5 * time.Second
+
 type sessionRuntimeCreateRequest struct {
 	SessionID  string `json:"session_id"`
 	EpochID    string `json:"epoch_id"`
@@ -64,6 +66,9 @@ func (s *Server) EnableSessionRuntimeOperator(token string) error {
 	if s.sessionRuntime == nil {
 		return errors.New("Session runtime manager is not configured")
 	}
+	if s.sessionOperatorToken != "" {
+		return errors.New("Session runtime operator routes are already enabled")
+	}
 	if len(token) < minimumOperatorTokenLength || strings.TrimSpace(token) != token {
 		return fmt.Errorf("Session operator token must be at least %d characters", minimumOperatorTokenLength)
 	}
@@ -100,8 +105,12 @@ func (s *Server) operatorOnly(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func operatorContext(request *http.Request) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(request.Context()), sessionOperatorTimeout)
+func (s *Server) operatorContext(request *http.Request) (context.Context, context.CancelFunc) {
+	timeout := s.sessionOperatorTimeout
+	if timeout <= 0 {
+		timeout = sessionOperatorTimeout
+	}
+	return context.WithTimeout(context.WithoutCancel(request.Context()), timeout)
 }
 
 func (s *Server) createSessionRuntime(writer http.ResponseWriter, request *http.Request) {
@@ -119,7 +128,7 @@ func (s *Server) createSessionRuntime(writer http.ResponseWriter, request *http.
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-	ctx, cancel := operatorContext(request)
+	ctx, cancel := s.operatorContext(request)
 	defer cancel()
 	if err := s.ensureOperatorSessionEpoch(ctx, input); err != nil {
 		s.writeSessionRuntimeResult(ctx, writer, input.SessionID, input.EpochID, "create", err)
@@ -133,11 +142,31 @@ func (s *Server) createSessionRuntime(writer http.ResponseWriter, request *http.
 // first epoch, or verifies an exact existing match. New epochs on an existing
 // Session belong to the handoff state machine, not this operator route.
 func (s *Server) ensureOperatorSessionEpoch(ctx context.Context, input sessionRuntimeCreateRequest) error {
+	err := s.ensureOperatorSessionEpochOnce(ctx, input)
+	var raced operatorCreateRace
+	if errors.As(err, &raced) {
+		// A concurrent create inserted the same row first; re-read and require
+		// an exact match instead of surfacing a raw constraint error.
+		err = s.ensureOperatorSessionEpochOnce(ctx, input)
+		if errors.As(err, &raced) {
+			return fmt.Errorf("concurrent Session creation did not converge: %w", store.ErrSessionRuntimeBindingConflict)
+		}
+	}
+	return err
+}
+
+// operatorCreateRace marks an insert that lost to a concurrent request. It is
+// never reported to the caller directly.
+type operatorCreateRace struct{ err error }
+
+func (r operatorCreateRace) Error() string { return r.err.Error() }
+
+func (s *Server) ensureOperatorSessionEpochOnce(ctx context.Context, input sessionRuntimeCreateRequest) error {
 	now := time.Now().UTC()
 	session, err := s.store.GetSession(ctx, input.SessionID)
 	if errors.Is(err, store.ErrSessionNotFound) {
 		if err := s.store.CreateSession(ctx, store.Session{ID: input.SessionID, Title: input.Title, State: "PROVISIONING", PreferredBackend: input.Backend, CreatedAt: now, UpdatedAt: now}); err != nil {
-			return err
+			return operatorCreateRace{err: err}
 		}
 	} else if err != nil {
 		return err
@@ -159,7 +188,10 @@ func (s *Server) ensureOperatorSessionEpoch(ctx context.Context, input sessionRu
 	if len(epochs) != 0 {
 		return fmt.Errorf("additional epochs require the handoff state machine: %w", store.ErrSessionRuntimeBindingConflict)
 	}
-	return s.store.CreateSessionEpoch(ctx, store.SessionEpoch{ID: input.EpochID, SessionID: input.SessionID, Sequence: 1, Backend: input.Backend, IdentityID: input.IdentityID, State: "STARTING", StartedAt: now})
+	if err := s.store.CreateSessionEpoch(ctx, store.SessionEpoch{ID: input.EpochID, SessionID: input.SessionID, Sequence: 1, Backend: input.Backend, IdentityID: input.IdentityID, State: "STARTING", StartedAt: now}); err != nil {
+		return operatorCreateRace{err: err}
+	}
+	return nil
 }
 
 func (s *Server) readSessionRuntime(writer http.ResponseWriter, request *http.Request) {
@@ -167,7 +199,7 @@ func (s *Server) readSessionRuntime(writer http.ResponseWriter, request *http.Re
 	if !ok {
 		return
 	}
-	ctx, cancel := operatorContext(request)
+	ctx, cancel := s.operatorContext(request)
 	defer cancel()
 	s.writeSessionRuntimeResult(ctx, writer, sessionID, epochID, "read", nil)
 }
@@ -185,7 +217,7 @@ func (s *Server) replaceSessionRuntime(writer http.ResponseWriter, request *http
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-	ctx, cancel := operatorContext(request)
+	ctx, cancel := s.operatorContext(request)
 	defer cancel()
 	_, err := s.sessionRuntime.Replace(ctx, sessionID, epochID, input.Generation)
 	s.writeSessionRuntimeResult(ctx, writer, sessionID, epochID, "replace", err)
@@ -197,7 +229,7 @@ func (s *Server) sessionRuntimeAction(action func(context.Context, string, strin
 		if !ok {
 			return
 		}
-		ctx, cancel := operatorContext(request)
+		ctx, cancel := s.operatorContext(request)
 		defer cancel()
 		s.writeSessionRuntimeResult(ctx, writer, sessionID, epochID, request.URL.Path[strings.LastIndex(request.URL.Path, "/")+1:], action(ctx, sessionID, epochID))
 	}
@@ -206,6 +238,9 @@ func (s *Server) sessionRuntimeAction(action func(context.Context, string, strin
 // writeSessionRuntimeResult always reports the persisted binding, never the
 // raw infrastructure error, which is logged server-side only.
 func (s *Server) writeSessionRuntimeResult(ctx context.Context, writer http.ResponseWriter, sessionID, epochID, operation string, opErr error) {
+	// Report persisted state even when the operation context has expired.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), operatorReadTimeout)
+	defer cancel()
 	status, code := http.StatusOK, ""
 	if opErr != nil {
 		status, code = classifySessionRuntimeError(opErr)
@@ -239,7 +274,8 @@ func (s *Server) writeSessionRuntimeResult(ctx context.Context, writer http.Resp
 
 func classifySessionRuntimeError(err error) (int, string) {
 	switch {
-	case errors.Is(err, sessionruntime.ErrOutcomeUnknown):
+	case errors.Is(err, sessionruntime.ErrOutcomeUnknown), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		// A deadline may interrupt a request whose Proxmox task still runs.
 		return http.StatusAccepted, "outcome_unknown"
 	case errors.Is(err, sessionruntime.ErrReconciliationNeeded):
 		return http.StatusConflict, "reconciliation_needed"

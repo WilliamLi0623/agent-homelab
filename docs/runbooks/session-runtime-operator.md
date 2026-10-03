@@ -9,7 +9,7 @@ The routes exist only when both of these are true:
 - The Session runtime is configured: `SESSION_RUNTIME_TEMPLATE_VMID`, `SESSION_WORKSPACE_SIZE_GIB`, and `SESSION_PROXMOX_TOKEN` are set, plus the `SESSION_BOOTSTRAP_*` settings when bootstrap is enabled.
 - `CODEX_SESSION_OPERATOR_TOKEN` is set to at least 32 characters, with no surrounding whitespace, and differs from `CODEX_ROUTING_STATE_TOKEN`.
 
-If the token is set but invalid, or set without a Session runtime, the Controller fails startup instead of silently disabling the routes. Keep the token in the root-only Controller environment file. Never print it, commit it, or pass it on a command line that is logged.
+If the token is set but invalid, set without a Session runtime, or set while the rest of the Controller environment is invalid, the Controller fails startup instead of silently disabling the routes. Keep the token in the root-only Controller environment file. Never print it, commit it, or pass it on a command line that is logged.
 
 ## Routes
 
@@ -33,9 +33,10 @@ Responses always carry the persisted `runtime` view (when one exists) and a sani
 | 202 | `outcome_unknown` | The side effect may or may not have happened. Do **not** repeat the operation; call `reconcile`. |
 | 409 | `reconciliation_needed` | Observation cannot prove a safe next state. An operator decision is required. |
 | 409 | `conflict`, `vmid_occupied`, `runtime_not_ready` | State or identity conflict. |
-| 400, 401, 404 | | Invalid request, bad token, unknown Session/epoch. |
+| 400, 401, 404, 413 | | Invalid request, bad token, unknown Session/epoch, body too large. |
+| 500 | `internal_error` | Unexpected failure. `GET` the runtime before acting again; never assume nothing happened. |
 
-Operations are detached from the HTTP client and bounded at 30 minutes. A dropped connection does not cancel an in-flight Proxmox call. Re-read state with `GET` instead of resending a mutating request.
+Operations are detached from the HTTP client and bounded at 30 minutes. A dropped connection does not cancel an in-flight Proxmox call. If the 30-minute bound interrupts a call, the outcome is persisted as UNKNOWN and reported as `outcome_unknown`. Re-read state with `GET` instead of resending a mutating request.
 
 ## Safety
 
