@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"sync"
 	"time"
@@ -98,6 +99,7 @@ func (c *BootstrapCoordinator) Ensure(ctx context.Context, expected store.Sessio
 		if newlyClaimed {
 			evidence, applyErr := c.driver.Apply(ctx, current, stage)
 			if applyErr != nil {
+				logBootstrapDriverError(current, stage, "apply", applyErr)
 				return c.stageFailure(ctx, expected, stage, "driver")
 			}
 			if !validBootstrapEvidence(evidence) {
@@ -111,6 +113,7 @@ func (c *BootstrapCoordinator) Ensure(ctx context.Context, expected store.Sessio
 
 		evidence, verified, observeErr := c.driver.Observe(ctx, current, stage)
 		if observeErr != nil {
+			logBootstrapDriverError(current, stage, "observe", observeErr)
 			return c.stageFailure(ctx, expected, stage, "driver")
 		}
 		if !verified {
@@ -176,6 +179,7 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 		}
 		evidence, verified, observeErr := c.driver.Observe(ctx, current, stage)
 		if observeErr != nil {
+			logBootstrapDriverError(current, stage, "observe", observeErr)
 			return c.stageFailure(ctx, expected, stage, "driver")
 		}
 		if !verified {
@@ -255,6 +259,17 @@ func (c *BootstrapCoordinator) preserveUnknown(ctx context.Context, binding stor
 		return nil
 	}
 	return ErrBootstrapCheckpointPersistence
+}
+
+// logBootstrapDriverError records the operator-facing cause of a stage
+// failure. Driver errors are typed sentinels and Proxmox/console status
+// texts; the message is bounded and never includes material or archive data.
+func logBootstrapDriverError(binding store.SessionRuntimeBinding, stage store.SessionBootstrapStage, step string, err error) {
+	message := err.Error()
+	if len(message) > 400 {
+		message = message[:400] + "..."
+	}
+	log.Printf("Session bootstrap %s %s binding=%q generation=%q vmid=%d failed: %s", stage, step, binding.ID, binding.Generation, binding.VMID, message)
 }
 
 func (c *BootstrapCoordinator) stageFailure(ctx context.Context, binding store.SessionRuntimeBinding, stage store.SessionBootstrapStage, class string) error {
