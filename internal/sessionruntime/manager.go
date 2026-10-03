@@ -173,6 +173,10 @@ func (m *Manager) existingCreateBinding(ctx context.Context, request CreateReque
 	if binding.ID != request.ID || binding.SessionID != request.SessionID || binding.EpochID != request.EpochID || binding.Generation != request.Generation {
 		return binding, true, fmt.Errorf("Session Epoch is already bound to a different immutable request identity: %w", store.ErrSessionRuntimeBindingConflict)
 	}
+	if binding.State == "STARTING" {
+		continued, err := m.continueStarting(ctx, binding)
+		return continued, true, err
+	}
 	if binding.State != "READY" || binding.PendingOperation != "" {
 		return binding, true, fmt.Errorf("existing Session runtime is %s with pending operation %q; reconcile before retry: %w", binding.State, binding.PendingOperation, store.ErrSessionRuntimeBindingConflict)
 	}
@@ -225,6 +229,34 @@ func (m *Manager) createReserved(ctx context.Context, binding store.SessionRunti
 		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", errors.New("runtime attached a different Session workspace volume")))
 	}
 	return m.provisionCloned(ctx, binding)
+}
+
+// continueStarting resumes an interrupted bootstrap of a running generation
+// recorded as STARTING (no ambiguous step outstanding). Resolved stages are
+// only observed; only stages that were never claimed are applied.
+func (m *Manager) continueStarting(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
+	state, err := m.runtime.Observe(ctx, binding.VMID)
+	if err != nil {
+		return binding, fmt.Errorf("observe Session runtime before continuing bootstrap: %w", err)
+	}
+	if state != RuntimeRunning {
+		return binding, fmt.Errorf("Session runtime is %s while recorded STARTING: %w", state, ErrReconciliationNeeded)
+	}
+	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
+		return binding, fmt.Errorf("verify Session runtime before continuing bootstrap: %v: %w", err, ErrReconciliationNeeded)
+	}
+	if m.config.Bootstrap != nil {
+		if err := m.config.Bootstrap.Ensure(ctx, binding); err != nil {
+			return m.bootstrapUnknown(ctx, binding, "STARTING", err)
+		}
+	}
+	if err := m.verifyReadiness(ctx, binding); err != nil {
+		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "STARTING", err))
+	}
+	if err := m.transition(ctx, binding.ID, "STARTING", "READY", "", m.clock()); err != nil {
+		return m.currentBindingWithError(ctx, binding, err)
+	}
+	return m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
 }
 
 // provisionCloned takes an already-cloned generation in CREATING, whose
@@ -726,6 +758,8 @@ func (m *Manager) replacementRetry(ctx context.Context, binding store.SessionRun
 		// Completion leaves the already-cloned generation in CREATING; STARTING
 		// is persisted before Start, so CREATING proves nothing was started.
 		return m.provisionCloned(ctx, binding)
+	case binding.State == "STARTING" && completed.TargetVMID == binding.VMID:
+		return m.continueStarting(ctx, binding)
 	case binding.State == "ALLOCATING":
 		// ALLOCATING is persisted before Clone is ever issued for this generation.
 		return m.createAllocated(ctx, binding)
@@ -1014,7 +1048,16 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 	if next == "READY" {
 		if m.config.Bootstrap != nil {
 			if err := m.config.Bootstrap.Reconcile(ctx, binding); err != nil {
-				return binding, err
+				if !errors.Is(err, ErrBootstrapIncomplete) {
+					return binding, err
+				}
+				// The guest is running and every claimed stage is resolved, so
+				// nothing is ambiguous: record STARTING and let a Create/Replace
+				// retry continue with the never-claimed stages.
+				if err := m.transition(ctx, binding.ID, "UNKNOWN", "STARTING", "", m.clock()); err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
+				return m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 			}
 		}
 		if err := m.verifyReadiness(ctx, binding); err != nil {

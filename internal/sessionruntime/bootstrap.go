@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -140,6 +141,10 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 
 	stages := bootstrapStages()
 	checkpoints := make([]store.SessionBootstrapCheckpoint, len(stages))
+	// Checkpoints are claimed strictly in order, so an interrupted bootstrap
+	// leaves a contiguous prefix. Resolve that prefix; stages after it were
+	// never claimed and are reported as incomplete, never applied here.
+	claimed := len(stages)
 	for i, stage := range stages {
 		current, err := c.currentBinding(ctx, expected)
 		if err != nil {
@@ -147,7 +152,17 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 		}
 		checkpoint, err := c.store.GetSessionBootstrapStage(ctx, current.ID, current.Generation, stage)
 		if err != nil {
+			if claimed == len(stages) && i > 0 {
+				claimed = i
+				continue
+			}
+			if claimed < len(stages) {
+				continue
+			}
 			return bootstrapStageError(stage, "checkpoint_missing")
+		}
+		if claimed < len(stages) {
+			return bootstrapStageError(stage, "checkpoint_out_of_order")
 		}
 		if checkpoint.Status != store.SessionBootstrapComplete && checkpoint.Status != store.SessionBootstrapIntent && checkpoint.Status != store.SessionBootstrapUnknown {
 			return bootstrapStageError(stage, "checkpoint")
@@ -158,7 +173,7 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 		checkpoints[i] = checkpoint
 	}
 
-	for i, stage := range stages {
+	for i, stage := range stages[:claimed] {
 		checkpoint := checkpoints[i]
 		if checkpoint.Status == store.SessionBootstrapComplete {
 			continue
@@ -191,6 +206,9 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 		if err := c.store.CompleteSessionBootstrapStage(ctx, current.ID, current.Generation, stage, checkpoint.Status, evidence); err != nil {
 			return c.stageFailure(ctx, expected, stage, "checkpoint")
 		}
+	}
+	if claimed < len(stages) {
+		return fmt.Errorf("stage %s and later were never claimed: %w", stages[claimed], errors.Join(ErrBootstrapIncomplete, ErrOutcomeUnknown))
 	}
 	return nil
 }
@@ -261,15 +279,53 @@ func (c *BootstrapCoordinator) preserveUnknown(ctx context.Context, binding stor
 	return ErrBootstrapCheckpointPersistence
 }
 
-// logBootstrapDriverError records the operator-facing cause of a stage
-// failure. Driver errors are typed sentinels and Proxmox/console status
-// texts; the message is bounded and never includes material or archive data.
-func logBootstrapDriverError(binding store.SessionRuntimeBinding, stage store.SessionBootstrapStage, step string, err error) {
-	message := err.Error()
-	if len(message) > 400 {
-		message = message[:400] + "..."
+// ErrBootstrapIncomplete means every claimed stage is resolved but later
+// stages were never claimed: the bootstrap was interrupted, not ambiguous.
+var ErrBootstrapIncomplete = errors.New("Session bootstrap is incomplete")
+
+// bootstrapErrorClasses are the typed causes a stage failure may carry. Only
+// their names are logged: driver error text can contain upstream values and
+// must never reach logs.
+var bootstrapErrorClasses = []struct {
+	name string
+	err  error
+}{
+	{"console_ownership", ErrConsoleOwnership}, {"console_not_running", ErrConsoleNotRunning},
+	{"console_mode", ErrConsoleMode}, {"console_handshake", ErrConsoleHandshake},
+	{"console_malformed_output", ErrConsoleMalformedOutput}, {"console_identity_mismatch", ErrConsoleIdentityMismatch},
+	{"console_output_limit", ErrConsoleOutputLimit}, {"console_canceled", ErrConsoleCanceled},
+	{"console_disconnected", ErrConsoleDisconnected}, {"host_key_isolation", ErrBootstrapHostKeyIsolation},
+	{"guest_address", ErrBootstrapGuestAddress}, {"guest_identity_command", errBootstrapGuestIdentityCommand},
+	{"ssh_material_invalid", ErrSSHMaterialInvalid}, {"ssh_material_exists", ErrSSHMaterialExists},
+	{"ssh_material_unknown", ErrSSHMaterialUnknown}, {"guest_locked", ErrGuestLocked},
+	{"backup", errBootstrapBackup}, {"archive_invalid", errBootstrapArchiveInvalid},
+	{"archive_stream", errBootstrapArchiveStream}, {"image_sanitize_command", errBootstrapImageSanitizeCommand},
+	{"artifact", errBootstrapArtifact}, {"codex_install", errBootstrapCodexInstall},
+	{"helper_artifact", errBootstrapHelperArtifact}, {"host_pin", errBootstrapHostPin},
+	{"bootstrap_binding", ErrBootstrapBinding}, {"outcome_unknown", ErrOutcomeUnknown},
+	{"context_canceled", context.Canceled}, {"deadline_exceeded", context.DeadlineExceeded},
+}
+
+func bootstrapErrorClass(err error) string {
+	var classes []string
+	for _, class := range bootstrapErrorClasses {
+		if errors.Is(err, class.err) {
+			classes = append(classes, class.name)
+		}
 	}
-	log.Printf("Session bootstrap %s %s binding=%q generation=%q vmid=%d failed: %s", stage, step, binding.ID, binding.Generation, binding.VMID, message)
+	var statusErr *proxmoxHTTPError
+	if errors.As(err, &statusErr) {
+		classes = append(classes, fmt.Sprintf("proxmox_http_%d", statusErr.StatusCode))
+	}
+	if len(classes) == 0 {
+		return "unclassified"
+	}
+	return strings.Join(classes, ",")
+}
+
+// logBootstrapDriverError records only the typed class of a stage failure.
+func logBootstrapDriverError(binding store.SessionRuntimeBinding, stage store.SessionBootstrapStage, step string, err error) {
+	log.Printf("Session bootstrap %s %s binding=%q generation=%q vmid=%d failed: %s", stage, step, binding.ID, binding.Generation, binding.VMID, bootstrapErrorClass(err))
 }
 
 func (c *BootstrapCoordinator) stageFailure(ctx context.Context, binding store.SessionRuntimeBinding, stage store.SessionBootstrapStage, class string) error {

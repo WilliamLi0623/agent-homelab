@@ -35,11 +35,11 @@ func (s *bootstrapGuestIdentityStage) Apply(ctx context.Context, binding store.S
 	}
 	material, err := s.material.Prepare(ctx, binding)
 	if err != nil || !validMaterialPublicKey(material.ClientPublicKey) {
-		return store.SessionBootstrapEvidence{}, fmt.Errorf("%w: prepare SSH material: %v", errBootstrapGuestIdentityStage, err)
+		return store.SessionBootstrapEvidence{}, fmt.Errorf("%w: prepare SSH material: %w", errBootstrapGuestIdentityStage, err)
 	}
 	observed, err := s.runtime.InstallBootstrapGuestIdentity(ctx, binding, material.ClientPublicKey)
 	if err != nil {
-		return store.SessionBootstrapEvidence{}, fmt.Errorf("%w: install: %v", errBootstrapGuestIdentityStage, err)
+		return store.SessionBootstrapEvidence{}, fmt.Errorf("%w: install: %w", errBootstrapGuestIdentityStage, err)
 	}
 	if observed.UID != 0 || observed.OS != "Linux" || observed.Hostname != sessionHostname(binding.SessionID, binding.EpochID, binding.Generation) {
 		return store.SessionBootstrapEvidence{}, errBootstrapGuestIdentityStage
@@ -63,7 +63,7 @@ func (s *bootstrapGuestIdentityStage) Observe(ctx context.Context, binding store
 	}
 	observed, err := s.runtime.ObserveBootstrapGuestIdentity(ctx, binding, material.ClientPublicKey)
 	if err != nil {
-		return store.SessionBootstrapEvidence{}, false, fmt.Errorf("%w: observe: %v", errBootstrapGuestIdentityStage, err)
+		return store.SessionBootstrapEvidence{}, false, fmt.Errorf("%w: observe: %w", errBootstrapGuestIdentityStage, err)
 	}
 	if observed.UID != 0 || observed.OS != "Linux" || observed.Hostname != sessionHostname(binding.SessionID, binding.EpochID, binding.Generation) {
 		return store.SessionBootstrapEvidence{}, false, errBootstrapGuestIdentityStage

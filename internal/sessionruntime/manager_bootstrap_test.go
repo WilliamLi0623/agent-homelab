@@ -3,6 +3,7 @@ package sessionruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -13,17 +14,22 @@ type managerBootstrapDriver struct {
 	applyCalls   int
 	observeCalls []store.SessionBootstrapStage
 	applyErr     error
-	observeReady bool
-	cancel       context.CancelFunc
+	// applyErrStage limits applyErr to one stage (others succeed).
+	applyErrStage store.SessionBootstrapStage
+	observeReady  bool
+	cancel        context.CancelFunc
 }
 
 func (d *managerBootstrapDriver) VerifyIdentity(context.Context, store.SessionRuntimeBinding) error {
 	return nil
 }
-func (d *managerBootstrapDriver) Apply(context.Context, store.SessionRuntimeBinding, store.SessionBootstrapStage) (store.SessionBootstrapEvidence, error) {
+func (d *managerBootstrapDriver) Apply(_ context.Context, _ store.SessionRuntimeBinding, stage store.SessionBootstrapStage) (store.SessionBootstrapEvidence, error) {
 	d.applyCalls++
 	if d.cancel != nil {
 		d.cancel()
+	}
+	if d.applyErrStage != "" && stage != d.applyErrStage {
+		return store.SessionBootstrapEvidence{SHA256: strings.Repeat("a", 64)}, nil
 	}
 	return store.SessionBootstrapEvidence{SHA256: strings.Repeat("a", 64)}, d.applyErr
 }
@@ -146,5 +152,61 @@ func TestManagerRejectsBootstrapFromDifferentStore(t *testing.T) {
 	config.Bootstrap = coordinator
 	if _, err := NewManager(db, runtime, config); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("cross-store bootstrap accepted: %v", err)
+	}
+}
+
+// A bootstrap interrupted mid-way leaves UNKNOWN/start with only a prefix of
+// checkpoints. Reconcile resolves that prefix by observation and records the
+// running guest as STARTING; a retry then continues with stages that were
+// never claimed, observing (never re-applying) the resolved ones.
+func TestManagerBootstrapInterruptedMidwayContinuesAfterReconcile(t *testing.T) {
+	for _, verified := range []bool{true, false} {
+		t.Run(map[bool]string{true: "stage proven", false: "stage unproven"}[verified], func(t *testing.T) {
+			runtime := &fakeRuntime{available: true}
+			db, manager := setupManager(t, runtime)
+			driver := &managerBootstrapDriver{applyErr: errors.New("console closed"), applyErrStage: store.SessionBootstrapGuestIdentity}
+			coordinator, err := NewBootstrapCoordinator(db, driver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager.config.Bootstrap = coordinator
+			ctx := context.Background()
+			request := CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}
+			if _, err := manager.Create(ctx, request); !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("Create() error = %v, want unknown outcome", err)
+			}
+			if driver.applyCalls != 2 {
+				t.Fatalf("applies = %d, want isolation and guest_identity only", driver.applyCalls)
+			}
+			driver.observeReady = verified
+			binding, err := manager.Reconcile(ctx, "session-a", "epoch-a")
+			if !verified {
+				if err == nil || driver.applyCalls != 2 {
+					t.Fatalf("Reconcile() = %+v, %v applies=%d; want hold without applying", binding, err, driver.applyCalls)
+				}
+				if stored, _ := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); stored.State != "UNKNOWN" {
+					t.Fatalf("binding = %+v; want UNKNOWN held", stored)
+				}
+				return
+			}
+			if err != nil || binding.State != "STARTING" || driver.applyCalls != 2 {
+				t.Fatalf("Reconcile() = %+v, %v applies=%d; want STARTING with nothing applied", binding, err, driver.applyCalls)
+			}
+			ready, err := manager.Create(ctx, request)
+			if err != nil || ready.State != "READY" || driver.applyCalls != 9 || runtime.cloneCalls != 1 || runtime.startCalls != 1 {
+				t.Fatalf("Create(retry) = %+v, %v applies=%d clone/start=%d/%d; want READY applying only the 7 unclaimed stages", ready, err, driver.applyCalls, runtime.cloneCalls, runtime.startCalls)
+			}
+		})
+	}
+}
+
+func TestBootstrapErrorClassNeverIncludesErrorText(t *testing.T) {
+	err := fmt.Errorf("%w: install: %w", errBootstrapGuestIdentityStage, fmt.Errorf("%w: token=secret-value", ErrConsoleHandshake))
+	class := bootstrapErrorClass(err)
+	if class != "console_handshake" || strings.Contains(class, "secret") {
+		t.Fatalf("class = %q; want only the typed class", class)
+	}
+	if got := bootstrapErrorClass(errors.New("access-token-should-not-appear")); got != "unclassified" {
+		t.Fatalf("unknown error class = %q, want unclassified", got)
 	}
 }
