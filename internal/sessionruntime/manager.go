@@ -229,8 +229,11 @@ func (m *Manager) createReserved(ctx context.Context, binding store.SessionRunti
 }
 
 // Replace destroys only the exact stopped Session runtime, archives its
-// generation, then provisions a replacement for the same logical epoch.
-// Workspace data must be mounted independently from the runtime root disk.
+// generation, then provisions a replacement for the same logical epoch on the
+// same reserved VMID. Workspace data must be mounted independently from the
+// runtime root disk. The exact source/target intent is persisted before any
+// external detach/delete; a retry of the same target only observes Proxmox and
+// continues, and never replays an ambiguous detach or delete.
 func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation string) (store.SessionRuntimeBinding, error) {
 	if strings.TrimSpace(generation) != generation || generation == "" {
 		return store.SessionRuntimeBinding{}, fmt.Errorf("replacement generation is required: %w", ErrInvalidConfig)
@@ -239,8 +242,38 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 	if err != nil {
 		return store.SessionRuntimeBinding{}, err
 	}
+	pending, err := m.store.GetPendingSessionRuntimeReplacement(ctx, binding.ID)
+	if err == nil {
+		if pending.TargetGeneration != generation || pending.SourceGeneration != binding.Generation {
+			return binding, fmt.Errorf("Session runtime has a pending replacement %s -> %s: %w", pending.SourceGeneration, pending.TargetGeneration, store.ErrSessionRuntimeBindingConflict)
+		}
+		binding, err = m.reconcileReplacement(ctx, binding)
+		if err != nil {
+			return binding, err
+		}
+		return m.createAllocated(ctx, binding)
+	}
+	if !errors.Is(err, store.ErrSessionRuntimeReplacementNotFound) {
+		return binding, err
+	}
 	if generation == binding.Generation {
-		return binding, fmt.Errorf("replacement generation must differ from the current generation: %w", ErrInvalidConfig)
+		return m.replacementRetry(ctx, binding)
+	}
+	history, err := m.store.ListSessionRuntimeBindingHistory(ctx, sessionID, epochID)
+	if err != nil {
+		return binding, err
+	}
+	for _, archived := range history {
+		if archived.RuntimeBindingID == binding.ID && archived.Generation == generation {
+			return binding, fmt.Errorf("replacement generation %s was already archived: %w", generation, store.ErrSessionRuntimeBindingConflict)
+		}
+	}
+	session, err := m.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return binding, err
+	}
+	if session.WorkspaceVolumeID == "" {
+		return binding, errors.New("refusing to replace Session runtime without a recorded persistent workspace volume")
 	}
 	if binding.State == "READY" {
 		if err := m.Stop(ctx, sessionID, epochID); err != nil {
@@ -254,40 +287,27 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 	if binding.State != "STOPPED" {
 		return binding, fmt.Errorf("replace session runtime in state %s: %w", binding.State, store.ErrSessionRuntimeBindingConflict)
 	}
-	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "STOPPED", "DELETING", "", m.clock()); err != nil {
+	intent := store.SessionRuntimeReplacement{
+		RuntimeBindingID: binding.ID, SessionID: binding.SessionID, EpochID: binding.EpochID, VMID: binding.VMID,
+		SourceGeneration: binding.Generation, TargetGeneration: generation,
+		WorkspaceVolumeID: session.WorkspaceVolumeID, CreatedAt: m.clock(),
+	}
+	if err := m.store.BeginSessionRuntimeReplacement(ctx, intent); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
 	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "DELETING", err))
+		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "REPLACING", err))
 	}
-	session, err := m.store.GetSession(ctx, sessionID)
-	if err != nil {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "DELETING", err))
-	}
-	if session.WorkspaceVolumeID == "" {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "DELETING", errors.New("Session workspace volume is not recorded")))
-	}
-	if err := m.runtime.DetachWorkspace(ctx, binding.VMID, session.WorkspaceVolumeID); err != nil {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "DELETING", err))
+	if err := m.runtime.DetachWorkspace(ctx, binding.VMID, intent.WorkspaceVolumeID); err != nil {
+		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "REPLACING", err))
 	}
 	if err := m.runtime.Delete(ctx, binding.VMID); err != nil {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "DELETING", err))
+		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "REPLACING", err))
 	}
-	state, err := m.runtime.Observe(ctx, binding.VMID)
-	if err != nil {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "DELETING", err))
+	if err := m.verifyReplacementDeleted(ctx, binding, intent); err != nil {
+		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "REPLACING", err))
 	}
-	if state != RuntimeMissing {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "DELETING", ErrRuntimeNotReady))
-	}
-	workspaceExists, err := m.runtime.WorkspaceVolumeExists(ctx, session.WorkspaceVolumeID)
-	if err != nil || !workspaceExists {
-		if err == nil {
-			err = errors.New("detached Session workspace volume was not found in Proxmox storage")
-		}
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "DELETING", err))
-	}
-	if err := m.store.CompleteSessionRuntimeReplacement(ctx, binding.ID, generation, m.clock()); err != nil {
+	if err := m.store.CompleteSessionRuntimeReplacement(ctx, binding.ID, intent.SourceGeneration, intent.TargetGeneration, m.clock()); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
 	binding, err = m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
@@ -295,6 +315,78 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 		return store.SessionRuntimeBinding{}, err
 	}
 	return m.createAllocated(ctx, binding)
+}
+
+// replacementRetry handles a request whose target is already the current
+// generation. Only a recorded completed replacement makes this a retry.
+func (m *Manager) replacementRetry(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
+	completed, err := m.store.GetSessionRuntimeReplacement(ctx, binding.ID, binding.Generation)
+	if errors.Is(err, store.ErrSessionRuntimeReplacementNotFound) {
+		return binding, fmt.Errorf("replacement generation must differ from the current generation: %w", ErrInvalidConfig)
+	}
+	if err != nil {
+		return binding, err
+	}
+	if completed.State != "COMPLETE" {
+		return binding, fmt.Errorf("replacement %s is not complete: %w", binding.Generation, ErrReconciliationNeeded)
+	}
+	switch {
+	case binding.State == "READY" && binding.PendingOperation == "":
+		return binding, nil
+	case binding.State == "ALLOCATING":
+		// ALLOCATING is persisted before Clone is ever issued for this generation.
+		return m.createAllocated(ctx, binding)
+	default:
+		return binding, fmt.Errorf("replacement generation is %s with pending operation %q; reconcile before retry: %w", binding.State, binding.PendingOperation, store.ErrSessionRuntimeBindingConflict)
+	}
+}
+
+// reconcileReplacement completes a pending replacement only from read-only
+// Proxmox evidence: the exact old guest is gone and the recorded workspace
+// volume still exists. It never detaches, deletes, or clones.
+func (m *Manager) reconcileReplacement(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
+	if binding.PendingOperation != "replace" || (binding.State != "UNKNOWN" && binding.State != "REPLACING") {
+		return binding, fmt.Errorf("Session runtime is %s with pending operation %q, not a pending replacement: %w", binding.State, binding.PendingOperation, ErrReconciliationNeeded)
+	}
+	intent, err := m.store.GetPendingSessionRuntimeReplacement(ctx, binding.ID)
+	if err != nil {
+		return binding, fmt.Errorf("read pending replacement intent: %v: %w", err, ErrReconciliationNeeded)
+	}
+	if intent.SourceGeneration != binding.Generation || intent.VMID != binding.VMID || intent.SessionID != binding.SessionID || intent.EpochID != binding.EpochID {
+		return binding, fmt.Errorf("replacement intent does not match the current Session runtime: %w", ErrReconciliationNeeded)
+	}
+	session, err := m.store.GetSession(ctx, binding.SessionID)
+	if err != nil {
+		return binding, err
+	}
+	if session.WorkspaceVolumeID != intent.WorkspaceVolumeID {
+		return binding, fmt.Errorf("Session workspace volume differs from replacement intent: %w", ErrReconciliationNeeded)
+	}
+	if err := m.verifyReplacementDeleted(ctx, binding, intent); err != nil {
+		return binding, err
+	}
+	if err := m.store.CompleteSessionRuntimeReplacement(ctx, binding.ID, intent.SourceGeneration, intent.TargetGeneration, m.clock()); err != nil {
+		return m.currentBindingWithError(ctx, binding, err)
+	}
+	return m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
+}
+
+func (m *Manager) verifyReplacementDeleted(ctx context.Context, binding store.SessionRuntimeBinding, intent store.SessionRuntimeReplacement) error {
+	state, err := m.runtime.Observe(ctx, binding.VMID)
+	if err != nil {
+		return fmt.Errorf("observe replaced Session runtime: %w", err)
+	}
+	if state != RuntimeMissing {
+		return fmt.Errorf("replaced Session runtime %d is %s; refusing to replay delete: %w", binding.VMID, state, ErrReconciliationNeeded)
+	}
+	workspaceExists, err := m.runtime.WorkspaceVolumeExists(ctx, intent.WorkspaceVolumeID)
+	if err != nil {
+		return fmt.Errorf("verify detached Session workspace volume: %w", err)
+	}
+	if !workspaceExists {
+		return fmt.Errorf("detached Session workspace volume was not found in Proxmox storage: %w", ErrReconciliationNeeded)
+	}
+	return nil
 }
 
 func (m *Manager) currentBindingWithError(ctx context.Context, fallback store.SessionRuntimeBinding, cause error) (store.SessionRuntimeBinding, error) {
@@ -413,10 +505,16 @@ func (m *Manager) Delete(ctx context.Context, sessionID, epochID string) error {
 }
 
 // Reconcile reads Proxmox state only. It never retries clone/start/stop/delete.
+// A pending replacement (UNKNOWN, or REPLACING left by an interrupted
+// Controller) is advanced only to its persisted target generation in
+// ALLOCATING; provisioning that generation is left to a Replace retry.
 func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (store.SessionRuntimeBinding, error) {
 	binding, err := m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 	if err != nil {
 		return store.SessionRuntimeBinding{}, err
+	}
+	if binding.PendingOperation == "replace" {
+		return m.reconcileReplacement(ctx, binding)
 	}
 	if binding.State != "UNKNOWN" || binding.PendingOperation == "" {
 		return binding, fmt.Errorf("session runtime has no reconcilable pending operation: %w", ErrReconciliationNeeded)

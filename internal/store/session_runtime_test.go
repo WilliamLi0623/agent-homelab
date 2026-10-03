@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -322,12 +323,18 @@ func TestCompleteSessionRuntimeReplacementKeepsVMIDReserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AllocateSessionRuntimeBinding() error = %v", err)
 	}
-	for _, transition := range [][2]string{{"ALLOCATING", "CREATING"}, {"CREATING", "STARTING"}, {"STARTING", "READY"}, {"READY", "STOPPING"}, {"STOPPING", "STOPPED"}, {"STOPPED", "DELETING"}} {
+	for _, transition := range [][2]string{{"ALLOCATING", "CREATING"}, {"CREATING", "STARTING"}, {"STARTING", "READY"}, {"READY", "STOPPING"}, {"STOPPING", "STOPPED"}} {
 		if err := store.UpdateSessionRuntimeBindingState(ctx, binding.ID, transition[0], transition[1], "", now.Add(time.Second)); err != nil {
 			t.Fatalf("UpdateSessionRuntimeBindingState(%s -> %s) error = %v", transition[0], transition[1], err)
 		}
 	}
-	if err := store.CompleteSessionRuntimeReplacement(ctx, binding.ID, "gen-2", now.Add(time.Minute)); err != nil {
+	if err := store.SetSessionWorkspaceVolume(ctx, "session-1", "pool:subvol-4000-disk-1"); err != nil {
+		t.Fatalf("SetSessionWorkspaceVolume() error = %v", err)
+	}
+	if err := store.BeginSessionRuntimeReplacement(ctx, SessionRuntimeReplacement{RuntimeBindingID: binding.ID, SessionID: "session-1", EpochID: "epoch-1", VMID: binding.VMID, SourceGeneration: "gen-1", TargetGeneration: "gen-2", WorkspaceVolumeID: "pool:subvol-4000-disk-1", CreatedAt: now.Add(2 * time.Second)}); err != nil {
+		t.Fatalf("BeginSessionRuntimeReplacement() error = %v", err)
+	}
+	if err := store.CompleteSessionRuntimeReplacement(ctx, binding.ID, "gen-1", "gen-2", now.Add(time.Minute)); err != nil {
 		t.Fatalf("CompleteSessionRuntimeReplacement() error = %v", err)
 	}
 	replacement, err := store.GetSessionRuntimeBinding(ctx, "session-1", "epoch-1")
@@ -408,5 +415,265 @@ func TestMigrationV8PreservesExistingSessionRuntimeBinding(t *testing.T) {
 	}
 	if err := store.RequireTable(ctx, "session_runtime_binding_history"); err != nil {
 		t.Fatalf("v8 history table missing: %v", err)
+	}
+}
+
+func newStoppedReplacementStore(t *testing.T, path string) *Store {
+	t.Helper()
+	ctx := context.Background()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	now := time.Now().UTC()
+	if err := s.CreateSession(ctx, Session{ID: "session-1", Title: "replace", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("CreateSession() error = %v", err)
+	}
+	if err := s.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-1", SessionID: "session-1", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "ACTIVE", StartedAt: now}); err != nil {
+		t.Fatalf("CreateSessionEpoch() error = %v", err)
+	}
+	if _, err := s.ReserveSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-1", SessionID: "session-1", EpochID: "epoch-1", VMID: 4002, Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("ReserveSessionRuntimeBinding() error = %v", err)
+	}
+	driveSessionRuntimeToStopped(t, s, "binding-1")
+	if err := s.SetSessionWorkspaceVolume(ctx, "session-1", "pool:subvol-4002-disk-1"); err != nil {
+		t.Fatalf("SetSessionWorkspaceVolume() error = %v", err)
+	}
+	return s
+}
+
+func driveSessionRuntimeToStopped(t *testing.T, s *Store, bindingID string) {
+	t.Helper()
+	for _, transition := range [][2]string{{"ALLOCATING", "CREATING"}, {"CREATING", "STARTING"}, {"STARTING", "READY"}, {"READY", "STOPPING"}, {"STOPPING", "STOPPED"}} {
+		if err := s.UpdateSessionRuntimeBindingState(context.Background(), bindingID, transition[0], transition[1], "", time.Now().UTC()); err != nil {
+			t.Fatalf("UpdateSessionRuntimeBindingState(%s -> %s) error = %v", transition[0], transition[1], err)
+		}
+	}
+}
+
+func replacementIntent(source, target string) SessionRuntimeReplacement {
+	return SessionRuntimeReplacement{RuntimeBindingID: "binding-1", SessionID: "session-1", EpochID: "epoch-1", VMID: 4002, SourceGeneration: source, TargetGeneration: target, WorkspaceVolumeID: "pool:subvol-4002-disk-1", CreatedAt: time.Now().UTC()}
+}
+
+func TestBeginSessionRuntimeReplacementRejectsMismatchedSourceBeforeAnyStateChange(t *testing.T) {
+	ctx := context.Background()
+	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "sessions.sqlite"))
+	t.Cleanup(func() { _ = s.Close() })
+	for name, mutate := range map[string]func(*SessionRuntimeReplacement){
+		"source generation": func(r *SessionRuntimeReplacement) { r.SourceGeneration = "gen-0" },
+		"VMID":              func(r *SessionRuntimeReplacement) { r.VMID = 4003 },
+		"workspace volume":  func(r *SessionRuntimeReplacement) { r.WorkspaceVolumeID = "pool:subvol-9999-disk-1" },
+		"epoch":             func(r *SessionRuntimeReplacement) { r.EpochID = "epoch-2" },
+	} {
+		intent := replacementIntent("gen-1", "gen-2")
+		mutate(&intent)
+		if err := s.BeginSessionRuntimeReplacement(ctx, intent); !errors.Is(err, ErrSessionRuntimeBindingConflict) {
+			t.Errorf("Begin with mismatched %s error = %v, want conflict", name, err)
+		}
+	}
+	if err := s.BeginSessionRuntimeReplacement(ctx, replacementIntent("gen-1", "gen-1")); !errors.Is(err, ErrSessionRuntimeBindingInvalid) {
+		t.Errorf("Begin with target == source error = %v, want invalid", err)
+	}
+	binding, err := s.GetSessionRuntimeBinding(ctx, "session-1", "epoch-1")
+	if err != nil || binding.State != "STOPPED" || binding.PendingOperation != "" || binding.Generation != "gen-1" {
+		t.Fatalf("binding after rejected intents = %+v, %v; want untouched STOPPED gen-1", binding, err)
+	}
+	if _, err := s.GetPendingSessionRuntimeReplacement(ctx, "binding-1"); !errors.Is(err, ErrSessionRuntimeReplacementNotFound) {
+		t.Fatalf("rejected intents left a pending replacement: %v", err)
+	}
+}
+
+func TestSessionRuntimeReplacementIntentSurvivesRestartAndCannotBeDropped(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "sessions.sqlite")
+	s := newStoppedReplacementStore(t, path)
+	if err := s.BeginSessionRuntimeReplacement(ctx, replacementIntent("gen-1", "gen-2")); err != nil {
+		t.Fatalf("BeginSessionRuntimeReplacement() error = %v", err)
+	}
+	if err := s.BeginSessionRuntimeReplacement(ctx, replacementIntent("gen-1", "gen-3")); !errors.Is(err, ErrSessionRuntimeBindingConflict) {
+		t.Fatalf("second intent error = %v, want conflict", err)
+	}
+	if err := s.UpdateSessionRuntimeBindingState(ctx, "binding-1", "REPLACING", "UNKNOWN", "", time.Now().UTC()); err != nil {
+		t.Fatalf("REPLACING -> UNKNOWN error = %v", err)
+	}
+	// Generic transitions must never resolve a replacement and lose its target.
+	for _, next := range []string{"DELETED", "DELETING", "STOPPED", "READY", "CREATING"} {
+		if err := s.UpdateSessionRuntimeBindingState(ctx, "binding-1", "UNKNOWN", next, "", time.Now().UTC()); !errors.Is(err, ErrSessionRuntimeBindingConflict) {
+			t.Errorf("UNKNOWN replace -> %s error = %v, want conflict", next, err)
+		}
+	}
+	if err := s.UpdateSessionRuntimeBindingState(ctx, "binding-1", "UNKNOWN", "REPLACING", "", time.Now().UTC()); !errors.Is(err, ErrSessionRuntimeBindingInvalid) {
+		t.Errorf("generic UNKNOWN -> REPLACING error = %v, want invalid", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen Store: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	binding, err := s.GetSessionRuntimeBinding(ctx, "session-1", "epoch-1")
+	if err != nil || binding.State != "UNKNOWN" || binding.PendingOperation != "replace" || binding.Generation != "gen-1" || binding.VMID != 4002 {
+		t.Fatalf("binding after restart = %+v, %v; want UNKNOWN replace of gen-1 on 4002", binding, err)
+	}
+	pending, err := s.GetPendingSessionRuntimeReplacement(ctx, "binding-1")
+	if err != nil || pending.SourceGeneration != "gen-1" || pending.TargetGeneration != "gen-2" || pending.VMID != 4002 || pending.WorkspaceVolumeID != "pool:subvol-4002-disk-1" || pending.State != "INTENT" || !pending.CompletedAt.IsZero() {
+		t.Fatalf("pending intent after restart = %+v, %v", pending, err)
+	}
+	history, err := s.ListSessionRuntimeBindingHistory(ctx, "session-1", "epoch-1")
+	if err != nil || len(history) != 0 {
+		t.Fatalf("history before completion = %+v, %v; want none", history, err)
+	}
+	for name, args := range map[string][2]string{"target": {"gen-1", "gen-3"}, "source": {"gen-0", "gen-2"}} {
+		if err := s.CompleteSessionRuntimeReplacement(ctx, "binding-1", args[0], args[1], time.Now().UTC()); !errors.Is(err, ErrSessionRuntimeBindingConflict) {
+			t.Errorf("Complete with mismatched %s error = %v, want conflict", name, err)
+		}
+	}
+	if err := s.CompleteSessionRuntimeReplacement(ctx, "binding-1", "gen-1", "gen-2", time.Now().UTC()); err != nil {
+		t.Fatalf("CompleteSessionRuntimeReplacement() error = %v", err)
+	}
+	if err := s.CompleteSessionRuntimeReplacement(ctx, "binding-1", "gen-1", "gen-2", time.Now().UTC()); !errors.Is(err, ErrSessionRuntimeBindingConflict) {
+		t.Fatalf("repeat completion error = %v, want conflict", err)
+	}
+	binding, err = s.GetSessionRuntimeBinding(ctx, "session-1", "epoch-1")
+	if err != nil || binding.State != "ALLOCATING" || binding.PendingOperation != "create" || binding.Generation != "gen-2" || binding.VMID != 4002 {
+		t.Fatalf("completed binding = %+v, %v; want ALLOCATING gen-2 on same VMID", binding, err)
+	}
+	completed, err := s.GetSessionRuntimeReplacement(ctx, "binding-1", "gen-2")
+	if err != nil || completed.State != "COMPLETE" || completed.CompletedAt.IsZero() || completed.SourceGeneration != "gen-1" {
+		t.Fatalf("completed intent = %+v, %v", completed, err)
+	}
+	if _, err := s.GetPendingSessionRuntimeReplacement(ctx, "binding-1"); !errors.Is(err, ErrSessionRuntimeReplacementNotFound) {
+		t.Fatalf("pending intent after completion error = %v, want not found", err)
+	}
+	history, err = s.ListSessionRuntimeBindingHistory(ctx, "session-1", "epoch-1")
+	if err != nil || len(history) != 1 || history[0].Generation != "gen-1" || history[0].VMID != 4002 {
+		t.Fatalf("history = %+v, %v; want one archived gen-1", history, err)
+	}
+	if _, err := s.db.Exec(`UPDATE session_runtime_replacements SET target_generation = 'gen-9'`); err == nil {
+		t.Fatal("completed replacement evidence was rewritten, want immutable row")
+	}
+	if _, err := s.db.Exec(`DELETE FROM session_runtime_replacements`); err == nil {
+		t.Fatal("replacement evidence was deleted, want immutable row")
+	}
+}
+
+func TestSessionRuntimeReplacementNeverReusesArchivedGeneration(t *testing.T) {
+	ctx := context.Background()
+	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "sessions.sqlite"))
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.BeginSessionRuntimeReplacement(ctx, replacementIntent("gen-1", "gen-2")); err != nil {
+		t.Fatalf("Begin(gen-2) error = %v", err)
+	}
+	if err := s.CompleteSessionRuntimeReplacement(ctx, "binding-1", "gen-1", "gen-2", time.Now().UTC()); err != nil {
+		t.Fatalf("Complete(gen-2) error = %v", err)
+	}
+	driveSessionRuntimeToStopped(t, s, "binding-1")
+	if err := s.BeginSessionRuntimeReplacement(ctx, replacementIntent("gen-2", "gen-1")); !errors.Is(err, ErrSessionRuntimeBindingConflict) {
+		t.Fatalf("reuse archived generation error = %v, want conflict", err)
+	}
+	if err := s.BeginSessionRuntimeReplacement(ctx, replacementIntent("gen-2", "gen-3")); err != nil {
+		t.Fatalf("Begin(gen-3) error = %v", err)
+	}
+}
+
+func dumpTable(t *testing.T, db *sql.DB, table string) string {
+	t.Helper()
+	rows, err := db.Query("SELECT * FROM " + table + " ORDER BY rowid")
+	if err != nil {
+		t.Fatalf("dump %s: %v", table, err)
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("columns %s: %v", table, err)
+	}
+	var out string
+	for rows.Next() {
+		values := make([]any, len(columns))
+		pointers := make([]any, len(columns))
+		for i := range values {
+			pointers[i] = &values[i]
+		}
+		if err := rows.Scan(pointers...); err != nil {
+			t.Fatalf("scan %s: %v", table, err)
+		}
+		for i, column := range columns {
+			out += fmt.Sprintf("%s=%v;", column, values[i])
+		}
+		out += "\n"
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate %s: %v", table, err)
+	}
+	return out
+}
+
+func TestMigrationV14PreservesPriorSessionRuntimeRowsExactly(t *testing.T) {
+	for _, head := range []int{8, 9, 10, 11, 12, 13} {
+		t.Run(fmt.Sprintf("from-v%d", head), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "prior.sqlite")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatalf("sql.Open() error = %v", err)
+			}
+			db.SetMaxOpenConns(1)
+			statements := []string{"CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)"}
+			for _, migration := range schemaMigrations {
+				if migration.Version > head {
+					break
+				}
+				statements = append(statements, migration.Statements...)
+				statements = append(statements, fmt.Sprintf("INSERT INTO schema_migrations(version) VALUES (%d)", migration.Version))
+			}
+			statements = append(statements,
+				`INSERT INTO sessions (id, title, state, preferred_backend, created_at, updated_at, workspace_volume_id) VALUES ('session-old', 'old', 'READY', 'codex-a', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z', 'pool:subvol-4005-disk-1')`,
+				`INSERT INTO session_epochs (id, session_id, sequence, backend, identity_id, state) VALUES ('epoch-old', 'session-old', 1, 'codex-a', 'identity-a', 'ACTIVE')`,
+				`INSERT INTO session_runtime_bindings (id, session_id, epoch_id, runtime_id, vmid, generation, state, created_at, updated_at, pending_operation) VALUES ('binding-old', 'session-old', 'epoch-old', 'lxc-4005', 4005, 'gen-2', 'UNKNOWN', '2026-10-01T00:00:00Z', '2026-10-02T00:00:00Z', 'delete')`,
+				`INSERT INTO session_runtime_binding_history (runtime_binding_id, session_id, epoch_id, runtime_id, vmid, generation, final_state, created_at, deleted_at) VALUES ('binding-old', 'session-old', 'epoch-old', NULL, 4005, 'gen-1', 'DELETED', '2026-09-30T00:00:00Z', '2026-10-01T00:00:00Z')`,
+			)
+			if head >= 9 {
+				statements = append(statements, `INSERT INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256) VALUES ('binding-old', 'gen-1', 'isolation', 'COMPLETE', '`+strings.Repeat("ab", 32)+`'), ('binding-old', 'gen-2', 'guest_identity', 'UNKNOWN', '')`)
+			}
+			for _, statement := range statements {
+				if _, err := db.Exec(statement); err != nil {
+					t.Fatalf("build v%d fixture: %v\n%s", head, err, statement)
+				}
+			}
+			tables := []string{"sessions", "session_epochs", "session_runtime_bindings", "session_runtime_binding_history"}
+			if head >= 9 {
+				tables = append(tables, "session_bootstrap_checkpoints")
+			}
+			before := map[string]string{}
+			for _, table := range tables {
+				before[table] = dumpTable(t, db, table)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close fixture: %v", err)
+			}
+
+			s, err := Open(path)
+			if err != nil {
+				t.Fatalf("Open() migrates v%d: %v", head, err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			for _, table := range tables {
+				if after := dumpTable(t, s.db, table); after != before[table] {
+					t.Errorf("%s changed by migration:\nbefore %s\nafter  %s", table, before[table], after)
+				}
+			}
+			var version, intents int
+			if err := s.db.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 14 {
+				t.Fatalf("schema head = %d, %v; want 14", version, err)
+			}
+			if err := s.db.QueryRow("SELECT COUNT(*) FROM session_runtime_replacements").Scan(&intents); err != nil || intents != 0 {
+				t.Fatalf("replacement intents after migration = %d, %v; want none synthesized", intents, err)
+			}
+			if _, err := s.GetPendingSessionRuntimeReplacement(context.Background(), "binding-old"); !errors.Is(err, ErrSessionRuntimeReplacementNotFound) {
+				t.Fatalf("migration synthesized a replacement intent: %v", err)
+			}
+		})
 	}
 }
