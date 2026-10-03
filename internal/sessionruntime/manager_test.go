@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -100,6 +101,30 @@ func (r *fakeRuntime) Delete(context.Context, int) error {
 		r.state = RuntimeMissing
 	}
 	return r.deleteErr
+}
+
+type gatedTargetRuntime struct {
+	*fakeRuntime
+	mu      sync.Mutex
+	calls   []int
+	arrived chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *gatedTargetRuntime) TargetAvailable(_ context.Context, vmid int) (bool, error) {
+	r.mu.Lock()
+	r.calls = append(r.calls, vmid)
+	callCount := len(r.calls)
+	r.mu.Unlock()
+	if callCount <= 2 {
+		r.arrived <- struct{}{}
+		if callCount == 2 {
+			r.once.Do(func() { close(r.release) })
+		}
+		<-r.release
+	}
+	return true, nil
 }
 
 func setupManager(t *testing.T, runtime Runtime) (*store.Store, *Manager) {
@@ -210,6 +235,134 @@ func TestCreateStopsOnUnknownVMIDAvailabilityWithoutTryingAnotherCandidate(t *te
 	}
 	if _, err := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a"); !errors.Is(err, store.ErrSessionRuntimeBindingNotFound) {
 		t.Fatalf("unknown preflight left a Session binding: error=%v", err)
+	}
+}
+
+func TestCreateRetryReturnsExistingReadyBindingWithoutRescanningOrCloning(t *testing.T) {
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	request := CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}
+
+	first, err := manager.Create(context.Background(), request)
+	if err != nil || first.State != "READY" {
+		t.Fatalf("first Create() = %+v, %v; want READY", first, err)
+	}
+	probesAfterFirst, clonesAfterFirst := len(runtime.availableCalls), runtime.cloneCalls
+	second, err := manager.Create(context.Background(), request)
+	if err != nil || second.ID != first.ID || second.VMID != first.VMID || second.Generation != first.Generation || second.State != "READY" {
+		t.Fatalf("retry Create() = %+v, %v; want same terminal READY binding %+v", second, err, first)
+	}
+	if len(runtime.availableCalls) != probesAfterFirst || runtime.cloneCalls != clonesAfterFirst || runtime.cloneCalls != 1 {
+		t.Fatalf("retry changed probes/clones: probes=%v clones=%d; want no new probe and one total clone", runtime.availableCalls, runtime.cloneCalls)
+	}
+	stored, err := db.GetSessionRuntimeBinding(context.Background(), request.SessionID, request.EpochID)
+	if err != nil || stored.ID != request.ID || stored.State != "READY" {
+		t.Fatalf("stored binding after retry=%+v error=%v", stored, err)
+	}
+}
+
+func TestCreateRejectsInvalidRequestBeforeProbingVMIDs(t *testing.T) {
+	runtime := &fakeRuntime{available: false}
+	_, manager := setupManager(t, runtime)
+	_, err := manager.Create(context.Background(), CreateRequest{SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
+	if !errors.Is(err, store.ErrSessionRuntimeBindingInvalid) {
+		t.Fatalf("Create() error=%v, want invalid request", err)
+	}
+	if len(runtime.availableCalls) != 0 || runtime.cloneCalls != 0 {
+		t.Fatalf("invalid request caused probes/clones=%v/%d, want none", runtime.availableCalls, runtime.cloneCalls)
+	}
+}
+
+func TestCreateRetryRejectsMismatchedImmutableRequestIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		request CreateRequest
+	}{
+		{name: "binding ID", request: CreateRequest{ID: "other-binding", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}},
+		{name: "generation", request: CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := &fakeRuntime{available: true}
+			_, manager := setupManager(t, runtime)
+			original := CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}
+			if _, err := manager.Create(context.Background(), original); err != nil {
+				t.Fatalf("initial Create(): %v", err)
+			}
+			probesAfterCreate := len(runtime.availableCalls)
+			if _, err := manager.Create(context.Background(), tc.request); !errors.Is(err, store.ErrSessionRuntimeBindingConflict) {
+				t.Fatalf("mismatched retry error=%v, want binding conflict", err)
+			}
+			if len(runtime.availableCalls) != probesAfterCreate || runtime.cloneCalls != 1 {
+				t.Fatalf("mismatched retry caused probes/clones=%v/%d; want no new probe and one clone", runtime.availableCalls, runtime.cloneCalls)
+			}
+		})
+	}
+}
+
+func TestCreateRetryFailsClosedForExistingAllocatingOrUnknownBinding(t *testing.T) {
+	for _, state := range []string{"ALLOCATING", "UNKNOWN"} {
+		t.Run(state, func(t *testing.T) {
+			runtime := &fakeRuntime{available: true}
+			db, manager := setupManager(t, runtime)
+			now := time.Now().UTC()
+			binding, err := db.AllocateSessionRuntimeBinding(context.Background(), store.SessionRuntimeBinding{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
+			if err != nil {
+				t.Fatalf("AllocateSessionRuntimeBinding(): %v", err)
+			}
+			if state == "UNKNOWN" {
+				if err := db.UpdateSessionRuntimeBindingState(context.Background(), binding.ID, "ALLOCATING", "UNKNOWN", "", now.Add(time.Second)); err != nil {
+					t.Fatalf("set UNKNOWN: %v", err)
+				}
+			}
+			request := CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}
+			if _, err := manager.Create(context.Background(), request); !errors.Is(err, store.ErrSessionRuntimeBindingConflict) {
+				t.Fatalf("Create() over existing %s binding error=%v, want fail-closed conflict", state, err)
+			}
+			if len(runtime.availableCalls) != 0 || runtime.cloneCalls != 0 {
+				t.Fatalf("existing %s binding caused probes/clones=%v/%d, want none", state, runtime.availableCalls, runtime.cloneCalls)
+			}
+		})
+	}
+}
+
+func TestConcurrentSameEpochCreatesObserveExistingBindingInsteadOfScanningAnotherVMID(t *testing.T) {
+	baseRuntime := &fakeRuntime{available: true}
+	runtime := &gatedTargetRuntime{fakeRuntime: baseRuntime, arrived: make(chan struct{}, 2), release: make(chan struct{})}
+	db, manager := setupManager(t, runtime)
+	secondManager, err := NewManager(db, runtime, Config{TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32})
+	if err != nil {
+		t.Fatalf("NewManager(second): %v", err)
+	}
+	request := CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}
+	type result struct {
+		binding store.SessionRuntimeBinding
+		err     error
+	}
+	results := make(chan result, 2)
+	for _, current := range []*Manager{manager, secondManager} {
+		go func(current *Manager) {
+			binding, err := current.Create(context.Background(), request)
+			results <- result{binding: binding, err: err}
+		}(current)
+	}
+	first, second := <-results, <-results
+	for _, got := range []result{first, second} {
+		if got.binding.ID != request.ID || got.binding.SessionID != request.SessionID || got.binding.EpochID != request.EpochID || got.binding.Generation != request.Generation {
+			t.Errorf("concurrent Create() returned binding=%+v, want the shared immutable request identity", got.binding)
+		}
+		if got.err != nil && !errors.Is(got.err, store.ErrSessionRuntimeBindingConflict) {
+			t.Errorf("concurrent Create() error=%v, want success or fail-closed existing-binding conflict", got.err)
+		}
+	}
+	runtime.mu.Lock()
+	calls := append([]int(nil), runtime.calls...)
+	runtime.mu.Unlock()
+	if fmt.Sprint(calls) != "[4000 4000]" || baseRuntime.cloneCalls != 1 {
+		t.Fatalf("candidate probes=%v clone calls=%d, want two probes of 4000 and exactly one clone", calls, baseRuntime.cloneCalls)
+	}
+	stored, err := db.GetSessionRuntimeBinding(context.Background(), request.SessionID, request.EpochID)
+	if err != nil || stored.ID != request.ID || stored.State != "READY" {
+		t.Fatalf("final concurrent binding=%+v error=%v, want one READY binding", stored, err)
 	}
 }
 

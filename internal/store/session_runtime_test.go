@@ -123,18 +123,24 @@ func TestReserveSessionRuntimeBindingAtExactVMIDAndReportReservationConflict(t *
 
 func TestConcurrentExactSessionRuntimeReservationsNeverShareVMID(t *testing.T) {
 	ctx := context.Background()
-	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))
+	path := filepath.Join(t.TempDir(), "sessions.sqlite")
+	storeA, err := Open(path)
 	if err != nil {
-		t.Fatalf("Open() error = %v", err)
+		t.Fatalf("Open(store A) error = %v", err)
 	}
-	t.Cleanup(func() { _ = store.Close() })
+	t.Cleanup(func() { _ = storeA.Close() })
+	storeB, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(store B on same database) error = %v", err)
+	}
+	t.Cleanup(func() { _ = storeB.Close() })
 	now := time.Now().UTC()
 	for _, id := range []string{"session-1", "session-2"} {
-		if err := store.CreateSession(ctx, Session{ID: id, Title: id, State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
+		if err := storeA.CreateSession(ctx, Session{ID: id, Title: id, State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatalf("CreateSession(%s): %v", id, err)
 		}
 		epochID := "epoch-" + id
-		if err := store.CreateSessionEpoch(ctx, SessionEpoch{ID: epochID, SessionID: id, Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
+		if err := storeA.CreateSessionEpoch(ctx, SessionEpoch{ID: epochID, SessionID: id, Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
 			t.Fatalf("CreateSessionEpoch(%s): %v", epochID, err)
 		}
 	}
@@ -144,10 +150,11 @@ func TestConcurrentExactSessionRuntimeReservationsNeverShareVMID(t *testing.T) {
 		err     error
 	}
 	results := make(chan result, 2)
+	stores := []*Store{storeA, storeB}
 	for index, id := range []string{"session-1", "session-2"} {
 		go func(index int, id string) {
 			<-start
-			binding, err := store.ReserveSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: fmt.Sprintf("binding-%d", index), SessionID: id, EpochID: "epoch-" + id, VMID: 4011, Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
+			binding, err := stores[index].ReserveSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: fmt.Sprintf("binding-%d", index), SessionID: id, EpochID: "epoch-" + id, VMID: 4011, Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
 			results <- result{binding: binding, err: err}
 		}(index, id)
 	}
