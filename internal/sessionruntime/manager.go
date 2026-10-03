@@ -98,12 +98,23 @@ type CreateRequest struct {
 }
 
 func (m *Manager) Create(ctx context.Context, request CreateRequest) (store.SessionRuntimeBinding, error) {
+	if strings.TrimSpace(request.ID) != request.ID || request.ID == "" || strings.TrimSpace(request.SessionID) != request.SessionID || request.SessionID == "" || strings.TrimSpace(request.EpochID) != request.EpochID || request.EpochID == "" || strings.TrimSpace(request.Generation) != request.Generation || request.Generation == "" {
+		return store.SessionRuntimeBinding{}, fmt.Errorf("%w: request id, session id, epoch id, and generation are required", store.ErrSessionRuntimeBindingInvalid)
+	}
+	if binding, found, err := m.existingCreateBinding(ctx, request); found || err != nil {
+		return binding, err
+	}
 	now := m.clock()
 	reservation := store.SessionRuntimeBinding{
 		ID: request.ID, SessionID: request.SessionID, EpochID: request.EpochID,
 		Generation: request.Generation, State: "ALLOCATING", CreatedAt: now, UpdatedAt: now,
 	}
 	for vmid := store.SessionVMIDMin; vmid <= store.SessionVMIDMax; vmid++ {
+		if vmid != store.SessionVMIDMin {
+			if existing, found, lookupErr := m.existingCreateBinding(ctx, request); found || lookupErr != nil {
+				return existing, lookupErr
+			}
+		}
 		available, err := m.runtime.TargetAvailable(ctx, vmid)
 		if err != nil {
 			return store.SessionRuntimeBinding{}, fmt.Errorf("probe Session VMID %d availability before reservation: %w", vmid, err)
@@ -113,15 +124,38 @@ func (m *Manager) Create(ctx context.Context, request CreateRequest) (store.Sess
 		}
 		reservation.VMID = vmid
 		binding, err := m.store.ReserveSessionRuntimeBinding(ctx, reservation)
-		if errors.Is(err, store.ErrSessionRuntimeVMIDReserved) {
-			continue
-		}
 		if err != nil {
+			if existing, found, lookupErr := m.existingCreateBinding(ctx, request); found || lookupErr != nil {
+				return existing, lookupErr
+			}
+			if errors.Is(err, store.ErrSessionRuntimeVMIDReserved) {
+				continue
+			}
 			return store.SessionRuntimeBinding{}, err
 		}
 		return m.createReserved(ctx, binding)
 	}
+	if existing, found, err := m.existingCreateBinding(ctx, request); found || err != nil {
+		return existing, err
+	}
 	return store.SessionRuntimeBinding{}, fmt.Errorf("%w: no available Session VMID in range %d-%d", store.ErrSessionRuntimeBindingConflict, store.SessionVMIDMin, store.SessionVMIDMax)
+}
+
+func (m *Manager) existingCreateBinding(ctx context.Context, request CreateRequest) (store.SessionRuntimeBinding, bool, error) {
+	binding, err := m.store.GetSessionRuntimeBinding(ctx, request.SessionID, request.EpochID)
+	if errors.Is(err, store.ErrSessionRuntimeBindingNotFound) {
+		return store.SessionRuntimeBinding{}, false, nil
+	}
+	if err != nil {
+		return store.SessionRuntimeBinding{}, false, err
+	}
+	if binding.ID != request.ID || binding.SessionID != request.SessionID || binding.EpochID != request.EpochID || binding.Generation != request.Generation {
+		return binding, true, fmt.Errorf("Session Epoch is already bound to a different immutable request identity: %w", store.ErrSessionRuntimeBindingConflict)
+	}
+	if binding.State != "READY" || binding.PendingOperation != "" {
+		return binding, true, fmt.Errorf("existing Session runtime is %s with pending operation %q; reconcile before retry: %w", binding.State, binding.PendingOperation, store.ErrSessionRuntimeBindingConflict)
+	}
+	return binding, true, nil
 }
 
 func (m *Manager) createAllocated(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
