@@ -36,6 +36,12 @@ type sessionRuntimeCreateRequest struct {
 	IdentityID string `json:"identity_id"`
 }
 
+// sessionRuntimeDeleteRequest must opt in: Proxmox destroys the runtime's
+// workspace volume with it.
+type sessionRuntimeDeleteRequest struct {
+	DiscardWorkspace bool `json:"discard_workspace"`
+}
+
 type sessionRuntimeReplaceRequest struct {
 	Generation string `json:"generation"`
 }
@@ -84,9 +90,7 @@ func (s *Server) EnableSessionRuntimeOperator(token string) error {
 	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/resume", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		return s.sessionRuntime.Resume(ctx, sessionID, epochID)
 	})))
-	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/delete", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
-		return s.sessionRuntime.Delete(ctx, sessionID, epochID)
-	})))
+	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/delete", s.operatorOnly(s.deleteSessionRuntime))
 	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/reconcile", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		_, err := s.sessionRuntime.Reconcile(ctx, sessionID, epochID)
 		return err
@@ -239,6 +243,20 @@ func (s *Server) replaceSessionRuntime(writer http.ResponseWriter, request *http
 	s.writeSessionRuntimeResult(ctx, writer, sessionID, epochID, "replace", err)
 }
 
+func (s *Server) deleteSessionRuntime(writer http.ResponseWriter, request *http.Request) {
+	sessionID, epochID, ok := operatorPath(writer, request)
+	if !ok {
+		return
+	}
+	var input sessionRuntimeDeleteRequest
+	if !decodeOperatorBody(writer, request, &input) {
+		return
+	}
+	ctx, cancel := s.operatorContext(request)
+	defer cancel()
+	s.writeSessionRuntimeResult(ctx, writer, sessionID, epochID, "delete", s.sessionRuntime.Delete(ctx, sessionID, epochID, input.DiscardWorkspace))
+}
+
 func (s *Server) sessionRuntimeAction(action func(context.Context, string, string) error) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		sessionID, epochID, ok := operatorPath(writer, request)
@@ -323,6 +341,8 @@ func classifySessionRuntimeError(err error) (int, string) {
 		return http.StatusNotFound, "not_found"
 	case errors.Is(err, sessionruntime.ErrInvalidConfig), errors.Is(err, store.ErrSessionRuntimeBindingInvalid), errors.Is(err, store.ErrSessionInvalid):
 		return http.StatusBadRequest, "invalid_request"
+	case errors.Is(err, sessionruntime.ErrWorkspaceRetained):
+		return http.StatusConflict, "workspace_retained"
 	case errors.Is(err, sessionruntime.ErrVMIDOccupied):
 		return http.StatusConflict, "vmid_occupied"
 	case errors.Is(err, sessionruntime.ErrRuntimeNotReady):

@@ -415,6 +415,7 @@ func TestSessionBootstrapUsesGenerationCASAndKeepsReplacedEvidence(t *testing.T)
 	if err := s.BeginSessionRuntimeReplacement(ctx, SessionRuntimeReplacement{RuntimeBindingID: "binding-1", SessionID: "session-1", EpochID: "epoch-1", VMID: 4010, SourceGeneration: "bootstrap-generation-1", TargetGeneration: "bootstrap-generation-2", WorkspaceVolumeID: "pool:subvol-4010-disk-1", CreatedAt: time.Now().UTC()}); err != nil {
 		t.Fatalf("record replacement intent: %v", err)
 	}
+	walkReplacementToDestroy(t, s, "binding-1", "bootstrap-generation-2", 4011, "pool:subvol-4011-disk-0")
 	if err := s.CompleteSessionRuntimeReplacement(ctx, "binding-1", "bootstrap-generation-1", "bootstrap-generation-2", time.Now().UTC()); err != nil {
 		t.Fatalf("replace binding generation: %v", err)
 	}
