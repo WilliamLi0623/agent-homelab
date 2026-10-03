@@ -949,3 +949,42 @@ func TestDeleteRemainsDistinctFromReplace(t *testing.T) {
 		t.Fatalf("clone/delete = %d/%d, want 1/1", runtime.cloneCalls, runtime.deleteCalls)
 	}
 }
+
+func TestConcurrentReconcileDuringInFlightReplaceCompletesOnceWithoutClone(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	original := createReadyRuntime(t, manager)
+	other, err := NewManager(db, runtime, Config{TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32})
+	if err != nil {
+		t.Fatalf("NewManager(other): %v", err)
+	}
+	var reconciled store.SessionRuntimeBinding
+	var reconcileErr error
+	once := false
+	// A second Controller worker reconciles the REPLACING binding after the
+	// delete took effect but before the original Replace completes it.
+	runtime.onWorkspaceExists = func() {
+		if !once {
+			once = true
+			reconciled, reconcileErr = other.Reconcile(ctx, "session-a", "epoch-a")
+		}
+	}
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, store.ErrSessionRuntimeBindingConflict) {
+		t.Fatalf("in-flight Replace() error = %v, want completion conflict after concurrent reconcile", err)
+	}
+	if reconcileErr != nil || reconciled.State != "ALLOCATING" || reconciled.Generation != "gen-2" || reconciled.VMID != original.VMID {
+		t.Fatalf("concurrent Reconcile() = %+v, %v; want gen-2 ALLOCATING on same VMID", reconciled, reconcileErr)
+	}
+	if runtime.cloneCalls != 1 || runtime.deleteCalls != 1 || runtime.detachCalls != 1 {
+		t.Fatalf("clone/delete/detach = %d/%d/%d, want 1/1/1 (no clone from either racer)", runtime.cloneCalls, runtime.deleteCalls, runtime.detachCalls)
+	}
+	runtime.onWorkspaceExists = nil
+	replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+	if err != nil || replaced.State != "READY" || runtime.cloneCalls != 2 {
+		t.Fatalf("Replace(retry) = %+v, %v clones=%d; want READY with exactly one replacement clone", replaced, err, runtime.cloneCalls)
+	}
+	if history, err := db.ListSessionRuntimeBindingHistory(ctx, "session-a", "epoch-a"); err != nil || len(history) != 1 {
+		t.Fatalf("history = %+v, %v; want exactly one archived generation", history, err)
+	}
+}

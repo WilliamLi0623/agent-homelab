@@ -241,7 +241,7 @@ func (s *Store) UpdateSessionRuntimeBindingState(ctx context.Context, id, expect
 	}
 	// Replacement intent is entered and resolved only by the dedicated
 	// Begin/Complete operations so the target generation is never dropped.
-	if nextState == "REPLACING" && expectedState != "REPLACING" {
+	if nextState == "REPLACING" {
 		return fmt.Errorf("%w: use BeginSessionRuntimeReplacement to enter REPLACING", ErrSessionRuntimeBindingInvalid)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -468,9 +468,15 @@ func (s *Store) CompleteSessionRuntimeReplacement(ctx context.Context, id, sourc
 	} else if updated != 1 {
 		return s.runtimeBindingConflictOrNotFound(ctx, tx, id)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE session_runtime_replacements SET state = 'COMPLETE', completed_at = ?
-		WHERE runtime_binding_id = ? AND target_generation = ? AND state = 'INTENT'`, formatSessionTime(updatedAt), id, targetGeneration); err != nil {
+	result, err = tx.ExecContext(ctx, `UPDATE session_runtime_replacements SET state = 'COMPLETE', completed_at = ?
+		WHERE runtime_binding_id = ? AND target_generation = ? AND state = 'INTENT'`, formatSessionTime(updatedAt), id, targetGeneration)
+	if err != nil {
 		return fmt.Errorf("complete Session runtime replacement intent: %w", err)
+	}
+	if updated, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("read Session runtime replacement intent update count: %w", err)
+	} else if updated != 1 {
+		return fmt.Errorf("%w: replacement intent %s -> %s is no longer pending", ErrSessionRuntimeBindingConflict, sourceGeneration, targetGeneration)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit Session runtime replacement: %w", err)
