@@ -389,7 +389,16 @@ func (m *Manager) verifyReplacementDeleted(ctx context.Context, binding store.Se
 	return nil
 }
 
+// persistenceContext detaches outcome persistence from the caller's
+// cancellation or deadline: an expired operation context must never prevent
+// recording UNKNOWN/FAILED. It is used only for SQLite, never guest actions.
+func persistenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), bootstrapPersistenceTimeout)
+}
+
 func (m *Manager) currentBindingWithError(ctx context.Context, fallback store.SessionRuntimeBinding, cause error) (store.SessionRuntimeBinding, error) {
+	ctx, cancel := persistenceContext(ctx)
+	defer cancel()
 	current, err := m.store.GetSessionRuntimeBinding(ctx, fallback.SessionID, fallback.EpochID)
 	if err != nil {
 		return fallback, fmt.Errorf("%w (refresh Session runtime binding: %v)", cause, err)
@@ -643,6 +652,8 @@ func (m *Manager) verifyReadiness(ctx context.Context, binding store.SessionRunt
 }
 
 func (m *Manager) markUnknown(ctx context.Context, binding store.SessionRuntimeBinding, from string, cause error) error {
+	ctx, cancel := persistenceContext(ctx)
+	defer cancel()
 	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, from, "UNKNOWN", "", m.clock()); err != nil {
 		return fmt.Errorf("operation failed (%v); persist UNKNOWN outcome: %w", cause, err)
 	}
@@ -652,12 +663,14 @@ func (m *Manager) markUnknown(ctx context.Context, binding store.SessionRuntimeB
 // Bootstrap cancellation must not prevent recording the ambiguous binding.
 // This bounded context is used only for persistence, never for guest actions.
 func (m *Manager) bootstrapUnknown(ctx context.Context, binding store.SessionRuntimeBinding, from string, cause error) (store.SessionRuntimeBinding, error) {
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bootstrapPersistenceTimeout)
+	persistCtx, cancel := persistenceContext(ctx)
 	defer cancel()
 	return m.currentBindingWithError(persistCtx, binding, m.markUnknown(persistCtx, binding, from, cause))
 }
 
 func (m *Manager) markFailed(ctx context.Context, binding store.SessionRuntimeBinding, from string, cause error) error {
+	ctx, cancel := persistenceContext(ctx)
+	defer cancel()
 	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, from, "FAILED", "", m.clock()); err != nil {
 		return fmt.Errorf("operation failed (%v); persist FAILED state: %w", cause, err)
 	}

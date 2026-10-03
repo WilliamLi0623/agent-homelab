@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
@@ -27,7 +28,10 @@ type operatorFakeRuntime struct {
 	state     sessionruntime.RuntimeState
 	workspace string
 	cloneErr  error
-	calls     []string
+	// blockClone makes Clone wait for its context to end, standing in for a
+	// Proxmox task still running when the operator deadline fires.
+	blockClone bool
+	calls      []string
 }
 
 func (r *operatorFakeRuntime) record(ctx context.Context, call string) error {
@@ -55,6 +59,10 @@ func (r *operatorFakeRuntime) TargetAvailable(ctx context.Context, _ int) (bool,
 func (r *operatorFakeRuntime) Clone(ctx context.Context, request sessionruntime.RuntimeRequest) (string, error) {
 	if err := r.record(ctx, "clone"); err != nil {
 		return "", err
+	}
+	if r.blockClone {
+		<-ctx.Done()
+		return "", ctx.Err()
 	}
 	if r.cloneErr != nil {
 		return "", r.cloneErr
@@ -339,5 +347,62 @@ func TestSessionRuntimeOperatorDoesNotCancelInfrastructureWhenClientDisconnects(
 	recorder, body := operatorRequest(t, server, cancelled, http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
 	if recorder.Code != http.StatusOK || runtimeField(t, body, "state") != "READY" {
 		t.Fatalf("create with disconnected client = %d %v, want completed READY runtime", recorder.Code, body)
+	}
+}
+
+func TestSessionRuntimeOperatorDeadlineDuringSideEffectPersistsAndReportsUnknown(t *testing.T) {
+	runtime := &operatorFakeRuntime{blockClone: true}
+	server, database := newSessionOperatorServer(t, runtime)
+	server.sessionOperatorTimeout = 50 * time.Millisecond
+	recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+	if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" {
+		t.Fatalf("deadline during clone = %d %v, want 202 outcome_unknown", recorder.Code, body)
+	}
+	if runtimeField(t, body, "state") != "UNKNOWN" || runtimeField(t, body, "pending_operation") != "create" {
+		t.Fatalf("reported runtime = %v, want persisted UNKNOWN create", body["runtime"])
+	}
+	binding, err := database.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
+	if err != nil || binding.State != "UNKNOWN" || binding.PendingOperation != "create" {
+		t.Fatalf("persisted binding = %+v, %v; want UNKNOWN create", binding, err)
+	}
+	if runtime.count("clone") != 1 {
+		t.Fatalf("clone calls = %d, want 1", runtime.count("clone"))
+	}
+}
+
+func TestSessionRuntimeOperatorConcurrentCreatesNeverReturnServerError(t *testing.T) {
+	runtime := &operatorFakeRuntime{}
+	server, _ := newSessionOperatorServer(t, runtime)
+	var wg sync.WaitGroup
+	codes := make(chan int, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recorder, _ := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+			codes <- recorder.Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	succeeded := 0
+	for code := range codes {
+		switch code {
+		case http.StatusOK:
+			succeeded++
+		case http.StatusConflict:
+		default:
+			t.Errorf("concurrent create status = %d, want 200 or 409", code)
+		}
+	}
+	if succeeded == 0 || runtime.count("clone") != 1 {
+		t.Fatalf("successes=%d clones=%d, want at least one success and exactly one clone", succeeded, runtime.count("clone"))
+	}
+}
+
+func TestEnableSessionRuntimeOperatorTwiceIsRejected(t *testing.T) {
+	server, _ := newSessionOperatorServer(t, &operatorFakeRuntime{})
+	if err := server.EnableSessionRuntimeOperator(testSessionOperatorToken); err == nil {
+		t.Fatal("second EnableSessionRuntimeOperator() succeeded, want rejection")
 	}
 }

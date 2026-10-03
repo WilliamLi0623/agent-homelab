@@ -258,3 +258,22 @@ func TestNewHandlerFromEnvironmentEnablesSessionOperatorOnlyWithRuntimeAndToken(
 		t.Fatalf("browser Session API status = %d, want 404 (Task 7)", recorder.Code)
 	}
 }
+
+func TestNewHandlerFromEnvironmentFailsWhenOperatorTokenSetButEnvironmentInvalid(t *testing.T) {
+	t.Setenv("PROXMOX_BASE_URL", "")
+	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "operator-token-0123456789abcdef-0123")
+	if _, _, err := newHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
+		t.Fatal("operator token was silently ignored in degraded mode, want startup error")
+	}
+	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "")
+	handler, closeStore, err := newHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
+	if err != nil {
+		t.Fatalf("degraded mode without operator token: %v", err)
+	}
+	t.Cleanup(closeStore)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/internal/v1/session-runtimes/session-a/epoch-a", nil))
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("operator route in degraded mode = %d, want 404", recorder.Code)
+	}
+}
