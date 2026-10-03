@@ -197,18 +197,19 @@ func TestCreateSkipsGloballyOccupiedSessionVMIDsWithoutPersistingBindings(t *tes
 }
 
 func TestCreateStopsOnUnknownVMIDAvailabilityWithoutTryingAnotherCandidate(t *testing.T) {
-	runtime := &fakeRuntime{availableErr: errors.New("Proxmox preflight unavailable")}
+	preflightErr := errors.New("Proxmox preflight unavailable")
+	runtime := &fakeRuntime{availableErr: preflightErr}
 	db, manager := setupManager(t, runtime)
 
 	binding, err := manager.Create(context.Background(), CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
-	if !errors.Is(err, ErrOutcomeUnknown) || binding.State != "UNKNOWN" || binding.VMID != 4000 {
-		t.Fatalf("Create() binding=%+v error=%v, want VMID 4000 UNKNOWN on uncertain preflight", binding, err)
+	if !errors.Is(err, preflightErr) || binding.State != "" || binding.VMID != 0 {
+		t.Fatalf("Create() binding=%+v error=%v, want preflight error before reservation", binding, err)
 	}
 	if got := fmt.Sprint(runtime.availableCalls); got != "[4000]" || runtime.cloneCalls != 0 {
 		t.Fatalf("preflight calls=%s clone calls=%d, want only 4000 and no clone", got, runtime.cloneCalls)
 	}
-	if _, err := db.GetSessionRuntimeBindingByVMID(context.Background(), 4001); !errors.Is(err, store.ErrSessionRuntimeBindingNotFound) {
-		t.Fatalf("alternative VMID 4001 reservation error=%v, want no blind alternative", err)
+	if _, err := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a"); !errors.Is(err, store.ErrSessionRuntimeBindingNotFound) {
+		t.Fatalf("unknown preflight left a Session binding: error=%v", err)
 	}
 }
 
@@ -340,22 +341,6 @@ func TestExhaustedOccupiedSessionVMIDRangeDoesNotPersistBinding(t *testing.T) {
 	}
 	if _, getErr := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a"); !errors.Is(getErr, store.ErrSessionRuntimeBindingNotFound) {
 		t.Fatalf("exhausted search left a binding, lookup error = %v", getErr)
-	}
-}
-
-func TestUnknownInventoryPreflightPersistsCreateIntent(t *testing.T) {
-	runtime := &fakeRuntime{availableErr: errors.New("inventory unavailable")}
-	db, manager := setupManager(t, runtime)
-	_, err := manager.Create(context.Background(), CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
-	if !errors.Is(err, ErrOutcomeUnknown) {
-		t.Fatalf("Create() error = %v, want unknown preflight outcome", err)
-	}
-	binding, getErr := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
-	if getErr != nil || binding.State != "UNKNOWN" || binding.PendingOperation != "create" {
-		t.Fatalf("persisted preflight result=%+v error=%v, want UNKNOWN/create", binding, getErr)
-	}
-	if runtime.cloneCalls != 0 {
-		t.Fatalf("Clone() calls = %d, want none after failed inventory preflight", runtime.cloneCalls)
 	}
 }
 

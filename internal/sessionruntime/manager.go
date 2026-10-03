@@ -106,17 +106,7 @@ func (m *Manager) Create(ctx context.Context, request CreateRequest) (store.Sess
 	for vmid := store.SessionVMIDMin; vmid <= store.SessionVMIDMax; vmid++ {
 		available, err := m.runtime.TargetAvailable(ctx, vmid)
 		if err != nil {
-			// Pin an uncertain preflight to this exact candidate so the logical
-			// Session/Epoch cannot silently move to another VMID on a retry.
-			reservation.VMID = vmid
-			binding, reserveErr := m.store.ReserveSessionRuntimeBinding(ctx, reservation)
-			if errors.Is(reserveErr, store.ErrSessionRuntimeVMIDReserved) {
-				continue
-			}
-			if reserveErr != nil {
-				return store.SessionRuntimeBinding{}, reserveErr
-			}
-			return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "ALLOCATING", err))
+			return store.SessionRuntimeBinding{}, fmt.Errorf("probe Session VMID %d availability before reservation: %w", vmid, err)
 		}
 		if !available {
 			continue
