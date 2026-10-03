@@ -38,10 +38,9 @@ func decodeBootstrapArchiveStream(input io.Reader, output io.Writer, begin, end 
 			return empty, errBootstrapArchiveStream
 		}
 		preambleLength := len(line)
-		line = line[:len(line)-1]
-		if len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
-		}
+		// Stacked PTYs end lines in "\r\r\n" and may prefix a control
+		// sequence; base64 payload lines contain neither.
+		line = normalizeConsoleLine(line[:len(line)-1])
 		if !started {
 			if string(line) == begin {
 				started = true
