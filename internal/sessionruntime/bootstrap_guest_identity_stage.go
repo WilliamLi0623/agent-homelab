@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
@@ -34,10 +35,13 @@ func (s *bootstrapGuestIdentityStage) Apply(ctx context.Context, binding store.S
 	}
 	material, err := s.material.Prepare(ctx, binding)
 	if err != nil || !validMaterialPublicKey(material.ClientPublicKey) {
-		return store.SessionBootstrapEvidence{}, errBootstrapGuestIdentityStage
+		return store.SessionBootstrapEvidence{}, fmt.Errorf("%w: prepare SSH material: %v", errBootstrapGuestIdentityStage, err)
 	}
 	observed, err := s.runtime.InstallBootstrapGuestIdentity(ctx, binding, material.ClientPublicKey)
-	if err != nil || observed.UID != 0 || observed.OS != "Linux" || observed.Hostname != sessionHostname(binding.SessionID, binding.EpochID, binding.Generation) {
+	if err != nil {
+		return store.SessionBootstrapEvidence{}, fmt.Errorf("%w: install: %v", errBootstrapGuestIdentityStage, err)
+	}
+	if observed.UID != 0 || observed.OS != "Linux" || observed.Hostname != sessionHostname(binding.SessionID, binding.EpochID, binding.Generation) {
 		return store.SessionBootstrapEvidence{}, errBootstrapGuestIdentityStage
 	}
 	evidence, err := bootstrapGuestIdentityEvidence(binding, material.ClientPublicKey, observed.IsolationSHA256)
@@ -58,7 +62,10 @@ func (s *bootstrapGuestIdentityStage) Observe(ctx context.Context, binding store
 		return store.SessionBootstrapEvidence{}, false, errBootstrapGuestIdentityStage
 	}
 	observed, err := s.runtime.ObserveBootstrapGuestIdentity(ctx, binding, material.ClientPublicKey)
-	if err != nil || observed.UID != 0 || observed.OS != "Linux" || observed.Hostname != sessionHostname(binding.SessionID, binding.EpochID, binding.Generation) {
+	if err != nil {
+		return store.SessionBootstrapEvidence{}, false, fmt.Errorf("%w: observe: %v", errBootstrapGuestIdentityStage, err)
+	}
+	if observed.UID != 0 || observed.OS != "Linux" || observed.Hostname != sessionHostname(binding.SessionID, binding.EpochID, binding.Generation) {
 		return store.SessionBootstrapEvidence{}, false, errBootstrapGuestIdentityStage
 	}
 	evidence, err := bootstrapGuestIdentityEvidence(binding, material.ClientPublicKey, observed.IsolationSHA256)
