@@ -99,14 +99,39 @@ type CreateRequest struct {
 
 func (m *Manager) Create(ctx context.Context, request CreateRequest) (store.SessionRuntimeBinding, error) {
 	now := m.clock()
-	binding, err := m.store.AllocateSessionRuntimeBinding(ctx, store.SessionRuntimeBinding{
+	reservation := store.SessionRuntimeBinding{
 		ID: request.ID, SessionID: request.SessionID, EpochID: request.EpochID,
 		Generation: request.Generation, State: "ALLOCATING", CreatedAt: now, UpdatedAt: now,
-	})
-	if err != nil {
-		return store.SessionRuntimeBinding{}, err
 	}
-	return m.createAllocated(ctx, binding)
+	for vmid := store.SessionVMIDMin; vmid <= store.SessionVMIDMax; vmid++ {
+		available, err := m.runtime.TargetAvailable(ctx, vmid)
+		if err != nil {
+			// Pin an uncertain preflight to this exact candidate so the logical
+			// Session/Epoch cannot silently move to another VMID on a retry.
+			reservation.VMID = vmid
+			binding, reserveErr := m.store.ReserveSessionRuntimeBinding(ctx, reservation)
+			if errors.Is(reserveErr, store.ErrSessionRuntimeVMIDReserved) {
+				continue
+			}
+			if reserveErr != nil {
+				return store.SessionRuntimeBinding{}, reserveErr
+			}
+			return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "ALLOCATING", err))
+		}
+		if !available {
+			continue
+		}
+		reservation.VMID = vmid
+		binding, err := m.store.ReserveSessionRuntimeBinding(ctx, reservation)
+		if errors.Is(err, store.ErrSessionRuntimeVMIDReserved) {
+			continue
+		}
+		if err != nil {
+			return store.SessionRuntimeBinding{}, err
+		}
+		return m.createReserved(ctx, binding)
+	}
+	return store.SessionRuntimeBinding{}, fmt.Errorf("%w: no available Session VMID in range %d-%d", store.ErrSessionRuntimeBindingConflict, store.SessionVMIDMin, store.SessionVMIDMax)
 }
 
 func (m *Manager) createAllocated(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
@@ -117,6 +142,10 @@ func (m *Manager) createAllocated(ctx context.Context, binding store.SessionRunt
 	if !available {
 		return m.currentBindingWithError(ctx, binding, m.markFailed(ctx, binding, "ALLOCATING", ErrVMIDOccupied))
 	}
+	return m.createReserved(ctx, binding)
+}
+
+func (m *Manager) createReserved(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
 	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "ALLOCATING", "CREATING", "", m.clock()); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
