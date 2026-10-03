@@ -522,3 +522,56 @@ func TestProxmoxCloneReadbackComparesNetworkOptionsNotOrder(t *testing.T) {
 		})
 	}
 }
+
+// PVE 9.2 destroy_lxc_container removes every mp*/unused* volume, so a
+// detached workspace left as unusedN would be destroyed with the guest.
+// Delete must refuse while any pool volume is still referenced, and must send
+// its options as a query string (PVE rejects a DELETE request body with 501).
+func TestProxmoxDeleteRefusesWhileAnyWorkspaceVolumeIsReferenced(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		config  map[string]any
+		wantErr bool
+	}{
+		{name: "detached workspace kept as unused", config: map[string]any{"rootfs": "local:4002/vm-4002-disk-0.raw,size=16G", "unused0": "pool:subvol-4002-disk-0"}, wantErr: true},
+		{name: "workspace still mounted", config: map[string]any{"rootfs": "local:4002/vm-4002-disk-0.raw,size=16G", "mp0": "pool:subvol-4002-disk-0,mp=/workspace"}, wantErr: true},
+		{name: "root disk only", config: map[string]any{"rootfs": "local:4002/vm-4002-disk-0.raw,size=16G"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deleted := false
+			var query url.Values
+			var bodyLength int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/api2/json/nodes/pve-node/lxc/4002/config" && r.Method == http.MethodGet:
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": tc.config})
+				case r.URL.Path == "/api2/json/nodes/pve-node/lxc/4002" && r.Method == http.MethodDelete:
+					deleted, query, bodyLength = true, r.URL.Query(), r.ContentLength
+					_, _ = w.Write([]byte(`{"data":"UPID:node:delete"}`))
+				case r.URL.Path == "/api2/json/nodes/pve-node/tasks/UPID:node:delete/status":
+					_, _ = w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"OK"}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "token", Client: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = runtime.Delete(context.Background(), 4002)
+			if tc.wantErr {
+				if err == nil || deleted || errors.Is(err, ErrOutcomeUnknown) {
+					t.Fatalf("Delete() error=%v deleted=%t; want refusal before any DELETE, not UNKNOWN", err, deleted)
+				}
+				return
+			}
+			if err != nil || !deleted {
+				t.Fatalf("Delete() error=%v deleted=%t; want DELETE issued", err, deleted)
+			}
+			if bodyLength > 0 || query.Get("purge") != "0" || query.Get("destroy-unreferenced-disks") != "0" {
+				t.Fatalf("DELETE body length=%d query=%v; want options in query string only", bodyLength, query)
+			}
+		})
+	}
+}
