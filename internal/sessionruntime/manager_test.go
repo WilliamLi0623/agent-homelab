@@ -39,6 +39,8 @@ type fakeRuntime struct {
 	observeErr        error
 	observeCalls      int
 	referencesErr     error
+	// extraReferences adds other pool volumes a guest config references.
+	extraReferences   map[int]map[string]string
 	isolatedErr       error
 	workspaceMissing  bool
 	workspaceErr      error
@@ -128,6 +130,9 @@ func (r *fakeRuntime) WorkspaceReferences(_ context.Context, vmid int) (map[stri
 	references := map[string]string{}
 	if r.workspaceOwner == vmid && r.workspaceVolumeID != "" {
 		references["mp0"] = r.workspaceVolumeID
+	}
+	for key, volume := range r.extraReferences[vmid] {
+		references[key] = volume
 	}
 	return references, nil
 }
@@ -318,7 +323,7 @@ func TestCreateStopResumeDeleteSessionRuntimeLifecycle(t *testing.T) {
 	if err != nil || got.State != "DELETED" || got.PendingOperation != "" {
 		t.Fatalf("deleted binding=%+v error=%v, want DELETED with no pending operation", got, err)
 	}
-	if runtime.cloneCalls != 2 || runtime.startCalls != 3 || runtime.stopCalls != 3 || runtime.verifyCalls != 9 || runtime.deleteCalls != 2 {
+	if runtime.cloneCalls != 2 || runtime.startCalls != 3 || runtime.stopCalls != 3 || runtime.verifyCalls != 10 || runtime.deleteCalls != 2 {
 		t.Fatalf("runtime calls clone/start/stop/verify/delete=%d/%d/%d/%d/%d", runtime.cloneCalls, runtime.startCalls, runtime.stopCalls, runtime.verifyCalls, runtime.deleteCalls)
 	}
 }
@@ -1196,5 +1201,84 @@ func TestExpiredContextRefusesBeforeCreatingReservedRuntime(t *testing.T) {
 	binding, err := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
 	if err != nil || binding.State != "ALLOCATING" || binding.PendingOperation != "allocate" || runtime.cloneCalls != 0 {
 		t.Fatalf("binding = %+v, %v clones=%d; want untouched ALLOCATING/allocate", binding, err, runtime.cloneCalls)
+	}
+}
+
+func TestDeleteRefusesBeforeAnyStateChangeWhenGuestHoldsAnotherVolume(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	created := createReadyRuntime(t, manager)
+	if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
+		t.Fatal(err)
+	}
+	runtime.extraReferences = map[int]map[string]string{created.VMID: {"unused0": "pool:subvol-4000-disk-9"}}
+	if err := manager.Delete(ctx, "session-a", "epoch-a", true); !errors.Is(err, ErrWorkspaceStillReferenced) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("Delete() error = %v, want plain ErrWorkspaceStillReferenced", err)
+	}
+	if binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); err != nil || binding.State != "STOPPED" || runtime.deleteCalls != 0 {
+		t.Fatalf("binding = %+v, %v deletes=%d; want unchanged STOPPED and no delete", binding, err, runtime.deleteCalls)
+	}
+}
+
+func TestProvisionRefusesToStartAGuestThatIsNotIsolated(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true, isolatedErr: errors.New("net0 link up")}
+	db, manager := setupManager(t, runtime)
+	if _, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}); !errors.Is(err, ErrReconciliationNeeded) {
+		t.Fatalf("Create() error = %v, want reconciliation needed", err)
+	}
+	if binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); err != nil || binding.State != "CREATING" || runtime.startCalls != 0 {
+		t.Fatalf("binding = %+v, %v starts=%d; want CREATING and never started", binding, err, runtime.startCalls)
+	}
+}
+
+func TestReplaceRefusesToMoveFromASourceThatIsNotStopped(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	created := createReadyRuntime(t, manager)
+	runtime.onCall = func(call string) {
+		if call == "clone" {
+			runtime.guests[created.VMID].state = RuntimeRunning
+		}
+	}
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) {
+		t.Fatalf("Replace() error = %v, want reconciliation needed", err)
+	}
+	if runtime.moveCalls != 0 || runtime.deleteCalls != 0 || runtime.workspaceOwner != created.VMID {
+		t.Fatalf("move/delete = %d/%d owner %d; want workspace untouched", runtime.moveCalls, runtime.deleteCalls, runtime.workspaceOwner)
+	}
+	if binding, _ := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); binding.PendingOperation != "replace" {
+		t.Fatalf("binding = %+v; want pending replace held", binding)
+	}
+}
+
+func TestReplaceReservedPhaseProvesSourceAndWorkspaceBeforeCloning(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	created := createReadyRuntime(t, manager)
+	if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
+		t.Fatal(err)
+	}
+	session, err := db.GetSession(ctx, "session-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A legacy intent whose source guest and workspace are already gone.
+	if err := db.BeginSessionRuntimeReplacement(ctx, store.SessionRuntimeReplacement{RuntimeBindingID: created.ID, SessionID: "session-a", EpochID: "epoch-a", VMID: created.VMID, SourceGeneration: "gen-1", TargetGeneration: "gen-2", WorkspaceVolumeID: session.WorkspaceVolumeID, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	delete(runtime.guests, created.VMID)
+	runtime.workspaceVolumeID, runtime.workspaceOwner = "", 0
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) {
+		t.Fatalf("Replace() error = %v, want reconciliation needed", err)
+	}
+	if runtime.cloneCalls != 1 {
+		t.Fatalf("clone calls = %d, want no replacement clone", runtime.cloneCalls)
+	}
+	if intent, err := db.GetPendingSessionRuntimeReplacement(ctx, created.ID); err != nil || intent.TargetVMID != 0 {
+		t.Fatalf("intent = %+v, %v; want no target reserved", intent, err)
 	}
 }

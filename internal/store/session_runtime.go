@@ -490,9 +490,15 @@ func (s *Store) ReserveSessionRuntimeReplacementTarget(ctx context.Context, bind
 	if !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("check replacement target VMID: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE session_runtime_replacements SET target_vmid = ?, phase = ? WHERE runtime_binding_id = ? AND target_generation = ? AND state = 'INTENT' AND phase = ? AND target_vmid IS NULL`,
-		vmid, ReplacementTargetReserved, bindingID, targetGeneration, ReplacementReserved); err != nil {
+	result, err := tx.ExecContext(ctx, `UPDATE session_runtime_replacements SET target_vmid = ?, phase = ? WHERE runtime_binding_id = ? AND target_generation = ? AND state = 'INTENT' AND phase = ? AND target_vmid IS NULL`,
+		vmid, ReplacementTargetReserved, bindingID, targetGeneration, ReplacementReserved)
+	if err != nil {
 		return fmt.Errorf("reserve replacement target VMID: %w", err)
+	}
+	if updated, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("read replacement target reservation count: %w", err)
+	} else if updated != 1 {
+		return fmt.Errorf("%w: replacement target was reserved concurrently", ErrSessionRuntimeBindingConflict)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit replacement target reservation: %w", err)

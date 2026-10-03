@@ -237,6 +237,11 @@ func (m *Manager) provisionCloned(ctx context.Context, binding store.SessionRunt
 	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
 		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
 	}
+	// Never start a guest that could reach the network or boot by itself
+	// before bootstrap; nothing has been started yet, so state is unchanged.
+	if err := m.runtime.VerifyIsolated(ctx, binding.VMID); err != nil {
+		return m.currentBindingWithError(ctx, binding, fmt.Errorf("refusing to start a Session guest that is not isolated: %v: %w", err, ErrReconciliationNeeded))
+	}
 	if err := m.transition(ctx, binding.ID, "CREATING", "STARTING", "", m.clock()); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
@@ -375,6 +380,9 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			if observeOnly {
 				return binding, nil
 			}
+			if err := m.observeReplacementSource(ctx, binding, intent); err != nil {
+				return binding, err
+			}
 			if err := m.reserveReplacementTarget(ctx, binding, intent); err != nil {
 				return m.currentBindingWithError(ctx, binding, err)
 			}
@@ -407,6 +415,11 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			}
 			if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
 				return m.currentBindingWithError(ctx, binding, fmt.Errorf("verify replaced Session runtime before moving its workspace: %w", err))
+			}
+			if state, err := m.runtime.Observe(ctx, binding.VMID); err != nil {
+				return binding, fmt.Errorf("observe replaced Session runtime before moving its workspace: %w", err)
+			} else if state != RuntimeStopped {
+				return binding, fmt.Errorf("replaced Session runtime is %s; refusing to move its workspace: %w", state, ErrReconciliationNeeded)
 			}
 			if err := ctx.Err(); err != nil {
 				return binding, err
@@ -461,6 +474,32 @@ func (m *Manager) advancePhase(ctx context.Context, intent store.SessionRuntimeR
 	ctx, cancel := persistenceContext(ctx)
 	defer cancel()
 	return m.store.AdvanceSessionRuntimeReplacement(ctx, intent.RuntimeBindingID, intent.TargetGeneration, from, to, targetWorkspace)
+}
+
+// observeReplacementSource proves, before any replacement guest is created,
+// that the exact source guest still exists stopped and references the
+// recorded workspace (as mp0, or unusedN for a legacy detached intent).
+func (m *Manager) observeReplacementSource(ctx context.Context, binding store.SessionRuntimeBinding, intent store.SessionRuntimeReplacement) error {
+	state, err := m.runtime.Observe(ctx, binding.VMID)
+	if err != nil {
+		return fmt.Errorf("observe replaced Session runtime: %w", err)
+	}
+	if state != RuntimeStopped {
+		return fmt.Errorf("replaced Session runtime is %s before its replacement started: %w", state, ErrReconciliationNeeded)
+	}
+	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
+		return fmt.Errorf("verify replaced Session runtime: %v: %w", err, ErrReconciliationNeeded)
+	}
+	references, err := m.runtime.WorkspaceReferences(ctx, binding.VMID)
+	if err != nil {
+		return fmt.Errorf("read replaced Session runtime volumes: %w", err)
+	}
+	for _, volumeID := range references {
+		if volumeID == intent.WorkspaceVolumeID {
+			return nil
+		}
+	}
+	return fmt.Errorf("replaced Session runtime no longer references workspace %s: %w", intent.WorkspaceVolumeID, ErrReconciliationNeeded)
 }
 
 // reserveReplacementTarget preflights candidate Session VMIDs read-only and
@@ -714,6 +753,17 @@ func (m *Manager) Delete(ctx context.Context, sessionID, epochID string, discard
 	session, err := m.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return err
+	}
+	// Refuse before any state change if the guest references a pool volume
+	// other than the workspace being discarded: destroying it would lose data.
+	references, err := m.runtime.WorkspaceReferences(ctx, binding.VMID)
+	if err != nil {
+		return fmt.Errorf("read Session runtime volumes before delete: %w", err)
+	}
+	for key, volumeID := range references {
+		if volumeID != session.WorkspaceVolumeID {
+			return fmt.Errorf("%w: %s references %s", ErrWorkspaceStillReferenced, key, volumeID)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
