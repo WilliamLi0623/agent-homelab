@@ -302,7 +302,15 @@ func (s *Server) writeSessionRuntimeResult(ctx context.Context, writer http.Resp
 		}
 		response["history"] = views
 		if pending, pendingErr := s.store.GetPendingSessionRuntimeReplacement(ctx, binding.ID); pendingErr == nil {
-			response["pending_replacement"] = map[string]string{"source_generation": pending.SourceGeneration, "target_generation": pending.TargetGeneration}
+			response["pending_replacement"] = map[string]any{
+				"source_generation":          pending.SourceGeneration,
+				"target_generation":          pending.TargetGeneration,
+				"phase":                      pending.Phase,
+				"source_vmid":                pending.VMID,
+				"target_vmid":                pending.TargetVMID,
+				"source_workspace_volume_id": pending.WorkspaceVolumeID,
+				"target_workspace_volume_id": pending.TargetWorkspaceVolumeID,
+			}
 		}
 	} else if opErr == nil {
 		status, code = classifySessionRuntimeError(err)
