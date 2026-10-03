@@ -507,7 +507,9 @@ func (m *Manager) Delete(ctx context.Context, sessionID, epochID string) error {
 // Reconcile reads Proxmox state only. It never retries clone/start/stop/delete.
 // A pending replacement (UNKNOWN, or REPLACING left by an interrupted
 // Controller) is advanced only to its persisted target generation in
-// ALLOCATING; provisioning that generation is left to a Replace retry.
+// ALLOCATING, and UNKNOWN/allocate (no clone ever requested) returns to
+// ALLOCATING. Provisioning either is left to a Replace retry; Create never
+// produces UNKNOWN/allocate and still rejects a non-READY existing binding.
 func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (store.SessionRuntimeBinding, error) {
 	binding, err := m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 	if err != nil {

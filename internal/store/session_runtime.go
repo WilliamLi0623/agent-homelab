@@ -240,7 +240,8 @@ func (s *Store) UpdateSessionRuntimeBindingState(ctx context.Context, id, expect
 		return fmt.Errorf("%w: transition %s -> %s is not allowed", ErrSessionRuntimeBindingInvalid, expectedState, nextState)
 	}
 	// Replacement intent is entered and resolved only by the dedicated
-	// Begin/Complete operations so the target generation is never dropped.
+	// Begin/Complete operations so the target generation is never dropped;
+	// the transition table therefore has no generic entry into REPLACING.
 	if nextState == "REPLACING" {
 		return fmt.Errorf("%w: use BeginSessionRuntimeReplacement to enter REPLACING", ErrSessionRuntimeBindingInvalid)
 	}
@@ -512,12 +513,12 @@ func validSessionRuntimeTransition(from, to string) bool {
 		"ALLOCATING": {"CREATING": true, "UNKNOWN": true, "FAILED": true},
 		"CREATING":   {"STARTING": true, "UNKNOWN": true, "FAILED": true},
 		"STARTING":   {"READY": true, "UNKNOWN": true, "FAILED": true},
-		"READY":      {"STOPPING": true, "REPLACING": true, "UNKNOWN": true},
+		"READY":      {"STOPPING": true, "UNKNOWN": true},
 		"STOPPING":   {"STOPPED": true, "UNKNOWN": true},
-		"STOPPED":    {"RESUMING": true, "REPLACING": true, "DELETING": true, "UNKNOWN": true},
+		"STOPPED":    {"RESUMING": true, "DELETING": true, "UNKNOWN": true},
 		"RESUMING":   {"READY": true, "STOPPED": true, "UNKNOWN": true, "FAILED": true},
-		"REPLACING":  {"CREATING": true, "UNKNOWN": true, "FAILED": true},
-		"UNKNOWN":    {"ALLOCATING": true, "CREATING": true, "STARTING": true, "READY": true, "STOPPING": true, "STOPPED": true, "REPLACING": true, "FAILED": true, "DELETING": true, "DELETED": true},
+		"REPLACING":  {"UNKNOWN": true},
+		"UNKNOWN":    {"ALLOCATING": true, "CREATING": true, "STARTING": true, "READY": true, "STOPPING": true, "STOPPED": true, "FAILED": true, "DELETING": true, "DELETED": true},
 		"FAILED":     {"DELETING": true},
 		"DELETING":   {"DELETED": true, "UNKNOWN": true},
 	}
