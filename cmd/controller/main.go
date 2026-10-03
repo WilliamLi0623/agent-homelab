@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/api"
@@ -99,8 +100,17 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 			return nil, nil, fmt.Errorf("configure Session runtime manager: %w", runtimeErr)
 		}
 	}
+	server := api.NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, dispatcher, completer, capacityAdapter, executor, routingStateTokenFromEnvironment(), config.Routes, true, sessionManager)
+	// The operator-only Session runtime routes are opt-in. A configured token
+	// that cannot be honoured is a deployment error, not a silent downgrade.
+	if operatorToken := os.Getenv("CODEX_SESSION_OPERATOR_TOKEN"); operatorToken != "" {
+		if err := server.EnableSessionRuntimeOperator(operatorToken); err != nil {
+			closeStore()
+			return nil, nil, fmt.Errorf("configure Session runtime operator routes: %w", err)
+		}
+	}
 	observationDone = startObservationLoop(runtimeContext, orchestrator.NewObservationLoop(database, completer))
-	return api.NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, dispatcher, completer, capacityAdapter, executor, routingStateTokenFromEnvironment(), config.Routes, true, sessionManager), closeStore, nil
+	return server, closeStore, nil
 }
 
 func newSessionProxmoxRuntime(config environmentConfig) (*sessionruntime.ProxmoxRuntime, error) {
