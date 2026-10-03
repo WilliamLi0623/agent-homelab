@@ -152,8 +152,8 @@ func TestSessionBootstrapMigration13PreservesHistoricalArtifactWithoutHelperEvid
 	}
 	t.Cleanup(func() { _ = migrated.Close() })
 	var version int
-	if err := migrated.db.QueryRowContext(ctx, "SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != 13 {
-		t.Fatalf("latest schema migration = (%d, %v), want 13", version, err)
+	if err := migrated.db.QueryRowContext(ctx, "SELECT version FROM schema_migrations WHERE version = 13").Scan(&version); err != nil || version != 13 {
+		t.Fatalf("schema migration 13 = (%d, %v), want applied", version, err)
 	}
 	for _, row := range []struct {
 		generation string
@@ -406,10 +406,16 @@ func TestSessionBootstrapUsesGenerationCASAndKeepsReplacedEvidence(t *testing.T)
 	if err := s.UpdateSessionRuntimeBindingState(ctx, "binding-1", "ALLOCATING", "UNKNOWN", "", time.Now().UTC()); err != nil {
 		t.Fatalf("mark binding unknown: %v", err)
 	}
-	if err := s.UpdateSessionRuntimeBindingState(ctx, "binding-1", "UNKNOWN", "DELETING", "", time.Now().UTC()); err != nil {
-		t.Fatalf("mark binding deleting: %v", err)
+	if err := s.UpdateSessionRuntimeBindingState(ctx, "binding-1", "UNKNOWN", "STOPPED", "", time.Now().UTC()); err != nil {
+		t.Fatalf("mark binding stopped: %v", err)
 	}
-	if err := s.CompleteSessionRuntimeReplacement(ctx, "binding-1", "bootstrap-generation-2", time.Now().UTC()); err != nil {
+	if err := s.SetSessionWorkspaceVolume(ctx, "session-1", "pool:subvol-4010-disk-1"); err != nil {
+		t.Fatalf("record workspace volume: %v", err)
+	}
+	if err := s.BeginSessionRuntimeReplacement(ctx, SessionRuntimeReplacement{RuntimeBindingID: "binding-1", SessionID: "session-1", EpochID: "epoch-1", VMID: 4010, SourceGeneration: "bootstrap-generation-1", TargetGeneration: "bootstrap-generation-2", WorkspaceVolumeID: "pool:subvol-4010-disk-1", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatalf("record replacement intent: %v", err)
+	}
+	if err := s.CompleteSessionRuntimeReplacement(ctx, "binding-1", "bootstrap-generation-1", "bootstrap-generation-2", time.Now().UTC()); err != nil {
 		t.Fatalf("replace binding generation: %v", err)
 	}
 	if _, _, err := s.BeginSessionBootstrapStage(ctx, "binding-1", "bootstrap-generation-1", SessionBootstrapGuestIdentity); !errors.Is(err, ErrSessionBootstrapConflict) {
