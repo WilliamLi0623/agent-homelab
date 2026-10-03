@@ -34,6 +34,7 @@ Responses always carry the persisted `runtime` view (when one exists) and a sani
 | 409 | `reconciliation_needed` | Observation cannot prove a safe next state. An operator decision is required. |
 | 409 | `conflict`, `vmid_occupied`, `runtime_not_ready` | State or identity conflict. |
 | 400, 401, 404, 413 | | Invalid request, bad token, unknown Session/epoch, body too large. |
+| 503 | `retryable` | A read-only step (pre-reservation probe or reconcile observation) timed out. Nothing changed; it is safe to try again. |
 | 500 | `internal_error` | Unexpected failure. `GET` the runtime before acting again; never assume nothing happened. |
 
 Operations are detached from the HTTP client and bounded at 30 minutes. A dropped connection does not cancel an in-flight Proxmox call. If the 30-minute bound interrupts a call, the outcome is persisted as UNKNOWN and reported as `outcome_unknown`. Re-read state with `GET` instead of resending a mutating request.

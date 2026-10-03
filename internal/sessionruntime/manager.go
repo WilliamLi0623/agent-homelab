@@ -170,7 +170,7 @@ func (m *Manager) createAllocated(ctx context.Context, binding store.SessionRunt
 }
 
 func (m *Manager) createReserved(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
-	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "ALLOCATING", "CREATING", "", m.clock()); err != nil {
+	if err := m.transition(ctx, binding.ID, "ALLOCATING", "CREATING", "", m.clock()); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
 	runtimeRequest := RuntimeRequest{
@@ -180,9 +180,11 @@ func (m *Manager) createReserved(ctx context.Context, binding store.SessionRunti
 		WorkspaceSizeGiB: m.config.WorkspaceSizeGiB,
 		Hostname:         sessionHostname(binding.SessionID, binding.EpochID, binding.Generation),
 	}
-	session, err := m.store.GetSession(ctx, binding.SessionID)
+	sessionCtx, cancelSession := persistenceContext(ctx)
+	session, err := m.store.GetSession(sessionCtx, binding.SessionID)
+	cancelSession()
 	if err != nil {
-		return m.currentBindingWithError(ctx, binding, err)
+		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
 	}
 	runtimeRequest.WorkspaceVolumeID = session.WorkspaceVolumeID
 	workspaceVolumeID, err := m.runtime.Clone(ctx, runtimeRequest)
@@ -199,7 +201,7 @@ func (m *Manager) createReserved(ctx context.Context, binding store.SessionRunti
 	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
 		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
 	}
-	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "CREATING", "STARTING", "", m.clock()); err != nil {
+	if err := m.transition(ctx, binding.ID, "CREATING", "STARTING", "", m.clock()); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
 	if err := m.runtime.Start(ctx, binding.VMID); err != nil {
@@ -220,7 +222,7 @@ func (m *Manager) createReserved(ctx context.Context, binding store.SessionRunti
 	if err := m.verifyReadiness(ctx, binding); err != nil {
 		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "STARTING", err))
 	}
-	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "STARTING", "READY", "", m.clock()); err != nil {
+	if err := m.transition(ctx, binding.ID, "STARTING", "READY", "", m.clock()); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
 	binding.State = "READY"
@@ -292,7 +294,7 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 		SourceGeneration: binding.Generation, TargetGeneration: generation,
 		WorkspaceVolumeID: session.WorkspaceVolumeID, CreatedAt: m.clock(),
 	}
-	if err := m.store.BeginSessionRuntimeReplacement(ctx, intent); err != nil {
+	if err := m.beginReplacement(ctx, intent); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
 	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
@@ -307,7 +309,7 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 	if err := m.verifyReplacementDeleted(ctx, binding, intent); err != nil {
 		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "REPLACING", err))
 	}
-	if err := m.store.CompleteSessionRuntimeReplacement(ctx, binding.ID, intent.SourceGeneration, intent.TargetGeneration, m.clock()); err != nil {
+	if err := m.completeReplacement(ctx, binding.ID, intent.SourceGeneration, intent.TargetGeneration, m.clock()); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
 	binding, err = m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
@@ -365,7 +367,7 @@ func (m *Manager) reconcileReplacement(ctx context.Context, binding store.Sessio
 	if err := m.verifyReplacementDeleted(ctx, binding, intent); err != nil {
 		return binding, err
 	}
-	if err := m.store.CompleteSessionRuntimeReplacement(ctx, binding.ID, intent.SourceGeneration, intent.TargetGeneration, m.clock()); err != nil {
+	if err := m.completeReplacement(ctx, binding.ID, intent.SourceGeneration, intent.TargetGeneration, m.clock()); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
 	return m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
@@ -389,11 +391,35 @@ func (m *Manager) verifyReplacementDeleted(ctx context.Context, binding store.Se
 	return nil
 }
 
-// persistenceContext detaches outcome persistence from the caller's
-// cancellation or deadline: an expired operation context must never prevent
-// recording UNKNOWN/FAILED. It is used only for SQLite, never guest actions.
+// outcomePersistenceTimeout exceeds SQLite's 5s busy_timeout so a contended
+// write is not abandoned before the database itself gives up.
+const outcomePersistenceTimeout = 10 * time.Second
+
+// persistenceContext detaches state persistence from the caller's
+// cancellation or deadline: once a side effect has been requested or
+// observed, an expired operation context must never prevent recording its
+// state. It is used only for SQLite, never for guest actions; every write it
+// carries is still a compare-and-set on the exact expected state.
 func persistenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), bootstrapPersistenceTimeout)
+	return context.WithTimeout(context.WithoutCancel(ctx), outcomePersistenceTimeout)
+}
+
+func (m *Manager) transition(ctx context.Context, id, from, to, runtimeID string, at time.Time) error {
+	ctx, cancel := persistenceContext(ctx)
+	defer cancel()
+	return m.store.UpdateSessionRuntimeBindingState(ctx, id, from, to, runtimeID, at)
+}
+
+func (m *Manager) beginReplacement(ctx context.Context, intent store.SessionRuntimeReplacement) error {
+	ctx, cancel := persistenceContext(ctx)
+	defer cancel()
+	return m.store.BeginSessionRuntimeReplacement(ctx, intent)
+}
+
+func (m *Manager) completeReplacement(ctx context.Context, id, source, target string, at time.Time) error {
+	ctx, cancel := persistenceContext(ctx)
+	defer cancel()
+	return m.store.CompleteSessionRuntimeReplacement(ctx, id, source, target, at)
 }
 
 func (m *Manager) currentBindingWithError(ctx context.Context, fallback store.SessionRuntimeBinding, cause error) (store.SessionRuntimeBinding, error) {
@@ -414,7 +440,7 @@ func (m *Manager) Stop(ctx context.Context, sessionID, epochID string) error {
 	if binding.State != "READY" {
 		return fmt.Errorf("stop session runtime in state %s: %w", binding.State, store.ErrSessionRuntimeBindingConflict)
 	}
-	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "READY", "STOPPING", "", m.clock()); err != nil {
+	if err := m.transition(ctx, binding.ID, "READY", "STOPPING", "", m.clock()); err != nil {
 		return err
 	}
 	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
@@ -430,7 +456,7 @@ func (m *Manager) Stop(ctx context.Context, sessionID, epochID string) error {
 	if state != RuntimeStopped {
 		return m.markUnknown(ctx, binding, "STOPPING", ErrRuntimeNotReady)
 	}
-	return m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "STOPPING", "STOPPED", "", m.clock())
+	return m.transition(ctx, binding.ID, "STOPPING", "STOPPED", "", m.clock())
 }
 
 func (m *Manager) Resume(ctx context.Context, sessionID, epochID string) error {
@@ -441,7 +467,7 @@ func (m *Manager) Resume(ctx context.Context, sessionID, epochID string) error {
 	if binding.State != "STOPPED" {
 		return fmt.Errorf("resume session runtime in state %s: %w", binding.State, store.ErrSessionRuntimeBindingConflict)
 	}
-	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "STOPPED", "RESUMING", "", m.clock()); err != nil {
+	if err := m.transition(ctx, binding.ID, "STOPPED", "RESUMING", "", m.clock()); err != nil {
 		return err
 	}
 	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
@@ -466,7 +492,7 @@ func (m *Manager) Resume(ctx context.Context, sessionID, epochID string) error {
 	if err := m.verifyReadiness(ctx, binding); err != nil {
 		return m.markUnknown(ctx, binding, "RESUMING", err)
 	}
-	return m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "RESUMING", "READY", "", m.clock())
+	return m.transition(ctx, binding.ID, "RESUMING", "READY", "", m.clock())
 }
 
 func (m *Manager) Delete(ctx context.Context, sessionID, epochID string) error {
@@ -484,7 +510,7 @@ func (m *Manager) Delete(ctx context.Context, sessionID, epochID string) error {
 	if session.WorkspaceVolumeID == "" {
 		return errors.New("refusing to delete Session runtime without a recorded persistent workspace volume")
 	}
-	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, binding.State, "DELETING", "", m.clock()); err != nil {
+	if err := m.transition(ctx, binding.ID, binding.State, "DELETING", "", m.clock()); err != nil {
 		return err
 	}
 	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
@@ -510,7 +536,7 @@ func (m *Manager) Delete(ctx context.Context, sessionID, epochID string) error {
 		}
 		return m.markUnknown(ctx, binding, "DELETING", err)
 	}
-	return m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "DELETING", "DELETED", "", m.clock())
+	return m.transition(ctx, binding.ID, "DELETING", "DELETED", "", m.clock())
 }
 
 // Reconcile reads Proxmox state only. It never retries clone/start/stop/delete.
@@ -530,7 +556,7 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 	if binding.State == "UNKNOWN" && binding.PendingOperation == "allocate" {
 		// Only read-only preflight can fail in ALLOCATING; no clone was ever
 		// requested, so the reserved generation may safely await provisioning.
-		if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "UNKNOWN", "ALLOCATING", "", m.clock()); err != nil {
+		if err := m.transition(ctx, binding.ID, "UNKNOWN", "ALLOCATING", "", m.clock()); err != nil {
 			return m.currentBindingWithError(ctx, binding, err)
 		}
 		return m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
@@ -615,7 +641,7 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 			return binding, fmt.Errorf("verify Session runtime readiness before reconciliation: %w", err)
 		}
 	}
-	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, "UNKNOWN", next, "", m.clock()); err != nil {
+	if err := m.transition(ctx, binding.ID, "UNKNOWN", next, "", m.clock()); err != nil {
 		return binding, err
 	}
 	binding.State = next
@@ -654,7 +680,7 @@ func (m *Manager) verifyReadiness(ctx context.Context, binding store.SessionRunt
 func (m *Manager) markUnknown(ctx context.Context, binding store.SessionRuntimeBinding, from string, cause error) error {
 	ctx, cancel := persistenceContext(ctx)
 	defer cancel()
-	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, from, "UNKNOWN", "", m.clock()); err != nil {
+	if err := m.transition(ctx, binding.ID, from, "UNKNOWN", "", m.clock()); err != nil {
 		return fmt.Errorf("operation failed (%v); persist UNKNOWN outcome: %w", cause, err)
 	}
 	return fmt.Errorf("%w: %v", ErrOutcomeUnknown, cause)
@@ -671,7 +697,7 @@ func (m *Manager) bootstrapUnknown(ctx context.Context, binding store.SessionRun
 func (m *Manager) markFailed(ctx context.Context, binding store.SessionRuntimeBinding, from string, cause error) error {
 	ctx, cancel := persistenceContext(ctx)
 	defer cancel()
-	if err := m.store.UpdateSessionRuntimeBindingState(ctx, binding.ID, from, "FAILED", "", m.clock()); err != nil {
+	if err := m.transition(ctx, binding.ID, from, "FAILED", "", m.clock()); err != nil {
 		return fmt.Errorf("operation failed (%v); persist FAILED state: %w", cause, err)
 	}
 	return cause

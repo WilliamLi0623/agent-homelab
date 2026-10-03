@@ -30,8 +30,10 @@ type operatorFakeRuntime struct {
 	cloneErr  error
 	// blockClone makes Clone wait for its context to end, standing in for a
 	// Proxmox task still running when the operator deadline fires.
-	blockClone bool
-	calls      []string
+	blockClone     bool
+	blockObserve   bool
+	blockAvailable bool
+	calls          []string
 }
 
 func (r *operatorFakeRuntime) record(ctx context.Context, call string) error {
@@ -54,7 +56,14 @@ func (r *operatorFakeRuntime) count(call string) int {
 }
 
 func (r *operatorFakeRuntime) TargetAvailable(ctx context.Context, _ int) (bool, error) {
-	return true, r.record(ctx, "available")
+	if err := r.record(ctx, "available"); err != nil {
+		return false, err
+	}
+	if r.blockAvailable {
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+	return true, nil
 }
 func (r *operatorFakeRuntime) Clone(ctx context.Context, request sessionruntime.RuntimeRequest) (string, error) {
 	if err := r.record(ctx, "clone"); err != nil {
@@ -99,7 +108,14 @@ func (r *operatorFakeRuntime) Stop(ctx context.Context, _ int) error {
 	return nil
 }
 func (r *operatorFakeRuntime) Observe(ctx context.Context, _ int) (sessionruntime.RuntimeState, error) {
-	return r.state, r.record(ctx, "observe")
+	if err := r.record(ctx, "observe"); err != nil {
+		return sessionruntime.RuntimeUnknown, err
+	}
+	if r.blockObserve {
+		<-ctx.Done()
+		return sessionruntime.RuntimeUnknown, ctx.Err()
+	}
+	return r.state, nil
 }
 func (r *operatorFakeRuntime) VerifyIdentity(ctx context.Context, _ store.SessionRuntimeBinding) error {
 	return r.record(ctx, "verify")
@@ -143,7 +159,7 @@ func operatorRequest(t *testing.T, server *Server, ctx context.Context, method, 
 	} else {
 		encoded, err := json.Marshal(body)
 		if err != nil {
-			t.Fatal(err)
+			t.Error(err)
 		}
 		reader = bytes.NewReader(encoded)
 	}
@@ -154,7 +170,7 @@ func operatorRequest(t *testing.T, server *Server, ctx context.Context, method, 
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, request)
 	if strings.Contains(recorder.Body.String(), testSessionOperatorToken) || strings.Contains(recorder.Body.String(), testRoutingToken) {
-		t.Fatalf("response disclosed an operator token: %s", recorder.Body.String())
+		t.Errorf("response disclosed an operator token: %s", recorder.Body.String())
 	}
 	var decoded map[string]any
 	_ = json.Unmarshal(recorder.Body.Bytes(), &decoded)
@@ -404,5 +420,47 @@ func TestEnableSessionRuntimeOperatorTwiceIsRejected(t *testing.T) {
 	server, _ := newSessionOperatorServer(t, &operatorFakeRuntime{})
 	if err := server.EnableSessionRuntimeOperator(testSessionOperatorToken); err == nil {
 		t.Fatal("second EnableSessionRuntimeOperator() succeeded, want rejection")
+	}
+}
+
+func TestSessionRuntimeOperatorReadOnlyTimeoutsAreRetryableNotUnknown(t *testing.T) {
+	t.Run("create preflight before reservation", func(t *testing.T) {
+		runtime := &operatorFakeRuntime{blockAvailable: true}
+		server, database := newSessionOperatorServer(t, runtime)
+		server.sessionOperatorTimeout = 50 * time.Millisecond
+		recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+		if recorder.Code != http.StatusServiceUnavailable || body["error"] != "retryable" || body["runtime"] != nil {
+			t.Fatalf("preflight timeout = %d %v, want 503 retryable with no runtime", recorder.Code, body)
+		}
+		if _, err := database.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a"); !errors.Is(err, store.ErrSessionRuntimeBindingNotFound) {
+			t.Fatalf("preflight timeout reserved a binding: %v", err)
+		}
+	})
+	t.Run("reconcile observation", func(t *testing.T) {
+		runtime := &operatorFakeRuntime{cloneErr: errors.New("lost acknowledgement")}
+		server, database := newSessionOperatorServer(t, runtime)
+		if recorder, _ := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody()); recorder.Code != http.StatusAccepted {
+			t.Fatalf("setup ambiguous create = %d, want 202", recorder.Code)
+		}
+		runtime.blockObserve = true
+		server.sessionOperatorTimeout = 50 * time.Millisecond
+		recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes/session-a/epoch-a/reconcile", testSessionOperatorToken, nil)
+		if recorder.Code != http.StatusServiceUnavailable || body["error"] != "retryable" {
+			t.Fatalf("reconcile observation timeout = %d %v, want 503 retryable", recorder.Code, body)
+		}
+		if binding, err := database.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a"); err != nil || binding.State != "UNKNOWN" || binding.PendingOperation != "create" {
+			t.Fatalf("binding after reconcile timeout = %+v, %v; want unchanged UNKNOWN create", binding, err)
+		}
+	})
+}
+
+func TestOperatorCreateRaceOnlyWrapsConstraintViolations(t *testing.T) {
+	if !isConstraintViolation(errors.New("insert session: constraint failed: UNIQUE constraint failed: sessions.id (1555)")) {
+		t.Fatal("unique-constraint error not recognised as a lost race")
+	}
+	for _, err := range []error{errors.New("database is locked (5) (SQLITE_BUSY)"), context.DeadlineExceeded, store.ErrSessionInvalid} {
+		if isConstraintViolation(err) {
+			t.Fatalf("%v treated as a lost race", err)
+		}
 	}
 }

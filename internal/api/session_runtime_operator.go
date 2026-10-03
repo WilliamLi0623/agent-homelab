@@ -160,13 +160,28 @@ func (s *Server) ensureOperatorSessionEpoch(ctx context.Context, input sessionRu
 type operatorCreateRace struct{ err error }
 
 func (r operatorCreateRace) Error() string { return r.err.Error() }
+func (r operatorCreateRace) Unwrap() error { return r.err }
+
+// isConstraintViolation recognises the SQLite primary-key/unique failure of an
+// insert that lost to a concurrent identical request. Any other insert error
+// (busy, I/O, deadline) is a genuine failure, not a race.
+func isConstraintViolation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "constraint failed")
+}
+
+func asCreateRace(err error) error {
+	if isConstraintViolation(err) {
+		return operatorCreateRace{err: err}
+	}
+	return err
+}
 
 func (s *Server) ensureOperatorSessionEpochOnce(ctx context.Context, input sessionRuntimeCreateRequest) error {
 	now := time.Now().UTC()
 	session, err := s.store.GetSession(ctx, input.SessionID)
 	if errors.Is(err, store.ErrSessionNotFound) {
 		if err := s.store.CreateSession(ctx, store.Session{ID: input.SessionID, Title: input.Title, State: "PROVISIONING", PreferredBackend: input.Backend, CreatedAt: now, UpdatedAt: now}); err != nil {
-			return operatorCreateRace{err: err}
+			return asCreateRace(err)
 		}
 	} else if err != nil {
 		return err
@@ -189,7 +204,7 @@ func (s *Server) ensureOperatorSessionEpochOnce(ctx context.Context, input sessi
 		return fmt.Errorf("additional epochs require the handoff state machine: %w", store.ErrSessionRuntimeBindingConflict)
 	}
 	if err := s.store.CreateSessionEpoch(ctx, store.SessionEpoch{ID: input.EpochID, SessionID: input.SessionID, Sequence: 1, Backend: input.Backend, IdentityID: input.IdentityID, State: "STARTING", StartedAt: now}); err != nil {
-		return operatorCreateRace{err: err}
+		return asCreateRace(err)
 	}
 	return nil
 }
@@ -244,6 +259,11 @@ func (s *Server) writeSessionRuntimeResult(ctx context.Context, writer http.Resp
 	status, code := http.StatusOK, ""
 	if opErr != nil {
 		status, code = classifySessionRuntimeError(opErr)
+		if code == "outcome_unknown" && !errors.Is(opErr, sessionruntime.ErrOutcomeUnknown) && !s.sideEffectMayBePending(ctx, sessionID, epochID, operation) {
+			// A timed-out read-only step (pre-reservation probe or reconcile
+			// observation) changed nothing; it is safe to try again.
+			status, code = http.StatusServiceUnavailable, "retryable"
+		}
 		log.Printf("Session runtime operator %s session=%q epoch=%q failed (%s): %v", operation, sessionID, epochID, code, opErr)
 	}
 	response := map[string]any{}
@@ -270,6 +290,25 @@ func (s *Server) writeSessionRuntimeResult(ctx context.Context, writer http.Resp
 		response["error"] = code
 	}
 	writeJSON(writer, status, response)
+}
+
+// sideEffectMayBePending reports whether a context error could have
+// interrupted an infrastructure side effect: only a mutating operation whose
+// binding exists and is UNKNOWN or still in a transient state qualifies.
+func (s *Server) sideEffectMayBePending(ctx context.Context, sessionID, epochID, operation string) bool {
+	if operation == "reconcile" || operation == "read" {
+		return false
+	}
+	binding, err := s.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
+	if err != nil {
+		return !errors.Is(err, store.ErrSessionRuntimeBindingNotFound)
+	}
+	switch binding.State {
+	case "READY", "STOPPED", "DELETED", "FAILED":
+		return false
+	default:
+		return true
+	}
 }
 
 func classifySessionRuntimeError(err error) (int, string) {

@@ -31,6 +31,8 @@ type fakeRuntime struct {
 	workspaceErr      error
 	onDetach          func()
 	onWorkspaceExists func()
+	onReady           func()
+	onStopCall        func()
 	verifyErr         error
 	readyErr          error
 	readyCalls        int
@@ -100,6 +102,9 @@ func (r *fakeRuntime) Start(context.Context, int) error {
 }
 func (r *fakeRuntime) Stop(context.Context, int) error {
 	r.stopCalls++
+	if r.onStopCall != nil {
+		r.onStopCall()
+	}
 	if r.stopErr == nil {
 		r.state = RuntimeStopped
 	}
@@ -118,6 +123,9 @@ func (r *fakeRuntime) VerifyIdentity(context.Context, store.SessionRuntimeBindin
 }
 func (r *fakeRuntime) CheckReady(context.Context, store.SessionRuntimeBinding) error {
 	r.readyCalls++
+	if r.onReady != nil {
+		r.onReady()
+	}
 	return r.readyErr
 }
 func (r *fakeRuntime) Delete(context.Context, int) error {
@@ -1036,4 +1044,35 @@ func TestReconcileUnknownCreateAfterCloneRequestStillRefusesCloneRetry(t *testin
 	if err != nil || binding.State != "UNKNOWN" || binding.PendingOperation != "create" || runtime.cloneCalls != 1 {
 		t.Fatalf("binding = %+v, %v clones=%d; want UNKNOWN create retained and one clone", binding, err, runtime.cloneCalls)
 	}
+}
+
+// An operation deadline that expires after a side effect has been observed to
+// succeed must not leave the binding in a transient, unreconcilable state.
+func TestDeadlineAfterObservedSideEffectStillPersistsTransition(t *testing.T) {
+	t.Run("create readiness", func(t *testing.T) {
+		runtime := &fakeRuntime{available: true}
+		db, manager := setupManager(t, runtime)
+		ctx, cancel := context.WithCancel(context.Background())
+		runtime.onReady = cancel
+		binding, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
+		if err != nil || binding.State != "READY" {
+			t.Fatalf("Create() = %+v, %v; want READY after verified readiness", binding, err)
+		}
+		if stored, err := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a"); err != nil || stored.State != "READY" {
+			t.Fatalf("stored = %+v, %v; want persisted READY", stored, err)
+		}
+	})
+	t.Run("stop", func(t *testing.T) {
+		runtime := &fakeRuntime{available: true}
+		db, manager := setupManager(t, runtime)
+		createReadyRuntime(t, manager)
+		ctx, cancel := context.WithCancel(context.Background())
+		runtime.onStopCall = cancel
+		if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
+			t.Fatalf("Stop() error = %v, want persisted STOPPED after observed stop", err)
+		}
+		if stored, err := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a"); err != nil || stored.State != "STOPPED" {
+			t.Fatalf("stored = %+v, %v; want persisted STOPPED, not STOPPING", stored, err)
+		}
+	})
 }
