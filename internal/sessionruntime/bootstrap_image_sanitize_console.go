@@ -1,7 +1,6 @@
 package sessionruntime
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -224,11 +223,8 @@ func (parser *bootstrapImageSanitationOutputParser) consume(chunk []byte) (boots
 			parser.line = append(parser.line, b)
 			continue
 		}
-		line := parser.line
+		line := normalizeConsoleLine(parser.line)
 		parser.line = nil
-		if bytes.HasSuffix(line, []byte{'\r'}) {
-			line = line[:len(line)-1]
-		}
 		if !utf8.Valid(line) {
 			return bootstrapImageSanitationOutput{}, false, errors.New("terminal output is not UTF-8")
 		}

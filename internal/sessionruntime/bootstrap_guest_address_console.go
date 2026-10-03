@@ -1,7 +1,6 @@
 package sessionruntime
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -193,11 +192,8 @@ func (parser *bootstrapGuestAddressOutputParser) consume(chunk []byte) (netip.Ad
 			}
 			continue
 		}
-		line := parser.line
+		line := normalizeConsoleLine(parser.line)
 		parser.line = nil
-		if bytes.HasSuffix(line, []byte{'\r'}) {
-			line = line[:len(line)-1]
-		}
 		if !utf8.Valid(line) {
 			return netip.Addr{}, false, ErrBootstrapGuestAddress
 		}

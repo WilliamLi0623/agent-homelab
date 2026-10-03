@@ -1,7 +1,6 @@
 package sessionruntime
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -215,11 +214,8 @@ func (parser *bootstrapGuestIdentityConsoleOutputParser) consume(chunk []byte) (
 			parser.line = append(parser.line, value)
 			continue
 		}
-		line := parser.line
+		line := normalizeConsoleLine(parser.line)
 		parser.line = nil
-		if bytes.HasSuffix(line, []byte{'\r'}) {
-			line = line[:len(line)-1]
-		}
 		if !utf8.Valid(line) {
 			return bootstrapGuestIdentityConsoleObservation{}, false, errors.New("terminal output is not UTF-8")
 		}
@@ -242,7 +238,8 @@ func (parser *bootstrapGuestIdentityConsoleOutputParser) consumeLine(line string
 			break
 		}
 	}
-	expectedMarker := map[int]int{0: 0, 2: 1, 4: 2, 6: 3, 8: 4, 9: 5}
+	// The installer prints each marker before its value:
+	// BEGIN, UID, <uid>, OS, <os>, HOST, <host>, KEY, <host key>, END.
 	if parser.state == 0 {
 		if markerIndex == 0 {
 			parser.state = 1
@@ -251,56 +248,46 @@ func (parser *bootstrapGuestIdentityConsoleOutputParser) consumeLine(line string
 		}
 		return false, nil
 	}
+	expectedMarker := map[int]int{1: 1, 3: 2, 5: 3, 7: 4, 9: 5}
 	if index, markerState := expectedMarker[parser.state]; markerState {
 		if markerIndex != index {
 			return false, errors.New("identity marker missing or out of order")
 		}
-		switch parser.state {
-		case 2:
-			parser.state = 3
-		case 4:
-			parser.state = 5
-		case 6:
-			parser.state = 7
-		case 8:
-			parser.state = 9
-		case 9:
+		if parser.state == 9 {
 			parser.state = 10
 			return true, nil
 		}
+		parser.state++
 		return false, nil
 	}
 	if markerIndex >= 0 {
 		return false, errors.New("duplicate identity marker")
 	}
 	switch parser.state {
-	case 1:
+	case 2:
 		if line != "0" {
 			return false, ErrConsoleIdentityMismatch
 		}
 		parser.result.UID = 0
-		parser.state = 2
-	case 3:
+	case 4:
 		if line != "Linux" {
 			return false, ErrConsoleIdentityMismatch
 		}
 		parser.result.OS = line
-		parser.state = 4
-	case 5:
+	case 6:
 		if line != parser.expectedHost || !validConsoleValue(line) {
 			return false, ErrConsoleIdentityMismatch
 		}
 		parser.result.Hostname = line
-		parser.state = 6
-	case 7:
+	case 8:
 		publicKey, ok := normalizeBootstrapHostPublicKey(line)
 		if !ok || publicKey == parser.clientPublicKey {
 			return false, errors.New("guest host public key is invalid")
 		}
 		parser.result.PublicKey = publicKey
-		parser.state = 8
 	default:
 		return false, errors.New("unexpected guest identity output")
 	}
+	parser.state++
 	return false, nil
 }

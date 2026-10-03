@@ -268,11 +268,8 @@ func (parser *bootstrapGuestIdentityObserveOutputParser) consume(chunk []byte) (
 			parser.line = append(parser.line, value)
 			continue
 		}
-		line := parser.line
+		line := normalizeConsoleLine(parser.line)
 		parser.line = nil
-		if bytes.HasSuffix(line, []byte{'\r'}) {
-			line = line[:len(line)-1]
-		}
 		if !utf8.Valid(line) {
 			return bootstrapGuestIdentityObserveObservation{}, false, errors.New("terminal output is not UTF-8")
 		}

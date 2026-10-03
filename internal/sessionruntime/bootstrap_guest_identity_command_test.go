@@ -107,16 +107,25 @@ func TestBootstrapGuestIdentityCommandInstallsSafelyInLinuxFixture(t *testing.T)
 	writeGuestIdentityShim(t, shimDir, "hostname", "printf '%s\\n' '"+sessionHostname(binding.SessionID, binding.EpochID, binding.Generation)+"'\n")
 	writeGuestIdentityShim(t, shimDir, "findmnt", "printf '/\\n'\n")
 	writeGuestIdentityShim(t, shimDir, "stat", "if [ \"$1\" = -c ] && [ \"$2\" = %u ]; then printf '0\\n'; elif [ \"$1\" = -c ] && [ \"$2\" = '%u %h' ]; then links=$(/usr/bin/stat -c %h -- \"$4\") || exit 1; printf '0 %s\\n' \"$links\"; else exec /usr/bin/stat \"$@\"; fi\n")
-	writeGuestIdentityShim(t, shimDir, "ssh-keygen", "#!/bin/sh\nif [ \"$1\" = -y ]; then printf '%s\\n' '"+key+"'; exit 0; fi\n[ \"$1\" = -q ] || exit 71\nshift 5\n[ \"$1\" = -f ] || exit 72\nkey=$2\n[ ! -e \"$key\" ] && [ ! -e \"$key.pub\" ] || exit 73\nprintf 'fixture-private\\n' > \"$key\"\nprintf '%s\\n' '"+key+"' > \"$key.pub\"\n")
+	hostKey := publicMaterialFixture(t)
+	writeGuestIdentityShim(t, shimDir, "ssh-keygen", "#!/bin/sh\nif [ \"$1\" = -y ]; then printf '%s\\n' '"+hostKey+"'; exit 0; fi\n[ \"$1\" = -q ] || exit 71\nshift 5\n[ \"$1\" = -f ] || exit 72\nkey=$2\n[ ! -e \"$key\" ] && [ ! -e \"$key.pub\" ] || exit 73\nprintf 'fixture-private\\n' > \"$key\"\nprintf '%s\\n' '"+hostKey+"' > \"$key.pub\"\n")
 	writeGuestIdentityShim(t, shimDir, "sshd", "case \"$*\" in *-t*) exit 0;; *-T*) printf 'passwordauthentication no\\nkbdinteractiveauthentication no\\npubkeyauthentication yes\\nhostkey "+paths[bootstrapGuestIdentityHostKeyPath]+"\\n';; *) exit 74;; esac\n")
 	writeGuestIdentityShim(t, shimDir, "systemctl", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GUEST_FIXTURE_SYSTEMCTL_LOG\"\n")
 	log := filepath.Join(root, "systemctl.log")
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = []string{"PATH=" + shimDir + ":/usr/bin:/bin", "LANG=C", "GUEST_FIXTURE_SYSTEMCTL_LOG=" + log}
-	if output, err := cmd.CombinedOutput(); err != nil {
+	output, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("fixture installer failed: %v; output=%q", err, output)
 	} else if !strings.Contains(string(output), markers[5]) {
 		t.Fatalf("successful fixture install omitted completion marker %q", markers[5])
+	}
+	// The production parser must accept the real script output, here with
+	// the stacked-PTY "\r\r\n" line endings observed live.
+	parser := bootstrapGuestIdentityConsoleOutputParser{markers: markers, expectedHost: sessionHostname(binding.SessionID, binding.EpochID, binding.Generation), clientPublicKey: key}
+	observed, complete, parseErr := parser.consume([]byte(strings.ReplaceAll(string(output), "\n", "\r\r\n")))
+	if parseErr != nil || !complete || observed.UID != 0 || observed.OS != "Linux" || observed.PublicKey == "" {
+		t.Fatalf("parser on real installer output = %+v complete=%t err=%v; output=%q", observed, complete, parseErr, output)
 	}
 	if got, err := os.ReadFile(paths[bootstrapGuestIdentityAuthorizedKeysPath]); err != nil || string(got) != "existing-key-line\n"+key+"\n" {
 		t.Fatalf("authorized_keys = %q, err=%v", got, err)
