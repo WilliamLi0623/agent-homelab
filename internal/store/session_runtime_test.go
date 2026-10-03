@@ -91,6 +91,84 @@ func TestAllocateSessionRuntimeBindingAtomicallyReservesFirstFreeVMID(t *testing
 	}
 }
 
+func TestReserveSessionRuntimeBindingAtExactVMIDAndReportReservationConflict(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.Now().UTC()
+	for _, id := range []string{"session-1", "session-2"} {
+		if err := store.CreateSession(ctx, Session{ID: id, Title: id, State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatalf("CreateSession(%s): %v", id, err)
+		}
+		epochID := "epoch-" + id
+		if err := store.CreateSessionEpoch(ctx, SessionEpoch{ID: epochID, SessionID: id, Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
+			t.Fatalf("CreateSessionEpoch(%s): %v", epochID, err)
+		}
+	}
+	first, err := store.ReserveSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-1", SessionID: "session-1", EpochID: "epoch-session-1", VMID: 4010, Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
+	if err != nil || first.VMID != 4010 {
+		t.Fatalf("ReserveSessionRuntimeBinding(first) = %+v, %v; want exact VMID 4010", first, err)
+	}
+	_, err = store.ReserveSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-2", SessionID: "session-2", EpochID: "epoch-session-2", VMID: 4010, Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
+	if !errors.Is(err, ErrSessionRuntimeVMIDReserved) {
+		t.Fatalf("ReserveSessionRuntimeBinding(duplicate VMID) error = %v, want ErrSessionRuntimeVMIDReserved", err)
+	}
+	if _, err := store.GetSessionRuntimeBinding(ctx, "session-2", "epoch-session-2"); !errors.Is(err, ErrSessionRuntimeBindingNotFound) {
+		t.Fatalf("losing reservation left a binding: error = %v", err)
+	}
+}
+
+func TestConcurrentExactSessionRuntimeReservationsNeverShareVMID(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.Now().UTC()
+	for _, id := range []string{"session-1", "session-2"} {
+		if err := store.CreateSession(ctx, Session{ID: id, Title: id, State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatalf("CreateSession(%s): %v", id, err)
+		}
+		epochID := "epoch-" + id
+		if err := store.CreateSessionEpoch(ctx, SessionEpoch{ID: epochID, SessionID: id, Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
+			t.Fatalf("CreateSessionEpoch(%s): %v", epochID, err)
+		}
+	}
+	start := make(chan struct{})
+	type result struct {
+		binding SessionRuntimeBinding
+		err     error
+	}
+	results := make(chan result, 2)
+	for index, id := range []string{"session-1", "session-2"} {
+		go func(index int, id string) {
+			<-start
+			binding, err := store.ReserveSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: fmt.Sprintf("binding-%d", index), SessionID: id, EpochID: "epoch-" + id, VMID: 4011, Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
+			results <- result{binding: binding, err: err}
+		}(index, id)
+	}
+	close(start)
+	reserved, conflicts := 0, 0
+	for range 2 {
+		got := <-results
+		switch {
+		case got.err == nil && got.binding.VMID == 4011:
+			reserved++
+		case errors.Is(got.err, ErrSessionRuntimeVMIDReserved):
+			conflicts++
+		default:
+			t.Errorf("ReserveSessionRuntimeBinding() = %+v, %v; want one success and one known VMID conflict", got.binding, got.err)
+		}
+	}
+	if reserved != 1 || conflicts != 1 {
+		t.Fatalf("successful reservations=%d known conflicts=%d, want 1 each", reserved, conflicts)
+	}
+}
+
 func TestConcurrentSessionRuntimeAllocationsNeverShareVMID(t *testing.T) {
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), "sessions.sqlite"))

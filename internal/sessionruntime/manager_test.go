@@ -14,6 +14,8 @@ import (
 type fakeRuntime struct {
 	available         bool
 	availableErr      error
+	availableVMIDs    map[int]bool
+	availableCalls    []int
 	state             RuntimeState
 	cloneErr          error
 	startErr          error
@@ -31,8 +33,15 @@ type fakeRuntime struct {
 	lastClone         RuntimeRequest
 }
 
-func (r *fakeRuntime) TargetAvailable(context.Context, int) (bool, error) {
-	return r.available, r.availableErr
+func (r *fakeRuntime) TargetAvailable(_ context.Context, vmid int) (bool, error) {
+	r.availableCalls = append(r.availableCalls, vmid)
+	if r.availableErr != nil {
+		return false, r.availableErr
+	}
+	if r.availableVMIDs != nil {
+		return r.availableVMIDs[vmid], nil
+	}
+	return r.available, nil
 }
 func (r *fakeRuntime) Clone(_ context.Context, request RuntimeRequest) (string, error) {
 	r.cloneCalls++
@@ -163,6 +172,46 @@ func TestCreateStopResumeDeleteSessionRuntimeLifecycle(t *testing.T) {
 	}
 }
 
+func TestCreateSkipsGloballyOccupiedSessionVMIDsWithoutPersistingBindings(t *testing.T) {
+	runtime := &fakeRuntime{availableVMIDs: map[int]bool{4002: true}}
+	db, manager := setupManager(t, runtime)
+
+	binding, err := manager.Create(context.Background(), CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if binding.VMID != 4002 || binding.State != "READY" {
+		t.Fatalf("Create() binding = %+v, want READY on first globally available Session VMID 4002", binding)
+	}
+	if got := fmt.Sprint(runtime.availableCalls); got != "[4000 4001 4002]" {
+		t.Fatalf("TargetAvailable() candidates = %s, want [4000 4001 4002]", got)
+	}
+	if runtime.cloneCalls != 1 || runtime.lastClone.VMID != 4002 {
+		t.Fatalf("Clone() calls=%d VMID=%d, want exactly one clone for 4002", runtime.cloneCalls, runtime.lastClone.VMID)
+	}
+	for _, vmid := range []int{4000, 4001} {
+		if _, err := db.GetSessionRuntimeBindingByVMID(context.Background(), vmid); !errors.Is(err, store.ErrSessionRuntimeBindingNotFound) {
+			t.Fatalf("skipped VMID %d has binding error=%v, want no persisted reservation", vmid, err)
+		}
+	}
+}
+
+func TestCreateStopsOnUnknownVMIDAvailabilityWithoutTryingAnotherCandidate(t *testing.T) {
+	runtime := &fakeRuntime{availableErr: errors.New("Proxmox preflight unavailable")}
+	db, manager := setupManager(t, runtime)
+
+	binding, err := manager.Create(context.Background(), CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
+	if !errors.Is(err, ErrOutcomeUnknown) || binding.State != "UNKNOWN" || binding.VMID != 4000 {
+		t.Fatalf("Create() binding=%+v error=%v, want VMID 4000 UNKNOWN on uncertain preflight", binding, err)
+	}
+	if got := fmt.Sprint(runtime.availableCalls); got != "[4000]" || runtime.cloneCalls != 0 {
+		t.Fatalf("preflight calls=%s clone calls=%d, want only 4000 and no clone", got, runtime.cloneCalls)
+	}
+	if _, err := db.GetSessionRuntimeBindingByVMID(context.Background(), 4001); !errors.Is(err, store.ErrSessionRuntimeBindingNotFound) {
+		t.Fatalf("alternative VMID 4001 reservation error=%v, want no blind alternative", err)
+	}
+}
+
 // Removing the runtime-readiness check must never promote a merely running
 // container to READY. Persist uncertainty without replaying its start request.
 func TestCreateRunningSessionWaitsForRuntimeReadiness(t *testing.T) {
@@ -279,19 +328,18 @@ func TestUnknownCreateWithMatchingStoppedLXCReconcilesWithoutCloningAgain(t *tes
 	}
 }
 
-func TestOccupiedSessionVMIDFailsBeforeClone(t *testing.T) {
+func TestExhaustedOccupiedSessionVMIDRangeDoesNotPersistBinding(t *testing.T) {
 	runtime := &fakeRuntime{available: false, state: RuntimeRunning}
 	db, manager := setupManager(t, runtime)
 	_, err := manager.Create(context.Background(), CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
-	if !errors.Is(err, ErrVMIDOccupied) {
-		t.Fatalf("Create() error = %v, want VMID collision", err)
+	if !errors.Is(err, store.ErrSessionRuntimeBindingConflict) {
+		t.Fatalf("Create() error = %v, want exhausted Session VMID range", err)
 	}
 	if runtime.cloneCalls != 0 {
-		t.Fatalf("Clone() calls = %d, want none for occupied VMID", runtime.cloneCalls)
+		t.Fatalf("Clone() calls = %d, want none when all VMIDs are occupied", runtime.cloneCalls)
 	}
-	binding, getErr := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
-	if getErr != nil || binding.State != "FAILED" {
-		t.Fatalf("persisted occupied binding=%+v error=%v", binding, getErr)
+	if _, getErr := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a"); !errors.Is(getErr, store.ErrSessionRuntimeBindingNotFound) {
+		t.Fatalf("exhausted search left a binding, lookup error = %v", getErr)
 	}
 }
 

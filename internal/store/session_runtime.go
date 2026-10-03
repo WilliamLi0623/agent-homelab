@@ -18,6 +18,7 @@ var (
 	ErrSessionRuntimeBindingNotFound = errors.New("session runtime binding not found")
 	ErrSessionRuntimeBindingConflict = errors.New("session runtime binding state conflict")
 	ErrSessionRuntimeBindingInvalid  = errors.New("session runtime binding is invalid")
+	ErrSessionRuntimeVMIDReserved    = errors.New("session runtime VMID is already reserved")
 )
 
 type SessionRuntimeBinding struct {
@@ -66,6 +67,48 @@ func (s *Store) CreateSessionRuntimeBinding(ctx context.Context, binding Session
 		return fmt.Errorf("commit session runtime binding: %w", err)
 	}
 	return nil
+}
+
+// ReserveSessionRuntimeBinding reserves one exact, preflighted VMID atomically.
+// ErrSessionRuntimeVMIDReserved is returned only when another non-deleted
+// binding already owns that VMID; callers may then probe the next candidate.
+func (s *Store) ReserveSessionRuntimeBinding(ctx context.Context, binding SessionRuntimeBinding) (SessionRuntimeBinding, error) {
+	if strings.TrimSpace(binding.ID) != binding.ID || binding.ID == "" || strings.TrimSpace(binding.SessionID) != binding.SessionID || binding.SessionID == "" || strings.TrimSpace(binding.EpochID) != binding.EpochID || binding.EpochID == "" || binding.VMID < SessionVMIDMin || binding.VMID > SessionVMIDMax || strings.TrimSpace(binding.Generation) != binding.Generation || binding.Generation == "" || binding.State != "ALLOCATING" || binding.CreatedAt.IsZero() || binding.UpdatedAt.IsZero() {
+		return SessionRuntimeBinding{}, fmt.Errorf("%w: id, session, epoch, in-range vmid, generation, ALLOCATING state, and timestamps are required", ErrSessionRuntimeBindingInvalid)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return SessionRuntimeBinding{}, fmt.Errorf("begin exact Session runtime reservation: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, `INSERT INTO session_runtime_bindings (id, session_id, epoch_id, runtime_id, vmid, generation, state, created_at, updated_at, pending_operation)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'create')
+		ON CONFLICT(vmid) WHERE vmid IS NOT NULL AND state != 'DELETED' DO NOTHING`, binding.ID, binding.SessionID, binding.EpochID, nullableString(binding.RuntimeID), binding.VMID, binding.Generation, binding.State, formatSessionTime(binding.CreatedAt), formatSessionTime(binding.UpdatedAt))
+	if err != nil {
+		return SessionRuntimeBinding{}, fmt.Errorf("reserve exact Session VMID %d: %w", binding.VMID, err)
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return SessionRuntimeBinding{}, fmt.Errorf("read exact Session VMID %d reservation result: %w", binding.VMID, err)
+	}
+	if inserted == 0 {
+		return SessionRuntimeBinding{}, fmt.Errorf("VMID %d: %w", binding.VMID, ErrSessionRuntimeVMIDReserved)
+	}
+	result, err = tx.ExecContext(ctx, `UPDATE session_epochs SET runtime_binding_id = ? WHERE id = ? AND session_id = ?`, binding.ID, binding.EpochID, binding.SessionID)
+	if err != nil {
+		return SessionRuntimeBinding{}, fmt.Errorf("link exact Session runtime reservation to epoch: %w", err)
+	}
+	linked, err := result.RowsAffected()
+	if err != nil {
+		return SessionRuntimeBinding{}, fmt.Errorf("read exact Session runtime epoch link count: %w", err)
+	}
+	if linked != 1 {
+		return SessionRuntimeBinding{}, fmt.Errorf("%w: epoch %q is not linked to session %q", ErrSessionRuntimeBindingInvalid, binding.EpochID, binding.SessionID)
+	}
+	if err := tx.Commit(); err != nil {
+		return SessionRuntimeBinding{}, fmt.Errorf("commit exact Session runtime reservation: %w", err)
+	}
+	return binding, nil
 }
 
 // AllocateSessionRuntimeBinding atomically reserves the first available VMID
