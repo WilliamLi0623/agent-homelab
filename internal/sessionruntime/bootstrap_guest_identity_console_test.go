@@ -2,7 +2,6 @@ package sessionruntime
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -214,12 +213,11 @@ func guestIdentityMarkersFromTermproxyCommand(frame string) ([6]string, bool) {
 	}
 	lengthText, command, ok := strings.Cut(strings.TrimPrefix(frame, "0:"), ":")
 	length, err := strconv.Atoi(lengthText)
-	if !ok || err != nil || length != len([]byte(command)) || !strings.HasPrefix(command, "printf %s '") || !strings.HasSuffix(command, "' | base64 -d | sh\n") {
+	if !ok || err != nil || length != len([]byte(command)) {
 		return markers, false
 	}
-	encoded := strings.TrimSuffix(strings.TrimPrefix(command, "printf %s '"), "' | base64 -d | sh\n")
-	script, err := base64.StdEncoding.Strict().DecodeString(encoded)
-	if err != nil {
+	script, interpreter, err := decodeConsoleScriptCommandForTest(command)
+	if err != nil || interpreter != "sh" {
 		return markers, false
 	}
 	re := regexp.MustCompile(`(__CODEX_GUESTID_[a-f0-9]{32}_(?:BEGIN|UID|OS|HOST|KEY|END)__)`)

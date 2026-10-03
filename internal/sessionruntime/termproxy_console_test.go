@@ -444,16 +444,37 @@ func markerOutputForTest(snippet string, values ...string) string {
 }
 
 func decodeConsoleSnippetForTest(command string) ([]byte, error) {
-	command = strings.TrimSpace(command)
-	start := strings.IndexByte(command, '\'')
-	if start < 0 {
-		return nil, errors.New("encoded shell snippet is missing its opening quote")
+	script, _, err := decodeConsoleScriptCommandForTest(command)
+	return []byte(script), err
+}
+
+// decodeConsoleScriptCommandForTest parses the exact here-document envelope
+// produced by consoleScriptCommandEncoded and enforces its line-length bound.
+func decodeConsoleScriptCommandForTest(command string) (string, string, error) {
+	lines := strings.Split(command, "\n")
+	if len(lines) < 4 || lines[0] != "stty -echo 2>/dev/null" || lines[len(lines)-1] != "" || lines[len(lines)-2] != consoleScriptTerminator {
+		return "", "", errors.New("unexpected console script envelope")
 	}
-	end := strings.IndexByte(command[start+1:], '\'')
-	if end < 0 {
-		return nil, errors.New("encoded shell snippet is missing its closing quote")
+	interpreter := ""
+	switch lines[1] {
+	case "base64 -d <<'" + consoleScriptTerminator + "' | sh":
+		interpreter = "sh"
+	case "base64 -d <<'" + consoleScriptTerminator + "' | bash":
+		interpreter = "bash"
+	case "base64 -d <<'" + consoleScriptTerminator + "' | bash -o pipefail":
+		interpreter = "bash -o pipefail"
+	default:
+		return "", "", errors.New("unexpected console script interpreter line")
 	}
-	return base64.StdEncoding.DecodeString(command[start+1 : start+1+end])
+	var encoded strings.Builder
+	for _, line := range lines[2 : len(lines)-2] {
+		if len(line) == 0 || len(line) > consoleScriptLineLength {
+			return "", "", errors.New("console script line violates the line-length bound")
+		}
+		encoded.WriteString(line)
+	}
+	script, err := base64.StdEncoding.Strict().DecodeString(encoded.String())
+	return string(script), interpreter, err
 }
 
 func TestParseConsoleProbeOutputAllowsUTF8RuneSplitAcrossMessages(t *testing.T) {
@@ -483,5 +504,19 @@ func TestParseConsoleProbeOutputNormalizesRepeatedCROnly(t *testing.T) {
 	_, complete, err = parseConsoleProbeOutput(spoofed, markers)
 	if err != nil || complete {
 		t.Fatalf("parser normalized marker whitespace: complete %v, err %v", complete, err)
+	}
+}
+
+func TestConsoleScriptCommandKeepsEveryLineShortAndRoundTrips(t *testing.T) {
+	script := strings.Repeat("printf '%s\\n' 'long fixed console script line'\n", 400)
+	command := consoleScriptCommandEncoded(base64.StdEncoding.EncodeToString([]byte(script)), "sh")
+	for _, line := range strings.Split(command, "\n") {
+		if len(line) > 200 {
+			t.Fatalf("console input line of %d bytes exceeds the canonical tty bound", len(line))
+		}
+	}
+	decoded, interpreter, err := decodeConsoleScriptCommandForTest(command)
+	if err != nil || decoded != script || interpreter != "sh" {
+		t.Fatalf("round trip = %d bytes, %q, %v", len(decoded), interpreter, err)
 	}
 }

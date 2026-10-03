@@ -174,7 +174,7 @@ func makeBootstrapGuestAddressCommand() ([3]string, string, error) {
 	markers = [3]string{base + "_BEGIN__", base + "_IP__", base + "_END__"}
 	script := "printf '%s\\n' '" + markers[0] + "'; ip -o -4 addr show dev eth0 scope global | awk '{print $4}'; printf '%s\\n' '" + markers[1] + "'; printf '%s\\n' '" + markers[2] + "'"
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	return markers, "printf %s '" + encoded + "' | base64 -d | sh\n", nil
+	return markers, consoleScriptCommandEncoded(encoded, "sh"), nil
 }
 
 type bootstrapGuestAddressOutputParser struct {

@@ -814,13 +814,32 @@ func (m *Manager) Stop(ctx context.Context, sessionID, epochID string) error {
 	if err != nil {
 		return err
 	}
-	if binding.State != "READY" {
+	// Besides READY, a generation whose start/bootstrap is stuck (UNKNOWN with
+	// pending start, or STARTING) may be stopped: stopping converges to a
+	// definite state, replays nothing, and lets the generation be replaced.
+	stuck := (binding.State == "UNKNOWN" && binding.PendingOperation == "start") || binding.State == "STARTING"
+	if binding.State != "READY" && !stuck {
 		return fmt.Errorf("stop session runtime in state %s: %w", binding.State, store.ErrSessionRuntimeBindingConflict)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := m.transition(ctx, binding.ID, "READY", "STOPPING", "", m.clock()); err != nil {
+	if stuck {
+		state, err := m.runtime.Observe(ctx, binding.VMID)
+		if err != nil {
+			return fmt.Errorf("observe Session runtime before stopping: %w", err)
+		}
+		if state == RuntimeStopped {
+			if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
+				return fmt.Errorf("verify stopped Session runtime: %v: %w", err, ErrReconciliationNeeded)
+			}
+			return m.transition(ctx, binding.ID, binding.State, "STOPPED", "", m.clock())
+		}
+		if state != RuntimeRunning {
+			return fmt.Errorf("Session runtime is %s; refusing to stop: %w", state, ErrReconciliationNeeded)
+		}
+	}
+	if err := m.transition(ctx, binding.ID, binding.State, "STOPPING", "", m.clock()); err != nil {
 		return err
 	}
 	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {

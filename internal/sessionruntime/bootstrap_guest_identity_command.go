@@ -100,7 +100,7 @@ func makeBootstrapGuestIdentityCommand(binding store.SessionRuntimeBinding, clie
 		"sync -f /etc/codex-session 2>/dev/null || fail\n" +
 		"printf '%s\\n' '" + markers[5] + "'\n"
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	return markers, "printf %s '" + encoded + "' | base64 -d | sh\n", nil
+	return markers, consoleScriptCommandEncoded(encoded, "sh"), nil
 }
 
 func validGuestIdentityMarker(marker string) bool {

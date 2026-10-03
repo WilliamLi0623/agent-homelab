@@ -210,3 +210,52 @@ func TestBootstrapErrorClassNeverIncludesErrorText(t *testing.T) {
 		t.Fatalf("unknown error class = %q, want unclassified", got)
 	}
 }
+
+// A generation whose bootstrap is stuck (UNKNOWN/start or STARTING) can be
+// stopped so it can be replaced; stopping converges to a definite state and
+// replays nothing. A guest already stopped is recorded without a stop call.
+func TestStopAcceptsAGenerationWhoseBootstrapIsStuck(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		alreadyStopped bool
+	}{{name: "running"}, {name: "already stopped", alreadyStopped: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := &fakeRuntime{available: true}
+			db, manager := setupManager(t, runtime)
+			driver := &managerBootstrapDriver{applyErr: errors.New("console closed"), applyErrStage: store.SessionBootstrapGuestIdentity}
+			coordinator, err := NewBootstrapCoordinator(db, driver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager.config.Bootstrap = coordinator
+			ctx := context.Background()
+			created, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
+			if !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("Create() error = %v, want unknown outcome", err)
+			}
+			if tc.alreadyStopped {
+				runtime.guests[created.VMID].state = RuntimeStopped
+			}
+			stops := runtime.stopCalls
+			if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
+				t.Fatalf("Stop() error = %v", err)
+			}
+			wantStops := stops + 1
+			if tc.alreadyStopped {
+				wantStops = stops
+			}
+			if runtime.stopCalls != wantStops {
+				t.Fatalf("stop calls = %d, want %d", runtime.stopCalls, wantStops)
+			}
+			binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a")
+			if err != nil || binding.State != "STOPPED" {
+				t.Fatalf("binding = %+v, %v; want STOPPED", binding, err)
+			}
+			driver.applyErr, driver.observeReady = nil, true
+			replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+			if err != nil || replaced.State != "READY" || replaced.Generation != "gen-2" || replaced.VMID == created.VMID {
+				t.Fatalf("Replace() = %+v, %v; want READY gen-2 on a new VMID", replaced, err)
+			}
+		})
+	}
+}

@@ -304,19 +304,11 @@ func TestBootstrapGuestIdentityCommandFailsClosedWhenAuthorizedKeysCannotBeRead(
 
 func decodeGuestIdentityScript(t *testing.T, command string) string {
 	t.Helper()
-	suffix := "' | base64 -d | sh\n"
-	if strings.HasSuffix(command, "' | base64 -d | bash\n") {
-		suffix = "' | base64 -d | bash\n"
-	}
-	if !strings.HasPrefix(command, "printf %s '") || !strings.HasSuffix(command, suffix) {
-		t.Fatalf("unexpected fixed command envelope: %q", command)
-	}
-	encoded := strings.TrimSuffix(strings.TrimPrefix(command, "printf %s '"), suffix)
-	decoded, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	script, _, err := decodeConsoleScriptCommandForTest(command)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("unexpected fixed command envelope: %v", err)
 	}
-	return string(decoded)
+	return script
 }
 
 func makeGuestIdentityFixturePaths(t *testing.T, root string) map[string]string {

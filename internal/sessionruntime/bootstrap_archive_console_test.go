@@ -84,15 +84,10 @@ func TestBootstrapSessionImageArchiveCommandUsesExactAllowlistedRoots(t *testing
 	if err != nil {
 		t.Fatalf("makeBootstrapArchiveCommand(SessionImage): %v", err)
 	}
-	startQuote, endQuote := strings.IndexByte(command, '\''), strings.LastIndexByte(command, '\'')
-	if startQuote < 0 || endQuote <= startQuote {
-		t.Fatalf("generated command lacks encoded script: %q", command)
-	}
-	scriptBytes, err := base64.StdEncoding.DecodeString(command[startQuote+1 : endQuote])
+	script, _, err := decodeConsoleScriptCommandForTest(command)
 	if err != nil {
 		t.Fatalf("decode generated script: %v", err)
 	}
-	script := string(scriptBytes)
 	start := strings.Index(script, "tar -C / -cf - -- ")
 	if start < 0 {
 		t.Fatalf("archive command lacks fixed tar invocation: %q", script)
@@ -438,13 +433,9 @@ func bootstrapTLSArchiveScriptFromCommand(t *testing.T, command string) string {
 	if !ok {
 		t.Fatal("console command is not a termproxy input frame")
 	}
-	start, end := strings.IndexByte(encoded, '\''), strings.LastIndexByte(encoded, '\'')
-	if start < 0 || end <= start {
-		t.Fatal("console command lacks its fixed base64 script")
-	}
-	script, err := base64.StdEncoding.DecodeString(encoded[start+1 : end])
+	script, _, err := decodeConsoleScriptCommandForTest(encoded)
 	if err != nil {
 		t.Fatalf("decode console script: %v", err)
 	}
-	return string(script)
+	return script
 }

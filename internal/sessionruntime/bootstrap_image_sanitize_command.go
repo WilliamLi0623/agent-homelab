@@ -87,5 +87,5 @@ func makeBootstrapImageSanitationCommand(binding store.SessionRuntimeBinding, po
 	script.WriteString(markers[5])
 	script.WriteString("'\n")
 	encoded := base64.StdEncoding.EncodeToString([]byte(script.String()))
-	return markers, "decoded=$(printf %s '" + encoded + "' | base64 -d) || exit 1\nexec bash -o pipefail -c \"$decoded\"\n", nil
+	return markers, consoleScriptCommandEncoded(encoded, "bash -o pipefail"), nil
 }
