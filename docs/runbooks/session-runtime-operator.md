@@ -23,7 +23,7 @@ Every request needs `Authorization: Bearer <operator token>`. Bodies are JSON (a
 | `POST .../{session}/{epoch}/resume` | none | STOPPED → READY |
 | `POST .../{session}/{epoch}/replace` | `generation` | Durable replacement on a **new** Session VMID. The new generation is cloned isolated without a workspace; the workspace is reassigned to it with PVE `move_volume` (the volume ID changes); the old guest is destroyed only after it no longer references the workspace. Retry with the same generation to continue. |
 | `POST .../{session}/{epoch}/delete` | `discard_workspace: true` (required) | STOPPED/FAILED → DELETED. PVE destroys every volume a guest references, so this **destroys the workspace**; without the flag the request is refused (409 `workspace_retained`). |
-| `POST .../{session}/{epoch}/reconcile` | none | Read-only observation of an UNKNOWN outcome. Never replays a side effect. |
+| `POST .../{session}/{epoch}/reconcile` | none | Observes Proxmox for an UNKNOWN outcome and records only what it proves (database writes only). Never issues a Proxmox side effect. |
 
 Responses always carry the persisted `runtime` view (when one exists) and a sanitized `error` code. Raw infrastructure errors are logged server-side only.
 
@@ -47,4 +47,4 @@ Operations are detached from the HTTP client and bounded at 30 minutes. A droppe
 - `replace` destroys the old guest only after observation proves the workspace is mounted on the new generation; a lost or ambiguous clone, move, or destroy is never re-issued and is reported as `outcome_unknown` / `reconciliation_needed`.
 - `delete` destroys the guest and its workspace together and requires an explicit discard. It is refused unchanged if the guest references any other pool volume.
 - Moving the workspace renames its volume ID to the new VMID (for example `pool:subvol-4001-disk-0`). While a replacement is pending, `GET` shows `pending_replacement.phase`, both VMIDs, and both volume IDs; between the move and completion the workspace lives on `target_vmid`.
-- A move or destroy that PVE definitively rejected (for example a digest mismatch) is still treated as ambiguous and held for an operator, because the step is single-shot.
+- A workspace move is re-issued only when both guest configs, the volume, and the active PVE task list prove it never happened; PVE additionally re-validates both config digests inside its locks. A legacy unused workspace is moved to a free `unusedN` on the target and then attached as `mp0`. A clone or destroy is never re-issued.

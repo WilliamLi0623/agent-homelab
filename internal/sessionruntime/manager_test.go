@@ -61,12 +61,15 @@ type fakeRuntime struct {
 	attachErr    error
 	attachCalls  int
 	lockedVMIDs  map[int]bool
-	cloneCalls   int
-	startCalls   int
-	stopCalls    int
-	deleteCalls  int
-	verifyCalls  int
-	lastClone    RuntimeRequest
+	// activeTaskVMIDs simulates a PVE task (e.g. a reassign holding only a
+	// file lock) still running for a guest.
+	activeTaskVMIDs map[int]bool
+	cloneCalls      int
+	startCalls      int
+	stopCalls       int
+	deleteCalls     int
+	verifyCalls     int
+	lastClone       RuntimeRequest
 	// onCall runs at the start of every state-changing call (clone, move,
 	// delete) so tests can read durable state at that instant.
 	onCall func(string)
@@ -175,6 +178,10 @@ func (r *fakeRuntime) MoveWorkspace(_ context.Context, source int, volumeID stri
 		}
 	}
 	return r.workspaceVolumeID, nil
+}
+
+func (r *fakeRuntime) ActiveTasks(_ context.Context, vmid int) (bool, error) {
+	return r.activeTaskVMIDs[vmid], nil
 }
 
 func (r *fakeRuntime) AttachWorkspace(_ context.Context, vmid int, volumeID string) error {
@@ -1408,5 +1415,57 @@ func TestReplaceMovesLegacyUnusedWorkspaceAndAttachesIt(t *testing.T) {
 				t.Fatalf("Session workspace = %q, %v", session.WorkspaceVolumeID, err)
 			}
 		})
+	}
+}
+
+func TestReplaceNeverReissuesMoveWhileAProxmoxTaskIsActive(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	created := createReadyRuntime(t, manager)
+	runtime.moveErr = ErrOutcomeUnknown
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("Replace() error = %v, want unknown outcome", err)
+	}
+	runtime.moveErr = nil
+	runtime.activeTaskVMIDs = map[int]bool{created.VMID: true}
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) {
+		t.Fatalf("Replace(retry) with an active task error = %v, want hold", err)
+	}
+	if runtime.moveCalls != 1 {
+		t.Fatalf("move calls = %d, want no re-issue while a task runs", runtime.moveCalls)
+	}
+	if binding, _ := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); binding.State != "UNKNOWN" {
+		t.Fatalf("binding = %+v; want UNKNOWN held", binding)
+	}
+	runtime.activeTaskVMIDs = nil
+	if replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); err != nil || replaced.State != "READY" || runtime.moveCalls != 2 {
+		t.Fatalf("Replace(retry) = %+v, %v moves=%d; want READY after one re-issue", replaced, err, runtime.moveCalls)
+	}
+}
+
+func TestReplaceAttachRequiresTheMovedVolumeOnAStoppedTarget(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	_, manager := setupManager(t, runtime)
+	createReadyRuntime(t, manager)
+	if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
+		t.Fatal(err)
+	}
+	runtime.workspaceKey = "unused0"
+	runtime.attachErr = errors.New("connection reset")
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("Replace() error = %v, want unknown outcome", err)
+	}
+	runtime.attachErr = nil
+	runtime.guests[4001].state = RuntimeRunning
+	attaches := runtime.attachCalls
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) || runtime.attachCalls != attaches {
+		t.Fatalf("attach on a running target error = %v attaches %d -> %d; want hold", err, attaches, runtime.attachCalls)
+	}
+	runtime.guests[4001].state = RuntimeStopped
+	runtime.workspaceVolumeID = "pool:subvol-4999-disk-0" // not named for the target VMID
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) || runtime.attachCalls != attaches {
+		t.Fatalf("attach of a foreign volume error = %v attaches %d -> %d; want hold", err, attaches, runtime.attachCalls)
 	}
 }

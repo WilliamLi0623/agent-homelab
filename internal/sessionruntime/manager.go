@@ -62,6 +62,8 @@ type Runtime interface {
 	// MoveWorkspace reassigns one exact workspace volume from a stopped source
 	// guest to the stopped target guest's mp0 and returns its new volume ID.
 	MoveWorkspace(ctx context.Context, sourceVMID int, volumeID string, targetVMID int) (string, error)
+	// ActiveTasks reports whether a Proxmox task is still running for a guest.
+	ActiveTasks(context.Context, int) (bool, error)
 	// AttachWorkspace mounts a guest's own unusedN workspace volume at
 	// mp0:/workspace (completes a move of a legacy detached workspace).
 	AttachWorkspace(ctx context.Context, vmid int, volumeID string) error
@@ -450,8 +452,10 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				}
 				continue
 			case moveNotStarted:
-				// Observation proves the move never happened, so any UNKNOWN is
-				// resolved and the move is a safe next step, not a replay.
+				// Both configs, the volume, and the active task list show the move
+				// never happened; PVE also re-validates both configs and digests
+				// inside its locks, so a duplicate can never move twice. Any
+				// UNKNOWN is resolved and the move is a safe next step.
 				if binding.State == "UNKNOWN" {
 					if err := m.clearReplacementUnknown(ctx, binding); err != nil {
 						return m.currentBindingWithError(ctx, binding, err)
@@ -625,6 +629,22 @@ func (m *Manager) observeReplacementMove(ctx context.Context, binding, target st
 				return moveComplete, moved, nil
 			}
 			if strings.HasPrefix(key, "unused") {
+				// Only our own move can have produced it: the clone held no pool
+				// volume, it is named for the target VMID, the original volume is
+				// gone, and the target is still stopped.
+				if !strings.HasPrefix(moved, fmt.Sprintf("pool:subvol-%d-", target.VMID)) {
+					return 0, "", fmt.Errorf("unused volume %s on the replacement is not named for it: %w", moved, ErrReconciliationNeeded)
+				}
+				if exists, err := m.runtime.WorkspaceVolumeExists(ctx, intent.WorkspaceVolumeID); err != nil {
+					return 0, "", fmt.Errorf("verify original workspace volume: %w", err)
+				} else if exists {
+					return 0, "", fmt.Errorf("original workspace volume still exists beside the moved copy: %w", ErrReconciliationNeeded)
+				}
+				if state, err := m.runtime.Observe(ctx, target.VMID); err != nil {
+					return 0, "", fmt.Errorf("observe replacement before attach: %w", err)
+				} else if state != RuntimeStopped {
+					return 0, "", fmt.Errorf("replacement is %s; refusing to attach the workspace: %w", state, ErrReconciliationNeeded)
+				}
 				return moveNeedsAttach, moved, nil
 			}
 		}
@@ -638,9 +658,21 @@ func (m *Manager) observeReplacementMove(ctx context.Context, binding, target st
 			if err != nil {
 				return 0, "", fmt.Errorf("verify Session workspace volume before move: %w", err)
 			}
-			if exists {
-				return moveNotStarted, "", nil
+			if !exists {
+				continue
 			}
+			// The config cannot show a reassign in flight (it holds only a file
+			// lock), so also require that no PVE task is active on either guest.
+			for _, vmid := range []int{binding.VMID, target.VMID} {
+				active, err := m.runtime.ActiveTasks(ctx, vmid)
+				if err != nil {
+					return 0, "", fmt.Errorf("list active Proxmox tasks: %w", err)
+				}
+				if active {
+					return 0, "", fmt.Errorf("a Proxmox task is still active on VMID %d: %w", vmid, ErrReconciliationNeeded)
+				}
+			}
+			return moveNotStarted, "", nil
 		}
 	}
 	return 0, "", fmt.Errorf("workspace move is not in a provable state (source %v, target %v): %w", sourceRefs, targetRefs, ErrReconciliationNeeded)
