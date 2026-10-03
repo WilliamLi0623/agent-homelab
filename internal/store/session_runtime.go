@@ -624,7 +624,7 @@ func (s *Store) CompleteSessionRuntimeReplacement(ctx context.Context, id, sourc
 func (s *Store) ClearSessionRuntimeReplacementUnknown(ctx context.Context, id, sourceGeneration string) error {
 	result, err := s.db.ExecContext(ctx, `UPDATE session_runtime_bindings SET state = 'REPLACING'
 		WHERE id = ? AND state = 'UNKNOWN' AND pending_operation = 'replace' AND generation = ?
-		AND EXISTS (SELECT 1 FROM session_runtime_replacements WHERE runtime_binding_id = ? AND source_generation = ? AND state = 'INTENT')`, id, sourceGeneration, id, sourceGeneration)
+		AND EXISTS (SELECT 1 FROM session_runtime_replacements WHERE runtime_binding_id = ? AND source_generation = ? AND state = 'INTENT' AND phase = 'move_requested')`, id, sourceGeneration, id, sourceGeneration)
 	if err != nil {
 		return fmt.Errorf("clear Session runtime replacement UNKNOWN: %w", err)
 	}

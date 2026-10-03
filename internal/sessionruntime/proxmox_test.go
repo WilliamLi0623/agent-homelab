@@ -714,3 +714,32 @@ func TestProxmoxCloneWithoutWorkspaceLeavesNoMountPoint(t *testing.T) {
 		t.Fatalf("configure form = %v; want isolated network and no mp0", putForm)
 	}
 }
+
+func TestProxmoxActiveTasksQueriesOnlyRunningTasksForTheGuest(t *testing.T) {
+	var query url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api2/json/nodes/pve-node/tasks" || r.Method != http.MethodGet {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		query = r.URL.Query()
+		if query.Get("vmid") == "4002" {
+			_, _ = w.Write([]byte(`{"data":[{"upid":"UPID:node:1","type":"move_volume","status":"running"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer server.Close()
+	runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "token", Client: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active, err := runtime.ActiveTasks(context.Background(), 4002); err != nil || !active {
+		t.Fatalf("ActiveTasks(4002) = %t, %v; want active", active, err)
+	}
+	if query.Get("source") != "active" {
+		t.Fatalf("task query = %v; want source=active", query)
+	}
+	if active, err := runtime.ActiveTasks(context.Background(), 4003); err != nil || active {
+		t.Fatalf("ActiveTasks(4003) = %t, %v; want idle", active, err)
+	}
+}

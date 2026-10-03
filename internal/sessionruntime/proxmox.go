@@ -355,6 +355,22 @@ func (r *ProxmoxRuntime) MoveWorkspace(ctx context.Context, sourceVMID int, volu
 	return moved, nil
 }
 
+// ActiveTasks reports whether any Proxmox task is still running for the guest.
+// A volume reassign holds only a file lock, which the config does not show.
+func (r *ProxmoxRuntime) ActiveTasks(ctx context.Context, vmid int) (bool, error) {
+	if !validSessionVMID(vmid) {
+		return false, fmt.Errorf("VMID %d outside interactive Session range", vmid)
+	}
+	var envelope struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	query := url.Values{"source": {"active"}, "vmid": {strconv.Itoa(vmid)}}
+	if err := r.request(ctx, http.MethodGet, "/nodes/"+url.PathEscape(r.node)+"/tasks?"+query.Encode(), nil, &envelope); err != nil {
+		return false, fmt.Errorf("list active Proxmox tasks: %w", err)
+	}
+	return len(envelope.Data) > 0, nil
+}
+
 func freeUnusedKey(config map[string]string) string {
 	for index := 0; ; index++ {
 		key := "unused" + strconv.Itoa(index)
@@ -398,6 +414,10 @@ func (r *ProxmoxRuntime) AttachWorkspace(ctx context.Context, vmid int, volumeID
 	attached, err := r.WorkspaceVolume(ctx, vmid)
 	if err != nil || attached != volumeID {
 		return fmt.Errorf("%w: attached workspace readback mismatch", ErrOutcomeUnknown)
+	}
+	references, err := r.WorkspaceReferences(ctx, vmid)
+	if err != nil || len(references) != 1 {
+		return fmt.Errorf("%w: attached workspace is still also listed as unused (%v)", ErrOutcomeUnknown, references)
 	}
 	return nil
 }
