@@ -618,6 +618,24 @@ func (s *Store) CompleteSessionRuntimeReplacement(ctx context.Context, id, sourc
 	return nil
 }
 
+// ClearSessionRuntimeReplacementUnknown records that observation proved the
+// last ambiguous replacement step did not happen: UNKNOWN returns to
+// REPLACING with the same pending intent, so the step may be issued again.
+func (s *Store) ClearSessionRuntimeReplacementUnknown(ctx context.Context, id, sourceGeneration string) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE session_runtime_bindings SET state = 'REPLACING'
+		WHERE id = ? AND state = 'UNKNOWN' AND pending_operation = 'replace' AND generation = ?
+		AND EXISTS (SELECT 1 FROM session_runtime_replacements WHERE runtime_binding_id = ? AND source_generation = ? AND state = 'INTENT')`, id, sourceGeneration, id, sourceGeneration)
+	if err != nil {
+		return fmt.Errorf("clear Session runtime replacement UNKNOWN: %w", err)
+	}
+	if updated, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("read replacement UNKNOWN clear count: %w", err)
+	} else if updated != 1 {
+		return fmt.Errorf("%w: no UNKNOWN pending replacement to clear", ErrSessionRuntimeBindingConflict)
+	}
+	return nil
+}
+
 // DiscardSessionWorkspaceVolume clears the Session workspace record after the
 // volume was deliberately destroyed with its runtime. It is idempotent and
 // refuses to clear a different volume than the one discarded.

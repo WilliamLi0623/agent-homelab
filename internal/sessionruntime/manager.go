@@ -62,6 +62,9 @@ type Runtime interface {
 	// MoveWorkspace reassigns one exact workspace volume from a stopped source
 	// guest to the stopped target guest's mp0 and returns its new volume ID.
 	MoveWorkspace(ctx context.Context, sourceVMID int, volumeID string, targetVMID int) (string, error)
+	// AttachWorkspace mounts a guest's own unusedN workspace volume at
+	// mp0:/workspace (completes a move of a legacy detached workspace).
+	AttachWorkspace(ctx context.Context, vmid int, volumeID string) error
 	WorkspaceVolumeExists(context.Context, string) (bool, error)
 	Start(context.Context, int) error
 	Stop(context.Context, int) error
@@ -431,9 +434,45 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("move Session workspace to replacement: %w", err)))
 			}
 		case store.ReplacementMoveRequested:
-			moved, err := m.observeReplacementMove(ctx, binding, target, intent)
+			status, moved, err := m.observeReplacementMove(ctx, binding, target, intent)
 			if err != nil {
 				return binding, err
+			}
+			switch status {
+			case moveNeedsAttach:
+				// The volume reached the target as unusedN; the config proves the
+				// attach has not happened, so it is a safe next step.
+				if observeOnly {
+					return binding, nil
+				}
+				if err := m.runtime.AttachWorkspace(ctx, target.VMID, moved); err != nil {
+					return m.currentBindingWithError(ctx, binding, fmt.Errorf("attach moved Session workspace: %w", err))
+				}
+				continue
+			case moveNotStarted:
+				// Observation proves the move never happened, so any UNKNOWN is
+				// resolved and the move is a safe next step, not a replay.
+				if binding.State == "UNKNOWN" {
+					if err := m.clearReplacementUnknown(ctx, binding); err != nil {
+						return m.currentBindingWithError(ctx, binding, err)
+					}
+					binding.State = "REPLACING"
+				}
+				if observeOnly {
+					return binding, nil
+				}
+				if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
+					return m.currentBindingWithError(ctx, binding, fmt.Errorf("verify replaced Session runtime before moving its workspace: %w", err))
+				}
+				if state, err := m.runtime.Observe(ctx, binding.VMID); err != nil {
+					return binding, fmt.Errorf("observe replaced Session runtime before moving its workspace: %w", err)
+				} else if state != RuntimeStopped {
+					return binding, fmt.Errorf("replaced Session runtime is %s; refusing to move its workspace: %w", state, ErrReconciliationNeeded)
+				}
+				if _, err := m.runtime.MoveWorkspace(ctx, binding.VMID, intent.WorkspaceVolumeID, target.VMID); err != nil {
+					return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("move Session workspace to replacement: %w", err)))
+				}
+				continue
 			}
 			if observeOnly {
 				return binding, nil
@@ -554,26 +593,63 @@ func (m *Manager) observeReplacementClone(ctx context.Context, target store.Sess
 	return nil
 }
 
-// observeReplacementMove proves the workspace left the source guest and is
-// mounted as the target's mp0, and returns its renamed volume ID.
-func (m *Manager) observeReplacementMove(ctx context.Context, binding, target store.SessionRuntimeBinding, intent store.SessionRuntimeReplacement) (string, error) {
+type moveStatus int
+
+const (
+	moveComplete moveStatus = iota
+	moveNeedsAttach
+	moveNotStarted
+)
+
+// observeReplacementMove classifies the workspace move from both guest
+// configs. Only three states are provable: complete (target mp0, source
+// empty), moved-but-unattached (target unusedN, source empty), and not started
+// (source still references the existing volume, target empty, no PVE lock).
+// Anything else holds for an operator.
+func (m *Manager) observeReplacementMove(ctx context.Context, binding, target store.SessionRuntimeBinding, intent store.SessionRuntimeReplacement) (moveStatus, string, error) {
 	sourceRefs, err := m.runtime.WorkspaceReferences(ctx, binding.VMID)
 	if err != nil {
-		return "", fmt.Errorf("read replaced Session runtime volumes: %w", err)
+		return 0, "", fmt.Errorf("read replaced Session runtime volumes: %w", err)
 	}
 	targetRefs, err := m.runtime.WorkspaceReferences(ctx, target.VMID)
 	if err != nil {
-		return "", fmt.Errorf("read replacement generation volumes: %w", err)
+		return 0, "", fmt.Errorf("read replacement generation volumes: %w", err)
 	}
-	moved := targetRefs["mp0"]
-	if len(sourceRefs) != 0 || len(targetRefs) != 1 || moved == "" {
-		return "", fmt.Errorf("workspace move is not proven complete (source %v, target %v); refusing to repeat it: %w", sourceRefs, targetRefs, ErrReconciliationNeeded)
+	if len(sourceRefs) == 0 && len(targetRefs) == 1 {
+		for key, moved := range targetRefs {
+			if key == "mp0" {
+				mounted, err := m.runtime.WorkspaceVolume(ctx, target.VMID)
+				if err != nil || mounted != moved {
+					return 0, "", fmt.Errorf("moved workspace is not mounted at /workspace on the replacement: %w", ErrReconciliationNeeded)
+				}
+				return moveComplete, moved, nil
+			}
+			if strings.HasPrefix(key, "unused") {
+				return moveNeedsAttach, moved, nil
+			}
+		}
 	}
-	mounted, err := m.runtime.WorkspaceVolume(ctx, target.VMID)
-	if err != nil || mounted != moved {
-		return "", fmt.Errorf("moved workspace is not mounted at /workspace on the replacement: %w", ErrReconciliationNeeded)
+	if len(targetRefs) == 0 {
+		for _, volumeID := range sourceRefs {
+			if volumeID != intent.WorkspaceVolumeID {
+				continue
+			}
+			exists, err := m.runtime.WorkspaceVolumeExists(ctx, intent.WorkspaceVolumeID)
+			if err != nil {
+				return 0, "", fmt.Errorf("verify Session workspace volume before move: %w", err)
+			}
+			if exists {
+				return moveNotStarted, "", nil
+			}
+		}
 	}
-	return moved, nil
+	return 0, "", fmt.Errorf("workspace move is not in a provable state (source %v, target %v): %w", sourceRefs, targetRefs, ErrReconciliationNeeded)
+}
+
+func (m *Manager) clearReplacementUnknown(ctx context.Context, binding store.SessionRuntimeBinding) error {
+	ctx, cancel := persistenceContext(ctx)
+	defer cancel()
+	return m.store.ClearSessionRuntimeReplacementUnknown(ctx, binding.ID, binding.Generation)
 }
 
 func (m *Manager) observeReplacementDestroyed(ctx context.Context, binding, target store.SessionRuntimeBinding, intent store.SessionRuntimeReplacement) error {

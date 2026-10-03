@@ -23,6 +23,10 @@ const SessionPoolName = "codex-sessions"
 // persistent workspace volume; nothing was sent to Proxmox.
 var ErrWorkspaceStillReferenced = errors.New("refusing to destroy a Session LXC that still references a workspace volume")
 
+// ErrGuestLocked means a PVE task holds the guest config lock; its volume
+// references are in flux and cannot prove whether a step happened.
+var ErrGuestLocked = errors.New("Session guest config is locked by a running Proxmox task")
+
 type ProxmoxConfig struct {
 	BaseURL string
 	Node    string
@@ -263,6 +267,9 @@ func (r *ProxmoxRuntime) WorkspaceReferences(ctx context.Context, vmid int) (map
 	if err != nil {
 		return nil, err
 	}
+	if config["lock"] != "" {
+		return nil, fmt.Errorf("%w: %s", ErrGuestLocked, config["lock"])
+	}
 	return poolVolumeReferences(config), nil
 }
 
@@ -311,10 +318,17 @@ func (r *ProxmoxRuntime) MoveWorkspace(ctx context.Context, sourceVMID int, volu
 	if sourceKey == "" {
 		return "", errors.New("Session workspace volume is not referenced by the source guest")
 	}
+	// PVE reassigns an unused volume only to an unused key ("Moving an unused
+	// volume to a used one is not possible"), so such a volume is moved to a
+	// free unusedN and then attached as mp0.
+	targetKey := "mp0"
+	if strings.HasPrefix(sourceKey, "unused") {
+		targetKey = freeUnusedKey(target)
+	}
 	form := url.Values{
 		"volume":        {sourceKey},
 		"target-vmid":   {strconv.Itoa(targetVMID)},
-		"target-volume": {"mp0"},
+		"target-volume": {targetKey},
 		"digest":        {source["digest"]},
 		"target-digest": {target["digest"]},
 	}
@@ -325,11 +339,67 @@ func (r *ProxmoxRuntime) MoveWorkspace(ctx context.Context, sourceVMID int, volu
 	if err := r.waitTask(ctx, upid); err != nil {
 		return "", fmt.Errorf("%w: move Session workspace: %v", ErrOutcomeUnknown, err)
 	}
+	if targetKey != "mp0" {
+		moved, err := r.containerConfig(ctx, targetVMID)
+		if err != nil {
+			return "", fmt.Errorf("%w: read moved Session workspace: %v", ErrOutcomeUnknown, err)
+		}
+		if err := r.AttachWorkspace(ctx, targetVMID, volumeIDFromMount(moved[targetKey])); err != nil {
+			return "", fmt.Errorf("%w: attach moved Session workspace: %v", ErrOutcomeUnknown, err)
+		}
+	}
 	moved, err := r.WorkspaceVolume(ctx, targetVMID)
 	if err != nil {
 		return "", fmt.Errorf("%w: verify moved Session workspace: %v", ErrOutcomeUnknown, err)
 	}
 	return moved, nil
+}
+
+func freeUnusedKey(config map[string]string) string {
+	for index := 0; ; index++ {
+		key := "unused" + strconv.Itoa(index)
+		if _, exists := config[key]; !exists {
+			return key
+		}
+	}
+}
+
+// AttachWorkspace mounts a workspace volume the guest already owns as an
+// unusedN entry at mp0:/workspace, with a digest-guarded config update. The
+// result is fully observable from the config, so an interrupted attach is
+// resolved by reading it back rather than by guessing.
+func (r *ProxmoxRuntime) AttachWorkspace(ctx context.Context, vmid int, volumeID string) error {
+	if !validSessionVMID(vmid) || !strings.HasPrefix(volumeID, "pool:") {
+		return fmt.Errorf("%w: invalid workspace attach", ErrInvalidConfig)
+	}
+	config, err := r.containerConfig(ctx, vmid)
+	if err != nil {
+		return err
+	}
+	if config["lock"] != "" {
+		return fmt.Errorf("%w: %s", ErrGuestLocked, config["lock"])
+	}
+	if _, exists := config["mp0"]; exists {
+		return errors.New("Session guest already has a mount point mp0")
+	}
+	held := false
+	for key, value := range config {
+		if strings.HasPrefix(key, "unused") && volumeIDFromMount(value) == volumeID {
+			held = true
+		}
+	}
+	if !held {
+		return errors.New("workspace volume is not an unused volume of this guest")
+	}
+	path := "/nodes/" + url.PathEscape(r.node) + "/lxc/" + strconv.Itoa(vmid) + "/config"
+	if err := r.request(ctx, http.MethodPut, path, url.Values{"mp0": {volumeID + ",mp=/workspace,backup=1"}, "digest": {config["digest"]}}, nil); err != nil {
+		return err
+	}
+	attached, err := r.WorkspaceVolume(ctx, vmid)
+	if err != nil || attached != volumeID {
+		return fmt.Errorf("%w: attached workspace readback mismatch", ErrOutcomeUnknown)
+	}
+	return nil
 }
 
 func (r *ProxmoxRuntime) WorkspaceVolumeExists(ctx context.Context, volumeID string) (bool, error) {

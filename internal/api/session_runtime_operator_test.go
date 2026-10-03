@@ -141,6 +141,9 @@ func (r *operatorFakeRuntime) MoveWorkspace(ctx context.Context, source int, vol
 	r.workspace, r.workspaceOwner = fmt.Sprintf("pool:subvol-%d-disk-0", target), target
 	return r.workspace, nil
 }
+func (r *operatorFakeRuntime) AttachWorkspace(ctx context.Context, _ int, _ string) error {
+	return r.record(ctx, "attach")
+}
 func (r *operatorFakeRuntime) WorkspaceVolumeExists(ctx context.Context, volumeID string) (bool, error) {
 	return volumeID != "" && volumeID == r.workspace, r.record(ctx, "workspace-exists")
 }
