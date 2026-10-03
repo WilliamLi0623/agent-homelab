@@ -21,8 +21,8 @@ Every request needs `Authorization: Bearer <operator token>`. Bodies are JSON (a
 | `GET /internal/v1/session-runtimes/{session}/{epoch}` | none | Reads the binding, archived generations, and any pending replacement. |
 | `POST .../{session}/{epoch}/stop` | none | READY → STOPPED |
 | `POST .../{session}/{epoch}/resume` | none | STOPPED → READY |
-| `POST .../{session}/{epoch}/replace` | `generation` | Durable replacement on the same VMID and workspace. Retry with the same generation to continue. |
-| `POST .../{session}/{epoch}/delete` | none | STOPPED/FAILED → DELETED. The workspace volume is detached and retained. |
+| `POST .../{session}/{epoch}/replace` | `generation` | Durable replacement on a **new** Session VMID. The new generation is cloned isolated without a workspace; the workspace is reassigned to it with PVE `move_volume` (the volume ID changes); the old guest is destroyed only after it no longer references the workspace. Retry with the same generation to continue. |
+| `POST .../{session}/{epoch}/delete` | `discard_workspace: true` (required) | STOPPED/FAILED → DELETED. PVE destroys every volume a guest references, so this **destroys the workspace**; without the flag the request is refused (409 `workspace_retained`). |
 | `POST .../{session}/{epoch}/reconcile` | none | Read-only observation of an UNKNOWN outcome. Never replays a side effect. |
 
 Responses always carry the persisted `runtime` view (when one exists) and a sanitized `error` code. Raw infrastructure errors are logged server-side only.
@@ -32,6 +32,7 @@ Responses always carry the persisted `runtime` view (when one exists) and a sani
 | 200 | none | Operation completed. |
 | 202 | `outcome_unknown` | The side effect may or may not have happened. Do **not** repeat the operation; call `reconcile`. |
 | 409 | `reconciliation_needed` | Observation cannot prove a safe next state. An operator decision is required. |
+| 409 | `workspace_retained` | Delete was refused because it would destroy the workspace; nothing changed. |
 | 409 | `conflict`, `vmid_occupied`, `runtime_not_ready` | State or identity conflict. |
 | 400, 401, 404, 413 | | Invalid request, bad token, unknown Session/epoch, body too large. |
 | 503 | `retryable` | A read-only step (pre-reservation probe or reconcile observation) timed out. Nothing changed; it is safe to try again. |
@@ -43,4 +44,5 @@ Operations are detached from the HTTP client and bounded at 30 minutes. A droppe
 
 - Live use requires the separately approved Task 4 acceptance gate: a fresh Controller-owned generation, no adoption of diagnostic LXC4000/4001, and no template mutation.
 - Ordinary worker cleanup never touches the 4000–4999 Session range.
-- `replace` and `delete` destroy the runtime root disk only after the workspace detach is verified. They still need the immediate operator confirmation required for exact-guest destructive operations.
+- `replace` destroys the old guest only after observation proves the workspace is mounted on the new generation; a lost or ambiguous clone, move, or destroy is never re-issued and is reported as `outcome_unknown` / `reconciliation_needed`.
+- `delete` destroys the guest and its workspace together and requires an explicit discard.

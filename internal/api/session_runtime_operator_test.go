@@ -20,14 +20,16 @@ import (
 
 const testSessionOperatorToken = "fedcba9876543210fedcba9876543210"
 
-// operatorFakeRuntime is a deterministic Proxmox boundary. It records every
-// call and refuses to act on a cancelled context, so tests can prove that a
-// dropped HTTP client does not cancel an in-flight infrastructure operation.
+// operatorFakeRuntime is a deterministic Proxmox boundary with per-VMID guests
+// and one workspace volume owned by at most one guest. It records every call
+// and refuses to act on a cancelled context, so tests can prove that a dropped
+// HTTP client does not cancel an in-flight infrastructure operation.
 type operatorFakeRuntime struct {
-	mu        sync.Mutex
-	state     sessionruntime.RuntimeState
-	workspace string
-	cloneErr  error
+	mu             sync.Mutex
+	guests         map[int]sessionruntime.RuntimeState
+	workspace      string
+	workspaceOwner int
+	cloneErr       error
 	// blockClone makes Clone wait for its context to end, standing in for a
 	// Proxmox task still running when the operator deadline fires.
 	blockClone     bool
@@ -55,7 +57,29 @@ func (r *operatorFakeRuntime) count(call string) int {
 	return total
 }
 
-func (r *operatorFakeRuntime) TargetAvailable(ctx context.Context, _ int) (bool, error) {
+func (r *operatorFakeRuntime) setGuest(vmid int, state sessionruntime.RuntimeState) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.guests == nil {
+		r.guests = make(map[int]sessionruntime.RuntimeState)
+	}
+	if state == sessionruntime.RuntimeMissing {
+		delete(r.guests, vmid)
+		return
+	}
+	r.guests[vmid] = state
+}
+
+func (r *operatorFakeRuntime) guestState(vmid int) sessionruntime.RuntimeState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if state, ok := r.guests[vmid]; ok {
+		return state
+	}
+	return sessionruntime.RuntimeMissing
+}
+
+func (r *operatorFakeRuntime) TargetAvailable(ctx context.Context, vmid int) (bool, error) {
 	if err := r.record(ctx, "available"); err != nil {
 		return false, err
 	}
@@ -63,7 +87,7 @@ func (r *operatorFakeRuntime) TargetAvailable(ctx context.Context, _ int) (bool,
 		<-ctx.Done()
 		return false, ctx.Err()
 	}
-	return true, nil
+	return r.guestState(vmid) == sessionruntime.RuntimeMissing, nil
 }
 func (r *operatorFakeRuntime) Clone(ctx context.Context, request sessionruntime.RuntimeRequest) (string, error) {
 	if err := r.record(ctx, "clone"); err != nil {
@@ -76,38 +100,65 @@ func (r *operatorFakeRuntime) Clone(ctx context.Context, request sessionruntime.
 	if r.cloneErr != nil {
 		return "", r.cloneErr
 	}
+	r.setGuest(request.VMID, sessionruntime.RuntimeStopped)
+	if request.WithoutWorkspace {
+		return "", nil
+	}
 	if request.WorkspaceVolumeID != "" {
 		r.workspace = request.WorkspaceVolumeID
 	} else {
 		r.workspace = fmt.Sprintf("pool:subvol-%d-disk-1", request.VMID)
 	}
-	r.state = sessionruntime.RuntimeStopped
+	r.workspaceOwner = request.VMID
 	return r.workspace, nil
 }
-func (r *operatorFakeRuntime) WorkspaceVolume(ctx context.Context, _ int) (string, error) {
-	return r.workspace, r.record(ctx, "workspace")
+func (r *operatorFakeRuntime) WorkspaceVolume(ctx context.Context, vmid int) (string, error) {
+	if err := r.record(ctx, "workspace"); err != nil {
+		return "", err
+	}
+	if r.workspaceOwner != vmid {
+		return "", errors.New("no workspace mount")
+	}
+	return r.workspace, nil
 }
-func (r *operatorFakeRuntime) DetachWorkspace(ctx context.Context, _ int, _ string) error {
-	return r.record(ctx, "detach")
+func (r *operatorFakeRuntime) WorkspaceReferences(ctx context.Context, vmid int) (map[string]string, error) {
+	if err := r.record(ctx, "references"); err != nil {
+		return nil, err
+	}
+	references := map[string]string{}
+	if r.workspaceOwner == vmid && r.workspace != "" {
+		references["mp0"] = r.workspace
+	}
+	return references, nil
 }
-func (r *operatorFakeRuntime) WorkspaceVolumeExists(ctx context.Context, _ string) (bool, error) {
-	return r.workspace != "", r.record(ctx, "workspace-exists")
+func (r *operatorFakeRuntime) MoveWorkspace(ctx context.Context, source int, volumeID string, target int) (string, error) {
+	if err := r.record(ctx, "move"); err != nil {
+		return "", err
+	}
+	if r.workspaceOwner != source || volumeID != r.workspace {
+		return "", errors.New("workspace move precondition failed")
+	}
+	r.workspace, r.workspaceOwner = fmt.Sprintf("pool:subvol-%d-disk-0", target), target
+	return r.workspace, nil
 }
-func (r *operatorFakeRuntime) Start(ctx context.Context, _ int) error {
+func (r *operatorFakeRuntime) WorkspaceVolumeExists(ctx context.Context, volumeID string) (bool, error) {
+	return volumeID != "" && volumeID == r.workspace, r.record(ctx, "workspace-exists")
+}
+func (r *operatorFakeRuntime) Start(ctx context.Context, vmid int) error {
 	if err := r.record(ctx, "start"); err != nil {
 		return err
 	}
-	r.state = sessionruntime.RuntimeRunning
+	r.setGuest(vmid, sessionruntime.RuntimeRunning)
 	return nil
 }
-func (r *operatorFakeRuntime) Stop(ctx context.Context, _ int) error {
+func (r *operatorFakeRuntime) Stop(ctx context.Context, vmid int) error {
 	if err := r.record(ctx, "stop"); err != nil {
 		return err
 	}
-	r.state = sessionruntime.RuntimeStopped
+	r.setGuest(vmid, sessionruntime.RuntimeStopped)
 	return nil
 }
-func (r *operatorFakeRuntime) Observe(ctx context.Context, _ int) (sessionruntime.RuntimeState, error) {
+func (r *operatorFakeRuntime) Observe(ctx context.Context, vmid int) (sessionruntime.RuntimeState, error) {
 	if err := r.record(ctx, "observe"); err != nil {
 		return sessionruntime.RuntimeUnknown, err
 	}
@@ -115,19 +166,28 @@ func (r *operatorFakeRuntime) Observe(ctx context.Context, _ int) (sessionruntim
 		<-ctx.Done()
 		return sessionruntime.RuntimeUnknown, ctx.Err()
 	}
-	return r.state, nil
+	return r.guestState(vmid), nil
 }
 func (r *operatorFakeRuntime) VerifyIdentity(ctx context.Context, _ store.SessionRuntimeBinding) error {
 	return r.record(ctx, "verify")
 }
+func (r *operatorFakeRuntime) VerifyIsolated(ctx context.Context, _ int) error {
+	return r.record(ctx, "isolated")
+}
 func (r *operatorFakeRuntime) CheckReady(ctx context.Context, _ store.SessionRuntimeBinding) error {
 	return r.record(ctx, "ready")
 }
-func (r *operatorFakeRuntime) Delete(ctx context.Context, _ int) error {
+func (r *operatorFakeRuntime) Delete(ctx context.Context, vmid int, discardWorkspace string) error {
 	if err := r.record(ctx, "delete"); err != nil {
 		return err
 	}
-	r.state = sessionruntime.RuntimeMissing
+	if r.workspaceOwner == vmid && r.workspace != "" && discardWorkspace != r.workspace {
+		return sessionruntime.ErrWorkspaceStillReferenced
+	}
+	r.setGuest(vmid, sessionruntime.RuntimeMissing)
+	if r.workspaceOwner == vmid {
+		r.workspace, r.workspaceOwner = "", 0
+	}
 	return nil
 }
 
@@ -301,6 +361,16 @@ func TestSessionRuntimeOperatorDrivesFullLifecycleIdempotently(t *testing.T) {
 		t.Fatalf("conflicting create status = %d clones=%d, want 409 and no clone", recorder.Code, runtime.count("clone"))
 	}
 	base := "/internal/v1/session-runtimes/session-a/epoch-a"
+	if recorder, _ = operatorRequest(t, server, ctx, http.MethodPost, base+"/stop", testSessionOperatorToken, nil); recorder.Code != http.StatusOK {
+		t.Fatalf("stop before refused delete = %d", recorder.Code)
+	}
+	recorder, body = operatorRequest(t, server, ctx, http.MethodPost, base+"/delete", testSessionOperatorToken, map[string]bool{"discard_workspace": false})
+	if recorder.Code != http.StatusConflict || body["error"] != "workspace_retained" || runtimeField(t, body, "state") != "STOPPED" || runtime.count("delete") != 0 {
+		t.Fatalf("delete without discard = %d %v, want 409 workspace_retained and no delete", recorder.Code, body)
+	}
+	if recorder, _ = operatorRequest(t, server, ctx, http.MethodPost, base+"/resume", testSessionOperatorToken, nil); recorder.Code != http.StatusOK {
+		t.Fatalf("resume after refused delete = %d", recorder.Code)
+	}
 	for _, step := range []struct {
 		path, state string
 		body        any
@@ -309,7 +379,7 @@ func TestSessionRuntimeOperatorDrivesFullLifecycleIdempotently(t *testing.T) {
 		{base + "/resume", "READY", nil},
 		{base + "/replace", "READY", map[string]string{"generation": "gen-2"}},
 		{base + "/stop", "STOPPED", nil},
-		{base + "/delete", "DELETED", nil},
+		{base + "/delete", "DELETED", map[string]bool{"discard_workspace": true}},
 	} {
 		recorder, body = operatorRequest(t, server, ctx, http.MethodPost, step.path, testSessionOperatorToken, step.body)
 		if recorder.Code != http.StatusOK || runtimeField(t, body, "state") != step.state {
@@ -317,15 +387,15 @@ func TestSessionRuntimeOperatorDrivesFullLifecycleIdempotently(t *testing.T) {
 		}
 	}
 	recorder, body = operatorRequest(t, server, ctx, http.MethodGet, base, testSessionOperatorToken, nil)
-	if recorder.Code != http.StatusOK || runtimeField(t, body, "state") != "DELETED" || runtimeField(t, body, "generation") != "gen-2" || runtimeField(t, body, "vmid") != float64(4000) {
+	if recorder.Code != http.StatusOK || runtimeField(t, body, "state") != "DELETED" || runtimeField(t, body, "generation") != "gen-2" || runtimeField(t, body, "vmid") != float64(4001) {
 		t.Fatalf("read = %d %v", recorder.Code, body)
 	}
 	history, ok := body["history"].([]any)
 	if !ok || len(history) != 2 {
 		t.Fatalf("history = %v, want archived gen-1 and gen-2", body["history"])
 	}
-	if runtime.count("clone") != 2 || runtime.count("delete") != 2 || runtime.count("detach") != 2 {
-		t.Fatalf("clone/delete/detach = %d/%d/%d, want 2/2/2", runtime.count("clone"), runtime.count("delete"), runtime.count("detach"))
+	if runtime.count("clone") != 2 || runtime.count("delete") != 2 || runtime.count("move") != 1 {
+		t.Fatalf("clone/delete/move = %d/%d/%d, want 2/2/1", runtime.count("clone"), runtime.count("delete"), runtime.count("move"))
 	}
 }
 

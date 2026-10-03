@@ -142,6 +142,9 @@ func (r *ProxmoxRuntime) Clone(ctx context.Context, request RuntimeRequest) (str
 	if err := r.configureNetworkAndWorkspace(ctx, request); err != nil {
 		return "", fmt.Errorf("configure Session LXC network/workspace: %w", err)
 	}
+	if request.WithoutWorkspace {
+		return "", nil
+	}
 	return r.WorkspaceVolume(ctx, request.VMID)
 }
 
@@ -174,14 +177,16 @@ func (r *ProxmoxRuntime) configureNetworkAndWorkspace(ctx context.Context, reque
 	if raw, exists := envelope.Data["mp0"]; exists && len(raw) > 0 && string(raw) != "null" {
 		return errors.New("Session template already contains mp0; refusing to replace an unknown mount")
 	}
-	mount := fmt.Sprintf("%s:%d,mp=/workspace,backup=1", request.WorkspaceStorage, request.WorkspaceSizeGiB)
-	if request.WorkspaceVolumeID != "" {
-		if !strings.HasPrefix(request.WorkspaceVolumeID, request.WorkspaceStorage+":") {
-			return errors.New("existing Session workspace volume is not on configured storage")
+	if !request.WithoutWorkspace {
+		mount := fmt.Sprintf("%s:%d,mp=/workspace,backup=1", request.WorkspaceStorage, request.WorkspaceSizeGiB)
+		if request.WorkspaceVolumeID != "" {
+			if !strings.HasPrefix(request.WorkspaceVolumeID, request.WorkspaceStorage+":") {
+				return errors.New("existing Session workspace volume is not on configured storage")
+			}
+			mount = request.WorkspaceVolumeID + ",mp=/workspace,backup=1"
 		}
-		mount = request.WorkspaceVolumeID + ",mp=/workspace,backup=1"
+		form.Set("mp0", mount)
 	}
-	form.Set("mp0", mount)
 	if err := r.request(ctx, http.MethodPut, path, form, nil); err != nil {
 		return err
 	}
@@ -221,6 +226,12 @@ func (r *ProxmoxRuntime) configureNetworkAndWorkspace(ctx context.Context, reque
 			return fmt.Errorf("%w: bootstrap isolation readback mismatch for %s", ErrOutcomeUnknown, key)
 		}
 	}
+	if request.WithoutWorkspace {
+		if references := poolVolumeReferences(stringConfig(configured.Data)); len(references) != 0 {
+			return fmt.Errorf("%w: isolated replacement clone unexpectedly references a workspace volume", ErrOutcomeUnknown)
+		}
+		return nil
+	}
 	attached, err := r.WorkspaceVolume(ctx, request.VMID)
 	if err != nil {
 		return err
@@ -247,33 +258,78 @@ func (r *ProxmoxRuntime) WorkspaceVolume(ctx context.Context, vmid int) (string,
 	return volumeID, nil
 }
 
-func (r *ProxmoxRuntime) DetachWorkspace(ctx context.Context, vmid int, expectedVolumeID string) error {
-	if !validSessionVMID(vmid) || !strings.HasPrefix(expectedVolumeID, "pool:") {
-		return errors.New("invalid Session VMID or workspace volume identity")
-	}
-	path := "/nodes/" + url.PathEscape(r.node) + "/lxc/" + strconv.Itoa(vmid) + "/config"
+func (r *ProxmoxRuntime) WorkspaceReferences(ctx context.Context, vmid int) (map[string]string, error) {
 	config, err := r.containerConfig(ctx, vmid)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if mount, exists := config["mp0"]; exists {
-		if volumeIDFromMount(mount) != expectedVolumeID || !hasMountPoint(mount, "/workspace") {
-			return errors.New("refusing to detach a mount that does not match the Session workspace record")
-		}
-		if err := r.request(ctx, http.MethodPut, path, url.Values{"delete": {"mp0"}}, nil); err != nil {
-			return err
-		}
-		config, err = r.containerConfig(ctx, vmid)
-		if err != nil {
-			return err
-		}
-	}
+	return poolVolumeReferences(config), nil
+}
+
+func poolVolumeReferences(config map[string]string) map[string]string {
+	references := make(map[string]string)
 	for key, value := range config {
-		if strings.HasPrefix(key, "unused") && volumeIDFromMount(value) == expectedVolumeID {
-			return nil
+		if !strings.HasPrefix(key, "mp") && !strings.HasPrefix(key, "unused") {
+			continue
+		}
+		if volumeID := volumeIDFromMount(value); strings.HasPrefix(volumeID, "pool:") {
+			references[key] = volumeID
 		}
 	}
-	return errors.New("workspace volume is not attached or preserved as an unused Proxmox volume")
+	return references
+}
+
+// MoveWorkspace reassigns the exact workspace volume to the target guest with
+// PVE move_volume --target-vmid, guarded by both config digests so that a
+// concurrent config change aborts instead of moving the wrong state. It is
+// single-shot: any error after the request is sent is ErrOutcomeUnknown and
+// must be resolved by observing WorkspaceReferences on both guests.
+func (r *ProxmoxRuntime) MoveWorkspace(ctx context.Context, sourceVMID int, volumeID string, targetVMID int) (string, error) {
+	if !validSessionVMID(sourceVMID) || !validSessionVMID(targetVMID) || sourceVMID == targetVMID || !strings.HasPrefix(volumeID, "pool:") {
+		return "", fmt.Errorf("%w: invalid workspace move", ErrInvalidConfig)
+	}
+	source, err := r.containerConfig(ctx, sourceVMID)
+	if err != nil {
+		return "", err
+	}
+	target, err := r.containerConfig(ctx, targetVMID)
+	if err != nil {
+		return "", err
+	}
+	if _, exists := target["mp0"]; exists {
+		return "", errors.New("replacement guest already has a mount point mp0")
+	}
+	sourceKey := ""
+	for key, value := range source {
+		if (strings.HasPrefix(key, "mp") || strings.HasPrefix(key, "unused")) && volumeIDFromMount(value) == volumeID {
+			if strings.HasPrefix(key, "mp") && !hasMountPoint(value, "/workspace") {
+				return "", errors.New("Session workspace volume is mounted somewhere other than /workspace")
+			}
+			sourceKey = key
+		}
+	}
+	if sourceKey == "" {
+		return "", errors.New("Session workspace volume is not referenced by the source guest")
+	}
+	form := url.Values{
+		"volume":        {sourceKey},
+		"target-vmid":   {strconv.Itoa(targetVMID)},
+		"target-volume": {"mp0"},
+		"digest":        {source["digest"]},
+		"target-digest": {target["digest"]},
+	}
+	upid, err := r.postTask(ctx, "/nodes/"+url.PathEscape(r.node)+"/lxc/"+strconv.Itoa(sourceVMID)+"/move_volume", form)
+	if err != nil {
+		return "", fmt.Errorf("%w: move Session workspace: %v", ErrOutcomeUnknown, err)
+	}
+	if err := r.waitTask(ctx, upid); err != nil {
+		return "", fmt.Errorf("%w: move Session workspace: %v", ErrOutcomeUnknown, err)
+	}
+	moved, err := r.WorkspaceVolume(ctx, targetVMID)
+	if err != nil {
+		return "", fmt.Errorf("%w: verify moved Session workspace: %v", ErrOutcomeUnknown, err)
+	}
+	return moved, nil
 }
 
 func (r *ProxmoxRuntime) WorkspaceVolumeExists(ctx context.Context, volumeID string) (bool, error) {
@@ -316,6 +372,17 @@ func (r *ProxmoxRuntime) containerConfig(ctx context.Context, vmid int) (map[str
 		}
 	}
 	return config, nil
+}
+
+func stringConfig(data map[string]json.RawMessage) map[string]string {
+	config := make(map[string]string, len(data))
+	for key, raw := range data {
+		var value string
+		if json.Unmarshal(raw, &value) == nil {
+			config[key] = value
+		}
+	}
+	return config
 }
 
 func volumeIDFromMount(mount string) string {
@@ -412,7 +479,7 @@ func (r *ProxmoxRuntime) Stop(ctx context.Context, vmid int) error {
 	return r.action(ctx, vmid, "/status/stop")
 }
 
-func (r *ProxmoxRuntime) Delete(ctx context.Context, vmid int) error {
+func (r *ProxmoxRuntime) Delete(ctx context.Context, vmid int, discardWorkspace string) error {
 	if !validSessionVMID(vmid) {
 		return fmt.Errorf("VMID %d outside interactive Session range", vmid)
 	}
@@ -422,9 +489,9 @@ func (r *ProxmoxRuntime) Delete(ctx context.Context, vmid int) error {
 	if err != nil {
 		return err
 	}
-	for key, value := range config {
-		if (strings.HasPrefix(key, "mp") || strings.HasPrefix(key, "unused")) && strings.HasPrefix(volumeIDFromMount(value), "pool:") {
-			return fmt.Errorf("%w: %s references %s", ErrWorkspaceStillReferenced, key, volumeIDFromMount(value))
+	for key, volumeID := range poolVolumeReferences(config) {
+		if discardWorkspace == "" || volumeID != discardWorkspace {
+			return fmt.Errorf("%w: %s references %s", ErrWorkspaceStillReferenced, key, volumeID)
 		}
 	}
 	// PVE rejects a DELETE request body (501); options go in the query.
@@ -519,6 +586,50 @@ func (r *ProxmoxRuntime) VerifyIdentity(ctx context.Context, binding store.Sessi
 	}
 	if envelope.Data.Hostname != sessionHostname(binding.SessionID, binding.EpochID, binding.Generation) || owner.Version != 1 || owner.SessionID != binding.SessionID || owner.EpochID != binding.EpochID || owner.Generation != binding.Generation {
 		return errors.New("Proxmox guest ownership metadata does not match the Session binding")
+	}
+	return nil
+}
+
+// VerifyIsolated reads the guest config and requires the bootstrap isolation
+// contract: no start at boot, shell console, and every NIC link_down DHCP.
+func (r *ProxmoxRuntime) VerifyIsolated(ctx context.Context, vmid int) error {
+	if !validSessionVMID(vmid) {
+		return fmt.Errorf("VMID %d outside interactive Session range", vmid)
+	}
+	var envelope struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	path := "/nodes/" + url.PathEscape(r.node) + "/lxc/" + strconv.Itoa(vmid) + "/config"
+	if err := r.request(ctx, http.MethodGet, path, nil, &envelope); err != nil {
+		return err
+	}
+	if raw, exists := envelope.Data["onboot"]; exists {
+		var onboot int
+		if json.Unmarshal(raw, &onboot) != nil || onboot != 0 {
+			return errors.New("Session guest starts at boot")
+		}
+	}
+	config := stringConfig(envelope.Data)
+	if config["cmode"] != "shell" {
+		return errors.New("Session guest console is not the fenced shell mode")
+	}
+	networks := 0
+	for key, value := range config {
+		if !strings.HasPrefix(key, "net") {
+			continue
+		}
+		networks++
+		options := make(map[string]string)
+		for _, option := range strings.Split(value, ",") {
+			name, setting, _ := strings.Cut(option, "=")
+			options[name] = setting
+		}
+		if options["link_down"] != "1" || options["ip"] != "dhcp" {
+			return fmt.Errorf("Session guest %s is not a link_down DHCP interface", key)
+		}
+	}
+	if networks == 0 {
+		return errors.New("Session guest has no network interface")
 	}
 	return nil
 }
