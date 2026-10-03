@@ -458,7 +458,7 @@ func TestOperatorCreateRaceOnlyWrapsConstraintViolations(t *testing.T) {
 	if !isConstraintViolation(errors.New("insert session: constraint failed: UNIQUE constraint failed: sessions.id (1555)")) {
 		t.Fatal("unique-constraint error not recognised as a lost race")
 	}
-	for _, err := range []error{errors.New("database is locked (5) (SQLITE_BUSY)"), context.DeadlineExceeded, store.ErrSessionInvalid} {
+	for _, err := range []error{errors.New("database is locked (5) (SQLITE_BUSY)"), errors.New("constraint failed: FOREIGN KEY constraint failed (787)"), context.DeadlineExceeded, store.ErrSessionInvalid} {
 		if isConstraintViolation(err) {
 			t.Fatalf("%v treated as a lost race", err)
 		}

@@ -162,11 +162,12 @@ type operatorCreateRace struct{ err error }
 func (r operatorCreateRace) Error() string { return r.err.Error() }
 func (r operatorCreateRace) Unwrap() error { return r.err }
 
-// isConstraintViolation recognises the SQLite primary-key/unique failure of an
+// isConstraintViolation recognises the SQLite primary-key/unique failure (TEXT
+// primary keys report as UNIQUE) of an
 // insert that lost to a concurrent identical request. Any other insert error
 // (busy, I/O, deadline) is a genuine failure, not a race.
 func isConstraintViolation(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "constraint failed")
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
 }
 
 func asCreateRace(err error) error {

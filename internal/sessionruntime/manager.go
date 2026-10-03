@@ -170,6 +170,11 @@ func (m *Manager) createAllocated(ctx context.Context, binding store.SessionRunt
 }
 
 func (m *Manager) createReserved(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
+	// Refuse before the first state-entering write: an expired operation must
+	// not commit CREATING and then record an unresolvable UNKNOWN create.
+	if err := ctx.Err(); err != nil {
+		return binding, err
+	}
 	if err := m.transition(ctx, binding.ID, "ALLOCATING", "CREATING", "", m.clock()); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
@@ -293,6 +298,9 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 		RuntimeBindingID: binding.ID, SessionID: binding.SessionID, EpochID: binding.EpochID, VMID: binding.VMID,
 		SourceGeneration: binding.Generation, TargetGeneration: generation,
 		WorkspaceVolumeID: session.WorkspaceVolumeID, CreatedAt: m.clock(),
+	}
+	if err := ctx.Err(); err != nil {
+		return binding, err
 	}
 	if err := m.beginReplacement(ctx, intent); err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
@@ -440,6 +448,9 @@ func (m *Manager) Stop(ctx context.Context, sessionID, epochID string) error {
 	if binding.State != "READY" {
 		return fmt.Errorf("stop session runtime in state %s: %w", binding.State, store.ErrSessionRuntimeBindingConflict)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := m.transition(ctx, binding.ID, "READY", "STOPPING", "", m.clock()); err != nil {
 		return err
 	}
@@ -466,6 +477,9 @@ func (m *Manager) Resume(ctx context.Context, sessionID, epochID string) error {
 	}
 	if binding.State != "STOPPED" {
 		return fmt.Errorf("resume session runtime in state %s: %w", binding.State, store.ErrSessionRuntimeBindingConflict)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := m.transition(ctx, binding.ID, "STOPPED", "RESUMING", "", m.clock()); err != nil {
 		return err
@@ -509,6 +523,9 @@ func (m *Manager) Delete(ctx context.Context, sessionID, epochID string) error {
 	}
 	if session.WorkspaceVolumeID == "" {
 		return errors.New("refusing to delete Session runtime without a recorded persistent workspace volume")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := m.transition(ctx, binding.ID, binding.State, "DELETING", "", m.clock()); err != nil {
 		return err

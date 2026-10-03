@@ -1076,3 +1076,69 @@ func TestDeadlineAfterObservedSideEffectStillPersistsTransition(t *testing.T) {
 		}
 	})
 }
+
+// An operation whose context has already expired must refuse before its first
+// state-entering write: nothing reached Proxmox, so it must not manufacture an
+// UNKNOWN that observation alone can never resolve.
+func TestExpiredContextRefusesBeforeFirstStateChange(t *testing.T) {
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name      string
+		stopFirst bool
+		run       func(*Manager) error
+		want      string
+	}{
+		{name: "stop", run: func(m *Manager) error { return m.Stop(expired, "session-a", "epoch-a") }, want: "READY"},
+		{name: "resume", stopFirst: true, run: func(m *Manager) error { return m.Resume(expired, "session-a", "epoch-a") }, want: "STOPPED"},
+		{name: "delete", stopFirst: true, run: func(m *Manager) error { return m.Delete(expired, "session-a", "epoch-a") }, want: "STOPPED"},
+		{name: "replace", stopFirst: true, run: func(m *Manager) error {
+			_, err := m.Replace(expired, "session-a", "epoch-a", "gen-2")
+			return err
+		}, want: "STOPPED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := &fakeRuntime{available: true}
+			db, manager := setupManager(t, runtime)
+			createReadyRuntime(t, manager)
+			if tc.stopFirst {
+				if err := manager.Stop(context.Background(), "session-a", "epoch-a"); err != nil {
+					t.Fatalf("Stop() error = %v", err)
+				}
+			}
+			before := runtime.calls()
+			if err := tc.run(manager); !errors.Is(err, context.Canceled) || errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("error = %v, want plain context.Canceled without UNKNOWN", err)
+			}
+			if after := runtime.calls(); after != before {
+				t.Fatalf("runtime calls %+v -> %+v; want none", before, after)
+			}
+			binding, err := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
+			if err != nil || binding.State != tc.want || binding.PendingOperation != "" {
+				t.Fatalf("binding = %+v, %v; want unchanged %s", binding, err, tc.want)
+			}
+			if _, err := db.GetPendingSessionRuntimeReplacement(context.Background(), binding.ID); !errors.Is(err, store.ErrSessionRuntimeReplacementNotFound) {
+				t.Fatalf("expired context left a replacement intent: %v", err)
+			}
+		})
+	}
+}
+
+func TestExpiredContextRefusesBeforeCreatingReservedRuntime(t *testing.T) {
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	now := time.Now().UTC()
+	reserved, err := db.ReserveSessionRuntimeBinding(context.Background(), store.SessionRuntimeBinding{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", VMID: 4000, Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := manager.createReserved(expired, reserved); !errors.Is(err, context.Canceled) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("createReserved(expired) error = %v, want plain context.Canceled", err)
+	}
+	binding, err := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
+	if err != nil || binding.State != "ALLOCATING" || binding.PendingOperation != "allocate" || runtime.cloneCalls != 0 {
+		t.Fatalf("binding = %+v, %v clones=%d; want untouched ALLOCATING/allocate", binding, err, runtime.cloneCalls)
+	}
+}
