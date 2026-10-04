@@ -13,7 +13,7 @@ The common Git repository is `C:\Users\<user>\Documents\Codex\2026-09-19\g\work\
 | `codex-homelab/.worktrees/responses-bridge-task2` | `p25-task2-responses-bridge` | Existing tree preserved; not repurposed |
 | `codex-homelab/.worktrees/responses-bridge-task2-v3` | `p25-task2-responses-bridge-v3` | Existing tree preserved; not repurposed |
 | `codex-homelab-chatgpt` | `agent/chatgpt-protocol-20261004`, based on the SHA above | ChatGPT-owned setup tree; newly created |
-| `codex-homelab-claude` | Proposed only | Claude; create only after checking ownership and current approved base |
+| `codex-homelab/.worktrees/codex-homelab-claude` | `claude/p28-task4-live-acceptance`, created from `a02541b` after g9 reached READY | Claude; per-task branch for the P28 continuation |
 | `codex-homelab/.worktrees/codex-homelab-antigravity` | `antigravity-verification` at the setup base; discovered during setup | Existing Antigravity tree, preserved; do not create a duplicate |
 
 Paths are relative to `C:\Users\<user>\Documents\Codex\2026-09-19\g\work` in this table. The current active P28 branch is ahead of the older main baseline; setup does not merge or copy product code into main. No role may mistake main's old HEAD for current production/P28 evidence.
@@ -26,7 +26,7 @@ Root [AGENTS.md](../../../AGENTS.md) is the shared execution contract; [CLAUDE.m
 
 No repository-local instruction, CONTRIBUTING file, or agent-specific configuration was found in the inspected committed base. Existing home-level Codex rules were inspected and left unchanged. The canonical rules preserve Controller ownership, UNKNOWN safety, P28 identity boundaries and gates, current storage/VMID decisions, and immediate destructive-action confirmation.
 
-Antigravity's tree appeared while this task was running. Its untracked AGENTS.md contains the user-level Codex rules, and it also has untracked `.agents/` and `.gocache-antigravity/`. All were preserved. Before integrating the setup commit there, its owner must back up/reconcile the local AGENTS.md rather than overwrite it or let cherry-pick clobber it. Existing useful safety rules agree with the shared protocol; per-user model/routing defaults need not be copied into the cross-tool canonical contract. In the active P28 tree, HEAD advanced independently to `94e7223`; this setup remains based on the fixed earlier SHA and is not a review of those later changes.
+Antigravity's tree appeared while this task was running. Its untracked AGENTS.md contains the user-level Codex rules, and it also has untracked `.agents/` and `.gocache-antigravity/`. All were preserved. Before integrating the setup commit there, its owner must back up/reconcile the local AGENTS.md rather than overwrite it or let cherry-pick clobber it. Existing useful safety rules agree with the shared protocol; per-user model/routing defaults need not be copied into the cross-tool canonical contract. At the time this collaboration setup was created, the active P28 branch had already advanced independently beyond the setup base (observed at `94e7223`); this setup remains based on the fixed earlier SHA and is not a review of those later changes.
 
 ## Setup validation evidence
 
@@ -43,12 +43,12 @@ The new AGENTS.md passes the quick setup checklist: command/tooling sources, loc
 
 The human selects the integration target and reviews the setup commit before cherry-picking or merging. Other agents do not create their trees by reusing the active dirty P28 tree.
 
-If Claude does not already own a suitable tree, after the human supplies the approved base SHA containing the protocol and verifies the proposed directory/branch does not exist, this command creates its role tree from the common repository:
+Agent trees live under the repository's `.worktrees/` directory, one per-task branch each (not a generic long-lived agent branch). Claude's P28 tree was created this way only after the active operation reached a safe checkpoint:
 
 ```powershell
-git -C 'C:\Users\<user>\Documents\Codex\2026-09-19\g\work\codex-homelab' worktree add -b agent/claude 'C:\Users\<user>\Documents\Codex\2026-09-19\g\work\codex-homelab-claude' APPROVED_BASE_SHA
+git -C 'C:\Users\<user>\Documents\Codex\2026-09-19\g\work\codex-homelab' worktree add -b claude/p28-task4-live-acceptance 'C:\Users\<user>\Documents\Codex\2026-09-19\g\work\codex-homelab\.worktrees\codex-homelab-claude' APPROVED_BASE_SHA
 ```
 
-`APPROVED_BASE_SHA` is the human-selected immutable integration base, not a literal argument. This command has not been run and must not relocate an agent while an operation is active. No Antigravity creation command is needed: its separate tree already exists. Per-task branches are preferred for later features.
+`APPROVED_BASE_SHA` is the human-selected immutable base, not a literal argument; the protocol commit is then integrated with normal Git. Never relocate an agent while an operation is active. No Antigravity creation command is needed: its separate tree already exists.
 
 Claude can check `/context` in its own tree to verify CLAUDE.md and AGENTS.md loaded. Antigravity can quote the unique repository rule that UNKNOWN requires reconciliation, together with its loaded source path; when automatic loading is unavailable, explicitly read the canonical file before operating.
