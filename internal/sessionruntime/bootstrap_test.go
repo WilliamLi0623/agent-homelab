@@ -180,8 +180,32 @@ func TestBootstrapVerifyReadyRequiresCompleteMatchingReadOnlyObservations(t *tes
 		t.Fatalf("VerifyReady(): %v", err)
 	}
 	apply, observe, _ := driver.calls()
-	if len(apply) != 0 || fmt.Sprint(observe) != fmt.Sprint(bootstrapStages()) {
-		t.Fatalf("VerifyReady() apply=%v observe=%v, want only every ordered stage observed", apply, observe)
+	if len(apply) != 0 || fmt.Sprint(observe) != fmt.Sprint(bootstrapStages()[1:]) {
+		t.Fatalf("VerifyReady() apply=%v observe=%v, want every ordered stage after isolation observed", apply, observe)
+	}
+}
+
+// Observed live on g9: isolation proves the NICs are link_down, which
+// network_enabled deliberately reverses, so re-observing it after a
+// successful bootstrap can never pass. Its checkpoint must still be COMPLETE;
+// the current network state is proven by network_enabled's observation.
+func TestBootstrapVerifyReadyDoesNotReobserveSupersededIsolation(t *testing.T) {
+	db, binding := newBootstrapFixture(t)
+	driver := &bootstrapDriverFuncs{observe: func(_ context.Context, _ store.SessionRuntimeBinding, stage store.SessionBootstrapStage) (store.SessionBootstrapEvidence, bool, error) {
+		if stage == store.SessionBootstrapIsolation {
+			return store.SessionBootstrapEvidence{}, false, ErrRuntimeNotReady
+		}
+		return store.SessionBootstrapEvidence{SHA256: bootstrapTestSHA256}, true, nil
+	}}
+	coordinator, err := NewBootstrapCoordinator(db, driver)
+	if err != nil {
+		t.Fatalf("NewBootstrapCoordinator(): %v", err)
+	}
+	if err := coordinator.Ensure(context.Background(), binding); err != nil {
+		t.Fatalf("Ensure(): %v", err)
+	}
+	if err := coordinator.VerifyReady(context.Background(), binding); err != nil {
+		t.Fatalf("VerifyReady() = %v; want ready with a released network", err)
 	}
 }
 
