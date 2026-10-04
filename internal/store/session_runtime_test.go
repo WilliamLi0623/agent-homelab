@@ -670,7 +670,12 @@ func TestMigrationV14PreservesPriorSessionRuntimeRowsExactly(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = s.Close() })
 			for _, table := range tables {
-				if after := dumpTable(t, s.db, table); after != before[table] {
+				after := dumpTable(t, s.db, table)
+				if table == "session_epochs" {
+					// v16 appends nullable thread columns; prior rows must keep them NULL.
+					after = strings.ReplaceAll(after, "thread_model_provider=<nil>;thread_model=<nil>;thread_effort=<nil>;thread_start_intent_at=<nil>;", "")
+				}
+				if after != before[table] {
 					t.Errorf("%s changed by migration:\nbefore %s\nafter  %s", table, before[table], after)
 				}
 			}
