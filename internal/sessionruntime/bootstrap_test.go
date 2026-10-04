@@ -180,20 +180,23 @@ func TestBootstrapVerifyReadyRequiresCompleteMatchingReadOnlyObservations(t *tes
 		t.Fatalf("VerifyReady(): %v", err)
 	}
 	apply, observe, _ := driver.calls()
-	if len(apply) != 0 || fmt.Sprint(observe) != fmt.Sprint(bootstrapStages()[1:]) {
-		t.Fatalf("VerifyReady() apply=%v observe=%v, want every ordered stage after isolation observed", apply, observe)
+	if len(apply) != 0 || fmt.Sprint(observe) != fmt.Sprint(bootstrapStages()[5:]) {
+		t.Fatalf("VerifyReady() apply=%v observe=%v, want every ordered stage from network_enabled observed", apply, observe)
 	}
 }
 
-// Observed live on g9: isolation proves the NICs are link_down, which
-// network_enabled deliberately reverses, so re-observing it after a
-// successful bootstrap can never pass. Its checkpoint must still be COMPLETE;
-// the current network state is proven by network_enabled's observation.
-func TestBootstrapVerifyReadyDoesNotReobserveSupersededIsolation(t *testing.T) {
+// Observed live on g9: isolation and every stage applied under the fence
+// (guest_identity, host_pin, image backup and sanitation) observe through a
+// link_down proof that network_enabled deliberately reverses, so re-observing
+// them after a successful bootstrap can never pass. Their checkpoints must
+// still be COMPLETE; the released guest is proven by network_enabled and the
+// pinned-SSH stages after it.
+func TestBootstrapVerifyReadyDoesNotReobserveFencedStages(t *testing.T) {
 	db, binding := newBootstrapFixture(t)
 	driver := &bootstrapDriverFuncs{observe: func(_ context.Context, _ store.SessionRuntimeBinding, stage store.SessionBootstrapStage) (store.SessionBootstrapEvidence, bool, error) {
-		if stage == store.SessionBootstrapIsolation {
-			return store.SessionBootstrapEvidence{}, false, ErrRuntimeNotReady
+		switch stage {
+		case store.SessionBootstrapIsolation, store.SessionBootstrapGuestIdentity, store.SessionBootstrapHostPin, store.SessionBootstrapImageBackup, store.SessionBootstrapImageSanitized:
+			return store.SessionBootstrapEvidence{}, false, ErrBootstrapHostKeyIsolation
 		}
 		return store.SessionBootstrapEvidence{SHA256: bootstrapTestSHA256}, true, nil
 	}}

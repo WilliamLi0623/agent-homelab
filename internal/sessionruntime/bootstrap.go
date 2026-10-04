@@ -245,12 +245,18 @@ func (c *BootstrapCoordinator) VerifyReady(ctx context.Context, expected store.S
 	if err := c.driver.VerifyIdentity(ctx, current); err != nil {
 		return ErrBootstrapBinding
 	}
+	fenced := true
 	for i, stage := range bootstrapStages() {
-		if stage == store.SessionBootstrapIsolation {
-			// Isolation proves the pre-release fence (every NIC link_down),
-			// which network_enabled deliberately reverses; its COMPLETE
-			// checkpoint was required above, and the current network state is
-			// proven by network_enabled's own observation.
+		if stage == store.SessionBootstrapNetworkEnabled {
+			fenced = false
+		}
+		if fenced {
+			// Stages before network_enabled were applied under the fence and
+			// observe through a link_down proof that network_enabled
+			// deliberately reverses, so they cannot be re-observed once
+			// released. Their COMPLETE checkpoints were required above; the
+			// released guest is proven by network_enabled and by the strict
+			// pinned-SSH stages after it.
 			continue
 		}
 		current, err = c.currentBinding(ctx, expected)
