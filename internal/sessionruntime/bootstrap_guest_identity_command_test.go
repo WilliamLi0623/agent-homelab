@@ -143,8 +143,11 @@ func TestBootstrapGuestIdentityCommandInstallsSafelyInLinuxFixture(t *testing.T)
 	if info, err := os.Stat(paths[bootstrapGuestIdentityMarkerPath]); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("binding marker mode = %v, err=%v; want 0600", info, err)
 	}
-	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("GuestIdentity called a service action; log stat err=%v", err)
+	// A running sshd listener keeps the host keys it loaded at start; observed
+	// live, it kept presenting the template key so pinned SSH failed. The only
+	// service action is a try-restart of the already-running ssh.service.
+	if got, err := os.ReadFile(log); err != nil || string(got) != "try-restart ssh.service\n" {
+		t.Fatalf("GuestIdentity service actions = %q, err=%v; want exactly one sshd try-restart", got, err)
 	}
 	for _, marker := range markers {
 		if !validGuestIdentityMarker(marker) {

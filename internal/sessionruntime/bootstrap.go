@@ -302,6 +302,9 @@ var bootstrapErrorClasses = []struct {
 	{"archive_stream", errBootstrapArchiveStream}, {"image_sanitize_command", errBootstrapImageSanitizeCommand},
 	{"artifact", errBootstrapArtifact}, {"codex_install", errBootstrapCodexInstall},
 	{"helper_artifact", errBootstrapHelperArtifact}, {"host_pin", errBootstrapHostPin},
+	{"guest_identity_stage", errBootstrapGuestIdentityStage}, {"image_stage", errBootstrapImageStage},
+	{"network_stage", errBootstrapNetworkStage}, {"helper_stage", errBootstrapHelperStage},
+	{"artifact_stage", errBootstrapArtifactStage}, {"transport_stage", errBootstrapTransportStage},
 	{"bootstrap_binding", ErrBootstrapBinding}, {"outcome_unknown", ErrOutcomeUnknown},
 	{"context_canceled", context.Canceled}, {"deadline_exceeded", context.DeadlineExceeded},
 }
