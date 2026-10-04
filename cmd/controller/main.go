@@ -15,9 +15,13 @@ import (
 	"github.com/WilliamLi0623/codex-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionaccount"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
+
+// guestLoginTimeout matches the lifetime of a Codex ChatGPT device code.
+const guestLoginTimeout = 15 * time.Minute
 
 func main() {
 	listenAddress := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
@@ -78,6 +82,7 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 	dispatcher := orchestrator.New(capacityAdapter, executor)
 	completer := orchestrator.NewResultConsumer(database, executor, capacityAdapter)
 	var sessionManager *sessionruntime.Manager
+	var accountService *sessionaccount.Service
 	if config.SessionRuntime != nil {
 		sessionProxmoxRuntime, runtimeErr := newSessionProxmoxRuntime(config)
 		if runtimeErr != nil {
@@ -97,6 +102,16 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 				return nil, nil, fmt.Errorf("configure Session bootstrap coordinator: %w", coordinatorErr)
 			}
 			sessionConfig.Bootstrap = bootstrapCoordinator
+			resolver, resolverErr := sessionruntime.NewAppServerConfigResolver(sessionProxmoxRuntime, config.SessionBootstrap.SSHMaterialRoot, config.SessionBootstrap.SSHKeygen, config.SessionBootstrap.SSHExecutable)
+			if resolverErr != nil {
+				closeStore()
+				return nil, nil, fmt.Errorf("configure Session App Server resolver: %w", resolverErr)
+			}
+			accountService, resolverErr = sessionaccount.NewService(database, resolver, sessionaccount.SSHOpener, guestLoginTimeout)
+			if resolverErr != nil {
+				closeStore()
+				return nil, nil, fmt.Errorf("configure Session account service: %w", resolverErr)
+			}
 		}
 		sessionManager, runtimeErr = sessionruntime.NewManager(database, sessionProxmoxRuntime, sessionConfig)
 		if runtimeErr != nil {
@@ -111,6 +126,14 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 		if err := server.EnableSessionRuntimeOperator(operatorToken); err != nil {
 			closeStore()
 			return nil, nil, fmt.Errorf("configure Session runtime operator routes: %w", err)
+		}
+		// Guest login needs bootstrap's pinned SSH material; without it the
+		// account routes are simply absent.
+		if accountService != nil {
+			if err := server.EnableSessionAccountOperator(accountService); err != nil {
+				closeStore()
+				return nil, nil, fmt.Errorf("configure Session account operator routes: %w", err)
+			}
 		}
 	}
 	observationDone = startObservationLoop(runtimeContext, orchestrator.NewObservationLoop(database, completer))

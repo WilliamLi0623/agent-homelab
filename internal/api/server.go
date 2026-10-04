@@ -72,6 +72,7 @@ type Server struct {
 	routeConfig            modelrouter.RouteConfig
 	requireRoute           bool
 	sessionRuntime         *sessionruntime.Manager
+	sessionAccount         SessionAccountService
 	mux                    *http.ServeMux
 }
 
