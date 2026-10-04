@@ -21,6 +21,10 @@ import (
 
 var ErrBootstrapGuestAddress = errors.New("bootstrap guest address probe failed")
 
+// errBootstrapGuestAddressPending marks a guest that answered the probe but has
+// no private IPv4 lease yet. Only this outcome is worth waiting for.
+var errBootstrapGuestAddressPending = errors.New("bootstrap guest address lease is pending")
+
 type BootstrapGuestIPv4ProbeResult struct {
 	Address      netip.Addr
 	ConfigSHA256 string
@@ -129,7 +133,9 @@ func (r *ProxmoxRuntime) ProbeBootstrapGuestIPv4(ctx context.Context, binding st
 		outputBytes += len(message)
 		var complete bool
 		address, complete, err = parser.consume(message)
-		if err != nil {
+		if errors.Is(err, errBootstrapGuestAddressPending) {
+			return empty, err
+		} else if err != nil {
 			return empty, ErrBootstrapGuestAddress
 		}
 		if complete {
@@ -206,6 +212,9 @@ func (parser *bootstrapGuestAddressOutputParser) consume(chunk []byte) (netip.Ad
 				parser.state = 1
 			}
 		case 1:
+			if string(line) == parser.markers[1] {
+				return netip.Addr{}, false, errors.Join(ErrBootstrapGuestAddress, errBootstrapGuestAddressPending)
+			}
 			address, err := parseBootstrapGuestPrivateIPv4(string(line))
 			if err != nil {
 				return netip.Addr{}, false, err

@@ -2,8 +2,10 @@ package sessionruntime
 
 import (
 	"context"
+	"errors"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
@@ -21,7 +23,9 @@ func newBootstrapAddressSSHConfigResolver(runtime *ProxmoxRuntime, sshExecutable
 		if ctx == nil || !validMaterialBinding(binding) {
 			return empty, ErrBootstrapGuestAddress
 		}
-		probe, err := runtime.ProbeBootstrapGuestIPv4(ctx, binding)
+		probe, err := probeBootstrapGuestAddressUntilSettled(ctx, func(probeCtx context.Context) (BootstrapGuestIPv4ProbeResult, error) {
+			return runtime.ProbeBootstrapGuestIPv4(probeCtx, binding)
+		})
 		if err != nil {
 			return empty, ErrBootstrapGuestAddress
 		}
@@ -45,4 +49,42 @@ func bootstrapCodexHome(binding store.SessionRuntimeBinding) string {
 		return ""
 	}
 	return "/root/.codex-p28/" + materialDigest([]byte(binding.ID+"\x00"+binding.SessionID+"\x00"+binding.EpochID+"\x00"+binding.Generation))
+}
+
+// bootstrapGuestAddressSettle bounds how long the resolver waits for the
+// guest's DHCP lease; only a guest that answered without a lease is
+// re-probed. Observed live: the stage after network_enabled probed
+// ~3 s after the link was released, before any lease existed. The probe is
+// read-only, so repeating it is safe.
+var (
+	bootstrapGuestAddressSettle        = 90 * time.Second
+	bootstrapGuestAddressRetryInterval = 3 * time.Second
+)
+
+func bootstrapGuestAddressSettleForTest(settle, interval time.Duration) func() {
+	previousSettle, previousInterval := bootstrapGuestAddressSettle, bootstrapGuestAddressRetryInterval
+	bootstrapGuestAddressSettle, bootstrapGuestAddressRetryInterval = settle, interval
+	return func() {
+		bootstrapGuestAddressSettle, bootstrapGuestAddressRetryInterval = previousSettle, previousInterval
+	}
+}
+
+func probeBootstrapGuestAddressUntilSettled(ctx context.Context, probe func(context.Context) (BootstrapGuestIPv4ProbeResult, error)) (BootstrapGuestIPv4ProbeResult, error) {
+	deadline := time.Now().Add(bootstrapGuestAddressSettle)
+	for {
+		result, err := probe(ctx)
+		if err == nil {
+			return result, nil
+		}
+		if !errors.Is(err, errBootstrapGuestAddressPending) || ctx.Err() != nil || !time.Now().Add(bootstrapGuestAddressRetryInterval).Before(deadline) {
+			return BootstrapGuestIPv4ProbeResult{}, ErrBootstrapGuestAddress
+		}
+		timer := time.NewTimer(bootstrapGuestAddressRetryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return BootstrapGuestIPv4ProbeResult{}, ErrBootstrapGuestAddress
+		case <-timer.C:
+		}
+	}
 }
