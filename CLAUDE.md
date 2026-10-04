@@ -7,3 +7,4 @@ Claude-specific notes (AGENTS.md remains authoritative):
 - Reviewed commits then receive Antigravity runtime/integration verification when applicable.
 - Never modify another agent's active worktree.
 - Use per-task branches for substantive development.
+- Current state/critical path: read the canonical `PROJECT_STATE.md` named in AGENTS.md "Current recovery execution" (do not copy state here). Inspect leases first; Claude holds LXC210 and Session 4000–4999 runtime leases. Coordinate implementation through the mailbox; reply with REVIEW_REQUEST / RE_REVIEW_REQUEST naming exact base and commit.
