@@ -133,6 +133,9 @@ func (r *ProxmoxRuntime) exportBootstrapArchivePolicy(ctx context.Context, bindi
 	if err := websocket.Message.Send(conn, resizeFrame); err != nil {
 		return empty, classifyConsoleSocketError(probeCtx, err)
 	}
+	if err := awaitConsoleShell(probeCtx, conn); err != nil {
+		return empty, err
+	}
 	inputFrame, err := encodeTermproxyInput(command)
 	if err != nil {
 		return empty, ErrConsoleMalformedOutput

@@ -69,11 +69,11 @@ func newBootstrapGuestAddressRuntime(t *testing.T, options *bootstrapGuestAddres
 				if websocket.Message.Receive(conn, &resize) != nil || string(resize) != "1:120:40:" {
 					return
 				}
-				var command []byte
-				if websocket.Message.Receive(conn, &command) != nil {
+				command, err := receiveConsoleCommandForTest(conn)
+				if err != nil {
 					return
 				}
-				markers, ok := bootstrapGuestAddressMarkersFromCommand(string(command))
+				markers, ok := bootstrapGuestAddressMarkersFromCommand(command)
 				if !ok {
 					t.Errorf("command did not contain three nonce-bound address markers")
 					return

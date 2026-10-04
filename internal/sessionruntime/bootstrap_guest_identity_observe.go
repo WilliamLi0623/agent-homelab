@@ -163,6 +163,9 @@ func (r *ProxmoxRuntime) ObserveBootstrapGuestIdentity(ctx context.Context, bind
 	if err != nil || websocket.Message.Send(conn, resizeFrame) != nil {
 		return empty, classifyConsoleSocketError(probeCtx, errors.New("terminal resize failed"))
 	}
+	if err := awaitConsoleShell(probeCtx, conn); err != nil {
+		return empty, err
+	}
 	inputFrame, err := encodeTermproxyInput(command)
 	if err != nil || websocket.Message.Send(conn, inputFrame) != nil {
 		return empty, classifyConsoleSocketError(probeCtx, errors.New("terminal command send failed"))

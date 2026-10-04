@@ -122,6 +122,9 @@ func (r *ProxmoxRuntime) runBootstrapImageSanitationConsole(ctx context.Context,
 	if err != nil || websocket.Message.Send(conn, resizeFrame) != nil {
 		return empty, classifyConsoleSocketError(probeCtx, errors.New("terminal resize failed"))
 	}
+	if err := awaitConsoleShell(probeCtx, conn); err != nil {
+		return empty, err
+	}
 	inputFrame, err := encodeTermproxyInput(command)
 	if err != nil || websocket.Message.Send(conn, inputFrame) != nil {
 		return empty, classifyConsoleSocketError(probeCtx, errors.New("terminal command send failed"))

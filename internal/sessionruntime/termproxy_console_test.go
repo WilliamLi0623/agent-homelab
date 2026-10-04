@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -106,11 +107,11 @@ func newConsoleTestRuntime(t *testing.T, options *consoleTestOptions) (*ProxmoxR
 				if options.gotResize != "1:120:40:" {
 					return
 				}
-				var command []byte
-				if err := websocket.Message.Receive(conn, &command); err != nil {
+				command, err := receiveConsoleCommandForTest(conn)
+				if err != nil {
 					return
 				}
-				options.gotCommand = string(command)
+				options.gotCommand = command
 				if options.terminal != nil {
 					options.terminal(conn, string(command))
 				}
@@ -535,5 +536,101 @@ func TestNormalizeConsoleLineHandlesStackedPTYOutput(t *testing.T) {
 		if got := string(normalizeConsoleLine([]byte(raw))); got != want {
 			t.Errorf("normalizeConsoleLine(%q) = %q, want %q", raw, got, want)
 		}
+	}
+}
+
+var consoleShellReadyProbeForTest = regexp.MustCompile(`'(__CODEX_SHELL_[^']*)' '([^']*__)'`)
+
+// receiveConsoleCommandForTest answers readiness probes like a live shell
+// (joined marker line, stacked-PTY line ending) and returns the next input
+// frame, which is the fixed command under test.
+func receiveConsoleCommandForTest(conn *websocket.Conn) (string, error) {
+	for {
+		var frame []byte
+		if err := websocket.Message.Receive(conn, &frame); err != nil {
+			return "", err
+		}
+		if match := consoleShellReadyProbeForTest.FindStringSubmatch(string(frame)); match != nil {
+			if err := websocket.Message.Send(conn, []byte(match[1]+match[2]+"\r\r\n")); err != nil {
+				return "", err
+			}
+			continue
+		}
+		return string(frame), nil
+	}
+}
+
+// Right after a Session LXC starts its console only echoes typed input; the
+// probe must be re-typed until the shell actually executes it, and the echo of
+// the probe itself must never count as readiness.
+func TestAwaitConsoleShellIgnoresEchoAndRetriesUntilExecuted(t *testing.T) {
+	probes := 0
+	server := httptest.NewServer(websocket.Handler(func(conn *websocket.Conn) {
+		for {
+			var frame []byte
+			if err := websocket.Message.Receive(conn, &frame); err != nil {
+				return
+			}
+			probes++
+			_, typed, _ := strings.Cut(strings.TrimPrefix(string(frame), "0:"), ":")
+			if probes < 3 {
+				// Not ready: the line discipline only echoes the typed text.
+				_ = websocket.Message.Send(conn, []byte(strings.ReplaceAll(typed, "\n", "\r\n")))
+				continue
+			}
+			match := consoleShellReadyProbeForTest.FindStringSubmatch(typed)
+			if match == nil {
+				t.Errorf("unexpected probe %q", typed)
+				return
+			}
+			_ = websocket.Message.Send(conn, []byte("\x1b[?2004l\r"+match[1]+match[2]+"\r\r\n"))
+			var rest []byte
+			_ = websocket.Message.Receive(conn, &rest)
+			return
+		}
+	}))
+	defer server.Close()
+	conn, err := websocket.Dial("ws"+strings.TrimPrefix(server.URL, "http"), "", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	previous := consoleShellReadyInterval
+	consoleShellReadyIntervalForTest(10 * time.Millisecond)
+	defer consoleShellReadyIntervalForTest(previous)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := awaitConsoleShell(ctx, conn); err != nil {
+		t.Fatalf("awaitConsoleShell() error = %v", err)
+	}
+	if probes < 3 {
+		t.Fatalf("probes = %d; want readiness only after the shell executed a probe", probes)
+	}
+}
+
+func TestAwaitConsoleShellTimesOutWhenInputIsOnlyEchoed(t *testing.T) {
+	server := httptest.NewServer(websocket.Handler(func(conn *websocket.Conn) {
+		for {
+			var frame []byte
+			if err := websocket.Message.Receive(conn, &frame); err != nil {
+				return
+			}
+			_, typed, _ := strings.Cut(strings.TrimPrefix(string(frame), "0:"), ":")
+			_ = websocket.Message.Send(conn, []byte(strings.ReplaceAll(typed, "\n", "\r\n")))
+		}
+	}))
+	defer server.Close()
+	conn, err := websocket.Dial("ws"+strings.TrimPrefix(server.URL, "http"), "", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	previous := consoleShellReadyInterval
+	consoleShellReadyIntervalForTest(10 * time.Millisecond)
+	defer consoleShellReadyIntervalForTest(previous)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := awaitConsoleShell(ctx, conn); !errors.Is(err, ErrConsoleCanceled) {
+		t.Fatalf("awaitConsoleShell() error = %v; want canceled when only echo arrives", err)
 	}
 }

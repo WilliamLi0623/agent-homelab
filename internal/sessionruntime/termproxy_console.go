@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +24,8 @@ import (
 )
 
 const (
-	consoleProbeDeadline = 30 * time.Second
+	// Covers waiting for a just-started guest shell plus the fixed command.
+	consoleProbeDeadline = 2 * time.Minute
 	consoleOutputLimit   = 64 * 1024
 	consoleFrameLimit    = 64 * 1024
 	consoleProbeColumns  = 120
@@ -208,6 +210,9 @@ func (r *ProxmoxRuntime) ProbeConsole(ctx context.Context, binding store.Session
 			return empty, fmt.Errorf("%w: %v", ErrConsoleCanceled, probeCtx.Err())
 		}
 		return empty, ErrConsoleDisconnected
+	}
+	if err := awaitConsoleShell(probeCtx, conn); err != nil {
+		return empty, err
 	}
 	inputFrame, err := encodeTermproxyInput(command)
 	if err != nil || websocket.Message.Send(conn, inputFrame) != nil {
@@ -460,4 +465,81 @@ func normalizeConsoleLine(line []byte) []byte {
 		cleaned = cleaned[last+1:]
 	}
 	return cleaned
+}
+
+// consoleShellReadyInterval is how often the harmless readiness probe is
+// re-typed while the guest console shell is not yet consuming input.
+var consoleShellReadyInterval = 3 * time.Second
+
+// consoleShellReadyIntervalForTest shortens the probe interval in tests.
+func consoleShellReadyIntervalForTest(interval time.Duration) { consoleShellReadyInterval = interval }
+
+// consoleShellReadyOutputLimit bounds the echo and prompt noise read while
+// waiting for the shell.
+const consoleShellReadyOutputLimit = 256 * 1024
+
+// awaitConsoleShell proves the guest console shell executes input before any
+// fixed command is sent. Observed live: right after a Session LXC starts, the
+// console only echoes typed input (no shell consumes it yet) and the input is
+// lost. A harmless printf is re-typed until its joined marker appears as a
+// whole output line; the marker is split in the typed text, so the terminal
+// echo of the probe can never match. Only one reader runs at a time: the
+// goroutine stops reading as soon as the marker is seen.
+func awaitConsoleShell(ctx context.Context, conn *websocket.Conn) error {
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		return ErrConsoleHandshake
+	}
+	marker := "__CODEX_SHELL_READY_" + hex.EncodeToString(nonce) + "__"
+	half := len(marker) / 2
+	frame, err := encodeTermproxyInput("printf '%s%s\\n' '" + marker[:half] + "' '" + marker[half:] + "'\n")
+	if err != nil {
+		return ErrConsoleHandshake
+	}
+	found := make(chan struct{})
+	failed := make(chan error, 1)
+	go func() {
+		var line []byte
+		received := 0
+		for {
+			var message []byte
+			if err := websocket.Message.Receive(conn, &message); err != nil {
+				failed <- classifyConsoleSocketError(ctx, err)
+				return
+			}
+			received += len(message)
+			if received > consoleShellReadyOutputLimit {
+				failed <- ErrConsoleOutputLimit
+				return
+			}
+			for _, value := range message {
+				if value != '\n' {
+					line = append(line, value)
+					continue
+				}
+				if string(normalizeConsoleLine(line)) == marker {
+					close(found)
+					return
+				}
+				line = line[:0]
+			}
+		}
+	}()
+	ticker := time.NewTicker(consoleShellReadyInterval)
+	defer ticker.Stop()
+	for {
+		if err := websocket.Message.Send(conn, frame); err != nil {
+			return classifyConsoleSocketError(ctx, err)
+		}
+		select {
+		case <-found:
+			return nil
+		case err := <-failed:
+			return err
+		case <-ctx.Done():
+			_ = conn.Close()
+			return fmt.Errorf("%w: waiting for the console shell: %v", ErrConsoleCanceled, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }

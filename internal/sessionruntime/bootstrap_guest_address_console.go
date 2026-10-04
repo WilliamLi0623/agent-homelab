@@ -104,6 +104,9 @@ func (r *ProxmoxRuntime) ProbeBootstrapGuestIPv4(ctx context.Context, binding st
 	if err != nil || websocket.Message.Send(conn, resizeFrame) != nil {
 		return empty, ErrBootstrapGuestAddress
 	}
+	if err := awaitConsoleShell(probeCtx, conn); err != nil {
+		return empty, err
+	}
 	inputFrame, err := encodeTermproxyInput(command)
 	if err != nil || websocket.Message.Send(conn, inputFrame) != nil {
 		return empty, ErrBootstrapGuestAddress
