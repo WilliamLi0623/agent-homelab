@@ -47,6 +47,10 @@ func (f *fakeSessionAccount) ReadAccount(context.Context, string, string) (codex
 	return codexsession.AppServerAccount{Type: "chatgpt", PlanType: "pro"}, nil
 }
 
+func (f *fakeSessionAccount) DefaultModel(context.Context, string, string) (codexsession.AppServerModel, error) {
+	return codexsession.AppServerModel{Model: "model-a", DefaultReasoningEffort: "medium"}, nil
+}
+
 func TestSessionAccountOperatorRequiresOperatorRoutes(t *testing.T) {
 	database, err := store.Open(t.TempDir() + "/account.sqlite")
 	if err != nil {
@@ -94,6 +98,10 @@ func TestSessionAccountOperatorLoginRoutes(t *testing.T) {
 	recorder, body = operatorRequest(t, server, context.Background(), http.MethodGet, base, testSessionOperatorToken, nil)
 	if recorder.Code != http.StatusOK || body["logged_in"] != true || body["type"] != "chatgpt" || body["plan_type"] != "pro" {
 		t.Fatalf("read account = %d %v", recorder.Code, body)
+	}
+	recorder, body = operatorRequest(t, server, context.Background(), http.MethodGet, base+"/default-model", testSessionOperatorToken, nil)
+	if recorder.Code != http.StatusOK || body["model"] != "model-a" || body["default_reasoning_effort"] != "medium" {
+		t.Fatalf("default model = %d %v", recorder.Code, body)
 	}
 	account.readErr = fmt.Errorf("read guest account: %w", codexsession.ErrAccountNotLoggedIn)
 	recorder, body = operatorRequest(t, server, context.Background(), http.MethodGet, base, testSessionOperatorToken, nil)

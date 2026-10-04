@@ -45,6 +45,7 @@ type AppServer interface {
 	WaitDeviceCodeLogin(context.Context, string) (bool, error)
 	CancelDeviceCodeLogin(context.Context, string) (bool, error)
 	ReadAccount(context.Context) (codexsession.AppServerAccount, error)
+	DefaultModel(context.Context) (codexsession.AppServerModel, error)
 	Close(context.Context) error
 }
 
@@ -124,6 +125,10 @@ func (p processAppServer) CancelDeviceCodeLogin(ctx context.Context, loginID str
 
 func (p processAppServer) ReadAccount(ctx context.Context) (codexsession.AppServerAccount, error) {
 	return p.process.Client.ReadAccount(ctx)
+}
+
+func (p processAppServer) DefaultModel(ctx context.Context) (codexsession.AppServerModel, error) {
+	return p.process.Client.DefaultModel(ctx)
 }
 
 func (p processAppServer) Close(ctx context.Context) error { return p.process.Close(ctx) }
@@ -238,29 +243,53 @@ func (s *Service) LoginStatus(sessionID, epochID, loginID string) (LoginStatus, 
 // App Server. It is refused while a login is pending so the two processes
 // never race on the guest's credential file.
 func (s *Service) ReadAccount(ctx context.Context, sessionID, epochID string) (codexsession.AppServerAccount, error) {
+	var account codexsession.AppServerAccount
+	err := s.withGuest(ctx, sessionID, epochID, func(ctx context.Context, server AppServer) error {
+		var err error
+		if account, err = server.ReadAccount(ctx); err != nil {
+			return fmt.Errorf("read guest account: %w", err)
+		}
+		return nil
+	})
+	return account, err
+}
+
+// DefaultModel reports the guest Codex's default model, used to choose the
+// per-epoch thread model pin (decision D13).
+func (s *Service) DefaultModel(ctx context.Context, sessionID, epochID string) (codexsession.AppServerModel, error) {
+	var model codexsession.AppServerModel
+	err := s.withGuest(ctx, sessionID, epochID, func(ctx context.Context, server AppServer) error {
+		var err error
+		if model, err = server.DefaultModel(ctx); err != nil {
+			return fmt.Errorf("read guest default model: %w", err)
+		}
+		return nil
+	})
+	return model, err
+}
+
+// withGuest runs one read against a fresh guest App Server.
+func (s *Service) withGuest(ctx context.Context, sessionID, epochID string, read func(context.Context, AppServer) error) error {
 	s.mu.Lock()
 	current, ok := s.logins[epochKey{sessionID, epochID}]
 	pending := ok && (current.id == "" || current.status == LoginPending)
 	s.mu.Unlock()
 	if pending {
-		return codexsession.AppServerAccount{}, ErrLoginInProgress
+		return ErrLoginInProgress
 	}
 	ctx, cancel := context.WithTimeout(ctx, cleanupTimeout)
 	defer cancel()
 	config, err := s.resolve(ctx, sessionID, epochID)
 	if err != nil {
-		return codexsession.AppServerAccount{}, err
+		return err
 	}
 	server, err := s.open(ctx, config)
 	if err != nil {
-		return codexsession.AppServerAccount{}, fmt.Errorf("open guest App Server: %w", err)
+		return fmt.Errorf("open guest App Server: %w", err)
 	}
-	account, err := server.ReadAccount(ctx)
+	readErr := read(ctx, server)
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	_ = server.Close(closeCtx)
 	closeCancel()
-	if err != nil {
-		return codexsession.AppServerAccount{}, fmt.Errorf("read guest account: %w", err)
-	}
-	return account, nil
+	return readErr
 }
