@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -15,7 +16,7 @@ import (
 	"golang.org/x/net/websocket"
 )
 
-const bootstrapGuestIdentityConsoleOutputLimit = 8 * 1024
+const bootstrapGuestIdentityConsoleOutputLimit = 64 * 1024
 
 // BootstrapGuestIdentityConsoleResult reports the guest identity observed
 // during a completed fixed installer command. It is not bootstrap-stage
@@ -132,6 +133,7 @@ func (r *ProxmoxRuntime) InstallBootstrapGuestIdentity(ctx context.Context, bind
 		var message []byte
 		if err := websocket.Message.Receive(conn, &message); err != nil {
 			if errors.Is(err, websocket.ErrFrameTooLarge) || outputBytes+len(message) > bootstrapGuestIdentityConsoleOutputLimit {
+				log.Printf("Session bootstrap guest_identity console output limit: received=%d frame=%d frame_too_large=%t", outputBytes, len(message), errors.Is(err, websocket.ErrFrameTooLarge))
 				return empty, ErrConsoleOutputLimit
 			}
 			if outputBytes > 0 && probeCtx.Err() == nil {
@@ -140,6 +142,7 @@ func (r *ProxmoxRuntime) InstallBootstrapGuestIdentity(ctx context.Context, bind
 			return empty, classifyConsoleSocketError(probeCtx, err)
 		}
 		if len(message) > consoleFrameLimit || len(message) > bootstrapGuestIdentityConsoleOutputLimit-outputBytes {
+			log.Printf("Session bootstrap guest_identity console output limit: received=%d frame=%d", outputBytes, len(message))
 			return empty, ErrConsoleOutputLimit
 		}
 		outputBytes += len(message)
