@@ -47,6 +47,7 @@ type fakeRuntime struct {
 	onWorkspaceExists func()
 	onReady           func()
 	onStopCall        func()
+	onStartCall       func()
 	verifyErr         error
 	readyErr          error
 	readyCalls        int
@@ -209,6 +210,9 @@ func (r *fakeRuntime) WorkspaceVolumeExists(_ context.Context, volumeID string) 
 
 func (r *fakeRuntime) Start(_ context.Context, vmid int) error {
 	r.startCalls++
+	if r.onStartCall != nil {
+		r.onStartCall()
+	}
 	if r.startErr == nil {
 		if guest := r.guest(vmid); guest != nil {
 			guest.state = RuntimeRunning
