@@ -133,6 +133,15 @@ func TestBootstrapGuestIdentityCommandInstallsSafelyInLinuxFixture(t *testing.T)
 	if got, err := os.ReadFile(paths[bootstrapGuestIdentityDropinPath]); err != nil || !strings.Contains(string(got), "PasswordAuthentication no") || !strings.Contains(string(got), "KbdInteractiveAuthentication no") {
 		t.Fatalf("sshd drop-in = %q, err=%v", got, err)
 	}
+	// Observed live: `codex app-server` refuses a CODEX_HOME that does not
+	// exist, so the binding's isolated home is created here, private.
+	home := filepath.Join(paths["/root"], strings.TrimPrefix(bootstrapCodexHome(binding), "/root/"))
+	if info, err := os.Lstat(home); err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Fatalf("isolated CODEX_HOME = %v, err=%v; want a 0700 directory", info, err)
+	}
+	if info, err := os.Lstat(filepath.Dir(home)); err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Fatalf("CODEX_HOME parent = %v, err=%v; want a 0700 directory", info, err)
+	}
 	markerBytes, err := os.ReadFile(paths[bootstrapGuestIdentityMarkerPath])
 	if err != nil {
 		t.Fatalf("verified binding marker missing: %v", err)
@@ -163,7 +172,8 @@ func TestBootstrapGuestIdentityCommandRefusesExistingArtifactsAndDoesNotComplete
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("safe command execution fixture requires sh")
 	}
-	for _, artifact := range []string{bootstrapGuestIdentityHostKeyPath, bootstrapGuestIdentityHostPublicKeyPath, bootstrapGuestIdentityDropinPath, bootstrapGuestIdentityMarkerPath} {
+	fixtureHome := bootstrapCodexHome(store.SessionRuntimeBinding{ID: "binding-fixture", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-a", VMID: 4002})
+	for _, artifact := range []string{bootstrapGuestIdentityHostKeyPath, bootstrapGuestIdentityHostPublicKeyPath, bootstrapGuestIdentityDropinPath, bootstrapGuestIdentityMarkerPath, fixtureHome} {
 		t.Run(filepath.Base(artifact), func(t *testing.T) {
 			binding := store.SessionRuntimeBinding{ID: "binding-fixture", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-a", VMID: 4002}
 			markers, command, err := makeBootstrapGuestIdentityCommand(binding, publicMaterialFixture(t))
@@ -179,7 +189,10 @@ func TestBootstrapGuestIdentityCommandRefusesExistingArtifactsAndDoesNotComplete
 				t.Fatal(err)
 			}
 			writeGuestIdentityShimsMinimal(t, shimDir, binding)
-			artifactPath := paths[artifact]
+			artifactPath, mapped := paths[artifact]
+			if !mapped {
+				artifactPath = filepath.Join(paths["/root"], strings.TrimPrefix(artifact, "/root/"))
+			}
 			if err := os.MkdirAll(filepath.Dir(artifactPath), 0700); err != nil {
 				t.Fatal(err)
 			}
