@@ -73,6 +73,7 @@ type Server struct {
 	requireRoute           bool
 	sessionRuntime         *sessionruntime.Manager
 	sessionAccount         SessionAccountService
+	sessionThread          SessionThreadService
 	mux                    *http.ServeMux
 }
 
