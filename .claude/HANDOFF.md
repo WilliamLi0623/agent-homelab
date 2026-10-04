@@ -4,25 +4,28 @@
 2026-10-04 (Asia/Taipei afternoon)
 
 ## Session purpose
-P28 Task 4 live acceptance → S1a lifecycle fencing → S3 groundwork (guest Codex login). Ended per SESSION_POLICY (context far beyond Red).
+S3-A guest login service + operator routes (commit 399ae9a). Deploy blocked on permission.
 
 ## State at end
-- Branch `claude/p28-task4-live-acceptance`, HEAD `a04d2f6` + this governance commit. Canonical project state: `codex-homelab-chatgpt/docs/agents/PROJECT_STATE.md` (owned by Sol; not duplicated here).
-- Runtime: LXC210 runs `59a236e` (SHA256 `ca4a32b7…fb19`). g9 = Session `p28-accept-1`, VMID 4002, READY. 4003 deleted (approved). Claude holds leases lxc210/session-pool.
-- Task 4 live lifecycle accepted: fresh create, replace, stop/resume, reconcile, discard-delete.
-- Review pending: mailbox msg `d6d5858f…` task `p28-s1a-lifecycle-fencing-v2-20261004` (base a02541b, commit 59a236e). Orchestrator daemon NOT running. Msg `c78c6449…` has a mistyped SHA and will be rejected at dispatch — leave it.
-- Ledger (ignored, Claude-owned): `.superpowers/sdd/2026-09-30-p28-linux-multi-backend-codex-session-control-plane/progress.md`.
+- Branch `claude/p28-task4-live-acceptance`. S3-A implemented in commit `399ae9a` (base `9567ad1`). Canonical project state: `codex-homelab-chatgpt/docs/agents/PROJECT_STATE.md`.
+- Runtime UNCHANGED: LXC210 still runs `59a236e`; g9 = `p28-accept-1`, VMID 4002, READY. Claude holds leases lxc210/session-pool.
+- S3-A deploy and REVIEW_REQUEST were NOT done: the Claude Code auto-mode classifier denied the production deploy (and the follow-up mailbox lookup). Needs explicit human permission.
+- Linux build of `399ae9a` sits in this session's scratchpad `deploy-399ae9a/` (controller SHA256 `92c41514…a456`; test binaries for sessionruntime/codexsession/sessionaccount; bundle.tgz in 37 × 1 MiB chunks). Rebuild if the scratchpad is gone.
+- Earlier review still pending: mailbox msg `d6d5858f…` (base a02541b, commit 59a236e). Msg `c78c6449…` has a mistyped SHA — leave it.
 
-## Tests
-PASS (Windows): store, codexsession, sessionruntime, api, cmd/controller. Linux gate PASS for 59a236e. NOT RUN on Linux: `a04d2f6` (resolver test skips on Windows).
+## Tests (399ae9a)
+PASS (Windows): `go test ./... -count=1`, `go vet ./...`, `go build ./cmd/...`, `git diff --check`. NOT RUN on Linux yet.
 
-## Uncommitted work in progress
-`internal/sessionaccount/service_test.go` (untracked, does not compile yet): tests for a guest device-code login service.
+## What S3-A added
+- `internal/sessionaccount/service.go`: device-code login on a READY epoch's guest App Server, detached process ctx (cancelled only after Close), wait ctx = timeout, one pending login per epoch, expiry → cancel + close, ReadAccount refused while pending. In-memory only (Controller restart forgets logins).
+- `internal/api/session_account_operator.go`: POST `.../{session}/{epoch}/account/login` (201, no-store), GET `.../account/login/{login}`, GET `.../account`; shares operator token; raw guest errors logged, never returned.
+- `cmd/controller/main.go`: wired when SessionBootstrap is configured; 15 min login timeout.
 
-## Exact next action (atomic task S3-A: guest login service)
-1. Implement `internal/sessionaccount/service.go` to satisfy that test: `NewService(bindings, resolver, opener, timeout)`, `StartLogin` (binding READY via resolver; open the App Server under its **own** `context.WithTimeout(context.Background(), timeout)`, never the request ctx; one pending login per epoch → `ErrLoginInProgress`; return LoginID/VerificationURL/UserCode/ExpiresAt; background wait with `WaitDeviceCodeLogin`; on expiry `CancelDeviceCodeLogin`; always Close), `LoginStatus` (PENDING/SUCCEEDED/FAILED/EXPIRED, `ErrLoginNotFound`), `ReadAccount` (fresh process, type/plan only, never email). Real opener = `codexsession.StartSSHAppServerProcess` adapter.
-2. Operator routes in `internal/api/session_runtime_operator.go`: POST `.../{session}/{epoch}/account/login`, GET `.../account/login/{login_id}`, GET `.../account`; wire in `cmd/controller`. Never log the user code.
-3. Validate, commit, deploy via the Linux gate, then ask the human to complete the device login on g9 (S3). Publish REVIEW_REQUEST via `agent_bridge.py enqueue` using SHAs from `git rev-parse` only.
+## Exact next action
+1. With human permission: Linux gate + deploy `399ae9a` to LXC210 (chunked SHA-verified upload like the 59a236e deploy; gate sessionruntime/codexsession/sessionaccount Linux tests; verify installed SHA256).
+2. POST `.../p28-accept-1/p28-accept-1-e1/account/login`; hand the verification URL + user code to the human ONLY (never log/commit them); poll status; then GET `.../account` (expect type/plan).
+3. Publish REVIEW_REQUEST (base `9567ad1`, commit `399ae9a`) via `agent_bridge.py enqueue`, SHAs from `git rev-parse`.
+4. Known gap: GET `.../account` before any login likely returns 502 (`account/read` with null account fails as "incomplete metadata"); decide if "not logged in" should be a distinct result.
 
 ## Open questions for review (do not decide alone)
 Epoch STARTING→ACTIVE has no transition; thread start options (cwd `/workspace`, sandbox/approval policy, model pin) for S4.
