@@ -246,6 +246,13 @@ func (c *BootstrapCoordinator) VerifyReady(ctx context.Context, expected store.S
 		return ErrBootstrapBinding
 	}
 	for i, stage := range bootstrapStages() {
+		if stage == store.SessionBootstrapIsolation {
+			// Isolation proves the pre-release fence (every NIC link_down),
+			// which network_enabled deliberately reverses; its COMPLETE
+			// checkpoint was required above, and the current network state is
+			// proven by network_enabled's own observation.
+			continue
+		}
 		current, err = c.currentBinding(ctx, expected)
 		if err != nil {
 			return err

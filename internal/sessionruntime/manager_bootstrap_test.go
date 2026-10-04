@@ -52,7 +52,7 @@ func TestManagerBootstrapCreateAndResume(t *testing.T) {
 	manager.config.Bootstrap = coordinator
 	ctx := context.Background()
 	binding, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
-	if err != nil || binding.State != "READY" || driver.applyCalls != 9 || len(driver.observeCalls) != 9 || runtime.readyCalls != 0 {
+	if err != nil || binding.State != "READY" || driver.applyCalls != 9 || len(driver.observeCalls) != 8 || runtime.readyCalls != 0 {
 		t.Fatalf("create: state=%s applies=%d observed=%d runtime_ready=%d error=%v", binding.State, driver.applyCalls, len(driver.observeCalls), runtime.readyCalls, err)
 	}
 	if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
@@ -61,7 +61,7 @@ func TestManagerBootstrapCreateAndResume(t *testing.T) {
 	if err := manager.Resume(ctx, "session-a", "epoch-a"); err != nil {
 		t.Fatal(err)
 	}
-	if driver.applyCalls != 9 || len(driver.observeCalls) != 18 || runtime.readyCalls != 0 {
+	if driver.applyCalls != 9 || len(driver.observeCalls) != 16 || runtime.readyCalls != 0 {
 		t.Fatalf("resume replayed bootstrap or skipped readiness: apply=%d observed=%d runtime_ready=%d", driver.applyCalls, len(driver.observeCalls), runtime.readyCalls)
 	}
 }
