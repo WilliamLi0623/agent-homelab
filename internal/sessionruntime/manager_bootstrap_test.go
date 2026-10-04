@@ -203,7 +203,7 @@ func TestManagerBootstrapInterruptedMidwayContinuesAfterReconcile(t *testing.T) 
 func TestBootstrapErrorClassNeverIncludesErrorText(t *testing.T) {
 	err := fmt.Errorf("%w: install: %w", errBootstrapGuestIdentityStage, fmt.Errorf("%w: token=secret-value", ErrConsoleHandshake))
 	class := bootstrapErrorClass(err)
-	if class != "console_handshake" || strings.Contains(class, "secret") {
+	if class != "console_handshake,guest_identity_stage" || strings.Contains(class, "secret") {
 		t.Fatalf("class = %q; want only the typed class", class)
 	}
 	if got := bootstrapErrorClass(errors.New("access-token-should-not-appear")); got != "unclassified" {

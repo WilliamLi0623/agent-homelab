@@ -94,6 +94,9 @@ func makeBootstrapGuestIdentityCommand(binding store.SessionRuntimeBinding, clie
 		"sshd -t 2>/dev/null || fail\n" +
 		"effective=$(sshd -T 2>/dev/null) || fail\n" +
 		"printf '%s\\n' \"$effective\" | awk 'BEGIN {hostkeys=0; ok=1} $1==\"hostkey\" {hostkeys++; if ($2!=\"" + bootstrapGuestIdentityHostKeyPath + "\") ok=0} $1==\"passwordauthentication\" && $2==\"no\" {password=1} $1==\"kbdinteractiveauthentication\" && $2==\"no\" {keyboard=1} $1==\"pubkeyauthentication\" && $2==\"yes\" {pubkey=1} END {if (hostkeys!=1 || !password || !keyboard || !pubkey || !ok) exit 1}' || fail\n" +
+		// The guest network is still fenced here. A running sshd listener keeps
+		// the host keys it loaded at start, so it must reload the pinned key.
+		"systemctl try-restart ssh.service 2>/dev/null || fail\n" +
 		"printf '%s' \"$PAYLOAD_B64\" | base64 -d > " + bootstrapGuestIdentityMarkerPath + " 2>/dev/null || fail\n" +
 		"chmod 600 " + bootstrapGuestIdentityMarkerPath + " 2>/dev/null || fail\n" +
 		"sync -f " + bootstrapGuestIdentityMarkerPath + " 2>/dev/null || fail\n" +
