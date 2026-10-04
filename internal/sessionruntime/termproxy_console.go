@@ -422,7 +422,8 @@ const consoleScriptLineLength = 76
 
 // consoleScriptCommandEncoded types a fixed base64-encoded script into the
 // console shell as a here-document of short lines, after disabling echo so
-// the script body does not count against the bounded console output.
+// the script body does not count against the bounded console output, and
+// re-enables echo afterwards.
 func consoleScriptCommandEncoded(encoded, interpreter string) string {
 	var command strings.Builder
 	command.WriteString("stty -echo 2>/dev/null\n")
@@ -437,6 +438,9 @@ func consoleScriptCommandEncoded(encoded, interpreter string) string {
 		encoded = encoded[size:]
 	}
 	command.WriteString(consoleScriptTerminator + "\n")
+	// The console PTY is persistent (dtach); restore echo so a later
+	// interactive user does not inherit invisible input.
+	command.WriteString("stty echo 2>/dev/null\n")
 	return command.String()
 }
 

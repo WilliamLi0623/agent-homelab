@@ -453,7 +453,9 @@ func decodeConsoleSnippetForTest(command string) ([]byte, error) {
 // produced by consoleScriptCommandEncoded and enforces its line-length bound.
 func decodeConsoleScriptCommandForTest(command string) (string, string, error) {
 	lines := strings.Split(command, "\n")
-	if len(lines) < 4 || lines[0] != "stty -echo 2>/dev/null" || lines[len(lines)-1] != "" || lines[len(lines)-2] != consoleScriptTerminator {
+	// Echo is disabled for the script body and restored afterwards so a later
+	// interactive user of the persistent console PTY can see typed input.
+	if len(lines) < 5 || lines[0] != "stty -echo 2>/dev/null" || lines[len(lines)-1] != "" || lines[len(lines)-2] != "stty echo 2>/dev/null" || lines[len(lines)-3] != consoleScriptTerminator {
 		return "", "", errors.New("unexpected console script envelope")
 	}
 	interpreter := ""
@@ -468,7 +470,7 @@ func decodeConsoleScriptCommandForTest(command string) (string, string, error) {
 		return "", "", errors.New("unexpected console script interpreter line")
 	}
 	var encoded strings.Builder
-	for _, line := range lines[2 : len(lines)-2] {
+	for _, line := range lines[2 : len(lines)-3] {
 		if len(line) == 0 || len(line) > consoleScriptLineLength {
 			return "", "", errors.New("console script line violates the line-length bound")
 		}
