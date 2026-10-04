@@ -213,11 +213,14 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 	return nil
 }
 
-// VerifyReady proves that every completed bootstrap checkpoint still matches a
-// fresh read-only observation for the exact runtime generation. It never
-// applies a stage or changes checkpoint state. This is technical guest/App
-// Server transport readiness only; account identity and authenticated model
-// turns remain separate acceptance gates.
+// VerifyReady requires every bootstrap checkpoint to be COMPLETE for the exact
+// runtime generation, and proves that each one whose observation is still valid
+// after network release matches a fresh read-only observation. Stages whose
+// observation itself requires the pre-release fence are proven historically by
+// their COMPLETE checkpoint (see bootstrapStageObservedOnlyWhileFenced). It
+// never applies a stage or changes checkpoint state. This is technical
+// guest/App Server transport readiness only; account identity and
+// authenticated model turns remain separate acceptance gates.
 func (c *BootstrapCoordinator) VerifyReady(ctx context.Context, expected store.SessionRuntimeBinding) error {
 	if c == nil || c.store == nil || c.driver == nil || ctx == nil || !validBootstrapBinding(expected) {
 		return ErrBootstrapConfiguration
@@ -245,18 +248,8 @@ func (c *BootstrapCoordinator) VerifyReady(ctx context.Context, expected store.S
 	if err := c.driver.VerifyIdentity(ctx, current); err != nil {
 		return ErrBootstrapBinding
 	}
-	fenced := true
 	for i, stage := range bootstrapStages() {
-		if stage == store.SessionBootstrapNetworkEnabled {
-			fenced = false
-		}
-		if fenced {
-			// Stages before network_enabled were applied under the fence and
-			// observe through a link_down proof that network_enabled
-			// deliberately reverses, so they cannot be re-observed once
-			// released. Their COMPLETE checkpoints were required above; the
-			// released guest is proven by network_enabled and by the strict
-			// pinned-SSH stages after it.
+		if bootstrapStageObservedOnlyWhileFenced(stage) {
 			continue
 		}
 		current, err = c.currentBinding(ctx, expected)
@@ -269,6 +262,20 @@ func (c *BootstrapCoordinator) VerifyReady(ctx context.Context, expected store.S
 		}
 	}
 	return nil
+}
+
+// bootstrapStageObservedOnlyWhileFenced reports the stages whose observation
+// verifies the link_down isolation proof that network_enabled deliberately
+// releases (isolation itself and the guest-console stages bound to it), so they
+// can never be re-observed on a released guest. The image backup is a
+// Controller-local durable readback and is deliberately not listed: it stays
+// observable, and a missing or changed backup must prevent readiness.
+func bootstrapStageObservedOnlyWhileFenced(stage store.SessionBootstrapStage) bool {
+	switch stage {
+	case store.SessionBootstrapIsolation, store.SessionBootstrapGuestIdentity, store.SessionBootstrapHostPin, store.SessionBootstrapImageSanitized:
+		return true
+	}
+	return false
 }
 
 func (c *BootstrapCoordinator) currentBinding(ctx context.Context, expected store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
