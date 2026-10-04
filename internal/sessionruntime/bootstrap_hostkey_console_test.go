@@ -73,16 +73,16 @@ func newBootstrapHostKeyRuntime(t *testing.T, options *bootstrapHostKeyConsoleOp
 				if websocket.Message.Receive(conn, &resize) != nil || string(resize) != "1:120:40:" {
 					return
 				}
-				var command []byte
-				if websocket.Message.Receive(conn, &command) != nil {
+				command, err := receiveConsoleCommandForTest(conn)
+				if err != nil {
 					return
 				}
-				options.output = string(command)
+				options.output = command
 				if options.terminal != nil {
-					options.terminal(conn, string(command))
+					options.terminal(conn, command)
 					return
 				}
-				markers, ok := hostKeyMarkersFromCommand(string(command))
+				markers, ok := hostKeyMarkersFromCommand(command)
 				if !ok {
 					t.Errorf("command did not contain six random markers")
 					return

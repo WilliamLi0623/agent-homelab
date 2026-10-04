@@ -132,6 +132,9 @@ func (r *ProxmoxRuntime) ProbeBootstrapHostKey(ctx context.Context, binding stor
 	if err != nil || websocket.Message.Send(conn, resizeFrame) != nil {
 		return empty, classifyConsoleSocketError(probeCtx, errors.New("terminal write failed"))
 	}
+	if err := awaitConsoleShell(probeCtx, conn); err != nil {
+		return empty, err
+	}
 	inputFrame, err := encodeTermproxyInput(command)
 	if err != nil || websocket.Message.Send(conn, inputFrame) != nil {
 		return empty, classifyConsoleSocketError(probeCtx, errors.New("terminal write failed"))
