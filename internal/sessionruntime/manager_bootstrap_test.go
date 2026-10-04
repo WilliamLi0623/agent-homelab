@@ -259,3 +259,73 @@ func TestStopAcceptsAGenerationWhoseBootstrapIsStuck(t *testing.T) {
 		})
 	}
 }
+
+// Review of a02541b (P1): a Stop that lands between Create recording STARTING
+// and its Start taking effect must not finalize STOPPED, or the database says
+// STOPPED while the guest runs. The Stop is injected synchronously at the
+// instant Start is issued, before it takes effect.
+func TestStopCannotFinalizeBeforeAnInflightStart(t *testing.T) {
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	ctx := context.Background()
+	var stopErr error
+	injected := false
+	runtime.onStartCall = func() {
+		if injected {
+			return
+		}
+		injected = true
+		stopErr = manager.Stop(ctx, "session-a", "epoch-a")
+	}
+	created, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
+	if !injected {
+		t.Fatal("Start was never issued")
+	}
+	if !errors.Is(stopErr, ErrOperationInProgress) || !errors.Is(stopErr, store.ErrSessionRuntimeBindingConflict) {
+		t.Fatalf("overlapping Stop() error = %v; want an in-progress conflict", stopErr)
+	}
+	if err != nil || created.State != "READY" {
+		t.Fatalf("Create() = %+v, %v; want the in-flight start to finish READY", created, err)
+	}
+	binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a")
+	if err != nil || binding.State != "READY" || runtime.guests[binding.VMID].state != RuntimeRunning {
+		t.Fatalf("binding = %+v, %v; want READY with the guest running, never STOPPED over a running guest", binding, err)
+	}
+	if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
+		t.Fatalf("Stop() after the operation finished = %v", err)
+	}
+}
+
+// A Start issued before a Controller restart may still be queued in Proxmox
+// while the guest looks stopped; Stop must not record STOPPED until no
+// Proxmox task is active for the guest.
+func TestStopOfStuckGenerationWaitsForActiveProxmoxTask(t *testing.T) {
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	driver := &managerBootstrapDriver{applyErr: errors.New("console closed"), applyErrStage: store.SessionBootstrapGuestIdentity}
+	coordinator, err := NewBootstrapCoordinator(db, driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.config.Bootstrap = coordinator
+	ctx := context.Background()
+	created, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("Create() error = %v, want unknown outcome", err)
+	}
+	runtime.guests[created.VMID].state = RuntimeStopped
+	runtime.activeTaskVMIDs = map[int]bool{created.VMID: true}
+	if err := manager.Stop(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrReconciliationNeeded) {
+		t.Fatalf("Stop() with an active Proxmox task = %v; want reconciliation needed", err)
+	}
+	if binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); err != nil || binding.State == "STOPPED" {
+		t.Fatalf("binding = %+v, %v; must not be STOPPED while a Proxmox task is active", binding, err)
+	}
+	runtime.activeTaskVMIDs = nil
+	if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
+		t.Fatalf("Stop() once quiescent = %v", err)
+	}
+	if binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); err != nil || binding.State != "STOPPED" {
+		t.Fatalf("binding = %+v, %v; want STOPPED", binding, err)
+	}
+}

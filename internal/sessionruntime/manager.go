@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
@@ -21,6 +22,9 @@ var (
 	// ErrWorkspaceRetained: deleting a runtime destroys its workspace in
 	// Proxmox, so Delete requires an explicit discard.
 	ErrWorkspaceRetained = errors.New("deleting a Session runtime destroys its workspace; discard it explicitly")
+	// ErrOperationInProgress: another lifecycle operation for the same Session
+	// epoch is still running in this Controller; retry after it finishes.
+	ErrOperationInProgress = fmt.Errorf("another Session runtime operation is in progress: %w", store.ErrSessionRuntimeBindingConflict)
 )
 
 const SessionSystemStorage = "local"
@@ -99,6 +103,34 @@ type Manager struct {
 	runtime Runtime
 	config  Config
 	clock   func() time.Time
+
+	// operationsMu guards operations: the Session epochs with a lifecycle
+	// operation in progress in this Controller. A durable state check is not
+	// an execution barrier: without this, a Stop could finalize STOPPED in
+	// the gap between Create recording STARTING and its Start taking effect.
+	operationsMu sync.Mutex
+	operations   map[string]bool
+}
+
+// beginOperation admits one lifecycle operation per Session epoch at a time.
+// It never waits: operations can run for many minutes, so an overlapping
+// request is refused with ErrOperationInProgress and may be retried.
+func (m *Manager) beginOperation(sessionID, epochID string) (func(), error) {
+	key := sessionID + "/" + epochID
+	m.operationsMu.Lock()
+	defer m.operationsMu.Unlock()
+	if m.operations[key] {
+		return nil, ErrOperationInProgress
+	}
+	if m.operations == nil {
+		m.operations = make(map[string]bool)
+	}
+	m.operations[key] = true
+	return func() {
+		m.operationsMu.Lock()
+		delete(m.operations, key)
+		m.operationsMu.Unlock()
+	}, nil
 }
 
 func NewManager(db *store.Store, runtime Runtime, config Config) (*Manager, error) {
@@ -122,6 +154,11 @@ func (m *Manager) Create(ctx context.Context, request CreateRequest) (store.Sess
 	if strings.TrimSpace(request.ID) != request.ID || request.ID == "" || strings.TrimSpace(request.SessionID) != request.SessionID || request.SessionID == "" || strings.TrimSpace(request.EpochID) != request.EpochID || request.EpochID == "" || strings.TrimSpace(request.Generation) != request.Generation || request.Generation == "" {
 		return store.SessionRuntimeBinding{}, fmt.Errorf("%w: request id, session id, epoch id, and generation are required", store.ErrSessionRuntimeBindingInvalid)
 	}
+	release, err := m.beginOperation(request.SessionID, request.EpochID)
+	if err != nil {
+		return store.SessionRuntimeBinding{}, err
+	}
+	defer release()
 	if binding, found, err := m.existingCreateBinding(ctx, request); found || err != nil {
 		return binding, err
 	}
@@ -321,6 +358,11 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 	if strings.TrimSpace(generation) != generation || generation == "" {
 		return store.SessionRuntimeBinding{}, fmt.Errorf("replacement generation is required: %w", ErrInvalidConfig)
 	}
+	release, err := m.beginOperation(sessionID, epochID)
+	if err != nil {
+		return store.SessionRuntimeBinding{}, err
+	}
+	defer release()
 	binding, err := m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 	if err != nil {
 		return store.SessionRuntimeBinding{}, err
@@ -355,7 +397,7 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 		return binding, errors.New("refusing to replace Session runtime without a recorded persistent workspace volume")
 	}
 	if binding.State == "READY" {
-		if err := m.Stop(ctx, sessionID, epochID); err != nil {
+		if err := m.stop(ctx, sessionID, epochID); err != nil {
 			return m.currentBindingWithError(ctx, binding, err)
 		}
 		binding, err = m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
@@ -810,6 +852,15 @@ func (m *Manager) currentBindingWithError(ctx context.Context, fallback store.Se
 }
 
 func (m *Manager) Stop(ctx context.Context, sessionID, epochID string) error {
+	release, err := m.beginOperation(sessionID, epochID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return m.stop(ctx, sessionID, epochID)
+}
+
+func (m *Manager) stop(ctx context.Context, sessionID, epochID string) error {
 	binding, err := m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 	if err != nil {
 		return err
@@ -832,6 +883,15 @@ func (m *Manager) Stop(ctx context.Context, sessionID, epochID string) error {
 		if state == RuntimeStopped {
 			if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
 				return fmt.Errorf("verify stopped Session runtime: %v: %w", err, ErrReconciliationNeeded)
+			}
+			// A Start issued earlier (for example before a Controller restart)
+			// may still be queued in Proxmox while the guest looks stopped.
+			active, err := m.runtime.ActiveTasks(ctx, binding.VMID)
+			if err != nil {
+				return fmt.Errorf("check Proxmox tasks before recording STOPPED: %w", err)
+			}
+			if active {
+				return fmt.Errorf("a Proxmox task is still active for the Session guest; refusing to record STOPPED: %w", ErrReconciliationNeeded)
 			}
 			return m.transition(ctx, binding.ID, binding.State, "STOPPED", "", m.clock())
 		}
@@ -859,6 +919,11 @@ func (m *Manager) Stop(ctx context.Context, sessionID, epochID string) error {
 }
 
 func (m *Manager) Resume(ctx context.Context, sessionID, epochID string) error {
+	release, err := m.beginOperation(sessionID, epochID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	binding, err := m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 	if err != nil {
 		return err
@@ -901,6 +966,11 @@ func (m *Manager) Resume(ctx context.Context, sessionID, epochID string) error {
 // references, so deleting a runtime also deletes its persistent workspace;
 // this is refused unless the caller explicitly discards the workspace.
 func (m *Manager) Delete(ctx context.Context, sessionID, epochID string, discardWorkspace bool) error {
+	release, err := m.beginOperation(sessionID, epochID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	binding, err := m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 	if err != nil {
 		return err
@@ -979,6 +1049,11 @@ func (m *Manager) finishDiscard(ctx context.Context, binding store.SessionRuntim
 // provisioning is left to a Replace retry; Create never produces
 // UNKNOWN/allocate and still rejects a non-READY existing binding.
 func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (store.SessionRuntimeBinding, error) {
+	release, err := m.beginOperation(sessionID, epochID)
+	if err != nil {
+		return store.SessionRuntimeBinding{}, err
+	}
+	defer release()
 	binding, err := m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 	if err != nil {
 		return store.SessionRuntimeBinding{}, err
