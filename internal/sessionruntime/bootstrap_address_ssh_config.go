@@ -27,7 +27,7 @@ func newBootstrapAddressSSHConfigResolver(runtime *ProxmoxRuntime, sshExecutable
 			return runtime.ProbeBootstrapGuestIPv4(probeCtx, binding)
 		})
 		if err != nil {
-			return empty, ErrBootstrapGuestAddress
+			return empty, err
 		}
 		home := bootstrapCodexHome(binding)
 		if home == "" {
@@ -70,20 +70,30 @@ func bootstrapGuestAddressSettleForTest(settle, interval time.Duration) func() {
 }
 
 func probeBootstrapGuestAddressUntilSettled(ctx context.Context, probe func(context.Context) (BootstrapGuestIPv4ProbeResult, error)) (BootstrapGuestIPv4ProbeResult, error) {
-	deadline := time.Now().Add(bootstrapGuestAddressSettle)
+	if ctx == nil || probe == nil {
+		return BootstrapGuestIPv4ProbeResult{}, ErrBootstrapGuestAddress
+	}
+	bounded, cancel := context.WithTimeout(ctx, bootstrapGuestAddressSettle)
+	defer cancel()
 	for {
-		result, err := probe(ctx)
+		if err := bounded.Err(); err != nil {
+			return BootstrapGuestIPv4ProbeResult{}, errors.Join(ErrBootstrapGuestAddress, err)
+		}
+		result, err := probe(bounded)
+		if contextErr := bounded.Err(); contextErr != nil {
+			return BootstrapGuestIPv4ProbeResult{}, errors.Join(ErrBootstrapGuestAddress, contextErr)
+		}
 		if err == nil {
 			return result, nil
 		}
-		if !errors.Is(err, errBootstrapGuestAddressPending) || ctx.Err() != nil || !time.Now().Add(bootstrapGuestAddressRetryInterval).Before(deadline) {
-			return BootstrapGuestIPv4ProbeResult{}, ErrBootstrapGuestAddress
+		if !errors.Is(err, errBootstrapGuestAddressPending) {
+			return BootstrapGuestIPv4ProbeResult{}, errors.Join(ErrBootstrapGuestAddress, err)
 		}
 		timer := time.NewTimer(bootstrapGuestAddressRetryInterval)
 		select {
-		case <-ctx.Done():
+		case <-bounded.Done():
 			timer.Stop()
-			return BootstrapGuestIPv4ProbeResult{}, ErrBootstrapGuestAddress
+			return BootstrapGuestIPv4ProbeResult{}, errors.Join(ErrBootstrapGuestAddress, bounded.Err())
 		case <-timer.C:
 		}
 	}
