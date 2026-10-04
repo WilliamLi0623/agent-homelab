@@ -20,7 +20,7 @@ import (
 
 const (
 	bootstrapHostKeyGuestPath   = "/etc/ssh/ssh_host_p28_ed25519_key.pub"
-	bootstrapHostKeyOutputLimit = 8 * 1024
+	bootstrapHostKeyOutputLimit = 64 * 1024
 )
 
 var ErrBootstrapHostKeyIsolation = errors.New("bootstrap host-key probe requires an owned fenced guest")

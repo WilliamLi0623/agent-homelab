@@ -19,7 +19,7 @@ import (
 	"golang.org/x/net/websocket"
 )
 
-const bootstrapGuestIdentityObserveOutputLimit = 8 * 1024
+const bootstrapGuestIdentityObserveOutputLimit = 64 * 1024
 
 // makeBootstrapGuestIdentityObserveCommand builds a fixed, read-only guest
 // observation. Binding and client-key bytes enter the script only as base64.
