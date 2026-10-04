@@ -216,4 +216,10 @@ var schemaMigrations = []schemaMigration{{Version: 1, Statements: []string{
 	"CREATE UNIQUE INDEX session_runtime_replacements_target_vmid ON session_runtime_replacements(target_vmid) WHERE state = 'INTENT' AND target_vmid IS NOT NULL",
 	"DROP TRIGGER session_runtime_replacements_immutable_update",
 	"CREATE TRIGGER session_runtime_replacements_immutable_update BEFORE UPDATE ON session_runtime_replacements WHEN NOT (OLD.state = 'INTENT' AND NEW.state IN ('INTENT', 'COMPLETE') AND NEW.runtime_binding_id IS OLD.runtime_binding_id AND NEW.session_id IS OLD.session_id AND NEW.epoch_id IS OLD.epoch_id AND NEW.vmid IS OLD.vmid AND NEW.source_generation IS OLD.source_generation AND NEW.target_generation IS OLD.target_generation AND NEW.workspace_volume_id IS OLD.workspace_volume_id AND NEW.created_at IS OLD.created_at AND (OLD.target_vmid IS NULL OR NEW.target_vmid IS OLD.target_vmid) AND (OLD.target_workspace_volume_id IS NULL OR NEW.target_workspace_volume_id IS OLD.target_workspace_volume_id) AND (CASE NEW.phase WHEN 'reserved' THEN 0 WHEN 'target_reserved' THEN 1 WHEN 'clone_requested' THEN 2 WHEN 'move_requested' THEN 3 WHEN 'destroy_requested' THEN 4 END) >= (CASE OLD.phase WHEN 'reserved' THEN 0 WHEN 'target_reserved' THEN 1 WHEN 'clone_requested' THEN 2 WHEN 'move_requested' THEN 3 WHEN 'destroy_requested' THEN 4 END)) BEGIN SELECT RAISE(ABORT, 'Session runtime replacement intent is immutable'); END",
+}}, {Version: 16, Statements: []string{
+	"ALTER TABLE session_epochs ADD COLUMN thread_model_provider TEXT",
+	"ALTER TABLE session_epochs ADD COLUMN thread_model TEXT",
+	"ALTER TABLE session_epochs ADD COLUMN thread_effort TEXT",
+	"ALTER TABLE session_epochs ADD COLUMN thread_start_intent_at TEXT",
+	"CREATE TRIGGER session_epochs_thread_immutable BEFORE UPDATE ON session_epochs WHEN COALESCE(OLD.provider_thread_id, '') != '' AND (NEW.provider_thread_id IS NOT OLD.provider_thread_id OR NEW.thread_model_provider IS NOT OLD.thread_model_provider OR NEW.thread_model IS NOT OLD.thread_model OR NEW.thread_effort IS NOT OLD.thread_effort) BEGIN SELECT RAISE(ABORT, 'a bound Session epoch thread and its model pin are immutable'); END",
 }}}
