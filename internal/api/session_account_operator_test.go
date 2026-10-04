@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -91,8 +92,13 @@ func TestSessionAccountOperatorLoginRoutes(t *testing.T) {
 		t.Fatalf("login status = %d %v", recorder.Code, body)
 	}
 	recorder, body = operatorRequest(t, server, context.Background(), http.MethodGet, base, testSessionOperatorToken, nil)
-	if recorder.Code != http.StatusOK || body["type"] != "chatgpt" || body["plan_type"] != "pro" {
+	if recorder.Code != http.StatusOK || body["logged_in"] != true || body["type"] != "chatgpt" || body["plan_type"] != "pro" {
 		t.Fatalf("read account = %d %v", recorder.Code, body)
+	}
+	account.readErr = fmt.Errorf("read guest account: %w", codexsession.ErrAccountNotLoggedIn)
+	recorder, body = operatorRequest(t, server, context.Background(), http.MethodGet, base, testSessionOperatorToken, nil)
+	if recorder.Code != http.StatusOK || body["logged_in"] != false || body["type"] != nil {
+		t.Fatalf("read account before login = %d %v", recorder.Code, body)
 	}
 
 	for _, test := range []struct {

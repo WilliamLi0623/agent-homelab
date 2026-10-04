@@ -94,8 +94,12 @@ type AppServerAccount struct {
 	RequiresOpenAIAuth bool
 }
 
+// ErrAccountNotLoggedIn means the App Server's CODEX_HOME has no account:
+// account/read returned a null account.
+var ErrAccountNotLoggedIn = errors.New("App Server has no logged-in account")
+
 type appServerAccountRead struct {
-	Account struct {
+	Account *struct {
 		Email    string `json:"email"`
 		PlanType string `json:"planType"`
 		Type     string `json:"type"`
@@ -271,7 +275,10 @@ func (c *AppServerClient) readAccount(ctx context.Context) (AppServerAccount, st
 	if err := c.protocol.Call(ctx, "account/read", map[string]bool{"refreshToken": false}, &response); err != nil {
 		return AppServerAccount{}, "", err
 	}
-	if response.Account.Email == "" || response.Account.PlanType == "" || response.Account.Type == "" || response.RequiresOpenAIAuth == nil {
+	if response.Account == nil && response.RequiresOpenAIAuth != nil {
+		return AppServerAccount{}, "", ErrAccountNotLoggedIn
+	}
+	if response.Account == nil || response.Account.Email == "" || response.Account.PlanType == "" || response.Account.Type == "" || response.RequiresOpenAIAuth == nil {
 		return AppServerAccount{}, "", errors.New("App Server returned incomplete account metadata")
 	}
 	return AppServerAccount{

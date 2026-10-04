@@ -37,8 +37,9 @@ type sessionLoginStatusView struct {
 }
 
 type sessionAccountView struct {
-	Type               string `json:"type"`
-	PlanType           string `json:"plan_type"`
+	LoggedIn           bool   `json:"logged_in"`
+	Type               string `json:"type,omitempty"`
+	PlanType           string `json:"plan_type,omitempty"`
 	RequiresOpenAIAuth bool   `json:"requires_openai_auth"`
 }
 
@@ -106,11 +107,15 @@ func (s *Server) readSessionAccount(writer http.ResponseWriter, request *http.Re
 	ctx, cancel := context.WithTimeout(request.Context(), sessionAccountTimeout)
 	defer cancel()
 	account, err := s.sessionAccount.ReadAccount(ctx, sessionID, epochID)
+	if errors.Is(err, codexsession.ErrAccountNotLoggedIn) {
+		writeJSON(writer, http.StatusOK, sessionAccountView{LoggedIn: false, RequiresOpenAIAuth: true})
+		return
+	}
 	if err != nil {
 		writeSessionAccountError(writer, "read guest account", err)
 		return
 	}
-	writeJSON(writer, http.StatusOK, sessionAccountView{Type: account.Type, PlanType: account.PlanType, RequiresOpenAIAuth: account.RequiresOpenAIAuth})
+	writeJSON(writer, http.StatusOK, sessionAccountView{LoggedIn: true, Type: account.Type, PlanType: account.PlanType, RequiresOpenAIAuth: account.RequiresOpenAIAuth})
 }
 
 // writeSessionAccountError never returns the raw error; App Server errors may
