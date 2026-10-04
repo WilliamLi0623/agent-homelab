@@ -44,7 +44,6 @@ From the repository root, Go 1.22 or newer is required. UI dependencies use the 
 
 ```sh
 go test ./... -count=1
-go test ./internal/sessionruntime -run 'Address|Settle|Resolve' -count=1
 go vet ./...
 go build ./cmd/...
 git diff --check
