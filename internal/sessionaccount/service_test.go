@@ -65,6 +65,10 @@ func (f *fakeAppServer) ReadAccount(context.Context) (codexsession.AppServerAcco
 	return f.account, nil
 }
 
+func (f *fakeAppServer) DefaultModel(context.Context) (codexsession.AppServerModel, error) {
+	return codexsession.AppServerModel{Model: "model-a", IsDefault: true}, nil
+}
+
 func (f *fakeAppServer) Close(context.Context) error {
 	f.mu.Lock()
 	f.closed = true
@@ -130,6 +134,9 @@ func TestStartLoginKeepsTheGuestAppServerUntilCompletion(t *testing.T) {
 	account, err := service.ReadAccount(context.Background(), "session-a", "epoch-a")
 	if err != nil || account.Type != "chatgpt" || account.PlanType != "pro" {
 		t.Fatalf("ReadAccount() = %+v, %v", account, err)
+	}
+	if model, err := service.DefaultModel(context.Background(), "session-a", "epoch-a"); err != nil || model.Model != "model-a" {
+		t.Fatalf("DefaultModel() = %+v, %v", model, err)
 	}
 }
 

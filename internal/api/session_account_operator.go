@@ -22,6 +22,7 @@ type SessionAccountService interface {
 	StartLogin(ctx context.Context, sessionID, epochID string) (sessionaccount.Challenge, error)
 	LoginStatus(sessionID, epochID, loginID string) (sessionaccount.LoginStatus, error)
 	ReadAccount(ctx context.Context, sessionID, epochID string) (codexsession.AppServerAccount, error)
+	DefaultModel(ctx context.Context, sessionID, epochID string) (codexsession.AppServerModel, error)
 }
 
 type sessionLoginView struct {
@@ -60,6 +61,7 @@ func (s *Server) EnableSessionAccountOperator(service SessionAccountService) err
 	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/account/login", s.operatorOnly(s.startSessionLogin))
 	s.mux.HandleFunc("GET /internal/v1/session-runtimes/{session}/{epoch}/account/login/{login}", s.operatorOnly(s.readSessionLogin))
 	s.mux.HandleFunc("GET /internal/v1/session-runtimes/{session}/{epoch}/account", s.operatorOnly(s.readSessionAccount))
+	s.mux.HandleFunc("GET /internal/v1/session-runtimes/{session}/{epoch}/account/default-model", s.operatorOnly(s.readSessionDefaultModel))
 	return nil
 }
 
@@ -116,6 +118,31 @@ func (s *Server) readSessionAccount(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	writeJSON(writer, http.StatusOK, sessionAccountView{LoggedIn: true, Type: account.Type, PlanType: account.PlanType, RequiresOpenAIAuth: account.RequiresOpenAIAuth})
+}
+
+type sessionDefaultModelView struct {
+	Model                     string   `json:"model"`
+	DefaultReasoningEffort    string   `json:"default_reasoning_effort,omitempty"`
+	SupportedReasoningEfforts []string `json:"supported_reasoning_efforts"`
+}
+
+func (s *Server) readSessionDefaultModel(writer http.ResponseWriter, request *http.Request) {
+	sessionID, epochID, ok := operatorPath(writer, request)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(request.Context(), sessionAccountTimeout)
+	defer cancel()
+	model, err := s.sessionAccount.DefaultModel(ctx, sessionID, epochID)
+	if err != nil {
+		writeSessionAccountError(writer, "read guest default model", err)
+		return
+	}
+	efforts := model.SupportedReasoningEfforts
+	if efforts == nil {
+		efforts = []string{}
+	}
+	writeJSON(writer, http.StatusOK, sessionDefaultModelView{Model: model.Model, DefaultReasoningEffort: model.DefaultReasoningEffort, SupportedReasoningEfforts: efforts})
 }
 
 // writeSessionAccountError never returns the raw error; App Server errors may
