@@ -121,3 +121,13 @@ LOGS_OR_ARTIFACTS:
 REPRODUCTION_STEPS:
 SUGGESTED_NEXT_ACTION:
 ```
+
+## Current recovery execution
+
+- Canonical current state and critical path: `C:/Users/<user>/Documents/Codex/2026-09-19/g/work/codex-homelab-chatgpt/docs/agents/PROJECT_STATE.md`. It controls status, sequencing, and ownership; this file still controls safety.
+- Mailbox/runtime: that checkout's `.agent-runtime`. Inspect `.agent-runtime/leases` before selecting work; leases never expire automatically and are released only by matching token plus explicit safe handoff.
+- Claude retains exclusive runtime ownership of the LXC210 Controller and Session VMIDs 4000–4999. Claude remains the primary implementation agent.
+- The Oct. 3 handover, Oct. 4 coordination snapshot, and P27 status are historical, not current state.
+- Commits, checkpoints, passing tests, reviews, and phase completion are not stop conditions: move to the next safe, unblocked critical-path item. Stop only for objective completion, an immediate destructive-approval gate, an unavoidable credential/permission dependency, or unsafe ambiguity.
+- Sol execution coordinator is `gpt-6.1-sol` / medium.
+- No destruction, Replace, discard-delete, or final merge without an immediate explicit human gate.
