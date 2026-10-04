@@ -213,3 +213,58 @@ func TestStartDeviceCodeLoginRejectsWrongResponseVariant(t *testing.T) {
 		t.Fatal("unexpected login variant was not cancelled")
 	}
 }
+
+func writeAppServerNotificationForTest(t *testing.T, conn interface{ Write([]byte) (int, error) }, method string, params any) {
+	t.Helper()
+	line, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(append(line, '\n')); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Codex 0.160.0 schema: account/login/completed {loginId, success, error}.
+func TestWaitDeviceCodeLoginWaitsForThatLoginsCompletion(t *testing.T) {
+	const loginID = "b8675a78-9052-4f83-b76a-8ae4f5f44821"
+	for _, tc := range []struct {
+		name    string
+		success bool
+	}{{"success", true}, {"failure", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, serverConn := newFakeAppServerClient(t)
+			go func() {
+				writeAppServerNotificationForTest(t, serverConn, "account/updated", map[string]any{})
+				writeAppServerNotificationForTest(t, serverConn, "account/login/completed", map[string]any{"loginId": "another-login", "success": true})
+				errorText := any(nil)
+				if !tc.success {
+					errorText = "private-upstream-detail"
+				}
+				writeAppServerNotificationForTest(t, serverConn, "account/login/completed", map[string]any{"loginId": loginID, "success": tc.success, "error": errorText})
+			}()
+			succeeded, err := client.WaitDeviceCodeLogin(testAppServerContext(t), loginID)
+			if err != nil || succeeded != tc.success {
+				t.Fatalf("WaitDeviceCodeLogin() = %v, %v; want %v", succeeded, err, tc.success)
+			}
+		})
+	}
+}
+
+func TestWaitDeviceCodeLoginFailsClosedOnExitAndCancellation(t *testing.T) {
+	const loginID = "b8675a78-9052-4f83-b76a-8ae4f5f44821"
+	client, serverConn := newFakeAppServerClient(t)
+	_ = serverConn.Close()
+	if succeeded, err := client.WaitDeviceCodeLogin(testAppServerContext(t), loginID); err == nil || succeeded {
+		t.Fatalf("WaitDeviceCodeLogin() after App Server exit = %v, %v; want an error", succeeded, err)
+	}
+	client, _ = newFakeAppServerClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if succeeded, err := client.WaitDeviceCodeLogin(ctx, loginID); err == nil || succeeded {
+		t.Fatalf("WaitDeviceCodeLogin() after cancellation = %v, %v; want an error", succeeded, err)
+	}
+	if _, err := client.WaitDeviceCodeLogin(context.Background(), "not a login id"); err == nil {
+		t.Fatal("WaitDeviceCodeLogin() accepted an invalid login ID")
+	}
+}

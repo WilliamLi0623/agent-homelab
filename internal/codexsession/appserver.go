@@ -154,6 +154,42 @@ func (c *AppServerClient) StartDeviceCodeLogin(ctx context.Context) (DeviceCodeC
 	}, nil
 }
 
+// WaitDeviceCodeLogin waits for the App Server's account/login/completed
+// notification (Codex 0.160.0 schema: loginId, success, error) for exactly
+// this login and reports whether it succeeded. Other notifications are
+// ignored. The App Server's error text is never returned. The caller must
+// keep the App Server running and must be the only consumer of its events.
+func (c *AppServerClient) WaitDeviceCodeLogin(ctx context.Context, loginID string) (bool, error) {
+	if c == nil || c.protocol == nil || ctx == nil || !validLoginID(loginID) {
+		return false, errors.New("App Server device login wait is invalid")
+	}
+	events := c.protocol.Events()
+	for {
+		select {
+		case <-ctx.Done():
+			return false, fmt.Errorf("waiting for device login completion: %w", ctx.Err())
+		case event, ok := <-events:
+			if !ok {
+				return false, errors.New("App Server ended before the device login completed")
+			}
+			if event.Method != "account/login/completed" {
+				continue
+			}
+			var completed struct {
+				LoginID *string `json:"loginId"`
+				Success *bool   `json:"success"`
+			}
+			if json.Unmarshal(event.Params, &completed) != nil || completed.LoginID == nil || *completed.LoginID != loginID {
+				continue
+			}
+			if completed.Success == nil {
+				return false, errors.New("App Server returned an incomplete device login completion")
+			}
+			return *completed.Success, nil
+		}
+	}
+}
+
 // CancelDeviceCodeLogin cancels one pending App Server device-code login.
 // The bool is false when Codex reports that the login ID is no longer active.
 func (c *AppServerClient) CancelDeviceCodeLogin(ctx context.Context, loginID string) (bool, error) {
