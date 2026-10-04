@@ -12,6 +12,10 @@ import (
 
 const sessionUIServiceName = "codex-session-ui"
 
+// SessionThreadSource is the threadSource every thread started by this client
+// carries; reconciliation uses it to recognize the Controller's own threads.
+const SessionThreadSource = sessionUIServiceName
+
 // AppServerThread is a sanitized subset of the App Server thread metadata.
 // It intentionally does not expose rollout paths or conversation contents.
 type AppServerThread struct {

@@ -17,6 +17,7 @@ import (
 	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionaccount"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionthread"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
 
@@ -83,6 +84,7 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 	completer := orchestrator.NewResultConsumer(database, executor, capacityAdapter)
 	var sessionManager *sessionruntime.Manager
 	var accountService *sessionaccount.Service
+	var threadService *sessionthread.Service
 	if config.SessionRuntime != nil {
 		sessionProxmoxRuntime, runtimeErr := newSessionProxmoxRuntime(config)
 		if runtimeErr != nil {
@@ -112,6 +114,16 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 				closeStore()
 				return nil, nil, fmt.Errorf("configure Session account service: %w", resolverErr)
 			}
+			if pin, enabled, pinErr := sessionThreadPinFromEnvironment(); pinErr != nil {
+				closeStore()
+				return nil, nil, pinErr
+			} else if enabled {
+				threadService, resolverErr = sessionthread.NewService(database, resolver, sessionthread.SSHOpener, pin)
+				if resolverErr != nil {
+					closeStore()
+					return nil, nil, fmt.Errorf("configure Session thread service: %w", resolverErr)
+				}
+			}
 		}
 		sessionManager, runtimeErr = sessionruntime.NewManager(database, sessionProxmoxRuntime, sessionConfig)
 		if runtimeErr != nil {
@@ -133,6 +145,12 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 			if err := server.EnableSessionAccountOperator(accountService); err != nil {
 				closeStore()
 				return nil, nil, fmt.Errorf("configure Session account operator routes: %w", err)
+			}
+		}
+		if threadService != nil {
+			if err := server.EnableSessionThreadOperator(threadService); err != nil {
+				closeStore()
+				return nil, nil, fmt.Errorf("configure Session thread operator routes: %w", err)
 			}
 		}
 	}
@@ -172,4 +190,22 @@ func newHandlerWithDispatcher(databasePath string, dispatcher api.Dispatcher) (h
 			log.Printf("close controller store: %v", err)
 		}
 	}, nil
+}
+
+// sessionThreadPinFromEnvironment reads the per-epoch thread model pin
+// (decision D13). The thread routes exist only when all three are set; a
+// partial pin is a deployment error.
+func sessionThreadPinFromEnvironment() (store.SessionThreadPin, bool, error) {
+	pin := store.SessionThreadPin{
+		ModelProvider: os.Getenv("CODEX_SESSION_THREAD_MODEL_PROVIDER"),
+		Model:         os.Getenv("CODEX_SESSION_THREAD_MODEL"),
+		Effort:        os.Getenv("CODEX_SESSION_THREAD_EFFORT"),
+	}
+	switch {
+	case pin == (store.SessionThreadPin{}):
+		return pin, false, nil
+	case pin.ModelProvider == "" || pin.Model == "" || pin.Effort == "":
+		return pin, false, errors.New("CODEX_SESSION_THREAD_MODEL_PROVIDER, CODEX_SESSION_THREAD_MODEL and CODEX_SESSION_THREAD_EFFORT must be set together")
+	}
+	return pin, true, nil
 }
