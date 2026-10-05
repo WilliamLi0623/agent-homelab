@@ -25,9 +25,12 @@ ABANDONED. "ACTIVE" only when a live agent or worktree is verifiable.
   history (backup bundle, imported read-only as `refs/old/heads/*`). Nothing on the
   critical path can resume on the published line until the owner decides D7 (replay
   with identity remap). No agent holds a lease (D11 reset).
-- **Published tip is healthy.** `2406b58` plus this branch: `go vet` clean and 27/27
-  packages pass (Windows, Go 1.27.0, default temp directory, 13:35). Earlier Linux
-  container pass at `2406b58` (Go 1.24.7). Not re-run here: Linux, race, UI.
+- **Published tip is healthy.** At `a794de4` (same code as `2406b58`), Windows, Go
+  1.27.0, 13:35: `go vet ./...` clean; `go test ./... -count=1` passed 23 packages and
+  failed 4 only because `GOTMPDIR` pointed at a path with spaces; those 4
+  (`agentd`, `codexrouting`, `muse`, `sessionruntime`) pass when rerun with the default
+  temp directory, so 27/27 pass. Earlier Linux container pass at `2406b58` (Go 1.24.7).
+  Not re-run here: Linux, race, UI.
 - **New this round.** Residual private topology found in the tree and fixed here (B14);
   commit identity leak found in all local commits (B15); three sessions had been opened
   for this same audit task (B16).
@@ -66,12 +69,12 @@ already removed; `fbe9bf`; this one). Only this carrier advances the board.
 
 ### 2.3 Stale desktop sessions
 
-Ten sessions are not archived although their working directories were removed under
+Nine sessions are not archived although their working directories were removed under
 D11: "仓库 worktree 冲突检查与多 agent 协作规划", "WP-01A R5 acceptance commit verification",
 "Windows Node.js 和 Claude 安装", "WP-01A R4 design correction", "WP-01A R3 design
 correction", "WP-00C deployed code review", "WP-01A lifecycle/invariant design", "WP-01A
-design revision R1 P1 fixes", "Audit codex-homelab and replace agent plans", plus the
-duplicate in 2.2. Archiving is reversible but is the owner's call (an agent's earlier
+design revision R1 P1 fixes", "Audit codex-homelab and replace agent plans". The
+duplicate in 2.2 is a tenth (its worktree still exists). Archiving is reversible but is the owner's call (an agent's earlier
 attempt was blocked by the permission classifier).
 
 ### 2.4 Backup
@@ -131,7 +134,7 @@ restart earlier ones.
 | G-LC | WP-05 startup preflight, WP-05V | DONE | `4ec39ab`; verification `2804283` |
 | G-LC | WP-01C reconciler, WP-01D L1-L6 tests, WP-01R review, WP-01E dry-run, WP-01F deploy | NOT STARTED | after WP-01B |
 | Gov | GOV-SEC | DONE + B14 fixed in tree this round | history residual open |
-| Gov | GOV-CI | DISPATCHED (round 2) | `f0a34f5` exists, never ran |
+| Gov | GOV-CI | REVIEW | `4937753` (codex-b, 13:53) adopts and corrects `f0a34f5`; hosted CI never ran |
 | Gov | GOV-SYNC (D7) | BLOCKED on owner | proposal and findings in the audit record |
 
 **We are here:** layer 3, WP-01A amendment (A2 must fix C6 and C8), blocked one step
@@ -158,9 +161,9 @@ reviews of this round) runs now.
 | ID | Objective | State | Depends on | Next deliverable / acceptance |
 | --- | --- | --- | --- | --- |
 | GOV-SYNC | D7: replay the pre-rewrite work onto the published line | BLOCKED on owner | D7, B15 | Replay branches off this carrier; per-commit patch equivalence; no removed value or personal email in trees, messages or metadata; independent verification |
-| GOV-CI | Hosted CI | DISPATCHED (codex-b) | - | `.github/workflows/` adopted from `f0a34f5`, reviewed, local equivalents run; push and green hosted run after B15 |
+| GOV-CI | Hosted CI | REVIEW: `4937753` on `agent/codex-b-gov-ci-20261005b` | codex-a review; B15 before push | Changes from `f0a34f5`: push trigger only on `main`; Go pinned to 1.24.11 (the 1.24 line of the last Linux pass, and gitleaks v8.30.1's minimum); gitleaks scans only the pushed or PR range; PR head checkout with full history; PR identity gate; LF scripts run directly. Local (Windows, codex-b sandbox): build, vet, UI 25 tests and build, gitleaks range scan, YAML/actionlint, hygiene all exit 0; Go tests failed only in `internal/codexsession` and `internal/muse`, which pass outside the sandbox (orchestrator rerun 13:52). Commit subject has a stray UTF-8 BOM (cosmetic; fix only with the owner's remap). Next: codex-a review (`.worktrees/_inputs/codex-a-govci-review/TASK.md`), then push and a green hosted run. |
 | V3-ACC | Original V3 acceptance matrices | DISPATCHED (Muse) | - | `docs/migration/v3-acceptance-2026-10-05.md`: every cell PROVEN / HISTORICAL / OPEN with a reference |
-| REV-R2 | Non-author review of this round's rules and hygiene commits | DISPATCHED (codex-b, read-only; moved from Antigravity, B11) | - | Review record with verdict |
+| REV-R2 | Non-author review of this round's rules and hygiene commits | REVIEW: round 1 CHANGES_REQUESTED (codex-b, `a794de4..0550cf1`), fixes committed, re-review dispatched | - | Round 1 P1s: hygiene output printed matched values; a `git grep` error was reported as OK; one-character email local parts were not masked. All three reproduced by the new `scripts/test-check-scripts.sh` (RED), then fixed (GREEN). Non-blocking items (ULA coverage, board-row rule, pointer-only tool files, board inconsistencies, documentation-value labels) also fixed. |
 | WP-01A-A2 | Fix C6 (`ReconcileLost` frees a VMID without the network checkpoint) and C8 (device login admitted for an ACTIVE epoch with a bound thread) | BLOCKED | GOV-SYNC | Revised spec + negative controls, then third exact-SHA review |
 | B13-ADJ | Adjudicate WP-00A/B review conflict | BLOCKED | GOV-SYNC | Re-run the deterministic probes at the deployed source; verdict per finding |
 | WP-01B | Store transitions | BLOCKED | A2 accepted | Single writer from `b505cba` + backup patch; Windows and Linux store tests; review |
@@ -176,7 +179,7 @@ No release tag is permitted until the applicable acceptance matrix passes.
 | ID | Class | Affects | Evidence | Resolution | Owner |
 | --- | --- | --- | --- | --- | --- |
 | **B9** | history divergence | all unpublished work | Pre-rewrite and published lines share no commit; the critical path lives only in the bundle. | D7 replay. Until then: commit locally, push nothing, never merge across lines. | Owner |
-| **B15** | identity leak | every push | Repo-local `user.email` is the personal address; all 19 board commits and every new local commit carry it (author and committer). The 136 pre-rewrite commits carry it too. An agent attempt to re-author the 19 commits was blocked by the permission classifier as a history rewrite. | Owner sets a noreply `user.email` for this repository and remaps unpushed commits (with D7). Gate: `scripts/check-commit-identity.sh`. | Owner |
+| **B15** | identity leak | every push | Repo-local `user.email` is the personal address; all 19 board commits and every new local commit carry it (author and committer). 134 of the 136 pre-rewrite commits carry it too. An agent attempt to re-author the 19 commits was blocked by the permission classifier as a history rewrite. | Owner sets a noreply `user.email` for this repository and remaps unpushed commits (with D7). Gate: `scripts/check-commit-identity.sh`. | Owner |
 | **B14** | security residual | published history, D7 | 13:30 scan found in the tree and in published history: a tailnet (100.64/10) address of the Proxmox host (also a script default), a Cloudflare tunnel ID, host key-file paths, a real SSH alias (also in a Pester fixture). Fixed in the tree this round; the guard covers the address, key-path and tunnel-ID classes (an alias has no generic pattern). A replay preview (14:00) shows the pre-rewrite line still adds the alias in four files (`docs/agents/verification/2026-10-04-runtime-snapshot.md`, `docs/agents/reviews/2026-10-04-recovery-second-review.md`, `docs/execution/AUDIT_REPORT.md`, `tests/bootstrap/ReadinessGate.Tests.ps1`); no address, key path or user path. | Decide whether a second history rewrite or GitHub purge is warranted (repository is private); the D7 replay must rename the alias in those files. | Owner |
 | B12 | spec divergence | A2, WP-01B/C | R5 spec variants 269/913/1109 lines; two acceptance records (`b99a4df`, `f622f6e`). | Resolved by the D7 replay order (R5 + A1 on top of the working line), then rerun the R5 probes. | Replay operator |
 | B13 | review conflict | WP-00A/B, B-03 | Claude APPROVE (`853c864`, `502cc06`) vs Codex `1d4cfb5` CHANGES_REQUESTED with failing probes (stale STOP while guest RUNNING; expired credential writer admitted). | B13-ADJ after D7. | Reviewers |
@@ -228,14 +231,14 @@ Full D7/D9-D11 text: [worktree audit record](migration/worktree-audit-2026-10-05
 | Claude subagents | `Agent` tool, model at most Sonnet, medium effort | read-only scans and checks | no write surface |
 | codex-b | `$env:CODEX_HOME = "$HOME\.codex-b"` then `codex exec -C <worktree>` | code, CI, Go tests | GOV-CI now; later replay verification, WP-01B/C/D single writer |
 | codex-a | ChatGPT desktop app, owner pastes the prompt | independent review | non-author reviews (GOV-CI, A2 third review, WP-01R) |
-| Antigravity | `agy -p` (or desktop) | runtime, Linux/PVE verification | REV-R2 now; later B13-ADJ, WP-03V review, WP-01E dry-run, WP-01F deploy (owner-gated) |
+| Antigravity | `agy -p` (or desktop) | runtime, Linux/PVE verification | desktop or owner-permitted headless only (B11); later B13-ADJ, WP-03V review, WP-01E dry-run, WP-01F deploy (owner-gated) |
 | Muse | `ccr code -p` (Claude Code harness, Muse Spark model) | long-form evidence and docs | V3-ACC now; later P30 docs |
 
 ### 7.2 Write surfaces (no overlap)
 
 | Surface | Owner |
 | --- | --- |
-| `docs/CURRENT_STATE.md`, `AGENTS.md`, `SECURITY.md`, `CLAUDE.md`, `GEMINI.md`, `.github/pull_request_template.md`, `scripts/check-*.sh`, `.gitignore`, `.gitattributes`, `docs/migration/agent-dispatch-*.md`, `docs/migration/worktree-audit-*.md` | Claude orchestrator |
+| `docs/CURRENT_STATE.md`, `AGENTS.md`, `SECURITY.md`, `CLAUDE.md`, `GEMINI.md`, `.github/pull_request_template.md`, `scripts/check-*.sh`, `scripts/test-check-scripts.sh`, `.gitignore`, `.gitattributes`, `docs/migration/agent-dispatch-*.md`, `docs/migration/worktree-audit-*.md` | Claude orchestrator |
 | `.github/workflows/**` | codex-b (GOV-CI) |
 | `docs/migration/v3-acceptance-2026-10-05.md` | Muse (V3-ACC) |
 | review records returned as task output (not committed) | Antigravity, codex-a |
@@ -258,13 +261,13 @@ Dispatch prompts: [agent-dispatch-2026-10-05.md](migration/agent-dispatch-2026-1
 
 ### 7.4 Agent board
 
-Each agent updates only its own row (through the orchestrator or a row-only commit).
+Only the orchestrator edits this table; agents report their result and the orchestrator verifies it before updating the row.
 
 | Agent | Task | State | Worktree / branch | Last deliverable |
 | --- | --- | --- | --- | --- |
 | Claude orchestrator | board, rules, hygiene | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8` | `807fd99`, `ad1239d`, `131bd4a` and this commit |
-| codex-b | GOV-CI | DISPATCHED 13:45 (`codex exec`, workspace-write sandbox, network on) | `.worktrees/codex-b-gov-ci-20261005b` / `agent/codex-b-gov-ci-20261005b` (base `131bd4a`) | pending |
-| codex-b (second run) | REV-R2, moved from Antigravity | DISPATCHED ~14:05 (`codex exec`, read-only sandbox) | none (reads the carrier) | pending |
+| codex-b | GOV-CI | DONE 13:53 (`codex exec`, workspace-write sandbox, network on), awaiting review | `.worktrees/codex-b-gov-ci-20261005b` / `agent/codex-b-gov-ci-20261005b` (base `131bd4a`), clean | `4937753` |
+| codex-b (second run) | REV-R2, moved from Antigravity | round 1 DONE 13:53 (CHANGES_REQUESTED); round 2 dispatched after the fix commit | none (read-only sandbox on the carrier) | review text in the orchestrator's scratch output, summarized in the task board |
 | Muse | V3-ACC | DISPATCHED 13:46 (`claude -p` through the ccr router) | `.worktrees/muse-v3acc-20261005b` / `agent/muse-v3acc-20261005b` (base `131bd4a`) | pending |
 | Antigravity | REV-R2 | BLOCKED (headless cannot run commands, B11) | - | WP-03V `6680442` |
 | codex-a | reviews | READY (owner-driven) | - | A1 review `4f0a07f` |

@@ -1,7 +1,7 @@
 # P26 Responses provider probe — 2026-09-22
 
 The direct Linux probe used the existing CC Hub key source on
-`192.0.2.10`. No key or raw reasoning payload was persisted.
+the Proxmox host (documentation address `192.0.2.10`). No key or raw reasoning payload was persisted.
 
 ## Current results
 

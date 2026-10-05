@@ -24,10 +24,10 @@ owner-approved replay (D7 in `docs/CURRENT_STATE.md`).
 | --- | --- | --- | --- |
 | Owner | repository owner | architecture and priority authority, every destructive or outward-facing confirmation, final merge, credentials | - |
 | Orchestrator | the Claude session that carries the board (see the agent board) | keeps `docs/CURRENT_STATE.md` true, dispatches tasks, integrates verified results, reviews at integration boundaries | write another agent's surface |
-| Implementer | one agent per write surface, named on the board | one bounded task: implement, test, commit, record the hash in its own board row, stop | pick its next task or change the plan |
+| Implementer | one agent per write surface, named on the board | one bounded task: implement, test, commit, report the hash to the orchestrator, stop | pick its next task or change the plan |
 | Reviewer | an agent that is not the author | reviews an exact SHA or immutable range, records a verdict | edit the reviewed tree |
 | Verifier | usually Antigravity (Linux/PVE access) | runs the reviewed SHA in the stated environment, records evidence | mutate infrastructure beyond its written scope |
-| Subagent | started by another agent | read-only search, scans and checks for its parent | own a write surface or commit |
+| Subagent | started by another agent; Claude subagents use a model no higher than Sonnet with medium effort (owner policy, 2026-10-05) | read-only search, scans and checks for its parent | own a write surface or commit |
 
 Bounded workers finish their assigned task, write the result and stop. Only the
 orchestrator chooses the next task and changes dependencies.
@@ -75,9 +75,10 @@ carry over.
   session's stash.
 - New work branches start from the board carrier's tip (or `origin/main` once the
   carrier is merged), never from local `main` or `refs/old/*`.
-- Exactly one branch carries edits to `docs/CURRENT_STATE.md` (named on the board).
-  Other agents update only their own agent-board row, by handing the change to the
-  orchestrator or committing that row alone on their own branch.
+- Exactly one branch carries edits to `docs/CURRENT_STATE.md` (named on the board), and
+  only the orchestrator commits to it. Other agents report their result (commit hash,
+  state) in their final message or handoff record; the orchestrator verifies it and
+  updates their row.
 - A task is finished only when its worktree is clean and its commit hash is on the
   board. Leave retirement (worktree removal, branch deletion, session archiving) to the
   owner.
@@ -122,11 +123,17 @@ any retry. An unknown outcome is never permission to retry.
   ```
 
   UI changes also run `npm --prefix ui ci --no-audit --no-fund`,
-  `npm --prefix ui test -- --run` and `npm --prefix ui run build`.
+  `npm --prefix ui test -- --run` and `npm --prefix ui run build`. Changes under
+  `scripts/` also run `bash scripts/test-check-scripts.sh`.
+- Sandboxed agents (for example `codex exec` with a workspace-write sandbox) can see
+  test failures that are sandbox effects (process spawning, temp directories); rerun a
+  failing package outside the sandbox before reporting a product failure.
 - `internal/sessionruntime` needs `ssh-keygen`. On Windows, keep the default temp
-  directory or use one without spaces: a `GOTMPDIR` under a path with spaces makes
-  `internal/agentd`, `internal/codexrouting` and `internal/muse` fail with exec errors
-  that are not product failures. On the Proxmox host `/tmp` is small: point `TMPDIR`,
+  directory or use one without spaces: a `GOTMPDIR` under a path with spaces made
+  `internal/agentd`, `internal/codexrouting` and `internal/muse` fail with exec errors,
+  and `internal/sessionruntime` fail its artifact-bundle tests, none of which are
+  product failures (all pass with the default temp directory). On the Proxmox host
+  `/tmp` is small: point `TMPDIR`,
   `GOTMPDIR` and `GOCACHE` at SSD-backed storage and do not delete files to make room.
 - Linux-only behavior needs a Linux run; a Windows pass or skip does not validate it.
 - Commit exact files only. Never commit caches, binaries, test artifacts or unrelated
@@ -190,5 +197,5 @@ account emails; refer to them by variable name.
   if two agents overlap, pause and let the orchestrator pick a canonical direction.
 - Drive another agent only through its own task channel (CLI prompt, desktop task,
   repository task file); never type into or edit another agent's worktree.
-- Finish by running the checks, committing, recording the commit hash in your row, and
+- Finish by running the checks, committing, reporting the commit hash to the orchestrator, and
   leaving the worktree clean.

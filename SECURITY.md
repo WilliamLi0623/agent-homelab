@@ -24,7 +24,9 @@ Never commit, and never put in a commit message, branch name, PR text or agent p
   CGNAT, ULA), private hostnames and domains, SSH config aliases, tunnel IDs, account or
   workspace IDs;
 - personal identifiers: real names in paths, usernames, account emails, browser
-  profiles. Commit author and committer must use a GitHub noreply address.
+  profiles. Every pushed commit must use a GitHub noreply address as author and
+  committer. Unpushed local commits that carry another address must be remapped by the
+  owner before any push (B15 in `docs/CURRENT_STATE.md`); agents do not rewrite them.
 
 Use documentation values instead: `192.0.2.0/24`, `example.invalid`, `<user>`,
 `pve-node`, `<pve-ssh-alias>`, `<tunnel-id>`. Real values are deployment configuration
