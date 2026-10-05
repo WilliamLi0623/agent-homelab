@@ -47,3 +47,20 @@ Before starting, state which executor and interface you run in (B11).
 Continue in `.claude/worktrees/wp01b-security-sync-dispatch-e6c861`
 (`claude/wp01a-r5-a1-amendment-20261005`). Deliver clauses and executable negative
 controls for C1, C3, C6, C8, then request the exact-SHA review above.
+
+## Astra - D9 (R5 spec cherry-pick), owner-authorized
+
+On a NEW local branch off working line `58c9b93`, cherry-pick `15e6f9d` then `69f5982`
+(`docs/superpowers/specs/2026-09-30-p28-linux-multi-backend-codex-session-control-plane-design.md`
+must be 913 lines afterwards, matching `69f5982`), then rerun the recorded R5 probes.
+Local line only: no push, no merge into another agent's branch, no history rewrite. Stop
+and report on any conflict or probe failure instead of resolving it by editing the spec.
+
+## WP-01B executor - D10 (conditional lease handoff), owner-authorized
+
+Applies only if the original executor (`/root/wp01b_store`, tree
+`codex-homelab-sol-wp01b-20261005`) is confirmed unreachable. Preconditions, all
+required: A1 amendment accepted; liveness re-checked now (an old ACK is not evidence);
+exactly one new writer. The new executor adopts the existing tree in place via lease
+handoff and keeps base `b505cba` plus the 15 dirty `internal/store` files untouched until
+its first checkpoint. Never copy, reset, clean or stash the tree.
