@@ -305,6 +305,14 @@ run("A2-C6.81 a log row for the binding VMID is refused too (it contradicts the 
     "names an existing", cp("r1", "g1", "network_enabled", "INTENT"))
 run("r2: a binding whose log row carries the binding VMID, then a contradicting history row is added", "OK", ins("r2", "g1", 4992, "READY"),
     cp("r2", "g1", "network_enabled", "INTENT"))
+run("A2-C6.74 an in-place update of a COMPLETE checkpoint back to INTENT opens a new hold (Antigravity review, P1: the real schema refuses this update, the trigger must not depend on that)", "OK",
+    ins("s1", "g1", 4995, "READY"), cp("s1", "g1", "network_enabled", "INTENT"), complete("s1", "g1"),
+    sql("UPDATE session_bootstrap_checkpoints SET status='INTENT', evidence_sha256='' WHERE runtime_binding_id='s1' AND generation='g1' AND stage='network_enabled'"))
+check("A2-C6.74 row", vheld(4995), [(4995,)])
+run("A2-C6.75 and the VMID cannot be reserved", RES, ins("s1b", "g1", 4995, "ALLOCATING", "allocate"))
+run("A2-C6.76 control: INTENT to UNKNOWN in place adds no second hold row", "OK", ins("s2", "g1", 4996, "READY"), cp("s2", "g1", "network_enabled", "INTENT"),
+    sql("UPDATE session_bootstrap_checkpoints SET status='UNKNOWN' WHERE runtime_binding_id='s2' AND stage='network_enabled'"))
+check("A2-C6.76 row", ("SELECT count(*) FROM session_net_holds WHERE vmid=4996", ()), [(1,)])
 check("A2-C6.82 the real VMID is held", vheld(4992), [(4992,)])
 run("A2-C6.83 a later history row with another VMID does not remove the hold", "OK", hist("r2", "g1", 4993))
 check("A2-C6.83 row", vheld(4992), [(4992,)])
@@ -517,6 +525,15 @@ mutant("binding-row clause removed from snh_names_mapping_insert", weaken(A2, " 
 mutant("history clause removed from snh_names_mapping_insert", weaken(A2, "    OR EXISTS (SELECT 1 FROM session_runtime_binding_history y WHERE y.runtime_binding_id = NEW.runtime_binding_id AND y.generation = NEW.generation AND y.vmid <> NEW.vmid)\n", ""),
        ("binding and history", [ins("m51", "g1", 4510, "READY"), hist("m51", "g1", 4511)]),
        ("checkpoint write with a contradicting history row", [cp("m51", "g1", "network_enabled", "INTENT")]))
+mutant("snc_hold_open_update depends on the old stage again", weaken(A2, """   AND NOT EXISTS (SELECT 1 FROM session_vmid_net_holds v
+                    WHERE v.runtime_binding_id = NEW.runtime_binding_id AND v.generation = NEW.generation)
+  BEGIN
+    INSERT INTO session_net_holds""", """   AND NOT (OLD.stage = 'network_enabled' AND OLD.runtime_binding_id IS NEW.runtime_binding_id AND OLD.generation IS NEW.generation)
+  BEGIN
+    INSERT INTO session_net_holds"""),
+       ("held and completed", [ins("m60", "g1", 4530, "READY"), cp("m60", "g1", "network_enabled", "INTENT"), complete("m60", "g1")]),
+       ("reopen in place", [sql("UPDATE session_bootstrap_checkpoints SET status='INTENT', evidence_sha256='' WHERE runtime_binding_id='m60'")]),
+       ("the VMID is reserved", [ins("m60b", "g1", 4530, "ALLOCATING", "allocate")]))
 mutant("snhr_no_replace_insert removed", drop_trigger(A2, "snhr_no_replace_insert"),
        ("held and completed", [ins("m40", "g1", 4450, "READY"), cp("m40", "g1", "network_enabled", "INTENT"), complete("m40", "g1")]),
        ("replace the release", [sql("INSERT OR REPLACE INTO session_net_hold_releases (runtime_binding_id, generation, seq, released_at) VALUES ('m40','g1',1,'changed')")]))
