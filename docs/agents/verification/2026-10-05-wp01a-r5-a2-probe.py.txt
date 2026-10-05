@@ -96,7 +96,8 @@ def sql(text, *args):
 B, R = "session_runtime_bindings", "session_runtime_replacements"
 
 
-def ins(bid, gen, vmid, state, pending="", epoch="e0"):
+def ins(bid, gen, vmid, state, pending="", epoch=None):
+    epoch = epoch or "ep-" + bid  # epoch_id is UNIQUE in the product schema
     return sql("INSERT INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES (?,?,?,?,?,?,1)",
                bid, gen, vmid, state, pending, epoch)
 
@@ -178,6 +179,34 @@ run("n11: only the target generation is unresolved", "OK", ins("n11", "ga", 4240
 run("A2-C6.11 a hold never blocks its own binding and generation", "OK", bset("n11", "generation='gb', vmid=4241"))
 run("A2-C6.12 after the source release is COMPLETE the switch is allowed", "OK", complete("n10", "ga"),
     bset("n10", "generation='gb', vmid=4231"))
+# review of b4982ce (codex-b, P1 and P2): replacement conflicts and reactivation must not lift the hold
+run("c1: held binding b1/g1/4600", "OK", ins("c1", "g1", 4600, "READY", "", "ec1"), cp("c1", "g1", "network_enabled", "INTENT"))
+run("A2-C6.19 INSERT OR REPLACE of the held binding id is refused (review P1)", REL,
+    sql("INSERT OR REPLACE INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES ('c1','g2',4601,'READY','','ec1',1)"))
+run("A2-C6.20 INSERT OR REPLACE through the held binding's epoch_id is refused", REL,
+    sql("INSERT OR REPLACE INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES ('c1x','g2',4602,'READY','','ec1',1)"))
+run("A2-C6.21 the held VMID is still listed afterwards", "OK")
+check("A2-C6.21 row", ("SELECT vmid FROM session_vmid_net_holds WHERE vmid=4600", ()), [(4600,)])
+run("c2: another binding", "OK", ins("c2", "g1", 4603, "READY", "", "ec2"))
+run("A2-C6.22 UPDATE OR REPLACE onto the held binding's id is refused", REL,
+    sql("UPDATE OR REPLACE " + B + " SET id='c1' WHERE id='c2'"))
+run("A2-C6.23 UPDATE OR REPLACE onto the held binding's epoch_id is refused", REL,
+    sql("UPDATE OR REPLACE " + B + " SET epoch_id='ec1' WHERE id='c2'"))
+run("A2-C6.24 an unrelated insert is unaffected", "OK", ins("c3", "g1", 4604, "READY", "", "ec3"))
+run("c4: legacy DELETED binding whose checkpoint is UNKNOWN", "OK", ins("c4", "g1", 4610, "DELETED", "", "ec4"),
+    cp("c4", "g1", "network_enabled", "UNKNOWN"))
+run("A2-C6.25 reactivating it at its unchanged VMID is refused (review P2)", RES, bset("c4", "state='ALLOCATING', pending_operation='allocate'"))
+run("A2-C6.26 reactivating it as READY is refused too", RES, bset("c4", "state='READY'"))
+run("c5: legacy DELETED binding without a checkpoint", "OK", ins("c5", "g1", 4611, "DELETED", "", "ec5"))
+run("A2-C6.27 without a hold the row is not touched by the new guard", "OK", bset("c5", "state='DELETED'"))
+run("c6: replacement and history rows for a held binding", "OK", hist("c6", "g1", 4620), cp("c6", "g1", "network_enabled", "UNKNOWN"),
+    rins("c6", "ga", "gb", 4621, 4622))
+run("A2-C6.28 INSERT OR REPLACE of a replacement row is refused", "never replaced",
+    sql("INSERT OR REPLACE INTO " + R + " (runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation, "
+        "workspace_volume_id, state, created_at, target_vmid, phase, revision) VALUES ('c6','s','e0',4621,'ga','gb','pool:v','INTENT','t',4699,'reserved',1)"))
+run("A2-C6.29 INSERT OR REPLACE of a binding history row is refused", "never replaced",
+    sql("INSERT OR REPLACE INTO session_runtime_binding_history (id, runtime_binding_id, vmid, generation, final_state) "
+        "SELECT id, runtime_binding_id, 4699, generation, final_state FROM session_runtime_binding_history WHERE runtime_binding_id='c6'"))
 # controls
 run("n13: no checkpoint", "OK", ins("n13", "g1", 4250, "FAILED"))
 run("A2-C6.13 no checkpoint: DELETED is allowed (no PUT was ever claimed)", "OK", bset("n13", "state='DELETED'"))
@@ -290,6 +319,23 @@ mutant("generation-change clause removed", weaken(A2, "        OR NEW.generation
        ("switch", [ins("m6", "ga", 4430, "REPLACING", "replace"), cp("m6", "ga", "network_enabled", "INTENT"),
                    rins("m6", "ga", "gb", 4430, 4431)]),
        ("switch", [bset("m6", "generation='gb', vmid=4431")]))
+mutant("srb_replace_net_hold_insert removed", drop_trigger(A2, "srb_replace_net_hold_insert"),
+       ("held", [ins("m7", "g1", 4440, "READY", "", "em7"), cp("m7", "g1", "network_enabled", "INTENT")]),
+       ("replace", [sql("INSERT OR REPLACE INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES ('m7','g2',4441,'READY','','em7',1)")]))
+mutant("srb_replace_net_hold_update removed", drop_trigger(A2, "srb_replace_net_hold_update"),
+       ("held", [ins("m8", "g1", 4450, "READY", "", "em8"), cp("m8", "g1", "network_enabled", "INTENT"), ins("m8b", "g1", 4451, "READY", "", "em8b")]),
+       ("replace", [sql("UPDATE OR REPLACE " + B + " SET id='m8' WHERE id='m8b'")]))
+mutant("srb_reactivate_net_hold removed", drop_trigger(A2, "srb_reactivate_net_hold"),
+       ("legacy", [ins("m9", "g1", 4460, "DELETED", "", "em9"), cp("m9", "g1", "network_enabled", "UNKNOWN")]),
+       ("reactivate", [bset("m9", "state='ALLOCATING', pending_operation='allocate'")]))
+mutant("srr_no_replace_insert removed", drop_trigger(A2, "srr_no_replace_insert"),
+       ("row", [rins("m10x", "ga", "gb", 4470, 4471)]),
+       ("replace", [sql("INSERT OR REPLACE INTO " + R + " (runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation, "
+                        "workspace_volume_id, state, created_at, target_vmid, phase, revision) VALUES ('m10x','s','e0',4470,'ga','gb','pool:v','INTENT','t',4472,'reserved',1)")]))
+mutant("srbh_no_replace_insert removed", drop_trigger(A2, "srbh_no_replace_insert"),
+       ("row", [hist("m11", "g1", 4480)]),
+       ("replace", [sql("INSERT OR REPLACE INTO session_runtime_binding_history (id, runtime_binding_id, vmid, generation, final_state) "
+                        "SELECT id, runtime_binding_id, 4481, generation, final_state FROM session_runtime_binding_history WHERE runtime_binding_id='m11'")]))
 pinned = ("ACTIVE epoch", [epoch("q1", "ACTIVE", "t", "thr"), ins("qb1", "g1", 4500, "READY", "", "q1")])
 mutant("state clause removed from se_login_fence_set", weaken(A2, "NEW.state = 'STARTING' AND NEW.thread_start_intent_at IS NULL",
        "NEW.state IN ('STARTING', 'ACTIVE') AND NEW.thread_start_intent_at IS NULL"),
