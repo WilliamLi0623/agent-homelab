@@ -137,7 +137,7 @@ acceptance probe can continue.
 
 The configured direct SSH alias for LXC3006 resolves to hostname `lxc3006`,
 which did not resolve from the Windows host during this follow-up. The
-configured `<pve-ssh-alias>` alias resolved to tailnet address `192.0.2.10` and
+configured `<pve-ssh-alias>` alias resolved to the host's tailnet address (shown as documentation value `192.0.2.10`) and
 worked; Proxmox reported VMID 3006 running. Read-only `pct exec` checks inside
 the container confirmed `/usr/local/bin/codex` is CLI `0.155.0`.
 
