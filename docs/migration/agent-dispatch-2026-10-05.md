@@ -17,7 +17,8 @@ Each prompt is self-contained, names one write surface, and is non-destructive.
 | 14:08-14:10 | codex-b, two runs | REV-R2 round 3; V3-ACC review | APPROVE (two P2 follow-ups, fixed); CHANGES_REQUESTED on `1849196` |
 | 14:09-14:24 | Muse, `claude -p --continue` (twice; the first ended on a text-only turn) | V3-ACC revision | `3345905`, all five blockers accepted |
 | 14:26-14:28 | codex-b, `codex exec -s read-only` | V3-ACC re-review (`1849196..3345905`) | CHANGES_REQUESTED: P3, P5 evidence; new G5d ordering blocker |
-| 14:29- | Muse, `claude -p --continue` | V3-ACC revision round 3 | pending |
+| 14:29-14:35 | Muse, `claude -p --continue` (finished in one run) | V3-ACC revision round 3 | `4768d1b` |
+| 14:36-14:38 | codex-b, `codex exec -s read-only` | V3-ACC review round 3 | APPROVE; merged into the carrier as `7423de4` |
 
 Long prompts are passed as task files in the ignored `.worktrees/_inputs/<task>/TASK.md`,
 because `ccr code` concatenates arguments through a shell.
