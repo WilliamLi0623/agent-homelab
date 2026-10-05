@@ -1,2 +1,4 @@
 # Shell scripts must stay LF so they run unchanged on Linux CI and in Git Bash.
 *.sh text eol=lf
+# Hash-pinned SQL embedded in the store must be byte-identical on every platform.
+internal/store/schema17/*.sql text eol=lf
