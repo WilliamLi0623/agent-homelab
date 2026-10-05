@@ -132,15 +132,34 @@ Immutable historical reports may still say a later gate was pending at creation;
 the adoption result above and canonical board record their completion. Scripts,
 event journal, source snapshots and backup hashes are retained with the evidence.
 
-## Next gates
+## Publication of main and codex-homelab-v3 (16:49-16:54)
 
-Separately confirm remote publication of `pub/main` at
-`06c57bf2ea68b391c9bf4b1dc4198b7bad9f0366` to both `main` and `codex-homelab-v3`.
-Expected full lease for each: `2406b584aa8e5f4e8fa8fac43829967e6481f713`, a local
-tracking observation only. Freshly query tips after confirmation, stop on drift,
-make/verify a full remote-tip backup bundle, run the exact outgoing identity gate,
-push atomically with both explicit leases, and read back both refs. A sanitized
-output bundle does not replace the required fresh remote-tip backup.
+Operator codex-a; read-back by Claude (orchestrator), a different agent.
+
+| Step | Result | Evidence (in `publication-main-v3-20261005/` under the evidence root) |
+| --- | --- | --- |
+| Fresh remote tips before push | both `2406b584aa8e5f4e8fa8fac43829967e6481f713` | `remote-before.txt` |
+| Remote-tip backup | complete-history bundle of both tips, `git bundle verify` OK | `remote-before-main-v3.bundle`, SHA-256 `244ca73ab1f04e77199ff7c4b4e0560817024110b8be7b720c77d98d77de5136`; `bundle-verify.log` |
+| Outgoing identity gate | OK, 269 commits in `06c57bf` | `identity-before-push.log` |
+| Atomic push, both full-SHA leases on `2406b58` | Git exit 0, two forced updates to `06c57bf2ea68b391c9bf4b1dc4198b7bad9f0366` | codex-a's transcript; `push-intent.json` is the pre-push record and its `NOT_YET_EXECUTED` state is superseded by this result |
+| Independent read-back, 16:54:57 (`git ls-remote`) | remote `main`, `codex-homelab-v3` and `HEAD` all `06c57bf` | `publication-readback.txt`, SHA-256 `6f972ba304822c123526502df290cc5a08a53e79d2787381c9c80f7c00915ccf` |
+| Identity re-check after read-back | OK: `2406b58..06c57bf` 263, board `06c57bf..9abbef9` 37, GOV-CI `06c57bf..6dd1375` 23 commits | orchestrator run |
+
+GitHub still serves `refs/pull/1/head` at `e04359c` (pre-cleanup history), and
+force-pushes do not purge cached objects. Board, GOV-CI and replay refs were not pushed.
+
+## GOV-CI fingerprint remap (16:58-17:01)
+
+codex-b committed `45d30833c64c30bdeac5b2c7c33a466bed1b7c27` on GOV-CI: only the SHA
+prefixes of the four existing fingerprints, now equal to the external
+`expected-remapped.gitleaksignore` (SHA-256
+`e54a0228cb0708481c06e5d6894db3fcad287bca42bec3144077271ab4aa2c30`). No suppression was
+added. Orchestrator verification: offline gitleaks v8.30.1 over the 292 commits reachable
+from `45d3083` found no leaks (exit 0); codex-b's control with the old ignore file gave four
+redacted findings; identity OK for 24 commits after `06c57bf`; hygiene OK. The replay
+test-token finding is unchanged and not reachable from this branch.
+
+## Next gates
 
 Board push/PR, GOV-CI push/PR/manual runs and owner GitHub cache requests are
 separate gates. See the prepared bounded prompts in
