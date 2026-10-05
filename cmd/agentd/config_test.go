@@ -165,3 +165,21 @@ func TestConfiguredRunnerRejectsWrongModelReasoningEffort(t *testing.T) {
 		t.Fatalf("newConfiguredRunner() = %v; want reasoning effort validation", err)
 	}
 }
+
+func TestConfiguredRunnerEnablesManualContinuationForConfiguredCCHHost(t *testing.T) {
+	runner, err := newConfiguredRunner([]string{
+		"CODEX_MODEL=muse-spark-1.3-contributor",
+		"CODEX_WIRE_API=responses",
+		"CODEX_OPENAI_BASE_URL=https://gateway.example.test/v1",
+		"CODEX_CCH_HOSTS=other.example.test, Gateway.Example.Test",
+		"CODEX_API_KEY=secret",
+		"CODEX_WORKSPACE=" + t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	museConfigured, ok := runner.(*museRunner)
+	if !ok || !museConfigured.runner.ManualContinuation {
+		t.Fatalf("runner = %#v; want manual continuation for configured CCH host", runner)
+	}
+}
