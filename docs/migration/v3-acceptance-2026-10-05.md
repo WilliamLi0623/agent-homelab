@@ -59,9 +59,9 @@ not found here.
 | P0 | Freeze the superseded V2 bootstrap | HISTORICAL | `docs/migration/v3-inventory-2026-09-19.md` §Guests (V2 allowlist already destroyed pre-V3); `deploy/bootstrap/Freeze-V2.ps1` present in tree (content not reviewed this session) |
 | P1 | Inventory Proxmox, recovery inputs, Git, and bootstrap state | HISTORICAL | `docs/migration/v3-inventory-2026-09-19.md` (guest table, storage, recovery assets observed, not re-observed) |
 | P2 | Preserve committed Git history and record intentional exclusions | HISTORICAL | `docs/migration/v3-git-preservation-2026-09-19.md` (refs `main 729afde`, v3 `7a4cf28`, clean trees at inspection; exclusions listed) |
-| P3 | Replace V2 architecture documents and bootstrap target | HISTORICAL | `docs/migration/v3-git-preservation-2026-09-19.md` §Scope (freeze-before-replacement order); replacement content read fresh in `docs/architecture.md` (Persistent roles: Controller/router/broker/capacity separation; Task path Controller→publication; Invariants: `dedicated-lxc` default, Capacity-Manager-only VMID mutation, secret-free workers, UNKNOWN non-replay) |
+| P3 | Replace V2 architecture documents and bootstrap target | HISTORICAL | Architecture replacement content read fresh in `docs/architecture.md` (Persistent roles: Controller/router/broker/capacity separation; Task path Controller→publication; Invariants: `dedicated-lxc` default, Capacity-Manager-only VMID mutation, secret-free workers, UNKNOWN non-replay). Bootstrap-target replacement: the V3 runtime capsule `C:\WebCodexBootstrap` carries the V3 freeze marker with `rebuild.ps1` hash matching the V3 source guard (`docs/migration/v3-inventory-2026-09-19.md` §Windows bootstrap), and its scripts were synchronized to the checked-in `deploy/bootstrap` V3 sources with matching SHA-256 before the P19 PASS (`docs/migration/p19-windows-bootstrap-2026-09-21.md` §Current gate status) — the V2 entrypoint stays frozen as an independent recovery path only (`docs/deployment.md` staging preamble) |
 | P4 | Implement Controller API, MCP, SQLite state, and codexctl | OPEN | Gap verified fresh: `cmd/codexctl/main.go:122` returns `command %q is unsupported: Controller endpoint is not implemented` (grep, this session); `docs/migration/p13-readiness-2026-09-20.md` §Current evidence (scheduler/background loop incomplete, no live external E2E at that checkpoint) |
-| P5 | Implement codex-agentd with Codex App Server primitives | HISTORICAL | `cmd/agentd/` implementation with dedicated unit coverage verified fresh by listing: `config_test.go`, `http_test.go`, `main_test.go`, `session_test.go`; App Server request/response lifecycle + session resume covered in the p13 notes (direct-Job proof, §P13 row); suite pass recorded in `docs/CURRENT_STATE.md` §1, not re-run here (§Method.6) |
+| P5 | Implement codex-agentd with Codex App Server primitives | HISTORICAL | Substantive coverage read fresh (not just filenames): `internal/agentd/client_test.go` `TestClientInitializesThenStartsThreadAndTurn` (initialize/initialized/thread-start/turn-start wire messages, thread ID, streamed events) + `TestClientResumesThreadAndInterruptsTurn`; `internal/agentd/process_test.go` stdio spawn, secret non-inheritance, App Server stdio protocol; `internal/agentd/service_test.go` `TestServiceCreatesAndPersistsThreadForAttempt` (thread persisted to SQLite, `codex.event` forwarded), `TestServiceResumesPersistedThreadForFollowUp` (`thread/resume` only, no new `thread/start`), `TestServiceInterruptsTurnOnPersistedThread`; `cmd/agentd/session_test.go` `TestSessionFollowUpResumesSameThread` (start→resume→turn→collect on one thread). Boundary noted: the p13 direct-Job proof expressly excludes the agentd wrapper (`docs/migration/p13-readiness-2026-09-20.md:130`); agentd-path live proof rests on the Controller-dispatched GLM runs (P13a/P15a rows). Suite pass recorded in `docs/CURRENT_STATE.md` §1, not re-run here (§Method.6) |
 | P6 | Discover and validate CC Hub model profiles without exposing secrets | HISTORICAL | `docs/migration/p6-cc-hub-discovery-2026-09-19.md` (authenticated `/v1/models` HTTP 200; IDs `muse-spark-1.3-contributor`, `mimo-v2.5`, `glm-5.3-flash`; no credential recorded) |
 | P7 | Run provider compatibility gates | HISTORICAL | `docs/migration/p7-provider-compatibility-2026-09-19.md` + `p7-provider-compatibility-2026-09-20.md` recheck (GLM Chat Completions HTTP 200 + tool call; Responses/Messages routes rejected for GLM). Residuals recorded in-tree: OpenAI-direct regression and Controller-dispatched Muse unproven (`docs/migration/p26-responses-provider-probe-2026-09-22.md` §Codex CLI probes) |
 | P8 | Create privileged LXC220 and install pinned K3s | HISTORICAL | `docs/migration/p8-p10-k3s-lxc-2026-09-19.md` §P8 (K3s `v1.37.0+k3s1`, installer SHA256 `ed01f89f…`, control-plane `Ready` + taint recorded). Currency not rechecked; no live cluster access this session |
@@ -74,7 +74,7 @@ not found here.
 | P13c | Controller-dispatched Muse profile validation + commit | OPEN | Same doc §§2026-09-21 profile routing / Muse adapter: explicit Muse Controller Job produced no terminal tool call (validation failed, target file absent); adapter + CCH manual continuation staged but real tool round trip plus downstream validation/commit/events unproven at that checkpoint |
 | P14 | Validate publication and Git unknown-outcome reconciliation | HISTORICAL | `docs/migration/p14-publication-2026-09-20.md` (unit boundary + 2026-09-21 live E2E: disposable repo, branch push at `c269ea6…` cited / object NOT resolvable here, PR create + cancel→UNKNOWN→reuse; live test gated behind `p14live` tag) |
 | P15a | Provider routing configuration + GLM wire probes (partial evidence) | HISTORICAL | `docs/migration/p15-provider-routing-2026-09-20.md` (order OpenAI→Muse, GLM `wire_api=chat-completions`; K3s Job `glm-p16-wire-probe-20260920` PASS; live GLM Chat tool-loop + coding-agent User-Agent proof, agentd SHA `b88eb21e…` cited). Configuration and probe evidence only |
-| P15b | Clean OpenAI → Muse → GLM failover attempts (acceptance) | OPEN | Same doc: explicit Muse Controller Job produced no terminal tool call; Muse direct adapter blocked on CCH availability; doc's own remaining gate states production routing cannot pass until real GLM worker tasks complete the validation/commit contract. No successful clean failover attempt is recorded |
+| P15b | Clean OpenAI → Muse → GLM failover attempts (acceptance) | OPEN | Same doc: explicit Muse Controller Job produced no terminal tool call; Muse direct adapter blocked on CCH availability (`§§2026-09-21 live profile-routing checkpoint`, `Muse direct Responses routing update`). Note: the doc's later `§2026-09-21 GLM bounded worker evidence` does record a bounded GLM run with `ValidationState=PASSED`, commit `a6bfab01…` cited, and `task.SUCCEEDED` — that is single-profile GLM task evidence, not a clean cross-provider failover attempt (no OpenAI→Muse→GLM exhaustion-driven switch is recorded). No successful clean failover attempt is recorded |
 | P16 | Validate GLM-5.3 Flash worker tasks | HISTORICAL (bounded loop only) | `docs/migration/p15-provider-routing-2026-09-20.md` §GLM bounded worker evidence (commit `a6bfab01…` cited); `docs/migration/p22-p25-runtime-2026-09-22.md` §P25 (task `task-7185d49699130f48288904235d0bb4e1`, commit `0bbfabc6…` cited / object NOT resolvable here). Open-ended coding reliability explicitly not claimed (P25 §Remaining gates) |
 | P17 | Add Kueue after plain K3s E2E | HISTORICAL | `deploy/kueue/codex-queues.yaml` present in tree (fresh listing); `docs/migration/p17-kueue-2026-09-21.md` (Kueue v0.19.5 applied; Workload `job-task-832106566092fb867685069f7ac0acf3-5a0f4b5c9b9af0d6-b4e9f` ADMITTED=True; release DONE/COMPLETED). Live manager state not rechecked |
 | P18 | Run failure injection | OPEN | No dedicated evidence file in tree (§Method.4); only incidental matrix-open statements (`docs/migration/p27-scale-out-preflight-2026-09-23.md:130`; `docs/migration/p27-codex-host-routing-2026-09-23.md` gate table). Provider-outage / cancellation / duplicate-effect matrix not run |
@@ -103,7 +103,8 @@ not found here.
 | G5a | Kueue only after plain K3s E2E | HISTORICAL | §5 + P17 row (admission + completion recorded) |
 | G5b | Failover gate before destructive reconcile | OPEN | §5 + P15b row (no successful clean failover attempt recorded) |
 | G5c | Recovery gate before destructive reconcile | HISTORICAL | §5 + P26 row (idle + active-restart recovery recorded; broader matrix in P18) |
-| G5d | Security gate before destructive reconcile | HISTORICAL | §5 + P28 row (heuristic scan + isolation probes; standard-scanner gap + B14 history residual stated) |
+| G5d1 | Security audit evidence (heuristic scan + isolation probes) | HISTORICAL | §5 + P28 row (129-commit heuristic scan, two cross-task probes SUCCEEDED/PASSED; standard-scanner gap + B14 history residual stated) |
+| G5d2 | Security-gate-before-destructive-reconcile ordering (deployment §5) | OPEN | `docs/deployment.md:9` requires the ordering, but the P28 audit is dated 2026-09-23 (`p28-secret-isolation-audit-2026-09-23.md`) while the P21 destructive reconciliation is dated 2026-09-22 (`p21-legacy-reconciliation-2026-09-22.md`): the recorded destructive reconcile preceded the recorded audit, so the ordering is unmet in the evidence |
 | G5e | Release CI gate before destructive reconcile | OPEN | §5 + P29 row (hosted CI never ran) |
 | GW | Worker runtime gate: LXC3900 + GLM Chat adapter image | HISTORICAL (tested path only) | `docs/deployment.md` §Worker runtime gate, read fresh (image `localhost/codex-worker:agentd-glm-chat-ua-b88eb21e`; doc states 3901/3902 unproven and P25 matrix unclosed) |
 
@@ -156,9 +157,11 @@ tree-resolvable objects here (§Method.5).
   in-tree grep for the P25 matrix label) ground the OPEN cells but no
   acceptance cell is freshly reproduced.
 - HISTORICAL: 28 (every P-row except the 6 OPEN below).
-- OPEN: 6 (P4, P13c, P15b, P18, P29, P30), plus open residuals inside
-  HISTORICAL cells (P7 OpenAI-direct regression; P16 open-ended coding
-  reliability; P25 open-ended coding + provider `/responses` + worker-image
+- OPEN: 6 (P4, P13c, P15b, P18, P29, P30), plus one OPEN gate row
+  (G5d2: security-gate-before-destructive-reconcile ordering unmet in the
+  dated evidence), plus open residuals inside HISTORICAL cells
+  (P7 OpenAI-direct regression; P16 open-ended coding reliability;
+  P25 open-ended coding + provider `/responses` + worker-image
   independence; P27 0/1/3/5 scale matrix + 3901/3902 images; P11 five
   UNKNOWN claims 3000/3002/3011/3012/3014; P28 standard-scanner gap + B14
   history residual).
@@ -179,19 +182,23 @@ Release-blocking acceptance gates first; the P30 documentation pass last.
    GLM failover attempt recorded; doc's own remaining gate unmet.
 5. **P13c Controller-dispatched Muse** — no validated Muse-profile run with
    persisted commit; tool round trip plus downstream evidence unproven.
-6. **Residuals inside HISTORICAL cells (release-relevant acceptance gates):**
+6. **G5d2 security/ordering gate** — the recorded destructive reconcile
+   (P21, 2026-09-22) preceded the recorded security audit (P28,
+   2026-09-23); deployment §5 ordering unmet in the evidence.
+7. **Residuals inside HISTORICAL cells (release-relevant acceptance gates):**
    P25 open-ended coding reliability, provider `/responses`, worker-image
    bootstrap independence; P27 0/1/3/5 scale matrix (only 2-task proven)
    and templates 3901/3902; P7 OpenAI-direct regression; P16 open-ended
    coding reliability; P11 five unreconciled UNKNOWN capacity claims
    (3000/3002/3011/3012/3014); P28 cumulative standard secret scan of
    pushed ranges (B14 history decision, owner).
-7. **Slice gates (§3–§4, all OPEN behind D7/G-LIFECYCLE, owner):**
+8. **Slice gates (§3–§4, all OPEN behind D7/G-LIFECYCLE, owner):**
    production bootstrap/READY, authenticated history/restart, publication.
-8. **P30 operations docs final pass** — `docs/operations.md` exists but the
+9. **P30 operations docs final pass** — `docs/operations.md` exists but the
    board gates its final pass on V3-ACC completion. Documentation only;
    ordered last.
 
 Release rule (board §4): no release tag until the applicable acceptance
-matrix passes; P29 + P18 + P15b + P13c + the §7.6 residuals must move from
-HISTORICAL/OPEN to PROVEN with hosted CI green before any release.
+matrix passes; P29 + P18 + P15b + P13c + G5d2 + the §7.7 residuals must
+move from HISTORICAL/OPEN to PROVEN with hosted CI green before any
+release.
