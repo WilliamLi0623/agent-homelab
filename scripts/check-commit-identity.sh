@@ -15,18 +15,21 @@ mask() { sed -E 's/^([^@])[^@]*@.*$/\1***@***/; t; s/.*/***/'; }
 
 status=0
 commits=$(git rev-list "$range") || { echo "FAIL: cannot resolve range $range"; exit 2; }
+# Every read is checked on its own: a failed read fails the run instead of looking clean.
 for c in $commits; do
+  short=$(git log -1 --format=%h "$c") || { echo "FAIL: cannot read commit $c"; status=1; continue; }
   for field in ae ce; do
-    email=$(git log -1 --format="%$field" "$c")
+    label=author; [ "$field" = ce ] && label=committer
+    email=$(git log -1 --format="%$field" "$c") || { echo "FAIL: $short cannot read $label"; status=1; continue; }
     if ! printf '%s\n' "$email" | grep -qE "$allowed"; then
-      label=author; [ "$field" = ce ] && label=committer
-      echo "FAIL: $(git log -1 --format=%h "$c") $label $(printf '%s' "$email" | mask)"
+      echo "FAIL: $short $label $(printf '%s' "$email" | mask)"
       status=1
     fi
   done
-  bad=$(git log -1 --format=%B "$c" | grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' | grep -vE "$allowed" | grep -vE '@example\.(invalid|com|org)$' || true)
+  msg=$(git log -1 --format=%B "$c") || { echo "FAIL: $short cannot read message"; status=1; continue; }
+  bad=$(printf '%s\n' "$msg" | grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' | grep -vE "$allowed" | grep -vE '@example\.(invalid|com|org)$')
   if [ -n "$bad" ]; then
-    echo "FAIL: $(git log -1 --format=%h "$c") message contains $(printf '%s\n' "$bad" | mask | sort -u | tr '\n' ' ')"
+    echo "FAIL: $short message contains $(printf '%s\n' "$bad" | mask | sort -u | tr '\n' ' ')"
     status=1
   fi
 done
