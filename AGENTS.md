@@ -13,11 +13,11 @@ safety and permission rules win over both. Surface a material conflict instead o
 silently choosing a different architecture.
 
 History warning: the second cleanup and D7 replay were independently reviewed and
-adopted locally on 2026-10-05. `pub/main` at `06c57bf` is the sanitized publication
-base; the board, GOV-CI and 29 `replay/*` refs use this cleaned history. Remote
-publication remains pending, so local `origin/main` at `2406b58` is still on the first
-rewrite and an empty merge-base with it does not classify a cleaned ref as old.
-The retained backup bundle, `refs/old/*` and root `main` at `729afde` are recovery-only
+adopted locally on 2026-10-05, and `origin/main` = `origin/codex-homelab-v3` =
+`pub/main` = `06c57bf` since 16:50 that day. The board, GOV-CI and 29 `replay/*` refs
+use this cleaned history. Anything whose history reaches the first-rewrite tip `2406b58`
+(kept only in a pre-push backup bundle) or older is not publishable.
+The retained backup bundles, `refs/old/*` and root `main` at `729afde` are recovery-only
 pre-rewrite history. Never push, merge or base new work on them. Use the board carrier
 or the explicitly verified sanitized base; do not reconnect old history.
 
@@ -26,11 +26,11 @@ or the explicitly verified sanitized base; do not reconnect old history.
 | Role | Who | Does | Does not |
 | --- | --- | --- | --- |
 | Owner | repository owner | architecture and priority authority, every destructive or outward-facing confirmation, final merge, credentials | - |
-| Orchestrator | the board carrier named on the agent board (codex-a after the 2026-10-05 handover) | keeps `docs/CURRENT_STATE.md` true, dispatches tasks, integrates verified results, reviews at integration boundaries | write another agent's surface |
+| Orchestrator | the board carrier named on the agent board (Claude, Opus 5.5, as main planner since 2026-10-05 16:52) | keeps `docs/CURRENT_STATE.md` true, dispatches tasks, integrates verified results, reviews at integration boundaries | write another agent's surface |
 | Implementer | one agent per write surface, named on the board | one bounded task: implement, test, commit, report the hash to the orchestrator, stop | pick its next task or change the plan |
 | Reviewer | an agent that is not the author | reviews an exact SHA or immutable range, records a verdict | edit the reviewed tree |
 | Verifier | usually Antigravity (Linux/PVE access) | runs the reviewed SHA in the stated environment, records evidence | mutate infrastructure beyond its written scope |
-| Subagent | started by another agent; prefer Luna, medium for read-only scans and high for judgment reviews (owner handover, 2026-10-05) | read-only search, scans and checks for its parent | own a write surface or commit |
+| Subagent | started by another agent, routed by role (board D14): implementation Sonnet 5.5 or Muse Spark; repo search, test runs and log analysis GLM or Muse Spark (via `ccr`) | bounded help for its parent: read-only search, scans and checks, or a change inside the parent's own write surface | own a separate write surface, or commit on another agent's surface |
 
 Bounded workers finish their assigned task, write the result and stop. Only the
 orchestrator chooses the next task and changes dependencies.
