@@ -37,6 +37,16 @@ Earlier approval of a different action does not carry over.
   worktree or branch you do not own. Never overwrite uncommitted work you did not
   write; inspect ownership first and prefer precise path operations.
 
+## Worktree hygiene
+
+- Before creating a worktree or branch, run `git worktree list` and read the agent
+  board. If another worktree already targets the task, use it or ask; do not open a
+  second one. Directory names are not evidence of content: trust `git worktree list`.
+- Exactly one branch carries edits to `docs/CURRENT_STATE.md`; check its tip first and
+  fast-forward to it rather than forking the board.
+- Do not remove a worktree or branch that has uncommitted or unique commits, and never
+  without the owner's confirmation (D4).
+
 ## Live infrastructure changes
 
 For every live mutation: check the exact target identity and state, record durable

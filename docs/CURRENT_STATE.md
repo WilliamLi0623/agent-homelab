@@ -1,7 +1,8 @@
 # Current state (canonical)
 
-Verified 2026-10-05 from Git metadata of every local worktree (`git worktree list
---porcelain`, `git status`, ancestry checks). Published history was rewritten the same
+Verified 2026-10-05 12:00 (+08:00) from Git metadata of every local worktree (`git
+worktree list --porcelain`, `git status`, ancestry and patch-equivalence checks, file
+mtimes of dirty trees). Published history was rewritten the same
 day (B1), so **published SHAs and local SHAs describe two unrelated histories** (B9).
 This is the single status/task/blocker/decision board for the published line. The
 local working line keeps a detailed execution board in `docs/execution/` (exists only
@@ -32,22 +33,37 @@ Not re-verified here: UI, Linux/PVE runs, live infrastructure.
 
 ### Worktree audit (2026-10-05)
 
-37 local branches, 28 worktrees. No merge conflicts exist because nothing is merged;
-the conflicts are ownership and duplication, listed below. All worktrees are on the
-old history except this one.
+46 local branches, 36 worktrees (root plus 35), none locked or prunable. No merge
+conflicts exist because nothing is merged; the conflicts are ownership and duplication,
+listed below. Only six branches sit on the published history (`worktree-check-*`,
+`worktree-conflict-*`, `worktree-status-review-*`, `gov-ci`, `wp05-preflight-*`,
+`muse-v3acc`); every other branch and worktree is on the old history.
+
+Of the 46 branches, 22 are tips (not an ancestor of another branch). The rest are
+superseded pointers. Branches with no worktree: `fix/p28-dhcp-settle-context-20261004`
+(its three commits are patch-equivalent to commits already on the working line, so it is
+SUPERSEDED), `claude/wp-00c-deployed-review-d9d361` (fully patch-equivalent, SUPERSEDED),
+`claude/project-audit-replan` (one patch not on the working line, an older "canonical
+plan" that `docs/execution/` replaced; ABANDONED candidate), `claude/pensive-vaughan-cc9291`
+and `integration/governance-20261004` (strict ancestors of the working line, SUPERSEDED),
+`agent/chatgpt-protocol-20261004`, `codex/p14-publication-20260921`,
+`review/p28-readiness-a02541b` (alias of `codex-homelab-v3`), `claude/p28-task4-live-acceptance`
+(alias of `58c9b93`). None is deleted by this audit (D4).
 
 | Group | Worktrees / branches | Finding | Action |
 | --- | --- | --- | --- |
-| Same stale pointer `729afde` (2026-09-19) | root `main`, `verify-wp01a-r5-commit-e2556a`, `windows-nodejs-claude-setup-8e0cce`, `responses-bridge-task2`, branch `claude/wp01b-security-sync-dispatch-e6c861` | STALE. Four idle worktrees and one orphan branch on an obsolete commit with no unique work. `verify-wp01a` has untracked `docs/agents/` (unreviewed, inspect before removal). | Owner-confirmed removal (D4); not done by this audit. |
+| Same stale pointer `729afde` (2026-09-19) | root `main`, `windows-nodejs-claude-setup-8e0cce`, `responses-bridge-task2`, branch `claude/wp01b-security-sync-dispatch-e6c861` | STALE. Two idle worktrees, the root pointer and one orphan branch on an obsolete commit with no unique work. | Owner-confirmed removal (D4); not done by this audit. |
+| Stale pointer with unique uncommitted work | `verify-wp01a-r5-commit-e2556a` (`729afde`) | NOT removable yet. Holds one untracked file, `docs/agents/reviews/2026-10-05-wp00a-claude.md` (written 10:34 today), which exists on no branch. | Commit or record the review on its owner's branch first, then retire. |
+| Board-edit carriers (same task) | `worktree-conflict-multi-agent-e2375e` (`7efa6c2`), `muse-v3acc-20261005` (`6b03f46`), `worktree-check-multi-agent-plan-fbe9bf` (`46848d4`), `worktree-status-review-57e543` | DUPLICATE TASK. All four edit `docs/CURRENT_STATE.md`. The first two are strict ancestors of `46848d4`; `muse-v3acc` has no commit of its own. Only one carrier may advance the board. | Single carrier = the newest of these (`worktree-status-review-57e543` carries the 12:00 audit on top of `46848d4`; `worktree-check-*` should fast-forward to it, not diverge). Retire the other two after owner confirms. |
 | WP-01A design chain | `wp-01a-lifecycle-invariant-489014` -> `r1-p1-fixes` -> `r2-quiescence-fence` -> `r3-design-correction` -> `r4-design-correction` -> `wp01a-r5-cli` -> `astra-r5-acceptance` | SUPERSEDED. Strict ancestor chain; only the R5 tip is authoritative. Directory `wp-01a-r1-p1-fixes-72fed1` actually holds branch `r2-quiescence-fence`, and branch `wp-01a-r1-p1-fixes-72fed1` (`047b3f8`) has no worktree. | Keep R5 tip; retire R1-R4 worktrees after owner confirms. Treat directory names as untrustworthy. |
-| WP-01A amendment A1 | dir `wp01b-security-sync-dispatch-e6c861` holds `claude/wp01a-r5-a1-amendment-20261005` (`3cb0343`) | Directory name says WP01B but the content is the A1 design amendment. One writer (Claude). No overlap, only a misleading name. | Keep; rename on next checkout. |
+| WP-01A amendment A1 / A2 | dir `wp01b-security-sync-dispatch-e6c861` holds `claude/wp01a-r5-a1-amendment-20261005` (`3cb0343`); new worktree `.worktrees/claude-a2-c6-c8-20261005` holds `claude/wp01a-r5-a2-c6-c8-20261005` (`4f0a07f`, clean, no commit of its own) | Directory name says WP01B but the content is the A1 design amendment. The A2 worktree was created after the CHANGES_REQUESTED review (`4f0a07f` is that review commit) to fix C6 and C8. Both worktrees target the same design file, so they overlap if both are written. | A1 worktree is frozen at `3cb0343`; the A2 worktree is the only place C6/C8 fixes are written (one Claude writer, D8). Rename the A1 directory on next checkout. |
 | WP-01A C1-C8 review | `claude/wp01a-r5-c1-c8-review-20261005` (`502cc06`) and `agent/sol-r5-c1-c8-review-20261005` (`001eb15`) | DUPLICATE TASK by design (two independent reviewers); both clean. Not a conflict. Outcome: C1/C3/C6/C8 CHANGES_REQUESTED, which A1 answers. | Keep until A1 review closes. |
 | WP-01B store | `sol-wp01b-20261005` / `agent/sol-wp01b-store-20261005` (`b505cba`) | ACTIVE-but-stopped. 7 modified + 8 untracked store files, lease retained, projection test RED. The only unpublished product code. A second writer would conflict. | Do not touch; resume only by the lease holder after A1 acceptance. |
 | WP-04 fixtures | `sol-wp04` (`58c9b93`), `sol-ssh-fixture` (`b4c99c1`), `sol-wp01b` | Overlapping `internal/sessionruntime` test surface (WP-04 and WP-01C share it). WP-04 has 3 staged-uncommitted files. | Orchestrator serializes WP-04 before WP-01C. |
 | Control-plane docs | `orchestrator-reconcile-20261005` (10 modified uncommitted `docs/execution/*`), `sol-recovery-control-refresh`, `integration/governance-20261004`, `claude/project-audit-replan`, `chatgpt-automation` (`AGENTS.md`, `PROJECT_STATE.md` dirty), `chatgpt-protocol` | DUPLICATE TASK. Four overlapping state boards plus this one. Each claims to be canonical. | One board per line (this file = published, `docs/execution/` = local); fold the rest into evidence. |
 | Evidence | `recovery-evidence` (7 staged), `antigravity` (WP-03V), `fake-appserver`, `startup-preflight` | Each has a distinct write surface. `recovery-evidence` is uncommitted staged work that is lost if the directory is removed. | Commit or record, then keep. |
-| R5 spec placement (verified 2026-10-05) | spec `docs/superpowers/specs/2026-09-30-p28-...-design.md`: 913 lines at `69f5982` and on `agent/sol-wp01b-store-20261005`; 1109 lines on the A1 branch (R5 + amendment); **269 lines (pre-R5)** on the working line `58c9b93`, on acceptance commit `f622f6e` and on `agent/orchestrator-reconcile-20261005` | DIVERGENT. The acceptance ruling references a spec that no single branch holds together with the ruling. | Resolved by D9 (cherry-pick `15e6f9d` + `69f5982`), pending execution. |
-| Second governor draft | `agent/orchestrator-reconcile-20261005` vs `f622f6e`: both record WP-01A as ACCEPTED, but `f622f6e` says WP-01B dispatch awaits B-03, while the reconcile draft says the store may dispatch | CONTRADICTION on dispatch gating | Take `f622f6e` as authoritative (Muse ruling, confirmed contradiction); reconcile draft is not integrated. |
+| R5 spec placement (re-verified 12:00) | The local line has two sub-lines that fork at `84fee00` (2026-10-04): an **X line** (8 commits: design R1-R5 `15e6f9d`/`69f5982`, acceptance review `b99a4df`, A1 `3cb0343`, A2 review `4f0a07f`; spec 913, then 1109 lines; `docs/execution/` present at its `84fee00` state) and a **Y line** (15 commits to `58c9b93`, then `f622f6e` adjudication, WP-01B `ec64351`/`b505cba`; spec **269 lines, pre-R5**, except WP-01B at 913). `f622f6e` is held only by `claude/wp01a-r5-c1-c8-review-20261005` and `gov/solhigh-reconciliation-20261005` (both Y-side); `b99a4df` only by the X line. | DIVERGENT. Two acceptance records (`b99a4df` on X, `f622f6e` on Y) exist for the same R5 design, and no branch holds the R5 spec, both acceptances and the Y-line execution board together. | D9 (cherry-pick `15e6f9d` + `69f5982` onto a new branch off `58c9b93`) remains the authorized fix. Verified not executed: no such branch exists. |
+| Second governor draft | `agent/orchestrator-reconcile-20261005` (`3f08caf`) vs `f622f6e`: both record WP-01A as ACCEPTED, but `f622f6e` says WP-01B dispatch awaits B-03, while the reconcile draft says the store may dispatch. `3f08caf` is a strict ancestor of `agent/sol-recovery-control-refresh-20261004` (`9a76af9`), whose commit `b1cbced` records WP-01B as STOPPED_AT_USER_REQUEST and keeps B-03 OPEN | CONTRADICTION narrowed. The dispatch-ready claim is overridden by `9a76af9`; the reconcile worktree still has 10 uncommitted `docs/execution/*` edits (last written 09:52) that nobody has integrated | Treat `9a76af9` (control refresh) plus `f622f6e` as authoritative. The 10 uncommitted edits are historical; owner or the Sol control owner commits or discards them (D4). |
 | Governance board | `gov/solhigh-reconciliation-20261005` (`4d4b0ae`): root `AGENT_COORDINATION.md` ownership board and an audit report, no product code | ADDITIONAL board; ownership rows agree with this audit | Local line only. Ownership board = `AGENT_COORDINATION.md`; plan/queue/gates stay in `docs/execution/`. |
 | Local V3 base | `codex-homelab-v3` (`a02541b`): 3 tracked modifications (`cmd/codex-session-ui`, runbook, progress note), ~160 untracked cache directories, `artifacts/`, `mcp-gateway`, a built `.exe` | Dirty. UI changes are unique and unreviewed. Caches are noise and must never be committed. | Commit exact UI files only; leave caches ignored. |
 | Root checkout | untracked `internal/{capacity,git,workspace}` plus ~11 cache dirs | QUARANTINED (D26 in the local board, provenance unknown). | Leave untouched. |
@@ -62,7 +78,7 @@ Detail for the Session control plane: `docs/superpowers/plans/2026-09-30-p28-lin
 | P28-T1, T3 | Baseline and Session spec; logical Session domain | DONE | - | - |
 | P28-T2 | Linux feasibility probes | READY (partial) | - | Close residual probe gaps in the plan ledger. |
 | **G-LIFECYCLE** | Session/epoch lifecycle and recovery invariants (L1-L6) | **BLOCKED, critical path** | WP-01A-A1 -> WP-01B -> C -> D -> review -> dry-run | Production rows are inconsistent (one Session has a DELETED binding yet epoch STARTING). Nothing above T4 may proceed. |
-| WP-01A-A1 | Narrow R5 amendment for review findings C1, C3, C6, C8 | **REVIEW: CHANGES_REQUESTED** | independent review at `001eb15` | First reviewer (`4f0a07f`, 11:22, branch `agent/codex-wp01a-a1-review-20261005`): C1 and C3 closed; two open P1s with counterexamples: (C6) `ReconcileLost` marks a binding FAILED and frees the VMID without checking the network checkpoint, so a buffered `/lxc/{vmid}/config` PUT can hit a reused VMID; (C8) device login stays admitted for an ACTIVE epoch with a bound thread, so the account can change under a pinned thread. A second reviewer (`a7975ab`, 11:35) said APPROVE but did not exercise `ReconcileLost` or account identity; the stricter finding stands until the author revises C6 and C8 and a third exact-SHA review passes. Owner acceptance (D29) not yet requested. |
+| WP-01A-A1 | Narrow R5 amendment for review findings C1, C3, C6, C8 | **REVIEW: CHANGES_REQUESTED** | independent review at `001eb15` | First reviewer (`4f0a07f`, 11:22, branch `agent/codex-wp01a-a1-review-20261005`): C1 and C3 closed; two open P1s with counterexamples: (C6) `ReconcileLost` marks a binding FAILED and frees the VMID without checking the network checkpoint, so a buffered `/lxc/{vmid}/config` PUT can hit a reused VMID; (C8) device login stays admitted for an ACTIVE epoch with a bound thread, so the account can change under a pinned thread. A second reviewer (`a7975ab`, 11:35) said APPROVE but did not exercise `ReconcileLost` or account identity; the stricter finding stands until the author revises C6 and C8 and a third exact-SHA review passes. Revision goes into the A2 worktree (`claude/wp01a-r5-a2-c6-c8-20261005`, no commit yet at 12:00). Owner acceptance (D29) not yet requested. |
 | WP-01B | Store transitions for lifecycle | BLOCKED | A1 accepted; owner-safe resume | Windows and Linux store tests, signed handoff, independent review. Single writer. |
 | WP-01C/D | Reconciler; L1-L6 tests | BLOCKED | WP-01B, WP-03, WP-04 | After WP-01B. |
 | WP-03V | Linux revalidation of the fake App Server | DONE (Antigravity, `6680442`, 2026-10-05 11:11) | - | PASS: 30 standard and 30 race tests, 0 races, at exact `babe273` on the PVE host (report `docs/agents/verification/2026-10-05-wp03-linux-revalidation.md` on `agent/antigravity`). Non-author review still pending. |
@@ -85,12 +101,13 @@ No release tag is permitted until the applicable acceptance matrix passes.
 | B3 | architecture decision | default branch | `main` was a V2 ancestor. Fast-forwarded to v3 (D2). | Done. | Orchestrator (done) |
 | B4 | missing validation | release | No `.github/`; checks run by hand. | GOV-CI. | Second Codex |
 | B5 | external dependency | P28-T6 | Codex B credential use needs owner authorization. | Owner approval before any use. | Repository owner |
-| B6 | visibility | worktree audit | Closed by this audit (section 1). Residual: three unrecorded dirty trees (WP-01B store, recovery-evidence, local v3 UI). | Holders commit or record their own changes. | Holders |
+| B6 | visibility | worktree audit | Closed by this audit (section 1). Residual: uncommitted work exists in eight trees: WP-01B store (15 files, last written 09:27), recovery-evidence (7 staged), WP-04 (3 staged), orchestrator-reconcile (10 `docs/execution/*`), local v3 UI (3 files), `chatgpt-automation` (2 modified, 2 untracked), `verify-wp01a` (1 untracked review) and `codex-b-review` (`.review-scratch-codex-b/`, scratch). | Holders commit or record their own changes; none is to be cleaned or removed by another agent. | Holders |
 | B7 | governance | AGENTS.md | `AGENTS.md` exists in the published line. The local ChatGPT worktree has its own dirty `AGENTS.md` edits (9 lines); reconcile by hand. | Owner reviews both. | Owner |
 | B8 | deployment gate | worker image, Controller redeploy | Provider host is no longer in source: set `CODEX_CCH_HOSTS` and `CODEX_CCH_ROUTE_BASE_URL` before deploying any build from the sanitized history. | Set both variables first. | Local agents |
 | **B9** | **history divergence** | **all unpublished work** | Local and published histories share no commit; every local branch (incl. `main`) predates the rewrite and contains the removed values. About 44 commits of real work (R1-R5 design, reviews, fixtures, WP-01B) exist only locally. | Owner decides the replay (D7). Until then agents commit locally, push nothing, and do not merge across lines. | Repository owner |
-| **B10** | duplicate control planes | agent coordination | Five overlapping state boards; stale worktrees in section 1 invite a second writer on WP-01B. | One board per line; retire duplicates after owner confirmation. | Orchestrator |
-| **B12** | spec divergence | WP-01B/C, A1 review | See the R5 spec row in section 1. Reviewers and implementers on the working line would read a 269-line pre-R5 spec. | D9 cherry-pick, then rerun R5 probes. | Astra |
+| **B10** | duplicate control planes | agent coordination | Five overlapping state boards (plus four branches all carrying edits to this file); stale worktrees in section 1 invite a second writer on WP-01B, and the new A2 worktree overlaps the A1 worktree. | One board per line, one carrier per board; retire duplicates after owner confirmation. | Orchestrator |
+| **B12** | spec divergence | WP-01B/C, A1 review | See the R5 spec row in section 1 (X line vs Y line). Reviewers and implementers on the Y line read a 269-line pre-R5 spec; two acceptance records exist. Not yet resolved at 12:00. | D9 cherry-pick, then rerun R5 probes. | Astra |
+| **B13** | review conflict | WP-00A/B, B-03 (local board) | Claude APPROVE (`853c864`, `502cc06`) vs Codex second review `1d4cfb5` CHANGES_REQUESTED with failing probes at original `59a236e`/`2eb1726` (stale STOP while guest RUNNING; expired credential writer still admitted). The Codex review is staged-uncommitted work in `recovery-evidence`. Per `9a76af9`, B-03 stays OPEN; a review existing does not settle its findings. | Evidence and scope adjudication between Claude and Codex; commit the staged review files first. | Claude and Codex reviewers |
 | **B11** | agent availability | WP routing | Muse Spark executor/interface unverified; the second Codex has no assigned lease; WP-01B holder is stopped. | Section 5 routing; verify each executor before dispatch. | Orchestrator |
 
 Local-line blockers B-02..B-16 (lifecycle recovery, WP-00A/B/C review findings, 5 UNKNOWN capacity claims, 15 stale PLANNED legacy tasks, K3s credential inheritance on the template) are tracked in the local `docs/execution/BLOCKERS.md`. They are unresolved and not repeated here.
@@ -145,8 +162,8 @@ agent's row.
 
 | Agent | State | Last checkpoint | Note |
 | --- | --- | --- | --- |
-| Claude (orchestrator, published line) | ACTIVE | this commit | Audit and plan above. |
-| Claude (A1 amendment) | ACTIVE, per local board | `3cb0343` | Not re-verified; no new signed handoff seen. |
+| Claude (orchestrator, published line) | ACTIVE | this commit | 12:00 re-audit: board is carried by `worktree-status-review-57e543`; other board-edit branches are duplicates (section 1). |
+| Claude (A1/A2 amendment) | READY (A2 worktree created 11:22, clean, no commit) | A1 `3cb0343`; A2 base `4f0a07f` | Next: fix C6 and C8 in `.worktrees/claude-a2-c6-c8-20261005` only, then request a third exact-SHA review. No writer activity is verifiable since 11:22. |
 | Codex WP-01B holder | BLOCKED (stopped checkpoint, lease retained) | `b505cba` plus dirty files | Do not start a second writer; handoff allowed only under D10. |
 | Antigravity | IDLE after WP-03V | `6680442` | Verified in Git 11:11; window title still shows an older task. |
 | Second Codex (account A) | IDLE | `4f0a07f`, `2804283`, `f0a34f5` | Delivered A1 review, WP-05V and GOV-CI before the Codex B dispatch; those three tasks were then duplicated by Codex B (`a7975ab`). Do not re-dispatch them. |
@@ -156,7 +173,8 @@ agent's row.
 ## 6. Critical path
 
 1. Owner: D7 (history replay) and approval to retire stale worktrees.
-2. A1 amendment -> independent review -> acceptance (clears B-14).
+2. D9 (R5 spec onto the Y line, B12) and B13 adjudication, in parallel with the A2
+   fix of C6/C8 -> third exact-SHA review -> owner acceptance (clears B-14).
 3. WP-01B -> WP-01C -> WP-01D -> review -> dry-run -> deploy: closes G-LIFECYCLE.
 4. Only then P28-T4/T5, T7 (Session API/UI), T9 (manual handoff), T14 rollout.
 5. Release tag only after V3-ACC and hosted CI are green.
