@@ -9,7 +9,9 @@ range=${1:-origin/main..HEAD}
 cd "$(git rev-parse --show-toplevel)"
 
 allowed='^([0-9]+\+)?[A-Za-z0-9._-]+@users\.noreply\.github\.com$|^noreply@github\.com$|^noreply@anthropic\.com$|^[A-Za-z0-9._-]+\[bot\]@users\.noreply\.github\.com$'
-mask() { sed -E 's/^(.{2})[^@]*@.*/\1***@***/'; }
+# Keep only the first character of the local part; anything without a local part
+# becomes *** (an address is never printed in full, whatever its length).
+mask() { sed -E 's/^([^@])[^@]*@.*$/\1***@***/; t; s/.*/***/'; }
 
 status=0
 commits=$(git rev-list "$range") || { echo "FAIL: cannot resolve range $range"; exit 2; }
