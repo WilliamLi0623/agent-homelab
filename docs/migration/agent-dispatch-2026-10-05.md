@@ -1,5 +1,12 @@
 # Agent dispatch prompts (2026-10-05)
 
+> **Status at 12:00:** the second-Codex tasks (A1 review, WP-05V, GOV-CI) and
+> Antigravity WP-03V are DONE (`4f0a07f`, `2804283`, `f0a34f5`, `6680442`); do not
+> re-dispatch them. The Muse prompt below is retired: the owner-run governor session
+> already covers V3-ACC (see `docs/CURRENT_STATE.md`, agent board). The Claude A1 prompt
+> now continues as A2 (C6/C8 fixes) in `.worktrees/claude-a2-c6-c8-20261005`. D9 and D10
+> are still unexecuted. This file is a historical record, not a task list.
+
 Ready-to-paste task prompts for the plan in `docs/CURRENT_STATE.md` section 5. Dispatch
 status (2026-10-05 11:40): Antigravity WP-03V DONE (`6680442`). Second Codex (Codex B account via
 `CODEX_HOME` set to the `.codex-b` directory) STARTED headless with `codex exec` in worktree
