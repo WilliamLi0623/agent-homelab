@@ -246,6 +246,8 @@ run("A2-C6.40 a hold is written once: INSERT OR REPLACE onto a log row is refuse
     sql("INSERT OR REPLACE INTO session_net_holds (runtime_binding_id, generation, seq, vmid, created_at) VALUES ('o1','g1',1,4800,'x')"))
 run("A2-C6.40b a hold must name an existing mapping (review round 4, P1: a preseeded log row)", "names an existing",
     sql("INSERT INTO session_net_holds (runtime_binding_id, generation, seq, vmid) VALUES ('ghost','g1',1,4999)"))
+run("A2-C6.40d nor contradict the binding row of the same (id, generation) (review round 5)", "names an existing",
+    sql("INSERT INTO session_net_holds (runtime_binding_id, generation, seq, vmid) VALUES ('o1','g1',3,4999)"))
 run("A2-C6.40c nor contradict the VMID of an earlier entry of the same generation", "names an existing",
     sql("INSERT INTO session_net_holds (runtime_binding_id, generation, seq, vmid) VALUES ('o1','g1',2,4801)"))
 run("A2-C6.41 holds cannot be updated", "append-only", sql("UPDATE session_net_holds SET vmid=4999"))
@@ -294,6 +296,19 @@ run("q4: COMPLETE network checkpoint overwritten by UPDATE OR REPLACE of another
     sql("UPDATE OR REPLACE session_bootstrap_checkpoints SET stage='network_enabled' WHERE runtime_binding_id='q4' AND stage='host_pin'"))
 check("A2-C6.58 the overwriting unresolved checkpoint opens a new hold (review round 4, P2)", vheld(4971), [(4971,)])
 run("A2-C6.59 and the VMID cannot be reserved", RES, ins("q4b", "g1", 4971, "ALLOCATING", "allocate"))
+
+# ---- review round 5 (codex-b, partial run): a history row that contradicts the binding row of the same (id, generation)
+run("r1: binding (r1, g1, 4990) and a history row for the same (r1, g1) naming another VMID", "OK", ins("r1", "g1", 4990, "READY"), hist("r1", "g1", 4991))
+run("A2-C6.80 a log row for the history VMID is refused (it contradicts the binding row)", "names an existing",
+    sql("INSERT INTO session_net_holds (runtime_binding_id, generation, seq, vmid) VALUES ('r1','g1',1,4991)"))
+run("A2-C6.81 a log row for the binding VMID is refused too (it contradicts the history row): the checkpoint write aborts, fail closed",
+    "names an existing", cp("r1", "g1", "network_enabled", "INTENT"))
+run("r2: a binding whose log row carries the binding VMID, then a contradicting history row is added", "OK", ins("r2", "g1", 4992, "READY"),
+    cp("r2", "g1", "network_enabled", "INTENT"))
+check("A2-C6.82 the real VMID is held", vheld(4992), [(4992,)])
+run("A2-C6.83 a later history row with another VMID does not remove the hold", "OK", hist("r2", "g1", 4993))
+check("A2-C6.83 row", vheld(4992), [(4992,)])
+run("A2-C6.84 and the real VMID still cannot be reserved", RES, ins("r2b", "g1", 4992, "ALLOCATING", "allocate"))
 
 # ---- legacy holds (rows written before schema 17): backfill
 def legacy_rows():
@@ -344,7 +359,7 @@ def preflight_case(name, extra):
         fresh(pre=legacy_rows() + extra)
         ok, why = False, "migration succeeded"
     except sqlite3.IntegrityError as e:
-        ok, why = ("unmapped" in str(e) or "CHECK" in str(e)), str(e)
+        ok, why = ("unmapped" in str(e) or "CHECK" in str(e) or "UNIQUE" in str(e)), str(e)
     fails += not ok
     print("PASS" if ok else "FAIL", name, "|", why)
 
@@ -359,6 +374,9 @@ def _c(rb, gen, status):
             (rb, gen, status))
 
 
+preflight_case("A2-C6.73 migration aborts when a legacy history row contradicts the binding row of the same generation (primary-key conflict in the backfill)",
+               [_b("l9", "g1", 4890, "READY"), ("INSERT INTO session_runtime_binding_history (runtime_binding_id, vmid, generation, final_state) VALUES ('l9',4891,'g1','DELETED')", ()),
+                _c("l9", "g1", "INTENT")])
 preflight_case("A2-C6.70 migration aborts when an unresolved checkpoint maps to nothing (no binding, history or replacement)",
                [_c("nobody", "gx", "INTENT")])
 preflight_case("A2-C6.71 migration aborts for a target generation whose replacement has no target_vmid (review round 4, P2)",
@@ -493,6 +511,12 @@ mutant("snhr_needs_complete removed", drop_trigger(A2, "snhr_needs_complete"), h
        ("forged release", [sql("INSERT INTO session_net_hold_releases (runtime_binding_id, generation, seq) VALUES ('m1','g1',1)")]))
 mutant("snh_names_mapping_insert removed", drop_trigger(A2, "snh_names_mapping_insert"), held,
        ("preseed", [sql("INSERT INTO session_net_holds (runtime_binding_id, generation, seq, vmid) VALUES ('ghost','g1',1,4999)")]))
+mutant("binding-row clause removed from snh_names_mapping_insert", weaken(A2, "    OR EXISTS (SELECT 1 FROM session_runtime_bindings b WHERE b.id = NEW.runtime_binding_id AND b.generation = NEW.generation AND b.vmid IS NOT NEW.vmid)\n", ""),
+       ("binding and history", [ins("m50", "g1", 4500, "READY"), hist("m50", "g1", 4501)]),
+       ("log row for the history VMID", [sql("INSERT INTO session_net_holds (runtime_binding_id, generation, seq, vmid) VALUES ('m50','g1',1,4501)")]))
+mutant("history clause removed from snh_names_mapping_insert", weaken(A2, "    OR EXISTS (SELECT 1 FROM session_runtime_binding_history y WHERE y.runtime_binding_id = NEW.runtime_binding_id AND y.generation = NEW.generation AND y.vmid <> NEW.vmid)\n", ""),
+       ("binding and history", [ins("m51", "g1", 4510, "READY"), hist("m51", "g1", 4511)]),
+       ("checkpoint write with a contradicting history row", [cp("m51", "g1", "network_enabled", "INTENT")]))
 mutant("snhr_no_replace_insert removed", drop_trigger(A2, "snhr_no_replace_insert"),
        ("held and completed", [ins("m40", "g1", 4450, "READY"), cp("m40", "g1", "network_enabled", "INTENT"), complete("m40", "g1")]),
        ("replace the release", [sql("INSERT OR REPLACE INTO session_net_hold_releases (runtime_binding_id, generation, seq, released_at) VALUES ('m40','g1',1,'changed')")]))
