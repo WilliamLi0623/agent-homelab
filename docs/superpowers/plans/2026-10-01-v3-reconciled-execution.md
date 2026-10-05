@@ -2,6 +2,8 @@
 
 ## Authority and outcome
 
+> **Status superseded 2026-10-05:** the counts, push state and task states recorded below are as of 2026-10-01/02. Current state is in [CURRENT_STATE](../../CURRENT_STATE.md); this file remains the execution overlay and decision history.
+
 The user supplied the original `Codex Homelab V3` plan again and explicitly allowed corrections for current information. Its attachment SHA256 is `af31c1e21051e9e57d2d27b04152d340d91f07cc813f530862fd779c3a308fa7`. This reconciliation applies that base plan together with later explicit user decisions and the existing repository evidence; it does not restart P0 or repeat completed infrastructure migration.
 
 This document is the execution overlay for the newly supplied base plan. The detailed persistent Session implementation remains governed by [the P28 Session plan](2026-09-30-p28-linux-multi-backend-codex-session-control-plane.md) and its linked specification. Base-plan **P28 security audit** and later **P28 interactive Sessions** are different milestones and must not be conflated.
