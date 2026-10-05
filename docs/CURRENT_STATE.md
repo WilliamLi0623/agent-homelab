@@ -73,13 +73,14 @@ date) are the anchor for the replay (D7). The R5 spec exists in two variants on 
 pre-rewrite line (B12): 269 lines on the working line, 913 at `69f5982`, 1109 with A1 at
 `3cb0343`; the published line has 267.
 
-### 2.2 Worktrees (post-adoption recheck: three)
+### 2.2 Worktrees (18:20 recheck: four)
 
 | Worktree | Branch @ tip | Line | Status / action |
 | --- | --- | --- | --- |
 | root checkout | `main` @ `729afde` | pre-rewrite (V2-era) | Retained; not a write surface. Never use as a base or rewrite it as published main. Preserve quarantined/untracked material. |
 | `.claude/worktrees/worktree-status-review-57e543` | `claude/repo-status-audit-da0af8` @ `9abbef9` + this docs update | sanitized board, descends from published `06c57bf` | Clean at 16:52; Claude (orchestrator) owns board and integration. |
 | `.worktrees/codex-b-gov-ci-20261005b` | `agent/codex-b-gov-ci-20261005b` @ `45d3083` | sanitized, descends from published `06c57bf` | Clean; GOV-CI-FP remap committed by codex-b and verified by the orchestrator 17:01; hosted CI pending. |
+| `.claude/worktrees/wp01a-a2-20261005` | `claude/wp01a-a2-20261005` @ `b4982ce` | sanitized, from board `37e6273` | Created 18:00 by the orchestrator for A2 (author Claude); clean; read-only review target |
 
 Retired worktrees `worktree-check-multi-agent-plan-fbe9bf`,
 `codex-homelab-claude` and `muse-v3acc-20261005b` and their four retired local
@@ -151,7 +152,7 @@ restart earlier ones.
 | V3 | P18 failure injection | OPEN (V3-ACC) | provider outage, cancellation and duplicate-effect matrix never run |
 | V3 | P19-P27 (Windows bootstrap, readiness, legacy reconcile, LXC210/VM101, runner, E2E, reboot, scale) | HISTORICAL (V3-ACC) | `docs/migration/p19..p27`; 0/1/3/5 scaling not all proven |
 | V3 | P28 secret and isolation audit | HISTORICAL; residual B14 | 2026-09-23 audit; GOV-SEC 2026-10-05 |
-| V3 | P29 release CI | OPEN (V3-ACC) | GOV-CI adopted as `6dd1375`; prior codex-a review per handover; fingerprint update and hosted PR/manual runs required |
+| V3 | P29 release CI | PARTIAL: hosted runs green on the GOV-CI PR | PR #3 (`45d3083`) run 37293863209 and manual run 37293871080 passed (Linux Go 1.24.11 build/vet/test 27 packages, UI, gitleaks, hygiene, identity); negative controls rejected (PR #4, closed); workflow not yet on `main`; release still needs the other OPEN rows |
 | V3 | P30 operations docs | OPEN (V3-ACC) | `docs/operations.md` exists; final pass after V3-ACC |
 | P28 | T1 baseline/spec, T3 Session domain | DONE | plan ledger |
 | P28 | T2 Linux feasibility probes | PARTIAL | residual probe gaps in the plan ledger |
@@ -159,19 +160,20 @@ restart earlier ones.
 | P28 | T5-T14 | BLOCKED | T5, G-LIFECYCLE, B5 |
 | G-LC | WP-00A/B/C reviews of deployed source | CONFLICT (B13) | Claude APPROVE vs Codex CHANGES_REQUESTED with failing probes |
 | G-LC | WP-01A design R1-R5 | DONE | R5 `69f5982`, acceptance `b99a4df`; adjudication `f622f6e` on the other sub-line (B12) |
-| G-LC | WP-01A amendment A1 | CHANGES_REQUESTED | `3cb0343`; review `4f0a07f`: C1, C3 closed; C6, C8 open P1 |
+| G-LC | WP-01A amendment A1 | SUPERSEDED by A2 for C6, C8 | sanitized `591b948`; review `193c2f0`: C1, C3 closed; C6, C8 open P1. Adopted byte-identical into `claude/wp01a-a2-20261005` as `2f16b03` |
+| G-LC | WP-01A amendment A2 | REVIEW (author Claude) | `b4982ce` on `2f16b03`: C6 VMID hold (no release or re-reservation while `network_enabled` is unresolved), C8 login only on an unpinned STARTING epoch plus E1 identity check; A2 probe 0/86 failed, A1 probe 0/272 at inventory `f1b90b4` (cleaned twin of deployed `589eb23`); third non-author review queued for codex-b (quota reset 18:41) |
 | G-LC | WP-01B store transitions | STOPPED draft | `b505cba` + backup patch, projection test RED |
 | G-LC | WP-03 fake App Server, WP-03V | DONE | `babe273`; Linux revalidation `6680442` (non-author review pending) |
 | G-LC | WP-04 fake PVE/clock fixtures | PARTIAL | `58c9b93` + 3 staged files in backup; `b4c99c1` SSH fixture |
 | G-LC | WP-05 startup preflight, WP-05V | DONE | `4ec39ab`; verification `2804283` |
 | G-LC | WP-01C reconciler, WP-01D L1-L6 tests, WP-01R review, WP-01E dry-run, WP-01F deploy | NOT STARTED | after WP-01B |
 | Gov | GOV-SEC | PUBLISHED CLEAN HISTORY | All 428 adopted target commits pass approved-value and generic hygiene checks; `main`/`codex-homelab-v3` now `06c57bf`; GitHub cache/PR #1 request pending (owner) |
-| Gov | GOV-CI | APPROVED implementation; fingerprints remapped (`45d3083`); hosted validation pending | `6dd1375` adopts `4937753`; prior codex-a APPROVE per handover; local gitleaks over 292 commits clean |
+| Gov | GOV-CI | HOSTED RUNS GREEN; PR #3 open | `45d3083`: PR run 24 commits `origin/main..HEAD`, manual run 292 commits, both no leaks; negative controls: bad identity rejected (run 37293980769), fabricated secret rejected (run 37294261844, 26 commits, 1 leak) |
 | Gov | GOV-SYNC (D7) | DONE: local adoption and main/v3 publication | 32 refs / 428 commits verified; codex-b APPROVE; 29 replay refs local only; remote read back at `06c57bf` |
 
-**We are here:** layer 3, WP-01A amendment (A2 must fix C6 and C8). GOV-SYNC publication
-is done, so the critical path is unblocked: next comes integrating the selected replayed
-spec as a bounded change, then A2. In parallel: GOV-CI fingerprint remap and hosted runs,
+**We are here:** layer 3, WP-01A amendment A2 in REVIEW. The selected sanitized R5+A1
+design was adopted as a bounded docs change (`2f16b03`) and A2 (`b4982ce`) answers C6 and
+C8; the third non-author review is queued, then owner acceptance. In parallel: GOV-CI fingerprint remap and hosted runs,
 board PR, and the owner's cache request. V3-ACC's historical review is complete.
 
 ### 3.3 What remains, in order
@@ -196,12 +198,12 @@ board PR, and the owner's cache request. V3-ACC's historical review is complete.
 | ID | Objective | State | Depends on | Next deliverable / acceptance |
 | --- | --- | --- | --- | --- |
 | GOV-SYNC | D7 replay and cleanup | DONE | - | 32 refs / 428 commits, 429 parent edges, 137 changed blob variants verified; Windows 16/16 snapshots pass; codex-b independent APPROVE; replay refs adopted locally. Published `06c57bf` to `main` and `codex-homelab-v3` (atomic full-SHA leases, verified pre-push bundle, read back 16:54). Replay refs are not published. |
-| GOV-CI | Hosted CI | APPROVED implementation at old `4937753`, adopted `6dd1375`; GOV-CI-FP remap `45d3083` (codex-b) verified 17:01 | Hosted runs; exact outward-action confirmations | No prior blocking finding reported. Core 306-commit scan passes with exact remapped fingerprints kept externally; repository ignore is unchanged. Full replay history retains one unchanged deterministic test-token finding. Follow-ups: recovery when force-push makes `github.event.before` unavailable; Go 1.22 untested; prove secret and bad-identity negative controls are rejected. Existing Windows checks remain historical evidence. Before merge: successful hosted PR and manual runs, with actual scan ranges recorded. |
+| GOV-CI | Hosted CI | REVIEW: PR #3 open, hosted PR and manual runs green, negative controls rejected | Owner merge of PR #2 then PR #3 | Ranges: PR run gitleaks `origin/main..HEAD` 24 commits, identity 24/24; manual run (`workflow_dispatch` on the PR branch) full history 292 commits; Linux Go 1.24.11 27/27 packages, UI 6 test files. Negative-control PR #4 (fabricated values only) failed exactly at the identity step, then at gitleaks; closed unmerged; its branch `ci/negative-control-20261005` remains on the remote. Open follow-ups: recovery when force-push makes `github.event.before` unavailable; Go 1.22 untested; race not run. The replay test-token finding blocks pushing affected replay or working-line history. |
 | V3-ACC | Original V3 acceptance matrices | DONE: `4768d1b` approved (codex-b, 14:38), merged into the carrier as `7423de4` | - | 34 rows: 0 PROVEN, 28 HISTORICAL, 6 OPEN (P4, P13c, P15b, P18, P29, P30) plus the G5d2 ordering gate; release gates ordered before the P30 docs pass. Three review rounds: (1) P13 understated, P15 overstated, P3/P5/P11 unspecific, P25 matrix unsourced, vocabulary; (2) P3/P5 evidence, new G5d ordering finding; (3) APPROVE with two optional wording notes. P4 verified by the orchestrator (`cmd/codexctl/main.go:121`). |
 | REV-R2 | Non-author review of this round's rules and hygiene commits | DONE: round 3 APPROVE (codex-b, `552e32c..3ed65fe`, 14:10) | - | Round 1 (`a794de4..0550cf1`, codex-b): three P1s (hygiene output printed matched values; a `git grep` error reported OK; one-character email local parts unmasked), fixed in `4df1fb3`. Round 2 (`0550cf1..552e32c`): those resolved; new P1 (identity check swallowed a failed message read) and a test that inherited global commit signing; also uppercase ULA and staged-snapshot scanning. All fixed with regression cases: `scripts/test-check-scripts.sh` 15/15, also under a broken global signing config. Round 3 approved with two P2 follow-ups (ULA addresses ending in `::`; an address-extractor error read as "none found"), both fixed test-first in the next commit (suite 16/16). |
-| WP-01A-A2 | Fix C6 (`ReconcileLost` frees a VMID without the network checkpoint) and C8 (device login admitted for an ACTIVE epoch with a bound thread) | READY; no active writer | Selected replay integration | Use sanitized A1 `591b948` and review `193c2f0`; revised spec + negative controls, then third non-author exact-SHA review |
+| WP-01A-A2 | Fix C6 (`ReconcileLost` frees a VMID without the network checkpoint) and C8 (device login admitted for an ACTIVE epoch with a bound thread) | REVIEW | Third non-author exact-SHA review of `b4982ce` | Branch `claude/wp01a-a2-20261005` (worktree `.claude/worktrees/wp01a-a2-20261005`): adoption `2f16b03`, amendment `b4982ce`, record `docs/agents/tasks/2026-10-05-wp01a-r5-a2-claude.md`. Then owner acceptance |
 | B13-ADJ | Adjudicate WP-00A/B review conflict | READY (needs a verifier with PVE access, B11) | - | Re-run the deterministic probes at the deployed source; verdict per finding |
-| WP-01B | Store transitions | BLOCKED | A2 accepted | Single writer from `b505cba` + backup patch; Windows and Linux store tests; review |
+| WP-01B | Store transitions | BLOCKED | A2 accepted; working-line integration decision | Single writer from cleaned `9aa496a` (= old `b505cba`, `replay/agent/sol-wp01b-store-20261005`) + backup patch. The store code lives on the replayed working line (forked 7 commits before `06c57bf`, includes deployed `f1b90b4` and the test-token commit `29706e7`), not on `main` |
 | WP-01C/D, R, E, F | Reconciler, L1-L6 tests, review, dry-run, deploy | BLOCKED | WP-01B, WP-04 | as in `docs/execution/TASK_QUEUE.md` (pre-rewrite) |
 | P28-T2 | Residual Linux probes | READY (partial) | - | Close probe gaps in the plan ledger |
 | P28-T4..T14 | Sessions | BLOCKED | G-LIFECYCLE, B5 | `/v1/sessions` stays closed; automatic switching stays disabled |
@@ -219,7 +221,7 @@ No release tag is permitted until the applicable acceptance matrix passes.
 | B12 | spec divergence | A2, WP-01B/C | R5 spec variants 269/913/1109 lines; two acceptance records (`b99a4df`, `f622f6e`). | Resolved by the D7 replay order (R5 + A1 on top of the working line), then rerun the R5 probes. | Replay operator |
 | B13 | review conflict | WP-00A/B, B-03 | Claude APPROVE (`853c864`, `502cc06`) vs Codex `1d4cfb5` CHANGES_REQUESTED with failing probes (stale STOP while guest RUNNING; expired credential writer admitted). | B13-ADJ after D7. | Reviewers |
 | B16 | duplicate work | coordination | CLOSED. Retired worktrees/branches are absent; owner handover reports ten sessions archived. No competing visible homelab chat in app listing. | No further cleanup. Only codex-a on this carrier writes the board. | Orchestrator |
-| B4 | missing validation | release | No hosted CI. | GOV-CI. | codex-b |
+| B4 | missing validation | release | Hosted CI green on PR #3, not yet merged to `main`. | Owner merges PR #3 after PR #2. | Owner |
 | B5 | external dependency | P28-T6 | Codex B credential use inside the product needs owner authorization (separate from using the codex-b CLI as a development agent). | Owner approval before any use. | Owner |
 | B8 | deployment gate | worker image, Controller redeploy | Provider host and Proxmox host are configuration, not source: set `CODEX_CCH_HOSTS`, `CODEX_CCH_ROUTE_BASE_URL`, and `PROXMOX_HOST` for `deploy/worker/Prepare-AgentRuntime.ps1`. | Set before deploying a build from the sanitized line. | Runtime operator |
 | B1 | security | publication | First rewrite published 2026-10-05 morning; second cleanup published 16:50 and read back. Old objects persist in retained backups/refs and on GitHub via `refs/pull/1/head` (`e04359c`) and caches. | Owner requests GitHub cache removal including PR #1 (read-back done). Preserve backups and old refs. | Owner |
@@ -253,6 +255,7 @@ V2 bootstrap defects on old `main` are SUPERSEDED; V2 is frozen (`Freeze-V2.ps1`
 | D11 | Old agent worktrees and branches removed after a verified backup; leases void; plan re-executed from this board. | Done |
 | D12 | Board carrier remains `claude/repo-status-audit-da0af8`. Orchestrator: Claude until 15:10, codex-a for cleanup and publication, Claude (Opus 5.5) again from 16:52. | In force (owner handovers, 2026-10-05) |
 | D14 | Model routing: main planner Opus 5.5; implementation Sonnet 5.5 or Muse Spark; repo search, test runs and log analysis GLM or Muse Spark. Claude subagents default to Sonnet 5.5; GLM and Muse run through `ccr`. | In force (owner, 16:52) |
+| D15 | The 2026-10-05 consolidated plan's Sign in with ChatGPT plan-usage amendments M1-M7 are assessed, not adopted. They stay optional additions that keep Controller authority, epoch identity pins, the C6/C8 fences, UNKNOWN settlement and single writers; a Plus worker adds no allowance and model availability needs real admission checks. D14 routing is unchanged. | Proposed; owner decision pending |
 | D13 | Round-2 multi-agent plan (section 7): work that does not depend on D7 starts now; the critical path waits for D7. | In force (orchestrator, owner request 13:25) |
 
 Full D7/D9-D11 text: [worktree audit record](migration/worktree-audit-2026-10-05.md).
@@ -307,12 +310,12 @@ Only the orchestrator edits this table; agents report their result and the orche
 | Agent | Task | State | Worktree / branch | Last deliverable |
 | --- | --- | --- | --- | --- |
 | Claude orchestrator | handover | DONE; ownership transferred by owner | former board carrier | input `ec59d6c`; uncleaned replay preserved externally |
-| codex-b | GOV-CI-FP fingerprint remap | DONE 17:00, verified by the orchestrator 17:01 | `.worktrees/codex-b-gov-ci-20261005b` / `agent/codex-b-gov-ci-20261005b` | `45d3083` on `6dd1375`: only four SHA prefixes changed, equal to the prepared expected file (SHA-256 `e54a0228…2c30`); offline gitleaks v8.30.1 over 292 commits: no leaks; old ignore control: 4 redacted findings; identity 24/24 noreply; hygiene OK. Earlier cleanup review APPROVE (output hash `8a211944`) |
+| codex-b | REV-A2 (third non-author review of `b4982ce`) | QUEUED: first run 18:14 stopped on the account usage limit; automatic retry at 18:43 | read-only in `.claude/worktrees/wp01a-a2-20261005` | task file `_inputs/codex-b-a2-review/TASK.md`; earlier: GOV-CI-FP `45d3083` |
 | codex-b (review runs) | REV-R2; V3-ACC | DONE: REV-R2 round 3 APPROVE 14:10; V3-ACC round 3 APPROVE 14:38 (handover) | read-only/scratch | task board verdicts |
 | Muse | V3-ACC | DONE, approved and merged | worktree/branch retired, verified absent | `4768d1b`, merged `7423de4` |
 | Antigravity | runtime / future B13-ADJ | BLOCKED B11; owner adds allow-rules or uses desktop | no runtime lease | no new verification; historical WP-03V `6680442` |
 | codex-a | GOV-SYNC cleanup, adoption, main/v3 publication | DONE; handed back 16:52 | former board carrier | `9abbef9`; publication `06c57bf` read back by Claude 16:54 |
-| Claude orchestrator | board, integration | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8` | this docs update on `9abbef9` |
+| Claude orchestrator | board, integration; A2 author | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8`; `wp01a-a2-20261005` / `claude/wp01a-a2-20261005` | board PR #2; GOV-CI PR #3; negative controls PR #4; A2 `b4982ce` |
 
 Task files for the dispatched runs are in the ignored `.worktrees/_inputs/<task>/TASK.md`.
 
@@ -337,10 +340,10 @@ Next, separate immediate exact confirmation gates:
 - **Publication:** completed 16:50; remote `main` and `codex-homelab-v3` read back at
   `06c57bf2ea68b391c9bf4b1dc4198b7bad9f0366` (16:54). Evidence in the
   [cleanup and publication result](migration/history-cleanup-result-2026-10-05.md).
-- **Board PR / GOV-CI:** separately confirm board push/PR, GOV-CI publication/PR
-  and manual workflow dispatch after local fingerprint updates and review.
-  Require green PR/manual runs and hosted negative controls with actual ranges
-  recorded. The additional replay fixture scanner finding remains a bounded task.
+- **Board PR / GOV-CI:** pushed and opened as PR #2 (board, `37e6273`) and PR #3
+  (GOV-CI, `45d3083`); hosted PR and manual runs green; negative controls rejected
+  (PR #4, closed). Next: owner merge of PR #2, then PR #3; later board commits need a
+  separate push confirmation. The replay fixture scanner finding remains a bounded task.
 - **GitHub cache:** owner submits the cleanup request including PR #1 references
   after verified publication. Force-push alone cannot prove cache removal.
 - Unchanged: B5 product credential use, release tag and runtime deployment gates.
