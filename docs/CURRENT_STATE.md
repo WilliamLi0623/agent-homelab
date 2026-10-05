@@ -34,7 +34,7 @@ Not re-verified here: UI, Linux/PVE runs, live infrastructure.
 ### Worktree audit (2026-10-05)
 
 > **Historical (12:00).** The audit below describes the worktrees as they were then. Under D11
-> all but five were removed; the current list is in the inventory after this table. Branch
+> all but four were removed; the current list is in the inventory after this table. Branch
 > names, SHAs and findings stay valid because every branch is kept.
 
 At audit time: 46 local branches, 36 worktrees (root plus 35), none locked or prunable (27 worktrees and 41 branches after the cleanup below). No merge
@@ -73,9 +73,9 @@ and `integration/governance-20261004` (strict ancestors of the working line, SUP
 | Root checkout | untracked `internal/{capacity,git,workspace}` plus ~11 cache dirs | QUARANTINED (D26 in the local board, provenance unknown). | Leave untouched. |
 | Responses bridge | `p25-task2-responses-bridge-v3` (`2a82dbf`, 1 commit over v3) | Unmerged feature branch, 3 untracked cache dirs. | Decide merge or abandon later; not on the critical path. |
 
-### Worktree inventory (2026-10-05 ~14:00, 5 worktrees)
+### Worktree inventory (2026-10-05 ~14:20, 4 worktrees)
 
-The owner declared the old agent worktrees discarded (D11) and they are removed, 22 in
+The owner declared the old agent worktrees discarded (D11) and they are removed, 23 in
 all: 9 finished clean ones, then 13 with leases or uncommitted work. Before the second
 group was deleted, a backup was written to `../codex-homelab-backup-20261005` (relative
 to the repo root; `all-refs.bundle` verified, one `.patch` and `.untracked.tar` per dirty
@@ -88,10 +88,9 @@ and a check that the directories are gone.
 | root checkout | `main` (`729afde`, stale V2 pointer) | Cannot be removed; has quarantined untracked directories. |
 | `worktree-status-review-57e543` | `claude/worktree-status-review-57e543` | Carries this board. |
 | `worktree-check-multi-agent-plan-fbe9bf` | `claude/worktree-check-multi-agent-plan-fbe9bf` | Same commit as the carrier; has an owner session. |
-| `wp01b-security-sync-dispatch-e6c861` | `claude/wp01a-r5-a1-amendment-20261005` | A1 amendment tree, frozen at `3cb0343`. Directory name is misleading. An idle session holds its cwd. |
-| `.worktrees/codex-homelab-claude` | `claude/wp01a-r5-c1-c8-review-20261005` | C1-C8 review (`502cc06`), finished. An idle session holds its cwd. |
+| `.worktrees/codex-homelab-claude` | `claude/wp01a-r5-c1-c8-review-20261005` | C1-C8 review (`502cc06`), finished and clean. Still held by the idle session "WP-01B store 契约检查" (archiving it was blocked by the permission classifier); archive that session, then `git worktree remove` it. |
 
-The last two are clean and retirable once their idle sessions are archived. Leases lapse
+The A1 tree (`wp01b-security-sync-dispatch-e6c861`, branch `claude/wp01a-r5-a1-amendment-20261005`, `3cb0343`) was removed after its session was archived. The last row is clean and retirable. Leases lapse
 with the worktrees (D11): the WP-01B store work exists only as the branch
 `agent/sol-wp01b-store-20261005` (`b505cba`) plus the backed-up uncommitted files, so it
 must be re-dispatched from this board, not resumed.
@@ -158,7 +157,7 @@ referenced in stage 75 but never defined) are SUPERSEDED. V2 is frozen
 | D8 | One writer per write surface. WP-01B has exactly one holder (stopped, lease retained); nobody else writes `internal/store`. | In force |
 | D9 | **Owner-authorized 2026-10-05:** Astra may land the R5 specification on the local working line by cherry-picking `15e6f9d` and `69f5982` onto a new local branch off `58c9b93`, then rerunning the R5 probes. Verified present: `f622f6e` (acceptance) and `15e6f9d` exist; the working line `58c9b93` is not on any branch that contains `f622f6e`. Local line only, no push (B9); nothing else is authorized by this entry. | Authorized, not yet executed |
 | D10 | **Owner-authorized 2026-10-05:** if the original WP-01B executor is confirmed unreachable, its lease on the 15 dirty `internal/store` files may be handed to one new executor. Conditions: the A1 amendment is accepted first, liveness is re-checked at handoff (old ACKs are not evidence), the 15 files and base `b505cba` are preserved as is, and exactly one writer holds the lease (D8). | Authorized, conditional; **void under D11** |
-| D11 | **Owner decision 2026-10-05 ~13:00:** the old agent worktrees are artifacts of the earlier disorganized plan and may all be deleted; the multi-agent plan will be re-executed from this board. Consequences: the WP-01B lease (D8/D10) and the other worktree leases lapse with their worktrees; commits stay on the branches (branches are not deleted by this decision). Before any removal, a backup was written to the sibling directory `../codex-homelab-backup-20261005` (relative to the repo root): `all-refs.bundle` (every branch, verified), a `.patch` of every tracked/staged change, `.untracked.tar` of small untracked files, and `v3-artifacts/` (1.4 GB moved out of the v3 tree). The owner ran the forced removal of the dirty trees (the agent's was blocked by the permission classifier); a read-only Go module cache in the v3 tree needed its read-only attributes cleared first. | Done: backup written, 22 worktrees removed, 5 remain (inventory in section 1) |
+| D11 | **Owner decision 2026-10-05 ~13:00:** the old agent worktrees are artifacts of the earlier disorganized plan and may all be deleted; the multi-agent plan will be re-executed from this board. Consequences: the WP-01B lease (D8/D10) and the other worktree leases lapse with their worktrees; commits stay on the branches (branches are not deleted by this decision). Before any removal, a backup was written to the sibling directory `../codex-homelab-backup-20261005` (relative to the repo root): `all-refs.bundle` (every branch, verified), a `.patch` of every tracked/staged change, `.untracked.tar` of small untracked files, and `v3-artifacts/` (1.4 GB moved out of the v3 tree). The owner ran the forced removal of the dirty trees (the agent's was blocked by the permission classifier); a read-only Go module cache in the v3 tree needed its read-only attributes cleared first. | Done except one: backup written, 23 worktrees removed, 4 remain (inventory in section 1) |
 
 ## 5. Multi-agent plan (2026-10-05)
 
