@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
@@ -77,21 +78,8 @@ func (s *bootstrapTransportStage) verify(ctx context.Context, binding store.Sess
 	if err := ctx.Err(); err != nil {
 		return empty, errBootstrapTransportStage
 	}
-	material, err := s.material.Load(binding)
+	material, config, err := resolvePinnedAppServerConfig(ctx, s.material, s.resolve, binding)
 	if err != nil {
-		return empty, errBootstrapTransportStage
-	}
-	config, err := s.resolve(ctx, binding, material)
-	if err != nil {
-		return empty, errBootstrapTransportStage
-	}
-	config.IdentityFile = material.IdentityFile
-	config.KnownHostsFile = material.KnownHostsFile
-	config.HostKeyAlias = material.Alias
-	if expectedHome := bootstrapCodexHome(binding); expectedHome == "" || config.CodexHome != expectedHome {
-		return empty, errBootstrapTransportStage
-	}
-	if _, _, _, err := codexsession.BuildSSHAppServerCommand(config, nil); err != nil {
 		return empty, errBootstrapTransportStage
 	}
 	process, err := s.open(ctx, config)
@@ -119,3 +107,63 @@ func (s *bootstrapTransportStage) verify(ctx context.Context, binding store.Sess
 }
 
 const bootstrapTransportCloseTimeout = 5 * time.Second
+
+// resolvePinnedAppServerConfig loads the generation's SSH material, resolves the
+// guest's current address and returns the strict pinned-SSH App Server
+// configuration with the binding's isolated CODEX_HOME. It changes nothing.
+func resolvePinnedAppServerConfig(ctx context.Context, registry *SSHMaterialRegistry, resolve bootstrapArtifactSSHConfigResolver, binding store.SessionRuntimeBinding) (SSHMaterial, codexsession.SSHAppServerConfig, error) {
+	if ctx == nil || registry == nil || resolve == nil || !validMaterialBinding(binding) {
+		return SSHMaterial{}, codexsession.SSHAppServerConfig{}, ErrBootstrapBinding
+	}
+	material, err := registry.Load(binding)
+	if err != nil {
+		return SSHMaterial{}, codexsession.SSHAppServerConfig{}, err
+	}
+	config, err := resolve(ctx, binding, material)
+	if err != nil {
+		return SSHMaterial{}, codexsession.SSHAppServerConfig{}, err
+	}
+	config.IdentityFile = material.IdentityFile
+	config.KnownHostsFile = material.KnownHostsFile
+	config.HostKeyAlias = material.Alias
+	if expectedHome := bootstrapCodexHome(binding); expectedHome == "" || config.CodexHome != expectedHome {
+		return SSHMaterial{}, codexsession.SSHAppServerConfig{}, ErrBootstrapBinding
+	}
+	if _, _, _, err := codexsession.BuildSSHAppServerCommand(config, nil); err != nil {
+		return SSHMaterial{}, codexsession.SSHAppServerConfig{}, err
+	}
+	return material, config, nil
+}
+
+// AppServerConfigResolver gives the Controller the strict pinned-SSH App
+// Server configuration of a READY Session runtime, using the same generation
+// material and address resolution as bootstrap's transport_verified stage.
+type AppServerConfigResolver struct {
+	material *SSHMaterialRegistry
+	resolve  bootstrapArtifactSSHConfigResolver
+}
+
+func NewAppServerConfigResolver(runtime *ProxmoxRuntime, materialRoot, sshKeygen, sshExecutable string) (*AppServerConfigResolver, error) {
+	if runtime == nil || !validBootstrapPOSIXPath(materialRoot) || !validBootstrapPOSIXPath(sshKeygen) || !validBootstrapPOSIXPath(sshExecutable) {
+		return nil, ErrBootstrapConfiguration
+	}
+	material, err := NewSSHMaterialRegistry(materialRoot, sshKeygen)
+	if err != nil {
+		return nil, ErrBootstrapConfiguration
+	}
+	resolve, err := newBootstrapAddressSSHConfigResolver(runtime, sshExecutable)
+	if err != nil {
+		return nil, ErrBootstrapConfiguration
+	}
+	return &AppServerConfigResolver{material: material, resolve: resolve}, nil
+}
+
+// Resolve refuses any binding that is not READY: an App Server must only be
+// reached on a generation whose bootstrap readiness was proven.
+func (r *AppServerConfigResolver) Resolve(ctx context.Context, binding store.SessionRuntimeBinding) (codexsession.SSHAppServerConfig, error) {
+	if r == nil || binding.State != "READY" || binding.PendingOperation != "" {
+		return codexsession.SSHAppServerConfig{}, fmt.Errorf("Session runtime is not READY: %w", ErrRuntimeNotReady)
+	}
+	_, config, err := resolvePinnedAppServerConfig(ctx, r.material, r.resolve, binding)
+	return config, err
+}

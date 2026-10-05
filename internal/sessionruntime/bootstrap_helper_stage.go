@@ -3,6 +3,7 @@ package sessionruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
@@ -34,7 +35,7 @@ func (s *bootstrapHelperStage) prepare(ctx context.Context, binding store.Sessio
 	}
 	artifact, err := verifyBootstrapHelperArtifact(ctx, s.file, s.pin)
 	if err != nil {
-		return bootstrapHelperArtifact{}, config, "", errBootstrapHelperStage
+		return bootstrapHelperArtifact{}, config, "", fmt.Errorf("%w: %w", errBootstrapHelperStage, err)
 	}
 	digest := bootstrapHelperGenerationDigest(binding, artifact)
 	if digest == "" {
@@ -42,10 +43,13 @@ func (s *bootstrapHelperStage) prepare(ctx context.Context, binding store.Sessio
 	}
 	material, err := s.material.Load(binding)
 	if err != nil {
-		return bootstrapHelperArtifact{}, config, "", errBootstrapHelperStage
+		return bootstrapHelperArtifact{}, config, "", fmt.Errorf("%w: %w", errBootstrapHelperStage, err)
 	}
 	config, err = s.resolve(ctx, binding, material)
-	if err != nil || config.CodexHome != bootstrapCodexHome(binding) {
+	if err != nil {
+		return bootstrapHelperArtifact{}, codexsession.SSHAppServerConfig{}, "", fmt.Errorf("%w: %w", errBootstrapHelperStage, err)
+	}
+	if config.CodexHome != bootstrapCodexHome(binding) {
 		return bootstrapHelperArtifact{}, codexsession.SSHAppServerConfig{}, "", errBootstrapHelperStage
 	}
 	config.IdentityFile, config.KnownHostsFile, config.HostKeyAlias = material.IdentityFile, material.KnownHostsFile, material.Alias
@@ -57,7 +61,7 @@ func (s *bootstrapHelperStage) prepare(ctx context.Context, binding store.Sessio
 func (s *bootstrapHelperStage) Apply(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionBootstrapEvidence, error) {
 	artifact, config, digest, err := s.prepare(ctx, binding)
 	if err != nil {
-		return store.SessionBootstrapEvidence{}, errBootstrapHelperStage
+		return store.SessionBootstrapEvidence{}, err
 	}
 	bounded, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
@@ -72,7 +76,7 @@ func (s *bootstrapHelperStage) Apply(ctx context.Context, binding store.SessionR
 func (s *bootstrapHelperStage) Observe(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionBootstrapEvidence, bool, error) {
 	artifact, config, digest, err := s.prepare(ctx, binding)
 	if err != nil {
-		return store.SessionBootstrapEvidence{}, false, errBootstrapHelperStage
+		return store.SessionBootstrapEvidence{}, false, err
 	}
 	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

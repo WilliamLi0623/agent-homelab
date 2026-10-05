@@ -3,6 +3,7 @@ package sessionruntime
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -98,5 +99,17 @@ func TestBootstrapArchiveStreamRejectsBase64MarkerCollision(t *testing.T) {
 	result, err := decodeBootstrapArchiveStream(strings.NewReader("BEGIN_TEST\nAAEC\nAAAAAAAA\n/w==\nAAAAAAAA\n"), &out, "BEGIN_TEST", "AAAAAAAA", 32)
 	if err == nil || result.SHA256 != "" || out.Len() != 0 {
 		t.Fatal("base64-only terminator accepted and truncated archive")
+	}
+}
+
+// Console output arrives through stacked PTYs ("\r\r\n" line endings).
+func TestDecodeBootstrapArchiveStreamAcceptsStackedPTYLineEndings(t *testing.T) {
+	payload := []byte("archive-bytes-for-the-stacked-pty-test")
+	encoded := base64.StdEncoding.EncodeToString(payload)
+	input := "\x1b[?2004l\rnoise\r\r\n__ARCHIVE_BEGIN__\r\r\n" + encoded + "\r\r\n__ARCHIVE_END__\r\r\n"
+	var output bytes.Buffer
+	result, err := decodeBootstrapArchiveStream(strings.NewReader(input), &output, "__ARCHIVE_BEGIN__", "__ARCHIVE_END__", 1<<20)
+	if err != nil || output.String() != string(payload) || result.Bytes != int64(len(payload)) {
+		t.Fatalf("decode = %+v, %v, %q; want payload decoded", result, err, output.String())
 	}
 }

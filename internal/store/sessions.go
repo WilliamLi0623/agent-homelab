@@ -120,6 +120,34 @@ func (s *Store) SetSessionWorkspaceVolume(ctx context.Context, sessionID, volume
 	return fmt.Errorf("%w: Session workspace volume is already bound to a different Proxmox volume", ErrSessionInvalid)
 }
 
+// BindSessionEpochProviderThread records the provider-specific Codex thread of
+// an epoch exactly once. Repeating the same thread is idempotent; a different
+// thread is refused, so an epoch never switches or cross-resumes a thread.
+func (s *Store) BindSessionEpochProviderThread(ctx context.Context, sessionID, epochID, threadID string) error {
+	if strings.TrimSpace(sessionID) != sessionID || sessionID == "" || strings.TrimSpace(epochID) != epochID || epochID == "" || strings.TrimSpace(threadID) != threadID || threadID == "" || len(threadID) > 256 || strings.ContainsAny(threadID, "\x00\r\n") {
+		return fmt.Errorf("%w: session ID, epoch ID and provider thread ID are required", ErrSessionInvalid)
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET provider_thread_id = ?
+		WHERE session_id = ? AND id = ? AND (provider_thread_id IS NULL OR provider_thread_id = '' OR provider_thread_id = ?)`, threadID, sessionID, epochID, threadID)
+	if err != nil {
+		return fmt.Errorf("persist Session epoch provider thread: %w", err)
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read Session epoch provider thread update count: %w", err)
+	}
+	if updated == 1 {
+		return nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM session_epochs WHERE session_id = ? AND id = ?", sessionID, epochID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return ErrSessionNotFound
+	} else if err != nil {
+		return fmt.Errorf("check Session epoch for provider thread conflict: %w", err)
+	}
+	return fmt.Errorf("%w: Session epoch is already bound to a different provider thread", ErrSessionInvalid)
+}
+
 func (s *Store) CreateSessionEpoch(ctx context.Context, epoch SessionEpoch) error {
 	if strings.TrimSpace(epoch.ID) != epoch.ID || epoch.ID == "" || strings.TrimSpace(epoch.SessionID) != epoch.SessionID || epoch.SessionID == "" || epoch.Sequence < 1 || !validSessionBackend(epoch.Backend) || strings.TrimSpace(epoch.IdentityID) != epoch.IdentityID || epoch.IdentityID == "" || !validSessionEpochState(epoch.State) {
 		return fmt.Errorf("%w: epoch identity, sequence, backend, and state are required", ErrSessionInvalid)

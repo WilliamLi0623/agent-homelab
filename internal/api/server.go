@@ -65,10 +65,16 @@ type Server struct {
 	releaser          ReleaseReconciler
 	messageSender     AttemptMessageSender
 	routingStateToken string
-	routeConfig       modelrouter.RouteConfig
-	requireRoute      bool
-	sessionRuntime    *sessionruntime.Manager
-	mux               *http.ServeMux
+	// sessionOperatorToken gates the operator-only Session runtime routes.
+	sessionOperatorToken string
+	// sessionOperatorTimeout bounds one operator lifecycle operation.
+	sessionOperatorTimeout time.Duration
+	routeConfig            modelrouter.RouteConfig
+	requireRoute           bool
+	sessionRuntime         *sessionruntime.Manager
+	sessionAccount         SessionAccountService
+	sessionThread          SessionThreadService
+	mux                    *http.ServeMux
 }
 
 type createTaskRequest struct {

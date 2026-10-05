@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -249,6 +250,24 @@ func TestAppServerClientRejectsIncompleteAccountReadWithoutLeakingResponse(t *te
 	_, err := client.ReadAccount(testAppServerContext(t))
 	if err == nil || strings.Contains(err.Error(), "sensitive@example.invalid") {
 		t.Fatalf("ReadAccount() error=%v; want sanitized incomplete-account error", err)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAppServerClientReportsNullAccountAsNotLoggedIn(t *testing.T) {
+	client, serverConn := newFakeAppServerClient(t)
+	serverDone := make(chan error, 1)
+	go func() {
+		initializeFakeAppServer(t, serverConn)
+		request := readAppServerRequest(t, serverConn)
+		writeAppServerResponse(t, serverConn, request.ID, map[string]any{"account": nil, "requiresOpenaiAuth": true})
+		serverDone <- nil
+	}()
+
+	if _, err := client.ReadAccount(testAppServerContext(t)); !errors.Is(err, ErrAccountNotLoggedIn) {
+		t.Fatalf("ReadAccount() error=%v; want ErrAccountNotLoggedIn", err)
 	}
 	if err := <-serverDone; err != nil {
 		t.Fatal(err)
