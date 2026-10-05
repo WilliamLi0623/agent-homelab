@@ -12,8 +12,8 @@ State vocabulary: READY, ACTIVE, REVIEW, BLOCKED, DONE, SUPERSEDED, ABANDONED.
 
 | Ref | HEAD | Reality |
 | --- | --- | --- |
-| `origin/codex-homelab-v3` | `a887103` (2026-10-03) | **Canonical line.** 252 commits ahead of `main`, 0 behind. Contains all V3 code (`cmd/`, `internal/`, `ui/`) and every migration note. |
-| `origin/main` (default branch) | `729afde` (2026-09-19) | Stale V2 bootstrap snapshot and a strict ancestor of v3. Its README ("excludes k3s, Kueue, dynamic workers") contradicts V3. Not a divergent implementation. |
+| `origin/codex-homelab-v3` | `a887103` (2026-10-03) | **Canonical line.** Same commit as `main` after the fast-forward. Contains all V3 code (`cmd/`, `internal/`, `ui/`) and every migration note. |
+| `origin/main` (default branch) | `a887103` (fast-forwarded 2026-10-05 on the owner's instruction; was `729afde`) | Now identical to v3. The earlier V2 snapshot is its ancestor, so nothing was lost. |
 | `claude/wizardly-cray-leii5b` | v3 + governance commit | Orchestrator branch; carries only this file and two pointer edits. |
 
 No open PRs or issues exist. There is no `.github/` directory, so there is no hosted CI.
@@ -56,11 +56,11 @@ No release tag is permitted until the applicable acceptance matrix passes.
 | --- | --- | --- | --- | --- | --- |
 | B1 | unresolved review / security | publication, GOV-SEC | Public repo. Before the sanitization commit, the tip contained the owner's private LAN subnet in 10 files, a PVE node name embedding a personal name and city, a Windows user full name in paths, a private tunnel hostname, and a campus-mirror location hint. `SECURITY.md` forbids these. The reconciled plan required a clean cumulative audit before pushing; none is recorded. No credential-shaped strings were found (no gitleaks run). **Tip is sanitized in this PR** (addresses mapped to RFC 5737 `192.0.2.x`, names to placeholders) and `scripts/check-public-hygiene.sh` guards regressions. **History is not cleaned:** the old values remain in earlier commits (at least 16 touch the subnet alone) on `codex-homelab-v3`, and anyone may already have cloned them. The only complete remedy is a history rewrite plus force-push, which needs the owner's exact confirmation (D1). Also open: the provider domain the provider domain is hard-coded as a default in code (`cmd/agentd`, `cmd/controller`) and was deliberately left unchanged because altering it changes runtime behavior. | Owner decides D1 (rewrite or accept) and the provider-domain question. | Repository owner |
 | B2 | stale documentation | all agents | Reconciled plan says "no push occurred", "144 commits ahead / 286 files", baseline `1888bf1`; actual: pushed, 252 commits / 392 files, head `a887103`. | Superseded by section 1; pointer added to the plan. | Orchestrator (done) |
-| B3 | architecture decision | default branch, README | `main` is a V2 ancestor of v3 and is the public default branch. | Owner decides D2. | Repository owner |
+| B3 | architecture decision | default branch, README | `main` was a V2 ancestor of v3 and the public default branch. | **Resolved 2026-10-05:** fast-forwarded to v3 (D2). | Orchestrator (done) |
 | B4 | missing validation | release | No `.github/`; checks run by hand on PVE. | GOV-CI. | Codex agent (WP3) |
 | B5 | external dependency | P28-T6 | Codex B credential use needs owner authorization. | Owner approval before any use. | Repository owner |
-| B6 | agent ownership / visibility | worktree audit | The cloud session cannot see local worktrees; progress notes mention preserved tracked UI modifications and untracked artifacts on the Windows host. | Local agent runs `git worktree list --porcelain` plus `git status --short` per worktree, commits or records anything unique, and fills section 5. | Local Codex/Claude agent |
-| B7 | agent ownership conflict | governance | `AGENTS.md` is referenced by the reconciled plan ("latest AGENTS requires immediate exact confirmation for destructive operations") but is not tracked in Git. | Owner decides whether to commit it; until then D4 applies. | Repository owner |
+| B6 | agent ownership / visibility | worktree audit (owner will supply the result) | The cloud session cannot see local worktrees; progress notes mention preserved tracked UI modifications and untracked artifacts on the Windows host. | Local agent runs `git worktree list --porcelain` plus `git status --short` per worktree, commits or records anything unique, and fills section 5. | Local Codex/Claude agent |
+| B7 | agent ownership conflict | governance | The owner asked for `AGENTS.md` to be committed, but it exists only on the owner's machine. It is not in Git and the cloud session cannot read it; writing a substitute could conflict with the real file. | Owner supplies the file content (or commits it locally); until then D4 applies. | Repository owner |
 
 False/obsolete blockers: V2 bootstrap defects on `main` (for example `Write-Utf8` is
 referenced in stage 75 but never defined; stage 80 SSHes without the Proxmox jump host)
@@ -73,7 +73,7 @@ spend effort fixing it.
 | --- | --- | --- | --- | --- |
 | D0 | `codex-homelab-v3` is the canonical development line. | 252 commits and all evidence live there; `main` is its ancestor. | Treating `main` as current. | In force |
 | D1 | Publication hygiene: sanitize the tip in a reviewed PR (done here); history rewrite only on the owner's exact confirmation. | A rewrite is destructive and outward-facing. | Agents rewriting or force-pushing public history. | Tip done; **history awaiting owner** |
-| D2 | Fast-forwarding `main` to v3 (or changing the default branch) is not done by agents. | Outward-facing; README on v3 says "not production". | Silent merge. | **Awaiting owner** |
+| D2 | `main` is fast-forwarded to v3. | Owner instruction 2026-10-05; `main` was a strict ancestor, so no history was lost. Re-fast-forward after the sanitization PR lands on v3. | Keeping a stale default branch. | Done; follow-up pending PR merge |
 | D3 | This file replaces ad hoc status documents; do not add `STATUS`/`PLAN`/`TASKS` siblings. | One source of truth. | Parallel management docs. | In force |
 | D4 | Destructive operations (guest deletion, template conversion, history rewrite, credential use) need immediate exact owner confirmation. Carried over from the reconciled plan. | Preserves the existing safety constraint. | Blanket pre-authorization. | In force |
 | D5 | Earlier user decisions stay: GLM replaces MiMo; Spark `xhigh`; VMID ranges 3000-3899 / 3900-3902 / 3990 / 4000-4999; no VM101/LXC210 destroy; automatic and cross-account switching disabled; Windows is client only. | See reconciled plan. | Restoring MiMo, reusing the V2 allowlist. | In force |
