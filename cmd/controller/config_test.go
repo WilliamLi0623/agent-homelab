@@ -38,6 +38,10 @@ func TestLoadRouteConfigIsOptionalButRequiresBothSecretReferences(t *testing.T) 
 	t.Setenv("CODEX_OPENAI_ROUTE_SECRET_KEY", "api-key")
 	t.Setenv("CODEX_CCH_ROUTE_SECRET_NAME", "cch-route")
 	t.Setenv("CODEX_CCH_ROUTE_SECRET_KEY", "api-key")
+	if _, err := loadRouteConfig(); err == nil || !strings.Contains(err.Error(), "CODEX_CCH_ROUTE_BASE_URL") {
+		t.Fatalf("missing CC Hub base URL error = %v; want explicit requirement", err)
+	}
+	t.Setenv("CODEX_CCH_ROUTE_BASE_URL", "https://cc-hub.example.invalid/v1")
 	config, err := loadRouteConfig()
 	if err != nil {
 		t.Fatal(err)

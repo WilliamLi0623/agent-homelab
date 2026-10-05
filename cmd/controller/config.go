@@ -219,7 +219,7 @@ func loadRouteConfig() (modelrouter.RouteConfig, error) {
 		openAIBase = "https://api.openai.com/v1"
 	}
 	if cchBase == "" {
-		cchBase = "https://cc-hub.example.invalid/v1"
+		return modelrouter.RouteConfig{}, fmt.Errorf("route configuration requires CODEX_CCH_ROUTE_BASE_URL")
 	}
 	if openAISecret == "" || openAIKey == "" || cchSecret == "" || cchKey == "" {
 		return modelrouter.RouteConfig{}, fmt.Errorf("route configuration requires OpenAI and CC Hub Kubernetes Secret references")

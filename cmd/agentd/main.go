@@ -232,7 +232,7 @@ func newConfiguredRunner(environment []string) (runner, error) {
 			return nil, errors.New("GLM requires CODEX_WIRE_API=chat-completions")
 		}
 		client = muse.NewHTTPClient(baseURL, values["CODEX_API_KEY"], nil)
-		manualContinuation = isCCHResponsesEndpoint(baseURL)
+		manualContinuation = isCCHResponsesEndpoint(baseURL, values["CODEX_CCH_HOSTS"])
 	case "chat-completions":
 		client = muse.NewChatHTTPClient(baseURL, values["CODEX_API_KEY"], nil)
 		manualContinuation = true
@@ -263,9 +263,25 @@ func configuredReasoningEffort(model, configured string) (string, error) {
 	return configured, nil
 }
 
-func isCCHResponsesEndpoint(baseURL string) bool {
+// isCCHResponsesEndpoint reports whether baseURL points at a CC Hub gateway.
+// Real hostnames are deployment configuration, not source: cchHosts is a
+// comma-separated CODEX_CCH_HOSTS list. The documentation placeholder host is
+// always accepted so tests and examples need no configuration.
+func isCCHResponsesEndpoint(baseURL, cchHosts string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(baseURL))
-	return err == nil && strings.EqualFold(parsed.Hostname(), "cc-hub.example.invalid")
+	if err != nil {
+		return false
+	}
+	host := parsed.Hostname()
+	if strings.EqualFold(host, "cc-hub.example.invalid") {
+		return true
+	}
+	for _, configured := range strings.Split(cchHosts, ",") {
+		if configured = strings.TrimSpace(configured); configured != "" && strings.EqualFold(host, configured) {
+			return true
+		}
+	}
+	return false
 }
 
 func main() {
