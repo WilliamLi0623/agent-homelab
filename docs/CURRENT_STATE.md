@@ -35,7 +35,8 @@ Not re-verified here: UI, Linux/PVE runs, live infrastructure.
 
 > **Historical (12:00).** The audit below describes the worktrees as they were then. Under D11
 > all but four were removed; the current list is in the inventory after this table. Branch
-> names, SHAs and findings stay valid because every branch is kept.
+> names, SHAs and findings stay valid, but the branches themselves were deleted later (see
+> the inventory) and exist only in the backup bundle.
 
 At audit time: 46 local branches, 36 worktrees (root plus 35), none locked or prunable (27 worktrees and 41 branches after the cleanup below). No merge
 conflicts exist because nothing is merged; the conflicts are ownership and duplication,
@@ -79,8 +80,11 @@ The owner declared the old agent worktrees discarded (D11) and they are removed,
 all: 9 finished clean ones, then 13 with leases or uncommitted work. Before the second
 group was deleted, a backup was written to `../codex-homelab-backup-20261005` (relative
 to the repo root; `all-refs.bundle` verified, one `.patch` and `.untracked.tar` per dirty
-tree, and the 1.4 GB `v3-artifacts/`). All 41 branches are kept, so any worktree can be
-re-created with `git worktree add <path> <branch>`. Verified with `git worktree list`
+tree, and the 1.4 GB `v3-artifacts/`). On the owner's instruction the 37 other local branches were then deleted too; 4 remain
+(`main`, the two board carriers, `claude/wp01a-r5-c1-c8-review-20261005`). Every deleted
+branch tip is in `all-refs.bundle` (verified before deletion); restore one with
+`git fetch <backup>/all-refs.bundle refs/heads/<name>:refs/heads/<name>`. The published
+line (`origin/*`) is untouched. Verified with `git worktree list`
 and a check that the directories are gone.
 
 | Worktree | Branch | Role |
@@ -157,7 +161,7 @@ referenced in stage 75 but never defined) are SUPERSEDED. V2 is frozen
 | D8 | One writer per write surface. WP-01B has exactly one holder (stopped, lease retained); nobody else writes `internal/store`. | In force |
 | D9 | **Owner-authorized 2026-10-05:** Astra may land the R5 specification on the local working line by cherry-picking `15e6f9d` and `69f5982` onto a new local branch off `58c9b93`, then rerunning the R5 probes. Verified present: `f622f6e` (acceptance) and `15e6f9d` exist; the working line `58c9b93` is not on any branch that contains `f622f6e`. Local line only, no push (B9); nothing else is authorized by this entry. | Authorized, not yet executed |
 | D10 | **Owner-authorized 2026-10-05:** if the original WP-01B executor is confirmed unreachable, its lease on the 15 dirty `internal/store` files may be handed to one new executor. Conditions: the A1 amendment is accepted first, liveness is re-checked at handoff (old ACKs are not evidence), the 15 files and base `b505cba` are preserved as is, and exactly one writer holds the lease (D8). | Authorized, conditional; **void under D11** |
-| D11 | **Owner decision 2026-10-05 ~13:00:** the old agent worktrees are artifacts of the earlier disorganized plan and may all be deleted; the multi-agent plan will be re-executed from this board. Consequences: the WP-01B lease (D8/D10) and the other worktree leases lapse with their worktrees; commits stay on the branches (branches are not deleted by this decision). Before any removal, a backup was written to the sibling directory `../codex-homelab-backup-20261005` (relative to the repo root): `all-refs.bundle` (every branch, verified), a `.patch` of every tracked/staged change, `.untracked.tar` of small untracked files, and `v3-artifacts/` (1.4 GB moved out of the v3 tree). The owner ran the forced removal of the dirty trees (the agent's was blocked by the permission classifier); a read-only Go module cache in the v3 tree needed its read-only attributes cleared first. | Done except one: backup written, 23 worktrees removed, 4 remain (inventory in section 1) |
+| D11 | **Owner decision 2026-10-05 ~13:00:** the old agent worktrees are artifacts of the earlier disorganized plan and may all be deleted; the multi-agent plan will be re-executed from this board. Consequences: the WP-01B lease (D8/D10) and the other worktree leases lapse with their worktrees; commits stayed on the branches at the time; the branches were deleted afterwards on the owner's further instruction and survive only in the backup bundle. Before any removal, a backup was written to the sibling directory `../codex-homelab-backup-20261005` (relative to the repo root): `all-refs.bundle` (every branch, verified), a `.patch` of every tracked/staged change, `.untracked.tar` of small untracked files, and `v3-artifacts/` (1.4 GB moved out of the v3 tree). The owner ran the forced removal of the dirty trees (the agent's was blocked by the permission classifier); a read-only Go module cache in the v3 tree needed its read-only attributes cleared first. | Done except one worktree: backup written, 23 worktrees and 37 branches removed, 4 and 4 remain (inventory in section 1) |
 
 ## 5. Multi-agent plan (2026-10-05)
 
