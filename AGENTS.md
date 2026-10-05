@@ -6,6 +6,10 @@ Applies to every agent working in this repository. Rules here are distilled from
 blockers, decisions and ownership. If this file and the repository owner's own
 instructions disagree, the owner's instructions win.
 
+History warning: local branches created before 2026-10-05 are on the pre-rewrite
+history and share no commit with `origin/main`. Never push or merge them; see B9 and
+D7 in `docs/CURRENT_STATE.md`.
+
 ## Working mode
 
 - Continue autonomously through every non-destructive step needed to meet the
