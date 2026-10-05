@@ -14,8 +14,9 @@ ABANDONED. "ACTIVE" only when a live agent or worktree is verifiable.
 ## 1. Summary
 
 - **Product.** The V3 task control plane (P0-P30) was built and exercised with
-  historical evidence in `docs/migration/`. The V3-ACC draft (`1849196`, being revised after a
-  CHANGES_REQUESTED review) rates 27 of 31 phases HISTORICAL and 4 OPEN (P4 `codexctl` gaps, P18 failure
+  historical evidence in `docs/migration/`. The V3-ACC record (`3345905`, revised after a
+  CHANGES_REQUESTED review; re-review pending) rates 28 of 34 rows HISTORICAL and 6 OPEN
+  (P4 `codexctl` gaps, P13c Controller-dispatched Muse, P15b clean failover, P18 failure
   injection, P29 hosted CI, P30 docs); none is freshly PROVEN. No release tag.
 - **Current milestone.** P28 interactive Sessions: T1 and T3 DONE, T2 partial, T4
   (persistent Session-LXC bootstrap) stopped behind the lifecycle gate G-LIFECYCLE.
@@ -30,8 +31,10 @@ ABANDONED. "ACTIVE" only when a live agent or worktree is verifiable.
   1.27.0, 13:35: `go vet ./...` clean; `go test ./... -count=1` passed 23 packages and
   failed 4 only because `GOTMPDIR` pointed at a path with spaces; those 4
   (`agentd`, `codexrouting`, `muse`, `sessionruntime`) pass when rerun with the default
-  temp directory, so 27/27 pass. Earlier Linux container pass at `2406b58` (Go 1.24.7).
-  Not re-run here: Linux, race, UI.
+  temp directory, so 27/27 pass. At the carrier tip `970e667` (14:12) one full run with
+  the default temp directory: `go build`, `go vet` clean, 27/27 packages pass. Earlier
+  Linux container pass at `2406b58` (Go 1.24.7). UI 25 tests and build pass in codex-b's
+  GOV-CI run. Not re-run here: Linux, race.
 - **New this round.** Residual private topology found in the tree and fixed here (B14);
   commit identity leak found in all local commits (B15); three sessions had been opened
   for this same audit task (B16).
@@ -116,7 +119,8 @@ restart earlier ones.
 
 | Layer | Step | State | Evidence / gap |
 | --- | --- | --- | --- |
-| V3 | P0-P3, P5-P17 (freeze V2, inventory, agentd, CC Hub, K3s, capacity, E2E, publication, failover, Kueue) | HISTORICAL (V3-ACC) | cell references in `docs/migration/v3-acceptance-2026-10-05.md` (`1849196`); full matrices not re-proven |
+| V3 | P0-P3, P5-P17 except P13c and P15b (freeze V2, inventory, agentd, CC Hub, K3s, capacity, E2E, publication, Kueue) | HISTORICAL (V3-ACC) | cell references in `docs/migration/v3-acceptance-2026-10-05.md` (`3345905`); full matrices not re-proven |
+| V3 | P13c Controller-dispatched Muse task; P15b clean OpenAI -> Muse -> GLM failover attempts | OPEN (V3-ACC) | recorded runs cover the Controller path and GLM probes, not a Muse task or a clean failover |
 | V3 | P4 Controller API, MCP, SQLite, codexctl | OPEN (V3-ACC) | `codexctl nodes`, `capacity` and `providers` return "Controller endpoint is not implemented" (`cmd/codexctl/main.go:121`, verified by the orchestrator) |
 | V3 | P18 failure injection | OPEN (V3-ACC) | provider outage, cancellation and duplicate-effect matrix never run |
 | V3 | P19-P27 (Windows bootstrap, readiness, legacy reconcile, LXC210/VM101, runner, E2E, reboot, scale) | HISTORICAL (V3-ACC) | `docs/migration/p19..p27`; 0/1/3/5 scaling not all proven |
@@ -164,7 +168,7 @@ reviews of this round) runs now.
 | --- | --- | --- | --- | --- |
 | GOV-SYNC | D7: replay the pre-rewrite work onto the published line | BLOCKED on owner | D7, B15 | Replay branches off this carrier; per-commit patch equivalence; no removed value or personal email in trees, messages or metadata; independent verification |
 | GOV-CI | Hosted CI | REVIEW: `4937753` on `agent/codex-b-gov-ci-20261005b` | codex-a review; B15 before push | Changes from `f0a34f5`: push trigger only on `main`; Go pinned to 1.24.11 (the 1.24 line of the last Linux pass, and gitleaks v8.30.1's minimum); gitleaks scans only the pushed or PR range; PR head checkout with full history; PR identity gate; LF scripts run directly. Local (Windows, codex-b sandbox): build, vet, UI 25 tests and build, gitleaks range scan, YAML/actionlint, hygiene all exit 0; Go tests failed only in `internal/codexsession` and `internal/muse`, which pass outside the sandbox (orchestrator rerun 13:52). Commit subject has a stray UTF-8 BOM (cosmetic; fix only with the owner's remap). Next: codex-a review (`.worktrees/_inputs/codex-a-govci-review/TASK.md`), then push and a green hosted run. |
-| V3-ACC | Original V3 acceptance matrices | REVISING: review of `1849196` CHANGES_REQUESTED (codex-b, 14:08); Muse revision dispatched 14:11 | re-review of the revision | 31 cells: 0 PROVEN, 27 HISTORICAL, 4 OPEN (P4, P18, P29, P30); release blockers ranked in its section 7. P4 verified by the orchestrator. Review blockers: P13 Controller path understated (a 2026-09-21 recheck records a passing run); P15 clean failover overstated; P3/P5/P11 need criterion-specific evidence; P25 matrix not enumerated in the cited doc; "MIXED" outside the status vocabulary. Counts will change. |
+| V3-ACC | Original V3 acceptance matrices | REVISING (round 3): re-review of `1849196..3345905` CHANGES_REQUESTED (codex-b, 14:28); Muse round-3 revision dispatched 14:29 | third review | First review of `1849196` (codex-b, 14:08) found P13 understated, P15 overstated, P3/P5/P11 lacking criterion-specific evidence, the P25 matrix not enumerated, and "MIXED" outside the vocabulary. Revision splits P13 into a/b/c and P15 into a/b; counts now 34 rows: 0 PROVEN, 28 HISTORICAL, 6 OPEN (P4, P13c, P15b, P18, P29, P30); release gates ordered before the P30 docs pass. P4 verified by the orchestrator (`cmd/codexctl/main.go:121`). Second review: P13, P15, P11, P25 and vocabulary RESOLVED; P3 and P5 still need substantive evidence; new blocker G5d: `docs/deployment.md` requires the security gate before destructive reconciliation, but the P28 audit (2026-09-23) ran after the P21 destructive reconciliation (2026-09-22), so that ordering criterion was not met. |
 | REV-R2 | Non-author review of this round's rules and hygiene commits | DONE: round 3 APPROVE (codex-b, `552e32c..3ed65fe`, 14:10) | - | Round 1 (`a794de4..0550cf1`, codex-b): three P1s (hygiene output printed matched values; a `git grep` error reported OK; one-character email local parts unmasked), fixed in `4df1fb3`. Round 2 (`0550cf1..552e32c`): those resolved; new P1 (identity check swallowed a failed message read) and a test that inherited global commit signing; also uppercase ULA and staged-snapshot scanning. All fixed with regression cases: `scripts/test-check-scripts.sh` 15/15, also under a broken global signing config. Round 3 approved with two P2 follow-ups (ULA addresses ending in `::`; an address-extractor error read as "none found"), both fixed test-first in the next commit (suite 16/16). |
 | WP-01A-A2 | Fix C6 (`ReconcileLost` frees a VMID without the network checkpoint) and C8 (device login admitted for an ACTIVE epoch with a bound thread) | BLOCKED | GOV-SYNC | Revised spec + negative controls, then third exact-SHA review |
 | B13-ADJ | Adjudicate WP-00A/B review conflict | BLOCKED | GOV-SYNC | Re-run the deterministic probes at the deployed source; verdict per finding |
@@ -270,7 +274,7 @@ Only the orchestrator edits this table; agents report their result and the orche
 | Claude orchestrator | board, rules, hygiene | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8` | `807fd99`, `ad1239d`, `131bd4a` and this commit |
 | codex-b | GOV-CI | DONE 13:53 (`codex exec`, workspace-write sandbox, network on), awaiting review | `.worktrees/codex-b-gov-ci-20261005b` / `agent/codex-b-gov-ci-20261005b` (base `131bd4a`), clean | `4937753` |
 | codex-b (second run) | REV-R2 (moved from Antigravity); V3-ACC review | REV-R2 DONE 14:10 (rounds 1-2 CHANGES_REQUESTED, round 3 APPROVE); V3-ACC review DONE 14:08 (CHANGES_REQUESTED, back with Muse) | none (read-only or scratch workspace) | verdicts summarized in the task board |
-| Muse | V3-ACC | DONE 14:02 (two runs of `claude -p` through the ccr router; backend `meta/muse-spark-1.3-contributor`) | `.worktrees/muse-v3acc-20261005b` / `agent/muse-v3acc-20261005b` (base `131bd4a`), clean | `1849196` |
+| Muse | V3-ACC | DONE 14:24 (four `claude -p` runs through the ccr router, backend `meta/muse-spark-1.3-contributor`; two ended early on text-only turns and were resumed with `--continue`) | `.worktrees/muse-v3acc-20261005b` / `agent/muse-v3acc-20261005b` (base `131bd4a`), clean | `1849196`, revision `3345905` |
 | Antigravity | REV-R2 | BLOCKED (headless cannot run commands, B11) | - | WP-03V `6680442` |
 | codex-a | reviews | READY (owner-driven) | - | A1 review `4f0a07f` |
 
