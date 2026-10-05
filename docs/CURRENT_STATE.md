@@ -254,7 +254,7 @@ V2 bootstrap defects on old `main` are SUPERSEDED; V2 is frozen (`Freeze-V2.ps1`
 | D9, D10 | R5 cherry-pick on the old line; WP-01B lease handoff. | Superseded by D11/D7 |
 | D11 | Old agent worktrees and branches removed after a verified backup; leases void; plan re-executed from this board. | Done |
 | D12 | Board carrier remains `claude/repo-status-audit-da0af8`. Orchestrator: Claude until 15:10, codex-a for cleanup and publication, Claude (Opus 5.5) again from 16:52. | In force (owner handovers, 2026-10-05) |
-| D14 | Model routing: main planner Opus 5.5; implementation Sonnet 5.5 or Muse Spark; repo search, test runs and log analysis GLM or Muse Spark. Claude subagents default to Sonnet 5.5; GLM and Muse run through `ccr`. | In force (owner, 16:52) |
+| D14 | Model routing: Opus 5.5 is the planner only. Preferred subagent for execution is Muse Spark through `ccr`; repo search, test runs and log analysis use GLM or Muse Spark; Sonnet 5.5 is the native fallback. GLM and Muse run through `claude -p` with the `ccr` environment (helper outside the repo). | In force (owner, 16:52; tightened 18:20) |
 | D15 | The 2026-10-05 consolidated plan's Sign in with ChatGPT plan-usage amendments M1-M7 are assessed, not adopted. They stay optional additions that keep Controller authority, epoch identity pins, the C6/C8 fences, UNKNOWN settlement and single writers; a Plus worker adds no allowance and model availability needs real admission checks. D14 routing is unchanged. | Proposed; owner decision pending |
 | D13 | Round-2 multi-agent plan (section 7): work that does not depend on D7 starts now; the critical path waits for D7. | In force (orchestrator, owner request 13:25) |
 
@@ -268,8 +268,9 @@ Full D7/D9-D11 text: [worktree audit record](migration/worktree-audit-2026-10-05
 | --- | --- | --- | --- |
 | Claude orchestrator (Opus 5.5, main planner) | Claude Code desktop | board, integration, dispatch, verification | board; later A2 author; cannot independently review its own changes |
 | codex-a | ChatGPT desktop | cleanup/publication operator (done), exact-SHA reviews | non-author reviewer for A2 and WP-01R |
-| Claude subagents | Agent tool; default model Sonnet 5.5 (`implementer` for bounded changes) | implementation helpers, read-only scans | no commits on another agent's surface |
-| GLM / Muse Spark | `claude -p` with the `ccr` router environment; `--model cch,glm-5.3-flash` or Muse (router default) | repo search, test runs, log analysis (GLM or Muse); implementation (Muse) | read-only unless given a write surface |
+| Muse Spark (preferred subagent) | `claude -p` with the `ccr` router environment, task file in `_inputs/<task>/TASK.md`, one `--continue` resume | implementation inside one assigned write surface; first choice for bounded executions | no commits outside its surface; the orchestrator verifies every result |
+| Claude native subagents | Agent tool, Sonnet 5.5 (`implementer`) | fallback when `ccr` is unavailable | no commits on another agent's surface |
+| GLM | `claude -p` with the `ccr` environment and `--model cch,glm-5.3-flash` | repo search, test runs, log analysis | read-only unless given a write surface |
 | codex-b | `$env:CODEX_HOME = "$HOME\.codex-b"` then `codex exec -C <worktree>` | code, CI, Go tests | GOV-CI now; later replay verification, WP-01B/C/D single writer |
 | Non-author reviewer | assigned by orchestrator | exact-SHA review | GOV-CI review already completed by codex-a; A2 and WP-01R reviewers must be different from their authors |
 | Antigravity | `agy -p` (or desktop) | runtime, Linux/PVE verification | desktop or owner-permitted headless only (B11); later B13-ADJ, WP-03V review, WP-01E dry-run, WP-01F deploy (owner-gated) |
@@ -340,10 +341,12 @@ Next, separate immediate exact confirmation gates:
 - **Publication:** completed 16:50; remote `main` and `codex-homelab-v3` read back at
   `06c57bf2ea68b391c9bf4b1dc4198b7bad9f0366` (16:54). Evidence in the
   [cleanup and publication result](migration/history-cleanup-result-2026-10-05.md).
-- **Board PR / GOV-CI:** pushed and opened as PR #2 (board, `37e6273`) and PR #3
-  (GOV-CI, `45d3083`); hosted PR and manual runs green; negative controls rejected
-  (PR #4, closed). Next: owner merge of PR #2, then PR #3; later board commits need a
-  separate push confirmation. The replay fixture scanner finding remains a bounded task.
+- **Board PR / GOV-CI:** PR #2 (board, now `dd133ee`) and PR #3 (GOV-CI, `45d3083`) are open;
+  hosted PR and manual runs green; negative controls rejected (PR #4 closed, its branch
+  deleted 18:20). The owner granted standing push authorization at 18:20 (identity check
+  before every push still applies). The merge of PR #2, then PR #3, is the owner's: the
+  agent's merge attempt was refused by the permission classifier. Merge with a merge commit,
+  not squash or rebase, because `.gitleaksignore` fingerprints name commit SHAs. The replay fixture scanner finding remains a bounded task.
 - **GitHub cache:** owner submits the cleanup request including PR #1 references
   after verified publication. Force-push alone cannot prove cache removal.
 - Unchanged: B5 product credential use, release tag and runtime deployment gates.
