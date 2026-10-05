@@ -334,14 +334,9 @@ Completed with evidence attribution:
 
 Next, separate immediate exact confirmation gates:
 
-- **Publication:** target `pub/main` at
-  `06c57bf2ea68b391c9bf4b1dc4198b7bad9f0366` -> remote `main` and
-  `codex-homelab-v3`. Expected lease for each is
-  `2406b584aa8e5f4e8fa8fac43829967e6481f713`, a local tracking observation.
-  After confirmation, freshly query both remote tips and stop on drift; create
-  and verify a full bundle covering them; run the exact outgoing identity gate;
-  atomically push with explicit full-SHA leases; read back both tips. Do not
-  weaken leases or fall back to a partial update.
+- **Publication:** completed 16:50; remote `main` and `codex-homelab-v3` read back at
+  `06c57bf2ea68b391c9bf4b1dc4198b7bad9f0366` (16:54). Evidence in the
+  [cleanup and publication result](migration/history-cleanup-result-2026-10-05.md).
 - **Board PR / GOV-CI:** separately confirm board push/PR, GOV-CI publication/PR
   and manual workflow dispatch after local fingerprint updates and review.
   Require green PR/manual runs and hosted negative controls with actual ranges
