@@ -27,7 +27,12 @@ for c in $commits; do
     fi
   done
   msg=$(git log -1 --format=%B "$c") || { echo "FAIL: $short cannot read message"; status=1; continue; }
-  bad=$(printf '%s\n' "$msg" | grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' | grep -vE "$allowed" | grep -vE '@example\.(invalid|com|org)$')
+  # grep exits 1 for "nothing found"; anything above 1 is an error and fails the run.
+  addrs=$(printf '%s\n' "$msg" | grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'); rc=$?
+  if [ "$rc" -gt 1 ]; then echo "FAIL: $short cannot scan message"; status=1; continue; fi
+  bad=$(printf '%s\n' "$addrs" | grep -vE "$allowed" | grep -vE '@example\.(invalid|com|org)$'
+        for s in "${PIPESTATUS[@]}"; do [ "$s" -gt 1 ] && exit 2; done; exit 0); rc=$?
+  if [ "$rc" -gt 1 ]; then echo "FAIL: $short cannot filter message addresses"; status=1; continue; fi
   if [ -n "$bad" ]; then
     echo "FAIL: $short message contains $(printf '%s\n' "$bad" | mask | sort -u | tr '\n' ' ')"
     status=1

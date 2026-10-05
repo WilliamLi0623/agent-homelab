@@ -38,7 +38,7 @@ check "private IPv4 address outside test fixtures" \
 check "tailnet/CGNAT (100.64.0.0/10) address outside test fixtures" \
   '\b100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b' ':!*_test.go'
 check "IPv6 unique local (fc00::/7) address outside test fixtures" \
-  '\b[fF][cCdD][0-9a-fA-F]{2}:[0-9a-fA-F]{0,4}:[0-9a-fA-F:]*[0-9a-fA-F]' ':!*_test.go'
+  '\b[fF][cCdD][0-9a-fA-F]{2}:[0-9a-fA-F]{0,4}:' ':!*_test.go'
 check "host path to a key or token file (use an environment variable name)" \
   '/root/[A-Za-z0-9._-]*(key|token|secret)([^A-Za-z0-9._$-]|$)' ':!*_test.go'
 check "tunnel identifier (UUID next to the word tunnel)" \
