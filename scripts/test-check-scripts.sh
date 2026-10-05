@@ -38,16 +38,17 @@ cgnat="100.$((60 + 4)).9.9"
 keypath="/root/demo_""key"
 ula="fd$((10 + 2)):3456:789a::1"
 ula_upper="FD$((10 + 2)):ABCD:EF01::1"
-printf 'host %s\nnode %s\npath %s\nv6 %s\nV6 %s\n' "$ip" "$cgnat" "$keypath" "$ula" "$ula_upper" > leak.md
+ula_zero="fd$((10 + 2)):3456::"
+printf 'host %s\nnode %s\npath %s\nv6 %s\nV6 %s\nv6z %s\n' "$ip" "$cgnat" "$keypath" "$ula" "$ula_upper" "$ula_zero" > leak.md
 setup git add -A
 commit "add synthetic leak"
 
 out=$(bash scripts/check-public-hygiene.sh 2>&1); rc=$?
 assert "hygiene fails on synthetic values" '[ "$rc" -ne 0 ]'
 assert "hygiene output hides the matched values" \
-  '! printf "%s" "$out" | grep -qF -e "$ip" -e "$cgnat" -e "$keypath" -e "$ula" -e "$ula_upper"'
+  '! printf "%s" "$out" | grep -qF -e "$ip" -e "$cgnat" -e "$keypath" -e "$ula" -e "$ula_upper" -e "$ula_zero"'
 assert "hygiene catches every synthetic class, including uppercase IPv6" \
-  '(for n in 1 2 3 4 5; do printf "%s" "$out" | grep -q "leak.md:$n" || exit 1; done)'
+  '(for n in 1 2 3 4 5 6; do printf "%s" "$out" | grep -q "leak.md:$n" || exit 1; done)'
 
 setup git rm -q leak.md
 commit "remove synthetic leak"
@@ -106,6 +107,18 @@ assert "identity passes on noreply addresses" '[ "$rc" -eq 0 ]'
 out=$(PATH="$tmp/bin-log:$PATH" bash scripts/check-commit-identity.sh HEAD~1..HEAD 2>&1); rc=$?
 assert "identity fails when a commit message cannot be read" '[ "$rc" -ne 0 ]'
 assert "identity does not print OK when a read fails" '! printf "%s" "$out" | grep -q "identity: OK"'
+
+# The address extractor (grep -oE) failing must not look like "no addresses found".
+real_grep=$(command -v grep)
+mkdir "$tmp/bin-grepo"
+cat > "$tmp/bin-grepo/grep" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = "-oE" ] && exit 2
+exec "$real_grep" "\$@"
+EOF
+chmod +x "$tmp/bin-grepo/grep"
+out=$(PATH="$tmp/bin-grepo:$PATH" bash scripts/check-commit-identity.sh HEAD~1..HEAD 2>&1); rc=$?
+assert "identity fails when the address extractor errors" '[ "$rc" -ne 0 ]'
 
 out=$(bash scripts/check-commit-identity.sh no-such-ref..HEAD 2>&1); rc=$?
 assert "identity fails on an unknown range" '[ "$rc" -ne 0 ]'
