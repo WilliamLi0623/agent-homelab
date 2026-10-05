@@ -1,215 +1,286 @@
 # Current state (canonical)
 
-Verified 2026-10-05 12:00 (+08:00) from Git metadata of every local worktree (`git
-worktree list --porcelain`, `git status`, ancestry and patch-equivalence checks, file
-mtimes of dirty trees). Published history was rewritten the same
-day (B1), so **published SHAs and local SHAs describe two unrelated histories** (B9).
-This is the single status/task/blocker/decision board for the published line. The
-local working line keeps a detailed execution board in `docs/execution/` (exists only
-in the local history, see section 1); both must agree with Git, code and live
-evidence, which win over any note.
+Verified 2026-10-05 13:50 (+08:00) by the board carrier (branch
+`claude/repo-status-audit-da0af8`, worktree `.claude/worktrees/worktree-status-review-57e543`)
+from `git worktree list --porcelain`, `git status` of every worktree, the backup bundle
+(`git bundle verify`), the desktop app's session list, a fresh `go vet`/`go test` of the
+published tip, and a hygiene scan of the tracked tree. Git, code and live evidence win
+over this file. The earlier audit (12:00) and cleanup record moved to
+[docs/migration/worktree-audit-2026-10-05.md](migration/worktree-audit-2026-10-05.md).
 
-State vocabulary: READY, ACTIVE, REVIEW, BLOCKED, DONE, SUPERSEDED, ABANDONED.
-"ACTIVE" is used only when a live agent/worktree is verifiable.
+State vocabulary: READY, ACTIVE, DISPATCHED, REVIEW, BLOCKED, DONE, SUPERSEDED,
+ABANDONED. "ACTIVE" only when a live agent or worktree is verifiable.
 
-## 1. Repository reality: two disjoint lines
+## 1. Summary
 
-| Line | Tip | Reality |
-| --- | --- | --- |
-| Published: `origin/main` = `origin/codex-homelab-v3` | `2406b58` (rewritten history, 269 commits) | Sanitized, repository is private. Has V3 code plus this board. Carries **none** of the work below. |
-| Local working line: `claude/p28-task4-live-acceptance` -> `agent/*` branches | `58c9b93` and descendants (70 unpublished commits over the old published tip `a887103`; 136 across all old-history branches; local `codex-homelab-v3` `a02541b` is 30 of them) | Pre-rewrite history. Real, current work: WP-01A design R1-R5, WP-00A/B/C reviews, WP-01B store implementation (uncommitted), fixtures, preflight, the `docs/execution/` board. |
+- **Product.** The V3 task control plane (P0-P30) was built and exercised with
+  historical evidence in `docs/migration/`; its acceptance matrices are not fully
+  reconciled (V3-ACC) and hosted CI has never run. No release tag.
+- **Current milestone.** P28 interactive Sessions: T1 and T3 DONE, T2 partial, T4
+  (persistent Session-LXC bootstrap) stopped behind the lifecycle gate G-LIFECYCLE.
+- **Critical path.** G-LIFECYCLE: the R5 design is accepted, amendment A1 has two open
+  P1 findings (C6, C8), the WP-01B store implementation is a stopped draft, WP-01C/D
+  have not started.
+- **Where the work is.** Every G-LIFECYCLE artifact exists only in the pre-rewrite
+  history (backup bundle, imported read-only as `refs/old/heads/*`). Nothing on the
+  critical path can resume on the published line until the owner decides D7 (replay
+  with identity remap). No agent holds a lease (D11 reset).
+- **Published tip is healthy.** `2406b58` plus this branch: `go vet` clean and 27/27
+  packages pass (Windows, Go 1.27.0, default temp directory, 13:35). Earlier Linux
+  container pass at `2406b58` (Go 1.24.7). Not re-run here: Linux, race, UI.
+- **New this round.** Residual private topology found in the tree and fixed here (B14);
+  commit identity leak found in all local commits (B15); three sessions had been opened
+  for this same audit task (B16).
 
-`git merge-base` between the two lines is empty (no common commit). A merge or push of
-any local branch would republish the pre-rewrite history that contains the values
-removed under B1, or bring in an unrelated root. Local `main` (`729afde`) is a
-2026-09-19 V2-era pointer, 269 commits behind and unrelated to `origin/main`; it is
-stale and must not be used as a base.
+## 2. Repository reality
 
-Fresh verification of the published tip (cloud container, Go 1.24.7, `ssh-keygen`):
-`go build ./...`, `go vet ./...`, `go test ./... -count=1` pass for all 27 packages.
-The local line is newer (S3/S4 session code, migration 16) and was verified separately
-by its own agents (Windows suites and a Linux gate on LXC210, per `docs/execution/`).
-Not re-verified here: UI, Linux/PVE runs, live infrastructure.
+### 2.1 Three lines
 
-### Worktree audit (2026-10-05)
-
-> **Historical (12:00).** The audit below describes the worktrees as they were then. Under D11
-> all but four were removed; the current list is in the inventory after this table. Branch
-> names, SHAs and findings stay valid, but the branches themselves were deleted later (see
-> the inventory) and exist only in the backup bundle.
-
-At audit time: 46 local branches, 36 worktrees (root plus 35), none locked or prunable (27 worktrees and 41 branches after the cleanup below). No merge
-conflicts exist because nothing is merged; the conflicts are ownership and duplication,
-listed below. Only six branches sit on the published history (`worktree-check-*`,
-`worktree-conflict-*`, `worktree-status-review-*`, `gov-ci`, `wp05-preflight-*`,
-`muse-v3acc`); every other branch and worktree is on the old history.
-
-Of the 46 branches, 22 are tips (not an ancestor of another branch). The rest are
-superseded pointers. Branches with no worktree: `fix/p28-dhcp-settle-context-20261004`
-(its three commits are patch-equivalent to commits already on the working line, so it is
-SUPERSEDED), `claude/wp-00c-deployed-review-d9d361` (fully patch-equivalent, SUPERSEDED),
-`claude/project-audit-replan` (one patch not on the working line, an older "canonical
-plan" that `docs/execution/` replaced; ABANDONED candidate), `claude/pensive-vaughan-cc9291`
-and `integration/governance-20261004` (strict ancestors of the working line, SUPERSEDED),
-`agent/chatgpt-protocol-20261004`, `codex/p14-publication-20260921`,
-`review/p28-readiness-a02541b` (alias of `codex-homelab-v3`), `claude/p28-task4-live-acceptance`
-(alias of `58c9b93`). None is deleted by this audit (D4).
-
-| Group | Worktrees / branches | Finding | Action |
+| Line | Where | Tip | Reality |
 | --- | --- | --- | --- |
-| Same stale pointer `729afde` (2026-09-19) | root `main`, `windows-nodejs-claude-setup-8e0cce`, `responses-bridge-task2`, branch `claude/wp01b-security-sync-dispatch-e6c861` | STALE. Two idle worktrees, the root pointer and one orphan branch on an obsolete commit with no unique work. | Owner confirmed removal 2026-10-05. `responses-bridge-task2` is removed; `windows-nodejs-claude-setup-8e0cce`, `worktree-conflict-multi-agent-e2375e` and `wp-01a-r4-design-correction-152572` were first blocked ("Device or resource busy": idle sessions had their cwd there) and were removed on retry once the sessions released them; their commits are on the branches. After cleanup there are 27 worktrees (root plus 26). Branches deleted on 2026-10-05 after confirming each tip is contained in another branch: `p25-task2-responses-bridge`, `wp-01a-lifecycle-invariant-489014`, `wp-01a-r2-quiescence-fence`, `wp-01a-r3-design-correction-0600d0`, `integration/governance-20261004`. The root checkout cannot be removed. |
-| Stale pointer with unique uncommitted work | `verify-wp01a-r5-commit-e2556a` (`729afde`) | NOT removable yet. Holds one untracked file, `docs/agents/reviews/2026-10-05-wp00a-claude.md` (written 10:34 today), which exists on no branch. | Commit or record the review on its owner's branch first, then retire. |
-| Board-edit carriers (same task) | `worktree-conflict-multi-agent-e2375e` (`7efa6c2`), `muse-v3acc-20261005` (`6b03f46`), `worktree-check-multi-agent-plan-fbe9bf` (`46848d4`), `worktree-status-review-57e543` | DUPLICATE TASK. All four edited `docs/CURRENT_STATE.md`. `worktree-conflict-*` was a strict ancestor of `46848d4`; `muse-v3acc` has no commit of its own but, at 12:16, three uncommitted docs under `docs/migration/` (V3-ACC, D7 plan, retirement checklist) written at 12:15-12:16, so a writer is live there. Only one carrier may advance this board. | `worktree-status-review-57e543` carries the board; `worktree-check-multi-agent-plan-fbe9bf` was fast-forwarded to it (`1968b5f`) on the owner's instruction. `worktree-conflict-*` retirement was confirmed but removal failed with "Permission denied" (directory held by a process). **Do not remove `muse-v3acc`** while it is live: it is a docs-only writer (`docs/migration/**`), not a board carrier. |
-| WP-01A design chain | `wp-01a-lifecycle-invariant-489014` -> `r1-p1-fixes` -> `r2-quiescence-fence` -> `r3-design-correction` -> `r4-design-correction` -> `wp01a-r5-cli` -> `astra-r5-acceptance` | SUPERSEDED. Strict ancestor chain; only the R5 tip is authoritative. Directory `wp-01a-r1-p1-fixes-72fed1` actually holds branch `r2-quiescence-fence`, and branch `wp-01a-r1-p1-fixes-72fed1` (`047b3f8`) has no worktree. | Keep R5 tip; retire R1-R4 worktrees after owner confirms. Treat directory names as untrustworthy. |
-| WP-01A amendment A1 / A2 | dir `wp01b-security-sync-dispatch-e6c861` holds `claude/wp01a-r5-a1-amendment-20261005` (`3cb0343`); new worktree `.worktrees/claude-a2-c6-c8-20261005` holds `claude/wp01a-r5-a2-c6-c8-20261005` (`4f0a07f`, clean, no commit of its own) | Directory name says WP01B but the content is the A1 design amendment. The A2 worktree was created after the CHANGES_REQUESTED review (`4f0a07f` is that review commit) to fix C6 and C8. Both worktrees target the same design file, so they overlap if both are written. | A1 worktree is frozen at `3cb0343`; the A2 worktree is the only place C6/C8 fixes are written (one Claude writer, D8). Rename the A1 directory on next checkout. |
-| WP-01A C1-C8 review | `claude/wp01a-r5-c1-c8-review-20261005` (`502cc06`) and `agent/sol-r5-c1-c8-review-20261005` (`001eb15`) | DUPLICATE TASK by design (two independent reviewers); both clean. Not a conflict. Outcome: C1/C3/C6/C8 CHANGES_REQUESTED, which A1 answers. | Keep until A1 review closes. |
-| WP-01B store | `sol-wp01b-20261005` / `agent/sol-wp01b-store-20261005` (`b505cba`) | ACTIVE-but-stopped. 7 modified + 8 untracked store files, lease retained, projection test RED. The only unpublished product code. A second writer would conflict. | Do not touch; resume only by the lease holder after A1 acceptance. |
-| WP-04 fixtures | `sol-wp04` (`58c9b93`), `sol-ssh-fixture` (`b4c99c1`), `sol-wp01b` | Overlapping `internal/sessionruntime` test surface (WP-04 and WP-01C share it). WP-04 has 3 staged-uncommitted files. | Orchestrator serializes WP-04 before WP-01C. |
-| Control-plane docs | `orchestrator-reconcile-20261005` (10 modified uncommitted `docs/execution/*`), `sol-recovery-control-refresh`, `integration/governance-20261004`, `claude/project-audit-replan`, `chatgpt-automation` (`AGENTS.md`, `PROJECT_STATE.md` dirty), `chatgpt-protocol` | DUPLICATE TASK. Four overlapping state boards plus this one. Each claims to be canonical. | One board per line (this file = published, `docs/execution/` = local); fold the rest into evidence. |
-| Evidence | `recovery-evidence` (7 staged), `antigravity` (WP-03V), `fake-appserver`, `startup-preflight` | Each has a distinct write surface. `recovery-evidence` is uncommitted staged work that is lost if the directory is removed. | Commit or record, then keep. |
-| R5 spec placement (re-verified 12:00) | The local line has two sub-lines that fork at `84fee00` (2026-10-04): an **X line** (8 commits: design R1-R5 `15e6f9d`/`69f5982`, acceptance review `b99a4df`, A1 `3cb0343`, A2 review `4f0a07f`; spec 913, then 1109 lines; `docs/execution/` present at its `84fee00` state) and a **Y line** (15 commits to `58c9b93`, then `f622f6e` adjudication, WP-01B `ec64351`/`b505cba`; spec **269 lines, pre-R5**, except WP-01B at 913). `f622f6e` is held only by `claude/wp01a-r5-c1-c8-review-20261005` and `gov/solhigh-reconciliation-20261005` (both Y-side); `b99a4df` only by the X line. | DIVERGENT. Two acceptance records (`b99a4df` on X, `f622f6e` on Y) exist for the same R5 design, and no branch holds the R5 spec, both acceptances and the Y-line execution board together. | D9 (cherry-pick `15e6f9d` + `69f5982` onto a new branch off `58c9b93`) remains the authorized fix. Verified not executed: no such branch exists. |
-| Second governor draft | `agent/orchestrator-reconcile-20261005` (`3f08caf`) vs `f622f6e`: both record WP-01A as ACCEPTED, but `f622f6e` says WP-01B dispatch awaits B-03, while the reconcile draft says the store may dispatch. `3f08caf` is a strict ancestor of `agent/sol-recovery-control-refresh-20261004` (`9a76af9`), whose commit `b1cbced` records WP-01B as STOPPED_AT_USER_REQUEST and keeps B-03 OPEN | CONTRADICTION narrowed. The dispatch-ready claim is overridden by `9a76af9`; the reconcile worktree still has 10 uncommitted `docs/execution/*` edits (last written 09:52) that nobody has integrated | Treat `9a76af9` (control refresh) plus `f622f6e` as authoritative. The 10 uncommitted edits are historical; owner or the Sol control owner commits or discards them (D4). |
-| Governance board | `gov/solhigh-reconciliation-20261005` (`4d4b0ae`): root `AGENT_COORDINATION.md` ownership board and an audit report, no product code | ADDITIONAL board; ownership rows agree with this audit | Local line only. Ownership board = `AGENT_COORDINATION.md`; plan/queue/gates stay in `docs/execution/`. |
-| Local V3 base | `codex-homelab-v3` (`a02541b`): 3 tracked modifications (`cmd/codex-session-ui`, runbook, progress note), ~160 untracked cache directories, `artifacts/`, `mcp-gateway`, a built `.exe` | Dirty. UI changes are unique and unreviewed. Caches are noise and must never be committed. | Commit exact UI files only; leave caches ignored. |
-| Root checkout | untracked `internal/{capacity,git,workspace}` plus ~11 cache dirs | QUARANTINED (D26 in the local board, provenance unknown). | Leave untouched. |
-| Responses bridge | `p25-task2-responses-bridge-v3` (`2a82dbf`, 1 commit over v3) | Unmerged feature branch, 3 untracked cache dirs. | Decide merge or abandon later; not on the critical path. |
+| Published | `origin/main` = `origin/codex-homelab-v3` = `origin/claude/wizardly-cray-leii5b` | `2406b58` (269 commits) | Sanitized history, repository private. V3 code plus the board as of 10:40. `claude/wizardly-cray-leii5b` is merged (PR #1). |
+| Board line | `claude/repo-status-audit-da0af8` (this carrier) | `2406b58` + 19 board commits `084f45e..a794de4` + this round | Unpushed. Every commit so far carries the personal email as author and committer (B15), so it cannot be pushed as is. |
+| Pre-rewrite | backup bundle, imported as `refs/old/heads/*` (41 refs, 13:30) | working line `58c9b93` and descendants | Shares no commit with the published line. 136+ commits of real work (R1-R5 design, A1, reviews, WP-01B draft, fixtures, preflight, `docs/execution/` board), SSH-signed, 134/136 with the personal email. Never push, merge or base work on it. |
 
-### Worktree inventory (2026-10-05 ~14:20, 4 worktrees)
+The old published tip `a887103` and its rewritten twin `b96f4e2` (same message, same
+date) are the anchor for the replay (D7). The R5 spec exists in two variants on the
+pre-rewrite line (B12): 269 lines on the working line, 913 at `69f5982`, 1109 with A1 at
+`3cb0343`; the published line has 267.
 
-The owner declared the old agent worktrees discarded (D11) and they are removed, 23 in
-all: 9 finished clean ones, then 13 with leases or uncommitted work. Before the second
-group was deleted, a backup was written to `../codex-homelab-backup-20261005` (relative
-to the repo root; `all-refs.bundle` verified, one `.patch` and `.untracked.tar` per dirty
-tree, and the 1.4 GB `v3-artifacts/`). On the owner's instruction the 37 other local branches were then deleted too; 4 remain
-(`main`, the two board carriers, `claude/wp01a-r5-c1-c8-review-20261005`). Every deleted
-branch tip is in `all-refs.bundle` (verified before deletion); restore one with
-`git fetch <backup>/all-refs.bundle refs/heads/<name>:refs/heads/<name>`. The published
-line (`origin/*`) is untouched. Verified with `git worktree list`
-and a check that the directories are gone.
+### 2.2 Worktrees (13:50, four)
 
-| Worktree | Branch | Role |
-| --- | --- | --- |
-| root checkout | `main` (`729afde`, stale V2 pointer) | Cannot be removed; has quarantined untracked directories. |
-| `worktree-status-review-57e543` | `claude/worktree-status-review-57e543` | Carries this board. |
-| `worktree-check-multi-agent-plan-fbe9bf` | `claude/worktree-check-multi-agent-plan-fbe9bf` | Same commit as the carrier; has an owner session. |
-| `.worktrees/codex-homelab-claude` | `claude/wp01a-r5-c1-c8-review-20261005` | C1-C8 review (`502cc06`), finished and clean. Still held by the idle session "WP-01B store 契约检查" (archiving it was blocked by the permission classifier); archive that session, then `git worktree remove` it. |
+| Worktree | Branch @ tip | Line | Status | Finding | Proposed action (owner) |
+| --- | --- | --- | --- | --- | --- |
+| root checkout | `main` @ `729afde` | pre-rewrite (V2-era) | 10 untracked `.gocache*` dirs and quarantined `internal/{capacity,git,workspace}` | STALE pointer, cannot be removed; quarantined dirs collide with tracked `internal/` on the published line | Never use as a base. Keep quarantine (local B-09) until provenance is decided, then repoint. |
+| `.claude/worktrees/worktree-status-review-57e543` | `claude/repo-status-audit-da0af8` | board | clean between commits | ACTIVE: board carrier, session "仓库状态检查与规范补齐" | - |
+| `.claude/worktrees/worktree-check-multi-agent-plan-fbe9bf` | `claude/worktree-check-multi-agent-plan-fbe9bf` @ `a794de4` | board | clean | DUPLICATE TASK, SUPERSEDED: same audit task, session "仓库 worktree 检查与多 agent 协作规划" idle since 11:58; tip fully contained in the carrier | Archive the session, remove the worktree, delete the branch. |
+| `.worktrees/codex-homelab-claude` | `claude/wp01a-r5-c1-c8-review-20261005` @ `502cc06` | pre-rewrite | clean | DONE/STALE: C1-C8 review finished; tip is in the bundle | Remove the worktree, delete the branch. |
 
-The A1 tree (`wp01b-security-sync-dispatch-e6c861`, branch `claude/wp01a-r5-a1-amendment-20261005`, `3cb0343`) was removed after its session was archived. The last row is clean and retirable. Leases lapse
-with the worktrees (D11): the WP-01B store work exists only as the branch
-`agent/sol-wp01b-store-20261005` (`b505cba`) plus the backed-up uncommitted files, so it
-must be re-dispatched from this board, not resumed.
+Branch without a worktree: `claude/worktree-status-review-57e543` @ `a794de4`, the
+previous carrier, superseded and contained (delete). Agent worktrees dispatched this
+round are listed in the agent board (section 7).
 
-## 2. Task board
+Conflicts: none. No two live worktrees write the same surface and nothing is merged
+across lines. Duplicates: this audit task was opened three times (`e2375e`, worktree
+already removed; `fbe9bf`; this one). Only this carrier advances the board.
 
-Detail for the Session control plane: `docs/superpowers/plans/2026-09-30-p28-linux-multi-backend-codex-session-control-plane.md` and `docs/migration/p28-*`. The old "WP1 = P28-T4 slice" routing is superseded by the lifecycle gate below.
+### 2.3 Stale desktop sessions
+
+Ten sessions are not archived although their working directories were removed under
+D11: "仓库 worktree 冲突检查与多 agent 协作规划", "WP-01A R5 acceptance commit verification",
+"Windows Node.js 和 Claude 安装", "WP-01A R4 design correction", "WP-01A R3 design
+correction", "WP-00C deployed code review", "WP-01A lifecycle/invariant design", "WP-01A
+design revision R1 P1 fixes", "Audit codex-homelab and replace agent plans", plus the
+duplicate in 2.2. Archiving is reversible but is the owner's call (an agent's earlier
+attempt was blocked by the permission classifier).
+
+### 2.4 Backup
+
+`../codex-homelab-backup-20261005` relative to the repository root (sibling directory):
+`all-refs.bundle` (41 branch tips, `git bundle verify` OK at 13:30), one `.patch`,
+`.status.txt`, `.untracked.lst` and `.untracked.tar` per formerly dirty tree, the 1.4 GB
+`v3-artifacts/`, and two old binaries. The WP-01B store draft exists only here
+(`codex-homelab-sol-wp01b-20261005.patch` and `.untracked.tar` over `b505cba`). Restore a
+branch with `git fetch <backup>/all-refs.bundle refs/heads/<name>:refs/heads/<name>`.
+Never delete or move it without the owner's confirmation. `refs/old/heads/*` can be
+dropped after D7 with `git for-each-ref refs/old --format='delete %(refname)' | git
+update-ref --stdin` (owner).
+
+## 3. Overall plan and progress
+
+### 3.1 How the plans fit together
+
+After several rounds of correction the plan is four stacked layers; later layers do not
+restart earlier ones.
+
+1. **V3 base plan P0-P30** (`deploy/bootstrap/v3/Invoke-V3Migration.ps1 -ShowPlan`) with
+   the 2026-10-01 reconciliation overlay
+   ([v3-reconciled-execution](superpowers/plans/2026-10-01-v3-reconciled-execution.md)):
+   GLM replaces MiMo, VMID ranges, privileged workers, no destroy of VM101/LXC210.
+2. **P28 Session control plane T1-T14**
+   ([plan](superpowers/plans/2026-09-30-p28-linux-multi-backend-codex-session-control-plane.md),
+   [spec](superpowers/specs/2026-09-30-p28-linux-multi-backend-codex-session-control-plane-design.md)).
+   "P28 security audit" in layer 1 and "P28 interactive Sessions" here are different
+   milestones.
+3. **G-LIFECYCLE gate WP-00..WP-05**, inserted on 2026-10-04 in front of T4 because
+   production Session rows are inconsistent (a DELETED binding with epoch STARTING).
+   Detailed queue: `docs/execution/` on the pre-rewrite line (`9a76af9`).
+4. **Governance**: GOV-SEC (hygiene), GOV-CI (hosted CI), GOV-SYNC (D7 replay), and this
+   board.
+
+### 3.2 Progress
+
+| Layer | Step | State | Evidence / gap |
+| --- | --- | --- | --- |
+| V3 | P0-P17 (freeze V2, controller, agentd, K3s, capacity, E2E, publication, failover, Kueue) | DONE (historical) | `docs/migration/p6..p17`; full matrices not re-proven |
+| V3 | P18 failure injection | OPEN in V3-ACC | partial evidence in P26/P27 docs |
+| V3 | P19-P27 (Windows bootstrap, readiness, legacy reconcile, LXC210/VM101, runner, E2E, reboot, scale) | DONE (historical) | `docs/migration/p19..p27`; 0/1/3/5 scaling not all proven |
+| V3 | P28 secret and isolation audit | DONE; residual B14 | 2026-09-23 audit; GOV-SEC 2026-10-05 |
+| V3 | P29 release CI | OPEN | local checks only; hosted CI never ran (GOV-CI) |
+| V3 | P30 operations docs | PARTIAL | `docs/operations.md` exists; final pass after V3-ACC |
+| P28 | T1 baseline/spec, T3 Session domain | DONE | plan ledger |
+| P28 | T2 Linux feasibility probes | PARTIAL | residual probe gaps in the plan ledger |
+| P28 | T4 persistent Session-LXC bootstrap | STOPPED at G-LIFECYCLE | source assembly present, production bootstrap disabled |
+| P28 | T5-T14 | BLOCKED | T5, G-LIFECYCLE, B5 |
+| G-LC | WP-00A/B/C reviews of deployed source | CONFLICT (B13) | Claude APPROVE vs Codex CHANGES_REQUESTED with failing probes |
+| G-LC | WP-01A design R1-R5 | DONE | R5 `69f5982`, acceptance `b99a4df`; adjudication `f622f6e` on the other sub-line (B12) |
+| G-LC | WP-01A amendment A1 | CHANGES_REQUESTED | `3cb0343`; review `4f0a07f`: C1, C3 closed; C6, C8 open P1 |
+| G-LC | WP-01B store transitions | STOPPED draft | `b505cba` + backup patch, projection test RED |
+| G-LC | WP-03 fake App Server, WP-03V | DONE | `babe273`; Linux revalidation `6680442` (non-author review pending) |
+| G-LC | WP-04 fake PVE/clock fixtures | PARTIAL | `58c9b93` + 3 staged files in backup; `b4c99c1` SSH fixture |
+| G-LC | WP-05 startup preflight, WP-05V | DONE | `4ec39ab`; verification `2804283` |
+| G-LC | WP-01C reconciler, WP-01D L1-L6 tests, WP-01R review, WP-01E dry-run, WP-01F deploy | NOT STARTED | after WP-01B |
+| Gov | GOV-SEC | DONE + B14 fixed in tree this round | history residual open |
+| Gov | GOV-CI | DISPATCHED (round 2) | `f0a34f5` exists, never ran |
+| Gov | GOV-SYNC (D7) | BLOCKED on owner | proposal and findings in the audit record |
+
+**We are here:** layer 3, WP-01A amendment (A2 must fix C6 and C8), blocked one step
+earlier on GOV-SYNC: the amendment, the store draft and the reviews must first be
+replayed onto the published line (D7). Work that does not depend on D7 (GOV-CI, V3-ACC,
+reviews of this round) runs now.
+
+### 3.3 What remains, in order
+
+1. Owner gates (section 8): D7 with identity remap; cleanup of stale worktrees, branches
+   and sessions; B14 history decision.
+2. D7 replay by one operator, then an independent non-author verification (patch
+   equivalence per commit, hygiene of trees and messages, identity check).
+3. A2 (C6, C8) on the replayed spec, a third exact-SHA review, owner acceptance (D29 on
+   the old board). B13 adjudication in parallel; WP-04 adoption.
+4. WP-01B (single writer) -> WP-01C -> WP-01D -> WP-01R review -> WP-01E dry-run ->
+   WP-01F owner-approved deploy. This closes G-LIFECYCLE.
+5. P28 T4/T5 -> T6 (needs B5) -> T7 Session API/UI -> T8/T9 quota UI, manual handoff ->
+   T10-T13 -> T14 rollout.
+6. V3-ACC and green hosted CI -> P30 docs -> release tag (owner).
+
+## 4. Task board
 
 | ID | Objective | State | Depends on | Next deliverable / acceptance |
 | --- | --- | --- | --- | --- |
-| P28-T1, T3 | Baseline and Session spec; logical Session domain | DONE | - | - |
-| P28-T2 | Linux feasibility probes | READY (partial) | - | Close residual probe gaps in the plan ledger. |
-| **G-LIFECYCLE** | Session/epoch lifecycle and recovery invariants (L1-L6) | **BLOCKED, critical path** | WP-01A-A1 -> WP-01B -> C -> D -> review -> dry-run | Production rows are inconsistent (one Session has a DELETED binding yet epoch STARTING). Nothing above T4 may proceed. |
-| WP-01A-A1 | Narrow R5 amendment for review findings C1, C3, C6, C8 | **REVIEW: CHANGES_REQUESTED** | independent review at `001eb15` | First reviewer (`4f0a07f`, 11:22, branch `agent/codex-wp01a-a1-review-20261005`): C1 and C3 closed; two open P1s with counterexamples: (C6) `ReconcileLost` marks a binding FAILED and frees the VMID without checking the network checkpoint, so a buffered `/lxc/{vmid}/config` PUT can hit a reused VMID; (C8) device login stays admitted for an ACTIVE epoch with a bound thread, so the account can change under a pinned thread. A second reviewer (`a7975ab`, 11:35) said APPROVE but did not exercise `ReconcileLost` or account identity; the stricter finding stands until the author revises C6 and C8 and a third exact-SHA review passes. Revision goes into the A2 worktree (`claude/wp01a-r5-a2-c6-c8-20261005`, no commit yet at 12:00). Owner acceptance (D29) not yet requested. |
-| WP-01B | Store transitions for lifecycle | BLOCKED | A1 accepted; owner-safe resume | Windows and Linux store tests, signed handoff, independent review. Single writer. |
-| WP-01C/D | Reconciler; L1-L6 tests | BLOCKED | WP-01B, WP-03, WP-04 | After WP-01B. |
-| WP-03V | Linux revalidation of the fake App Server | DONE (Antigravity, `6680442`, 2026-10-05 11:11) | - | PASS: 30 standard and 30 race tests, 0 races, at exact `babe273` on the PVE host (report `docs/agents/verification/2026-10-05-wp03-linux-revalidation.md` on `agent/antigravity`). Non-author review still pending. |
-| WP-05V | Startup preflight verification (`4ec39ab`) | DONE (two independent runs) | - | Linux amd64, Go 1.25.5, exact archive, SSD scratch: `cmd/controller` + `internal/sessionruntime` 292 PASS, 4 skip, 0 fail, `go vet` clean (`2804283`, branch `agent/wp05-preflight-verification-20261005`); clean merge-tree with WP-04 `58c9b93`. Second run (`a7975ab`, Windows + WSL) agrees on those packages. Not claimed: full-suite pass (Windows 5 failures, WSL without `go`), UI, race, live bootstrap. |
-| P28-T4/T5 | Persistent Session-LXC bootstrap; Codex A in a Session | BLOCKED | G-LIFECYCLE | Per-runtime App Server lifetime, device-auth flow (one login already proven on a guest), identity check. |
-| P28-T6..T14 | Isolate Codex B, Session API/UI, quota UI, handoff, rollout | BLOCKED | T5, G-LIFECYCLE, B5 | `/v1/sessions` stays closed; automatic switching stays disabled. |
-| V3-ACC | Original V3 acceptance matrices | READY | - | Evidence-only reconciliation in `docs/migration/`. |
-| GOV-SEC | Publication hygiene | DONE (residual in B1) | D1 | Tree and history cleaned, guard script in place. |
-| GOV-CI | Hosted CI | REVIEW (committed, never run) | - | `f0a34f5` on `agent/gov-ci-20261005`: `.github/workflows/ci.yml` and `.gitleaksignore`, written by the other Codex. Needs a PR and a green hosted run; the `go-version: 1.24.x` pin and gitleaks ignore list need a non-author look. |
-| GOV-SYNC | Re-import the local line onto the sanitized history (B9) | BLOCKED on owner | D7 | Replay unpublished commits with the same sanitization mapping onto new branches off `origin/main`; never push old-history branches. |
+| GOV-SYNC | D7: replay the pre-rewrite work onto the published line | BLOCKED on owner | D7, B15 | Replay branches off this carrier; per-commit patch equivalence; no removed value or personal email in trees, messages or metadata; independent verification |
+| GOV-CI | Hosted CI | DISPATCHED (codex-b) | - | `.github/workflows/` adopted from `f0a34f5`, reviewed, local equivalents run; push and green hosted run after B15 |
+| V3-ACC | Original V3 acceptance matrices | DISPATCHED (Muse) | - | `docs/migration/v3-acceptance-2026-10-05.md`: every cell PROVEN / HISTORICAL / OPEN with a reference |
+| REV-R2 | Non-author review of this round's rules and hygiene commits | DISPATCHED (Antigravity) | - | Review record with verdict |
+| WP-01A-A2 | Fix C6 (`ReconcileLost` frees a VMID without the network checkpoint) and C8 (device login admitted for an ACTIVE epoch with a bound thread) | BLOCKED | GOV-SYNC | Revised spec + negative controls, then third exact-SHA review |
+| B13-ADJ | Adjudicate WP-00A/B review conflict | BLOCKED | GOV-SYNC | Re-run the deterministic probes at the deployed source; verdict per finding |
+| WP-01B | Store transitions | BLOCKED | A2 accepted | Single writer from `b505cba` + backup patch; Windows and Linux store tests; review |
+| WP-01C/D, R, E, F | Reconciler, L1-L6 tests, review, dry-run, deploy | BLOCKED | WP-01B, WP-04 | as in `docs/execution/TASK_QUEUE.md` (pre-rewrite) |
+| P28-T2 | Residual Linux probes | READY (partial) | - | Close probe gaps in the plan ledger |
+| P28-T4..T14 | Sessions | BLOCKED | G-LIFECYCLE, B5 | `/v1/sessions` stays closed; automatic switching stays disabled |
+| GOV-SEC | Publication hygiene | DONE (tree), residual B14 in history | D1 | Extended guard in `scripts/check-public-hygiene.sh` |
 
 No release tag is permitted until the applicable acceptance matrix passes.
 
-## 3. Blockers
+## 5. Blockers
 
 | ID | Class | Affects | Evidence | Resolution | Owner |
 | --- | --- | --- | --- | --- | --- |
-| B1 | security | publication | Repo exposed private LAN, node/host identifiers and personal email; history rewritten and force-pushed 2026-10-05; repo now private. Residual: old objects remain reachable by SHA until GitHub purges them; earlier clones keep them. | Optional: request GitHub Support purge (deferred by owner). | Repository owner |
-| B2 | stale documentation | all agents | Superseded by sections 1-2. | Done. | Orchestrator (done) |
-| B3 | architecture decision | default branch | `main` was a V2 ancestor. Fast-forwarded to v3 (D2). | Done. | Orchestrator (done) |
-| B4 | missing validation | release | No `.github/`; checks run by hand. | GOV-CI. | Second Codex |
-| B5 | external dependency | P28-T6 | Codex B credential use needs owner authorization. | Owner approval before any use. | Repository owner |
-| B6 | visibility | worktree audit | Closed by this audit (section 1). Residual: uncommitted work exists in eight trees: WP-01B store (15 files, last written 09:27), recovery-evidence (7 staged), WP-04 (3 staged), orchestrator-reconcile (10 `docs/execution/*`), local v3 UI (3 files), `chatgpt-automation` (2 modified, 2 untracked), `verify-wp01a` (1 untracked review) and `codex-b-review` (`.review-scratch-codex-b/`, scratch). | Holders commit or record their own changes; none is to be cleaned or removed by another agent. | Holders |
-| B7 | governance | AGENTS.md | `AGENTS.md` exists in the published line. The local ChatGPT worktree has its own dirty `AGENTS.md` edits (9 lines); reconcile by hand. | Owner reviews both. | Owner |
-| B8 | deployment gate | worker image, Controller redeploy | Provider host is no longer in source: set `CODEX_CCH_HOSTS` and `CODEX_CCH_ROUTE_BASE_URL` before deploying any build from the sanitized history. | Set both variables first. | Local agents |
-| **B9** | **history divergence** | **all unpublished work** | Local and published histories share no commit; every local branch (incl. `main`) predates the rewrite and contains the removed values. 136 commits of real work (R1-R5 design, reviews, fixtures, WP-01B, preflight) exist only locally (70 over `a887103` on the working line). Their author and committer metadata still carries the personal email in 134 of the 136. | Owner decides the replay (D7). Until then agents commit locally, push nothing, and do not merge across lines. | Repository owner |
-| **B10** | duplicate control planes | agent coordination | Five overlapping state boards (plus four branches all carrying edits to this file); stale worktrees in section 1 invite a second writer on WP-01B, and the new A2 worktree overlaps the A1 worktree. | One board per line, one carrier per board; retire duplicates after owner confirmation. | Orchestrator |
-| **B12** | spec divergence | WP-01B/C, A1 review | See the R5 spec row in section 1 (X line vs Y line). Reviewers and implementers on the Y line read a 269-line pre-R5 spec; two acceptance records exist. Not yet resolved at 12:00. | D9 cherry-pick, then rerun R5 probes. | Astra |
-| **B13** | review conflict | WP-00A/B, B-03 (local board) | Claude APPROVE (`853c864`, `502cc06`) vs Codex second review `1d4cfb5` CHANGES_REQUESTED with failing probes at original `59a236e`/`2eb1726` (stale STOP while guest RUNNING; expired credential writer still admitted). The Codex review is staged-uncommitted work in `recovery-evidence`. Per `9a76af9`, B-03 stays OPEN; a review existing does not settle its findings. | Evidence and scope adjudication between Claude and Codex; commit the staged review files first. | Claude and Codex reviewers |
-| **B11** | agent availability | WP routing | Muse Spark executor/interface unverified; the second Codex has no assigned lease; WP-01B holder is stopped. | Section 5 routing; verify each executor before dispatch. | Orchestrator |
+| **B9** | history divergence | all unpublished work | Pre-rewrite and published lines share no commit; the critical path lives only in the bundle. | D7 replay. Until then: commit locally, push nothing, never merge across lines. | Owner |
+| **B15** | identity leak | every push | Repo-local `user.email` is the personal address; all 19 board commits and every new local commit carry it (author and committer). The 136 pre-rewrite commits carry it too. An agent attempt to re-author the 19 commits was blocked by the permission classifier as a history rewrite. | Owner sets a noreply `user.email` for this repository and remaps unpushed commits (with D7). Gate: `scripts/check-commit-identity.sh`. | Owner |
+| **B14** | security residual | published history | 13:30 scan found in the tree and in published history: a tailnet (100.64/10) address of the Proxmox host (also a script default), a Cloudflare tunnel ID, host key-file paths, real SSH aliases. Fixed in the tree this round; the guard now covers these classes. | Decide whether a second history rewrite or GitHub purge is warranted (repository is private). | Owner |
+| B12 | spec divergence | A2, WP-01B/C | R5 spec variants 269/913/1109 lines; two acceptance records (`b99a4df`, `f622f6e`). | Resolved by the D7 replay order (R5 + A1 on top of the working line), then rerun the R5 probes. | Replay operator |
+| B13 | review conflict | WP-00A/B, B-03 | Claude APPROVE (`853c864`, `502cc06`) vs Codex `1d4cfb5` CHANGES_REQUESTED with failing probes (stale STOP while guest RUNNING; expired credential writer admitted). | B13-ADJ after D7. | Reviewers |
+| B16 | duplicate work | coordination | Three sessions on this audit task; ten stale sessions; one duplicate worktree and two superseded branches (2.2, 2.3). | Owner cleanup; only this carrier writes the board. | Owner |
+| B4 | missing validation | release | No hosted CI. | GOV-CI. | codex-b |
+| B5 | external dependency | P28-T6 | Codex B credential use inside the product needs owner authorization (separate from using the codex-b CLI as a development agent). | Owner approval before any use. | Owner |
+| B8 | deployment gate | worker image, Controller redeploy | Provider host and Proxmox host are configuration, not source: set `CODEX_CCH_HOSTS`, `CODEX_CCH_ROUTE_BASE_URL`, and `PROXMOX_HOST` for `deploy/worker/Prepare-AgentRuntime.ps1`. | Set before deploying a build from the sanitized line. | Runtime operator |
+| B1 | security | publication | History rewritten and force-pushed 2026-10-05; old objects may stay reachable by SHA until GitHub purges them; earlier clones keep them. | Optional GitHub Support purge (deferred). | Owner |
+| B11 | agent availability | routing | CLIs verified 13:45: codex-b (`codex exec`, answers as GPT-6), Muse (`ccr code -p`, answers as Muse Spark), Antigravity (`agy -p`, default model Claude Opus 4.6). ChatGPT desktop (codex-a) is owner-driven. | Capability on real tasks is judged per result. | Orchestrator |
 
-Local-line blockers B-02..B-16 (lifecycle recovery, WP-00A/B/C review findings, 5 UNKNOWN capacity claims, 15 stale PLANNED legacy tasks, K3s credential inheritance on the template) are tracked in the local `docs/execution/BLOCKERS.md`. They are unresolved and not repeated here.
+Closed this round: B2, B3 (earlier), B6 (D11 removed the dirty trees, backup holds their
+changes), B7 (pre-rewrite `AGENTS.md` and the ChatGPT tree's edits folded into
+`AGENTS.md`), B10 (one board; `docs/execution/` is frozen in the bundle).
 
-False/obsolete blockers: V2 bootstrap defects on old `main` (for example `Write-Utf8`
-referenced in stage 75 but never defined) are SUPERSEDED. V2 is frozen
-(`deploy/bootstrap/Freeze-V2.ps1`); do not fix it.
+Pre-rewrite blockers still open (from `docs/execution/BLOCKERS.md` at `9a76af9`): B-02
+lifecycle recovery (= G-LIFECYCLE), B-03 WP-00A/B/C findings, B-05 template credential
+evidence incomplete, B-06 15 stale PLANNED legacy tasks could dispatch, B-07 legacy
+plane PAUSED, B-09 quarantined `internal/` and VM102.
 
-## 4. Decisions
+V2 bootstrap defects on old `main` are SUPERSEDED; V2 is frozen (`Freeze-V2.ps1`).
+
+## 6. Decisions
 
 | ID | Decision | State |
 | --- | --- | --- |
 | D0 | The V3 line is canonical; old `main` was its ancestor. | In force |
-| D1 | Publication hygiene: tree sanitized, then history rewritten on the owner's confirmation. | Done 2026-10-05 |
-| D2 | `main` fast-forwarded to v3. | Done |
-| D3 | This file replaces ad hoc status documents; no `STATUS`/`PLAN`/`TASKS` siblings in the published line. | In force |
-| D4 | Destructive operations (guest deletion, template conversion, history rewrite, credential use, worktree/branch removal) need immediate exact owner confirmation. | In force |
+| D1 | Publication hygiene: tree sanitized, history rewritten. | Done 2026-10-05 |
+| D2 | `main` fast-forwarded to v3 (published line). | Done |
+| D3 | This file replaces ad hoc status documents; no `STATUS`/`PLAN`/`TASKS` siblings. | In force |
+| D4 | Destructive operations need immediate exact owner confirmation (see `AGENTS.md`). | In force |
 | D5 | GLM replaces MiMo; Spark `xhigh`; VMID ranges 3000-3899 / 3900-3902 / 3990 / 4000-4999; no VM101/LXC210 destroy; automatic and cross-account switching disabled; Windows is client only. | In force |
-| D6 | Infra-touching slices are implemented only in a local worktree with PVE access, never blind from the cloud. | In force |
-| D7 | **Proposed; owner asked for self-directed exploration (2026-10-05), explored, not executed.** The local line is re-imported by replaying unpublished commits onto branches off `origin/main`; old-history branches are never pushed; old worktrees retire after replay. **Findings (read-only, counts only, no refs written):** (1) The old published tip `a887103` is still in the object store and is an ancestor of every branch that carries unpublished work (only the 2026-09-19 `729afde` pointers and the older `p25`/`p14` branches are not descendants), so the replay range is `a887103..<tip>`. Its rewritten counterpart is `b96f4e2` (same commit message). (2) The sanitization delta between `a887103` and `b96f4e2` is 22 files and 48 distinct removed tokens. The unpublished range adds none of those tokens in any tree or commit message, and only 3 of its 116 touched files overlap the 22 files. Residual private-IP hits in old tips (8 files) are all inside those 22 files. So no new content needs value-level sanitization; the rewritten tree already carries the delta. (3) What remains is metadata: 134 of 136 commits carry the personal email as author and committer; replay must map it to the noreply address. (4) `git merge-tree --write-tree --merge-base=a887103 2406b58 <tip>` for 9 working-line and review tips (`58c9b93`, `3cb0343`, `4f0a07f`, `b505cba`, `9a76af9`, `1d4cfb5`, `6680442`, `502cc06`, `001eb15`) conflicts only in `AGENTS.md` (add/add, B7: both lines created it); local v3 `a02541b` merges clean. No conflict in `cmd/agentd/main.go` or `cmd/controller/config.go`. (5) A script-level replay needs no secret mapping file: use `git rebase --onto b96f4e2 a887103 <tip>`-style replay for code, then a mailmap pass. Plan and checklist drafts are being written by the Muse session in `muse-v3acc-20261005` (uncommitted). | Findings recorded; execution awaits the owner (replay creates new branches only, never pushes old history) |
-| D8 | One writer per write surface. WP-01B has exactly one holder (stopped, lease retained); nobody else writes `internal/store`. | In force |
-| D9 | **Owner-authorized 2026-10-05:** Astra may land the R5 specification on the local working line by cherry-picking `15e6f9d` and `69f5982` onto a new local branch off `58c9b93`, then rerunning the R5 probes. Verified present: `f622f6e` (acceptance) and `15e6f9d` exist; the working line `58c9b93` is not on any branch that contains `f622f6e`. Local line only, no push (B9); nothing else is authorized by this entry. | Authorized, not yet executed |
-| D10 | **Owner-authorized 2026-10-05:** if the original WP-01B executor is confirmed unreachable, its lease on the 15 dirty `internal/store` files may be handed to one new executor. Conditions: the A1 amendment is accepted first, liveness is re-checked at handoff (old ACKs are not evidence), the 15 files and base `b505cba` are preserved as is, and exactly one writer holds the lease (D8). | Authorized, conditional; **void under D11** |
-| D11 | **Owner decision 2026-10-05 ~13:00:** the old agent worktrees are artifacts of the earlier disorganized plan and may all be deleted; the multi-agent plan will be re-executed from this board. Consequences: the WP-01B lease (D8/D10) and the other worktree leases lapse with their worktrees; commits stayed on the branches at the time; the branches were deleted afterwards on the owner's further instruction and survive only in the backup bundle. Before any removal, a backup was written to the sibling directory `../codex-homelab-backup-20261005` (relative to the repo root): `all-refs.bundle` (every branch, verified), a `.patch` of every tracked/staged change, `.untracked.tar` of small untracked files, and `v3-artifacts/` (1.4 GB moved out of the v3 tree). The owner ran the forced removal of the dirty trees (the agent's was blocked by the permission classifier); a read-only Go module cache in the v3 tree needed its read-only attributes cleared first. | Done except one worktree: backup written, 23 worktrees and 37 branches removed, 4 and 4 remain (inventory in section 1) |
+| D6 | Infra-touching slices only in a local worktree with PVE access. | In force |
+| D7 | Replay the pre-rewrite work onto the published line; never push old history. Findings: replay range `a887103..<tip>` onto `b96f4e2`-equivalent base; no removed value is re-added; only `AGENTS.md` conflicts; metadata needs the email remap; signatures are lost and must be re-signed or dropped. | **Proposed, awaiting owner** |
+| D8 | One writer per write surface. | In force |
+| D9, D10 | R5 cherry-pick on the old line; WP-01B lease handoff. | Superseded by D11/D7 |
+| D11 | Old agent worktrees and branches removed after a verified backup; leases void; plan re-executed from this board. | Done |
+| D12 | Board carrier is `claude/repo-status-audit-da0af8`; the other two carriers are superseded. | In force (orchestrator, 13:50) |
+| D13 | Round-2 multi-agent plan (section 7): work that does not depend on D7 starts now; the critical path waits for D7. | In force (orchestrator, owner request 13:25) |
 
-## 5. Multi-agent plan (2026-10-05)
+Full D7/D9-D11 text: [worktree audit record](migration/worktree-audit-2026-10-05.md).
 
-Agents available: Claude (this session, orchestrator for the published line),
-another Codex (original Sol is the WP-01B holder), Muse Spark (unlimited, executor not
-yet verified), Antigravity (runtime lease holder). Every task has one owner and one
-write surface; reviews are non-author and exact-SHA.
+## 7. Multi-agent plan (round 2, 2026-10-05)
 
-| Agent | Task | Worktree / branch | Writes | Gate |
-| --- | --- | --- | --- | --- |
-| Claude | WP-01A-A1, then review of WP-01B; keep this board accurate | `wp01b-security-sync-dispatch-e6c861` / `claude/wp01a-r5-a1-amendment-20261005`; board edits on `claude/worktree-conflict-multi-agent-e2375e` | P28 design doc; `docs/CURRENT_STATE.md` | Codex exact-SHA review of A1 |
-| Codex (holder) | WP-01B store, after A1 acceptance; resume only on its own lease | `sol-wp01b-20261005` | the 15 existing `internal/store` files | A1 accepted; signed handoff |
-| Codex (second, Codex B account, owner-launched) | Non-author review of A1; WP-05V preflight verification. GOV-CI only by adopting the existing `gov-ci` tree if its writer is confirmed gone | read-only on review targets; `.github/**` on a new branch | review record; `.github/**` | no `internal/**` writes |
-| Antigravity | WP-03V done (`6680442`); next: keep `lxc210` / `session-pool` read-only leases; WP-01R/WP-01E supervision when asked | `codex-homelab-antigravity` | one verification doc | no runtime mutation without D29 |
-| Muse Spark | V3-ACC reconciliation; draft the D7 replay script as a proposal; worktree-retirement checklist | new docs-only branch off `origin/main` | `docs/migration/**` | executor verified first (B11); nothing run against old history |
+### 7.1 Roster
 
-Sequence: A1 (Claude) and WP-03V/WP-05V/GOV-CI/V3-ACC in parallel -> A1 review ->
-owner accepts -> WP-01B resumes -> WP-01C -> WP-01D -> review -> dry-run -> owner-gated
-deploy. In parallel the owner decides D7 and worktree retirement.
-
-Operating rules: continue autonomously through non-destructive work; stop only for an
-architectural decision, credentials, a destructive or irreversible action (D4),
-production impact beyond authorization, another agent's write surface, or a genuine
-block. Never run `git clean`, `reset --hard` or force-push in a tree you do not own.
-Drive another agent's GUI only through its own task channel; no agent writes to another
-agent's row.
-
-### Agent board
-
-Reset by D11 (2026-10-05): the owner will re-run the multi-agent plan, so no agent holds a
-lease, a worktree or a row. The plan table above is the proposed routing, not a record of
-who is working. Rows below are facts about deliverables that exist on branches.
-
-| Agent | State | Last deliverable (branch) | Note |
+| Agent | Launch | Best at | Lane |
 | --- | --- | --- | --- |
-| Claude (orchestrator, published line) | ACTIVE | this board (`worktree-status-review-57e543`) | Carries the board; `worktree-check-*` is at the same commit. |
-| Claude (A1/A2 amendment) | READY | A1 `3cb0343`; A2 base `4f0a07f` (no A2 commit; its worktree was removed) | Re-dispatch: fix C6 and C8, then request a third exact-SHA review. |
-| Codex WP-01B holder | RESET (lease void under D11) | `b505cba` plus backed-up uncommitted files | The 15 store files exist only in the backup (`.patch` and `.untracked.tar`); re-dispatch from this board with one writer (D8). |
-| Antigravity | READY | WP-03V `6680442` | Runtime leases (`lxc210`, `session-pool`) are on the guests, not worktrees; verify before relying on them. |
-| Second Codex (account A) | READY | A1 review `4f0a07f`; WP-05V `2804283`; GOV-CI `f0a34f5` | Done; do not re-dispatch. GOV-CI still needs a PR and a green hosted run. |
-| Codex B account | DONE | `a7975ab` | Duplicate run; APPROVE is superseded by `4f0a07f`. |
-| Muse Spark / governor | UNVERIFIED | drafts (V3-ACC, D7 plan, retirement checklist) backed up from `muse-v3acc` | The drafts were uncommitted and are now only in the backup; treat as proposals. Executor identity unverified (B11). |
+| Claude orchestrator (this session) | desktop Code session | board, rules, integration, replay operator after D7 | board line; GOV-SYNC; later A2 |
+| Claude subagents | `Agent` tool, model at most Sonnet, medium effort | read-only scans and checks | no write surface |
+| codex-b | `$env:CODEX_HOME = "$HOME\.codex-b"` then `codex exec -C <worktree>` | code, CI, Go tests | GOV-CI now; later replay verification, WP-01B/C/D single writer |
+| codex-a | ChatGPT desktop app, owner pastes the prompt | independent review | non-author reviews (GOV-CI, A2 third review, WP-01R) |
+| Antigravity | `agy -p` (or desktop) | runtime, Linux/PVE verification | REV-R2 now; later B13-ADJ, WP-03V review, WP-01E dry-run, WP-01F deploy (owner-gated) |
+| Muse | `ccr code -p` (Claude Code harness, Muse Spark model) | long-form evidence and docs | V3-ACC now; later P30 docs |
 
-## 6. Critical path
+### 7.2 Write surfaces (no overlap)
 
-1. Owner: D7 (history replay) and re-dispatch of the multi-agent plan (D11 reset).
-2. D9 (R5 spec onto the Y line, B12) and B13 adjudication, in parallel with the A2
-   fix of C6/C8 -> third exact-SHA review -> owner acceptance (clears B-14).
-3. WP-01B -> WP-01C -> WP-01D -> review -> dry-run -> deploy: closes G-LIFECYCLE.
-4. Only then P28-T4/T5, T7 (Session API/UI), T9 (manual handoff), T14 rollout.
-5. Release tag only after V3-ACC and hosted CI are green.
+| Surface | Owner |
+| --- | --- |
+| `docs/CURRENT_STATE.md`, `AGENTS.md`, `SECURITY.md`, `CLAUDE.md`, `GEMINI.md`, `.github/pull_request_template.md`, `scripts/check-*.sh`, `.gitignore`, `.gitattributes`, `docs/migration/agent-dispatch-*.md`, `docs/migration/worktree-audit-*.md` | Claude orchestrator |
+| `.github/workflows/**` | codex-b (GOV-CI) |
+| `docs/migration/v3-acceptance-2026-10-05.md` | Muse (V3-ACC) |
+| review records returned as task output (not committed) | Antigravity, codex-a |
+| replay branches `replay/*` | single replay operator, after D7 |
+| P28 design spec | A2 author, after D7 |
+| `internal/store/**` | WP-01B single writer, after A2 acceptance |
+
+### 7.3 Sequence
+
+- **Now (no D7 dependency):** GOV-CI (codex-b) || V3-ACC (Muse) || REV-R2
+  (Antigravity); owner decides section 8.
+- **After D7 approval:** replay (Claude) -> replay verification (codex-b) -> A2 (Claude)
+  || B13-ADJ (Antigravity) -> A2 review (codex-a) -> owner acceptance.
+- **Then:** WP-01B -> WP-01C -> WP-01D (codex-b, serialized with WP-04) -> WP-01R
+  (Claude + codex-a) -> WP-01E dry-run -> WP-01F deploy (Antigravity, owner-approved).
+- **Then:** P28 T4/T5 onwards; V3-ACC and hosted CI before any release.
+
+Dispatch prompts: [agent-dispatch-2026-10-05.md](migration/agent-dispatch-2026-10-05.md).
+
+### 7.4 Agent board
+
+Each agent updates only its own row (through the orchestrator or a row-only commit).
+
+| Agent | Task | State | Worktree / branch | Last deliverable |
+| --- | --- | --- | --- | --- |
+| Claude orchestrator | board, rules, hygiene | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8` | this commit |
+| codex-b | GOV-CI | READY | to be created at dispatch | `f0a34f5` (earlier writer) |
+| Muse | V3-ACC | READY | to be created at dispatch | drafts in the backup |
+| Antigravity | REV-R2 | READY | read-only | WP-03V `6680442` |
+| codex-a | reviews | READY (owner-driven) | - | A1 review `4f0a07f` |
+
+## 8. Owner actions (each needs your exact confirmation)
+
+1. **D7**: approve the replay onto the published line, including the identity remap to
+   your GitHub noreply address and how to treat the lost SSH signatures (re-sign or
+   unsigned). Without it the critical path cannot move.
+2. **B15**: set this repository's `user.email` to your noreply address so new agent
+   commits stop carrying the personal email:
+   `git config user.email <your-noreply-address>`.
+3. **Cleanup (B16)**: archive the stale sessions (2.3); remove worktree
+   `worktree-check-multi-agent-plan-fbe9bf` and `.worktrees/codex-homelab-claude`;
+   delete local branches `claude/worktree-check-multi-agent-plan-fbe9bf`,
+   `claude/worktree-status-review-57e543`, `claude/wp01a-r5-c1-c8-review-20261005`;
+   delete the merged remote branch `claude/wizardly-cray-leii5b`.
+4. **B14**: decide whether the residual values in published history justify a second
+   rewrite or a GitHub purge.
+5. After 1-2: push this carrier and open a PR; then GOV-CI.
+6. Unchanged: B5 (Codex B product credential), release tag.
