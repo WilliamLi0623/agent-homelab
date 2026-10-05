@@ -1,0 +1,9 @@
+# Exact historical false positives only; no file-wide or rule-wide exclusions.
+# Documented binary SHA256, not an API key.
+8133bff25c7915128b55ce57a9240cb4c6f94899:docs/migration/p28-helper-integration-2026-10-03.md:generic-api-key:71
+# Test-only fixed synthetic operator token; never a deployment credential.
+abfd876fc8ed836695f3e277e385fabdfe838485:cmd/controller/config_test.go:generic-api-key:19
+# Test-only fixed synthetic routing token.
+abfd876fc8ed836695f3e277e385fabdfe838485:internal/api/routing_state_test.go:generic-api-key:17
+# Documented binary SHA256, not an API key.
+316f291c34792d93077fd13c6e5219137d01f73d:docs/migration/p22-p25-runtime-2026-09-22.md:generic-api-key:15
