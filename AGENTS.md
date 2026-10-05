@@ -23,11 +23,11 @@ owner-approved replay (D7 in `docs/CURRENT_STATE.md`).
 | Role | Who | Does | Does not |
 | --- | --- | --- | --- |
 | Owner | repository owner | architecture and priority authority, every destructive or outward-facing confirmation, final merge, credentials | - |
-| Orchestrator | the Claude session that carries the board (see the agent board) | keeps `docs/CURRENT_STATE.md` true, dispatches tasks, integrates verified results, reviews at integration boundaries | write another agent's surface |
+| Orchestrator | the board carrier named on the agent board (codex-a after the 2026-10-05 handover) | keeps `docs/CURRENT_STATE.md` true, dispatches tasks, integrates verified results, reviews at integration boundaries | write another agent's surface |
 | Implementer | one agent per write surface, named on the board | one bounded task: implement, test, commit, report the hash to the orchestrator, stop | pick its next task or change the plan |
 | Reviewer | an agent that is not the author | reviews an exact SHA or immutable range, records a verdict | edit the reviewed tree |
 | Verifier | usually Antigravity (Linux/PVE access) | runs the reviewed SHA in the stated environment, records evidence | mutate infrastructure beyond its written scope |
-| Subagent | started by another agent; Claude subagents use a model no higher than Sonnet with medium effort (owner policy, 2026-10-05) | read-only search, scans and checks for its parent | own a write surface or commit |
+| Subagent | started by another agent; prefer Luna, medium for read-only scans and high for judgment reviews (owner handover, 2026-10-05) | read-only search, scans and checks for its parent | own a write surface or commit |
 
 Bounded workers finish their assigned task, write the result and stop. Only the
 orchestrator chooses the next task and changes dependencies.
@@ -189,8 +189,9 @@ account emails; refer to them by variable name.
 - Commit metadata is public once pushed. Before any push, `bash
   scripts/check-commit-identity.sh <base>..<tip>` must pass: only GitHub noreply
   addresses (or a bot's noreply) as author and committer. The repository's configured
-  identity is not yet noreply (B15); the owner remaps unpushed commits during the D7
-  replay. Do not rewrite or re-author commits yourself.
+  identity is now noreply, but earlier unpushed commits need remapping (B15).
+  Rewriting requires immediate owner confirmation of the exact operation and
+  source SHAs; the handover's general approval is not that confirmation.
 - Prompts sent to reviewers or other agents carry sanitized data only.
 
 ## Coordination
