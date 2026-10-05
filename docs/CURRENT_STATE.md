@@ -62,16 +62,16 @@ Detail for the Session control plane: `docs/superpowers/plans/2026-09-30-p28-lin
 | P28-T1, T3 | Baseline and Session spec; logical Session domain | DONE | - | - |
 | P28-T2 | Linux feasibility probes | READY (partial) | - | Close residual probe gaps in the plan ledger. |
 | **G-LIFECYCLE** | Session/epoch lifecycle and recovery invariants (L1-L6) | **BLOCKED, critical path** | WP-01A-A1 -> WP-01B -> C -> D -> review -> dry-run | Production rows are inconsistent (one Session has a DELETED binding yet epoch STARTING). Nothing above T4 may proceed. |
-| WP-01A-A1 | Narrow R5 amendment for review findings C1, C3, C6, C8 | REVIEW: second Codex APPROVE at `a7975ab` (non-blocking P2: align I20 with C1 exception); owner acceptance pending | independent review at `001eb15` | Clauses plus executable negative controls; non-author exact-SHA review; owner acceptance (D29). Historical R5 acceptance stays valid. |
+| WP-01A-A1 | Narrow R5 amendment for review findings C1, C3, C6, C8 | **REVIEW: CHANGES_REQUESTED** | independent review at `001eb15` | First reviewer (`4f0a07f`, 11:22, branch `agent/codex-wp01a-a1-review-20261005`): C1 and C3 closed; two open P1s with counterexamples: (C6) `ReconcileLost` marks a binding FAILED and frees the VMID without checking the network checkpoint, so a buffered `/lxc/{vmid}/config` PUT can hit a reused VMID; (C8) device login stays admitted for an ACTIVE epoch with a bound thread, so the account can change under a pinned thread. A second reviewer (`a7975ab`, 11:35) said APPROVE but did not exercise `ReconcileLost` or account identity; the stricter finding stands until the author revises C6 and C8 and a third exact-SHA review passes. Owner acceptance (D29) not yet requested. |
 | WP-01B | Store transitions for lifecycle | BLOCKED | A1 accepted; owner-safe resume | Windows and Linux store tests, signed handoff, independent review. Single writer. |
 | WP-01C/D | Reconciler; L1-L6 tests | BLOCKED | WP-01B, WP-03, WP-04 | After WP-01B. |
 | WP-03V | Linux revalidation of the fake App Server | DONE (Antigravity, `6680442`, 2026-10-05 11:11) | - | PASS: 30 standard and 30 race tests, 0 races, at exact `babe273` on the PVE host (report `docs/agents/verification/2026-10-05-wp03-linux-revalidation.md` on `agent/antigravity`). Non-author review still pending. |
-| WP-05V | Startup preflight verification (`4ec39ab`) | DONE, scoped (second Codex, `a7975ab` on `agent/codex-b-review-20261005`, local line only) | - | Controller and sessionruntime PASS on Windows and WSL Linux; clean three-way merge-tree with A1. Open: full Windows suite 5 failures (codexsession HTTP 400, muse PowerShell), WSL lacks `go` so 6 codexrouting tests fail, 9 runtime skips need real bundles. Not a full-suite pass. |
+| WP-05V | Startup preflight verification (`4ec39ab`) | DONE (two independent runs) | - | Linux amd64, Go 1.25.5, exact archive, SSD scratch: `cmd/controller` + `internal/sessionruntime` 292 PASS, 4 skip, 0 fail, `go vet` clean (`2804283`, branch `agent/wp05-preflight-verification-20261005`); clean merge-tree with WP-04 `58c9b93`. Second run (`a7975ab`, Windows + WSL) agrees on those packages. Not claimed: full-suite pass (Windows 5 failures, WSL without `go`), UI, race, live bootstrap. |
 | P28-T4/T5 | Persistent Session-LXC bootstrap; Codex A in a Session | BLOCKED | G-LIFECYCLE | Per-runtime App Server lifetime, device-auth flow (one login already proven on a guest), identity check. |
 | P28-T6..T14 | Isolate Codex B, Session API/UI, quota UI, handoff, rollout | BLOCKED | T5, G-LIFECYCLE, B5 | `/v1/sessions` stays closed; automatic switching stays disabled. |
 | V3-ACC | Original V3 acceptance matrices | READY | - | Evidence-only reconciliation in `docs/migration/`. |
 | GOV-SEC | Publication hygiene | DONE (residual in B1) | D1 | Tree and history cleaned, guard script in place. |
-| GOV-CI | Hosted CI | ACTIVE (writer unverified) | - | Untracked `.github/workflows/ci.yml` and `.gitleaksignore` in `codex-homelab-gov-ci-20261005`, modified 11:17. Not committed, never run. Needs commit, PR and a green run. Do not dispatch a second writer. |
+| GOV-CI | Hosted CI | REVIEW (committed, never run) | - | `f0a34f5` on `agent/gov-ci-20261005`: `.github/workflows/ci.yml` and `.gitleaksignore`, written by the other Codex. Needs a PR and a green hosted run; the `go-version: 1.24.x` pin and gitleaks ignore list need a non-author look. |
 | GOV-SYNC | Re-import the local line onto the sanitized history (B9) | BLOCKED on owner | D7 | Replay unpublished commits with the same sanitization mapping onto new branches off `origin/main`; never push old-history branches. |
 
 No release tag is permitted until the applicable acceptance matrix passes.
@@ -149,7 +149,9 @@ agent's row.
 | Claude (A1 amendment) | ACTIVE, per local board | `3cb0343` | Not re-verified; no new signed handoff seen. |
 | Codex WP-01B holder | BLOCKED (stopped checkpoint, lease retained) | `b505cba` plus dirty files | Do not start a second writer; handoff allowed only under D10. |
 | Antigravity | IDLE after WP-03V | `6680442` | Verified in Git 11:11; window title still shows an older task. |
-| Second Codex, Muse Spark | READY | - | Reachability unverified (B11). |
+| Second Codex (account A) | IDLE | `4f0a07f`, `2804283`, `f0a34f5` | Delivered A1 review, WP-05V and GOV-CI before the Codex B dispatch; those three tasks were then duplicated by Codex B (`a7975ab`). Do not re-dispatch them. |
+| Codex B account | DONE | `a7975ab` | Duplicate A1/WP-05V run; APPROVE is superseded by `4f0a07f` (see A1 row). |
+| Muse Spark | UNVERIFIED | - | Launched twice from this orchestrator, no output or commit yet; the first launch lost its prompt because `ccr` joins arguments without escaping. Executor identity still unverified (B11). |
 
 ## 6. Critical path
 
