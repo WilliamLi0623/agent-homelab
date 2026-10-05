@@ -45,7 +45,7 @@ and `docs/migration/p28-*`. Owners are unverified unless stated.
 | P28-T8..T13 | Quota UI, handoff, Spark-to-GLM, drain, failback, cross-account | BLOCKED | T7 | Sequential per plan; T13 optional; automatic switching stays disabled. |
 | P28-T14 | Production Controller rollout | BLOCKED | T4..T10 | Migration 13 is already deployed; bootstrap remains disabled/unconfigured. |
 | V3-ACC | Original V3 acceptance matrices (0/1/3/5 scaling, outage/cancel/UNKNOWN, tokens) | READY | - | Evidence-only reconciliation report in `docs/migration/`; no rebuilding of completed services. |
-| GOV-SEC | Publication hygiene for the public repo | READY | D1 | See B1. |
+| GOV-SEC | Publication hygiene for the public repo | REVIEW | D1 | Tip sanitized and guarded in this PR; history cleanup awaits D1. |
 | GOV-CI | Hosted CI (Go vet/test with `ssh-keygen`, UI test/build, secret scan) | READY | - | Workflow green on a PR. `docs/migration/p29-release-ci-2026-09-23.md` records that none exists. |
 
 No release tag is permitted until the applicable acceptance matrix passes.
@@ -54,7 +54,7 @@ No release tag is permitted until the applicable acceptance matrix passes.
 
 | ID | Class | Affects | Evidence | Resolution | Owner |
 | --- | --- | --- | --- | --- | --- |
-| B1 | unresolved review / security | publication, GOV-SEC | Public repo. Tracked files contain RFC1918 addresses private-range addresses (9 files), a PVE node name embedding a personal name and city (`p27-dual-interface-2026-09-22.md`), and the private provider domain in code/docs. `SECURITY.md` forbids internal IPs, private hostnames and domains. The reconciled plan required a clean cumulative audit before pushing; none is recorded. No credential-shaped strings were found by pattern scan (no gitleaks run). | Owner decides D1. Tip sanitization is a normal PR; removing history requires a rewrite and force-push, which needs the owner's exact confirmation. | Repository owner |
+| B1 | unresolved review / security | publication, GOV-SEC | Public repo. Before the sanitization commit, the tip contained the owner's private LAN subnet in 10 files, a PVE node name embedding a personal name and city, a Windows user full name in paths, a private tunnel hostname, and a campus-mirror location hint. `SECURITY.md` forbids these. The reconciled plan required a clean cumulative audit before pushing; none is recorded. No credential-shaped strings were found (no gitleaks run). **Tip is sanitized in this PR** (addresses mapped to RFC 5737 `192.0.2.x`, names to placeholders) and `scripts/check-public-hygiene.sh` guards regressions. **History is not cleaned:** the old values remain in earlier commits (at least 16 touch the subnet alone) on `codex-homelab-v3`, and anyone may already have cloned them. The only complete remedy is a history rewrite plus force-push, which needs the owner's exact confirmation (D1). Also open: the provider domain the provider domain is hard-coded as a default in code (`cmd/agentd`, `cmd/controller`) and was deliberately left unchanged because altering it changes runtime behavior. | Owner decides D1 (rewrite or accept) and the provider-domain question. | Repository owner |
 | B2 | stale documentation | all agents | Reconciled plan says "no push occurred", "144 commits ahead / 286 files", baseline `1888bf1`; actual: pushed, 252 commits / 392 files, head `a887103`. | Superseded by section 1; pointer added to the plan. | Orchestrator (done) |
 | B3 | architecture decision | default branch, README | `main` is a V2 ancestor of v3 and is the public default branch. | Owner decides D2. | Repository owner |
 | B4 | missing validation | release | No `.github/`; checks run by hand on PVE. | GOV-CI. | Codex agent (WP3) |
@@ -72,7 +72,7 @@ spend effort fixing it.
 | ID | Decision | Rationale | Rejected | State |
 | --- | --- | --- | --- | --- |
 | D0 | `codex-homelab-v3` is the canonical development line. | 252 commits and all evidence live there; `main` is its ancestor. | Treating `main` as current. | In force |
-| D1 | Publication hygiene: sanitize the tip in a reviewed PR; history rewrite only on the owner's exact confirmation. | A rewrite is destructive and outward-facing. | Agents rewriting or force-pushing public history. | **Awaiting owner** |
+| D1 | Publication hygiene: sanitize the tip in a reviewed PR (done here); history rewrite only on the owner's exact confirmation. | A rewrite is destructive and outward-facing. | Agents rewriting or force-pushing public history. | Tip done; **history awaiting owner** |
 | D2 | Fast-forwarding `main` to v3 (or changing the default branch) is not done by agents. | Outward-facing; README on v3 says "not production". | Silent merge. | **Awaiting owner** |
 | D3 | This file replaces ad hoc status documents; do not add `STATUS`/`PLAN`/`TASKS` siblings. | One source of truth. | Parallel management docs. | In force |
 | D4 | Destructive operations (guest deletion, template conversion, history rewrite, credential use) need immediate exact owner confirmation. Carried over from the reconciled plan. | Preserves the existing safety constraint. | Blanket pre-authorization. | In force |
