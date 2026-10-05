@@ -1,9 +1,10 @@
 # Agent dispatch prompts (2026-10-05)
 
 Ready-to-paste task prompts for the plan in `docs/CURRENT_STATE.md` section 5. Dispatch
-status: NOT SENT. Automatic delivery through computer use was blocked because the
-target windows could not be raised without a broad desktop grant; sending is manual
-until that changes. Each prompt is non-destructive and names one write surface.
+status (2026-10-05): Antigravity WP-03V SENT through its desktop window; result not yet
+observed. Second Codex NOT SENT: the open Codex thread was mid-run and could not be
+identified, so nothing was typed into it. Muse Spark NOT SENT: no executor window found
+(B11). Claude A1 is already owned by its own session. Each prompt is non-destructive and names one write surface.
 
 Common preamble for every agent: read `AGENTS.md` and `docs/CURRENT_STATE.md` first
 (local-line agents also read `docs/execution/`). Work only in your own worktree and
