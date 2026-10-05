@@ -160,7 +160,7 @@ reviews of this round) runs now.
 | GOV-SYNC | D7: replay the pre-rewrite work onto the published line | BLOCKED on owner | D7, B15 | Replay branches off this carrier; per-commit patch equivalence; no removed value or personal email in trees, messages or metadata; independent verification |
 | GOV-CI | Hosted CI | DISPATCHED (codex-b) | - | `.github/workflows/` adopted from `f0a34f5`, reviewed, local equivalents run; push and green hosted run after B15 |
 | V3-ACC | Original V3 acceptance matrices | DISPATCHED (Muse) | - | `docs/migration/v3-acceptance-2026-10-05.md`: every cell PROVEN / HISTORICAL / OPEN with a reference |
-| REV-R2 | Non-author review of this round's rules and hygiene commits | DISPATCHED (Antigravity) | - | Review record with verdict |
+| REV-R2 | Non-author review of this round's rules and hygiene commits | DISPATCHED (codex-b, read-only; moved from Antigravity, B11) | - | Review record with verdict |
 | WP-01A-A2 | Fix C6 (`ReconcileLost` frees a VMID without the network checkpoint) and C8 (device login admitted for an ACTIVE epoch with a bound thread) | BLOCKED | GOV-SYNC | Revised spec + negative controls, then third exact-SHA review |
 | B13-ADJ | Adjudicate WP-00A/B review conflict | BLOCKED | GOV-SYNC | Re-run the deterministic probes at the deployed source; verdict per finding |
 | WP-01B | Store transitions | BLOCKED | A2 accepted | Single writer from `b505cba` + backup patch; Windows and Linux store tests; review |
@@ -177,7 +177,7 @@ No release tag is permitted until the applicable acceptance matrix passes.
 | --- | --- | --- | --- | --- | --- |
 | **B9** | history divergence | all unpublished work | Pre-rewrite and published lines share no commit; the critical path lives only in the bundle. | D7 replay. Until then: commit locally, push nothing, never merge across lines. | Owner |
 | **B15** | identity leak | every push | Repo-local `user.email` is the personal address; all 19 board commits and every new local commit carry it (author and committer). The 136 pre-rewrite commits carry it too. An agent attempt to re-author the 19 commits was blocked by the permission classifier as a history rewrite. | Owner sets a noreply `user.email` for this repository and remaps unpushed commits (with D7). Gate: `scripts/check-commit-identity.sh`. | Owner |
-| **B14** | security residual | published history | 13:30 scan found in the tree and in published history: a tailnet (100.64/10) address of the Proxmox host (also a script default), a Cloudflare tunnel ID, host key-file paths, real SSH aliases. Fixed in the tree this round; the guard now covers these classes. | Decide whether a second history rewrite or GitHub purge is warranted (repository is private). | Owner |
+| **B14** | security residual | published history, D7 | 13:30 scan found in the tree and in published history: a tailnet (100.64/10) address of the Proxmox host (also a script default), a Cloudflare tunnel ID, host key-file paths, a real SSH alias (also in a Pester fixture). Fixed in the tree this round; the guard covers the address, key-path and tunnel-ID classes (an alias has no generic pattern). A replay preview (14:00) shows the pre-rewrite line still adds the alias in four files (`docs/agents/verification/2026-10-04-runtime-snapshot.md`, `docs/agents/reviews/2026-10-04-recovery-second-review.md`, `docs/execution/AUDIT_REPORT.md`, `tests/bootstrap/ReadinessGate.Tests.ps1`); no address, key path or user path. | Decide whether a second history rewrite or GitHub purge is warranted (repository is private); the D7 replay must rename the alias in those files. | Owner |
 | B12 | spec divergence | A2, WP-01B/C | R5 spec variants 269/913/1109 lines; two acceptance records (`b99a4df`, `f622f6e`). | Resolved by the D7 replay order (R5 + A1 on top of the working line), then rerun the R5 probes. | Replay operator |
 | B13 | review conflict | WP-00A/B, B-03 | Claude APPROVE (`853c864`, `502cc06`) vs Codex `1d4cfb5` CHANGES_REQUESTED with failing probes (stale STOP while guest RUNNING; expired credential writer admitted). | B13-ADJ after D7. | Reviewers |
 | B16 | duplicate work | coordination | Three sessions on this audit task; ten stale sessions; one duplicate worktree and two superseded branches (2.2, 2.3). | Owner cleanup; only this carrier writes the board. | Owner |
@@ -185,7 +185,7 @@ No release tag is permitted until the applicable acceptance matrix passes.
 | B5 | external dependency | P28-T6 | Codex B credential use inside the product needs owner authorization (separate from using the codex-b CLI as a development agent). | Owner approval before any use. | Owner |
 | B8 | deployment gate | worker image, Controller redeploy | Provider host and Proxmox host are configuration, not source: set `CODEX_CCH_HOSTS`, `CODEX_CCH_ROUTE_BASE_URL`, and `PROXMOX_HOST` for `deploy/worker/Prepare-AgentRuntime.ps1`. | Set before deploying a build from the sanitized line. | Runtime operator |
 | B1 | security | publication | History rewritten and force-pushed 2026-10-05; old objects may stay reachable by SHA until GitHub purges them; earlier clones keep them. | Optional GitHub Support purge (deferred). | Owner |
-| B11 | agent availability | routing | CLIs verified 13:45: codex-b (`codex exec`, answers as GPT-6), Muse (`ccr code -p`, answers as Muse Spark), Antigravity (`agy -p`, default model Claude Opus 4.6). ChatGPT desktop (codex-a) is owner-driven. | Capability on real tasks is judged per result. | Orchestrator |
+| B11 | agent availability | routing | CLIs verified 13:45: codex-b (`codex exec`, answers as GPT-6), Muse (`ccr code -p`, answers as Muse Spark), Antigravity (`agy -p`, default model Claude Opus 4.6). Antigravity headless auto-denies every shell command ("command" permission cannot be prompted), so two headless review runs ended after one step; it needs owner-added allow-rules (for example `command(git *)`) in its settings or an owner-launched desktop session. ChatGPT desktop (codex-a) is owner-driven. | Owner adds Antigravity allow-rules or runs it from the desktop; capability on real tasks is judged per result. | Owner / orchestrator |
 
 Closed this round: B2, B3 (earlier), B6 (D11 removed the dirty trees, backup holds their
 changes), B7 (pre-rewrite `AGENTS.md` and the ChatGPT tree's edits folded into
@@ -209,7 +209,7 @@ V2 bootstrap defects on old `main` are SUPERSEDED; V2 is frozen (`Freeze-V2.ps1`
 | D4 | Destructive operations need immediate exact owner confirmation (see `AGENTS.md`). | In force |
 | D5 | GLM replaces MiMo; Spark `xhigh`; VMID ranges 3000-3899 / 3900-3902 / 3990 / 4000-4999; no VM101/LXC210 destroy; automatic and cross-account switching disabled; Windows is client only. | In force |
 | D6 | Infra-touching slices only in a local worktree with PVE access. | In force |
-| D7 | Replay the pre-rewrite work onto the published line; never push old history. Findings: replay range `a887103..<tip>` onto `b96f4e2`-equivalent base; no removed value is re-added; only `AGENTS.md` conflicts; metadata needs the email remap; signatures are lost and must be re-signed or dropped. | **Proposed, awaiting owner** |
+| D7 | Replay the pre-rewrite work onto the published line; never push old history. Findings: replay range `a887103..<tip>`; none of the 48 values removed by B1 is re-added; against the carrier tip `131bd4a` all 11 key tips conflict only in `AGENTS.md` and `CLAUDE.md` (both lines created them), the B14 tree fixes merge cleanly, and four files need the SSH alias renamed (B14); metadata needs the email remap (B15); SSH signatures are lost and must be re-signed or dropped. | **Proposed, awaiting owner** |
 | D8 | One writer per write surface. | In force |
 | D9, D10 | R5 cherry-pick on the old line; WP-01B lease handoff. | Superseded by D11/D7 |
 | D11 | Old agent worktrees and branches removed after a verified backup; leases void; plan re-executed from this board. | Done |
@@ -245,8 +245,9 @@ Full D7/D9-D11 text: [worktree audit record](migration/worktree-audit-2026-10-05
 
 ### 7.3 Sequence
 
-- **Now (no D7 dependency):** GOV-CI (codex-b) || V3-ACC (Muse) || REV-R2
-  (Antigravity); owner decides section 8.
+- **Now (no D7 dependency):** GOV-CI (codex-b) || V3-ACC (Muse) || REV-R2 (codex-b,
+  read-only, because Antigravity cannot run commands headless, B11); owner decides
+  section 8.
 - **After D7 approval:** replay (Claude) -> replay verification (codex-b) -> A2 (Claude)
   || B13-ADJ (Antigravity) -> A2 review (codex-a) -> owner acceptance.
 - **Then:** WP-01B -> WP-01C -> WP-01D (codex-b, serialized with WP-04) -> WP-01R
@@ -261,11 +262,14 @@ Each agent updates only its own row (through the orchestrator or a row-only comm
 
 | Agent | Task | State | Worktree / branch | Last deliverable |
 | --- | --- | --- | --- | --- |
-| Claude orchestrator | board, rules, hygiene | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8` | this commit |
-| codex-b | GOV-CI | READY | to be created at dispatch | `f0a34f5` (earlier writer) |
-| Muse | V3-ACC | READY | to be created at dispatch | drafts in the backup |
-| Antigravity | REV-R2 | READY | read-only | WP-03V `6680442` |
+| Claude orchestrator | board, rules, hygiene | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8` | `807fd99`, `ad1239d`, `131bd4a` and this commit |
+| codex-b | GOV-CI | DISPATCHED 13:45 (`codex exec`, workspace-write sandbox, network on) | `.worktrees/codex-b-gov-ci-20261005b` / `agent/codex-b-gov-ci-20261005b` (base `131bd4a`) | pending |
+| codex-b (second run) | REV-R2, moved from Antigravity | DISPATCHED ~14:05 (`codex exec`, read-only sandbox) | none (reads the carrier) | pending |
+| Muse | V3-ACC | DISPATCHED 13:46 (`claude -p` through the ccr router) | `.worktrees/muse-v3acc-20261005b` / `agent/muse-v3acc-20261005b` (base `131bd4a`) | pending |
+| Antigravity | REV-R2 | BLOCKED (headless cannot run commands, B11) | - | WP-03V `6680442` |
 | codex-a | reviews | READY (owner-driven) | - | A1 review `4f0a07f` |
+
+Task files for the dispatched runs are in the ignored `.worktrees/_inputs/<task>/TASK.md`.
 
 ## 8. Owner actions (each needs your exact confirmation)
 
@@ -283,4 +287,6 @@ Each agent updates only its own row (through the orchestrator or a row-only comm
 4. **B14**: decide whether the residual values in published history justify a second
    rewrite or a GitHub purge.
 5. After 1-2: push this carrier and open a PR; then GOV-CI.
-6. Unchanged: B5 (Codex B product credential), release tag.
+6. **B11**: give Antigravity headless command permission (allow-rules in its
+   settings) or run its tasks from the Antigravity desktop app.
+7. Unchanged: B5 (Codex B product credential), release tag.

@@ -1,6 +1,6 @@
 # P28 Linux multi-backend Codex session control plane — implementation plan
 
-**Status:** active replacement plan based on the user's P28 plan dated 2026-09-29.
+**Status:** active replacement plan based on the user's P28 plan dated 2026-09-29. Since 2026-10-04 the lifecycle gate G-LIFECYCLE (WP-00..WP-05) runs in front of Task 4 and everything after it; task states, blockers and the current step live in [CURRENT_STATE](../../CURRENT_STATE.md), and the dated addenda below are historical evidence.
 **Design authority:** `docs/superpowers/specs/2026-09-30-p28-linux-multi-backend-codex-session-control-plane-design.md`.
 **Prior implementation:** P27 Windows-local Session UI remains preserved as a development/test prototype; it is not the production target.
 
