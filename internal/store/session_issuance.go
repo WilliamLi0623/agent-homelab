@@ -356,8 +356,9 @@ type SettleInput struct {
 }
 
 // SettleBindingIssuance, in one transaction: re-reads and compares the tuple, INSERTs the ledger row (ordinary INSERT, never
-// REPLACE), UPDATEs the binding clearing every issuance field and the UPID together with the resolved state (revision + 1,
-// tail_op_id when KeepTail), commit. The UPID is consumed at most once (the ledger's UNIQUE).
+// REPLACE; settled_revision equals the binding revision BEFORE the settling UPDATE (OLD.revision; the schema trigger
+// srb_issuance_settled requires it)), UPDATEs the binding clearing every issuance field and the UPID together with the
+// resolved state (revision + 1, tail_op_id when KeepTail), commit. The UPID is consumed at most once (the ledger's UNIQUE).
 func (s *Store) SettleBindingIssuance(ctx context.Context, in SettleInput) (BindingTuple, error) {
 	if strings.TrimSpace(in.BindingID) == "" || strings.TrimSpace(in.OpID) == "" {
 		return BindingTuple{}, fmt.Errorf("%w: binding ID and op ID are required", ErrIssuanceInvalid)
@@ -547,11 +548,14 @@ func (s *Store) HandoffBindingIssuance(ctx context.Context, in HandoffInput) (Bi
 	} else if in.Next.BindingID != in.Settle.BindingID {
 		return BindingTuple{}, fmt.Errorf("%w: settle and next binding IDs must match", ErrIssuanceInvalid)
 	}
-	if in.Next.Kind == "" {
-		return BindingTuple{}, fmt.Errorf("%w: next kind is required", ErrIssuanceInvalid)
+	if !validOpKind(in.Next.Kind) {
+		return BindingTuple{}, fmt.Errorf("%w: invalid next kind %q", ErrIssuanceInvalid, in.Next.Kind)
 	}
 	if in.Next.NewState == "" {
 		return BindingTuple{}, fmt.Errorf("%w: next state is required", ErrIssuanceInvalid)
+	}
+	if in.Next.NewPendingOperation == "" {
+		return BindingTuple{}, fmt.Errorf("%w: next pending operation is required", ErrIssuanceInvalid)
 	}
 	if in.Settle.Evidence.Kind != "S0" && in.Settle.Evidence.Kind != "S1" {
 		return BindingTuple{}, fmt.Errorf("%w: invalid evidence kind %q", ErrIssuanceInvalid, in.Settle.Evidence.Kind)

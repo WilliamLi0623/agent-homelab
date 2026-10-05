@@ -319,9 +319,9 @@ func TestIssuance_RecordBindingTaskUPID(t *testing.T) {
 	}
 }
 
-// 4. S1 settlement: the ledger row has the issued revision, VMID, kind, UPID, outcome and settled_revision = revision after the
-// settlement; the binding has no issuance fields afterwards; the same UPID cannot settle a second issuance (second open + settle
-// with that UPID fails with the ledger's message, binding unchanged).
+// 4. S1 settlement: the ledger row has the issued revision, VMID, kind, UPID, outcome and settled_revision = revision before the
+// settling UPDATE (OLD.revision, as required by trigger srb_issuance_settled); the binding has no issuance fields afterwards;
+// the same UPID cannot settle a second issuance (second open + settle with that UPID fails with the ledger's message, binding unchanged).
 func TestIssuance_SettleS1AndUniqueUPID(t *testing.T) {
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_settle_s1.sqlite"))
 	defer s.Close()
@@ -715,6 +715,105 @@ func TestIssuance_HandoffAndAtomicity(t *testing.T) {
 		if err != nil || count != 0 {
 			t.Fatalf("session_op_settlements count = %d, want 0", count)
 		}
+	})
+}
+
+// 6b. HandoffBindingIssuance validates next input upfront: invalid kind and empty pending operation
+// return ErrIssuanceInvalid before any transaction starts, leaving the binding row and ledger unchanged.
+func TestIssuance_HandoffRejectsInvalidNextInputBeforeAnyWrite(t *testing.T) {
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_handoff_invalid.sqlite"))
+	defer s.Close()
+	ctx := context.Background()
+
+	tuple := createTestBinding(t, s, "b-handoff-inv", 4009, "gen-handoff-inv")
+	now := time.Now().UTC()
+
+	openTuple, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+		BindingID:           "b-handoff-inv",
+		Expect:              tuple,
+		NewState:            "CREATING",
+		NewPendingOperation: "create",
+		Kind:                "clone",
+		Now:                 now,
+	})
+	if err != nil {
+		t.Fatalf("OpenBindingIssuance: %v", err)
+	}
+
+	upid := "UPID:node:12:12:12:clone:4009:root@pam:"
+	recTuple, err := s.RecordBindingTaskUPID(ctx, "b-handoff-inv", openTuple.OpID, upid, now)
+	if err != nil {
+		t.Fatalf("RecordBindingTaskUPID: %v", err)
+	}
+
+	assertUnchanged := func(label string) {
+		t.Helper()
+		after, err := s.ReadBindingTuple(ctx, "b-handoff-inv")
+		if err != nil {
+			t.Fatalf("[%s] ReadBindingTuple: %v", label, err)
+		}
+		if after != recTuple {
+			t.Fatalf("[%s] binding row changed: got %+v, want %+v", label, after, recTuple)
+		}
+		var count int
+		err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM session_op_settlements WHERE op_id = ?", openTuple.OpID).Scan(&count)
+		if err != nil || count != 0 {
+			t.Fatalf("[%s] session_op_settlements count = %d, want 0", label, count)
+		}
+	}
+
+	// 1. Invalid next kind
+	t.Run("invalid_next_kind", func(t *testing.T) {
+		_, err := s.HandoffBindingIssuance(ctx, HandoffInput{
+			Settle: SettleInput{
+				BindingID:           "b-handoff-inv",
+				OpID:                openTuple.OpID,
+				Expect:              recTuple,
+				Evidence:            Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"},
+				NewState:            "CREATING",
+				NewPendingOperation: "create",
+				KeepTail:            false,
+				Now:                 now,
+			},
+			Next: OpenIssuanceInput{
+				BindingID:           "b-handoff-inv",
+				NewState:            "CREATING",
+				NewPendingOperation: "create",
+				Kind:                "bogus-kind",
+				Now:                 now,
+			},
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid for bogus kind, got %v", err)
+		}
+		assertUnchanged("invalid_next_kind")
+	})
+
+	// 2. Empty next pending operation
+	t.Run("empty_next_pending_operation", func(t *testing.T) {
+		_, err := s.HandoffBindingIssuance(ctx, HandoffInput{
+			Settle: SettleInput{
+				BindingID:           "b-handoff-inv",
+				OpID:                openTuple.OpID,
+				Expect:              recTuple,
+				Evidence:            Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"},
+				NewState:            "CREATING",
+				NewPendingOperation: "create",
+				KeepTail:            false,
+				Now:                 now,
+			},
+			Next: OpenIssuanceInput{
+				BindingID:           "b-handoff-inv",
+				NewState:            "CREATING",
+				NewPendingOperation: "",
+				Kind:                "config",
+				Now:                 now,
+			},
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid for empty pending operation, got %v", err)
+		}
+		assertUnchanged("empty_next_pending_operation")
 	})
 }
 
