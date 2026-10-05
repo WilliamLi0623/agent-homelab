@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -106,11 +107,11 @@ func newConsoleTestRuntime(t *testing.T, options *consoleTestOptions) (*ProxmoxR
 				if options.gotResize != "1:120:40:" {
 					return
 				}
-				var command []byte
-				if err := websocket.Message.Receive(conn, &command); err != nil {
+				command, err := receiveConsoleCommandForTest(conn)
+				if err != nil {
 					return
 				}
-				options.gotCommand = string(command)
+				options.gotCommand = command
 				if options.terminal != nil {
 					options.terminal(conn, string(command))
 				}
@@ -444,16 +445,39 @@ func markerOutputForTest(snippet string, values ...string) string {
 }
 
 func decodeConsoleSnippetForTest(command string) ([]byte, error) {
-	command = strings.TrimSpace(command)
-	start := strings.IndexByte(command, '\'')
-	if start < 0 {
-		return nil, errors.New("encoded shell snippet is missing its opening quote")
+	script, _, err := decodeConsoleScriptCommandForTest(command)
+	return []byte(script), err
+}
+
+// decodeConsoleScriptCommandForTest parses the exact here-document envelope
+// produced by consoleScriptCommandEncoded and enforces its line-length bound.
+func decodeConsoleScriptCommandForTest(command string) (string, string, error) {
+	lines := strings.Split(command, "\n")
+	// Echo is disabled for the script body and restored afterwards so a later
+	// interactive user of the persistent console PTY can see typed input.
+	if len(lines) < 5 || lines[0] != "stty -echo 2>/dev/null" || lines[len(lines)-1] != "" || lines[len(lines)-2] != "stty echo 2>/dev/null" || lines[len(lines)-3] != consoleScriptTerminator {
+		return "", "", errors.New("unexpected console script envelope")
 	}
-	end := strings.IndexByte(command[start+1:], '\'')
-	if end < 0 {
-		return nil, errors.New("encoded shell snippet is missing its closing quote")
+	interpreter := ""
+	switch lines[1] {
+	case "base64 -d <<'" + consoleScriptTerminator + "' | sh":
+		interpreter = "sh"
+	case "base64 -d <<'" + consoleScriptTerminator + "' | bash":
+		interpreter = "bash"
+	case "base64 -d <<'" + consoleScriptTerminator + "' | bash -o pipefail":
+		interpreter = "bash -o pipefail"
+	default:
+		return "", "", errors.New("unexpected console script interpreter line")
 	}
-	return base64.StdEncoding.DecodeString(command[start+1 : start+1+end])
+	var encoded strings.Builder
+	for _, line := range lines[2 : len(lines)-3] {
+		if len(line) == 0 || len(line) > consoleScriptLineLength {
+			return "", "", errors.New("console script line violates the line-length bound")
+		}
+		encoded.WriteString(line)
+	}
+	script, err := base64.StdEncoding.Strict().DecodeString(encoded.String())
+	return string(script), interpreter, err
 }
 
 func TestParseConsoleProbeOutputAllowsUTF8RuneSplitAcrossMessages(t *testing.T) {
@@ -483,5 +507,132 @@ func TestParseConsoleProbeOutputNormalizesRepeatedCROnly(t *testing.T) {
 	_, complete, err = parseConsoleProbeOutput(spoofed, markers)
 	if err != nil || complete {
 		t.Fatalf("parser normalized marker whitespace: complete %v, err %v", complete, err)
+	}
+}
+
+func TestConsoleScriptCommandKeepsEveryLineShortAndRoundTrips(t *testing.T) {
+	script := strings.Repeat("printf '%s\\n' 'long fixed console script line'\n", 400)
+	command := consoleScriptCommandEncoded(base64.StdEncoding.EncodeToString([]byte(script)), "sh")
+	for _, line := range strings.Split(command, "\n") {
+		if len(line) > 200 {
+			t.Fatalf("console input line of %d bytes exceeds the canonical tty bound", len(line))
+		}
+	}
+	decoded, interpreter, err := decodeConsoleScriptCommandForTest(command)
+	if err != nil || decoded != script || interpreter != "sh" {
+		t.Fatalf("round trip = %d bytes, %q, %v", len(decoded), interpreter, err)
+	}
+}
+
+// Observed live through PVE termproxy -> dtach -> lxc-attach (LXC4003): every
+// output line ends in "\r\r\n" and the first output line after a command can
+// carry bash's bracketed-paste reset "\x1b[?2004l\r" before the text.
+func TestNormalizeConsoleLineHandlesStackedPTYOutput(t *testing.T) {
+	for raw, want := range map[string]string{
+		"__MARKER__\r\r":                 "__MARKER__",
+		"\x1b[?2004l\r__MARKER__\r\r":    "__MARKER__",
+		"\x1b[?2004h> \x1b[?2004l\r\r\r": "> ",
+		"plain":                          "plain",
+		"0\r":                            "0",
+	} {
+		if got := string(normalizeConsoleLine([]byte(raw))); got != want {
+			t.Errorf("normalizeConsoleLine(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+var consoleShellReadyProbeForTest = regexp.MustCompile(`'(__CODEX_SHELL_[^']*)' '([^']*__)'`)
+
+// receiveConsoleCommandForTest answers readiness probes like a live shell
+// (joined marker line, stacked-PTY line ending) and returns the next input
+// frame, which is the fixed command under test.
+func receiveConsoleCommandForTest(conn *websocket.Conn) (string, error) {
+	for {
+		var frame []byte
+		if err := websocket.Message.Receive(conn, &frame); err != nil {
+			return "", err
+		}
+		if match := consoleShellReadyProbeForTest.FindStringSubmatch(string(frame)); match != nil {
+			if err := websocket.Message.Send(conn, []byte(match[1]+match[2]+"\r\r\n")); err != nil {
+				return "", err
+			}
+			continue
+		}
+		return string(frame), nil
+	}
+}
+
+// Right after a Session LXC starts its console only echoes typed input; the
+// probe must be re-typed until the shell actually executes it, and the echo of
+// the probe itself must never count as readiness.
+func TestAwaitConsoleShellIgnoresEchoAndRetriesUntilExecuted(t *testing.T) {
+	probes := 0
+	server := httptest.NewServer(websocket.Handler(func(conn *websocket.Conn) {
+		for {
+			var frame []byte
+			if err := websocket.Message.Receive(conn, &frame); err != nil {
+				return
+			}
+			probes++
+			_, typed, _ := strings.Cut(strings.TrimPrefix(string(frame), "0:"), ":")
+			if probes < 3 {
+				// Not ready: the line discipline only echoes the typed text.
+				_ = websocket.Message.Send(conn, []byte(strings.ReplaceAll(typed, "\n", "\r\n")))
+				continue
+			}
+			match := consoleShellReadyProbeForTest.FindStringSubmatch(typed)
+			if match == nil {
+				t.Errorf("unexpected probe %q", typed)
+				return
+			}
+			_ = websocket.Message.Send(conn, []byte("\x1b[?2004l\r"+match[1]+match[2]+"\r\r\n"))
+			var rest []byte
+			_ = websocket.Message.Receive(conn, &rest)
+			return
+		}
+	}))
+	defer server.Close()
+	conn, err := websocket.Dial("ws"+strings.TrimPrefix(server.URL, "http"), "", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	previous := consoleShellReadyInterval
+	consoleShellReadyIntervalForTest(10 * time.Millisecond)
+	defer consoleShellReadyIntervalForTest(previous)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := awaitConsoleShell(ctx, conn); err != nil {
+		t.Fatalf("awaitConsoleShell() error = %v", err)
+	}
+	if probes < 3 {
+		t.Fatalf("probes = %d; want readiness only after the shell executed a probe", probes)
+	}
+}
+
+func TestAwaitConsoleShellTimesOutWhenInputIsOnlyEchoed(t *testing.T) {
+	server := httptest.NewServer(websocket.Handler(func(conn *websocket.Conn) {
+		for {
+			var frame []byte
+			if err := websocket.Message.Receive(conn, &frame); err != nil {
+				return
+			}
+			_, typed, _ := strings.Cut(strings.TrimPrefix(string(frame), "0:"), ":")
+			_ = websocket.Message.Send(conn, []byte(strings.ReplaceAll(typed, "\n", "\r\n")))
+		}
+	}))
+	defer server.Close()
+	conn, err := websocket.Dial("ws"+strings.TrimPrefix(server.URL, "http"), "", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	previous := consoleShellReadyInterval
+	consoleShellReadyIntervalForTest(10 * time.Millisecond)
+	defer consoleShellReadyIntervalForTest(previous)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := awaitConsoleShell(ctx, conn); !errors.Is(err, ErrConsoleCanceled) {
+		t.Fatalf("awaitConsoleShell() error = %v; want canceled when only echo arrives", err)
 	}
 }

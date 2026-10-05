@@ -2,7 +2,6 @@ package sessionruntime
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -61,10 +60,10 @@ func TestInstallBootstrapGuestIdentityRejectsUnverifiedTranscript(t *testing.T) 
 		{name: "wrong hostname", identity: [3]string{"0", "Linux", "unbound-host"}, want: ErrConsoleIdentityMismatch},
 		{name: "invalid host public key", identity: [3]string{"0", "Linux", sessionHostname("session-a", "epoch-a", "gen-1")}, key: "ssh-ed25519 INVALID_PUBLIC_KEY", want: ErrConsoleMalformedOutput},
 		{name: "wrong marker order", identity: [3]string{"0", "Linux", sessionHostname("session-a", "epoch-a", "gen-1")}, mutate: func(markers [6]string) string {
-			return strings.Join([]string{markers[0], "0", markers[2]}, "\n") + "\n"
+			return strings.Join([]string{markers[0], markers[1], "0", markers[3]}, "\n") + "\n"
 		}, want: ErrConsoleMalformedOutput},
 		{name: "missing end marker", identity: [3]string{"0", "Linux", sessionHostname("session-a", "epoch-a", "gen-1")}, mutate: func(markers [6]string) string {
-			return strings.Join([]string{markers[0], "0", markers[1], "Linux", markers[2], sessionHostname("session-a", "epoch-a", "gen-1"), markers[3]}, "\n") + "\n"
+			return strings.Join([]string{markers[0], markers[1], "0", markers[2], "Linux", markers[3], sessionHostname("session-a", "epoch-a", "gen-1"), markers[5]}, "\n") + "\n"
 		}, want: ErrConsoleMalformedOutput},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,7 +195,7 @@ func TestInstallBootstrapGuestIdentityBoundsOutputAndRejectsInvalidClientKey(t *
 }
 
 func guestIdentityTranscript(markers [6]string, identity [3]string, hostPublicKey string) string {
-	return strings.Join([]string{markers[0], identity[0], markers[1], identity[1], markers[2], identity[2], markers[3], hostPublicKey, markers[4], markers[5]}, "\n") + "\n"
+	return strings.Join([]string{markers[0], markers[1], identity[0], markers[2], identity[1], markers[3], identity[2], markers[4], hostPublicKey, markers[5]}, "\n") + "\n"
 }
 
 func newGuestIdentityConsoleRuntime(t *testing.T, options *bootstrapHostKeyConsoleOptions) (*ProxmoxRuntime, *httptest.Server) {
@@ -214,12 +213,11 @@ func guestIdentityMarkersFromTermproxyCommand(frame string) ([6]string, bool) {
 	}
 	lengthText, command, ok := strings.Cut(strings.TrimPrefix(frame, "0:"), ":")
 	length, err := strconv.Atoi(lengthText)
-	if !ok || err != nil || length != len([]byte(command)) || !strings.HasPrefix(command, "printf %s '") || !strings.HasSuffix(command, "' | base64 -d | sh\n") {
+	if !ok || err != nil || length != len([]byte(command)) {
 		return markers, false
 	}
-	encoded := strings.TrimSuffix(strings.TrimPrefix(command, "printf %s '"), "' | base64 -d | sh\n")
-	script, err := base64.StdEncoding.Strict().DecodeString(encoded)
-	if err != nil {
+	script, interpreter, err := decodeConsoleScriptCommandForTest(command)
+	if err != nil || interpreter != "sh" {
 		return markers, false
 	}
 	re := regexp.MustCompile(`(__CODEX_GUESTID_[a-f0-9]{32}_(?:BEGIN|UID|OS|HOST|KEY|END)__)`)

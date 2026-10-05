@@ -12,6 +12,10 @@ import (
 
 const sessionUIServiceName = "codex-session-ui"
 
+// SessionThreadSource is the threadSource every thread started by this client
+// carries; reconciliation uses it to recognize the Controller's own threads.
+const SessionThreadSource = sessionUIServiceName
+
 // AppServerThread is a sanitized subset of the App Server thread metadata.
 // It intentionally does not expose rollout paths or conversation contents.
 type AppServerThread struct {
@@ -94,8 +98,12 @@ type AppServerAccount struct {
 	RequiresOpenAIAuth bool
 }
 
+// ErrAccountNotLoggedIn means the App Server's CODEX_HOME has no account:
+// account/read returned a null account.
+var ErrAccountNotLoggedIn = errors.New("App Server has no logged-in account")
+
 type appServerAccountRead struct {
-	Account struct {
+	Account *struct {
 		Email    string `json:"email"`
 		PlanType string `json:"planType"`
 		Type     string `json:"type"`
@@ -152,6 +160,42 @@ func (c *AppServerClient) StartDeviceCodeLogin(ctx context.Context) (DeviceCodeC
 		VerificationURL: response.VerificationURL,
 		UserCode:        response.UserCode,
 	}, nil
+}
+
+// WaitDeviceCodeLogin waits for the App Server's account/login/completed
+// notification (Codex 0.160.0 schema: loginId, success, error) for exactly
+// this login and reports whether it succeeded. Other notifications are
+// ignored. The App Server's error text is never returned. The caller must
+// keep the App Server running and must be the only consumer of its events.
+func (c *AppServerClient) WaitDeviceCodeLogin(ctx context.Context, loginID string) (bool, error) {
+	if c == nil || c.protocol == nil || ctx == nil || !validLoginID(loginID) {
+		return false, errors.New("App Server device login wait is invalid")
+	}
+	events := c.protocol.Events()
+	for {
+		select {
+		case <-ctx.Done():
+			return false, fmt.Errorf("waiting for device login completion: %w", ctx.Err())
+		case event, ok := <-events:
+			if !ok {
+				return false, errors.New("App Server ended before the device login completed")
+			}
+			if event.Method != "account/login/completed" {
+				continue
+			}
+			var completed struct {
+				LoginID *string `json:"loginId"`
+				Success *bool   `json:"success"`
+			}
+			if json.Unmarshal(event.Params, &completed) != nil || completed.LoginID == nil || *completed.LoginID != loginID {
+				continue
+			}
+			if completed.Success == nil {
+				return false, errors.New("App Server returned an incomplete device login completion")
+			}
+			return *completed.Success, nil
+		}
+	}
 }
 
 // CancelDeviceCodeLogin cancels one pending App Server device-code login.
@@ -235,7 +279,10 @@ func (c *AppServerClient) readAccount(ctx context.Context) (AppServerAccount, st
 	if err := c.protocol.Call(ctx, "account/read", map[string]bool{"refreshToken": false}, &response); err != nil {
 		return AppServerAccount{}, "", err
 	}
-	if response.Account.Email == "" || response.Account.PlanType == "" || response.Account.Type == "" || response.RequiresOpenAIAuth == nil {
+	if response.Account == nil && response.RequiresOpenAIAuth != nil {
+		return AppServerAccount{}, "", ErrAccountNotLoggedIn
+	}
+	if response.Account == nil || response.Account.Email == "" || response.Account.PlanType == "" || response.Account.Type == "" || response.RequiresOpenAIAuth == nil {
 		return AppServerAccount{}, "", errors.New("App Server returned incomplete account metadata")
 	}
 	return AppServerAccount{

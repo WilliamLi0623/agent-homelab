@@ -83,3 +83,39 @@ func TestBootstrapHelperStageVerifiesCacheAndPinsGenerationWithoutRetry(t *testi
 		t.Fatal("tampered cache reached remote installer")
 	}
 }
+
+// A failed address resolution happens before any guest side effect; its typed
+// cause must reach the logged class instead of collapsing to the stage error.
+func TestBootstrapHelperStageCarriesTypedResolveCauseWithoutInstalling(t *testing.T) {
+	registry, binding := materialRegistryFixture(t)
+	if _, err := registry.Prepare(context.Background(), binding); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Pin(binding, publicMaterialFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "helper")
+	data := []byte("isolated verified helper fixture")
+	if err := os.WriteFile(file, data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(data)
+	resolve := func(context.Context, store.SessionRuntimeBinding, SSHMaterial) (codexsession.SSHAppServerConfig, error) {
+		return codexsession.SSHAppServerConfig{}, ErrBootstrapGuestAddress
+	}
+	stage, err := newBootstrapHelperStage(file, hex.EncodeToString(hash[:]), registry, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage.install = func(context.Context, codexsession.SSHAppServerConfig, string, string, []byte) (string, error) {
+		t.Fatal("helper install ran without a resolved guest address")
+		return "", nil
+	}
+	_, err = stage.Apply(context.Background(), binding)
+	if !errors.Is(err, errBootstrapHelperStage) || !errors.Is(err, ErrBootstrapGuestAddress) {
+		t.Fatalf("Apply() error = %v; want the stage error carrying the typed address cause", err)
+	}
+	if class := bootstrapErrorClass(err); class != "guest_address,helper_stage" {
+		t.Fatalf("class = %q; want guest_address,helper_stage", class)
+	}
+}

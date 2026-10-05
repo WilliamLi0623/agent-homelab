@@ -1,0 +1,166 @@
+package sessionthread
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/codex-homelab/internal/store"
+)
+
+var testPin = store.SessionThreadPin{ModelProvider: "openai", Model: "model-a", Effort: "medium"}
+
+type fakeResolver struct{}
+
+func (fakeResolver) Resolve(context.Context, store.SessionRuntimeBinding) (codexsession.SSHAppServerConfig, error) {
+	return codexsession.SSHAppServerConfig{Address: "192.0.2.40"}, nil
+}
+
+type fakeGuest struct {
+	notLoggedIn bool
+	startErr    error
+	created     []codexsession.AppServerThread
+	starts      int
+	lastOptions codexsession.ThreadStartOptions
+	closed      int
+}
+
+func (g *fakeGuest) ReadAccount(context.Context) (codexsession.AppServerAccount, error) {
+	if g.notLoggedIn {
+		return codexsession.AppServerAccount{}, codexsession.ErrAccountNotLoggedIn
+	}
+	return codexsession.AppServerAccount{Type: "chatgpt", PlanType: "plus"}, nil
+}
+
+func (g *fakeGuest) StartThread(_ context.Context, options codexsession.ThreadStartOptions) (codexsession.AppServerThread, error) {
+	g.starts++
+	g.lastOptions = options
+	source := codexsession.SessionThreadSource
+	thread := codexsession.AppServerThread{ID: "thread-" + string(rune('a'+len(g.created))), CWD: options.CWD, ModelProvider: options.ModelProvider, Model: options.Model, ThreadSource: &source, CreatedAt: time.Now().Unix()}
+	g.created = append(g.created, thread)
+	if g.startErr != nil {
+		return codexsession.AppServerThread{}, g.startErr
+	}
+	return thread, nil
+}
+
+func (g *fakeGuest) ListThreads(context.Context, int, string) (codexsession.ThreadPage, error) {
+	return codexsession.ThreadPage{Threads: g.created}, nil
+}
+
+func (g *fakeGuest) ResumeThread(_ context.Context, id string) (codexsession.AppServerThread, error) {
+	for _, thread := range g.created {
+		if thread.ID == id {
+			return thread, nil
+		}
+	}
+	return codexsession.AppServerThread{}, errors.New("no such thread")
+}
+
+func (g *fakeGuest) Close(context.Context) error { g.closed++; return nil }
+
+func newTestService(t *testing.T) (*Service, *store.Store, *fakeGuest) {
+	t.Helper()
+	ctx := context.Background()
+	database, err := store.Open(t.TempDir() + "/thread.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	now := time.Now().UTC()
+	if err := database.CreateSession(ctx, store.Session{ID: "session-a", Title: "work", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.CreateSessionEpoch(ctx, store.SessionEpoch{ID: "epoch-a", SessionID: "session-a", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	guest := &fakeGuest{}
+	service, err := NewService(readyStore{database}, fakeResolver{}, func(context.Context, codexsession.SSHAppServerConfig) (AppServer, error) { return guest, nil }, testPin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service, database, guest
+}
+
+// readyStore reports a READY binding without running the runtime manager.
+type readyStore struct{ *store.Store }
+
+func (readyStore) GetSessionRuntimeBinding(_ context.Context, sessionID, epochID string) (store.SessionRuntimeBinding, error) {
+	return store.SessionRuntimeBinding{ID: "binding-a", SessionID: sessionID, EpochID: epochID, Generation: "g1", VMID: 4002, State: "READY"}, nil
+}
+
+func TestStartThreadBindsOnceAndActivatesTheEpoch(t *testing.T) {
+	service, database, guest := newTestService(t)
+	ctx := context.Background()
+	thread, err := service.StartThread(ctx, "session-a", "epoch-a")
+	if err != nil || thread.ThreadID != "thread-a" || thread.State != "ACTIVE" || thread.Pin != testPin {
+		t.Fatalf("StartThread() = %+v, %v", thread, err)
+	}
+	if guest.lastOptions.CWD != WorkspaceDir || guest.lastOptions.Config["sandbox_mode"] != "danger-full-access" || guest.lastOptions.Config["approval_policy"] != "never" {
+		t.Fatalf("thread options = %+v", guest.lastOptions)
+	}
+	again, err := service.StartThread(ctx, "session-a", "epoch-a")
+	if err != nil || again.ThreadID != "thread-a" || guest.starts != 1 {
+		t.Fatalf("repeat StartThread() = %+v, %v (starts=%d)", again, err, guest.starts)
+	}
+	if verified, err := service.VerifyThread(ctx, "session-a", "epoch-a"); err != nil || verified.ThreadID != "thread-a" {
+		t.Fatalf("VerifyThread() = %+v, %v", verified, err)
+	}
+	stored, _ := database.GetSessionEpochThread(ctx, "session-a", "epoch-a")
+	if stored.State != "ACTIVE" || stored.ProviderThreadID != "thread-a" {
+		t.Fatalf("stored = %+v", stored)
+	}
+	if guest.closed == 0 {
+		t.Fatal("the guest App Server was not closed")
+	}
+}
+
+func TestStartThreadRequiresALoggedInGuest(t *testing.T) {
+	service, database, guest := newTestService(t)
+	guest.notLoggedIn = true
+	if _, err := service.StartThread(context.Background(), "session-a", "epoch-a"); !errors.Is(err, ErrNotLoggedIn) {
+		t.Fatalf("StartThread() = %v; want ErrNotLoggedIn", err)
+	}
+	stored, _ := database.GetSessionEpochThread(context.Background(), "session-a", "epoch-a")
+	if !stored.IntentAt.IsZero() || guest.starts != 0 {
+		t.Fatalf("an intent was recorded for a logged-out guest: %+v", stored)
+	}
+}
+
+func TestLostThreadStartResponseIsReconciledByObservation(t *testing.T) {
+	service, database, guest := newTestService(t)
+	guest.startErr = errors.New("connection lost")
+	thread, err := service.StartThread(context.Background(), "session-a", "epoch-a")
+	if err != nil || thread.ThreadID != "thread-a" || thread.State != "ACTIVE" {
+		t.Fatalf("StartThread() after lost response = %+v, %v", thread, err)
+	}
+	if guest.starts != 1 {
+		t.Fatalf("thread/start sent %d times; an ambiguous start must never be replayed", guest.starts)
+	}
+	_ = database
+}
+
+func TestAmbiguousObservationStaysUnknown(t *testing.T) {
+	service, database, guest := newTestService(t)
+	ctx := context.Background()
+	source := codexsession.SessionThreadSource
+	guest.created = []codexsession.AppServerThread{{ID: "stray", CWD: WorkspaceDir, ModelProvider: "openai", Model: "model-a", ThreadSource: &source, CreatedAt: time.Now().Unix()}}
+	guest.startErr = errors.New("connection lost")
+	if _, err := service.StartThread(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrThreadUnknown) {
+		t.Fatalf("StartThread() = %v; want ErrThreadUnknown", err)
+	}
+	stored, _ := database.GetSessionEpochThread(ctx, "session-a", "epoch-a")
+	if stored.State != "UNKNOWN" || stored.ProviderThreadID != "" {
+		t.Fatalf("stored = %+v; want UNKNOWN and unbound", stored)
+	}
+	if _, err := service.StartThread(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrThreadUnknown) || guest.starts != 1 {
+		t.Fatalf("retry = %v (starts=%d); must reconcile, not start again", err, guest.starts)
+	}
+	// Observation that finds nothing clears the intent so a start may retry.
+	guest.created = nil
+	if thread, err := service.Reconcile(ctx, "session-a", "epoch-a"); err != nil || thread.State != "STARTING" {
+		t.Fatalf("Reconcile() with no thread = %+v, %v", thread, err)
+	}
+}

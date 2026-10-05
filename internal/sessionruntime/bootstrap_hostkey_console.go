@@ -1,7 +1,6 @@
 package sessionruntime
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -21,7 +20,7 @@ import (
 
 const (
 	bootstrapHostKeyGuestPath   = "/etc/ssh/ssh_host_p28_ed25519_key.pub"
-	bootstrapHostKeyOutputLimit = 8 * 1024
+	bootstrapHostKeyOutputLimit = 64 * 1024
 )
 
 var ErrBootstrapHostKeyIsolation = errors.New("bootstrap host-key probe requires an owned fenced guest")
@@ -133,6 +132,9 @@ func (r *ProxmoxRuntime) ProbeBootstrapHostKey(ctx context.Context, binding stor
 	if err != nil || websocket.Message.Send(conn, resizeFrame) != nil {
 		return empty, classifyConsoleSocketError(probeCtx, errors.New("terminal write failed"))
 	}
+	if err := awaitConsoleShell(probeCtx, conn); err != nil {
+		return empty, err
+	}
 	inputFrame, err := encodeTermproxyInput(command)
 	if err != nil || websocket.Message.Send(conn, inputFrame) != nil {
 		return empty, classifyConsoleSocketError(probeCtx, errors.New("terminal write failed"))
@@ -212,11 +214,8 @@ func (parser *bootstrapHostKeyOutputParser) consume(chunk []byte) (bootstrapHost
 			parser.line = append(parser.line, value)
 			continue
 		}
-		line := parser.line
+		line := normalizeConsoleLine(parser.line)
 		parser.line = nil
-		if bytes.HasSuffix(line, []byte{'\r'}) {
-			line = line[:len(line)-1]
-		}
 		if !utf8.Valid(line) {
 			return bootstrapHostKeyObservation{}, false, errors.New("terminal output is not UTF-8")
 		}
@@ -326,7 +325,7 @@ func makeBootstrapHostKeyCommand() ([6]string, string, error) {
 	markers = [6]string{base + "_BEGIN__", base + "_UID__", base + "_OS__", base + "_HOST__", base + "_KEY__", base + "_END__"}
 	script := "printf '%s\\n' '" + markers[0] + "'; id -u; printf '%s\\n' '" + markers[1] + "'; uname -s; printf '%s\\n' '" + markers[2] + "'; hostname; printf '%s\\n' '" + markers[3] + "'; cat -- " + bootstrapHostKeyGuestPath + "; printf '%s\\n' '" + markers[4] + "'; printf '%s\\n' '" + markers[5] + "'"
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	return markers, "printf %s '" + encoded + "' | base64 -d | sh\n", nil
+	return markers, consoleScriptCommandEncoded(encoded, "sh"), nil
 }
 
 func validBootstrapHostKeyBinding(binding store.SessionRuntimeBinding) bool {

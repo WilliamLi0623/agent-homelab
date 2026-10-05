@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -266,26 +268,45 @@ func TestProxmoxCloneRequiresConfiguredSourceToBeATemplate(t *testing.T) {
 	}
 }
 
-func TestObserveDoesNotTreatAuthorizationFailureAsMissingRuntime(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api2/json/nodes/pve-node/lxc/4002/status/current":
-			http.Error(w, "permission denied", http.StatusForbidden)
-		case "/api2/json/cluster/resources":
-			_, _ = w.Write([]byte(`{"data":[]}`))
-		default:
-			t.Errorf("unexpected request %s", r.URL.Path)
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-	runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "token", Client: server.Client()})
-	if err != nil {
-		t.Fatalf("NewProxmoxRuntime() error = %v", err)
-	}
-	state, err := runtime.Observe(context.Background(), 4002)
-	if err == nil || state == RuntimeMissing {
-		t.Fatalf("Observe() = %s, %v; authorization failure must not imply missing runtime", state, err)
+// A Session token's VM.Audit comes from pool membership, so a destroyed guest
+// answers 403 (observed on PVE 9.2.21 after destroying LXC4002).
+// Authorization failure alone never implies absence; only the global nextid
+// check proving the VMID free does.
+func TestObserveTreatsAuthorizationFailureAsMissingOnlyWhenVMIDIsGloballyFree(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		nextid    func(http.ResponseWriter)
+		wantState RuntimeState
+		wantErr   bool
+	}{
+		{name: "VMID globally free", nextid: func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{"data":"4002"}`)) }, wantState: RuntimeMissing},
+		{name: "VMID still occupied", nextid: func(w http.ResponseWriter) {
+			http.Error(w, `{"data":null,"errors":{"vmid":"VM 4002 already exists"}}`, http.StatusBadRequest)
+		}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api2/json/nodes/pve-node/lxc/4002/status/current":
+					http.Error(w, `{"message":"Permission check failed (/vms/4002, VM.Audit)
+","data":null}`, http.StatusForbidden)
+				case "/api2/json/cluster/nextid":
+					tc.nextid(w)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "token", Client: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := runtime.Observe(context.Background(), 4002)
+			if tc.wantErr != (err != nil) || (!tc.wantErr && state != tc.wantState) || (tc.wantErr && state == RuntimeMissing) {
+				t.Fatalf("Observe() = %s, %v; want %s (error %t)", state, err, tc.wantState, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -326,7 +347,7 @@ func TestProxmoxDeleteUsesDELETEAndIdentityRequiresExactOwnership(t *testing.T) 
 		t.Fatal("VerifyIdentity() accepted unprivileged Session LXC")
 	}
 	unprivileged = 0
-	if err := runtime.Delete(context.Background(), vmid); err != nil {
+	if err := runtime.Delete(context.Background(), vmid, ""); err != nil {
 		t.Fatalf("Delete() error = %v", err)
 	}
 	if deleteMethod != http.MethodDelete {
@@ -389,31 +410,311 @@ func TestProxmoxIdentityRejectsEachMismatchedEpochOwnershipField(t *testing.T) {
 	}
 }
 
-func TestDetachWorkspaceVerifiesUnusedVolumeAndKeepsItOnPool(t *testing.T) {
-	attached := true
-	const volumeID = "pool:subvol-4003-disk-1"
+func TestProxmoxCloneReadbackComparesNetworkOptionsNotOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		readback func(string) string
+		wantErr  bool
+	}{
+		{name: "PVE canonical order", readback: func(sent string) string {
+			parts := strings.Split(sent, ",")
+			sort.Strings(parts)
+			return strings.Join(parts, ",")
+		}},
+		{name: "link_down dropped", readback: func(sent string) string {
+			return strings.Replace(sent, ",link_down=1", "", 1)
+		}, wantErr: true},
+		{name: "different bridge", readback: func(sent string) string {
+			return strings.Replace(sent, "bridge=vmbr0", "bridge=vmbr1", 1)
+		}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sentNet string
+			attached := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/lxc/3900/config":
+					_, _ = w.Write([]byte(`{"data":{"template":1}}`))
+				case r.Method == http.MethodPost && r.URL.Path == "/api2/json/nodes/pve-node/lxc/3900/clone":
+					_, _ = w.Write([]byte(`{"data":"UPID:node:task"}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/tasks/UPID:node:task/status":
+					_, _ = w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"OK"}}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/lxc/4002/config":
+					if attached {
+						_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"net0": tc.readback(sentNet), "cmode": "shell", "onboot": 0, "mp0": "pool:subvol-4002-disk-0,mp=/workspace,backup=1,size=32G"}})
+					} else {
+						_, _ = w.Write([]byte(`{"data":{"net0":"name=eth0,bridge=vmbr0,hwaddr=BC:24:11:B5:75:13,ip=dhcp,type=veth"}}`))
+					}
+				case r.Method == http.MethodPut && r.URL.Path == "/api2/json/nodes/pve-node/lxc/4002/config":
+					_ = r.ParseForm()
+					sentNet = r.Form.Get("net0")
+					attached = true
+					_, _ = w.Write([]byte(`{"data":null}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "PVEAPIToken=test-token", Client: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = runtime.Clone(context.Background(), RuntimeRequest{VMID: 4002, SessionID: "s", EpochID: "e", Generation: "g", TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32, Hostname: "codex-session-x"})
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("Clone() error = %v, wantErr %t (sent %q)", err, tc.wantErr, sentNet)
+			}
+			if tc.wantErr && !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("Clone() error = %v, want ErrOutcomeUnknown for semantic mismatch", err)
+			}
+		})
+	}
+}
+
+// PVE 9.2 destroy_lxc_container removes every mp*/unused* volume, so a
+// detached workspace left as unusedN would be destroyed with the guest.
+// Delete must refuse while any pool volume is still referenced, and must send
+// its options as a query string (PVE rejects a DELETE request body with 501).
+func TestProxmoxDeleteRefusesWhileAnyWorkspaceVolumeIsReferenced(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		config  map[string]any
+		wantErr bool
+	}{
+		{name: "detached workspace kept as unused", config: map[string]any{"rootfs": "local:4002/vm-4002-disk-0.raw,size=16G", "unused0": "pool:subvol-4002-disk-0"}, wantErr: true},
+		{name: "workspace still mounted", config: map[string]any{"rootfs": "local:4002/vm-4002-disk-0.raw,size=16G", "mp0": "pool:subvol-4002-disk-0,mp=/workspace"}, wantErr: true},
+		{name: "root disk only", config: map[string]any{"rootfs": "local:4002/vm-4002-disk-0.raw,size=16G"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deleted := false
+			var query url.Values
+			var bodyLength int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/api2/json/nodes/pve-node/lxc/4002/config" && r.Method == http.MethodGet:
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": tc.config})
+				case r.URL.Path == "/api2/json/nodes/pve-node/lxc/4002" && r.Method == http.MethodDelete:
+					deleted, query, bodyLength = true, r.URL.Query(), r.ContentLength
+					_, _ = w.Write([]byte(`{"data":"UPID:node:delete"}`))
+				case r.URL.Path == "/api2/json/nodes/pve-node/tasks/UPID:node:delete/status":
+					_, _ = w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"OK"}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "token", Client: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = runtime.Delete(context.Background(), 4002, "")
+			if tc.wantErr {
+				if err == nil || deleted || errors.Is(err, ErrOutcomeUnknown) {
+					t.Fatalf("Delete() error=%v deleted=%t; want refusal before any DELETE, not UNKNOWN", err, deleted)
+				}
+				return
+			}
+			if err != nil || !deleted {
+				t.Fatalf("Delete() error=%v deleted=%t; want DELETE issued", err, deleted)
+			}
+			if bodyLength > 0 || query.Get("purge") != "0" || query.Get("destroy-unreferenced-disks") != "0" {
+				t.Fatalf("DELETE body length=%d query=%v; want options in query string only", bodyLength, query)
+			}
+		})
+	}
+}
+
+// fakePVEGuests models only the config endpoints and move_volume/delete tasks
+// of the PVE API, with reassign semantics observed on PVE 9.2: the volume is
+// renamed to the target VMID and removed from the source config.
+type fakePVEGuests struct {
+	t       *testing.T
+	configs map[int]map[string]any
+	moves   []url.Values
+	puts    []url.Values
+	deletes []url.Values
+}
+
+func (f *fakePVEGuests) handler(w http.ResponseWriter, r *http.Request) {
+	var vmid int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/api2/json/nodes/pve-node/lxc/"), "%d", &vmid); err != nil && !strings.Contains(r.URL.Path, "/tasks/") {
+		http.NotFound(w, r)
+		return
+	}
+	switch {
+	case strings.Contains(r.URL.Path, "/tasks/"):
+		_, _ = w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"OK"}}`))
+	case strings.HasSuffix(r.URL.Path, "/config") && r.Method == http.MethodGet:
+		config, ok := f.configs[vmid]
+		if !ok {
+			http.Error(w, "does not exist", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": config})
+	case strings.HasSuffix(r.URL.Path, "/move_volume") && r.Method == http.MethodPost:
+		_ = r.ParseForm()
+		f.moves = append(f.moves, r.Form)
+		source, target := f.configs[vmid], f.configs[atoiOrZero(r.Form.Get("target-vmid"))]
+		if r.Form.Get("digest") != source["digest"] || r.Form.Get("target-digest") != target["digest"] {
+			http.Error(w, "digest mismatch", http.StatusInternalServerError)
+			return
+		}
+		key := r.Form.Get("volume")
+		if strings.HasPrefix(key, "unused") && !strings.HasPrefix(r.Form.Get("target-volume"), "unused") {
+			// Observed on PVE 9.2.21 for unused -> mp0.
+			http.Error(w, `{"message":"Moving an unused volume to a used one is not possible
+","data":null}`, http.StatusInternalServerError)
+			return
+		}
+		mount := fmt.Sprint(source[key])
+		delete(source, key)
+		renamed := fmt.Sprintf("pool:subvol-%s-disk-0", r.Form.Get("target-vmid"))
+		if strings.HasPrefix(key, "mp") {
+			target[r.Form.Get("target-volume")] = strings.Replace(mount, volumeIDFromMount(mount), renamed, 1)
+		} else {
+			target[r.Form.Get("target-volume")] = renamed
+		}
+		target["digest"] = fmt.Sprint(target["digest"]) + "+moved"
+		_, _ = w.Write([]byte(`{"data":"UPID:node:move"}`))
+	case strings.HasSuffix(r.URL.Path, "/config") && r.Method == http.MethodPut:
+		_ = r.ParseForm()
+		f.puts = append(f.puts, r.Form)
+		config := f.configs[vmid]
+		if r.Form.Get("digest") != config["digest"] {
+			http.Error(w, "digest mismatch", http.StatusInternalServerError)
+			return
+		}
+		attached := volumeIDFromMount(r.Form.Get("mp0"))
+		for key, value := range config {
+			if strings.HasPrefix(key, "unused") && fmt.Sprint(value) == attached {
+				delete(config, key)
+			}
+		}
+		config["mp0"] = r.Form.Get("mp0")
+		_, _ = w.Write([]byte(`{"data":null}`))
+	case r.Method == http.MethodDelete:
+		f.deletes = append(f.deletes, r.URL.Query())
+		delete(f.configs, vmid)
+		_, _ = w.Write([]byte(`{"data":"UPID:node:delete"}`))
+	default:
+		f.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}
+}
+
+func atoiOrZero(value string) int {
+	number, _ := strconv.Atoi(value)
+	return number
+}
+
+func newFakePVEGuests(t *testing.T, configs map[int]map[string]any) (*fakePVEGuests, *ProxmoxRuntime) {
+	t.Helper()
+	fake := &fakePVEGuests{t: t, configs: configs}
+	server := httptest.NewServer(http.HandlerFunc(fake.handler))
+	t.Cleanup(server.Close)
+	runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "token", Client: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fake, runtime
+}
+
+func TestProxmoxMoveWorkspaceReassignsExactVolumeWithDigestGuards(t *testing.T) {
+	for _, sourceKey := range []string{"mp0", "unused0"} {
+		t.Run(sourceKey, func(t *testing.T) {
+			sourceMount := "pool:subvol-4002-disk-0,mp=/workspace,backup=1,size=32G"
+			if sourceKey == "unused0" {
+				sourceMount = "pool:subvol-4002-disk-0"
+			}
+			fake, runtime := newFakePVEGuests(t, map[int]map[string]any{
+				4002: {"digest": "source-digest", "rootfs": "local:4002/vm-4002-disk-0.raw", sourceKey: sourceMount},
+				4003: {"digest": "target-digest", "rootfs": "local:4003/vm-4003-disk-0.raw"},
+			})
+			moved, err := runtime.MoveWorkspace(context.Background(), 4002, "pool:subvol-4002-disk-0", 4003)
+			if err != nil || moved != "pool:subvol-4003-disk-0" {
+				t.Fatalf("MoveWorkspace() = %q, %v; want renamed target volume", moved, err)
+			}
+			if len(fake.moves) != 1 {
+				t.Fatalf("move requests = %d, want exactly 1", len(fake.moves))
+			}
+			form := fake.moves[0]
+			wantTarget := "mp0"
+			if sourceKey == "unused0" {
+				wantTarget = "unused0"
+				if len(fake.puts) != 1 || fake.puts[0].Get("mp0") != "pool:subvol-4003-disk-0,mp=/workspace,backup=1" || fake.puts[0].Get("digest") != "target-digest+moved" {
+					t.Fatalf("attach requests = %v; want one digest-guarded mp0 attach", fake.puts)
+				}
+			}
+			if form.Get("volume") != sourceKey || form.Get("target-vmid") != "4003" || form.Get("target-volume") != wantTarget || form.Get("digest") != "source-digest" || form.Get("target-digest") != "target-digest" || form.Get("delete") != "" || form.Get("storage") != "" {
+				t.Fatalf("move form = %v", form)
+			}
+			references, err := runtime.WorkspaceReferences(context.Background(), 4002)
+			if err != nil || len(references) != 0 {
+				t.Fatalf("source references after move = %v, %v; want none", references, err)
+			}
+			references, err = runtime.WorkspaceReferences(context.Background(), 4003)
+			if err != nil || references["mp0"] != "pool:subvol-4003-disk-0" {
+				t.Fatalf("target references after move = %v, %v", references, err)
+			}
+		})
+	}
+}
+
+func TestProxmoxMoveWorkspaceRefusesBeforeRequestWhenPreconditionsFail(t *testing.T) {
+	for name, configs := range map[string]map[int]map[string]any{
+		"volume not on source":   {4002: {"digest": "a", "mp0": "pool:subvol-4002-disk-9,mp=/workspace"}, 4003: {"digest": "b"}},
+		"target already has mp0": {4002: {"digest": "a", "mp0": "pool:subvol-4002-disk-0,mp=/workspace"}, 4003: {"digest": "b", "mp0": "pool:subvol-4003-disk-0,mp=/workspace"}},
+		"mounted elsewhere":      {4002: {"digest": "a", "mp0": "pool:subvol-4002-disk-0,mp=/srv"}, 4003: {"digest": "b"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, runtime := newFakePVEGuests(t, configs)
+			if _, err := runtime.MoveWorkspace(context.Background(), 4002, "pool:subvol-4002-disk-0", 4003); err == nil || errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("MoveWorkspace() error = %v, want precondition refusal", err)
+			}
+			if len(fake.moves) != 0 {
+				t.Fatalf("move issued despite failed precondition: %v", fake.moves)
+			}
+		})
+	}
+	_, runtime := newFakePVEGuests(t, map[int]map[string]any{})
+	if _, err := runtime.MoveWorkspace(context.Background(), 4002, "pool:subvol-4002-disk-0", 3004); err == nil {
+		t.Fatal("MoveWorkspace() accepted a worker VMID target")
+	}
+}
+
+func TestProxmoxDeleteDiscardsOnlyTheNamedWorkspace(t *testing.T) {
+	fake, runtime := newFakePVEGuests(t, map[int]map[string]any{
+		4002: {"rootfs": "local:4002/vm-4002-disk-0.raw", "mp0": "pool:subvol-4002-disk-0,mp=/workspace", "unused0": "pool:subvol-4002-disk-1"},
+	})
+	if err := runtime.Delete(context.Background(), 4002, "pool:subvol-4002-disk-0"); !errors.Is(err, ErrWorkspaceStillReferenced) || len(fake.deletes) != 0 {
+		t.Fatalf("Delete() with an extra pool volume error = %v deletes=%d; want refusal", err, len(fake.deletes))
+	}
+	delete(fake.configs[4002], "unused0")
+	if err := runtime.Delete(context.Background(), 4002, "pool:subvol-4002-disk-0"); err != nil || len(fake.deletes) != 1 {
+		t.Fatalf("Delete() discarding the named workspace error = %v deletes=%d", err, len(fake.deletes))
+	}
+}
+
+func TestProxmoxCloneWithoutWorkspaceLeavesNoMountPoint(t *testing.T) {
+	var putForm url.Values
+	attached := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/lxc/3900/config":
+			_, _ = w.Write([]byte(`{"data":{"template":1}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api2/json/nodes/pve-node/lxc/3900/clone":
+			_, _ = w.Write([]byte(`{"data":"UPID:node:task"}`))
+		case strings.Contains(r.URL.Path, "/tasks/"):
+			_, _ = w.Write([]byte(`{"data":{"status":"stopped","exitstatus":"OK"}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/lxc/4003/config":
 			if attached {
-				_, _ = w.Write([]byte(`{"data":{"mp0":"pool:subvol-4003-disk-1,mp=/workspace,backup=1"}}`))
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"net0": putForm.Get("net0"), "cmode": "shell", "onboot": 0}})
 			} else {
-				_, _ = w.Write([]byte(`{"data":{"unused0":"pool:subvol-4003-disk-1"}}`))
+				_, _ = w.Write([]byte(`{"data":{"net0":"name=eth0,bridge=vmbr0,ip=dhcp,type=veth"}}`))
 			}
 		case r.Method == http.MethodPut && r.URL.Path == "/api2/json/nodes/pve-node/lxc/4003/config":
-			if err := r.ParseForm(); err != nil {
-				t.Errorf("ParseForm: %v", err)
-			}
-			if r.Form.Get("delete") != "mp0" {
-				t.Errorf("delete config = %v, want delete=mp0", r.Form)
-			}
-			attached = false
+			_ = r.ParseForm()
+			putForm, attached = r.Form, true
 			_, _ = w.Write([]byte(`{"data":null}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/storage/pool/content":
-			if r.URL.Query().Get("content") != "rootdir" {
-				t.Errorf("storage content filter = %q", r.URL.Query().Get("content"))
-			}
-			_, _ = w.Write([]byte(`{"data":[{"volid":"pool:subvol-4003-disk-1"}]}`))
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -422,39 +723,42 @@ func TestDetachWorkspaceVerifiesUnusedVolumeAndKeepsItOnPool(t *testing.T) {
 	defer server.Close()
 	runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "token", Client: server.Client()})
 	if err != nil {
-		t.Fatalf("NewProxmoxRuntime() error = %v", err)
+		t.Fatal(err)
 	}
-	if err := runtime.DetachWorkspace(context.Background(), 4003, volumeID); err != nil {
-		t.Fatalf("DetachWorkspace() error = %v", err)
+	volume, err := runtime.Clone(context.Background(), RuntimeRequest{VMID: 4003, SessionID: "s", EpochID: "e", Generation: "g2", TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32, Hostname: "codex-session-y", WithoutWorkspace: true})
+	if err != nil || volume != "" {
+		t.Fatalf("Clone(WithoutWorkspace) = %q, %v; want no workspace volume", volume, err)
 	}
-	if exists, err := runtime.WorkspaceVolumeExists(context.Background(), volumeID); err != nil || !exists {
-		t.Fatalf("WorkspaceVolumeExists() = %v, %v; want preserved workspace volume", exists, err)
+	if putForm.Has("mp0") || !strings.Contains(putForm.Get("net0"), "link_down=1") {
+		t.Fatalf("configure form = %v; want isolated network and no mp0", putForm)
 	}
 }
 
-func TestDetachWorkspaceRejectsSimilarButDifferentMountPath(t *testing.T) {
-	putCalls := 0
+func TestProxmoxActiveTasksQueriesOnlyRunningTasksForTheGuest(t *testing.T) {
+	var query url.Values
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/api2/json/nodes/pve-node/lxc/4004/config" {
-			_, _ = w.Write([]byte(`{"data":{"mp0":"pool:subvol-4004-disk-1,mp=/workspace-other,backup=1"}}`))
+		if r.URL.Path != "/api2/json/nodes/pve-node/tasks" || r.Method != http.MethodGet {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		query = r.URL.Query()
+		if query.Get("vmid") == "4002" {
+			_, _ = w.Write([]byte(`{"data":[{"upid":"UPID:node:1","type":"move_volume","status":"running"}]}`))
 			return
 		}
-		if r.Method == http.MethodPut && r.URL.Path == "/api2/json/nodes/pve-node/lxc/4004/config" {
-			putCalls++
-		}
-		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-		http.NotFound(w, r)
+		_, _ = w.Write([]byte(`{"data":[]}`))
 	}))
 	defer server.Close()
 	runtime, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: server.URL, Node: "pve-node", Token: "token", Client: server.Client()})
 	if err != nil {
-		t.Fatalf("NewProxmoxRuntime() error = %v", err)
+		t.Fatal(err)
 	}
-	err = runtime.DetachWorkspace(context.Background(), 4004, "pool:subvol-4004-disk-1")
-	if err == nil {
-		t.Fatal("DetachWorkspace() accepted a mount path other than /workspace")
+	if active, err := runtime.ActiveTasks(context.Background(), 4002); err != nil || !active {
+		t.Fatalf("ActiveTasks(4002) = %t, %v; want active", active, err)
 	}
-	if putCalls != 0 {
-		t.Fatalf("workspace detach API calls = %d, want zero for a mismatched mount path", putCalls)
+	if query.Get("source") != "active" {
+		t.Fatalf("task query = %v; want source=active", query)
+	}
+	if active, err := runtime.ActiveTasks(context.Background(), 4003); err != nil || active {
+		t.Fatalf("ActiveTasks(4003) = %t, %v; want idle", active, err)
 	}
 }
