@@ -440,7 +440,7 @@ The original L3-d left a READY binding whose guest is definitively gone with no 
 
 - Guard, re-checked in one transaction: binding READY or STOPPED, `pending_operation=''`, `pending_op_id IS NULL`, `foreign_write=0`, and `id, generation, vmid, revision` equal to the values read before observing.
 - Evidence: `Observe` returns `RuntimeMissing` (nextid-proven global absence, `proxmox.go:640`); the binding has no `pending_task_upid` and no open replacement row; no task for the VMID is active. R2 clears `pending_operation` only on settlement evidence S. An empty pending operation therefore means that every request the Controller sent for this binding has settled, and none can recreate or start the guest later. A 403/404/500 alone is not evidence. The observation is bound to the binding tuple (write discipline).
-- Write: binding → FAILED (new READY→FAILED and STOPPED→FAILED edges, reachable only through this function), plus a `runtime.lost` event. No PVE call; nothing is replayed or re-cloned.
+- Write: binding → FAILED (new READY→FAILED and STOPPED→FAILED edges, reachable only through this function), plus a `runtime.lost` event. No PVE call; nothing is replayed or re-cloned. FAILED keeps the VMID reserved. If the generation's `network_enabled` checkpoint is INTENT or UNKNOWN, the event says so and the VMID stays held after any later Delete attempt (R5-A2, C6).
 - Then E6 sets the epoch FAILED, and the projection gives Session ERROR. `workspace_volume_id` is kept: the `pool` volume may outlive the guest, and only an operator Delete (which discards it, D5) or a manual check may clear it. Binding history is unchanged, because no deletion happened through the Controller. A second pass sees FAILED/FAILED/ERROR and writes nothing.
 
 ### Operation admission (D7, D31; review finding 3)
@@ -459,13 +459,14 @@ Each durable fence runs inside the operation's first write transaction:
 
 | Operation | Admitted when (current epoch E, binding B), plus a free slot | Otherwise |
 | --- | --- | --- |
-| Login start / account read | B READY, `pending_operation=''`; E STARTING or ACTIVE; no login fence on E (R5-A1, C8) | 409 |
+| Login start | B READY, `pending_operation=''`; E STARTING with no intent, no thread and no stray (R5-A2, C8); no login fence on E (R5-A1, C8) | 409 (`login_identity_pinned` for a pinned epoch) |
+| Account read | B READY, `pending_operation=''`; E STARTING or ACTIVE; no login fence on E (R5-A1, C8). A read never changes credentials | 409 |
 | Thread start | B READY; E STARTING; no intent; no login fence; feature gate on (off until G-LIFECYCLE, D23) | 409 |
 | Thread reconcile | E UNKNOWN; B READY; no login fence | 409 |
 | Stop | binding rules as today; E not terminal; E not `thread_start_in_flight` | 409 |
 | Resume | B STOPPED; E not terminal | 409 |
 | Replace (D4) | B READY or STOPPED, and E has no intent and no thread (D32), and no login fence, checked atomically with the REPLACING CAS | 409, no PVE call |
-| Delete (D5) | B STOPPED or FAILED (existing); E not `thread_start_in_flight`; no login fence; the `network_enabled` checkpoint of the binding and generation absent or COMPLETE (R5-A1, C6, C8) | 409 |
+| Delete (D5) | B STOPPED or FAILED (existing); E not `thread_start_in_flight`; no login fence; the `network_enabled` checkpoint of the binding and generation absent or COMPLETE (R5-A1, C6, C8; the database also refuses the DELETED write, R5-A2) | 409 |
 | `Manager.Reconcile` / `ReconcileLost` | slot free | 409 |
 | Lifecycle reconciler epoch/Session writes | always; takes no slot and writes only by the write discipline | — |
 
@@ -884,6 +885,102 @@ Invariants added by R5-A1:
 - **I24 (R5-A1, C6, C8)** A `destroy` issuance is never opened for a guest whose `network_enabled` checkpoint exists and is not COMPLETE, or whose generation carries a login fence.
 - **I25 (R5-A1, C8)** A login fence is written before the first external effect of a login, against the READY binding tuple; it clears only through a matching clearance (definite clean end, a fenced Stop in the same process lifetime, or an operator) and never across a restart automatically.
 
+### Amendment R5-A2 (C6 and C8 after the independent review of R5-A1)
+
+**Status.** PROPOSED amendment, not accepted. The independent review of R5-A1 (`docs/agents/reviews/2026-10-05-wp01a-r5-a1-codex.md`, review commit `193c2f0` of amendment `591b948`) closed C1 and C3 at the design level and kept C6 and C8 open as P1. This amendment answers those two findings only. It keeps C1, C3, the C2 clarification and every R5-A1 literal except the one trigger it replaces (`se_login_fence_set`), and it starts no redesign. It is design text and a probe (`docs/agents/verification/2026-10-05-wp01a-r5-a2-probe.py.txt`); nothing is implemented or run against a runtime. A non-author reviewer must review the exact SHA before WP-01B relies on it. Line references to deployed code are to `f1b90b4`, the cleaned twin of the deployed `589eb23`.
+
+**C6: the hold is on the VMID, not on the `destroy` request.** R5-A1 held a Controller-issued `destroy` while the guest's `network_enabled` checkpoint is INTENT or UNKNOWN. The review showed that the harm in case (c) of R5-A1 C6 item 3 needs only that the VMID is *released* and then *reserved again* while the PUT may still be in flight. A destroy is only one way to reach that. `ReconcileLost` (D34) reaches FAILED without any request, and an operator Delete of that FAILED binding, or a replacement whose source guest vanished, then releases the VMID without sending `destroy`. Facts at `f1b90b4`: the Controller reserves a VMID through the partial unique index `ON CONFLICT(vmid) WHERE vmid IS NOT NULL AND state != 'DELETED'` and the INTENT replacement targets (`internal/store/session_runtime.go:84-88, 128-129`). A FAILED binding therefore keeps its VMID. The VMID is released at exactly two writes: a binding becoming DELETED (history row, `:284`) and a completed replacement that moves the binding to the target generation and VMID (history row for the source, `:588`). A row of the history table records every released (binding, generation, VMID) triple. Contract:
+
+1. **Held VMID.** A VMID `v` is *held* while some `(binding I, generation G)` whose VMID is `v` has a `network_enabled` checkpoint that is INTENT or UNKNOWN. The VMID of `(I, G)` is the binding's `vmid` when `G` is its current generation, the history row's `vmid` for a released generation, the replacement row's `vmid` for its `source_generation`, and its `target_vmid` for its `target_generation`. View `session_vmid_net_holds` in the literal set lists them as `(vmid, runtime_binding_id, generation)`. R5-A1's rule for what releases the checkpoint stands: only COMPLETE, by re-observation of the owned guest (D6). An absent checkpoint means no PUT was ever claimed.
+2. **No release while held.** A binding write that leaves its current `(I, G, v)` (into DELETED, or to another generation or VMID) and a deletion of a binding row are refused while `(I, G)` has an unresolved `network_enabled` checkpoint (`srb_release_net_hold`, `srb_delete_net_hold`). This covers Delete with or without a `destroy` request, the replacement switch, and any writer, schema 17 or not, that reaches the database.
+3. **No reservation of a held VMID.** Inserting a binding with a held `vmid`, changing a binding's `vmid` to a held one, and inserting or setting a replacement `target_vmid` to a held one are refused (`srb_reserve_net_hold_insert`, `srb_reserve_net_hold_update`, `srr_reserve_net_hold_insert`, `srr_reserve_net_hold_update`). A hold never blocks its own `(I, G)`: a replacement may still move the binding onto its target generation while that generation's own checkpoint is unresolved, because the late PUT of that generation targets the guest the binding then owns. The allocator (`AllocateSessionRuntimeBinding`, `ReserveSessionRuntimeBinding`, `reserveReplacementTarget`) MUST add `SELECT vmid FROM session_vmid_net_holds` to its reserved set, so it skips a held VMID instead of hitting the trigger. Item 3 also covers holds that predate schema 17: a binding already DELETED (or replaced) by a pre-17 binary while its checkpoint was INTENT or UNKNOWN is still found through the history and replacement rows, although the VMID was released. WP-01E MUST list every held VMID of the production copy, with the stage status, before any dry-run write.
+4. **`ReconcileLost` stays observation-only and is admitted as R5 specifies.** It may move a READY or STOPPED binding with a missing guest to FAILED with an unresolved checkpoint, because FAILED releases nothing. Its `runtime.lost` event carries `network_release_unresolved = true` in that case. E6 and the Session projection (ERROR) follow as before. Delete of that binding stays refused at admission (R5-A1 Delete row) and in the database (item 2). The guest is gone, so re-observation can never reach COMPLETE. The VMID stays held until the reserved operator action of R5-A1 C6 item 4, which must record its evidence. This costs at most one VMID of 1000 per occurrence and is fail closed.
+5. **Why this closes case (c).** A late PUT addressed to `v` can modify another guest only if a guest other than `g` holds `v` at delivery. The Controller creates guests only at VMIDs it has reserved (the nextid preflight refuses an occupied VMID, `manager.go:229`). By items 2 and 3, `v` is neither released nor reserved again while the PUT may be in flight. The R5-A1 `destroy` hold (`srb_destroy_net_hold`, `srr_destroy_net_hold`) stays as an earlier refusal on the request path.
+6. **Residual, outside the Controller.** A human or another tool creating a guest by hand at a held VMID in the Session range 4000–4999 is not prevented by the Controller. D5 reserves that range for Sessions; the WP-01E inventory and the `runtime.lost` event name the held VMIDs. If PVE enforces the PUT's `digest`, that case is refused as well, but nothing relies on it (R5-A1).
+
+**C8: a login never runs once the epoch's thread identity can be pinned.** R5-A1 admitted login start for an ACTIVE epoch and fenced only concurrent cleanup. The product contract (hard invariant 3, "Product behavior") says an account switch creates a new epoch and never changes an existing thread's identity. A completed device login writes the new account's credentials into the epoch's CODEX_HOME before the Controller can read which account it was, so a check after the login is too late: the bound thread would already run with the changed credentials. Deployed `StartLogin` (`internal/sessionaccount/service.go:152`) checks only the in-memory login map. Contract:
+
+1. **Admission.** Login start is admitted only for an epoch that is STARTING with no thread intent (`thread_start_intent_at IS NULL`), no thread (`provider_thread_id IS NULL`) and no stray (`thread_start_stray_thread_id IS NULL`), plus the R5-A1 binding conditions and no login fence. ACTIVE and UNKNOWN epochs, and a STARTING epoch with an intent, get 409 with reason `login_identity_pinned`. Account read stays a read: it is admitted for STARTING and ACTIVE epochs without a login fence and never changes credentials.
+2. **Database enforcement.** `se_login_fence_set` (R5-A1) is replaced by a version that also requires the epoch to be STARTING with no intent, thread or stray. Every login sets the fence before its first external effect (R5-A1 C8 item 1), so a login cannot start on a pinned epoch even if a writer skips the admission check. A new trigger `se_login_fence_pins` refuses, while a fence is set, any epoch write that records an intent, a thread or a stray, or enters ACTIVE or UNKNOWN. E6 (to FAILED) stays possible: a lost runtime must still end the epoch. Login and E1 both write the epoch row under `BEGIN IMMEDIATE` with the revision CAS, so whichever commits first excludes the other in both orders.
+3. **Identity at the pin (E1).** The thread service MUST read `account/read` in the epoch's CODEX_HOME after the last login ended and before E1, and refuse E1 unless the reported account is authenticated and matches the epoch's `identity_id` through the identity registry's non-secret account fingerprint. A mismatch or an unverifiable result writes no intent and inserts a deduplicated `epoch.identity_mismatch` event. No email, token or fingerprint input is stored in the event. From E1 on, the epoch's identity cannot change through the Controller (items 1 and 2), and a turn never runs on a thread whose epoch failed this check. How `identity_id` maps to a fingerprint is part of T2/T5; until it exists, E1 stays refused, which matches the D23 gate (thread start off until G-LIFECYCLE).
+4. **Restart and replay.** The predicate reads only durable columns (state, intent, thread, stray, fence), so a restart cannot re-admit a login on a pinned epoch, and a replayed login request after a restart is refused the same way. The R5-A1 fence and its restart rule are unchanged.
+5. **What is given up.** An ACTIVE epoch whose guest credentials expire, or that needs another account, cannot log in again. It continues only through a new epoch (handoff WP, reserved) or an operator action. A future "same-identity re-auth" needs its own design that proves the account before any credential reaches the epoch's CODEX_HOME (for example a login into a separate staging home and an atomic swap after the fingerprint check), with its own review. Not in WP-01.
+
+**Literal amendment set.** It runs after the R5 and R5-A1 literal sets. The probe extracts it from this file.
+
+```sql
+-- BEGIN R5-A2 LITERAL AMENDMENT SET
+-- C6: a VMID whose network release may still be in flight is neither released nor reserved again
+CREATE VIEW session_vmid_net_holds AS
+  SELECT b.vmid AS vmid, b.id AS runtime_binding_id, b.generation AS generation FROM session_runtime_bindings b
+    JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = b.id AND c.generation = b.generation
+   WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE' AND b.vmid IS NOT NULL
+  UNION SELECT h.vmid, h.runtime_binding_id, h.generation FROM session_runtime_binding_history h
+    JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = h.runtime_binding_id AND c.generation = h.generation
+   WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE'
+  UNION SELECT r.vmid, r.runtime_binding_id, r.source_generation FROM session_runtime_replacements r
+    JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = r.runtime_binding_id AND c.generation = r.source_generation
+   WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE'
+  UNION SELECT r.target_vmid, r.runtime_binding_id, r.target_generation FROM session_runtime_replacements r
+    JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = r.runtime_binding_id AND c.generation = r.target_generation
+   WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE' AND r.target_vmid IS NOT NULL;
+CREATE TRIGGER srb_release_net_hold BEFORE UPDATE ON session_runtime_bindings
+  WHEN ((NEW.state = 'DELETED' AND OLD.state IS NOT 'DELETED')
+        OR NEW.generation IS NOT OLD.generation OR NEW.vmid IS NOT OLD.vmid)
+   AND EXISTS (SELECT 1 FROM session_bootstrap_checkpoints c
+               WHERE c.runtime_binding_id = OLD.id AND c.generation = OLD.generation
+                 AND c.stage = 'network_enabled' AND c.status <> 'COMPLETE')
+  BEGIN SELECT RAISE(ABORT, 'schema17: the VMID is held while the network release is unresolved'); END;
+CREATE TRIGGER srb_delete_net_hold BEFORE DELETE ON session_runtime_bindings
+  WHEN EXISTS (SELECT 1 FROM session_bootstrap_checkpoints c
+               WHERE c.runtime_binding_id = OLD.id AND c.generation = OLD.generation
+                 AND c.stage = 'network_enabled' AND c.status <> 'COMPLETE')
+  BEGIN SELECT RAISE(ABORT, 'schema17: the VMID is held while the network release is unresolved'); END;
+CREATE TRIGGER srb_reserve_net_hold_insert BEFORE INSERT ON session_runtime_bindings
+  WHEN NEW.vmid IS NOT NULL AND NEW.vmid IN (SELECT vmid FROM session_vmid_net_holds)
+  BEGIN SELECT RAISE(ABORT, 'schema17: a held VMID cannot be reserved'); END;
+CREATE TRIGGER srb_reserve_net_hold_update BEFORE UPDATE ON session_runtime_bindings
+  WHEN NEW.vmid IS NOT NULL AND NEW.vmid IS NOT OLD.vmid
+   AND EXISTS (SELECT 1 FROM session_vmid_net_holds h WHERE h.vmid = NEW.vmid
+                AND NOT (h.runtime_binding_id = NEW.id AND h.generation IS NEW.generation))
+  BEGIN SELECT RAISE(ABORT, 'schema17: a held VMID cannot be reserved'); END;
+CREATE TRIGGER srr_reserve_net_hold_insert BEFORE INSERT ON session_runtime_replacements
+  WHEN NEW.target_vmid IS NOT NULL
+   AND EXISTS (SELECT 1 FROM session_vmid_net_holds h WHERE h.vmid = NEW.target_vmid
+                AND NOT (h.runtime_binding_id = NEW.runtime_binding_id AND h.generation = NEW.target_generation))
+  BEGIN SELECT RAISE(ABORT, 'schema17: a held VMID cannot be reserved'); END;
+CREATE TRIGGER srr_reserve_net_hold_update BEFORE UPDATE ON session_runtime_replacements
+  WHEN NEW.target_vmid IS NOT NULL AND NEW.target_vmid IS NOT OLD.target_vmid
+   AND EXISTS (SELECT 1 FROM session_vmid_net_holds h WHERE h.vmid = NEW.target_vmid
+                AND NOT (h.runtime_binding_id = NEW.runtime_binding_id AND h.generation = NEW.target_generation))
+  BEGIN SELECT RAISE(ABORT, 'schema17: a held VMID cannot be reserved'); END;
+-- C8: a login runs only on a STARTING epoch with no intent, thread or stray
+DROP TRIGGER se_login_fence_set;
+CREATE TRIGGER se_login_fence_set BEFORE UPDATE ON session_epochs
+  WHEN OLD.login_fence_generation IS NULL AND NEW.login_fence_generation IS NOT NULL
+   AND NOT (NEW.state = 'STARTING' AND NEW.thread_start_intent_at IS NULL
+        AND NEW.provider_thread_id IS NULL AND NEW.thread_start_stray_thread_id IS NULL
+        AND EXISTS (SELECT 1 FROM session_runtime_bindings b
+                    WHERE b.epoch_id = NEW.id AND b.generation = NEW.login_fence_generation
+                      AND b.vmid = NEW.login_fence_vmid AND b.revision = NEW.login_fence_binding_revision
+                      AND b.state = 'READY' AND b.pending_operation = '' AND b.pending_op_id IS NULL
+                      AND b.foreign_write = 0))
+  BEGIN SELECT RAISE(ABORT, 'schema17: a login fence is set only against the READY binding tuple of an unpinned STARTING epoch'); END;
+CREATE TRIGGER se_login_fence_pins BEFORE UPDATE ON session_epochs
+  WHEN NEW.login_fence_generation IS NOT NULL
+   AND ((NEW.thread_start_intent_at IS NOT NULL AND OLD.thread_start_intent_at IS NULL)
+        OR (NEW.provider_thread_id IS NOT NULL AND OLD.provider_thread_id IS NULL)
+        OR (NEW.thread_start_stray_thread_id IS NOT NULL AND OLD.thread_start_stray_thread_id IS NULL)
+        OR (NEW.state IN ('ACTIVE', 'UNKNOWN') AND NEW.state IS NOT OLD.state))
+  BEGIN SELECT RAISE(ABORT, 'schema17: no thread intent, thread or activation while a login fence is set'); END;
+-- END R5-A2 LITERAL AMENDMENT SET
+```
+
+Invariants added by R5-A2:
+
+- **I26 (R5-A2, C6)** While a `(binding, generation)` has an INTENT or UNKNOWN `network_enabled` checkpoint, its VMID is neither released (binding to DELETED, to another generation or VMID, or row deletion) nor reserved again (binding insert, VMID change, replacement target), by any writer that reaches the database.
+- **I27 (R5-A2, C8)** A login fence is set only on a STARTING epoch with no thread intent, thread or stray; while it is set, no intent, thread or stray is recorded and the epoch does not enter ACTIVE or UNKNOWN; E1 requires a verified match of the guest account with the epoch identity.
+
 ### Rollback and mixed-writer safety (R3-3)
 
 Additive columns do not make rollback safe. A schema-16 binary ignores the issuance record and UPID. It could clear `pending_operation`, admit a new request B and resolve B with its own time- or status-based recovery; a schema-17 binary could later settle B with A's UPID. Three rules close this.
@@ -1018,6 +1115,12 @@ Rule 2 cannot protect a schema-17 row against a binary older than migration 17 t
 | R5-A1-k | C8 restart | fence set; the Controller restarts (new process, instance lock held) | login, account read, thread start, thread reconcile; Stop; Resume | the first four 409; Stop and Resume admitted; the fence is still set after Stop and Resume; nothing clears it automatically |
 | R5-A1-l | C8 fenced Stop | login ended with `Close` nil, fence set in this process lifetime; separately `Close` error; separately a Stop that settled before the login | Stop, then the clearance | the first clears (`stopped_revision` greater than the fence's binding revision, tuple equal, sender confirmed dead before the Stop's first write); the other two do not (probe A1-C8.17–.22) |
 | R5-A1-m | C8 destroy hold | fence set | Replace; Delete | refused at admission and the `destroy` issuance cannot open (probe A1-C8.26–.31); Stop admitted |
+| R5-A2-a | C6 lost runtime with the PUT in flight (review counterexample) | binding READY, `network_enabled` INTENT, fake PVE buffers the PUT; an external actor removes the guest; nextid proves the VMID free | reconciler pass; operator Delete; allocate and Replace for another Session; then the fake delivers the PUT | `ReconcileLost` → B FAILED with `network_release_unresolved`, E FAILED, S ERROR; Delete 409 and the DELETED write aborts; the allocator skips the VMID and the reservation triggers refuse it; no Controller guest holds the VMID at delivery (probe A2-C6.1–.6) |
+| R5-A2-b | C6 hold predating schema 17 | a pre-17 DELETED binding (history row) and a replaced source generation, each with an INTENT or UNKNOWN `network_enabled` checkpoint | allocate; WP-01E inventory | both VMIDs are skipped and listed as held (probe A2-C6.7–.9) |
+| R5-A2-c | C6 replacement switch | source generation unresolved; separately only the target generation unresolved | complete the replacement | the first aborts and keeps the source VMID; the second completes (a hold never blocks its own binding and generation) (probe A2-C6.10–.12) |
+| R5-A2-d | C8 pinned epoch | E ACTIVE with a thread; separately E STARTING with intent; separately E UNKNOWN; separately a stray recorded | `StartLogin`; restart, then `StartLogin` | 409 `login_identity_pinned`; no App Server child opened (`opens` stays 0); the fence write aborts in the database (probe A2-C8.2–.5) |
+| R5-A2-e | C8 race of login and E1 | E STARTING, no intent | login and thread start in both commit orders | exactly one commits; login first → the intent write aborts; E1 first → the fence write aborts (probe A2-C8.6–.9) |
+| R5-A2-f | C8 identity at E1 | guest logged in to another account than the epoch identity; separately `account/read` fails | thread start | no intent, no `thread/start`, one `epoch.identity_mismatch` event without account data |
 | L6-k | crash between state write and event | fault injection after the state UPDATE, before COMMIT | restart, pass | neither row nor event persisted; pass writes both exactly once |
 
 Every test runs on Windows and Linux with the fake clock, without real Proxmox or a real App Server.
