@@ -183,7 +183,9 @@ or docs. Never print, log, persist or paste credential values, one-time device c
 account emails; refer to them by variable name.
 
 - Run `bash scripts/check-public-hygiene.sh` before every commit and fix what it
-  reports.
+  reports; after staging, `bash scripts/check-public-hygiene.sh --cached` checks
+  exactly the snapshot you are about to commit. Its output names `file:line` only;
+  open the file yourself and never paste the matched value anywhere.
 - Commit metadata is public once pushed. Before any push, `bash
   scripts/check-commit-identity.sh <base>..<tip>` must pass: only GitHub noreply
   addresses (or a bot's noreply) as author and committer. The repository's configured
