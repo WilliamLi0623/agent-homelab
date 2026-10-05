@@ -108,6 +108,8 @@ referenced in stage 75 but never defined) are SUPERSEDED. V2 is frozen
 | D6 | Infra-touching slices are implemented only in a local worktree with PVE access, never blind from the cloud. | In force |
 | D7 | **Proposed, needs owner:** the local line is re-imported by replaying unpublished commits through the sanitization mapping onto branches off `origin/main`; old-history branches are never pushed; old worktrees retire after replay. | Awaiting owner |
 | D8 | One writer per write surface. WP-01B has exactly one holder (stopped, lease retained); nobody else writes `internal/store`. | In force |
+| D9 | **Owner-authorized 2026-10-05:** Astra may land the R5 specification on the local working line by cherry-picking `15e6f9d` and `69f5982` onto a new local branch off `58c9b93`, then rerunning the R5 probes. Verified present: `f622f6e` (acceptance) and `15e6f9d` exist; the working line `58c9b93` is not on any branch that contains `f622f6e`. Local line only, no push (B9); nothing else is authorized by this entry. | Authorized, not yet executed |
+| D10 | **Owner-authorized 2026-10-05:** if the original WP-01B executor is confirmed unreachable, its lease on the 15 dirty `internal/store` files may be handed to one new executor. Conditions: the A1 amendment is accepted first, liveness is re-checked at handoff (old ACKs are not evidence), the 15 files and base `b505cba` are preserved as is, and exactly one writer holds the lease (D8). | Authorized, conditional |
 
 ## 5. Multi-agent plan (2026-10-05)
 
@@ -141,7 +143,7 @@ agent's row.
 | --- | --- | --- | --- |
 | Claude (orchestrator, published line) | ACTIVE | this commit | Audit and plan above. |
 | Claude (A1 amendment) | ACTIVE, per local board | `3cb0343` | Not re-verified; no new signed handoff seen. |
-| Codex WP-01B holder | BLOCKED (stopped checkpoint, lease retained) | `b505cba` plus dirty files | Do not start a second writer. |
+| Codex WP-01B holder | BLOCKED (stopped checkpoint, lease retained) | `b505cba` plus dirty files | Do not start a second writer; handoff allowed only under D10. |
 | Antigravity | ACTIVE, per local board | `8fae398` | Not re-verified. |
 | Second Codex, Muse Spark | READY | - | Reachability unverified (B11). |
 
