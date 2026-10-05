@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +24,8 @@ import (
 )
 
 const (
-	consoleProbeDeadline = 30 * time.Second
+	// Covers waiting for a just-started guest shell plus the fixed command.
+	consoleProbeDeadline = 2 * time.Minute
 	consoleOutputLimit   = 64 * 1024
 	consoleFrameLimit    = 64 * 1024
 	consoleProbeColumns  = 120
@@ -209,6 +211,9 @@ func (r *ProxmoxRuntime) ProbeConsole(ctx context.Context, binding store.Session
 		}
 		return empty, ErrConsoleDisconnected
 	}
+	if err := awaitConsoleShell(probeCtx, conn); err != nil {
+		return empty, err
+	}
 	inputFrame, err := encodeTermproxyInput(command)
 	if err != nil || websocket.Message.Send(conn, inputFrame) != nil {
 		if probeCtx.Err() != nil {
@@ -309,7 +314,7 @@ func makeConsoleProbeCommand() ([4]string, string, error) {
 	markers = [4]string{base + "_BEGIN__", base + "_OS__", base + "_HOST__", base + "_END__"}
 	script := "printf '%s\\n' '" + markers[0] + "'; id -u; printf '%s\\n' '" + markers[1] + "'; uname -s; printf '%s\\n' '" + markers[2] + "'; hostname; printf '%s\\n' '" + markers[3] + "'"
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	return markers, "printf %s '" + encoded + "' | base64 -d | sh\n", nil
+	return markers, consoleScriptCommandEncoded(encoded, "sh"), nil
 }
 
 type consoleProbeOutputParser struct {
@@ -325,9 +330,8 @@ func (parser *consoleProbeOutputParser) consume(chunk []byte) (ConsoleProbeResul
 			parser.line = append(parser.line, value)
 			continue
 		}
-		line := parser.line
+		line := normalizeConsoleLine(parser.line)
 		parser.line = nil
-		line = bytes.TrimRight(line, "\r")
 		if !utf8.Valid(line) {
 			return ConsoleProbeResult{}, false, errors.New("terminal output line is not UTF-8")
 		}
@@ -404,4 +408,142 @@ func classifyConsoleSocketError(ctx context.Context, err error) error {
 		return ErrConsoleOutputLimit
 	}
 	return ErrConsoleDisconnected
+}
+
+// consoleScriptTerminator ends the here-document carrying a console script.
+// It cannot occur in base64 output.
+const consoleScriptTerminator = "__CODEX_P28_SCRIPT_END__"
+
+// consoleScriptLineLength keeps every terminal input line far below the
+// 4095-byte canonical-mode limit. A longer line is truncated by the tty and
+// leaves the persistent (dtach) console shell stuck in a continuation prompt,
+// which was observed live on LXC4003 with a single-line base64 script.
+const consoleScriptLineLength = 76
+
+// consoleScriptCommandEncoded types a fixed base64-encoded script into the
+// console shell as a here-document of short lines, after disabling echo so
+// the script body does not count against the bounded console output, and
+// re-enables echo afterwards.
+func consoleScriptCommandEncoded(encoded, interpreter string) string {
+	var command strings.Builder
+	command.WriteString("stty -echo 2>/dev/null\n")
+	command.WriteString("base64 -d <<'" + consoleScriptTerminator + "' | " + interpreter + "\n")
+	for len(encoded) > 0 {
+		size := consoleScriptLineLength
+		if len(encoded) < size {
+			size = len(encoded)
+		}
+		command.WriteString(encoded[:size])
+		command.WriteString("\n")
+		encoded = encoded[size:]
+	}
+	command.WriteString(consoleScriptTerminator + "\n")
+	// The console PTY is persistent (dtach); restore echo so a later
+	// interactive user does not inherit invisible input.
+	command.WriteString("stty echo 2>/dev/null\n")
+	return command.String()
+}
+
+// normalizeConsoleLine returns the visible text of one terminal output line.
+// Output reaches us through stacked PTYs (PVE termproxy -> dtach -> guest
+// lxc-attach), observed live to end every line in "\r\r\n" and to prefix the
+// first output line with bash's bracketed-paste reset "\x1b[?2004l\r". CSI
+// control sequences are removed, trailing carriage returns trimmed, and only
+// the text after the last remaining carriage return is kept, matching what a
+// terminal displays.
+func normalizeConsoleLine(line []byte) []byte {
+	cleaned := make([]byte, 0, len(line))
+	for index := 0; index < len(line); index++ {
+		if line[index] == 0x1b && index+1 < len(line) && line[index+1] == '[' {
+			end := index + 2
+			for end < len(line) && (line[end] < 0x40 || line[end] > 0x7e) {
+				end++
+			}
+			index = end
+			continue
+		}
+		cleaned = append(cleaned, line[index])
+	}
+	cleaned = bytes.TrimRight(cleaned, "\r")
+	if last := bytes.LastIndexByte(cleaned, '\r'); last >= 0 {
+		cleaned = cleaned[last+1:]
+	}
+	return cleaned
+}
+
+// consoleShellReadyInterval is how often the harmless readiness probe is
+// re-typed while the guest console shell is not yet consuming input.
+var consoleShellReadyInterval = 3 * time.Second
+
+// consoleShellReadyIntervalForTest shortens the probe interval in tests.
+func consoleShellReadyIntervalForTest(interval time.Duration) { consoleShellReadyInterval = interval }
+
+// consoleShellReadyOutputLimit bounds the echo and prompt noise read while
+// waiting for the shell.
+const consoleShellReadyOutputLimit = 256 * 1024
+
+// awaitConsoleShell proves the guest console shell executes input before any
+// fixed command is sent. Observed live: right after a Session LXC starts, the
+// console only echoes typed input (no shell consumes it yet) and the input is
+// lost. A harmless printf is re-typed until its joined marker appears as a
+// whole output line; the marker is split in the typed text, so the terminal
+// echo of the probe can never match. Only one reader runs at a time: the
+// goroutine stops reading as soon as the marker is seen.
+func awaitConsoleShell(ctx context.Context, conn *websocket.Conn) error {
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		return ErrConsoleHandshake
+	}
+	marker := "__CODEX_SHELL_READY_" + hex.EncodeToString(nonce) + "__"
+	half := len(marker) / 2
+	frame, err := encodeTermproxyInput("printf '%s%s\\n' '" + marker[:half] + "' '" + marker[half:] + "'\n")
+	if err != nil {
+		return ErrConsoleHandshake
+	}
+	found := make(chan struct{})
+	failed := make(chan error, 1)
+	go func() {
+		var line []byte
+		received := 0
+		for {
+			var message []byte
+			if err := websocket.Message.Receive(conn, &message); err != nil {
+				failed <- classifyConsoleSocketError(ctx, err)
+				return
+			}
+			received += len(message)
+			if received > consoleShellReadyOutputLimit {
+				failed <- ErrConsoleOutputLimit
+				return
+			}
+			for _, value := range message {
+				if value != '\n' {
+					line = append(line, value)
+					continue
+				}
+				if string(normalizeConsoleLine(line)) == marker {
+					close(found)
+					return
+				}
+				line = line[:0]
+			}
+		}
+	}()
+	ticker := time.NewTicker(consoleShellReadyInterval)
+	defer ticker.Stop()
+	for {
+		if err := websocket.Message.Send(conn, frame); err != nil {
+			return classifyConsoleSocketError(ctx, err)
+		}
+		select {
+		case <-found:
+			return nil
+		case err := <-failed:
+			return err
+		case <-ctx.Done():
+			_ = conn.Close()
+			return fmt.Errorf("%w: waiting for the console shell: %v", ErrConsoleCanceled, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }

@@ -107,22 +107,40 @@ func TestBootstrapGuestIdentityCommandInstallsSafelyInLinuxFixture(t *testing.T)
 	writeGuestIdentityShim(t, shimDir, "hostname", "printf '%s\\n' '"+sessionHostname(binding.SessionID, binding.EpochID, binding.Generation)+"'\n")
 	writeGuestIdentityShim(t, shimDir, "findmnt", "printf '/\\n'\n")
 	writeGuestIdentityShim(t, shimDir, "stat", "if [ \"$1\" = -c ] && [ \"$2\" = %u ]; then printf '0\\n'; elif [ \"$1\" = -c ] && [ \"$2\" = '%u %h' ]; then links=$(/usr/bin/stat -c %h -- \"$4\") || exit 1; printf '0 %s\\n' \"$links\"; else exec /usr/bin/stat \"$@\"; fi\n")
-	writeGuestIdentityShim(t, shimDir, "ssh-keygen", "#!/bin/sh\nif [ \"$1\" = -y ]; then printf '%s\\n' '"+key+"'; exit 0; fi\n[ \"$1\" = -q ] || exit 71\nshift 5\n[ \"$1\" = -f ] || exit 72\nkey=$2\n[ ! -e \"$key\" ] && [ ! -e \"$key.pub\" ] || exit 73\nprintf 'fixture-private\\n' > \"$key\"\nprintf '%s\\n' '"+key+"' > \"$key.pub\"\n")
+	hostKey := publicMaterialFixture(t)
+	writeGuestIdentityShim(t, shimDir, "ssh-keygen", "#!/bin/sh\nif [ \"$1\" = -y ]; then printf '%s\\n' '"+hostKey+"'; exit 0; fi\n[ \"$1\" = -q ] || exit 71\nshift 5\n[ \"$1\" = -f ] || exit 72\nkey=$2\n[ ! -e \"$key\" ] && [ ! -e \"$key.pub\" ] || exit 73\nprintf 'fixture-private\\n' > \"$key\"\nprintf '%s\\n' '"+hostKey+"' > \"$key.pub\"\n")
 	writeGuestIdentityShim(t, shimDir, "sshd", "case \"$*\" in *-t*) exit 0;; *-T*) printf 'passwordauthentication no\\nkbdinteractiveauthentication no\\npubkeyauthentication yes\\nhostkey "+paths[bootstrapGuestIdentityHostKeyPath]+"\\n';; *) exit 74;; esac\n")
 	writeGuestIdentityShim(t, shimDir, "systemctl", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GUEST_FIXTURE_SYSTEMCTL_LOG\"\n")
 	log := filepath.Join(root, "systemctl.log")
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = []string{"PATH=" + shimDir + ":/usr/bin:/bin", "LANG=C", "GUEST_FIXTURE_SYSTEMCTL_LOG=" + log}
-	if output, err := cmd.CombinedOutput(); err != nil {
+	output, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("fixture installer failed: %v; output=%q", err, output)
 	} else if !strings.Contains(string(output), markers[5]) {
 		t.Fatalf("successful fixture install omitted completion marker %q", markers[5])
+	}
+	// The production parser must accept the real script output, here with
+	// the stacked-PTY "\r\r\n" line endings observed live.
+	parser := bootstrapGuestIdentityConsoleOutputParser{markers: markers, expectedHost: sessionHostname(binding.SessionID, binding.EpochID, binding.Generation), clientPublicKey: key}
+	observed, complete, parseErr := parser.consume([]byte(strings.ReplaceAll(string(output), "\n", "\r\r\n")))
+	if parseErr != nil || !complete || observed.UID != 0 || observed.OS != "Linux" || observed.PublicKey == "" {
+		t.Fatalf("parser on real installer output = %+v complete=%t err=%v; output=%q", observed, complete, parseErr, output)
 	}
 	if got, err := os.ReadFile(paths[bootstrapGuestIdentityAuthorizedKeysPath]); err != nil || string(got) != "existing-key-line\n"+key+"\n" {
 		t.Fatalf("authorized_keys = %q, err=%v", got, err)
 	}
 	if got, err := os.ReadFile(paths[bootstrapGuestIdentityDropinPath]); err != nil || !strings.Contains(string(got), "PasswordAuthentication no") || !strings.Contains(string(got), "KbdInteractiveAuthentication no") {
 		t.Fatalf("sshd drop-in = %q, err=%v", got, err)
+	}
+	// Observed live: `codex app-server` refuses a CODEX_HOME that does not
+	// exist, so the binding's isolated home is created here, private.
+	home := filepath.Join(paths["/root"], strings.TrimPrefix(bootstrapCodexHome(binding), "/root/"))
+	if info, err := os.Lstat(home); err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Fatalf("isolated CODEX_HOME = %v, err=%v; want a 0700 directory", info, err)
+	}
+	if info, err := os.Lstat(filepath.Dir(home)); err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Fatalf("CODEX_HOME parent = %v, err=%v; want a 0700 directory", info, err)
 	}
 	markerBytes, err := os.ReadFile(paths[bootstrapGuestIdentityMarkerPath])
 	if err != nil {
@@ -134,8 +152,11 @@ func TestBootstrapGuestIdentityCommandInstallsSafelyInLinuxFixture(t *testing.T)
 	if info, err := os.Stat(paths[bootstrapGuestIdentityMarkerPath]); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("binding marker mode = %v, err=%v; want 0600", info, err)
 	}
-	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("GuestIdentity called a service action; log stat err=%v", err)
+	// A running sshd listener keeps the host keys it loaded at start; observed
+	// live, it kept presenting the template key so pinned SSH failed. The only
+	// service action is a try-restart of the already-running ssh.service.
+	if got, err := os.ReadFile(log); err != nil || string(got) != "try-restart ssh.service\n" {
+		t.Fatalf("GuestIdentity service actions = %q, err=%v; want exactly one sshd try-restart", got, err)
 	}
 	for _, marker := range markers {
 		if !validGuestIdentityMarker(marker) {
@@ -151,7 +172,8 @@ func TestBootstrapGuestIdentityCommandRefusesExistingArtifactsAndDoesNotComplete
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("safe command execution fixture requires sh")
 	}
-	for _, artifact := range []string{bootstrapGuestIdentityHostKeyPath, bootstrapGuestIdentityHostPublicKeyPath, bootstrapGuestIdentityDropinPath, bootstrapGuestIdentityMarkerPath} {
+	fixtureHome := bootstrapCodexHome(store.SessionRuntimeBinding{ID: "binding-fixture", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-a", VMID: 4002})
+	for _, artifact := range []string{bootstrapGuestIdentityHostKeyPath, bootstrapGuestIdentityHostPublicKeyPath, bootstrapGuestIdentityDropinPath, bootstrapGuestIdentityMarkerPath, fixtureHome} {
 		t.Run(filepath.Base(artifact), func(t *testing.T) {
 			binding := store.SessionRuntimeBinding{ID: "binding-fixture", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-a", VMID: 4002}
 			markers, command, err := makeBootstrapGuestIdentityCommand(binding, publicMaterialFixture(t))
@@ -167,7 +189,10 @@ func TestBootstrapGuestIdentityCommandRefusesExistingArtifactsAndDoesNotComplete
 				t.Fatal(err)
 			}
 			writeGuestIdentityShimsMinimal(t, shimDir, binding)
-			artifactPath := paths[artifact]
+			artifactPath, mapped := paths[artifact]
+			if !mapped {
+				artifactPath = filepath.Join(paths["/root"], strings.TrimPrefix(artifact, "/root/"))
+			}
 			if err := os.MkdirAll(filepath.Dir(artifactPath), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -304,19 +329,11 @@ func TestBootstrapGuestIdentityCommandFailsClosedWhenAuthorizedKeysCannotBeRead(
 
 func decodeGuestIdentityScript(t *testing.T, command string) string {
 	t.Helper()
-	suffix := "' | base64 -d | sh\n"
-	if strings.HasSuffix(command, "' | base64 -d | bash\n") {
-		suffix = "' | base64 -d | bash\n"
-	}
-	if !strings.HasPrefix(command, "printf %s '") || !strings.HasSuffix(command, suffix) {
-		t.Fatalf("unexpected fixed command envelope: %q", command)
-	}
-	encoded := strings.TrimSuffix(strings.TrimPrefix(command, "printf %s '"), suffix)
-	decoded, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	script, _, err := decodeConsoleScriptCommandForTest(command)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("unexpected fixed command envelope: %v", err)
 	}
-	return string(decoded)
+	return script
 }
 
 func makeGuestIdentityFixturePaths(t *testing.T, root string) map[string]string {

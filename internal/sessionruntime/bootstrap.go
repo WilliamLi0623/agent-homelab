@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -98,6 +100,7 @@ func (c *BootstrapCoordinator) Ensure(ctx context.Context, expected store.Sessio
 		if newlyClaimed {
 			evidence, applyErr := c.driver.Apply(ctx, current, stage)
 			if applyErr != nil {
+				logBootstrapDriverError(current, stage, "apply", applyErr)
 				return c.stageFailure(ctx, expected, stage, "driver")
 			}
 			if !validBootstrapEvidence(evidence) {
@@ -111,6 +114,7 @@ func (c *BootstrapCoordinator) Ensure(ctx context.Context, expected store.Sessio
 
 		evidence, verified, observeErr := c.driver.Observe(ctx, current, stage)
 		if observeErr != nil {
+			logBootstrapDriverError(current, stage, "observe", observeErr)
 			return c.stageFailure(ctx, expected, stage, "driver")
 		}
 		if !verified {
@@ -137,6 +141,10 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 
 	stages := bootstrapStages()
 	checkpoints := make([]store.SessionBootstrapCheckpoint, len(stages))
+	// Checkpoints are claimed strictly in order, so an interrupted bootstrap
+	// leaves a contiguous prefix. Resolve that prefix; stages after it were
+	// never claimed and are reported as incomplete, never applied here.
+	claimed := len(stages)
 	for i, stage := range stages {
 		current, err := c.currentBinding(ctx, expected)
 		if err != nil {
@@ -144,7 +152,17 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 		}
 		checkpoint, err := c.store.GetSessionBootstrapStage(ctx, current.ID, current.Generation, stage)
 		if err != nil {
+			if claimed == len(stages) && i > 0 {
+				claimed = i
+				continue
+			}
+			if claimed < len(stages) {
+				continue
+			}
 			return bootstrapStageError(stage, "checkpoint_missing")
+		}
+		if claimed < len(stages) {
+			return bootstrapStageError(stage, "checkpoint_out_of_order")
 		}
 		if checkpoint.Status != store.SessionBootstrapComplete && checkpoint.Status != store.SessionBootstrapIntent && checkpoint.Status != store.SessionBootstrapUnknown {
 			return bootstrapStageError(stage, "checkpoint")
@@ -155,7 +173,7 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 		checkpoints[i] = checkpoint
 	}
 
-	for i, stage := range stages {
+	for i, stage := range stages[:claimed] {
 		checkpoint := checkpoints[i]
 		if checkpoint.Status == store.SessionBootstrapComplete {
 			continue
@@ -176,6 +194,7 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 		}
 		evidence, verified, observeErr := c.driver.Observe(ctx, current, stage)
 		if observeErr != nil {
+			logBootstrapDriverError(current, stage, "observe", observeErr)
 			return c.stageFailure(ctx, expected, stage, "driver")
 		}
 		if !verified {
@@ -188,14 +207,20 @@ func (c *BootstrapCoordinator) Reconcile(ctx context.Context, expected store.Ses
 			return c.stageFailure(ctx, expected, stage, "checkpoint")
 		}
 	}
+	if claimed < len(stages) {
+		return fmt.Errorf("stage %s and later were never claimed: %w", stages[claimed], errors.Join(ErrBootstrapIncomplete, ErrOutcomeUnknown))
+	}
 	return nil
 }
 
-// VerifyReady proves that every completed bootstrap checkpoint still matches a
-// fresh read-only observation for the exact runtime generation. It never
-// applies a stage or changes checkpoint state. This is technical guest/App
-// Server transport readiness only; account identity and authenticated model
-// turns remain separate acceptance gates.
+// VerifyReady requires every bootstrap checkpoint to be COMPLETE for the exact
+// runtime generation, and proves that each one whose observation is still valid
+// after network release matches a fresh read-only observation. Stages whose
+// observation itself requires the pre-release fence are proven historically by
+// their COMPLETE checkpoint (see bootstrapStageObservedOnlyWhileFenced). It
+// never applies a stage or changes checkpoint state. This is technical
+// guest/App Server transport readiness only; account identity and
+// authenticated model turns remain separate acceptance gates.
 func (c *BootstrapCoordinator) VerifyReady(ctx context.Context, expected store.SessionRuntimeBinding) error {
 	if c == nil || c.store == nil || c.driver == nil || ctx == nil || !validBootstrapBinding(expected) {
 		return ErrBootstrapConfiguration
@@ -224,6 +249,9 @@ func (c *BootstrapCoordinator) VerifyReady(ctx context.Context, expected store.S
 		return ErrBootstrapBinding
 	}
 	for i, stage := range bootstrapStages() {
+		if bootstrapStageObservedOnlyWhileFenced(stage) {
+			continue
+		}
 		current, err = c.currentBinding(ctx, expected)
 		if err != nil {
 			return err
@@ -234,6 +262,20 @@ func (c *BootstrapCoordinator) VerifyReady(ctx context.Context, expected store.S
 		}
 	}
 	return nil
+}
+
+// bootstrapStageObservedOnlyWhileFenced reports the stages whose observation
+// verifies the link_down isolation proof that network_enabled deliberately
+// releases (isolation itself and the guest-console stages bound to it), so they
+// can never be re-observed on a released guest. The image backup is a
+// Controller-local durable readback and is deliberately not listed: it stays
+// observable, and a missing or changed backup must prevent readiness.
+func bootstrapStageObservedOnlyWhileFenced(stage store.SessionBootstrapStage) bool {
+	switch stage {
+	case store.SessionBootstrapIsolation, store.SessionBootstrapGuestIdentity, store.SessionBootstrapHostPin, store.SessionBootstrapImageSanitized:
+		return true
+	}
+	return false
 }
 
 func (c *BootstrapCoordinator) currentBinding(ctx context.Context, expected store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
@@ -255,6 +297,58 @@ func (c *BootstrapCoordinator) preserveUnknown(ctx context.Context, binding stor
 		return nil
 	}
 	return ErrBootstrapCheckpointPersistence
+}
+
+// ErrBootstrapIncomplete means every claimed stage is resolved but later
+// stages were never claimed: the bootstrap was interrupted, not ambiguous.
+var ErrBootstrapIncomplete = errors.New("Session bootstrap is incomplete")
+
+// bootstrapErrorClasses are the typed causes a stage failure may carry. Only
+// their names are logged: driver error text can contain upstream values and
+// must never reach logs.
+var bootstrapErrorClasses = []struct {
+	name string
+	err  error
+}{
+	{"console_ownership", ErrConsoleOwnership}, {"console_not_running", ErrConsoleNotRunning},
+	{"console_mode", ErrConsoleMode}, {"console_handshake", ErrConsoleHandshake},
+	{"console_malformed_output", ErrConsoleMalformedOutput}, {"console_identity_mismatch", ErrConsoleIdentityMismatch},
+	{"console_output_limit", ErrConsoleOutputLimit}, {"console_canceled", ErrConsoleCanceled},
+	{"console_disconnected", ErrConsoleDisconnected}, {"host_key_isolation", ErrBootstrapHostKeyIsolation},
+	{"guest_address", ErrBootstrapGuestAddress}, {"guest_identity_command", errBootstrapGuestIdentityCommand},
+	{"ssh_material_invalid", ErrSSHMaterialInvalid}, {"ssh_material_exists", ErrSSHMaterialExists},
+	{"ssh_material_unknown", ErrSSHMaterialUnknown}, {"guest_locked", ErrGuestLocked},
+	{"backup", errBootstrapBackup}, {"archive_invalid", errBootstrapArchiveInvalid},
+	{"archive_stream", errBootstrapArchiveStream}, {"image_sanitize_command", errBootstrapImageSanitizeCommand},
+	{"artifact", errBootstrapArtifact}, {"codex_install", errBootstrapCodexInstall},
+	{"helper_artifact", errBootstrapHelperArtifact}, {"host_pin", errBootstrapHostPin},
+	{"guest_identity_stage", errBootstrapGuestIdentityStage}, {"image_stage", errBootstrapImageStage},
+	{"network_stage", errBootstrapNetworkStage}, {"helper_stage", errBootstrapHelperStage},
+	{"artifact_stage", errBootstrapArtifactStage}, {"transport_stage", errBootstrapTransportStage},
+	{"bootstrap_binding", ErrBootstrapBinding}, {"outcome_unknown", ErrOutcomeUnknown},
+	{"context_canceled", context.Canceled}, {"deadline_exceeded", context.DeadlineExceeded},
+}
+
+func bootstrapErrorClass(err error) string {
+	var classes []string
+	for _, class := range bootstrapErrorClasses {
+		if errors.Is(err, class.err) {
+			classes = append(classes, class.name)
+		}
+	}
+	var statusErr *proxmoxHTTPError
+	if errors.As(err, &statusErr) {
+		classes = append(classes, fmt.Sprintf("proxmox_http_%d", statusErr.StatusCode))
+	}
+	if len(classes) == 0 {
+		return "unclassified"
+	}
+	return strings.Join(classes, ",")
+}
+
+// logBootstrapDriverError records only the typed class of a stage failure.
+func logBootstrapDriverError(binding store.SessionRuntimeBinding, stage store.SessionBootstrapStage, step string, err error) {
+	log.Printf("Session bootstrap %s %s binding=%q generation=%q vmid=%d failed: %s", stage, step, binding.ID, binding.Generation, binding.VMID, bootstrapErrorClass(err))
 }
 
 func (c *BootstrapCoordinator) stageFailure(ctx context.Context, binding store.SessionRuntimeBinding, stage store.SessionBootstrapStage, class string) error {
