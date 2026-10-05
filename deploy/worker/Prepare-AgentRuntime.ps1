@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
   [switch]$Apply,
-  [string]$ProxmoxHost = "192.0.2.10",
+  # Deployment configuration, never source: pass -ProxmoxHost or set PROXMOX_HOST.
+  [string]$ProxmoxHost = $env:PROXMOX_HOST,
   [int]$TemplateVMID = 3900,
   [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path,
   [string]$GoExe = "go"
@@ -13,12 +14,13 @@ $artifact = Join-Path ([IO.Path]::GetTempPath()) "codex-agentd-linux-amd64"
 $remoteArtifact = "/tmp/codex-agentd-v3"
 
 Write-Host "Worker runtime plan"
-Write-Host "  template: $TemplateVMID@$ProxmoxHost"
+Write-Host "  template: $TemplateVMID@$(if ($ProxmoxHost) { $ProxmoxHost } else { '<PROXMOX_HOST unset>' })"
 Write-Host "  artifact: $artifact"
 Write-Host "  action:   $(if ($Apply) { 'build and push agentd' } else { 'dry-run only' })"
 Write-Host "  gate:     Codex CLI/runtime must be installed separately before E2E"
 
 if (-not $Apply) { exit 0 }
+if (-not $ProxmoxHost) { throw "Set -ProxmoxHost or the PROXMOX_HOST environment variable before -Apply." }
 
 Push-Location $RepoRoot
 try {
