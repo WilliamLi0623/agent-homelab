@@ -1,76 +1,98 @@
-# Agent dispatch prompts (2026-10-05)
+# Agent dispatch prompts (round 2, 2026-10-05)
 
-> **Status at 12:00:** the second-Codex tasks (A1 review, WP-05V, GOV-CI) and
-> Antigravity WP-03V are DONE (`4f0a07f`, `2804283`, `f0a34f5`, `6680442`); do not
-> re-dispatch them. The Muse prompt below is retired: the owner-run governor session
-> already covers V3-ACC (see `docs/CURRENT_STATE.md`, agent board). The Claude A1 prompt
-> now continues as A2 (C6/C8 fixes) in `.worktrees/claude-a2-c6-c8-20261005`. D9 and D10
-> are still unexecuted. This file is a historical record, not a task list.
+Round 1 (10:50-12:00) is superseded: its tasks either finished (`4f0a07f`, `2804283`,
+`f0a34f5`, `6680442`) or were voided by D11. Its text is in Git history at `a794de4`.
+This file holds the round-2 prompts for the plan in `docs/CURRENT_STATE.md` section 7.
+Each prompt is self-contained, names one write surface, and is non-destructive.
 
-Ready-to-paste task prompts for the plan in `docs/CURRENT_STATE.md` section 5. Dispatch
-status (2026-10-05 11:40): Antigravity WP-03V DONE (`6680442`). Second Codex (Codex B account via
-`CODEX_HOME` set to the `.codex-b` directory) STARTED headless with `codex exec` in worktree
-`codex-b-review-20261005` for A1 review only; GOV-CI is NOT assigned to it because a live
-writer already has uncommitted `.github/` in `codex-homelab-gov-ci-20261005`. Muse Spark STARTED headless with
-`ccr code -p` in `muse-v3acc-20261005`; its executor claim is unverified until it reports (B11). Both were
-launched headless because the Terminal app cannot be typed into by computer use and the app
-terminal's shell integration is broken. Results are unobserved until a commit appears. Claude A1 is owned by its own session. Each prompt is non-destructive and names one write surface.
+Common preamble (prepend to every prompt):
 
-Common preamble for every agent: read `AGENTS.md` and `docs/CURRENT_STATE.md` first
-(local-line agents also read `docs/execution/`). Work only in your own worktree and
-branch. Do not push, merge across histories (B9), run `git clean`/`reset --hard`, use
-credentials, or touch another agent's write surface. Commit exact files only and record
-the hash in your row of the agent board.
+> Read `AGENTS.md` and `docs/CURRENT_STATE.md` in your worktree first. Work only in your
+> own worktree and branch. Do not push, merge, rebase, reset, clean, stash, remove
+> worktrees or delete branches. Do not read from or write to other worktrees. Never
+> print or persist credential values, private addresses or account emails. Run `bash
+> scripts/check-public-hygiene.sh` before committing, commit exact files only, then
+> report `TASK / BRANCH / BASE / COMMIT / FILES_CHANGED / TESTS_RUN / TEST_RESULTS /
+> KNOWN_ISSUES` as your final message and stop.
 
-## Antigravity - WP-03V
+## Now (no dependency on D7)
 
-Worktree `codex-homelab-antigravity`, branch `agent/antigravity`. Write only
-`docs/agents/verification/2026-10-05-wp03-linux-revalidation.md`. Run the fake App
-Server package tests and the race detector on Linux at exact commit `babe273`; report
-the commands, commit, and PASS/FAIL counts, or the exact channel failure. No runtime
-mutation, no lease changes. Hand off for non-author review.
+### codex-b: GOV-CI
 
-## Second Codex - A1 review, WP-05V, GOV-CI
+Worktree `.worktrees/codex-b-gov-ci-20261005b`, branch `agent/codex-b-gov-ci-20261005b`,
+base = the board carrier commit named in the dispatch. Write surface:
+`.github/workflows/**` only.
 
-1. Review the WP-01A-A1 amendment at the exact SHA of
-   `claude/wp01a-r5-a1-amendment-20261005` against findings C1, C3, C6, C8 in
-   `agent/sol-r5-c1-c8-review-20261005`. Read-only; write a review record with
-   APPROVE or CHANGES_REQUESTED and counterexamples. You are not the author.
-2. Verify startup preflight at `4ec39ab`: tests and `go vet` on the exact source plus
-   integration-conflict evidence. Read-only on that tree.
-3. GOV-CI: on a new branch off `origin/main`, add `.github/workflows/` only: Go build,
-   vet, test (install `openssh-client`), UI test and build, secret scan. No source or
-   docs changes.
-Do not touch `internal/store` (WP-01B has one holder).
+1. Adopt `.github/workflows/ci.yml` and `.github/workflows/.gitleaksignore` from
+   `refs/old/heads/agent/gov-ci-20261005` (`f0a34f5`, written by another agent). You are
+   a non-author reviewer of that file: check it, then fix what is wrong.
+2. Required: Go build, vet and `go test ./... -count=1` with `openssh-client`; UI
+   `npm ci`, `npm test -- --run`, `npm run build`; gitleaks over the pushed range;
+   `bash scripts/check-public-hygiene.sh`; on pull requests also `bash
+   scripts/check-commit-identity.sh origin/${{ github.base_ref }}..HEAD` (fetch depth must
+   allow it). Pin actions by SHA, `permissions: contents: read`, no secrets used. Choose
+   the Go version deliberately (`go.mod` says 1.22; the last Linux pass used 1.24.7;
+   local Windows uses 1.27.0) and say why. Trigger on `main` and pull requests only.
+3. Run every workflow command you can locally and report results. If the network or a
+   tool is unavailable, say exactly which step was not run.
 
-## Muse Spark - V3-ACC and housekeeping proposals
+### Muse: V3-ACC
 
-New docs-only branch off `origin/main`; write only `docs/migration/**`.
-1. V3-ACC: map each original V3 acceptance cell to recorded evidence and mark PROVEN,
-   HISTORICAL or OPEN, with a commit/test/doc reference for every claim.
-2. Draft, as a proposal only and never run against old history, the D7 replay plan and a
-   worktree-retirement checklist matching section 1 of `docs/CURRENT_STATE.md`.
-Before starting, state which executor and interface you run in (B11).
+Worktree `.worktrees/muse-v3acc-20261005b`, branch `agent/muse-v3acc-20261005b`, base =
+board carrier commit. Write surface: `docs/migration/v3-acceptance-2026-10-05.md` only.
 
-## Claude - WP-01A-A1
+Map every acceptance item of the V3 plan (phases P0-P30 from
+`deploy/bootstrap/v3/Invoke-V3Migration.ps1 -ShowPlan`, the gates in
+`docs/deployment.md`, and the acceptance table in
+`docs/superpowers/plans/2026-10-01-v3-reconciled-execution.md`) to evidence in this
+tree. Mark each PROVEN (fresh, reproducible reference), HISTORICAL (recorded evidence,
+not re-run) or OPEN, with a file and section or commit reference for every claim. Your
+earlier draft is read-only input at `../_inputs/muse-v3acc/docs/migration/` (relative to
+your worktree); verify every claim it makes before reusing it. Do not claim anything you
+did not find.
 
-Continue in `.claude/worktrees/wp01b-security-sync-dispatch-e6c861`
-(`claude/wp01a-r5-a1-amendment-20261005`). Deliver clauses and executable negative
-controls for C1, C3, C6, C8, then request the exact-SHA review above.
+### Antigravity: REV-R2 (read-only review)
 
-## Astra - D9 (R5 spec cherry-pick), owner-authorized
+No worktree; read-only in the carrier worktree. Review the exact range
+`a794de4..<carrier commit>` as a non-author. Focus: is `AGENTS.md` consistent with
+`SECURITY.md`, `docs/CURRENT_STATE.md` and the code; do `scripts/check-public-hygiene.sh`
+and `scripts/check-commit-identity.sh` work and can they be bypassed or misfire; does
+`deploy/worker/Prepare-AgentRuntime.ps1` now fail closed; are any statements in
+`docs/CURRENT_STATE.md` false against `git worktree list`, `git branch` and the files.
+Do not edit anything. Final message: `REVIEW_TARGET / VERDICT / BLOCKING / NON_BLOCKING /
+TEST_GAPS / SECURITY_OR_CORRECTNESS_NOTES / SUGGESTED_NEXT_ACTION`.
 
-On a NEW local branch off working line `58c9b93`, cherry-pick `15e6f9d` then `69f5982`
-(`docs/superpowers/specs/2026-09-30-p28-linux-multi-backend-codex-session-control-plane-design.md`
-must be 913 lines afterwards, matching `69f5982`), then rerun the recorded R5 probes.
-Local line only: no push, no merge into another agent's branch, no history rewrite. Stop
-and report on any conflict or probe failure instead of resolving it by editing the spec.
+### codex-a (ChatGPT desktop, owner pastes): GOV-CI review
 
-## WP-01B executor - D10 (conditional lease handoff), owner-authorized
+After codex-b reports a commit: review that exact commit of `.github/workflows/**`
+read-only as a non-author, with the same checklist as GOV-CI above. Final message in the
+review format from `AGENTS.md`.
 
-Applies only if the original executor (`/root/wp01b_store`, tree
-`codex-homelab-sol-wp01b-20261005`) is confirmed unreachable. Preconditions, all
-required: A1 amendment accepted; liveness re-checked now (an old ACK is not evidence);
-exactly one new writer. The new executor adopts the existing tree in place via lease
-handoff and keeps base `b505cba` plus the 15 dirty `internal/store` files untouched until
-its first checkpoint. Never copy, reset, clean or stash the tree.
+## After the owner approves D7
+
+### Claude: replay operator (GOV-SYNC)
+
+New branches `replay/*` off the board carrier. Replay `a887103..<tip>` for the approved
+tips in topological order, mapping author and committer to the approved noreply
+identity, keeping dates and messages, adding `Replayed-from: <old-sha>`. Stop on any
+conflict other than `AGENTS.md`. Gates: per-commit patch equivalence; hygiene of every
+replayed tree and message; `scripts/check-commit-identity.sh` over each replay range.
+
+### codex-b: replay verification
+
+Read-only, non-author. For every replayed commit, compare its diff with the original
+(`git patch-id` or `git range-diff`), list any difference, run the hygiene and identity
+checks, and run `go vet`/`go test` at the replayed working-line tip.
+
+### Claude: WP-01A-A2
+
+On the replayed spec: close C6 (`ReconcileLost` must not free a VMID before the network
+checkpoint is settled) and C8 (no device login admission for an ACTIVE epoch with a
+bound thread), each with an executable negative control. Then request the third
+exact-SHA review (codex-a).
+
+### Antigravity: B13-ADJ
+
+At the replayed deployed-source commit, rerun the deterministic WP-00A/B probes from the
+recovery evidence on Windows and Linux, read-only on infrastructure. Verdict per finding
+(stale STOP while guest RUNNING; expired credential writer admitted).
