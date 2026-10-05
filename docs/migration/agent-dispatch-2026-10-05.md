@@ -5,6 +5,21 @@ Round 1 (10:50-12:00) is superseded: its tasks either finished (`4f0a07f`, `2804
 This file holds the round-2 prompts for the plan in `docs/CURRENT_STATE.md` section 7.
 Each prompt is self-contained, names one write surface, and is non-destructive.
 
+## Dispatch log (round 2)
+
+| Time (+08:00) | Agent / launch | Task | Result |
+| --- | --- | --- | --- |
+| 13:45-13:53 | codex-b, `codex exec -s workspace-write` with `--add-dir` for the main `.git`, Go cache and temp, network on | GOV-CI | `4937753`; awaiting codex-a review |
+| 13:46-13:58, 13:59-14:02 | Muse, `claude -p` with the ccr router environment, `acceptEdits` and a Bash allow-list | V3-ACC | first run stopped mid-task without output; resumed with `--continue`; `1849196` |
+| 13:46, 13:47 | Antigravity, `agy -p` (plan mode, then sandbox) | REV-R2 | stopped after one step both times: headless mode auto-denies shell commands (B11) |
+| 13:49-13:53 | codex-b, `codex exec -s read-only` | REV-R2 round 1 | CHANGES_REQUESTED (three P1s), fixed in `4df1fb3` |
+| 13:55-14:02 | codex-b, scratch workspace with temp writable | REV-R2 round 2 | CHANGES_REQUESTED (one new P1 and a test gate failure), fixed in `31ab5d2` |
+| 14:08-14:10 | codex-b, two runs | REV-R2 round 3; V3-ACC review | APPROVE (two P2 follow-ups, fixed); CHANGES_REQUESTED on `1849196` |
+| 14:11- | Muse, `claude -p --continue` | V3-ACC revision | pending |
+
+Long prompts are passed as task files in the ignored `.worktrees/_inputs/<task>/TASK.md`,
+because `ccr code` concatenates arguments through a shell.
+
 Common preamble (prepend to every prompt):
 
 > Read `AGENTS.md` and `docs/CURRENT_STATE.md` in your worktree first. Work only in your
@@ -51,8 +66,9 @@ earlier draft is read-only input at `../_inputs/muse-v3acc/docs/migration/` (rel
 your worktree); verify every claim it makes before reusing it. Do not claim anything you
 did not find.
 
-### Antigravity: REV-R2 (read-only review)
+### Antigravity: REV-R2 (read-only review), reassigned to codex-b
 
+Reassigned to codex-b because headless Antigravity cannot run commands (see the log).
 No worktree; read-only in the carrier worktree. Review the exact range
 `a794de4..<carrier commit>` as a non-author. Focus: is `AGENTS.md` consistent with
 `SECURITY.md`, `docs/CURRENT_STATE.md` and the code; do `scripts/check-public-hygiene.sh`
