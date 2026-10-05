@@ -542,7 +542,7 @@ changed.
 ### Read-only CODEX_HOME SQLite diagnosis — 2026-09-29
 
 Without launching another App Server or reading database contents, a local
-metadata check found `CODEX_HOME=C:\Users\William Li\.codex` and these files in
+metadata check found `CODEX_HOME=C:\Users\<user>\.codex` and these files in
 its `sqlite` directory: `codex-dev.db` (778,240 bytes; last written 2026-09-24),
 `codex-dev.db-wal` (4,173,592 bytes; last written 2026-09-29 15:26 local), and
 `codex-dev.db-shm` (32,768 bytes; last written 2026-09-29 15:44 local). The

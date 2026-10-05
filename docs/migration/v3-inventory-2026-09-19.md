@@ -19,7 +19,7 @@ state above; it does not assert that a pre-destruction gate can be replayed.
 
 ## Proxmox capacity and bootstrap inputs
 
-- `vmbr0` is up at `10.58.2.187/24`.
+- `vmbr0` is up at `192.0.2.187/24`.
 - `local` and `pool` storage are active with substantial available capacity.
 - Ubuntu 24.04 LXC and cloud-image artifacts are available.
 - Recovery assets exist on the Proxmox host. Their contents are not inspected

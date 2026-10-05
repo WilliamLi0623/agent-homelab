@@ -85,7 +85,7 @@ creation because the SQLite capacity ledger selected VMID 3011 while a stale,
 stopped LXC3011 existed in Proxmox outside the ledger. Proxmox returned:
 
 ```text
-CT 3011 already exists on node 'William-ca-Waterloo-Router'
+CT 3011 already exists on node 'pve-node'
 ```
 
 The stale LXC3011 was explicitly verified as a dedicated dynamic worker and

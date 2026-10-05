@@ -113,7 +113,7 @@ func TestRealCodexAppServerInitializesWhenExplicitlyEnabled(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	process, err := StartCodexAppServer(ctx, executable, []string{"CODEX_HOME=C:\\Users\\William Li\\Documents\\Codex\\2026-09-19\\g\\work\\agentd-real-codex-home"})
+	process, err := StartCodexAppServer(ctx, executable, []string{"CODEX_HOME=C:\\Users\\test\\Documents\\Codex\\2026-09-19\\g\\work\\agentd-real-codex-home"})
 	if err != nil {
 		t.Fatalf("StartCodexAppServer() error = %v", err)
 	}

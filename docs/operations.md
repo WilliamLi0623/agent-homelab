@@ -49,21 +49,21 @@ directly to `pveproxy`, a dynamic LXC, or a K3s Pod.
 The current fixed Controller address is:
 
 ```text
-http://10.58.2.146:18080
+http://192.0.2.146:18080
 ```
 
 For a health check from Windows:
 
 ```powershell
-go run ./cmd/codexctl doctor --endpoint http://10.58.2.146:18080
-go run ./cmd/codexctl status --endpoint http://10.58.2.146:18080
+go run ./cmd/codexctl doctor --endpoint http://192.0.2.146:18080
+go run ./cmd/codexctl status --endpoint http://192.0.2.146:18080
 ```
 
 `codexctl run` is a convenient way to create an idempotent Task record:
 
 ```powershell
 go run ./cmd/codexctl run `
-  --endpoint http://10.58.2.146:18080 `
+  --endpoint http://192.0.2.146:18080 `
   --repository owner/repo `
   --base-ref main `
   --objective "Inspect the repository and fix the failing test" `
@@ -81,7 +81,7 @@ The following PowerShell example shows the complete Controller boundary without
 placing a Proxmox token in the request:
 
 ```powershell
-$Controller = "http://10.58.2.146:18080"
+$Controller = "http://192.0.2.146:18080"
 $Task = Invoke-RestMethod -Method Post -Uri "$Controller/v1/tasks" `
   -ContentType application/json -Body (@{
     repository = "owner/repo"
@@ -137,11 +137,11 @@ prevents a collision fix from weakening the no-duplicate-side-effect rule.
 Use the task and event APIs, rather than an interactive shell in the worker:
 
 ```powershell
-go run ./cmd/codexctl list --endpoint http://10.58.2.146:18080
-go run ./cmd/codexctl show TASK_ID --endpoint http://10.58.2.146:18080
-go run ./cmd/codexctl logs TASK_ID --endpoint http://10.58.2.146:18080
+go run ./cmd/codexctl list --endpoint http://192.0.2.146:18080
+go run ./cmd/codexctl show TASK_ID --endpoint http://192.0.2.146:18080
+go run ./cmd/codexctl logs TASK_ID --endpoint http://192.0.2.146:18080
 go run ./cmd/codexctl send TASK_ID `
-  --endpoint http://10.58.2.146:18080 `
+  --endpoint http://192.0.2.146:18080 `
   --body "Also inspect the failing test output and explain the remaining issue."
 ```
 
@@ -160,8 +160,8 @@ the Controller or sends credentials to Codex.
 To cancel a task or retry a terminal task:
 
 ```powershell
-go run ./cmd/codexctl cancel TASK_ID --endpoint http://10.58.2.146:18080
-go run ./cmd/codexctl retry TASK_ID --endpoint http://10.58.2.146:18080
+go run ./cmd/codexctl cancel TASK_ID --endpoint http://192.0.2.146:18080
+go run ./cmd/codexctl retry TASK_ID --endpoint http://192.0.2.146:18080
 ```
 
 Do not mark an UNKNOWN attempt as failed or completed from intuition. Use

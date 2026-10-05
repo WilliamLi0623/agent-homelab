@@ -68,8 +68,8 @@ Pods were `Running`, and each Pod was on its task's dedicated LXC:
 
 | Task | Attempt | VMID | K3s node IP | Job/Pod overlap | Validation | Local commit |
 | --- | --- | ---: | --- | --- | --- | --- |
-| `task-8cc1e130ef7ff08a1586f22cc9cdee9c` | `attempt-af172af8ee84b68605a0c8db91cf9c18` | 3001 | `10.58.2.67` | Running | PASSED | `c020940263d31b785cbbd27c13537395fdb58816` |
-| `task-040cdc915437f3d5ae9aca8a09322cb6` | `attempt-6b6835c116d01e824312a0310c1d5aff` | 3003 | `10.58.2.68` | Running | PASSED | `6f4880709d539f52139f3efaa4d4a283ad76b09b` |
+| `task-8cc1e130ef7ff08a1586f22cc9cdee9c` | `attempt-af172af8ee84b68605a0c8db91cf9c18` | 3001 | `192.0.2.67` | Running | PASSED | `c020940263d31b785cbbd27c13537395fdb58816` |
+| `task-040cdc915437f3d5ae9aca8a09322cb6` | `attempt-6b6835c116d01e824312a0310c1d5aff` | 3003 | `192.0.2.68` | Running | PASSED | `6f4880709d539f52139f3efaa4d4a283ad76b09b` |
 
 Both tasks reached `SUCCEEDED`; each validation verified its own distinct file.
 After exact external checks showed each LXC stopped and its K3s Node, Job, and
