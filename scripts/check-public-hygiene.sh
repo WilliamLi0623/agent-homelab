@@ -20,6 +20,12 @@ check() { # description, regex, extra pathspecs...
 
 check "private IPv4 address outside test fixtures" \
   '\b(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})\b' ':!*_test.go'
+check "tailnet/CGNAT (100.64.0.0/10) address outside test fixtures" \
+  '\b100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b' ':!*_test.go'
+check "host path to a key or token file (use an environment variable name)" \
+  '/root/[A-Za-z0-9._-]*(key|token|secret)([^A-Za-z0-9._$-]|$)' ':!*_test.go'
+check "tunnel identifier (UUID next to the word tunnel)" \
+  '[Tt]unnel[^|]{0,80}[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' ':!*_test.go'
 check "Windows user profile path with a real user name" \
   'C:\\{1,2}Users\\{1,2}[^\\<"`'"'"' ]+' ':!*_test.go'
 check "private key block" '-----BEGIN [A-Z ]*PRIVATE KEY-----'
