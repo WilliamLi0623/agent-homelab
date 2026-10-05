@@ -37,6 +37,8 @@ CREATE TABLE session_bootstrap_checkpoints (runtime_binding_id TEXT NOT NULL, ge
   status TEXT NOT NULL CHECK (status IN ('INTENT', 'UNKNOWN', 'COMPLETE')), evidence_sha256 TEXT NOT NULL DEFAULT '',
   CHECK ((status IN ('INTENT', 'UNKNOWN') AND evidence_sha256 = '') OR (status = 'COMPLETE' AND length(evidence_sha256) = 64 AND evidence_sha256 NOT GLOB '*[^0-9a-f]*')),
   PRIMARY KEY(runtime_binding_id, generation, stage));
+CREATE UNIQUE INDEX session_runtime_replacements_one_intent ON session_runtime_replacements(runtime_binding_id) WHERE state = 'INTENT';
+CREATE UNIQUE INDEX session_runtime_replacements_target_vmid ON session_runtime_replacements(target_vmid) WHERE state = 'INTENT' AND target_vmid IS NOT NULL;
 CREATE TABLE session_runtime_binding_history (id INTEGER PRIMARY KEY AUTOINCREMENT, runtime_binding_id TEXT NOT NULL,
   vmid INTEGER NOT NULL CHECK (vmid BETWEEN 4000 AND 4999), generation TEXT NOT NULL, final_state TEXT NOT NULL);
 """
@@ -207,6 +209,44 @@ run("A2-C6.28 INSERT OR REPLACE of a replacement row is refused", "never replace
 run("A2-C6.29 INSERT OR REPLACE of a binding history row is refused", "never replaced",
     sql("INSERT OR REPLACE INTO session_runtime_binding_history (id, runtime_binding_id, vmid, generation, final_state) "
         "SELECT id, runtime_binding_id, 4699, generation, final_state FROM session_runtime_binding_history WHERE runtime_binding_id='c6'"))
+# review round 2 (codex-b, c255a7c): the replacement partial unique indexes and the checkpoint row itself
+run("d1: INTENT replacement g1 to g2 with an unresolved target checkpoint", "OK", ins("d1", "g1", 4700, "REPLACING", "replace"),
+    rins("d1", "g1", "g2", 4700, 4701), cp("d1", "g2", "network_enabled", "INTENT"))
+RPL = ("INSERT OR REPLACE INTO " + R + " (runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation, "
+       "workspace_volume_id, state, created_at, target_vmid, phase, revision) VALUES (?, 's', 'e0', ?, ?, ?, 'pool:v', 'INTENT', 't', ?, 'reserved', 1)")
+run("A2-C6.30 INSERT OR REPLACE through session_runtime_replacements_one_intent is refused (review round 2, P1)", "never replaced",
+    sql(RPL, "d1", 4700, "gx", "gy", 4710))
+check("A2-C6.30 the target VMID is still held", ("SELECT vmid FROM session_vmid_net_holds WHERE vmid=4701", ()), [(4701,)])
+run("d3: another binding", "OK", ins("d3", "g1", 4702, "REPLACING", "replace"))
+run("A2-C6.31 INSERT OR REPLACE through session_runtime_replacements_target_vmid is refused (reserve guard)", RES,
+    sql(RPL, "d3", 4702, "ga", "gb", 4701))
+run("d4: INTENT replacement without a target yet", "OK", ins("d4", "g1", 4703, "REPLACING", "replace"),
+    rins("d4", "g1", "g2", 4703, None, phase="reserved"))
+run("A2-C6.32 UPDATE OR REPLACE setting target_vmid onto another INTENT row's target is refused (reserve guard)", RES,
+    sql("UPDATE OR REPLACE " + R + " SET target_vmid=4701, revision=revision+1 WHERE runtime_binding_id='d4'"))
+run("A2-C6.33 an INTENT replacement with a fresh target is still accepted", "OK",
+    sql("UPDATE " + R + " SET target_vmid=4705, revision=revision+1 WHERE runtime_binding_id='d4'"))
+run("e1: held checkpoint", "OK", ins("e1", "g1", 4730, "READY"), cp("e1", "g1", "network_enabled", "INTENT"),
+    cp("e1", "gz", "network_enabled", "COMPLETE"), cp("e1", "g1", "artifact_verified", "INTENT"))
+CKM = "never deleted, re-keyed or replaced"
+run("A2-C6.34 deleting the unresolved checkpoint is refused (review round 2, P1)", CKM,
+    sql("DELETE FROM session_bootstrap_checkpoints WHERE runtime_binding_id='e1' AND generation='g1' AND stage='network_enabled'"))
+run("A2-C6.35 changing its stage is refused", CKM,
+    sql("UPDATE session_bootstrap_checkpoints SET stage='transport_verified' WHERE runtime_binding_id='e1' AND generation='g1' AND stage='network_enabled'"))
+run("A2-C6.36 changing its generation is refused", CKM,
+    sql("UPDATE session_bootstrap_checkpoints SET generation='g9' WHERE runtime_binding_id='e1' AND generation='g1' AND stage='network_enabled'"))
+run("A2-C6.37 UPDATE OR REPLACE of another row onto its key is refused", CKM,
+    sql("UPDATE OR REPLACE session_bootstrap_checkpoints SET generation='g1' WHERE runtime_binding_id='e1' AND generation='gz'"))
+run("A2-C6.38 INSERT OR REPLACE onto its key is refused", CKM,
+    sql("INSERT OR REPLACE INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256) VALUES ('e1','g1','network_enabled','COMPLETE',?)", "c" * 64))
+run("A2-C6.39 the hold survives all of them and the binding still cannot be deleted", REL, bset("e1", "state='DELETED'"))
+run("A2-C6.40 control: INTENT to UNKNOWN is allowed", "OK",
+    sql("UPDATE session_bootstrap_checkpoints SET status='UNKNOWN' WHERE runtime_binding_id='e1' AND generation='g1' AND stage='network_enabled'"))
+run("A2-C6.41 control: a different stage of the same binding is not guarded", "OK",
+    sql("DELETE FROM session_bootstrap_checkpoints WHERE runtime_binding_id='e1' AND generation='g1' AND stage='artifact_verified'"))
+run("A2-C6.42 control: UNKNOWN to COMPLETE with evidence is the one way out", "OK", complete("e1", "g1"))
+run("A2-C6.43 control: a COMPLETE row is not guarded by these triggers", "OK",
+    sql("DELETE FROM session_bootstrap_checkpoints WHERE runtime_binding_id='e1' AND generation='gz' AND stage='network_enabled'"))
 # controls
 run("n13: no checkpoint", "OK", ins("n13", "g1", 4250, "FAILED"))
 run("A2-C6.13 no checkpoint: DELETED is allowed (no PUT was ever claimed)", "OK", bset("n13", "state='DELETED'"))
@@ -336,6 +376,19 @@ mutant("srbh_no_replace_insert removed", drop_trigger(A2, "srbh_no_replace_inser
        ("row", [hist("m11", "g1", 4480)]),
        ("replace", [sql("INSERT OR REPLACE INTO session_runtime_binding_history (id, runtime_binding_id, vmid, generation, final_state) "
                         "SELECT id, runtime_binding_id, 4481, generation, final_state FROM session_runtime_binding_history WHERE runtime_binding_id='m11'")]))
+mutant("one_intent clause removed from srr_no_replace_insert", weaken(A2, "\n                      OR (NEW.state = 'INTENT' AND r.state = 'INTENT')))", "))"),
+       ("intent", [ins("m12", "g1", 4490, "REPLACING", "replace"), rins("m12", "g1", "g2", 4490, 4491), cp("m12", "g2", "network_enabled", "INTENT")]),
+       ("replace", [sql(RPL, "m12", 4490, "gx", "gy", 4492)]))
+ckheld = ("held checkpoint", [ins("m15", "g1", 4500, "READY"), cp("m15", "g1", "network_enabled", "INTENT"),
+                             cp("m15", "gz", "network_enabled", "COMPLETE")])
+mutant("sbc_net_no_delete removed", drop_trigger(A2, "sbc_net_no_delete"), ckheld,
+       ("delete", [sql("DELETE FROM session_bootstrap_checkpoints WHERE runtime_binding_id='m15' AND generation='g1'")]))
+mutant("sbc_net_no_rekey removed", drop_trigger(A2, "sbc_net_no_rekey"), ckheld,
+       ("rekey", [sql("UPDATE session_bootstrap_checkpoints SET stage='transport_verified' WHERE runtime_binding_id='m15' AND generation='g1'")]))
+mutant("sbc_net_no_replace_insert removed", drop_trigger(A2, "sbc_net_no_replace_insert"), ckheld,
+       ("replace", [sql("INSERT OR REPLACE INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256) VALUES ('m15','g1','network_enabled','COMPLETE',?)", "c" * 64)]))
+mutant("sbc_net_no_replace_update removed", drop_trigger(A2, "sbc_net_no_replace_update"), ckheld,
+       ("replace", [sql("UPDATE OR REPLACE session_bootstrap_checkpoints SET generation='g1' WHERE runtime_binding_id='m15' AND generation='gz'")]))
 pinned = ("ACTIVE epoch", [epoch("q1", "ACTIVE", "t", "thr"), ins("qb1", "g1", 4500, "READY", "", "q1")])
 mutant("state clause removed from se_login_fence_set", weaken(A2, "NEW.state = 'STARTING' AND NEW.thread_start_intent_at IS NULL",
        "NEW.state IN ('STARTING', 'ACTIVE') AND NEW.thread_start_intent_at IS NULL"),
@@ -370,6 +423,13 @@ if inventory_rev:
          store.count("INSERT INTO session_runtime_binding_history") == 2),
         ("A2-INV.4 the hold view is not yet in the product (design only)", "session_vmid_net_holds" not in store),
     ]
+    sqlite_go = git("show", inventory_rev + ":internal/store/sqlite.go")
+    unique = sorted(set(re.findall(r"CREATE UNIQUE INDEX (?:IF NOT EXISTS )?([a-z_0-9]+) ON (?:session_runtime_bindings|session_runtime_replacements|"
+                                   r"session_bootstrap_checkpoints|session_runtime_binding_history)\b", sqlite_go)))
+    covered = ["session_runtime_bindings_owner_epoch_id", "session_runtime_bindings_vmid_reserved",
+               "session_runtime_replacements_one_intent", "session_runtime_replacements_target_vmid"]
+    facts.append(("A2-INV.6 every unique index of the hold-bearing tables has a REPLACE case (A2-C6.19-.38); found " + ", ".join(unique),
+                  unique == sorted(covered)))
     account = git("show", inventory_rev + ":internal/sessionaccount/service.go")
     facts.append(("A2-INV.5 deployed StartLogin checks only the in-memory login map, not the epoch state",
                   "func (s *Service) StartLogin" in account and "s.logins[key]" in account and "ACTIVE" not in account))
