@@ -1,10 +1,13 @@
 # Agent dispatch prompts (2026-10-05)
 
 Ready-to-paste task prompts for the plan in `docs/CURRENT_STATE.md` section 5. Dispatch
-status (2026-10-05): Antigravity WP-03V SENT through its desktop window; result not yet
-observed. Second Codex NOT SENT: the open Codex thread was mid-run and could not be
-identified, so nothing was typed into it. Muse Spark NOT SENT: no executor window found
-(B11). Claude A1 is already owned by its own session. Each prompt is non-destructive and names one write surface.
+status (2026-10-05 11:40): Antigravity WP-03V DONE (`6680442`). Second Codex (Codex B account via
+`CODEX_HOME` set to the `.codex-b` directory) STARTED headless with `codex exec` in worktree
+`codex-b-review-20261005` for A1 review only; GOV-CI is NOT assigned to it because a live
+writer already has uncommitted `.github/` in `codex-homelab-gov-ci-20261005`. Muse Spark STARTED headless with
+`ccr code -p` in `muse-v3acc-20261005`; its executor claim is unverified until it reports (B11). Both were
+launched headless because the Terminal app cannot be typed into by computer use and the app
+terminal's shell integration is broken. Results are unobserved until a commit appears. Claude A1 is owned by its own session. Each prompt is non-destructive and names one write surface.
 
 Common preamble for every agent: read `AGENTS.md` and `docs/CURRENT_STATE.md` first
 (local-line agents also read `docs/execution/`). Work only in your own worktree and
