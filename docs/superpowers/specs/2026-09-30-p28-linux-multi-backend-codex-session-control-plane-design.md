@@ -1003,7 +1003,8 @@ CREATE TRIGGER snc_hold_open_insert AFTER INSERT ON session_bootstrap_checkpoint
   END;
 CREATE TRIGGER snc_hold_open_update AFTER UPDATE ON session_bootstrap_checkpoints
   WHEN NEW.stage = 'network_enabled' AND NEW.status <> 'COMPLETE'
-   AND NOT (OLD.stage = 'network_enabled' AND OLD.runtime_binding_id IS NEW.runtime_binding_id AND OLD.generation IS NEW.generation)
+   AND NOT EXISTS (SELECT 1 FROM session_vmid_net_holds v
+                    WHERE v.runtime_binding_id = NEW.runtime_binding_id AND v.generation = NEW.generation)
   BEGIN
     INSERT INTO session_net_holds (runtime_binding_id, generation, seq, vmid)
       SELECT b.id, b.generation,
