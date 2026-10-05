@@ -2,7 +2,7 @@
 
 The current CC Hub endpoint is the user-provided dashboard host
 `https://cc-hub.example.invalid/zh-CN/dashboard`; API probes use its `/v1` base
-path. The key was read on Proxmox from `$CCH_KEY_FILE` without printing or
+path. The key was read on Proxmox from `$CCH_KEY_FILE` (provider key file on the host) without printing or
 persisting its value.
 
 ## Results
