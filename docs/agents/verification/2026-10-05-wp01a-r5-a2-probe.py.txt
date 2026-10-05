@@ -44,12 +44,15 @@ CREATE TABLE session_runtime_binding_history (id INTEGER PRIMARY KEY AUTOINCREME
 """
 
 
-def fresh(a2=A2):
+def fresh(a2=A2, pre=None):
     conn = sqlite3.connect(":memory:", isolation_level=None)
     conn.executescript(BASE)
     conn.executescript(EXTENSION)
     conn.executescript(R5)
     conn.executescript(A1)
+    if pre:
+        for text, args in pre:
+            conn.execute(text, args)
     conn.executescript(a2)
     return conn
 
@@ -77,7 +80,7 @@ def run(name, expect, *stmts):
     else:
         db.execute("COMMIT")
         got, why = "OK", ""
-    ok = (got == "OK") if expect == "OK" else (got == "ABORT" and expect in why)
+    ok = (got == "OK") if expect == "OK" else (got in ("OK", "ABORT")) if expect == "ANY" else (got == "ABORT" and expect in why)
     fails += not ok
     print("PASS" if ok else "FAIL", name, "| expected", expect, "| got", got, ("| " + why) if why else "")
 
@@ -146,9 +149,14 @@ REL = "the VMID is held while the network release is unresolved"
 RES = "a held VMID cannot be reserved"
 A1HOLD = "destroy is held while the network release is unresolved"
 
-# ====================================================================== C6: the VMID hold
+# ====================================================================== C6: the VMID hold (append-only log)
+def vheld(vmid):
+    return ("SELECT vmid FROM session_vmid_net_holds WHERE vmid=?", (vmid,))
+
+
 run("n1: READY binding, network_enabled INTENT (PUT may be buffered)", "OK", ins("n1", "g1", 4200, "READY"),
     cp("n1", "g1", "network_enabled", "INTENT"))
+check("A2-C6.0 the trigger logged the hold", vheld(4200), [(4200,)])
 run("A2-C6.1 ReconcileLost: READY -> FAILED keeps the VMID and is allowed", "OK", bset("n1", "state='FAILED'"))
 run("A2-C6.2 Delete without a destroy request: FAILED -> DELETED is refused", REL, bset("n1", "state='DELETED'"))
 run("A2-C6.3 deleting the binding row is refused", REL, sql("DELETE FROM " + B + " WHERE id='n1'"))
@@ -164,99 +172,136 @@ run("A2-C6.6c Stop stays admitted under a hold", "OK", ins("n6", "g1", 4202, "RE
 # n6b is created in the same transaction as the refused destroy, so it rolls back with it.
 run("A2-C6.6d the R5-A1 destroy hold still applies", A1HOLD, ins("n6b", "g1", 4203, "STOPPED"),
     cp("n6b", "g1", "network_enabled", "INTENT"), issue("n6b", "n6b-del", "destroy", "DELETING", "delete"))
-# holds that predate schema 17
-run("n7: pre-17 DELETED binding in history, checkpoint UNKNOWN", "OK", hist("n7", "g1", 4210), cp("n7", "g1", "network_enabled", "UNKNOWN"))
-run("A2-C6.7 a released-but-held VMID from history cannot be reserved", RES, ins("n7b", "g1", 4210, "ALLOCATING", "allocate"))
-run("n8: replacement row whose source generation is unresolved", "OK", rins("n8", "ga", "gb", 4220, 4221, state="COMPLETE", phase="destroy_requested"),
-    cp("n8", "ga", "network_enabled", "INTENT"))
-run("A2-C6.8 a replaced source VMID cannot be reserved", RES, ins("n8b", "g1", 4220, "ALLOCATING", "allocate"))
-check("A2-C6.9 the hold view lists exactly the held VMIDs", holds(), [(4200,), (4202,), (4210,), (4220,)])
-# the replacement switch
-run("n10: binding on ga with source unresolved, replacement to gb", "OK", ins("n10", "ga", 4230, "REPLACING", "replace"),
-    cp("n10", "ga", "network_enabled", "INTENT"), rins("n10", "ga", "gb", 4230, 4231))
-run("A2-C6.10 the switch to the target generation is refused while the source release is unresolved", REL,
-    bset("n10", "generation='gb', vmid=4231"))
-run("n11: only the target generation is unresolved", "OK", ins("n11", "ga", 4240, "REPLACING", "replace"),
-    cp("n11", "ga", "network_enabled", "COMPLETE"), rins("n11", "ga", "gb", 4240, 4241), cp("n11", "gb", "network_enabled", "INTENT"))
-run("A2-C6.11 a hold never blocks its own binding and generation", "OK", bset("n11", "generation='gb', vmid=4241"))
-run("A2-C6.12 after the source release is COMPLETE the switch is allowed", "OK", complete("n10", "ga"),
-    bset("n10", "generation='gb', vmid=4231"))
-# review of b4982ce (codex-b, P1 and P2): replacement conflicts and reactivation must not lift the hold
-run("c1: held binding b1/g1/4600", "OK", ins("c1", "g1", 4600, "READY", "", "ec1"), cp("c1", "g1", "network_enabled", "INTENT"))
-run("A2-C6.19 INSERT OR REPLACE of the held binding id is refused (review P1)", REL,
-    sql("INSERT OR REPLACE INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES ('c1','g2',4601,'READY','','ec1',1)"))
-run("A2-C6.20 INSERT OR REPLACE through the held binding's epoch_id is refused", REL,
-    sql("INSERT OR REPLACE INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES ('c1x','g2',4602,'READY','','ec1',1)"))
-run("A2-C6.21 the held VMID is still listed afterwards", "OK")
-check("A2-C6.21 row", ("SELECT vmid FROM session_vmid_net_holds WHERE vmid=4600", ()), [(4600,)])
-run("c2: another binding", "OK", ins("c2", "g1", 4603, "READY", "", "ec2"))
-run("A2-C6.22 UPDATE OR REPLACE onto the held binding's id is refused", REL,
-    sql("UPDATE OR REPLACE " + B + " SET id='c1' WHERE id='c2'"))
-run("A2-C6.23 UPDATE OR REPLACE onto the held binding's epoch_id is refused", REL,
-    sql("UPDATE OR REPLACE " + B + " SET epoch_id='ec1' WHERE id='c2'"))
-run("A2-C6.24 an unrelated insert is unaffected", "OK", ins("c3", "g1", 4604, "READY", "", "ec3"))
-run("c4: legacy DELETED binding whose checkpoint is UNKNOWN", "OK", ins("c4", "g1", 4610, "DELETED", "", "ec4"),
-    cp("c4", "g1", "network_enabled", "UNKNOWN"))
-run("A2-C6.25 reactivating it at its unchanged VMID is refused (review P2)", RES, bset("c4", "state='ALLOCATING', pending_operation='allocate'"))
-run("A2-C6.26 reactivating it as READY is refused too", RES, bset("c4", "state='READY'"))
-run("c5: legacy DELETED binding without a checkpoint", "OK", ins("c5", "g1", 4611, "DELETED", "", "ec5"))
-run("A2-C6.27 without a hold the row is not touched by the new guard", "OK", bset("c5", "state='DELETED'"))
-run("c6: replacement and history rows for a held binding", "OK", hist("c6", "g1", 4620), cp("c6", "g1", "network_enabled", "UNKNOWN"),
-    rins("c6", "ga", "gb", 4621, 4622))
-run("A2-C6.28 INSERT OR REPLACE of a replacement row is refused", "never replaced",
-    sql("INSERT OR REPLACE INTO " + R + " (runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation, "
-        "workspace_volume_id, state, created_at, target_vmid, phase, revision) VALUES ('c6','s','e0',4621,'ga','gb','pool:v','INTENT','t',4699,'reserved',1)"))
-run("A2-C6.29 INSERT OR REPLACE of a binding history row is refused", "never replaced",
-    sql("INSERT OR REPLACE INTO session_runtime_binding_history (id, runtime_binding_id, vmid, generation, final_state) "
-        "SELECT id, runtime_binding_id, 4699, generation, final_state FROM session_runtime_binding_history WHERE runtime_binding_id='c6'"))
-# review round 2 (codex-b, c255a7c): the replacement partial unique indexes and the checkpoint row itself
-run("d1: INTENT replacement g1 to g2 with an unresolved target checkpoint", "OK", ins("d1", "g1", 4700, "REPLACING", "replace"),
-    rins("d1", "g1", "g2", 4700, 4701), cp("d1", "g2", "network_enabled", "INTENT"))
-RPL = ("INSERT OR REPLACE INTO " + R + " (runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation, "
-       "workspace_volume_id, state, created_at, target_vmid, phase, revision) VALUES (?, 's', 'e0', ?, ?, ?, 'pool:v', 'INTENT', 't', ?, 'reserved', 1)")
-run("A2-C6.30 INSERT OR REPLACE through session_runtime_replacements_one_intent is refused (review round 2, P1)", "never replaced",
-    sql(RPL, "d1", 4700, "gx", "gy", 4710))
-check("A2-C6.30 the target VMID is still held", ("SELECT vmid FROM session_vmid_net_holds WHERE vmid=4701", ()), [(4701,)])
-run("d3: another binding", "OK", ins("d3", "g1", 4702, "REPLACING", "replace"))
-run("A2-C6.31 INSERT OR REPLACE through session_runtime_replacements_target_vmid is refused (reserve guard)", RES,
-    sql(RPL, "d3", 4702, "ga", "gb", 4701))
-run("d4: INTENT replacement without a target yet", "OK", ins("d4", "g1", 4703, "REPLACING", "replace"),
-    rins("d4", "g1", "g2", 4703, None, phase="reserved"))
-run("A2-C6.32 UPDATE OR REPLACE setting target_vmid onto another INTENT row's target is refused (reserve guard)", RES,
-    sql("UPDATE OR REPLACE " + R + " SET target_vmid=4701, revision=revision+1 WHERE runtime_binding_id='d4'"))
-run("A2-C6.33 an INTENT replacement with a fresh target is still accepted", "OK",
-    sql("UPDATE " + R + " SET target_vmid=4705, revision=revision+1 WHERE runtime_binding_id='d4'"))
-run("e1: held checkpoint", "OK", ins("e1", "g1", 4730, "READY"), cp("e1", "g1", "network_enabled", "INTENT"),
-    cp("e1", "gz", "network_enabled", "COMPLETE"), cp("e1", "g1", "artifact_verified", "INTENT"))
-CKM = "never deleted, re-keyed or replaced"
-run("A2-C6.34 deleting the unresolved checkpoint is refused (review round 2, P1)", CKM,
-    sql("DELETE FROM session_bootstrap_checkpoints WHERE runtime_binding_id='e1' AND generation='g1' AND stage='network_enabled'"))
-run("A2-C6.35 changing its stage is refused", CKM,
-    sql("UPDATE session_bootstrap_checkpoints SET stage='transport_verified' WHERE runtime_binding_id='e1' AND generation='g1' AND stage='network_enabled'"))
-run("A2-C6.36 changing its generation is refused", CKM,
-    sql("UPDATE session_bootstrap_checkpoints SET generation='g9' WHERE runtime_binding_id='e1' AND generation='g1' AND stage='network_enabled'"))
-run("A2-C6.37 UPDATE OR REPLACE of another row onto its key is refused", CKM,
-    sql("UPDATE OR REPLACE session_bootstrap_checkpoints SET generation='g1' WHERE runtime_binding_id='e1' AND generation='gz'"))
-run("A2-C6.38 INSERT OR REPLACE onto its key is refused", CKM,
-    sql("INSERT OR REPLACE INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256) VALUES ('e1','g1','network_enabled','COMPLETE',?)", "c" * 64))
-run("A2-C6.39 the hold survives all of them and the binding still cannot be deleted", REL, bset("e1", "state='DELETED'"))
-run("A2-C6.40 control: INTENT to UNKNOWN is allowed", "OK",
-    sql("UPDATE session_bootstrap_checkpoints SET status='UNKNOWN' WHERE runtime_binding_id='e1' AND generation='g1' AND stage='network_enabled'"))
-run("A2-C6.41 control: a different stage of the same binding is not guarded", "OK",
-    sql("DELETE FROM session_bootstrap_checkpoints WHERE runtime_binding_id='e1' AND generation='g1' AND stage='artifact_verified'"))
-run("A2-C6.42 control: UNKNOWN to COMPLETE with evidence is the one way out", "OK", complete("e1", "g1"))
-run("A2-C6.43 control: a COMPLETE row is not guarded by these triggers", "OK",
-    sql("DELETE FROM session_bootstrap_checkpoints WHERE runtime_binding_id='e1' AND generation='gz' AND stage='network_enabled'"))
-# controls
-run("n13: no checkpoint", "OK", ins("n13", "g1", 4250, "FAILED"))
-run("A2-C6.13 no checkpoint: DELETED is allowed (no PUT was ever claimed)", "OK", bset("n13", "state='DELETED'"))
-run("A2-C6.14 and the VMID can be reserved again", "OK", ins("n13b", "g1", 4250, "ALLOCATING", "allocate"))
-run("n15: another stage unresolved", "OK", ins("n15", "g1", 4260, "FAILED"), cp("n15", "g1", "artifact_verified", "INTENT"))
-run("A2-C6.15 another stage does not hold", "OK", bset("n15", "state='DELETED'"))
-run("n16: another generation unresolved", "OK", ins("n16", "g1", 4270, "FAILED"), cp("n16", "gX", "network_enabled", "INTENT"))
-run("A2-C6.16 another generation's checkpoint does not hold this generation's release", "OK", bset("n16", "state='DELETED'"))
-run("A2-C6.17 once COMPLETE the held binding can be deleted", "OK", complete("n1", "g1"), bset("n1", "state='DELETED'"))
-run("A2-C6.18 and its VMID can be reserved again", "OK", ins("n1b", "g1", 4200, "ALLOCATING", "allocate"))
+run("A2-C6.6e a hold never blocks its own binding and generation (switch onto its own VMID)", "OK",
+    ins("n7", "ga", 4210, "READY"), cp("n7", "ga", "network_enabled", "COMPLETE"), bset("n7", "generation='gb', vmid=4211"),
+    cp("n7", "gb", "network_enabled", "INTENT"), bset("n7", "generation='gb', vmid=4211"))
+run("A2-C6.7 a switch away from an unresolved generation is refused", REL, bset("n7", "generation='gc', vmid=4212"))
+run("A2-C6.8 control: no checkpoint, DELETED is allowed (no PUT was ever claimed)", "OK", ins("n13", "g1", 4250, "FAILED"),
+    bset("n13", "state='DELETED'"))
+run("A2-C6.9 and its VMID can be reserved again", "OK", ins("n13b", "g1", 4250, "ALLOCATING", "allocate"))
+run("A2-C6.10 control: another stage unresolved creates no hold", "OK", ins("n15", "g1", 4260, "FAILED"),
+    cp("n15", "g1", "artifact_verified", "INTENT"), bset("n15", "state='DELETED'"))
+run("A2-C6.11 a checkpoint for another generation than the binding's is refused (no VMID to hold)", "needs its binding generation",
+    ins("n16", "g1", 4270, "FAILED"), cp("n16", "gX", "network_enabled", "INTENT"))
+run("A2-C6.12 a checkpoint with no binding row is refused", "needs its binding generation", cp("nobody", "g1", "network_enabled", "INTENT"))
+run("n17: artifact checkpoint later re-staged as network_enabled", "OK", ins("n17", "g1", 4280, "READY"),
+    cp("n17", "g1", "artifact_verified", "INTENT"))
+run("A2-C6.13 re-staging an unresolved row to network_enabled opens a hold too", "OK",
+    sql("UPDATE session_bootstrap_checkpoints SET stage='network_enabled' WHERE runtime_binding_id='n17' AND stage='artifact_verified'"))
+check("A2-C6.13 row", vheld(4280), [(4280,)])
+
+# ---- systematic attack set: every delete / REPLACE path of the four source tables (reviews of b4982ce, c255a7c, 709fbd3)
+KEYS = ("INSERT INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256) VALUES ")
+ATT = [
+    ("delete the checkpoint", "DELETE FROM session_bootstrap_checkpoints WHERE runtime_binding_id='{b}'"),
+    ("INSERT OR REPLACE the checkpoint by rowid with another key",
+     "INSERT OR REPLACE INTO session_bootstrap_checkpoints (rowid, runtime_binding_id, generation, stage, status, evidence_sha256) "
+     "SELECT rowid, runtime_binding_id, 'gq', 'host_pin', 'INTENT', '' FROM session_bootstrap_checkpoints WHERE runtime_binding_id='{b}' AND stage='network_enabled'"),
+    ("INSERT OR REPLACE the checkpoint on its own key as COMPLETE",
+     "INSERT OR REPLACE INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256) "
+     "VALUES ('{b}','g1','network_enabled','COMPLETE','" + "c" * 64 + "')"),
+    ("UPDATE OR REPLACE another checkpoint onto its rowid",
+     "UPDATE OR REPLACE session_bootstrap_checkpoints SET rowid=(SELECT rowid FROM session_bootstrap_checkpoints WHERE runtime_binding_id='{b}' AND stage='network_enabled') "
+     "WHERE runtime_binding_id='{b}' AND stage='transport_verified'"),
+    ("UPDATE OR REPLACE re-key the checkpoint onto another row's key",
+     "UPDATE OR REPLACE session_bootstrap_checkpoints SET stage='transport_verified' WHERE runtime_binding_id='{b}' AND stage='network_enabled'"),
+    ("delete the binding row", "DELETE FROM " + B + " WHERE id='{b}'"),
+    ("INSERT OR REPLACE the binding by id",
+     "INSERT OR REPLACE INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES ('{b}','g9',{v2},'READY','','e-{b}',1)"),
+    ("INSERT OR REPLACE the binding by epoch_id",
+     "INSERT OR REPLACE INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES ('{b}x','g9',{v2},'READY','','e-{b}',1)"),
+    ("INSERT OR REPLACE the binding by rowid",
+     "INSERT OR REPLACE INTO " + B + " (rowid, id, generation, vmid, state, pending_operation, epoch_id, revision) "
+     "SELECT rowid, '{b}y', 'g9', {v2}, 'READY', '', 'e-{b}y', 1 FROM " + B + " WHERE id='{b}'"),
+    ("INSERT OR REPLACE the replacement by rowid",
+     "INSERT OR REPLACE INTO " + R + " (rowid, runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation, workspace_volume_id, state, created_at, target_vmid, phase, revision) "
+     "SELECT rowid, '{b}z', session_id, epoch_id, vmid, 'gx', 'gy', workspace_volume_id, 'INTENT', created_at, {v3}, 'reserved', 1 FROM " + R + " WHERE runtime_binding_id='{b}'"),
+    ("INSERT OR REPLACE the replacement through the one-INTENT index",
+     "INSERT OR REPLACE INTO " + R + " (runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation, workspace_volume_id, state, created_at, target_vmid, phase, revision) "
+     "VALUES ('{b}','s','e0',{v},'gx','gy','pool:v','INTENT','t',{v3},'reserved',1)"),
+    ("delete the replacement row", "DELETE FROM " + R + " WHERE runtime_binding_id='{b}'"),
+    ("INSERT OR REPLACE the history row by id",
+     "INSERT OR REPLACE INTO session_runtime_binding_history (id, runtime_binding_id, vmid, generation, final_state) "
+     "SELECT id, '{b}h', {v3}, 'gh', 'DELETED' FROM session_runtime_binding_history WHERE runtime_binding_id='{b}'"),
+    ("delete the history row", "DELETE FROM session_runtime_binding_history WHERE runtime_binding_id='{b}'"),
+]
+
+
+def scenario(b, v):
+    return [ins(b, "g1", v, "READY", "", "e-" + b), cp(b, "g1", "network_enabled", "INTENT"), cp(b, "g1", "transport_verified", "INTENT"),
+            rins(b, "ga", "gb", v, v + 1), hist(b, "ga", v + 2)]
+
+
+for n, (name, text) in enumerate(ATT):
+    b, v = "att%d" % n, 4600 + 10 * n
+    stmt = text.format(b=b, v=v, v2=4900 + n, v3=4950 + n)
+    run("A2-C6.20+%d setup: held binding with replacement, history and two checkpoint rows" % n, "OK", *scenario(b, v))
+    run("A2-C6.20+%d attack: %s" % (n, name), "ANY", sql(stmt))
+    check("A2-C6.20+%d the VMID is still held afterwards" % n, vheld(v), [(v,)])
+    run("A2-C6.20+%d and still cannot be reserved" % n, RES, ins("by%d" % n, "g1", v, "ALLOCATING", "allocate"))
+
+# ---- the log itself and the one release
+run("o1: held binding for the log tests", "OK", ins("o1", "g1", 4800, "READY"), cp("o1", "g1", "network_enabled", "INTENT"))
+run("A2-C6.40 a hold is written once: INSERT OR REPLACE onto a log row is refused", "written once, never replaced",
+    sql("INSERT OR REPLACE INTO session_net_holds (runtime_binding_id, generation, vmid) VALUES ('o1','g1',4999)"))
+run("A2-C6.41 holds cannot be updated", "append-only", sql("UPDATE session_net_holds SET vmid=4999"))
+run("A2-C6.42 holds cannot be deleted", "append-only", sql("DELETE FROM session_net_holds"))
+run("A2-C6.43 a forged release row is refused while the checkpoint is unresolved", "released only by a COMPLETE",
+    sql("INSERT INTO session_net_hold_releases (runtime_binding_id, generation) VALUES ('o1','g1')"))
+run("A2-C6.45 control: INTENT to UNKNOWN keeps the hold", "OK",
+    sql("UPDATE session_bootstrap_checkpoints SET status='UNKNOWN' WHERE runtime_binding_id='o1' AND stage='network_enabled'"))
+check("A2-C6.45 row", vheld(4800), [(4800,)])
+run("A2-C6.46 the one way out: UNKNOWN to COMPLETE with evidence", "OK", complete("o1", "g1"))
+check("A2-C6.46 the hold is released", vheld(4800), [])
+run("A2-C6.44 a release cannot be deleted (it would re-hold, but the log stays append-only)", "append-only", sql("DELETE FROM session_net_hold_releases"))
+run("A2-C6.44b a release cannot be updated", "append-only", sql("UPDATE session_net_hold_releases SET released_at='x'"))
+run("A2-C6.47 and then the binding can be deleted", "OK", bset("o1", "state='DELETED'"))
+run("A2-C6.48 and the VMID can be reserved again", "OK", ins("o1b", "g1", 4800, "ALLOCATING", "allocate"))
+check("A2-C6.49 the log keeps the released hold as history", ("SELECT count(*) FROM session_net_holds WHERE vmid=4800", ()), [(1,)])
+run("A2-C6.50 control: a COMPLETE network checkpoint inserted directly opens no hold", "OK", ins("o2", "g1", 4810, "READY"),
+    cp("o2", "g1", "network_enabled", "COMPLETE"))
+check("A2-C6.50 row", vheld(4810), [])
+
+# ---- legacy holds (rows written before schema 17): backfill
+def legacy_rows():
+    def b(bid, gen, vmid, state):
+        return (("INSERT INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES (?,?,?,?,'',?,1)"),
+                (bid, gen, vmid, state, "e-" + bid))
+
+    def c(rb, gen, status, stage="network_enabled"):
+        return ("INSERT INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256) VALUES (?,?,?,?,?)",
+                (rb, gen, stage, status, "a" * 64 if status == "COMPLETE" else ""))
+    return [
+        b("l1", "g1", 4850, "DELETED"), c("l1", "g1", "UNKNOWN"),
+        ("INSERT INTO session_runtime_binding_history (runtime_binding_id, vmid, generation, final_state) VALUES ('l2',4851,'g1','DELETED')", ()),
+        c("l2", "g1", "INTENT"),
+        ("INSERT INTO " + R + " (runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation, workspace_volume_id, state, created_at, completed_at, target_vmid, phase, revision) "
+         "VALUES ('l3','s','e0',4852,'ga','gb','pool:v','COMPLETE','t','t',4853,'destroy_requested',1)", ()),
+        c("l3", "ga", "INTENT"), c("l3", "gb", "UNKNOWN"),
+        b("l4", "g1", 4854, "READY"), c("l4", "g1", "INTENT"),
+        b("l5", "g1", 4855, "READY"),
+        b("l6", "g1", 4856, "READY"), c("l6", "g1", "COMPLETE"),
+    ]
+
+
+LEGACY_HELD = [(4850,), (4851,), (4852,), (4853,), (4854,)]
+saved_db = db
+db = fresh(pre=legacy_rows())
+check("A2-C6.60 the backfill holds every unresolved legacy generation (binding, history, replacement source and target)",
+      ("SELECT vmid FROM session_vmid_net_holds ORDER BY vmid", ()), LEGACY_HELD)
+run("A2-C6.61 a legacy DELETED binding cannot return to ALLOCATING at its held VMID (review P2)", RES,
+    bset("l1", "state='ALLOCATING', pending_operation='allocate'"))
+run("A2-C6.62 nor to READY", RES, bset("l1", "state='READY'"))
+run("A2-C6.63 a legacy history VMID cannot be reserved", RES, ins("lx1", "g1", 4851, "ALLOCATING", "allocate"))
+run("A2-C6.64 a legacy replacement source VMID cannot be reserved", RES, ins("lx2", "g1", 4852, "ALLOCATING", "allocate"))
+run("A2-C6.65 a legacy replacement target VMID cannot be reserved", RES, ins("lx3", "g1", 4853, "ALLOCATING", "allocate"))
+run("A2-C6.66 a legacy current binding cannot be deleted while unresolved", REL, bset("l4", "state='DELETED'"))
+run("A2-C6.67 control: no checkpoint and COMPLETE checkpoint legacy rows are not held", "OK", ins("lx4", "g1", 4855, "ALLOCATING", "allocate"),
+    ins("lx5", "g1", 4856, "ALLOCATING", "allocate"))
+run("A2-C6.68 the in-place COMPLETE update releases the legacy hold", "OK", complete("l4", "g1"))
+check("A2-C6.68 row", vheld(4854), [])
+run("A2-C6.69 and then the legacy binding can be deleted", "OK", bset("l4", "state='DELETED'"))
+db = saved_db
 
 # ====================================================================== C8: login only on an unpinned STARTING epoch
 def epoch(eid, state="STARTING", intent=None, thread=None, stray=None):
@@ -331,6 +376,17 @@ def mutant(label, a2, *steps):
         db = saved
 
 
+def mutant_pre(label, a2, pre, *steps):
+    global db
+    saved = db
+    db = fresh(a2, pre=pre)
+    try:
+        for k, (name, stmts) in enumerate(steps):
+            run("MUT " + label + (": " + name if k < len(steps) - 1 else ": the refused write is now accepted"), "OK", *stmts)
+    finally:
+        db = saved
+
+
 held = ("held binding", [ins("m1", "g1", 4400, "FAILED"), cp("m1", "g1", "network_enabled", "INTENT")])
 mutant("srb_release_net_hold removed", drop_trigger(A2, "srb_release_net_hold"), held, ("DELETED", [bset("m1", "state='DELETED'")]))
 mutant("srb_delete_net_hold removed", drop_trigger(A2, "srb_delete_net_hold"), held,
@@ -344,51 +400,40 @@ mutant("srr_reserve_net_hold_insert removed", drop_trigger(A2, "srr_reserve_net_
 mutant("srr_reserve_net_hold_update removed", drop_trigger(A2, "srr_reserve_net_hold_update"), held,
        ("row", [ins("m3", "g1", 4401, "READY"), rins("m3", "g1", "g3", 4401, None, phase="reserved")]),
        ("target", [sql("UPDATE " + R + " SET target_vmid=4400, revision=revision+1 WHERE runtime_binding_id='m3'")]))
-mutant("history branch removed from the hold view", weaken(A2, """  UNION SELECT h.vmid, h.runtime_binding_id, h.generation FROM session_runtime_binding_history h
-    JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = h.runtime_binding_id AND c.generation = h.generation
-   WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE'
-"""), ("history", [hist("m4", "g1", 4410), cp("m4", "g1", "network_enabled", "UNKNOWN")]),
-       ("insert", [ins("m4b", "g1", 4410, "ALLOCATING", "allocate")]))
-mutant("replacement source branch removed from the hold view", weaken(A2, """  UNION SELECT r.vmid, r.runtime_binding_id, r.source_generation FROM session_runtime_replacements r
-    JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = r.runtime_binding_id AND c.generation = r.source_generation
-   WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE'
-"""), ("source", [rins("m5", "ga", "gb", 4420, 4421, state="COMPLETE", phase="destroy_requested"),
-                  cp("m5", "ga", "network_enabled", "INTENT")]),
-       ("insert", [ins("m5b", "g1", 4420, "ALLOCATING", "allocate")]))
 mutant("generation-change clause removed", weaken(A2, "        OR NEW.generation IS NOT OLD.generation OR NEW.vmid IS NOT OLD.vmid)", "        )"),
-       ("switch", [ins("m6", "ga", 4430, "REPLACING", "replace"), cp("m6", "ga", "network_enabled", "INTENT"),
-                   rins("m6", "ga", "gb", 4430, 4431)]),
+       ("switch", [ins("m6", "ga", 4430, "READY"), cp("m6", "ga", "network_enabled", "INTENT")]),
        ("switch", [bset("m6", "generation='gb', vmid=4431")]))
-mutant("srb_replace_net_hold_insert removed", drop_trigger(A2, "srb_replace_net_hold_insert"),
-       ("held", [ins("m7", "g1", 4440, "READY", "", "em7"), cp("m7", "g1", "network_enabled", "INTENT")]),
-       ("replace", [sql("INSERT OR REPLACE INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES ('m7','g2',4441,'READY','','em7',1)")]))
-mutant("srb_replace_net_hold_update removed", drop_trigger(A2, "srb_replace_net_hold_update"),
-       ("held", [ins("m8", "g1", 4450, "READY", "", "em8"), cp("m8", "g1", "network_enabled", "INTENT"), ins("m8b", "g1", 4451, "READY", "", "em8b")]),
-       ("replace", [sql("UPDATE OR REPLACE " + B + " SET id='m8' WHERE id='m8b'")]))
-mutant("srb_reactivate_net_hold removed", drop_trigger(A2, "srb_reactivate_net_hold"),
-       ("legacy", [ins("m9", "g1", 4460, "DELETED", "", "em9"), cp("m9", "g1", "network_enabled", "UNKNOWN")]),
-       ("reactivate", [bset("m9", "state='ALLOCATING', pending_operation='allocate'")]))
-mutant("srr_no_replace_insert removed", drop_trigger(A2, "srr_no_replace_insert"),
-       ("row", [rins("m10x", "ga", "gb", 4470, 4471)]),
-       ("replace", [sql("INSERT OR REPLACE INTO " + R + " (runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation, "
-                        "workspace_volume_id, state, created_at, target_vmid, phase, revision) VALUES ('m10x','s','e0',4470,'ga','gb','pool:v','INTENT','t',4472,'reserved',1)")]))
-mutant("srbh_no_replace_insert removed", drop_trigger(A2, "srbh_no_replace_insert"),
-       ("row", [hist("m11", "g1", 4480)]),
-       ("replace", [sql("INSERT OR REPLACE INTO session_runtime_binding_history (id, runtime_binding_id, vmid, generation, final_state) "
-                        "SELECT id, runtime_binding_id, 4481, generation, final_state FROM session_runtime_binding_history WHERE runtime_binding_id='m11'")]))
-mutant("one_intent clause removed from srr_no_replace_insert", weaken(A2, "\n                      OR (NEW.state = 'INTENT' AND r.state = 'INTENT')))", "))"),
-       ("intent", [ins("m12", "g1", 4490, "REPLACING", "replace"), rins("m12", "g1", "g2", 4490, 4491), cp("m12", "g2", "network_enabled", "INTENT")]),
-       ("replace", [sql(RPL, "m12", 4490, "gx", "gy", 4492)]))
-ckheld = ("held checkpoint", [ins("m15", "g1", 4500, "READY"), cp("m15", "g1", "network_enabled", "INTENT"),
-                             cp("m15", "gz", "network_enabled", "COMPLETE")])
-mutant("sbc_net_no_delete removed", drop_trigger(A2, "sbc_net_no_delete"), ckheld,
-       ("delete", [sql("DELETE FROM session_bootstrap_checkpoints WHERE runtime_binding_id='m15' AND generation='g1'")]))
-mutant("sbc_net_no_rekey removed", drop_trigger(A2, "sbc_net_no_rekey"), ckheld,
-       ("rekey", [sql("UPDATE session_bootstrap_checkpoints SET stage='transport_verified' WHERE runtime_binding_id='m15' AND generation='g1'")]))
-mutant("sbc_net_no_replace_insert removed", drop_trigger(A2, "sbc_net_no_replace_insert"), ckheld,
-       ("replace", [sql("INSERT OR REPLACE INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256) VALUES ('m15','g1','network_enabled','COMPLETE',?)", "c" * 64)]))
-mutant("sbc_net_no_replace_update removed", drop_trigger(A2, "sbc_net_no_replace_update"), ckheld,
-       ("replace", [sql("UPDATE OR REPLACE session_bootstrap_checkpoints SET generation='g1' WHERE runtime_binding_id='m15' AND generation='gz'")]))
+mutant("snc_hold_open_insert removed", drop_trigger(A2, "snc_hold_open_insert"),
+       ("held", [ins("m20", "g1", 4440, "FAILED"), cp("m20", "g1", "network_enabled", "INTENT")]),
+       ("reserve", [ins("m20b", "g1", 4440, "ALLOCATING", "allocate")]))
+mutant("snc_hold_open_update removed", drop_trigger(A2, "snc_hold_open_update"),
+       ("held", [ins("m21", "g1", 4441, "FAILED"), cp("m21", "g1", "artifact_verified", "INTENT"),
+                 sql("UPDATE session_bootstrap_checkpoints SET stage='network_enabled' WHERE runtime_binding_id='m21'")]),
+       ("reserve", [ins("m21b", "g1", 4441, "ALLOCATING", "allocate")]))
+mutant("snc_hold_needs_binding_insert removed", drop_trigger(A2, "snc_hold_needs_binding_insert"),
+       ("binding", [ins("m22", "g1", 4442, "FAILED")]), ("checkpoint of another generation", [cp("m22", "gX", "network_enabled", "INTENT")]))
+mutant("snc_hold_needs_binding_update removed", drop_trigger(A2, "snc_hold_needs_binding_update"),
+       ("binding", [ins("m23", "g1", 4443, "FAILED"), cp("m23", "gX", "artifact_verified", "INTENT")]),
+       ("re-stage on another generation", [sql("UPDATE session_bootstrap_checkpoints SET stage='network_enabled' WHERE runtime_binding_id='m23'")]))
+mutant("snh_no_replace_insert removed", drop_trigger(A2, "snh_no_replace_insert"), held,
+       ("replace the log row", [sql("INSERT OR REPLACE INTO session_net_holds (runtime_binding_id, generation, vmid) VALUES ('m1','g1',4999)")]))
+mutant("snh_immutable_update removed", drop_trigger(A2, "snh_immutable_update"), held,
+       ("update the log row", [sql("UPDATE session_net_holds SET vmid=4999 WHERE vmid=4400")]))
+mutant("snh_immutable_delete removed", drop_trigger(A2, "snh_immutable_delete"), held,
+       ("delete the log row", [sql("DELETE FROM session_net_holds WHERE vmid=4400")]))
+mutant("snhr_needs_complete removed", drop_trigger(A2, "snhr_needs_complete"), held,
+       ("forged release", [sql("INSERT INTO session_net_hold_releases (runtime_binding_id, generation) VALUES ('m1','g1')")]))
+BF = "WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE'"
+mutant_pre("backfill history branch removed", weaken(A2, BF + "\n  UNION SELECT r.runtime_binding_id, r.source_generation", BF + " AND 0\n  UNION SELECT r.runtime_binding_id, r.source_generation"),
+           legacy_rows(), ("reserve a legacy history VMID", [ins("mx1", "g1", 4851, "ALLOCATING", "allocate")]))
+mutant_pre("backfill replacement source branch removed", weaken(A2, BF + "\n  UNION SELECT r.runtime_binding_id, r.target_generation", BF + " AND 0\n  UNION SELECT r.runtime_binding_id, r.target_generation"),
+           legacy_rows(), ("reserve a legacy source VMID", [ins("mx2", "g1", 4852, "ALLOCATING", "allocate")]))
+mutant_pre("backfill replacement target branch removed", weaken(A2, "AND r.target_vmid IS NOT NULL;", "AND 0;"),
+           legacy_rows(), ("reserve a legacy target VMID", [ins("mx3", "g1", 4853, "ALLOCATING", "allocate")]))
+mutant_pre("backfill binding branch removed", weaken(A2, "AND b.vmid IS NOT NULL\n  UNION", "AND 0\n  UNION"),
+           legacy_rows(), ("reserve a legacy binding VMID", [ins("mx4", "g1", 4854, "ALLOCATING", "allocate")]))
+mutant_pre("srb_reactivate_net_hold removed", drop_trigger(A2, "srb_reactivate_net_hold"),
+           legacy_rows(), ("reactivate a legacy DELETED binding", [bset("l1", "state='ALLOCATING', pending_operation='allocate'")]))
 pinned = ("ACTIVE epoch", [epoch("q1", "ACTIVE", "t", "thr"), ins("qb1", "g1", 4500, "READY", "", "q1")])
 mutant("state clause removed from se_login_fence_set", weaken(A2, "NEW.state = 'STARTING' AND NEW.thread_start_intent_at IS NULL",
        "NEW.state IN ('STARTING', 'ACTIVE') AND NEW.thread_start_intent_at IS NULL"),
@@ -410,6 +455,17 @@ mutant("se_login_fence_pins removed", drop_trigger(A2, "se_login_fence_pins"),
        ("intent", [eset("q6", "thread_start_intent_at='t'")]))
 
 # ====================================================================== read-only inventory facts the amendment relies on
+for tname in ("session_net_holds", "session_net_hold_releases"):
+    cols = [(r[1], r[5]) for r in db.execute("PRAGMA table_info(" + tname + ")")]
+    idx = list(db.execute("PRAGMA index_list(" + tname + ")"))
+    ddl = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (tname,)).fetchone()[0]
+    keyed = [c for c, pkpos in cols if pkpos]
+    cases += 1
+    ok = keyed == ["runtime_binding_id", "generation"] and all(i[3] == "pk" for i in idx) and "WITHOUT ROWID" in ddl
+    fails += not ok
+    print("PASS" if ok else "FAIL", "A2-INV.6 executed schema:", tname, "is WITHOUT ROWID and its only key is the primary key", keyed,
+          "(no implicit rowid, no other unique index)")
+
 if inventory_rev:
     def git(*args):
         return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
@@ -423,13 +479,6 @@ if inventory_rev:
          store.count("INSERT INTO session_runtime_binding_history") == 2),
         ("A2-INV.4 the hold view is not yet in the product (design only)", "session_vmid_net_holds" not in store),
     ]
-    sqlite_go = git("show", inventory_rev + ":internal/store/sqlite.go")
-    unique = sorted(set(re.findall(r"CREATE UNIQUE INDEX (?:IF NOT EXISTS )?([a-z_0-9]+) ON (?:session_runtime_bindings|session_runtime_replacements|"
-                                   r"session_bootstrap_checkpoints|session_runtime_binding_history)\b", sqlite_go)))
-    covered = ["session_runtime_bindings_owner_epoch_id", "session_runtime_bindings_vmid_reserved",
-               "session_runtime_replacements_one_intent", "session_runtime_replacements_target_vmid"]
-    facts.append(("A2-INV.6 every unique index of the hold-bearing tables has a REPLACE case (A2-C6.19-.38); found " + ", ".join(unique),
-                  unique == sorted(covered)))
     account = git("show", inventory_rev + ":internal/sessionaccount/service.go")
     facts.append(("A2-INV.5 deployed StartLogin checks only the in-memory login map, not the epoch state",
                   "func (s *Service) StartLogin" in account and "s.logins[key]" in account and "ACTIVE" not in account))
