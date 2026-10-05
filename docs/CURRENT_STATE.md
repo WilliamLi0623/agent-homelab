@@ -14,8 +14,9 @@ ABANDONED. "ACTIVE" only when a live agent or worktree is verifiable.
 ## 1. Summary
 
 - **Product.** The V3 task control plane (P0-P30) was built and exercised with
-  historical evidence in `docs/migration/`; its acceptance matrices are not fully
-  reconciled (V3-ACC) and hosted CI has never run. No release tag.
+  historical evidence in `docs/migration/`. The V3-ACC reconciliation (`1849196`, in
+  review) rates 27 of 31 phases HISTORICAL and 4 OPEN (P4 `codexctl` gaps, P18 failure
+  injection, P29 hosted CI, P30 docs); none is freshly PROVEN. No release tag.
 - **Current milestone.** P28 interactive Sessions: T1 and T3 DONE, T2 partial, T4
   (persistent Session-LXC bootstrap) stopped behind the lifecycle gate G-LIFECYCLE.
 - **Critical path.** G-LIFECYCLE: the R5 design is accepted, amendment A1 has two open
@@ -115,12 +116,13 @@ restart earlier ones.
 
 | Layer | Step | State | Evidence / gap |
 | --- | --- | --- | --- |
-| V3 | P0-P17 (freeze V2, controller, agentd, K3s, capacity, E2E, publication, failover, Kueue) | DONE (historical) | `docs/migration/p6..p17`; full matrices not re-proven |
-| V3 | P18 failure injection | OPEN in V3-ACC | partial evidence in P26/P27 docs |
-| V3 | P19-P27 (Windows bootstrap, readiness, legacy reconcile, LXC210/VM101, runner, E2E, reboot, scale) | DONE (historical) | `docs/migration/p19..p27`; 0/1/3/5 scaling not all proven |
-| V3 | P28 secret and isolation audit | DONE; residual B14 | 2026-09-23 audit; GOV-SEC 2026-10-05 |
-| V3 | P29 release CI | OPEN | local checks only; hosted CI never ran (GOV-CI) |
-| V3 | P30 operations docs | PARTIAL | `docs/operations.md` exists; final pass after V3-ACC |
+| V3 | P0-P3, P5-P17 (freeze V2, inventory, agentd, CC Hub, K3s, capacity, E2E, publication, failover, Kueue) | HISTORICAL (V3-ACC) | cell references in `docs/migration/v3-acceptance-2026-10-05.md` (`1849196`); full matrices not re-proven |
+| V3 | P4 Controller API, MCP, SQLite, codexctl | OPEN (V3-ACC) | `codexctl nodes`, `capacity` and `providers` return "Controller endpoint is not implemented" (`cmd/codexctl/main.go:121`, verified by the orchestrator) |
+| V3 | P18 failure injection | OPEN (V3-ACC) | provider outage, cancellation and duplicate-effect matrix never run |
+| V3 | P19-P27 (Windows bootstrap, readiness, legacy reconcile, LXC210/VM101, runner, E2E, reboot, scale) | HISTORICAL (V3-ACC) | `docs/migration/p19..p27`; 0/1/3/5 scaling not all proven |
+| V3 | P28 secret and isolation audit | HISTORICAL; residual B14 | 2026-09-23 audit; GOV-SEC 2026-10-05 |
+| V3 | P29 release CI | OPEN (V3-ACC) | hosted CI never ran; GOV-CI `4937753` in review |
+| V3 | P30 operations docs | OPEN (V3-ACC) | `docs/operations.md` exists; final pass after V3-ACC |
 | P28 | T1 baseline/spec, T3 Session domain | DONE | plan ledger |
 | P28 | T2 Linux feasibility probes | PARTIAL | residual probe gaps in the plan ledger |
 | P28 | T4 persistent Session-LXC bootstrap | STOPPED at G-LIFECYCLE | source assembly present, production bootstrap disabled |
@@ -162,8 +164,8 @@ reviews of this round) runs now.
 | --- | --- | --- | --- | --- |
 | GOV-SYNC | D7: replay the pre-rewrite work onto the published line | BLOCKED on owner | D7, B15 | Replay branches off this carrier; per-commit patch equivalence; no removed value or personal email in trees, messages or metadata; independent verification |
 | GOV-CI | Hosted CI | REVIEW: `4937753` on `agent/codex-b-gov-ci-20261005b` | codex-a review; B15 before push | Changes from `f0a34f5`: push trigger only on `main`; Go pinned to 1.24.11 (the 1.24 line of the last Linux pass, and gitleaks v8.30.1's minimum); gitleaks scans only the pushed or PR range; PR head checkout with full history; PR identity gate; LF scripts run directly. Local (Windows, codex-b sandbox): build, vet, UI 25 tests and build, gitleaks range scan, YAML/actionlint, hygiene all exit 0; Go tests failed only in `internal/codexsession` and `internal/muse`, which pass outside the sandbox (orchestrator rerun 13:52). Commit subject has a stray UTF-8 BOM (cosmetic; fix only with the owner's remap). Next: codex-a review (`.worktrees/_inputs/codex-a-govci-review/TASK.md`), then push and a green hosted run. |
-| V3-ACC | Original V3 acceptance matrices | DISPATCHED (Muse) | - | `docs/migration/v3-acceptance-2026-10-05.md`: every cell PROVEN / HISTORICAL / OPEN with a reference |
-| REV-R2 | Non-author review of this round's rules and hygiene commits | REVIEW: round 1 CHANGES_REQUESTED (codex-b, `a794de4..0550cf1`), fixes committed, re-review dispatched | - | Round 1 P1s: hygiene output printed matched values; a `git grep` error was reported as OK; one-character email local parts were not masked. All three reproduced by the new `scripts/test-check-scripts.sh` (RED), then fixed (GREEN). Non-blocking items (ULA coverage, board-row rule, pointer-only tool files, board inconsistencies, documentation-value labels) also fixed. |
+| V3-ACC | Original V3 acceptance matrices | REVIEW: `1849196` (Muse) on `agent/muse-v3acc-20261005b` | non-author review | 31 cells: 0 PROVEN, 27 HISTORICAL, 4 OPEN (P4, P18, P29, P30); release blockers ranked in its section 7. P4 verified by the orchestrator. |
+| REV-R2 | Non-author review of this round's rules and hygiene commits | REVIEW: round 3 dispatched | - | Round 1 (`a794de4..0550cf1`, codex-b): three P1s (hygiene output printed matched values; a `git grep` error reported OK; one-character email local parts unmasked), fixed in `4df1fb3`. Round 2 (`0550cf1..552e32c`): those resolved; new P1 (identity check swallowed a failed message read) and a test that inherited global commit signing; also uppercase ULA and staged-snapshot scanning. All fixed with regression cases: `scripts/test-check-scripts.sh` 15/15, also under a broken global signing config. |
 | WP-01A-A2 | Fix C6 (`ReconcileLost` frees a VMID without the network checkpoint) and C8 (device login admitted for an ACTIVE epoch with a bound thread) | BLOCKED | GOV-SYNC | Revised spec + negative controls, then third exact-SHA review |
 | B13-ADJ | Adjudicate WP-00A/B review conflict | BLOCKED | GOV-SYNC | Re-run the deterministic probes at the deployed source; verdict per finding |
 | WP-01B | Store transitions | BLOCKED | A2 accepted | Single writer from `b505cba` + backup patch; Windows and Linux store tests; review |
@@ -179,7 +181,7 @@ No release tag is permitted until the applicable acceptance matrix passes.
 | ID | Class | Affects | Evidence | Resolution | Owner |
 | --- | --- | --- | --- | --- | --- |
 | **B9** | history divergence | all unpublished work | Pre-rewrite and published lines share no commit; the critical path lives only in the bundle. | D7 replay. Until then: commit locally, push nothing, never merge across lines. | Owner |
-| **B15** | identity leak | every push | Repo-local `user.email` is the personal address; all 19 board commits and every new local commit carry it (author and committer). 134 of the 136 pre-rewrite commits carry it too. An agent attempt to re-author the 19 commits was blocked by the permission classifier as a history rewrite. | Owner sets a noreply `user.email` for this repository and remaps unpushed commits (with D7). Gate: `scripts/check-commit-identity.sh`. | Owner |
+| **B15** | identity leak | every push | Repo-local `user.email` is the personal address; all 19 board commits and every new local commit carry it (author and committer). All 122 commits in the replay range (`a887103..` over every old tip that descends from it) carry it too (fresh count 14:05). An agent attempt to re-author the 19 commits was blocked by the permission classifier as a history rewrite. | Owner sets a noreply `user.email` for this repository and remaps unpushed commits (with D7). Gate: `scripts/check-commit-identity.sh`. | Owner |
 | **B14** | security residual | published history, D7 | 13:30 scan found in the tree and in published history: a tailnet (100.64/10) address of the Proxmox host (also a script default), a Cloudflare tunnel ID, host key-file paths, a real SSH alias (also in a Pester fixture). Fixed in the tree this round; the guard covers the address, key-path and tunnel-ID classes (an alias has no generic pattern). A replay preview (14:00) shows the pre-rewrite line still adds the alias in four files (`docs/agents/verification/2026-10-04-runtime-snapshot.md`, `docs/agents/reviews/2026-10-04-recovery-second-review.md`, `docs/execution/AUDIT_REPORT.md`, `tests/bootstrap/ReadinessGate.Tests.ps1`); no address, key path or user path. | Decide whether a second history rewrite or GitHub purge is warranted (repository is private); the D7 replay must rename the alias in those files. | Owner |
 | B12 | spec divergence | A2, WP-01B/C | R5 spec variants 269/913/1109 lines; two acceptance records (`b99a4df`, `f622f6e`). | Resolved by the D7 replay order (R5 + A1 on top of the working line), then rerun the R5 probes. | Replay operator |
 | B13 | review conflict | WP-00A/B, B-03 | Claude APPROVE (`853c864`, `502cc06`) vs Codex `1d4cfb5` CHANGES_REQUESTED with failing probes (stale STOP while guest RUNNING; expired credential writer admitted). | B13-ADJ after D7. | Reviewers |
@@ -188,7 +190,7 @@ No release tag is permitted until the applicable acceptance matrix passes.
 | B5 | external dependency | P28-T6 | Codex B credential use inside the product needs owner authorization (separate from using the codex-b CLI as a development agent). | Owner approval before any use. | Owner |
 | B8 | deployment gate | worker image, Controller redeploy | Provider host and Proxmox host are configuration, not source: set `CODEX_CCH_HOSTS`, `CODEX_CCH_ROUTE_BASE_URL`, and `PROXMOX_HOST` for `deploy/worker/Prepare-AgentRuntime.ps1`. | Set before deploying a build from the sanitized line. | Runtime operator |
 | B1 | security | publication | History rewritten and force-pushed 2026-10-05; old objects may stay reachable by SHA until GitHub purges them; earlier clones keep them. | Optional GitHub Support purge (deferred). | Owner |
-| B11 | agent availability | routing | CLIs verified 13:45: codex-b (`codex exec`, answers as GPT-6), Muse (`ccr code -p`, answers as Muse Spark), Antigravity (`agy -p`, default model Claude Opus 4.6). Antigravity headless auto-denies every shell command ("command" permission cannot be prompted), so two headless review runs ended after one step; it needs owner-added allow-rules (for example `command(git *)`) in its settings or an owner-launched desktop session. ChatGPT desktop (codex-a) is owner-driven. | Owner adds Antigravity allow-rules or runs it from the desktop; capability on real tasks is judged per result. | Owner / orchestrator |
+| B11 | agent availability | routing | CLIs verified 13:45: codex-b (`codex exec`, answers as GPT-6), Muse (`ccr code -p`, answers as Muse Spark), Antigravity (`agy -p`, default model Claude Opus 4.6). Antigravity headless auto-denies every shell command ("command" permission cannot be prompted), so two headless review runs ended after one step; it needs owner-added allow-rules (for example `command(git *)`) in its settings or an owner-launched desktop session. Muse's first headless run ended mid-task without output and without a recorded denial; resuming the same conversation with `--continue` finished it. ChatGPT desktop (codex-a) is owner-driven. | Owner adds Antigravity allow-rules or runs it from the desktop; capability on real tasks is judged per result. | Owner / orchestrator |
 
 Closed this round: B2, B3 (earlier), B6 (D11 removed the dirty trees, backup holds their
 changes), B7 (pre-rewrite `AGENTS.md` and the ChatGPT tree's edits folded into
@@ -268,7 +270,7 @@ Only the orchestrator edits this table; agents report their result and the orche
 | Claude orchestrator | board, rules, hygiene | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8` | `807fd99`, `ad1239d`, `131bd4a` and this commit |
 | codex-b | GOV-CI | DONE 13:53 (`codex exec`, workspace-write sandbox, network on), awaiting review | `.worktrees/codex-b-gov-ci-20261005b` / `agent/codex-b-gov-ci-20261005b` (base `131bd4a`), clean | `4937753` |
 | codex-b (second run) | REV-R2, moved from Antigravity | round 1 DONE 13:53 (CHANGES_REQUESTED); round 2 dispatched after the fix commit | none (read-only sandbox on the carrier) | review text in the orchestrator's scratch output, summarized in the task board |
-| Muse | V3-ACC | DISPATCHED 13:46 (`claude -p` through the ccr router) | `.worktrees/muse-v3acc-20261005b` / `agent/muse-v3acc-20261005b` (base `131bd4a`) | pending |
+| Muse | V3-ACC | DONE 14:02 (two runs of `claude -p` through the ccr router; backend `meta/muse-spark-1.3-contributor`) | `.worktrees/muse-v3acc-20261005b` / `agent/muse-v3acc-20261005b` (base `131bd4a`), clean | `1849196` |
 | Antigravity | REV-R2 | BLOCKED (headless cannot run commands, B11) | - | WP-03V `6680442` |
 | codex-a | reviews | READY (owner-driven) | - | A1 review `4f0a07f` |
 
