@@ -891,9 +891,9 @@ Invariants added by R5-A1:
 
 **C6: the hold is on the VMID, not on the `destroy` request.** R5-A1 held a Controller-issued `destroy` while the guest's `network_enabled` checkpoint is INTENT or UNKNOWN. The review showed that the harm in case (c) of R5-A1 C6 item 3 needs only that the VMID is *released* and then *reserved again* while the PUT may still be in flight. A destroy is only one way to reach that. `ReconcileLost` (D34) reaches FAILED without any request, and an operator Delete of that FAILED binding, or a replacement whose source guest vanished, then releases the VMID without sending `destroy`. Facts at `f1b90b4`: the Controller reserves a VMID through the partial unique index `ON CONFLICT(vmid) WHERE vmid IS NOT NULL AND state != 'DELETED'` and the INTENT replacement targets (`internal/store/session_runtime.go:84-88, 128-129`). A FAILED binding therefore keeps its VMID. The VMID is released at exactly two writes: a binding becoming DELETED (history row, `:284`) and a completed replacement that moves the binding to the target generation and VMID (history row for the source, `:588`). A row of the history table records every released (binding, generation, VMID) triple. Contract:
 
-1. **Held VMID.** A VMID `v` is *held* while some `(binding I, generation G)` whose VMID is `v` has a `network_enabled` checkpoint that is INTENT or UNKNOWN. The VMID of `(I, G)` is the binding's `vmid` when `G` is its current generation, the history row's `vmid` for a released generation, the replacement row's `vmid` for its `source_generation`, and its `target_vmid` for its `target_generation`. View `session_vmid_net_holds` in the literal set lists them as `(vmid, runtime_binding_id, generation)`. R5-A1's rule for what releases the checkpoint stands: only COMPLETE, by re-observation of the owned guest (D6). An absent checkpoint means no PUT was ever claimed.
-2. **No release while held.** A binding write that leaves its current `(I, G, v)` (into DELETED, or to another generation or VMID) and a deletion of a binding row are refused while `(I, G)` has an unresolved `network_enabled` checkpoint (`srb_release_net_hold`, `srb_delete_net_hold`). This covers Delete with or without a `destroy` request, the replacement switch, and any writer, schema 17 or not, that reaches the database. It also covers the implicit deletes of SQLite's REPLACE conflict resolution, which with `recursive_triggers = OFF` fires no delete trigger (review of `b4982ce`, P1: `INSERT OR REPLACE` of a held binding row dropped its hold): an INSERT whose `id` or `epoch_id` collides with a held binding, and an UPDATE (including `UPDATE OR REPLACE`) that makes `id` or `epoch_id` collide with one, are refused (`srb_replace_net_hold_insert`, `srb_replace_net_hold_update`), a replacement row or binding history row is never replaced, including through the partial unique indexes `session_runtime_replacements_one_intent` and `session_runtime_replacements_target_vmid` (`srr_no_replace_insert`, `srbh_no_replace_insert`; a collision through `session_runtime_replacements_target_vmid` is already refused by `srr_reserve_net_hold_insert` and `srr_reserve_net_hold_update` whenever the row it would remove carries a hold, so it needs no clause of its own), and the unresolved `network_enabled` checkpoint itself is never deleted, re-keyed, replaced by an INSERT or overwritten by an UPDATE onto its key (`sbc_net_no_delete`, `sbc_net_no_rekey`, `sbc_net_no_replace_insert`, `sbc_net_no_replace_update`; review round 2, two P1). The only ways out of an unresolved checkpoint are the status updates INTENT or UNKNOWN to UNKNOWN or to COMPLETE (the R5 evidence rule, a store duty). The contract does not depend on `recursive_triggers`. Completeness: the rows that carry a hold are bindings, binding history, replacements and the checkpoint; the probe lists every unique index of those four tables in the deployed twin and fails if one has no REPLACE case (A2-INV.6).
-3. **No reservation of a held VMID.** Inserting a binding with a held `vmid`, changing a binding's `vmid` to a held one, leaving DELETED for a held VMID (`srb_reactivate_net_hold`; review P2: a legacy DELETED binding with an unresolved checkpoint could return to ALLOCATING at its unchanged VMID), and inserting or setting a replacement `target_vmid` to a held one are refused (`srb_reserve_net_hold_insert`, `srb_reserve_net_hold_update`, `srr_reserve_net_hold_insert`, `srr_reserve_net_hold_update`). A hold never blocks its own `(I, G)`: a replacement may still move the binding onto its target generation while that generation's own checkpoint is unresolved, because the late PUT of that generation targets the guest the binding then owns. The allocator (`AllocateSessionRuntimeBinding`, `ReserveSessionRuntimeBinding`, `reserveReplacementTarget`) MUST add `SELECT vmid FROM session_vmid_net_holds` to its reserved set, so it skips a held VMID instead of hitting the trigger. Item 3 also covers holds that predate schema 17: a binding already DELETED (or replaced) by a pre-17 binary while its checkpoint was INTENT or UNKNOWN is still found through the history and replacement rows, although the VMID was released. WP-01E MUST list every held VMID of the production copy, with the stage status, before any dry-run write.
+1. **A hold is an append-only fact, not a view over replaceable rows.** Reviews of `b4982ce`, `c255a7c` and `709fbd3` each found a new way to make a *derived* hold disappear: `INSERT OR REPLACE` of a binding, a replacement row or a checkpoint through a unique key (`id`, `epoch_id`, `(session_id, id)`, the partial VMID and one-INTENT indexes, the implicit `rowid`) deletes the row without firing a delete trigger while `recursive_triggers = OFF`, and ordinary guards on one key left the next key open. Guarding every key of every source row is open-ended, so the hold no longer depends on those rows. When a `network_enabled` checkpoint is written at INTENT or UNKNOWN, a trigger appends one row `(runtime_binding_id, generation, vmid)` to `session_net_holds`, taking the VMID from the binding's own row of that generation (a checkpoint with no such binding row is refused). The log tables are `WITHOUT ROWID` with the primary key `(runtime_binding_id, generation)` as their only key, so there is no implicit `rowid` and no other unique index for a REPLACE to conflict on; an INSERT that collides with that key is refused, and rows are never updated or deleted. The *held VMIDs* are the logged holds that have no row in `session_net_hold_releases`. Whatever later happens to the binding, history, replacement or checkpoint rows (deleted, replaced, re-keyed, overwritten), the VMID stays held. Fails closed.
+2. **The only release is an observation.** A release row is inserted only when the same `(binding, generation)` has a `network_enabled` checkpoint that is COMPLETE, and in practice by the trigger on the in-place status update to COMPLETE (R5 evidence rule: re-observation of the owned guest, D6, a store duty). A checkpoint that is deleted or replaced, instead of updated, never releases anything: the VMID stays held until the reserved operator action (R5-A1 C6 item 4). Release rows are immutable.
+3. **What a held VMID forbids.** (a) A binding write that leaves its current `(I, G, v)` (into DELETED, to another generation or VMID) and the deletion of a binding row while `(I, G)` has an unreleased hold (`srb_release_net_hold`, `srb_delete_net_hold`). (b) A binding insert with a held `vmid`, a binding VMID change to a held one, leaving DELETED for a held one (`srb_reactivate_net_hold`, review P2), and a replacement `target_vmid` insert or change to a held one (`srb_reserve_net_hold_insert`, `srb_reserve_net_hold_update`, `srr_reserve_net_hold_insert`, `srr_reserve_net_hold_update`). A hold never blocks its own `(I, G)`. The allocator (`AllocateSessionRuntimeBinding`, `ReserveSessionRuntimeBinding`, `reserveReplacementTarget`) MUST add `SELECT vmid FROM session_vmid_net_holds` to its reserved set, so it skips a held VMID instead of hitting a trigger. (c) Holds that predate schema 17 are written by a backfill statement of migration 17, before the triggers exist, from the unresolved checkpoints joined to the binding row, the history rows and the replacement source and target generations; WP-01E MUST list every held VMID of the production copy, with the stage status, before any dry-run write. The probe's systematic attack set (A2-C6.20-.40) runs every REPLACE and DELETE path of the four source tables, including `rowid`, and requires that the VMID is still held and still cannot be reserved afterwards. Not covered by this contract: a writer that forges COMPLETE without observation (store duty), tampering with the log tables' schema, and the pre-existing overwrite of a COMPLETE checkpoint by `UPDATE OR REPLACE` of another row onto its key (review round 3, P2; it adds a hold, never removes one; WP-01B should add an immutability trigger for COMPLETE rows against it).
 4. **`ReconcileLost` stays observation-only and is admitted as R5 specifies.** It may move a READY or STOPPED binding with a missing guest to FAILED with an unresolved checkpoint, because FAILED releases nothing. Its `runtime.lost` event carries `network_release_unresolved = true` in that case. E6 and the Session projection (ERROR) follow as before. Delete of that binding stays refused at admission (R5-A1 Delete row) and in the database (item 2). The guest is gone, so re-observation can never reach COMPLETE. The VMID stays held until the reserved operator action of R5-A1 C6 item 4, which must record its evidence. This costs at most one VMID of 1000 per occurrence and is fail closed.
 5. **Why this closes case (c).** A late PUT addressed to `v` can modify another guest only if a guest other than `g` holds `v` at delivery. The Controller creates guests only at VMIDs it has reserved (the nextid preflight refuses an occupied VMID, `manager.go:229`). By items 2 and 3, `v` is neither released nor reserved again while the PUT may be in flight. The R5-A1 `destroy` hold (`srb_destroy_net_hold`, `srr_destroy_net_hold`) stays as an earlier refusal on the request path.
 6. **Residual, outside the Controller.** A human or another tool creating a guest by hand at a held VMID in the Session range 4000–4999 is not prevented by the Controller. D5 reserves that range for Sessions; the WP-01E inventory and the `runtime.lost` event name the held VMIDs. If PVE enforces the PUT's `digest`, that case is refused as well, but nothing relies on it (R5-A1).
@@ -910,52 +910,104 @@ Invariants added by R5-A1:
 
 ```sql
 -- BEGIN R5-A2 LITERAL AMENDMENT SET
--- C6: a VMID whose network release may still be in flight is neither released nor reserved again
-CREATE VIEW session_vmid_net_holds AS
-  SELECT b.vmid AS vmid, b.id AS runtime_binding_id, b.generation AS generation FROM session_runtime_bindings b
+-- C6: a VMID whose network release may still be in flight is held in an append-only log
+CREATE TABLE session_net_holds (
+  runtime_binding_id TEXT NOT NULL, generation TEXT NOT NULL,
+  vmid INTEGER NOT NULL CHECK (vmid BETWEEN 4000 AND 4999), created_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (runtime_binding_id, generation)) WITHOUT ROWID;
+CREATE TABLE session_net_hold_releases (
+  runtime_binding_id TEXT NOT NULL, generation TEXT NOT NULL, released_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (runtime_binding_id, generation)) WITHOUT ROWID;
+-- backfill of holds that predate schema 17 (runs once, before the triggers below)
+INSERT INTO session_net_holds (runtime_binding_id, generation, vmid)
+  SELECT b.id, b.generation, b.vmid FROM session_runtime_bindings b
     JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = b.id AND c.generation = b.generation
    WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE' AND b.vmid IS NOT NULL
-  UNION SELECT h.vmid, h.runtime_binding_id, h.generation FROM session_runtime_binding_history h
+  UNION SELECT h.runtime_binding_id, h.generation, h.vmid FROM session_runtime_binding_history h
     JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = h.runtime_binding_id AND c.generation = h.generation
    WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE'
-  UNION SELECT r.vmid, r.runtime_binding_id, r.source_generation FROM session_runtime_replacements r
+  UNION SELECT r.runtime_binding_id, r.source_generation, r.vmid FROM session_runtime_replacements r
     JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = r.runtime_binding_id AND c.generation = r.source_generation
    WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE'
-  UNION SELECT r.target_vmid, r.runtime_binding_id, r.target_generation FROM session_runtime_replacements r
+  UNION SELECT r.runtime_binding_id, r.target_generation, r.target_vmid FROM session_runtime_replacements r
     JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = r.runtime_binding_id AND c.generation = r.target_generation
    WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE' AND r.target_vmid IS NOT NULL;
+CREATE VIEW session_vmid_net_holds AS
+  SELECT h.vmid AS vmid, h.runtime_binding_id AS runtime_binding_id, h.generation AS generation
+    FROM session_net_holds h
+   WHERE NOT EXISTS (SELECT 1 FROM session_net_hold_releases r
+                      WHERE r.runtime_binding_id = h.runtime_binding_id AND r.generation = h.generation);
+CREATE TRIGGER snh_no_replace_insert BEFORE INSERT ON session_net_holds
+  WHEN EXISTS (SELECT 1 FROM session_net_holds h WHERE h.runtime_binding_id = NEW.runtime_binding_id AND h.generation = NEW.generation)
+  BEGIN SELECT RAISE(ABORT, 'schema17: a hold is written once, never replaced'); END;
+CREATE TRIGGER snh_immutable_update BEFORE UPDATE ON session_net_holds
+  BEGIN SELECT RAISE(ABORT, 'schema17: holds are append-only'); END;
+CREATE TRIGGER snh_immutable_delete BEFORE DELETE ON session_net_holds
+  BEGIN SELECT RAISE(ABORT, 'schema17: holds are append-only'); END;
+CREATE TRIGGER snhr_needs_complete BEFORE INSERT ON session_net_hold_releases
+  WHEN NOT EXISTS (SELECT 1 FROM session_net_holds h
+                    JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = h.runtime_binding_id AND c.generation = h.generation
+                   WHERE h.runtime_binding_id = NEW.runtime_binding_id AND h.generation = NEW.generation
+                     AND c.stage = 'network_enabled' AND c.status = 'COMPLETE')
+  BEGIN SELECT RAISE(ABORT, 'schema17: a hold is released only by a COMPLETE network checkpoint'); END;
+CREATE TRIGGER snhr_immutable_update BEFORE UPDATE ON session_net_hold_releases
+  BEGIN SELECT RAISE(ABORT, 'schema17: hold releases are append-only'); END;
+CREATE TRIGGER snhr_immutable_delete BEFORE DELETE ON session_net_hold_releases
+  BEGIN SELECT RAISE(ABORT, 'schema17: hold releases are append-only'); END;
+CREATE TRIGGER snc_hold_needs_binding_insert BEFORE INSERT ON session_bootstrap_checkpoints
+  WHEN NEW.stage = 'network_enabled' AND NEW.status <> 'COMPLETE'
+   AND NOT EXISTS (SELECT 1 FROM session_runtime_bindings b
+                    WHERE b.id = NEW.runtime_binding_id AND b.generation = NEW.generation AND b.vmid IS NOT NULL)
+  BEGIN SELECT RAISE(ABORT, 'schema17: a network checkpoint needs its binding generation and VMID'); END;
+CREATE TRIGGER snc_hold_needs_binding_update BEFORE UPDATE ON session_bootstrap_checkpoints
+  WHEN NEW.stage = 'network_enabled' AND NEW.status <> 'COMPLETE'
+   AND NOT (OLD.stage = 'network_enabled' AND OLD.runtime_binding_id IS NEW.runtime_binding_id AND OLD.generation IS NEW.generation)
+   AND NOT EXISTS (SELECT 1 FROM session_runtime_bindings b
+                    WHERE b.id = NEW.runtime_binding_id AND b.generation = NEW.generation AND b.vmid IS NOT NULL)
+  BEGIN SELECT RAISE(ABORT, 'schema17: a network checkpoint needs its binding generation and VMID'); END;
+CREATE TRIGGER snc_hold_open_insert AFTER INSERT ON session_bootstrap_checkpoints
+  WHEN NEW.stage = 'network_enabled' AND NEW.status <> 'COMPLETE'
+  BEGIN
+    INSERT INTO session_net_holds (runtime_binding_id, generation, vmid)
+      SELECT b.id, b.generation, b.vmid FROM session_runtime_bindings b
+       WHERE b.id = NEW.runtime_binding_id AND b.generation = NEW.generation
+         AND NOT EXISTS (SELECT 1 FROM session_net_holds h WHERE h.runtime_binding_id = b.id AND h.generation = b.generation);
+  END;
+CREATE TRIGGER snc_hold_open_update AFTER UPDATE ON session_bootstrap_checkpoints
+  WHEN NEW.stage = 'network_enabled' AND NEW.status <> 'COMPLETE'
+   AND NOT (OLD.stage = 'network_enabled' AND OLD.runtime_binding_id IS NEW.runtime_binding_id AND OLD.generation IS NEW.generation)
+  BEGIN
+    INSERT INTO session_net_holds (runtime_binding_id, generation, vmid)
+      SELECT b.id, b.generation, b.vmid FROM session_runtime_bindings b
+       WHERE b.id = NEW.runtime_binding_id AND b.generation = NEW.generation
+         AND NOT EXISTS (SELECT 1 FROM session_net_holds h WHERE h.runtime_binding_id = b.id AND h.generation = b.generation);
+  END;
+CREATE TRIGGER snc_hold_release AFTER UPDATE ON session_bootstrap_checkpoints
+  WHEN OLD.stage = 'network_enabled' AND OLD.status <> 'COMPLETE' AND NEW.stage = 'network_enabled' AND NEW.status = 'COMPLETE'
+   AND NEW.runtime_binding_id IS OLD.runtime_binding_id AND NEW.generation IS OLD.generation
+  BEGIN
+    INSERT INTO session_net_hold_releases (runtime_binding_id, generation)
+      SELECT h.runtime_binding_id, h.generation FROM session_net_holds h
+       WHERE h.runtime_binding_id = NEW.runtime_binding_id AND h.generation = NEW.generation
+         AND NOT EXISTS (SELECT 1 FROM session_net_hold_releases r
+                          WHERE r.runtime_binding_id = h.runtime_binding_id AND r.generation = h.generation);
+  END;
 CREATE TRIGGER srb_release_net_hold BEFORE UPDATE ON session_runtime_bindings
   WHEN ((NEW.state = 'DELETED' AND OLD.state IS NOT 'DELETED')
         OR NEW.generation IS NOT OLD.generation OR NEW.vmid IS NOT OLD.vmid)
-   AND EXISTS (SELECT 1 FROM session_bootstrap_checkpoints c
-               WHERE c.runtime_binding_id = OLD.id AND c.generation = OLD.generation
-                 AND c.stage = 'network_enabled' AND c.status <> 'COMPLETE')
+   AND EXISTS (SELECT 1 FROM session_vmid_net_holds h WHERE h.runtime_binding_id = OLD.id AND h.generation IS OLD.generation)
   BEGIN SELECT RAISE(ABORT, 'schema17: the VMID is held while the network release is unresolved'); END;
 CREATE TRIGGER srb_delete_net_hold BEFORE DELETE ON session_runtime_bindings
-  WHEN EXISTS (SELECT 1 FROM session_bootstrap_checkpoints c
-               WHERE c.runtime_binding_id = OLD.id AND c.generation = OLD.generation
-                 AND c.stage = 'network_enabled' AND c.status <> 'COMPLETE')
+  WHEN EXISTS (SELECT 1 FROM session_vmid_net_holds h WHERE h.runtime_binding_id = OLD.id AND h.generation IS OLD.generation)
   BEGIN SELECT RAISE(ABORT, 'schema17: the VMID is held while the network release is unresolved'); END;
 CREATE TRIGGER srb_reserve_net_hold_insert BEFORE INSERT ON session_runtime_bindings
   WHEN NEW.vmid IS NOT NULL AND NEW.vmid IN (SELECT vmid FROM session_vmid_net_holds)
   BEGIN SELECT RAISE(ABORT, 'schema17: a held VMID cannot be reserved'); END;
-CREATE TRIGGER srb_replace_net_hold_insert BEFORE INSERT ON session_runtime_bindings
-  WHEN EXISTS (SELECT 1 FROM session_runtime_bindings b
-                JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = b.id AND c.generation = b.generation
-               WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE'
-                 AND (b.id = NEW.id OR b.epoch_id IS NEW.epoch_id))
-  BEGIN SELECT RAISE(ABORT, 'schema17: the VMID is held while the network release is unresolved'); END;
 CREATE TRIGGER srb_reserve_net_hold_update BEFORE UPDATE ON session_runtime_bindings
   WHEN NEW.vmid IS NOT NULL AND NEW.vmid IS NOT OLD.vmid
    AND EXISTS (SELECT 1 FROM session_vmid_net_holds h WHERE h.vmid = NEW.vmid
                 AND NOT (h.runtime_binding_id = NEW.id AND h.generation IS NEW.generation))
   BEGIN SELECT RAISE(ABORT, 'schema17: a held VMID cannot be reserved'); END;
-CREATE TRIGGER srb_replace_net_hold_update BEFORE UPDATE ON session_runtime_bindings
-  WHEN EXISTS (SELECT 1 FROM session_runtime_bindings b
-                JOIN session_bootstrap_checkpoints c ON c.runtime_binding_id = b.id AND c.generation = b.generation
-               WHERE c.stage = 'network_enabled' AND c.status <> 'COMPLETE'
-                 AND b.rowid <> OLD.rowid AND (b.id = NEW.id OR b.epoch_id IS NEW.epoch_id))
-  BEGIN SELECT RAISE(ABORT, 'schema17: the VMID is held while the network release is unresolved'); END;
 CREATE TRIGGER srb_reactivate_net_hold BEFORE UPDATE ON session_runtime_bindings
   WHEN OLD.state = 'DELETED' AND NEW.state IS NOT 'DELETED' AND NEW.vmid IS NOT NULL
    AND NEW.vmid IN (SELECT vmid FROM session_vmid_net_holds)
@@ -970,35 +1022,6 @@ CREATE TRIGGER srr_reserve_net_hold_update BEFORE UPDATE ON session_runtime_repl
    AND EXISTS (SELECT 1 FROM session_vmid_net_holds h WHERE h.vmid = NEW.target_vmid
                 AND NOT (h.runtime_binding_id = NEW.runtime_binding_id AND h.generation = NEW.target_generation))
   BEGIN SELECT RAISE(ABORT, 'schema17: a held VMID cannot be reserved'); END;
--- no-replace guards: a conflicting INSERT OR REPLACE would delete the row and its hold without firing a delete trigger
-CREATE TRIGGER srr_no_replace_insert BEFORE INSERT ON session_runtime_replacements
-  WHEN EXISTS (SELECT 1 FROM session_runtime_replacements r
-               WHERE r.runtime_binding_id = NEW.runtime_binding_id
-                 AND (r.target_generation = NEW.target_generation OR r.source_generation = NEW.source_generation
-                      OR (NEW.state = 'INTENT' AND r.state = 'INTENT')))
-  BEGIN SELECT RAISE(ABORT, 'schema17: a replacement row is never replaced'); END;
-CREATE TRIGGER srbh_no_replace_insert BEFORE INSERT ON session_runtime_binding_history
-  WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM session_runtime_binding_history h WHERE h.id = NEW.id)
-  BEGIN SELECT RAISE(ABORT, 'schema17: a binding history row is never replaced'); END;
--- the checkpoint that carries the hold is never deleted, re-keyed or replaced while it is unresolved
-CREATE TRIGGER sbc_net_no_delete BEFORE DELETE ON session_bootstrap_checkpoints
-  WHEN OLD.stage = 'network_enabled' AND OLD.status <> 'COMPLETE'
-  BEGIN SELECT RAISE(ABORT, 'schema17: an unresolved network checkpoint is never deleted, re-keyed or replaced'); END;
-CREATE TRIGGER sbc_net_no_rekey BEFORE UPDATE ON session_bootstrap_checkpoints
-  WHEN OLD.stage = 'network_enabled' AND OLD.status <> 'COMPLETE'
-   AND (NEW.runtime_binding_id IS NOT OLD.runtime_binding_id OR NEW.generation IS NOT OLD.generation OR NEW.stage IS NOT OLD.stage)
-  BEGIN SELECT RAISE(ABORT, 'schema17: an unresolved network checkpoint is never deleted, re-keyed or replaced'); END;
-CREATE TRIGGER sbc_net_no_replace_insert BEFORE INSERT ON session_bootstrap_checkpoints
-  WHEN EXISTS (SELECT 1 FROM session_bootstrap_checkpoints c
-               WHERE c.runtime_binding_id = NEW.runtime_binding_id AND c.generation = NEW.generation AND c.stage = NEW.stage
-                 AND c.stage = 'network_enabled' AND c.status <> 'COMPLETE')
-  BEGIN SELECT RAISE(ABORT, 'schema17: an unresolved network checkpoint is never deleted, re-keyed or replaced'); END;
-CREATE TRIGGER sbc_net_no_replace_update BEFORE UPDATE ON session_bootstrap_checkpoints
-  WHEN (NEW.runtime_binding_id IS NOT OLD.runtime_binding_id OR NEW.generation IS NOT OLD.generation OR NEW.stage IS NOT OLD.stage)
-   AND EXISTS (SELECT 1 FROM session_bootstrap_checkpoints c
-               WHERE c.rowid <> OLD.rowid AND c.runtime_binding_id = NEW.runtime_binding_id AND c.generation = NEW.generation
-                 AND c.stage = NEW.stage AND c.stage = 'network_enabled' AND c.status <> 'COMPLETE')
-  BEGIN SELECT RAISE(ABORT, 'schema17: an unresolved network checkpoint is never deleted, re-keyed or replaced'); END;
 -- C8: a login runs only on a STARTING epoch with no intent, thread or stray
 DROP TRIGGER se_login_fence_set;
 CREATE TRIGGER se_login_fence_set BEFORE UPDATE ON session_epochs
@@ -1023,7 +1046,7 @@ CREATE TRIGGER se_login_fence_pins BEFORE UPDATE ON session_epochs
 
 Invariants added by R5-A2:
 
-- **I26 (R5-A2, C6)** While a `(binding, generation)` has an INTENT or UNKNOWN `network_enabled` checkpoint, its VMID is neither released (binding to DELETED, to another generation or VMID, row deletion or a REPLACE conflict) nor reserved again (binding insert, VMID change, reactivation from DELETED, replacement target), by any writer that reaches the database, and the unresolved checkpoint that carries the hold is neither deleted, re-keyed nor replaced. Not covered, outside the database: a writer that sets the checkpoint to COMPLETE without observation (the R5 evidence rule for COMPLETE is a store duty, as before).
+- **I26 (R5-A2, C6)** A VMID with a logged, unreleased network hold is neither released (binding to DELETED, to another generation or VMID, row deletion) nor reserved again (binding insert, VMID change, reactivation from DELETED, replacement target), whatever happens to the binding, history, replacement and checkpoint rows that it was derived from (delete, REPLACE through any unique key including `rowid`, re-key, overwrite). Holds and releases are append-only; a release needs a COMPLETE `network_enabled` checkpoint of the same binding and generation. Not covered, outside the database: a writer that sets the checkpoint to COMPLETE without observation (store duty).
 - **I27 (R5-A2, C8)** A login fence is set only on a STARTING epoch with no thread intent, thread or stray; while it is set, no intent, thread or stray is recorded and the epoch does not enter ACTIVE or UNKNOWN; E1 requires a verified match of the guest account with the epoch identity.
 
 ### Rollback and mixed-writer safety (R3-3)
@@ -1161,9 +1184,10 @@ Rule 2 cannot protect a schema-17 row against a binary older than migration 17 t
 | R5-A1-l | C8 fenced Stop | login ended with `Close` nil, fence set in this process lifetime; separately `Close` error; separately a Stop that settled before the login | Stop, then the clearance | the first clears (`stopped_revision` greater than the fence's binding revision, tuple equal, sender confirmed dead before the Stop's first write); the other two do not (probe A1-C8.17–.22) |
 | R5-A1-m | C8 destroy hold | fence set | Replace; Delete | refused at admission and the `destroy` issuance cannot open (probe A1-C8.26–.31); Stop admitted |
 | R5-A2-a | C6 lost runtime with the PUT in flight (review counterexample) | binding READY, `network_enabled` INTENT, fake PVE buffers the PUT; an external actor removes the guest; nextid proves the VMID free | reconciler pass; operator Delete; allocate and Replace for another Session; then the fake delivers the PUT | `ReconcileLost` → B FAILED with `network_release_unresolved`, E FAILED, S ERROR; Delete 409 and the DELETED write aborts; the allocator skips the VMID and the reservation triggers refuse it; no Controller guest holds the VMID at delivery (probe A2-C6.1–.6) |
-| R5-A2-b | C6 hold predating schema 17 | a pre-17 DELETED binding (history row) and a replaced source generation, each with an INTENT or UNKNOWN `network_enabled` checkpoint | allocate; WP-01E inventory | both VMIDs are skipped and listed as held (probe A2-C6.7–.9) |
-| R5-A2-c | C6 replacement switch | source generation unresolved; separately only the target generation unresolved | complete the replacement | the first aborts and keeps the source VMID; the second completes (a hold never blocks its own binding and generation) (probe A2-C6.10–.12) |
-| R5-A2-g | C6 REPLACE and reactivation (review of `b4982ce`) | held binding; a legacy DELETED binding with an unresolved checkpoint | `INSERT OR REPLACE` and `UPDATE OR REPLACE` onto the held `id` or `epoch_id`; reactivation from DELETED; replacing a replacement or history row | every write aborts; the held VMID is still listed (probe A2-C6.19-.29) |
+| R5-A2-b | C6 hold predating schema 17 | a pre-17 DELETED binding (history row) and a replaced source generation, each with an INTENT or UNKNOWN `network_enabled` checkpoint | allocate; WP-01E inventory | every legacy VMID (binding, history, replacement source and target) is backfilled into the hold log, skipped by the allocator and listed (probe A2-C6.60-.69) |
+| R5-A2-c | C6 replacement switch | source generation unresolved; separately only the target generation unresolved | complete the replacement | a switch away from an unresolved generation aborts; the switch onto the binding's own held VMID is allowed (a hold never blocks its own binding and generation) (probe A2-C6.6e, .7) |
+| R5-A2-g | C6 every REPLACE and DELETE path (reviews of `b4982ce`, `c255a7c`, `709fbd3`) | a held binding, history, replacement and checkpoint row | delete, `INSERT OR REPLACE` and `UPDATE OR REPLACE` through `id`, `epoch_id`, the partial indexes, the unique keys and `rowid` of each of the four tables | the hold row is untouched; the VMID stays held and cannot be reserved (probe A2-C6.20-.40) |
+| R5-A2-h | C6 legacy holds and release | pre-17 rows with unresolved checkpoints; the in-place COMPLETE update | migration backfill; release | every legacy VMID is held; COMPLETE with evidence is the only release, a forged release row is refused (probe A2-C6.41-.50) |
 | R5-A2-d | C8 pinned epoch | E ACTIVE with a thread; separately E STARTING with intent; separately E UNKNOWN; separately a stray recorded | `StartLogin`; restart, then `StartLogin` | 409 `login_identity_pinned`; no App Server child opened (`opens` stays 0); the fence write aborts in the database (probe A2-C8.2–.5) |
 | R5-A2-e | C8 race of login and E1 | E STARTING, no intent | login and thread start in both commit orders | exactly one commits; login first → the intent write aborts; E1 first → the fence write aborts (probe A2-C8.6–.9) |
 | R5-A2-f | C8 identity at E1 | guest logged in to another account than the epoch identity; separately `account/read` fails | thread start | no intent, no `thread/start`, one `epoch.identity_mismatch` event without account data |
