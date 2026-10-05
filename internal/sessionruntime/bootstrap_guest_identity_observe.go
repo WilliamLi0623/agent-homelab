@@ -19,7 +19,7 @@ import (
 	"golang.org/x/net/websocket"
 )
 
-const bootstrapGuestIdentityObserveOutputLimit = 8 * 1024
+const bootstrapGuestIdentityObserveOutputLimit = 64 * 1024
 
 // makeBootstrapGuestIdentityObserveCommand builds a fixed, read-only guest
 // observation. Binding and client-key bytes enter the script only as base64.
@@ -70,7 +70,7 @@ func makeBootstrapGuestIdentityObserveCommand(binding store.SessionRuntimeBindin
 		"printf '%s\\n' '" + markers[8] + "'; printf '%s\\n' \"$effective\" | awk '$1 == \"hostkey\" || $1 == \"passwordauthentication\" || $1 == \"kbdinteractiveauthentication\" || $1 == \"pubkeyauthentication\"'\n" +
 		"printf '%s\\n' '" + markers[9] + "'\n"
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	return markers, "printf %s '" + encoded + "' | base64 -d | bash\n", expectedMarker, nil
+	return markers, consoleScriptCommandEncoded(encoded, "bash"), expectedMarker, nil
 }
 
 // ObserveBootstrapGuestIdentity reconciles the guest's installed identity
@@ -162,6 +162,9 @@ func (r *ProxmoxRuntime) ObserveBootstrapGuestIdentity(ctx context.Context, bind
 	resizeFrame, err := encodeTermproxyResize(consoleProbeColumns, consoleProbeRows)
 	if err != nil || websocket.Message.Send(conn, resizeFrame) != nil {
 		return empty, classifyConsoleSocketError(probeCtx, errors.New("terminal resize failed"))
+	}
+	if err := awaitConsoleShell(probeCtx, conn); err != nil {
+		return empty, err
 	}
 	inputFrame, err := encodeTermproxyInput(command)
 	if err != nil || websocket.Message.Send(conn, inputFrame) != nil {
@@ -268,11 +271,8 @@ func (parser *bootstrapGuestIdentityObserveOutputParser) consume(chunk []byte) (
 			parser.line = append(parser.line, value)
 			continue
 		}
-		line := parser.line
+		line := normalizeConsoleLine(parser.line)
 		parser.line = nil
-		if bytes.HasSuffix(line, []byte{'\r'}) {
-			line = line[:len(line)-1]
-		}
 		if !utf8.Valid(line) {
 			return bootstrapGuestIdentityObserveObservation{}, false, errors.New("terminal output is not UTF-8")
 		}

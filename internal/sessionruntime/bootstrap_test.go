@@ -180,8 +180,60 @@ func TestBootstrapVerifyReadyRequiresCompleteMatchingReadOnlyObservations(t *tes
 		t.Fatalf("VerifyReady(): %v", err)
 	}
 	apply, observe, _ := driver.calls()
-	if len(apply) != 0 || fmt.Sprint(observe) != fmt.Sprint(bootstrapStages()) {
-		t.Fatalf("VerifyReady() apply=%v observe=%v, want only every ordered stage observed", apply, observe)
+	want := []store.SessionBootstrapStage{store.SessionBootstrapImageBackup, store.SessionBootstrapNetworkEnabled, store.SessionBootstrapHelperVerified, store.SessionBootstrapArtifactVerified, store.SessionBootstrapTransportVerified}
+	if len(apply) != 0 || fmt.Sprint(observe) != fmt.Sprint(want) {
+		t.Fatalf("VerifyReady() apply=%v observe=%v, want %v: every stage not bound to the released fence", apply, observe, want)
+	}
+}
+
+// Observed live on g9: isolation, guest_identity, host_pin and image
+// sanitation observe through a link_down proof that network_enabled
+// deliberately reverses, so re-observing them after a successful bootstrap can
+// never pass. Their checkpoints must still be COMPLETE; the released guest is
+// proven by network_enabled and the pinned-SSH stages after it.
+func TestBootstrapVerifyReadyDoesNotReobserveFencedStages(t *testing.T) {
+	db, binding := newBootstrapFixture(t)
+	driver := &bootstrapDriverFuncs{observe: func(_ context.Context, _ store.SessionRuntimeBinding, stage store.SessionBootstrapStage) (store.SessionBootstrapEvidence, bool, error) {
+		switch stage {
+		case store.SessionBootstrapIsolation, store.SessionBootstrapGuestIdentity, store.SessionBootstrapHostPin, store.SessionBootstrapImageSanitized:
+			return store.SessionBootstrapEvidence{}, false, ErrBootstrapHostKeyIsolation
+		}
+		return store.SessionBootstrapEvidence{SHA256: bootstrapTestSHA256}, true, nil
+	}}
+	coordinator, err := NewBootstrapCoordinator(db, driver)
+	if err != nil {
+		t.Fatalf("NewBootstrapCoordinator(): %v", err)
+	}
+	if err := coordinator.Ensure(context.Background(), binding); err != nil {
+		t.Fatalf("Ensure(): %v", err)
+	}
+	if err := coordinator.VerifyReady(context.Background(), binding); err != nil {
+		t.Fatalf("VerifyReady() = %v; want ready with a released network", err)
+	}
+}
+
+// Review of a02541b (P1): the image backup is a Controller-local durable
+// readback that stays observable after network release; a missing or changed
+// backup must still prevent technical READY.
+func TestBootstrapVerifyReadyRejectsUnavailableDurableBackup(t *testing.T) {
+	db, binding := newBootstrapFixture(t)
+	backupAvailable := true
+	driver := &bootstrapDriverFuncs{observe: func(_ context.Context, _ store.SessionRuntimeBinding, stage store.SessionBootstrapStage) (store.SessionBootstrapEvidence, bool, error) {
+		if stage == store.SessionBootstrapImageBackup && !backupAvailable {
+			return store.SessionBootstrapEvidence{}, false, errBootstrapBackup
+		}
+		return store.SessionBootstrapEvidence{SHA256: bootstrapTestSHA256}, true, nil
+	}}
+	coordinator, err := NewBootstrapCoordinator(db, driver)
+	if err != nil {
+		t.Fatalf("NewBootstrapCoordinator(): %v", err)
+	}
+	if err := coordinator.Ensure(context.Background(), binding); err != nil {
+		t.Fatalf("Ensure(): %v", err)
+	}
+	backupAvailable = false
+	if err := coordinator.VerifyReady(context.Background(), binding); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("VerifyReady() = %v; want readiness rejected for an unavailable durable backup", err)
 	}
 }
 

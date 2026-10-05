@@ -2,7 +2,6 @@ package sessionruntime
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -70,11 +69,11 @@ func newBootstrapGuestAddressRuntime(t *testing.T, options *bootstrapGuestAddres
 				if websocket.Message.Receive(conn, &resize) != nil || string(resize) != "1:120:40:" {
 					return
 				}
-				var command []byte
-				if websocket.Message.Receive(conn, &command) != nil {
+				command, err := receiveConsoleCommandForTest(conn)
+				if err != nil {
 					return
 				}
-				markers, ok := bootstrapGuestAddressMarkersFromCommand(string(command))
+				markers, ok := bootstrapGuestAddressMarkersFromCommand(command)
 				if !ok {
 					t.Errorf("command did not contain three nonce-bound address markers")
 					return
@@ -128,14 +127,11 @@ func bootstrapGuestAddressMarkersFromCommand(command string) ([3]string, bool) {
 	if !ok {
 		return markers, false
 	}
-	start, end := strings.IndexByte(encoded, '\''), strings.LastIndexByte(encoded, '\'')
-	if start < 0 || end <= start {
-		return markers, false
-	}
-	script, err := base64.StdEncoding.DecodeString(encoded[start+1 : end])
+	decoded, _, err := decodeConsoleScriptCommandForTest(encoded)
 	if err != nil {
 		return markers, false
 	}
+	script := []byte(decoded)
 	pattern := regexp.MustCompile(`(__CODEX_GUESTADDR_[0-9a-f]{32}_(?:BEGIN|IP|END)__)`)
 	matches := pattern.FindAllString(string(script), -1)
 	if len(matches) != len(markers) {

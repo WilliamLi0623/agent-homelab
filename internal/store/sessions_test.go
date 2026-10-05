@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -130,5 +131,40 @@ func TestConcurrentStoresCannotCreateTwoActiveEpochs(t *testing.T) {
 	}
 	if active != 1 {
 		t.Fatalf("active epochs after concurrent writes = %d, want 1", active)
+	}
+}
+
+// An epoch's provider thread is bound once: an epoch never switches or
+// cross-resumes a provider-specific Codex thread.
+func TestSessionEpochProviderThreadIsBoundOnce(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := store.CreateSession(ctx, Session{ID: "session-1", Title: "Repo work", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-1", SessionID: "session-1", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "ACTIVE", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BindSessionEpochProviderThread(ctx, "session-1", "epoch-1", "thread-a"); err != nil {
+		t.Fatalf("first bind: %v", err)
+	}
+	if err := store.BindSessionEpochProviderThread(ctx, "session-1", "epoch-1", "thread-a"); err != nil {
+		t.Fatalf("idempotent repeat: %v", err)
+	}
+	if err := store.BindSessionEpochProviderThread(ctx, "session-1", "epoch-1", "thread-b"); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("rebind to another thread = %v; want refusal", err)
+	}
+	if err := store.BindSessionEpochProviderThread(ctx, "session-1", "missing", "thread-a"); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("unknown epoch = %v; want ErrSessionNotFound", err)
+	}
+	for _, bad := range []string{"", " thread-a", "thread\na"} {
+		if err := store.BindSessionEpochProviderThread(ctx, "session-1", "epoch-1", bad); !errors.Is(err, ErrSessionInvalid) {
+			t.Fatalf("thread ID %q = %v; want invalid", bad, err)
+		}
+	}
+	epochs, err := store.ListSessionEpochs(ctx, "session-1")
+	if err != nil || len(epochs) != 1 || epochs[0].ProviderThreadID != "thread-a" {
+		t.Fatalf("epochs = %+v, %v; want thread-a", epochs, err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/api"
@@ -14,9 +15,14 @@ import (
 	"github.com/WilliamLi0623/codex-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionaccount"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionthread"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
+
+// guestLoginTimeout matches the lifetime of a Codex ChatGPT device code.
+const guestLoginTimeout = 15 * time.Minute
 
 func main() {
 	listenAddress := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
@@ -60,6 +66,10 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 	}
 
 	config, configErr := loadEnvironmentConfig()
+	if configErr != nil && os.Getenv("CODEX_SESSION_OPERATOR_TOKEN") != "" {
+		closeStore()
+		return nil, nil, fmt.Errorf("Session runtime operator token is set but the Controller environment is invalid: %w", configErr)
+	}
 	if configErr != nil {
 		return api.NewServerWithRoutingStateAndRoutes(database, nil, nil, nil, nil, routingStateTokenFromEnvironment(), modelrouter.RouteConfig{}, true), closeStore, nil
 	}
@@ -73,6 +83,8 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 	dispatcher := orchestrator.New(capacityAdapter, executor)
 	completer := orchestrator.NewResultConsumer(database, executor, capacityAdapter)
 	var sessionManager *sessionruntime.Manager
+	var accountService *sessionaccount.Service
+	var threadService *sessionthread.Service
 	if config.SessionRuntime != nil {
 		sessionProxmoxRuntime, runtimeErr := newSessionProxmoxRuntime(config)
 		if runtimeErr != nil {
@@ -92,6 +104,26 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 				return nil, nil, fmt.Errorf("configure Session bootstrap coordinator: %w", coordinatorErr)
 			}
 			sessionConfig.Bootstrap = bootstrapCoordinator
+			resolver, resolverErr := sessionruntime.NewAppServerConfigResolver(sessionProxmoxRuntime, config.SessionBootstrap.SSHMaterialRoot, config.SessionBootstrap.SSHKeygen, config.SessionBootstrap.SSHExecutable)
+			if resolverErr != nil {
+				closeStore()
+				return nil, nil, fmt.Errorf("configure Session App Server resolver: %w", resolverErr)
+			}
+			accountService, resolverErr = sessionaccount.NewService(database, resolver, sessionaccount.SSHOpener, guestLoginTimeout)
+			if resolverErr != nil {
+				closeStore()
+				return nil, nil, fmt.Errorf("configure Session account service: %w", resolverErr)
+			}
+			if pin, enabled, pinErr := sessionThreadPinFromEnvironment(); pinErr != nil {
+				closeStore()
+				return nil, nil, pinErr
+			} else if enabled {
+				threadService, resolverErr = sessionthread.NewService(database, resolver, sessionthread.SSHOpener, pin)
+				if resolverErr != nil {
+					closeStore()
+					return nil, nil, fmt.Errorf("configure Session thread service: %w", resolverErr)
+				}
+			}
 		}
 		sessionManager, runtimeErr = sessionruntime.NewManager(database, sessionProxmoxRuntime, sessionConfig)
 		if runtimeErr != nil {
@@ -99,8 +131,31 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 			return nil, nil, fmt.Errorf("configure Session runtime manager: %w", runtimeErr)
 		}
 	}
+	server := api.NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, dispatcher, completer, capacityAdapter, executor, routingStateTokenFromEnvironment(), config.Routes, true, sessionManager)
+	// The operator-only Session runtime routes are opt-in. A configured token
+	// that cannot be honoured is a deployment error, not a silent downgrade.
+	if operatorToken := os.Getenv("CODEX_SESSION_OPERATOR_TOKEN"); operatorToken != "" {
+		if err := server.EnableSessionRuntimeOperator(operatorToken); err != nil {
+			closeStore()
+			return nil, nil, fmt.Errorf("configure Session runtime operator routes: %w", err)
+		}
+		// Guest login needs bootstrap's pinned SSH material; without it the
+		// account routes are simply absent.
+		if accountService != nil {
+			if err := server.EnableSessionAccountOperator(accountService); err != nil {
+				closeStore()
+				return nil, nil, fmt.Errorf("configure Session account operator routes: %w", err)
+			}
+		}
+		if threadService != nil {
+			if err := server.EnableSessionThreadOperator(threadService); err != nil {
+				closeStore()
+				return nil, nil, fmt.Errorf("configure Session thread operator routes: %w", err)
+			}
+		}
+	}
 	observationDone = startObservationLoop(runtimeContext, orchestrator.NewObservationLoop(database, completer))
-	return api.NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, dispatcher, completer, capacityAdapter, executor, routingStateTokenFromEnvironment(), config.Routes, true, sessionManager), closeStore, nil
+	return server, closeStore, nil
 }
 
 func newSessionProxmoxRuntime(config environmentConfig) (*sessionruntime.ProxmoxRuntime, error) {
@@ -135,4 +190,22 @@ func newHandlerWithDispatcher(databasePath string, dispatcher api.Dispatcher) (h
 			log.Printf("close controller store: %v", err)
 		}
 	}, nil
+}
+
+// sessionThreadPinFromEnvironment reads the per-epoch thread model pin
+// (decision D13). The thread routes exist only when all three are set; a
+// partial pin is a deployment error.
+func sessionThreadPinFromEnvironment() (store.SessionThreadPin, bool, error) {
+	pin := store.SessionThreadPin{
+		ModelProvider: os.Getenv("CODEX_SESSION_THREAD_MODEL_PROVIDER"),
+		Model:         os.Getenv("CODEX_SESSION_THREAD_MODEL"),
+		Effort:        os.Getenv("CODEX_SESSION_THREAD_EFFORT"),
+	}
+	switch {
+	case pin == (store.SessionThreadPin{}):
+		return pin, false, nil
+	case pin.ModelProvider == "" || pin.Model == "" || pin.Effort == "":
+		return pin, false, errors.New("CODEX_SESSION_THREAD_MODEL_PROVIDER, CODEX_SESSION_THREAD_MODEL and CODEX_SESSION_THREAD_EFFORT must be set together")
+	}
+	return pin, true, nil
 }

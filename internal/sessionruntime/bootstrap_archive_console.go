@@ -133,6 +133,9 @@ func (r *ProxmoxRuntime) exportBootstrapArchivePolicy(ctx context.Context, bindi
 	if err := websocket.Message.Send(conn, resizeFrame); err != nil {
 		return empty, classifyConsoleSocketError(probeCtx, err)
 	}
+	if err := awaitConsoleShell(probeCtx, conn); err != nil {
+		return empty, err
+	}
 	inputFrame, err := encodeTermproxyInput(command)
 	if err != nil {
 		return empty, ErrConsoleMalformedOutput
@@ -213,7 +216,7 @@ func makeBootstrapArchiveCommand(policy bootstrapArchivePolicy) ([5]string, stri
 		"bash -o pipefail -c 'tar -C / -cf - --" + tarPaths.String() + " 2>/dev/null | base64 -w 76 2>/dev/null' 2>/dev/null && " +
 		"printf '%s\\n' '" + markers[4] + "'"
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	return markers, "printf %s '" + encoded + "' | base64 -d | sh\n", nil
+	return markers, consoleScriptCommandEncoded(encoded, "sh"), nil
 }
 
 type bootstrapArchiveConsoleStream struct {
@@ -292,7 +295,7 @@ func (identity *bootstrapArchiveConsoleIdentity) consume(chunk []byte) error {
 			identity.line = append(identity.line, value)
 			continue
 		}
-		line := strings.TrimSuffix(string(identity.line), "\r")
+		line := string(normalizeConsoleLine(identity.line))
 		identity.line = identity.line[:0]
 		switch identity.state {
 		case 0:

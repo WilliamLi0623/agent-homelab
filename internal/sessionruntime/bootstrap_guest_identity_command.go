@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"path"
 	"strings"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
@@ -21,6 +22,7 @@ const (
 	bootstrapGuestIdentityRootSSHDirectory     = "/root/.ssh"
 	bootstrapGuestIdentityAuthorizedKeysPath   = "/root/.ssh/authorized_keys"
 	bootstrapGuestIdentityAuthorizedKeysParent = "/root"
+	bootstrapGuestIdentityCodexHomeParent      = "/root/.codex-p28"
 )
 
 var errBootstrapGuestIdentityCommand = errors.New("bootstrap guest identity command is invalid")
@@ -42,6 +44,10 @@ func makeBootstrapGuestIdentityCommand(binding store.SessionRuntimeBinding, clie
 		return markers, "", errBootstrapGuestIdentityCommand
 	}
 	payload := base64.StdEncoding.EncodeToString(marker)
+	home := bootstrapCodexHome(binding)
+	if path.Dir(home) != bootstrapGuestIdentityCodexHomeParent {
+		return markers, "", errBootstrapGuestIdentityCommand
+	}
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		return markers, "", errBootstrapGuestIdentityCommand
@@ -67,15 +73,18 @@ func makeBootstrapGuestIdentityCommand(binding store.SessionRuntimeBinding, clie
 		"printf '%s\\n' '" + markers[3] + "'; hostname\n" +
 		"check_dir() { [ -d \"$1\" ] && [ ! -L \"$1\" ] || fail; mount=$(findmnt --noheadings --output TARGET --target \"$1\" 2>/dev/null) || fail; [ \"$mount\" = / ] || fail; owner=$(stat -c %u -- \"$1\" 2>/dev/null) || fail; [ \"$owner\" = 0 ] || fail; unsafe=$(find \"$1\" -maxdepth 0 -perm /022 -print 2>/dev/null) || fail; [ -z \"$unsafe\" ] || fail; }\n" +
 		"for path in /etc /etc/ssh /etc/ssh/sshd_config.d /root; do check_dir \"$path\"; done\n" +
-		"for path in /etc/codex-session /root/.ssh; do if [ -e \"$path\" ] || [ -L \"$path\" ]; then check_dir \"$path\"; fi; done\n" +
+		"for path in /etc/codex-session /root/.ssh " + bootstrapGuestIdentityCodexHomeParent + "; do if [ -e \"$path\" ] || [ -L \"$path\" ]; then check_dir \"$path\"; fi; done\n" +
 		"[ -d /etc/ssh ] && [ -d /etc/ssh/sshd_config.d ] || fail\n" +
 		"[ -d /root ] || fail\n" +
-		"for path in " + bootstrapGuestIdentityHostKeyPath + " " + bootstrapGuestIdentityHostPublicKeyPath + " " + bootstrapGuestIdentityDropinPath + " " + bootstrapGuestIdentityMarkerPath + "; do [ ! -e \"$path\" ] && [ ! -L \"$path\" ] || fail; done\n" +
+		"for path in " + bootstrapGuestIdentityHostKeyPath + " " + bootstrapGuestIdentityHostPublicKeyPath + " " + bootstrapGuestIdentityDropinPath + " " + bootstrapGuestIdentityMarkerPath + " " + home + "; do [ ! -e \"$path\" ] && [ ! -L \"$path\" ] || fail; done\n" +
 		"[ ! -L " + bootstrapGuestIdentityAuthorizedKeysPath + " ] || fail\n" +
 		"if [ -e " + bootstrapGuestIdentityAuthorizedKeysPath + " ]; then [ -f " + bootstrapGuestIdentityAuthorizedKeysPath + " ] || fail; metadata=$(stat -c '%u %h' -- " + bootstrapGuestIdentityAuthorizedKeysPath + " 2>/dev/null) || fail; set -- $metadata; [ \"$#\" = 2 ] && [ \"$1\" = 0 ] && [ \"$2\" = 1 ] || fail; unsafe=$(find " + bootstrapGuestIdentityAuthorizedKeysPath + " -maxdepth 0 -perm /022 -print 2>/dev/null) || fail; [ -z \"$unsafe\" ] || fail; fi\n" +
 		"for path in " + bootstrapGuestIdentityHostKeyPath + " " + bootstrapGuestIdentityHostPublicKeyPath + " " + bootstrapGuestIdentityDropinPath + " " + bootstrapGuestIdentityMarkerPath + " " + bootstrapGuestIdentityAuthorizedKeysPath + "; do if [ -e \"$path\" ] || [ -L \"$path\" ]; then mount=$(findmnt --noheadings --output TARGET --target \"$path\" 2>/dev/null) || fail; [ \"$mount\" = / ] || fail; fi; done\n" +
 		"[ -d /etc/codex-session ] || mkdir -m 700 /etc/codex-session || fail\n" +
 		"[ -d /root/.ssh ] || mkdir -m 700 /root/.ssh || fail\n" +
+		// `codex app-server` refuses a CODEX_HOME that does not exist.
+		"[ -d " + bootstrapGuestIdentityCodexHomeParent + " ] || mkdir -m 700 " + bootstrapGuestIdentityCodexHomeParent + " || fail\n" +
+		"mkdir -m 700 " + home + " || fail\n" +
 		"if [ ! -e " + bootstrapGuestIdentityAuthorizedKeysPath + " ]; then : > " + bootstrapGuestIdentityAuthorizedKeysPath + " || fail; fi\n" +
 		"chmod 700 /root/.ssh 2>/dev/null || fail; chmod 600 " + bootstrapGuestIdentityAuthorizedKeysPath + " 2>/dev/null || fail\n" +
 		"if grep -F -x -q -- \"$CLIENT_KEY\" " + bootstrapGuestIdentityAuthorizedKeysPath + " 2>/dev/null; then fail; else grep_status=$?; [ \"$grep_status\" = 1 ] || fail; fi\n" +
@@ -94,13 +103,16 @@ func makeBootstrapGuestIdentityCommand(binding store.SessionRuntimeBinding, clie
 		"sshd -t 2>/dev/null || fail\n" +
 		"effective=$(sshd -T 2>/dev/null) || fail\n" +
 		"printf '%s\\n' \"$effective\" | awk 'BEGIN {hostkeys=0; ok=1} $1==\"hostkey\" {hostkeys++; if ($2!=\"" + bootstrapGuestIdentityHostKeyPath + "\") ok=0} $1==\"passwordauthentication\" && $2==\"no\" {password=1} $1==\"kbdinteractiveauthentication\" && $2==\"no\" {keyboard=1} $1==\"pubkeyauthentication\" && $2==\"yes\" {pubkey=1} END {if (hostkeys!=1 || !password || !keyboard || !pubkey || !ok) exit 1}' || fail\n" +
+		// The guest network is still fenced here. A running sshd listener keeps
+		// the host keys it loaded at start, so it must reload the pinned key.
+		"systemctl try-restart ssh.service 2>/dev/null || fail\n" +
 		"printf '%s' \"$PAYLOAD_B64\" | base64 -d > " + bootstrapGuestIdentityMarkerPath + " 2>/dev/null || fail\n" +
 		"chmod 600 " + bootstrapGuestIdentityMarkerPath + " 2>/dev/null || fail\n" +
 		"sync -f " + bootstrapGuestIdentityMarkerPath + " 2>/dev/null || fail\n" +
 		"sync -f /etc/codex-session 2>/dev/null || fail\n" +
 		"printf '%s\\n' '" + markers[5] + "'\n"
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	return markers, "printf %s '" + encoded + "' | base64 -d | sh\n", nil
+	return markers, consoleScriptCommandEncoded(encoded, "sh"), nil
 }
 
 func validGuestIdentityMarker(marker string) bool {
