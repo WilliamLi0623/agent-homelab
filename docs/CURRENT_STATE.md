@@ -69,6 +69,28 @@ and `integration/governance-20261004` (strict ancestors of the working line, SUP
 | Root checkout | untracked `internal/{capacity,git,workspace}` plus ~11 cache dirs | QUARANTINED (D26 in the local board, provenance unknown). | Leave untouched. |
 | Responses bridge | `p25-task2-responses-bridge-v3` (`2a82dbf`, 1 commit over v3) | Unmerged feature branch, 3 untracked cache dirs. | Decide merge or abandon later; not on the critical path. |
 
+### Worktree inventory after consolidation (2026-10-05, 18 worktrees)
+
+Removed on the owner's instruction (clean, finished, no unique uncommitted content; all
+branches kept, so each can be re-created with `git worktree add <path> <branch>`):
+`a1-review`, `astra-r5-acceptance`, `claude-r5-cli`, `r5-c1-c8-independent`,
+`sol-fakeappserver`, `sol-preflight`, `sol-ssh-fixture`, `wp05-verification`, `gov-ci`.
+Their evidence lives on the branches (`agent/codex-wp01a-a1-review-20261005`,
+`agent/astra-r5-acceptance-20261005`, `claude/wp01a-r5-cli-20261004`,
+`agent/sol-r5-c1-c8-review-20261005`, `agent/sol-fake-appserver-20261004`,
+`agent/sol-startup-preflight-20261004`, `agent/sol-ssh-fixture-20261005`,
+`agent/wp05-preflight-verification-20261005`, `agent/gov-ci-20261005`).
+
+| Role | Worktrees kept | Why kept |
+| --- | --- | --- |
+| Board carriers | `worktree-status-review-57e543`, `worktree-check-multi-agent-plan-fbe9bf` | Same commit; one carries the board, the other has an owner session. |
+| Next writer | `claude-a2-c6-c8-20261005` (A2 fix) | Sole writer for C6/C8. |
+| Lease / uncommitted work | `sol-wp01b-20261005` (15 files), `recovery-evidence` (7 staged), `sol-wp04` (3 staged), `orchestrator-reconcile-20261005` (10 modified), `codex-homelab-v3` (3 modified + caches), `chatgpt` (2 modified + 2 untracked), `verify-wp01a-r5-commit-e2556a` (1 untracked review) | Unique uncommitted work; never removed by another agent. |
+| Live or holder-owned | `muse-v3acc-20261005` (writing drafts), `sol-control-refresh` (local control-board tip), `antigravity` (runtime lease holder, `.gocache` only), `codex-b-review-20261005` (about 380 MB of untracked test binaries) | Active writer, board tip, or scratch the holder should clear. |
+| Held by idle sessions | `wp01b-security-sync-dispatch-e6c861` (A1, frozen at `3cb0343`), `codex-homelab-claude` (C1-C8 review, `502cc06`) | Clean and retirable, but an idle session has its cwd there; removing would half-delete. Archive the session, then remove. |
+| Not critical path | `responses-bridge-task2-v3` | Unmerged feature branch; decide merge or abandon. |
+| Root | root checkout (`main`, `729afde`) | Cannot be removed; quarantined untracked directories. |
+
 ## 2. Task board
 
 Detail for the Session control plane: `docs/superpowers/plans/2026-09-30-p28-linux-multi-backend-codex-session-control-plane.md` and `docs/migration/p28-*`. The old "WP1 = P28-T4 slice" routing is superseded by the lifecycle gate below.
