@@ -1,7 +1,10 @@
 # History cleanup preparation, 2026-10-05
 
-Preparation only: this does not authorize rewriting or prove sanitized history.
-`docs/CURRENT_STATE.md` remains the canonical board. Rules/recovery data stay outside Git.
+Historical preparation record. The owner-confirmed isolated rewrite, independent
+review and separately confirmed shared adoption have since completed; see the
+[cleanup result](history-cleanup-result-2026-10-05.md) for current evidence.
+The preparation text below records the original requirements, not pending local
+work. `docs/CURRENT_STATE.md` remains canonical. Rules/recovery data stay outside Git.
 
 ## Verified input snapshot
 

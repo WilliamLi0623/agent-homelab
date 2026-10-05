@@ -3,7 +3,10 @@
 Round 1 (10:50-12:00) is superseded: its tasks either finished (`4f0a07f`, `2804283`,
 `f0a34f5`, `6680442`) or were voided by D11. Its text is in Git history at `a794de4`.
 This file holds the round-2 prompts for the plan in `docs/CURRENT_STATE.md` section 7.
-Each prompt is self-contained, names one write surface, and is non-destructive.
+Historical prompts below are preserved for traceability. Their old SHA references
+must be resolved through the reviewed rewrite map before reuse. Cleanup and
+codex-b's independent review are now complete; see the current bounded tasks at
+the end and `docs/CURRENT_STATE.md`. Prepared prompts are not dispatched leases.
 
 ## Dispatch log (round 2)
 
@@ -27,9 +30,11 @@ Common preamble (prepend to every prompt):
 
 > Read `AGENTS.md` and `docs/CURRENT_STATE.md` in your worktree first. Work only in your
 > own worktree and branch. Do not push, merge, rebase, reset, clean, stash, remove
-> worktrees or delete branches. Do not read from or write to other worktrees. Never
+> worktrees or delete branches. Do not write to other worktrees. Read the canonical
+> board read-only when the task names it as context. Never
 > print or persist credential values, private addresses or account emails. Run `bash
-> scripts/check-public-hygiene.sh` before committing, commit exact files only, then
+> scripts/check-public-hygiene.sh` before committing and the same command with
+> `--cached` after staging, commit exact files only, then
 > report `TASK / BRANCH / BASE / COMMIT / FILES_CHANGED / TESTS_RUN / TEST_RESULTS /
 > KNOWN_ISSUES` as your final message and stop.
 
@@ -87,31 +92,47 @@ After codex-b reports a commit: review that exact commit of `.github/workflows/*
 read-only as a non-author, with the same checklist as GOV-CI above. Final message in the
 review format from `AGENTS.md`.
 
-## After the owner approves D7
+## Post-cleanup bounded tasks (prepared, not dispatched)
 
-### Claude: replay operator (GOV-SYNC)
+### codex-b: GOV-CI fingerprint remap
 
-New branches `replay/*` off the board carrier. Replay `a887103..<tip>` for the approved
-tips in topological order, mapping author and committer to the approved noreply
-identity, keeping dates and messages, adding `Replayed-from: <old-sha>`. Stop on any
-conflict other than `AGENTS.md`. Gates: per-commit patch equivalence; hygiene of every
-replayed tree and message; `scripts/check-commit-identity.sh` over each replay range.
+Use the existing clean GOV-CI worktree and branch at exact base
+`6dd13754ab4608c5349e43501c86ffdb04cb36f4`; read the canonical instructions and
+updated board in the board carrier as context. Write surface for this task:
+`.github/workflows/.gitleaksignore` only. Four existing fingerprints must have only
+their commit SHA prefixes remapped through the reviewed cleanup map. The external
+expected file hash is
+`e54a0228cb0708481c06e5d6894db3fcad287bca42bec3144077271ab4aa2c30`.
+Do not add suppressions or change the test-token fixture in this task. Validate
+the exact four-entry byte transformation and gitleaks over the publication/board/
+GOV-CI reachable union; scan the proposed diff and identities, run staged hygiene,
+commit that file alone, report the exact SHA and stop. No pushes or workflow runs.
+Main orchestrator supplies the external evidence path through the task channel;
+never paste the original values or user-specific path into a prompt or commit.
 
-### codex-b: replay verification
+### Replay fixture scanner follow-up
 
-Read-only, non-author. For every replayed commit, compare its diff with the original
-(`git patch-id` or `git range-diff`), list any difference, run the hygiene and identity
-checks, and run `go vet`/`go test` at the replayed working-line tip.
+One unchanged deterministic test-token finding is present in the 29 replay
+histories at `29706e76abf66e1f2fb893bdf117624f640ef4c4`,
+`internal/api/session_runtime_operator_test.go:20`. The literal also occurs in
+Git-ref test fixtures, and API tests reference its identifier. Do not print it.
+Resolve the finding on an explicitly assigned write surface before scanning or
+publishing affected replay histories; any additional historical rewrite needs
+its own exact confirmation. This task is separate from the four fingerprint SHAs.
 
-### Claude: WP-01A-A2
+### codex-a: WP-01A-A2 after publication/integration gates
 
-On the replayed spec: close C6 (`ReconcileLost` must not free a VMID before the network
-checkpoint is settled) and C8 (no device login admission for an ACTIVE epoch with a
-bound thread), each with an executable negative control. Then request the third
-exact-SHA review (codex-a).
+On the selected sanitized replayed spec: A1 is
+`591b948c9effb0f13e3ba02f59478193b64118cb`; its non-author review is
+`193c2f077884077debd0a00b2271435970f8a9ea`. Close C6 (network checkpoint before
+VMID release) and C8 (reject device login for an ACTIVE epoch with a bound thread),
+each with executable negative controls. First name the exact integration base and
+bounded write surface. Request a third exact-SHA review by another agent;
+codex-a cannot review its own A2. Owner acceptance precedes WP-01B.
 
 ### Antigravity: B13-ADJ
 
-At the replayed deployed-source commit, rerun the deterministic WP-00A/B probes from the
-recovery evidence on Windows and Linux, read-only on infrastructure. Verdict per finding
-(stale STOP while guest RUNNING; expired credential writer admitted).
+After capability and runtime-access gates, rerun the deterministic WP-00A/B probes
+at the exact sanitized deployed-source commit on Windows and Linux, read-only on
+infrastructure. Verdict per finding: stale STOP while guest RUNNING, expired
+credential writer admitted. Owner owns the allow-rule setting change (B11).

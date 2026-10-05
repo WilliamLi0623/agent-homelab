@@ -12,11 +12,14 @@ repository owner's own instructions disagree, the owner's instructions win; plat
 safety and permission rules win over both. Surface a material conflict instead of
 silently choosing a different architecture.
 
-History warning: published history was rewritten on 2026-10-05 (B1). Anything created
-before that rewrite (the backup bundle, `refs/old/*`, local `main` at `729afde`, any
-branch whose `git merge-base` with `origin/main` is empty) is on the pre-rewrite
-history. Never push, merge or base new work on it; it is imported only through the
-owner-approved replay (D7 in `docs/CURRENT_STATE.md`).
+History warning: the second cleanup and D7 replay were independently reviewed and
+adopted locally on 2026-10-05. `pub/main` at `06c57bf` is the sanitized publication
+base; the board, GOV-CI and 29 `replay/*` refs use this cleaned history. Remote
+publication remains pending, so local `origin/main` at `2406b58` is still on the first
+rewrite and an empty merge-base with it does not classify a cleaned ref as old.
+The retained backup bundle, `refs/old/*` and root `main` at `729afde` are recovery-only
+pre-rewrite history. Never push, merge or base new work on them. Use the board carrier
+or the explicitly verified sanitized base; do not reconnect old history.
 
 ## Roles
 
@@ -74,7 +77,8 @@ carry over.
   store and stash: serialize operations on the same refs and never pop another
   session's stash.
 - New work branches start from the board carrier's tip (or `origin/main` once the
-  carrier is merged), never from local `main` or `refs/old/*`.
+  carrier is merged and remote publication verified), never from local `main` or
+  `refs/old/*`. Until then, `pub/main` is the sanitized publication base.
 - Exactly one branch carries edits to `docs/CURRENT_STATE.md` (named on the board), and
   only the orchestrator commits to it. Other agents report their result (commit hash,
   state) in their final message or handoff record; the orchestrator verifies it and
@@ -189,7 +193,8 @@ account emails; refer to them by variable name.
 - Commit metadata is public once pushed. Before any push, `bash
   scripts/check-commit-identity.sh <base>..<tip>` must pass: only GitHub noreply
   addresses (or a bot's noreply) as author and committer. The repository's configured
-  identity is now noreply, but earlier unpushed commits need remapping (B15).
+  identity is noreply; all 428 adopted target commits passed identity validation
+  (B15 closed for this scope). Retained old refs are excluded and cannot be pushed.
   Rewriting requires immediate owner confirmation of the exact operation and
   source SHAs; the handover's general approval is not that confirmation.
 - Prompts sent to reviewers or other agents carry sanitized data only.
