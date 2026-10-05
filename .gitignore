@@ -18,9 +18,15 @@ coverage.out
 .codex-go-cache/
 .review-gocache*/
 .test-gocache/
+.gocache*/
+.gotmp*/
+.*-gocache/
+.review-scratch*/
 
-# Local linked worktrees
+# Local linked worktrees and agent runtime state
 .worktrees/
+.claude/worktrees/
+.agent-runtime/
 
 # Self-hosted UI local dependencies and build metadata
 ui/node_modules/
