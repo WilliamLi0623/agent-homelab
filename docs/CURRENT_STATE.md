@@ -65,13 +65,13 @@ Detail for the Session control plane: `docs/superpowers/plans/2026-09-30-p28-lin
 | WP-01A-A1 | Narrow R5 amendment for review findings C1, C3, C6, C8 | ACTIVE (Claude) | independent review at `001eb15` | Clauses plus executable negative controls; non-author exact-SHA review; owner acceptance (D29). Historical R5 acceptance stays valid. |
 | WP-01B | Store transitions for lifecycle | BLOCKED | A1 accepted; owner-safe resume | Windows and Linux store tests, signed handoff, independent review. Single writer. |
 | WP-01C/D | Reconciler; L1-L6 tests | BLOCKED | WP-01B, WP-03, WP-04 | After WP-01B. |
-| WP-03V | Linux revalidation of the fake App Server | ACTIVE (Antigravity) | - | Fresh Linux package and race results, or a bounded channel failure. |
+| WP-03V | Linux revalidation of the fake App Server | DONE (Antigravity, `6680442`, 2026-10-05 11:11) | - | PASS: 30 standard and 30 race tests, 0 races, at exact `babe273` on the PVE host (report `docs/agents/verification/2026-10-05-wp03-linux-revalidation.md` on `agent/antigravity`). Non-author review still pending. |
 | WP-05V | Startup preflight verification (`4ec39ab`) | READY (peer-approved) | - | Exact-source tests; integration-conflict evidence. |
 | P28-T4/T5 | Persistent Session-LXC bootstrap; Codex A in a Session | BLOCKED | G-LIFECYCLE | Per-runtime App Server lifetime, device-auth flow (one login already proven on a guest), identity check. |
 | P28-T6..T14 | Isolate Codex B, Session API/UI, quota UI, handoff, rollout | BLOCKED | T5, G-LIFECYCLE, B5 | `/v1/sessions` stays closed; automatic switching stays disabled. |
 | V3-ACC | Original V3 acceptance matrices | READY | - | Evidence-only reconciliation in `docs/migration/`. |
 | GOV-SEC | Publication hygiene | DONE (residual in B1) | D1 | Tree and history cleaned, guard script in place. |
-| GOV-CI | Hosted CI | READY | - | `.github/**` workflow green on a PR. |
+| GOV-CI | Hosted CI | ACTIVE (writer unverified) | - | Untracked `.github/workflows/ci.yml` and `.gitleaksignore` in `codex-homelab-gov-ci-20261005`, modified 11:17. Not committed, never run. Needs commit, PR and a green run. Do not dispatch a second writer. |
 | GOV-SYNC | Re-import the local line onto the sanitized history (B9) | BLOCKED on owner | D7 | Replay unpublished commits with the same sanitization mapping onto new branches off `origin/main`; never push old-history branches. |
 
 No release tag is permitted until the applicable acceptance matrix passes.
@@ -126,8 +126,8 @@ write surface; reviews are non-author and exact-SHA.
 | --- | --- | --- | --- | --- |
 | Claude | WP-01A-A1, then review of WP-01B; keep this board accurate | `wp01b-security-sync-dispatch-e6c861` / `claude/wp01a-r5-a1-amendment-20261005`; board edits on `claude/worktree-conflict-multi-agent-e2375e` | P28 design doc; `docs/CURRENT_STATE.md` | Codex exact-SHA review of A1 |
 | Codex (holder) | WP-01B store, after A1 acceptance; resume only on its own lease | `sol-wp01b-20261005` | the 15 existing `internal/store` files | A1 accepted; signed handoff |
-| Codex (second) | Non-author review of A1; WP-05V preflight verification; GOV-CI | read-only on review targets; `.github/**` on a new branch | review record; `.github/**` | no `internal/**` writes |
-| Antigravity | WP-03V Linux revalidation; keep `lxc210` / `session-pool` read-only leases; WP-15, WP-20 evidence | `codex-homelab-antigravity` | one verification doc | no runtime mutation without D29 |
+| Codex (second, Codex B account, owner-launched) | Non-author review of A1; WP-05V preflight verification. GOV-CI only by adopting the existing `gov-ci` tree if its writer is confirmed gone | read-only on review targets; `.github/**` on a new branch | review record; `.github/**` | no `internal/**` writes |
+| Antigravity | WP-03V done (`6680442`); next: keep `lxc210` / `session-pool` read-only leases; WP-01R/WP-01E supervision when asked | `codex-homelab-antigravity` | one verification doc | no runtime mutation without D29 |
 | Muse Spark | V3-ACC reconciliation; draft the D7 replay script as a proposal; worktree-retirement checklist | new docs-only branch off `origin/main` | `docs/migration/**` | executor verified first (B11); nothing run against old history |
 
 Sequence: A1 (Claude) and WP-03V/WP-05V/GOV-CI/V3-ACC in parallel -> A1 review ->
@@ -148,7 +148,7 @@ agent's row.
 | Claude (orchestrator, published line) | ACTIVE | this commit | Audit and plan above. |
 | Claude (A1 amendment) | ACTIVE, per local board | `3cb0343` | Not re-verified; no new signed handoff seen. |
 | Codex WP-01B holder | BLOCKED (stopped checkpoint, lease retained) | `b505cba` plus dirty files | Do not start a second writer; handoff allowed only under D10. |
-| Antigravity | ACTIVE, per local board | `8fae398` | Not re-verified. |
+| Antigravity | IDLE after WP-03V | `6680442` | Verified in Git 11:11; window title still shows an older task. |
 | Second Codex, Muse Spark | READY | - | Reachability unverified (B11). |
 
 ## 6. Critical path
