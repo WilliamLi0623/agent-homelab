@@ -151,7 +151,7 @@ agent's row.
 | Antigravity | IDLE after WP-03V | `6680442` | Verified in Git 11:11; window title still shows an older task. |
 | Second Codex (account A) | IDLE | `4f0a07f`, `2804283`, `f0a34f5` | Delivered A1 review, WP-05V and GOV-CI before the Codex B dispatch; those three tasks were then duplicated by Codex B (`a7975ab`). Do not re-dispatch them. |
 | Codex B account | DONE | `a7975ab` | Duplicate A1/WP-05V run; APPROVE is superseded by `4f0a07f` (see A1 row). |
-| Muse Spark | UNVERIFIED | - | Launched twice from this orchestrator, no output or commit yet; the first launch lost its prompt because `ccr` joins arguments without escaping. Executor identity still unverified (B11). |
+| Muse Spark / local-line governor | ACTIVE (owner-run, `/goal resume`, cwd = user home, session `81ef30f2`) | - | The owner's long-running "principal technical lead" session, apparently routed through `ccr` (6 ECONNREFUSED while the router was down; started again 2026-10-05 ~11:30). It is already doing V3-ACC and the local-line board. The Muse session launched from this orchestrator (`agent/muse-v3acc-20261005`, never produced a commit) was a duplicate and was closed; do not dispatch Muse on V3-ACC from here. Its model identity is inferred, not verified (B11). |
 
 ## 6. Critical path
 
