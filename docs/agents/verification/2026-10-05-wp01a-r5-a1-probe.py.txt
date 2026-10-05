@@ -1,0 +1,754 @@
+#!/usr/bin/env python3
+"""WP-01A R5-A1 amendment probe (C1, C2, C3, C6, C8). In-memory SQLite only; the optional inventory check runs
+read-only `git grep` / `git show` and writes nothing.
+
+Usage, from a checkout that contains the amendment (and the commit named by --inventory):
+  python3 2026-10-05-wp01a-r5-a1-probe.py.txt <spec.md> <r5-task.md> [--inventory 589eb23]
+
+Execution order against reduced tables: the pre-17 base tables copied verbatim from the R5 task record's probe
+(`BASE = ...`); a reduced epoch table, the `epoch_id` column of bindings and the real migration-13 checkpoint table;
+the literal block between `-- BEGIN R5 LITERAL SCHEMA-17 ISSUANCE SET` and its END marker; then the literal block
+between `-- BEGIN R5-A1 LITERAL AMENDMENT SET` and its END marker. Both blocks are extracted from <spec.md>, never
+retyped, and so is the settled_tail query. Only sqlite3.IntegrityError (trigger RAISE, CHECK, UNIQUE, PK) counts as
+ABORT; any other error is ERROR and fails the case. Not run here: the real migration, the Go store, any PVE or App
+Server behaviour."""
+import re, sqlite3, subprocess, sys
+
+spec_path, task_path = sys.argv[1], sys.argv[2]
+inventory_rev = sys.argv[sys.argv.index("--inventory") + 1] if "--inventory" in sys.argv else None
+spec = open(spec_path, encoding="utf-8").read()
+task = open(task_path, encoding="utf-8").read()
+
+
+def block(begin, end):
+    return spec[spec.index(begin):spec.index(end)]
+
+
+R5 = block("-- BEGIN R5 LITERAL SCHEMA-17 ISSUANCE SET", "-- END R5 LITERAL SCHEMA-17 ISSUANCE SET")
+A1 = block("-- BEGIN R5-A1 LITERAL AMENDMENT SET", "-- END R5-A1 LITERAL AMENDMENT SET")
+BASE = re.search(r'BASE = """(.*?)"""', task, re.S).group(1)
+lines = A1.splitlines()
+start = next(i for i, l in enumerate(lines) if l.startswith("-- SELECT 1 FROM session_runtime_bindings b JOIN"))
+TAIL = " ".join(l[3:] for l in lines[start:start + 5] if l.startswith("-- "))
+assert TAIL.count("?1") == 1 and "CASE b.pending_operation" in TAIL, TAIL
+EXTENSION = """
+ALTER TABLE session_runtime_bindings ADD COLUMN epoch_id TEXT;
+CREATE TABLE session_epochs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT 's', state TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE session_bootstrap_checkpoints (runtime_binding_id TEXT NOT NULL, generation TEXT NOT NULL,
+  stage TEXT NOT NULL CHECK (stage IN ('isolation', 'guest_identity', 'host_pin', 'image_backup_created', 'image_sanitized', 'network_enabled', 'helper_verified', 'artifact_verified', 'transport_verified')),
+  status TEXT NOT NULL CHECK (status IN ('INTENT', 'UNKNOWN', 'COMPLETE')), evidence_sha256 TEXT NOT NULL DEFAULT '',
+  CHECK ((status IN ('INTENT', 'UNKNOWN') AND evidence_sha256 = '') OR (status = 'COMPLETE' AND length(evidence_sha256) = 64 AND evidence_sha256 NOT GLOB '*[^0-9a-f]*')),
+  PRIMARY KEY(runtime_binding_id, generation, stage));
+"""
+
+def fresh(a1=A1):
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.executescript(BASE)
+    conn.executescript(EXTENSION)
+    conn.executescript(R5)
+    conn.executescript(a1)
+    return conn
+
+
+db = fresh()
+print("sqlite", sqlite3.sqlite_version, "recursive_triggers", db.execute("PRAGMA recursive_triggers").fetchone()[0])
+fails = 0
+cases = 0
+
+
+def run(name, expect, *stmts):
+    """expect is 'OK', a substring of the abort message, or a tuple of acceptable substrings."""
+    global fails, cases
+    cases += 1
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        for text, args in stmts:
+            db.execute(text, args)
+    except sqlite3.IntegrityError as e:
+        db.execute("ROLLBACK")
+        got, why = "ABORT", str(e)
+    except sqlite3.Error as e:
+        db.execute("ROLLBACK")
+        got, why = "ERROR", str(e)
+    else:
+        db.execute("COMMIT")
+        got, why = "OK", ""
+    wanted = expect if isinstance(expect, tuple) else (expect,)
+    ok = (got == "OK") if expect == "OK" else (got == "ABORT" and any(w in why for w in wanted))
+    fails += not ok
+    print("PASS" if ok else "FAIL", name, "| expected", expect, "| got", got, ("| " + why) if why else "")
+
+
+def check(name, query, want):
+    global fails, cases
+    cases += 1
+    got = db.execute(*query).fetchone()
+    ok = got == want
+    fails += not ok
+    print("PASS" if ok else "FAIL", name, "|", got, "" if ok else "| want " + repr(want))
+
+
+def sql(text, *args):
+    return (text, args)
+
+
+B, R = "session_runtime_bindings", "session_runtime_replacements"
+CLEAR = ("pending_op_id=NULL, pending_op_kind=NULL, pending_op_vmid=NULL, pending_op_issued_at=NULL, "
+         "pending_op_issued_revision=NULL, pending_task_upid=NULL")
+
+
+def ins(bid, gen, vmid, state, pending, epoch="e0", rev=1):
+    return sql("INSERT INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision) VALUES (?,?,?,?,?,?,?)",
+               bid, gen, vmid, state, pending, epoch, rev)
+
+
+def ins_issued(bid, gen, vmid, state, pending, op, kind):
+    """a row inserted with an open issuance at revision 1."""
+    return sql("INSERT INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision, pending_op_id, "
+               "pending_op_kind, pending_op_vmid, pending_op_issued_at, pending_op_issued_revision) "
+               "VALUES (?,?,?,?,?,'e0',1,?,?,?,'t',1)", bid, gen, vmid, state, pending, op, kind, vmid)
+
+
+def bset(bid, sets, *args):
+    return sql("UPDATE " + B + " SET " + sets + " WHERE id=?", *args, bid)
+
+
+def issue(bid, op, kind, state, pending, extra=""):
+    return sql("UPDATE " + B + " SET state=?, pending_operation=?, pending_op_id=?, pending_op_kind=?, pending_op_vmid=vmid, "
+               "pending_op_issued_at='t', pending_op_issued_revision=revision+1, " + extra + "revision=revision+1 WHERE id=?",
+               state, pending, op, kind, bid)
+
+
+def upid(bid, u):
+    return sql("UPDATE " + B + " SET pending_task_upid=?, revision=revision+1 WHERE id=?", u, bid)
+
+
+def led_now(bid, op, kind, ev, u, outcome):
+    """ledger row for the binding's open issuance, settled at the row's current revision."""
+    return sql("INSERT INTO session_op_settlements (op_id, table_name, row_id, row_generation, kind, vmid, issued_revision, evidence, "
+               "upid, node, outcome, settled_revision, settled_at) SELECT ?, 'session_runtime_bindings', id, generation, ?, vmid, "
+               "pending_op_issued_revision, ?, ?, ?, ?, revision, 't' FROM " + B + " WHERE id=?",
+               op, kind, ev, u, "pve" if u else None, outcome, bid)
+
+
+def led(op, table, row, gen, kind, vmid, issued, ev, u, outcome, settled):
+    return sql("INSERT INTO session_op_settlements (op_id, table_name, row_id, row_generation, kind, vmid, issued_revision, evidence, "
+               "upid, node, outcome, settled_revision, settled_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'t')",
+               op, table, row, gen, kind, vmid, issued, ev, u, "pve" if u else None, outcome, settled)
+
+
+def settle(bid, state, pending, tail=None):
+    if tail is None:
+        return sql("UPDATE " + B + " SET state=?, pending_operation=?, " + CLEAR + ", revision=revision+1 WHERE id=?",
+                   state, pending, bid)
+    return sql("UPDATE " + B + " SET state=?, pending_operation=?, " + CLEAR + ", tail_op_id=?, revision=revision+1 WHERE id=?",
+               state, pending, tail, bid)
+
+
+def end_tail(bid, state="READY"):
+    return sql("UPDATE " + B + " SET state=?, pending_operation='', tail_op_id=NULL, revision=revision+1 WHERE id=?", state, bid)
+
+
+def brow(bid):
+    return ("SELECT state, pending_operation, revision, foreign_write, tail_op_id FROM " + B + " WHERE id=?", (bid,))
+
+
+def rins(rb, src_gen, tgt_gen, vmid, tgt_vmid, state, phase, rev=1, epoch="e0"):
+    done = "'t'" if state == "COMPLETE" else "NULL"
+    return sql("INSERT INTO " + R + " (runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation, "
+               "workspace_volume_id, state, created_at, completed_at, target_vmid, phase, revision) VALUES "
+               "(?, 's', ?, ?, ?, ?, 'pool:v', ?, 't', " + done + ", ?, ?, ?)",
+               rb, epoch, vmid, src_gen, tgt_gen, state, tgt_vmid, phase, rev)
+
+
+def rissue(rb, tgt_gen, op, kind, target):
+    return sql("UPDATE " + R + " SET phase_op_id=?, phase_op_kind=?, phase_target_vmid=?, phase_op_issued_at='t', "
+               "phase_op_issued_revision=revision+1, revision=revision+1 WHERE runtime_binding_id=? AND target_generation=?",
+               op, kind, target, rb, tgt_gen)
+
+
+def cp(rb, gen, stage, status):
+    ev = "a" * 64 if status == "COMPLETE" else ""
+    return sql("INSERT INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256) "
+               "VALUES (?,?,?,?,?)", rb, gen, stage, status, ev)
+
+
+def tail_count(bid, op):
+    return ("SELECT count(*) FROM (" + TAIL + ")", (bid, op))
+
+
+# ====================================================================== C1: exactly linked evidence
+def replaced(bid, bvmid, tgt_vmid, ledger_vmid, ledger_gen="g2", ledger_kind="config", ledger_outcome="succeeded",
+             rstate="COMPLETE", quarantined=False, binding_keyed=False):
+    """binding REPLACING/replace -> CREATING/create (g2, bvmid) with a replacement row and a replacement-keyed ledger row."""
+    ev, up = ("S1", "UPID-" + bid) if (ledger_outcome == "failed" or ledger_kind == "clone") else ("S0", None)
+    run(bid + ": setup binding REPLACING", "OK", ins(bid, "g1", 4020, "REPLACING", "replace"))
+    run(bid + ": CompleteSessionRuntimeReplacement write (CREATING/create, new generation)", "OK",
+        bset(bid, "generation='g2', vmid=?, state='CREATING', pending_operation='create', revision=revision+1", bvmid))
+    if quarantined:
+        # a pre-17 INSERT is marked foreign_write=1; completing it from phase 'reserved' avoids srr_phase_needs_settlement
+        # (the base migration-15 trigger forbids marking an already COMPLETE row, so the mark must come first)
+        run(bid + ": replacement row inserted by a pre-17 writer (revision 0, INTENT)", "OK",
+            rins(bid, "g1", "g2", 4020, tgt_vmid, "INTENT", "reserved", 0))
+        run(bid + ": schema-17 write completes it", "OK",
+            sql("UPDATE " + R + " SET state='COMPLETE', completed_at='t', revision=revision+1 "
+                "WHERE runtime_binding_id=? AND target_generation='g2'", bid))
+    else:
+        run(bid + ": replacement row", "OK", rins(bid, "g1", "g2", 4020, tgt_vmid, rstate, "destroy_requested"))
+    run(bid + ": replacement-keyed ledger row", "OK",
+        led(bid + "-cfg", R, bid, ledger_gen, ledger_kind, ledger_vmid, 2, ev, up, ledger_outcome, 2))
+    if binding_keyed:
+        run(bid + ": a binding-keyed ledger row already exists for g2", "OK",
+            led(bid + "-old", B, bid, "g2", "start", bvmid, 2, "S0", None, "succeeded", 2))
+
+
+START = "UPDATE " + B + " SET state='STARTING', pending_operation='start', revision=revision+1 WHERE id=?"
+MSG = "create completes only through a settled config"
+
+replaced("p1", 4021, 4021, 4021)
+run("A1-C1.1 linked tuple: CREATING -> STARTING/start", "OK", sql(START, "p1"))
+run("A1-C1.2 UPDATE 2 opens the start issuance", "OK", issue("p1", "p1-start", "start", "STARTING", "start"))
+check("A1-C1.2 row", brow("p1"), ("STARTING", "start", 4, 0, None))
+replaced("n1a", 4022, 4021, 4021)
+run("A1-C1.3 the review's trace: ledger VMID 4021, binding VMID 4022", MSG, sql(START, "n1a"))
+replaced("n1b", 4022, 4022, 4021)
+run("A1-C1.4 replacement target VMID matches the binding, ledger VMID does not", MSG, sql(START, "n1b"))
+replaced("n1c", 4022, 4021, 4022)
+run("A1-C1.5 ledger VMID matches the binding, replacement target VMID does not", MSG, sql(START, "n1c"))
+replaced("n2", 4021, 4021, 4021, ledger_gen="g9")
+run("A1-C1.6 ledger generation differs", MSG, sql(START, "n2"))
+replaced("n3", 4021, 4021, 4021, ledger_kind="clone")
+run("A1-C1.7 ledger kind clone, not config", MSG, sql(START, "n3"))
+replaced("n4", 4021, 4021, 4021, ledger_outcome="failed")
+run("A1-C1.8 ledger outcome failed", MSG, sql(START, "n4"))
+replaced("n5", 4021, 4021, 4021, rstate="INTENT")
+run("A1-C1.9 replacement row still INTENT", MSG, sql(START, "n5"))
+replaced("n6", 4021, 4021, 4021, quarantined=True)
+check("A1-C1.10 setup: the replacement row is quarantined", ("SELECT foreign_write FROM " + R + " WHERE runtime_binding_id='n6'", ()), (1,))
+run("A1-C1.10 quarantined replacement row never completes", MSG, sql(START, "n6"))
+replaced("n7", 4021, 4021, 4021)
+run("n7: a pre-17 writer touches the binding (revision not advanced)", "OK", bset("n7", "state='CREATING'"))
+check("A1-C1.11 setup: the binding is quarantined", ("SELECT foreign_write FROM " + B + " WHERE id='n7'", ()), (1,))
+run("A1-C1.11 quarantined binding never completes", MSG, sql(START, "n7"))
+replaced("n8", 4021, 4021, 4021, binding_keyed=True)
+run("A1-C1.12 a binding-keyed ledger row exists for g2 (evidence already consumed)", MSG, sql(START, "n8"))
+replaced("n9", 4021, 4021, 4021)
+run("A1-C1.13 wrong target state (READY) is refused", MSG,
+    sql("UPDATE " + B + " SET state='READY', pending_operation='', revision=revision+1 WHERE id='n9'"))
+run("A1-C1.14 tuple changed in the completing write (vmid) is refused", MSG,
+    sql("UPDATE " + B + " SET state='STARTING', pending_operation='start', vmid=4099, revision=revision+1 WHERE id='n9'"))
+run("n10: ordinary create, no replacement row, no config settlement", "OK", ins("n10", "g1", 4023, "CREATING", "create"))
+run("A1-C1.15 control: an ordinary create with no settlement still aborts", MSG, sql(START, "n10"))
+run("n11: replaced generation, replacement COMPLETE, no ledger row", "OK", ins("n11", "g2", 4024, "CREATING", "create"),
+    rins("n11", "g1", "g2", 4020, 4024, "COMPLETE", "destroy_requested"))
+run("A1-C1.16 control: COMPLETE replacement without a config ledger row aborts", MSG, sql(START, "n11"))
+run("A1-C1.17 p1: start settles (UPID, ledger, clear with tail marker)", "OK", upid("p1", "UPID-p1-start"),
+    led_now("p1", "p1-start", "start", "S1", "UPID-p1-start", "succeeded"), settle("p1", "STARTING", "start", tail="p1-start"))
+run("A1-C1.18 p1: tail ends, READY", "OK", end_tail("p1"))
+run("A1-C1.19 a defective re-entry to create for g2 is writable (no entry trigger)", "OK",
+    sql("UPDATE " + B + " SET state='CREATING', pending_operation='create', revision=revision+1 WHERE id='p1'"))
+run("A1-C1.20 it cannot reuse the replacement ledger row: a binding-keyed row exists", MSG, sql(START, "p1"))
+
+# ====================================================================== C2: transaction order and predicates
+run("c2a: create with an open config issuance (the handoff result)", "OK", ins_issued("c2a", "g1", 4030, "CREATING", "create", "c2a-cfg", "config"))
+run("A1-C2.1 one transaction: ledger row, UPDATE 1 (clear + STARTING/start), UPDATE 2 (start issuance)", "OK",
+    led_now("c2a", "c2a-cfg", "config", "S0", None, "succeeded"),
+    sql("UPDATE " + B + " SET state='STARTING', pending_operation='start', " + CLEAR + ", revision=revision+1 WHERE id='c2a'"),
+    issue("c2a", "c2a-start", "start", "STARTING", "start"))
+check("A1-C2.1 row", brow("c2a"), ("STARTING", "start", 3, 0, None))
+run("c2b: create with an open config issuance", "OK", ins_issued("c2b", "g1", 4031, "CREATING", "create", "c2b-cfg", "config"))
+run("A1-C2.2 store defect: config settled succeeded but create kept (writable)", "OK",
+    led_now("c2b", "c2b-cfg", "config", "S0", None, "succeeded"), settle("c2b", "CREATING", "create"))
+run("A1-C2.3 and then nothing can complete the row", MSG, sql(START, "c2b"))
+CREATE_UNRESOLVED = ("SELECT count(*) FROM " + B + " b WHERE b.id=? AND b.pending_operation='create' AND b.pending_op_id IS NULL "
+                     "AND EXISTS (SELECT 1 FROM session_op_settlements s WHERE s.table_name='session_runtime_bindings' "
+                     "AND s.row_id=b.id AND s.row_generation=b.generation AND s.kind='config')")
+CONFIG_UNISSUED = ("SELECT count(*) FROM " + B + " b WHERE b.id=? AND b.pending_operation='create' AND b.pending_op_id IS NULL "
+                   "AND b.foreign_write=0 AND NOT EXISTS (SELECT 1 FROM session_op_settlements c WHERE c.row_id=b.id "
+                   "AND c.row_generation=b.generation AND c.kind='config') AND (EXISTS (SELECT 1 FROM session_op_settlements s "
+                   "WHERE s.table_name='session_runtime_bindings' AND s.row_id=b.id AND s.row_generation=b.generation "
+                   "AND s.kind='clone' AND s.outcome='succeeded') OR EXISTS (SELECT 1 FROM session_runtime_replacements r "
+                   "WHERE r.runtime_binding_id=b.id AND r.target_generation=b.generation AND r.state='COMPLETE'))")
+check("A1-C2.4 the defective row is create_unresolved", (CREATE_UNRESOLVED, ("c2b",)), (1,))
+check("A1-C2.5 and is not config_unissued (a config ledger row exists)", (CONFIG_UNISSUED, ("c2b",)), (0,))
+run("c2c: create, clone settled, no config issued (crash at the R4 gap, recovered)", "OK",
+    ins_issued("c2c", "g1", 4032, "CREATING", "create", "c2c-clone", "clone"), )
+run("c2c: clone S1 settles, nothing issued", "OK", upid("c2c", "UPID-c2c"),
+    led_now("c2c", "c2c-clone", "clone", "S1", "UPID-c2c", "succeeded"), settle("c2c", "UNKNOWN", "create"))
+check("A1-C2.6 config_unissued holds for a settled clone with no config ledger row", (CONFIG_UNISSUED, ("c2c",)), (1,))
+check("A1-C2.7 and it is not create_unresolved", (CREATE_UNRESOLVED, ("c2c",)), (0,))
+check("A1-C2.8 a replaced generation with COMPLETE replacement and no config ledger row is config_unissued", (CONFIG_UNISSUED, ("n11",)), (1,))
+check("A1-C2.9 a replaced generation whose config is settled is not (it is config_settled_replaced)", (CONFIG_UNISSUED, ("n9",)), (0,))
+# config_settled_replaced = the C1 linkage tuple without the transition; same predicate text as the trigger's EXISTS
+CSR = ("SELECT count(*) FROM " + B + " b WHERE b.id=? AND b.state IN ('CREATING','UNKNOWN') AND b.pending_operation='create' "
+       "AND b.pending_op_id IS NULL AND b.foreign_write=0 AND NOT EXISTS (SELECT 1 FROM session_op_settlements x "
+       "WHERE x.table_name='session_runtime_bindings' AND x.row_id=b.id AND x.row_generation=b.generation) "
+       "AND EXISTS (SELECT 1 FROM session_runtime_replacements r JOIN session_op_settlements s "
+       "ON s.table_name='session_runtime_replacements' AND s.row_id=r.runtime_binding_id AND s.row_generation=r.target_generation "
+       "WHERE r.runtime_binding_id=b.id AND r.target_generation=b.generation AND r.state='COMPLETE' AND r.foreign_write=0 "
+       "AND r.phase_op_id IS NULL AND r.target_vmid=b.vmid AND s.kind='config' AND s.outcome='succeeded' AND s.vmid=b.vmid)")
+check("A1-C2.10 config_settled_replaced matches the linked tuple (n9)", (CSR, ("n9",)), (1,))
+check("A1-C2.11 and not the VMID-mismatch trace (n1a)", (CSR, ("n1a",)), (0,))
+
+# ====================================================================== C3: tail lineage
+run("t1: READY binding", "OK", ins("t1", "g1", 4040, "READY", ""))
+run("t1: admit Resume with its issuance", "OK", issue("t1", "t1-start", "start", "RESUMING", "start"))
+run("t1: record UPID, ledger row, clear with tail marker (one transaction)", "OK", upid("t1", "UPID-t1"),
+    led_now("t1", "t1-start", "start", "S1", "UPID-t1", "succeeded"), settle("t1", "RESUMING", "start", tail="t1-start"))
+check("A1-C3.1 settled_tail(start) holds on the settled tail", tail_count("t1", "start"), (1,))
+check("A1-C3.2 and settled_tail(stop) does not", tail_count("t1", "stop"), (0,))
+run("A1-C3.3 tail ends (READY, marker cleared)", "OK", end_tail("t1"))
+run("A1-C3.4 the review's ABA: re-admit start on another VMID with no issuance (writable, legacy-shaped)", "OK",
+    sql("UPDATE " + B + " SET state='RESUMING', pending_operation='start', vmid=4041, revision=revision+1 WHERE id='t1'"))
+check("A1-C3.5 the old ledger row no longer makes it a tail", tail_count("t1", "start"), (0,))
+run("A1-C3.6 forging the marker back onto the old ledger row aborts", "a tail marker",
+    sql("UPDATE " + B + " SET tail_op_id='t1-start', revision=revision+1 WHERE id='t1'"))
+run("t1b: same-VMID ABA row", "OK", ins("t1b", "g1", 4042, "READY", ""), issue("t1b", "t1b-start", "start", "RESUMING", "start"),
+    upid("t1b", "UPID-t1b"), led_now("t1b", "t1b-start", "start", "S1", "UPID-t1b", "succeeded"),
+    settle("t1b", "RESUMING", "start", tail="t1b-start"), end_tail("t1b"))
+run("A1-C3.7 same VMID: re-admit start with no issuance", "OK",
+    sql("UPDATE " + B + " SET state='RESUMING', pending_operation='start', revision=revision+1 WHERE id='t1b'"))
+check("A1-C3.7 not a tail", tail_count("t1b", "start"), (0,))
+run("t2: tail", "OK", ins("t2", "g1", 4043, "READY", ""), issue("t2", "t2-start", "start", "RESUMING", "start"),
+    upid("t2", "UPID-t2"), led_now("t2", "t2-start", "start", "S1", "UPID-t2", "succeeded"),
+    settle("t2", "RESUMING", "start", tail="t2-start"))
+run("A1-C3.8 marker kept beside an empty operation aborts", "a tail marker",
+    sql("UPDATE " + B + " SET state='READY', pending_operation='', revision=revision+1 WHERE id='t2'"))
+run("A1-C3.9 vmid changes while the marker is set", "immutable",
+    sql("UPDATE " + B + " SET vmid=4044, revision=revision+1 WHERE id='t2'"))
+run("A1-C3.10 generation changes while the marker is set", "immutable",
+    sql("UPDATE " + B + " SET generation='g1x', revision=revision+1 WHERE id='t2'"))
+run("A1-C3.11 pending_operation changes while the marker is set", "immutable",
+    sql("UPDATE " + B + " SET pending_operation='stop', revision=revision+1 WHERE id='t2'"))
+run("A1-C3.12 a pre-17 write on the tail (no revision advance) is allowed and quarantines it", "OK", bset("t2", "state='UNKNOWN'"))
+check("A1-C3.12 quarantined tail is not a settled tail", tail_count("t2", "start"), (0,))
+run("A1-C3.13 a marker cannot be inserted", "never inserted",
+    sql("INSERT INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision, tail_op_id) "
+        "VALUES ('t3','g1',4045,'READY','start','e0',1,'x')"))
+run("t4: tail, then the marker is dropped while the operation is kept", "OK", ins("t4", "g1", 4046, "READY", ""),
+    issue("t4", "t4-start", "start", "RESUMING", "start"), upid("t4", "UPID-t4"),
+    led_now("t4", "t4-start", "start", "S1", "UPID-t4", "succeeded"), settle("t4", "RESUMING", "start", tail="t4-start"))
+run("A1-C3.14 dropping the marker is writable and leaves a legacy-shaped row", "OK",
+    sql("UPDATE " + B + " SET tail_op_id=NULL, revision=revision+1 WHERE id='t4'"))
+check("A1-C3.14 not a tail (fail closed)", tail_count("t4", "start"), (0,))
+run("t5: create chain, clone settled with tail marker", "OK", ins_issued("t5", "g1", 4047, "CREATING", "create", "t5-clone", "clone"),
+    upid("t5", "UPID-t5"), led_now("t5", "t5-clone", "clone", "S1", "UPID-t5", "succeeded"),
+    settle("t5", "CREATING", "create", tail="t5-clone"))
+check("A1-C3.15 a clone marker is not a settled tail of create", tail_count("t5", "create"), (0,))
+run("A1-C3.16 handoff UPDATE 2 with the marker retained aborts", "needs the settled ledger row",
+    sql("UPDATE " + B + " SET pending_op_id='t5-cfg', pending_op_kind='config', pending_op_vmid=vmid, pending_op_issued_at='t', "
+        "pending_op_issued_revision=revision+1, revision=revision+1 WHERE id='t5'"))
+run("A1-C3.17 handoff UPDATE 2 that clears the marker is allowed", "OK",
+    sql("UPDATE " + B + " SET pending_op_id='t5-cfg', pending_op_kind='config', pending_op_vmid=vmid, pending_op_issued_at='t', "
+        "pending_op_issued_revision=revision+1, tail_op_id=NULL, revision=revision+1 WHERE id='t5'"))
+run("t6: tail of an earlier start", "OK", ins("t6", "g1", 4048, "READY", ""), issue("t6", "t6-a", "start", "RESUMING", "start"),
+    upid("t6", "UPID-t6a"), led_now("t6", "t6-a", "start", "S1", "UPID-t6a", "succeeded"),
+    settle("t6", "RESUMING", "start", tail="t6-a"), end_tail("t6"),
+    issue("t6", "t6-b", "stop", "STOPPING", "stop"), upid("t6", "UPID-t6b"), led_now("t6", "t6-b", "stop", "S1", "UPID-t6b", "succeeded"))
+run("A1-C3.18 a marker naming an older settled op of the same row aborts", "names only",
+    sql("UPDATE " + B + " SET state='STOPPING', pending_operation='stop', " + CLEAR + ", tail_op_id='t6-a', revision=revision+1 WHERE id='t6'"))
+run("A1-C3.19 the matching marker is accepted", "OK", settle("t6", "STOPPING", "stop", tail="t6-b"))
+check("A1-C3.19 settled_tail(stop)", tail_count("t6", "stop"), (1,))
+run("t7: replacement tail row, destroy_requested, no open issuance", "OK", rins("t7", "ga", "gb", 4070, 4071, "INTENT", "destroy_requested"))
+run("A1-C3.20 phase cannot regress from a request phase (migration 15 + srr_phase_needs_settlement)",
+    ("immutable", "replacement phase advances"),
+    sql("UPDATE " + R + " SET phase='move_requested', revision=revision+1 WHERE runtime_binding_id='t7' AND target_generation='gb'"))
+
+# ====================================================================== C6: destroy held while the network release is unresolved
+def dstart(bid, gen="g1", vmid=4050, epoch="e0"):
+    return ins(bid, gen, vmid, "STOPPED", "", epoch)
+
+
+def ddel(bid):
+    return issue(bid, bid + "-del", "destroy", "DELETING", "delete")
+
+
+HOLD = "destroy is held while the network release is unresolved"
+run("h1: no checkpoint", "OK", dstart("h1"))
+run("A1-C6.1 destroy with no network checkpoint (no PUT was ever claimed)", "OK", ddel("h1"))
+run("h2: network_enabled INTENT", "OK", dstart("h2"), cp("h2", "g1", "network_enabled", "INTENT"))
+run("A1-C6.2 destroy held while INTENT", HOLD, ddel("h2"))
+run("h3: network_enabled UNKNOWN", "OK", dstart("h3"), cp("h3", "g1", "network_enabled", "UNKNOWN"))
+run("A1-C6.3 destroy held while UNKNOWN", HOLD, ddel("h3"))
+run("h4: network_enabled COMPLETE", "OK", dstart("h4"), cp("h4", "g1", "network_enabled", "COMPLETE"))
+run("A1-C6.4 destroy allowed once COMPLETE", "OK", ddel("h4"))
+run("h5: INTENT for another generation", "OK", dstart("h5"), cp("h5", "gX", "network_enabled", "INTENT"))
+run("A1-C6.5 another generation's checkpoint does not hold", "OK", ddel("h5"))
+run("h6: INTENT for another stage", "OK", dstart("h6"), cp("h6", "g1", "artifact_verified", "INTENT"))
+run("A1-C6.6 another stage does not hold", "OK", ddel("h6"))
+run("h7: network_enabled INTENT, Stop is not a destroy", "OK", ins("h7", "g1", 4051, "READY", ""), cp("h7", "g1", "network_enabled", "INTENT"))
+run("A1-C6.7 Stop stays admitted", "OK", issue("h7", "h7-stop", "stop", "STOPPING", "stop"))
+run("hr1: replacement in destroy_requested, source ga unresolved", "OK",
+    rins("hr1", "ga", "gb", 4060, 4061, "INTENT", "destroy_requested"), cp("hr1", "ga", "network_enabled", "INTENT"))
+run("A1-C6.8 replacement destroy of the source guest is held", HOLD, rissue("hr1", "gb", "hr1-d", "destroy", 4060))
+run("hr2: source COMPLETE", "OK", rins("hr2", "ga", "gb", 4062, 4063, "INTENT", "destroy_requested"),
+    cp("hr2", "ga", "network_enabled", "COMPLETE"))
+run("A1-C6.9 replacement destroy allowed once the source release is COMPLETE", "OK", rissue("hr2", "gb", "hr2-d", "destroy", 4062))
+run("hr3: only the target generation is unresolved", "OK", rins("hr3", "ga", "gb", 4064, 4065, "INTENT", "destroy_requested"),
+    cp("hr3", "gb", "network_enabled", "INTENT"))
+run("A1-C6.10 the target generation's checkpoint does not hold the source destroy", "OK", rissue("hr3", "gb", "hr3-d", "destroy", 4064))
+run("hr4: move phase, source unresolved", "OK", rins("hr4", "ga", "gb", 4066, 4067, "INTENT", "move_requested"),
+    cp("hr4", "ga", "network_enabled", "INTENT"))
+run("A1-C6.11 a replacement move is not a destroy", "OK", rissue("hr4", "gb", "hr4-m", "move", 4067))
+
+# ====================================================================== C8: login fence
+def epoch(eid, state="STARTING"):
+    return sql("INSERT INTO session_epochs (id, state) VALUES (?, ?)", eid, state)
+
+
+def fence(eid, gen, vmid, brev):
+    return sql("UPDATE session_epochs SET login_fence_generation=?, login_fence_vmid=?, login_fence_binding_revision=?, "
+               "revision=revision+1 WHERE id=?", gen, vmid, brev, eid)
+
+
+def unfence(eid):
+    return sql("UPDATE session_epochs SET login_fence_generation=NULL, login_fence_vmid=NULL, login_fence_binding_revision=NULL, "
+               "revision=revision+1 WHERE id=?", eid)
+
+
+def clearance(eid, gen, vmid, brev, erev, reason):
+    return sql("INSERT INTO session_login_fence_clearances (epoch_id, generation, vmid, binding_revision, cleared_epoch_revision, "
+               "reason, actor, cleared_at) VALUES (?,?,?,?,?,?,'controller','t')", eid, gen, vmid, brev, erev, reason)
+
+
+def frow(eid):
+    return ("SELECT login_fence_generation, login_fence_vmid, login_fence_binding_revision, revision FROM session_epochs WHERE id=?", (eid,))
+
+
+FSET = "set only against the READY binding tuple"
+run("ea/lb1: READY binding, STARTING epoch", "OK", epoch("ea"), ins("lb1", "g1", 4080, "READY", "", "ea"))
+run("A1-C8.1 fence set against the exact READY tuple", "OK", fence("ea", "g1", 4080, 1))
+check("A1-C8.1 row", frow("ea"), ("g1", 4080, 1, 2))
+run("eb/lb2: binding revision moved after the read", "OK", epoch("eb"), ins("lb2", "g1", 4081, "READY", "", "eb"),
+    bset("lb2", "revision=revision+1"))
+run("A1-C8.2 stale binding revision", FSET, fence("eb", "g1", 4081, 1))
+run("ec/lb3: binding STOPPED", "OK", epoch("ec"), ins("lb3", "g1", 4082, "STOPPED", "", "ec"))
+run("A1-C8.3 binding not READY", FSET, fence("ec", "g1", 4082, 1))
+run("ed/lb4: READY with a pending operation", "OK", epoch("ed"), ins("lb4", "g1", 4083, "READY", "stop", "ed"))
+run("A1-C8.4 binding has a pending operation", FSET, fence("ed", "g1", 4083, 1))
+run("ee/lb5", "OK", epoch("ee"), ins("lb5", "g1", 4084, "READY", "", "ee"))
+run("A1-C8.5 wrong VMID", FSET, fence("ee", "g1", 4999, 1))
+run("A1-C8.6 wrong generation", FSET, fence("ee", "g9", 4084, 1))
+run("ef: epoch UNKNOWN", "OK", epoch("ef", "UNKNOWN"), ins("lb6", "g1", 4085, "READY", "", "ef"))
+run("A1-C8.7 epoch not STARTING or ACTIVE", FSET, fence("ef", "g1", 4085, 1))
+run("A1-C8.8 partial fence", ("all-or-none", "login fence is set"),
+    sql("UPDATE session_epochs SET login_fence_generation='g1', revision=revision+1 WHERE id='ee'"))
+run("A1-C8.9 fence on INSERT", "never inserted",
+    sql("INSERT INTO session_epochs (id, state, login_fence_generation, login_fence_vmid, login_fence_binding_revision) "
+        "VALUES ('ex','STARTING','g1',1,1)"))
+run("eg/lb7: quarantined binding", "OK", epoch("eg"), ins("lb7", "g1", 4086, "READY", "", "eg"), bset("lb7", "state='READY'"))
+run("A1-C8.10 quarantined binding", FSET, fence("eg", "g1", 4086, 1))
+run("A1-C8.11 fence is frozen (generation)", "immutable",
+    sql("UPDATE session_epochs SET login_fence_generation='g2', revision=revision+1 WHERE id='ea'"))
+run("A1-C8.12 fence is frozen (binding revision)", "immutable",
+    sql("UPDATE session_epochs SET login_fence_binding_revision=9, revision=revision+1 WHERE id='ea'"))
+run("A1-C8.13 other epoch writes keep the fence", "OK", sql("UPDATE session_epochs SET state='ACTIVE', revision=revision+1 WHERE id='ea'"))
+CLRMSG = "clears only with a matching clearance"
+run("A1-C8.14 clear without a clearance row", CLRMSG, unfence("ea"))
+run("A1-C8.15 clearance for a stale epoch revision", CLRMSG, clearance("ea", "g1", 4080, 1, 2, "clean_end"), unfence("ea"))
+run("A1-C8.16 clearance for another binding revision", CLRMSG, clearance("ea", "g1", 4080, 7, 3, "clean_end"), unfence("ea"))
+run("A1-C8.17 clean_end with the exact tuple and current epoch revision", "OK", clearance("ea", "g1", 4080, 1, 3, "clean_end"), unfence("ea"))
+check("A1-C8.17 row", frow("ea"), (None, None, None, 4))
+run("eh/lb8: generation changed after the fence", "OK", epoch("eh"), ins("lb8", "g1", 4087, "READY", "", "eh"), fence("eh", "g1", 4087, 1),
+    bset("lb8", "generation='g2', revision=revision+1"))
+run("A1-C8.18 clean_end needs the binding still on the fence tuple", CLRMSG, clearance("eh", "g1", 4087, 1, 2, "clean_end"), unfence("eh"))
+run("ei/lb9: login, then a settled Stop", "OK", epoch("ei"), ins("lb9", "g1", 4088, "READY", "", "ei"), fence("ei", "g1", 4088, 1),
+    issue("lb9", "lb9-stop", "stop", "STOPPING", "stop"), upid("lb9", "UPID-lb9"), led_now("lb9", "lb9-stop", "stop", "S1", "UPID-lb9", "succeeded"))
+run("A1-C8.19 fenced_stop while the Stop is not yet STOPPED", CLRMSG, clearance("ei", "g1", 4088, 1, 2, "fenced_stop"), unfence("ei"))
+run("lb9: the settling write sets STOPPED with stopped_revision", "OK",
+    sql("UPDATE " + B + " SET state='STOPPED', pending_operation='', " + CLEAR + ", stopped_at='t', stopped_revision=revision+1, "
+        "revision=revision+1 WHERE id='lb9'"))
+run("A1-C8.20 fenced_stop after a settled Stop with stopped_revision > fence revision", "OK",
+    clearance("ei", "g1", 4088, 1, 2, "fenced_stop"), unfence("ei"))
+run("ej/lb10: an earlier Stop, then Resume, then the login", "OK", epoch("ej"), ins("lb10", "g1", 4089, "STOPPED", "", "ej"),
+    bset("lb10", "stopped_at='t0', stopped_revision=3, revision=5"), bset("lb10", "state='READY', revision=revision+1"),
+    fence("ej", "g1", 4089, 6))
+run("lb10: a defective writer marks STOPPED without a new stopped_revision", "OK", bset("lb10", "state='STOPPED', revision=revision+1"))
+run("A1-C8.21 a Stop older than the fence does not qualify (stopped_revision 3 <= 6)", CLRMSG,
+    clearance("ej", "g1", 4089, 6, 2, "fenced_stop"), unfence("ej"))
+run("ek/lb11: STOPPED but never stopped through a settled Stop (stopped_revision NULL)", "OK", epoch("ek"),
+    ins("lb11", "g1", 4090, "READY", "", "ek"), fence("ek", "g1", 4090, 1), bset("lb11", "state='STOPPED', revision=revision+1"))
+run("A1-C8.22 stopped_revision NULL does not qualify", CLRMSG, clearance("ek", "g1", 4090, 1, 2, "fenced_stop"), unfence("ek"))
+run("A1-C8.23 operator clearance", "OK", clearance("ek", "g1", 4090, 1, 2, "operator"), unfence("ek"))
+run("A1-C8.24 clearances are insert-only (update)", "insert-only", sql("UPDATE session_login_fence_clearances SET actor='x'"))
+run("A1-C8.25 clearances are insert-only (delete)", "insert-only", sql("DELETE FROM session_login_fence_clearances"))
+# destroy hold
+LHOLD = "destroy is held while a login fence is set"
+run("el/lb12: fenced epoch", "OK", epoch("el"), ins("lb12", "g1", 4091, "READY", "", "el"), fence("el", "g1", 4091, 1),
+    ins("lb12b", "g2", 4092, "STOPPED", "", "el"), ins("lb12c", "g1", 4093, "READY", "", "el"))
+run("A1-C8.26 Delete's destroy issuance is held by the fence", LHOLD, issue("lb12", "lb12-d", "destroy", "DELETING", "delete"))
+run("A1-C8.27 Stop stays admitted", "OK", issue("lb12c", "lb12c-stop", "stop", "STOPPING", "stop"))
+run("A1-C8.28 a different generation is not held", "OK", issue("lb12b", "lb12b-d", "destroy", "DELETING", "delete"))
+run("em/lb13: fence on generation ga, replacement source ga", "OK", epoch("em"), ins("lb13", "ga", 4094, "READY", "", "em"),
+    fence("em", "ga", 4094, 1), rins("rm1", "ga", "gb", 4095, 4096, "INTENT", "destroy_requested", epoch="em"),
+    rins("rm2", "gz", "gb", 4097, 4098, "INTENT", "destroy_requested", epoch="em"))
+run("A1-C8.29 replacement destroy of the fenced source generation is held", LHOLD, rissue("rm1", "gb", "rm1-d", "destroy", 4095))
+run("A1-C8.30 another source generation is not held", "OK", rissue("rm2", "gb", "rm2-d", "destroy", 4097))
+run("A1-C8.31 after clearing, destroy is admitted", "OK", clearance("em", "ga", 4094, 1, 2, "operator"), unfence("em"),
+    rins("rm3", "ga", "gb", 4099, 4100, "INTENT", "destroy_requested", epoch="em"))
+run("A1-C8.31 and the destroy issuance opens", "OK", rissue("rm3", "gb", "rm3-d", "destroy", 4099))
+
+# ====================================================================== mutation checks: every guard is load-bearing
+# Each case rebuilds the database with ONE guard removed from the amendment text and shows that the write the
+# guard refuses above is now accepted. A mutant that still aborts would mean another guard also covers it.
+def drop_trigger(text, name):
+    new = re.sub(r"CREATE TRIGGER " + name + r"\b.*?END;\n", "", text, flags=re.S)
+    assert new != text, name
+    return new
+
+
+def weaken(text, old, new=""):
+    assert old in text, old
+    return text.replace(old, new, 1)
+
+
+def mutant(a1, setup):
+    """setup() runs the scenario in the mutated database; its last guarded write must be accepted."""
+    global db
+    saved = db
+    db = fresh(a1)
+    try:
+        setup()
+    finally:
+        db = saved
+
+
+def mut_c1(label, old, flow, new=""):
+    def go():
+        flow()
+        run("MUT-C1 " + label + ": the refused write is now accepted", "OK", sql(START, flow.bid))
+    mutant(weaken(A1, old, new), go)
+
+
+def flow_of(bid, *args, **kwargs):
+    def f():
+        replaced(bid, *args, **kwargs)
+    f.bid = bid
+    return f
+
+
+def quarantine_binding(bid):
+    def f():
+        replaced(bid, 4021, 4021, 4021)
+        run(bid + ": pre-17 write quarantines the binding", "OK", bset(bid, "state='CREATING'"))
+    f.bid = bid
+    return f
+
+
+mut_c1("ledger VMID link removed", "AND s.kind = 'config' AND s.outcome = 'succeeded' AND s.vmid = OLD.vmid))",
+       flow_of("m1", 4022, 4022, 4021), "AND s.kind = 'config' AND s.outcome = 'succeeded'))")
+mut_c1("replacement target_vmid link removed", "AND r.target_vmid = OLD.vmid\n", flow_of("m2", 4022, 4021, 4022), "\n")
+mut_c1("binding-keyed consumption check removed",
+       "        AND NOT EXISTS (SELECT 1 FROM session_op_settlements b\n"
+       "                        WHERE b.table_name = 'session_runtime_bindings' AND b.row_id = OLD.id\n"
+       "                          AND b.row_generation = OLD.generation)\n", flow_of("m3", 4021, 4021, 4021, binding_keyed=True))
+mut_c1("binding quarantine check removed", "        AND OLD.foreign_write = 0\n", quarantine_binding("m4"))
+mut_c1("replacement quarantine check removed", "r.foreign_write = 0 AND ", flow_of("m5", 4021, 4021, 4021, quarantined=True))
+mut_c1("replacement COMPLETE check removed", "r.state = 'COMPLETE' AND ", flow_of("m6", 4021, 4021, 4021, rstate="INTENT"))
+mut_c1("ledger kind check removed", "s.kind = 'config' AND ", flow_of("m7", 4021, 4021, 4021, ledger_kind="clone"))
+mut_c1("ledger generation join removed", " AND s.row_generation = r.target_generation", flow_of("m8", 4021, 4021, 4021, ledger_gen="g9"))
+mut_c1("ledger outcome check removed", "AND s.kind = 'config' AND s.outcome = 'succeeded' AND s.vmid = OLD.vmid))",
+       flow_of("m9", 4021, 4021, 4021, ledger_outcome="failed"), "AND s.kind = 'config' AND s.vmid = OLD.vmid))")
+
+
+def go_target_state():
+    replaced("m10", 4021, 4021, 4021)
+    run("MUT-C1 target-state check removed: READY accepted", "OK",
+        sql("UPDATE " + B + " SET state='READY', pending_operation='', revision=revision+1 WHERE id='m10'"))
+
+
+mutant(weaken(A1, "AND NEW.state = 'STARTING' AND NEW.pending_operation = 'start'"), go_target_state)
+
+
+def go_tuple():
+    replaced("m11", 4021, 4021, 4021)
+    run("MUT-C1 unchanged-tuple check removed: vmid change accepted", "OK",
+        sql("UPDATE " + B + " SET state='STARTING', pending_operation='start', vmid=4099, revision=revision+1 WHERE id='m11'"))
+
+
+mutant(weaken(A1, "AND NEW.generation IS OLD.generation AND NEW.vmid IS OLD.vmid\n"), go_tuple)
+
+
+def tail_base(bid, vmid, op):
+    return [ins(bid, "g1", vmid, "READY", ""), issue(bid, op, "start", "RESUMING", "start"), upid(bid, "UPID-" + bid),
+            led_now(bid, op, "start", "S1", "UPID-" + bid, "succeeded"), settle(bid, "RESUMING", "start", tail=op)]
+
+
+def go_origin():
+    run("MUT-C3 srb_tail_origin removed: an older op's marker is accepted", "OK", ins("m20", "g1", 4048, "READY", ""),
+        issue("m20", "m20-a", "start", "RESUMING", "start"), upid("m20", "UPID-m20a"),
+        led_now("m20", "m20-a", "start", "S1", "UPID-m20a", "succeeded"), settle("m20", "RESUMING", "start", tail="m20-a"),
+        end_tail("m20"), issue("m20", "m20-b", "stop", "STOPPING", "stop"), upid("m20", "UPID-m20b"),
+        led_now("m20", "m20-b", "stop", "S1", "UPID-m20b", "succeeded"),
+        sql("UPDATE " + B + " SET state='STOPPING', pending_operation='stop', " + CLEAR + ", tail_op_id='m20-a', revision=revision+1 WHERE id='m20'"))
+
+
+mutant(drop_trigger(A1, "srb_tail_origin"), go_origin)
+
+
+def go_match():
+    run("MUT-C3 srb_tail_match removed: a marker beside an open issuance is accepted", "OK",
+        ins_issued("m21", "g1", 4047, "CREATING", "create", "m21-clone", "clone"), upid("m21", "UPID-m21"),
+        led_now("m21", "m21-clone", "clone", "S1", "UPID-m21", "succeeded"), settle("m21", "CREATING", "create", tail="m21-clone"),
+        sql("UPDATE " + B + " SET pending_op_id='m21-cfg', pending_op_kind='config', pending_op_vmid=vmid, pending_op_issued_at='t', "
+            "pending_op_issued_revision=revision+1, revision=revision+1 WHERE id='m21'"))
+
+
+mutant(drop_trigger(A1, "srb_tail_match"), go_match)
+
+
+def go_frozen():
+    run("MUT-C3 srb_tail_frozen removed: a pending_operation rewrite under a marker is accepted", "OK", *tail_base("m22", 4043, "m22-start"),
+        sql("UPDATE " + B + " SET pending_operation='stop', revision=revision+1 WHERE id='m22'"))
+
+
+mutant(drop_trigger(A1, "srb_tail_frozen"), go_frozen)
+
+
+def go_tail_insert():
+    run("MUT-C3 srb_tail_insert_none removed: a marker on INSERT is accepted", "OK",
+        sql("INSERT INTO " + B + " (id, generation, vmid, state, pending_operation, epoch_id, revision, tail_op_id) "
+            "VALUES ('m23','g1',4045,'READY','start','e0',1,'x')"))
+
+
+mutant(drop_trigger(A1, "srb_tail_insert_none"), go_tail_insert)
+
+
+def go_net():
+    run("MUT-C6 srb_destroy_net_hold removed: destroy accepted while INTENT", "OK", dstart("m30"),
+        cp("m30", "g1", "network_enabled", "INTENT"), ddel("m30"))
+
+
+mutant(drop_trigger(A1, "srb_destroy_net_hold"), go_net)
+
+
+def go_rnet():
+    run("MUT-C6 srr_destroy_net_hold removed: a replacement destroy accepted while INTENT", "OK",
+        rins("m31", "ga", "gb", 4060, 4061, "INTENT", "destroy_requested"), cp("m31", "ga", "network_enabled", "INTENT"),
+        rissue("m31", "gb", "m31-d", "destroy", 4060))
+
+
+mutant(drop_trigger(A1, "srr_destroy_net_hold"), go_rnet)
+
+
+def go_status():
+    run("MUT-C6 status check weakened to INTENT only: UNKNOWN accepted", "OK", dstart("m32"),
+        cp("m32", "g1", "network_enabled", "UNKNOWN"), ddel("m32"))
+
+
+mutant(weaken(A1, "AND c.stage = 'network_enabled' AND c.status <> 'COMPLETE')\n  BEGIN SELECT RAISE(ABORT, 'schema17: destroy is held while the network release is unresolved'); END;\nCREATE TRIGGER srr_destroy_net_hold",
+              "AND c.stage = 'network_enabled' AND c.status = 'INTENT')\n  BEGIN SELECT RAISE(ABORT, 'schema17: destroy is held while the network release is unresolved'); END;\nCREATE TRIGGER srr_destroy_net_hold"),
+       go_status)
+
+
+def go_fset():
+    run("MUT-C8 se_login_fence_set removed: a stale-revision fence is accepted", "OK", epoch("m40"),
+        ins("mb40", "g1", 4081, "READY", "", "m40"), bset("mb40", "revision=revision+1"), fence("m40", "g1", 4081, 1))
+
+
+mutant(drop_trigger(A1, "se_login_fence_set"), go_fset)
+
+
+def go_fclear():
+    run("MUT-C8 se_login_fence_clear removed: a fence clears with no clearance", "OK", epoch("m41"),
+        ins("mb41", "g1", 4080, "READY", "", "m41"), fence("m41", "g1", 4080, 1), unfence("m41"))
+
+
+mutant(drop_trigger(A1, "se_login_fence_clear"), go_fclear)
+
+
+def go_ffrozen():
+    run("MUT-C8 se_login_fence_frozen removed: the fence tuple is rewritten", "OK", epoch("m42"),
+        ins("mb42", "g1", 4080, "READY", "", "m42"), fence("m42", "g1", 4080, 1),
+        sql("UPDATE session_epochs SET login_fence_generation='g2', revision=revision+1 WHERE id='m42'"))
+
+
+mutant(drop_trigger(A1, "se_login_fence_frozen"), go_ffrozen)
+
+
+def go_fstop():
+    run("MUT-C8 stopped_revision comparison removed: a Stop older than the fence clears it", "OK", epoch("m43"),
+        ins("mb43", "g1", 4089, "STOPPED", "", "m43"), bset("mb43", "stopped_at='t0', stopped_revision=3, revision=5"),
+        bset("mb43", "state='READY', revision=revision+1"), fence("m43", "g1", 4089, 6),
+        bset("mb43", "state='STOPPED', revision=revision+1"), clearance("m43", "g1", 4089, 6, 2, "fenced_stop"), unfence("m43"))
+
+
+mutant(weaken(A1, "AND b.foreign_write = 0 AND b.stopped_revision > c.binding_revision))))", "AND b.foreign_write = 0))))"), go_fstop)
+
+
+def go_clean_tuple():
+    run("MUT-C8 clean_end tuple check removed: a fence clears after the generation moved", "OK", epoch("m44"),
+        ins("mb44", "g1", 4087, "READY", "", "m44"), fence("m44", "g1", 4087, 1), bset("mb44", "generation='g2', revision=revision+1"),
+        clearance("m44", "g1", 4087, 1, 2, "clean_end"), unfence("m44"))
+
+
+mutant(weaken(A1, "WHERE b.epoch_id = OLD.id AND b.generation = c.generation AND b.vmid = c.vmid\n                              AND b.foreign_write = 0))\n            OR (c.reason = 'fenced_stop'",
+              "WHERE b.epoch_id = OLD.id AND b.foreign_write = 0))\n            OR (c.reason = 'fenced_stop'"), go_clean_tuple)
+
+
+def go_lhold():
+    run("MUT-C8 srb_destroy_login_hold removed: destroy accepted under a fence", "OK", epoch("m45"),
+        ins("mb45", "g1", 4091, "READY", "", "m45"), fence("m45", "g1", 4091, 1), issue("mb45", "mb45-d", "destroy", "DELETING", "delete"))
+
+
+mutant(drop_trigger(A1, "srb_destroy_login_hold"), go_lhold)
+
+
+def go_rlhold():
+    run("MUT-C8 srr_destroy_login_hold removed: a replacement destroy accepted under a fence", "OK", epoch("m46"),
+        ins("mb46", "ga", 4094, "READY", "", "m46"), fence("m46", "ga", 4094, 1),
+        rins("m46", "ga", "gb", 4095, 4096, "INTENT", "destroy_requested", epoch="m46"), rissue("m46", "gb", "m46-d", "destroy", 4095))
+
+
+mutant(drop_trigger(A1, "srr_destroy_login_hold"), go_rlhold)
+
+# ====================================================================== read-only inventory and code-fact checks
+if inventory_rev:
+    def git(*args):
+        return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+
+    pattern = r"request\(\w+, http\.Method(Post|Put|Delete)|\bpostTask\(|\brequestTask\("
+    found = set()
+    for row in git("grep", "-n", "-E", pattern, inventory_rev, "--", "internal/sessionruntime/*.go").splitlines():
+        _, path, number, text = row.split(":", 3)
+        name = path.rsplit("/", 1)[-1]
+        if name.endswith("_test.go") or "func (" in text or "return r.requestTask(ctx, http.MethodPost, path, form)" in text:
+            continue
+        found.add((name, int(number)))
+    lifecycle = {("proxmox.go", n) for n in (139, 194, 335, 411, 589, 600)}
+    network = {("bootstrap_network_stage.go", 47)}
+    console = {("termproxy_console.go", 161), ("bootstrap_archive_console.go", 85), ("bootstrap_guest_address_console.go", 74),
+               ("bootstrap_guest_identity_console.go", 78), ("bootstrap_guest_identity_observe.go", 123),
+               ("bootstrap_hostkey_console.go", 87), ("bootstrap_image_sanitize_console.go", 83)}
+    cases += 1
+    ok = found == lifecycle | network | console and len(found) == 14
+    fails += not ok
+    print("PASS" if ok else "FAIL", "A1-C6.12 inventory of non-GET PVE call sites at", inventory_rev, "| found", len(found),
+          "" if ok else "| unclassified %s | missing %s" % (sorted(found - (lifecycle | network | console)),
+                                                              sorted((lifecycle | network | console) - found)))
+    form = git("show", inventory_rev + ":internal/sessionruntime/bootstrap_network.go")
+    cases += 1
+    ok = 'form := url.Values{"digest": {digest}}' in form and "[0-9a-f]{40}" in form
+    fails += not ok
+    print("PASS" if ok else "FAIL", "A1-C6.13 the network-enable form is a compare-and-set with a 40-hex digest")
+    stages = git("show", inventory_rev + ":internal/store/session_bootstrap.go")
+    order = [m for m in re.findall(r"SessionBootstrap(\w+),?\n", stages.split("var sessionBootstrapStages")[1].split("}")[0])]
+    want = ["Isolation", "GuestIdentity", "HostPin", "ImageBackup", "ImageSanitized", "NetworkEnabled"]
+    cases += 1
+    ok = [s for s in order if s in want] == want
+    fails += not ok
+    print("PASS" if ok else "FAIL", "A1-C6.14 store stage order puts the four fence-bound stages before network_enabled |", order)
+    coordinator = git("show", inventory_rev + ":internal/sessionruntime/bootstrap.go")
+    claim, apply_ = coordinator.index("c.store.BeginSessionBootstrapStage("), coordinator.index("c.driver.Apply(ctx, current, stage)")
+    cases += 1
+    newly = re.search(r"if newlyClaimed \{\s+evidence, applyErr := c\.driver\.Apply\(ctx, current, stage\)", coordinator)
+    ok = (claim < apply_ and newly is not None
+          and "for _, stage := range bootstrapStages()" in coordinator and coordinator.count("c.driver.Apply(") == 1)
+    fails += not ok
+    print("PASS" if ok else "FAIL", "A1-C6.15 the coordinator claims a stage before Apply, applies only a newly claimed stage, and has one Apply call")
+else:
+    print("SKIP A1-C6.12-15 (no --inventory revision given)")
+
+print("FAILED CASES:", fails, "of", cases)
+sys.exit(1 if fails else 0)
