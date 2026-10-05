@@ -7,3 +7,5 @@ abfd876fc8ed836695f3e277e385fabdfe838485:cmd/controller/config_test.go:generic-a
 abfd876fc8ed836695f3e277e385fabdfe838485:internal/api/routing_state_test.go:generic-api-key:17
 # Documented binary SHA256, not an API key.
 316f291c34792d93077fd13c6e5219137d01f73d:docs/migration/p22-p25-runtime-2026-09-22.md:generic-api-key:15
+# Test-only fixed synthetic operator token in the Session runtime operator API test. The source now builds it from fragments; the commit that introduced the literal stays in history.
+29706e76abf66e1f2fb893bdf117624f640ef4c4:internal/api/session_runtime_operator_test.go:generic-api-key:20
