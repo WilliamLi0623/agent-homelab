@@ -1,0 +1,941 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// replacementIssuanceAfterReadHook is a package-level test hook called in OpenReplacementIssuance
+// after reading the decision tuple and before updating the replacement row.
+var replacementIssuanceAfterReadHook func()
+
+// ReplacementTuple is the decision tuple of one replacement row, read in one statement.
+type ReplacementTuple struct {
+	RuntimeBindingID, SessionID, EpochID, SourceGeneration, TargetGeneration, State, Phase string
+	VMID, TargetVMID                                                                       int // vmid = source VMID, target_vmid may be 0 when NULL
+	Revision                                                                               int64
+	ForeignWrite                                                                           bool
+	OpID, OpKind, TaskUPID                                                                 string // phase issuance, empty when none open
+	OpTargetVMID                                                                           int
+	OpIssuedRevision                                                                       int64
+}
+
+const selectReplacementTupleSQL = `SELECT runtime_binding_id, session_id, epoch_id, source_generation, target_generation,
+       state, COALESCE(phase, ''), vmid, COALESCE(target_vmid, 0),
+       revision, foreign_write,
+       COALESCE(phase_op_id, ''), COALESCE(phase_op_kind, ''), COALESCE(phase_task_upid, ''),
+       COALESCE(phase_target_vmid, 0), COALESCE(phase_op_issued_revision, 0)
+FROM session_runtime_replacements
+WHERE runtime_binding_id = ? AND target_generation = ?`
+
+func scanReplacementTuple(scanner interface{ Scan(dest ...any) error }) (ReplacementTuple, error) {
+	var tuple ReplacementTuple
+	var foreignWrite int
+	err := scanner.Scan(
+		&tuple.RuntimeBindingID,
+		&tuple.SessionID,
+		&tuple.EpochID,
+		&tuple.SourceGeneration,
+		&tuple.TargetGeneration,
+		&tuple.State,
+		&tuple.Phase,
+		&tuple.VMID,
+		&tuple.TargetVMID,
+		&tuple.Revision,
+		&foreignWrite,
+		&tuple.OpID,
+		&tuple.OpKind,
+		&tuple.TaskUPID,
+		&tuple.OpTargetVMID,
+		&tuple.OpIssuedRevision,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ReplacementTuple{}, ErrSessionRuntimeReplacementNotFound
+	}
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("scan replacement tuple: %w", err)
+	}
+	tuple.ForeignWrite = foreignWrite != 0
+	return tuple, nil
+}
+
+// ReadReplacementTuple reads the decision tuple of one replacement row in one statement.
+func (s *Store) ReadReplacementTuple(ctx context.Context, bindingID, targetGeneration string) (ReplacementTuple, error) {
+	if strings.TrimSpace(bindingID) == "" || strings.TrimSpace(targetGeneration) == "" {
+		return ReplacementTuple{}, fmt.Errorf("%w: binding ID and target generation are required", ErrIssuanceInvalid)
+	}
+	row := s.db.QueryRowContext(ctx, selectReplacementTupleSQL, bindingID, targetGeneration)
+	return scanReplacementTuple(row)
+}
+
+func readReplacementTupleConn(ctx context.Context, conn *sql.Conn, bindingID, targetGeneration string) (ReplacementTuple, error) {
+	row := conn.QueryRowContext(ctx, selectReplacementTupleSQL, bindingID, targetGeneration)
+	return scanReplacementTuple(row)
+}
+
+func validReplacementOpKind(kind string) bool {
+	switch kind {
+	case "clone", "config", "move", "attach", "destroy":
+		return true
+	default:
+		return false
+	}
+}
+
+func validReplacementRequestPhase(phase string) bool {
+	switch phase {
+	case ReplacementCloneRequested, ReplacementMoveRequested, ReplacementDestroyRequested:
+		return true
+	default:
+		return false
+	}
+}
+
+// OpenReplacementIssuanceInput provides the input required to open an operation issuance on a replacement row.
+type OpenReplacementIssuanceInput struct {
+	Expect     ReplacementTuple // compared inside the transaction (key, state INTENT, phase, revision, foreign_write false, no open issuance)
+	NewPhase   string           // a request phase: clone_requested | move_requested | destroy_requested (never moves backwards)
+	Kind       string           // clone | config | move | attach | destroy
+	TargetVMID int              // phase_target_vmid
+	Now        time.Time
+}
+
+// OpenReplacementIssuance writes the phase and issuance record in ONE UPDATE inside a
+// BEGIN IMMEDIATE transaction that re-reads the tuple and compares it with Expect (any difference: ErrIssuanceConflict, no
+// write). It returns the new tuple (revision = old + 1, phase_op_issued_revision = new revision); the tuple carries the op id.
+func (s *Store) OpenReplacementIssuance(ctx context.Context, in OpenReplacementIssuanceInput) (ReplacementTuple, error) {
+	if strings.TrimSpace(in.Expect.RuntimeBindingID) == "" || strings.TrimSpace(in.Expect.TargetGeneration) == "" {
+		return ReplacementTuple{}, fmt.Errorf("%w: runtime binding ID and target generation are required", ErrIssuanceInvalid)
+	}
+	if !validReplacementRequestPhase(in.NewPhase) {
+		return ReplacementTuple{}, fmt.Errorf("%w: invalid new request phase %q", ErrIssuanceInvalid, in.NewPhase)
+	}
+	if !validReplacementOpKind(in.Kind) {
+		return ReplacementTuple{}, fmt.Errorf("%w: invalid kind %q", ErrIssuanceInvalid, in.Kind)
+	}
+	if replacementPhaseRank(in.NewPhase) < replacementPhaseRank(in.Expect.Phase) {
+		return ReplacementTuple{}, fmt.Errorf("%w: new phase %q cannot move backwards from %q", ErrIssuanceInvalid, in.NewPhase, in.Expect.Phase)
+	}
+	if in.TargetVMID <= 0 {
+		if in.Expect.TargetVMID > 0 {
+			in.TargetVMID = in.Expect.TargetVMID
+		} else {
+			return ReplacementTuple{}, fmt.Errorf("%w: target VMID is required", ErrIssuanceInvalid)
+		}
+	}
+	if in.Now.IsZero() {
+		in.Now = time.Now().UTC()
+	}
+
+	conn, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("begin open replacement issuance: %w", err)
+	}
+	defer finish(false)
+
+	current, err := readReplacementTupleConn(ctx, conn, in.Expect.RuntimeBindingID, in.Expect.TargetGeneration)
+	if err != nil {
+		if errors.Is(err, ErrSessionRuntimeReplacementNotFound) {
+			return ReplacementTuple{}, ErrIssuanceConflict
+		}
+		return ReplacementTuple{}, fmt.Errorf("read replacement tuple: %w", err)
+	}
+
+	if hook := replacementIssuanceAfterReadHook; hook != nil {
+		hook()
+	}
+
+	if current.ForeignWrite {
+		return ReplacementTuple{}, ErrIssuanceQuarantined
+	}
+
+	if current.RuntimeBindingID != in.Expect.RuntimeBindingID ||
+		current.TargetGeneration != in.Expect.TargetGeneration ||
+		current.SourceGeneration != in.Expect.SourceGeneration ||
+		current.SessionID != in.Expect.SessionID ||
+		current.EpochID != in.Expect.EpochID ||
+		current.VMID != in.Expect.VMID ||
+		current.TargetVMID != in.Expect.TargetVMID ||
+		current.State != in.Expect.State ||
+		current.Phase != in.Expect.Phase ||
+		current.Revision != in.Expect.Revision ||
+		current.State != "INTENT" ||
+		current.OpID != "" ||
+		in.Expect.OpID != "" ||
+		in.Expect.ForeignWrite {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if replacementPhaseRank(in.NewPhase) < replacementPhaseRank(current.Phase) {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	opID := newOperationID()
+	newRevision := current.Revision + 1
+
+	result, err := conn.ExecContext(ctx, `UPDATE session_runtime_replacements SET
+		phase = ?,
+		target_vmid = ?,
+		phase_op_id = ?,
+		phase_op_kind = ?,
+		phase_target_vmid = ?,
+		phase_op_issued_at = ?,
+		phase_op_issued_revision = ?,
+		phase_task_upid = NULL,
+		revision = ?
+		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id IS NULL AND foreign_write = 0 AND state = 'INTENT'`,
+		in.NewPhase,
+		in.TargetVMID,
+		opID,
+		in.Kind,
+		in.TargetVMID,
+		formatSessionTime(in.Now),
+		newRevision,
+		newRevision,
+		current.RuntimeBindingID,
+		current.TargetGeneration,
+		current.Revision,
+	)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("update open replacement issuance: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("read open replacement issuance rows affected: %w", err)
+	}
+	if rows != 1 {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if err := finish(true); err != nil {
+		return ReplacementTuple{}, fmt.Errorf("commit open replacement issuance: %w", err)
+	}
+
+	return ReplacementTuple{
+		RuntimeBindingID: current.RuntimeBindingID,
+		SessionID:        current.SessionID,
+		EpochID:          current.EpochID,
+		SourceGeneration: current.SourceGeneration,
+		TargetGeneration: current.TargetGeneration,
+		State:            current.State,
+		Phase:            in.NewPhase,
+		VMID:             current.VMID,
+		TargetVMID:       in.TargetVMID,
+		Revision:         newRevision,
+		ForeignWrite:     false,
+		OpID:             opID,
+		OpKind:           in.Kind,
+		TaskUPID:         "",
+		OpTargetVMID:     in.TargetVMID,
+		OpIssuedRevision: newRevision,
+	}, nil
+}
+
+// RecordReplacementTaskUPID stores the UPID of the open replacement phase issuance (one UPDATE, revision + 1),
+// CAS on the op id and an empty UPID.
+func (s *Store) RecordReplacementTaskUPID(ctx context.Context, bindingID, targetGeneration, opID, upid string, now time.Time) (ReplacementTuple, error) {
+	if strings.TrimSpace(bindingID) == "" || strings.TrimSpace(targetGeneration) == "" || strings.TrimSpace(opID) == "" || strings.TrimSpace(upid) == "" {
+		return ReplacementTuple{}, fmt.Errorf("%w: binding ID, target generation, op ID, and UPID are required", ErrIssuanceInvalid)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	conn, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("begin record replacement task upid: %w", err)
+	}
+	defer finish(false)
+
+	current, err := readReplacementTupleConn(ctx, conn, bindingID, targetGeneration)
+	if err != nil {
+		if errors.Is(err, ErrSessionRuntimeReplacementNotFound) {
+			return ReplacementTuple{}, ErrIssuanceConflict
+		}
+		return ReplacementTuple{}, fmt.Errorf("read replacement tuple: %w", err)
+	}
+
+	if current.ForeignWrite {
+		return ReplacementTuple{}, ErrIssuanceQuarantined
+	}
+
+	if current.OpID != opID || current.TaskUPID != "" {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	newRevision := current.Revision + 1
+	result, err := conn.ExecContext(ctx, `UPDATE session_runtime_replacements SET
+		phase_task_upid = ?,
+		revision = ?
+		WHERE runtime_binding_id = ? AND target_generation = ? AND phase_op_id = ? AND phase_task_upid IS NULL AND revision = ? AND foreign_write = 0`,
+		upid,
+		newRevision,
+		bindingID,
+		targetGeneration,
+		opID,
+		current.Revision,
+	)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("update record replacement task upid: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("read record replacement task upid rows affected: %w", err)
+	}
+	if rows != 1 {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if err := finish(true); err != nil {
+		return ReplacementTuple{}, fmt.Errorf("commit record replacement task upid: %w", err)
+	}
+
+	current.TaskUPID = upid
+	current.Revision = newRevision
+	return current, nil
+}
+
+// SettleReplacementInput provides parameters to settle an open operation issuance on a replacement row.
+type SettleReplacementInput struct {
+	Expect   ReplacementTuple
+	OpID     string
+	Evidence Evidence // reuse T3a's Evidence
+	NewPhase string   // the phase written with the settlement: the same phase if the issuance was not the final one of the phase, or the next phase
+	Complete bool     // set state COMPLETE and completed_at in the same UPDATE (only after the final destroy_requested issuance succeeded)
+	Now      time.Time
+}
+
+// SettleReplacementIssuance, in one transaction: re-reads and compares the tuple, INSERTs the ledger row (ordinary INSERT, never
+// REPLACE; settled_revision equals the replacement revision BEFORE the settling UPDATE (OLD.revision; the schema trigger
+// srr_issuance_settled requires it)), UPDATEs the replacement clearing every phase issuance field and the UPID together with
+// the resolved phase (and state COMPLETE if asked), commit. The UPID is consumed at most once (the ledger's UNIQUE).
+func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacementInput) (ReplacementTuple, error) {
+	if strings.TrimSpace(in.Expect.RuntimeBindingID) == "" || strings.TrimSpace(in.Expect.TargetGeneration) == "" || strings.TrimSpace(in.OpID) == "" {
+		return ReplacementTuple{}, fmt.Errorf("%w: runtime binding ID, target generation, and op ID are required", ErrIssuanceInvalid)
+	}
+	if in.Evidence.Kind != "S0" && in.Evidence.Kind != "S1" {
+		return ReplacementTuple{}, fmt.Errorf("%w: invalid evidence kind %q", ErrIssuanceInvalid, in.Evidence.Kind)
+	}
+	if in.Evidence.Kind == "S0" {
+		if in.Evidence.UPID != "" {
+			return ReplacementTuple{}, fmt.Errorf("%w: S0 evidence must have empty UPID", ErrIssuanceInvalid)
+		}
+		if in.Evidence.Outcome != "succeeded" && in.Evidence.Outcome != "rejected" {
+			return ReplacementTuple{}, fmt.Errorf("%w: invalid S0 outcome %q", ErrIssuanceInvalid, in.Evidence.Outcome)
+		}
+	} else { // S1
+		if in.Evidence.UPID == "" {
+			return ReplacementTuple{}, fmt.Errorf("%w: S1 evidence requires UPID", ErrIssuanceInvalid)
+		}
+		if in.Evidence.Outcome != "succeeded" && in.Evidence.Outcome != "failed" {
+			return ReplacementTuple{}, fmt.Errorf("%w: invalid S1 outcome %q", ErrIssuanceInvalid, in.Evidence.Outcome)
+		}
+	}
+	if in.NewPhase == "" {
+		in.NewPhase = in.Expect.Phase
+	}
+	if replacementPhaseRank(in.NewPhase) < replacementPhaseRank(in.Expect.Phase) {
+		return ReplacementTuple{}, fmt.Errorf("%w: new phase %q cannot move backwards from %q", ErrIssuanceInvalid, in.NewPhase, in.Expect.Phase)
+	}
+	if in.Now.IsZero() {
+		in.Now = time.Now().UTC()
+	}
+
+	conn, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("begin settle replacement issuance: %w", err)
+	}
+	defer finish(false)
+
+	current, err := readReplacementTupleConn(ctx, conn, in.Expect.RuntimeBindingID, in.Expect.TargetGeneration)
+	if err != nil {
+		if errors.Is(err, ErrSessionRuntimeReplacementNotFound) {
+			return ReplacementTuple{}, ErrIssuanceConflict
+		}
+		return ReplacementTuple{}, fmt.Errorf("read replacement tuple: %w", err)
+	}
+
+	if current.ForeignWrite {
+		return ReplacementTuple{}, ErrIssuanceQuarantined
+	}
+
+	if current.OpID != in.OpID {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if current.RuntimeBindingID != in.Expect.RuntimeBindingID ||
+		current.TargetGeneration != in.Expect.TargetGeneration ||
+		current.SourceGeneration != in.Expect.SourceGeneration ||
+		current.SessionID != in.Expect.SessionID ||
+		current.EpochID != in.Expect.EpochID ||
+		current.VMID != in.Expect.VMID ||
+		current.TargetVMID != in.Expect.TargetVMID ||
+		current.State != in.Expect.State ||
+		current.Phase != in.Expect.Phase ||
+		current.Revision != in.Expect.Revision ||
+		current.OpID != in.Expect.OpID ||
+		current.OpKind != in.Expect.OpKind ||
+		current.OpTargetVMID != in.Expect.OpTargetVMID ||
+		current.OpIssuedRevision != in.Expect.OpIssuedRevision ||
+		current.TaskUPID != in.Expect.TaskUPID ||
+		current.ForeignWrite != in.Expect.ForeignWrite {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if in.Evidence.Kind == "S1" && current.TaskUPID != in.Evidence.UPID {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	// INSERT ledger row: ordinary INSERT, never REPLACE
+	var upidArg, nodeArg any
+	if in.Evidence.Kind == "S1" {
+		upidArg = in.Evidence.UPID
+	}
+	if in.Evidence.Node != "" {
+		nodeArg = in.Evidence.Node
+	}
+
+	_, err = conn.ExecContext(ctx, `INSERT INTO session_op_settlements (
+		op_id, table_name, row_id, row_generation,
+		kind, vmid, issued_revision,
+		evidence, upid, node, outcome,
+		settled_revision, settled_at
+	) VALUES (?, 'session_runtime_replacements', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.OpID,
+		current.RuntimeBindingID,
+		current.TargetGeneration,
+		current.OpKind,
+		current.OpTargetVMID,
+		current.OpIssuedRevision,
+		in.Evidence.Kind,
+		upidArg,
+		nodeArg,
+		in.Evidence.Outcome,
+		current.Revision,
+		formatSessionTime(in.Now),
+	)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("insert replacement settlement: %w", err)
+	}
+
+	newRevision := current.Revision + 1
+	newState := current.State
+	if in.Complete {
+		newState = "COMPLETE"
+	}
+
+	result, err := conn.ExecContext(ctx, `UPDATE session_runtime_replacements SET
+		state = ?,
+		phase = ?,
+		phase_op_id = NULL,
+		phase_op_kind = NULL,
+		phase_target_vmid = NULL,
+		phase_op_issued_at = NULL,
+		phase_op_issued_revision = NULL,
+		phase_task_upid = NULL,
+		completed_at = CASE WHEN ? = 'COMPLETE' THEN ? ELSE completed_at END,
+		revision = ?
+		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id = ? AND foreign_write = 0`,
+		newState,
+		in.NewPhase,
+		newState,
+		formatSessionTime(in.Now),
+		newRevision,
+		current.RuntimeBindingID,
+		current.TargetGeneration,
+		current.Revision,
+		in.OpID,
+	)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("update settled replacement: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("read settled replacement rows affected: %w", err)
+	}
+	if rows != 1 {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if err := finish(true); err != nil {
+		return ReplacementTuple{}, fmt.Errorf("commit settle replacement issuance: %w", err)
+	}
+
+	return ReplacementTuple{
+		RuntimeBindingID: current.RuntimeBindingID,
+		SessionID:        current.SessionID,
+		EpochID:          current.EpochID,
+		SourceGeneration: current.SourceGeneration,
+		TargetGeneration: current.TargetGeneration,
+		State:            newState,
+		Phase:            in.NewPhase,
+		VMID:             current.VMID,
+		TargetVMID:       current.TargetVMID,
+		Revision:         newRevision,
+		ForeignWrite:     false,
+		OpID:             "",
+		OpKind:           "",
+		TaskUPID:         "",
+		OpTargetVMID:     0,
+		OpIssuedRevision: 0,
+	}, nil
+}
+
+// HandoffReplacementInput specifies the parameters to settle one replacement issuance and open the next one atomically.
+type HandoffReplacementInput struct {
+	Settle SettleReplacementInput
+	Next   OpenReplacementIssuanceInput
+}
+
+// HandoffReplacementIssuance settles the current replacement issuance and opens the next one in ONE transaction
+// (UPDATE 1 clear, UPDATE 2 next issuance), so a crash never leaves an unscheduled gap.
+func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplacementInput) (ReplacementTuple, error) {
+	if strings.TrimSpace(in.Settle.Expect.RuntimeBindingID) == "" || strings.TrimSpace(in.Settle.Expect.TargetGeneration) == "" || strings.TrimSpace(in.Settle.OpID) == "" {
+		return ReplacementTuple{}, fmt.Errorf("%w: settle runtime binding ID, target generation, and op ID are required", ErrIssuanceInvalid)
+	}
+	if in.Next.Expect.RuntimeBindingID == "" {
+		in.Next.Expect.RuntimeBindingID = in.Settle.Expect.RuntimeBindingID
+	}
+	if in.Next.Expect.TargetGeneration == "" {
+		in.Next.Expect.TargetGeneration = in.Settle.Expect.TargetGeneration
+	}
+	if in.Next.Expect.RuntimeBindingID != in.Settle.Expect.RuntimeBindingID || in.Next.Expect.TargetGeneration != in.Settle.Expect.TargetGeneration {
+		return ReplacementTuple{}, fmt.Errorf("%w: settle and next replacement target keys must match", ErrIssuanceInvalid)
+	}
+	if !validReplacementOpKind(in.Next.Kind) {
+		return ReplacementTuple{}, fmt.Errorf("%w: invalid next kind %q", ErrIssuanceInvalid, in.Next.Kind)
+	}
+	if in.Next.NewPhase == "" {
+		return ReplacementTuple{}, fmt.Errorf("%w: next phase is required", ErrIssuanceInvalid)
+	}
+	if !validReplacementRequestPhase(in.Next.NewPhase) {
+		return ReplacementTuple{}, fmt.Errorf("%w: invalid next request phase %q", ErrIssuanceInvalid, in.Next.NewPhase)
+	}
+	if in.Settle.NewPhase == "" {
+		in.Settle.NewPhase = in.Settle.Expect.Phase
+	}
+	if replacementPhaseRank(in.Next.NewPhase) < replacementPhaseRank(in.Settle.NewPhase) {
+		return ReplacementTuple{}, fmt.Errorf("%w: next phase %q cannot move backwards from settle phase %q", ErrIssuanceInvalid, in.Next.NewPhase, in.Settle.NewPhase)
+	}
+	if in.Next.TargetVMID <= 0 {
+		in.Next.TargetVMID = in.Settle.Expect.TargetVMID
+	}
+	if in.Next.TargetVMID <= 0 {
+		in.Next.TargetVMID = in.Settle.Expect.OpTargetVMID
+	}
+	if in.Next.TargetVMID <= 0 {
+		return ReplacementTuple{}, fmt.Errorf("%w: next target VMID is required", ErrIssuanceInvalid)
+	}
+	if in.Settle.Evidence.Kind != "S0" && in.Settle.Evidence.Kind != "S1" {
+		return ReplacementTuple{}, fmt.Errorf("%w: invalid evidence kind %q", ErrIssuanceInvalid, in.Settle.Evidence.Kind)
+	}
+	if in.Settle.Evidence.Kind == "S0" {
+		if in.Settle.Evidence.UPID != "" {
+			return ReplacementTuple{}, fmt.Errorf("%w: S0 evidence must have empty UPID", ErrIssuanceInvalid)
+		}
+		if in.Settle.Evidence.Outcome != "succeeded" && in.Settle.Evidence.Outcome != "rejected" {
+			return ReplacementTuple{}, fmt.Errorf("%w: invalid S0 outcome %q", ErrIssuanceInvalid, in.Settle.Evidence.Outcome)
+		}
+	} else { // S1
+		if in.Settle.Evidence.UPID == "" {
+			return ReplacementTuple{}, fmt.Errorf("%w: S1 evidence requires UPID", ErrIssuanceInvalid)
+		}
+		if in.Settle.Evidence.Outcome != "succeeded" && in.Settle.Evidence.Outcome != "failed" {
+			return ReplacementTuple{}, fmt.Errorf("%w: invalid S1 outcome %q", ErrIssuanceInvalid, in.Settle.Evidence.Outcome)
+		}
+	}
+	if in.Settle.Now.IsZero() {
+		in.Settle.Now = time.Now().UTC()
+	}
+	if in.Next.Now.IsZero() {
+		in.Next.Now = in.Settle.Now
+	}
+
+	conn, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("begin handoff replacement issuance: %w", err)
+	}
+	defer finish(false)
+
+	current, err := readReplacementTupleConn(ctx, conn, in.Settle.Expect.RuntimeBindingID, in.Settle.Expect.TargetGeneration)
+	if err != nil {
+		if errors.Is(err, ErrSessionRuntimeReplacementNotFound) {
+			return ReplacementTuple{}, ErrIssuanceConflict
+		}
+		return ReplacementTuple{}, fmt.Errorf("read replacement tuple: %w", err)
+	}
+
+	if current.ForeignWrite {
+		return ReplacementTuple{}, ErrIssuanceQuarantined
+	}
+
+	if current.OpID != in.Settle.OpID {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	// Compare with in.Settle.Expect
+	if current.RuntimeBindingID != in.Settle.Expect.RuntimeBindingID ||
+		current.TargetGeneration != in.Settle.Expect.TargetGeneration ||
+		current.SourceGeneration != in.Settle.Expect.SourceGeneration ||
+		current.SessionID != in.Settle.Expect.SessionID ||
+		current.EpochID != in.Settle.Expect.EpochID ||
+		current.VMID != in.Settle.Expect.VMID ||
+		current.TargetVMID != in.Settle.Expect.TargetVMID ||
+		current.State != in.Settle.Expect.State ||
+		current.Phase != in.Settle.Expect.Phase ||
+		current.Revision != in.Settle.Expect.Revision ||
+		current.OpID != in.Settle.Expect.OpID ||
+		current.OpKind != in.Settle.Expect.OpKind ||
+		current.OpTargetVMID != in.Settle.Expect.OpTargetVMID ||
+		current.OpIssuedRevision != in.Settle.Expect.OpIssuedRevision ||
+		current.TaskUPID != in.Settle.Expect.TaskUPID ||
+		current.ForeignWrite != in.Settle.Expect.ForeignWrite {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if in.Settle.Evidence.Kind == "S1" && current.TaskUPID != in.Settle.Evidence.UPID {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	// INSERT ledger row
+	var upidArg, nodeArg any
+	if in.Settle.Evidence.Kind == "S1" {
+		upidArg = in.Settle.Evidence.UPID
+	}
+	if in.Settle.Evidence.Node != "" {
+		nodeArg = in.Settle.Evidence.Node
+	}
+
+	_, err = conn.ExecContext(ctx, `INSERT INTO session_op_settlements (
+		op_id, table_name, row_id, row_generation,
+		kind, vmid, issued_revision,
+		evidence, upid, node, outcome,
+		settled_revision, settled_at
+	) VALUES (?, 'session_runtime_replacements', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.Settle.OpID,
+		current.RuntimeBindingID,
+		current.TargetGeneration,
+		current.OpKind,
+		current.OpTargetVMID,
+		current.OpIssuedRevision,
+		in.Settle.Evidence.Kind,
+		upidArg,
+		nodeArg,
+		in.Settle.Evidence.Outcome,
+		current.Revision,
+		formatSessionTime(in.Settle.Now),
+	)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("insert handoff replacement settlement: %w", err)
+	}
+
+	// UPDATE 1: Clear settled issuance
+	midRevision := current.Revision + 1
+	res1, err := conn.ExecContext(ctx, `UPDATE session_runtime_replacements SET
+		phase = ?,
+		phase_op_id = NULL,
+		phase_op_kind = NULL,
+		phase_target_vmid = NULL,
+		phase_op_issued_at = NULL,
+		phase_op_issued_revision = NULL,
+		phase_task_upid = NULL,
+		revision = ?
+		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id = ? AND foreign_write = 0 AND state = 'INTENT'`,
+		in.Settle.NewPhase,
+		midRevision,
+		in.Settle.Expect.RuntimeBindingID,
+		in.Settle.Expect.TargetGeneration,
+		current.Revision,
+		in.Settle.OpID,
+	)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("handoff update 1 clear replacement issuance: %w", err)
+	}
+	rows1, err := res1.RowsAffected()
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("handoff update 1 rows affected: %w", err)
+	}
+	if rows1 != 1 {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	// UPDATE 2: Open next issuance
+	nextOpID := newOperationID()
+	finalRevision := midRevision + 1
+
+	res2, err := conn.ExecContext(ctx, `UPDATE session_runtime_replacements SET
+		phase = ?,
+		target_vmid = ?,
+		phase_op_id = ?,
+		phase_op_kind = ?,
+		phase_target_vmid = ?,
+		phase_op_issued_at = ?,
+		phase_op_issued_revision = ?,
+		phase_task_upid = NULL,
+		revision = ?
+		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id IS NULL AND foreign_write = 0 AND state = 'INTENT'`,
+		in.Next.NewPhase,
+		in.Next.TargetVMID,
+		nextOpID,
+		in.Next.Kind,
+		in.Next.TargetVMID,
+		formatSessionTime(in.Next.Now),
+		finalRevision,
+		finalRevision,
+		in.Next.Expect.RuntimeBindingID,
+		in.Next.Expect.TargetGeneration,
+		midRevision,
+	)
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("handoff update 2 next replacement issuance: %w", err)
+	}
+	rows2, err := res2.RowsAffected()
+	if err != nil {
+		return ReplacementTuple{}, fmt.Errorf("handoff update 2 rows affected: %w", err)
+	}
+	if rows2 != 1 {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if err := finish(true); err != nil {
+		return ReplacementTuple{}, fmt.Errorf("commit handoff replacement issuance: %w", err)
+	}
+
+	return ReplacementTuple{
+		RuntimeBindingID: current.RuntimeBindingID,
+		SessionID:        current.SessionID,
+		EpochID:          current.EpochID,
+		SourceGeneration: current.SourceGeneration,
+		TargetGeneration: current.TargetGeneration,
+		State:            current.State,
+		Phase:            in.Next.NewPhase,
+		VMID:             current.VMID,
+		TargetVMID:       in.Next.TargetVMID,
+		Revision:         finalRevision,
+		ForeignWrite:     false,
+		OpID:             nextOpID,
+		OpKind:           in.Next.Kind,
+		TaskUPID:         "",
+		OpTargetVMID:     in.Next.TargetVMID,
+		OpIssuedRevision: finalRevision,
+	}, nil
+}
+
+// StartReplacedGenerationInput provides parameters to link and complete a replaced generation into STARTING.
+type StartReplacedGenerationInput struct {
+	BindingExpect     BindingTuple     // state CREATING or UNKNOWN, pending_operation 'create', no issuance, foreign_write false
+	ReplacementExpect ReplacementTuple // COMPLETE, no open issuance, foreign_write false, target generation == binding generation, target VMID == binding VMID
+	ConfigOpID        string           // op id of the SUCCEEDED 'config' ledger row of the replacement for (binding, target generation, target VMID)
+	Now               time.Time
+}
+
+// StartReplacedGeneration, in ONE BEGIN IMMEDIATE transaction, re-reads and compares the binding tuple, the replacement
+// tuple and the ledger row (table 'session_runtime_replacements', row id = binding id, generation = target generation, kind
+// 'config', outcome 'succeeded', vmid = binding VMID, and that no binding-keyed ledger row exists for that generation), then
+// UPDATE 1: binding to STARTING with pending_operation 'start' (identity unchanged, revision+1), UPDATE 2: opens the 'start'
+// issuance (kind start) as in OpenBindingIssuance. Returns the binding tuple. Any difference: ErrIssuanceConflict, no write.
+func (s *Store) StartReplacedGeneration(ctx context.Context, in StartReplacedGenerationInput) (BindingTuple, error) {
+	if strings.TrimSpace(in.BindingExpect.ID) == "" || strings.TrimSpace(in.ReplacementExpect.RuntimeBindingID) == "" || strings.TrimSpace(in.ConfigOpID) == "" {
+		return BindingTuple{}, fmt.Errorf("%w: binding ID, replacement ID, and config op ID are required", ErrIssuanceInvalid)
+	}
+	if in.BindingExpect.ID != in.ReplacementExpect.RuntimeBindingID {
+		return BindingTuple{}, fmt.Errorf("%w: binding ID and replacement binding ID must match", ErrIssuanceInvalid)
+	}
+	if in.Now.IsZero() {
+		in.Now = time.Now().UTC()
+	}
+
+	conn, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return BindingTuple{}, fmt.Errorf("begin start replaced generation: %w", err)
+	}
+	defer finish(false)
+
+	binding, err := readBindingTupleConn(ctx, conn, in.BindingExpect.ID)
+	if err != nil {
+		if errors.Is(err, ErrSessionRuntimeBindingNotFound) {
+			return BindingTuple{}, ErrIssuanceConflict
+		}
+		return BindingTuple{}, fmt.Errorf("read binding tuple: %w", err)
+	}
+
+	replacement, err := readReplacementTupleConn(ctx, conn, in.ReplacementExpect.RuntimeBindingID, in.ReplacementExpect.TargetGeneration)
+	if err != nil {
+		if errors.Is(err, ErrSessionRuntimeReplacementNotFound) {
+			return BindingTuple{}, ErrIssuanceConflict
+		}
+		return BindingTuple{}, fmt.Errorf("read replacement tuple: %w", err)
+	}
+
+	if binding.ForeignWrite || replacement.ForeignWrite {
+		return BindingTuple{}, ErrIssuanceQuarantined
+	}
+
+	// Compare binding against in.BindingExpect
+	if binding.ID != in.BindingExpect.ID ||
+		binding.SessionID != in.BindingExpect.SessionID ||
+		binding.EpochID != in.BindingExpect.EpochID ||
+		binding.Generation != in.BindingExpect.Generation ||
+		binding.VMID != in.BindingExpect.VMID ||
+		binding.State != in.BindingExpect.State ||
+		binding.PendingOperation != in.BindingExpect.PendingOperation ||
+		binding.Revision != in.BindingExpect.Revision ||
+		binding.OpID != "" ||
+		in.BindingExpect.OpID != "" ||
+		in.BindingExpect.ForeignWrite {
+		return BindingTuple{}, ErrIssuanceConflict
+	}
+	if (binding.State != "CREATING" && binding.State != "UNKNOWN") ||
+		binding.PendingOperation != "create" ||
+		binding.ForeignWrite {
+		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	// Compare replacement against in.ReplacementExpect
+	if replacement.RuntimeBindingID != in.ReplacementExpect.RuntimeBindingID ||
+		replacement.TargetGeneration != in.ReplacementExpect.TargetGeneration ||
+		replacement.SourceGeneration != in.ReplacementExpect.SourceGeneration ||
+		replacement.SessionID != in.ReplacementExpect.SessionID ||
+		replacement.EpochID != in.ReplacementExpect.EpochID ||
+		replacement.VMID != in.ReplacementExpect.VMID ||
+		replacement.TargetVMID != in.ReplacementExpect.TargetVMID ||
+		replacement.State != in.ReplacementExpect.State ||
+		replacement.Phase != in.ReplacementExpect.Phase ||
+		replacement.Revision != in.ReplacementExpect.Revision ||
+		replacement.OpID != "" ||
+		in.ReplacementExpect.OpID != "" ||
+		in.ReplacementExpect.ForeignWrite {
+		return BindingTuple{}, ErrIssuanceConflict
+	}
+	if replacement.State != "COMPLETE" ||
+		replacement.ForeignWrite ||
+		replacement.TargetGeneration != binding.Generation ||
+		replacement.TargetVMID != binding.VMID {
+		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	// Re-read and compare the config settlement ledger row
+	var ledgerOpID, ledgerTable, ledgerRowID, ledgerGen, ledgerKind, ledgerOutcome string
+	var ledgerVMID int
+	err = conn.QueryRowContext(ctx, `SELECT op_id, table_name, row_id, row_generation, kind, vmid, outcome
+		FROM session_op_settlements WHERE op_id = ?`, in.ConfigOpID).Scan(
+		&ledgerOpID, &ledgerTable, &ledgerRowID, &ledgerGen, &ledgerKind, &ledgerVMID, &ledgerOutcome,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return BindingTuple{}, ErrIssuanceConflict
+		}
+		return BindingTuple{}, fmt.Errorf("read config settlement ledger: %w", err)
+	}
+
+	if ledgerTable != "session_runtime_replacements" ||
+		ledgerRowID != binding.ID ||
+		ledgerGen != binding.Generation ||
+		ledgerKind != "config" ||
+		ledgerOutcome != "succeeded" ||
+		ledgerVMID != binding.VMID {
+		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	// Verify that no binding-keyed ledger row exists for that generation
+	var bCount int
+	err = conn.QueryRowContext(ctx, `SELECT 1 FROM session_op_settlements
+		WHERE table_name = 'session_runtime_bindings' AND row_id = ? AND row_generation = ? LIMIT 1`,
+		binding.ID, binding.Generation).Scan(&bCount)
+	if err == nil {
+		return BindingTuple{}, ErrIssuanceConflict
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return BindingTuple{}, fmt.Errorf("check binding settlement existence: %w", err)
+	}
+
+	// UPDATE 1: binding to STARTING with pending_operation 'start' (identity unchanged, revision+1)
+	midRevision := binding.Revision + 1
+	res1, err := conn.ExecContext(ctx, `UPDATE session_runtime_bindings SET
+		state = 'STARTING',
+		pending_operation = 'start',
+		revision = ?,
+		updated_at = ?
+		WHERE id = ? AND revision = ? AND pending_op_id IS NULL AND foreign_write = 0
+		  AND state IN ('CREATING', 'UNKNOWN') AND pending_operation = 'create'
+		  AND generation = ? AND vmid = ?`,
+		midRevision,
+		formatSessionTime(in.Now),
+		binding.ID,
+		binding.Revision,
+		binding.Generation,
+		binding.VMID,
+	)
+	if err != nil {
+		return BindingTuple{}, fmt.Errorf("start replaced generation update 1: %w", err)
+	}
+	rows1, err := res1.RowsAffected()
+	if err != nil {
+		return BindingTuple{}, fmt.Errorf("start replaced generation update 1 rows affected: %w", err)
+	}
+	if rows1 != 1 {
+		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	// UPDATE 2: opens the 'start' issuance (kind start) as in OpenBindingIssuance
+	startOpID := newOperationID()
+	finalRevision := midRevision + 1
+	res2, err := conn.ExecContext(ctx, `UPDATE session_runtime_bindings SET
+		state = 'STARTING',
+		pending_operation = 'start',
+		pending_op_id = ?,
+		pending_op_kind = 'start',
+		pending_op_vmid = ?,
+		pending_op_issued_at = ?,
+		pending_op_issued_revision = ?,
+		pending_task_upid = NULL,
+		tail_op_id = NULL,
+		revision = ?,
+		updated_at = ?
+		WHERE id = ? AND revision = ? AND pending_op_id IS NULL AND foreign_write = 0`,
+		startOpID,
+		binding.VMID,
+		formatSessionTime(in.Now),
+		finalRevision,
+		finalRevision,
+		formatSessionTime(in.Now),
+		binding.ID,
+		midRevision,
+	)
+	if err != nil {
+		return BindingTuple{}, fmt.Errorf("start replaced generation update 2: %w", err)
+	}
+	rows2, err := res2.RowsAffected()
+	if err != nil {
+		return BindingTuple{}, fmt.Errorf("start replaced generation update 2 rows affected: %w", err)
+	}
+	if rows2 != 1 {
+		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	if err := finish(true); err != nil {
+		return BindingTuple{}, fmt.Errorf("commit start replaced generation: %w", err)
+	}
+
+	return BindingTuple{
+		ID:               binding.ID,
+		SessionID:        binding.SessionID,
+		EpochID:          binding.EpochID,
+		Generation:       binding.Generation,
+		State:            "STARTING",
+		PendingOperation: "start",
+		VMID:             binding.VMID,
+		Revision:         finalRevision,
+		ForeignWrite:     false,
+		OpID:             startOpID,
+		OpKind:           "start",
+		TaskUPID:         "",
+		OpVMID:           binding.VMID,
+		OpIssuedRevision: finalRevision,
+		TailOpID:         "",
+	}, nil
+}
