@@ -1,0 +1,623 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func lifecycleEpochFixture(t *testing.T, sessionID string) (*Store, LifecycleTuple) {
+	t.Helper()
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "lifecycle-epoch.sqlite"))
+	createFixture(t, s, sessionID, "READY", "e-"+sessionID, "STARTING", "b-"+sessionID, "READY")
+	tuple, err := s.ReadLifecycleTuple(context.Background(), sessionID)
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s, tuple
+}
+
+func recordLifecycleIntent(t *testing.T, s *Store, tuple LifecycleTuple, at time.Time) LifecycleTuple {
+	t.Helper()
+	got, err := s.RecordLifecycleEpochThreadIntent(context.Background(), SessionEpochThreadIntentInput{
+		Expect: tuple,
+		Pin:    SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"},
+		At:     at,
+	})
+	if err != nil {
+		t.Fatalf("RecordSessionEpochThreadIntent: %v", err)
+	}
+	if !got.Changed || got.Tuple.Epoch.ThreadStartIntentAt == "" {
+		t.Fatalf("intent result=%+v; want durable intent", got)
+	}
+	return got.Tuple
+}
+
+func insertLifecycleReplacement(t *testing.T, s *Store, tuple LifecycleTuple, foreignWrite bool) {
+	t.Helper()
+	flag := 0
+	if foreignWrite {
+		flag = 1
+	}
+	_, err := s.db.Exec(`INSERT INTO session_runtime_replacements (
+		runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation,
+		workspace_volume_id, state, created_at, completed_at, target_vmid, phase,
+		target_workspace_volume_id, revision, foreign_write
+	) VALUES (?, ?, ?, ?, ?, ?, 'pool:target', 'INTENT', ?, NULL, NULL, 'reserved', NULL, 1, ?)`,
+		tuple.Binding.ID, tuple.Session.ID, tuple.Epoch.ID, tuple.Binding.VMID,
+		tuple.Binding.Generation, tuple.Binding.Generation+"-next", formatSessionTime(time.Now().UTC()), flag)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLifecycleEpoch_RecordThreadIntentRejectsUnsafeTuple(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*testing.T, *Store, LifecycleTuple)
+	}{
+		{name: "existing_intent", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE session_epochs SET thread_start_intent_at='2026-10-06T00:00:00Z', revision=revision+1 WHERE id=?`, tuple.Epoch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "existing_thread", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE session_epochs SET provider_thread_id='thread-existing', revision=revision+1 WHERE id=?`, tuple.Epoch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "empty_thread_is_not_null", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE session_epochs SET provider_thread_id='', revision=revision+1 WHERE id=?`, tuple.Epoch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "empty_intent_is_not_null", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE session_epochs SET thread_start_intent_at='', revision=revision+1 WHERE id=?`, tuple.Epoch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "existing_stray", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE session_epochs SET thread_start_stray_thread_id='thread-stray', revision=revision+1 WHERE id=?`, tuple.Epoch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "session_quarantine", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE sessions SET foreign_write=1 WHERE id=?`, tuple.Session.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "epoch_quarantine", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE session_epochs SET foreign_write=1, revision=revision+1 WHERE id=?`, tuple.Epoch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "binding_quarantine", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE session_runtime_bindings SET foreign_write=1, revision=revision+1 WHERE id=?`, tuple.Binding.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "replacement_quarantine", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) { insertLifecycleReplacement(t, s, tuple, true) }},
+		{name: "open_replacement", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) { insertLifecycleReplacement(t, s, tuple, false) }},
+		{name: "login_fence", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE session_epochs SET login_fence_generation=?, login_fence_vmid=?, login_fence_binding_revision=? WHERE id=?`, tuple.Binding.Generation, tuple.Binding.VMID, tuple.Binding.Revision, tuple.Epoch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "binding_not_ready", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE session_runtime_bindings SET state='STARTING', revision=revision+1 WHERE id=?`, tuple.Binding.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "binding_operation_open", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.OpenBindingIssuance(context.Background(), OpenIssuanceInput{BindingID: tuple.Binding.ID, Expect: BindingTuple{ID: tuple.Binding.ID, SessionID: tuple.Session.ID, EpochID: tuple.Epoch.ID, Generation: tuple.Binding.Generation, VMID: tuple.Binding.VMID, State: "READY", Revision: tuple.Binding.Revision}, NewState: "STARTING", NewPendingOperation: "start", Kind: "start"})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "non_starting_epoch", mutate: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			_, err := s.db.Exec(`UPDATE session_epochs SET state='ACTIVE', revision=revision+1 WHERE id=?`, tuple.Epoch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, before := lifecycleEpochFixture(t, fmt.Sprintf("s-e1-guard-%d", i))
+			tc.mutate(t, s, before)
+			current, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := s.RecordLifecycleEpochThreadIntent(context.Background(), SessionEpochThreadIntentInput{
+				Expect: current, Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, At: time.Now().UTC(),
+			})
+			if !errors.Is(err, ErrLifecycleConflict) || result.Changed {
+				t.Fatalf("unsafe E1 admitted: result=%+v err=%v", result, err)
+			}
+			if countEvents(t, s, current.Session.ID, "epoch.state_changed") != 0 {
+				t.Fatal("rejected E1 wrote an epoch event")
+			}
+		})
+	}
+	t.Run("missing_binding", func(t *testing.T) {
+		s := openMigrated17Store(t, filepath.Join(t.TempDir(), "e1-no-binding.sqlite"))
+		defer s.Close()
+		createFixture(t, s, "s-e1-no-binding", "PROVISIONING", "e-e1-no-binding", "STARTING", "", "")
+		current, err := s.ReadLifecycleTuple(context.Background(), "s-e1-no-binding")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.RecordLifecycleEpochThreadIntent(context.Background(), SessionEpochThreadIntentInput{
+			Expect: current, Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, At: time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrLifecycleConflict) || got.Changed {
+			t.Fatalf("E1 without a binding admitted: result=%+v err=%v", got, err)
+		}
+	})
+}
+
+func TestLifecycleTuplePreservesNullPresenceForEpochAndIssuanceFields(t *testing.T) {
+	s, before := lifecycleEpochFixture(t, "s-null-presence")
+	if !before.Epoch.ProviderThreadIDNull || !before.Epoch.ThreadStartIntentAtNull || !before.Epoch.ThreadStartStrayIDNull ||
+		!before.Epoch.ThreadStartGenerationNull || !before.Epoch.ThreadStartBindingRevNull ||
+		!before.Epoch.LoginFenceGenerationNull || !before.Epoch.LoginFenceVMIDNull || !before.Epoch.LoginFenceBindingRevNull ||
+		!before.Binding.PendingOpIDNull || !before.Binding.PendingTaskUPIDNull {
+		t.Fatalf("initial SQL NULL fields lost presence: %+v", before)
+	}
+
+	if _, err := s.db.Exec(`UPDATE session_epochs SET provider_thread_id='', revision=revision+1 WHERE id=?`, before.Epoch.ID); err != nil {
+		t.Fatal(err)
+	}
+	emptyThread, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyThread.Epoch.ProviderThreadIDNull || emptyThread.Epoch.ProviderThreadID != "" || emptyThread == before {
+		t.Fatalf("empty provider thread must differ from SQL NULL: got=%+v before=%+v", emptyThread.Epoch, before.Epoch)
+	}
+	if _, err := s.db.Exec(`UPDATE session_epochs SET thread_start_intent_at='', revision=revision+1 WHERE id=?`, before.Epoch.ID); err != nil {
+		t.Fatal(err)
+	}
+	emptyIntent, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyIntent.Epoch.ThreadStartIntentAtNull || emptyIntent.Epoch.ThreadStartIntentAt != "" {
+		t.Fatalf("empty intent timestamp must differ from SQL NULL: %+v", emptyIntent.Epoch)
+	}
+
+	if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET pending_operation='start', pending_op_id='', pending_op_kind='start', pending_op_vmid=vmid, pending_op_issued_at='2026-10-06T00:00:00Z', pending_op_issued_revision=revision+1, pending_task_upid='', revision=revision+1 WHERE id=?`, before.Binding.ID); err != nil {
+		t.Fatal(err)
+	}
+	emptyIssuance, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyIssuance.Binding.PendingOpIDNull || emptyIssuance.Binding.PendingTaskUPIDNull || emptyIssuance.Binding.PendingOpID != "" || emptyIssuance.Binding.PendingTaskUPID != "" {
+		t.Fatalf("empty issuance strings must remain distinct from NULL: %+v", emptyIssuance.Binding)
+	}
+
+	s2, fenceBefore := lifecycleEpochFixture(t, "s-login-fence-presence")
+	if _, err := s2.db.Exec(`UPDATE session_epochs SET login_fence_generation=?, login_fence_vmid=?, login_fence_binding_revision=? WHERE id=?`, fenceBefore.Binding.Generation, fenceBefore.Binding.VMID, fenceBefore.Binding.Revision, fenceBefore.Epoch.ID); err != nil {
+		t.Fatal(err)
+	}
+	fenced, err := s2.ReadLifecycleTuple(context.Background(), fenceBefore.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fenced.Epoch.LoginFenceGenerationNull || fenced.Epoch.LoginFenceVMIDNull || fenced.Epoch.LoginFenceBindingRevNull || fenced.Epoch.LoginFenceGeneration != fenceBefore.Binding.Generation {
+		t.Fatalf("recorded login fence fields lost null presence: %+v", fenced.Epoch)
+	}
+}
+
+func TestLifecycleEpoch_StaleBindingAndReplacementSnapshotsConflict(t *testing.T) {
+	for i, change := range []struct {
+		name string
+		fn   func(*testing.T, *Store, LifecycleTuple)
+	}{
+		{name: "binding_revision", fn: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET revision=revision+1 WHERE id=?`, tuple.Binding.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "open_replacement", fn: func(t *testing.T, s *Store, tuple LifecycleTuple) { insertLifecycleReplacement(t, s, tuple, false) }},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			s, before := lifecycleEpochFixture(t, fmt.Sprintf("s-stale-dependency-%d", i))
+			intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+			change.fn(t, s, intent)
+			got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+				Expect: intent, Outcome: SessionEpochThreadStartSucceeded, ThreadID: "thread-stale", ExpectedCWD: "/cwd", ReportedCWD: "/cwd",
+				Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, Now: time.Now().UTC(),
+			})
+			if !errors.Is(err, ErrLifecycleConflict) || got.Changed {
+				t.Fatalf("stale dependency admitted E2: result=%+v err=%v", got, err)
+			}
+			if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 0 || countEvents(t, s, before.Session.ID, "session.state_projected") != 0 {
+				t.Fatal("stale dependency wrote events")
+			}
+		})
+	}
+}
+
+func TestLifecycleEpoch_RecordThreadIntentDurable(t *testing.T) {
+	s, before := lifecycleEpochFixture(t, "s-e1")
+	now := time.Date(2026, 10, 6, 12, 34, 56, 0, time.UTC)
+	got, err := s.RecordLifecycleEpochThreadIntent(context.Background(), SessionEpochThreadIntentInput{
+		Expect: before,
+		Pin:    SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"},
+		At:     now,
+	})
+	if err != nil {
+		t.Fatalf("record intent: %v", err)
+	}
+	if !got.Changed || got.Tuple.Epoch.Revision != before.Epoch.Revision+1 || got.Tuple.Binding.Generation != before.Binding.Generation || got.Tuple.Binding.Revision != before.Binding.Revision {
+		t.Fatalf("intent tuple/result=%+v; want epoch revision +1 and captured binding tuple", got)
+	}
+	var provider, model, effort, at, generation string
+	var bindingRevision int64
+	if err := s.db.QueryRow(`SELECT thread_model_provider, thread_model, thread_effort, thread_start_intent_at, thread_start_generation, thread_start_binding_revision FROM session_epochs WHERE id = ?`, before.Epoch.ID).Scan(&provider, &model, &effort, &at, &generation, &bindingRevision); err != nil {
+		t.Fatal(err)
+	}
+	if provider != "openai" || model != "gpt-test" || effort != "high" || at != formatSessionTime(now) || generation != before.Binding.Generation || bindingRevision != before.Binding.Revision {
+		t.Fatalf("persisted intent=(%q,%q,%q,%q,%q,%d)", provider, model, effort, at, generation, bindingRevision)
+	}
+	if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 0 {
+		t.Fatal("STARTING-to-STARTING E1 must not emit an epoch state event")
+	}
+	if again, err := s.RecordLifecycleEpochThreadIntent(context.Background(), SessionEpochThreadIntentInput{Expect: got.Tuple, Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, At: now.Add(time.Second)}); !errors.Is(err, ErrLifecycleConflict) || again.Changed {
+		t.Fatalf("repeat E1 must refuse rather than authorize another send: result=%+v err=%v", again, err)
+	}
+}
+
+func TestLifecycleEpoch_ActivateExactResponseProjectsAtomically(t *testing.T) {
+	s, before := lifecycleEpochFixture(t, "s-e2")
+	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+	got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+		Expect: intent, Outcome: SessionEpochThreadStartSucceeded,
+		ThreadID: "thread-exact", ExpectedCWD: "C:/workspace/exact", ReportedCWD: "C:/workspace/exact",
+		Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, Now: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("resolve exact thread start: %v", err)
+	}
+	if !got.Changed || got.Stray || got.Tuple.Epoch.State != "ACTIVE" || got.Tuple.Epoch.ProviderThreadID != "thread-exact" || got.Tuple.Session.State != "ACTIVE" {
+		t.Fatalf("E2 result=%+v; want ACTIVE epoch and Session", got)
+	}
+	if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 1 || countEvents(t, s, before.Session.ID, "session.state_projected") != 1 {
+		t.Fatal("E2 must atomically add one epoch and one Session transition event")
+	}
+	if repeat, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+		Expect: got.Tuple, Outcome: SessionEpochThreadStartSucceeded,
+		ThreadID: "thread-exact", ExpectedCWD: "C:/workspace/exact", ReportedCWD: "C:/workspace/exact",
+		Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, Now: time.Now().UTC(),
+	}); err != nil || repeat.Changed {
+		t.Fatalf("repeat exact E2 must be an explicit no-op: result=%+v err=%v", repeat, err)
+	}
+}
+
+func TestLifecycleEpoch_ExactResponseFailsClosedOnQuarantineOrReplacement(t *testing.T) {
+	for i, change := range []struct {
+		name string
+		fn   func(*testing.T, *Store, LifecycleTuple)
+	}{
+		{name: "session_quarantine", fn: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			if _, err := s.db.Exec(`UPDATE sessions SET foreign_write=1 WHERE id=?`, tuple.Session.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "epoch_quarantine", fn: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			if _, err := s.db.Exec(`UPDATE session_epochs SET foreign_write=1, revision=revision+1 WHERE id=?`, tuple.Epoch.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "binding_quarantine", fn: func(t *testing.T, s *Store, tuple LifecycleTuple) {
+			if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET foreign_write=1, revision=revision+1 WHERE id=?`, tuple.Binding.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "replacement_open", fn: func(t *testing.T, s *Store, tuple LifecycleTuple) { insertLifecycleReplacement(t, s, tuple, false) }},
+		{name: "replacement_quarantine", fn: func(t *testing.T, s *Store, tuple LifecycleTuple) { insertLifecycleReplacement(t, s, tuple, true) }},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			s, before := lifecycleEpochFixture(t, fmt.Sprintf("s-e2-guard-%d", i))
+			intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+			change.fn(t, s, intent)
+			current, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+				Expect: current, Outcome: SessionEpochThreadStartSucceeded, ThreadID: "thread-guard", ExpectedCWD: "/cwd", ReportedCWD: "/cwd",
+				Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, Now: time.Now().UTC(),
+			})
+			if !errors.Is(err, ErrLifecycleConflict) || got.Changed {
+				t.Fatalf("E2 admitted quarantined/replacing tuple: result=%+v err=%v", got, err)
+			}
+			if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 0 || countEvents(t, s, before.Session.ID, "session.state_projected") != 0 {
+				t.Fatal("rejected E2 wrote events")
+			}
+		})
+	}
+}
+
+func TestLifecycleEpoch_ActivationRejectsNullIntentBindingRevision(t *testing.T) {
+	s, before := lifecycleEpochFixture(t, "s-e2-null-intent-revision")
+	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+	if _, err := s.db.Exec(`UPDATE session_epochs SET thread_start_binding_revision=NULL, revision=revision+1 WHERE id=?`, before.Epoch.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Epoch.ThreadStartGenerationNull || current.Epoch.ThreadModelProviderNull || current.Epoch.ThreadModelNull || current.Epoch.ThreadEffortNull || !current.Epoch.ThreadStartBindingRevNull {
+		t.Fatalf("test must preserve intent generation and pin while nulling its binding revision: %+v", current.Epoch)
+	}
+	got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+		Expect: current, Outcome: SessionEpochThreadStartSucceeded, ThreadID: "thread-no-rev", ExpectedCWD: "/cwd", ReportedCWD: "/cwd",
+		Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, Now: time.Now().UTC(),
+	})
+	if !errors.Is(err, ErrLifecycleConflict) || got.Changed {
+		t.Fatalf("E2 admitted a NULL thread_start_binding_revision: result=%+v err=%v (intent was %+v)", got, err, intent.Epoch)
+	}
+	if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 0 || countEvents(t, s, before.Session.ID, "session.state_projected") != 0 {
+		t.Fatal("rejected E2 wrote events")
+	}
+}
+
+func TestLifecycleEpoch_LoginFenceTriggerBlocksIntentBeforeStartup(t *testing.T) {
+	s, before := lifecycleEpochFixture(t, "s-fenced-intent-impossible")
+	if _, err := s.db.Exec(`UPDATE session_epochs SET login_fence_generation=?, login_fence_vmid=?, login_fence_binding_revision=? WHERE id=?`, before.Binding.Generation, before.Binding.VMID, before.Binding.Revision, before.Epoch.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.db.Exec(`UPDATE session_epochs SET thread_model_provider='openai', thread_model='gpt-test', thread_effort='high', thread_start_intent_at='2026-10-06T00:00:00Z', thread_start_generation=?, thread_start_binding_revision=?, revision=revision+1 WHERE id=?`, before.Binding.Generation, before.Binding.Revision, before.Epoch.ID)
+	if err == nil || !strings.Contains(err.Error(), "schema17: no thread intent, thread or activation while a login fence is set") {
+		t.Fatalf("expected schema17 se_login_fence_pins to reject fenced legacy intent, got %v", err)
+	}
+	current, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !current.Epoch.ThreadStartIntentAtNull || current.Epoch.LoginFenceGenerationNull {
+		t.Fatalf("failed intent write did not preserve fenced/no-intent row: %+v", current.Epoch)
+	}
+}
+
+func TestLifecycleEpoch_PinOrCWDMismatchBecomesPermanentStray(t *testing.T) {
+	cases := []struct {
+		name string
+		cwd  string
+		pin  SessionThreadPin
+	}{
+		{name: "cwd", cwd: "C:/workspace/other", pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}},
+		{name: "missing_cwd", cwd: "", pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}},
+		{name: "provider", cwd: "C:/workspace/exact", pin: SessionThreadPin{ModelProvider: "other", Model: "gpt-test", Effort: "high"}},
+		{name: "missing_provider", cwd: "C:/workspace/exact", pin: SessionThreadPin{ModelProvider: "", Model: "gpt-test", Effort: "high"}},
+		{name: "model", cwd: "C:/workspace/exact", pin: SessionThreadPin{ModelProvider: "openai", Model: "other", Effort: "high"}},
+		{name: "missing_model", cwd: "C:/workspace/exact", pin: SessionThreadPin{ModelProvider: "openai", Model: "", Effort: "high"}},
+		{name: "missing_effort", cwd: "C:/workspace/exact", pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: ""}},
+		{name: "different_effort", cwd: "C:/workspace/exact", pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "low"}},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, before := lifecycleEpochFixture(t, fmt.Sprintf("s-e3s-%d", i))
+			intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+			got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+				Expect: intent, Outcome: SessionEpochThreadStartSucceeded,
+				ThreadID: "thread-stray", ExpectedCWD: "C:/workspace/exact", ReportedCWD: tc.cwd, Pin: tc.pin, Now: time.Now().UTC(),
+			})
+			if err != nil {
+				t.Fatalf("resolve mismatched success: %v", err)
+			}
+			if !got.Changed || !got.Stray || got.Tuple.Epoch.State != "UNKNOWN" || got.Tuple.Epoch.ThreadStartStrayThreadID != "thread-stray" || got.Tuple.Session.State != "UNKNOWN" {
+				t.Fatalf("E3s result=%+v; want UNKNOWN with permanent stray", got)
+			}
+			if again, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+				Expect: got.Tuple, Outcome: SessionEpochThreadStartSucceeded,
+				ThreadID: "thread-stray", ExpectedCWD: "C:/workspace/exact", ReportedCWD: tc.cwd, Pin: tc.pin, Now: time.Now().UTC(),
+			}); err != nil || again.Changed || !again.Stray {
+				t.Fatalf("same E3s observation must be no-op and retain stray: result=%+v err=%v", again, err)
+			}
+			if different, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+				Expect: got.Tuple, Outcome: SessionEpochThreadStartSucceeded,
+				ThreadID: "thread-different", ExpectedCWD: "C:/workspace/exact", ReportedCWD: tc.cwd, Pin: tc.pin, Now: time.Now().UTC(),
+			}); !errors.Is(err, ErrLifecycleConflict) || different.Changed {
+				t.Fatalf("existing stray must be permanent: result=%+v err=%v", different, err)
+			}
+			if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 1 {
+				t.Fatal("repeated/different E3s attempt inserted another state event")
+			}
+		})
+	}
+}
+
+func TestLifecycleEpoch_SuccessWithoutThreadIDIsRejected(t *testing.T) {
+	s, before := lifecycleEpochFixture(t, "s-e2-no-thread")
+	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+	got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+		Expect: intent, Outcome: SessionEpochThreadStartSucceeded, ExpectedCWD: "/cwd", ReportedCWD: "/cwd",
+		Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, Now: time.Now().UTC(),
+	})
+	if !errors.Is(err, ErrSessionInvalid) || got.Changed {
+		t.Fatalf("success without a thread ID must not activate: result=%+v err=%v", got, err)
+	}
+	if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 0 || countEvents(t, s, before.Session.ID, "session.state_projected") != 0 {
+		t.Fatal("invalid success wrote events")
+	}
+}
+
+func TestLifecycleEpoch_AmbiguousProjectsUnknownAndRetainsQuarantine(t *testing.T) {
+	s, before := lifecycleEpochFixture(t, "s-e3")
+	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+	if _, err := s.db.Exec(`UPDATE sessions SET foreign_write=1 WHERE id=?`, before.Session.ID); err != nil {
+		t.Fatal(err)
+	}
+	intent, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+		Expect: intent, Outcome: SessionEpochThreadStartAmbiguous, Now: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("ambiguous E3 under quarantine: %v", err)
+	}
+	if !got.Changed || got.Tuple.Epoch.State != "UNKNOWN" || got.Tuple.Session.State != "UNKNOWN" || !got.Tuple.Session.ForeignWrite ||
+		got.Tuple.Epoch.ThreadStartIntentAtNull || got.Tuple.Epoch.ThreadModelProvider != "openai" || got.Tuple.Epoch.ThreadEffort != "high" {
+		t.Fatalf("E3 result=%+v; want UNKNOWN while preserving quarantine", got)
+	}
+	if again, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{Expect: got.Tuple, Outcome: SessionEpochThreadStartAmbiguous, Now: time.Now().UTC()}); err != nil || again.Changed {
+		t.Fatalf("repeat E3 must be an explicit no-op: result=%+v err=%v", again, err)
+	}
+	if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 1 {
+		t.Fatal("repeated E3 inserted another state event")
+	}
+}
+
+func TestLifecycleEpoch_SuccessMismatchUnderQuarantineRecordsStray(t *testing.T) {
+	s, before := lifecycleEpochFixture(t, "s-e3s-quarantine")
+	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+	if _, err := s.db.Exec(`UPDATE session_epochs SET foreign_write=1, revision=revision+1 WHERE id=?`, before.Epoch.ID); err != nil {
+		t.Fatal(err)
+	}
+	intent, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+		Expect: intent, Outcome: SessionEpochThreadStartSucceeded, ThreadID: "thread-stray", ExpectedCWD: "/expected", ReportedCWD: "/different",
+		Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, Now: time.Now().UTC(),
+	})
+	if err != nil || !got.Changed || !got.Stray || !got.Tuple.Epoch.ForeignWrite || got.Tuple.Epoch.ThreadStartStrayThreadID != "thread-stray" || got.Tuple.Session.State != "UNKNOWN" {
+		t.Fatalf("quarantined E3s should preserve quarantine and record stray: result=%+v err=%v", got, err)
+	}
+}
+
+func TestLifecycleEpoch_StaleTupleAndProjectionFailureRollback(t *testing.T) {
+	t.Run("stale_session_revision", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-epoch-stale")
+		intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+		if _, err := s.db.Exec(`UPDATE sessions SET revision=revision+1 WHERE id=?`, before.Session.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect: intent, Outcome: SessionEpochThreadStartSucceeded, ThreadID: "thread", ExpectedCWD: "/cwd", ReportedCWD: "/cwd",
+			Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, Now: time.Now().UTC(),
+		}); !errors.Is(err, ErrLifecycleConflict) || got.Changed {
+			t.Fatalf("stale tuple must conflict with no write: result=%+v err=%v", got, err)
+		}
+		if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 0 {
+			t.Fatal("stale tuple inserted an epoch event")
+		}
+	})
+	t.Run("session_event_failure_rolls_back_everything", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-epoch-rollback")
+		intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+		if _, err := s.db.Exec(`CREATE TRIGGER fail_session_projection BEFORE INSERT ON session_events WHEN NEW.event_type='session.state_projected' BEGIN SELECT RAISE(ABORT, 'forced projection failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		_, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect: intent, Outcome: SessionEpochThreadStartSucceeded, ThreadID: "thread", ExpectedCWD: "/cwd", ReportedCWD: "/cwd",
+			Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}, Now: time.Now().UTC(),
+		})
+		if err == nil {
+			t.Fatal("expected Session projection event failure")
+		}
+		after, readErr := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if after.Epoch != intent.Epoch || after.Session != intent.Session || countEvents(t, s, before.Session.ID, "epoch.state_changed") != 0 || countEvents(t, s, before.Session.ID, "session.state_projected") != 0 {
+			t.Fatalf("failed projection did not roll back atomically: after=%+v intent=%+v", after, intent)
+		}
+	})
+}
+
+func TestLifecycleEpoch_E2AndE3ConcurrentSnapshotsHaveOneWinner(t *testing.T) {
+	for i := 0; i < 4; i++ {
+		t.Run(fmt.Sprintf("round_%d", i), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "epoch-race.sqlite")
+			s1 := openMigrated17Store(t, path)
+			defer s1.Close()
+			createFixture(t, s1, "s-epoch-race", "READY", "e-epoch-race", "STARTING", "b-epoch-race", "READY")
+			before, err := s1.ReadLifecycleTuple(context.Background(), "s-epoch-race")
+			if err != nil {
+				t.Fatal(err)
+			}
+			recordLifecycleIntent(t, s1, before, time.Now().UTC())
+			s2, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s2.Close()
+			ready := make(chan struct{}, 2)
+			release := make(chan struct{})
+			type outcome struct {
+				result SessionEpochThreadTransitionResult
+				err    error
+			}
+			results := make(chan outcome, 2)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			for idx, store := range []*Store{s1, s2} {
+				go func(idx int, store *Store) {
+					defer wg.Done()
+					snapshot, snapshotErr := store.ReadLifecycleTuple(context.Background(), "s-epoch-race")
+					ready <- struct{}{}
+					<-release
+					if snapshotErr != nil {
+						results <- outcome{err: snapshotErr}
+						return
+					}
+					in := SessionEpochThreadStartInput{Expect: snapshot, Now: time.Now().UTC()}
+					if idx == 0 {
+						in.Outcome = SessionEpochThreadStartSucceeded
+						in.ThreadID, in.ExpectedCWD, in.ReportedCWD = "thread-race", "/cwd", "/cwd"
+						in.Pin = SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}
+					} else {
+						in.Outcome = SessionEpochThreadStartAmbiguous
+					}
+					result, err := store.ResolveSessionEpochThreadStart(context.Background(), in)
+					results <- outcome{result: result, err: err}
+				}(idx, store)
+			}
+			<-ready
+			<-ready
+			close(release)
+			wg.Wait()
+			close(results)
+			winners, conflicts := 0, 0
+			for outcome := range results {
+				if outcome.err == nil && outcome.result.Changed {
+					winners++
+				} else if errors.Is(outcome.err, ErrLifecycleConflict) && !outcome.result.Changed {
+					conflicts++
+				} else {
+					t.Fatalf("unexpected race outcome: %+v", outcome)
+				}
+			}
+			if winners != 1 || conflicts != 1 || countEvents(t, s1, "s-epoch-race", "epoch.state_changed") != 1 {
+				t.Fatalf("race winners=%d conflicts=%d epoch_events=%d", winners, conflicts, countEvents(t, s1, "s-epoch-race", "epoch.state_changed"))
+			}
+		})
+	}
+}
