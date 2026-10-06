@@ -95,6 +95,203 @@ func validReplacementRequestPhase(phase string) bool {
 	}
 }
 
+// ReplacementPhaseChainEntry defines the issuance chain and valid phase transitions for a request phase.
+type ReplacementPhaseChainEntry struct {
+	Phase        string
+	Chain        []string // issuance chain (in order)
+	FirstKind    string   // first kind of the chain
+	AdvanceKinds []string // kinds whose SUCCEEDED outcome may advance from this phase
+	NextPhase    string   // next request phase, or "" when final
+}
+
+// replacementPhaseChains maps request phases to their chain specifications.
+var replacementPhaseChains = map[string]ReplacementPhaseChainEntry{
+	ReplacementCloneRequested: {
+		Phase:        ReplacementCloneRequested,
+		Chain:        []string{"clone", "config"},
+		FirstKind:    "clone",
+		AdvanceKinds: []string{"config"},
+		NextPhase:    ReplacementMoveRequested,
+	},
+	ReplacementMoveRequested: {
+		Phase:        ReplacementMoveRequested,
+		Chain:        []string{"move", "attach"},
+		FirstKind:    "move",
+		AdvanceKinds: []string{"move", "attach"},
+		NextPhase:    ReplacementDestroyRequested,
+	},
+	ReplacementDestroyRequested: {
+		Phase:        ReplacementDestroyRequested,
+		Chain:        []string{"destroy"},
+		FirstKind:    "destroy",
+		AdvanceKinds: []string{"destroy"},
+		NextPhase:    "",
+	},
+}
+
+func chainFirstKind(phase string) string {
+	if entry, ok := replacementPhaseChains[phase]; ok {
+		return entry.FirstKind
+	}
+	return ""
+}
+
+func isChainFirstKind(phase, kind string) bool {
+	first := chainFirstKind(phase)
+	return first != "" && first == kind
+}
+
+func chainPrecedingKind(phase, kind string) (string, bool) {
+	entry, ok := replacementPhaseChains[phase]
+	if !ok {
+		return "", false
+	}
+	for i, k := range entry.Chain {
+		if k == kind {
+			if i == 0 {
+				return "", true
+			}
+			return entry.Chain[i-1], true
+		}
+	}
+	return "", false
+}
+
+func kindInPhase(phase, kind string) bool {
+	entry, ok := replacementPhaseChains[phase]
+	if !ok {
+		return false
+	}
+	for _, k := range entry.Chain {
+		if k == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func kindMayAdvancePhase(phase, kind string) bool {
+	entry, ok := replacementPhaseChains[phase]
+	if !ok {
+		return false
+	}
+	for _, k := range entry.AdvanceKinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func validChainNextPhase(fromPhase, toPhase string) bool {
+	switch fromPhase {
+	case ReplacementReserved, ReplacementTargetReserved:
+		return toPhase == ReplacementCloneRequested
+	case ReplacementCloneRequested:
+		return toPhase == ReplacementMoveRequested
+	case ReplacementMoveRequested:
+		return toPhase == ReplacementDestroyRequested
+	default:
+		return false
+	}
+}
+
+func validChainHandoff(settledPhase, settledKind, nextPhase, nextKind string) bool {
+	if settledPhase == nextPhase {
+		switch settledPhase {
+		case ReplacementCloneRequested:
+			return settledKind == "clone" && nextKind == "config"
+		case ReplacementMoveRequested:
+			return settledKind == "move" && nextKind == "attach"
+		default:
+			return false
+		}
+	}
+	if !validChainNextPhase(settledPhase, nextPhase) {
+		return false
+	}
+	if !kindMayAdvancePhase(settledPhase, settledKind) {
+		return false
+	}
+	return nextKind == chainFirstKind(nextPhase)
+}
+
+func checkReplacementIssuanceChain(ctx context.Context, conn *sql.Conn, bindingID, targetGen, currentPhase, newPhase, kind string) error {
+	entry, ok := replacementPhaseChains[newPhase]
+	if !ok {
+		return fmt.Errorf("%w: invalid request phase %q", ErrIssuanceInvalid, newPhase)
+	}
+	if !kindInPhase(newPhase, kind) {
+		return fmt.Errorf("%w: kind %q not allowed in phase %q", ErrIssuanceInvalid, kind, newPhase)
+	}
+
+	rows, err := conn.QueryContext(ctx, `SELECT kind FROM session_op_settlements
+		WHERE table_name = 'session_runtime_replacements'
+		  AND row_id = ?
+		  AND row_generation = ?
+		  AND outcome = 'succeeded'`, bindingID, targetGen)
+	if err != nil {
+		return fmt.Errorf("query succeeded settlements: %w", err)
+	}
+	defer rows.Close()
+
+	succeeded := make(map[string]bool)
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return fmt.Errorf("scan succeeded settlement kind: %w", err)
+		}
+		succeeded[k] = true
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate succeeded settlements: %w", err)
+	}
+
+	// Rule 1: A kind that has already succeeded cannot be opened again.
+	if succeeded[kind] {
+		return fmt.Errorf("%w: kind %q has already succeeded for replacement %s/%s", ErrIssuanceInvalid, kind, bindingID, targetGen)
+	}
+
+	// Entering a new phase:
+	if currentPhase != newPhase {
+		if kind != entry.FirstKind {
+			return fmt.Errorf("%w: first issuance entering phase %q must be %q, got %q", ErrIssuanceInvalid, newPhase, entry.FirstKind, kind)
+		}
+		if prevEntry, isPrevReq := replacementPhaseChains[currentPhase]; isPrevReq {
+			if !validChainNextPhase(currentPhase, newPhase) {
+				return fmt.Errorf("%w: cannot transition from phase %q to %q", ErrIssuanceInvalid, currentPhase, newPhase)
+			}
+			var prevAdvanced bool
+			for _, advKind := range prevEntry.AdvanceKinds {
+				if succeeded[advKind] {
+					prevAdvanced = true
+					break
+				}
+			}
+			if !prevAdvanced {
+				return fmt.Errorf("%w: preceding phase %q has no succeeded issuance authorizing transition to %q", ErrIssuanceInvalid, currentPhase, newPhase)
+			}
+		} else {
+			if !validChainNextPhase(currentPhase, newPhase) {
+				return fmt.Errorf("%w: cannot transition from non-request phase %q to %q", ErrIssuanceInvalid, currentPhase, newPhase)
+			}
+		}
+		return nil
+	}
+
+	// Same phase:
+	precKind, precOk := chainPrecedingKind(newPhase, kind)
+	if !precOk {
+		return fmt.Errorf("%w: kind %q invalid in phase %q", ErrIssuanceInvalid, kind, newPhase)
+	}
+	if precKind != "" {
+		if !succeeded[precKind] {
+			return fmt.Errorf("%w: kind %q in phase %q requires succeeded preceding kind %q", ErrIssuanceInvalid, kind, newPhase, precKind)
+		}
+	}
+	return nil
+}
+
 // OpenReplacementIssuanceInput provides the input required to open an operation issuance on a replacement row.
 type OpenReplacementIssuanceInput struct {
 	Expect     ReplacementTuple // compared inside the transaction (key, state INTENT, phase, revision, foreign_write false, no open issuance)
@@ -118,14 +315,28 @@ func (s *Store) OpenReplacementIssuance(ctx context.Context, in OpenReplacementI
 	if strings.TrimSpace(in.Expect.RuntimeBindingID) == "" || strings.TrimSpace(in.Expect.TargetGeneration) == "" {
 		return ReplacementTuple{}, fmt.Errorf("%w: runtime binding ID and target generation are required", ErrIssuanceInvalid)
 	}
+	if in.Expect.OpID != "" {
+		return ReplacementTuple{}, ErrIssuanceConflict
+	}
 	if !validReplacementRequestPhase(in.NewPhase) {
 		return ReplacementTuple{}, fmt.Errorf("%w: invalid new request phase %q", ErrIssuanceInvalid, in.NewPhase)
 	}
 	if !validReplacementOpKind(in.Kind) {
 		return ReplacementTuple{}, fmt.Errorf("%w: invalid kind %q", ErrIssuanceInvalid, in.Kind)
 	}
+	if !kindInPhase(in.NewPhase, in.Kind) {
+		return ReplacementTuple{}, fmt.Errorf("%w: kind %q not allowed in phase %q", ErrIssuanceInvalid, in.Kind, in.NewPhase)
+	}
 	if replacementPhaseRank(in.NewPhase) < replacementPhaseRank(in.Expect.Phase) {
 		return ReplacementTuple{}, fmt.Errorf("%w: new phase %q cannot move backwards from %q", ErrIssuanceInvalid, in.NewPhase, in.Expect.Phase)
+	}
+	if in.Expect.Phase != in.NewPhase {
+		if !isChainFirstKind(in.NewPhase, in.Kind) {
+			return ReplacementTuple{}, fmt.Errorf("%w: first issuance entering phase %q must be %q, got %q", ErrIssuanceInvalid, in.NewPhase, chainFirstKind(in.NewPhase), in.Kind)
+		}
+		if !validChainNextPhase(in.Expect.Phase, in.NewPhase) {
+			return ReplacementTuple{}, fmt.Errorf("%w: invalid phase transition from %q to %q", ErrIssuanceInvalid, in.Expect.Phase, in.NewPhase)
+		}
 	}
 	var phaseTargetVMID int
 	switch in.Kind {
@@ -190,6 +401,10 @@ func (s *Store) OpenReplacementIssuance(ctx context.Context, in OpenReplacementI
 
 	if replacementPhaseRank(in.NewPhase) < replacementPhaseRank(current.Phase) {
 		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if err := checkReplacementIssuanceChain(ctx, conn, current.RuntimeBindingID, current.TargetGeneration, current.Phase, in.NewPhase, in.Kind); err != nil {
+		return ReplacementTuple{}, err
 	}
 
 	opID := newOperationID()
@@ -364,6 +579,17 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 	if replacementPhaseRank(in.NewPhase) < replacementPhaseRank(in.Expect.Phase) {
 		return ReplacementTuple{}, fmt.Errorf("%w: new phase %q cannot move backwards from %q", ErrIssuanceInvalid, in.NewPhase, in.Expect.Phase)
 	}
+	if in.NewPhase != in.Expect.Phase {
+		if in.Evidence.Outcome != "succeeded" {
+			return ReplacementTuple{}, fmt.Errorf("%w: phase advance requires succeeded outcome, got %q", ErrIssuanceInvalid, in.Evidence.Outcome)
+		}
+		if !validChainNextPhase(in.Expect.Phase, in.NewPhase) {
+			return ReplacementTuple{}, fmt.Errorf("%w: invalid phase advance from %q to %q", ErrIssuanceInvalid, in.Expect.Phase, in.NewPhase)
+		}
+		if !kindMayAdvancePhase(in.Expect.Phase, in.Expect.OpKind) {
+			return ReplacementTuple{}, fmt.Errorf("%w: kind %q cannot advance phase from %q", ErrIssuanceInvalid, in.Expect.OpKind, in.Expect.Phase)
+		}
+	}
 	if in.Now.IsZero() {
 		in.Now = time.Now().UTC()
 	}
@@ -417,6 +643,18 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 
 	if in.Evidence.Kind == "S1" && current.TaskUPID != in.Evidence.UPID {
 		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if in.NewPhase != current.Phase {
+		if in.Evidence.Outcome != "succeeded" {
+			return ReplacementTuple{}, fmt.Errorf("%w: phase advance requires succeeded outcome, got %q", ErrIssuanceInvalid, in.Evidence.Outcome)
+		}
+		if !validChainNextPhase(current.Phase, in.NewPhase) {
+			return ReplacementTuple{}, fmt.Errorf("%w: invalid phase advance from %q to %q", ErrIssuanceInvalid, current.Phase, in.NewPhase)
+		}
+		if !kindMayAdvancePhase(current.Phase, current.OpKind) {
+			return ReplacementTuple{}, fmt.Errorf("%w: kind %q cannot advance phase from %q", ErrIssuanceInvalid, current.OpKind, current.Phase)
+		}
 	}
 
 	// INSERT ledger row: ordinary INSERT, never REPLACE
@@ -545,7 +783,16 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 		return ReplacementTuple{}, fmt.Errorf("%w: invalid next request phase %q", ErrIssuanceInvalid, in.Next.NewPhase)
 	}
 	if in.Settle.NewPhase == "" {
-		in.Settle.NewPhase = in.Settle.Expect.Phase
+		in.Settle.NewPhase = in.Next.NewPhase
+	}
+	if in.Settle.NewPhase != in.Next.NewPhase {
+		return ReplacementTuple{}, fmt.Errorf("%w: handoff settle phase %q must match next phase %q", ErrIssuanceInvalid, in.Settle.NewPhase, in.Next.NewPhase)
+	}
+	if in.Settle.Evidence.Outcome != "succeeded" {
+		return ReplacementTuple{}, fmt.Errorf("%w: handoff settlement outcome must be succeeded, got %q", ErrIssuanceInvalid, in.Settle.Evidence.Outcome)
+	}
+	if !validChainHandoff(in.Settle.Expect.Phase, in.Settle.Expect.OpKind, in.Next.NewPhase, in.Next.Kind) {
+		return ReplacementTuple{}, fmt.Errorf("%w: invalid handoff from %s/%s to %s/%s", ErrIssuanceInvalid, in.Settle.Expect.Phase, in.Settle.Expect.OpKind, in.Next.NewPhase, in.Next.Kind)
 	}
 	if replacementPhaseRank(in.Next.NewPhase) < replacementPhaseRank(in.Settle.NewPhase) {
 		return ReplacementTuple{}, fmt.Errorf("%w: next phase %q cannot move backwards from settle phase %q", ErrIssuanceInvalid, in.Next.NewPhase, in.Settle.NewPhase)
@@ -640,6 +887,30 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 
 	if in.Settle.Evidence.Kind == "S1" && current.TaskUPID != in.Settle.Evidence.UPID {
 		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if in.Settle.Evidence.Outcome != "succeeded" {
+		return ReplacementTuple{}, fmt.Errorf("%w: handoff settlement outcome must be succeeded, got %q", ErrIssuanceInvalid, in.Settle.Evidence.Outcome)
+	}
+	if !validChainHandoff(current.Phase, current.OpKind, in.Next.NewPhase, in.Next.Kind) {
+		return ReplacementTuple{}, fmt.Errorf("%w: invalid handoff from %s/%s to %s/%s", ErrIssuanceInvalid, current.Phase, current.OpKind, in.Next.NewPhase, in.Next.Kind)
+	}
+	if in.Settle.NewPhase != in.Next.NewPhase {
+		return ReplacementTuple{}, fmt.Errorf("%w: handoff settle phase %q must match next phase %q", ErrIssuanceInvalid, in.Settle.NewPhase, in.Next.NewPhase)
+	}
+
+	var nextAlreadySucceeded int
+	err = conn.QueryRowContext(ctx, `SELECT 1 FROM session_op_settlements
+		WHERE table_name = 'session_runtime_replacements'
+		  AND row_id = ?
+		  AND row_generation = ?
+		  AND kind = ?
+		  AND outcome = 'succeeded'
+		LIMIT 1`, current.RuntimeBindingID, current.TargetGeneration, in.Next.Kind).Scan(&nextAlreadySucceeded)
+	if err == nil {
+		return ReplacementTuple{}, fmt.Errorf("%w: handoff next kind %q has already succeeded for replacement %s/%s", ErrIssuanceInvalid, in.Next.Kind, current.RuntimeBindingID, current.TargetGeneration)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return ReplacementTuple{}, fmt.Errorf("check handoff next kind settlement: %w", err)
 	}
 
 	// INSERT ledger row
