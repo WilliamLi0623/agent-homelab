@@ -4,22 +4,25 @@
 
 The owner directly assigned the current Codex chat to take over orchestration,
 start WP-01B review round 5 and continue the dependency-ordered work, and later
-explicitly granted the agent permissions needed to continue. Gemini is the single
-implementation worker; Muse and Gemini review in separate detached checkouts;
-codex-b independently verifies their conclusions. Merge and destructive owner
+explicitly granted the agent permissions needed to continue. Gemini and Muse were
+launched in separate checkouts; a native worker completed the bounded fix after
+Gemini's writer stalled without edits. codex-b independently verifies conclusions. Merge and destructive owner
 gates remain in force. Older status paragraphs below are historical snapshots.
 
 - Live remote `main`: `d6f398b155295661993d97ac8b91d4410213433d`.
   WP-01B branch `agent/wp01b-store-20261005` was clean and published at
   `c7f2c20df8d0368695964053160ed9ee9cc8c89c` at continuation preflight.
-  T4a is `8c5d627`; the latest binding fix is `c7f2c20`.
+  T4a is `8c5d627`; the latest published fix is signed
+  `e7acbcd792d3a04f1d71164d5a76e48f52c2f11e`.
 - [WP-01B PR #9](https://github.com/WilliamLi0623/codex-homelab/pull/9)
   is open. [CI run 37457965844](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37457965844)
   passed Linux build/vet/full tests, race for store/sessionruntime, UI,
   secret/public-hygiene and commit identity checks. Linux build and race use
   synthetic merge `fd323ecdb8ec6d91ad15588fa705d820be5f2289`
   (head `c7f2c20` into base `d6f398b`); this is integration evidence, not a
-  claim that the unmerged branch alone was checked on Linux.
+  claim that the unmerged branch alone was checked on Linux. The new run
+  [37463732209](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37463732209)
+  for `e7acbcd` is in progress; its outcome and actual checkout remain pending.
 - codex-b independently ran Windows Go 1.27.0 build, vet and full tests on
   a fresh exact-head checkout: all pass. The four top-level `TestReview4*`
   regressions pass on `c7f2c20` and fail when only the old issuance implementation
@@ -34,16 +37,28 @@ gates remain in force. Older status paragraphs below are historical snapshots.
 - The configured external reviewers initially could not launch because automatic
   approval rejected external code processing/edit-capable harness permission.
   The owner then granted continuation permissions directly; reviewers launched
-  in independent detached checkouts and one bounded Gemini fix worker launched
-  on the WP-01B writer worktree. Their outputs are pending verification.
+  in independent detached checkouts. Gemini returned CHANGES_REQUESTED;
+  Muse was abandoned after 900 seconds without output and has no verdict.
+  codex-b reproduced two additional findings: quarantine incorrectly blocked
+  ordinary projection, and a new epoch could read an older epoch's same-session
+  binding through the store API. Foreign keys reject missing/cross-session links;
+  the normal production create handler does not supply a binding reference.
+- Gemini's bounded writer remained silent with a clean tree; its exact owned
+  process was stopped before the native fallback took ownership. Carver changed
+  four files; codex-b repaired binding ownership in two more and corrected test
+  fixtures. Signed fix `e7acbcd` passes independent Windows build/vet/full tests,
+  focused final regressions, public hygiene and identity checks. Eight defect
+  regression groups fail against the old production files through Go overlay;
+  legal lifecycle controls pass on both. Literal SQL is unchanged. Non-author
+  Pascal is reviewing an immutable exact-SHA checkout; no approval yet.
 - Source history was re-signed before this handoff. Live board remote tip
   `cb3e7eafadc218bf5c05c9bec2d39c20df0ff1bf` and old local board tip
   `03ec749674e67b37f5b8982fe67d46275dbcde06` have identical trees.
   The original board branch is preserved. The board worktree now carries a
   detached continuation from the verified remote tip with `origin/main`
   merged normally (`24c0af6`), without resetting or rewriting the old branch.
-- Next: independently verify the bounded fix, commit/push and exact-SHA
-  re-review; then T4b, T5, T6/T7, T8. Schema 17 remains unregistered until the
+- Next: finish exact-SHA re-review and new CI; then T4b, T5, T6/T7, T8.
+  Schema 17 remains unregistered until the
   single T5 cutover. No runtime deployment or PR merge is authorized here.
 
 ### Historical publication/status record (2026-10-05)
