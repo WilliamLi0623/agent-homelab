@@ -57,12 +57,19 @@ func createTestReplacement(t *testing.T, s *Store, bindingID string, sourceVMID,
 		t.Fatalf("link epoch to runtime binding: %v", err)
 	}
 
+	var targetVMIDVal any = targetVMID
+	phase := "target_reserved"
+	if targetVMID == 0 {
+		targetVMIDVal = nil
+		phase = "reserved"
+	}
+
 	_, err = s.db.ExecContext(ctx, `INSERT INTO session_runtime_replacements (
 		runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation,
 		workspace_volume_id, state, created_at, completed_at, target_vmid, phase,
 		target_workspace_volume_id, revision, foreign_write
-	) VALUES (?, ?, ?, ?, ?, ?, 'pool:ws-1', 'INTENT', ?, NULL, ?, 'target_reserved', NULL, 1, 0)`,
-		bindingID, sessionID, epochID, sourceVMID, sourceGen, targetGen, formattedNow, targetVMID,
+	) VALUES (?, ?, ?, ?, ?, ?, 'pool:ws-1', 'INTENT', ?, NULL, ?, ?, NULL, 1, 0)`,
+		bindingID, sessionID, epochID, sourceVMID, sourceGen, targetGen, formattedNow, targetVMIDVal, phase,
 	)
 	if err != nil {
 		t.Fatalf("insert test replacement: %v", err)
@@ -714,7 +721,7 @@ func TestReplacementIssuance_HandoffAndAtomicity(t *testing.T) {
 			Next: OpenReplacementIssuanceInput{
 				Kind:       "destroy",
 				NewPhase:   "destroy_requested",
-				TargetVMID: 4018,
+				TargetVMID: 4017,
 				Now:        now,
 			},
 		})
@@ -840,6 +847,21 @@ func TestReplacementIssuance_PhaseNeverMovesBackwards(t *testing.T) {
 	if after != settledTuple {
 		t.Fatalf("replacement row modified after invalid backwards phase: got %+v, want %+v", after, settledTuple)
 	}
+
+	// Database trigger srr_phase_needs_settlement also refuses moving phase without a settled request
+	_, err = s.db.ExecContext(ctx, `UPDATE session_runtime_replacements SET phase = 'clone_requested', revision = revision + 1
+		WHERE runtime_binding_id = 'b-back-rep' AND target_generation = 'g2'`)
+	if err == nil || !strings.Contains(err.Error(), "schema17: replacement phase advances only through a settled request") {
+		t.Fatalf("expected database trigger to refuse phase change, got %v", err)
+	}
+
+	after, err = s.ReadReplacementTuple(ctx, "b-back-rep", "g2")
+	if err != nil {
+		t.Fatalf("ReadReplacementTuple: %v", err)
+	}
+	if after != settledTuple {
+		t.Fatalf("replacement row modified after invalid backwards phase: got %+v, want %+v", after, settledTuple)
+	}
 }
 
 // 8. Complete only after a succeeded final issuance (database refuses completing from an open or failed one:
@@ -856,20 +878,20 @@ func TestReplacementIssuance_CompleteOnlyAfterSucceededFinalIssuance(t *testing.
 		Expect:     tuple,
 		NewPhase:   "destroy_requested",
 		Kind:       "destroy",
-		TargetVMID: 4024,
+		TargetVMID: 4023,
 		Now:        now,
 	})
 	if err != nil {
 		t.Fatalf("OpenReplacementIssuance: %v", err)
 	}
 
-	upid := "UPID:node:501:502:destroy:4024:root@pam:"
+	upid := "UPID:node:501:502:destroy:4023:root@pam:"
 	recTuple, err := s.RecordReplacementTaskUPID(ctx, "b-comp-final", "g2", openTuple.OpID, upid, now)
 	if err != nil {
 		t.Fatalf("RecordReplacementTaskUPID: %v", err)
 	}
 
-	// Case A: settling as failed with Complete: true is refused by trigger srr_phase_needs_settlement
+	// Case A: settling as failed with Complete: true is refused upfront
 	_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
 		Expect:   recTuple,
 		OpID:     openTuple.OpID,
@@ -878,9 +900,8 @@ func TestReplacementIssuance_CompleteOnlyAfterSucceededFinalIssuance(t *testing.
 		Complete: true,
 		Now:      now,
 	})
-	wantMsg := "schema17: replacement phase advances only through a settled request"
-	if err == nil || !strings.Contains(err.Error(), wantMsg) {
-		t.Fatalf("expected error containing %q, got: %v", wantMsg, err)
+	if !errors.Is(err, ErrIssuanceInvalid) {
+		t.Fatalf("expected ErrIssuanceInvalid on complete with failed outcome, got: %v", err)
 	}
 
 	after, err := s.ReadReplacementTuple(ctx, "b-comp-final", "g2")
@@ -889,6 +910,22 @@ func TestReplacementIssuance_CompleteOnlyAfterSucceededFinalIssuance(t *testing.
 	}
 	if after != recTuple {
 		t.Fatalf("replacement row changed after refused completion: got %+v, want %+v", after, recTuple)
+	}
+
+	// Completing directly while issuance is open is refused by the database trigger
+	wantMsg := "schema17: replacement phase advances only through a settled request"
+	_, err = s.db.ExecContext(ctx, `UPDATE session_runtime_replacements SET state = 'COMPLETE', revision = revision + 1
+		WHERE runtime_binding_id = 'b-comp-final' AND target_generation = 'g2'`)
+	if err == nil || !strings.Contains(err.Error(), wantMsg) {
+		t.Fatalf("expected error containing %q on open completion, got: %v", wantMsg, err)
+	}
+
+	after, err = s.ReadReplacementTuple(ctx, "b-comp-final", "g2")
+	if err != nil {
+		t.Fatalf("ReadReplacementTuple: %v", err)
+	}
+	if after != recTuple {
+		t.Fatalf("replacement row changed after refused direct completion: got %+v, want %+v", after, recTuple)
 	}
 
 	// Case B: settling as succeeded with Complete: true succeeds!
@@ -917,6 +954,247 @@ func TestReplacementIssuance_CompleteOnlyAfterSucceededFinalIssuance(t *testing.
 	}
 	if dbTuple.State != "COMPLETE" {
 		t.Errorf("db state = %q, want COMPLETE", dbTuple.State)
+	}
+}
+
+// 8b. Complete: true is accepted only when settling the final destroy issuance of destroy_requested phase
+// with succeeded outcome. Settling on clone_requested or move_requested with Complete: true returns
+// ErrIssuanceInvalid, leaving the row and the ledger unchanged.
+func TestReplacementIssuance_CompleteRefusedOnNonFinalIssuance(t *testing.T) {
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_comp_non_final.sqlite"))
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	_, initial := createTestReplacement(t, s, "b-comp-non-final", 4035, 4036, "g1", "g2")
+
+	// 1. Try Complete: true on clone_requested
+	openClone, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect:     initial,
+		NewPhase:   "clone_requested",
+		Kind:       "clone",
+		TargetVMID: 4036,
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatalf("OpenReplacementIssuance clone: %v", err)
+	}
+	cloneUPID := "UPID:node:10:clone:4036:root@pam:"
+	recClone, err := s.RecordReplacementTaskUPID(ctx, "b-comp-non-final", "g2", openClone.OpID, cloneUPID, now)
+	if err != nil {
+		t.Fatalf("RecordReplacementTaskUPID: %v", err)
+	}
+
+	_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect:   recClone,
+		OpID:     openClone.OpID,
+		Evidence: Evidence{Kind: "S1", UPID: cloneUPID, Outcome: "succeeded"},
+		NewPhase: "clone_requested",
+		Complete: true,
+		Now:      now,
+	})
+	if !errors.Is(err, ErrIssuanceInvalid) {
+		t.Fatalf("expected ErrIssuanceInvalid for Complete: true on clone_requested, got: %v", err)
+	}
+
+	// Verify row and ledger are unchanged
+	afterClone, err := s.ReadReplacementTuple(ctx, "b-comp-non-final", "g2")
+	if err != nil {
+		t.Fatalf("ReadReplacementTuple: %v", err)
+	}
+	if afterClone != recClone {
+		t.Fatalf("row changed after refused complete on clone: got %+v, want %+v", afterClone, recClone)
+	}
+	var count int
+	err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM session_op_settlements WHERE op_id = ?", openClone.OpID).Scan(&count)
+	if err != nil || count != 0 {
+		t.Fatalf("session_op_settlements count = %d, want 0", count)
+	}
+
+	// Settle clone properly without Complete
+	settledClone, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect:   recClone,
+		OpID:     openClone.OpID,
+		Evidence: Evidence{Kind: "S1", UPID: cloneUPID, Outcome: "succeeded"},
+		NewPhase: "move_requested",
+		Complete: false,
+		Now:      now,
+	})
+	if err != nil {
+		t.Fatalf("settle clone without complete failed: %v", err)
+	}
+
+	// 2. Try Complete: true on move_requested
+	openMove, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect:     settledClone,
+		NewPhase:   "move_requested",
+		Kind:       "move",
+		TargetVMID: 4036,
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatalf("OpenReplacementIssuance move: %v", err)
+	}
+	moveUPID := "UPID:node:20:move:4036:root@pam:"
+	recMove, err := s.RecordReplacementTaskUPID(ctx, "b-comp-non-final", "g2", openMove.OpID, moveUPID, now)
+	if err != nil {
+		t.Fatalf("RecordReplacementTaskUPID move: %v", err)
+	}
+
+	_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect:   recMove,
+		OpID:     openMove.OpID,
+		Evidence: Evidence{Kind: "S1", UPID: moveUPID, Outcome: "succeeded"},
+		NewPhase: "move_requested",
+		Complete: true,
+		Now:      now,
+	})
+	if !errors.Is(err, ErrIssuanceInvalid) {
+		t.Fatalf("expected ErrIssuanceInvalid for Complete: true on move_requested, got: %v", err)
+	}
+
+	// Verify row and ledger are unchanged
+	afterMove, err := s.ReadReplacementTuple(ctx, "b-comp-non-final", "g2")
+	if err != nil {
+		t.Fatalf("ReadReplacementTuple: %v", err)
+	}
+	if afterMove != recMove {
+		t.Fatalf("row changed after refused complete on move: got %+v, want %+v", afterMove, recMove)
+	}
+	err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM session_op_settlements WHERE op_id = ?", openMove.OpID).Scan(&count)
+	if err != nil || count != 0 {
+		t.Fatalf("session_op_settlements count for move = %d, want 0", count)
+	}
+}
+
+// 8c. For kind destroy, the guest being destroyed is the source guest (Expect.VMID).
+// OpenReplacementIssuance sets phase_target_vmid to Expect.VMID; a mismatched TargetVMID is rejected
+// with ErrIssuanceInvalid. The settled destroy ledger row carries the source VMID.
+func TestReplacementIssuance_DestroySourceVMID(t *testing.T) {
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_destroy_source_vmid.sqlite"))
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	_, initial := createTestReplacement(t, s, "b-dest-src", 4081, 4082, "g1", "g2")
+
+	// Advance to destroy_requested
+	openMove, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect:     initial,
+		NewPhase:   "move_requested",
+		Kind:       "move",
+		TargetVMID: 4082,
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatalf("open move: %v", err)
+	}
+	settledMove, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect:   openMove,
+		OpID:     openMove.OpID,
+		Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+		NewPhase: "destroy_requested",
+		Now:      now,
+	})
+	if err != nil {
+		t.Fatalf("settle move: %v", err)
+	}
+
+	// 1. Mismatch TargetVMID (target VMID 4082 != source VMID 4081) is rejected
+	_, err = s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect:     settledMove,
+		NewPhase:   "destroy_requested",
+		Kind:       "destroy",
+		TargetVMID: 4082,
+		Now:        now,
+	})
+	if !errors.Is(err, ErrIssuanceInvalid) {
+		t.Fatalf("expected ErrIssuanceInvalid on mismatched TargetVMID for destroy, got: %v", err)
+	}
+	afterMismatch, err := s.ReadReplacementTuple(ctx, "b-dest-src", "g2")
+	if err != nil {
+		t.Fatalf("ReadReplacementTuple: %v", err)
+	}
+	if afterMismatch != settledMove {
+		t.Fatalf("row modified after refused destroy open: got %+v, want %+v", afterMismatch, settledMove)
+	}
+
+	// 2. Open destroy WITHOUT TargetVMID (0): defaults to source VMID 4081
+	openDestNoVMID, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect:   settledMove,
+		NewPhase: "destroy_requested",
+		Kind:     "destroy",
+		Now:      now,
+	})
+	if err != nil {
+		t.Fatalf("OpenReplacementIssuance destroy without TargetVMID: %v", err)
+	}
+	if openDestNoVMID.OpTargetVMID != 4081 {
+		t.Errorf("OpTargetVMID = %d, want 4081 (source VMID)", openDestNoVMID.OpTargetVMID)
+	}
+	if openDestNoVMID.TargetVMID != 4082 {
+		t.Errorf("TargetVMID = %d, want 4082 (target VMID)", openDestNoVMID.TargetVMID)
+	}
+	dbDest, err := s.ReadReplacementTuple(ctx, "b-dest-src", "g2")
+	if err != nil {
+		t.Fatalf("ReadReplacementTuple: %v", err)
+	}
+	if dbDest != openDestNoVMID {
+		t.Fatalf("persisted tuple = %+v, want %+v", dbDest, openDestNoVMID)
+	}
+
+	// 3. Settle destroy and verify ledger row carries source VMID 4081
+	destUPID := "UPID:node:30:destroy:4081:root@pam:"
+	recDest, err := s.RecordReplacementTaskUPID(ctx, "b-dest-src", "g2", openDestNoVMID.OpID, destUPID, now)
+	if err != nil {
+		t.Fatalf("RecordReplacementTaskUPID: %v", err)
+	}
+
+	settledDest, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect:   recDest,
+		OpID:     openDestNoVMID.OpID,
+		Evidence: Evidence{Kind: "S1", UPID: destUPID, Outcome: "succeeded"},
+		NewPhase: "destroy_requested",
+		Complete: true,
+		Now:      now,
+	})
+	if err != nil {
+		t.Fatalf("SettleReplacementIssuance destroy: %v", err)
+	}
+	if settledDest.State != "COMPLETE" {
+		t.Errorf("State = %q, want COMPLETE", settledDest.State)
+	}
+
+	var ledgerVMID int
+	var ledgerKind string
+	err = s.db.QueryRowContext(ctx, "SELECT vmid, kind FROM session_op_settlements WHERE op_id = ?", openDestNoVMID.OpID).Scan(&ledgerVMID, &ledgerKind)
+	if err != nil {
+		t.Fatalf("query settlement: %v", err)
+	}
+	if ledgerVMID != 4081 {
+		t.Errorf("ledger vmid = %d, want 4081 (source VMID)", ledgerVMID)
+	}
+	if ledgerKind != "destroy" {
+		t.Errorf("ledger kind = %q, want destroy", ledgerKind)
+	}
+
+	// 4. Open destroy WITH matching TargetVMID (4083 on new row): succeeds
+	_, initial2 := createTestReplacement(t, s, "b-dest-src2", 4083, 4084, "g1", "g2")
+	openDestWithVMID, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect:     initial2,
+		NewPhase:   "destroy_requested",
+		Kind:       "destroy",
+		TargetVMID: 4083,
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatalf("OpenReplacementIssuance with matching TargetVMID: %v", err)
+	}
+	if openDestWithVMID.OpTargetVMID != 4083 {
+		t.Errorf("OpTargetVMID = %d, want 4083", openDestWithVMID.OpTargetVMID)
+	}
+	if openDestWithVMID.TargetVMID != 4084 {
+		t.Errorf("TargetVMID = %d, want 4084", openDestWithVMID.TargetVMID)
 	}
 }
 
@@ -1129,7 +1407,7 @@ func TestReplacementIssuance_StartReplacedGeneration(t *testing.T) {
 	now := time.Now().UTC()
 
 	// Setup binding on g1, replacement to g2 (VMID 4042)
-	bInitial, rInitial := createTestReplacement(t, s, "b-start-rep", 4041, 4042, "g1", "g2")
+	createTestReplacement(t, s, "b-start-rep", 4041, 4042, "g1", "g2")
 
 	// Complete the replacement row in the database
 	_, err := s.db.ExecContext(ctx, `UPDATE session_runtime_replacements SET
@@ -1288,6 +1566,23 @@ func TestReplacementIssuance_StartReplacedGeneration(t *testing.T) {
 			t.Fatalf("expected ErrIssuanceConflict for replacement still INTENT, got %v", err)
 		}
 		assertBindingUnchanged("replacement_still_intent")
+
+		// Also verify when DB replacement is actually still INTENT
+		sIntent := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_start_intent_db.sqlite"))
+		defer sIntent.Close()
+		createTestReplacement(t, sIntent, "b-intent-db", 4061, 4062, "g1", "g2")
+		_, _ = sIntent.db.ExecContext(ctx, `UPDATE session_runtime_bindings SET generation = 'g2', vmid = 4062, state = 'CREATING', pending_operation = 'create', revision = revision + 1 WHERE id = 'b-intent-db'`)
+		bI, _ := sIntent.ReadBindingTuple(ctx, "b-intent-db")
+		rI, _ := sIntent.ReadReplacementTuple(ctx, "b-intent-db", "g2")
+		_, err = sIntent.StartReplacedGeneration(ctx, StartReplacedGenerationInput{
+			BindingExpect:     bI,
+			ReplacementExpect: rI,
+			ConfigOpID:        goodConfigOpID,
+			Now:               now,
+		})
+		if !errors.Is(err, ErrIssuanceConflict) {
+			t.Fatalf("expected ErrIssuanceConflict for DB replacement in INTENT, got %v", err)
+		}
 	})
 
 	// f. replacement that is quarantined (foreign_write = 1)
@@ -1332,6 +1627,33 @@ func TestReplacementIssuance_StartReplacedGeneration(t *testing.T) {
 			t.Fatalf("expected ErrIssuanceConflict for open issuance on replacement, got %v", err)
 		}
 		assertBindingUnchanged("replacement_holds_open_issuance")
+
+		// Also verify when DB replacement actually holds an open issuance
+		sOpen := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_start_open_op_db.sqlite"))
+		defer sOpen.Close()
+		createTestReplacement(t, sOpen, "b-open-db", 4071, 4072, "g1", "g2")
+		_, _ = sOpen.db.ExecContext(ctx, `UPDATE session_runtime_bindings SET generation = 'g2', vmid = 4072, state = 'CREATING', pending_operation = 'create', revision = revision + 1 WHERE id = 'b-open-db'`)
+		bO, _ := sOpen.ReadBindingTuple(ctx, "b-open-db")
+		rO, _ := sOpen.ReadReplacementTuple(ctx, "b-open-db", "g2")
+		rOOpen, err := sOpen.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:     rO,
+			NewPhase:   "clone_requested",
+			Kind:       "clone",
+			TargetVMID: 4072,
+			Now:        now,
+		})
+		if err != nil {
+			t.Fatalf("open replacement issuance: %v", err)
+		}
+		_, err = sOpen.StartReplacedGeneration(ctx, StartReplacedGenerationInput{
+			BindingExpect:     bO,
+			ReplacementExpect: rOOpen,
+			ConfigOpID:        goodConfigOpID,
+			Now:               now,
+		})
+		if !errors.Is(err, ErrIssuanceConflict) {
+			t.Fatalf("expected ErrIssuanceConflict for DB replacement with open op, got %v", err)
+		}
 	})
 
 	// h. second completion for the same generation (a binding-keyed ledger row exists)
@@ -1432,7 +1754,414 @@ func TestReplacementIssuance_StartReplacedGeneration(t *testing.T) {
 			t.Fatalf("persisted tuple = %+v, want %+v", dbTuple, startedTuple)
 		}
 	})
+}
 
-	_ = bInitial
-	_ = rInitial
+// TestReplacementIssuance_P1a_ConflationFix tests the 5 P1-a regression scenarios:
+// (1) source 4111, target 4112: opening destroy succeeds, phase_target_vmid = 4111 and target_vmid is still 4112 afterwards;
+// (2) the full attach-then-destroy handoff succeeds;
+// (3) passing TargetVMID: 4112 for destroy is refused with nothing written;
+// (4) the ledger row of the settled destroy has VMID 4111;
+// (5) opening a clone when target_vmid is not set is refused.
+func TestReplacementIssuance_P1a_ConflationFix(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// (1) & (4): source 4111, target 4112: opening destroy succeeds, phase_target_vmid = 4111 and target_vmid is still 4112 afterwards;
+	// settling destroy records VMID 4111 in ledger.
+	s1 := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_p1a_1_4.sqlite"))
+	defer s1.Close()
+	var openDestroy ReplacementTuple
+
+	t.Run("open_destroy_derives_source_vmid_preserves_target_vmid", func(t *testing.T) {
+		var initial ReplacementTuple
+		_, initial = createTestReplacement(t, s1, "b-p1a-1", 4111, 4112, "g1", "g2")
+		var err error
+		openDestroy, err = s1.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:   initial,
+			NewPhase: "destroy_requested",
+			Kind:     "destroy",
+			Now:      now,
+		})
+		if err != nil {
+			t.Fatalf("opening destroy failed: %v", err)
+		}
+		if openDestroy.OpTargetVMID != 4111 {
+			t.Errorf("OpTargetVMID = %d, want 4111 (source VMID)", openDestroy.OpTargetVMID)
+		}
+		if openDestroy.TargetVMID != 4112 {
+			t.Errorf("TargetVMID = %d, want 4112 (durable target VMID)", openDestroy.TargetVMID)
+		}
+		persisted, err := s1.ReadReplacementTuple(ctx, "b-p1a-1", "g2")
+		if err != nil {
+			t.Fatalf("ReadReplacementTuple: %v", err)
+		}
+		if persisted.OpTargetVMID != 4111 {
+			t.Errorf("persisted OpTargetVMID = %d, want 4111", persisted.OpTargetVMID)
+		}
+		if persisted.TargetVMID != 4112 {
+			t.Errorf("persisted TargetVMID = %d, want 4112", persisted.TargetVMID)
+		}
+		var dbTargetVMID, dbPhaseTargetVMID int
+		err = s1.db.QueryRowContext(ctx, "SELECT COALESCE(target_vmid, 0), COALESCE(phase_target_vmid, 0) FROM session_runtime_replacements WHERE runtime_binding_id = 'b-p1a-1' AND target_generation = 'g2'").Scan(&dbTargetVMID, &dbPhaseTargetVMID)
+		if err != nil {
+			t.Fatalf("query db: %v", err)
+		}
+		if dbTargetVMID != 4112 {
+			t.Errorf("db target_vmid = %d, want 4112", dbTargetVMID)
+		}
+		if dbPhaseTargetVMID != 4111 {
+			t.Errorf("db phase_target_vmid = %d, want 4111", dbPhaseTargetVMID)
+		}
+	})
+
+	// (2) the full attach-then-destroy handoff succeeds
+	t.Run("full_attach_then_destroy_handoff_succeeds", func(t *testing.T) {
+		s2 := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_p1a_2.sqlite"))
+		defer s2.Close()
+		_, attachInitial := createTestReplacement(t, s2, "b-p1a-2", 4111, 4112, "g1", "g2")
+		openAttach, err := s2.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:     attachInitial,
+			NewPhase:   "move_requested",
+			Kind:       "attach",
+			TargetVMID: 4112,
+			Now:        now,
+		})
+		if err != nil {
+			t.Fatalf("open attach: %v", err)
+		}
+		if openAttach.OpTargetVMID != 4112 || openAttach.TargetVMID != 4112 {
+			t.Fatalf("open attach VMIDs: OpTargetVMID=%d, TargetVMID=%d", openAttach.OpTargetVMID, openAttach.TargetVMID)
+		}
+
+		handoffTuple, err := s2.HandoffReplacementIssuance(ctx, HandoffReplacementInput{
+			Settle: SettleReplacementInput{
+				Expect:   openAttach,
+				OpID:     openAttach.OpID,
+				Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+				NewPhase: "destroy_requested",
+				Now:      now,
+			},
+			Next: OpenReplacementIssuanceInput{
+				Kind:     "destroy",
+				NewPhase: "destroy_requested",
+				Now:      now,
+			},
+		})
+		if err != nil {
+			t.Fatalf("full attach-then-destroy handoff failed: %v", err)
+		}
+		if handoffTuple.OpKind != "destroy" {
+			t.Errorf("handoff OpKind = %q, want destroy", handoffTuple.OpKind)
+		}
+		if handoffTuple.OpTargetVMID != 4111 {
+			t.Errorf("handoff OpTargetVMID = %d, want 4111 (source VMID)", handoffTuple.OpTargetVMID)
+		}
+		if handoffTuple.TargetVMID != 4112 {
+			t.Errorf("handoff TargetVMID = %d, want 4112 (durable target VMID)", handoffTuple.TargetVMID)
+		}
+
+		var attachLedgerVMID int
+		err = s2.db.QueryRowContext(ctx, "SELECT vmid FROM session_op_settlements WHERE op_id = ? AND kind = 'attach'", openAttach.OpID).Scan(&attachLedgerVMID)
+		if err != nil {
+			t.Fatalf("query attach settlement: %v", err)
+		}
+		if attachLedgerVMID != 4112 {
+			t.Errorf("attach settlement vmid = %d, want 4112", attachLedgerVMID)
+		}
+	})
+
+	// (3) passing TargetVMID: 4112 for destroy is refused with nothing written
+	t.Run("passing_target_vmid_for_destroy_refused", func(t *testing.T) {
+		s3 := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_p1a_3.sqlite"))
+		defer s3.Close()
+		_, initial3 := createTestReplacement(t, s3, "b-p1a-3", 4111, 4112, "g1", "g2")
+		_, err := s3.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:     initial3,
+			NewPhase:   "destroy_requested",
+			Kind:       "destroy",
+			TargetVMID: 4112,
+			Now:        now,
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid when passing TargetVMID: 4112 for destroy, got %v", err)
+		}
+		afterRefused, err := s3.ReadReplacementTuple(ctx, "b-p1a-3", "g2")
+		if err != nil {
+			t.Fatalf("ReadReplacementTuple: %v", err)
+		}
+		if afterRefused != initial3 {
+			t.Fatalf("row modified after refused destroy open: got %+v, want %+v", afterRefused, initial3)
+		}
+	})
+
+	// (4) the ledger row of the settled destroy has VMID 4111
+	t.Run("settled_destroy_ledger_records_source_vmid", func(t *testing.T) {
+		settledDestroy, err := s1.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   openDestroy,
+			OpID:     openDestroy.OpID,
+			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			NewPhase: "destroy_requested",
+			Complete: true,
+			Now:      now,
+		})
+		if err != nil {
+			t.Fatalf("settle destroy failed: %v", err)
+		}
+		if settledDestroy.State != "COMPLETE" {
+			t.Errorf("settledDestroy state = %q, want COMPLETE", settledDestroy.State)
+		}
+		var destroyLedgerVMID int
+		err = s1.db.QueryRowContext(ctx, "SELECT vmid FROM session_op_settlements WHERE op_id = ? AND kind = 'destroy'", openDestroy.OpID).Scan(&destroyLedgerVMID)
+		if err != nil {
+			t.Fatalf("query destroy settlement: %v", err)
+		}
+		if destroyLedgerVMID != 4111 {
+			t.Errorf("destroy settlement vmid = %d, want 4111 (source VMID)", destroyLedgerVMID)
+		}
+	})
+
+	// (5) opening a clone when target_vmid is not set is refused
+	t.Run("open_clone_when_target_vmid_not_set_is_refused", func(t *testing.T) {
+		s5 := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_p1a_5.sqlite"))
+		defer s5.Close()
+		_, unsetTarget := createTestReplacement(t, s5, "b-p1a-5", 4111, 0, "g1", "g2")
+		if unsetTarget.TargetVMID != 0 {
+			t.Fatalf("expected TargetVMID == 0 on unset replacement, got %d", unsetTarget.TargetVMID)
+		}
+		// Passing TargetVMID: 4112 must be refused
+		_, err := s5.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:     unsetTarget,
+			NewPhase:   "clone_requested",
+			Kind:       "clone",
+			TargetVMID: 4112,
+			Now:        now,
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid when opening clone with unset target_vmid (TargetVMID: 4112), got %v", err)
+		}
+
+		// Passing TargetVMID: 0 must also be refused
+		_, err = s5.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:     unsetTarget,
+			NewPhase:   "clone_requested",
+			Kind:       "clone",
+			TargetVMID: 0,
+			Now:        now,
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid when opening clone with unset target_vmid (TargetVMID: 0), got %v", err)
+		}
+
+		afterUnset, err := s5.ReadReplacementTuple(ctx, "b-p1a-5", "g2")
+		if err != nil {
+			t.Fatalf("ReadReplacementTuple: %v", err)
+		}
+		if afterUnset != unsetTarget {
+			t.Fatalf("row modified after refused clone open on unset target: got %+v, want %+v", afterUnset, unsetTarget)
+		}
+	})
+}
+
+// TestReplacementIssuance_P1b_CompleteRefusal tests the P1-b regression scenarios:
+// for each of clone, config, move, attach settled with Complete: true the call is refused and the row
+// (state INTENT, phase, revision, issuance fields) and the ledger are unchanged;
+// destroy with Complete: true and outcome succeeded completes the row;
+// destroy with outcome failed or rejected plus Complete: true is refused.
+func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	kinds := []struct {
+		kind     string
+		phase    string
+		newPhase string
+	}{
+		{kind: "clone", phase: "clone_requested", newPhase: "clone_requested"},
+		{kind: "config", phase: "clone_requested", newPhase: "clone_requested"},
+		{kind: "move", phase: "move_requested", newPhase: "move_requested"},
+		{kind: "attach", phase: "move_requested", newPhase: "move_requested"},
+	}
+	for _, tc := range kinds {
+		t.Run(tc.kind+"_refuses_complete", func(t *testing.T) {
+			s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_p1b_"+tc.kind+".sqlite"))
+			defer s.Close()
+			bindingID := "b-p1b-" + tc.kind
+			_, initTuple := createTestReplacement(t, s, bindingID, 4121, 4122, "g1", "g2")
+			openTuple, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+				Expect:     initTuple,
+				NewPhase:   tc.phase,
+				Kind:       tc.kind,
+				TargetVMID: 4122,
+				Now:        now,
+			})
+			if err != nil {
+				t.Fatalf("open %s: %v", tc.kind, err)
+			}
+
+			// Settling with Complete: true must be refused with ErrIssuanceInvalid
+			_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+				Expect:   openTuple,
+				OpID:     openTuple.OpID,
+				Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+				NewPhase: tc.newPhase,
+				Complete: true,
+				Now:      now,
+			})
+			if !errors.Is(err, ErrIssuanceInvalid) {
+				t.Fatalf("expected ErrIssuanceInvalid when settling %s with Complete: true, got %v", tc.kind, err)
+			}
+
+			// Verify row (state INTENT, phase, revision, issuance fields) and ledger are unchanged
+			afterRow, err := s.ReadReplacementTuple(ctx, bindingID, "g2")
+			if err != nil {
+				t.Fatalf("ReadReplacementTuple: %v", err)
+			}
+			if afterRow != openTuple {
+				t.Fatalf("row changed after refused complete on %s: got %+v, want %+v", tc.kind, afterRow, openTuple)
+			}
+			var count int
+			err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM session_op_settlements WHERE op_id = ?", openTuple.OpID).Scan(&count)
+			if err != nil || count != 0 {
+				t.Fatalf("session_op_settlements count for %s = %d, want 0", tc.kind, count)
+			}
+		})
+	}
+
+	t.Run("destroy_complete_succeeded_completes_row", func(t *testing.T) {
+		s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_p1b_dest_succ.sqlite"))
+		defer s.Close()
+		_, initTuple := createTestReplacement(t, s, "b-p1b-dest-succ", 4121, 4122, "g1", "g2")
+		openTuple, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:   initTuple,
+			NewPhase: "destroy_requested",
+			Kind:     "destroy",
+			Now:      now,
+		})
+		if err != nil {
+			t.Fatalf("open destroy: %v", err)
+		}
+
+		settled, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   openTuple,
+			OpID:     openTuple.OpID,
+			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			NewPhase: "destroy_requested",
+			Complete: true,
+			Now:      now,
+		})
+		if err != nil {
+			t.Fatalf("settle destroy with succeeded + complete failed: %v", err)
+		}
+		if settled.State != "COMPLETE" {
+			t.Errorf("settled state = %q, want COMPLETE", settled.State)
+		}
+		after, err := s.ReadReplacementTuple(ctx, "b-p1b-dest-succ", "g2")
+		if err != nil {
+			t.Fatalf("ReadReplacementTuple: %v", err)
+		}
+		if after.State != "COMPLETE" {
+			t.Errorf("persisted state = %q, want COMPLETE", after.State)
+		}
+	})
+
+	t.Run("destroy_complete_failed_or_rejected_refused", func(t *testing.T) {
+		s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_p1b_dest_fail_rej.sqlite"))
+		defer s.Close()
+		// S1 failed with Complete: true is refused
+		_, initFail := createTestReplacement(t, s, "b-p1b-dest-fail", 4121, 4122, "g1", "g2")
+		openFail, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:   initFail,
+			NewPhase: "destroy_requested",
+			Kind:     "destroy",
+			Now:      now,
+		})
+		if err != nil {
+			t.Fatalf("open destroy for fail: %v", err)
+		}
+		upid := "UPID:node:99:destroy:4121:root@pam:"
+		recFail, err := s.RecordReplacementTaskUPID(ctx, "b-p1b-dest-fail", "g2", openFail.OpID, upid, now)
+		if err != nil {
+			t.Fatalf("record upid: %v", err)
+		}
+
+		_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   recFail,
+			OpID:     openFail.OpID,
+			Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "failed"},
+			NewPhase: "destroy_requested",
+			Complete: true,
+			Now:      now,
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid when settling destroy failed with Complete: true, got %v", err)
+		}
+		afterFail, err := s.ReadReplacementTuple(ctx, "b-p1b-dest-fail", "g2")
+		if err != nil {
+			t.Fatalf("ReadReplacementTuple: %v", err)
+		}
+		if afterFail != recFail {
+			t.Fatalf("row changed after refused complete on destroy failed: got %+v, want %+v", afterFail, recFail)
+		}
+
+		// S0 rejected with Complete: true is refused
+		_, initRej := createTestReplacement(t, s, "b-p1b-dest-rej", 4123, 4124, "g1", "g2")
+		openRej, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:   initRej,
+			NewPhase: "destroy_requested",
+			Kind:     "destroy",
+			Now:      now,
+		})
+		if err != nil {
+			t.Fatalf("open destroy for rej: %v", err)
+		}
+		_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   openRej,
+			OpID:     openRej.OpID,
+			Evidence: Evidence{Kind: "S0", Outcome: "rejected"},
+			NewPhase: "destroy_requested",
+			Complete: true,
+			Now:      now,
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid when settling destroy rejected with Complete: true, got %v", err)
+		}
+		afterRej, err := s.ReadReplacementTuple(ctx, "b-p1b-dest-rej", "g2")
+		if err != nil {
+			t.Fatalf("ReadReplacementTuple: %v", err)
+		}
+		if afterRej != openRej {
+			t.Fatalf("row changed after refused complete on destroy rejected: got %+v, want %+v", afterRej, openRej)
+		}
+	})
+
+	t.Run("reread_tuple_non_final_with_complete_refuses_invalid", func(t *testing.T) {
+		s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_p1b_reread.sqlite"))
+		defer s.Close()
+		_, initTuple := createTestReplacement(t, s, "b-p1b-reread", 4125, 4126, "g1", "g2")
+		openTuple, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:     initTuple,
+			NewPhase:   "clone_requested",
+			Kind:       "clone",
+			TargetVMID: 4126,
+			Now:        now,
+		})
+		if err != nil {
+			t.Fatalf("open clone: %v", err)
+		}
+		// Expect crafted to bypass upfront check by pretending to be destroy_requested/destroy
+		spoofedExpect := openTuple
+		spoofedExpect.Phase = ReplacementDestroyRequested
+		spoofedExpect.OpKind = "destroy"
+		_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   spoofedExpect,
+			OpID:     openTuple.OpID,
+			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			NewPhase: "destroy_requested",
+			Complete: true,
+			Now:      now,
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid against reread tuple with Complete: true on non-destroy, got %v", err)
+		}
+	})
 }

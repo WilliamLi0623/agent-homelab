@@ -100,13 +100,20 @@ type OpenReplacementIssuanceInput struct {
 	Expect     ReplacementTuple // compared inside the transaction (key, state INTENT, phase, revision, foreign_write false, no open issuance)
 	NewPhase   string           // a request phase: clone_requested | move_requested | destroy_requested (never moves backwards)
 	Kind       string           // clone | config | move | attach | destroy
-	TargetVMID int              // phase_target_vmid
+	TargetVMID int              // optional assertion: if non-zero and different from the derived request VMID, ErrIssuanceInvalid is returned
 	Now        time.Time
 }
 
 // OpenReplacementIssuance writes the phase and issuance record in ONE UPDATE inside a
 // BEGIN IMMEDIATE transaction that re-reads the tuple and compares it with Expect (any difference: ErrIssuanceConflict, no
 // write). It returns the new tuple (revision = old + 1, phase_op_issued_revision = new revision); the tuple carries the op id.
+// Neither OpenReplacementIssuance nor HandoffReplacementIssuance ever writes target_vmid (it is left as read).
+// The request VMID (phase_target_vmid) is derived strictly from the operation kind:
+// for "destroy", phase_target_vmid is set to the source guest VMID (Expect.VMID);
+// for "clone", "config", "move", "attach", phase_target_vmid is derived from the replacement's target_vmid (Expect.TargetVMID),
+// which must already be non-zero (otherwise ErrIssuanceInvalid).
+// The TargetVMID input field acts solely as an optional caller assertion: if non-zero and different from the derived value,
+// ErrIssuanceInvalid is returned.
 func (s *Store) OpenReplacementIssuance(ctx context.Context, in OpenReplacementIssuanceInput) (ReplacementTuple, error) {
 	if strings.TrimSpace(in.Expect.RuntimeBindingID) == "" || strings.TrimSpace(in.Expect.TargetGeneration) == "" {
 		return ReplacementTuple{}, fmt.Errorf("%w: runtime binding ID and target generation are required", ErrIssuanceInvalid)
@@ -120,12 +127,23 @@ func (s *Store) OpenReplacementIssuance(ctx context.Context, in OpenReplacementI
 	if replacementPhaseRank(in.NewPhase) < replacementPhaseRank(in.Expect.Phase) {
 		return ReplacementTuple{}, fmt.Errorf("%w: new phase %q cannot move backwards from %q", ErrIssuanceInvalid, in.NewPhase, in.Expect.Phase)
 	}
-	if in.TargetVMID <= 0 {
-		if in.Expect.TargetVMID > 0 {
-			in.TargetVMID = in.Expect.TargetVMID
-		} else {
-			return ReplacementTuple{}, fmt.Errorf("%w: target VMID is required", ErrIssuanceInvalid)
+	var phaseTargetVMID int
+	switch in.Kind {
+	case "destroy":
+		if in.Expect.VMID <= 0 {
+			return ReplacementTuple{}, fmt.Errorf("%w: source VMID is required on destroy expect", ErrIssuanceInvalid)
 		}
+		phaseTargetVMID = in.Expect.VMID
+	case "clone", "config", "move", "attach":
+		if in.Expect.TargetVMID <= 0 {
+			return ReplacementTuple{}, fmt.Errorf("%w: replacement target VMID is required for %s", ErrIssuanceInvalid, in.Kind)
+		}
+		phaseTargetVMID = in.Expect.TargetVMID
+	default:
+		return ReplacementTuple{}, fmt.Errorf("%w: invalid kind %q", ErrIssuanceInvalid, in.Kind)
+	}
+	if in.TargetVMID != 0 && in.TargetVMID != phaseTargetVMID {
+		return ReplacementTuple{}, fmt.Errorf("%w: target VMID assertion %d does not match derived %s VMID %d", ErrIssuanceInvalid, in.TargetVMID, in.Kind, phaseTargetVMID)
 	}
 	if in.Now.IsZero() {
 		in.Now = time.Now().UTC()
@@ -179,7 +197,6 @@ func (s *Store) OpenReplacementIssuance(ctx context.Context, in OpenReplacementI
 
 	result, err := conn.ExecContext(ctx, `UPDATE session_runtime_replacements SET
 		phase = ?,
-		target_vmid = ?,
 		phase_op_id = ?,
 		phase_op_kind = ?,
 		phase_target_vmid = ?,
@@ -189,10 +206,9 @@ func (s *Store) OpenReplacementIssuance(ctx context.Context, in OpenReplacementI
 		revision = ?
 		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id IS NULL AND foreign_write = 0 AND state = 'INTENT'`,
 		in.NewPhase,
-		in.TargetVMID,
 		opID,
 		in.Kind,
-		in.TargetVMID,
+		phaseTargetVMID,
 		formatSessionTime(in.Now),
 		newRevision,
 		newRevision,
@@ -224,13 +240,13 @@ func (s *Store) OpenReplacementIssuance(ctx context.Context, in OpenReplacementI
 		State:            current.State,
 		Phase:            in.NewPhase,
 		VMID:             current.VMID,
-		TargetVMID:       in.TargetVMID,
+		TargetVMID:       current.TargetVMID,
 		Revision:         newRevision,
 		ForeignWrite:     false,
 		OpID:             opID,
 		OpKind:           in.Kind,
 		TaskUPID:         "",
-		OpTargetVMID:     in.TargetVMID,
+		OpTargetVMID:     phaseTargetVMID,
 		OpIssuedRevision: newRevision,
 	}, nil
 }
@@ -313,6 +329,8 @@ type SettleReplacementInput struct {
 // REPLACE; settled_revision equals the replacement revision BEFORE the settling UPDATE (OLD.revision; the schema trigger
 // srr_issuance_settled requires it)), UPDATEs the replacement clearing every phase issuance field and the UPID together with
 // the resolved phase (and state COMPLETE if asked), commit. The UPID is consumed at most once (the ledger's UNIQUE).
+// When in.Complete is true, the open issuance must be kind "destroy" in phase "destroy_requested" and the evidence outcome must
+// be "succeeded", otherwise ErrIssuanceInvalid is returned both upfront and against the re-read tuple without writing to the database.
 func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacementInput) (ReplacementTuple, error) {
 	if strings.TrimSpace(in.Expect.RuntimeBindingID) == "" || strings.TrimSpace(in.Expect.TargetGeneration) == "" || strings.TrimSpace(in.OpID) == "" {
 		return ReplacementTuple{}, fmt.Errorf("%w: runtime binding ID, target generation, and op ID are required", ErrIssuanceInvalid)
@@ -333,6 +351,11 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 		}
 		if in.Evidence.Outcome != "succeeded" && in.Evidence.Outcome != "failed" {
 			return ReplacementTuple{}, fmt.Errorf("%w: invalid S1 outcome %q", ErrIssuanceInvalid, in.Evidence.Outcome)
+		}
+	}
+	if in.Complete {
+		if in.Expect.Phase != ReplacementDestroyRequested || in.Expect.OpKind != "destroy" || in.Evidence.Outcome != "succeeded" {
+			return ReplacementTuple{}, fmt.Errorf("%w: replacement can only complete on succeeded final destroy issuance in %s phase (got %s/%s/%s)", ErrIssuanceInvalid, ReplacementDestroyRequested, in.Expect.Phase, in.Expect.OpKind, in.Evidence.Outcome)
 		}
 	}
 	if in.NewPhase == "" {
@@ -365,6 +388,12 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 
 	if current.OpID != in.OpID {
 		return ReplacementTuple{}, ErrIssuanceConflict
+	}
+
+	if in.Complete {
+		if current.Phase != ReplacementDestroyRequested || current.OpKind != "destroy" || in.Evidence.Outcome != "succeeded" {
+			return ReplacementTuple{}, fmt.Errorf("%w: replacement can only complete on succeeded final destroy issuance in %s phase (got %s/%s/%s)", ErrIssuanceInvalid, ReplacementDestroyRequested, current.Phase, current.OpKind, in.Evidence.Outcome)
+		}
 	}
 
 	if current.RuntimeBindingID != in.Expect.RuntimeBindingID ||
@@ -521,14 +550,26 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 	if replacementPhaseRank(in.Next.NewPhase) < replacementPhaseRank(in.Settle.NewPhase) {
 		return ReplacementTuple{}, fmt.Errorf("%w: next phase %q cannot move backwards from settle phase %q", ErrIssuanceInvalid, in.Next.NewPhase, in.Settle.NewPhase)
 	}
-	if in.Next.TargetVMID <= 0 {
-		in.Next.TargetVMID = in.Settle.Expect.TargetVMID
+	if in.Settle.Complete {
+		return ReplacementTuple{}, fmt.Errorf("%w: handoff settlement cannot complete replacement", ErrIssuanceInvalid)
 	}
-	if in.Next.TargetVMID <= 0 {
-		in.Next.TargetVMID = in.Settle.Expect.OpTargetVMID
+	var nextPhaseTargetVMID int
+	switch in.Next.Kind {
+	case "destroy":
+		if in.Settle.Expect.VMID <= 0 {
+			return ReplacementTuple{}, fmt.Errorf("%w: source VMID is required on destroy expect", ErrIssuanceInvalid)
+		}
+		nextPhaseTargetVMID = in.Settle.Expect.VMID
+	case "clone", "config", "move", "attach":
+		if in.Settle.Expect.TargetVMID <= 0 {
+			return ReplacementTuple{}, fmt.Errorf("%w: replacement target VMID is required for next %s", ErrIssuanceInvalid, in.Next.Kind)
+		}
+		nextPhaseTargetVMID = in.Settle.Expect.TargetVMID
+	default:
+		return ReplacementTuple{}, fmt.Errorf("%w: invalid next kind %q", ErrIssuanceInvalid, in.Next.Kind)
 	}
-	if in.Next.TargetVMID <= 0 {
-		return ReplacementTuple{}, fmt.Errorf("%w: next target VMID is required", ErrIssuanceInvalid)
+	if in.Next.TargetVMID != 0 && in.Next.TargetVMID != nextPhaseTargetVMID {
+		return ReplacementTuple{}, fmt.Errorf("%w: next target VMID assertion %d does not match derived %s VMID %d", ErrIssuanceInvalid, in.Next.TargetVMID, in.Next.Kind, nextPhaseTargetVMID)
 	}
 	if in.Settle.Evidence.Kind != "S0" && in.Settle.Evidence.Kind != "S1" {
 		return ReplacementTuple{}, fmt.Errorf("%w: invalid evidence kind %q", ErrIssuanceInvalid, in.Settle.Evidence.Kind)
@@ -663,13 +704,12 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 		return ReplacementTuple{}, ErrIssuanceConflict
 	}
 
-	// UPDATE 2: Open next issuance
+	// UPDATE 2: Open next issuance (never write target_vmid; phase_target_vmid is nextPhaseTargetVMID)
 	nextOpID := newOperationID()
 	finalRevision := midRevision + 1
 
 	res2, err := conn.ExecContext(ctx, `UPDATE session_runtime_replacements SET
 		phase = ?,
-		target_vmid = ?,
 		phase_op_id = ?,
 		phase_op_kind = ?,
 		phase_target_vmid = ?,
@@ -679,10 +719,9 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 		revision = ?
 		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id IS NULL AND foreign_write = 0 AND state = 'INTENT'`,
 		in.Next.NewPhase,
-		in.Next.TargetVMID,
 		nextOpID,
 		in.Next.Kind,
-		in.Next.TargetVMID,
+		nextPhaseTargetVMID,
 		formatSessionTime(in.Next.Now),
 		finalRevision,
 		finalRevision,
@@ -714,13 +753,13 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 		State:            current.State,
 		Phase:            in.Next.NewPhase,
 		VMID:             current.VMID,
-		TargetVMID:       in.Next.TargetVMID,
+		TargetVMID:       current.TargetVMID,
 		Revision:         finalRevision,
 		ForeignWrite:     false,
 		OpID:             nextOpID,
 		OpKind:           in.Next.Kind,
 		TaskUPID:         "",
-		OpTargetVMID:     in.Next.TargetVMID,
+		OpTargetVMID:     nextPhaseTargetVMID,
 		OpIssuedRevision: finalRevision,
 	}, nil
 }
