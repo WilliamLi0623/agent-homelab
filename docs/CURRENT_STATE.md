@@ -13,7 +13,8 @@ gates remain in force. Older status paragraphs below are historical snapshots.
   WP-01B branch `agent/wp01b-store-20261005` was clean and published at
   `c7f2c20df8d0368695964053160ed9ee9cc8c89c` at continuation preflight.
   T4a is `8c5d627`; the latest published fix is signed
-  `e7acbcd792d3a04f1d71164d5a76e48f52c2f11e`.
+  `e7acbcd792d3a04f1d71164d5a76e48f52c2f11e`, followed by test-only
+  `bcb75385e1e3cf6de8883a8efad05f258cdaf6ad` (current published head).
 - [WP-01B PR #9](https://github.com/WilliamLi0623/codex-homelab/pull/9)
   is open. [CI run 37457965844](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37457965844)
   passed Linux build/vet/full tests, race for store/sessionruntime, UI,
@@ -22,7 +23,10 @@ gates remain in force. Older status paragraphs below are historical snapshots.
   (head `c7f2c20` into base `d6f398b`); this is integration evidence, not a
   claim that the unmerged branch alone was checked on Linux. The new run
   [37463732209](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37463732209)
-  for `e7acbcd` is in progress; its outcome and actual checkout remain pending.
+  for `e7acbcd` passed build/vet/full tests, UI and hygiene on verified merge
+  `5532cb6`; its race job was cancelled when the test-only push superseded it.
+  [Current CI 37464627955](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37464627955)
+  for `bcb7538` is running; race remains pending.
 - codex-b independently ran Windows Go 1.27.0 build, vet and full tests on
   a fresh exact-head checkout: all pass. The four top-level `TestReview4*`
   regressions pass on `c7f2c20` and fail when only the old issuance implementation
@@ -50,14 +54,20 @@ gates remain in force. Older status paragraphs below are historical snapshots.
   focused final regressions, public hygiene and identity checks. Eight defect
   regression groups fail against the old production files through Go overlay;
   legal lifecycle controls pass on both. Literal SQL is unchanged. Non-author
-  Pascal is reviewing an immutable exact-SHA checkout; no approval yet.
+  Pascal returned **APPROVE** for exact `e7acbcd` after independent store tests.
+  His nonblocking replacement-table config regression gap is covered by
+  `bcb7538`: succeeded/rejected S0 and failed S1 all fail on old code and pass
+  the fix. Pascal separately approved the test-only patch (static review).
 - Source history was re-signed before this handoff. Live board remote tip
   `cb3e7eafadc218bf5c05c9bec2d39c20df0ff1bf` and old local board tip
   `03ec749674e67b37f5b8982fe67d46275dbcde06` have identical trees.
   The original board branch is preserved. The board worktree now carries a
   detached continuation from the verified remote tip with `origin/main`
   merged normally (`24c0af6`), without resetting or rewriting the old branch.
-- Next: finish exact-SHA re-review and new CI; then T4b, T5, T6/T7, T8.
+- T4b slice 1 is **ACTIVE**: one native worker implements additive E1/E2/E3/E3s
+  with full-tuple CAS, exact pin/CWD and atomic projection/events. T5/T6/T7
+  preflight inventories are prepared, not implemented.
+- Next: verify/review T4b slices and finish CI; then T5, T6/T7, T8.
   Schema 17 remains unregistered until the
   single T5 cutover. No runtime deployment or PR merge is authorized here.
 

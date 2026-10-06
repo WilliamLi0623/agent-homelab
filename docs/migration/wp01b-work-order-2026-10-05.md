@@ -4,7 +4,7 @@ Owner: orchestrator. Writer: one worker per task, one task at a time, branch `ag
 (worktree `.claude/worktrees/wp01b-store-20261005`). Current continuation: codex-b orchestrates and independently runs
 build, vet, gofmt and tests, commits and feeds failures back. Gemini's writer stalled without edits;
 a single native fallback completed the bounded round-5 fix. Gemini reviewed the exact SHA;
-Muse was abandoned by its 900-second inactivity watchdog with no verdict. Non-author native review of the fix is pending.
+Muse was abandoned by its 900-second inactivity watchdog with no verdict. Non-author native review approved the exact fix and its test-only follow-up.
 Design authority: the accepted R5+A1+A2 design in
 [the P28 spec](../superpowers/specs/2026-09-30-p28-linux-multi-backend-codex-session-control-plane-design.md). Accepted by
 the owner under D29 on 2026-10-05 at `b248125`. Evidence so far is design level on a reduced fixture; this work order is where it
@@ -14,10 +14,10 @@ meets the real schema.
 | --- | --- | --- | --- | --- |
 | T1 | Schema 17 migration from the verbatim SQL, hash pinned, applied explicitly in tests; real-schema tests of the A2 hold, login fence, legacy backfill and preflight rollback | `internal/store/schema17/*.sql` (orchestrator-extracted), `migration17*.go` | `go test ./...` green with 17 not registered; Antigravity APPROVE | DONE `7fc7f21`, `4e61378` |
 | T2 | (original) revision bumps plus registration in one step | - | - | DISCARDED, re-scoped (see finding below); patch kept in `_inputs/wp01b-t2/discarded-t2.patch` |
-| T3a | Binding issuance API, additive and schema-17 only: tuple read, open issuance with CAS, record UPID, settle S0 or S1 in one transaction, atomic handoff, settled-tail marker | `internal/store/session_issuance*.go` | the ten `TestIssuance_*` cases plus independent regression probes; whole repo stays green | REVIEW: round-5 fix `e7acbcd` verified and pushed; exact-SHA non-author review and new CI pending |
+| T3a | Binding issuance API, additive and schema-17 only: tuple read, open issuance with CAS, record UPID, settle S0 or S1 in one transaction, atomic handoff, settled-tail marker | `internal/store/session_issuance*.go` | the ten `TestIssuance_*` cases plus independent regression probes; whole repo stays green | REVIEW: round-5 fix `e7acbcd` and test-only `bcb7538` APPROVE; current CI race pending; final T8 acceptance remains |
 | T3b | The same for replacement rows (phase issuances, keyed by binding and target generation) | replacement issuance files | cases R5-3 item 7 and A1-C1 on the store API | IMPLEMENTED through final-settlement advance `b8b0b41`; prior review findings fixed, final T8 acceptance pending |
-| T4a | Decision tuple, pure Session projection and deterministic event IDs (additive, schema-17 only) | `internal/store/session_lifecycle_{tuple,projection,events}*.go` | applicable L1/L2-c/L6 cases; no epoch/binding/replacement writes | REVIEW: `e7acbcd` fixes event recurrence, quarantine projection and binding ownership; matrix expansions verified; exact-SHA non-author review pending |
-| T4b | Epoch transitions E1-E6 and E3s/E5r, revision CAS, projection/events in the same transaction | new `internal/store/session_lifecycle_epochs*.go` | L1-L6 epoch cases; second pass writes nothing; guards match accepted spec | BLOCKED on round-5 fix verification/re-review; next implementation task |
+| T4a | Decision tuple, pure Session projection and deterministic event IDs (additive, schema-17 only) | `internal/store/session_lifecycle_{tuple,projection,events}*.go` | applicable L1/L2-c/L6 cases; no epoch/binding/replacement writes | REVIEW: `e7acbcd` fixes event recurrence, quarantine projection and binding ownership; matrix expansions verified and exact-SHA APPROVE; final T8 acceptance remains |
+| T4b | Epoch transitions E1-E6 and E3s/E5r, revision CAS, projection/events in the same transaction | new `internal/store/session_lifecycle_epochs*.go`, necessary tuple/projection helpers | L1-L6 epoch cases; second pass writes nothing; guards match accepted spec | ACTIVE: slice1 E1/E2/E3/E3s on base `bcb7538`; later observation/fence/E6 slices pending |
 | T5 | CUTOVER in one change: existing store writers bump `revision`, the Manager sends each mutating PVE request once with its issuance written first and settles through S0 or S1, no time-based or status-only recovery, Stop and replacement paths require S; register migration 17; fix fixtures that violate schema-17 invariants | `internal/store`, `internal/sessionruntime` | every package green with 17 registered; negative controls for late delivery; replacement-row and create paths covered | after T4 |
 | T6 | Login fence write path, instance lock, admission registry shared by Manager, thread service and account service | `internal/sessionruntime`, `internal/sessionthread`, `internal/sessionaccount` | A2 C8 rows R5-A2-d..f; WP00B fixture shows `opens` stays 1 after a failed cleanup | after T5 |
 | T7 | Allocator skips held VMIDs; WP-01E inventory query of held VMIDs; Linux run on hosted CI | `internal/store`, `internal/sessionruntime` | A2 C6 list | after T5 |
@@ -46,6 +46,10 @@ Round-5 correction `e7acbcd792d3a04f1d71164d5a76e48f52c2f11e` is signed and
 normally pushed to PR #9. Independent Windows build/vet/full tests and focused
 final regressions pass; eight defect-specific regression groups fail on old
 production files through Go overlay, while legal lifecycle controls pass on both.
-Schema SQL remains unchanged and 17 unregistered. Non-author review is pending;
+Schema SQL remains unchanged and 17 unregistered. Non-author review APPROVE;
 [CI 37463732209](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37463732209)
-is running. The earlier `c7f2c20` CI is historical evidence, not this fix's result.
+passed build/vet/full tests, UI and hygiene on merge `5532cb6`, but race was
+cancelled by the test-only follow-up `bcb7538`. That patch adds both-table config
+replay coverage, passes RED/GREEN controls and static non-author review.
+[Current CI 37464627955](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37464627955)
+is running. T4b slice1 is active; the earlier `c7f2c20` CI remains historical evidence.
