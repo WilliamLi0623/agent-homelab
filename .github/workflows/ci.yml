@@ -55,7 +55,8 @@ jobs:
           cache: true
       - name: Install OpenSSH test dependency
         run: sudo apt-get update && sudo apt-get install --yes openssh-client
-      - run: go test -race ./internal/store/ ./internal/sessionruntime/ -count=1
+      # Keep Go's test deadline below the job limit; schema-17 race tests exceed its default 10m.
+      - run: go test -race ./internal/store/ ./internal/sessionruntime/ -count=1 -timeout=25m
 
   ui:
     name: UI test and build
