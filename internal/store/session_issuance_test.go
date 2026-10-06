@@ -1351,3 +1351,406 @@ func TestIssuance_ManyConcurrentWritersNoBusyErrors(t *testing.T) {
 		}
 	})
 }
+
+// TestReview4BindingCloneReplay verifies:
+//  1. clone replay: open clone -> settle succeeded (S1) -> open clone again for the same binding+generation must fail;
+//     then open config must succeed (the permitted continuation).
+//  3. failed (not rejected) clone remains retryable: settle clone S1/failed -> open clone again must succeed.
+func TestReview4BindingCloneReplay(t *testing.T) {
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_clone_replay.sqlite"))
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	t.Run("succeeded_clone_blocks_replay_allows_config", func(t *testing.T) {
+		initialTuple := createTestBinding(t, s, "b-clone-replay", 4301, "gen-1")
+		openTuple, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID:           "b-clone-replay",
+			Expect:              initialTuple,
+			NewState:            "CREATING",
+			NewPendingOperation: "create",
+			Kind:                "clone",
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("OpenBindingIssuance clone: %v", err)
+		}
+
+		upid := "UPID:pve-node:00010001:00020002:00030003:clone:4301:root@pam:"
+		recTuple, err := s.RecordBindingTaskUPID(ctx, "b-clone-replay", openTuple.OpID, upid, now)
+		if err != nil {
+			t.Fatalf("RecordBindingTaskUPID: %v", err)
+		}
+
+		settledTuple, err := s.SettleBindingIssuance(ctx, SettleInput{
+			BindingID:           "b-clone-replay",
+			OpID:                openTuple.OpID,
+			Expect:              recTuple,
+			Evidence:            Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"},
+			NewState:            "UNKNOWN",
+			NewPendingOperation: "create",
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("SettleBindingIssuance clone succeeded: %v", err)
+		}
+
+		// Replay clone for same binding and generation must fail
+		_, err = s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID:           "b-clone-replay",
+			Expect:              settledTuple,
+			NewState:            "CREATING",
+			NewPendingOperation: "create",
+			Kind:                "clone",
+			Now:                 now,
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("replaying succeeded clone: expected ErrIssuanceInvalid, got %v", err)
+		}
+
+		// Verify database row is unchanged
+		dbTuple, err := s.ReadBindingTuple(ctx, "b-clone-replay")
+		if err != nil {
+			t.Fatalf("ReadBindingTuple: %v", err)
+		}
+		if dbTuple != settledTuple {
+			t.Fatalf("binding changed after forbidden clone replay: got %+v, want %+v", dbTuple, settledTuple)
+		}
+
+		// Permitted continuation: opening config must succeed
+		openCfgTuple, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID:           "b-clone-replay",
+			Expect:              settledTuple,
+			NewState:            "CREATING",
+			NewPendingOperation: "create",
+			Kind:                "config",
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("opening config continuation failed: %v", err)
+		}
+		if openCfgTuple.OpKind != "config" {
+			t.Errorf("OpKind = %q, want config", openCfgTuple.OpKind)
+		}
+		if openCfgTuple.Revision != settledTuple.Revision+1 {
+			t.Errorf("Revision = %d, want %d", openCfgTuple.Revision, settledTuple.Revision+1)
+		}
+	})
+
+	t.Run("failed_clone_remains_retryable", func(t *testing.T) {
+		initialTuple := createTestBinding(t, s, "b-clone-fail-retry", 4302, "gen-1")
+		openTuple, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID:           "b-clone-fail-retry",
+			Expect:              initialTuple,
+			NewState:            "CREATING",
+			NewPendingOperation: "create",
+			Kind:                "clone",
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("OpenBindingIssuance clone: %v", err)
+		}
+
+		upid := "UPID:pve-node:00010002:00020003:00030004:clone:4302:root@pam:"
+		recTuple, err := s.RecordBindingTaskUPID(ctx, "b-clone-fail-retry", openTuple.OpID, upid, now)
+		if err != nil {
+			t.Fatalf("RecordBindingTaskUPID: %v", err)
+		}
+
+		settledTuple, err := s.SettleBindingIssuance(ctx, SettleInput{
+			BindingID:           "b-clone-fail-retry",
+			OpID:                openTuple.OpID,
+			Expect:              recTuple,
+			Evidence:            Evidence{Kind: "S1", UPID: upid, Outcome: "failed"},
+			NewState:            "CREATING",
+			NewPendingOperation: "create",
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("SettleBindingIssuance clone failed: %v", err)
+		}
+
+		// Retrying clone on failed outcome must succeed
+		retryTuple, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID:           "b-clone-fail-retry",
+			Expect:              settledTuple,
+			NewState:            "CREATING",
+			NewPendingOperation: "create",
+			Kind:                "clone",
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("retrying clone after failure failed: %v", err)
+		}
+		if retryTuple.OpKind != "clone" {
+			t.Errorf("OpKind = %q, want clone", retryTuple.OpKind)
+		}
+		if retryTuple.Revision != settledTuple.Revision+1 {
+			t.Errorf("Revision = %d, want %d", retryTuple.Revision, settledTuple.Revision+1)
+		}
+	})
+}
+
+// TestReview4BindingConfigRejected verifies:
+//  2. rejected config: settle config as S0/rejected while requesting NewState CREATING (or any non-FAILED state) must
+//     fail with no write and no ledger row; settling with NewState FAILED succeeds.
+func TestReview4BindingConfigRejected(t *testing.T) {
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_cfg_rejected.sqlite"))
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	initialTuple := createTestBinding(t, s, "b-cfg-rej", 4303, "gen-1")
+	openTuple, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+		BindingID:           "b-cfg-rej",
+		Expect:              initialTuple,
+		NewState:            "CREATING",
+		NewPendingOperation: "create",
+		Kind:                "config",
+		Now:                 now,
+	})
+	if err != nil {
+		t.Fatalf("OpenBindingIssuance config: %v", err)
+	}
+
+	// 1. Settling config as S0/rejected while requesting NewState CREATING must fail
+	_, err = s.SettleBindingIssuance(ctx, SettleInput{
+		BindingID:           "b-cfg-rej",
+		OpID:                openTuple.OpID,
+		Expect:              openTuple,
+		Evidence:            Evidence{Kind: "S0", Outcome: "rejected"},
+		NewState:            "CREATING",
+		NewPendingOperation: "create",
+		Now:                 now,
+	})
+	if !errors.Is(err, ErrIssuanceInvalid) {
+		t.Fatalf("settling rejected config with CREATING: expected ErrIssuanceInvalid, got %v", err)
+	}
+
+	// Verify no write to binding
+	dbTuple, err := s.ReadBindingTuple(ctx, "b-cfg-rej")
+	if err != nil {
+		t.Fatalf("ReadBindingTuple: %v", err)
+	}
+	if dbTuple != openTuple {
+		t.Fatalf("binding changed after invalid rejected settlement: got %+v, want %+v", dbTuple, openTuple)
+	}
+
+	// Verify no ledger row was written
+	var count int
+	err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM session_op_settlements WHERE op_id = ?", openTuple.OpID).Scan(&count)
+	if err != nil || count != 0 {
+		t.Fatalf("ledger row count = %d, want 0", count)
+	}
+
+	// 2. Settling config as S0/rejected with NewState FAILED succeeds
+	settledTuple, err := s.SettleBindingIssuance(ctx, SettleInput{
+		BindingID:           "b-cfg-rej",
+		OpID:                openTuple.OpID,
+		Expect:              openTuple,
+		Evidence:            Evidence{Kind: "S0", Outcome: "rejected"},
+		NewState:            "FAILED",
+		NewPendingOperation: "",
+		Now:                 now,
+	})
+	if err != nil {
+		t.Fatalf("settling rejected config with FAILED failed: %v", err)
+	}
+	if settledTuple.State != "FAILED" || settledTuple.PendingOperation != "" {
+		t.Errorf("settled tuple = state %q pending %q, want FAILED / empty", settledTuple.State, settledTuple.PendingOperation)
+	}
+
+	// Verify ledger row was written
+	err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM session_op_settlements WHERE op_id = ? AND outcome = 'rejected'", openTuple.OpID).Scan(&count)
+	if err != nil || count != 1 {
+		t.Fatalf("ledger row count = %d, want 1", count)
+	}
+}
+
+// TestReview4ConfigRetryAfterRejection verifies:
+// After settling config as rejected (S0), open config and open clone for the same binding+generation must fail.
+func TestReview4ConfigRetryAfterRejection(t *testing.T) {
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_cfg_retry_rej.sqlite"))
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	initialTuple := createTestBinding(t, s, "b-retry-rej", 4304, "gen-1")
+	openTuple, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+		BindingID:           "b-retry-rej",
+		Expect:              initialTuple,
+		NewState:            "CREATING",
+		NewPendingOperation: "create",
+		Kind:                "config",
+		Now:                 now,
+	})
+	if err != nil {
+		t.Fatalf("OpenBindingIssuance config: %v", err)
+	}
+
+	settledTuple, err := s.SettleBindingIssuance(ctx, SettleInput{
+		BindingID:           "b-retry-rej",
+		OpID:                openTuple.OpID,
+		Expect:              openTuple,
+		Evidence:            Evidence{Kind: "S0", Outcome: "rejected"},
+		NewState:            "FAILED",
+		NewPendingOperation: "",
+		Now:                 now,
+	})
+	if err != nil {
+		t.Fatalf("settle config rejected: %v", err)
+	}
+
+	// Opening config again must fail
+	_, err = s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+		BindingID:           "b-retry-rej",
+		Expect:              settledTuple,
+		NewState:            "CREATING",
+		NewPendingOperation: "create",
+		Kind:                "config",
+		Now:                 now,
+	})
+	if !errors.Is(err, ErrIssuanceInvalid) {
+		t.Fatalf("opening config after rejection: expected ErrIssuanceInvalid, got %v", err)
+	}
+
+	// Opening clone must also fail
+	_, err = s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+		BindingID:           "b-retry-rej",
+		Expect:              settledTuple,
+		NewState:            "CREATING",
+		NewPendingOperation: "create",
+		Kind:                "clone",
+		Now:                 now,
+	})
+	if !errors.Is(err, ErrIssuanceInvalid) {
+		t.Fatalf("opening clone after rejection: expected ErrIssuanceInvalid, got %v", err)
+	}
+
+	// Verify database row remains unchanged in FAILED state
+	dbTuple, err := s.ReadBindingTuple(ctx, "b-retry-rej")
+	if err != nil {
+		t.Fatalf("ReadBindingTuple: %v", err)
+	}
+	if dbTuple != settledTuple {
+		t.Fatalf("binding changed after rejected retry attempts: got %+v, want %+v", dbTuple, settledTuple)
+	}
+}
+
+// TestReview4HandoffConfigRejected verifies:
+// 4. Handoff path: handoff whose settle is config/S0-rejected must resolve to FAILED and must not open the next issuance.
+func TestReview4HandoffConfigRejected(t *testing.T) {
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_handoff_cfg_rej.sqlite"))
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	t.Run("handoff_config_rejected_resolves_to_failed_without_next_issuance", func(t *testing.T) {
+		initialTuple := createTestBinding(t, s, "b-handoff-rej-ok", 4305, "gen-1")
+		openTuple, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID:           "b-handoff-rej-ok",
+			Expect:              initialTuple,
+			NewState:            "CREATING",
+			NewPendingOperation: "create",
+			Kind:                "config",
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("OpenBindingIssuance config: %v", err)
+		}
+
+		handoffTuple, err := s.HandoffBindingIssuance(ctx, HandoffInput{
+			Settle: SettleInput{
+				BindingID:           "b-handoff-rej-ok",
+				OpID:                openTuple.OpID,
+				Expect:              openTuple,
+				Evidence:            Evidence{Kind: "S0", Outcome: "rejected"},
+				NewState:            "FAILED",
+				NewPendingOperation: "",
+				Now:                 now,
+			},
+			Next: OpenIssuanceInput{
+				BindingID:           "b-handoff-rej-ok",
+				NewState:            "STARTING",
+				NewPendingOperation: "start",
+				Kind:                "start",
+				Now:                 now,
+			},
+		})
+		if err != nil {
+			t.Fatalf("HandoffBindingIssuance config rejected failed: %v", err)
+		}
+
+		if handoffTuple.State != "FAILED" || handoffTuple.PendingOperation != "" {
+			t.Errorf("handoffTuple state = %q pending = %q, want FAILED / empty", handoffTuple.State, handoffTuple.PendingOperation)
+		}
+		if handoffTuple.OpID != "" {
+			t.Errorf("handoffTuple OpID = %q, want empty (next issuance must not be opened)", handoffTuple.OpID)
+		}
+
+		dbTuple, err := s.ReadBindingTuple(ctx, "b-handoff-rej-ok")
+		if err != nil {
+			t.Fatalf("ReadBindingTuple: %v", err)
+		}
+		if dbTuple != handoffTuple {
+			t.Fatalf("persisted tuple = %+v, want %+v", dbTuple, handoffTuple)
+		}
+
+		var count int
+		err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM session_op_settlements WHERE op_id = ? AND outcome = 'rejected'", openTuple.OpID).Scan(&count)
+		if err != nil || count != 1 {
+			t.Fatalf("ledger row count = %d, want 1", count)
+		}
+	})
+
+	t.Run("handoff_config_rejected_with_non_failed_state_refused_before_write", func(t *testing.T) {
+		initialTuple := createTestBinding(t, s, "b-handoff-rej-bad", 4306, "gen-1")
+		openTuple, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID:           "b-handoff-rej-bad",
+			Expect:              initialTuple,
+			NewState:            "CREATING",
+			NewPendingOperation: "create",
+			Kind:                "config",
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("OpenBindingIssuance config: %v", err)
+		}
+
+		_, err = s.HandoffBindingIssuance(ctx, HandoffInput{
+			Settle: SettleInput{
+				BindingID:           "b-handoff-rej-bad",
+				OpID:                openTuple.OpID,
+				Expect:              openTuple,
+				Evidence:            Evidence{Kind: "S0", Outcome: "rejected"},
+				NewState:            "CREATING",
+				NewPendingOperation: "create",
+				Now:                 now,
+			},
+			Next: OpenIssuanceInput{
+				BindingID:           "b-handoff-rej-bad",
+				NewState:            "STARTING",
+				NewPendingOperation: "start",
+				Kind:                "start",
+				Now:                 now,
+			},
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid for non-FAILED state in handoff rejected config, got %v", err)
+		}
+
+		dbTuple, err := s.ReadBindingTuple(ctx, "b-handoff-rej-bad")
+		if err != nil {
+			t.Fatalf("ReadBindingTuple: %v", err)
+		}
+		if dbTuple != openTuple {
+			t.Fatalf("binding changed after invalid handoff: got %+v, want %+v", dbTuple, openTuple)
+		}
+
+		var count int
+		err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM session_op_settlements WHERE op_id = ?", openTuple.OpID).Scan(&count)
+		if err != nil || count != 0 {
+			t.Fatalf("ledger row count = %d, want 0", count)
+		}
+	})
+}

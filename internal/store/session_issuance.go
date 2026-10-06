@@ -153,9 +153,77 @@ type OpenIssuanceInput struct {
 	Now                           time.Time
 }
 
+// checkBindingIssuanceChain enforces chain admission for binding issuances:
+// - A succeeded clone cannot be replayed for the same binding and generation.
+// - A failed clone (outcome "failed") may be retried.
+// - After a succeeded clone, only config may open.
+// - After a succeeded config, create is complete: neither clone nor config may open again for that generation.
+// - After a rejected config (outcome "rejected"), the create chain is closed: neither clone nor config may open again.
+func checkBindingIssuanceChain(ctx context.Context, conn *sql.Conn, bindingID, generation, kind string) error {
+	rows, err := conn.QueryContext(ctx, `SELECT kind, outcome FROM session_op_settlements
+		WHERE table_name = 'session_runtime_bindings'
+		  AND row_id = ?
+		  AND row_generation = ?`, bindingID, generation)
+	if err != nil {
+		return fmt.Errorf("query binding settlements: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		cloneSucceeded  bool
+		configSucceeded bool
+		configRejected  bool
+	)
+	for rows.Next() {
+		var k, outcome string
+		if err := rows.Scan(&k, &outcome); err != nil {
+			return fmt.Errorf("scan binding settlement: %w", err)
+		}
+		if k == "clone" && outcome == "succeeded" {
+			cloneSucceeded = true
+		}
+		if k == "config" {
+			if outcome == "succeeded" {
+				configSucceeded = true
+			} else if outcome == "rejected" {
+				configRejected = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate binding settlements: %w", err)
+	}
+
+	// 1. If config already settled succeeded, create is complete: neither clone nor config may open again.
+	if configSucceeded && (kind == "clone" || kind == "config") {
+		return fmt.Errorf("%w: kind %q cannot open; create is complete for binding %s generation %s", ErrIssuanceInvalid, kind, bindingID, generation)
+	}
+
+	// 2. If config already settled rejected, the create chain is closed: neither clone nor config may open again.
+	if configRejected && (kind == "clone" || kind == "config") {
+		return fmt.Errorf("%w: kind %q cannot open; create chain closed by rejected config for binding %s generation %s", ErrIssuanceInvalid, kind, bindingID, generation)
+	}
+
+	// 3. If clone already settled succeeded:
+	// - clone cannot open again (replay forbidden; failed clone is retryable since cloneSucceeded is false)
+	// - only config may open next in the create chain
+	if cloneSucceeded {
+		if kind == "clone" {
+			return fmt.Errorf("%w: kind %q cannot open; clone already succeeded for binding %s generation %s", ErrIssuanceInvalid, kind, bindingID, generation)
+		}
+		if !configSucceeded && !configRejected && kind != "config" {
+			return fmt.Errorf("%w: kind %q cannot open; after succeeded clone only config may open for binding %s generation %s", ErrIssuanceInvalid, kind, bindingID, generation)
+		}
+	}
+
+	return nil
+}
+
 // OpenBindingIssuance writes the first state write of an operation AND its issuance record in ONE UPDATE inside a
 // BEGIN IMMEDIATE transaction that re-reads the tuple and compares it with Expect (any difference: ErrIssuanceConflict, no
 // write). It returns the new tuple (revision = old + 1, pending_op_issued_revision = new revision); the tuple carries the op id.
+// It returns ErrIssuanceInvalid if the requested issuance violates chain admission (such as replaying a succeeded clone,
+// opening a kind other than config after a succeeded clone, or reopening clone/config after config settled succeeded or rejected).
 func (s *Store) OpenBindingIssuance(ctx context.Context, in OpenIssuanceInput) (BindingTuple, error) {
 	if strings.TrimSpace(in.BindingID) == "" {
 		return BindingTuple{}, fmt.Errorf("%w: binding ID is required", ErrIssuanceInvalid)
@@ -207,6 +275,10 @@ func (s *Store) OpenBindingIssuance(ctx context.Context, in OpenIssuanceInput) (
 		in.Expect.OpID != "" ||
 		in.Expect.ForeignWrite {
 		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	if err := checkBindingIssuanceChain(ctx, conn, current.ID, current.Generation, in.Kind); err != nil {
+		return BindingTuple{}, err
 	}
 
 	opID := newOperationID()
@@ -381,6 +453,11 @@ func (s *Store) SettleBindingIssuance(ctx context.Context, in SettleInput) (Bind
 			return BindingTuple{}, fmt.Errorf("%w: invalid S1 outcome %q", ErrIssuanceInvalid, in.Evidence.Outcome)
 		}
 	}
+	if in.Expect.OpKind == "config" && in.Evidence.Kind == "S0" && in.Evidence.Outcome == "rejected" {
+		if in.NewState != "FAILED" || in.NewPendingOperation != "" {
+			return BindingTuple{}, fmt.Errorf("%w: rejected config settlement requires NewState FAILED and empty NewPendingOperation", ErrIssuanceInvalid)
+		}
+	}
 	if in.Now.IsZero() {
 		in.Now = time.Now().UTC()
 	}
@@ -421,6 +498,12 @@ func (s *Store) SettleBindingIssuance(ctx context.Context, in SettleInput) (Bind
 		current.TailOpID != in.Expect.TailOpID ||
 		current.ForeignWrite != in.Expect.ForeignWrite {
 		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	if current.OpKind == "config" && in.Evidence.Kind == "S0" && in.Evidence.Outcome == "rejected" {
+		if in.NewState != "FAILED" || in.NewPendingOperation != "" {
+			return BindingTuple{}, fmt.Errorf("%w: rejected config settlement requires NewState FAILED and empty NewPendingOperation", ErrIssuanceInvalid)
+		}
 	}
 
 	if in.Evidence.Kind == "S1" && current.TaskUPID != in.Evidence.UPID {
@@ -548,14 +631,21 @@ func (s *Store) HandoffBindingIssuance(ctx context.Context, in HandoffInput) (Bi
 	} else if in.Next.BindingID != in.Settle.BindingID {
 		return BindingTuple{}, fmt.Errorf("%w: settle and next binding IDs must match", ErrIssuanceInvalid)
 	}
-	if !validOpKind(in.Next.Kind) {
-		return BindingTuple{}, fmt.Errorf("%w: invalid next kind %q", ErrIssuanceInvalid, in.Next.Kind)
-	}
-	if in.Next.NewState == "" {
-		return BindingTuple{}, fmt.Errorf("%w: next state is required", ErrIssuanceInvalid)
-	}
-	if in.Next.NewPendingOperation == "" {
-		return BindingTuple{}, fmt.Errorf("%w: next pending operation is required", ErrIssuanceInvalid)
+	isRejectedConfigHandoff := in.Settle.Expect.OpKind == "config" && in.Settle.Evidence.Kind == "S0" && in.Settle.Evidence.Outcome == "rejected"
+	if isRejectedConfigHandoff {
+		if in.Settle.NewState != "FAILED" || in.Settle.NewPendingOperation != "" {
+			return BindingTuple{}, fmt.Errorf("%w: rejected config settlement requires NewState FAILED and empty NewPendingOperation", ErrIssuanceInvalid)
+		}
+	} else {
+		if !validOpKind(in.Next.Kind) {
+			return BindingTuple{}, fmt.Errorf("%w: invalid next kind %q", ErrIssuanceInvalid, in.Next.Kind)
+		}
+		if in.Next.NewState == "" {
+			return BindingTuple{}, fmt.Errorf("%w: next state is required", ErrIssuanceInvalid)
+		}
+		if in.Next.NewPendingOperation == "" {
+			return BindingTuple{}, fmt.Errorf("%w: next pending operation is required", ErrIssuanceInvalid)
+		}
 	}
 	if in.Settle.Evidence.Kind != "S0" && in.Settle.Evidence.Kind != "S1" {
 		return BindingTuple{}, fmt.Errorf("%w: invalid evidence kind %q", ErrIssuanceInvalid, in.Settle.Evidence.Kind)
@@ -623,6 +713,12 @@ func (s *Store) HandoffBindingIssuance(ctx context.Context, in HandoffInput) (Bi
 
 	if in.Settle.Evidence.Kind == "S1" && current.TaskUPID != in.Settle.Evidence.UPID {
 		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	if current.OpKind == "config" && in.Settle.Evidence.Kind == "S0" && in.Settle.Evidence.Outcome == "rejected" {
+		if in.Settle.NewState != "FAILED" || in.Settle.NewPendingOperation != "" {
+			return BindingTuple{}, fmt.Errorf("%w: rejected config settlement requires NewState FAILED and empty NewPendingOperation", ErrIssuanceInvalid)
+		}
 	}
 
 	// INSERT ledger row
@@ -701,6 +797,33 @@ func (s *Store) HandoffBindingIssuance(ctx context.Context, in HandoffInput) (Bi
 	}
 	if rows1 != 1 {
 		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	if current.OpKind == "config" && in.Settle.Evidence.Kind == "S0" && in.Settle.Evidence.Outcome == "rejected" {
+		if err := finish(true); err != nil {
+			return BindingTuple{}, fmt.Errorf("commit handoff rejected config settlement: %w", err)
+		}
+		tailOpStr := ""
+		if in.Settle.KeepTail {
+			tailOpStr = in.Settle.OpID
+		}
+		return BindingTuple{
+			ID:               current.ID,
+			SessionID:        current.SessionID,
+			EpochID:          current.EpochID,
+			Generation:       current.Generation,
+			State:            "FAILED",
+			PendingOperation: "",
+			VMID:             current.VMID,
+			Revision:         midRevision,
+			ForeignWrite:     false,
+			OpID:             "",
+			OpKind:           "",
+			TaskUPID:         "",
+			OpVMID:           0,
+			OpIssuedRevision: 0,
+			TailOpID:         tailOpStr,
+		}, nil
 	}
 
 	// UPDATE 2: Open next issuance
