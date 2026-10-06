@@ -156,14 +156,13 @@ type OpenIssuanceInput struct {
 // checkBindingIssuanceChain enforces chain admission for binding issuances:
 // - A succeeded clone cannot be replayed for the same binding and generation.
 // - A failed clone (outcome "failed") may be retried.
-// - After a succeeded clone, only config may open.
-// - After a succeeded config, create is complete: neither clone nor config may open again for that generation.
-// - After a rejected config (outcome "rejected"), the create chain is closed: neither clone nor config may open again.
-func checkBindingIssuanceChain(ctx context.Context, conn *sql.Conn, bindingID, generation, kind string) error {
-	rows, err := conn.QueryContext(ctx, `SELECT kind, outcome FROM session_op_settlements
-		WHERE table_name = 'session_runtime_bindings'
-		  AND row_id = ?
-		  AND row_generation = ?`, bindingID, generation)
+// - Config requires a succeeded binding clone or an exactly linked COMPLETE replacement.
+// - After a succeeded clone, only config may open until config has a settlement.
+// - Any config settlement closes clone/config admission for that generation.
+func checkBindingIssuanceChain(ctx context.Context, conn *sql.Conn, binding BindingTuple, kind, pendingCloneOutcome, pendingConfigOutcome string) error {
+	rows, err := conn.QueryContext(ctx, `SELECT kind, outcome, vmid FROM session_op_settlements
+		WHERE table_name = 'session_runtime_bindings' AND row_id = ?
+		  AND row_generation = ?`, binding.ID, binding.Generation)
 	if err != nil {
 		return fmt.Errorf("query binding settlements: %w", err)
 	}
@@ -172,48 +171,71 @@ func checkBindingIssuanceChain(ctx context.Context, conn *sql.Conn, bindingID, g
 	var (
 		cloneSucceeded  bool
 		configSucceeded bool
-		configRejected  bool
+		configRecorded  bool
 	)
 	for rows.Next() {
 		var k, outcome string
-		if err := rows.Scan(&k, &outcome); err != nil {
+		var vmid int
+		if err := rows.Scan(&k, &outcome, &vmid); err != nil {
 			return fmt.Errorf("scan binding settlement: %w", err)
 		}
-		if k == "clone" && outcome == "succeeded" {
+		if k == "clone" && outcome == "succeeded" && vmid == binding.VMID {
 			cloneSucceeded = true
 		}
-		if k == "config" {
-			if outcome == "succeeded" {
-				configSucceeded = true
-			} else if outcome == "rejected" {
-				configRejected = true
-			}
+		if k == "config" && outcome == "succeeded" {
+			configSucceeded = true
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("iterate binding settlements: %w", err)
 	}
-
-	// 1. If config already settled succeeded, create is complete: neither clone nor config may open again.
-	if configSucceeded && (kind == "clone" || kind == "config") {
-		return fmt.Errorf("%w: kind %q cannot open; create is complete for binding %s generation %s", ErrIssuanceInvalid, kind, bindingID, generation)
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM session_op_settlements
+		WHERE table_name IN ('session_runtime_bindings', 'session_runtime_replacements')
+		  AND row_id = ? AND row_generation = ? AND kind = 'config'
+	)`, binding.ID, binding.Generation).Scan(&configRecorded); err != nil {
+		return fmt.Errorf("query prior config settlement: %w", err)
+	}
+	if pendingCloneOutcome == "succeeded" {
+		cloneSucceeded = true
+	}
+	if pendingConfigOutcome != "" {
+		configRecorded = true
+		configSucceeded = pendingConfigOutcome == "succeeded"
+	}
+	if kind == "config" && !cloneSucceeded {
+		var replacementCloneSucceeded int
+		err := conn.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM session_runtime_replacements r
+			WHERE r.runtime_binding_id = ? AND r.target_generation = ? AND r.target_vmid = ?
+			  AND r.state = 'COMPLETE' AND r.phase_op_id IS NULL AND r.foreign_write = 0
+		)`, binding.ID, binding.Generation, binding.VMID).Scan(&replacementCloneSucceeded)
+		if err != nil {
+			return fmt.Errorf("query completed replacement clone proof: %w", err)
+		}
+		cloneSucceeded = replacementCloneSucceeded != 0
+	}
+	// Any config ledger row proves that the PUT was already issued, regardless of outcome.
+	if configRecorded && (kind == "clone" || kind == "config") {
+		return fmt.Errorf("%w: kind %q cannot open; create is complete for binding %s generation %s", ErrIssuanceInvalid, kind, binding.ID, binding.Generation)
 	}
 
-	// 2. If config already settled rejected, the create chain is closed: neither clone nor config may open again.
-	if configRejected && (kind == "clone" || kind == "config") {
-		return fmt.Errorf("%w: kind %q cannot open; create chain closed by rejected config for binding %s generation %s", ErrIssuanceInvalid, kind, bindingID, generation)
-	}
-
-	// 3. If clone already settled succeeded:
-	// - clone cannot open again (replay forbidden; failed clone is retryable since cloneSucceeded is false)
-	// - only config may open next in the create chain
+	// A succeeded clone constrains only the unfinished create chain. Once config
+	// has been issued, later lifecycle operations are admitted according to their
+	// own state rules; start still requires successful config evidence.
 	if cloneSucceeded {
 		if kind == "clone" {
-			return fmt.Errorf("%w: kind %q cannot open; clone already succeeded for binding %s generation %s", ErrIssuanceInvalid, kind, bindingID, generation)
+			return fmt.Errorf("%w: kind %q cannot open; clone already succeeded for binding %s generation %s", ErrIssuanceInvalid, kind, binding.ID, binding.Generation)
 		}
-		if !configSucceeded && !configRejected && kind != "config" {
-			return fmt.Errorf("%w: kind %q cannot open; after succeeded clone only config may open for binding %s generation %s", ErrIssuanceInvalid, kind, bindingID, generation)
+		if !configRecorded && kind != "config" {
+			return fmt.Errorf("%w: kind %q cannot open; after succeeded clone only config may open for binding %s generation %s", ErrIssuanceInvalid, kind, binding.ID, binding.Generation)
 		}
+		if kind == "start" && !configSucceeded {
+			return fmt.Errorf("%w: kind %q cannot open without succeeded config for binding %s generation %s", ErrIssuanceInvalid, kind, binding.ID, binding.Generation)
+		}
+	}
+	if kind == "config" && !cloneSucceeded {
+		return fmt.Errorf("%w: kind %q cannot open without succeeded clone proof for binding %s generation %s VMID %d", ErrIssuanceInvalid, kind, binding.ID, binding.Generation, binding.VMID)
 	}
 
 	return nil
@@ -277,7 +299,7 @@ func (s *Store) OpenBindingIssuance(ctx context.Context, in OpenIssuanceInput) (
 		return BindingTuple{}, ErrIssuanceConflict
 	}
 
-	if err := checkBindingIssuanceChain(ctx, conn, current.ID, current.Generation, in.Kind); err != nil {
+	if err := checkBindingIssuanceChain(ctx, conn, current, in.Kind, "", ""); err != nil {
 		return BindingTuple{}, err
 	}
 
@@ -718,6 +740,20 @@ func (s *Store) HandoffBindingIssuance(ctx context.Context, in HandoffInput) (Bi
 	if current.OpKind == "config" && in.Settle.Evidence.Kind == "S0" && in.Settle.Evidence.Outcome == "rejected" {
 		if in.Settle.NewState != "FAILED" || in.Settle.NewPendingOperation != "" {
 			return BindingTuple{}, fmt.Errorf("%w: rejected config settlement requires NewState FAILED and empty NewPendingOperation", ErrIssuanceInvalid)
+		}
+	}
+
+	if !isRejectedConfigHandoff {
+		pendingCloneOutcome := ""
+		pendingConfigOutcome := ""
+		if current.OpKind == "clone" && in.Settle.Evidence.Outcome == "succeeded" {
+			pendingCloneOutcome = "succeeded"
+		}
+		if current.OpKind == "config" {
+			pendingConfigOutcome = in.Settle.Evidence.Outcome
+		}
+		if err := checkBindingIssuanceChain(ctx, conn, current, in.Next.Kind, pendingCloneOutcome, pendingConfigOutcome); err != nil {
+			return BindingTuple{}, err
 		}
 	}
 

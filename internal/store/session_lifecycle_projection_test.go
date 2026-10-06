@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -470,6 +469,137 @@ func TestLifecycle_ProjectSession_L6e_InvariantViolation(t *testing.T) {
 	}
 }
 
+func TestReview5_InvariantEventTracksDecisionTuple(t *testing.T) {
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-invariant-tuple.sqlite"))
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	createFixture(t, s, "s-event", "READY", "e-event", "FAILED", "b-event", "READY")
+	before, err := s.ReadLifecycleTuple(ctx, "s-event")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ProjectSession(ctx, before, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("UPDATE session_runtime_bindings SET revision=revision+1 WHERE id='b-event'"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.ReadLifecycleTuple(ctx, "s-event")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == before {
+		t.Fatal("probe did not change tuple")
+	}
+	if _, err := s.ProjectSession(ctx, after, now); err != nil {
+		t.Fatal(err)
+	}
+	if n := countEvents(t, s, "s-event", "session.invariant_violation"); n != 2 {
+		t.Fatalf("changed binding revision must yield new invariant event, got %d want 2", n)
+	}
+	if _, err := s.ProjectSession(ctx, after, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countEvents(t, s, "s-event", "session.invariant_violation"); n != 2 {
+		t.Fatalf("unchanged tuple at new time must deduplicate, got %d want 2", n)
+	}
+}
+
+func TestReview5_QuarantinePermitsOrdinaryProjection(t *testing.T) {
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-quarantine.sqlite"))
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	createFixture(t, s, "s-quarantine", "PROVISIONING", "e-quarantine", "STARTING", "b-quarantine", "READY")
+	if _, err := s.db.Exec("UPDATE sessions SET foreign_write=1, revision=revision+1 WHERE id='s-quarantine'"); err != nil {
+		t.Fatal(err)
+	}
+	tuple, err := s.ReadLifecycleTuple(ctx, "s-quarantine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.ProjectSession(ctx, tuple, now)
+	if err != nil {
+		t.Fatalf("ordinary projection of quarantined tuple: %v", err)
+	}
+	if !result.Changed || result.State != "READY" {
+		t.Fatalf("expected READY projection, got %+v", result)
+	}
+	var flag int
+	if err := s.db.QueryRow("SELECT foreign_write FROM sessions WHERE id='s-quarantine'").Scan(&flag); err != nil || flag != 1 {
+		t.Fatalf("quarantine lost: flag=%d err=%v", flag, err)
+	}
+}
+
+func TestReview5_QuarantinedPendingBindingProjectsUnknown(t *testing.T) {
+	for _, quarantinedRow := range []string{"session", "epoch", "binding", "replacement"} {
+		t.Run(quarantinedRow, func(t *testing.T) {
+			s := openMigrated17Store(t, filepath.Join(t.TempDir(), "review5-quarantine-pending.sqlite"))
+			defer s.Close()
+			ctx := context.Background()
+			now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+			createFixture(t, s, "s-q-pending", "READY", "e-q-pending", "FAILED", "b-q-pending", "READY")
+			binding, err := s.ReadBindingTuple(ctx, "b-q-pending")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{BindingID: binding.ID, Expect: binding, NewState: "CREATING", NewPendingOperation: "create", Kind: "clone", Now: now}); err != nil {
+				t.Fatalf("open binding operation: %v", err)
+			}
+			var stmt string
+			switch quarantinedRow {
+			case "session":
+				stmt = "UPDATE sessions SET foreign_write=1, revision=revision+1 WHERE id='s-q-pending'"
+			case "epoch":
+				stmt = "UPDATE session_epochs SET foreign_write=1, revision=revision+1 WHERE id='e-q-pending'"
+			case "binding":
+				stmt = "UPDATE session_runtime_bindings SET foreign_write=1, revision=revision+1 WHERE id='b-q-pending'"
+			case "replacement":
+				var vmid int
+				if err := s.db.QueryRow("SELECT vmid FROM session_runtime_bindings WHERE id='b-q-pending'").Scan(&vmid); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.db.ExecContext(ctx, `INSERT INTO session_runtime_replacements (
+					runtime_binding_id, session_id, epoch_id, vmid, source_generation, target_generation,
+					workspace_volume_id, state, created_at, target_vmid, phase, revision, foreign_write
+				) VALUES ('b-q-pending','s-q-pending','e-q-pending',?,'gen-1','gen-2','pool:ws-1','INTENT',?, ?, 'reserved',1,0)`, vmid, formatSessionTime(now), nextVMID()); err != nil {
+					t.Fatalf("insert replacement: %v", err)
+				}
+				stmt = "UPDATE session_runtime_replacements SET foreign_write=1, revision=revision+1 WHERE runtime_binding_id='b-q-pending' AND target_generation='gen-2'"
+			}
+			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("mark %s quarantined: %v", quarantinedRow, err)
+			}
+			tuple, err := s.ReadLifecycleTuple(ctx, "s-q-pending")
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := s.ProjectSession(ctx, tuple, now)
+			if err != nil {
+				t.Fatalf("project quarantined pending binding: %v", err)
+			}
+			if !result.Changed || result.State != "UNKNOWN" {
+				t.Fatalf("pending quarantined tuple must project UNKNOWN, got %+v", result)
+			}
+			var flag int
+			switch quarantinedRow {
+			case "session":
+				err = s.db.QueryRow("SELECT foreign_write FROM sessions WHERE id='s-q-pending'").Scan(&flag)
+			case "epoch":
+				err = s.db.QueryRow("SELECT foreign_write FROM session_epochs WHERE id='e-q-pending'").Scan(&flag)
+			case "binding":
+				err = s.db.QueryRow("SELECT foreign_write FROM session_runtime_bindings WHERE id='b-q-pending'").Scan(&flag)
+			case "replacement":
+				err = s.db.QueryRow("SELECT foreign_write FROM session_runtime_replacements WHERE runtime_binding_id='b-q-pending' AND target_generation='gen-2'").Scan(&flag)
+			}
+			if err != nil || flag != 1 {
+				t.Fatalf("%s quarantine lost: flag=%d err=%v", quarantinedRow, flag, err)
+			}
+		})
+	}
+}
+
 func TestLifecycle_ProjectSession_L6f_StaleDependency(t *testing.T) {
 	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
 	formattedNow := formatSessionTime(now)
@@ -537,6 +667,14 @@ func TestLifecycle_ProjectSession_L6f_StaleDependency(t *testing.T) {
 			},
 		},
 		{
+			name: "workspace_volume_id non-NULL to NULL",
+			inject: func(ctx context.Context, t *testing.T, s *Store, sessionID, epochID, bindingID string) {
+				if _, err := s.db.ExecContext(ctx, `UPDATE sessions SET workspace_volume_id = NULL, revision = revision + 1 WHERE id = ?`, sessionID); err != nil {
+					t.Fatalf("clear workspace volume: %v", err)
+				}
+			},
+		},
+		{
 			name: "higher-sequence epoch inserted",
 			inject: func(ctx context.Context, t *testing.T, s *Store, sessionID, epochID, bindingID string) {
 				// Mark old epoch ended so unique constraint allows new non-terminal epoch, or insert sequence 2
@@ -575,6 +713,11 @@ func TestLifecycle_ProjectSession_L6f_StaleDependency(t *testing.T) {
 			epochID := "e-l6f"
 			bindingID := "b-l6f"
 			createFixture(t, s, sessionID, "READY", epochID, "STARTING", bindingID, "READY")
+			if tc.name == "workspace_volume_id non-NULL to NULL" {
+				if _, err := s.db.ExecContext(ctx, `UPDATE sessions SET workspace_volume_id = 'pool:ws-1', revision = revision + 1 WHERE id = ?`, sessionID); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			// Also add a replacement row in INTENT for the replacement test case
 			var bVMID int
@@ -601,7 +744,7 @@ func TestLifecycle_ProjectSession_L6f_StaleDependency(t *testing.T) {
 			_ = s.db.QueryRow(`SELECT revision FROM sessions WHERE id = ?`, sessionID).Scan(&sRevPre)
 			_ = s.db.QueryRow(`SELECT revision FROM session_epochs WHERE id = ?`, epochID).Scan(&eRevPre)
 			_ = s.db.QueryRow(`SELECT revision FROM session_runtime_bindings WHERE id = ?`, bindingID).Scan(&bRevPre)
-			eventsPre := countEvents(t, s, sessionID, "session.state_projected")
+			eventsPre := countEvents(t, s, sessionID, "session.state_projected") + countEvents(t, s, sessionID, "session.invariant_violation")
 
 			// Inject change
 			tc.inject(ctx, t, s, sessionID, epochID, bindingID)
@@ -613,7 +756,7 @@ func TestLifecycle_ProjectSession_L6f_StaleDependency(t *testing.T) {
 			}
 
 			// Zero writes from ProjectSession: event count unchanged
-			eventsPost := countEvents(t, s, sessionID, "session.state_projected")
+			eventsPost := countEvents(t, s, sessionID, "session.state_projected") + countEvents(t, s, sessionID, "session.invariant_violation")
 			if eventsPre != eventsPost {
 				t.Fatalf("expected event count unchanged, pre=%d post=%d", eventsPre, eventsPost)
 			}
@@ -644,19 +787,23 @@ func TestLifecycle_ProjectSession_Quarantine(t *testing.T) {
 		t.Fatalf("read tuple: %v", err)
 	}
 
-	_, err = s.ProjectSession(ctx, tuple, now)
-	if !errors.Is(err, ErrIssuanceQuarantined) {
-		t.Fatalf("expected ErrIssuanceQuarantined, got %v", err)
+	result, err := s.ProjectSession(ctx, tuple, now)
+	if err != nil || !result.Changed || result.State != "READY" {
+		t.Fatalf("ordinary quarantined projection result=%+v err=%v; want READY", result, err)
+	}
+	var foreignWrite int
+	if err := s.db.QueryRow(`SELECT foreign_write FROM session_runtime_bindings WHERE id = ?`, bindingID).Scan(&foreignWrite); err != nil || foreignWrite != 1 {
+		t.Fatalf("binding quarantine flag=%d err=%v; want retained 1", foreignWrite, err)
 	}
 
-	// Verify no state write
+	// Verify one state write and its event
 	var sessState string
 	_ = s.db.QueryRow(`SELECT state FROM sessions WHERE id = ?`, sessionID).Scan(&sessState)
-	if sessState != "PROVISIONING" {
-		t.Fatalf("expected state PROVISIONING, got %s", sessState)
+	if sessState != "READY" {
+		t.Fatalf("expected state READY, got %s", sessState)
 	}
-	if c := countEvents(t, s, sessionID, "session.state_projected"); c != 0 {
-		t.Fatalf("expected 0 events, got %d", c)
+	if c := countEvents(t, s, sessionID, "session.state_projected"); c != 1 {
+		t.Fatalf("expected 1 event, got %d", c)
 	}
 }
 
@@ -681,8 +828,8 @@ func TestLifecycle_ProjectSession_Concurrency_L6b(t *testing.T) {
 
 		createFixture(t, s1, sessionID, "PROVISIONING", epochID, "STARTING", bindingID, "READY")
 
-		var startBarrier sync.WaitGroup
-		startBarrier.Add(1)
+		ready := make(chan struct{}, 2)
+		release := make(chan struct{})
 
 		type raceResult struct {
 			res ProjectSessionResult
@@ -697,7 +844,8 @@ func TestLifecycle_ProjectSession_Concurrency_L6b(t *testing.T) {
 				res1Ch <- raceResult{err: err}
 				return
 			}
-			startBarrier.Wait()
+			ready <- struct{}{}
+			<-release
 			r, err := s1.ProjectSession(ctx, t1, now)
 			res1Ch <- raceResult{res: r, err: err}
 		}()
@@ -708,13 +856,16 @@ func TestLifecycle_ProjectSession_Concurrency_L6b(t *testing.T) {
 				res2Ch <- raceResult{err: err}
 				return
 			}
-			startBarrier.Wait()
+			ready <- struct{}{}
+			<-release
 			r, err := s2.ProjectSession(ctx, t2, now)
 			res2Ch <- raceResult{res: r, err: err}
 		}()
 
-		// Release both racers simultaneously
-		startBarrier.Done()
+		// Release only after both snapshots have been read.
+		<-ready
+		<-ready
+		close(release)
 
 		r1 := <-res1Ch
 		r2 := <-res2Ch
@@ -752,6 +903,55 @@ func TestLifecycle_ProjectSession_Concurrency_L6b(t *testing.T) {
 		if c := countEvents(t, s1, sessionID, "session.state_projected"); c != 1 {
 			t.Fatalf("round %d: expected exactly 1 event, got %d", round, c)
 		}
+	}
+}
+
+func TestLifecycle_ProjectSession_ConcurrentInvariantObservations_L6b(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_concurrent_invariant.sqlite")
+	s1 := openMigrated17Store(t, dbPath)
+	defer s1.Close()
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	ctx := context.Background()
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	createFixture(t, s1, "s-concurrent-invariant", "READY", "e-concurrent-invariant", "FAILED", "b-concurrent-invariant", "READY")
+	ready := make(chan struct{}, 2)
+	release := make(chan struct{})
+	type result struct {
+		projection ProjectSessionResult
+		err        error
+	}
+	results := make(chan result, 2)
+	for _, store := range []*Store{s1, s2} {
+		go func(store *Store) {
+			tuple, err := store.ReadLifecycleTuple(ctx, "s-concurrent-invariant")
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			ready <- struct{}{}
+			<-release
+			projection, err := store.ProjectSession(ctx, tuple, now)
+			results <- result{projection: projection, err: err}
+		}(store)
+	}
+	<-ready
+	<-ready
+	close(release) // both decision snapshots were captured before either writer ran
+	for i := 0; i < 2; i++ {
+		got := <-results
+		if got.err != nil {
+			t.Fatalf("concurrent invariant projection: %v", got.err)
+		}
+		if got.projection.Changed || !got.projection.InvariantViolation {
+			t.Fatalf("unexpected result: %+v", got.projection)
+		}
+	}
+	if n := countEvents(t, s1, "s-concurrent-invariant", "session.invariant_violation"); n != 1 {
+		t.Fatalf("identical concurrent observations must deduplicate to one event, got %d", n)
 	}
 }
 

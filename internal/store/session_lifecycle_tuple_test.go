@@ -248,3 +248,21 @@ func TestLifecycle_ReadLifecycleTuple_Errors(t *testing.T) {
 		t.Fatalf("expected ErrLifecycleNoEpoch, got %v", err)
 	}
 }
+
+func TestReview5_TupleRejectsBindingOwnedByAnotherEpoch(t *testing.T) {
+	ctx := context.Background()
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "wrong-epoch.sqlite"))
+	defer s.Close()
+	createFixture(t, s, "s-association", "READY", "e-old", "FAILED", "b-old", "READY")
+	// The same-session foreign key accepts this reference. It does not verify
+	// that the binding belongs to the new epoch, so the reader must fail closed.
+	if err := s.CreateSessionEpoch(ctx, SessionEpoch{
+		ID: "e-new", SessionID: "s-association", Sequence: 2,
+		Backend: "codex-a", IdentityID: "id-a", State: "STARTING", RuntimeBindingID: "b-old",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadLifecycleTuple(ctx, "s-association"); !errors.Is(err, ErrSessionRuntimeBindingInvalid) {
+		t.Fatalf("wrong-epoch binding must fail closed, got %v", err)
+	}
+}

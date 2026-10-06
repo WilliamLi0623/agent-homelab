@@ -74,6 +74,52 @@ func ProjectSessionState(binding *string /* B.state or nil */, epochState string
 	}
 }
 
+func invariantEventFingerprint(tuple LifecycleTuple, bindingState, epochState string) []string {
+	// Keep this order stable: SessionEventID length-prefixes every element, and
+	// observation recurrence is defined by the entire decision tuple, not time.
+	return []string{
+		tuple.Session.ID,
+		tuple.Session.State,
+		strconv.FormatInt(tuple.Session.Revision, 10),
+		strconv.FormatBool(tuple.Session.WorkspaceVolumeNull),
+		strconv.FormatBool(tuple.Session.ForeignWrite),
+		tuple.Epoch.ID,
+		strconv.Itoa(tuple.Epoch.Sequence),
+		tuple.Epoch.State,
+		strconv.FormatInt(tuple.Epoch.Revision, 10),
+		tuple.Epoch.ProviderThreadID,
+		tuple.Epoch.ThreadStartIntentAt,
+		tuple.Epoch.ThreadStartGeneration,
+		strconv.FormatInt(tuple.Epoch.ThreadStartBindingRevision, 10),
+		tuple.Epoch.ThreadStartStrayThreadID,
+		strconv.FormatBool(tuple.Epoch.ForeignWrite),
+		strconv.FormatBool(tuple.Epoch.HigherSequenceExists),
+		strconv.FormatBool(tuple.HasBinding),
+		tuple.Binding.ID,
+		tuple.Binding.Generation,
+		strconv.Itoa(tuple.Binding.VMID),
+		tuple.Binding.State,
+		strconv.FormatInt(tuple.Binding.Revision, 10),
+		tuple.Binding.PendingOperation,
+		tuple.Binding.PendingOpID,
+		tuple.Binding.PendingTaskUPID,
+		strconv.FormatBool(tuple.Binding.ForeignWrite),
+		strconv.FormatInt(tuple.Binding.StoppedRevision, 10),
+		strconv.FormatBool(tuple.HasReplacement),
+		tuple.Replacement.RuntimeBindingID,
+		tuple.Replacement.TargetGeneration,
+		tuple.Replacement.State,
+		strconv.FormatInt(tuple.Replacement.Revision, 10),
+		tuple.Replacement.Phase,
+		tuple.Replacement.PhaseOpID,
+		strconv.Itoa(tuple.Replacement.TargetVMID),
+		tuple.Replacement.PhaseTaskUPID,
+		strconv.FormatBool(tuple.Replacement.ForeignWrite),
+		bindingState,
+		epochState,
+	}
+}
+
 // ProjectSessionResult is the outcome of a ProjectSession CAS operation.
 type ProjectSessionResult struct {
 	Changed            bool
@@ -82,8 +128,8 @@ type ProjectSessionResult struct {
 }
 
 // ProjectSession executes one session projection CAS in a single BEGIN IMMEDIATE transaction.
-// It re-reads the decision tuple, validates match against expect, checks quarantine,
-// computes ProjectSessionState, updates sessions and writes deduplicated session_events.
+// It re-reads the decision tuple, validates match against expect, preserves quarantine,
+// computes the projection, updates sessions and writes deduplicated session_events.
 func (s *Store) ProjectSession(ctx context.Context, expect LifecycleTuple, now time.Time) (ProjectSessionResult, error) {
 	conn, finish, err := s.beginImmediate(ctx)
 	if err != nil {
@@ -102,11 +148,9 @@ func (s *Store) ProjectSession(ctx context.Context, expect LifecycleTuple, now t
 		return ProjectSessionResult{}, ErrLifecycleConflict
 	}
 
-	if current.Session.ForeignWrite || current.Epoch.ForeignWrite ||
+	quarantined := current.Session.ForeignWrite || current.Epoch.ForeignWrite ||
 		(current.HasBinding && current.Binding.ForeignWrite) ||
-		(current.HasReplacement && current.Replacement.ForeignWrite) {
-		return ProjectSessionResult{}, ErrIssuanceQuarantined
-	}
+		(current.HasReplacement && current.Replacement.ForeignWrite)
 
 	var bindingState *string
 	if current.HasBinding {
@@ -114,20 +158,16 @@ func (s *Store) ProjectSession(ctx context.Context, expect LifecycleTuple, now t
 		bindingState = &bs
 	}
 	projectedState, ok := ProjectSessionState(bindingState, current.Epoch.State, current.Session.WorkspaceVolumeNull)
+	if quarantined && current.HasBinding && current.Binding.PendingOperation != "" {
+		projectedState, ok = "UNKNOWN", true
+	}
 
 	if !ok {
 		bStateStr := ""
 		if bindingState != nil {
 			bStateStr = *bindingState
 		}
-		eventID := SessionEventID(
-			"session.invariant_violation",
-			current.Session.ID,
-			current.Epoch.ID,
-			bStateStr,
-			current.Epoch.State,
-			strconv.FormatInt(current.Session.Revision, 10),
-		)
+		eventID := SessionEventID("session.invariant_violation", current.Session.ID, current.Epoch.ID, invariantEventFingerprint(current, bStateStr, current.Epoch.State)...)
 		payloadJSON, err := json.Marshal(struct {
 			PriorState    string `json:"prior_state"`
 			PriorRevision int64  `json:"prior_revision"`

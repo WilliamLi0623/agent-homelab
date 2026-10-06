@@ -137,7 +137,8 @@ func readLifecycleTupleConn(ctx context.Context, conn *sql.Conn, sessionID strin
 	// 3. Binding (if the epoch has runtime_binding_id)
 	if runtimeBindingID != "" {
 		var bindForeignWrite int
-		err = conn.QueryRowContext(ctx, `SELECT id, generation, COALESCE(vmid, 0), state, revision,
+		var bindingEpochID string
+		err = conn.QueryRowContext(ctx, `SELECT id, epoch_id, generation, COALESCE(vmid, 0), state, revision,
 				pending_operation,
 				COALESCE(pending_op_id, ''),
 				COALESCE(pending_task_upid, ''),
@@ -146,6 +147,7 @@ func readLifecycleTupleConn(ctx context.Context, conn *sql.Conn, sessionID strin
 			FROM session_runtime_bindings
 			WHERE id = ? AND session_id = ?`, runtimeBindingID, sessionID).Scan(
 			&tuple.Binding.ID,
+			&bindingEpochID,
 			&tuple.Binding.Generation,
 			&tuple.Binding.VMID,
 			&tuple.Binding.State,
@@ -160,8 +162,11 @@ func readLifecycleTupleConn(ctx context.Context, conn *sql.Conn, sessionID strin
 			if !errors.Is(err, sql.ErrNoRows) {
 				return LifecycleTuple{}, fmt.Errorf("read binding tuple: %w", err)
 			}
-			tuple.HasBinding = false
+			return LifecycleTuple{}, fmt.Errorf("%w: epoch %s references missing binding %s", ErrSessionRuntimeBindingInvalid, tuple.Epoch.ID, runtimeBindingID)
 		} else {
+			if bindingEpochID != tuple.Epoch.ID {
+				return LifecycleTuple{}, fmt.Errorf("%w: binding %s belongs to epoch %s, not %s", ErrSessionRuntimeBindingInvalid, runtimeBindingID, bindingEpochID, tuple.Epoch.ID)
+			}
 			tuple.HasBinding = true
 			tuple.Binding.ForeignWrite = bindForeignWrite != 0
 
