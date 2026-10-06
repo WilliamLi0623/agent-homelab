@@ -1801,6 +1801,36 @@ func TestReview5_ConfigRequiresSucceededClone(t *testing.T) {
 	}
 }
 
+func TestReview5_ReplacementConfigLedgerBlocksReplay(t *testing.T) {
+	for _, outcome := range []string{"succeeded", "failed", "rejected"} {
+		t.Run(outcome, func(t *testing.T) {
+			s := openMigrated17Store(t, filepath.Join(t.TempDir(), "replacement-config.sqlite"))
+			defer s.Close()
+			ctx := context.Background()
+			now := time.Now().UTC()
+			binding := settleCloneForConfig(t, s, createTestBinding(t, s, "b-replacement-config", 4398, "gen-1"), now)
+			evidence := "S0"
+			var upid any
+			if outcome == "failed" {
+				evidence, upid = "S1", "UPID:node:99:99:99:config:4398:root@pam:"
+			}
+			if _, err := s.db.ExecContext(ctx, `INSERT INTO session_op_settlements
+				(op_id, table_name, row_id, row_generation, kind, vmid, issued_revision, evidence, upid, outcome, settled_revision, settled_at)
+				VALUES ('replacement-config', 'session_runtime_replacements', ?, ?, 'config', ?, 1, ?, ?, ?, 1, ?)`,
+				binding.ID, binding.Generation, binding.VMID, evidence, upid, outcome, formatSessionTime(now)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{BindingID: binding.ID, Expect: binding, Kind: "config", NewState: "CREATING", NewPendingOperation: "create", Now: now}); !errors.Is(err, ErrIssuanceInvalid) {
+				t.Fatalf("replacement config outcome %s must block replay: %v", outcome, err)
+			}
+			after, err := s.ReadBindingTuple(ctx, binding.ID)
+			if err != nil || after != binding {
+				t.Fatalf("rejected replay changed binding: %+v, %v", after, err)
+			}
+		})
+	}
+}
+
 func TestReview5_HandoffEnforcesChainAndRollsBack(t *testing.T) {
 	for _, tc := range []struct{ name, outcome, next string }{
 		{"succeeded_clone_cannot_replay_clone", "succeeded", "clone"},
