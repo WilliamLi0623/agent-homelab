@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -405,7 +406,7 @@ func TestReplacementIssuance_SettleS1AndS0(t *testing.T) {
 			OpID:     openTuple.OpID,
 			Evidence: Evidence{Kind: "S1", UPID: upid, Node: "pve-node", Outcome: "succeeded"},
 			NewPhase: "clone_requested",
-			Complete: false,
+			Complete: replacementComplete(false),
 			Now:      now,
 		})
 		if err != nil {
@@ -469,7 +470,7 @@ func TestReplacementIssuance_SettleS1AndS0(t *testing.T) {
 			OpID:     openTuple.OpID,
 			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
 			NewPhase: "destroy_requested",
-			Complete: false,
+			Complete: replacementComplete(false),
 			Now:      now,
 		})
 		if err != nil {
@@ -506,7 +507,7 @@ func TestReplacementIssuance_SettleS1AndS0(t *testing.T) {
 			OpID:     openTuple.OpID,
 			Evidence: Evidence{Kind: "S0", Outcome: "rejected"},
 			NewPhase: "move_requested",
-			Complete: false,
+			Complete: replacementComplete(false),
 			Now:      now,
 		})
 		if err != nil {
@@ -599,7 +600,7 @@ func TestReplacementIssuance_UniqueUPIDAcrossBindingAndReplacement(t *testing.T)
 		OpID:     rOpen.OpID,
 		Evidence: Evidence{Kind: "S1", UPID: sharedUPID, Outcome: "succeeded"},
 		NewPhase: "clone_requested",
-		Complete: false,
+		Complete: replacementComplete(false),
 		Now:      now,
 	})
 	if err == nil {
@@ -860,7 +861,7 @@ func TestReplacementIssuance_PhaseNeverMovesBackwards(t *testing.T) {
 		TargetVMID: 4022,
 		Now:        now,
 	})
-	if !errors.Is(err, ErrIssuanceInvalid) && !errors.Is(err, ErrIssuanceConflict) {
+	if !errors.Is(err, ErrIssuanceInvalid) {
 		t.Fatalf("expected ErrIssuanceInvalid or ErrIssuanceConflict for backwards phase, got %v", err)
 	}
 
@@ -915,13 +916,13 @@ func TestReplacementIssuance_CompleteOnlyAfterSucceededFinalIssuance(t *testing.
 		t.Fatalf("RecordReplacementTaskUPID: %v", err)
 	}
 
-	// Case A: settling as failed with Complete: true is refused upfront
+	// Case A: settling as failed with Complete: replacementComplete(true) is refused upfront
 	_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
 		Expect:   recTuple,
 		OpID:     openTuple.OpID,
 		Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "failed"},
 		NewPhase: "destroy_requested",
-		Complete: true,
+		Complete: replacementComplete(true),
 		Now:      now,
 	})
 	if !errors.Is(err, ErrIssuanceInvalid) {
@@ -952,13 +953,13 @@ func TestReplacementIssuance_CompleteOnlyAfterSucceededFinalIssuance(t *testing.
 		t.Fatalf("replacement row changed after refused direct completion: got %+v, want %+v", after, recTuple)
 	}
 
-	// Case B: settling as succeeded with Complete: true succeeds!
+	// Case B: settling as succeeded with Complete: replacementComplete(true) succeeds!
 	settledTuple, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
 		Expect:   recTuple,
 		OpID:     openTuple.OpID,
 		Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"},
 		NewPhase: "destroy_requested",
-		Complete: true,
+		Complete: replacementComplete(true),
 		Now:      now,
 	})
 	if err != nil {
@@ -981,8 +982,8 @@ func TestReplacementIssuance_CompleteOnlyAfterSucceededFinalIssuance(t *testing.
 	}
 }
 
-// 8b. Complete: true is accepted only when settling the final destroy issuance of destroy_requested phase
-// with succeeded outcome. Settling on clone_requested or move_requested with Complete: true returns
+// 8b. Complete: replacementComplete(true) is accepted only when settling the final destroy issuance of destroy_requested phase
+// with succeeded outcome. Settling on clone_requested or move_requested with Complete: replacementComplete(true) returns
 // ErrIssuanceInvalid, leaving the row and the ledger unchanged.
 func TestReplacementIssuance_CompleteRefusedOnNonFinalIssuance(t *testing.T) {
 	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_comp_non_final.sqlite"))
@@ -992,7 +993,7 @@ func TestReplacementIssuance_CompleteRefusedOnNonFinalIssuance(t *testing.T) {
 
 	_, initial := createTestReplacement(t, s, "b-comp-non-final", 4035, 4036, "g1", "g2")
 
-	// 1. Try Complete: true on clone_requested
+	// 1. Try Complete: replacementComplete(true) on clone_requested
 	openClone, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
 		Expect:     initial,
 		NewPhase:   "clone_requested",
@@ -1014,11 +1015,11 @@ func TestReplacementIssuance_CompleteRefusedOnNonFinalIssuance(t *testing.T) {
 		OpID:     openClone.OpID,
 		Evidence: Evidence{Kind: "S1", UPID: cloneUPID, Outcome: "succeeded"},
 		NewPhase: "clone_requested",
-		Complete: true,
+		Complete: replacementComplete(true),
 		Now:      now,
 	})
 	if !errors.Is(err, ErrIssuanceInvalid) {
-		t.Fatalf("expected ErrIssuanceInvalid for Complete: true on clone_requested, got: %v", err)
+		t.Fatalf("expected ErrIssuanceInvalid for Complete: replacementComplete(true) on clone_requested, got: %v", err)
 	}
 
 	// Verify row and ledger are unchanged
@@ -1041,7 +1042,7 @@ func TestReplacementIssuance_CompleteRefusedOnNonFinalIssuance(t *testing.T) {
 		OpID:     openClone.OpID,
 		Evidence: Evidence{Kind: "S1", UPID: cloneUPID, Outcome: "succeeded"},
 		NewPhase: "clone_requested",
-		Complete: false,
+		Complete: replacementComplete(false),
 		Now:      now,
 	})
 	if err != nil {
@@ -1064,14 +1065,14 @@ func TestReplacementIssuance_CompleteRefusedOnNonFinalIssuance(t *testing.T) {
 		OpID:     openConfig.OpID,
 		Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
 		NewPhase: "move_requested",
-		Complete: false,
+		Complete: replacementComplete(false),
 		Now:      now,
 	})
 	if err != nil {
 		t.Fatalf("settle config: %v", err)
 	}
 
-	// 2. Try Complete: true on move_requested
+	// 2. Try Complete: replacementComplete(true) on move_requested
 	openMove, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
 		Expect:     settledConfig,
 		NewPhase:   "move_requested",
@@ -1093,11 +1094,11 @@ func TestReplacementIssuance_CompleteRefusedOnNonFinalIssuance(t *testing.T) {
 		OpID:     openMove.OpID,
 		Evidence: Evidence{Kind: "S1", UPID: moveUPID, Outcome: "succeeded"},
 		NewPhase: "move_requested",
-		Complete: true,
+		Complete: replacementComplete(true),
 		Now:      now,
 	})
 	if !errors.Is(err, ErrIssuanceInvalid) {
-		t.Fatalf("expected ErrIssuanceInvalid for Complete: true on move_requested, got: %v", err)
+		t.Fatalf("expected ErrIssuanceInvalid for Complete: replacementComplete(true) on move_requested, got: %v", err)
 	}
 
 	// Verify row and ledger are unchanged
@@ -1202,7 +1203,7 @@ func TestReplacementIssuance_DestroySourceVMID(t *testing.T) {
 		OpID:     openDestNoVMID.OpID,
 		Evidence: Evidence{Kind: "S1", UPID: destUPID, Outcome: "succeeded"},
 		NewPhase: "destroy_requested",
-		Complete: true,
+		Complete: replacementComplete(true),
 		Now:      now,
 	})
 	if err != nil {
@@ -1974,7 +1975,7 @@ func TestReplacementIssuance_P1a_ConflationFix(t *testing.T) {
 			OpID:     openDestroy.OpID,
 			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
 			NewPhase: "destroy_requested",
-			Complete: true,
+			Complete: replacementComplete(true),
 			Now:      now,
 		})
 		if err != nil {
@@ -2036,10 +2037,10 @@ func TestReplacementIssuance_P1a_ConflationFix(t *testing.T) {
 }
 
 // TestReplacementIssuance_P1b_CompleteRefusal tests the P1-b regression scenarios:
-// for each of clone, config, move, attach settled with Complete: true the call is refused and the row
+// for each of clone, config, move, attach settled with Complete: replacementComplete(true) the call is refused and the row
 // (state INTENT, phase, revision, issuance fields) and the ledger are unchanged;
-// destroy with Complete: true and outcome succeeded completes the row;
-// destroy with outcome failed or rejected plus Complete: true is refused.
+// destroy with Complete: replacementComplete(true) and outcome succeeded completes the row;
+// destroy with outcome failed or rejected plus Complete: replacementComplete(true) is refused.
 func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -2154,17 +2155,17 @@ func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
 				}
 			}
 
-			// Settling with Complete: true must be refused with ErrIssuanceInvalid
+			// Settling with Complete: replacementComplete(true) must be refused with ErrIssuanceInvalid
 			_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
 				Expect:   openTuple,
 				OpID:     openTuple.OpID,
 				Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
 				NewPhase: tc.newPhase,
-				Complete: true,
+				Complete: replacementComplete(true),
 				Now:      now,
 			})
 			if !errors.Is(err, ErrIssuanceInvalid) {
-				t.Fatalf("expected ErrIssuanceInvalid when settling %s with Complete: true, got %v", tc.kind, err)
+				t.Fatalf("expected ErrIssuanceInvalid when settling %s with Complete: replacementComplete(true), got %v", tc.kind, err)
 			}
 
 			// Verify row (state INTENT, phase, revision, issuance fields) and ledger are unchanged
@@ -2202,7 +2203,7 @@ func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
 			OpID:     openTuple.OpID,
 			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
 			NewPhase: "destroy_requested",
-			Complete: true,
+			Complete: replacementComplete(true),
 			Now:      now,
 		})
 		if err != nil {
@@ -2223,7 +2224,7 @@ func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
 	t.Run("destroy_complete_failed_or_rejected_refused", func(t *testing.T) {
 		s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_p1b_dest_fail_rej.sqlite"))
 		defer s.Close()
-		// S1 failed with Complete: true is refused
+		// S1 failed with Complete: replacementComplete(true) is refused
 		_, initFail := createTestReplacement(t, s, "b-p1b-dest-fail", 4121, 4122, "g1", "g2", "destroy_requested")
 		openFail, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
 			Expect:   initFail,
@@ -2245,11 +2246,11 @@ func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
 			OpID:     openFail.OpID,
 			Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "failed"},
 			NewPhase: "destroy_requested",
-			Complete: true,
+			Complete: replacementComplete(true),
 			Now:      now,
 		})
 		if !errors.Is(err, ErrIssuanceInvalid) {
-			t.Fatalf("expected ErrIssuanceInvalid when settling destroy failed with Complete: true, got %v", err)
+			t.Fatalf("expected ErrIssuanceInvalid when settling destroy failed with Complete: replacementComplete(true), got %v", err)
 		}
 		afterFail, err := s.ReadReplacementTuple(ctx, "b-p1b-dest-fail", "g2")
 		if err != nil {
@@ -2259,7 +2260,7 @@ func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
 			t.Fatalf("row changed after refused complete on destroy failed: got %+v, want %+v", afterFail, recFail)
 		}
 
-		// S0 rejected with Complete: true is refused
+		// S0 rejected with Complete: replacementComplete(true) is refused
 		_, initRej := createTestReplacement(t, s, "b-p1b-dest-rej", 4123, 4124, "g1", "g2", "destroy_requested")
 		openRej, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
 			Expect:   initRej,
@@ -2275,11 +2276,11 @@ func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
 			OpID:     openRej.OpID,
 			Evidence: Evidence{Kind: "S0", Outcome: "rejected"},
 			NewPhase: "destroy_requested",
-			Complete: true,
+			Complete: replacementComplete(true),
 			Now:      now,
 		})
 		if !errors.Is(err, ErrIssuanceInvalid) {
-			t.Fatalf("expected ErrIssuanceInvalid when settling destroy rejected with Complete: true, got %v", err)
+			t.Fatalf("expected ErrIssuanceInvalid when settling destroy rejected with Complete: replacementComplete(true), got %v", err)
 		}
 		afterRej, err := s.ReadReplacementTuple(ctx, "b-p1b-dest-rej", "g2")
 		if err != nil {
@@ -2313,11 +2314,11 @@ func TestReplacementIssuance_P1b_CompleteRefusal(t *testing.T) {
 			OpID:     openTuple.OpID,
 			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
 			NewPhase: "destroy_requested",
-			Complete: true,
+			Complete: replacementComplete(true),
 			Now:      now,
 		})
 		if !errors.Is(err, ErrIssuanceInvalid) {
-			t.Fatalf("expected ErrIssuanceInvalid against reread tuple with Complete: true on non-destroy, got %v", err)
+			t.Fatalf("expected ErrIssuanceInvalid against reread tuple with Complete: replacementComplete(true) on non-destroy, got %v", err)
 		}
 	})
 }
@@ -2566,11 +2567,13 @@ func TestReplacementIssuance_Chain_LaterKindRequiresPrecedingSucceeded(t *testin
 			Expect:   openConfig,
 			OpID:     openConfig.OpID,
 			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
-			NewPhase: "clone_requested",
 			Now:      now,
 		})
 		if err != nil {
 			t.Fatalf("settle config: %v", err)
+		}
+		if settledConfig.Phase != "move_requested" || settledConfig.State != "INTENT" {
+			t.Fatalf("succeeded final config must move the row to move_requested, got %s/%s", settledConfig.State, settledConfig.Phase)
 		}
 
 		// Opening a second config after a succeeded config must be refused
@@ -2613,7 +2616,7 @@ func TestReplacementIssuance_Chain_LaterKindRequiresPrecedingSucceeded(t *testin
 
 // TestReplacementIssuance_Chain_FullHappyChain tests the full happy chain through the API:
 // clone, config (settle alone, then phase advance with move_requested opened as the first issuance of next phase),
-// move, attach, destroy with Complete: true.
+// move, attach, destroy with Complete: replacementComplete(true).
 // Also tests the chain where no attach is needed (move succeeded advances to destroy_requested).
 func TestReplacementIssuance_Chain_FullHappyChain(t *testing.T) {
 	ctx := context.Background()
@@ -2751,13 +2754,13 @@ func TestReplacementIssuance_Chain_FullHappyChain(t *testing.T) {
 			t.Fatalf("record destroy upid: %v", err)
 		}
 
-		// 10. Settle destroy with Complete: true
+		// 10. Settle destroy with Complete: replacementComplete(true)
 		settledDestroy, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
 			Expect:   recDestroy,
 			OpID:     openDestroy.OpID,
 			Evidence: Evidence{Kind: "S1", UPID: destUPID, Outcome: "succeeded"},
 			NewPhase: "destroy_requested",
-			Complete: true,
+			Complete: replacementComplete(true),
 			Now:      now,
 		})
 		if err != nil {
@@ -2904,13 +2907,13 @@ func TestReplacementIssuance_Chain_FullHappyChain(t *testing.T) {
 			t.Fatalf("open destroy: %v", err)
 		}
 
-		// 6. Settle destroy with Complete: true
+		// 6. Settle destroy with Complete: replacementComplete(true)
 		settledDestroy, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
 			Expect:   openDestroy,
 			OpID:     openDestroy.OpID,
 			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
 			NewPhase: "destroy_requested",
-			Complete: true,
+			Complete: replacementComplete(true),
 			Now:      now,
 		})
 		if err != nil {
@@ -3189,3 +3192,827 @@ func TestReplacementIssuance_Chain_HelperTable(t *testing.T) {
 		}
 	})
 }
+
+// Tests for WP-01B-T3b round 6: final settlement must advance phase or complete row (no stranding).
+
+func TestReplacementIssuance_FinalSettlement_StrandedSequences(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Sequence 1 (codex-b finding 1):
+	// Settle final config of clone_requested as succeeded with NewPhase omitted.
+	// Must DERIVE move_requested, moving the row to (phase: move_requested, state: INTENT).
+	t.Run("config_omitted_newphase_derives_advance", func(t *testing.T) {
+		s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_strand_1.sqlite"))
+		_, initTuple := createTestReplacement(t, s, "b-strand-config", 4201, 4202, "g1", "g2", "clone_requested")
+
+		openedClone, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:   initTuple,
+			NewPhase: "clone_requested",
+			Kind:     "clone",
+		})
+		if err != nil {
+			t.Fatalf("open clone: %v", err)
+		}
+		settledClone, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   openedClone,
+			OpID:     openedClone.OpID,
+			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			NewPhase: "clone_requested",
+		})
+		if err != nil {
+			t.Fatalf("settle clone: %v", err)
+		}
+
+		openedConfig, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:   settledClone,
+			NewPhase: "clone_requested",
+			Kind:     "config",
+		})
+		if err != nil {
+			t.Fatalf("open config: %v", err)
+		}
+
+		// Settle config with NewPhase omitted (empty string)
+		settledConfig, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   openedConfig,
+			OpID:     openedConfig.OpID,
+			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			// NewPhase omitted: must derive move_requested!
+		})
+		if err != nil {
+			t.Fatalf("settle config with omitted NewPhase: %v", err)
+		}
+
+		if settledConfig.Phase != "move_requested" {
+			t.Errorf("settled config Phase = %q, want move_requested (derived)", settledConfig.Phase)
+		}
+		if settledConfig.State != "INTENT" {
+			t.Errorf("settled config State = %q, want INTENT", settledConfig.State)
+		}
+		if settledConfig.OpID != "" {
+			t.Errorf("settled config OpID = %q, want empty", settledConfig.OpID)
+		}
+
+		rTuple, err := s.ReadReplacementTuple(ctx, "b-strand-config", "g2")
+		if err != nil {
+			t.Fatalf("read replacement tuple: %v", err)
+		}
+		if rTuple.Phase != "move_requested" || rTuple.State != "INTENT" || rTuple.OpID != "" {
+			t.Errorf("read tuple = (%s, %s, op=%q), want (move_requested, INTENT, empty op)", rTuple.Phase, rTuple.State, rTuple.OpID)
+		}
+
+		// Verify next issuance (move) can now be opened as first issuance of move_requested
+		openedMove, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:   settledConfig,
+			NewPhase: "move_requested",
+			Kind:     "move",
+		})
+		if err != nil {
+			t.Fatalf("open move after derived advance: %v", err)
+		}
+		if openedMove.Phase != "move_requested" || openedMove.OpKind != "move" {
+			t.Errorf("opened move = (%s, %s), want (move_requested, move)", openedMove.Phase, openedMove.OpKind)
+		}
+	})
+
+	// 2. Settle config with explicit NewPhase: "clone_requested" (trying to stay in clone_requested)
+	// Must be REFUSED with ErrIssuanceInvalid, leaving row and ledger unchanged.
+	t.Run("config_same_phase_refused", func(t *testing.T) {
+		s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_strand_2.sqlite"))
+		_, initTuple := createTestReplacement(t, s, "b-strand-cfg-same", 4203, 4204, "g1", "g2", "clone_requested")
+
+		openedClone, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:   initTuple,
+			NewPhase: "clone_requested",
+			Kind:     "clone",
+		})
+		if err != nil {
+			t.Fatalf("open clone: %v", err)
+		}
+		settledClone, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   openedClone,
+			OpID:     openedClone.OpID,
+			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			NewPhase: "clone_requested",
+		})
+		if err != nil {
+			t.Fatalf("settle clone: %v", err)
+		}
+
+		openedConfig, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:   settledClone,
+			NewPhase: "clone_requested",
+			Kind:     "config",
+		})
+		if err != nil {
+			t.Fatalf("open config: %v", err)
+		}
+
+		// Try settling config with NewPhase: "clone_requested"
+		_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   openedConfig,
+			OpID:     openedConfig.OpID,
+			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			NewPhase: "clone_requested",
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid when settling config with clone_requested, got %v", err)
+		}
+
+		// Assert replacement row unchanged
+		rTuple, err := s.ReadReplacementTuple(ctx, "b-strand-cfg-same", "g2")
+		if err != nil {
+			t.Fatalf("read replacement: %v", err)
+		}
+		if rTuple.Phase != "clone_requested" || rTuple.OpID != openedConfig.OpID || rTuple.Revision != openedConfig.Revision {
+			t.Errorf("tuple modified after refused settle: got %+v", rTuple)
+		}
+
+		var ledgerCount int
+		err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_op_settlements WHERE table_name = 'session_runtime_replacements' AND row_id = 'b-strand-cfg-same' AND row_generation = 'g2' AND kind = 'config'`).Scan(&ledgerCount)
+		if err != nil {
+			t.Fatalf("query ledger: %v", err)
+		}
+		if ledgerCount != 0 {
+			t.Errorf("ledger has %d config rows, want 0", ledgerCount)
+		}
+	})
+
+	// 3. Sequence 2 (codex-b finding 2):
+	// Settle final destroy of destroy_requested as succeeded with Complete=false.
+	// Must be REFUSED with ErrIssuanceInvalid, leaving row and ledger unchanged.
+	t.Run("destroy_complete_false_refused", func(t *testing.T) {
+		s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_strand_3.sqlite"))
+		_, initTuple := createTestReplacement(t, s, "b-strand-destroy", 4205, 4206, "g1", "g2", "destroy_requested")
+
+		openedDestroy, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect:   initTuple,
+			NewPhase: "destroy_requested",
+			Kind:     "destroy",
+		})
+		if err != nil {
+			t.Fatalf("open destroy: %v", err)
+		}
+
+		// Settle destroy with Complete: replacementComplete(false)
+		_, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   openedDestroy,
+			OpID:     openedDestroy.OpID,
+			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			Complete: replacementComplete(false),
+		})
+		if !errors.Is(err, ErrIssuanceInvalid) {
+			t.Fatalf("expected ErrIssuanceInvalid when settling destroy with Complete: replacementComplete(false), got %v", err)
+		}
+
+		// Assert row is unchanged
+		rTuple, err := s.ReadReplacementTuple(ctx, "b-strand-destroy", "g2")
+		if err != nil {
+			t.Fatalf("read replacement tuple: %v", err)
+		}
+		if rTuple.State != "INTENT" || rTuple.Phase != "destroy_requested" || rTuple.OpID != openedDestroy.OpID || rTuple.Revision != openedDestroy.Revision {
+			t.Errorf("tuple modified after refused destroy settle: got %+v, want %+v", rTuple, openedDestroy)
+		}
+
+		var ledgerCount int
+		err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_op_settlements WHERE table_name = 'session_runtime_replacements' AND row_id = 'b-strand-destroy' AND row_generation = 'g2' AND op_id = ?`, openedDestroy.OpID).Scan(&ledgerCount)
+		if err != nil {
+			t.Fatalf("query ledger: %v", err)
+		}
+		if ledgerCount != 0 {
+			t.Errorf("ledger count = %d, want 0", ledgerCount)
+		}
+
+		// Settle destroy with Complete: replacementComplete(true) now succeeds and completes the row
+		settledDestroy, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect:   openedDestroy,
+			OpID:     openedDestroy.OpID,
+			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			Complete: replacementComplete(true),
+		})
+		if err != nil {
+			t.Fatalf("settle destroy with Complete: replacementComplete(true): %v", err)
+		}
+		if settledDestroy.State != "COMPLETE" {
+			t.Errorf("settled destroy State = %q, want COMPLETE", settledDestroy.State)
+		}
+		if settledDestroy.Phase != "destroy_requested" {
+			t.Errorf("settled destroy Phase = %q, want destroy_requested", settledDestroy.Phase)
+		}
+		if settledDestroy.OpID != "" {
+			t.Errorf("settled destroy OpID = %q, want empty", settledDestroy.OpID)
+		}
+	})
+}
+
+func TestReplacementIssuance_FinalSettlement_TableDriven(t *testing.T) {
+	ctx := context.Background()
+
+	type testCase struct {
+		name      string
+		kind      string
+		phase     string
+		outcome   string
+		newPhase  string
+		complete  bool
+		wantPhase string
+		wantState string
+		wantErr   bool
+	}
+
+	tests := []testCase{
+		// clone in clone_requested
+		{
+			name: "clone_succeeded_newphase_omitted", kind: "clone", phase: "clone_requested",
+			outcome: "succeeded", newPhase: "", complete: false,
+			wantPhase: "clone_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "clone_succeeded_newphase_same", kind: "clone", phase: "clone_requested",
+			outcome: "succeeded", newPhase: "clone_requested", complete: false,
+			wantPhase: "clone_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "clone_succeeded_newphase_advance_refused", kind: "clone", phase: "clone_requested",
+			outcome: "succeeded", newPhase: "move_requested", complete: false,
+			wantErr: true,
+		},
+		{
+			name: "clone_succeeded_complete_refused", kind: "clone", phase: "clone_requested",
+			outcome: "succeeded", newPhase: "clone_requested", complete: true,
+			wantErr: true,
+		},
+		{
+			name: "clone_rejected_same_phase_accepted", kind: "clone", phase: "clone_requested",
+			outcome: "rejected", newPhase: "", complete: false,
+			wantPhase: "clone_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "clone_rejected_advance_refused", kind: "clone", phase: "clone_requested",
+			outcome: "rejected", newPhase: "move_requested", complete: false,
+			wantErr: true,
+		},
+
+		// config in clone_requested
+		{
+			name: "config_succeeded_newphase_omitted_derives_move", kind: "config", phase: "clone_requested",
+			outcome: "succeeded", newPhase: "", complete: false,
+			wantPhase: "move_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "config_succeeded_newphase_move_accepted", kind: "config", phase: "clone_requested",
+			outcome: "succeeded", newPhase: "move_requested", complete: false,
+			wantPhase: "move_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "config_succeeded_newphase_same_refused", kind: "config", phase: "clone_requested",
+			outcome: "succeeded", newPhase: "clone_requested", complete: false,
+			wantErr: true,
+		},
+		{
+			name: "config_succeeded_complete_refused", kind: "config", phase: "clone_requested",
+			outcome: "succeeded", newPhase: "move_requested", complete: true,
+			wantErr: true,
+		},
+		{
+			name: "config_rejected_same_phase_accepted", kind: "config", phase: "clone_requested",
+			outcome: "rejected", newPhase: "", complete: false,
+			wantPhase: "clone_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "config_rejected_advance_refused", kind: "config", phase: "clone_requested",
+			outcome: "rejected", newPhase: "move_requested", complete: false,
+			wantErr: true,
+		},
+
+		// move in move_requested
+		{
+			name: "move_succeeded_newphase_omitted_refused", kind: "move", phase: "move_requested",
+			outcome: "succeeded", newPhase: "", complete: false,
+			wantErr: true, // caller must be explicit!
+		},
+		{
+			name: "move_succeeded_newphase_same_accepted", kind: "move", phase: "move_requested",
+			outcome: "succeeded", newPhase: "move_requested", complete: false,
+			wantPhase: "move_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "move_succeeded_newphase_destroy_accepted", kind: "move", phase: "move_requested",
+			outcome: "succeeded", newPhase: "destroy_requested", complete: false,
+			wantPhase: "destroy_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "move_succeeded_newphase_backwards_refused", kind: "move", phase: "move_requested",
+			outcome: "succeeded", newPhase: "clone_requested", complete: false,
+			wantErr: true,
+		},
+		{
+			name: "move_succeeded_complete_refused", kind: "move", phase: "move_requested",
+			outcome: "succeeded", newPhase: "destroy_requested", complete: true,
+			wantErr: true,
+		},
+		{
+			name: "move_rejected_same_phase_accepted", kind: "move", phase: "move_requested",
+			outcome: "rejected", newPhase: "", complete: false,
+			wantPhase: "move_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "move_rejected_advance_refused", kind: "move", phase: "move_requested",
+			outcome: "rejected", newPhase: "destroy_requested", complete: false,
+			wantErr: true,
+		},
+
+		// attach in move_requested
+		{
+			name: "attach_succeeded_newphase_omitted_derives_destroy", kind: "attach", phase: "move_requested",
+			outcome: "succeeded", newPhase: "", complete: false,
+			wantPhase: "destroy_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "attach_succeeded_newphase_destroy_accepted", kind: "attach", phase: "move_requested",
+			outcome: "succeeded", newPhase: "destroy_requested", complete: false,
+			wantPhase: "destroy_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "attach_succeeded_newphase_same_refused", kind: "attach", phase: "move_requested",
+			outcome: "succeeded", newPhase: "move_requested", complete: false,
+			wantErr: true,
+		},
+		{
+			name: "attach_succeeded_complete_refused", kind: "attach", phase: "move_requested",
+			outcome: "succeeded", newPhase: "destroy_requested", complete: true,
+			wantErr: true,
+		},
+		{
+			name: "attach_rejected_same_phase_accepted", kind: "attach", phase: "move_requested",
+			outcome: "rejected", newPhase: "", complete: false,
+			wantPhase: "move_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "attach_rejected_advance_refused", kind: "attach", phase: "move_requested",
+			outcome: "rejected", newPhase: "destroy_requested", complete: false,
+			wantErr: true,
+		},
+
+		// destroy in destroy_requested
+		{
+			name: "destroy_succeeded_complete_false_refused", kind: "destroy", phase: "destroy_requested",
+			outcome: "succeeded", newPhase: "", complete: false,
+			wantErr: true,
+		},
+		{
+			name: "destroy_succeeded_complete_true_accepted", kind: "destroy", phase: "destroy_requested",
+			outcome: "succeeded", newPhase: "", complete: true,
+			wantPhase: "destroy_requested", wantState: "COMPLETE", wantErr: false,
+		},
+		{
+			name: "destroy_succeeded_complete_true_explicit_phase_accepted", kind: "destroy", phase: "destroy_requested",
+			outcome: "succeeded", newPhase: "destroy_requested", complete: true,
+			wantPhase: "destroy_requested", wantState: "COMPLETE", wantErr: false,
+		},
+		{
+			name: "destroy_succeeded_complete_true_wrong_phase_refused", kind: "destroy", phase: "destroy_requested",
+			outcome: "succeeded", newPhase: "move_requested", complete: true,
+			wantErr: true,
+		},
+		{
+			name: "destroy_rejected_complete_false_accepted", kind: "destroy", phase: "destroy_requested",
+			outcome: "rejected", newPhase: "", complete: false,
+			wantPhase: "destroy_requested", wantState: "INTENT", wantErr: false,
+		},
+		{
+			name: "destroy_rejected_complete_true_refused", kind: "destroy", phase: "destroy_requested",
+			outcome: "rejected", newPhase: "", complete: true,
+			wantErr: true,
+		},
+	}
+
+	for _, step := range []struct{ kind, phase, next string }{
+		{"clone", "clone_requested", "move_requested"},
+		{"config", "clone_requested", "move_requested"},
+		{"move", "move_requested", "destroy_requested"},
+		{"attach", "move_requested", "destroy_requested"},
+		{"destroy", "destroy_requested", "move_requested"},
+	} {
+		tests = append(tests,
+			testCase{name: step.kind + "_failed_stays", kind: step.kind, phase: step.phase, outcome: "failed", wantPhase: step.phase, wantState: "INTENT"},
+			testCase{name: step.kind + "_failed_advance_refused", kind: step.kind, phase: step.phase, outcome: "failed", newPhase: step.next, wantErr: true},
+			testCase{name: step.kind + "_failed_complete_refused", kind: step.kind, phase: step.phase, outcome: "failed", complete: true, wantErr: true},
+			testCase{name: step.kind + "_rejected_complete_refused", kind: step.kind, phase: step.phase, outcome: "rejected", complete: true, wantErr: true},
+		)
+	}
+
+	for idx, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openMigrated17Store(t, filepath.Join(t.TempDir(), fmt.Sprintf("test_tbl_%d.sqlite", idx)))
+			bindingID := fmt.Sprintf("b-tbl-%d", idx)
+			_, initTuple := createTestReplacement(t, s, bindingID, 4300+idx*2, 4301+idx*2, "g1", "g2", tc.phase)
+
+			// Helper to set up prerequisites so opening tc.kind is allowed
+			var curTuple = initTuple
+			switch tc.kind {
+			case "config":
+				cOpen, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+					Expect: curTuple, NewPhase: "clone_requested", Kind: "clone",
+				})
+				if err != nil {
+					t.Fatalf("setup open clone: %v", err)
+				}
+				curTuple, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+					Expect: cOpen, OpID: cOpen.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewPhase: "clone_requested",
+				})
+				if err != nil {
+					t.Fatalf("setup settle clone: %v", err)
+				}
+			case "attach":
+				mOpen, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+					Expect: curTuple, NewPhase: "move_requested", Kind: "move",
+				})
+				if err != nil {
+					t.Fatalf("setup open move: %v", err)
+				}
+				curTuple, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+					Expect: mOpen, OpID: mOpen.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewPhase: "move_requested",
+				})
+				if err != nil {
+					t.Fatalf("setup settle move: %v", err)
+				}
+			}
+
+			opened, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+				Expect:   curTuple,
+				NewPhase: tc.phase,
+				Kind:     tc.kind,
+			})
+			if err != nil {
+				t.Fatalf("open %s in %s: %v", tc.kind, tc.phase, err)
+			}
+
+			evidence := Evidence{Kind: "S0", Outcome: tc.outcome}
+			if tc.outcome == "failed" {
+				opened, err = s.RecordReplacementTaskUPID(ctx, bindingID, "g2", opened.OpID, "UPID:failed-table", time.Now().UTC())
+				if err != nil {
+					t.Fatal(err)
+				}
+				evidence.Kind, evidence.UPID = "S1", opened.TaskUPID
+			}
+			var ledgerBefore int
+			if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM session_op_settlements").Scan(&ledgerBefore); err != nil {
+				t.Fatal(err)
+			}
+			settled, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+				Expect:   opened,
+				OpID:     opened.OpID,
+				Evidence: evidence,
+				NewPhase: tc.newPhase,
+				Complete: replacementComplete(tc.complete),
+			})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (settled tuple: %+v)", settled)
+				}
+				if !errors.Is(err, ErrIssuanceInvalid) {
+					t.Fatalf("expected ErrIssuanceInvalid, got %v", err)
+				}
+				actual, readErr := s.ReadReplacementTuple(ctx, bindingID, "g2")
+				if readErr != nil || actual != opened {
+					t.Fatalf("refused call changed row: %v, %+v", readErr, actual)
+				}
+				var ledgerAfter int
+				if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM session_op_settlements").Scan(&ledgerAfter); err != nil {
+					t.Fatal(err)
+				}
+				if ledgerAfter != ledgerBefore {
+					t.Fatal("refused call changed ledger")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				actual, readErr := s.ReadReplacementTuple(ctx, bindingID, "g2")
+				if readErr != nil || actual != settled || actual.OpID != "" {
+					t.Fatalf("settlement not persisted: %v, %+v", readErr, actual)
+				}
+				if settled.Phase != tc.wantPhase {
+					t.Errorf("settled Phase = %q, want %q", settled.Phase, tc.wantPhase)
+				}
+				if settled.State != tc.wantState {
+					t.Errorf("settled State = %q, want %q", settled.State, tc.wantState)
+				}
+			}
+		})
+	}
+}
+
+func TestReplacementIssuance_FinalSettlement_FullHappyChain(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("full_chain_with_attach", func(t *testing.T) {
+		s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_happy_final_1.sqlite"))
+		_, initTuple := createTestReplacement(t, s, "b-happy-final-1", 4401, 4402, "g1", "g2", "clone_requested")
+
+		// 1. clone (stays in clone_requested)
+		op1, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect: initTuple, NewPhase: "clone_requested", Kind: "clone",
+		})
+		if err != nil {
+			t.Fatalf("open clone: %v", err)
+		}
+		set1, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect: op1, OpID: op1.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			// NewPhase omitted: stays clone_requested
+		})
+		if err != nil {
+			t.Fatalf("settle clone: %v", err)
+		}
+		if set1.Phase != "clone_requested" || set1.State != "INTENT" {
+			t.Fatalf("after clone: phase=%s state=%s", set1.Phase, set1.State)
+		}
+
+		// 2. config (NewPhase omitted: must derive move_requested)
+		op2, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect: set1, NewPhase: "clone_requested", Kind: "config",
+		})
+		if err != nil {
+			t.Fatalf("open config: %v", err)
+		}
+		set2, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect: op2, OpID: op2.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			// NewPhase omitted: must derive move_requested!
+		})
+		if err != nil {
+			t.Fatalf("settle config: %v", err)
+		}
+		if set2.Phase != "move_requested" || set2.State != "INTENT" {
+			t.Fatalf("after config: phase=%s state=%s, want move_requested/INTENT", set2.Phase, set2.State)
+		}
+
+		// 3. move (explicit NewPhase: move_requested, attach follows)
+		op3, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect: set2, NewPhase: "move_requested", Kind: "move",
+		})
+		if err != nil {
+			t.Fatalf("open move: %v", err)
+		}
+		set3, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect: op3, OpID: op3.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			NewPhase: "move_requested", // explicit
+		})
+		if err != nil {
+			t.Fatalf("settle move: %v", err)
+		}
+		if set3.Phase != "move_requested" || set3.State != "INTENT" {
+			t.Fatalf("after move: phase=%s state=%s", set3.Phase, set3.State)
+		}
+
+		// 4. attach (NewPhase omitted: must derive destroy_requested)
+		op4, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect: set3, NewPhase: "move_requested", Kind: "attach",
+		})
+		if err != nil {
+			t.Fatalf("open attach: %v", err)
+		}
+		set4, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect: op4, OpID: op4.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			// NewPhase omitted: must derive destroy_requested!
+		})
+		if err != nil {
+			t.Fatalf("settle attach: %v", err)
+		}
+		if set4.Phase != "destroy_requested" || set4.State != "INTENT" {
+			t.Fatalf("after attach: phase=%s state=%s, want destroy_requested/INTENT", set4.Phase, set4.State)
+		}
+
+		// 5. destroy (Complete: replacementComplete(true))
+		op5, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect: set4, NewPhase: "destroy_requested", Kind: "destroy",
+		})
+		if err != nil {
+			t.Fatalf("open destroy: %v", err)
+		}
+		set5, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect: op5, OpID: op5.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			Complete: replacementComplete(true),
+		})
+		if err != nil {
+			t.Fatalf("settle destroy: %v", err)
+		}
+		if set5.State != "COMPLETE" || set5.Phase != "destroy_requested" {
+			t.Fatalf("after destroy: phase=%s state=%s, want COMPLETE", set5.Phase, set5.State)
+		}
+	})
+
+	t.Run("full_chain_without_attach", func(t *testing.T) {
+		s := openMigrated17Store(t, filepath.Join(t.TempDir(), "test_happy_final_2.sqlite"))
+		_, initTuple := createTestReplacement(t, s, "b-happy-final-2", 4411, 4412, "g1", "g2", "clone_requested")
+
+		// 1. clone
+		op1, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect: initTuple, NewPhase: "clone_requested", Kind: "clone",
+		})
+		if err != nil {
+			t.Fatalf("open clone: %v", err)
+		}
+		set1, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect: op1, OpID: op1.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+		})
+		if err != nil {
+			t.Fatalf("settle clone: %v", err)
+		}
+
+		// 2. config (NewPhase omitted: derives move_requested)
+		op2, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect: set1, NewPhase: "clone_requested", Kind: "config",
+		})
+		if err != nil {
+			t.Fatalf("open config: %v", err)
+		}
+		set2, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect: op2, OpID: op2.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+		})
+		if err != nil {
+			t.Fatalf("settle config: %v", err)
+		}
+		if set2.Phase != "move_requested" {
+			t.Fatalf("after config: phase=%s, want move_requested", set2.Phase)
+		}
+
+		// 3. move (explicit NewPhase: destroy_requested, skipping attach)
+		op3, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect: set2, NewPhase: "move_requested", Kind: "move",
+		})
+		if err != nil {
+			t.Fatalf("open move: %v", err)
+		}
+		set3, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect: op3, OpID: op3.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			NewPhase: "destroy_requested", // advance directly
+		})
+		if err != nil {
+			t.Fatalf("settle move: %v", err)
+		}
+		if set3.Phase != "destroy_requested" {
+			t.Fatalf("after move: phase=%s, want destroy_requested", set3.Phase)
+		}
+
+		// 4. destroy (Complete: replacementComplete(true))
+		op4, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+			Expect: set3, NewPhase: "destroy_requested", Kind: "destroy",
+		})
+		if err != nil {
+			t.Fatalf("open destroy: %v", err)
+		}
+		set4, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+			Expect: op4, OpID: op4.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+			Complete: replacementComplete(true),
+		})
+		if err != nil {
+			t.Fatalf("settle destroy: %v", err)
+		}
+		if set4.State != "COMPLETE" {
+			t.Fatalf("after destroy: state=%s, want COMPLETE", set4.State)
+		}
+	})
+}
+
+// TestReplacementIssuance_FinalSettlement_ExhaustiveWalk verifies the invariant:
+// "no open issuance and the last ledger row succeeded and final implies the row advanced or completed"
+func TestReplacementIssuance_FinalSettlement_ExhaustiveWalk(t *testing.T) {
+	ctx := context.Background()
+	s := openMigrated17Store(t, filepath.Join(t.TempDir(), "walk.sqlite"))
+
+	// We test valid sequences across each phase in replacementPhaseChains.
+	// For each phase and its final kind: settling as succeeded MUST result in the phase
+	// advancing or state becoming COMPLETE.
+	walkScenarios := []struct {
+		name       string
+		phase      string
+		kind       string
+		isFinal    bool
+		inputPhase string
+		complete   bool
+		wantNextPh string
+		wantComp   bool
+	}{
+		{
+			name:  "clone_in_clone_requested_not_final",
+			phase: "clone_requested", kind: "clone", isFinal: false,
+			inputPhase: "", complete: false,
+			wantNextPh: "clone_requested", wantComp: false,
+		},
+		{
+			name:  "config_in_clone_requested_is_final",
+			phase: "clone_requested", kind: "config", isFinal: true,
+			inputPhase: "", complete: false,
+			wantNextPh: "move_requested", wantComp: false,
+		},
+		{
+			name:  "move_in_move_requested_when_attach_follows",
+			phase: "move_requested", kind: "move", isFinal: false,
+			inputPhase: "move_requested", complete: false,
+			wantNextPh: "move_requested", wantComp: false,
+		},
+		{
+			name:  "move_in_move_requested_when_skipping_attach",
+			phase: "move_requested", kind: "move", isFinal: true,
+			inputPhase: "destroy_requested", complete: false,
+			wantNextPh: "destroy_requested", wantComp: false,
+		},
+		{
+			name:  "attach_in_move_requested_is_final",
+			phase: "move_requested", kind: "attach", isFinal: true,
+			inputPhase: "", complete: false,
+			wantNextPh: "destroy_requested", wantComp: false,
+		},
+		{
+			name:  "destroy_in_destroy_requested_is_final",
+			phase: "destroy_requested", kind: "destroy", isFinal: true,
+			inputPhase: "", complete: true,
+			wantNextPh: "destroy_requested", wantComp: true,
+		},
+	}
+
+	for idx, sc := range walkScenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			bID := fmt.Sprintf("b-walk-%d", idx)
+			_, initTuple := createTestReplacement(t, s, bID, 4500+idx*2, 4501+idx*2, "g1", "g2", sc.phase)
+
+			var curTuple = initTuple
+			switch sc.kind {
+			case "config":
+				cOp, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+					Expect: curTuple, NewPhase: "clone_requested", Kind: "clone",
+				})
+				if err != nil {
+					t.Fatalf("open clone: %v", err)
+				}
+				curTuple, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+					Expect: cOp, OpID: cOp.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewPhase: "clone_requested",
+				})
+				if err != nil {
+					t.Fatalf("settle clone: %v", err)
+				}
+			case "attach":
+				mOp, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+					Expect: curTuple, NewPhase: "move_requested", Kind: "move",
+				})
+				if err != nil {
+					t.Fatalf("open move: %v", err)
+				}
+				curTuple, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+					Expect: mOp, OpID: mOp.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewPhase: "move_requested",
+				})
+				if err != nil {
+					t.Fatalf("settle move: %v", err)
+				}
+			}
+
+			opened, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+				Expect:   curTuple,
+				NewPhase: sc.phase,
+				Kind:     sc.kind,
+			})
+			if err != nil {
+				t.Fatalf("open %s: %v", sc.kind, err)
+			}
+
+			settled, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+				Expect:   opened,
+				OpID:     opened.OpID,
+				Evidence: Evidence{Kind: "S0", Outcome: "succeeded"},
+				NewPhase: sc.inputPhase,
+				Complete: replacementComplete(sc.complete),
+			})
+			if err != nil {
+				t.Fatalf("settle %s: %v", sc.kind, err)
+			}
+
+			// Invariant check:
+			// "no open issuance and the last ledger row succeeded and final implies the row advanced or completed"
+			if settled.OpID != "" {
+				t.Fatalf("issuance not cleared: OpID = %q", settled.OpID)
+			}
+
+			if sc.isFinal {
+				if sc.wantComp {
+					if settled.State != "COMPLETE" {
+						t.Errorf("invariant violated: final %s succeeded but state is %q, want COMPLETE", sc.kind, settled.State)
+					}
+				} else {
+					if settled.Phase == sc.phase {
+						t.Errorf("invariant violated: final %s succeeded but phase remained %q, did not advance", sc.kind, settled.Phase)
+					}
+					if settled.Phase != sc.wantNextPh {
+						t.Errorf("phase = %q, want %q", settled.Phase, sc.wantNextPh)
+					}
+				}
+			} else {
+				if settled.Phase != sc.phase {
+					t.Errorf("non-final %s advanced phase unexpectedly to %q", sc.kind, settled.Phase)
+				}
+			}
+		})
+	}
+}
+
+func replacementComplete(value bool) *bool { return &value }

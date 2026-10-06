@@ -535,9 +535,74 @@ type SettleReplacementInput struct {
 	Expect   ReplacementTuple
 	OpID     string
 	Evidence Evidence // reuse T3a's Evidence
-	NewPhase string   // the phase written with the settlement: the same phase if the issuance was not the final one of the phase, or the next phase
-	Complete bool     // set state COMPLETE and completed_at in the same UPDATE (only after the final destroy_requested issuance succeeded)
+	NewPhase string   // the phase written with the settlement; see resolveReplacementSettlement for what is derived, required or refused
+	Complete *bool    // nil derives the value; true or false is an explicit assertion that must agree with the derived value
 	Now      time.Time
+}
+
+// resolveReplacementSettlement is the single place that decides where a replacement row goes when an issuance settles. The phase
+// advances, or the row completes, ONLY in the UPDATE that settles the phase's final issuance as succeeded, so a succeeded
+// settlement of a final issuance can never leave the row where it was:
+//
+//   - clone (succeeded): phase stays clone_requested (config must follow); NewPhase empty or equal to it.
+//   - config (succeeded, final of clone_requested): the row moves to move_requested; NewPhase empty derives it, anything else is invalid.
+//   - move (succeeded): the caller decides whether an attach follows, so NewPhase is REQUIRED and must be move_requested (an attach
+//     issuance is opened next; the caller carries that responsibility) or destroy_requested (no attach needed).
+//   - attach (succeeded, final of move_requested): the row moves to destroy_requested; NewPhase empty derives it.
+//   - destroy (succeeded, final of destroy_requested): the row completes in the same UPDATE. Complete nil derives true; an explicit
+//     false is invalid; NewPhase empty or equal to the current phase.
+//   - rejected or failed outcomes: the phase and state stay, the issuance is cleared; Complete true or a phase change is invalid.
+//
+// Complete true is invalid for every kind except a succeeded destroy.
+func resolveReplacementSettlement(phase, kind, outcome, newPhase string, complete *bool) (string, bool, error) {
+	if outcome != "succeeded" {
+		if newPhase != "" && newPhase != phase {
+			return "", false, fmt.Errorf("%w: %s settlement cannot advance phase %q to %q", ErrIssuanceInvalid, outcome, phase, newPhase)
+		}
+		if complete != nil && *complete {
+			return "", false, fmt.Errorf("%w: %s settlement cannot complete the replacement", ErrIssuanceInvalid, outcome)
+		}
+		return phase, false, nil
+	}
+	switch {
+	case kind == "clone" && phase == ReplacementCloneRequested:
+		if newPhase != "" && newPhase != phase {
+			return "", false, fmt.Errorf("%w: succeeded clone keeps phase %s, got %q", ErrIssuanceInvalid, phase, newPhase)
+		}
+		newPhase = phase
+	case kind == "config" && phase == ReplacementCloneRequested:
+		if newPhase == "" {
+			newPhase = ReplacementMoveRequested
+		}
+		if newPhase != ReplacementMoveRequested {
+			return "", false, fmt.Errorf("%w: succeeded final config must move the row to %s, got %q", ErrIssuanceInvalid, ReplacementMoveRequested, newPhase)
+		}
+	case kind == "move" && phase == ReplacementMoveRequested:
+		if newPhase != ReplacementMoveRequested && newPhase != ReplacementDestroyRequested {
+			return "", false, fmt.Errorf("%w: succeeded move requires an explicit new phase of %s (attach follows) or %s (no attach), got %q", ErrIssuanceInvalid, ReplacementMoveRequested, ReplacementDestroyRequested, newPhase)
+		}
+	case kind == "attach" && phase == ReplacementMoveRequested:
+		if newPhase == "" {
+			newPhase = ReplacementDestroyRequested
+		}
+		if newPhase != ReplacementDestroyRequested {
+			return "", false, fmt.Errorf("%w: succeeded final attach must move the row to %s, got %q", ErrIssuanceInvalid, ReplacementDestroyRequested, newPhase)
+		}
+	case kind == "destroy" && phase == ReplacementDestroyRequested:
+		if newPhase != "" && newPhase != phase {
+			return "", false, fmt.Errorf("%w: succeeded destroy keeps phase %s, got %q", ErrIssuanceInvalid, phase, newPhase)
+		}
+		if complete != nil && !*complete {
+			return "", false, fmt.Errorf("%w: a succeeded final destroy must complete the replacement in the same UPDATE", ErrIssuanceInvalid)
+		}
+		return phase, true, nil
+	default:
+		return "", false, fmt.Errorf("%w: kind %q cannot be settled in phase %q", ErrIssuanceInvalid, kind, phase)
+	}
+	if complete != nil && *complete {
+		return "", false, fmt.Errorf("%w: only a succeeded final destroy can complete the replacement (got %s in %s)", ErrIssuanceInvalid, kind, phase)
+	}
+	return newPhase, false, nil
 }
 
 // SettleReplacementIssuance, in one transaction: re-reads and compares the tuple, INSERTs the ledger row (ordinary INSERT, never
@@ -568,23 +633,16 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 			return ReplacementTuple{}, fmt.Errorf("%w: invalid S1 outcome %q", ErrIssuanceInvalid, in.Evidence.Outcome)
 		}
 	}
-	if in.Complete {
-		if in.Expect.Phase != ReplacementDestroyRequested || in.Expect.OpKind != "destroy" || in.Evidence.Outcome != "succeeded" {
-			return ReplacementTuple{}, fmt.Errorf("%w: replacement can only complete on succeeded final destroy issuance in %s phase (got %s/%s/%s)", ErrIssuanceInvalid, ReplacementDestroyRequested, in.Expect.Phase, in.Expect.OpKind, in.Evidence.Outcome)
-		}
+	newPhase, complete, err := resolveReplacementSettlement(in.Expect.Phase, in.Expect.OpKind, in.Evidence.Outcome, in.NewPhase, in.Complete)
+	if err != nil {
+		return ReplacementTuple{}, err
 	}
-	if in.NewPhase == "" {
-		in.NewPhase = in.Expect.Phase
+	if replacementPhaseRank(newPhase) < replacementPhaseRank(in.Expect.Phase) {
+		return ReplacementTuple{}, fmt.Errorf("%w: new phase %q cannot move backwards from %q", ErrIssuanceInvalid, newPhase, in.Expect.Phase)
 	}
-	if replacementPhaseRank(in.NewPhase) < replacementPhaseRank(in.Expect.Phase) {
-		return ReplacementTuple{}, fmt.Errorf("%w: new phase %q cannot move backwards from %q", ErrIssuanceInvalid, in.NewPhase, in.Expect.Phase)
-	}
-	if in.NewPhase != in.Expect.Phase {
-		if in.Evidence.Outcome != "succeeded" {
-			return ReplacementTuple{}, fmt.Errorf("%w: phase advance requires succeeded outcome, got %q", ErrIssuanceInvalid, in.Evidence.Outcome)
-		}
-		if !validChainNextPhase(in.Expect.Phase, in.NewPhase) {
-			return ReplacementTuple{}, fmt.Errorf("%w: invalid phase advance from %q to %q", ErrIssuanceInvalid, in.Expect.Phase, in.NewPhase)
+	if newPhase != in.Expect.Phase {
+		if !validChainNextPhase(in.Expect.Phase, newPhase) {
+			return ReplacementTuple{}, fmt.Errorf("%w: invalid phase advance from %q to %q", ErrIssuanceInvalid, in.Expect.Phase, newPhase)
 		}
 		if !kindMayAdvancePhase(in.Expect.Phase, in.Expect.OpKind) {
 			return ReplacementTuple{}, fmt.Errorf("%w: kind %q cannot advance phase from %q", ErrIssuanceInvalid, in.Expect.OpKind, in.Expect.Phase)
@@ -616,10 +674,8 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 		return ReplacementTuple{}, ErrIssuanceConflict
 	}
 
-	if in.Complete {
-		if current.Phase != ReplacementDestroyRequested || current.OpKind != "destroy" || in.Evidence.Outcome != "succeeded" {
-			return ReplacementTuple{}, fmt.Errorf("%w: replacement can only complete on succeeded final destroy issuance in %s phase (got %s/%s/%s)", ErrIssuanceInvalid, ReplacementDestroyRequested, current.Phase, current.OpKind, in.Evidence.Outcome)
-		}
+	if _, _, err := resolveReplacementSettlement(current.Phase, current.OpKind, in.Evidence.Outcome, in.NewPhase, in.Complete); err != nil {
+		return ReplacementTuple{}, err
 	}
 
 	if current.RuntimeBindingID != in.Expect.RuntimeBindingID ||
@@ -645,12 +701,9 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 		return ReplacementTuple{}, ErrIssuanceConflict
 	}
 
-	if in.NewPhase != current.Phase {
-		if in.Evidence.Outcome != "succeeded" {
-			return ReplacementTuple{}, fmt.Errorf("%w: phase advance requires succeeded outcome, got %q", ErrIssuanceInvalid, in.Evidence.Outcome)
-		}
-		if !validChainNextPhase(current.Phase, in.NewPhase) {
-			return ReplacementTuple{}, fmt.Errorf("%w: invalid phase advance from %q to %q", ErrIssuanceInvalid, current.Phase, in.NewPhase)
+	if newPhase != current.Phase {
+		if !validChainNextPhase(current.Phase, newPhase) {
+			return ReplacementTuple{}, fmt.Errorf("%w: invalid phase advance from %q to %q", ErrIssuanceInvalid, current.Phase, newPhase)
 		}
 		if !kindMayAdvancePhase(current.Phase, current.OpKind) {
 			return ReplacementTuple{}, fmt.Errorf("%w: kind %q cannot advance phase from %q", ErrIssuanceInvalid, current.OpKind, current.Phase)
@@ -691,7 +744,7 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 
 	newRevision := current.Revision + 1
 	newState := current.State
-	if in.Complete {
+	if complete {
 		newState = "COMPLETE"
 	}
 
@@ -708,7 +761,7 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 		revision = ?
 		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id = ? AND foreign_write = 0`,
 		newState,
-		in.NewPhase,
+		newPhase,
 		newState,
 		formatSessionTime(in.Now),
 		newRevision,
@@ -739,7 +792,7 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 		SourceGeneration: current.SourceGeneration,
 		TargetGeneration: current.TargetGeneration,
 		State:            newState,
-		Phase:            in.NewPhase,
+		Phase:            newPhase,
 		VMID:             current.VMID,
 		TargetVMID:       current.TargetVMID,
 		Revision:         newRevision,
@@ -797,7 +850,7 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 	if replacementPhaseRank(in.Next.NewPhase) < replacementPhaseRank(in.Settle.NewPhase) {
 		return ReplacementTuple{}, fmt.Errorf("%w: next phase %q cannot move backwards from settle phase %q", ErrIssuanceInvalid, in.Next.NewPhase, in.Settle.NewPhase)
 	}
-	if in.Settle.Complete {
+	if in.Settle.Complete != nil && *in.Settle.Complete {
 		return ReplacementTuple{}, fmt.Errorf("%w: handoff settlement cannot complete replacement", ErrIssuanceInvalid)
 	}
 	var nextPhaseTargetVMID int
