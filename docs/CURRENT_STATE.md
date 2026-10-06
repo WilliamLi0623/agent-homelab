@@ -1,5 +1,53 @@
 # Current state (canonical)
 
+## Current checkpoint: 2026-10-06, codex-b continuation
+
+The owner directly assigned the current Codex chat to take over orchestration,
+start WP-01B review round 5 and continue the dependency-ordered work, and later
+explicitly granted the agent permissions needed to continue. Gemini is the single
+implementation worker; Muse and Gemini review in separate detached checkouts;
+codex-b independently verifies their conclusions. Merge and destructive owner
+gates remain in force. Older status paragraphs below are historical snapshots.
+
+- Live remote `main`: `d6f398b155295661993d97ac8b91d4410213433d`.
+  WP-01B branch `agent/wp01b-store-20261005` was clean and published at
+  `c7f2c20df8d0368695964053160ed9ee9cc8c89c` at continuation preflight.
+  T4a is `8c5d627`; the latest binding fix is `c7f2c20`.
+- [WP-01B PR #9](https://github.com/WilliamLi0623/codex-homelab/pull/9)
+  is open. [CI run 37457965844](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37457965844)
+  passed Linux build/vet/full tests, race for store/sessionruntime, UI,
+  secret/public-hygiene and commit identity checks. Linux build and race use
+  synthetic merge `fd323ecdb8ec6d91ad15588fa705d820be5f2289`
+  (head `c7f2c20` into base `d6f398b`); this is integration evidence, not a
+  claim that the unmerged branch alone was checked on Linux.
+- codex-b independently ran Windows Go 1.27.0 build, vet and full tests on
+  a fresh exact-head checkout: all pass. The four top-level `TestReview4*`
+  regressions pass on `c7f2c20` and fail when only the old issuance implementation
+  from `8c5d627` is mapped through Go overlay; the positive failed-clone retry
+  subcase passes both implementations.
+- Round 5 at `c7f2c20`: **CHANGES_REQUESTED**, two P1 findings and one mandatory
+  P2 specification gap. Trigger-backed negative tests reproduce clone replay
+  and failed-clone-to-config through handoff, config admission without successful
+  clone proof, config reissuance after S1 failed settlement, and invariant-event
+  recurrence missing a changed binding revision. All five probes fail their
+  intended contract assertions; the original suite did not cover them.
+- The configured external reviewers initially could not launch because automatic
+  approval rejected external code processing/edit-capable harness permission.
+  The owner then granted continuation permissions directly; reviewers launched
+  in independent detached checkouts and one bounded Gemini fix worker launched
+  on the WP-01B writer worktree. Their outputs are pending verification.
+- Source history was re-signed before this handoff. Live board remote tip
+  `cb3e7eafadc218bf5c05c9bec2d39c20df0ff1bf` and old local board tip
+  `03ec749674e67b37f5b8982fe67d46275dbcde06` have identical trees.
+  The original board branch is preserved. The board worktree now carries a
+  detached continuation from the verified remote tip with `origin/main`
+  merged normally (`24c0af6`), without resetting or rewriting the old branch.
+- Next: independently verify the bounded fix, commit/push and exact-SHA
+  re-review; then T4b, T5, T6/T7, T8. Schema 17 remains unregistered until the
+  single T5 cutover. No runtime deployment or PR merge is authorized here.
+
+### Historical publication/status record (2026-10-05)
+
 Updated 2026-10-05 16:55 +08:00 by Claude (Opus 5.5), orchestrator again after codex-a's
 cleanup/publication run (board carrier branch `claude/repo-status-audit-da0af8`, worktree
 `.claude/worktrees/worktree-status-review-57e543`).
