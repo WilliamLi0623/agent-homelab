@@ -36,6 +36,28 @@ func AcquireInstanceLock(databasePath string) (*InstanceLock, error) {
 		return nil, fmt.Errorf("resolve database directory: %w", err)
 	}
 	path := filepath.Join(directory, "controller.lock")
+	file, err := lockRegularInstanceFile(path)
+	if err != nil {
+		return nil, err
+	}
+	// A separate fixed side file can be bypassed through a hard link or bind
+	// alias to the database in another directory. Also retain a flock on the
+	// database inode. The fixed side lock is already held before this write
+	// open; existing database bytes are never truncated or changed.
+	databasePath = filepath.Join(directory, filepath.Base(absolute))
+	databaseFile, err := lockRegularInstanceFile(databasePath)
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	lock := &InstanceLock{file: file, databaseFile: databaseFile, databasePath: databasePath}
+	lifetimeLocks.Lock()
+	lifetimeLocks.held = append(lifetimeLocks.held, lock)
+	lifetimeLocks.Unlock()
+	return lock, nil
+}
+
+func lockRegularInstanceFile(path string) (*os.File, error) {
 	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("open Controller instance lock: %w", err)
@@ -57,9 +79,5 @@ func AcquireInstanceLock(databasePath string) (*InstanceLock, error) {
 		}
 		return nil, fmt.Errorf("acquire Controller instance lock: %w", err)
 	}
-	lock := &InstanceLock{file: file, databasePath: filepath.Join(directory, filepath.Base(absolute))}
-	lifetimeLocks.Lock()
-	lifetimeLocks.held = append(lifetimeLocks.held, lock)
-	lifetimeLocks.Unlock()
-	return lock, nil
+	return file, nil
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -48,7 +49,7 @@ func TestInstanceLockChild(t *testing.T) {
 	lockPath := filepath.Join(filepath.Dir(database), "controller.lock")
 	for _, entry := range entries {
 		path, _ := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
-		if path == lockPath {
+		if path == lockPath || path == database {
 			t.Fatalf("instance lock descriptor inherited across exec: %s", entry.Name())
 		}
 	}
@@ -89,5 +90,42 @@ func TestInstanceLockRejectsSymlinkAndNonFile(t *testing.T) {
 				t.Fatal(fmt.Sprintf("accepted %s lock target", kind))
 			}
 		})
+	}
+}
+
+func TestInstanceLockSurvivesDroppedHandle(t *testing.T) {
+	database := filepath.Join(t.TempDir(), "controller.sqlite")
+	func() {
+		if _, err := AcquireInstanceLock(database); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	runtime.GC()
+	runtime.GC()
+	if _, err := AcquireInstanceLock(database); !errors.Is(err, ErrInstanceBusy) {
+		t.Fatalf("dropped handle released lock: %v", err)
+	}
+}
+
+func TestInstanceLockDatabaseHardLinkCannotChooseAnotherFence(t *testing.T) {
+	primary, alias := t.TempDir(), t.TempDir()
+	database := filepath.Join(primary, "controller.sqlite")
+	const contents = "retain existing database bytes"
+	if err := os.WriteFile(database, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcquireInstanceLock(database); err != nil {
+		t.Fatal(err)
+	}
+	otherPath := filepath.Join(alias, "controller.sqlite")
+	if err := os.Link(database, otherPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcquireInstanceLock(otherPath); !errors.Is(err, ErrInstanceBusy) {
+		t.Fatalf("alias admitted second Controller: %v", err)
+	}
+	data, err := os.ReadFile(database)
+	if err != nil || string(data) != contents {
+		t.Fatalf("lock acquisition modified database: %v", err)
 	}
 }

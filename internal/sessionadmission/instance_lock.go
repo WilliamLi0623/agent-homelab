@@ -13,6 +13,7 @@ var ErrInstanceLockUnsupported = errors.New("Controller instance lock requires L
 // authority, and this primitive does not enable E5 by itself.
 type InstanceLock struct {
 	file         *os.File
+	databaseFile *os.File
 	databasePath string
 }
 
