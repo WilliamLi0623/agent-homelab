@@ -1,0 +1,26 @@
+//go:build linux
+
+package main
+
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
+)
+
+func TestControllerProductionLifetimeLockSurvivesStoreClose(t *testing.T) {
+	setControllerEnvironment(t)
+	t.Setenv("KUBERNETES_BASE_URL", "")
+	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "")
+	path := filepath.Join(t.TempDir(), "controller.sqlite")
+	_, closeStore, err := newHandlerFromEnvironment(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeStore()
+	if _, _, err := newHandlerFromEnvironment(path); !errors.Is(err, sessionadmission.ErrInstanceBusy) {
+		t.Fatalf("second controller escaped lifetime lock after store close: %v", err)
+	}
+}

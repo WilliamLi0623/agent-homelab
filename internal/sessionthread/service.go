@@ -6,10 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
 
@@ -42,6 +42,8 @@ type AppServer interface {
 type Opener func(context.Context, codexsession.SSHAppServerConfig) (AppServer, error)
 
 type Store interface {
+	GuardSessionThreadAccess(context.Context, string, string) error
+	RequireSessionThreadIdentity(context.Context, string, string) error
 	GetSessionRuntimeBinding(ctx context.Context, sessionID, epochID string) (store.SessionRuntimeBinding, error)
 	GetSessionEpochThread(ctx context.Context, sessionID, epochID string) (store.SessionEpochThread, error)
 	RecordSessionEpochThreadIntent(ctx context.Context, sessionID, epochID string, pin store.SessionThreadPin, at time.Time) error
@@ -68,15 +70,21 @@ type Service struct {
 	pin      store.SessionThreadPin
 	now      func() time.Time
 
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	admission *sessionadmission.Registry
 }
 
-func NewService(s Store, resolver ConfigResolver, open Opener, pin store.SessionThreadPin) (*Service, error) {
+func NewService(s Store, resolver ConfigResolver, open Opener, pin store.SessionThreadPin, registries ...*sessionadmission.Registry) (*Service, error) {
 	if s == nil || resolver == nil || open == nil || pin.ModelProvider == "" || pin.Model == "" || pin.Effort == "" {
 		return nil, errors.New("Session thread service configuration is invalid")
 	}
-	return &Service{store: s, resolver: resolver, open: open, pin: pin, now: time.Now, locks: make(map[string]*sync.Mutex)}, nil
+	registry := sessionadmission.NewRegistry()
+	if len(registries) > 1 || (len(registries) == 1 && registries[0] == nil) {
+		return nil, errors.New("invalid admission registry")
+	}
+	if len(registries) == 1 {
+		registry = registries[0]
+	}
+	return &Service{store: s, resolver: resolver, open: open, pin: pin, now: time.Now, admission: registry}, nil
 }
 
 // SSHOpener opens a guest App Server over the pinned SSH transport.
@@ -110,17 +118,39 @@ func (p processAppServer) ResumeThread(ctx context.Context, threadID string) (co
 
 func (p processAppServer) Close(ctx context.Context) error { return p.process.Close(ctx) }
 
-func (s *Service) lock(sessionID, epochID string) func() {
-	key := sessionID + "\x00" + epochID
-	s.mu.Lock()
-	lock, ok := s.locks[key]
-	if !ok {
-		lock = &sync.Mutex{}
-		s.locks[key] = lock
+type guestOperation struct {
+	lease  *sessionadmission.Lease
+	retain bool
+}
+
+func (o *guestOperation) finish() {
+	if !o.retain {
+		o.lease.Release()
 	}
-	s.mu.Unlock()
-	lock.Lock()
-	return lock.Unlock
+}
+func (o *guestOperation) close(server AppServer) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := server.Close(ctx)
+	if err != nil {
+		o.retain = true
+	}
+	return err
+}
+func (s *Service) admit(ctx context.Context, sessionID, epochID string) (*guestOperation, error) {
+	lease, err := s.admission.TryAcquire(sessionID, epochID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.store.GuardSessionThreadAccess(ctx, sessionID, epochID); err != nil {
+		lease.Release()
+		return nil, err
+	}
+	if err := s.store.RequireSessionThreadIdentity(ctx, sessionID, epochID); err != nil {
+		lease.Release()
+		return nil, err
+	}
+	return &guestOperation{lease: lease}, nil
 }
 
 func (s *Service) openGuest(ctx context.Context, sessionID, epochID string) (AppServer, error) {
@@ -142,12 +172,6 @@ func (s *Service) openGuest(ctx context.Context, sessionID, epochID string) (App
 	return server, nil
 }
 
-func closeGuest(server AppServer) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	_ = server.Close(ctx)
-}
-
 func threadView(thread store.SessionEpochThread) Thread {
 	return Thread{ThreadID: thread.ProviderThreadID, State: thread.State, Pin: thread.Pin}
 }
@@ -156,8 +180,12 @@ func threadView(thread store.SessionEpochThread) Thread {
 // start intent are persisted before thread/start; any failure after that
 // point is resolved by observing the guest's thread list, never by a second
 // thread/start. Calling it on an ACTIVE epoch returns the bound thread.
-func (s *Service) StartThread(ctx context.Context, sessionID, epochID string) (Thread, error) {
-	defer s.lock(sessionID, epochID)()
+func (s *Service) StartThread(ctx context.Context, sessionID, epochID string) (result Thread, resultErr error) {
+	op, err := s.admit(ctx, sessionID, epochID)
+	if err != nil {
+		return Thread{}, err
+	}
+	defer op.finish()
 	current, err := s.store.GetSessionEpochThread(ctx, sessionID, epochID)
 	if err != nil {
 		return Thread{}, err
@@ -166,7 +194,7 @@ func (s *Service) StartThread(ctx context.Context, sessionID, epochID string) (T
 		return threadView(current), nil
 	}
 	if !current.IntentAt.IsZero() {
-		return s.reconcileLocked(ctx, sessionID, epochID)
+		return s.reconcileLocked(ctx, sessionID, epochID, op)
 	}
 	if current.State != "STARTING" {
 		return Thread{}, ErrEpochState
@@ -175,7 +203,7 @@ func (s *Service) StartThread(ctx context.Context, sessionID, epochID string) (T
 	if err != nil {
 		return Thread{}, err
 	}
-	defer closeGuest(server)
+	defer func() { resultErr = errors.Join(resultErr, op.close(server)) }()
 	if _, err := server.ReadAccount(ctx); errors.Is(err, codexsession.ErrAccountNotLoggedIn) {
 		return Thread{}, ErrNotLoggedIn
 	} else if err != nil {
@@ -216,11 +244,15 @@ func (s *Service) StartThread(ctx context.Context, sessionID, epochID string) (T
 // Reconcile resolves an epoch whose thread start intent has no bound thread
 // by observing the guest's thread list.
 func (s *Service) Reconcile(ctx context.Context, sessionID, epochID string) (Thread, error) {
-	defer s.lock(sessionID, epochID)()
-	return s.reconcileLocked(ctx, sessionID, epochID)
+	op, err := s.admit(ctx, sessionID, epochID)
+	if err != nil {
+		return Thread{}, err
+	}
+	defer op.finish()
+	return s.reconcileLocked(ctx, sessionID, epochID, op)
 }
 
-func (s *Service) reconcileLocked(ctx context.Context, sessionID, epochID string) (Thread, error) {
+func (s *Service) reconcileLocked(ctx context.Context, sessionID, epochID string, op *guestOperation) (result Thread, resultErr error) {
 	current, err := s.store.GetSessionEpochThread(ctx, sessionID, epochID)
 	if err != nil {
 		return Thread{}, err
@@ -235,7 +267,7 @@ func (s *Service) reconcileLocked(ctx context.Context, sessionID, epochID string
 	if err != nil {
 		return Thread{}, err
 	}
-	defer closeGuest(server)
+	defer func() { resultErr = errors.Join(resultErr, op.close(server)) }()
 	return s.observe(ctx, server, sessionID, epochID)
 }
 
@@ -300,7 +332,12 @@ func (s *Service) current(ctx context.Context, sessionID, epochID string) (Threa
 // VerifyThread resumes the bound thread in a fresh guest App Server and
 // checks that it is the same thread with the same model pin, proving that it
 // survives the App Server process.
-func (s *Service) VerifyThread(ctx context.Context, sessionID, epochID string) (Thread, error) {
+func (s *Service) VerifyThread(ctx context.Context, sessionID, epochID string) (result Thread, resultErr error) {
+	op, err := s.admit(ctx, sessionID, epochID)
+	if err != nil {
+		return Thread{}, err
+	}
+	defer op.finish()
 	current, err := s.store.GetSessionEpochThread(ctx, sessionID, epochID)
 	if err != nil {
 		return Thread{}, err
@@ -312,7 +349,7 @@ func (s *Service) VerifyThread(ctx context.Context, sessionID, epochID string) (
 	if err != nil {
 		return Thread{}, err
 	}
-	defer closeGuest(server)
+	defer func() { resultErr = errors.Join(resultErr, op.close(server)) }()
 	resumed, err := server.ResumeThread(ctx, current.ProviderThreadID)
 	if err != nil {
 		return Thread{}, fmt.Errorf("resume guest thread: %w", err)

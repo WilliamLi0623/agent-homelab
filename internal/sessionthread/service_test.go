@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
 
@@ -25,6 +26,7 @@ type fakeGuest struct {
 	starts      int
 	lastOptions codexsession.ThreadStartOptions
 	closed      int
+	closeErr    error
 }
 
 func (g *fakeGuest) ReadAccount(context.Context) (codexsession.AppServerAccount, error) {
@@ -59,7 +61,21 @@ func (g *fakeGuest) ResumeThread(_ context.Context, id string) (codexsession.App
 	return codexsession.AppServerThread{}, errors.New("no such thread")
 }
 
-func (g *fakeGuest) Close(context.Context) error { g.closed++; return nil }
+func (g *fakeGuest) Close(context.Context) error { g.closed++; return g.closeErr }
+
+func TestFailedThreadCleanupRetainsSharedAdmission(t *testing.T) {
+	service, _, guest := newTestService(t)
+	guest.closeErr = errors.New("sender was not reaped")
+	if _, err := service.StartThread(context.Background(), "session-a", "epoch-a"); err == nil {
+		t.Fatal("close error hidden")
+	}
+	if _, err := service.VerifyThread(context.Background(), "session-a", "epoch-a"); !errors.Is(err, sessionadmission.ErrBusy) {
+		t.Fatalf("failed cleanup admitted resume: %v", err)
+	}
+	if guest.closed != 1 {
+		t.Fatal("failed cleanup opened another child")
+	}
+}
 
 func newTestService(t *testing.T) (*Service, *store.Store, *fakeGuest) {
 	t.Helper()
@@ -86,6 +102,9 @@ func newTestService(t *testing.T) (*Service, *store.Store, *fakeGuest) {
 
 // readyStore reports a READY binding without running the runtime manager.
 type readyStore struct{ *store.Store }
+
+func (readyStore) GuardSessionThreadAccess(context.Context, string, string) error     { return nil }
+func (readyStore) RequireSessionThreadIdentity(context.Context, string, string) error { return nil }
 
 func (readyStore) GetSessionRuntimeBinding(_ context.Context, sessionID, epochID string) (store.SessionRuntimeBinding, error) {
 	return store.SessionRuntimeBinding{ID: "binding-a", SessionID: sessionID, EpochID: epochID, Generation: "g1", VMID: 4002, State: "READY"}, nil

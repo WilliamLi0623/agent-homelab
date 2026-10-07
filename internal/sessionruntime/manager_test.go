@@ -376,6 +376,10 @@ func setupManager(t *testing.T, runtime Runtime) (*store.Store, *Manager) {
 }
 
 func setupManagerAt(t *testing.T, path string, runtime Runtime) (*store.Store, *Manager) {
+	return setupManagerAtWithEpochState(t, path, runtime, "ACTIVE")
+}
+
+func setupManagerAtWithEpochState(t *testing.T, path string, runtime Runtime, epochState string) (*store.Store, *Manager) {
 	t.Helper()
 	db, err := store.Open(path)
 	if err != nil {
@@ -386,7 +390,7 @@ func setupManagerAt(t *testing.T, path string, runtime Runtime) (*store.Store, *
 	if err := db.CreateSession(context.Background(), store.Session{ID: "session-a", Title: "A", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("CreateSession() error = %v", err)
 	}
-	if err := db.CreateSessionEpoch(context.Background(), store.SessionEpoch{ID: "epoch-a", SessionID: "session-a", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "ACTIVE", StartedAt: now}); err != nil {
+	if err := db.CreateSessionEpoch(context.Background(), store.SessionEpoch{ID: "epoch-a", SessionID: "session-a", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: epochState, StartedAt: now}); err != nil {
 		t.Fatalf("CreateSessionEpoch() error = %v", err)
 	}
 	manager, err := NewManager(db, runtime, Config{TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32})

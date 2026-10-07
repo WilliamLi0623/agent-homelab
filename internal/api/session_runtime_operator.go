@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
@@ -340,6 +341,14 @@ func (s *Server) sideEffectMayBePending(ctx context.Context, sessionID, epochID,
 
 func classifySessionRuntimeError(err error) (int, string) {
 	switch {
+	case errors.Is(err, sessionadmission.ErrBusy):
+		return http.StatusConflict, "operation_in_progress"
+	case errors.Is(err, store.ErrSessionLoginFenced):
+		return http.StatusConflict, "login_cleanup_unresolved"
+	case errors.Is(err, store.ErrIssuanceQuarantined):
+		return http.StatusConflict, "issuance_quarantined"
+	case errors.Is(err, store.ErrLifecycleConflict):
+		return http.StatusConflict, "epoch_state_conflict"
 	case errors.Is(err, sessionruntime.ErrOutcomeUnknown), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		// A deadline may interrupt a request whose Proxmox task still runs.
 		return http.StatusAccepted, "outcome_unknown"

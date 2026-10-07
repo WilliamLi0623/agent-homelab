@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionthread"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
@@ -69,6 +70,14 @@ func sessionThreadAction(operation string, action func(context.Context, string, 
 func writeSessionThreadError(writer http.ResponseWriter, operation string, err error) {
 	status, code := http.StatusBadGateway, "guest_unavailable"
 	switch {
+	case errors.Is(err, store.ErrSessionThreadIdentityUnverified):
+		status, code = http.StatusConflict, "account_identity_unverified"
+	case errors.Is(err, sessionadmission.ErrBusy):
+		status, code = http.StatusConflict, "operation_in_progress"
+	case errors.Is(err, store.ErrSessionLoginFenced):
+		status, code = http.StatusConflict, "login_cleanup_unresolved"
+	case errors.Is(err, store.ErrLifecycleConflict):
+		status, code = http.StatusConflict, "epoch_state_conflict"
 	case errors.Is(err, sessionthread.ErrThreadUnknown):
 		status, code = http.StatusAccepted, "outcome_unknown"
 	case errors.Is(err, sessionthread.ErrNotLoggedIn):

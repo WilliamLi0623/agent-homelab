@@ -16,6 +16,7 @@ import (
 	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionaccount"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionthread"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
@@ -46,12 +47,32 @@ func newHandler(databasePath string) (http.Handler, func(), error) {
 }
 
 func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error) {
+	return newHandlerFromEnvironmentWithLock(databasePath, func(path string) error {
+		_, err := sessionadmission.AcquireInstanceLock(path)
+		return err
+	})
+}
+
+func newHandlerFromEnvironmentWithLock(databasePath string, acquire func(string) error) (http.Handler, func(), error) {
+	if acquire == nil {
+		return nil, nil, errors.New("controller instance lock is required")
+	}
+	if err := acquire(databasePath); err != nil {
+		return nil, nil, fmt.Errorf("acquire controller lifetime lock before SQLite: %w", err)
+	}
 	// 3900-3902 are privileged template containers. The legacy template IDs
 	// remain reserved during migration, and 3006 is the dedicated P13 worker;
 	// none of them may be allocated dynamically.
 	database, err := store.OpenWithCapacityConfig(databasePath, store.CapacityConfig{ReservedVMIDs: []int{3004, 3005, 3006, 3013, 3090, 3900, 3901, 3902}})
 	if err != nil {
 		return nil, nil, fmt.Errorf("open controller store: %w", err)
+	}
+	startupCtx, startupCancel := context.WithTimeout(context.Background(), time.Minute)
+	err = database.PrepareSessionStartup(startupCtx, time.Now().UTC())
+	startupCancel()
+	if err != nil {
+		_ = database.Close()
+		return nil, nil, fmt.Errorf("prepare Session startup before admission: %w", err)
 	}
 	runtimeContext, cancelRuntime := context.WithCancel(context.Background())
 	var observationDone <-chan struct{}
@@ -85,6 +106,7 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 	var sessionManager *sessionruntime.Manager
 	var accountService *sessionaccount.Service
 	var threadService *sessionthread.Service
+	admission := sessionadmission.NewRegistry()
 	if config.SessionRuntime != nil {
 		sessionProxmoxRuntime, runtimeErr := newSessionProxmoxRuntime(config)
 		if runtimeErr != nil {
@@ -92,6 +114,7 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 			return nil, nil, fmt.Errorf("configure Session Proxmox runtime: %w", runtimeErr)
 		}
 		sessionConfig := *config.SessionRuntime
+		sessionConfig.Admission = admission
 		if config.SessionBootstrap != nil {
 			bootstrapDriver, driverErr := sessionruntime.NewBootstrapDriver(sessionProxmoxRuntime, *config.SessionBootstrap)
 			if driverErr != nil {
@@ -109,7 +132,7 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 				closeStore()
 				return nil, nil, fmt.Errorf("configure Session App Server resolver: %w", resolverErr)
 			}
-			accountService, resolverErr = sessionaccount.NewService(database, resolver, sessionaccount.SSHOpener, guestLoginTimeout)
+			accountService, resolverErr = sessionaccount.NewService(database, resolver, sessionaccount.SSHOpener, guestLoginTimeout, admission)
 			if resolverErr != nil {
 				closeStore()
 				return nil, nil, fmt.Errorf("configure Session account service: %w", resolverErr)
@@ -118,7 +141,7 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 				closeStore()
 				return nil, nil, pinErr
 			} else if enabled {
-				threadService, resolverErr = sessionthread.NewService(database, resolver, sessionthread.SSHOpener, pin)
+				threadService, resolverErr = sessionthread.NewService(database, resolver, sessionthread.SSHOpener, pin, admission)
 				if resolverErr != nil {
 					closeStore()
 					return nil, nil, fmt.Errorf("configure Session thread service: %w", resolverErr)

@@ -9,6 +9,7 @@ import (
 
 	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionaccount"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
@@ -150,6 +151,14 @@ func (s *Server) readSessionDefaultModel(writer http.ResponseWriter, request *ht
 func writeSessionAccountError(writer http.ResponseWriter, operation string, err error) {
 	status, code := http.StatusBadGateway, "guest_unavailable"
 	switch {
+	case errors.Is(err, store.ErrSessionLoginIdentityPinned):
+		status, code = http.StatusConflict, "login_identity_pinned"
+	case errors.Is(err, store.ErrSessionLoginFenced):
+		status, code = http.StatusConflict, "login_cleanup_unresolved"
+	case errors.Is(err, sessionadmission.ErrBusy):
+		status, code = http.StatusConflict, "operation_in_progress"
+	case errors.Is(err, store.ErrLifecycleConflict):
+		status, code = http.StatusConflict, "epoch_state_conflict"
 	case errors.Is(err, sessionaccount.ErrLoginInProgress):
 		status, code = http.StatusConflict, "login_in_progress"
 	case errors.Is(err, sessionaccount.ErrLoginNotFound), errors.Is(err, store.ErrSessionRuntimeBindingNotFound):

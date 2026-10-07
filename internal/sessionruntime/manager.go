@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
 
@@ -88,6 +88,7 @@ type Runtime interface {
 }
 
 type Config struct {
+	Admission        *sessionadmission.Registry
 	TemplateVMID     int
 	SystemStorage    string
 	WorkspaceStorage string
@@ -109,29 +110,21 @@ type Manager struct {
 	// operation in progress in this Controller. A durable state check is not
 	// an execution barrier: without this, a Stop could finalize STOPPED in
 	// the gap between Create recording STARTING and its Start taking effect.
-	operationsMu sync.Mutex
-	operations   map[string]bool
+	admission *sessionadmission.Registry
 }
 
 // beginOperation admits one lifecycle operation per Session epoch at a time.
 // It never waits: operations can run for many minutes, so an overlapping
 // request is refused with ErrOperationInProgress and may be retried.
 func (m *Manager) beginOperation(sessionID, epochID string) (func(), error) {
-	key := sessionID + "/" + epochID
-	m.operationsMu.Lock()
-	defer m.operationsMu.Unlock()
-	if m.operations[key] {
-		return nil, ErrOperationInProgress
+	lease, err := m.admission.TryAcquire(sessionID, epochID)
+	if errors.Is(err, sessionadmission.ErrBusy) {
+		return nil, errors.Join(ErrOperationInProgress, err)
 	}
-	if m.operations == nil {
-		m.operations = make(map[string]bool)
+	if err != nil {
+		return nil, err
 	}
-	m.operations[key] = true
-	return func() {
-		m.operationsMu.Lock()
-		delete(m.operations, key)
-		m.operationsMu.Unlock()
-	}, nil
+	return lease.Release, nil
 }
 
 func NewManager(db *store.Store, runtime Runtime, config Config) (*Manager, error) {
@@ -142,7 +135,11 @@ func NewManager(db *store.Store, runtime Runtime, config Config) (*Manager, erro
 	if config.Bootstrap != nil && config.Bootstrap.store != db {
 		return nil, ErrInvalidConfig
 	}
-	return &Manager{store: db, runtime: runtime, mutations: mutations, config: config, clock: func() time.Time { return time.Now().UTC() }}, nil
+	registry := config.Admission
+	if registry == nil {
+		registry = sessionadmission.NewRegistry()
+	}
+	return &Manager{store: db, runtime: runtime, mutations: mutations, config: config, admission: registry, clock: func() time.Time { return time.Now().UTC() }}, nil
 }
 
 type CreateRequest struct {
@@ -459,6 +456,9 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 	binding, err := m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 	if err != nil {
 		return store.SessionRuntimeBinding{}, err
+	}
+	if err := m.store.GuardSessionDestructiveAdmission(ctx, sessionID, epochID); err != nil {
+		return binding, err
 	}
 	pending, err := m.store.GetPendingSessionRuntimeReplacement(ctx, binding.ID)
 	if err == nil {
@@ -1170,6 +1170,9 @@ func (m *Manager) Delete(ctx context.Context, sessionID, epochID string, discard
 	defer release()
 	binding, err := m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 	if err != nil {
+		return err
+	}
+	if err := m.store.GuardSessionDestructiveAdmission(ctx, sessionID, epochID); err != nil {
 		return err
 	}
 	if binding.State != "STOPPED" && binding.State != "FAILED" {
