@@ -1,15 +1,15 @@
 # Current state (canonical)
 
-## Current checkpoint: 2026-10-07 17:50, T4b slice 2 (E4) APPROVE
+## Current checkpoint: 2026-10-07 18:15, T4b slice 3 (E5r) APPROVE
 
-Muse orchestrates WP-01B per the owner's instruction. T4b slice 1 (`79d1113`)
-and T4b slice 2 (`d3edc28`) are completed, verified and approved. Merge and
-destructive owner gates remain in force. Older status paragraphs below are
+Muse orchestrates WP-01B per the owner's instruction. T4b slice 1 (`79d1113`),
+T4b slice 2 (`d3edc28`), and T4b slice 3 (`12f97f8`) are completed, verified and approved.
+Merge and destructive owner gates remain in force. Older status paragraphs below are
 historical snapshots.
 
 - Live remote `main`: `d6f398b155295661993d97ac8b91d4410213433d`.
   WP-01B branch `agent/wp01b-store-20261005` HEAD is
-  `d3edc28d937d06694a999328562c4b399dbffcea`.
+  `12f97f837acd38845f9e7a6be2c530cf5b286928`.
 - **T4b slice 1** (`79d1113`): E1/E2/E3/E3s atomic epoch thread-start
   transitions with full-tuple CAS, exact pin/CWD, atomic projection/events,
   quarantine guards, login fence enforcement, stray permanence and concurrent
@@ -19,21 +19,23 @@ historical snapshots.
   activation (UNKNOWN -> ACTIVE), E3s-equivalent stray handling on candidate
   mismatch, permanent pre-existing stray guard, deduplicated `epoch.thread_stray`,
   `epoch.thread_start_unfenced`, `epoch.thread_ambiguous` events, and concurrent-winner
-  guarantees. **Exact-SHA APPROVE** at `d3edc28` with independent tests, diff, hygiene
-  and identity checks.
-- Prior CI run [37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047)
-  at HEAD `e7aed48`: **all 4 jobs passed** (Go build/vet/test, UI, hygiene, race detector).
-- Board PR #10 CI run [37600940484](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37600940484)
-  at `644363a`: **all 4 jobs passed** (Go build/vet/test, UI, hygiene, race detector 5m47s).
-- PR #9 CI run [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161)
+  guarantees. **Exact-SHA APPROVE** at `d3edc28`. CI run [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161)
   at HEAD `d3edc28`: **all 4 jobs passed** (Go build/vet/test 1m43s, UI 13s, hygiene 1m4s, race detector 15m48s).
-- [PR #9](https://github.com/WilliamLi0623/codex-homelab/pull/9) and
-  [PR #10](https://github.com/WilliamLi0623/codex-homelab/pull/10) descriptions updated.
+- **T4b slice 3** (`12f97f8`): definite JSON-RPC error outcome (E5r) clearing
+  all durable intent fields (`thread_model_provider`, `thread_model`, `thread_effort`,
+  `thread_start_intent_at`, `thread_start_generation`, `thread_start_binding_revision`),
+  incrementing revision, keeping epoch in STARTING and session in READY with zero state
+  change events, rejecting illegal thread data, login fences, strays or non-STARTING states,
+  and restoring unpinned STARTING state for subsequent intents. **Exact-SHA APPROVE** at `12f97f8`.
+  PR #9 CI run [37605767529](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37605767529)
+  triggered (build, UI, hygiene passed; race detector in progress).
+- Board PR #10 CI run [37604526980](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37604526980)
+  at `c824d8a`: **all 4 jobs passed** (Go build/vet/test 1m12s, UI 15s, hygiene 1m1s, race detector 5m35s).
 - All commits signed (G). No force-push, rebase or history rewrite.
   Schema 17 literal SQL unchanged; migration 17 unregistered until T5.
-- T4b remainder (E5r definite error, E5 fenced zero-thread, E6 terminal binding)
+- T4b remainder (E5 fenced zero-thread, E6 terminal binding, startup conversion)
   and T5–T8 remain pending.
-- Next: T4b slice 3 (E5r definite JSON-RPC error). Schema 17 remains
+- Next: T4b slice 4 (E5 fenced zero-thread reconciliation). Schema 17 remains
   unregistered until the single T5 cutover. No runtime deployment or PR merge
   is authorized here.
 
