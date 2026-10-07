@@ -673,6 +673,7 @@ func lifecycleEpochUnknownWithIntentFixture(t *testing.T, sessionID string) (*St
 func TestLifecycleEpoch_ObservationReconciliationE4Success(t *testing.T) {
 	s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-e4-ok")
 	in := SessionEpochThreadObservationInput{
+		Complete:    true,
 		Expect:      tuple,
 		ExpectedCWD: "/workspace/project",
 		Threads: []ObservedSessionThread{
@@ -699,6 +700,7 @@ func TestLifecycleEpoch_ObservationReconciliationE4Success(t *testing.T) {
 
 	// Idempotent repeat of exact observation
 	again, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
+		Complete:    true,
 		Expect:      got.Tuple,
 		ExpectedCWD: in.ExpectedCWD,
 		Threads:     in.Threads,
@@ -729,6 +731,7 @@ func TestLifecycleEpoch_ObservationReconciliationE4PinOrCWDMismatchBecomesStray(
 		t.Run(tc.name, func(t *testing.T) {
 			s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-stray-"+tc.name)
 			in := SessionEpochThreadObservationInput{
+				Complete:    true,
 				Expect:      tuple,
 				ExpectedCWD: "/workspace/project",
 				Threads:     []ObservedSessionThread{tc.cand},
@@ -747,6 +750,7 @@ func TestLifecycleEpoch_ObservationReconciliationE4PinOrCWDMismatchBecomesStray(
 
 			// Repeat pass preserves stray and DO NOTHING on event conflict
 			again, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
+				Complete:    true,
 				Expect:      got.Tuple,
 				ExpectedCWD: in.ExpectedCWD,
 				Threads:     in.Threads,
@@ -784,6 +788,7 @@ func TestLifecycleEpoch_ObservationPreExistingStrayNeverWritesState(t *testing.T
 
 	// Now observe 0 threads: stray must remain permanent, no state write
 	in := SessionEpochThreadObservationInput{
+		Complete:    true,
 		Expect:      strayResult.Tuple,
 		ExpectedCWD: "/cwd",
 		Threads:     []ObservedSessionThread{},
@@ -804,6 +809,7 @@ func TestLifecycleEpoch_ObservationPreExistingStrayNeverWritesState(t *testing.T
 func TestLifecycleEpoch_ObservationZeroThreadsUnfencedEvent(t *testing.T) {
 	s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-unfenced")
 	in := SessionEpochThreadObservationInput{
+		Complete:    true,
 		Expect:      tuple,
 		ExpectedCWD: "/cwd",
 		Threads:     []ObservedSessionThread{},
@@ -839,6 +845,7 @@ func TestLifecycleEpoch_ObservationZeroThreadsUnfencedEvent(t *testing.T) {
 func TestLifecycleEpoch_ObservationAmbiguousMultipleThreads(t *testing.T) {
 	s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-ambig")
 	in := SessionEpochThreadObservationInput{
+		Complete:    true,
 		Expect:      tuple,
 		ExpectedCWD: "/cwd",
 		Threads: []ObservedSessionThread{
@@ -882,6 +889,7 @@ func TestLifecycleEpoch_ObservationReconciliationRejectsUnsafeOrStaleTuple(t *te
 			t.Fatal(err)
 		}
 		in := SessionEpochThreadObservationInput{
+			Complete:    true,
 			Expect:      tuple,
 			ExpectedCWD: "/cwd",
 			Threads:     []ObservedSessionThread{{ID: "t-1", CWD: "/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}}},
@@ -903,6 +911,7 @@ func TestLifecycleEpoch_ObservationReconciliationRejectsUnsafeOrStaleTuple(t *te
 			t.Fatal(err)
 		}
 		in := SessionEpochThreadObservationInput{
+			Complete:    true,
 			Expect:      fresh,
 			ExpectedCWD: "/cwd",
 			Threads:     []ObservedSessionThread{{ID: "t-1", CWD: "/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}}},
@@ -924,6 +933,7 @@ func TestLifecycleEpoch_ObservationReconciliationRejectsUnsafeOrStaleTuple(t *te
 			t.Fatal(err)
 		}
 		in := SessionEpochThreadObservationInput{
+			Complete:    true,
 			Expect:      fresh,
 			ExpectedCWD: "/cwd",
 			Threads:     []ObservedSessionThread{{ID: "t-1", CWD: "/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}}},
@@ -983,6 +993,7 @@ func TestLifecycleEpoch_ObservationConcurrentSnapshotsHaveOneWinner(t *testing.T
 						return
 					}
 					in := SessionEpochThreadObservationInput{
+						Complete:    true,
 						Expect:      snapshot,
 						ExpectedCWD: "/workspace/cwd",
 						Now:         time.Now().UTC(),
@@ -1335,297 +1346,26 @@ func TestLifecycleEpoch_DefiniteErrorConcurrencyRace(t *testing.T) {
 	}
 }
 
-func TestLifecycleEpoch_ObservationFencedZeroThreadClearsIntent(t *testing.T) {
-	s, before := lifecycleEpochUnknownWithIntentFixture(t, "s-e5-fenced-ok")
-	// Epoch is UNKNOWN with intent. ThreadStartBindingRevision is 1.
-	stoppedRev := before.Epoch.ThreadStartBindingRevision + 1
-	// Set stopped_revision on binding to simulate a completed Stop
-	if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET stopped_revision = ?, revision = revision + 1 WHERE id = ?`, stoppedRev, before.Binding.ID); err != nil {
+// E5 positive transition/guard coverage must return with the T6 evidence source.
+// The previous fixture minted a proof from public tuple values, which was the bug.
+func TestLifecycleEpoch_StopRevisionAloneLeavesIntentUnknown(t *testing.T) {
+	s, before := lifecycleEpochUnknownWithIntentFixture(t, "s-e5-no-proof")
+	if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET stopped_revision=?, revision=revision+1 WHERE id=?`, before.Epoch.ThreadStartBindingRevision+1, before.Binding.ID); err != nil {
 		t.Fatal(err)
 	}
 	fresh, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	proof, err := sessionadmission.NewSenderRevocationProof(
-		sessionadmission.SenderRevocationSameProcessSlot,
-		fresh.Session.ID,
-		fresh.Epoch.ID,
-		fresh.Binding.ID,
-		stoppedRev,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
-		Expect:           fresh,
-		Threads:          nil, // zero threads
-		ExpectedCWD:      "/cwd",
-		SenderRevocation: proof,
-		Now:              time.Now().UTC(),
+		Complete: true, Expect: fresh, ExpectedCWD: "/cwd",
 	})
-	if err != nil {
-		t.Fatalf("fenced zero thread E5 failed: %v", err)
-	}
-	if !got.Changed {
-		t.Fatal("expected Changed=true on E5")
-	}
-	if got.Unfenced {
-		t.Fatal("expected Unfenced=false on fenced clearance")
-	}
-	if got.Stray || got.Ambiguous {
-		t.Fatal("expected Stray and Ambiguous to be false")
-	}
-	if got.Tuple.Epoch.State != "STARTING" {
-		t.Fatalf("epoch state=%q; want STARTING", got.Tuple.Epoch.State)
-	}
-	if got.Tuple.Session.State != "READY" {
-		t.Fatalf("session state=%q; want READY", got.Tuple.Session.State)
-	}
-	if !got.Tuple.Epoch.ThreadStartIntentAtNull || got.Tuple.Epoch.ThreadStartIntentAt != "" {
-		t.Fatalf("expected intent cleared, got %q", got.Tuple.Epoch.ThreadStartIntentAt)
-	}
-	if !got.Tuple.Epoch.ThreadStartGenerationNull || got.Tuple.Epoch.ThreadStartGeneration != "" {
-		t.Fatal("expected thread_start_generation NULL")
-	}
-	if !got.Tuple.Epoch.ThreadStartBindingRevNull {
-		t.Fatal("expected thread_start_binding_revision NULL")
-	}
-	if !got.Tuple.Epoch.ThreadModelProviderNull || !got.Tuple.Epoch.ThreadModelNull || !got.Tuple.Epoch.ThreadEffortNull {
-		t.Fatal("expected pin columns NULL")
-	}
-	if got.Tuple.Epoch.Revision != fresh.Epoch.Revision+1 {
-		t.Fatalf("epoch revision=%d; want %d", got.Tuple.Epoch.Revision, fresh.Epoch.Revision+1)
-	}
-
-	// Verify events: epoch state changed to STARTING, session state projected to READY
-	if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 2 {
-		t.Fatalf("epoch.state_changed count=%d; want 2 (E3 then E5)", countEvents(t, s, before.Session.ID, "epoch.state_changed"))
-	}
-	if countEvents(t, s, before.Session.ID, "session.state_projected") != 2 {
-		t.Fatalf("session.state_projected count=%d; want 2 (UNKNOWN then READY)", countEvents(t, s, before.Session.ID, "session.state_projected"))
-	}
-
-	// Verify that a new intent can be recorded on the epoch
-	newPin := SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}
-	newIntent, err := s.RecordLifecycleEpochThreadIntent(context.Background(), SessionEpochThreadIntentInput{
-		Expect: got.Tuple,
-		Pin:    newPin,
-		At:     time.Now().UTC(),
-	})
-	if err != nil {
-		t.Fatalf("new intent record failed: %v", err)
-	}
-	if !newIntent.Changed || newIntent.Tuple.Epoch.State != "STARTING" {
-		t.Fatalf("unexpected new intent: %+v", newIntent)
-	}
-
-	// Verify it can be activated with E2
-	active, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
-		Expect:      newIntent.Tuple,
-		Outcome:     SessionEpochThreadStartSucceeded,
-		ThreadID:    "thread-fenced-e5",
-		ExpectedCWD: "/cwd",
-		ReportedCWD: "/cwd",
-		Pin:         newPin,
-		Now:         time.Now().UTC(),
-	})
-	if err != nil {
-		t.Fatalf("new activation failed: %v", err)
-	}
-	if !active.Changed || active.Tuple.Epoch.State != "ACTIVE" || active.Tuple.Session.State != "ACTIVE" {
-		t.Fatalf("unexpected activation after E5: %+v", active)
+	if err != nil || got.Changed || !got.Unfenced || got.Tuple != fresh {
+		t.Fatalf("stop revision alone authorized E5: result=%+v err=%v", got, err)
 	}
 }
 
-func TestLifecycleEpoch_ObservationFencedZeroThreadRejectsUnsafeOrInvalid(t *testing.T) {
-	t.Run("unfenced_when_no_stop_fence", func(t *testing.T) {
-		s, before := lifecycleEpochUnknownWithIntentFixture(t, "s-e5-no-fence")
-		// binding.stopped_revision is NULL (or not greater than intent revision)
-		proof, err := sessionadmission.NewSenderRevocationProof(
-			sessionadmission.SenderRevocationSameProcessSlot,
-			before.Session.ID, before.Epoch.ID, before.Binding.ID, 999,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
-			Expect:           before,
-			Threads:          nil,
-			ExpectedCWD:      "/cwd",
-			SenderRevocation: proof,
-			Now:              time.Now().UTC(),
-		})
-		if !errors.Is(err, ErrLifecycleConflict) {
-			t.Fatalf("err=%v; want ErrLifecycleConflict when proof claims stopped revision missing in DB", err)
-		}
-		if got.Changed {
-			t.Fatal("must not change state without stop fence")
-		}
-	})
-
-	t.Run("unfenced_when_no_revocation_proof", func(t *testing.T) {
-		s, before := lifecycleEpochUnknownWithIntentFixture(t, "s-e5-no-proof")
-		stoppedRev := before.Epoch.ThreadStartBindingRevision + 1
-		if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET stopped_revision = ?, revision = revision + 1 WHERE id = ?`, stoppedRev, before.Binding.ID); err != nil {
-			t.Fatal(err)
-		}
-		fresh, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Zero-value revocation proof (valid=false)
-		got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
-			Expect:      fresh,
-			Threads:     nil,
-			ExpectedCWD: "/cwd",
-			Now:         time.Now().UTC(),
-		})
-		if err != nil {
-			t.Fatalf("observation without proof should succeed as unfenced: %v", err)
-		}
-		if got.Changed || !got.Unfenced || got.Tuple.Epoch.State != "UNKNOWN" {
-			t.Fatalf("want unchanged UNKNOWN with Unfenced=true: got=%+v", got)
-		}
-	})
-
-	t.Run("conflicts_when_proof_mismatched_stopped_revision", func(t *testing.T) {
-		s, before := lifecycleEpochUnknownWithIntentFixture(t, "s-e5-mismatched-rev")
-		stoppedRev := before.Epoch.ThreadStartBindingRevision + 1
-		if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET stopped_revision = ?, revision = revision + 1 WHERE id = ?`, stoppedRev, before.Binding.ID); err != nil {
-			t.Fatal(err)
-		}
-		fresh, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Proof specifies stopped revision 999 != DB stopped_revision
-		proof, err := sessionadmission.NewSenderRevocationProof(
-			sessionadmission.SenderRevocationSameProcessSlot,
-			fresh.Session.ID, fresh.Epoch.ID, fresh.Binding.ID, 999,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
-			Expect:           fresh,
-			Threads:          nil,
-			ExpectedCWD:      "/cwd",
-			SenderRevocation: proof,
-			Now:              time.Now().UTC(),
-		})
-		if !errors.Is(err, ErrLifecycleConflict) {
-			t.Fatalf("err=%v; want ErrLifecycleConflict on mismatched stopped revision", err)
-		}
-		if got.Changed {
-			t.Fatal("must not change state")
-		}
-	})
-
-	t.Run("conflicts_when_binding_not_ready", func(t *testing.T) {
-		s, before := lifecycleEpochUnknownWithIntentFixture(t, "s-e5-binding-not-ready")
-		stoppedRev := before.Epoch.ThreadStartBindingRevision + 1
-		if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET state = 'STOPPED', stopped_revision = ?, revision = revision + 1 WHERE id = ?`, stoppedRev, before.Binding.ID); err != nil {
-			t.Fatal(err)
-		}
-		fresh, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		proof, err := sessionadmission.NewSenderRevocationProof(
-			sessionadmission.SenderRevocationSameProcessSlot,
-			fresh.Session.ID, fresh.Epoch.ID, fresh.Binding.ID, stoppedRev,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
-			Expect:           fresh,
-			Threads:          nil,
-			ExpectedCWD:      "/cwd",
-			SenderRevocation: proof,
-			Now:              time.Now().UTC(),
-		})
-		if !errors.Is(err, ErrLifecycleConflict) {
-			t.Fatalf("err=%v; want ErrLifecycleConflict on non-READY binding", err)
-		}
-		if got.Changed {
-			t.Fatal("must not change state")
-		}
-	})
-
-	t.Run("conflicts_when_generation_mismatched", func(t *testing.T) {
-		s, before := lifecycleEpochUnknownWithIntentFixture(t, "s-e5-gen-mismatch")
-		stoppedRev := before.Epoch.ThreadStartBindingRevision + 1
-		if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET generation = 'gen-different', stopped_revision = ?, revision = revision + 1 WHERE id = ?`, stoppedRev, before.Binding.ID); err != nil {
-			t.Fatal(err)
-		}
-		fresh, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		proof, err := sessionadmission.NewSenderRevocationProof(
-			sessionadmission.SenderRevocationSameProcessSlot,
-			fresh.Session.ID, fresh.Epoch.ID, fresh.Binding.ID, stoppedRev,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
-			Expect:           fresh,
-			Threads:          nil,
-			ExpectedCWD:      "/cwd",
-			SenderRevocation: proof,
-			Now:              time.Now().UTC(),
-		})
-		if !errors.Is(err, ErrLifecycleConflict) {
-			t.Fatalf("err=%v; want ErrLifecycleConflict on generation mismatch", err)
-		}
-		if got.Changed {
-			t.Fatal("must not change state")
-		}
-	})
-
-	t.Run("conflicts_when_quarantined", func(t *testing.T) {
-		s, before := lifecycleEpochUnknownWithIntentFixture(t, "s-e5-quarantine")
-		stoppedRev := before.Epoch.ThreadStartBindingRevision + 1
-		if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET stopped_revision = ?, revision = revision + 1 WHERE id = ?`, stoppedRev, before.Binding.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.db.Exec(`UPDATE sessions SET foreign_write = 1 WHERE id = ?`, before.Session.ID); err != nil {
-			t.Fatal(err)
-		}
-		fresh, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		proof, err := sessionadmission.NewSenderRevocationProof(
-			sessionadmission.SenderRevocationSameProcessSlot,
-			fresh.Session.ID, fresh.Epoch.ID, fresh.Binding.ID, stoppedRev,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
-			Expect:           fresh,
-			Threads:          nil,
-			ExpectedCWD:      "/cwd",
-			SenderRevocation: proof,
-			Now:              time.Now().UTC(),
-		})
-		if !errors.Is(err, ErrLifecycleConflict) {
-			t.Fatalf("err=%v; want ErrLifecycleConflict when quarantined", err)
-		}
-		if got.Changed {
-			t.Fatal("must not change state")
-		}
-	})
-}
-
-func TestLifecycleEpoch_ObservationFencedConcurrencyRace(t *testing.T) {
+func TestLifecycleEpoch_UnfencedObservationAndActivationRace(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		t.Run(fmt.Sprintf("round_%d", i), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "epoch-e5-race.sqlite")
@@ -1637,7 +1377,7 @@ func TestLifecycleEpoch_ObservationFencedConcurrencyRace(t *testing.T) {
 				t.Fatal(err)
 			}
 			intent := recordLifecycleIntent(t, s1, before, time.Now().UTC())
-			unknown, err := s1.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			_, err = s1.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
 				Expect:  intent,
 				Outcome: SessionEpochThreadStartAmbiguous,
 				Now:     time.Now().UTC(),
@@ -1656,13 +1396,7 @@ func TestLifecycleEpoch_ObservationFencedConcurrencyRace(t *testing.T) {
 			}
 			defer s2.Close()
 
-			proof, err := sessionadmission.NewSenderRevocationProof(
-				sessionadmission.SenderRevocationSameProcessSlot,
-				unknown.Tuple.Session.ID, unknown.Tuple.Epoch.ID, unknown.Tuple.Binding.ID, stoppedRev,
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
+			var proof sessionadmission.SenderRevocationProof
 
 			ready := make(chan struct{}, 2)
 			release := make(chan struct{})
@@ -1686,8 +1420,9 @@ func TestLifecycleEpoch_ObservationFencedConcurrencyRace(t *testing.T) {
 					}
 					var in SessionEpochThreadObservationInput
 					if idx == 0 {
-						// Store 1 attempts fenced E5
+						// Store 1 observes zero without revocation authority
 						in = SessionEpochThreadObservationInput{
+							Complete:         true,
 							Expect:           snapshot,
 							Threads:          nil,
 							ExpectedCWD:      "/cwd",
@@ -1697,6 +1432,7 @@ func TestLifecycleEpoch_ObservationFencedConcurrencyRace(t *testing.T) {
 					} else {
 						// Store 2 attempts E4 match
 						in = SessionEpochThreadObservationInput{
+							Complete:    true,
 							Expect:      snapshot,
 							Threads:     []ObservedSessionThread{{ID: "thread-e4-cand", CWD: "/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}}},
 							ExpectedCWD: "/cwd",
@@ -1717,10 +1453,10 @@ func TestLifecycleEpoch_ObservationFencedConcurrencyRace(t *testing.T) {
 			for outcome := range results {
 				if outcome.err == nil && outcome.result.Changed {
 					winners++
-				} else if errors.Is(outcome.err, ErrLifecycleConflict) && !outcome.result.Changed {
+				} else if !outcome.result.Changed && (errors.Is(outcome.err, ErrLifecycleConflict) || (outcome.err == nil && outcome.result.Unfenced)) {
 					conflicts++
 				} else {
-					t.Fatalf("unexpected e5 race outcome: %+v", outcome)
+					t.Fatalf("unexpected unfenced race outcome: %+v", outcome)
 				}
 			}
 			if winners != 1 || conflicts != 1 {

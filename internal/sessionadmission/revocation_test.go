@@ -5,34 +5,12 @@ import (
 	"testing"
 )
 
-func TestSenderRevocationProof_ConstructionAndAccessors(t *testing.T) {
-	proof, err := NewSenderRevocationProof(SenderRevocationSameProcessSlot, "s-1", "e-1", "b-1", 42)
-	if err != nil {
-		t.Fatalf("unexpected construction error: %v", err)
-	}
-	if !proof.Valid() {
-		t.Fatal("expected proof.Valid() == true")
-	}
-	if proof.Kind() != SenderRevocationSameProcessSlot {
-		t.Fatalf("kind=%q; want %q", proof.Kind(), SenderRevocationSameProcessSlot)
-	}
-	if proof.SessionID() != "s-1" || proof.EpochID() != "e-1" || proof.BindingID() != "b-1" || proof.StoppedRevision() != 42 {
-		t.Fatalf("accessors mismatch: got (%q, %q, %q, %d)", proof.SessionID(), proof.EpochID(), proof.BindingID(), proof.StoppedRevision())
-	}
-	if !proof.Matches("s-1", "e-1", "b-1", 42) {
-		t.Fatal("expected proof.Matches to return true on matching arguments")
-	}
-	if proof.Matches("s-wrong", "e-1", "b-1", 42) {
-		t.Fatal("expected proof.Matches to return false on mismatched session")
-	}
-	if proof.Matches("s-1", "e-wrong", "b-1", 42) {
-		t.Fatal("expected proof.Matches to return false on mismatched epoch")
-	}
-	if proof.Matches("s-1", "e-1", "b-wrong", 42) {
-		t.Fatal("expected proof.Matches to return false on mismatched binding")
-	}
-	if proof.Matches("s-1", "e-1", "b-1", 41) {
-		t.Fatal("expected proof.Matches to return false on mismatched stoppedRevision")
+func TestSenderRevocationProof_TupleCannotAuthorizeEitherKind(t *testing.T) {
+	for _, kind := range []SenderRevocationKind{SenderRevocationSameProcessSlot, SenderRevocationInstanceLock} {
+		proof, err := NewSenderRevocationProof(kind, "s-1", "e-1", "b-1", 42)
+		if !errors.Is(err, ErrRevocationInvalid) || proof.Valid() || proof.Matches("s-1", "e-1", "b-1", 42) {
+			t.Fatalf("self-attested %s proof was accepted: proof=%+v err=%v", kind, proof, err)
+		}
 	}
 }
 

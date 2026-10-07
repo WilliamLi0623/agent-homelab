@@ -51,7 +51,12 @@ type ObservedSessionThread struct {
 	Pin SessionThreadPin
 }
 
+// SessionEpochThreadObservationInput carries the result of one completed list
+// bound to Expect, which must be captured before the external observation starts.
+// Complete is false by default: an absent or partial result authorizes no writes.
 type SessionEpochThreadObservationInput struct {
+	Complete         bool
+	ListError        string
 	Expect           LifecycleTuple
 	Threads          []ObservedSessionThread
 	ExpectedCWD      string
@@ -71,6 +76,9 @@ type SessionEpochThreadObservationResult struct {
 }
 
 func (s *Store) ReconcileSessionEpochThreadObservation(ctx context.Context, in SessionEpochThreadObservationInput) (result SessionEpochThreadObservationResult, err error) {
+	if !in.Complete || in.ListError != "" {
+		return result, fmt.Errorf("%w: a successful complete thread observation is required", ErrSessionInvalid)
+	}
 	if in.Expect.Session.ID == "" || in.ExpectedCWD == "" {
 		return result, fmt.Errorf("%w: complete expected tuple and expected CWD are required", ErrSessionInvalid)
 	}

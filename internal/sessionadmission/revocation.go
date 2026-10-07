@@ -23,7 +23,7 @@ const (
 
 // SenderRevocationProof is a capability token proving that any prior sender
 // for an epoch was definitely revoked before a guest Stop committed.
-// All fields are unexported to prevent forging.
+// Fields are private; tuple data alone never establishes sender revocation.
 type SenderRevocationProof struct {
 	kind            SenderRevocationKind
 	sessionID       string
@@ -74,8 +74,10 @@ func (p SenderRevocationProof) Matches(sessionID, epochID, bindingID string, sto
 		stoppedRevision > 0
 }
 
-// NewSenderRevocationProof constructs a validated capability token.
-// Callers must supply non-empty IDs, positive stoppedRevision, and an explicit kind.
+// NewSenderRevocationProof rejects self-attested revocation. It is retained only
+// for source compatibility with the additive store API. T6 must supply evidence
+// derived from the actual shared admission slot or held instance lock before E5
+// can be enabled; IDs and a stopped revision cannot prove either mechanism.
 func NewSenderRevocationProof(kind SenderRevocationKind, sessionID, epochID, bindingID string, stoppedRevision int64) (SenderRevocationProof, error) {
 	if kind != SenderRevocationSameProcessSlot && kind != SenderRevocationInstanceLock {
 		return SenderRevocationProof{}, fmt.Errorf("%w: invalid revocation kind %q", ErrRevocationInvalid, kind)
@@ -86,12 +88,5 @@ func NewSenderRevocationProof(kind SenderRevocationKind, sessionID, epochID, bin
 	if stoppedRevision <= 0 {
 		return SenderRevocationProof{}, fmt.Errorf("%w: stopped revision must be positive, got %d", ErrRevocationInvalid, stoppedRevision)
 	}
-	return SenderRevocationProof{
-		kind:            kind,
-		sessionID:       sessionID,
-		epochID:         epochID,
-		bindingID:       bindingID,
-		stoppedRevision: stoppedRevision,
-		valid:           true,
-	}, nil
+	return SenderRevocationProof{}, fmt.Errorf("%w: admission/instance-lock evidence is not implemented", ErrRevocationInvalid)
 }
