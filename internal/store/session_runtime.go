@@ -129,7 +129,8 @@ func (s *Store) AllocateSessionRuntimeBinding(ctx context.Context, binding Sessi
 	}
 	defer func() { _ = tx.Rollback() }()
 	rows, err := tx.QueryContext(ctx, `SELECT vmid FROM session_runtime_bindings WHERE vmid BETWEEN ? AND ? AND state != 'DELETED'
-		UNION SELECT target_vmid FROM session_runtime_replacements WHERE state = 'INTENT' AND target_vmid IS NOT NULL`, SessionVMIDMin, SessionVMIDMax)
+		UNION SELECT target_vmid FROM session_runtime_replacements WHERE state = 'INTENT' AND target_vmid IS NOT NULL
+		UNION SELECT vmid FROM session_vmid_net_holds`, SessionVMIDMin, SessionVMIDMax)
 	if err != nil {
 		return SessionRuntimeBinding{}, fmt.Errorf("read reserved session VMIDs: %w", err)
 	}

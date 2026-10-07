@@ -15,6 +15,30 @@ type holdConflictError struct {
 	message string
 }
 
+func TestLegacyAllocatorSkipsHistoricalNetworkHold(t *testing.T) {
+	ctx := context.Background()
+	s := newNetHoldTestStore(t, filepath.Join(t.TempDir(), "allocator.sqlite"), "historical-gen", SessionVMIDMin)
+	// Historical mapping remains after its binding was deleted; the subsequent
+	// append-only hold must reserve the VMID even though no live binding does.
+	if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET state='DELETED',pending_operation='',revision=revision+1 WHERE id='binding-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO session_net_holds(runtime_binding_id,generation,seq,vmid) VALUES('binding-1','historical-gen',1,?)`, SessionVMIDMin); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := s.CreateSession(ctx, Session{ID: "allocated-session", Title: "allocation", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSessionEpoch(ctx, SessionEpoch{ID: "allocated-epoch", SessionID: "allocated-session", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.AllocateSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "allocated-binding", SessionID: "allocated-session", EpochID: "allocated-epoch", Generation: "new-gen", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
+	if err != nil || got.VMID != SessionVMIDMin+1 {
+		t.Fatalf("allocation=%+v %v", got, err)
+	}
+}
+
 func (e holdConflictError) Error() string { return e.message }
 func (e holdConflictError) Code() int     { return e.code }
 
