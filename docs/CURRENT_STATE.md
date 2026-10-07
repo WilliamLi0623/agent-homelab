@@ -25,8 +25,8 @@ historical snapshots.
   at HEAD `e7aed48`: **all 4 jobs passed** (Go build/vet/test, UI, hygiene, race detector).
 - Board PR #10 CI run [37600940484](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37600940484)
   at `644363a`: **all 4 jobs passed** (Go build/vet/test, UI, hygiene, race detector 5m47s).
-- Current PR #9 CI run [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161)
-  at HEAD `d3edc28`: Go build/vet/test, UI, and hygiene passed; race detector running.
+- PR #9 CI run [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161)
+  at HEAD `d3edc28`: **all 4 jobs passed** (Go build/vet/test 1m43s, UI 13s, hygiene 1m4s, race detector 15m48s).
 - [PR #9](https://github.com/WilliamLi0623/codex-homelab/pull/9) and
   [PR #10](https://github.com/WilliamLi0623/codex-homelab/pull/10) descriptions updated.
 - All commits signed (G). No force-push, rebase or history rewrite.
@@ -201,7 +201,7 @@ restart earlier ones.
 | G-LC | WP-01A design R1-R5 | DONE | R5 `69f5982`, acceptance `b99a4df`; adjudication `f622f6e` on the other sub-line (B12) |
 | G-LC | WP-01A amendment A1 | SUPERSEDED by A2 for C6, C8 | sanitized `591b948`; review `193c2f0`: C1, C3 closed; C6, C8 open P1. Adopted byte-identical into `claude/wp01a-a2-20261005` as `2f16b03` |
 | G-LC | WP-01A amendment A2 | ACCEPTED by the owner (D29, 22:00) at `b248125` | Reviews: codex-b rounds 1-4 CHANGES_REQUESTED (fixed), Antigravity rounds 1-2 CHANGES_REQUESTED (fixed), round 3 APPROVE; Muse had no output. C8 closed; C6 closed as an append-only VMID hold log. A2 probe 0/238 (35 mutation checks), A1 probe 0/272. Evidence is design-level on a reduced fixture; WP-01D must re-run the cases on the real migration and Linux |
-| G-LC | WP-01B store transitions | IN PROGRESS: T4b slice 2 APPROVE | T3a/T3b/T4a REVIEW (e7acbcd, bcb7538 APPROVE); T4b slice 1 (79d1113) APPROVE, slice 2 (d3edc28) APPROVE; CI [37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047) passed at e7aed48, CI [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161) running at d3edc28; T4b remainder E5r, E5, E6 and T5-T8 pending |
+| G-LC | WP-01B store transitions | IN PROGRESS: T4b slice 2 APPROVE, CI green | T3a/T3b/T4a REVIEW (e7acbcd, bcb7538 APPROVE); T4b slice 1 (79d1113) APPROVE, slice 2 (d3edc28) APPROVE; CI [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161) all 4 jobs passed at d3edc28; T4b remainder E5r, E5, E6 and T5-T8 pending |
 | G-LC | WP-03 fake App Server, WP-03V | DONE | `babe273`; Linux revalidation `6680442` (non-author review pending) |
 | G-LC | WP-04 fake PVE/clock fixtures | PARTIAL | `58c9b93` + 3 staged files in backup; `b4c99c1` SSH fixture |
 | G-LC | WP-05 startup preflight, WP-05V | DONE | `4ec39ab`; verification `2804283` |

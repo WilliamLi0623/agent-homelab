@@ -59,5 +59,5 @@ T4b slice 2 `d3edc28` (E4 observation/reconciliation, observation events, stray 
 implemented with meaningful runtime RED and GREEN evidence recorded. Exact-SHA APPROVE
 at `d3edc28` with independent tests, diff, hygiene, and identity checks.
 [CI run 37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161)
-running at HEAD `d3edc28` (Go build/vet/test, UI, hygiene pass; race detector in progress).
+at HEAD `d3edc28` passed all 4 jobs (Go build/vet/test 1m43s, UI 13s, hygiene 1m4s, race detector 15m48s).
 Muse orchestrates. Next: T4b slice 3 (E5r definite JSON-RPC error).
