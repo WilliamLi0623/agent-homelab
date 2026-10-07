@@ -1349,27 +1349,18 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 		if evidence.Outcome != "succeeded" {
 			return binding, fmt.Errorf("destroy task failed; retained for operator: %w", ErrReconciliationNeeded)
 		}
-		next, pending = "DELETED", ""
+		next, pending = "UNKNOWN", "delete"
 	default:
 		return binding, fmt.Errorf("unsupported open issuance kind %q: %w", tuple.OpKind, ErrReconciliationNeeded)
 	}
 	persistCtx, cancel := persistenceContext(ctx)
-	_, err = m.store.SettleBindingIssuance(persistCtx, store.SettleInput{BindingID: tuple.ID, OpID: tuple.OpID, Expect: tuple, Evidence: evidence, NewState: next, NewPendingOperation: pending, Now: m.clock()})
+	settled, err := m.store.SettleBindingIssuance(persistCtx, store.SettleInput{BindingID: tuple.ID, OpID: tuple.OpID, Expect: tuple, Evidence: evidence, NewState: next, NewPendingOperation: pending, KeepTail: tuple.OpKind == "destroy", Now: m.clock()})
 	cancel()
 	if err != nil {
 		return binding, err
 	}
 	if tuple.OpKind == "destroy" {
-		session, err := m.store.GetSession(ctx, sessionID)
-		if err != nil {
-			return binding, err
-		}
-		persistCtx, cancel := persistenceContext(ctx)
-		err = m.store.DiscardSessionWorkspaceVolume(persistCtx, sessionID, session.WorkspaceVolumeID)
-		cancel()
-		if err != nil {
-			return binding, err
-		}
+		return m.reconcileBindingTail(ctx, binding, settled)
 	}
 	return m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
 }
