@@ -994,3 +994,313 @@ func TestLifecycleEpoch_ObservationConcurrentSnapshotsHaveOneWinner(t *testing.T
 		})
 	}
 }
+
+func TestLifecycleEpoch_DefiniteJSONRPCErrorClearsIntent(t *testing.T) {
+	s, before := lifecycleEpochFixture(t, "s-e5r-ok")
+	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+
+	got, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+		Expect:  intent,
+		Outcome: SessionEpochThreadStartDefiniteError,
+		Now:     time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("definite error E5r: %v", err)
+	}
+	if !got.Changed {
+		t.Fatal("expected Changed=true")
+	}
+	if got.Stray {
+		t.Fatal("definite error must not report stray")
+	}
+	if got.Tuple.Epoch.State != "STARTING" {
+		t.Fatalf("epoch state=%q; want STARTING", got.Tuple.Epoch.State)
+	}
+	if got.Tuple.Session.State != "READY" {
+		t.Fatalf("session state=%q; want READY", got.Tuple.Session.State)
+	}
+	if !got.Tuple.Epoch.ThreadStartIntentAtNull || got.Tuple.Epoch.ThreadStartIntentAt != "" {
+		t.Fatalf("expected intent cleared, got %q", got.Tuple.Epoch.ThreadStartIntentAt)
+	}
+	if !got.Tuple.Epoch.ThreadStartGenerationNull || got.Tuple.Epoch.ThreadStartGeneration != "" {
+		t.Fatal("expected thread_start_generation NULL")
+	}
+	if !got.Tuple.Epoch.ThreadStartBindingRevNull {
+		t.Fatal("expected thread_start_binding_revision NULL")
+	}
+	if !got.Tuple.Epoch.ThreadModelProviderNull || !got.Tuple.Epoch.ThreadModelNull || !got.Tuple.Epoch.ThreadEffortNull {
+		t.Fatal("expected pin columns NULL")
+	}
+	if !got.Tuple.Epoch.ProviderThreadIDNull || !got.Tuple.Epoch.ThreadStartStrayIDNull {
+		t.Fatal("expected thread ID and stray columns NULL")
+	}
+	if got.Tuple.Epoch.Revision != intent.Epoch.Revision+1 {
+		t.Fatalf("epoch revision=%d; want %d", got.Tuple.Epoch.Revision, intent.Epoch.Revision+1)
+	}
+	if got.Tuple.Session.Revision != before.Session.Revision {
+		t.Fatalf("session revision=%d; want %d (unchanged)", got.Tuple.Session.Revision, before.Session.Revision)
+	}
+
+	// Verify no state change events were emitted
+	if countEvents(t, s, before.Session.ID, "epoch.state_changed") != 0 {
+		t.Fatal("definite error must not insert epoch.state_changed event")
+	}
+	if countEvents(t, s, before.Session.ID, "session.state_projected") != 0 {
+		t.Fatal("definite error must not insert session.state_projected event")
+	}
+
+	// Verify that a new intent CAN be recorded on the same epoch after E5r
+	newPin := SessionThreadPin{ModelProvider: "anthropic", Model: "claude-3-5-sonnet", Effort: "low"}
+	newIntent, err := s.RecordLifecycleEpochThreadIntent(context.Background(), SessionEpochThreadIntentInput{
+		Expect: got.Tuple,
+		Pin:    newPin,
+		At:     time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("subsequent intent recording after E5r failed: %v", err)
+	}
+	if !newIntent.Changed || newIntent.Tuple.Epoch.ThreadModelProvider != "anthropic" {
+		t.Fatalf("new intent not recorded properly: %+v", newIntent)
+	}
+
+	// Verify it can then be activated normally with E2
+	active, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+		Expect:      newIntent.Tuple,
+		Outcome:     SessionEpochThreadStartSucceeded,
+		ThreadID:    "thread-after-e5r",
+		ExpectedCWD: "/workspace/cwd",
+		ReportedCWD: "/workspace/cwd",
+		Pin:         newPin,
+		Now:         time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("subsequent activation after E5r failed: %v", err)
+	}
+	if !active.Changed || active.Tuple.Epoch.State != "ACTIVE" || active.Tuple.Session.State != "ACTIVE" {
+		t.Fatalf("epoch activation after E5r failed: %+v", active)
+	}
+}
+
+func TestLifecycleEpoch_DefiniteErrorRejectsUnsafeOrInvalid(t *testing.T) {
+	t.Run("rejects_thread_data", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e5r-thread-data")
+		intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+
+		// Carrier of thread ID
+		_, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:   intent,
+			Outcome:  SessionEpochThreadStartDefiniteError,
+			ThreadID: "thread-illegal",
+			Now:      time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrSessionInvalid) {
+			t.Fatalf("err=%v; want ErrSessionInvalid", err)
+		}
+
+		// Carrier of reported CWD
+		_, err = s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:      intent,
+			Outcome:     SessionEpochThreadStartDefiniteError,
+			ReportedCWD: "/illegal/cwd",
+			Now:         time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrSessionInvalid) {
+			t.Fatalf("err=%v; want ErrSessionInvalid", err)
+		}
+
+		// Carrier of pin
+		_, err = s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:  intent,
+			Outcome: SessionEpochThreadStartDefiniteError,
+			Pin:     SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"},
+			Now:     time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrSessionInvalid) {
+			t.Fatalf("err=%v; want ErrSessionInvalid", err)
+		}
+	})
+
+	t.Run("rejects_empty_session_id", func(t *testing.T) {
+		s, _ := lifecycleEpochFixture(t, "s-e5r-empty-id")
+		_, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Outcome: SessionEpochThreadStartDefiniteError,
+			Now:     time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrSessionInvalid) {
+			t.Fatalf("err=%v; want ErrSessionInvalid", err)
+		}
+	})
+
+	t.Run("rejects_epoch_without_intent", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e5r-no-intent")
+		_, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:  before,
+			Outcome: SessionEpochThreadStartDefiniteError,
+			Now:     time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrLifecycleConflict) {
+			t.Fatalf("err=%v; want ErrLifecycleConflict", err)
+		}
+	})
+
+	t.Run("rejects_unknown_state", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e5r-unknown")
+		intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+		unknown, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:  intent,
+			Outcome: SessionEpochThreadStartAmbiguous,
+			Now:     time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:  unknown.Tuple,
+			Outcome: SessionEpochThreadStartDefiniteError,
+			Now:     time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrLifecycleConflict) {
+			t.Fatalf("err=%v; want ErrLifecycleConflict", err)
+		}
+	})
+
+	t.Run("rejects_active_state", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e5r-active")
+		intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+		active, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:      intent,
+			Outcome:     SessionEpochThreadStartSucceeded,
+			ThreadID:    "thread-active",
+			ExpectedCWD: "/workspace/cwd",
+			ReportedCWD: "/workspace/cwd",
+			Pin:         SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"},
+			Now:         time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:  active.Tuple,
+			Outcome: SessionEpochThreadStartDefiniteError,
+			Now:     time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrLifecycleConflict) {
+			t.Fatalf("err=%v; want ErrLifecycleConflict", err)
+		}
+	})
+
+	t.Run("rejects_login_fence", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e5r-login-fence")
+		if _, err := s.db.Exec(`UPDATE session_epochs SET login_fence_generation=?, login_fence_vmid=?, login_fence_binding_revision=? WHERE id=?`, before.Binding.Generation, before.Binding.VMID, before.Binding.Revision, before.Epoch.ID); err != nil {
+			t.Fatal(err)
+		}
+		withFence, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:  withFence,
+			Outcome: SessionEpochThreadStartDefiniteError,
+			Now:     time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrLifecycleConflict) {
+			t.Fatalf("err=%v; want ErrLifecycleConflict", err)
+		}
+	})
+
+	t.Run("rejects_stale_revision", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e5r-stale")
+		intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+		if _, err := s.db.Exec(`UPDATE session_epochs SET revision=revision+1 WHERE id=?`, before.Epoch.ID); err != nil {
+			t.Fatal(err)
+		}
+		_, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:  intent,
+			Outcome: SessionEpochThreadStartDefiniteError,
+			Now:     time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrLifecycleConflict) {
+			t.Fatalf("err=%v; want ErrLifecycleConflict", err)
+		}
+	})
+}
+
+func TestLifecycleEpoch_DefiniteErrorConcurrencyRace(t *testing.T) {
+	for i := 0; i < 4; i++ {
+		t.Run(fmt.Sprintf("round_%d", i), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "epoch-e5r-race.sqlite")
+			s1 := openMigrated17Store(t, path)
+			defer s1.Close()
+			createFixture(t, s1, "s-epoch-e5r-race", "READY", "e-epoch-e5r-race", "STARTING", "b-epoch-e5r-race", "READY")
+			before, err := s1.ReadLifecycleTuple(context.Background(), "s-epoch-e5r-race")
+			if err != nil {
+				t.Fatal(err)
+			}
+			recordLifecycleIntent(t, s1, before, time.Now().UTC())
+
+			s2, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s2.Close()
+
+			ready := make(chan struct{}, 2)
+			release := make(chan struct{})
+			type outcome struct {
+				result SessionEpochThreadTransitionResult
+				err    error
+			}
+			results := make(chan outcome, 2)
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			for idx, store := range []*Store{s1, s2} {
+				go func(idx int, store *Store) {
+					defer wg.Done()
+					snapshot, snapshotErr := store.ReadLifecycleTuple(context.Background(), "s-epoch-e5r-race")
+					ready <- struct{}{}
+					<-release
+					if snapshotErr != nil {
+						results <- outcome{err: snapshotErr}
+						return
+					}
+					var in SessionEpochThreadStartInput
+					if idx == 0 {
+						in = SessionEpochThreadStartInput{
+							Expect:  snapshot,
+							Outcome: SessionEpochThreadStartDefiniteError,
+							Now:     time.Now().UTC(),
+						}
+					} else {
+						in = SessionEpochThreadStartInput{
+							Expect:  snapshot,
+							Outcome: SessionEpochThreadStartAmbiguous,
+							Now:     time.Now().UTC(),
+						}
+					}
+					result, err := store.ResolveSessionEpochThreadStart(context.Background(), in)
+					results <- outcome{result: result, err: err}
+				}(idx, store)
+			}
+			<-ready
+			<-ready
+			close(release)
+			wg.Wait()
+			close(results)
+
+			winners, conflicts := 0, 0
+			for outcome := range results {
+				if outcome.err == nil && outcome.result.Changed {
+					winners++
+				} else if errors.Is(outcome.err, ErrLifecycleConflict) && !outcome.result.Changed {
+					conflicts++
+				} else {
+					t.Fatalf("unexpected e5r race outcome: %+v", outcome)
+				}
+			}
+			if winners != 1 || conflicts != 1 {
+				t.Fatalf("race winners=%d conflicts=%d; want exactly 1 winner and 1 conflict", winners, conflicts)
+			}
+		})
+	}
+}

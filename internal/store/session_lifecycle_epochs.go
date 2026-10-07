@@ -20,8 +20,9 @@ type SessionEpochThreadIntentInput struct {
 type SessionEpochThreadStartOutcome string
 
 const (
-	SessionEpochThreadStartAmbiguous SessionEpochThreadStartOutcome = "ambiguous"
-	SessionEpochThreadStartSucceeded SessionEpochThreadStartOutcome = "succeeded"
+	SessionEpochThreadStartAmbiguous     SessionEpochThreadStartOutcome = "ambiguous"
+	SessionEpochThreadStartSucceeded     SessionEpochThreadStartOutcome = "succeeded"
+	SessionEpochThreadStartDefiniteError SessionEpochThreadStartOutcome = "definite_error"
 )
 
 type SessionEpochThreadStartInput struct {
@@ -345,15 +346,19 @@ func (s *Store) RecordLifecycleEpochThreadIntent(ctx context.Context, in Session
 }
 
 func (s *Store) ResolveSessionEpochThreadStart(ctx context.Context, in SessionEpochThreadStartInput) (result SessionEpochThreadTransitionResult, err error) {
-	if in.Expect.Session.ID == "" || (in.Outcome != SessionEpochThreadStartAmbiguous && in.Outcome != SessionEpochThreadStartSucceeded) {
+	if in.Expect.Session.ID == "" || (in.Outcome != SessionEpochThreadStartAmbiguous &&
+		in.Outcome != SessionEpochThreadStartSucceeded &&
+		in.Outcome != SessionEpochThreadStartDefiniteError) {
 		return result, fmt.Errorf("%w: expected tuple and explicit thread-start outcome are required", ErrSessionInvalid)
 	}
 	if in.Outcome == SessionEpochThreadStartSucceeded {
 		if !validProviderThreadID(in.ThreadID) || in.ExpectedCWD == "" {
 			return result, fmt.Errorf("%w: successful thread-start result requires thread ID and expected CWD", ErrSessionInvalid)
 		}
-	} else if in.ThreadID != "" || in.ReportedCWD != "" || in.Pin != (SessionThreadPin{}) {
+	} else if in.Outcome == SessionEpochThreadStartAmbiguous && (in.ThreadID != "" || in.ReportedCWD != "" || in.Pin != (SessionThreadPin{})) {
 		return result, fmt.Errorf("%w: ambiguous result cannot carry successful thread data", ErrSessionInvalid)
+	} else if in.Outcome == SessionEpochThreadStartDefiniteError && (in.ThreadID != "" || in.ReportedCWD != "" || in.Pin != (SessionThreadPin{})) {
+		return result, fmt.Errorf("%w: definite error result cannot carry thread data", ErrSessionInvalid)
 	}
 	if in.Now.IsZero() {
 		in.Now = time.Now().UTC()
@@ -392,6 +397,43 @@ func (s *Store) ResolveSessionEpochThreadStart(ctx context.Context, in SessionEp
 	}
 	if !canResolveThreadStart(current) {
 		return result, ErrLifecycleConflict
+	}
+
+	if in.Outcome == SessionEpochThreadStartDefiniteError {
+		res, err := conn.ExecContext(ctx, `UPDATE session_epochs SET
+			thread_model_provider = NULL,
+			thread_model = NULL,
+			thread_effort = NULL,
+			thread_start_intent_at = NULL,
+			thread_start_generation = NULL,
+			thread_start_binding_revision = NULL,
+			revision = revision + 1
+			WHERE session_id = ? AND id = ? AND revision = ? AND state = 'STARTING'
+			  AND thread_start_intent_at IS NOT NULL AND provider_thread_id IS NULL
+			  AND thread_start_stray_thread_id IS NULL AND login_fence_generation IS NULL`,
+			current.Session.ID, current.Epoch.ID, current.Epoch.Revision)
+		if err != nil {
+			return result, fmt.Errorf("write epoch thread-start definite error: %w", err)
+		}
+		if err := requireOneLifecycleRow(res); err != nil {
+			return result, err
+		}
+		updated, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+		if err != nil {
+			return result, err
+		}
+		projection, err := projectSessionTx(ctx, conn, updated, in.Now)
+		if err != nil {
+			return result, err
+		}
+		projectedTuple, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+		if err != nil {
+			return result, err
+		}
+		if err := finish(true); err != nil {
+			return result, fmt.Errorf("commit epoch thread-start definite error: %w", err)
+		}
+		return SessionEpochThreadTransitionResult{Tuple: projectedTuple, Changed: true, Projection: projection}, nil
 	}
 
 	newState := "UNKNOWN"
