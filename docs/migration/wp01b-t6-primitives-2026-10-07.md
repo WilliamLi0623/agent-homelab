@@ -40,3 +40,15 @@ Future Store proof acceptance must bind to the actually configured shared
 registry and database lock, not any caller-created registry or unrelated lock.
 Tuple equality alone never authorizes E5. Exact-SHA review, Controller integration,
 cross-service races and detached failed-cleanup cases remain separate gates.
+
+The exact f2e345e review approved this bounded prerequisite and raised two P2
+follow-ups: dropped-handle coverage and database aliases choosing distinct side
+locks. Both are addressed before integration. The hard-link regression fails on
+the original primitive and passes with an additional retained exclusive flock on
+the database inode, acquired after the fixed side lock and before SQLite opens.
+Both descriptors are close-on-exec. If absent, the guarded database file is
+created empty; existing bytes are never truncated or modified. The same-inode
+guard does not depend on the alias's directory. No bind-mount operation was
+performed or tested. Filesystem replacement of a live database/lock remains
+outside the trusted deployment contract. Dropping the returned handle followed
+by garbage collection is explicitly tested to retain exclusion.
