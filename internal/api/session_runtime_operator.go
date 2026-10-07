@@ -349,6 +349,8 @@ func classifySessionRuntimeError(err error) (int, string) {
 		return http.StatusConflict, "issuance_quarantined"
 	case errors.Is(err, store.ErrLifecycleConflict):
 		return http.StatusConflict, "epoch_state_conflict"
+	case errors.Is(err, store.ErrSessionBootstrapConflict):
+		return http.StatusConflict, "bootstrap_unresolved"
 	case errors.Is(err, sessionruntime.ErrOutcomeUnknown), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		// A deadline may interrupt a request whose Proxmox task still runs.
 		return http.StatusAccepted, "outcome_unknown"

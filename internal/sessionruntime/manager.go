@@ -457,7 +457,7 @@ func (m *Manager) Replace(ctx context.Context, sessionID, epochID, generation st
 	if err != nil {
 		return store.SessionRuntimeBinding{}, err
 	}
-	if err := m.store.GuardSessionDestructiveAdmission(ctx, sessionID, epochID); err != nil {
+	if err := m.store.GuardSessionReplacementAdmission(ctx, sessionID, epochID); err != nil {
 		return binding, err
 	}
 	pending, err := m.store.GetPendingSessionRuntimeReplacement(ctx, binding.ID)
@@ -1180,6 +1180,15 @@ func (m *Manager) Delete(ctx context.Context, sessionID, epochID string, discard
 	}
 	if !discardWorkspace {
 		return ErrWorkspaceRetained
+	}
+	checkpoint, checkpointErr := m.store.GetSessionBootstrapStage(ctx, binding.ID, binding.Generation, store.SessionBootstrapNetworkEnabled)
+	if checkpointErr != nil && !errors.Is(checkpointErr, store.ErrSessionBootstrapNotFound) {
+		return checkpointErr
+	}
+	if checkpointErr == nil && checkpoint.Status != store.SessionBootstrapComplete {
+		// The literal issuance trigger also checks this atomically. Preflight
+		// gives the operator a conflict instead of a generic SQLite failure.
+		return store.ErrSessionBootstrapConflict
 	}
 	session, err := m.store.GetSession(ctx, sessionID)
 	if err != nil {

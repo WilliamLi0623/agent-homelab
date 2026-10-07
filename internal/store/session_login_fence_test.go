@@ -3,8 +3,28 @@ package store
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 )
+
+func TestReplacementRejectsPinnedEpochAtomically(t *testing.T) {
+	ctx := context.Background()
+	s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "pinned.sqlite"))
+	defer s.Close()
+	if _, err := s.db.Exec(`UPDATE session_epochs SET provider_thread_id='thread-pinned',revision=revision+1 WHERE id='epoch-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginSessionRuntimeReplacement(ctx, replacementIntent("gen-1", "gen-2")); !errors.Is(err, ErrSessionRuntimeBindingConflict) {
+		t.Fatalf("pinned epoch replacement=%v", err)
+	}
+	binding, err := s.GetSessionRuntimeBinding(ctx, "session-1", "epoch-1")
+	if err != nil || binding.State != "STOPPED" || binding.PendingOperation != "" {
+		t.Fatalf("rejected replacement changed binding: %+v %v", binding, err)
+	}
+	if _, err := s.GetPendingSessionRuntimeReplacement(ctx, "binding-1"); !errors.Is(err, ErrSessionRuntimeReplacementNotFound) {
+		t.Fatalf("rejected replacement left intent: %v", err)
+	}
+}
 
 func TestSessionLoginFenceSurvivesRestartWithoutCapability(t *testing.T) {
 	ctx := context.Background()

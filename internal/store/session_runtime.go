@@ -402,6 +402,23 @@ func (s *Store) BeginSessionRuntimeReplacement(ctx context.Context, intent Sessi
 	if state != "STOPPED" || pending != "" || sessionID != intent.SessionID || epochID != intent.EpochID || int(vmid.Int64) != intent.VMID || generation.String != intent.SourceGeneration || workspace.String != intent.WorkspaceVolumeID {
 		return fmt.Errorf("%w: replacement intent does not match the exact STOPPED source generation, VMID, and workspace", ErrSessionRuntimeBindingConflict)
 	}
+	// This check shares the transaction with the REPLACING write. An earlier
+	// Manager preflight alone cannot exclude an epoch identity change.
+	var admitted int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM session_epochs e
+		JOIN session_runtime_bindings b ON b.id=e.runtime_binding_id
+		JOIN sessions s ON s.id=e.session_id
+		WHERE e.id=? AND e.session_id=? AND b.id=?
+		AND e.foreign_write=0 AND b.foreign_write=0 AND s.foreign_write=0
+		AND e.thread_start_intent_at IS NULL AND e.provider_thread_id IS NULL
+		AND e.thread_start_stray_thread_id IS NULL AND e.login_fence_generation IS NULL
+		AND NOT EXISTS (SELECT 1 FROM session_epochs newer WHERE newer.session_id=e.session_id AND newer.sequence>e.sequence)`,
+		intent.EpochID, intent.SessionID, intent.RuntimeBindingID).Scan(&admitted); err != nil {
+		return err
+	}
+	if admitted != 1 {
+		return fmt.Errorf("%w: replacement epoch is pinned, fenced, quarantined or superseded", ErrSessionRuntimeBindingConflict)
+	}
 	var reused int
 	err = tx.QueryRowContext(ctx, `SELECT 1 FROM session_runtime_binding_history WHERE runtime_binding_id = ? AND generation = ?
 		UNION ALL SELECT 1 FROM session_runtime_replacements WHERE runtime_binding_id = ? AND (target_generation = ? OR source_generation = ? OR state = 'INTENT') LIMIT 1`,

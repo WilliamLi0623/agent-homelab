@@ -49,8 +49,13 @@ review remain mandatory. Literal schema17 SQL is unchanged.
   fence must not be silently cleared.
 - Connect a trusted account fingerprint registry; do not substitute parsed JWT,
   email, operator identity_id or stripped account metadata.
-- Complete the operation admission matrix, including atomic Replace epoch
-  checks and Delete network-checkpoint admission before sending destroy.
+- Complete the remaining operation admission matrix. Follow-up adds atomic
+  Replace admission against a pinned/fenced/quarantined/superseded epoch in
+  the REPLACING transaction. The pinned-thread regression failed before this
+  guard (replacement succeeded) and passes afterward. Delete's existing
+  literal issuance trigger already refuses unresolved network checkpoints
+  before destroy; a new preflight maps that refusal to a typed HTTP 409
+  conflict. Its negative control failed with an untyped SQLite error first.
 - Non-author review of the complete T2-T7 exact SHA and explicit owner acceptance
   are still T8 gates. Existing bounded Muse excerpts do not satisfy whole-range
   review. No PR merge, branch removal, deployment or live PVE action is implied.

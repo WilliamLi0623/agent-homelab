@@ -30,6 +30,20 @@ func (s *Store) GuardSessionDestructiveAdmission(ctx context.Context, sessionID,
 	return nil
 }
 
+func (s *Store) GuardSessionReplacementAdmission(ctx context.Context, sessionID, epochID string) error {
+	if err := s.GuardSessionDestructiveAdmission(ctx, sessionID, epochID); err != nil {
+		return err
+	}
+	tuple, err := s.ReadLifecycleTuple(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if !tuple.Epoch.ThreadStartIntentAtNull || !tuple.Epoch.ProviderThreadIDNull || !tuple.Epoch.ThreadStartStrayIDNull {
+		return ErrLifecycleConflict
+	}
+	return nil
+}
+
 // RequireSessionThreadIdentity fails closed until a trusted account fingerprint
 // registry is connected. ReadAccount metadata, parsed JWT claims and the
 // operator's identity_id are insufficient proof of the guest account identity.

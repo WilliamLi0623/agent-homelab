@@ -17,6 +17,34 @@ import (
 
 type admissionResolver struct{}
 
+func TestDeleteRejectsUnresolvedNetworkBeforeDestroy(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManagerAtWithEpochState(t, filepath.Join(t.TempDir(), "network-held.sqlite"), runtime, "STARTING")
+	binding := createReadyRuntime(t, manager)
+	for _, stage := range []store.SessionBootstrapStage{store.SessionBootstrapIsolation, store.SessionBootstrapGuestIdentity, store.SessionBootstrapHostPin, store.SessionBootstrapImageBackup, store.SessionBootstrapImageSanitized} {
+		if _, _, err := db.BeginSessionBootstrapStage(ctx, binding.ID, binding.Generation, stage); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CompleteSessionBootstrapStage(ctx, binding.ID, binding.Generation, stage, store.SessionBootstrapIntent, store.SessionBootstrapEvidence{SHA256: bootstrapTestSHA256}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := db.BeginSessionBootstrapStage(ctx, binding.ID, binding.Generation, store.SessionBootstrapNetworkEnabled); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
+		t.Fatal(err)
+	}
+	before := len(runtime.mutationCalls)
+	if err := manager.Delete(ctx, "session-a", "epoch-a", true); !errors.Is(err, store.ErrSessionBootstrapConflict) {
+		t.Fatalf("unresolved network deletion needs a conflict result: %v", err)
+	}
+	if len(runtime.mutationCalls) != before {
+		t.Fatal("unresolved network sent destroy before rejection")
+	}
+}
+
 func (admissionResolver) Resolve(context.Context, store.SessionRuntimeBinding) (codexsession.SSHAppServerConfig, error) {
 	return codexsession.SSHAppServerConfig{}, nil
 }
