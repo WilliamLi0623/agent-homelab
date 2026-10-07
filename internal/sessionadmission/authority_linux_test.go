@@ -26,6 +26,11 @@ func TestInstanceAdmissionAuthorityRejectsForeignStaleAndCopiedLeases(t *testing
 	if !lock.OwnsLeaseForDatabase(lease, path) {
 		t.Fatal("genuine held lease rejected")
 	}
+	if !lock.OwnsEpochLeaseForDatabase(lease, path, "session", "epoch") ||
+		lock.OwnsEpochLeaseForDatabase(lease, path, "other-session", "epoch") ||
+		lock.OwnsEpochLeaseForDatabase(lease, path, "session", "other-epoch") {
+		t.Fatal("instance authority did not bind the exact epoch key")
+	}
 	alias := filepath.Join(t.TempDir(), "alias.sqlite")
 	if err := os.Link(path, alias); err != nil {
 		t.Fatal(err)

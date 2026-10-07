@@ -54,6 +54,13 @@ func (l *InstanceLock) OwnsLeaseForDatabase(lease *Lease, databasePath string) b
 	return registry.slots[lease.key] == lease
 }
 
+// OwnsEpochLeaseForDatabase additionally binds the live lease to the exact
+// Session epoch whose sender is being fenced. It is not a Stop receipt.
+func (l *InstanceLock) OwnsEpochLeaseForDatabase(lease *Lease, databasePath, sessionID, epochID string) bool {
+	return lease != nil && lease.key == (epochKey{sessionID, epochID}) &&
+		l.OwnsLeaseForDatabase(lease, databasePath)
+}
+
 // Retain acquired descriptors even if callers discard their returned handle.
 // A garbage-collection finalizer must never revoke the single-process fence.
 var lifetimeLocks struct {

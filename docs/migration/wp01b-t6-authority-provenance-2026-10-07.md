@@ -25,3 +25,9 @@ needs care: revocation must remain verifiable through Resume and the later
 complete observation, while new intent/generation/stop tuple changes must
 invalidate its applicability. No caller boolean or public revision factory
 may stand in for those facts.
+
+Follow-up adds OwnsEpochLeaseForDatabase: genuine database and lease provenance
+also has to match the requested Session/epoch key. The Windows missing-API
+negative control failed first, then all admission package tests passed. Linux
+tests include wrong Session and wrong epoch keys and compile successfully;
+cross-compilation is not execution evidence. No E5 authority is minted here.
