@@ -479,9 +479,12 @@ func TestSessionRuntimeOperatorDoesNotCancelInfrastructureWhenClientDisconnects(
 }
 
 func TestSessionRuntimeOperatorDeadlineDuringSideEffectPersistsAndReportsUnknown(t *testing.T) {
-	runtime := &operatorFakeRuntime{blockClone: true}
+	// Inject the leaf deadline after Clone has been called. A short global
+	// timer can expire during SQLite reservation on a loaded CI host, testing
+	// preflight interruption instead of the intended side-effect boundary.
+	runtime := &operatorFakeRuntime{cloneErr: context.DeadlineExceeded}
 	server, database := newSessionOperatorServer(t, runtime)
-	server.sessionOperatorTimeout = 50 * time.Millisecond
+	server.sessionOperatorTimeout = time.Minute
 	recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
 	if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" {
 		t.Fatalf("deadline during clone = %d %v, want 202 outcome_unknown", recorder.Code, body)
