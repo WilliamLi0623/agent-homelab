@@ -64,5 +64,6 @@ at HEAD `d3edc28` passed all 4 jobs (Go build/vet/test 1m43s, UI 13s, hygiene 1m
 T4b slice 3 `12f97f8` (E5r definite JSON-RPC error outcome) implemented with runtime RED and
 GREEN evidence recorded. Exact-SHA APPROVE at `12f97f8` with independent tests, diff, hygiene
 and identity checks. PR #9 [CI run 37605767529](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37605767529)
-triggered. Board PR #10 [CI run 37604526980](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37604526980)
+at HEAD `12f97f8` passed all 4 jobs (Go build/vet/test 1m38s, UI 13s, hygiene 1m0s, race detector 16m10s).
+Board PR #10 [CI run 37604526980](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37604526980)
 passed all 4 jobs. Next: T4b slice 4 (E5 fenced zero-thread observation reconciliation).

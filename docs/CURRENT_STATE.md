@@ -28,7 +28,7 @@ historical snapshots.
   change events, rejecting illegal thread data, login fences, strays or non-STARTING states,
   and restoring unpinned STARTING state for subsequent intents. **Exact-SHA APPROVE** at `12f97f8`.
   PR #9 CI run [37605767529](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37605767529)
-  triggered (build, UI, hygiene passed; race detector in progress).
+  at HEAD `12f97f8`: **all 4 jobs passed** (Go build/vet/test 1m38s, UI 13s, hygiene 1m0s, race detector 16m10s).
 - Board PR #10 CI run [37604526980](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37604526980)
   at `c824d8a`: **all 4 jobs passed** (Go build/vet/test 1m12s, UI 15s, hygiene 1m1s, race detector 5m35s).
 - All commits signed (G). No force-push, rebase or history rewrite.
