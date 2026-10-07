@@ -45,4 +45,6 @@ Admission under a login fence does not exempt mixed-writer quarantine or the
 settlement contract. Tail completion already writes stopped_revision=revision+1;
 the production account service uses the owned API, and thread admission checks
 the identity guard separately. Actual tests cover tail, reaped ordering, restart
-and stale capabilities. One bounded missing-context clarification is pending.
+and stale capabilities. After that bounded clarification, Gemini withdrew the
+context-based findings and returned APPROVE with no remaining blockers. These
+two approvals cover the supplied login-cleanup sources, not whole-range T8.
