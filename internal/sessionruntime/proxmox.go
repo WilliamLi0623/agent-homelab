@@ -2,6 +2,7 @@ package sessionruntime
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -784,7 +785,33 @@ func (r *ProxmoxRuntime) request(ctx context.Context, method, path string, form 
 	if form != nil {
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	response, err := r.client.Do(request)
+	client := r.client
+	if method != http.MethodGet {
+		// A caller-supplied RoundTripper may retry invisibly. Only the standard
+		// transport has a policy we can constrain before sending a mutation.
+		transport, err := consoleHTTPTransport(client)
+		if err != nil {
+			return err
+		}
+		mutationTransport := transport.Clone()
+		// Fresh HTTP/1 connections avoid the standard transport's retry paths
+		// for reused connections and HTTP/2 streams. Preserve proxy, dialing,
+		// timeout and TLS verification configuration from the supplied client.
+		mutationTransport.DisableKeepAlives = true
+		mutationTransport.ForceAttemptHTTP2 = false
+		mutationHTTP1Only(mutationTransport)
+		mutationTransport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+		if mutationTransport.TLSClientConfig != nil {
+			mutationTransport.TLSClientConfig = mutationTransport.TLSClientConfig.Clone()
+			mutationTransport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		}
+		mutationClient := *client
+		mutationClient.Transport = mutationTransport
+		mutationClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &mutationClient
+		request.GetBody = nil
+	}
+	response, err := client.Do(request)
 	if err != nil {
 		if method != http.MethodGet {
 			return fmt.Errorf("%w: Proxmox %s %s: %v", ErrOutcomeUnknown, method, path, err)
@@ -794,7 +821,7 @@ func (r *ProxmoxRuntime) request(ctx context.Context, method, path string, form 
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		if method != http.MethodGet && response.StatusCode >= http.StatusInternalServerError {
+		if method != http.MethodGet && (response.StatusCode >= http.StatusInternalServerError || response.StatusCode < http.StatusBadRequest) {
 			return fmt.Errorf("%w: Proxmox %s %s returned %s: %s", ErrOutcomeUnknown, method, path, response.Status, strings.TrimSpace(string(message)))
 		}
 		return &proxmoxHTTPError{StatusCode: response.StatusCode, Status: response.Status, Body: strings.TrimSpace(string(message))}
