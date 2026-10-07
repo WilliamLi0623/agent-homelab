@@ -388,13 +388,26 @@ func (c *AppServerClient) ResumeThread(ctx context.Context, threadID string) (Ap
 }
 
 func (c *AppServerClient) ListThreads(ctx context.Context, limit int, cursor string) (ThreadPage, error) {
+	return c.listThreads(ctx, limit, cursor, true)
+}
+
+// ListSessionThreads observes the epoch's CODEX_HOME without source filters.
+// A stray thread from another source still counts in E4/E5's decision.
+func (c *AppServerClient) ListSessionThreads(ctx context.Context, limit int, cursor string) (ThreadPage, error) {
+	return c.listThreads(ctx, limit, cursor, false)
+}
+
+func (c *AppServerClient) listThreads(ctx context.Context, limit int, cursor string, appServerOnly bool) (ThreadPage, error) {
 	if err := c.Initialize(ctx); err != nil {
 		return ThreadPage{}, err
 	}
 	if limit < 1 || limit > 100 {
 		return ThreadPage{}, errors.New("thread page size must be between 1 and 100")
 	}
-	params := map[string]any{"limit": limit, "sortDirection": "desc", "sourceKinds": []string{"appServer"}}
+	params := map[string]any{"limit": limit, "sortDirection": "desc"}
+	if appServerOnly {
+		params["sourceKinds"] = []string{"appServer"}
+	}
 	if cursor != "" {
 		params["cursor"] = cursor
 	}

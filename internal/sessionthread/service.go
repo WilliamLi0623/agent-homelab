@@ -104,7 +104,7 @@ func (p processAppServer) StartThread(ctx context.Context, options codexsession.
 }
 
 func (p processAppServer) ListThreads(ctx context.Context, limit int, cursor string) (codexsession.ThreadPage, error) {
-	return p.process.Client.ListThreads(ctx, limit, cursor)
+	return p.process.Client.ListSessionThreads(ctx, limit, cursor)
 }
 
 func (p processAppServer) ResumeThread(ctx context.Context, threadID string) (codexsession.AppServerThread, error) {
