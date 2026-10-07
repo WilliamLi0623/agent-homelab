@@ -113,16 +113,14 @@ func (s *Store) MarkSessionEpochThreadUnknown(ctx context.Context, sessionID, ep
 	return s.expectEpochThreadUpdate(ctx, result, err, sessionID, epochID, "mark Session epoch thread UNKNOWN")
 }
 
-// ClearSessionEpochThreadIntent returns the epoch to STARTING with no intent
-// or pin. Callers may use it only after observing that no thread exists, or
-// after thread/start was refused before any thread could be created.
+// ClearSessionEpochThreadIntent rejects the legacy tuple-only clearance API.
+// IDs cannot prove a definite start refusal or revoked sender. Callers must
+// use the full lifecycle E5/E5r transaction with its actual evidence.
 func (s *Store) ClearSessionEpochThreadIntent(ctx context.Context, sessionID, epochID string) error {
 	if !validEpochKey(sessionID, epochID) {
 		return fmt.Errorf("%w: session ID and epoch ID are required", ErrSessionInvalid)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET revision = revision + 1, state = 'STARTING', thread_model_provider = NULL, thread_model = NULL, thread_effort = NULL, thread_start_intent_at = NULL
-		WHERE session_id = ? AND id = ? AND state IN ('STARTING', 'UNKNOWN') AND COALESCE(provider_thread_id, '') = '' AND thread_start_intent_at IS NOT NULL`, sessionID, epochID)
-	return s.expectEpochThreadUpdate(ctx, result, err, sessionID, epochID, "clear Session epoch thread intent")
+	return fmt.Errorf("%w: tuple-only thread intent clearance has no E5/E5r evidence", ErrSessionThreadState)
 }
 
 func (s *Store) expectEpochThreadUpdate(ctx context.Context, result sql.Result, err error, sessionID, epochID, operation string) error {

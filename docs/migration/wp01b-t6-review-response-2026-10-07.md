@@ -52,3 +52,33 @@ PR16 run 37639680628; its race job was still running when inspected.
 The new correction needs its own exact-SHA Linux/race result after push.
 E5 authority, fenced_stop clearance, trusted identity mapping and whole-range
 non-author/owner T8 acceptance remain open. No live infrastructure was used.
+
+## Thread-service review follow-up
+
+Muse's bounded thread-source review requested changes. Local inspection found
+the old zero-result path actually cleared an ambiguous intent; both service
+and legacy tuple-only Store clearance regressions failed before the fix.
+The service now preserves UNKNOWN/intent for zero results, counts every
+returned thread without timestamp/source/model prefiltering, and visits pages
+until the cursor ends or the bounded scan is incomplete. A single result must
+match workspace/provider/model/effort; success and Resume check the same pin.
+Legacy ClearSessionEpochThreadIntent now refuses IDs-only clearance. Real
+E5/E5r remains with the full lifecycle evidence API.
+
+Tests cover unfenced zero, unmatched older extra thread, wrong start effort
+and cleanup retention. Fresh full Windows test passed after these changes:
+store 52.912s, runtime 31.903s, thread 1.057s; build and vet passed.
+
+The suggestion to release a failed-cleanup lease by TTL is rejected: time
+cannot prove sender death. Production wiring shares the exact registry and
+thread HTTP classification already maps identity failure separately from
+runtime errors. The guest epoch has its own CODEX_HOME; an upper timestamp
+filter must not hide stray threads. No deployment or identity gate was enabled.
+The guest adapter's source-filtered ListThreads still requires a dedicated
+unfiltered Session observation call; the general interactive UI listing keeps
+its existing contract. Lifecycle service cutover remains open pending the
+trusted identity and genuine sender authority integrations.
+
+T5 head 919052c now has all four hosted CI checks passing in run 37637853471,
+including race store 1237.585s and runtime 820.043s. This is evidence for T5,
+not for the subsequent T6 corrections.

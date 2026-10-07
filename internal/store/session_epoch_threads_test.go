@@ -83,21 +83,15 @@ func TestSessionEpochThreadUnknownIsReconciledNotReplaced(t *testing.T) {
 	if err := store.RecordSessionEpochThreadIntent(ctx, "session-1", "epoch-1", testPin, now); !errors.Is(err, ErrSessionThreadState) {
 		t.Fatalf("new intent over UNKNOWN = %v", err)
 	}
-	// Observation found nothing: the intent may be cleared and retried.
-	if err := store.ClearSessionEpochThreadIntent(ctx, "session-1", "epoch-1"); err != nil {
-		t.Fatal(err)
+	// IDs alone cannot attest sender revocation or a definite start refusal.
+	if err := store.ClearSessionEpochThreadIntent(ctx, "session-1", "epoch-1"); !errors.Is(err, ErrSessionThreadState) {
+		t.Fatalf("tuple-only intent clearance=%v", err)
 	}
 	thread, err := store.GetSessionEpochThread(ctx, "session-1", "epoch-1")
-	if err != nil || thread.State != "STARTING" || thread.Pin != (SessionThreadPin{}) || !thread.IntentAt.IsZero() {
-		t.Fatalf("cleared thread = %+v, %v", thread, err)
+	if err != nil || thread.State != "UNKNOWN" || thread.Pin != testPin || thread.IntentAt.IsZero() {
+		t.Fatalf("unproven clearance changed thread = %+v, %v", thread, err)
 	}
 	// Observation found the thread: UNKNOWN activates it.
-	if err := store.RecordSessionEpochThreadIntent(ctx, "session-1", "epoch-1", testPin, now); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.MarkSessionEpochThreadUnknown(ctx, "session-1", "epoch-1"); err != nil {
-		t.Fatal(err)
-	}
 	if err := store.ActivateSessionEpochThread(ctx, "session-1", "epoch-1", "thread-a"); err != nil {
 		t.Fatalf("activate after UNKNOWN: %v", err)
 	}

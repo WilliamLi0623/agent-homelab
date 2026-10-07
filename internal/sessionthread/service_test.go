@@ -40,7 +40,8 @@ func (g *fakeGuest) StartThread(_ context.Context, options codexsession.ThreadSt
 	g.starts++
 	g.lastOptions = options
 	source := codexsession.SessionThreadSource
-	thread := codexsession.AppServerThread{ID: "thread-" + string(rune('a'+len(g.created))), CWD: options.CWD, ModelProvider: options.ModelProvider, Model: options.Model, ThreadSource: &source, CreatedAt: time.Now().Unix()}
+	effort := options.Effort
+	thread := codexsession.AppServerThread{ID: "thread-" + string(rune('a'+len(g.created))), CWD: options.CWD, ModelProvider: options.ModelProvider, Model: options.Model, ReasoningEffort: &effort, ThreadSource: &source, CreatedAt: time.Now().Unix()}
 	g.created = append(g.created, thread)
 	if g.startErr != nil {
 		return codexsession.AppServerThread{}, g.startErr
@@ -177,9 +178,50 @@ func TestAmbiguousObservationStaysUnknown(t *testing.T) {
 	if _, err := service.StartThread(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrThreadUnknown) || guest.starts != 1 {
 		t.Fatalf("retry = %v (starts=%d); must reconcile, not start again", err, guest.starts)
 	}
-	// Observation that finds nothing clears the intent so a start may retry.
+	// Zero observed threads cannot clear an ambiguous intent without E5's
+	// genuinely revoked sender and settled Stop fence.
 	guest.created = nil
-	if thread, err := service.Reconcile(ctx, "session-a", "epoch-a"); err != nil || thread.State != "STARTING" {
+	if thread, err := service.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrThreadUnknown) {
 		t.Fatalf("Reconcile() with no thread = %+v, %v", thread, err)
+	}
+	stored, _ = database.GetSessionEpochThread(ctx, "session-a", "epoch-a")
+	if stored.State != "UNKNOWN" || stored.IntentAt.IsZero() || guest.starts != 1 {
+		t.Fatalf("unfenced zero observation lost intent: %+v starts=%d", stored, guest.starts)
+	}
+}
+
+func TestObservationCountsUnmatchedOldThreadAsAmbiguous(t *testing.T) {
+	service, database, guest := newTestService(t)
+	guest.created = []codexsession.AppServerThread{{ID: "older-other-pin", CWD: "/different", CreatedAt: 1}}
+	guest.startErr = errors.New("lost response")
+	if _, err := service.StartThread(context.Background(), "session-a", "epoch-a"); !errors.Is(err, ErrThreadUnknown) {
+		t.Fatalf("filtered extra thread authorized binding: %v", err)
+	}
+	stored, err := database.GetSessionEpochThread(context.Background(), "session-a", "epoch-a")
+	if err != nil || stored.State != "UNKNOWN" || stored.ProviderThreadID != "" || stored.IntentAt.IsZero() || guest.starts != 1 {
+		t.Fatalf("ambiguous all-thread observation=%+v %v starts=%d", stored, err, guest.starts)
+	}
+}
+
+type wrongEffortGuest struct{ *fakeGuest }
+
+func (g wrongEffortGuest) StartThread(ctx context.Context, options codexsession.ThreadStartOptions) (codexsession.AppServerThread, error) {
+	thread, err := g.fakeGuest.StartThread(ctx, options)
+	wrong := "unexpected-effort"
+	thread.ReasoningEffort = &wrong
+	return thread, err
+}
+
+func TestSuccessfulStartRejectsWrongEffortBeforeBinding(t *testing.T) {
+	service, database, guest := newTestService(t)
+	service.open = func(context.Context, codexsession.SSHAppServerConfig) (AppServer, error) {
+		return wrongEffortGuest{guest}, nil
+	}
+	if _, err := service.StartThread(context.Background(), "session-a", "epoch-a"); !errors.Is(err, ErrThreadUnknown) {
+		t.Fatalf("wrong pin bound: %v", err)
+	}
+	stored, err := database.GetSessionEpochThread(context.Background(), "session-a", "epoch-a")
+	if err != nil || stored.State != "UNKNOWN" || stored.ProviderThreadID != "" || stored.IntentAt.IsZero() {
+		t.Fatalf("mismatched start=%+v %v", stored, err)
 	}
 }

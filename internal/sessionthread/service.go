@@ -16,10 +16,6 @@ import (
 // WorkspaceDir is the guest mount point of the Session workspace.
 const WorkspaceDir = "/workspace"
 
-// reconcileSkew tolerates clock skew between the Controller and the guest
-// when matching a thread to its persisted start intent.
-const reconcileSkew = 10 * time.Minute
-
 const reconcilePages = 20
 
 var (
@@ -49,7 +45,6 @@ type Store interface {
 	RecordSessionEpochThreadIntent(ctx context.Context, sessionID, epochID string, pin store.SessionThreadPin, at time.Time) error
 	ActivateSessionEpochThread(ctx context.Context, sessionID, epochID, threadID string) error
 	MarkSessionEpochThreadUnknown(ctx context.Context, sessionID, epochID string) error
-	ClearSessionEpochThreadIntent(ctx context.Context, sessionID, epochID string) error
 }
 
 type ConfigResolver interface {
@@ -221,7 +216,7 @@ func (s *Service) StartThread(ctx context.Context, sessionID, epochID string) (r
 	})
 	// D12 is set as the thread default here but must also be passed on every
 	// turn: thread/resume and turn/start re-apply approval and sandbox policy.
-	if startErr == nil && thread.CWD == WorkspaceDir {
+	if startErr == nil && threadMatchesPin(thread, s.pin) {
 		if err := s.store.ActivateSessionEpochThread(ctx, sessionID, epochID, thread.ID); err != nil {
 			return Thread{}, fmt.Errorf("bind guest thread: %w", err)
 		}
@@ -271,14 +266,13 @@ func (s *Service) reconcileLocked(ctx context.Context, sessionID, epochID string
 	return s.observe(ctx, server, sessionID, epochID)
 }
 
-// observe binds the single matching thread, clears the intent when none
-// exists, and leaves the epoch UNKNOWN when the observation is ambiguous.
+// observe counts every thread in the epoch's unique CODEX_HOME. A zero result
+// leaves the intent UNKNOWN: it cannot revoke an outstanding sender.
 func (s *Service) observe(ctx context.Context, server AppServer, sessionID, epochID string) (Thread, error) {
 	current, err := s.store.GetSessionEpochThread(ctx, sessionID, epochID)
 	if err != nil {
 		return Thread{}, err
 	}
-	since := current.IntentAt.Add(-reconcileSkew).Unix()
 	var matches []codexsession.AppServerThread
 	cursor := ""
 	complete := false
@@ -287,17 +281,10 @@ func (s *Service) observe(ctx context.Context, server AppServer, sessionID, epoc
 		if err != nil {
 			return Thread{}, fmt.Errorf("%w: list guest threads: %v", ErrThreadUnknown, err)
 		}
-		older := false
 		for _, thread := range result.Threads {
-			if thread.CreatedAt < since {
-				older = true
-				continue
-			}
-			if thread.CWD == WorkspaceDir && thread.ThreadSource != nil && *thread.ThreadSource == codexsession.SessionThreadSource && thread.ModelProvider == current.Pin.ModelProvider && thread.Model == current.Pin.Model {
-				matches = append(matches, thread)
-			}
+			matches = append(matches, thread)
 		}
-		if result.NextCursor == "" || older {
+		if result.NextCursor == "" {
 			complete = true
 			break
 		}
@@ -307,18 +294,24 @@ func (s *Service) observe(ctx context.Context, server AppServer, sessionID, epoc
 	case !complete:
 		return Thread{}, fmt.Errorf("%w: guest thread list too long to observe", ErrThreadUnknown)
 	case len(matches) == 1:
+		if !threadMatchesPin(matches[0], current.Pin) {
+			return Thread{}, fmt.Errorf("%w: observed guest thread does not match the epoch workspace and model pin", ErrThreadUnknown)
+		}
 		if err := s.store.ActivateSessionEpochThread(ctx, sessionID, epochID, matches[0].ID); err != nil {
 			return Thread{}, fmt.Errorf("bind observed guest thread: %w", err)
 		}
 		return s.current(ctx, sessionID, epochID)
 	case len(matches) == 0:
-		if err := s.store.ClearSessionEpochThreadIntent(ctx, sessionID, epochID); err != nil {
-			return Thread{}, fmt.Errorf("clear unmatched thread intent: %w", err)
-		}
-		return s.current(ctx, sessionID, epochID)
+		return Thread{}, fmt.Errorf("%w: zero threads require a revoked sender and settled Stop fence", ErrThreadUnknown)
 	default:
 		return Thread{}, fmt.Errorf("%w: %d candidate guest threads", ErrThreadUnknown, len(matches))
 	}
+}
+
+func threadMatchesPin(thread codexsession.AppServerThread, pin store.SessionThreadPin) bool {
+	return thread.ID != "" && thread.CWD == WorkspaceDir &&
+		thread.ModelProvider == pin.ModelProvider && thread.Model == pin.Model &&
+		thread.ReasoningEffort != nil && *thread.ReasoningEffort == pin.Effort
 }
 
 func (s *Service) current(ctx context.Context, sessionID, epochID string) (Thread, error) {
@@ -354,8 +347,8 @@ func (s *Service) VerifyThread(ctx context.Context, sessionID, epochID string) (
 	if err != nil {
 		return Thread{}, fmt.Errorf("resume guest thread: %w", err)
 	}
-	if resumed.ID != current.ProviderThreadID || resumed.ModelProvider != current.Pin.ModelProvider || resumed.Model != current.Pin.Model {
-		return Thread{}, errors.New("resumed guest thread does not match the epoch's thread and model pin")
+	if resumed.ID != current.ProviderThreadID || !threadMatchesPin(resumed, current.Pin) {
+		return Thread{}, fmt.Errorf("%w: resumed guest thread does not match the epoch's thread and model pin", ErrThreadUnknown)
 	}
 	return threadView(current), nil
 }
