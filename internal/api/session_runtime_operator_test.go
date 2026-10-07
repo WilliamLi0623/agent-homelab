@@ -199,6 +199,40 @@ func (r *operatorFakeRuntime) Delete(ctx context.Context, vmid int, discardWorks
 	return nil
 }
 
+func (r *operatorFakeRuntime) SubmitMutation(ctx context.Context, request sessionruntime.MutationRequest) (sessionruntime.MutationSubmission, error) {
+	var err error
+	switch request.Kind {
+	case "clone":
+		_, err = r.Clone(ctx, request.Clone)
+	case "config":
+		err = r.record(ctx, "config")
+	case "start":
+		err = r.Start(ctx, request.VMID)
+	case "stop":
+		err = r.Stop(ctx, request.VMID)
+	case "destroy":
+		err = r.Delete(ctx, request.VMID, request.DiscardWorkspace)
+	case "move":
+		_, err = r.MoveWorkspace(ctx, request.SourceVMID, request.VolumeID, request.TargetVMID)
+	case "attach":
+		err = r.AttachWorkspace(ctx, request.VMID, request.VolumeID)
+	default:
+		err = errors.New("unexpected mutation kind")
+	}
+	if err != nil {
+		return sessionruntime.MutationSubmission{Kind: sessionruntime.MutationAmbiguous}, err
+	}
+	return sessionruntime.MutationSubmission{Kind: sessionruntime.MutationSynchronousSucceeded}, nil
+}
+
+func (r *operatorFakeRuntime) ObserveMutationTask(ctx context.Context, upid string) (sessionruntime.MutationTaskObservation, error) {
+	if r.blockObserve {
+		<-ctx.Done()
+		return sessionruntime.MutationTaskObservation{}, ctx.Err()
+	}
+	return sessionruntime.MutationTaskObservation{UPID: upid, Node: "pve-node", Status: "stopped", ExitStatus: "OK", Complete: true}, nil
+}
+
 func newSessionOperatorServer(t *testing.T, runtime *operatorFakeRuntime) (*Server, *store.Store) {
 	t.Helper()
 	database, err := store.Open(t.TempDir() + "/operator.sqlite")
@@ -521,6 +555,13 @@ func TestSessionRuntimeOperatorReadOnlyTimeoutsAreRetryableNotUnknown(t *testing
 			t.Fatalf("setup ambiguous create = %d, want 202", recorder.Code)
 		}
 		runtime.blockObserve = true
+		tuple, err := database.ReadBindingTuple(context.Background(), "binding-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.RecordBindingTaskUPID(context.Background(), tuple.ID, tuple.OpID, "UPID:pve-node:001:002:003:vzclone:4000:root@pam:", time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
 		server.sessionOperatorTimeout = 50 * time.Millisecond
 		recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes/session-a/epoch-a/reconcile", testSessionOperatorToken, nil)
 		if recorder.Code != http.StatusServiceUnavailable || body["error"] != "retryable" {

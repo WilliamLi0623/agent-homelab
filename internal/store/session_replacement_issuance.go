@@ -16,6 +16,7 @@ var replacementIssuanceAfterReadHook func()
 // ReplacementTuple is the decision tuple of one replacement row, read in one statement.
 type ReplacementTuple struct {
 	RuntimeBindingID, SessionID, EpochID, SourceGeneration, TargetGeneration, State, Phase string
+	TargetWorkspaceVolumeID                                                                string
 	VMID, TargetVMID                                                                       int // vmid = source VMID, target_vmid may be 0 when NULL
 	Revision                                                                               int64
 	ForeignWrite                                                                           bool
@@ -25,7 +26,7 @@ type ReplacementTuple struct {
 }
 
 const selectReplacementTupleSQL = `SELECT runtime_binding_id, session_id, epoch_id, source_generation, target_generation,
-       state, COALESCE(phase, ''), vmid, COALESCE(target_vmid, 0),
+       state, COALESCE(phase, ''), vmid, COALESCE(target_vmid, 0), COALESCE(target_workspace_volume_id, ''),
        revision, foreign_write,
        COALESCE(phase_op_id, ''), COALESCE(phase_op_kind, ''), COALESCE(phase_task_upid, ''),
        COALESCE(phase_target_vmid, 0), COALESCE(phase_op_issued_revision, 0)
@@ -45,6 +46,7 @@ func scanReplacementTuple(scanner interface{ Scan(dest ...any) error }) (Replace
 		&tuple.Phase,
 		&tuple.VMID,
 		&tuple.TargetVMID,
+		&tuple.TargetWorkspaceVolumeID,
 		&tuple.Revision,
 		&foreignWrite,
 		&tuple.OpID,
@@ -389,6 +391,7 @@ func (s *Store) OpenReplacementIssuance(ctx context.Context, in OpenReplacementI
 		current.EpochID != in.Expect.EpochID ||
 		current.VMID != in.Expect.VMID ||
 		current.TargetVMID != in.Expect.TargetVMID ||
+		current.TargetWorkspaceVolumeID != in.Expect.TargetWorkspaceVolumeID ||
 		current.State != in.Expect.State ||
 		current.Phase != in.Expect.Phase ||
 		current.Revision != in.Expect.Revision ||
@@ -532,12 +535,26 @@ func (s *Store) RecordReplacementTaskUPID(ctx context.Context, bindingID, target
 
 // SettleReplacementInput provides parameters to settle an open operation issuance on a replacement row.
 type SettleReplacementInput struct {
-	Expect   ReplacementTuple
-	OpID     string
-	Evidence Evidence // reuse T3a's Evidence
-	NewPhase string   // the phase written with the settlement; see resolveReplacementSettlement for what is derived, required or refused
-	Complete *bool    // nil derives the value; true or false is an explicit assertion that must agree with the derived value
-	Now      time.Time
+	Expect                  ReplacementTuple
+	OpID                    string
+	Evidence                Evidence // reuse T3a's Evidence
+	NewPhase                string   // the phase written with the settlement; see resolveReplacementSettlement for what is derived, required or refused
+	TargetWorkspaceVolumeID string   // optional moved volume, accepted only when move/attach settles into destroy_requested
+	Complete                *bool    // nil derives the value; true or false is an explicit assertion that must agree with the derived value
+	Now                     time.Time
+}
+
+func validateReplacementSettlementWorkspace(kind, outcome, phase, targetWorkspace string) error {
+	if targetWorkspace == "" {
+		return nil
+	}
+	if outcome != "succeeded" || (kind != "move" && kind != "attach") || phase != ReplacementDestroyRequested {
+		return fmt.Errorf("%w: target workspace volume is only valid for a successful move or attach entering %s", ErrIssuanceInvalid, ReplacementDestroyRequested)
+	}
+	if strings.TrimSpace(targetWorkspace) != targetWorkspace || !strings.HasPrefix(targetWorkspace, "pool:") || len(strings.TrimPrefix(targetWorkspace, "pool:")) == 0 {
+		return fmt.Errorf("%w: target workspace volume must be a pool volume", ErrIssuanceInvalid)
+	}
+	return nil
 }
 
 // resolveReplacementSettlement is the single place that decides where a replacement row goes when an issuance settles. The phase
@@ -637,6 +654,9 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 	if err != nil {
 		return ReplacementTuple{}, err
 	}
+	if err := validateReplacementSettlementWorkspace(in.Expect.OpKind, in.Evidence.Outcome, newPhase, in.TargetWorkspaceVolumeID); err != nil {
+		return ReplacementTuple{}, err
+	}
 	if replacementPhaseRank(newPhase) < replacementPhaseRank(in.Expect.Phase) {
 		return ReplacementTuple{}, fmt.Errorf("%w: new phase %q cannot move backwards from %q", ErrIssuanceInvalid, newPhase, in.Expect.Phase)
 	}
@@ -675,6 +695,9 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 	}
 
 	if _, _, err := resolveReplacementSettlement(current.Phase, current.OpKind, in.Evidence.Outcome, in.NewPhase, in.Complete); err != nil {
+		return ReplacementTuple{}, err
+	}
+	if err := validateReplacementSettlementWorkspace(current.OpKind, in.Evidence.Outcome, newPhase, in.TargetWorkspaceVolumeID); err != nil {
 		return ReplacementTuple{}, err
 	}
 
@@ -757,11 +780,14 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 		phase_op_issued_at = NULL,
 		phase_op_issued_revision = NULL,
 		phase_task_upid = NULL,
+		target_workspace_volume_id = CASE WHEN ? = '' THEN target_workspace_volume_id ELSE ? END,
 		completed_at = CASE WHEN ? = 'COMPLETE' THEN ? ELSE completed_at END,
 		revision = ?
 		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id = ? AND foreign_write = 0`,
 		newState,
 		newPhase,
+		in.TargetWorkspaceVolumeID,
+		in.TargetWorkspaceVolumeID,
 		newState,
 		formatSessionTime(in.Now),
 		newRevision,
@@ -795,6 +821,12 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 		Phase:            newPhase,
 		VMID:             current.VMID,
 		TargetVMID:       current.TargetVMID,
+		TargetWorkspaceVolumeID: func() string {
+			if in.TargetWorkspaceVolumeID != "" {
+				return in.TargetWorkspaceVolumeID
+			}
+			return current.TargetWorkspaceVolumeID
+		}(),
 		Revision:         newRevision,
 		ForeignWrite:     false,
 		OpID:             "",
@@ -840,6 +872,9 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 	}
 	if in.Settle.NewPhase != in.Next.NewPhase {
 		return ReplacementTuple{}, fmt.Errorf("%w: handoff settle phase %q must match next phase %q", ErrIssuanceInvalid, in.Settle.NewPhase, in.Next.NewPhase)
+	}
+	if err := validateReplacementSettlementWorkspace(in.Settle.Expect.OpKind, in.Settle.Evidence.Outcome, in.Settle.NewPhase, in.Settle.TargetWorkspaceVolumeID); err != nil {
+		return ReplacementTuple{}, err
 	}
 	if in.Settle.Evidence.Outcome != "succeeded" {
 		return ReplacementTuple{}, fmt.Errorf("%w: handoff settlement outcome must be succeeded, got %q", ErrIssuanceInvalid, in.Settle.Evidence.Outcome)
@@ -926,6 +961,7 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 		current.EpochID != in.Settle.Expect.EpochID ||
 		current.VMID != in.Settle.Expect.VMID ||
 		current.TargetVMID != in.Settle.Expect.TargetVMID ||
+		current.TargetWorkspaceVolumeID != in.Settle.Expect.TargetWorkspaceVolumeID ||
 		current.State != in.Settle.Expect.State ||
 		current.Phase != in.Settle.Expect.Phase ||
 		current.Revision != in.Settle.Expect.Revision ||
@@ -950,6 +986,9 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 	}
 	if in.Settle.NewPhase != in.Next.NewPhase {
 		return ReplacementTuple{}, fmt.Errorf("%w: handoff settle phase %q must match next phase %q", ErrIssuanceInvalid, in.Settle.NewPhase, in.Next.NewPhase)
+	}
+	if err := validateReplacementSettlementWorkspace(current.OpKind, in.Settle.Evidence.Outcome, in.Settle.NewPhase, in.Settle.TargetWorkspaceVolumeID); err != nil {
+		return ReplacementTuple{}, err
 	}
 
 	var nextAlreadySucceeded int
@@ -1008,9 +1047,12 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 		phase_op_issued_at = NULL,
 		phase_op_issued_revision = NULL,
 		phase_task_upid = NULL,
+		target_workspace_volume_id = CASE WHEN ? = '' THEN target_workspace_volume_id ELSE ? END,
 		revision = ?
 		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id = ? AND foreign_write = 0 AND state = 'INTENT'`,
 		in.Settle.NewPhase,
+		in.Settle.TargetWorkspaceVolumeID,
+		in.Settle.TargetWorkspaceVolumeID,
 		midRevision,
 		in.Settle.Expect.RuntimeBindingID,
 		in.Settle.Expect.TargetGeneration,
@@ -1078,6 +1120,12 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 		Phase:            in.Next.NewPhase,
 		VMID:             current.VMID,
 		TargetVMID:       current.TargetVMID,
+		TargetWorkspaceVolumeID: func() string {
+			if in.Settle.TargetWorkspaceVolumeID != "" {
+				return in.Settle.TargetWorkspaceVolumeID
+			}
+			return current.TargetWorkspaceVolumeID
+		}(),
 		Revision:         finalRevision,
 		ForeignWrite:     false,
 		OpID:             nextOpID,

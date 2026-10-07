@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -28,22 +29,63 @@ func applyMigration17(ctx context.Context, s *Store) error {
 	return tx.Commit()
 }
 
-// openMigrated17Store opens a fresh Store (migrated to v16) and applies migration 17 explicitly.
+// openMigrated17Store opens a fresh Store (now automatically migrated to v17).
 func openMigrated17Store(t *testing.T, path string) *Store {
 	t.Helper()
 	s, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open(%s): %v", path, err)
 	}
-	if err := applyMigration17(context.Background(), s); err != nil {
-		_ = s.Close()
-		t.Fatalf("applyMigration17: %v", err)
+	return s
+}
+
+// openV16Store creates and returns a Store migrated only through version 16,
+// suitable for testing the legacy upgrade step to version 17.
+func openV16Store(t *testing.T, path string) *Store {
+	t.Helper()
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout%3d5000&_pragma=foreign_keys%3d1")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(0)
+	reserved, _ := normalizeReservedVMIDs([]int{3900})
+	s := &Store{db: db, reservedVMIDs: reserved}
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)"); err != nil {
+		_ = db.Close()
+		t.Fatalf("create migration ledger: %v", err)
+	}
+	for _, migration := range schemaMigrations {
+		if migration.Version > 16 {
+			continue
+		}
+		for _, statement := range migration.Statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				_ = db.Close()
+				t.Fatalf("apply migration %d: %v", migration.Version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (version) VALUES (?)", migration.Version); err != nil {
+			_ = db.Close()
+			t.Fatalf("record migration %d: %v", migration.Version, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		_ = db.Close()
+		t.Fatalf("commit migrations: %v", err)
 	}
 	return s
 }
 
-func TestMigration17_NotRegisteredYet(t *testing.T) {
-	s, err := Open(filepath.Join(t.TempDir(), "not_registered.sqlite"))
+func TestMigration17_IsRegistered(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "registered.sqlite"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -53,8 +95,8 @@ func TestMigration17_NotRegisteredYet(t *testing.T) {
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE version = 17").Scan(&count); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if count != 0 {
-		t.Fatalf("schema_migrations version 17 found (count = %d); registration should be deferred to a later task", count)
+	if count != 1 {
+		t.Fatalf("schema_migrations version 17 count = %d, want 1", count)
 	}
 }
 
@@ -477,10 +519,7 @@ func TestMigration17_LoginFence(t *testing.T) {
 func TestMigration17_LegacyUpgrade(t *testing.T) {
 	t.Run("legacy_upgrade_holds_vmid", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "v16_hold.sqlite")
-		s, err := Open(dbPath)
-		if err != nil {
-			t.Fatalf("Open(dbPath) error = %v", err)
-		}
+		s := openV16Store(t, dbPath)
 		defer s.Close()
 
 		if _, err := s.db.Exec(`
@@ -513,7 +552,7 @@ func TestMigration17_LegacyUpgrade(t *testing.T) {
 		}
 
 		// Verify reserving 4020 is rejected
-		_, err = s.db.Exec(`
+		_, err := s.db.Exec(`
 			INSERT INTO sessions (id, title, state, preferred_backend, revision, foreign_write, created_at, updated_at)
 			VALUES ('s-new', 'New', 'READY', 'codex-a', 1, 0, '2026-10-05T00:00:00Z', '2026-10-05T00:00:00Z');
 			INSERT INTO session_epochs (id, sequence, backend, identity_id, state, revision, foreign_write, started_at, session_id)
@@ -529,10 +568,7 @@ func TestMigration17_LegacyUpgrade(t *testing.T) {
 
 	t.Run("legacy_unresolved_checkpoint_aborts_migration", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "v16_unresolved.sqlite")
-		s, err := Open(dbPath)
-		if err != nil {
-			t.Fatalf("Open(dbPath) error = %v", err)
-		}
+		s := openV16Store(t, dbPath)
 		defer s.Close()
 
 		if _, err := s.db.Exec(`
@@ -549,7 +585,7 @@ func TestMigration17_LegacyUpgrade(t *testing.T) {
 		}
 
 		// applyMigration17 should fail because preflight CHECK (unmapped = 0) fails
-		err = applyMigration17(context.Background(), s)
+		err := applyMigration17(context.Background(), s)
 		if err == nil {
 			t.Fatal("expected applyMigration17 to fail due to unresolved checkpoint preflight, got nil")
 		}

@@ -1,0 +1,229 @@
+package sessionruntime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+func (r *ProxmoxRuntime) SubmitMutation(ctx context.Context, request MutationRequest) (MutationSubmission, error) {
+	if !validSessionVMID(request.VMID) {
+		return MutationSubmission{}, ErrInvalidConfig
+	}
+	path := "/nodes/" + url.PathEscape(r.node) + "/lxc/" + strconv.Itoa(request.VMID)
+	method := http.MethodPost
+	var form url.Values
+	synchronous := false
+	switch request.Kind {
+	case "clone":
+		q := request.Clone
+		if q.VMID != request.VMID || q.TemplateVMID < 3900 || q.TemplateVMID > 3902 || q.SystemStorage != SessionSystemStorage || q.WorkspaceStorage != "pool" || q.WorkspaceSizeGiB < 1 || q.SessionID == "" || q.EpochID == "" || q.Generation == "" || q.Hostname == "" {
+			return MutationSubmission{}, ErrInvalidConfig
+		}
+		var source struct {
+			Data map[string]json.RawMessage `json:"data"`
+		}
+		path = "/nodes/" + url.PathEscape(r.node) + "/lxc/" + strconv.Itoa(q.TemplateVMID)
+		if err := r.request(ctx, http.MethodGet, path+"/config", nil, &source); err != nil {
+			return MutationSubmission{}, err
+		}
+		var template int
+		if json.Unmarshal(source.Data["template"], &template) != nil || template != 1 {
+			return MutationSubmission{}, errors.New("clone source is not a verified template")
+		}
+		owner, err := encodeOwnership(sessionOwnership{Version: 1, SessionID: q.SessionID, EpochID: q.EpochID, Generation: q.Generation})
+		if err != nil {
+			return MutationSubmission{}, err
+		}
+		form = url.Values{"newid": {strconv.Itoa(q.VMID)}, "full": {"1"}, "hostname": {q.Hostname}, "storage": {q.SystemStorage}, "pool": {SessionPoolName}, "description": {owner}}
+		path += "/clone"
+	case "config":
+		q := request.Clone
+		if q.VMID != request.VMID || q.WorkspaceStorage != "pool" || q.WorkspaceSizeGiB < 1 {
+			return MutationSubmission{}, ErrInvalidConfig
+		}
+		config, err := r.containerConfig(ctx, request.VMID)
+		if err != nil {
+			return MutationSubmission{}, err
+		}
+		if config["lock"] != "" {
+			return MutationSubmission{}, ErrGuestLocked
+		}
+		if _, exists := config["mp0"]; exists {
+			return MutationSubmission{}, errors.New("refusing to replace unknown mp0")
+		}
+		if config["digest"] == "" {
+			return MutationSubmission{}, errors.New("config digest missing")
+		}
+		form = url.Values{"onboot": {"0"}, "cmode": {"shell"}, "digest": {config["digest"]}}
+		found := false
+		for key, value := range config {
+			if strings.HasPrefix(key, "net") {
+				found = true
+				form.Set(key, withDHCP(value))
+			}
+		}
+		if !found {
+			return MutationSubmission{}, errors.New("cloned guest has no network interface")
+		}
+		if !q.WithoutWorkspace {
+			mount := fmt.Sprintf("pool:%d,mp=/workspace,backup=1", q.WorkspaceSizeGiB)
+			if q.WorkspaceVolumeID != "" {
+				if !strings.HasPrefix(q.WorkspaceVolumeID, "pool:") {
+					return MutationSubmission{}, ErrInvalidConfig
+				}
+				mount = q.WorkspaceVolumeID + ",mp=/workspace,backup=1"
+			}
+			form.Set("mp0", mount)
+		}
+		method, path, synchronous = http.MethodPut, path+"/config", true
+	case "start", "stop":
+		path += "/status/" + request.Kind
+	case "destroy":
+		config, err := r.containerConfig(ctx, request.VMID)
+		if err != nil {
+			return MutationSubmission{}, err
+		}
+		if config["lock"] != "" {
+			return MutationSubmission{}, ErrGuestLocked
+		}
+		for _, volume := range poolVolumeReferences(config) {
+			if request.DiscardWorkspace == "" || volume != request.DiscardWorkspace {
+				return MutationSubmission{}, ErrWorkspaceStillReferenced
+			}
+		}
+		method = http.MethodDelete
+		path += "?" + url.Values{"destroy-unreferenced-disks": {"0"}, "purge": {"0"}}.Encode()
+	case "move":
+		if !validSessionVMID(request.SourceVMID) || !validSessionVMID(request.TargetVMID) || request.SourceVMID == request.TargetVMID || request.VMID != request.TargetVMID || !strings.HasPrefix(request.VolumeID, "pool:") {
+			return MutationSubmission{}, ErrInvalidConfig
+		}
+		source, err := r.containerConfig(ctx, request.SourceVMID)
+		if err != nil {
+			return MutationSubmission{}, err
+		}
+		target, err := r.containerConfig(ctx, request.TargetVMID)
+		if err != nil {
+			return MutationSubmission{}, err
+		}
+		if source["lock"] != "" || target["lock"] != "" {
+			return MutationSubmission{}, ErrGuestLocked
+		}
+		if source["digest"] == "" || target["digest"] == "" {
+			return MutationSubmission{}, errors.New("workspace move requires both digests")
+		}
+		if _, exists := target["mp0"]; exists {
+			return MutationSubmission{}, errors.New("target already has mp0")
+		}
+		if len(poolVolumeReferences(target)) != 0 {
+			return MutationSubmission{}, errors.New("target already references pool volumes")
+		}
+		key := ""
+		for name, value := range source {
+			if (strings.HasPrefix(name, "mp") || strings.HasPrefix(name, "unused")) && volumeIDFromMount(value) == request.VolumeID {
+				if key != "" {
+					return MutationSubmission{}, errors.New("duplicate source volume reference")
+				}
+				if strings.HasPrefix(name, "mp") && !hasMountPoint(value, "/workspace") {
+					return MutationSubmission{}, errors.New("workspace mounted outside /workspace")
+				}
+				key = name
+			}
+		}
+		if key == "" {
+			return MutationSubmission{}, errors.New("source does not own exact workspace")
+		}
+		targetKey := "mp0"
+		if strings.HasPrefix(key, "unused") {
+			targetKey = freeUnusedKey(target)
+		}
+		form = url.Values{"volume": {key}, "target-vmid": {strconv.Itoa(request.TargetVMID)}, "target-volume": {targetKey}, "digest": {source["digest"]}, "target-digest": {target["digest"]}}
+		path = "/nodes/" + url.PathEscape(r.node) + "/lxc/" + strconv.Itoa(request.SourceVMID) + "/move_volume"
+	case "attach":
+		if !strings.HasPrefix(request.VolumeID, "pool:") {
+			return MutationSubmission{}, ErrInvalidConfig
+		}
+		config, err := r.containerConfig(ctx, request.VMID)
+		if err != nil {
+			return MutationSubmission{}, err
+		}
+		if config["lock"] != "" {
+			return MutationSubmission{}, ErrGuestLocked
+		}
+		if config["digest"] == "" {
+			return MutationSubmission{}, errors.New("attach requires config digest")
+		}
+		if _, exists := config["mp0"]; exists {
+			return MutationSubmission{}, errors.New("target already has mp0")
+		}
+		refs := poolVolumeReferences(config)
+		if len(refs) != 1 {
+			return MutationSubmission{}, errors.New("attach requires one exact unused pool volume")
+		}
+		held := false
+		for key, volume := range refs {
+			held = strings.HasPrefix(key, "unused") && volume == request.VolumeID
+		}
+		if !held {
+			return MutationSubmission{}, errors.New("guest does not own exact unused workspace")
+		}
+		form = url.Values{"mp0": {request.VolumeID + ",mp=/workspace,backup=1"}, "digest": {config["digest"]}}
+		method, path, synchronous = http.MethodPut, path+"/config", true
+	default:
+		return MutationSubmission{}, ErrInvalidConfig
+	}
+	return r.submitLeaf(ctx, method, path, form, synchronous)
+}
+
+func (r *ProxmoxRuntime) submitLeaf(ctx context.Context, method, path string, form url.Values, synchronous bool) (MutationSubmission, error) {
+	var envelope struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := r.request(ctx, method, path, form, &envelope); err != nil {
+		var status *proxmoxHTTPError
+		if errors.As(err, &status) && status.StatusCode >= 400 && status.StatusCode < 500 {
+			return MutationSubmission{Kind: MutationSynchronousRejected}, nil
+		}
+		return MutationSubmission{}, err
+	}
+	if synchronous && string(envelope.Data) == "null" {
+		return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
+	}
+	var upid string
+	if json.Unmarshal(envelope.Data, &upid) != nil || !validMutationUPID(upid, r.node) {
+		return MutationSubmission{}, fmt.Errorf("%w: mutation returned no valid task or synchronous result", ErrOutcomeUnknown)
+	}
+	return MutationSubmission{Kind: MutationTaskAccepted, UPID: upid, Node: r.node}, nil
+}
+
+func validMutationUPID(upid, node string) bool {
+	parts := strings.Split(upid, ":")
+	return len(parts) == 9 && parts[0] == "UPID" && parts[1] == node && parts[2] != "" && parts[3] != "" && parts[4] != "" && parts[5] != "" && parts[6] != "" && parts[7] != "" && parts[8] == "" && !strings.ContainsAny(upid, " \t\r\n/?#")
+}
+
+func (r *ProxmoxRuntime) ObserveMutationTask(ctx context.Context, upid string) (MutationTaskObservation, error) {
+	if !validMutationUPID(upid, r.node) {
+		return MutationTaskObservation{}, ErrInvalidConfig
+	}
+	var envelope struct {
+		Data struct {
+			UPID       string `json:"upid"`
+			Node       string `json:"node"`
+			Status     string `json:"status"`
+			ExitStatus string `json:"exitstatus"`
+		} `json:"data"`
+	}
+	path := "/nodes/" + url.PathEscape(r.node) + "/tasks/" + url.PathEscape(upid) + "/status"
+	if err := r.request(ctx, http.MethodGet, path, nil, &envelope); err != nil {
+		return MutationTaskObservation{}, err
+	}
+	if (envelope.Data.UPID != "" && envelope.Data.UPID != upid) || (envelope.Data.Node != "" && envelope.Data.Node != r.node) {
+		return MutationTaskObservation{}, fmt.Errorf("%w: task response identity mismatch", ErrOutcomeUnknown)
+	}
+	return MutationTaskObservation{UPID: upid, Node: r.node, Status: envelope.Data.Status, ExitStatus: envelope.Data.ExitStatus, Complete: envelope.Data.Status == "stopped" && strings.TrimSpace(envelope.Data.ExitStatus) != ""}, nil
+}

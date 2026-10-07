@@ -241,9 +241,7 @@ func TestStopAcceptsAGenerationWhoseBootstrapIsStuck(t *testing.T) {
 				t.Fatalf("Stop() error = %v", err)
 			}
 			wantStops := stops + 1
-			if tc.alreadyStopped {
-				wantStops = stops
-			}
+
 			if runtime.stopCalls != wantStops {
 				t.Fatalf("stop calls = %d, want %d", runtime.stopCalls, wantStops)
 			}

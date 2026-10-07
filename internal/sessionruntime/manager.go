@@ -99,10 +99,11 @@ type Config struct {
 }
 
 type Manager struct {
-	store   *store.Store
-	runtime Runtime
-	config  Config
-	clock   func() time.Time
+	store     *store.Store
+	runtime   Runtime
+	mutations MutationRuntime
+	config    Config
+	clock     func() time.Time
 
 	// operationsMu guards operations: the Session epochs with a lifecycle
 	// operation in progress in this Controller. A durable state check is not
@@ -134,13 +135,14 @@ func (m *Manager) beginOperation(sessionID, epochID string) (func(), error) {
 }
 
 func NewManager(db *store.Store, runtime Runtime, config Config) (*Manager, error) {
-	if db == nil || runtime == nil || config.TemplateVMID < 3900 || config.TemplateVMID > 3902 || config.SystemStorage != SessionSystemStorage || config.WorkspaceStorage != "pool" || config.WorkspaceSizeGiB < 1 {
+	mutations, ok := runtime.(MutationRuntime)
+	if db == nil || runtime == nil || !ok || config.TemplateVMID < 3900 || config.TemplateVMID > 3902 || config.SystemStorage != SessionSystemStorage || config.WorkspaceStorage != "pool" || config.WorkspaceSizeGiB < 1 {
 		return nil, ErrInvalidConfig
 	}
 	if config.Bootstrap != nil && config.Bootstrap.store != db {
 		return nil, ErrInvalidConfig
 	}
-	return &Manager{store: db, runtime: runtime, config: config, clock: func() time.Time { return time.Now().UTC() }}, nil
+	return &Manager{store: db, runtime: runtime, mutations: mutations, config: config, clock: func() time.Time { return time.Now().UTC() }}, nil
 }
 
 type CreateRequest struct {
@@ -167,11 +169,22 @@ func (m *Manager) Create(ctx context.Context, request CreateRequest) (store.Sess
 		ID: request.ID, SessionID: request.SessionID, EpochID: request.EpochID,
 		Generation: request.Generation, State: "ALLOCATING", CreatedAt: now, UpdatedAt: now,
 	}
+	heldVMIDs, err := m.store.HeldSessionVMIDs(ctx)
+	if err != nil {
+		return store.SessionRuntimeBinding{}, fmt.Errorf("read held Session VMIDs before allocation: %w", err)
+	}
+	held := make(map[int]struct{}, len(heldVMIDs))
+	for _, vmid := range heldVMIDs {
+		held[vmid] = struct{}{}
+	}
 	for vmid := store.SessionVMIDMin; vmid <= store.SessionVMIDMax; vmid++ {
 		if vmid != store.SessionVMIDMin {
 			if existing, found, lookupErr := m.existingCreateBinding(ctx, request); found || lookupErr != nil {
 				return existing, lookupErr
 			}
+		}
+		if _, isHeld := held[vmid]; isHeld {
+			continue
 		}
 		available, err := m.runtime.TargetAvailable(ctx, vmid)
 		if err != nil {
@@ -214,6 +227,10 @@ func (m *Manager) existingCreateBinding(ctx context.Context, request CreateReque
 		continued, err := m.continueStarting(ctx, binding)
 		return continued, true, err
 	}
+	if binding.State == "UNKNOWN" && binding.PendingOperation == "create" {
+		continued, err := m.continueCreate(ctx, binding)
+		return continued, true, err
+	}
 	if binding.State != "READY" || binding.PendingOperation != "" {
 		return binding, true, fmt.Errorf("existing Session runtime is %s with pending operation %q; reconcile before retry: %w", binding.State, binding.PendingOperation, store.ErrSessionRuntimeBindingConflict)
 	}
@@ -232,13 +249,8 @@ func (m *Manager) createAllocated(ctx context.Context, binding store.SessionRunt
 }
 
 func (m *Manager) createReserved(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
-	// Refuse before the first state-entering write: an expired operation must
-	// not commit CREATING and then record an unresolvable UNKNOWN create.
 	if err := ctx.Err(); err != nil {
 		return binding, err
-	}
-	if err := m.transition(ctx, binding.ID, "ALLOCATING", "CREATING", "", m.clock()); err != nil {
-		return m.currentBindingWithError(ctx, binding, err)
 	}
 	runtimeRequest := RuntimeRequest{
 		VMID: binding.VMID, SessionID: binding.SessionID, EpochID: binding.EpochID,
@@ -251,27 +263,111 @@ func (m *Manager) createReserved(ctx context.Context, binding store.SessionRunti
 	session, err := m.store.GetSession(sessionCtx, binding.SessionID)
 	cancelSession()
 	if err != nil {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
+		return m.currentBindingWithError(ctx, binding, err)
 	}
 	runtimeRequest.WorkspaceVolumeID = session.WorkspaceVolumeID
-	workspaceVolumeID, err := m.runtime.Clone(ctx, runtimeRequest)
+	cloneTuple, evidence, err := m.issueBinding(ctx, binding, MutationRequest{Kind: "clone", VMID: binding.VMID, Clone: runtimeRequest})
 	if err != nil {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
+		return m.currentBindingWithError(ctx, binding, err)
 	}
-	if session.WorkspaceVolumeID == "" {
-		if err := m.store.SetSessionWorkspaceVolume(ctx, binding.SessionID, workspaceVolumeID); err != nil {
-			return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
+	if evidence.Outcome != "succeeded" {
+		return m.settleBinding(ctx, binding, cloneTuple, evidence, "FAILED", "", false)
+	}
+	configTuple, err := m.handoffBinding(ctx, cloneTuple, evidence, "UNKNOWN", "create", "config", "create", false)
+	if err != nil {
+		return m.currentBindingWithError(ctx, binding, err)
+	}
+	configTuple, configEvidence, err := m.submitBinding(ctx, configTuple, MutationRequest{Kind: "config", VMID: binding.VMID, Clone: runtimeRequest})
+	if err != nil {
+		return m.currentBindingWithError(ctx, binding, err)
+	}
+	return m.completeCreateConfig(ctx, binding, configTuple, configEvidence, runtimeRequest, session.WorkspaceVolumeID)
+}
+
+func (m *Manager) completeCreateConfig(ctx context.Context, binding store.SessionRuntimeBinding, configTuple store.BindingTuple, configEvidence store.Evidence, runtimeRequest RuntimeRequest, workspace string) (store.SessionRuntimeBinding, error) {
+	if configEvidence.Outcome != "succeeded" {
+		return m.settleBinding(ctx, binding, configTuple, configEvidence, "FAILED", "", false)
+	}
+	if err := m.verifyCreatedConfig(ctx, binding, runtimeRequest, workspace); err != nil {
+		return m.currentBindingWithError(ctx, binding, fmt.Errorf("%w: config verification: %v: %w", ErrOutcomeUnknown, err, ErrReconciliationNeeded))
+	}
+	startTuple, err := m.handoffBinding(ctx, configTuple, configEvidence, "UNKNOWN", "start", "start", "start", false)
+	if err != nil {
+		return m.currentBindingWithError(ctx, binding, err)
+	}
+	startTuple, startEvidence, err := m.submitBinding(ctx, startTuple, MutationRequest{Kind: "start", VMID: binding.VMID})
+	if err != nil {
+		return m.currentBindingWithError(ctx, binding, err)
+	}
+	if startEvidence.Outcome != "succeeded" {
+		return m.settleBinding(ctx, binding, startTuple, startEvidence, "STOPPED", "", false)
+	}
+	return m.finishStartedBinding(ctx, binding, startTuple, startEvidence, true)
+}
+
+// Explicit Create continuation can claim a never-sent config, or settle an
+// already-recorded config task and hand off to a new start. It never resends an
+// existing issuance. The store validates clone success and all CAS predicates.
+func (m *Manager) continueCreate(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
+	if err := ctx.Err(); err != nil {
+		return binding, err
+	}
+	tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+	if err != nil {
+		return binding, err
+	}
+	session, err := m.store.GetSession(ctx, binding.SessionID)
+	if err != nil {
+		return binding, err
+	}
+	request := RuntimeRequest{VMID: binding.VMID, SessionID: binding.SessionID, EpochID: binding.EpochID, Generation: binding.Generation, TemplateVMID: m.config.TemplateVMID, SystemStorage: m.config.SystemStorage, WorkspaceStorage: m.config.WorkspaceStorage, WorkspaceSizeGiB: m.config.WorkspaceSizeGiB, WorkspaceVolumeID: session.WorkspaceVolumeID, Hostname: sessionHostname(binding.SessionID, binding.EpochID, binding.Generation)}
+	var evidence store.Evidence
+	if tuple.OpID == "" {
+		persistCtx, cancel := persistenceContext(ctx)
+		tuple, err = m.store.OpenBindingIssuance(persistCtx, store.OpenIssuanceInput{BindingID: tuple.ID, Expect: tuple, NewState: "UNKNOWN", NewPendingOperation: "create", Kind: "config", Now: m.clock()})
+		cancel()
+		if err != nil {
+			return binding, fmt.Errorf("no never-sent config proof: %v: %w", err, store.ErrSessionRuntimeBindingConflict)
 		}
-	} else if workspaceVolumeID != session.WorkspaceVolumeID {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", errors.New("runtime attached a different Session workspace volume")))
+		tuple, evidence, err = m.submitBinding(ctx, tuple, MutationRequest{Kind: "config", VMID: binding.VMID, Clone: request})
+		if err != nil {
+			return m.currentBindingWithError(ctx, binding, err)
+		}
+	} else {
+		if tuple.OpKind != "config" || tuple.TaskUPID == "" {
+			return binding, fmt.Errorf("existing create issuance cannot be resent: %w", store.ErrSessionRuntimeBindingConflict)
+		}
+		observation, observeErr := m.mutations.ObserveMutationTask(ctx, tuple.TaskUPID)
+		if observeErr != nil {
+			return binding, observeErr
+		}
+		parts := strings.Split(tuple.TaskUPID, ":")
+		if len(parts) < 3 {
+			return binding, ErrReconciliationNeeded
+		}
+		evidence, err = taskObservationEvidence(tuple.TaskUPID, parts[1], observation)
+		if err != nil {
+			return binding, err
+		}
 	}
-	return m.provisionCloned(ctx, binding)
+	return m.completeCreateConfig(ctx, binding, tuple, evidence, request, session.WorkspaceVolumeID)
 }
 
 // continueStarting resumes an interrupted bootstrap of a running generation
 // recorded as STARTING (no ambiguous step outstanding). Resolved stages are
 // only observed; only stages that were never claimed are applied.
 func (m *Manager) continueStarting(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
+	tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+	if err != nil {
+		return binding, err
+	}
+	if err := m.store.ValidateBindingTail(ctx, tuple); err != nil {
+		return binding, fmt.Errorf("no exact settled start tail: %w", ErrReconciliationNeeded)
+	}
+	return m.finishStartedTail(ctx, binding, tuple, true)
+}
+
+func (m *Manager) continueStartingLegacy(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
 	state, err := m.runtime.Observe(ctx, binding.VMID)
 	if err != nil {
 		return binding, fmt.Errorf("observe Session runtime before continuing bootstrap: %w", err)
@@ -306,21 +402,18 @@ func (m *Manager) provisionCloned(ctx context.Context, binding store.SessionRunt
 		return m.currentBindingWithError(ctx, binding, err)
 	}
 	if mounted, err := m.runtime.WorkspaceVolume(ctx, binding.VMID); err != nil || session.WorkspaceVolumeID == "" || mounted != session.WorkspaceVolumeID {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", errors.New("Session runtime does not mount the recorded workspace volume")))
+		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "STARTING", errors.New("Session runtime does not mount the recorded workspace volume")))
 	}
 	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
+		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "STARTING", err))
 	}
 	// Never start a guest that could reach the network or boot by itself
 	// before bootstrap; nothing has been started yet, so state is unchanged.
 	if err := m.runtime.VerifyIsolated(ctx, binding.VMID); err != nil {
 		return m.currentBindingWithError(ctx, binding, fmt.Errorf("refusing to start a Session guest that is not isolated: %v: %w", err, ErrReconciliationNeeded))
 	}
-	if err := m.transition(ctx, binding.ID, "CREATING", "STARTING", "", m.clock()); err != nil {
-		return m.currentBindingWithError(ctx, binding, err)
-	}
-	if err := m.runtime.Start(ctx, binding.VMID); err != nil {
-		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "STARTING", err))
+	if binding.State == "CREATING" {
+		return binding, fmt.Errorf("create has no settled config handoff; refusing start: %w", ErrReconciliationNeeded)
 	}
 	state, err := m.runtime.Observe(ctx, binding.VMID)
 	if err != nil {
@@ -436,7 +529,20 @@ func replacementTargetBinding(binding store.SessionRuntimeBinding, intent store.
 // advanceReplacement drives the pending intent to completion. With
 // observeOnly (Reconcile) it only verifies and records what Proxmox proves and
 // never issues a side effect; it then returns so a Replace retry continues.
-func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionRuntimeBinding, observeOnly bool) (store.SessionRuntimeBinding, error) {
+func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionRuntimeBinding, observeOnly bool) (result store.SessionRuntimeBinding, resultErr error) {
+	defer func() {
+		if resultErr != nil && binding.State == "REPLACING" {
+			if err := m.transition(ctx, binding.ID, "REPLACING", "UNKNOWN", binding.RuntimeID, m.clock()); err != nil {
+				resultErr = fmt.Errorf("%w (persist replacement hold: %v)", resultErr, err)
+			} else {
+				result.State = "UNKNOWN"
+			}
+		}
+	}()
+	if observeOnly {
+		return binding, fmt.Errorf("replacement reconciliation is observation-only through persisted task UPIDs: %w", ErrReconciliationNeeded)
+	}
+	configOpID := ""
 	for {
 		current, err := m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
 		if err != nil {
@@ -445,146 +551,231 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 		binding = current
 		intent, err := m.store.GetPendingSessionRuntimeReplacement(ctx, binding.ID)
 		if errors.Is(err, store.ErrSessionRuntimeReplacementNotFound) {
-			return binding, fmt.Errorf("replacement is no longer pending; retry the request: %w", store.ErrSessionRuntimeBindingConflict)
+			completed, readErr := m.store.GetSessionRuntimeReplacement(ctx, binding.ID, binding.Generation)
+			if readErr != nil {
+				return binding, readErr
+			}
+			if completed.State != "COMPLETE" {
+				return binding, fmt.Errorf("replacement is no longer pending: %w", store.ErrSessionRuntimeBindingConflict)
+			}
+			persistCtx, cancel := persistenceContext(ctx)
+			err = m.store.CompleteSessionRuntimeReplacement(persistCtx, binding.ID, completed.SourceGeneration, completed.TargetGeneration, m.clock())
+			cancel()
+			if err != nil {
+				return binding, err
+			}
+			return binding, fmt.Errorf("replacement was finalized after its settled ledger; start continuation requires the exact config op ID: %w", ErrReconciliationNeeded)
 		}
 		if err != nil {
 			return binding, err
 		}
 		if binding.PendingOperation != "replace" || (binding.State != "REPLACING" && binding.State != "UNKNOWN") || intent.SourceGeneration != binding.Generation || intent.VMID != binding.VMID {
-			return binding, fmt.Errorf("replacement intent does not match the current Session runtime: %w", ErrReconciliationNeeded)
+			return binding, fmt.Errorf("replacement intent does not match current runtime: %w", ErrReconciliationNeeded)
 		}
 		target := replacementTargetBinding(binding, intent)
 		switch intent.Phase {
 		case store.ReplacementReserved:
-			if observeOnly {
-				return binding, nil
-			}
 			if err := m.observeReplacementSource(ctx, binding, intent); err != nil {
 				return binding, err
 			}
 			if err := m.reserveReplacementTarget(ctx, binding, intent); err != nil {
-				return m.currentBindingWithError(ctx, binding, err)
-			}
-		case store.ReplacementTargetReserved:
-			if observeOnly {
-				return binding, nil
-			}
-			if err := ctx.Err(); err != nil {
 				return binding, err
 			}
-			if err := m.advancePhase(ctx, intent, store.ReplacementTargetReserved, store.ReplacementCloneRequested, ""); err != nil {
-				return m.currentBindingWithError(ctx, binding, err)
-			}
-			_, err := m.runtime.Clone(ctx, RuntimeRequest{
-				VMID: target.VMID, SessionID: target.SessionID, EpochID: target.EpochID, Generation: target.Generation,
-				TemplateVMID: m.config.TemplateVMID, SystemStorage: m.config.SystemStorage,
-				WorkspaceStorage: m.config.WorkspaceStorage, WorkspaceSizeGiB: m.config.WorkspaceSizeGiB,
-				Hostname:         sessionHostname(target.SessionID, target.EpochID, target.Generation),
-				WithoutWorkspace: true,
-			})
+		case store.ReplacementTargetReserved, store.ReplacementCloneRequested:
+			tuple, err := m.store.ReadReplacementTuple(ctx, binding.ID, intent.TargetGeneration)
 			if err != nil {
-				return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("clone replacement generation: %w", err)))
-			}
-		case store.ReplacementCloneRequested:
-			if err := m.observeReplacementClone(ctx, target); err != nil {
 				return binding, err
 			}
-			if observeOnly {
-				return binding, nil
+			var request RuntimeRequest
+			if intent.Phase == store.ReplacementTargetReserved {
+				if tuple.OpID != "" {
+					return binding, fmt.Errorf("replacement clone issuance is already open: %w", ErrReconciliationNeeded)
+				}
+				request = RuntimeRequest{VMID: target.VMID, SessionID: target.SessionID, EpochID: target.EpochID, Generation: target.Generation,
+					TemplateVMID: m.config.TemplateVMID, SystemStorage: m.config.SystemStorage, WorkspaceStorage: m.config.WorkspaceStorage,
+					WorkspaceSizeGiB: m.config.WorkspaceSizeGiB, Hostname: sessionHostname(target.SessionID, target.EpochID, target.Generation), WithoutWorkspace: true}
+				opened, evidence, issueErr := m.issueReplacement(ctx, tuple, MutationRequest{Kind: "clone", VMID: target.VMID, Clone: request})
+				if issueErr != nil {
+					return binding, issueErr
+				}
+				if evidence.Outcome != "succeeded" {
+					_, settleErr := m.settleReplacement(ctx, opened, evidence, intent.Phase, "", false)
+					return binding, settleErr
+				}
+				configTuple, handoffErr := m.handoffReplacement(ctx, opened, evidence, store.ReplacementCloneRequested, "config", "")
+				if handoffErr != nil {
+					return binding, handoffErr
+				}
+				tuple = configTuple
+			} else if tuple.OpID == "" {
+				// The only admissible no-issuance continuation is a never-sent config:
+				// OpenReplacementIssuance checks the succeeded clone ledger atomically.
+				tuple, err = m.openReplacement(ctx, tuple, "config")
+				if err != nil {
+					return binding, err
+				}
+			} else {
+				// An existing issuance may already have reached PVE. Only the
+				// in-process handoff above or a fresh never-sent claim can send.
+				return binding, fmt.Errorf("replacement issuance is already open; reconcile its persisted task: %w", ErrReconciliationNeeded)
+			}
+			if tuple.OpID == "" {
+				return binding, fmt.Errorf("replacement clone settlement is unresolved: %w", ErrReconciliationNeeded)
+			}
+			if tuple.OpKind != "config" {
+				return binding, fmt.Errorf("replacement has open %s issuance: %w", tuple.OpKind, ErrReconciliationNeeded)
+			}
+			configOpID = tuple.OpID
+			request = RuntimeRequest{VMID: target.VMID, SessionID: target.SessionID, EpochID: target.EpochID, Generation: target.Generation,
+				TemplateVMID: m.config.TemplateVMID, SystemStorage: m.config.SystemStorage, WorkspaceStorage: m.config.WorkspaceStorage,
+				WorkspaceSizeGiB: m.config.WorkspaceSizeGiB, Hostname: sessionHostname(target.SessionID, target.EpochID, target.Generation), WithoutWorkspace: true}
+			opened, evidence, issueErr := m.submitReplacement(ctx, tuple, MutationRequest{Kind: "config", VMID: target.VMID, Clone: request})
+			if issueErr != nil {
+				return binding, issueErr
+			}
+			if evidence.Outcome != "succeeded" {
+				_, settleErr := m.settleReplacement(ctx, opened, evidence, intent.Phase, "", false)
+				return binding, settleErr
+			}
+			if err := m.observeReplacementClone(ctx, target); err != nil {
+				return binding, fmt.Errorf("config result held pending ownership/isolation checks: %w", err)
+			}
+			if state, err := m.runtime.Observe(ctx, binding.VMID); err != nil || state != RuntimeStopped {
+				return binding, fmt.Errorf("source runtime is not proven stopped for workspace move: %w", ErrReconciliationNeeded)
 			}
 			if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-				return m.currentBindingWithError(ctx, binding, fmt.Errorf("verify replaced Session runtime before moving its workspace: %w", err))
+				return binding, fmt.Errorf("verify source ownership before move: %w", err)
 			}
-			if state, err := m.runtime.Observe(ctx, binding.VMID); err != nil {
-				return binding, fmt.Errorf("observe replaced Session runtime before moving its workspace: %w", err)
-			} else if state != RuntimeStopped {
-				return binding, fmt.Errorf("replaced Session runtime is %s; refusing to move its workspace: %w", state, ErrReconciliationNeeded)
+			moveTuple, handoffErr := m.handoffReplacement(ctx, opened, evidence, store.ReplacementMoveRequested, "move", "")
+			if handoffErr != nil {
+				return binding, handoffErr
 			}
-			if err := ctx.Err(); err != nil {
-				return binding, err
+			moveTuple, moveEvidence, moveErr := m.submitReplacement(ctx, moveTuple, MutationRequest{Kind: "move", SourceVMID: binding.VMID, TargetVMID: target.VMID, VolumeID: intent.WorkspaceVolumeID})
+			if moveErr != nil {
+				return binding, moveErr
 			}
-			if err := m.advancePhase(ctx, intent, store.ReplacementCloneRequested, store.ReplacementMoveRequested, ""); err != nil {
-				return m.currentBindingWithError(ctx, binding, err)
+			if moveEvidence.Outcome != "succeeded" {
+				_, settleErr := m.settleReplacement(ctx, moveTuple, moveEvidence, store.ReplacementMoveRequested, "", false)
+				return binding, settleErr
 			}
-			if _, err := m.runtime.MoveWorkspace(ctx, binding.VMID, intent.WorkspaceVolumeID, target.VMID); err != nil {
-				return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("move Session workspace to replacement: %w", err)))
-			}
-		case store.ReplacementMoveRequested:
 			status, moved, err := m.observeReplacementMove(ctx, binding, target, intent)
 			if err != nil {
 				return binding, err
 			}
-			switch status {
-			case moveNeedsAttach:
-				// The volume reached the target as unusedN; the config proves the
-				// attach has not happened, so it is a safe next step.
-				if observeOnly {
-					return binding, nil
+			if status == moveNeedsAttach {
+				attachTuple, handoffErr := m.handoffReplacement(ctx, moveTuple, moveEvidence, store.ReplacementMoveRequested, "attach", "")
+				if handoffErr != nil {
+					return binding, handoffErr
 				}
-				if err := m.runtime.AttachWorkspace(ctx, target.VMID, moved); err != nil {
-					return m.currentBindingWithError(ctx, binding, fmt.Errorf("attach moved Session workspace: %w", err))
+				attachTuple, attachEvidence, attachErr := m.submitReplacement(ctx, attachTuple, MutationRequest{Kind: "attach", VMID: target.VMID, VolumeID: moved})
+				if attachErr != nil {
+					return binding, attachErr
 				}
-				continue
-			case moveNotStarted:
-				// Both configs, the volume, and the active task list show the move
-				// never happened; PVE also re-validates both configs and digests
-				// inside its locks, so a duplicate can never move twice. Any
-				// UNKNOWN is resolved and the move is a safe next step.
-				if binding.State == "UNKNOWN" {
-					if err := m.clearReplacementUnknown(ctx, binding); err != nil {
-						return m.currentBindingWithError(ctx, binding, err)
-					}
-					binding.State = "REPLACING"
+				if attachEvidence.Outcome != "succeeded" {
+					_, settleErr := m.settleReplacement(ctx, attachTuple, attachEvidence, store.ReplacementMoveRequested, "", false)
+					return binding, settleErr
 				}
-				if observeOnly {
-					return binding, nil
+				if mounted, err := m.runtime.WorkspaceVolume(ctx, target.VMID); err != nil || mounted != moved {
+					return binding, fmt.Errorf("attach result failed workspace verification: %w", ErrReconciliationNeeded)
 				}
-				if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-					return m.currentBindingWithError(ctx, binding, fmt.Errorf("verify replaced Session runtime before moving its workspace: %w", err))
+				destroyTuple, err := m.handoffReplacement(ctx, attachTuple, attachEvidence, store.ReplacementDestroyRequested, "destroy", moved)
+				if err != nil {
+					return binding, err
 				}
-				if state, err := m.runtime.Observe(ctx, binding.VMID); err != nil {
-					return binding, fmt.Errorf("observe replaced Session runtime before moving its workspace: %w", err)
-				} else if state != RuntimeStopped {
-					return binding, fmt.Errorf("replaced Session runtime is %s; refusing to move its workspace: %w", state, ErrReconciliationNeeded)
+				moveTuple = destroyTuple
+			} else {
+				if status != moveComplete {
+					return binding, fmt.Errorf("workspace move did not settle to a complete state: %w", ErrReconciliationNeeded)
 				}
-				if _, err := m.runtime.MoveWorkspace(ctx, binding.VMID, intent.WorkspaceVolumeID, target.VMID); err != nil {
-					return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("move Session workspace to replacement: %w", err)))
+				moveTuple, err = m.settleReplacement(ctx, moveTuple, moveEvidence, store.ReplacementDestroyRequested, moved, false)
+				if err != nil {
+					return binding, err
 				}
-				continue
+				moveTuple, err = m.openReplacement(ctx, moveTuple, "destroy")
+				if err != nil {
+					return binding, err
+				}
 			}
-			if observeOnly {
-				return binding, nil
-			}
-			if err := ctx.Err(); err != nil {
+			intent.Phase = store.ReplacementDestroyRequested
+			intent.TargetWorkspaceVolumeID = moved
+			if err := m.observeReplacementDestroyedPreflight(ctx, binding, target, moved); err != nil {
 				return binding, err
 			}
-			if err := m.advancePhase(ctx, intent, store.ReplacementMoveRequested, store.ReplacementDestroyRequested, moved); err != nil {
-				return m.currentBindingWithError(ctx, binding, err)
-			}
-			// The old guest no longer references the workspace; Delete refuses
-			// otherwise, so the persistent workspace cannot be destroyed here.
-			if err := m.runtime.Delete(ctx, binding.VMID, ""); err != nil {
-				return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("destroy replaced Session runtime: %w", err)))
-			}
-		case store.ReplacementDestroyRequested:
-			if err := m.observeReplacementDestroyed(ctx, binding, target, intent); err != nil {
-				return binding, err
-			}
-			if err := m.completeReplacement(ctx, binding.ID, intent.SourceGeneration, intent.TargetGeneration, m.clock()); err != nil {
-				return m.currentBindingWithError(ctx, binding, err)
-			}
-			completed, err := m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
+			destroyTuple, destroyEvidence, err := m.submitReplacement(ctx, moveTuple, MutationRequest{Kind: "destroy", VMID: binding.VMID})
 			if err != nil {
 				return binding, err
 			}
-			if observeOnly {
-				return completed, nil
+			if destroyEvidence.Outcome != "succeeded" {
+				_, settleErr := m.settleReplacement(ctx, destroyTuple, destroyEvidence, store.ReplacementDestroyRequested, "", false)
+				return binding, settleErr
 			}
-			return m.provisionCloned(ctx, completed)
+			if err := m.observeReplacementDestroyed(ctx, binding, target, intent); err != nil {
+				return binding, err
+			}
+			completed, err := m.settleReplacement(ctx, destroyTuple, destroyEvidence, store.ReplacementDestroyRequested, "", true)
+			if err != nil {
+				return binding, err
+			}
+			if err := m.completeReplacement(ctx, binding.ID, intent.SourceGeneration, intent.TargetGeneration, m.clock()); err != nil {
+				return binding, err
+			}
+			return m.startReplacedGeneration(ctx, binding, completed, configOpID)
+		case store.ReplacementMoveRequested, store.ReplacementDestroyRequested:
+			return m.continueReplacementPhase(ctx, binding, intent)
 		default:
 			return binding, fmt.Errorf("unsupported replacement phase %q: %w", intent.Phase, ErrReconciliationNeeded)
 		}
 	}
+}
+
+func (m *Manager) openReplacement(ctx context.Context, tuple store.ReplacementTuple, kind string) (store.ReplacementTuple, error) {
+	if err := ctx.Err(); err != nil {
+		return store.ReplacementTuple{}, err
+	}
+	persistCtx, cancel := persistenceContext(ctx)
+	defer cancel()
+	return m.store.OpenReplacementIssuance(persistCtx, store.OpenReplacementIssuanceInput{Expect: tuple, NewPhase: tuple.Phase, Kind: kind, Now: m.clock()})
+}
+
+func (m *Manager) observeReplacementDestroyedPreflight(ctx context.Context, binding, target store.SessionRuntimeBinding, moved string) error {
+	source, err := m.runtime.WorkspaceReferences(ctx, binding.VMID)
+	if err != nil {
+		return err
+	}
+	for _, volume := range source {
+		if volume == moved {
+			return fmt.Errorf("source still references workspace: %w", ErrReconciliationNeeded)
+		}
+	}
+	mounted, err := m.runtime.WorkspaceVolume(ctx, target.VMID)
+	if err != nil || mounted != moved {
+		return fmt.Errorf("target does not own the moved workspace: %w", ErrReconciliationNeeded)
+	}
+	return nil
+}
+
+func (m *Manager) startReplacedGeneration(ctx context.Context, binding store.SessionRuntimeBinding, replacement store.ReplacementTuple, configOpID string) (store.SessionRuntimeBinding, error) {
+	if configOpID == "" {
+		return binding, fmt.Errorf("exact successful replacement config op ID unavailable: %w", ErrReconciliationNeeded)
+	}
+	bindingTuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+	if err != nil {
+		return binding, err
+	}
+	persistCtx, cancel := persistenceContext(ctx)
+	started, err := m.store.StartReplacedGeneration(persistCtx, store.StartReplacedGenerationInput{BindingExpect: bindingTuple, ReplacementExpect: replacement, ConfigOpID: configOpID, Now: m.clock()})
+	cancel()
+	if err != nil {
+		return binding, err
+	}
+	started, evidence, err := m.submitBinding(ctx, started, MutationRequest{Kind: "start", VMID: started.VMID})
+	if err != nil {
+		return binding, err
+	}
+	if evidence.Outcome != "succeeded" {
+		return m.settleBinding(ctx, binding, started, evidence, "STOPPED", "", false)
+	}
+	return m.finishStartedBinding(ctx, binding, started, evidence, true)
 }
 
 func (m *Manager) advancePhase(ctx context.Context, intent store.SessionRuntimeReplacement, from, to, targetWorkspace string) error {
@@ -622,8 +813,19 @@ func (m *Manager) observeReplacementSource(ctx context.Context, binding store.Se
 // reserveReplacementTarget preflights candidate Session VMIDs read-only and
 // atomically reserves the first one free in both Proxmox and SQLite.
 func (m *Manager) reserveReplacementTarget(ctx context.Context, binding store.SessionRuntimeBinding, intent store.SessionRuntimeReplacement) error {
+	heldVMIDs, err := m.store.HeldSessionVMIDs(ctx)
+	if err != nil {
+		return fmt.Errorf("read held Session VMIDs before replacement allocation: %w", err)
+	}
+	held := make(map[int]struct{}, len(heldVMIDs))
+	for _, vmid := range heldVMIDs {
+		held[vmid] = struct{}{}
+	}
 	for vmid := store.SessionVMIDMin; vmid <= store.SessionVMIDMax; vmid++ {
 		if vmid == binding.VMID {
+			continue
+		}
+		if _, isHeld := held[vmid]; isHeld {
 			continue
 		}
 		available, err := m.runtime.TargetAvailable(ctx, vmid)
@@ -799,7 +1001,15 @@ func (m *Manager) replacementRetry(ctx context.Context, binding store.SessionRun
 	case binding.State == "CREATING" && completed.TargetVMID == binding.VMID:
 		// Completion leaves the already-cloned generation in CREATING; STARTING
 		// is persisted before Start, so CREATING proves nothing was started.
-		return m.provisionCloned(ctx, binding)
+		tuple, err := m.store.ReadReplacementTuple(ctx, binding.ID, completed.TargetGeneration)
+		if err != nil {
+			return binding, err
+		}
+		op, err := m.store.SuccessfulReplacementConfigOp(ctx, tuple)
+		if err != nil {
+			return binding, err
+		}
+		return m.startReplacedGeneration(ctx, binding, tuple, op)
 	case binding.State == "STARTING" && completed.TargetVMID == binding.VMID:
 		return m.continueStarting(ctx, binding)
 	case binding.State == "ALLOCATING":
@@ -865,57 +1075,54 @@ func (m *Manager) stop(ctx context.Context, sessionID, epochID string) error {
 	if err != nil {
 		return err
 	}
-	// Besides READY, a generation whose start/bootstrap is stuck (UNKNOWN with
-	// pending start, or STARTING) may be stopped: stopping converges to a
-	// definite state, replays nothing, and lets the generation be replaced.
-	stuck := (binding.State == "UNKNOWN" && binding.PendingOperation == "start") || binding.State == "STARTING"
-	if binding.State != "READY" && !stuck {
-		return fmt.Errorf("stop session runtime in state %s: %w", binding.State, store.ErrSessionRuntimeBindingConflict)
+	if binding.State != "READY" {
+		tuple, tailErr := m.store.ReadBindingTuple(ctx, binding.ID)
+		if tailErr == nil && (binding.State == "UNKNOWN" || binding.State == "STARTING") && tuple.PendingOperation == "start" && m.store.ValidateBindingTail(ctx, tuple) == nil {
+			active, err := m.runtime.ActiveTasks(ctx, binding.VMID)
+			if err != nil {
+				return err
+			}
+			if active {
+				return ErrReconciliationNeeded
+			}
+		} else {
+			return fmt.Errorf("stop session runtime in state %s: %w", binding.State, store.ErrSessionRuntimeBindingConflict)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if stuck {
-		state, err := m.runtime.Observe(ctx, binding.VMID)
-		if err != nil {
-			return fmt.Errorf("observe Session runtime before stopping: %w", err)
-		}
-		if state == RuntimeStopped {
-			if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-				return fmt.Errorf("verify stopped Session runtime: %v: %w", err, ErrReconciliationNeeded)
-			}
-			// A Start issued earlier (for example before a Controller restart)
-			// may still be queued in Proxmox while the guest looks stopped.
-			active, err := m.runtime.ActiveTasks(ctx, binding.VMID)
-			if err != nil {
-				return fmt.Errorf("check Proxmox tasks before recording STOPPED: %w", err)
-			}
-			if active {
-				return fmt.Errorf("a Proxmox task is still active for the Session guest; refusing to record STOPPED: %w", ErrReconciliationNeeded)
-			}
-			return m.transition(ctx, binding.ID, binding.State, "STOPPED", "", m.clock())
-		}
-		if state != RuntimeRunning {
-			return fmt.Errorf("Session runtime is %s; refusing to stop: %w", state, ErrReconciliationNeeded)
-		}
+	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
+		return fmt.Errorf("verify Session runtime before stop: %w", err)
 	}
-	if err := m.transition(ctx, binding.ID, binding.State, "STOPPING", "", m.clock()); err != nil {
+	tuple, evidence, err := m.issueBinding(ctx, binding, MutationRequest{Kind: "stop", VMID: binding.VMID})
+	if err != nil {
 		return err
 	}
-	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-		return m.markUnknown(ctx, binding, "STOPPING", err)
+	if evidence.Outcome != "succeeded" {
+		_, settleErr := m.settleBinding(ctx, binding, tuple, evidence, "READY", "", false)
+		if settleErr != nil {
+			return settleErr
+		}
+		return fmt.Errorf("stop rejected by mutation endpoint: %w", ErrReconciliationNeeded)
 	}
-	if err := m.runtime.Stop(ctx, binding.VMID); err != nil {
-		return m.markUnknown(ctx, binding, "STOPPING", err)
+	persistCtx, cancel := persistenceContext(ctx)
+	tail, err := m.store.SettleBindingIssuance(persistCtx, store.SettleInput{BindingID: tuple.ID, OpID: tuple.OpID, Expect: tuple, Evidence: evidence, NewState: "UNKNOWN", NewPendingOperation: "stop", KeepTail: true, Now: m.clock()})
+	cancel()
+	if err != nil {
+		return err
 	}
 	state, err := m.runtime.Observe(ctx, binding.VMID)
 	if err != nil {
-		return m.markUnknown(ctx, binding, "STOPPING", err)
+		return err
 	}
 	if state != RuntimeStopped {
-		return m.markUnknown(ctx, binding, "STOPPING", ErrRuntimeNotReady)
+		return ErrReconciliationNeeded
 	}
-	return m.transition(ctx, binding.ID, "STOPPING", "STOPPED", "", m.clock())
+	persistCtx, cancel = persistenceContext(ctx)
+	defer cancel()
+	_, err = m.store.FinishBindingTail(persistCtx, tail, "STOPPED", m.clock())
+	return err
 }
 
 func (m *Manager) Resume(ctx context.Context, sessionID, epochID string) error {
@@ -934,32 +1141,22 @@ func (m *Manager) Resume(ctx context.Context, sessionID, epochID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := m.transition(ctx, binding.ID, "STOPPED", "RESUMING", "", m.clock()); err != nil {
+	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
 		return err
 	}
-	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-		return m.markUnknown(ctx, binding, "RESUMING", err)
-	}
-	if err := m.runtime.Start(ctx, binding.VMID); err != nil {
-		return m.markUnknown(ctx, binding, "RESUMING", err)
-	}
-	state, err := m.runtime.Observe(ctx, binding.VMID)
+	tuple, evidence, err := m.issueBinding(ctx, binding, MutationRequest{Kind: "start", VMID: binding.VMID})
 	if err != nil {
-		return m.markUnknown(ctx, binding, "RESUMING", err)
+		return err
 	}
-	if state != RuntimeRunning {
-		return m.markUnknown(ctx, binding, "RESUMING", ErrRuntimeNotReady)
-	}
-	if m.config.Bootstrap != nil {
-		if err := m.config.Bootstrap.Reconcile(ctx, binding); err != nil {
-			_, persistErr := m.bootstrapUnknown(ctx, binding, "RESUMING", err)
-			return persistErr
+	if evidence.Outcome != "succeeded" {
+		_, settleErr := m.settleBinding(ctx, binding, tuple, evidence, "STOPPED", "", false)
+		if settleErr != nil {
+			return settleErr
 		}
+		return fmt.Errorf("start rejected by mutation endpoint: %w", ErrReconciliationNeeded)
 	}
-	if err := m.verifyReadiness(ctx, binding); err != nil {
-		return m.markUnknown(ctx, binding, "RESUMING", err)
-	}
-	return m.transition(ctx, binding.ID, "RESUMING", "READY", "", m.clock())
+	_, err = m.finishStartedBinding(ctx, binding, tuple, evidence, false)
+	return err
 }
 
 // Delete destroys the Session runtime. Proxmox destroys every volume a guest
@@ -999,16 +1196,33 @@ func (m *Manager) Delete(ctx context.Context, sessionID, epochID string, discard
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := m.transition(ctx, binding.ID, binding.State, "DELETING", "", m.clock()); err != nil {
+	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
 		return err
 	}
-	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-		return m.markUnknown(ctx, binding, "DELETING", err)
+	tuple, evidence, err := m.issueBinding(ctx, binding, MutationRequest{Kind: "destroy", VMID: binding.VMID, DiscardWorkspace: session.WorkspaceVolumeID})
+	if err != nil {
+		return err
 	}
-	if err := m.runtime.Delete(ctx, binding.VMID, session.WorkspaceVolumeID); err != nil {
-		return m.markUnknown(ctx, binding, "DELETING", err)
+	if evidence.Outcome != "succeeded" {
+		_, settleErr := m.settleBinding(ctx, binding, tuple, evidence, binding.State, "", false)
+		if settleErr != nil {
+			return settleErr
+		}
+		return fmt.Errorf("destroy rejected by mutation endpoint: %w", ErrReconciliationNeeded)
 	}
-	return m.finishDiscard(ctx, binding, "DELETING", session.WorkspaceVolumeID, true)
+	persistCtx, cancel := persistenceContext(ctx)
+	tail, err := m.store.SettleBindingIssuance(persistCtx, store.SettleInput{BindingID: tuple.ID, OpID: tuple.OpID, Expect: tuple, Evidence: evidence, NewState: "UNKNOWN", NewPendingOperation: "delete", KeepTail: true, Now: m.clock()})
+	cancel()
+	if err != nil {
+		return err
+	}
+	if err := m.validateSettledBindingOutcome(ctx, binding, "destroy", "succeeded"); err != nil {
+		return err
+	}
+	persistCtx, cancel = persistenceContext(ctx)
+	defer cancel()
+	_, err = m.store.FinishBindingTail(persistCtx, tail, "DELETED", m.clock())
+	return err
 }
 
 // finishDiscard proves the guest and its discarded workspace are gone, then
@@ -1042,12 +1256,11 @@ func (m *Manager) finishDiscard(ctx context.Context, binding store.SessionRuntim
 }
 
 // Reconcile reads Proxmox state only. It never retries clone/start/stop/
-// move/delete. A pending replacement (UNKNOWN, or REPLACING left by an
-// interrupted Controller) only records what observation proves, and completes
-// once the old guest is proven gone; UNKNOWN/allocate (no clone ever
-// requested) returns to ALLOCATING. Issuing the next replacement step or
-// provisioning is left to a Replace retry; Create never produces
-// UNKNOWN/allocate and still rejects a non-READY existing binding.
+// move/delete. Only exact persisted UPID evidence settles an open issuance.
+// Successful tails permit read-only verification and atomic completion;
+// missing receipts remain unresolved. Issuing a never-sent successor requires
+// an explicit Create or Replace request. UNKNOWN/allocate contains no sent
+// mutation and may return to ALLOCATING.
 func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (store.SessionRuntimeBinding, error) {
 	release, err := m.beginOperation(sessionID, epochID)
 	if err != nil {
@@ -1059,7 +1272,7 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 		return store.SessionRuntimeBinding{}, err
 	}
 	if binding.PendingOperation == "replace" {
-		return m.advanceReplacement(ctx, binding, true)
+		return m.reconcileReplacementIssuance(ctx, binding)
 	}
 	if binding.State == "UNKNOWN" && binding.PendingOperation == "allocate" {
 		// Only read-only preflight can fail in ALLOCATING; no clone was ever
@@ -1072,98 +1285,316 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 	if binding.State != "UNKNOWN" || binding.PendingOperation == "" {
 		return binding, fmt.Errorf("session runtime has no reconcilable pending operation: %w", ErrReconciliationNeeded)
 	}
-	if binding.PendingOperation == "start" || binding.PendingOperation == "stop" {
-		if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-			return binding, fmt.Errorf("verify runtime before reconciliation: %w", err)
-		}
-	}
-	state, err := m.runtime.Observe(ctx, binding.VMID)
+	tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
 	if err != nil {
 		return binding, err
 	}
-	var next string
-	switch binding.PendingOperation {
-	case "create":
-		switch state {
-		case RuntimeRunning:
-			if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-				return binding, fmt.Errorf("verify ambiguous creation: %w", err)
-			}
-			if err := m.reconcileWorkspaceVolume(ctx, binding); err != nil {
-				return binding, err
-			}
-			next = "READY"
-		case RuntimeStopped:
-			if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
-				return binding, fmt.Errorf("verify ambiguous creation: %w", err)
-			}
-			if err := m.runtime.VerifyIsolated(ctx, binding.VMID); err != nil {
-				return binding, fmt.Errorf("ambiguous creation is not network-isolated: %v: %w", err, ErrReconciliationNeeded)
-			}
-			if err := m.reconcileWorkspaceVolume(ctx, binding); err != nil {
-				return binding, err
-			}
-			next = "STOPPED"
-		default:
-			return binding, fmt.Errorf("ambiguous create has no matching Proxmox runtime; refusing clone retry: %w", ErrReconciliationNeeded)
+	if tuple.OpID == "" {
+		if tuple.TailOpID != "" {
+			return m.reconcileBindingTail(ctx, binding, tuple)
 		}
+		return binding, fmt.Errorf("pending operation has no schema-17 issuance; legacy evidence remains unresolved: %w", ErrReconciliationNeeded)
+	}
+	if tuple.TaskUPID == "" {
+		return binding, fmt.Errorf("issuance %s has no recorded task UPID; refusing status-based settlement: %w", tuple.OpID, ErrReconciliationNeeded)
+	}
+	observation, err := m.mutations.ObserveMutationTask(ctx, tuple.TaskUPID)
+	if err != nil {
+		return binding, fmt.Errorf("observe recorded mutation UPID: %w", err)
+	}
+	parts := strings.Split(tuple.TaskUPID, ":")
+	if len(parts) < 3 {
+		return binding, fmt.Errorf("malformed persisted UPID: %w", ErrReconciliationNeeded)
+	}
+	evidence, err := taskObservationEvidence(tuple.TaskUPID, parts[1], observation)
+	if err != nil {
+		return binding, err
+	}
+	if tuple.OpKind == "config" && evidence.Outcome == "succeeded" {
+		// Successful config cannot be cleared while retaining create, and
+		// recovery cannot issue start. Keep the issuance for requested continuation.
+		return binding, fmt.Errorf("successful config requires explicit gated continuation: %w", ErrReconciliationNeeded)
+	}
+	if tuple.OpKind == "start" && evidence.Outcome == "succeeded" {
+		return m.finishStartedBinding(ctx, binding, tuple, evidence, false)
+	}
+	if err := m.validateSettledBindingOutcome(ctx, binding, tuple.OpKind, evidence.Outcome); err != nil {
+		return binding, err
+	}
+	next := "UNKNOWN"
+	pending := binding.PendingOperation
+	switch tuple.OpKind {
+	case "clone": // recovery never opens config; this is config_unissued only if store evidence says so.
+		if evidence.Outcome != "succeeded" {
+			next, pending = "FAILED", ""
+		}
+	case "config": // recovery never opens start.
+		next, pending = "FAILED", ""
 	case "start":
-		if state == RuntimeRunning {
-			next = "READY"
-		} else if state == RuntimeStopped {
-			next = "STOPPED"
+		if evidence.Outcome == "succeeded" {
+			next, pending = "READY", ""
 		} else {
-			return binding, fmt.Errorf("ambiguous start runtime is missing: %w", ErrReconciliationNeeded)
+			next, pending = "STOPPED", ""
 		}
 	case "stop":
-		if state == RuntimeStopped {
-			next = "STOPPED"
-		} else if state == RuntimeRunning {
-			next = "READY"
+		if evidence.Outcome == "succeeded" {
+			next, pending = "STOPPED", ""
 		} else {
-			return binding, fmt.Errorf("ambiguous stop runtime is missing: %w", ErrReconciliationNeeded)
+			next, pending = "READY", ""
 		}
-	case "delete":
-		if state != RuntimeMissing {
-			return binding, fmt.Errorf("ambiguous delete runtime still exists; refusing to replay it: %w", ErrReconciliationNeeded)
+	case "destroy":
+		if evidence.Outcome != "succeeded" {
+			return binding, fmt.Errorf("destroy task failed; retained for operator: %w", ErrReconciliationNeeded)
 		}
-		// Every delete discards its workspace (Delete requires it explicitly).
+		next, pending = "DELETED", ""
+	default:
+		return binding, fmt.Errorf("unsupported open issuance kind %q: %w", tuple.OpKind, ErrReconciliationNeeded)
+	}
+	persistCtx, cancel := persistenceContext(ctx)
+	_, err = m.store.SettleBindingIssuance(persistCtx, store.SettleInput{BindingID: tuple.ID, OpID: tuple.OpID, Expect: tuple, Evidence: evidence, NewState: next, NewPendingOperation: pending, Now: m.clock()})
+	cancel()
+	if err != nil {
+		return binding, err
+	}
+	if tuple.OpKind == "destroy" {
 		session, err := m.store.GetSession(ctx, sessionID)
 		if err != nil {
 			return binding, err
 		}
-		if err := m.finishDiscard(ctx, binding, "UNKNOWN", session.WorkspaceVolumeID, false); err != nil {
-			return binding, fmt.Errorf("reconcile ambiguous delete: %w", err)
+		persistCtx, cancel := persistenceContext(ctx)
+		err = m.store.DiscardSessionWorkspaceVolume(persistCtx, sessionID, session.WorkspaceVolumeID)
+		cancel()
+		if err != nil {
+			return binding, err
 		}
-		return m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
-	default:
-		return binding, fmt.Errorf("unsupported pending operation %q: %w", binding.PendingOperation, ErrReconciliationNeeded)
 	}
-	if next == "READY" {
+	return m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
+}
+
+func (m *Manager) reconcileBindingTail(ctx context.Context, binding store.SessionRuntimeBinding, tuple store.BindingTuple) (store.SessionRuntimeBinding, error) {
+	if err := m.store.ValidateBindingTail(ctx, tuple); err != nil {
+		return binding, fmt.Errorf("invalid settled tail: %w", ErrReconciliationNeeded)
+	}
+	if tuple.PendingOperation == "start" {
+		state, err := m.runtime.Observe(ctx, binding.VMID)
+		if err != nil {
+			return binding, err
+		}
+		if state != RuntimeRunning {
+			return binding, ErrReconciliationNeeded
+		}
+		if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
+			return binding, err
+		}
 		if m.config.Bootstrap != nil {
-			if err := m.config.Bootstrap.Reconcile(ctx, binding); err != nil {
-				if !errors.Is(err, ErrBootstrapIncomplete) {
+			err := m.config.Bootstrap.Reconcile(ctx, binding)
+			if errors.Is(err, ErrBootstrapIncomplete) {
+				if err := m.transition(ctx, binding.ID, binding.State, "STARTING", binding.RuntimeID, m.clock()); err != nil {
 					return binding, err
 				}
-				// The guest is running and every claimed stage is resolved, so
-				// nothing is ambiguous: record STARTING and let a Create/Replace
-				// retry continue with the never-claimed stages.
-				if err := m.transition(ctx, binding.ID, "UNKNOWN", "STARTING", "", m.clock()); err != nil {
-					return m.currentBindingWithError(ctx, binding, err)
-				}
-				return m.store.GetSessionRuntimeBinding(ctx, sessionID, epochID)
+				return m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
+			}
+			if err != nil {
+				return binding, err
+			}
+		}
+		return m.finishStartedTail(ctx, binding, tuple, false)
+	}
+	kind, state := "stop", "STOPPED"
+	if tuple.PendingOperation == "delete" {
+		kind, state = "destroy", "DELETED"
+	}
+	if err := m.validateSettledBindingOutcome(ctx, binding, kind, "succeeded"); err != nil {
+		return binding, err
+	}
+	persistCtx, cancel := persistenceContext(ctx)
+	defer cancel()
+	if _, err := m.store.FinishBindingTail(persistCtx, tuple, state, m.clock()); err != nil {
+		return binding, err
+	}
+	return m.store.GetSessionRuntimeBinding(persistCtx, binding.SessionID, binding.EpochID)
+}
+
+func (m *Manager) validateSettledBindingOutcome(ctx context.Context, binding store.SessionRuntimeBinding, kind, outcome string) error {
+	if kind == "clone" || kind == "config" {
+		if outcome != "succeeded" {
+			return nil
+		}
+		if kind == "config" {
+			session, err := m.store.GetSession(ctx, binding.SessionID)
+			if err != nil {
+				return err
+			}
+			req := RuntimeRequest{VMID: binding.VMID, SessionID: binding.SessionID, EpochID: binding.EpochID, Generation: binding.Generation}
+			return m.verifyCreatedConfig(ctx, binding, req, session.WorkspaceVolumeID)
+		}
+		return nil
+	}
+	state, err := m.runtime.Observe(ctx, binding.VMID)
+	if err != nil {
+		return err
+	}
+	if kind != "destroy" {
+		if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
+			return fmt.Errorf("verify exact binding before task settlement: %w", err)
+		}
+	}
+	if kind == "start" && outcome == "succeeded" && state != RuntimeRunning {
+		return fmt.Errorf("successful start task is not running: %w", ErrReconciliationNeeded)
+	}
+	if kind == "stop" && outcome == "succeeded" && state != RuntimeStopped {
+		return fmt.Errorf("successful stop task is not stopped: %w", ErrReconciliationNeeded)
+	}
+	if kind == "destroy" && outcome == "succeeded" && state != RuntimeMissing {
+		return fmt.Errorf("successful destroy task still has a guest: %w", ErrReconciliationNeeded)
+	}
+	if kind == "destroy" && outcome == "succeeded" {
+		session, err := m.store.GetSession(ctx, binding.SessionID)
+		if err != nil {
+			return err
+		}
+		if session.WorkspaceVolumeID != "" {
+			exists, err := m.runtime.WorkspaceVolumeExists(ctx, session.WorkspaceVolumeID)
+			if err != nil {
+				return err
+			}
+			if exists {
+				return fmt.Errorf("discarded Session workspace volume still exists: %w", ErrReconciliationNeeded)
+			}
+		}
+	}
+	if kind == "start" && outcome == "failed" && state != RuntimeStopped {
+		return fmt.Errorf("failed start task is not stopped: %w", ErrReconciliationNeeded)
+	}
+	if kind == "stop" && outcome == "failed" && state != RuntimeRunning {
+		return fmt.Errorf("failed stop task is not running: %w", ErrReconciliationNeeded)
+	}
+	if outcome == "succeeded" && kind == "start" || outcome == "failed" && kind == "stop" {
+		if m.config.Bootstrap != nil {
+			if err := m.config.Bootstrap.Reconcile(ctx, binding); err != nil {
+				return err
 			}
 		}
 		if err := m.verifyReadiness(ctx, binding); err != nil {
-			return binding, fmt.Errorf("verify Session runtime readiness before reconciliation: %w", err)
+			return err
 		}
 	}
-	if err := m.transition(ctx, binding.ID, "UNKNOWN", next, "", m.clock()); err != nil {
+	return nil
+}
+
+func (m *Manager) reconcileReplacementIssuance(ctx context.Context, binding store.SessionRuntimeBinding) (store.SessionRuntimeBinding, error) {
+	intent, err := m.store.GetPendingSessionRuntimeReplacement(ctx, binding.ID)
+	if errors.Is(err, store.ErrSessionRuntimeReplacementNotFound) {
+		completed, readErr := m.store.GetSessionRuntimeReplacement(ctx, binding.ID, binding.Generation)
+		if readErr != nil {
+			return binding, readErr
+		}
+		if completed.State == "COMPLETE" {
+			persistCtx, cancel := persistenceContext(ctx)
+			err := m.store.CompleteSessionRuntimeReplacement(persistCtx, binding.ID, completed.SourceGeneration, completed.TargetGeneration, m.clock())
+			cancel()
+			if err != nil {
+				return binding, err
+			}
+			return m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
+		}
+		return binding, fmt.Errorf("replacement intent is absent or incomplete: %w", ErrReconciliationNeeded)
+	}
+	if err != nil {
 		return binding, err
 	}
-	binding.State = next
-	binding.PendingOperation = ""
-	return binding, nil
+	tuple, err := m.store.ReadReplacementTuple(ctx, binding.ID, intent.TargetGeneration)
+	if err != nil {
+		return binding, err
+	}
+	if tuple.OpID == "" {
+		return binding, fmt.Errorf("replacement phase has no open persisted task; readback cannot settle it: %w", ErrReconciliationNeeded)
+	}
+	if tuple.TaskUPID == "" {
+		return binding, fmt.Errorf("replacement issuance has no UPID; refusing replay or status settlement: %w", ErrReconciliationNeeded)
+	}
+	observation, err := m.mutations.ObserveMutationTask(ctx, tuple.TaskUPID)
+	if err != nil {
+		return binding, err
+	}
+	parts := strings.Split(tuple.TaskUPID, ":")
+	if len(parts) < 3 {
+		return binding, fmt.Errorf("malformed persisted replacement UPID: %w", ErrReconciliationNeeded)
+	}
+	evidence, err := taskObservationEvidence(tuple.TaskUPID, parts[1], observation)
+	if err != nil {
+		return binding, err
+	}
+	target := replacementTargetBinding(binding, intent)
+	newPhase, volume := tuple.Phase, ""
+	complete := false
+	if evidence.Outcome == "succeeded" {
+		switch tuple.OpKind {
+		case "clone":
+		case "config":
+			if err := m.observeReplacementClone(ctx, target); err != nil {
+				return binding, err
+			}
+			newPhase = store.ReplacementMoveRequested
+		case "move":
+			status, moved, err := m.observeReplacementMove(ctx, binding, target, intent)
+			if err != nil {
+				return binding, err
+			}
+			if status == moveNeedsAttach {
+				newPhase = store.ReplacementMoveRequested
+			} else if status == moveComplete {
+				newPhase, volume = store.ReplacementDestroyRequested, moved
+			} else {
+				return binding, fmt.Errorf("successful move lacks matching workspace readback: %w", ErrReconciliationNeeded)
+			}
+		case "attach":
+			mounted, err := m.runtime.WorkspaceVolume(ctx, target.VMID)
+			if err != nil {
+				return binding, err
+			}
+			refs, err := m.runtime.WorkspaceReferences(ctx, target.VMID)
+			if err != nil {
+				return binding, err
+			}
+			if refs["mp0"] != mounted || mounted == "" {
+				return binding, fmt.Errorf("successful attach lacks exact workspace readback: %w", ErrReconciliationNeeded)
+			}
+			newPhase, volume = store.ReplacementDestroyRequested, mounted
+		case "destroy":
+			if err := m.observeReplacementDestroyed(ctx, binding, target, intent); err != nil {
+				return binding, err
+			}
+			newPhase, complete = store.ReplacementDestroyRequested, true
+		default:
+			return binding, fmt.Errorf("unsupported replacement issuance kind %q: %w", tuple.OpKind, ErrReconciliationNeeded)
+		}
+	} else if tuple.OpKind == "config" {
+		// A failed configured clone is retained UNKNOWN for operator cleanup.
+		newPhase = tuple.Phase
+	}
+	persistCtx, cancel := persistenceContext(ctx)
+	settled, err := m.store.SettleReplacementIssuance(persistCtx, store.SettleReplacementInput{Expect: tuple, OpID: tuple.OpID, Evidence: evidence, NewPhase: newPhase, TargetWorkspaceVolumeID: volume, Complete: func() *bool {
+		if complete {
+			value := true
+			return &value
+		}
+		return nil
+	}(), Now: m.clock()})
+	cancel()
+	if err != nil {
+		return binding, err
+	}
+	if complete {
+		persistCtx, cancel = persistenceContext(ctx)
+		err = m.store.CompleteSessionRuntimeReplacement(persistCtx, binding.ID, intent.SourceGeneration, intent.TargetGeneration, m.clock())
+		cancel()
+		if err != nil {
+			return binding, err
+		}
+	}
+	_ = settled
+	return m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
 }
 
 func (m *Manager) reconcileWorkspaceVolume(ctx context.Context, binding store.SessionRuntimeBinding) error {

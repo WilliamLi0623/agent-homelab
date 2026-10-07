@@ -22,8 +22,7 @@ var allowedStatementPrefixes = []string{"ALTER", "CREATE", "INSERT", "DROP", "UP
 
 var migration17StatementsCache = loadMigration17Statements()
 
-// migration17Statements returns the parsed schema-17 statements. Registration in schemaMigrations
-// is deferred to a later WP-01B task once existing store callers adopt the schema-17 discipline.
+// migration17Statements returns the parsed schema-17 statements.
 func migration17Statements() []string {
 	if len(migration17StatementsCache) == 0 {
 		panic("migration17: empty statement cache")

@@ -54,8 +54,8 @@ func (s *Store) CreateSession(ctx context.Context, session Session) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `INSERT INTO sessions (id, title, repository_id, workspace_id, state, preferred_backend, automatic_failover, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, session.ID, session.Title, nullableString(session.Repository), nullableString(session.WorkspaceID), session.State, session.PreferredBackend, boolInt(session.AutomaticFailover), formatSessionTime(session.CreatedAt), formatSessionTime(session.UpdatedAt)); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO sessions (id, title, repository_id, workspace_id, state, preferred_backend, automatic_failover, created_at, updated_at, revision, foreign_write)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`, session.ID, session.Title, nullableString(session.Repository), nullableString(session.WorkspaceID), session.State, session.PreferredBackend, boolInt(session.AutomaticFailover), formatSessionTime(session.CreatedAt), formatSessionTime(session.UpdatedAt)); err != nil {
 		return fmt.Errorf("insert session: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO session_routing_policies (session_id, preferred_backend, automatic_failover, automatic_failback, cross_account_allowed, updated_at)
@@ -99,7 +99,7 @@ func (s *Store) SetSessionWorkspaceVolume(ctx context.Context, sessionID, volume
 	if strings.TrimSpace(sessionID) != sessionID || sessionID == "" || strings.TrimSpace(volumeID) != volumeID || !strings.HasPrefix(volumeID, "pool:") {
 		return fmt.Errorf("%w: session ID and Proxmox pool volume ID are required", ErrSessionInvalid)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE sessions SET workspace_volume_id = ?
+	result, err := s.db.ExecContext(ctx, `UPDATE sessions SET revision = revision + 1, workspace_volume_id = ?
 		WHERE id = ? AND (workspace_volume_id IS NULL OR workspace_volume_id = ?)`, volumeID, sessionID, volumeID)
 	if err != nil {
 		return fmt.Errorf("persist Session workspace volume: %w", err)
@@ -127,7 +127,7 @@ func (s *Store) BindSessionEpochProviderThread(ctx context.Context, sessionID, e
 	if strings.TrimSpace(sessionID) != sessionID || sessionID == "" || strings.TrimSpace(epochID) != epochID || epochID == "" || strings.TrimSpace(threadID) != threadID || threadID == "" || len(threadID) > 256 || strings.ContainsAny(threadID, "\x00\r\n") {
 		return fmt.Errorf("%w: session ID, epoch ID and provider thread ID are required", ErrSessionInvalid)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET provider_thread_id = ?
+	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET revision = revision + 1, provider_thread_id = ?
 		WHERE session_id = ? AND id = ? AND (provider_thread_id IS NULL OR provider_thread_id = '' OR provider_thread_id = ?)`, threadID, sessionID, epochID, threadID)
 	if err != nil {
 		return fmt.Errorf("persist Session epoch provider thread: %w", err)
@@ -159,8 +159,8 @@ func (s *Store) CreateSessionEpoch(ctx context.Context, epoch SessionEpoch) erro
 	if !epoch.EndedAt.IsZero() {
 		endedAt = formatSessionTime(epoch.EndedAt)
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO session_epochs (id, session_id, sequence, backend, identity_id, runtime_binding_id, provider_thread_id, state, started_at, ended_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, epoch.ID, epoch.SessionID, epoch.Sequence, epoch.Backend, epoch.IdentityID, nullableString(epoch.RuntimeBindingID), nullableString(epoch.ProviderThreadID), epoch.State, startedAt, endedAt)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO session_epochs (id, session_id, sequence, backend, identity_id, runtime_binding_id, provider_thread_id, state, started_at, ended_at, revision, foreign_write)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)`, epoch.ID, epoch.SessionID, epoch.Sequence, epoch.Backend, epoch.IdentityID, nullableString(epoch.RuntimeBindingID), nullableString(epoch.ProviderThreadID), epoch.State, startedAt, endedAt)
 	if err != nil {
 		return fmt.Errorf("insert session epoch: %w", err)
 	}

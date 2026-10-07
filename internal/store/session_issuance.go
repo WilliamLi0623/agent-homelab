@@ -563,6 +563,21 @@ func (s *Store) SettleBindingIssuance(ctx context.Context, in SettleInput) (Bind
 	if err != nil {
 		return BindingTuple{}, fmt.Errorf("insert settlement: %w", err)
 	}
+	if current.OpKind == "destroy" && in.Evidence.Outcome == "succeeded" && in.NewState == "DELETED" {
+		archive, err := conn.ExecContext(ctx, `INSERT INTO session_runtime_binding_history (
+			runtime_binding_id, session_id, epoch_id, runtime_id, vmid, generation, final_state, created_at, deleted_at
+		) SELECT id, session_id, epoch_id, runtime_id, vmid, generation, 'DELETED', created_at, ?
+			FROM session_runtime_bindings WHERE id = ? AND revision = ? AND generation = ? AND vmid = ? AND foreign_write = 0`,
+			formatSessionTime(in.Now), current.ID, current.Revision, current.Generation, current.VMID)
+		if err != nil {
+			return BindingTuple{}, fmt.Errorf("archive settled deleted runtime binding: %w", err)
+		}
+		if rows, err := archive.RowsAffected(); err != nil {
+			return BindingTuple{}, fmt.Errorf("read settled deletion archive count: %w", err)
+		} else if rows != 1 {
+			return BindingTuple{}, ErrIssuanceConflict
+		}
+	}
 
 	newRevision := current.Revision + 1
 	var tailOpArg any
