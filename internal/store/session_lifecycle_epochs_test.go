@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -12,6 +13,33 @@ import (
 
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 )
+
+type testEventRow struct {
+	ID        string
+	EventType string
+	EpochID   sql.NullString
+}
+
+func readSessionEvents(t *testing.T, s *Store, sessionID string) []testEventRow {
+	t.Helper()
+	rows, err := s.db.Query(`SELECT id, event_type, epoch_id FROM session_events WHERE session_id = ? ORDER BY rowid ASC`, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var events []testEventRow
+	for rows.Next() {
+		var ev testEventRow
+		if err := rows.Scan(&ev.ID, &ev.EventType, &ev.EpochID); err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
 
 func lifecycleEpochFixture(t *testing.T, sessionID string) (*Store, LifecycleTuple) {
 	t.Helper()
@@ -1700,4 +1728,541 @@ func TestLifecycleEpoch_ObservationFencedConcurrencyRace(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLifecycleEpoch_TerminalBinding_E6(t *testing.T) {
+	t.Run("failed_binding_projects_error", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e6-failed")
+		_, err := s.db.Exec(`UPDATE session_runtime_bindings SET state='FAILED', revision=revision+1 WHERE id=?`, before.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expect, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		fixedTime := time.Date(2026, 10, 7, 18, 0, 0, 0, time.UTC)
+		res, err := s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+			Expect: expect,
+			Now:    fixedTime,
+		})
+		if err != nil {
+			t.Fatalf("ReconcileSessionEpochTerminalBinding: %v", err)
+		}
+		if !res.Changed {
+			t.Fatal("expected Changed=true")
+		}
+		if res.Tuple.Epoch.State != "FAILED" {
+			t.Fatalf("epoch state = %q; want FAILED", res.Tuple.Epoch.State)
+		}
+		if res.Tuple.Epoch.Revision != expect.Epoch.Revision+1 {
+			t.Fatalf("epoch revision = %d; want %d", res.Tuple.Epoch.Revision, expect.Epoch.Revision+1)
+		}
+		if !res.Projection.Changed || res.Projection.State != "ERROR" {
+			t.Fatalf("projection = %+v; want Changed=true, State=ERROR", res.Projection)
+		}
+		if res.Tuple.Session.State != "ERROR" {
+			t.Fatalf("session state = %q; want ERROR", res.Tuple.Session.State)
+		}
+
+		// Verify ended_at in database
+		var endedAt sql.NullString
+		err = s.db.QueryRow(`SELECT ended_at FROM session_epochs WHERE id=?`, expect.Epoch.ID).Scan(&endedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !endedAt.Valid || endedAt.String != formatSessionTime(fixedTime) {
+			t.Fatalf("ended_at = %v; want %s", endedAt, formatSessionTime(fixedTime))
+		}
+
+		// Verify exactly 2 events: epoch.state_changed and session.state_projected
+		events := readSessionEvents(t, s, before.Session.ID)
+		if len(events) != 2 {
+			t.Fatalf("got %d events; want exactly 2: %+v", len(events), events)
+		}
+		if events[0].EventType != "epoch.state_changed" || events[1].EventType != "session.state_projected" {
+			t.Fatalf("event types = [%s, %s]; want [epoch.state_changed, session.state_projected]", events[0].EventType, events[1].EventType)
+		}
+	})
+
+	t.Run("deleted_binding_workspace_null_projects_deleted", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e6-del-null")
+		// ensure workspace_volume_id is null
+		_, err := s.db.Exec(`UPDATE sessions SET workspace_volume_id=NULL WHERE id=?`, before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.db.Exec(`UPDATE session_runtime_bindings SET state='DELETED', revision=revision+1 WHERE id=?`, before.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expect, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !expect.Session.WorkspaceVolumeNull {
+			t.Fatal("expected workspace_volume_id IS NULL")
+		}
+
+		fixedTime := time.Date(2026, 10, 7, 18, 5, 0, 0, time.UTC)
+		res, err := s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+			Expect: expect,
+			Now:    fixedTime,
+		})
+		if err != nil {
+			t.Fatalf("ReconcileSessionEpochTerminalBinding: %v", err)
+		}
+		if res.Tuple.Epoch.State != "FAILED" {
+			t.Fatalf("epoch state = %q; want FAILED", res.Tuple.Epoch.State)
+		}
+		if res.Projection.State != "DELETED" || res.Tuple.Session.State != "DELETED" {
+			t.Fatalf("projected state = %q; want DELETED", res.Projection.State)
+		}
+
+		var endedAt sql.NullString
+		err = s.db.QueryRow(`SELECT ended_at FROM session_epochs WHERE id=?`, expect.Epoch.ID).Scan(&endedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !endedAt.Valid || endedAt.String != formatSessionTime(fixedTime) {
+			t.Fatalf("ended_at = %v; want %s", endedAt, formatSessionTime(fixedTime))
+		}
+	})
+
+	t.Run("deleted_binding_workspace_present_projects_error", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e6-del-ws")
+		// ensure workspace_volume_id is present
+		_, err := s.db.Exec(`UPDATE sessions SET workspace_volume_id='pool:vol-1' WHERE id=?`, before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.db.Exec(`UPDATE session_runtime_bindings SET state='DELETED', revision=revision+1 WHERE id=?`, before.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expect, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if expect.Session.WorkspaceVolumeNull {
+			t.Fatal("expected workspace_volume_id NOT NULL")
+		}
+
+		res, err := s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+			Expect: expect,
+			Now:    time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("ReconcileSessionEpochTerminalBinding: %v", err)
+		}
+		if res.Tuple.Epoch.State != "FAILED" {
+			t.Fatalf("epoch state = %q; want FAILED", res.Tuple.Epoch.State)
+		}
+		if res.Projection.State != "ERROR" || res.Tuple.Session.State != "ERROR" {
+			t.Fatalf("projected state = %q; want ERROR", res.Projection.State)
+		}
+	})
+
+	t.Run("active_epoch_preserves_thread_and_pin", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e6-active")
+		withIntent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+		act, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:      withIntent,
+			Outcome:     SessionEpochThreadStartSucceeded,
+			ThreadID:    "thread-active-e6",
+			ExpectedCWD: "/workspace",
+			ReportedCWD: "/workspace",
+			Pin:         SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"},
+			Now:         time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("activate: %v", err)
+		}
+		if act.Tuple.Epoch.State != "ACTIVE" {
+			t.Fatalf("epoch state = %q; want ACTIVE", act.Tuple.Epoch.State)
+		}
+
+		// Binding transitions to FAILED
+		_, err = s.db.Exec(`UPDATE session_runtime_bindings SET state='FAILED', revision=revision+1 WHERE id=?`, act.Tuple.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expect, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+			Expect: expect,
+			Now:    time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("ReconcileSessionEpochTerminalBinding: %v", err)
+		}
+		if res.Tuple.Epoch.State != "FAILED" {
+			t.Fatalf("epoch state = %q; want FAILED", res.Tuple.Epoch.State)
+		}
+		if res.Tuple.Epoch.ProviderThreadID != "thread-active-e6" {
+			t.Fatalf("provider_thread_id = %q; want preserved thread-active-e6", res.Tuple.Epoch.ProviderThreadID)
+		}
+		if res.Tuple.Epoch.ThreadModelProvider != "openai" || res.Tuple.Epoch.ThreadModel != "gpt-test" {
+			t.Fatalf("pin not preserved: %+v", res.Tuple.Epoch)
+		}
+		if res.Tuple.Session.State != "ERROR" {
+			t.Fatalf("session state = %q; want ERROR", res.Tuple.Session.State)
+		}
+	})
+
+	t.Run("unknown_epoch_transitions_to_failed", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e6-unknown")
+		withIntent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+		amb, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+			Expect:  withIntent,
+			Outcome: SessionEpochThreadStartAmbiguous,
+			Now:     time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("resolve ambiguous: %v", err)
+		}
+		if amb.Tuple.Epoch.State != "UNKNOWN" {
+			t.Fatalf("epoch state = %q; want UNKNOWN", amb.Tuple.Epoch.State)
+		}
+
+		// Binding transitions to FAILED
+		_, err = s.db.Exec(`UPDATE session_runtime_bindings SET state='FAILED', revision=revision+1 WHERE id=?`, amb.Tuple.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expect, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+			Expect: expect,
+			Now:    time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("ReconcileSessionEpochTerminalBinding: %v", err)
+		}
+		if res.Tuple.Epoch.State != "FAILED" {
+			t.Fatalf("epoch state = %q; want FAILED", res.Tuple.Epoch.State)
+		}
+		if res.Tuple.Session.State != "ERROR" {
+			t.Fatalf("session state = %q; want ERROR", res.Tuple.Session.State)
+		}
+	})
+}
+
+func TestLifecycleEpoch_TerminalBinding_RejectsUnsafeOrInvalid(t *testing.T) {
+	// 1. Non-terminal binding states
+	for _, bState := range []string{"READY", "STOPPED", "CREATING", "STARTING", "UNKNOWN", "ALLOCATING"} {
+		t.Run("non_terminal_binding_"+bState, func(t *testing.T) {
+			s, before := lifecycleEpochFixture(t, "s-e6-guard-b-"+bState)
+			if bState != "READY" {
+				_, err := s.db.Exec(`UPDATE session_runtime_bindings SET state=?, revision=revision+1 WHERE id=?`, bState, before.Binding.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			tuple, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+				Expect: tuple,
+				Now:    time.Now().UTC(),
+			})
+			if !errors.Is(err, ErrLifecycleConflict) {
+				t.Fatalf("err = %v; want ErrLifecycleConflict for binding in %s", err, bState)
+			}
+		})
+	}
+
+	// 2. Epoch already STOPPED
+	t.Run("epoch_already_stopped", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e6-guard-stopped")
+		_, err := s.db.Exec(`UPDATE session_epochs SET state='STOPPED', revision=revision+1 WHERE id=?`, before.Epoch.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.db.Exec(`UPDATE session_runtime_bindings SET state='FAILED', revision=revision+1 WHERE id=?`, before.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tuple, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+			Expect: tuple,
+			Now:    time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrLifecycleConflict) {
+			t.Fatalf("err = %v; want ErrLifecycleConflict for STOPPED epoch", err)
+		}
+	})
+
+	// 3. Epoch already FAILED (idempotent)
+	t.Run("epoch_already_failed_idempotent", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e6-guard-failed-idempotent")
+		_, err := s.db.Exec(`UPDATE session_runtime_bindings SET state='FAILED', revision=revision+1 WHERE id=?`, before.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.db.Exec(`UPDATE session_epochs SET state='FAILED', ended_at='2026-10-07T18:00:00Z', revision=revision+1 WHERE id=?`, before.Epoch.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tuple, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+			Expect: tuple,
+			Now:    time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("unexpected err for repeated FAILED: %v", err)
+		}
+		if res.Changed {
+			t.Fatal("expected Changed=false for already FAILED epoch")
+		}
+	})
+
+	// 4. Login fence present -> E6 SUCCEEDS per spec line 904
+	t.Run("login_fence_present_permits_e6", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e6-guard-fence")
+		_, err := s.db.Exec(`UPDATE session_epochs SET login_fence_generation=?, login_fence_vmid=?, login_fence_binding_revision=? WHERE id=?`,
+			before.Binding.Generation, before.Binding.VMID, before.Binding.Revision, before.Epoch.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.db.Exec(`UPDATE session_runtime_bindings SET state='FAILED', revision=revision+1 WHERE id=?`, before.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tuple, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+			Expect: tuple,
+			Now:    time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("ReconcileSessionEpochTerminalBinding with fence: %v", err)
+		}
+		if res.Tuple.Epoch.State != "FAILED" {
+			t.Fatalf("epoch state = %q; want FAILED", res.Tuple.Epoch.State)
+		}
+	})
+
+	// 5. Epoch quarantined -> E6 SUCCEEDS per spec line 1099
+	t.Run("quarantined_permits_e6", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e6-guard-quarantine")
+		_, err := s.db.Exec(`UPDATE session_epochs SET foreign_write=1, revision=revision+1 WHERE id=?`, before.Epoch.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.db.Exec(`UPDATE session_runtime_bindings SET state='FAILED', revision=revision+1 WHERE id=?`, before.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tuple, err := s.ReadLifecycleTuple(context.Background(), before.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+			Expect: tuple,
+			Now:    time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("ReconcileSessionEpochTerminalBinding with quarantine: %v", err)
+		}
+		if res.Tuple.Epoch.State != "FAILED" {
+			t.Fatalf("epoch state = %q; want FAILED", res.Tuple.Epoch.State)
+		}
+	})
+
+	// 6. Tuple mismatch -> ErrLifecycleConflict
+	t.Run("tuple_mismatch", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-e6-guard-mismatch")
+		_, err := s.db.Exec(`UPDATE session_runtime_bindings SET state='FAILED', revision=revision+1 WHERE id=?`, before.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Expect carries stale revision
+		_, err = s.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+			Expect: before,
+			Now:    time.Now().UTC(),
+		})
+		if !errors.Is(err, ErrLifecycleConflict) {
+			t.Fatalf("err = %v; want ErrLifecycleConflict on stale expect tuple", err)
+		}
+	})
+}
+
+func TestLifecycleEpoch_TerminalBinding_ConcurrencyRace(t *testing.T) {
+	for round := 0; round < 3; round++ {
+		t.Run(fmt.Sprintf("round_%d", round), func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "e6-race.sqlite")
+			s1 := openMigrated17Store(t, dbPath)
+			defer s1.Close()
+			sessionID := fmt.Sprintf("s-e6-race-%d", round)
+			createFixture(t, s1, sessionID, "READY", "e-"+sessionID, "STARTING", "b-"+sessionID, "READY")
+			_, err := s1.db.Exec(`UPDATE session_runtime_bindings SET state='FAILED', revision=revision+1 WHERE session_id=?`, sessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			s2, err := Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s2.Close()
+
+			snap1, err := s1.ReadLifecycleTuple(context.Background(), sessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			type outcome struct {
+				result SessionEpochThreadTransitionResult
+				err    error
+			}
+			results := make(chan outcome, 2)
+			ready := make(chan struct{}, 2)
+			release := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			for _, store := range []*Store{s1, s2} {
+				go func(store *Store) {
+					defer wg.Done()
+					ready <- struct{}{}
+					<-release
+					res, err := store.ReconcileSessionEpochTerminalBinding(context.Background(), SessionEpochTerminalBindingInput{
+						Expect: snap1,
+						Now:    time.Now().UTC(),
+					})
+					results <- outcome{result: res, err: err}
+				}(store)
+			}
+			<-ready
+			<-ready
+			close(release)
+			wg.Wait()
+			close(results)
+
+			winners, conflicts := 0, 0
+			for out := range results {
+				if out.err == nil && out.result.Changed {
+					winners++
+				} else if errors.Is(out.err, ErrLifecycleConflict) && !out.result.Changed {
+					conflicts++
+				} else {
+					t.Fatalf("unexpected outcome: %+v", out)
+				}
+			}
+			if winners != 1 || conflicts != 1 {
+				t.Fatalf("winners=%d conflicts=%d; want 1 winner and 1 conflict", winners, conflicts)
+			}
+		})
+	}
+}
+
+func TestLifecycleEpoch_StartupConversion(t *testing.T) {
+	t.Run("convert_single_startup_intent", func(t *testing.T) {
+		s, before := lifecycleEpochFixture(t, "s-startup-single")
+		withIntent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+
+		fixedTime := time.Date(2026, 10, 7, 18, 10, 0, 0, time.UTC)
+		res, err := s.ConvertSessionEpochStartupIntent(context.Background(), SessionEpochStartupConversionInput{
+			Expect: withIntent,
+			Now:    fixedTime,
+		})
+		if err != nil {
+			t.Fatalf("ConvertSessionEpochStartupIntent: %v", err)
+		}
+		if !res.Changed {
+			t.Fatal("expected Changed=true")
+		}
+		if res.Tuple.Epoch.State != "UNKNOWN" {
+			t.Fatalf("epoch state = %q; want UNKNOWN", res.Tuple.Epoch.State)
+		}
+		if res.Tuple.Session.State != "UNKNOWN" || !res.Projection.Changed || res.Projection.State != "UNKNOWN" {
+			t.Fatalf("projection = %+v; want UNKNOWN", res.Projection)
+		}
+
+		// Idempotent: second call with updated tuple returns unchanged
+		repeat, err := s.ConvertSessionEpochStartupIntent(context.Background(), SessionEpochStartupConversionInput{
+			Expect: res.Tuple,
+			Now:    fixedTime,
+		})
+		if err != nil {
+			t.Fatalf("repeat ConvertSessionEpochStartupIntent: %v", err)
+		}
+		if repeat.Changed {
+			t.Fatal("expected Changed=false for repeat startup conversion")
+		}
+		if repeat.Tuple.Epoch.State != "UNKNOWN" {
+			t.Fatalf("epoch state = %q; want UNKNOWN", repeat.Tuple.Epoch.State)
+		}
+	})
+
+	t.Run("convert_all_startup_epochs", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "startup-all.sqlite")
+		s := openMigrated17Store(t, dbPath)
+		defer s.Close()
+
+		// 3 sessions:
+		// 1: STARTING with intent
+		createFixture(t, s, "s-start-1", "READY", "e-start-1", "STARTING", "b-start-1", "READY")
+		t1, _ := s.ReadLifecycleTuple(context.Background(), "s-start-1")
+		recordLifecycleIntent(t, s, t1, time.Now().UTC())
+
+		// 2: STARTING with intent
+		createFixture(t, s, "s-start-2", "READY", "e-start-2", "STARTING", "b-start-2", "READY")
+		t2, _ := s.ReadLifecycleTuple(context.Background(), "s-start-2")
+		recordLifecycleIntent(t, s, t2, time.Now().UTC())
+
+		// 3: STARTING without intent
+		createFixture(t, s, "s-start-3", "READY", "e-start-3", "STARTING", "b-start-3", "READY")
+
+		// First conversion pass
+		results, err := s.ConvertAllStartupSessionEpochs(context.Background(), time.Now().UTC())
+		if err != nil {
+			t.Fatalf("ConvertAllStartupSessionEpochs: %v", err)
+		}
+		if len(results) != 2 {
+			t.Fatalf("got %d conversions; want exactly 2", len(results))
+		}
+
+		// Verify sessions 1 and 2 are UNKNOWN
+		post1, err := s.ReadLifecycleTuple(context.Background(), "s-start-1")
+		if err != nil || post1.Epoch.State != "UNKNOWN" || post1.Session.State != "UNKNOWN" {
+			t.Fatalf("session 1 = %+v; want UNKNOWN", post1)
+		}
+		post2, err := s.ReadLifecycleTuple(context.Background(), "s-start-2")
+		if err != nil || post2.Epoch.State != "UNKNOWN" || post2.Session.State != "UNKNOWN" {
+			t.Fatalf("session 2 = %+v; want UNKNOWN", post2)
+		}
+
+		// Verify session 3 is still STARTING
+		post3, err := s.ReadLifecycleTuple(context.Background(), "s-start-3")
+		if err != nil || post3.Epoch.State != "STARTING" || post3.Session.State != "READY" {
+			t.Fatalf("session 3 = %+v; want STARTING/READY", post3)
+		}
+
+		// Second conversion pass: exactly 0 converted (idempotent across restarts)
+		secondResults, err := s.ConvertAllStartupSessionEpochs(context.Background(), time.Now().UTC())
+		if err != nil {
+			t.Fatalf("second ConvertAllStartupSessionEpochs: %v", err)
+		}
+		if len(secondResults) != 0 {
+			t.Fatalf("second pass got %d conversions; want 0", len(secondResults))
+		}
+	})
 }

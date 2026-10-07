@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -657,4 +658,176 @@ func insertEpochStateChangedTx(ctx context.Context, conn *sql.Conn, prior Lifecy
 		return fmt.Errorf("insert epoch state event: %w", err)
 	}
 	return nil
+}
+
+type SessionEpochTerminalBindingInput struct {
+	Expect LifecycleTuple
+	Now    time.Time
+}
+
+func (s *Store) ReconcileSessionEpochTerminalBinding(ctx context.Context, in SessionEpochTerminalBindingInput) (result SessionEpochThreadTransitionResult, err error) {
+	if in.Expect.Session.ID == "" {
+		return result, fmt.Errorf("%w: complete expected tuple is required", ErrSessionInvalid)
+	}
+	if in.Now.IsZero() {
+		in.Now = time.Now().UTC()
+	}
+
+	conn, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return result, fmt.Errorf("begin epoch terminal binding reconciliation: %w", err)
+	}
+	defer func() { _ = finish(false) }()
+
+	current, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+	if err != nil {
+		return result, err
+	}
+	if current != in.Expect {
+		return result, ErrLifecycleConflict
+	}
+
+	// Repeated E6 idempotency: if epoch is already FAILED and binding is terminal, return unchanged
+	if current.Epoch.State == "FAILED" {
+		if current.HasBinding && (current.Binding.State == "FAILED" || current.Binding.State == "DELETED") &&
+			!current.Epoch.HigherSequenceExists {
+			if err := finish(true); err != nil {
+				return result, fmt.Errorf("commit repeated E6: %w", err)
+			}
+			return SessionEpochThreadTransitionResult{
+				Tuple:      current,
+				Projection: ProjectSessionResult{State: current.Session.State},
+			}, nil
+		}
+		return result, ErrLifecycleConflict
+	}
+
+	// Base guard for E6:
+	// - Epoch must be non-terminal: STARTING, UNKNOWN, ACTIVE
+	// - No higher sequence exists: !current.Epoch.HigherSequenceExists
+	// - Binding must exist and its state must be FAILED or DELETED
+	if !current.HasBinding || (current.Binding.State != "FAILED" && current.Binding.State != "DELETED") ||
+		current.Epoch.HigherSequenceExists ||
+		(current.Epoch.State != "STARTING" && current.Epoch.State != "UNKNOWN" && current.Epoch.State != "ACTIVE") {
+		return result, ErrLifecycleConflict
+	}
+
+	res, err := conn.ExecContext(ctx, `UPDATE session_epochs SET
+		state = 'FAILED',
+		ended_at = ?,
+		revision = revision + 1
+		WHERE session_id = ? AND id = ? AND revision = ?
+		  AND state IN ('STARTING', 'UNKNOWN', 'ACTIVE')`,
+		formatSessionTime(in.Now), current.Session.ID, current.Epoch.ID, current.Epoch.Revision)
+	if err != nil {
+		return result, fmt.Errorf("write epoch terminal binding failure: %w", err)
+	}
+	if err := requireOneLifecycleRow(res); err != nil {
+		return result, err
+	}
+
+	if err := insertEpochStateChangedTx(ctx, conn, current, "FAILED", in.Now); err != nil {
+		return result, err
+	}
+
+	updated, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+	if err != nil {
+		return result, err
+	}
+
+	projection, err := projectSessionTx(ctx, conn, updated, in.Now)
+	if err != nil {
+		return result, err
+	}
+
+	projectedTuple, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+	if err != nil {
+		return result, err
+	}
+
+	if err := finish(true); err != nil {
+		return result, fmt.Errorf("commit epoch terminal binding failure: %w", err)
+	}
+
+	return SessionEpochThreadTransitionResult{
+		Tuple:      projectedTuple,
+		Changed:    true,
+		Projection: projection,
+	}, nil
+}
+
+type SessionEpochStartupConversionInput struct {
+	Expect LifecycleTuple
+	Now    time.Time
+}
+
+func (s *Store) ConvertSessionEpochStartupIntent(ctx context.Context, in SessionEpochStartupConversionInput) (result SessionEpochThreadTransitionResult, err error) {
+	if in.Expect.Session.ID == "" {
+		return result, fmt.Errorf("%w: complete expected tuple is required", ErrSessionInvalid)
+	}
+	return s.ResolveSessionEpochThreadStart(ctx, SessionEpochThreadStartInput{
+		Expect:  in.Expect,
+		Outcome: SessionEpochThreadStartAmbiguous,
+		Now:     in.Now,
+	})
+}
+
+func (s *Store) ConvertAllStartupSessionEpochs(ctx context.Context, now time.Time) (results []SessionEpochThreadTransitionResult, err error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT e.session_id
+		FROM session_epochs e
+		JOIN (
+			SELECT session_id, MAX(sequence) AS max_seq
+			FROM session_epochs
+			GROUP BY session_id
+		) tip ON e.session_id = tip.session_id AND e.sequence = tip.max_seq
+		WHERE e.state = 'STARTING'
+		  AND e.thread_start_intent_at IS NOT NULL
+		  AND e.provider_thread_id IS NULL
+		  AND e.thread_start_stray_thread_id IS NULL
+		  AND e.login_fence_generation IS NULL
+		ORDER BY e.session_id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("query startup unresolved epochs: %w", err)
+	}
+	defer rows.Close()
+
+	var sessionIDs []string
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			return nil, fmt.Errorf("scan startup unresolved epoch session_id: %w", err)
+		}
+		sessionIDs = append(sessionIDs, sid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate startup unresolved epochs: %w", err)
+	}
+
+	for _, sid := range sessionIDs {
+		tuple, err := s.ReadLifecycleTuple(ctx, sid)
+		if err != nil {
+			if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrLifecycleNoEpoch) {
+				continue
+			}
+			return nil, err
+		}
+		res, err := s.ConvertSessionEpochStartupIntent(ctx, SessionEpochStartupConversionInput{
+			Expect: tuple,
+			Now:    now,
+		})
+		if err != nil {
+			if errors.Is(err, ErrLifecycleConflict) {
+				// Concurrently modified or already resolved
+				continue
+			}
+			return nil, fmt.Errorf("convert startup session %q: %w", sid, err)
+		}
+		results = append(results, res)
+	}
+	return results, nil
 }
