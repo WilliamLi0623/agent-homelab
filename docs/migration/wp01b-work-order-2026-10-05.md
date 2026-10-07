@@ -17,7 +17,7 @@ meets the real schema.
 | T3a | Binding issuance API, additive and schema-17 only: tuple read, open issuance with CAS, record UPID, settle S0 or S1 in one transaction, atomic handoff, settled-tail marker | `internal/store/session_issuance*.go` | the ten `TestIssuance_*` cases plus independent regression probes; whole repo stays green | REVIEW: round-5 fix `e7acbcd` and test-only `bcb7538` APPROVE; current CI race pending; final T8 acceptance remains |
 | T3b | The same for replacement rows (phase issuances, keyed by binding and target generation) | replacement issuance files | cases R5-3 item 7 and A1-C1 on the store API | IMPLEMENTED through final-settlement advance `b8b0b41`; prior review findings fixed, final T8 acceptance pending |
 | T4a | Decision tuple, pure Session projection and deterministic event IDs (additive, schema-17 only) | `internal/store/session_lifecycle_{tuple,projection,events}*.go` | applicable L1/L2-c/L6 cases; no epoch/binding/replacement writes | REVIEW: `e7acbcd` fixes event recurrence, quarantine projection and binding ownership; matrix expansions verified and exact-SHA APPROVE; final T8 acceptance remains |
-| T4b | Epoch transitions E1-E6 and E3s/E5r, revision CAS, projection/events in the same transaction | new `internal/store/session_lifecycle_epochs*.go`, `internal/sessionadmission`, necessary tuple/projection helpers | L1-L6 epoch cases; second pass writes nothing; guards match accepted spec | slice 1 (79d1113) APPROVE; slice 2 E4 (d3edc28) APPROVE; slice 3 E5r (12f97f8) APPROVE; slice 4 E5 (9a73fef) APPROVE; PR #9 CI [37608557486](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37608557486). Slices E6 pending |
+| T4b | Epoch transitions E1-E6 and E3s/E5r, revision CAS, projection/events in the same transaction | new `internal/store/session_lifecycle_epochs*.go`, `internal/sessionadmission`, necessary tuple/projection helpers | L1-L6 epoch cases; second pass writes nothing; guards match accepted spec | COMPLETE: slices 1–5 (79d1113, d3edc28, 12f97f8, 9a73fef, e884926) APPROVE; PR #9 CI [37608557486](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37608557486) all green; run [37611087226](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37611087226) in progress |
 | T5 | CUTOVER in one change: existing store writers bump `revision`, the Manager sends each mutating PVE request once with its issuance written first and settles through S0 or S1, no time-based or status-only recovery, Stop and replacement paths require S; register migration 17; fix fixtures that violate schema-17 invariants | `internal/store`, `internal/sessionruntime` | every package green with 17 registered; negative controls for late delivery; replacement-row and create paths covered | after T4 |
 | T6 | Login fence write path, instance lock, admission registry shared by Manager, thread service and account service | `internal/sessionruntime`, `internal/sessionthread`, `internal/sessionaccount` | A2 C8 rows R5-A2-d..f; WP00B fixture shows `opens` stays 1 after a failed cleanup | after T5 |
 | T7 | Allocator skips held VMIDs; WP-01E inventory query of held VMIDs; Linux run on hosted CI | `internal/store`, `internal/sessionruntime` | A2 C6 list | after T5 |
@@ -72,4 +72,15 @@ T4b slice 4 `9a73fef` (E5 fenced zero-thread observation reconciliation) impleme
 runtime RED and GREEN evidence recorded. Dependency-leaf package `internal/sessionadmission`
 defines unforgeable `SenderRevocationProof` capability token. Exact-SHA APPROVE at `9a73fef`
 with independent tests, diff, hygiene and identity checks. PR #9 [CI run 37608557486](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37608557486)
-triggered. Next: T4b slice 5 (E6 terminal binding + ended_at and startup conversion).
+at HEAD `9a73fef` passed all 4 jobs (Go build/vet/test 1m43s, UI 12s, hygiene 1m1s, race detector 16m54s).
+
+T4b slice 5 `e884926` (E6 terminal binding failure reconciliation and startup conversion)
+implemented with durable runtime RED and GREEN evidence recorded. E6 evaluates terminal binding
+(`FAILED` or `DELETED`), sets `ended_at`, increments revision, preserves `provider_thread_id` and pin,
+emits `epoch.state_changed`, and atomically projects Session to `ERROR` or `DELETED` with
+`session.state_projected` in the same transaction. Compatible with `se_login_fence_pins` and sticky quarantine.
+Startup conversion delegates to E3 on restart with idempotent scan across all tip epochs.
+Exact-SHA APPROVE at `e884926` with independent tests, diff, hygiene and identity checks.
+PR #9 [CI run 37611087226](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37611087226)
+triggered. All T4b slices are complete. Next: T5 coherent cutover.
+

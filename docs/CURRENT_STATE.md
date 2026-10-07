@@ -1,15 +1,15 @@
 # Current state (canonical)
 
-## Current checkpoint: 2026-10-07 18:38, T4b slice 4 (E5) APPROVE
+## Current checkpoint: 2026-10-07 19:05, T4b slice 5 (E6) APPROVE
 
-Muse orchestrates WP-01B per the owner's instruction. T4b slice 1 (`79d1113`),
-T4b slice 2 (`d3edc28`), T4b slice 3 (`12f97f8`), and T4b slice 4 (`9a73fef`)
-are completed, verified and approved. Merge and destructive owner gates remain
-in force. Older status paragraphs below are historical snapshots.
+Muse orchestrates WP-01B per the owner's instruction. T4b slices 1–5
+(`79d1113`, `d3edc28`, `12f97f8`, `9a73fef`, `e884926`) are all completed,
+verified, and approved. Merge and destructive owner gates remain in force.
+Older status paragraphs below are historical snapshots.
 
 - Live remote `main`: `d6f398b155295661993d97ac8b91d4410213433d`.
   WP-01B branch `agent/wp01b-store-20261005` HEAD is
-  `9a73fefb625b338c1979b020a282062a076eddb9`.
+  `e884926c04839073985f7fe89118ae3f9124b8c2`.
 - **T4b slice 1** (`79d1113`): E1/E2/E3/E3s atomic epoch thread-start
   transitions with full-tuple CAS, exact pin/CWD, atomic projection/events,
   quarantine guards, login fence enforcement, stray permanence and concurrent
@@ -36,14 +36,23 @@ in force. Older status paragraphs below are historical snapshots.
   `epoch.state_changed` and atomically projects Session to READY with `session.state_projected`
   in the same transaction. Unfenced observations fall back cleanly to `epoch.thread_start_unfenced`.
   **Exact-SHA APPROVE** at `9a73fef`. PR #9 CI run [37608557486](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37608557486)
+  at HEAD `9a73fef`: **all 4 jobs passed** (Go build/vet/test 1m43s, UI 12s, hygiene 1m1s, race detector 16m54s).
+- **T4b slice 5** (`e884926`): terminal binding failure reconciliation (E6) and
+  startup conversion (`ConvertSessionEpochStartupIntent`, `ConvertAllStartupSessionEpochs`).
+  Transition E6 evaluates binding `FAILED` or `DELETED`, sets `ended_at` timestamp, bumps
+  revision, preserves `provider_thread_id` and pin, emits `epoch.state_changed`, and
+  atomically projects Session to `ERROR` (or `DELETED` if `workspace_volume_id IS NULL`) with
+  `session.state_projected` in the same transaction. Compatible with `se_login_fence_pins` (spec line 904)
+  and sticky quarantine (spec line 1099). Startup conversion delegates to E3 on restart with
+  idempotent tip-epoch scan. **Exact-SHA APPROVE** at `e884926`. PR #9 CI run [37611087226](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37611087226)
   triggered (build, UI, hygiene passed; race detector in progress).
-- Board PR #10 CI run [37604526980](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37604526980)
-  at `c824d8a`: **all 4 jobs passed** (Go build/vet/test 1m12s, UI 15s, hygiene 1m1s, race detector 5m35s).
+- Board PR #10 CI run [37609265902](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37609265902)
+  at `3d9bde2`: **all 4 jobs passed** (Go build/vet/test 1m10s, UI 11s, hygiene 48s, race detector 5m19s).
 - All commits signed (G). No force-push, rebase or history rewrite.
   Schema 17 literal SQL unchanged; migration 17 unregistered until T5.
-- T4b remainder (E6 terminal binding + ended_at, startup conversion)
-  and T5–T8 remain pending.
-- Next: T4b slice 5 (E6 terminal binding + ended_at and startup conversion). Schema 17 remains
+- **T4b transitions E1–E6 and startup conversion are now COMPLETE**.
+- Next: T5 coherent cutover (register migration 17, revision discipline, Manager
+  mutation issuance, UPID polling, and S0/S1 settlement). Schema 17 remains
   unregistered until the single T5 cutover. No runtime deployment or PR merge
   is authorized here.
 
