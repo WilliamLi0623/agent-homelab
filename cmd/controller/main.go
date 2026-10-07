@@ -47,18 +47,32 @@ func newHandler(databasePath string) (http.Handler, func(), error) {
 }
 
 func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error) {
-	return newHandlerFromEnvironmentWithLock(databasePath, func(path string) error {
-		_, err := sessionadmission.AcquireInstanceLock(path)
-		return err
-	})
+	return newHandlerFromEnvironmentWithInstanceLock(databasePath, sessionadmission.AcquireInstanceLock)
 }
 
 func newHandlerFromEnvironmentWithLock(databasePath string, acquire func(string) error) (http.Handler, func(), error) {
 	if acquire == nil {
 		return nil, nil, errors.New("controller instance lock is required")
 	}
-	if err := acquire(databasePath); err != nil {
+	return newHandlerFromEnvironmentWithInstanceLock(databasePath, func(path string) (*sessionadmission.InstanceLock, error) {
+		return nil, acquire(path)
+	})
+}
+
+func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func(string) (*sessionadmission.InstanceLock, error)) (http.Handler, func(), error) {
+	if acquire == nil {
+		return nil, nil, errors.New("controller instance lock is required")
+	}
+	instanceLock, err := acquire(databasePath)
+	if err != nil {
 		return nil, nil, fmt.Errorf("acquire controller lifetime lock before SQLite: %w", err)
+	}
+	admission := sessionadmission.NewRegistry()
+	if instanceLock != nil {
+		admission = instanceLock.AdmissionRegistry()
+		if admission == nil {
+			return nil, nil, errors.New("controller acquired no genuine instance admission registry")
+		}
 	}
 	// 3900-3902 are privileged template containers. The legacy template IDs
 	// remain reserved during migration, and 3006 is the dedicated P13 worker;
@@ -106,7 +120,6 @@ func newHandlerFromEnvironmentWithLock(databasePath string, acquire func(string)
 	var sessionManager *sessionruntime.Manager
 	var accountService *sessionaccount.Service
 	var threadService *sessionthread.Service
-	admission := sessionadmission.NewRegistry()
 	if config.SessionRuntime != nil {
 		sessionProxmoxRuntime, runtimeErr := newSessionProxmoxRuntime(config)
 		if runtimeErr != nil {

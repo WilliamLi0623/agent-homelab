@@ -50,7 +50,7 @@ func AcquireInstanceLock(databasePath string) (*InstanceLock, error) {
 		file.Close()
 		return nil, err
 	}
-	lock := &InstanceLock{file: file, databaseFile: databaseFile, databasePath: databasePath}
+	lock := &InstanceLock{file: file, databaseFile: databaseFile, databasePath: databasePath, registry: NewRegistry()}
 	lifetimeLocks.Lock()
 	lifetimeLocks.held = append(lifetimeLocks.held, lock)
 	lifetimeLocks.Unlock()
