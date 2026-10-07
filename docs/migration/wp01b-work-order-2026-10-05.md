@@ -17,7 +17,7 @@ meets the real schema.
 | T3a | Binding issuance API, additive and schema-17 only: tuple read, open issuance with CAS, record UPID, settle S0 or S1 in one transaction, atomic handoff, settled-tail marker | `internal/store/session_issuance*.go` | the ten `TestIssuance_*` cases plus independent regression probes; whole repo stays green | REVIEW: round-5 fix `e7acbcd` and test-only `bcb7538` APPROVE; current CI race pending; final T8 acceptance remains |
 | T3b | The same for replacement rows (phase issuances, keyed by binding and target generation) | replacement issuance files | cases R5-3 item 7 and A1-C1 on the store API | IMPLEMENTED through final-settlement advance `b8b0b41`; prior review findings fixed, final T8 acceptance pending |
 | T4a | Decision tuple, pure Session projection and deterministic event IDs (additive, schema-17 only) | `internal/store/session_lifecycle_{tuple,projection,events}*.go` | applicable L1/L2-c/L6 cases; no epoch/binding/replacement writes | REVIEW: `e7acbcd` fixes event recurrence, quarantine projection and binding ownership; matrix expansions verified and exact-SHA APPROVE; final T8 acceptance remains |
-| T4b | Epoch transitions E1-E6 and E3s/E5r, revision CAS, projection/events in the same transaction | new `internal/store/session_lifecycle_epochs*.go`, necessary tuple/projection helpers | L1-L6 epoch cases; second pass writes nothing; guards match accepted spec | ACTIVE: slice1 E1/E2/E3/E3s on base `bcb7538`; later observation/fence/E6 slices pending |
+| T4b | Epoch transitions E1-E6 and E3s/E5r, revision CAS, projection/events in the same transaction | new `internal/store/session_lifecycle_epochs*.go`, necessary tuple/projection helpers | L1-L6 epoch cases; second pass writes nothing; guards match accepted spec | slice1 E1/E2/E3/E3s REVIEW: Gemini exact-SHA APPROVE at `79d1113`; CI [37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047) all green at `e7aed48`. Slice2 E4/E5/E5r/E6 pending |
 | T5 | CUTOVER in one change: existing store writers bump `revision`, the Manager sends each mutating PVE request once with its issuance written first and settles through S0 or S1, no time-based or status-only recovery, Stop and replacement paths require S; register migration 17; fix fixtures that violate schema-17 invariants | `internal/store`, `internal/sessionruntime` | every package green with 17 registered; negative controls for late delivery; replacement-row and create paths covered | after T4 |
 | T6 | Login fence write path, instance lock, admission registry shared by Manager, thread service and account service | `internal/sessionruntime`, `internal/sessionthread`, `internal/sessionaccount` | A2 C8 rows R5-A2-d..f; WP00B fixture shows `opens` stays 1 after a failed cleanup | after T5 |
 | T7 | Allocator skips held VMIDs; WP-01E inventory query of held VMIDs; Linux run on hosted CI | `internal/store`, `internal/sessionruntime` | A2 C6 list | after T5 |
@@ -47,9 +47,12 @@ normally pushed to PR #9. Independent Windows build/vet/full tests and focused
 final regressions pass; eight defect-specific regression groups fail on old
 production files through Go overlay, while legal lifecycle controls pass on both.
 Schema SQL remains unchanged and 17 unregistered. Non-author review APPROVE;
-[CI 37463732209](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37463732209)
-passed build/vet/full tests, UI and hygiene on merge `5532cb6`, but race was
-cancelled by the test-only follow-up `bcb7538`. That patch adds both-table config
-replay coverage, passes RED/GREEN controls and static non-author review.
-[Current CI 37464627955](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37464627955)
-is running. T4b slice1 is active; the earlier `c7f2c20` CI remains historical evidence.
+test-only follow-up `bcb7538` adds both-table config replay coverage and static
+Pascal APPROVE.
+
+T4b slice 1 `79d1113` (E1/E2/E3/E3s) has Gemini exact-SHA APPROVE with independent
+tests, diff, hygiene and identity checks. Carver halted due to quota without durable
+RED report (evidence gap recorded). CI race timeout fix cherry-picked and main merged
+at `e7aed48`. [CI run 37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047)
+at HEAD `e7aed48` passed all 4 jobs (build/vet/test, UI, hygiene, race detector 25m).
+Muse takes over orchestration. PR #9 body updated. T4b slice 2 (E4 observation) pending.

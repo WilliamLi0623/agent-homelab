@@ -1,75 +1,44 @@
 # Current state (canonical)
 
-## Current checkpoint: 2026-10-06, codex-b continuation
+## Current checkpoint: 2026-10-06 22:30, Muse takeover
 
-The owner directly assigned the current Codex chat to take over orchestration,
-start WP-01B review round 5 and continue the dependency-ordered work, and later
-explicitly granted the agent permissions needed to continue. Gemini and Muse were
-launched in separate checkouts; a native worker completed the bounded fix after
-Gemini's writer stalled without edits. codex-b independently verifies conclusions. Merge and destructive owner
-gates remain in force. Older status paragraphs below are historical snapshots.
+Codex-b stopped at usage limit and released the writer. Muse (Antigravity,
+Claude Opus 4.6 Thinking) takes over WP-01B orchestration per the owner's
+instruction. T4b slice 1 is reviewed and CI is green; the next work is
+updating PR #9 / board #10 then continuing T4b remainder. Merge and destructive
+owner gates remain in force. Older status paragraphs below are historical
+snapshots.
 
 - Live remote `main`: `d6f398b155295661993d97ac8b91d4410213433d`.
-  WP-01B branch `agent/wp01b-store-20261005` was clean and published at
-  `c7f2c20df8d0368695964053160ed9ee9cc8c89c` at continuation preflight.
-  T4a is `8c5d627`; the latest published fix is signed
-  `e7acbcd792d3a04f1d71164d5a76e48f52c2f11e`, followed by test-only
-  `bcb75385e1e3cf6de8883a8efad05f258cdaf6ad` (current published head).
-- [WP-01B PR #9](https://github.com/WilliamLi0623/codex-homelab/pull/9)
-  is open. [CI run 37457965844](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37457965844)
-  passed Linux build/vet/full tests, race for store/sessionruntime, UI,
-  secret/public-hygiene and commit identity checks. Linux build and race use
-  synthetic merge `fd323ecdb8ec6d91ad15588fa705d820be5f2289`
-  (head `c7f2c20` into base `d6f398b`); this is integration evidence, not a
-  claim that the unmerged branch alone was checked on Linux. The new run
-  [37463732209](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37463732209)
-  for `e7acbcd` passed build/vet/full tests, UI and hygiene on verified merge
-  `5532cb6`; its race job was cancelled when the test-only push superseded it.
-  [Current CI 37464627955](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37464627955)
-  for `bcb7538` is running; race remains pending.
-- codex-b independently ran Windows Go 1.27.0 build, vet and full tests on
-  a fresh exact-head checkout: all pass. The four top-level `TestReview4*`
-  regressions pass on `c7f2c20` and fail when only the old issuance implementation
-  from `8c5d627` is mapped through Go overlay; the positive failed-clone retry
-  subcase passes both implementations.
-- Round 5 at `c7f2c20`: **CHANGES_REQUESTED**, two P1 findings and one mandatory
-  P2 specification gap. Trigger-backed negative tests reproduce clone replay
-  and failed-clone-to-config through handoff, config admission without successful
-  clone proof, config reissuance after S1 failed settlement, and invariant-event
-  recurrence missing a changed binding revision. All five probes fail their
-  intended contract assertions; the original suite did not cover them.
-- The configured external reviewers initially could not launch because automatic
-  approval rejected external code processing/edit-capable harness permission.
-  The owner then granted continuation permissions directly; reviewers launched
-  in independent detached checkouts. Gemini returned CHANGES_REQUESTED;
-  Muse was abandoned after 900 seconds without output and has no verdict.
-  codex-b reproduced two additional findings: quarantine incorrectly blocked
-  ordinary projection, and a new epoch could read an older epoch's same-session
-  binding through the store API. Foreign keys reject missing/cross-session links;
-  the normal production create handler does not supply a binding reference.
-- Gemini's bounded writer remained silent with a clean tree; its exact owned
-  process was stopped before the native fallback took ownership. Carver changed
-  four files; codex-b repaired binding ownership in two more and corrected test
-  fixtures. Signed fix `e7acbcd` passes independent Windows build/vet/full tests,
-  focused final regressions, public hygiene and identity checks. Eight defect
-  regression groups fail against the old production files through Go overlay;
-  legal lifecycle controls pass on both. Literal SQL is unchanged. Non-author
-  Pascal returned **APPROVE** for exact `e7acbcd` after independent store tests.
-  His nonblocking replacement-table config regression gap is covered by
-  `bcb7538`: succeeded/rejected S0 and failed S1 all fail on old code and pass
-  the fix. Pascal separately approved the test-only patch (static review).
-- Source history was re-signed before this handoff. Live board remote tip
-  `cb3e7eafadc218bf5c05c9bec2d39c20df0ff1bf` and old local board tip
-  `03ec749674e67b37f5b8982fe67d46275dbcde06` have identical trees.
-  The original board branch is preserved. The board worktree now carries a
-  detached continuation from the verified remote tip with `origin/main`
-  merged normally (`24c0af6`), without resetting or rewriting the old branch.
-- T4b slice 1 is **ACTIVE**: one native worker implements additive E1/E2/E3/E3s
-  with full-tuple CAS, exact pin/CWD and atomic projection/events. T5/T6/T7
-  preflight inventories are prepared, not implemented.
-- Next: verify/review T4b slices and finish CI; then T5, T6/T7, T8.
-  Schema 17 remains unregistered until the
-  single T5 cutover. No runtime deployment or PR merge is authorized here.
+  WP-01B branch `agent/wp01b-store-20261005` HEAD is
+  `e7aed48836669401b0944d196d9178a40f50357e` (merge of origin/main into writer,
+  resolving the race-timeout CI fix). Writer worktree is clean; no stale
+  `agy`/`timeout`/`codex` processes found at takeover.
+- **T4b slice 1** (`79d1113`): E1/E2/E3/E3s atomic epoch thread-start
+  transitions with full-tuple CAS, exact pin/CWD, atomic projection/events,
+  quarantine guards, login fence enforcement, stray permanence and concurrent
+  winner semantics. **Gemini exact-SHA APPROVE** at `79d1113` with independent
+  focused/store/build/vet/full tests, diff, hygiene and identity checks.
+- Round-5 correction `e7acbcd`: issuance chain, quarantine projection,
+  full tuple/event, binding epoch ownership. **Non-author Pascal APPROVE**.
+  Test-only `bcb7538` (replacement config replay) also Pascal static APPROVE.
+- **CI run [37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047)**
+  at HEAD `e7aed48`: **all 4 jobs passed** — Go build/vet/test, UI, hygiene,
+  race detector. Race: store 515s, sessionruntime 205s, no DATA RACE or
+  timeout. Synthetic checkout `fc362f9`, merge `e7aed48` into `d6f398b`.
+- [PR #9](https://github.com/WilliamLi0623/codex-homelab/pull/9) body updated
+  to reflect current HEAD, slice 1 APPROVE and CI green.
+  [PR #10](https://github.com/WilliamLi0623/codex-homelab/pull/10) (this board)
+  is being updated in this checkpoint.
+- All commits signed (G). No force-push, rebase or history rewrite.
+  Schema 17 literal SQL unchanged; migration 17 unregistered until T5.
+- **Evidence gap:** T4b slice 1 TDD RED lacks durable runtime evidence (Carver
+  errored before final report). Gemini APPROVE does not backfill this.
+- T4b remainder (E4 observation, E5 fenced zero-thread, E5r JSON-RPC error,
+  E6 terminal binding) and T5–T8 remain pending.
+- Next: complete board update, then T4b slice 2 (E4). Schema 17 remains
+  unregistered until the single T5 cutover. No runtime deployment or PR merge
+  is authorized here.
 
 ### Historical publication/status record (2026-10-05)
 
@@ -235,7 +204,7 @@ restart earlier ones.
 | G-LC | WP-01A design R1-R5 | DONE | R5 `69f5982`, acceptance `b99a4df`; adjudication `f622f6e` on the other sub-line (B12) |
 | G-LC | WP-01A amendment A1 | SUPERSEDED by A2 for C6, C8 | sanitized `591b948`; review `193c2f0`: C1, C3 closed; C6, C8 open P1. Adopted byte-identical into `claude/wp01a-a2-20261005` as `2f16b03` |
 | G-LC | WP-01A amendment A2 | ACCEPTED by the owner (D29, 22:00) at `b248125` | Reviews: codex-b rounds 1-4 CHANGES_REQUESTED (fixed), Antigravity rounds 1-2 CHANGES_REQUESTED (fixed), round 3 APPROVE; Muse had no output. C8 closed; C6 closed as an append-only VMID hold log. A2 probe 0/238 (35 mutation checks), A1 probe 0/272. Evidence is design-level on a reduced fixture; WP-01D must re-run the cases on the real migration and Linux |
-| G-LC | WP-01B store transitions | STOPPED draft | `b505cba` + backup patch, projection test RED |
+| G-LC | WP-01B store transitions | IN PROGRESS: T4b slice 1 APPROVE, CI green | T3a/T3b/T4a REVIEW (e7acbcd, bcb7538 APPROVE); T4b slice 1 (79d1113) Gemini exact-SHA APPROVE; CI [37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047) all 4 jobs passed at e7aed48; TDD RED evidence gap. T4b remainder E4-E6 and T5-T8 pending |
 | G-LC | WP-03 fake App Server, WP-03V | DONE | `babe273`; Linux revalidation `6680442` (non-author review pending) |
 | G-LC | WP-04 fake PVE/clock fixtures | PARTIAL | `58c9b93` + 3 staged files in backup; `b4c99c1` SSH fixture |
 | G-LC | WP-05 startup preflight, WP-05V | DONE | `4ec39ab`; verification `2804283` |
@@ -244,10 +213,10 @@ restart earlier ones.
 | Gov | GOV-CI | HOSTED RUNS GREEN; PR #3 open | `45d3083`: PR run 24 commits `origin/main..HEAD`, manual run 292 commits, both no leaks; negative controls: bad identity rejected (run 37293980769), fabricated secret rejected (run 37294261844, 26 commits, 1 leak) |
 | Gov | GOV-SYNC (D7) | DONE: local adoption and main/v3 publication | 32 refs / 428 commits verified; codex-b APPROVE; 29 replay refs local only; remote read back at `06c57bf` |
 
-**We are here:** layer 3, WP-01A amendment A2 in REVIEW. The selected sanitized R5+A1
-design was adopted as a bounded docs change (`2f16b03`) and A2 (`b4982ce`) answers C6 and
-C8; the third non-author review is queued, then owner acceptance. In parallel: GOV-CI fingerprint remap and hosted runs,
-board PR, and the owner's cache request. V3-ACC's historical review is complete.
+**We are here:** layer 3, WP-01B store transitions. A2 is accepted (D29). T4b slice 1
+(E1/E2/E3/E3s) is reviewed (Gemini APPROVE at `79d1113`) and CI is green at `e7aed48`.
+Muse (Antigravity) takes over orchestration from codex-b. Next: T4b slice 2 (E4
+observation/reconciliation), then E5/E5r/E6, T5 cutover, T6–T8.
 
 ### 3.3 What remains, in order
 
@@ -277,7 +246,7 @@ board PR, and the owner's cache request. V3-ACC's historical review is complete.
 | WP-01A-A2 | Fix C6 and C8 | DONE: accepted by the owner (D29) | - | `claude/wp01a-a2-20261005` @ `4505d97` (design `b248125`); opened as a PR for merge. Next: WP-01B |
 | INT-WL | Adopt the cleaned P28 working line (Session runtime code of deployed twin `f1b90b4`) into the carrier line | REVIEWED for the change set (Antigravity APPROVE, evidence file `_inputs/agy-int-review/evidence.txt`: merge resolution, one exact fingerprint, token fragments); branch pushed, no PR yet | A2 acceptance is independent; PR order #2, #3, A2, this | Branch `claude/integrate-working-line-20261005` @ `1bbd7d3`: merge of `f1b90b4` (50 commits, authors and dates preserved) with AGENTS.md, CLAUDE.md and the spec resolved to the carrier, old `.claude/` policy files and the old collaboration-setup record dropped; test token written as fragments (`697552c`); GOV-CI merged in for the ignore file; one exact gitleaks fingerprint for `29706e7` added (`1bbd7d3`, surface `.github/workflows/**` reassigned from codex-b for this one line, needs a non-author review). Verified on Windows: go build and vet clean, `go test ./... -count=1` 29 packages ok; gitleaks v8.30.1 offline over `06c57bf..HEAD` (98 commits) and full history of HEAD: no leaks; identity 105/105 noreply. Linux, race and hosted CI not run |
 | B13-ADJ | Adjudicate WP-00A/B review conflict | READY (needs a verifier with PVE access, B11) | - | Re-run the deterministic probes at the deployed source; verdict per finding |
-| WP-01B | Store transitions | IN PROGRESS (T1 done, T3a dispatched) | A2 accepted (done) | Work order: [wp01b-work-order-2026-10-05.md](migration/wp01b-work-order-2026-10-05.md), branch `agent/wp01b-store-20261005` @ `4e61378`. T1 done: schema 17 migration from the verbatim SQL, applied explicitly in tests, not registered; real-schema tests pass for the A2 hold, login fence, legacy backfill and preflight rollback; Antigravity APPROVE. The first T2 attempt showed that registration, `revision` bumps, issuance and settlement, and the Manager must switch together (14 store tests fail with 17 registered), so T2 was discarded and the plan re-scoped: additive issuance and lifecycle APIs on schema-17 databases first (T3a, T3b, T4), then one cutover (T5). Workers: Gemini via Antigravity, edit-only (the permission classifier blocks the danger flag, GLM unusable via `claude -p`). Windows: build, vet and `go test ./...` green |
+| WP-01B | Store transitions | IN PROGRESS: T4b slice 1 APPROVE, CI green; Muse orchestrating | A2 accepted (done) | Work order: [wp01b-work-order-2026-10-05.md](migration/wp01b-work-order-2026-10-05.md), branch `agent/wp01b-store-20261005` @ `e7aed48`. T1 done, T3a/T3b/T4a reviewed (e7acbcd/bcb7538 APPROVE), T4b slice 1 (79d1113) Gemini exact-SHA APPROVE. CI [37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047) all 4 jobs passed. TDD RED evidence gap. T4b E4-E6 and T5-T8 pending. Muse (Antigravity, Claude Opus 4.6 Thinking) takes over orchestration from codex-b (stopped at usage limit). |
 | WP-01C/D, R, E, F | Reconciler, L1-L6 tests, review, dry-run, deploy | BLOCKED | WP-01B, WP-04 | as in `docs/execution/TASK_QUEUE.md` (pre-rewrite) |
 | P28-T2 | Residual Linux probes | READY (partial) | - | Close probe gaps in the plan ledger |
 | P28-T4..T14 | Sessions | BLOCKED | G-LIFECYCLE, B5 | `/v1/sessions` stays closed; automatic switching stays disabled |
