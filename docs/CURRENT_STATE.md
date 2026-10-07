@@ -45,9 +45,9 @@ Older status paragraphs below are historical snapshots.
   `session.state_projected` in the same transaction. Compatible with `se_login_fence_pins` (spec line 904)
   and sticky quarantine (spec line 1099). Startup conversion delegates to E3 on restart with
   idempotent tip-epoch scan. **Exact-SHA APPROVE** at `e884926`. PR #9 CI run [37611087226](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37611087226)
-  triggered (build, UI, hygiene passed; race detector in progress).
-- Board PR #10 CI run [37609265902](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37609265902)
-  at `3d9bde2`: **all 4 jobs passed** (Go build/vet/test 1m10s, UI 11s, hygiene 48s, race detector 5m19s).
+  at HEAD `e884926`: **all 4 jobs passed** (Go build/vet/test 1m48s, UI 17s, hygiene 1m1s, race detector 17m39s).
+- Board PR #10 CI run [37612006427](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37612006427)
+  at `753a885`: **all 4 jobs passed** (Go build/vet/test 1m15s, UI 11s, hygiene 59s, race detector 5m49s).
 - All commits signed (G). No force-push, rebase or history rewrite.
   Schema 17 literal SQL unchanged; migration 17 unregistered until T5.
 - **T4b transitions E1–E6 and startup conversion are now COMPLETE**.
