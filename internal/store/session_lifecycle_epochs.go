@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,265 @@ type SessionEpochThreadTransitionResult struct {
 	Changed    bool
 	Stray      bool
 	Projection ProjectSessionResult
+}
+
+type ObservedSessionThread struct {
+	ID  string
+	CWD string
+	Pin SessionThreadPin
+}
+
+type SessionEpochThreadObservationInput struct {
+	Expect      LifecycleTuple
+	Threads     []ObservedSessionThread
+	ExpectedCWD string
+	Now         time.Time
+}
+
+type SessionEpochThreadObservationResult struct {
+	Tuple        LifecycleTuple
+	Changed      bool
+	Stray        bool
+	Ambiguous    bool
+	Unfenced     bool
+	EventID      string
+	EventEmitted bool
+	Projection   ProjectSessionResult
+}
+
+func (s *Store) ReconcileSessionEpochThreadObservation(ctx context.Context, in SessionEpochThreadObservationInput) (result SessionEpochThreadObservationResult, err error) {
+	if in.Expect.Session.ID == "" || in.ExpectedCWD == "" {
+		return result, fmt.Errorf("%w: complete expected tuple and expected CWD are required", ErrSessionInvalid)
+	}
+	for _, t := range in.Threads {
+		if !validProviderThreadID(t.ID) {
+			return result, fmt.Errorf("%w: invalid observed thread ID %q", ErrSessionInvalid, t.ID)
+		}
+	}
+	if in.Now.IsZero() {
+		in.Now = time.Now().UTC()
+	}
+
+	conn, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return result, fmt.Errorf("begin epoch observation reconciliation: %w", err)
+	}
+	defer func() { _ = finish(false) }()
+
+	current, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+	if err != nil {
+		return result, err
+	}
+	if current != in.Expect {
+		return result, ErrLifecycleConflict
+	}
+
+	// Repeated E4 activation idempotency
+	if current.Epoch.State == "ACTIVE" {
+		if len(in.Threads) == 1 && in.Threads[0].ID == current.Epoch.ProviderThreadID &&
+			!current.Epoch.ProviderThreadIDNull && loginFenceAbsent(current.Epoch) &&
+			canActivateThread(current) &&
+			threadObservationMatches(current, in.Threads[0], in.ExpectedCWD) {
+			if err := finish(true); err != nil {
+				return result, fmt.Errorf("commit repeated E4: %w", err)
+			}
+			return SessionEpochThreadObservationResult{
+				Tuple:      current,
+				Projection: ProjectSessionResult{State: current.Session.State},
+			}, nil
+		}
+		return result, ErrLifecycleConflict
+	}
+
+	// Base guard for observation: epoch must be UNKNOWN, intent set, no login fence, no higher sequence
+	if current.Epoch.State != "UNKNOWN" ||
+		current.Epoch.ThreadStartIntentAtNull || current.Epoch.ThreadStartIntentAt == "" ||
+		!loginFenceAbsent(current.Epoch) || current.Epoch.HigherSequenceExists {
+		return result, ErrLifecycleConflict
+	}
+
+	// Pre-existing stray check: if thread_start_stray_thread_id is already set,
+	// no state write in any case, whatever the list returns (including zero:
+	// a stray thread that the list does not show is a list defect or a deletion,
+	// never proof of absence); event epoch.thread_stray (deduplicated).
+	if !current.Epoch.ThreadStartStrayIDNull && current.Epoch.ThreadStartStrayThreadID != "" {
+		eventID := SessionEventID("epoch.thread_stray", current.Session.ID, current.Epoch.ID,
+			append(decisionTupleFingerprint(current), current.Epoch.ThreadStartStrayThreadID)...)
+		payload, err := json.Marshal(struct {
+			StrayThreadID string `json:"stray_thread_id"`
+			ObservedCount int    `json:"observed_count"`
+		}{
+			StrayThreadID: current.Epoch.ThreadStartStrayThreadID,
+			ObservedCount: len(in.Threads),
+		})
+		if err != nil {
+			return result, fmt.Errorf("marshal stray event payload: %w", err)
+		}
+		inserted, err := insertSessionEventTx(ctx, conn, eventID, current.Session.ID, &current.Epoch.ID, "epoch.thread_stray", string(payload), in.Now)
+		if err != nil {
+			return result, fmt.Errorf("insert stray event: %w", err)
+		}
+		if err := finish(true); err != nil {
+			return result, fmt.Errorf("commit pre-existing stray observation: %w", err)
+		}
+		return SessionEpochThreadObservationResult{
+			Tuple:        current,
+			Stray:        true,
+			EventID:      eventID,
+			EventEmitted: inserted,
+		}, nil
+	}
+
+	// Count every returned thread; do not filter beforehand.
+	switch len(in.Threads) {
+	case 0:
+		// 0 threads, no stop fence -> no state write; event epoch.thread_start_unfenced (deduplicated)
+		eventID := SessionEventID("epoch.thread_start_unfenced", current.Session.ID, current.Epoch.ID,
+			append(decisionTupleFingerprint(current), "zero_threads")...)
+		payload, err := json.Marshal(struct {
+			Reason        string `json:"reason"`
+			ObservedCount int    `json:"observed_count"`
+		}{
+			Reason:        "awaiting_stop_fence",
+			ObservedCount: 0,
+		})
+		if err != nil {
+			return result, fmt.Errorf("marshal unfenced event payload: %w", err)
+		}
+		inserted, err := insertSessionEventTx(ctx, conn, eventID, current.Session.ID, &current.Epoch.ID, "epoch.thread_start_unfenced", string(payload), in.Now)
+		if err != nil {
+			return result, fmt.Errorf("insert unfenced event: %w", err)
+		}
+		if err := finish(true); err != nil {
+			return result, fmt.Errorf("commit unfenced observation: %w", err)
+		}
+		return SessionEpochThreadObservationResult{
+			Tuple:        current,
+			Unfenced:     true,
+			EventID:      eventID,
+			EventEmitted: inserted,
+		}, nil
+
+	case 1:
+		cand := in.Threads[0]
+		matches := threadObservationMatches(current, cand, in.ExpectedCWD)
+		if matches {
+			// Candidate passes CWD and Pin checks -> E4 activation
+			if !canActivateThread(current) {
+				return result, ErrLifecycleConflict
+			}
+			res, err := conn.ExecContext(ctx, `UPDATE session_epochs SET provider_thread_id = ?, state = 'ACTIVE', revision = revision + 1
+				WHERE session_id = ? AND id = ? AND revision = ? AND state = 'UNKNOWN'
+				  AND thread_start_intent_at IS NOT NULL AND provider_thread_id IS NULL
+				  AND thread_start_stray_thread_id IS NULL AND login_fence_generation IS NULL`,
+				cand.ID, current.Session.ID, current.Epoch.ID, current.Epoch.Revision)
+			if err != nil {
+				return result, fmt.Errorf("write E4 epoch activation: %w", err)
+			}
+			if err := requireOneLifecycleRow(res); err != nil {
+				return result, err
+			}
+			if err := insertEpochStateChangedTx(ctx, conn, current, "ACTIVE", in.Now); err != nil {
+				return result, err
+			}
+			updated, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+			if err != nil {
+				return result, err
+			}
+			projection, err := projectSessionTx(ctx, conn, updated, in.Now)
+			if err != nil {
+				return result, err
+			}
+			projectedTuple, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+			if err != nil {
+				return result, err
+			}
+			if err := finish(true); err != nil {
+				return result, fmt.Errorf("commit E4 epoch activation: %w", err)
+			}
+			return SessionEpochThreadObservationResult{
+				Tuple:      projectedTuple,
+				Changed:    true,
+				Projection: projection,
+			}, nil
+		}
+
+		// Candidate fails CWD or pin check -> treated as stray: E3s-equivalent write
+		res, err := conn.ExecContext(ctx, `UPDATE session_epochs SET thread_start_stray_thread_id = ?, revision = revision + 1
+			WHERE session_id = ? AND id = ? AND revision = ? AND state = 'UNKNOWN'
+			  AND thread_start_intent_at IS NOT NULL AND provider_thread_id IS NULL
+			  AND thread_start_stray_thread_id IS NULL AND login_fence_generation IS NULL`,
+			cand.ID, current.Session.ID, current.Epoch.ID, current.Epoch.Revision)
+		if err != nil {
+			return result, fmt.Errorf("write observation stray: %w", err)
+		}
+		if err := requireOneLifecycleRow(res); err != nil {
+			return result, err
+		}
+		updated, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+		if err != nil {
+			return result, err
+		}
+		eventID := SessionEventID("epoch.thread_stray", updated.Session.ID, updated.Epoch.ID,
+			append(decisionTupleFingerprint(updated), cand.ID)...)
+		payload, err := json.Marshal(struct {
+			StrayThreadID string `json:"stray_thread_id"`
+			ObservedCount int    `json:"observed_count"`
+		}{
+			StrayThreadID: cand.ID,
+			ObservedCount: 1,
+		})
+		if err != nil {
+			return result, fmt.Errorf("marshal stray event payload: %w", err)
+		}
+		inserted, err := insertSessionEventTx(ctx, conn, eventID, updated.Session.ID, &updated.Epoch.ID, "epoch.thread_stray", string(payload), in.Now)
+		if err != nil {
+			return result, fmt.Errorf("insert stray event: %w", err)
+		}
+		if err := finish(true); err != nil {
+			return result, fmt.Errorf("commit observation stray: %w", err)
+		}
+		return SessionEpochThreadObservationResult{
+			Tuple:        updated,
+			Changed:      true,
+			Stray:        true,
+			EventID:      eventID,
+			EventEmitted: inserted,
+		}, nil
+
+	default:
+		// 2 or more threads -> epoch stays UNKNOWN, event epoch.thread_ambiguous (deduplicated)
+		sortedIDs := make([]string, len(in.Threads))
+		for i, t := range in.Threads {
+			sortedIDs[i] = t.ID
+		}
+		sort.Strings(sortedIDs)
+		eventID := SessionEventID("epoch.thread_ambiguous", current.Session.ID, current.Epoch.ID,
+			append(decisionTupleFingerprint(current), sortedIDs...)...)
+		payload, err := json.Marshal(struct {
+			ThreadIDs     []string `json:"thread_ids"`
+			ObservedCount int      `json:"observed_count"`
+		}{
+			ThreadIDs:     sortedIDs,
+			ObservedCount: len(sortedIDs),
+		})
+		if err != nil {
+			return result, fmt.Errorf("marshal ambiguous event payload: %w", err)
+		}
+		inserted, err := insertSessionEventTx(ctx, conn, eventID, current.Session.ID, &current.Epoch.ID, "epoch.thread_ambiguous", string(payload), in.Now)
+		if err != nil {
+			return result, fmt.Errorf("insert ambiguous event: %w", err)
+		}
+		if err := finish(true); err != nil {
+			return result, fmt.Errorf("commit ambiguous observation: %w", err)
+		}
+		return SessionEpochThreadObservationResult{
+			Tuple:        current,
+			Ambiguous:    true,
+			EventID:      eventID,
+			EventEmitted: inserted,
+		}, nil
+	}
 }
 
 func (s *Store) RecordLifecycleEpochThreadIntent(ctx context.Context, in SessionEpochThreadIntentInput) (result SessionEpochThreadTransitionResult, err error) {
@@ -226,6 +486,15 @@ func threadResponseMatches(tuple LifecycleTuple, in SessionEpochThreadStartInput
 	return in.ReportedCWD == in.ExpectedCWD && in.Pin.ModelProvider != "" && in.Pin.Model != "" && in.Pin.Effort != "" &&
 		!tuple.Epoch.ThreadModelProviderNull && !tuple.Epoch.ThreadModelNull && !tuple.Epoch.ThreadEffortNull &&
 		in.Pin.ModelProvider == tuple.Epoch.ThreadModelProvider && in.Pin.Model == tuple.Epoch.ThreadModel && in.Pin.Effort == tuple.Epoch.ThreadEffort
+}
+
+func threadObservationMatches(tuple LifecycleTuple, thread ObservedSessionThread, expectedCWD string) bool {
+	return thread.CWD == expectedCWD && expectedCWD != "" &&
+		thread.Pin.ModelProvider != "" && thread.Pin.Model != "" && thread.Pin.Effort != "" &&
+		!tuple.Epoch.ThreadModelProviderNull && !tuple.Epoch.ThreadModelNull && !tuple.Epoch.ThreadEffortNull &&
+		thread.Pin.ModelProvider == tuple.Epoch.ThreadModelProvider &&
+		thread.Pin.Model == tuple.Epoch.ThreadModel &&
+		thread.Pin.Effort == tuple.Epoch.ThreadEffort
 }
 
 func isRepeatedAmbiguous(tuple LifecycleTuple) bool {

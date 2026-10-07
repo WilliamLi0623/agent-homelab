@@ -75,7 +75,7 @@ func ProjectSessionState(binding *string /* B.state or nil */, epochState string
 	}
 }
 
-func invariantEventFingerprint(tuple LifecycleTuple, bindingState, epochState string) []string {
+func decisionTupleFingerprint(tuple LifecycleTuple) []string {
 	// Keep this order stable: SessionEventID length-prefixes every element, and
 	// observation recurrence is defined by the entire decision tuple, not time.
 	return []string{
@@ -139,9 +139,11 @@ func invariantEventFingerprint(tuple LifecycleTuple, bindingState, epochState st
 		tuple.Replacement.PhaseTaskUPID,
 		strconv.FormatBool(tuple.Replacement.PhaseTaskUPIDNull),
 		strconv.FormatBool(tuple.Replacement.ForeignWrite),
-		bindingState,
-		epochState,
 	}
+}
+
+func invariantEventFingerprint(tuple LifecycleTuple, bindingState, epochState string) []string {
+	return append(decisionTupleFingerprint(tuple), bindingState, epochState)
 }
 
 // ProjectSessionResult is the outcome of a ProjectSession CAS operation.

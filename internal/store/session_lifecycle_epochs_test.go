@@ -621,3 +621,376 @@ func TestLifecycleEpoch_E2AndE3ConcurrentSnapshotsHaveOneWinner(t *testing.T) {
 		})
 	}
 }
+
+func lifecycleEpochUnknownWithIntentFixture(t *testing.T, sessionID string) (*Store, LifecycleTuple) {
+	t.Helper()
+	s, before := lifecycleEpochFixture(t, sessionID)
+	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+	unknownResult, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+		Expect:  intent,
+		Outcome: SessionEpochThreadStartAmbiguous,
+		Now:     time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("ResolveSessionEpochThreadStart ambiguous: %v", err)
+	}
+	if !unknownResult.Changed || unknownResult.Tuple.Epoch.State != "UNKNOWN" {
+		t.Fatalf("setup UNKNOWN epoch failed: %+v", unknownResult)
+	}
+	return s, unknownResult.Tuple
+}
+
+func TestLifecycleEpoch_ObservationReconciliationE4Success(t *testing.T) {
+	s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-e4-ok")
+	in := SessionEpochThreadObservationInput{
+		Expect:      tuple,
+		ExpectedCWD: "/workspace/project",
+		Threads: []ObservedSessionThread{
+			{ID: "thread-obs-1", CWD: "/workspace/project", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}},
+		},
+		Now: time.Now().UTC(),
+	}
+	got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), in)
+	if err != nil {
+		t.Fatalf("ReconcileSessionEpochThreadObservation: %v", err)
+	}
+	if !got.Changed || got.Tuple.Epoch.State != "ACTIVE" || got.Tuple.Epoch.ProviderThreadID != "thread-obs-1" {
+		t.Fatalf("unexpected E4 result: %+v", got)
+	}
+	if got.Tuple.Session.State != "ACTIVE" {
+		t.Fatalf("expected Session state ACTIVE, got %s", got.Tuple.Session.State)
+	}
+	if countEvents(t, s, tuple.Session.ID, "epoch.state_changed") != 2 {
+		t.Fatalf("expected 2 epoch.state_changed events (E3, E4), got %d", countEvents(t, s, tuple.Session.ID, "epoch.state_changed"))
+	}
+	if countEvents(t, s, tuple.Session.ID, "session.state_projected") != 2 {
+		t.Fatalf("expected 2 session.state_projected events (E3, E4), got %d", countEvents(t, s, tuple.Session.ID, "session.state_projected"))
+	}
+
+	// Idempotent repeat of exact observation
+	again, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
+		Expect:      got.Tuple,
+		ExpectedCWD: in.ExpectedCWD,
+		Threads:     in.Threads,
+		Now:         in.Now,
+	})
+	if err != nil {
+		t.Fatalf("repeat observation failed: %v", err)
+	}
+	if again.Changed {
+		t.Fatalf("repeat observation changed state: %+v", again)
+	}
+}
+
+func TestLifecycleEpoch_ObservationReconciliationE4PinOrCWDMismatchBecomesStray(t *testing.T) {
+	cases := []struct {
+		name string
+		cand ObservedSessionThread
+	}{
+		{name: "different_cwd", cand: ObservedSessionThread{ID: "thread-stray", CWD: "/wrong/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}}},
+		{name: "missing_cwd", cand: ObservedSessionThread{ID: "thread-stray", CWD: "", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}}},
+		{name: "different_provider", cand: ObservedSessionThread{ID: "thread-stray", CWD: "/workspace/project", Pin: SessionThreadPin{ModelProvider: "anthropic", Model: "gpt-test", Effort: "high"}}},
+		{name: "different_model", cand: ObservedSessionThread{ID: "thread-stray", CWD: "/workspace/project", Pin: SessionThreadPin{ModelProvider: "openai", Model: "other", Effort: "high"}}},
+		{name: "different_effort", cand: ObservedSessionThread{ID: "thread-stray", CWD: "/workspace/project", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "low"}}},
+		{name: "missing_effort", cand: ObservedSessionThread{ID: "thread-stray", CWD: "/workspace/project", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: ""}}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-stray-"+tc.name)
+			in := SessionEpochThreadObservationInput{
+				Expect:      tuple,
+				ExpectedCWD: "/workspace/project",
+				Threads:     []ObservedSessionThread{tc.cand},
+				Now:         time.Now().UTC(),
+			}
+			got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), in)
+			if err != nil {
+				t.Fatalf("ReconcileSessionEpochThreadObservation: %v", err)
+			}
+			if !got.Changed || !got.Stray || got.Tuple.Epoch.State != "UNKNOWN" || got.Tuple.Epoch.ThreadStartStrayThreadID != tc.cand.ID {
+				t.Fatalf("expected stray recorded in UNKNOWN epoch: %+v", got)
+			}
+			if countEvents(t, s, tuple.Session.ID, "epoch.thread_stray") != 1 {
+				t.Fatalf("expected 1 epoch.thread_stray event, got %d", countEvents(t, s, tuple.Session.ID, "epoch.thread_stray"))
+			}
+
+			// Repeat pass preserves stray and DO NOTHING on event conflict
+			again, err := s.ReconcileSessionEpochThreadObservation(context.Background(), SessionEpochThreadObservationInput{
+				Expect:      got.Tuple,
+				ExpectedCWD: in.ExpectedCWD,
+				Threads:     in.Threads,
+				Now:         in.Now,
+			})
+			if err != nil {
+				t.Fatalf("repeat stray observation failed: %v", err)
+			}
+			if again.Changed || !again.Stray {
+				t.Fatalf("expected no-op repeat stray: %+v", again)
+			}
+			if countEvents(t, s, tuple.Session.ID, "epoch.thread_stray") != 1 {
+				t.Fatalf("expected deduplicated 1 epoch.thread_stray event, got %d", countEvents(t, s, tuple.Session.ID, "epoch.thread_stray"))
+			}
+		})
+	}
+}
+
+func TestLifecycleEpoch_ObservationPreExistingStrayNeverWritesState(t *testing.T) {
+	s, before := lifecycleEpochFixture(t, "s-obs-pre-stray")
+	intent := recordLifecycleIntent(t, s, before, time.Now().UTC())
+	// Record stray via E3s (from STARTING with intent)
+	strayResult, err := s.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+		Expect:      intent,
+		Outcome:     SessionEpochThreadStartSucceeded,
+		ThreadID:    "thread-orig-stray",
+		ExpectedCWD: "/cwd",
+		ReportedCWD: "/wrong",
+		Pin:         SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"},
+		Now:         time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("setup stray via E3s failed: %v", err)
+	}
+
+	// Now observe 0 threads: stray must remain permanent, no state write
+	in := SessionEpochThreadObservationInput{
+		Expect:      strayResult.Tuple,
+		ExpectedCWD: "/cwd",
+		Threads:     []ObservedSessionThread{},
+		Now:         time.Now().UTC(),
+	}
+	got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), in)
+	if err != nil {
+		t.Fatalf("observation over pre-existing stray failed: %v", err)
+	}
+	if got.Changed || !got.Stray || got.Tuple.Epoch.ThreadStartStrayThreadID != "thread-orig-stray" {
+		t.Fatalf("pre-existing stray must never write state: %+v", got)
+	}
+	if countEvents(t, s, before.Session.ID, "epoch.thread_stray") != 1 {
+		t.Fatalf("expected 1 epoch.thread_stray event, got %d", countEvents(t, s, before.Session.ID, "epoch.thread_stray"))
+	}
+}
+
+func TestLifecycleEpoch_ObservationZeroThreadsUnfencedEvent(t *testing.T) {
+	s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-unfenced")
+	in := SessionEpochThreadObservationInput{
+		Expect:      tuple,
+		ExpectedCWD: "/cwd",
+		Threads:     []ObservedSessionThread{},
+		Now:         time.Now().UTC(),
+	}
+	got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), in)
+	if err != nil {
+		t.Fatalf("observation with 0 threads failed: %v", err)
+	}
+	if got.Changed || !got.Unfenced || !got.EventEmitted {
+		t.Fatalf("expected unfenced event with no state change: %+v", got)
+	}
+	if got.Tuple.Epoch.Revision != tuple.Epoch.Revision {
+		t.Fatalf("revision changed on unfenced observation: %d vs %d", got.Tuple.Epoch.Revision, tuple.Epoch.Revision)
+	}
+	if countEvents(t, s, tuple.Session.ID, "epoch.thread_start_unfenced") != 1 {
+		t.Fatalf("expected 1 epoch.thread_start_unfenced event, got %d", countEvents(t, s, tuple.Session.ID, "epoch.thread_start_unfenced"))
+	}
+
+	// Repeated pass over unchanged tuple does NOT insert duplicate event
+	again, err := s.ReconcileSessionEpochThreadObservation(context.Background(), in)
+	if err != nil {
+		t.Fatalf("repeat unfenced observation failed: %v", err)
+	}
+	if again.EventEmitted {
+		t.Fatalf("expected deduplicated event, got EventEmitted=true")
+	}
+	if countEvents(t, s, tuple.Session.ID, "epoch.thread_start_unfenced") != 1 {
+		t.Fatalf("expected still 1 event, got %d", countEvents(t, s, tuple.Session.ID, "epoch.thread_start_unfenced"))
+	}
+}
+
+func TestLifecycleEpoch_ObservationAmbiguousMultipleThreads(t *testing.T) {
+	s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-ambig")
+	in := SessionEpochThreadObservationInput{
+		Expect:      tuple,
+		ExpectedCWD: "/cwd",
+		Threads: []ObservedSessionThread{
+			{ID: "thread-beta", CWD: "/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}},
+			{ID: "thread-alpha", CWD: "/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}},
+		},
+		Now: time.Now().UTC(),
+	}
+	got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), in)
+	if err != nil {
+		t.Fatalf("observation with 2 threads failed: %v", err)
+	}
+	if got.Changed || !got.Ambiguous || !got.EventEmitted {
+		t.Fatalf("expected ambiguous event with no state change: %+v", got)
+	}
+	if got.Tuple.Epoch.Revision != tuple.Epoch.Revision {
+		t.Fatalf("revision changed on ambiguous observation: %d vs %d", got.Tuple.Epoch.Revision, tuple.Epoch.Revision)
+	}
+	if countEvents(t, s, tuple.Session.ID, "epoch.thread_ambiguous") != 1 {
+		t.Fatalf("expected 1 epoch.thread_ambiguous event, got %d", countEvents(t, s, tuple.Session.ID, "epoch.thread_ambiguous"))
+	}
+
+	// Repeated pass over unchanged tuple is deduplicated
+	again, err := s.ReconcileSessionEpochThreadObservation(context.Background(), in)
+	if err != nil {
+		t.Fatalf("repeat ambiguous observation failed: %v", err)
+	}
+	if again.EventEmitted {
+		t.Fatalf("expected deduplicated event, got EventEmitted=true")
+	}
+	if countEvents(t, s, tuple.Session.ID, "epoch.thread_ambiguous") != 1 {
+		t.Fatalf("expected still 1 event, got %d", countEvents(t, s, tuple.Session.ID, "epoch.thread_ambiguous"))
+	}
+}
+
+func TestLifecycleEpoch_ObservationReconciliationRejectsUnsafeOrStaleTuple(t *testing.T) {
+	t.Run("stale_session_revision", func(t *testing.T) {
+		s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-stale-sess")
+		_, err := s.db.Exec(`UPDATE sessions SET revision = revision + 1 WHERE id = ?`, tuple.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := SessionEpochThreadObservationInput{
+			Expect:      tuple,
+			ExpectedCWD: "/cwd",
+			Threads:     []ObservedSessionThread{{ID: "t-1", CWD: "/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}}},
+		}
+		got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), in)
+		if !errors.Is(err, ErrLifecycleConflict) || got.Changed {
+			t.Fatalf("stale session revision must conflict: got=%+v err=%v", got, err)
+		}
+	})
+
+	t.Run("binding_quarantine", func(t *testing.T) {
+		s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-quarantine")
+		_, err := s.db.Exec(`UPDATE session_runtime_bindings SET foreign_write = 1 WHERE id = ?`, tuple.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := s.ReadLifecycleTuple(context.Background(), tuple.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := SessionEpochThreadObservationInput{
+			Expect:      fresh,
+			ExpectedCWD: "/cwd",
+			Threads:     []ObservedSessionThread{{ID: "t-1", CWD: "/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}}},
+		}
+		got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), in)
+		if !errors.Is(err, ErrLifecycleConflict) || got.Changed {
+			t.Fatalf("quarantined binding must conflict on E4: got=%+v err=%v", got, err)
+		}
+	})
+
+	t.Run("binding_not_ready", func(t *testing.T) {
+		s, tuple := lifecycleEpochUnknownWithIntentFixture(t, "s-obs-not-ready")
+		_, err := s.db.Exec(`UPDATE session_runtime_bindings SET state = 'STOPPED', revision = revision + 1 WHERE id = ?`, tuple.Binding.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := s.ReadLifecycleTuple(context.Background(), tuple.Session.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := SessionEpochThreadObservationInput{
+			Expect:      fresh,
+			ExpectedCWD: "/cwd",
+			Threads:     []ObservedSessionThread{{ID: "t-1", CWD: "/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}}},
+		}
+		got, err := s.ReconcileSessionEpochThreadObservation(context.Background(), in)
+		if !errors.Is(err, ErrLifecycleConflict) || got.Changed {
+			t.Fatalf("non-READY binding must conflict on E4: got=%+v err=%v", got, err)
+		}
+	})
+}
+
+func TestLifecycleEpoch_ObservationConcurrentSnapshotsHaveOneWinner(t *testing.T) {
+	for i := 0; i < 4; i++ {
+		t.Run(fmt.Sprintf("round_%d", i), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "epoch-obs-race.sqlite")
+			s1 := openMigrated17Store(t, path)
+			defer s1.Close()
+			createFixture(t, s1, "s-epoch-obs-race", "READY", "e-epoch-obs-race", "STARTING", "b-epoch-obs-race", "READY")
+			before, err := s1.ReadLifecycleTuple(context.Background(), "s-epoch-obs-race")
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent := recordLifecycleIntent(t, s1, before, time.Now().UTC())
+			_, err = s1.ResolveSessionEpochThreadStart(context.Background(), SessionEpochThreadStartInput{
+				Expect:  intent,
+				Outcome: SessionEpochThreadStartAmbiguous,
+				Now:     time.Now().UTC(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			s2, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s2.Close()
+
+			ready := make(chan struct{}, 2)
+			release := make(chan struct{})
+			type outcome struct {
+				result SessionEpochThreadObservationResult
+				err    error
+			}
+			results := make(chan outcome, 2)
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			for idx, store := range []*Store{s1, s2} {
+				go func(idx int, store *Store) {
+					defer wg.Done()
+					snapshot, snapshotErr := store.ReadLifecycleTuple(context.Background(), "s-epoch-obs-race")
+					ready <- struct{}{}
+					<-release
+					if snapshotErr != nil {
+						results <- outcome{err: snapshotErr}
+						return
+					}
+					in := SessionEpochThreadObservationInput{
+						Expect:      snapshot,
+						ExpectedCWD: "/workspace/cwd",
+						Now:         time.Now().UTC(),
+					}
+					if idx == 0 {
+						// Store 1 attempts E4 match
+						in.Threads = []ObservedSessionThread{
+							{ID: "thread-race-obs", CWD: "/workspace/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}},
+						}
+					} else {
+						// Store 2 attempts stray mismatch
+						in.Threads = []ObservedSessionThread{
+							{ID: "thread-race-stray", CWD: "/wrong/cwd", Pin: SessionThreadPin{ModelProvider: "openai", Model: "gpt-test", Effort: "high"}},
+						}
+					}
+					result, err := store.ReconcileSessionEpochThreadObservation(context.Background(), in)
+					results <- outcome{result: result, err: err}
+				}(idx, store)
+			}
+			<-ready
+			<-ready
+			close(release)
+			wg.Wait()
+			close(results)
+
+			winners, conflicts := 0, 0
+			for outcome := range results {
+				if outcome.err == nil && outcome.result.Changed {
+					winners++
+				} else if errors.Is(outcome.err, ErrLifecycleConflict) && !outcome.result.Changed {
+					conflicts++
+				} else {
+					t.Fatalf("unexpected observation race outcome: %+v", outcome)
+				}
+			}
+			if winners != 1 || conflicts != 1 {
+				t.Fatalf("race winners=%d conflicts=%d; want exactly 1 winner and 1 conflict", winners, conflicts)
+			}
+		})
+	}
+}
