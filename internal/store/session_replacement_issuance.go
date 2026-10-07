@@ -532,12 +532,13 @@ func (s *Store) RecordReplacementTaskUPID(ctx context.Context, bindingID, target
 
 // SettleReplacementInput provides parameters to settle an open operation issuance on a replacement row.
 type SettleReplacementInput struct {
-	Expect   ReplacementTuple
-	OpID     string
-	Evidence Evidence // reuse T3a's Evidence
-	NewPhase string   // the phase written with the settlement; see resolveReplacementSettlement for what is derived, required or refused
-	Complete *bool    // nil derives the value; true or false is an explicit assertion that must agree with the derived value
-	Now      time.Time
+	Expect                  ReplacementTuple
+	OpID                    string
+	Evidence                Evidence // reuse T3a's Evidence
+	NewPhase                string   // the phase written with the settlement; see resolveReplacementSettlement for what is derived, required or refused
+	TargetWorkspaceVolumeID string   // optional target workspace volume ID (e.g. when entering destroy_requested)
+	Complete                *bool    // nil derives the value; true or false is an explicit assertion that must agree with the derived value
+	Now                     time.Time
 }
 
 // resolveReplacementSettlement is the single place that decides where a replacement row goes when an issuance settles. The phase
@@ -757,11 +758,14 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 		phase_op_issued_at = NULL,
 		phase_op_issued_revision = NULL,
 		phase_task_upid = NULL,
+		target_workspace_volume_id = CASE WHEN ? = '' THEN target_workspace_volume_id ELSE ? END,
 		completed_at = CASE WHEN ? = 'COMPLETE' THEN ? ELSE completed_at END,
 		revision = ?
 		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id = ? AND foreign_write = 0`,
 		newState,
 		newPhase,
+		in.TargetWorkspaceVolumeID,
+		in.TargetWorkspaceVolumeID,
 		newState,
 		formatSessionTime(in.Now),
 		newRevision,
@@ -1008,9 +1012,12 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 		phase_op_issued_at = NULL,
 		phase_op_issued_revision = NULL,
 		phase_task_upid = NULL,
+		target_workspace_volume_id = CASE WHEN ? = '' THEN target_workspace_volume_id ELSE ? END,
 		revision = ?
 		WHERE runtime_binding_id = ? AND target_generation = ? AND revision = ? AND phase_op_id = ? AND foreign_write = 0 AND state = 'INTENT'`,
 		in.Settle.NewPhase,
+		in.Settle.TargetWorkspaceVolumeID,
+		in.Settle.TargetWorkspaceVolumeID,
 		midRevision,
 		in.Settle.Expect.RuntimeBindingID,
 		in.Settle.Expect.TargetGeneration,
@@ -1301,4 +1308,19 @@ func (s *Store) StartReplacedGeneration(ctx context.Context, in StartReplacedGen
 		OpIssuedRevision: finalRevision,
 		TailOpID:         "",
 	}, nil
+}
+
+// GetReplacedConfigSettlementOpID finds the succeeded config settlement op_id for a completed replacement.
+func (s *Store) GetReplacedConfigSettlementOpID(ctx context.Context, bindingID, targetGeneration string) (string, error) {
+	var opID string
+	err := s.db.QueryRowContext(ctx, `SELECT op_id FROM session_op_settlements
+		WHERE table_name = 'session_runtime_replacements' AND row_id = ? AND row_generation = ?
+		  AND kind = 'config' AND outcome = 'succeeded'`, bindingID, targetGeneration).Scan(&opID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrSessionRuntimeReplacementNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("read replaced config settlement: %w", err)
+	}
+	return opID, nil
 }

@@ -15,10 +15,14 @@ func newThreadTestEpochs(t *testing.T) (*Store, context.Context, time.Time) {
 	if err := store.CreateSession(ctx, Session{ID: "session-1", Title: "Repo work", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	for i, id := range []string{"epoch-1", "epoch-2"} {
-		if err := store.CreateSessionEpoch(ctx, SessionEpoch{ID: id, SessionID: "session-1", Sequence: i + 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
-			t.Fatal(err)
-		}
+	if err := store.CreateSession(ctx, Session{ID: "session-2", Title: "Repo work 2", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-1", SessionID: "session-1", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-2", SessionID: "session-2", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
+		t.Fatal(err)
 	}
 	return store, ctx, now
 }
@@ -56,12 +60,9 @@ func TestSessionEpochThreadActivatesOnlyAfterIntent(t *testing.T) {
 		t.Fatal("the model pin of a bound thread changed")
 	}
 
-	// A second epoch of the same Session cannot also become ACTIVE.
-	if err := store.RecordSessionEpochThreadIntent(ctx, "session-1", "epoch-2", testPin, now); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.ActivateSessionEpochThread(ctx, "session-1", "epoch-2", "thread-c"); !errors.Is(err, ErrSessionThreadState) {
-		t.Fatalf("second ACTIVE epoch = %v", err)
+	// A second nonterminal epoch of the same Session cannot be created.
+	if err := store.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-1b", SessionID: "session-1", Sequence: 2, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err == nil {
+		t.Fatal("second nonterminal epoch on same session was allowed, want error")
 	}
 	if _, err := store.GetSessionEpochThread(ctx, "session-1", "missing"); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("missing epoch = %v", err)
@@ -101,7 +102,7 @@ func TestSessionEpochThreadUnknownIsReconciledNotReplaced(t *testing.T) {
 		t.Fatalf("activate after UNKNOWN: %v", err)
 	}
 	for _, bad := range []SessionThreadPin{{}, {ModelProvider: "openai", Model: "m"}, {ModelProvider: " openai", Model: "m", Effort: "low"}} {
-		if err := store.RecordSessionEpochThreadIntent(ctx, "session-1", "epoch-2", bad, now); !errors.Is(err, ErrSessionInvalid) {
+		if err := store.RecordSessionEpochThreadIntent(ctx, "session-2", "epoch-2", bad, now); !errors.Is(err, ErrSessionInvalid) {
 			t.Fatalf("pin %+v = %v", bad, err)
 		}
 	}

@@ -35,10 +35,11 @@ type ProxmoxConfig struct {
 }
 
 type ProxmoxRuntime struct {
-	baseURL string
-	node    string
-	token   string
-	client  *http.Client
+	baseURL        string
+	node           string
+	token          string
+	client         *http.Client
+	mutationClient *http.Client
 }
 
 type proxmoxHTTPError struct {
@@ -67,7 +68,21 @@ func NewProxmoxRuntime(config ProxmoxConfig) (*ProxmoxRuntime, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &ProxmoxRuntime{baseURL: strings.TrimRight(baseURL, "/"), node: config.Node, token: config.Token, client: client}, nil
+	mutationClient := &http.Client{
+		Transport: client.Transport,
+		Timeout:   client.Timeout,
+		Jar:       client.Jar,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return fmt.Errorf("%w: mutating request %s to %s redirected", ErrOutcomeUnknown, req.Method, req.URL.Path)
+		},
+	}
+	return &ProxmoxRuntime{
+		baseURL:        strings.TrimRight(baseURL, "/"),
+		node:           config.Node,
+		token:          config.Token,
+		client:         client,
+		mutationClient: mutationClient,
+	}, nil
 }
 
 type sessionOwnership struct {
@@ -741,6 +756,11 @@ func (r *ProxmoxRuntime) requestTask(ctx context.Context, method, path string, f
 	if envelope.Data == "" {
 		return "", fmt.Errorf("%w: Proxmox task response omitted UPID", ErrOutcomeUnknown)
 	}
+	if cb := taskCallbackFromContext(ctx); cb != nil {
+		if err := cb(envelope.Data); err != nil {
+			return "", err
+		}
+	}
 	return envelope.Data, nil
 }
 
@@ -784,7 +804,11 @@ func (r *ProxmoxRuntime) request(ctx context.Context, method, path string, form 
 	if form != nil {
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	response, err := r.client.Do(request)
+	httpClient := r.client
+	if method != http.MethodGet && r.mutationClient != nil {
+		httpClient = r.mutationClient
+	}
+	response, err := httpClient.Do(request)
 	if err != nil {
 		if method != http.MethodGet {
 			return fmt.Errorf("%w: Proxmox %s %s: %v", ErrOutcomeUnknown, method, path, err)

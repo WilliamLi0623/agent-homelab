@@ -103,9 +103,15 @@ func (r *fakeRuntime) TargetAvailable(_ context.Context, vmid int) (bool, error)
 	return r.available, nil
 }
 
-func (r *fakeRuntime) Clone(_ context.Context, request RuntimeRequest) (string, error) {
+func (r *fakeRuntime) Clone(ctx context.Context, request RuntimeRequest) (string, error) {
 	r.called("clone")
 	r.cloneCalls++
+	if cb := taskCallbackFromContext(ctx); cb != nil {
+		if err := cb(fmt.Sprintf("UPID:pve-fake:clone:%d", r.cloneCalls)); err != nil {
+			return "", err
+		}
+		r.called("wait")
+	}
 	r.lastClone = request
 	if r.cloneErr != nil && !r.cloneTakesEffect {
 		return "", r.cloneErr
@@ -208,8 +214,13 @@ func (r *fakeRuntime) WorkspaceVolumeExists(_ context.Context, volumeID string) 
 	return volumeID != "" && volumeID == r.workspaceVolumeID && !r.workspaceMissing, nil
 }
 
-func (r *fakeRuntime) Start(_ context.Context, vmid int) error {
+func (r *fakeRuntime) Start(ctx context.Context, vmid int) error {
 	r.startCalls++
+	if cb := taskCallbackFromContext(ctx); cb != nil {
+		if err := cb(fmt.Sprintf("UPID:pve-fake:start:%d", r.startCalls)); err != nil {
+			return err
+		}
+	}
 	if r.onStartCall != nil {
 		r.onStartCall()
 	}
@@ -221,8 +232,13 @@ func (r *fakeRuntime) Start(_ context.Context, vmid int) error {
 	return r.startErr
 }
 
-func (r *fakeRuntime) Stop(_ context.Context, vmid int) error {
+func (r *fakeRuntime) Stop(ctx context.Context, vmid int) error {
 	r.stopCalls++
+	if cb := taskCallbackFromContext(ctx); cb != nil {
+		if err := cb(fmt.Sprintf("UPID:pve-fake:stop:%d", r.stopCalls)); err != nil {
+			return err
+		}
+	}
 	if r.onStopCall != nil {
 		r.onStopCall()
 	}
@@ -260,9 +276,14 @@ func (r *fakeRuntime) CheckReady(context.Context, store.SessionRuntimeBinding) e
 	return r.readyErr
 }
 
-func (r *fakeRuntime) Delete(_ context.Context, vmid int, discardWorkspace string) error {
+func (r *fakeRuntime) Delete(ctx context.Context, vmid int, discardWorkspace string) error {
 	r.called("delete")
 	r.deleteCalls++
+	if cb := taskCallbackFromContext(ctx); cb != nil {
+		if err := cb(fmt.Sprintf("UPID:pve-fake:delete:%d", r.deleteCalls)); err != nil {
+			return err
+		}
+	}
 	if r.workspaceOwner == vmid && r.workspaceVolumeID != "" && discardWorkspace != r.workspaceVolumeID {
 		return ErrWorkspaceStillReferenced
 	}
@@ -599,16 +620,172 @@ func TestReconcileRunningSessionRequiresReadinessForEveryPendingOperation(t *tes
 			if err != nil {
 				t.Fatal(err)
 			}
-			states := []string{"ALLOCATING", "CREATING"}
-			if pending != "create" {
-				states = append(states, "STARTING")
-			}
-			if pending == "stop" {
-				states = append(states, "READY", "STOPPING")
-			}
-			states = append(states, "UNKNOWN")
-			for i := 1; i < len(states); i++ {
-				if err := db.UpdateSessionRuntimeBindingState(ctx, "binding-a", states[i-1], states[i], "", now); err != nil {
+			if pending == "create" {
+				if err := db.UpdateSessionRuntimeBindingState(ctx, "binding-a", "ALLOCATING", "CREATING", "", now); err != nil {
+					t.Fatal(err)
+				}
+				tuple, err := db.ReadBindingTuple(ctx, "binding-a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				tuple, err = db.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+					BindingID:           "binding-a",
+					Expect:              tuple,
+					NewState:            "CREATING",
+					NewPendingOperation: "create",
+					Kind:                "clone",
+					Now:                 now,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.HandoffBindingIssuance(ctx, store.HandoffInput{
+					Settle: store.SettleInput{
+						BindingID:           "binding-a",
+						OpID:                tuple.OpID,
+						Expect:              tuple,
+						Evidence:            store.Evidence{Kind: "S0", Outcome: "succeeded"},
+						NewState:            "CREATING",
+						NewPendingOperation: "create",
+						Now:                 now,
+					},
+					Next: store.OpenIssuanceInput{
+						Kind:                "config",
+						NewState:            "CREATING",
+						NewPendingOperation: "create",
+						Now:                 now,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.UpdateSessionRuntimeBindingState(ctx, "binding-a", "CREATING", "UNKNOWN", "", now); err != nil {
+					t.Fatal(err)
+				}
+			} else if pending == "start" {
+				if err := db.UpdateSessionRuntimeBindingState(ctx, "binding-a", "ALLOCATING", "CREATING", "", now); err != nil {
+					t.Fatal(err)
+				}
+				tuple, err := db.ReadBindingTuple(ctx, "binding-a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				tuple, err = db.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+					BindingID:           "binding-a",
+					Expect:              tuple,
+					NewState:            "CREATING",
+					NewPendingOperation: "create",
+					Kind:                "clone",
+					Now:                 now,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tuple, err = db.HandoffBindingIssuance(ctx, store.HandoffInput{
+					Settle: store.SettleInput{
+						BindingID:           "binding-a",
+						OpID:                tuple.OpID,
+						Expect:              tuple,
+						Evidence:            store.Evidence{Kind: "S0", Outcome: "succeeded"},
+						NewState:            "CREATING",
+						NewPendingOperation: "create",
+						Now:                 now,
+					},
+					Next: store.OpenIssuanceInput{
+						Kind:                "config",
+						NewState:            "CREATING",
+						NewPendingOperation: "create",
+						Now:                 now,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tuple, err = db.SettleBindingIssuance(ctx, store.SettleInput{
+					BindingID:           "binding-a",
+					OpID:                tuple.OpID,
+					Expect:              tuple,
+					Evidence:            store.Evidence{Kind: "S0", Outcome: "succeeded"},
+					NewState:            "STARTING",
+					NewPendingOperation: "start",
+					Now:                 now,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.UpdateSessionRuntimeBindingState(ctx, "binding-a", "STARTING", "UNKNOWN", "", now); err != nil {
+					t.Fatal(err)
+				}
+			} else if pending == "stop" {
+				if err := db.UpdateSessionRuntimeBindingState(ctx, "binding-a", "ALLOCATING", "CREATING", "", now); err != nil {
+					t.Fatal(err)
+				}
+				tuple, err := db.ReadBindingTuple(ctx, "binding-a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				tuple, err = db.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+					BindingID:           "binding-a",
+					Expect:              tuple,
+					NewState:            "CREATING",
+					NewPendingOperation: "create",
+					Kind:                "clone",
+					Now:                 now,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tuple, err = db.HandoffBindingIssuance(ctx, store.HandoffInput{
+					Settle: store.SettleInput{
+						BindingID:           "binding-a",
+						OpID:                tuple.OpID,
+						Expect:              tuple,
+						Evidence:            store.Evidence{Kind: "S0", Outcome: "succeeded"},
+						NewState:            "CREATING",
+						NewPendingOperation: "create",
+						Now:                 now,
+					},
+					Next: store.OpenIssuanceInput{
+						Kind:                "config",
+						NewState:            "CREATING",
+						NewPendingOperation: "create",
+						Now:                 now,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tuple, err = db.SettleBindingIssuance(ctx, store.SettleInput{
+					BindingID:           "binding-a",
+					OpID:                tuple.OpID,
+					Expect:              tuple,
+					Evidence:            store.Evidence{Kind: "S0", Outcome: "succeeded"},
+					NewState:            "STARTING",
+					NewPendingOperation: "start",
+					Now:                 now,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.UpdateSessionRuntimeBindingState(ctx, "binding-a", "STARTING", "READY", "", now); err != nil {
+					t.Fatal(err)
+				}
+				tuple, err = db.ReadBindingTuple(ctx, "binding-a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+					BindingID:           "binding-a",
+					Expect:              tuple,
+					NewState:            "STOPPING",
+					NewPendingOperation: "stop",
+					Kind:                "stop",
+					Now:                 now,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.UpdateSessionRuntimeBindingState(ctx, "binding-a", "STOPPING", "UNKNOWN", "", now); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -652,11 +829,14 @@ func TestUnknownCreateWithMatchingStoppedLXCReconcilesWithoutCloningAgain(t *tes
 		t.Fatalf("Create() error = %v, want unknown outcome", err)
 	}
 	binding, err := manager.Reconcile(ctx, "session-a", "epoch-a")
-	if err != nil || binding.State != "STOPPED" {
-		t.Fatalf("Reconcile() binding=%+v error=%v, want verified STOPPED runtime", binding, err)
+	if !errors.Is(err, ErrReconciliationNeeded) {
+		t.Fatalf("Reconcile() error=%v, want ErrReconciliationNeeded (create requires settled config)", err)
 	}
-	if runtime.cloneCalls != 1 || runtime.verifyCalls != 1 {
-		t.Fatalf("clone/identity calls = %d/%d, want 1/1", runtime.cloneCalls, runtime.verifyCalls)
+	if binding.State != "UNKNOWN" || binding.PendingOperation != "create" {
+		t.Fatalf("binding=%+v, want UNKNOWN with pending create", binding)
+	}
+	if runtime.cloneCalls != 1 {
+		t.Fatalf("clone calls = %d, want 1", runtime.cloneCalls)
 	}
 }
 

@@ -222,4 +222,4 @@ var schemaMigrations = []schemaMigration{{Version: 1, Statements: []string{
 	"ALTER TABLE session_epochs ADD COLUMN thread_effort TEXT",
 	"ALTER TABLE session_epochs ADD COLUMN thread_start_intent_at TEXT",
 	"CREATE TRIGGER session_epochs_thread_immutable BEFORE UPDATE ON session_epochs WHEN COALESCE(OLD.provider_thread_id, '') != '' AND (NEW.provider_thread_id IS NOT OLD.provider_thread_id OR NEW.thread_model_provider IS NOT OLD.thread_model_provider OR NEW.thread_model IS NOT OLD.thread_model OR NEW.thread_effort IS NOT OLD.thread_effort) BEGIN SELECT RAISE(ABORT, 'a bound Session epoch thread and its model pin are immutable'); END",
-}}}
+}}, {Version: 17, Statements: migration17Statements()}}

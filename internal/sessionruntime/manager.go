@@ -29,6 +29,24 @@ var (
 
 const SessionSystemStorage = "local"
 
+type taskCallbackKey struct{}
+
+func withTaskCallback(ctx context.Context, fn func(upid string) error) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, taskCallbackKey{}, fn)
+}
+
+func taskCallbackFromContext(ctx context.Context) func(upid string) error {
+	if val := ctx.Value(taskCallbackKey{}); val != nil {
+		if fn, ok := val.(func(upid string) error); ok {
+			return fn
+		}
+	}
+	return nil
+}
+
 type RuntimeState string
 
 const (
@@ -237,9 +255,27 @@ func (m *Manager) createReserved(ctx context.Context, binding store.SessionRunti
 	if err := ctx.Err(); err != nil {
 		return binding, err
 	}
-	if err := m.transition(ctx, binding.ID, "ALLOCATING", "CREATING", "", m.clock()); err != nil {
+	tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+	if err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
+	tuple, err = m.store.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+		BindingID:           binding.ID,
+		Expect:              tuple,
+		NewState:            "CREATING",
+		NewPendingOperation: "create",
+		Kind:                "clone",
+		Now:                 m.clock(),
+	})
+	if err != nil {
+		return m.currentBindingWithError(ctx, binding, err)
+	}
+	callCtx := withTaskCallback(ctx, func(upid string) error {
+		var uErr error
+		tuple, uErr = m.store.RecordBindingTaskUPID(ctx, binding.ID, tuple.OpID, upid, m.clock())
+		return uErr
+	})
+
 	runtimeRequest := RuntimeRequest{
 		VMID: binding.VMID, SessionID: binding.SessionID, EpochID: binding.EpochID,
 		Generation: binding.Generation, TemplateVMID: m.config.TemplateVMID,
@@ -254,10 +290,36 @@ func (m *Manager) createReserved(ctx context.Context, binding store.SessionRunti
 		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
 	}
 	runtimeRequest.WorkspaceVolumeID = session.WorkspaceVolumeID
-	workspaceVolumeID, err := m.runtime.Clone(ctx, runtimeRequest)
+	workspaceVolumeID, err := m.runtime.Clone(callCtx, runtimeRequest)
 	if err != nil {
 		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
 	}
+
+	cloneEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+	if tuple.TaskUPID != "" {
+		cloneEvidence = store.Evidence{Kind: "S1", UPID: tuple.TaskUPID, Outcome: "succeeded"}
+	}
+	tuple, err = m.store.HandoffBindingIssuance(ctx, store.HandoffInput{
+		Settle: store.SettleInput{
+			BindingID:           binding.ID,
+			OpID:                tuple.OpID,
+			Expect:              tuple,
+			Evidence:            cloneEvidence,
+			NewState:            "CREATING",
+			NewPendingOperation: "create",
+			Now:                 m.clock(),
+		},
+		Next: store.OpenIssuanceInput{
+			Kind:                "config",
+			NewState:            "CREATING",
+			NewPendingOperation: "create",
+			Now:                 m.clock(),
+		},
+	})
+	if err != nil {
+		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
+	}
+
 	if session.WorkspaceVolumeID == "" {
 		if err := m.store.SetSessionWorkspaceVolume(ctx, binding.SessionID, workspaceVolumeID); err != nil {
 			return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", err))
@@ -265,6 +327,8 @@ func (m *Manager) createReserved(ctx context.Context, binding store.SessionRunti
 	} else if workspaceVolumeID != session.WorkspaceVolumeID {
 		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "CREATING", errors.New("runtime attached a different Session workspace volume")))
 	}
+	binding.State = "CREATING"
+	binding.PendingOperation = "create"
 	return m.provisionCloned(ctx, binding)
 }
 
@@ -316,12 +380,120 @@ func (m *Manager) provisionCloned(ctx context.Context, binding store.SessionRunt
 	if err := m.runtime.VerifyIsolated(ctx, binding.VMID); err != nil {
 		return m.currentBindingWithError(ctx, binding, fmt.Errorf("refusing to start a Session guest that is not isolated: %v: %w", err, ErrReconciliationNeeded))
 	}
-	if err := m.transition(ctx, binding.ID, "CREATING", "STARTING", "", m.clock()); err != nil {
+
+	tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+	if err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
-	if err := m.runtime.Start(ctx, binding.VMID); err != nil {
+
+	var startTuple store.BindingTuple
+	if tuple.OpID != "" && tuple.OpKind == "config" {
+		configEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+		if tuple.TaskUPID != "" {
+			configEvidence = store.Evidence{Kind: "S1", UPID: tuple.TaskUPID, Outcome: "succeeded"}
+		}
+		tuple, err = m.store.SettleBindingIssuance(ctx, store.SettleInput{
+			BindingID:           binding.ID,
+			OpID:                tuple.OpID,
+			Expect:              tuple,
+			Evidence:            configEvidence,
+			NewState:            "STARTING",
+			NewPendingOperation: "start",
+			KeepTail:            false,
+			Now:                 m.clock(),
+		})
+		if err != nil {
+			return m.currentBindingWithError(ctx, binding, err)
+		}
+		startTuple, err = m.store.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+			BindingID:           binding.ID,
+			Expect:              tuple,
+			NewState:            "STARTING",
+			NewPendingOperation: "start",
+			Kind:                "start",
+			Now:                 m.clock(),
+		})
+		if err != nil {
+			return m.currentBindingWithError(ctx, binding, err)
+		}
+	} else if binding.State == "CREATING" {
+		repTuple, err := m.store.ReadReplacementTuple(ctx, binding.ID, binding.Generation)
+		if err == nil && repTuple.State == "COMPLETE" {
+			configOpID, err := m.store.GetReplacedConfigSettlementOpID(ctx, binding.ID, binding.Generation)
+			if err != nil {
+				return m.currentBindingWithError(ctx, binding, err)
+			}
+			startTuple, err = m.store.StartReplacedGeneration(ctx, store.StartReplacedGenerationInput{
+				BindingExpect:     tuple,
+				ReplacementExpect: repTuple,
+				ConfigOpID:        configOpID,
+				Now:               m.clock(),
+			})
+			if err != nil {
+				return m.currentBindingWithError(ctx, binding, err)
+			}
+		} else {
+			if err := m.transition(ctx, binding.ID, "CREATING", "STARTING", "", m.clock()); err != nil {
+				return m.currentBindingWithError(ctx, binding, err)
+			}
+			tuple, err = m.store.ReadBindingTuple(ctx, binding.ID)
+			if err != nil {
+				return m.currentBindingWithError(ctx, binding, err)
+			}
+			startTuple, err = m.store.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+				BindingID:           binding.ID,
+				Expect:              tuple,
+				NewState:            "STARTING",
+				NewPendingOperation: "start",
+				Kind:                "start",
+				Now:                 m.clock(),
+			})
+			if err != nil {
+				return m.currentBindingWithError(ctx, binding, err)
+			}
+		}
+	} else {
+		startTuple, err = m.store.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+			BindingID:           binding.ID,
+			Expect:              tuple,
+			NewState:            "STARTING",
+			NewPendingOperation: "start",
+			Kind:                "start",
+			Now:                 m.clock(),
+		})
+		if err != nil {
+			return m.currentBindingWithError(ctx, binding, err)
+		}
+	}
+
+	startCtx := withTaskCallback(ctx, func(upid string) error {
+		var uErr error
+		startTuple, uErr = m.store.RecordBindingTaskUPID(ctx, binding.ID, startTuple.OpID, upid, m.clock())
+		return uErr
+	})
+
+	if err := m.runtime.Start(startCtx, binding.VMID); err != nil {
 		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "STARTING", err))
 	}
+
+	startEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+	if startTuple.TaskUPID != "" {
+		startEvidence = store.Evidence{Kind: "S1", UPID: startTuple.TaskUPID, Outcome: "succeeded"}
+	}
+	_, err = m.store.SettleBindingIssuance(ctx, store.SettleInput{
+		BindingID:           binding.ID,
+		OpID:                startTuple.OpID,
+		Expect:              startTuple,
+		Evidence:            startEvidence,
+		NewState:            "STARTING",
+		NewPendingOperation: "start",
+		KeepTail:            true,
+		Now:                 m.clock(),
+	})
+	if err != nil {
+		return m.currentBindingWithError(ctx, binding, err)
+	}
+
 	state, err := m.runtime.Observe(ctx, binding.VMID)
 	if err != nil {
 		return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, "STARTING", err))
@@ -475,7 +647,26 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			if err := m.advancePhase(ctx, intent, store.ReplacementTargetReserved, store.ReplacementCloneRequested, ""); err != nil {
 				return m.currentBindingWithError(ctx, binding, err)
 			}
-			_, err := m.runtime.Clone(ctx, RuntimeRequest{
+			repTuple, err := m.store.ReadReplacementTuple(ctx, intent.RuntimeBindingID, intent.TargetGeneration)
+			if err != nil {
+				return m.currentBindingWithError(ctx, binding, err)
+			}
+			repTuple, err = m.store.OpenReplacementIssuance(ctx, store.OpenReplacementIssuanceInput{
+				Expect:     repTuple,
+				NewPhase:   store.ReplacementCloneRequested,
+				Kind:       "clone",
+				TargetVMID: target.VMID,
+				Now:        m.clock(),
+			})
+			if err != nil {
+				return m.currentBindingWithError(ctx, binding, err)
+			}
+			callCtx := withTaskCallback(ctx, func(upid string) error {
+				var uErr error
+				repTuple, uErr = m.store.RecordReplacementTaskUPID(ctx, intent.RuntimeBindingID, intent.TargetGeneration, repTuple.OpID, upid, m.clock())
+				return uErr
+			})
+			_, err = m.runtime.Clone(callCtx, RuntimeRequest{
 				VMID: target.VMID, SessionID: target.SessionID, EpochID: target.EpochID, Generation: target.Generation,
 				TemplateVMID: m.config.TemplateVMID, SystemStorage: m.config.SystemStorage,
 				WorkspaceStorage: m.config.WorkspaceStorage, WorkspaceSizeGiB: m.config.WorkspaceSizeGiB,
@@ -485,6 +676,29 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			if err != nil {
 				return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("clone replacement generation: %w", err)))
 			}
+			cloneEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+			if repTuple.TaskUPID != "" {
+				cloneEvidence = store.Evidence{Kind: "S1", UPID: repTuple.TaskUPID, Outcome: "succeeded"}
+			}
+			repTuple, err = m.store.HandoffReplacementIssuance(ctx, store.HandoffReplacementInput{
+				Settle: store.SettleReplacementInput{
+					Expect:   repTuple,
+					OpID:     repTuple.OpID,
+					Evidence: cloneEvidence,
+					NewPhase: store.ReplacementCloneRequested,
+					Now:      m.clock(),
+				},
+				Next: store.OpenReplacementIssuanceInput{
+					Kind:       "config",
+					TargetVMID: target.VMID,
+					NewPhase:   store.ReplacementCloneRequested,
+					Now:        m.clock(),
+				},
+			})
+			if err != nil {
+				return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("handoff replacement clone: %w", err)))
+			}
+			continue
 		case store.ReplacementCloneRequested:
 			if err := m.observeReplacementClone(ctx, target); err != nil {
 				return binding, err
@@ -500,36 +714,162 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			} else if state != RuntimeStopped {
 				return binding, fmt.Errorf("replaced Session runtime is %s; refusing to move its workspace: %w", state, ErrReconciliationNeeded)
 			}
-			if err := ctx.Err(); err != nil {
-				return binding, err
-			}
-			if err := m.advancePhase(ctx, intent, store.ReplacementCloneRequested, store.ReplacementMoveRequested, ""); err != nil {
+			repTuple, err := m.store.ReadReplacementTuple(ctx, intent.RuntimeBindingID, intent.TargetGeneration)
+			if err != nil {
 				return m.currentBindingWithError(ctx, binding, err)
 			}
-			if _, err := m.runtime.MoveWorkspace(ctx, binding.VMID, intent.WorkspaceVolumeID, target.VMID); err != nil {
-				return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("move Session workspace to replacement: %w", err)))
+			if repTuple.OpID != "" {
+				if repTuple.OpKind == "clone" {
+					cloneEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+					if repTuple.TaskUPID != "" {
+						cloneEvidence = store.Evidence{Kind: "S1", UPID: repTuple.TaskUPID, Outcome: "succeeded"}
+					}
+					repTuple, err = m.store.HandoffReplacementIssuance(ctx, store.HandoffReplacementInput{
+						Settle: store.SettleReplacementInput{
+							Expect:   repTuple,
+							OpID:     repTuple.OpID,
+							Evidence: cloneEvidence,
+							NewPhase: store.ReplacementCloneRequested,
+							Now:      m.clock(),
+						},
+						Next: store.OpenReplacementIssuanceInput{
+							Kind:       "config",
+							TargetVMID: target.VMID,
+							NewPhase:   store.ReplacementCloneRequested,
+							Now:        m.clock(),
+						},
+					})
+					if err != nil {
+						return m.currentBindingWithError(ctx, binding, err)
+					}
+				}
+				if repTuple.OpKind == "config" {
+					_, err = m.store.SettleReplacementIssuance(ctx, store.SettleReplacementInput{
+						Expect:   repTuple,
+						OpID:     repTuple.OpID,
+						Evidence: store.Evidence{Kind: "S0", Outcome: "succeeded"},
+						NewPhase: store.ReplacementMoveRequested,
+						Now:      m.clock(),
+					})
+					if err != nil {
+						return m.currentBindingWithError(ctx, binding, err)
+					}
+				}
+			} else {
+				openCfg, err := m.store.OpenReplacementIssuance(ctx, store.OpenReplacementIssuanceInput{
+					Expect:     repTuple,
+					NewPhase:   store.ReplacementCloneRequested,
+					Kind:       "config",
+					TargetVMID: target.VMID,
+					Now:        m.clock(),
+				})
+				if err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
+				_, err = m.store.SettleReplacementIssuance(ctx, store.SettleReplacementInput{
+					Expect:   openCfg,
+					OpID:     openCfg.OpID,
+					Evidence: store.Evidence{Kind: "S0", Outcome: "succeeded"},
+					NewPhase: store.ReplacementMoveRequested,
+					Now:      m.clock(),
+				})
+				if err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
 			}
+			continue
 		case store.ReplacementMoveRequested:
+			repTuple, err := m.store.ReadReplacementTuple(ctx, intent.RuntimeBindingID, intent.TargetGeneration)
+			if err != nil {
+				return m.currentBindingWithError(ctx, binding, err)
+			}
+			if repTuple.OpID == "" {
+				if observeOnly {
+					return binding, nil
+				}
+				repTuple, err = m.store.OpenReplacementIssuance(ctx, store.OpenReplacementIssuanceInput{
+					Expect:     repTuple,
+					NewPhase:   store.ReplacementMoveRequested,
+					Kind:       "move",
+					TargetVMID: target.VMID,
+					Now:        m.clock(),
+				})
+				if err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
+				moveCtx := withTaskCallback(ctx, func(upid string) error {
+					var uErr error
+					repTuple, uErr = m.store.RecordReplacementTaskUPID(ctx, intent.RuntimeBindingID, intent.TargetGeneration, repTuple.OpID, upid, m.clock())
+					return uErr
+				})
+				if _, err := m.runtime.MoveWorkspace(moveCtx, binding.VMID, intent.WorkspaceVolumeID, target.VMID); err != nil {
+					return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("move Session workspace to replacement: %w", err)))
+				}
+			}
 			status, moved, err := m.observeReplacementMove(ctx, binding, target, intent)
 			if err != nil {
 				return binding, err
 			}
 			switch status {
 			case moveNeedsAttach:
-				// The volume reached the target as unusedN; the config proves the
-				// attach has not happened, so it is a safe next step.
 				if observeOnly {
 					return binding, nil
+				}
+				repTuple, err := m.store.ReadReplacementTuple(ctx, intent.RuntimeBindingID, intent.TargetGeneration)
+				if err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
+				if repTuple.OpID != "" && repTuple.OpKind == "move" {
+					moveEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+					if repTuple.TaskUPID != "" {
+						moveEvidence = store.Evidence{Kind: "S1", UPID: repTuple.TaskUPID, Outcome: "succeeded"}
+					}
+					repTuple, err = m.store.HandoffReplacementIssuance(ctx, store.HandoffReplacementInput{
+						Settle: store.SettleReplacementInput{
+							Expect:   repTuple,
+							OpID:     repTuple.OpID,
+							Evidence: moveEvidence,
+							NewPhase: store.ReplacementMoveRequested,
+							Now:      m.clock(),
+						},
+						Next: store.OpenReplacementIssuanceInput{
+							Kind:       "attach",
+							TargetVMID: target.VMID,
+							NewPhase:   store.ReplacementMoveRequested,
+							Now:        m.clock(),
+						},
+					})
+					if err != nil {
+						return m.currentBindingWithError(ctx, binding, err)
+					}
+				} else if repTuple.OpID == "" {
+					repTuple, err = m.store.OpenReplacementIssuance(ctx, store.OpenReplacementIssuanceInput{
+						Expect:     repTuple,
+						NewPhase:   store.ReplacementMoveRequested,
+						Kind:       "attach",
+						TargetVMID: target.VMID,
+						Now:        m.clock(),
+					})
+					if err != nil {
+						return m.currentBindingWithError(ctx, binding, err)
+					}
 				}
 				if err := m.runtime.AttachWorkspace(ctx, target.VMID, moved); err != nil {
 					return m.currentBindingWithError(ctx, binding, fmt.Errorf("attach moved Session workspace: %w", err))
 				}
+				_, err = m.store.SettleReplacementIssuance(ctx, store.SettleReplacementInput{
+					Expect:                  repTuple,
+					OpID:                    repTuple.OpID,
+					Evidence:                store.Evidence{Kind: "S0", Outcome: "succeeded"},
+					NewPhase:                store.ReplacementDestroyRequested,
+					TargetWorkspaceVolumeID: moved,
+					Now:                     m.clock(),
+				})
+				if err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
 				continue
 			case moveNotStarted:
-				// Both configs, the volume, and the active task list show the move
-				// never happened; PVE also re-validates both configs and digests
-				// inside its locks, so a duplicate can never move twice. Any
-				// UNKNOWN is resolved and the move is a safe next step.
 				if binding.State == "UNKNOWN" {
 					if err := m.clearReplacementUnknown(ctx, binding); err != nil {
 						return m.currentBindingWithError(ctx, binding, err)
@@ -547,8 +887,81 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				} else if state != RuntimeStopped {
 					return binding, fmt.Errorf("replaced Session runtime is %s; refusing to move its workspace: %w", state, ErrReconciliationNeeded)
 				}
-				if _, err := m.runtime.MoveWorkspace(ctx, binding.VMID, intent.WorkspaceVolumeID, target.VMID); err != nil {
+				repTuple, err := m.store.ReadReplacementTuple(ctx, intent.RuntimeBindingID, intent.TargetGeneration)
+				if err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
+				if repTuple.OpID == "" {
+					repTuple, err = m.store.OpenReplacementIssuance(ctx, store.OpenReplacementIssuanceInput{
+						Expect:     repTuple,
+						NewPhase:   store.ReplacementMoveRequested,
+						Kind:       "move",
+						TargetVMID: target.VMID,
+						Now:        m.clock(),
+					})
+					if err != nil {
+						return m.currentBindingWithError(ctx, binding, err)
+					}
+				}
+				moveCtx := withTaskCallback(ctx, func(upid string) error {
+					var uErr error
+					repTuple, uErr = m.store.RecordReplacementTaskUPID(ctx, intent.RuntimeBindingID, intent.TargetGeneration, repTuple.OpID, upid, m.clock())
+					return uErr
+				})
+				movedVol, err := m.runtime.MoveWorkspace(moveCtx, binding.VMID, intent.WorkspaceVolumeID, target.VMID)
+				if err != nil {
 					return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("move Session workspace to replacement: %w", err)))
+				}
+				moveEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+				if repTuple.TaskUPID != "" {
+					moveEvidence = store.Evidence{Kind: "S1", UPID: repTuple.TaskUPID, Outcome: "succeeded"}
+				}
+				attachStatus, movedCheck, attachErr := m.observeReplacementMove(ctx, binding, target, intent)
+				if attachErr == nil && attachStatus == moveNeedsAttach {
+					repTuple, err = m.store.HandoffReplacementIssuance(ctx, store.HandoffReplacementInput{
+						Settle: store.SettleReplacementInput{
+							Expect:   repTuple,
+							OpID:     repTuple.OpID,
+							Evidence: moveEvidence,
+							NewPhase: store.ReplacementMoveRequested,
+							Now:      m.clock(),
+						},
+						Next: store.OpenReplacementIssuanceInput{
+							Kind:       "attach",
+							TargetVMID: target.VMID,
+							NewPhase:   store.ReplacementMoveRequested,
+							Now:        m.clock(),
+						},
+					})
+					if err != nil {
+						return m.currentBindingWithError(ctx, binding, err)
+					}
+					if err := m.runtime.AttachWorkspace(ctx, target.VMID, movedCheck); err != nil {
+						return m.currentBindingWithError(ctx, binding, fmt.Errorf("attach moved Session workspace: %w", err))
+					}
+					_, err = m.store.SettleReplacementIssuance(ctx, store.SettleReplacementInput{
+						Expect:                  repTuple,
+						OpID:                    repTuple.OpID,
+						Evidence:                store.Evidence{Kind: "S0", Outcome: "succeeded"},
+						NewPhase:                store.ReplacementDestroyRequested,
+						TargetWorkspaceVolumeID: movedCheck,
+						Now:                     m.clock(),
+					})
+					if err != nil {
+						return m.currentBindingWithError(ctx, binding, err)
+					}
+				} else {
+					_, err = m.store.SettleReplacementIssuance(ctx, store.SettleReplacementInput{
+						Expect:                  repTuple,
+						OpID:                    repTuple.OpID,
+						Evidence:                moveEvidence,
+						NewPhase:                store.ReplacementDestroyRequested,
+						TargetWorkspaceVolumeID: movedVol,
+						Now:                     m.clock(),
+					})
+					if err != nil {
+						return m.currentBindingWithError(ctx, binding, err)
+					}
 				}
 				continue
 			}
@@ -558,15 +971,88 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			if err := ctx.Err(); err != nil {
 				return binding, err
 			}
-			if err := m.advancePhase(ctx, intent, store.ReplacementMoveRequested, store.ReplacementDestroyRequested, moved); err != nil {
+			repTuple, err = m.store.ReadReplacementTuple(ctx, intent.RuntimeBindingID, intent.TargetGeneration)
+			if err != nil {
 				return m.currentBindingWithError(ctx, binding, err)
 			}
-			// The old guest no longer references the workspace; Delete refuses
-			// otherwise, so the persistent workspace cannot be destroyed here.
-			if err := m.runtime.Delete(ctx, binding.VMID, ""); err != nil {
-				return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("destroy replaced Session runtime: %w", err)))
+			if repTuple.OpID != "" {
+				evidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+				if repTuple.TaskUPID != "" {
+					evidence = store.Evidence{Kind: "S1", UPID: repTuple.TaskUPID, Outcome: "succeeded"}
+				}
+				_, err = m.store.SettleReplacementIssuance(ctx, store.SettleReplacementInput{
+					Expect:                  repTuple,
+					OpID:                    repTuple.OpID,
+					Evidence:                evidence,
+					NewPhase:                store.ReplacementDestroyRequested,
+					TargetWorkspaceVolumeID: moved,
+					Now:                     m.clock(),
+				})
+				if err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
+			} else {
+				openMove, err := m.store.OpenReplacementIssuance(ctx, store.OpenReplacementIssuanceInput{
+					Expect:     repTuple,
+					NewPhase:   store.ReplacementMoveRequested,
+					Kind:       "move",
+					TargetVMID: target.VMID,
+					Now:        m.clock(),
+				})
+				if err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
+				_, err = m.store.SettleReplacementIssuance(ctx, store.SettleReplacementInput{
+					Expect:                  openMove,
+					OpID:                    openMove.OpID,
+					Evidence:                store.Evidence{Kind: "S0", Outcome: "succeeded"},
+					NewPhase:                store.ReplacementDestroyRequested,
+					TargetWorkspaceVolumeID: moved,
+					Now:                     m.clock(),
+				})
+				if err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
 			}
+			continue
 		case store.ReplacementDestroyRequested:
+			if observeOnly {
+				if err := m.observeReplacementDestroyed(ctx, binding, target, intent); err != nil {
+					return binding, err
+				}
+				if err := m.completeReplacement(ctx, binding.ID, intent.SourceGeneration, intent.TargetGeneration, m.clock()); err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
+				completed, err := m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
+				if err != nil {
+					return binding, err
+				}
+				return completed, nil
+			}
+			repTuple, err := m.store.ReadReplacementTuple(ctx, intent.RuntimeBindingID, intent.TargetGeneration)
+			if err != nil {
+				return m.currentBindingWithError(ctx, binding, err)
+			}
+			if repTuple.OpID == "" {
+				repTuple, err = m.store.OpenReplacementIssuance(ctx, store.OpenReplacementIssuanceInput{
+					Expect:     repTuple,
+					NewPhase:   store.ReplacementDestroyRequested,
+					Kind:       "destroy",
+					TargetVMID: binding.VMID,
+					Now:        m.clock(),
+				})
+				if err != nil {
+					return m.currentBindingWithError(ctx, binding, err)
+				}
+				deleteCtx := withTaskCallback(ctx, func(upid string) error {
+					var uErr error
+					repTuple, uErr = m.store.RecordReplacementTaskUPID(ctx, intent.RuntimeBindingID, intent.TargetGeneration, repTuple.OpID, upid, m.clock())
+					return uErr
+				})
+				if err := m.runtime.Delete(deleteCtx, binding.VMID, ""); err != nil {
+					return m.currentBindingWithError(ctx, binding, m.markUnknown(ctx, binding, binding.State, fmt.Errorf("destroy replaced Session runtime: %w", err)))
+				}
+			}
 			if err := m.observeReplacementDestroyed(ctx, binding, target, intent); err != nil {
 				return binding, err
 			}
@@ -576,9 +1062,6 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			completed, err := m.store.GetSessionRuntimeBinding(ctx, binding.SessionID, binding.EpochID)
 			if err != nil {
 				return binding, err
-			}
-			if observeOnly {
-				return completed, nil
 			}
 			return m.provisionCloned(ctx, completed)
 		default:
@@ -1084,6 +1567,13 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 	var next string
 	switch binding.PendingOperation {
 	case "create":
+		tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+		if err != nil {
+			return binding, err
+		}
+		if tuple.OpKind != "config" {
+			return binding, fmt.Errorf("ambiguous create requires settled config; refusing status-only completion: %w", ErrReconciliationNeeded)
+		}
 		switch state {
 		case RuntimeRunning:
 			if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
@@ -1158,6 +1648,85 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 			return binding, fmt.Errorf("verify Session runtime readiness before reconciliation: %w", err)
 		}
 	}
+	if binding.PendingOperation == "create" {
+		tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+		if err != nil {
+			return binding, err
+		}
+		configEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+		if tuple.TaskUPID != "" {
+			configEvidence = store.Evidence{Kind: "S1", UPID: tuple.TaskUPID, Outcome: "succeeded"}
+		}
+		_, err = m.store.SettleBindingIssuance(ctx, store.SettleInput{
+			BindingID:           binding.ID,
+			OpID:                tuple.OpID,
+			Expect:              tuple,
+			Evidence:            configEvidence,
+			NewState:            next,
+			NewPendingOperation: pendingOpForState(next),
+			Now:                 m.clock(),
+		})
+		if err != nil {
+			return binding, err
+		}
+		binding.State = next
+		binding.PendingOperation = pendingOpForState(next)
+		return binding, nil
+	}
+	if binding.PendingOperation == "start" {
+		tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+		if err != nil {
+			return binding, err
+		}
+		if tuple.OpID != "" && tuple.OpKind == "start" {
+			startEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+			if tuple.TaskUPID != "" {
+				startEvidence = store.Evidence{Kind: "S1", UPID: tuple.TaskUPID, Outcome: "succeeded"}
+			}
+			_, err = m.store.SettleBindingIssuance(ctx, store.SettleInput{
+				BindingID:           binding.ID,
+				OpID:                tuple.OpID,
+				Expect:              tuple,
+				Evidence:            startEvidence,
+				NewState:            next,
+				NewPendingOperation: pendingOpForState(next),
+				Now:                 m.clock(),
+			})
+			if err != nil {
+				return binding, err
+			}
+			binding.State = next
+			binding.PendingOperation = pendingOpForState(next)
+			return binding, nil
+		}
+	}
+	if binding.PendingOperation == "stop" {
+		tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+		if err != nil {
+			return binding, err
+		}
+		if tuple.OpID != "" && tuple.OpKind == "stop" {
+			stopEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+			if tuple.TaskUPID != "" {
+				stopEvidence = store.Evidence{Kind: "S1", UPID: tuple.TaskUPID, Outcome: "succeeded"}
+			}
+			_, err = m.store.SettleBindingIssuance(ctx, store.SettleInput{
+				BindingID:           binding.ID,
+				OpID:                tuple.OpID,
+				Expect:              tuple,
+				Evidence:            stopEvidence,
+				NewState:            next,
+				NewPendingOperation: pendingOpForState(next),
+				Now:                 m.clock(),
+			})
+			if err != nil {
+				return binding, err
+			}
+			binding.State = next
+			binding.PendingOperation = pendingOpForState(next)
+			return binding, nil
+		}
+	}
 	if err := m.transition(ctx, binding.ID, "UNKNOWN", next, "", m.clock()); err != nil {
 		return binding, err
 	}
@@ -1223,4 +1792,23 @@ func (m *Manager) markFailed(ctx context.Context, binding store.SessionRuntimeBi
 func sessionHostname(sessionID, epochID, generation string) string {
 	sum := sha256.Sum256([]byte(sessionID + "\x00" + epochID + "\x00" + generation))
 	return "codex-session-" + hex.EncodeToString(sum[:8])
+}
+
+func pendingOpForState(state string) string {
+	switch state {
+	case "ALLOCATING":
+		return "allocate"
+	case "CREATING":
+		return "create"
+	case "STARTING", "RESUMING":
+		return "start"
+	case "STOPPING":
+		return "stop"
+	case "REPLACING":
+		return "replace"
+	case "DELETING":
+		return "delete"
+	default:
+		return ""
+	}
 }

@@ -77,7 +77,7 @@ func (s *Store) RecordSessionEpochThreadIntent(ctx context.Context, sessionID, e
 	if !validEpochKey(sessionID, epochID) || !pin.valid() || at.IsZero() {
 		return fmt.Errorf("%w: session ID, epoch ID, model pin and time are required", ErrSessionInvalid)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET thread_model_provider = ?, thread_model = ?, thread_effort = ?, thread_start_intent_at = ?
+	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET revision = revision + 1, thread_model_provider = ?, thread_model = ?, thread_effort = ?, thread_start_intent_at = ?
 		WHERE session_id = ? AND id = ? AND state = 'STARTING' AND COALESCE(provider_thread_id, '') = '' AND thread_start_intent_at IS NULL`,
 		pin.ModelProvider, pin.Model, pin.Effort, formatSessionTime(at), sessionID, epochID)
 	return s.expectEpochThreadUpdate(ctx, result, err, sessionID, epochID, "record Session epoch thread intent")
@@ -92,7 +92,7 @@ func (s *Store) ActivateSessionEpochThread(ctx context.Context, sessionID, epoch
 	if !validEpochKey(sessionID, epochID) || threadID == "" || strings.TrimSpace(threadID) != threadID || len(threadID) > 256 || strings.ContainsAny(threadID, "\x00\r\n") {
 		return fmt.Errorf("%w: session ID, epoch ID and provider thread ID are required", ErrSessionInvalid)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET provider_thread_id = ?, state = 'ACTIVE'
+	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET revision = revision + 1, provider_thread_id = ?, state = 'ACTIVE'
 		WHERE session_id = ? AND id = ? AND thread_start_intent_at IS NOT NULL
 		AND ((state IN ('STARTING', 'UNKNOWN') AND COALESCE(provider_thread_id, '') = '') OR (state = 'ACTIVE' AND provider_thread_id = ?))`,
 		threadID, sessionID, epochID, threadID)
@@ -108,7 +108,7 @@ func (s *Store) MarkSessionEpochThreadUnknown(ctx context.Context, sessionID, ep
 	if !validEpochKey(sessionID, epochID) {
 		return fmt.Errorf("%w: session ID and epoch ID are required", ErrSessionInvalid)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET state = 'UNKNOWN'
+	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET revision = revision + 1, state = 'UNKNOWN'
 		WHERE session_id = ? AND id = ? AND state IN ('STARTING', 'UNKNOWN') AND COALESCE(provider_thread_id, '') = '' AND thread_start_intent_at IS NOT NULL`, sessionID, epochID)
 	return s.expectEpochThreadUpdate(ctx, result, err, sessionID, epochID, "mark Session epoch thread UNKNOWN")
 }
@@ -120,7 +120,7 @@ func (s *Store) ClearSessionEpochThreadIntent(ctx context.Context, sessionID, ep
 	if !validEpochKey(sessionID, epochID) {
 		return fmt.Errorf("%w: session ID and epoch ID are required", ErrSessionInvalid)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET state = 'STARTING', thread_model_provider = NULL, thread_model = NULL, thread_effort = NULL, thread_start_intent_at = NULL
+	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET revision = revision + 1, state = 'STARTING', thread_model_provider = NULL, thread_model = NULL, thread_effort = NULL, thread_start_intent_at = NULL
 		WHERE session_id = ? AND id = ? AND state IN ('STARTING', 'UNKNOWN') AND COALESCE(provider_thread_id, '') = '' AND thread_start_intent_at IS NOT NULL`, sessionID, epochID)
 	return s.expectEpochThreadUpdate(ctx, result, err, sessionID, epochID, "clear Session epoch thread intent")
 }

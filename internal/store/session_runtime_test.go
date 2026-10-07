@@ -268,11 +268,7 @@ func TestSessionRuntimeBindingCannotReuseVMIDOrCrossLinkSessionEpoch(t *testing.
 	if err := store.CreateSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-outside", SessionID: "session-1", EpochID: "epoch-1", VMID: 3900, Generation: "gen-4", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now}); err == nil {
 		t.Fatal("CreateSessionRuntimeBinding() accepted a VMID outside the dedicated Session range")
 	}
-	for _, transition := range [][2]string{{"ALLOCATING", "CREATING"}, {"CREATING", "STARTING"}, {"STARTING", "READY"}, {"READY", "STOPPING"}, {"STOPPING", "STOPPED"}, {"STOPPED", "DELETING"}, {"DELETING", "DELETED"}} {
-		if err := store.UpdateSessionRuntimeBindingState(ctx, first.ID, transition[0], transition[1], "", now.Add(time.Second)); err != nil {
-			t.Fatalf("UpdateSessionRuntimeBindingState(%s -> %s) error = %v", transition[0], transition[1], err)
-		}
-	}
+	driveSessionRuntimeToDeleted(t, store, first.ID)
 	if err := store.CreateSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-reused", SessionID: "session-2", EpochID: "epoch-2", VMID: 4000, Generation: "gen-5", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("CreateSessionRuntimeBinding() could not reuse confirmed-deleted VMID: %v", err)
 	}
@@ -323,11 +319,7 @@ func TestCompleteSessionRuntimeReplacementMovesToReservedTargetVMID(t *testing.T
 	if err != nil {
 		t.Fatalf("AllocateSessionRuntimeBinding() error = %v", err)
 	}
-	for _, transition := range [][2]string{{"ALLOCATING", "CREATING"}, {"CREATING", "STARTING"}, {"STARTING", "READY"}, {"READY", "STOPPING"}, {"STOPPING", "STOPPED"}} {
-		if err := store.UpdateSessionRuntimeBindingState(ctx, binding.ID, transition[0], transition[1], "", now.Add(time.Second)); err != nil {
-			t.Fatalf("UpdateSessionRuntimeBindingState(%s -> %s) error = %v", transition[0], transition[1], err)
-		}
-	}
+	driveSessionRuntimeToStopped(t, store, binding.ID)
 	if err := store.SetSessionWorkspaceVolume(ctx, "session-1", "pool:subvol-4000-disk-1"); err != nil {
 		t.Fatalf("SetSessionWorkspaceVolume() error = %v", err)
 	}
@@ -445,10 +437,110 @@ func newStoppedReplacementStore(t *testing.T, path string) *Store {
 
 func driveSessionRuntimeToStopped(t *testing.T, s *Store, bindingID string) {
 	t.Helper()
-	for _, transition := range [][2]string{{"ALLOCATING", "CREATING"}, {"CREATING", "STARTING"}, {"STARTING", "READY"}, {"READY", "STOPPING"}, {"STOPPING", "STOPPED"}} {
-		if err := s.UpdateSessionRuntimeBindingState(context.Background(), bindingID, transition[0], transition[1], "", time.Now().UTC()); err != nil {
-			t.Fatalf("UpdateSessionRuntimeBindingState(%s -> %s) error = %v", transition[0], transition[1], err)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cur, err := s.ReadBindingTuple(ctx, bindingID)
+	if err != nil {
+		t.Fatalf("ReadBindingTuple(%s): %v", bindingID, err)
+	}
+	if cur.State == "ALLOCATING" {
+		opClone, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID: bindingID, Expect: cur, NewState: "CREATING", NewPendingOperation: "create", Kind: "clone", Now: now,
+		})
+		if err != nil {
+			t.Fatalf("open clone: %v", err)
 		}
+		upidClone := fmt.Sprintf("UPID:node:1:1:1:clone:%d:root@pam:", cur.VMID)
+		opClone, err = s.RecordBindingTaskUPID(ctx, bindingID, opClone.OpID, upidClone, now)
+		if err != nil {
+			t.Fatalf("record clone upid: %v", err)
+		}
+		cur, err = s.SettleBindingIssuance(ctx, SettleInput{
+			BindingID: bindingID, OpID: opClone.OpID, Expect: opClone, Evidence: Evidence{Kind: "S1", UPID: upidClone, Outcome: "succeeded"}, NewState: "CREATING", NewPendingOperation: "create", KeepTail: false, Now: now,
+		})
+		if err != nil {
+			t.Fatalf("settle clone: %v", err)
+		}
+	}
+	if cur.State == "CREATING" {
+		opCfg, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID: bindingID, Expect: cur, NewState: "CREATING", NewPendingOperation: "create", Kind: "config", Now: now,
+		})
+		if err != nil {
+			t.Fatalf("open config: %v", err)
+		}
+		cur, err = s.SettleBindingIssuance(ctx, SettleInput{
+			BindingID: bindingID, OpID: opCfg.OpID, Expect: opCfg, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewState: "STARTING", NewPendingOperation: "start", KeepTail: false, Now: now,
+		})
+		if err != nil {
+			t.Fatalf("settle config: %v", err)
+		}
+	}
+	if cur.State == "STARTING" {
+		opStart, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID: bindingID, Expect: cur, NewState: "STARTING", NewPendingOperation: "start", Kind: "start", Now: now,
+		})
+		if err != nil {
+			t.Fatalf("open start: %v", err)
+		}
+		upidStart := fmt.Sprintf("UPID:node:1:1:1:start:%d:root@pam:", cur.VMID)
+		opStart, err = s.RecordBindingTaskUPID(ctx, bindingID, opStart.OpID, upidStart, now)
+		if err != nil {
+			t.Fatalf("record start upid: %v", err)
+		}
+		cur, err = s.SettleBindingIssuance(ctx, SettleInput{
+			BindingID: bindingID, OpID: opStart.OpID, Expect: opStart, Evidence: Evidence{Kind: "S1", UPID: upidStart, Outcome: "succeeded"}, NewState: "READY", NewPendingOperation: "", KeepTail: false, Now: now,
+		})
+		if err != nil {
+			t.Fatalf("settle start: %v", err)
+		}
+	}
+	if cur.State == "READY" {
+		opStop, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+			BindingID: bindingID, Expect: cur, NewState: "STOPPING", NewPendingOperation: "stop", Kind: "stop", Now: now,
+		})
+		if err != nil {
+			t.Fatalf("open stop: %v", err)
+		}
+		upidStop := fmt.Sprintf("UPID:node:1:1:1:stop:%d:root@pam:", cur.VMID)
+		opStop, err = s.RecordBindingTaskUPID(ctx, bindingID, opStop.OpID, upidStop, now)
+		if err != nil {
+			t.Fatalf("record stop upid: %v", err)
+		}
+		_, err = s.SettleBindingIssuance(ctx, SettleInput{
+			BindingID: bindingID, OpID: opStop.OpID, Expect: opStop, Evidence: Evidence{Kind: "S1", UPID: upidStop, Outcome: "succeeded"}, NewState: "STOPPED", NewPendingOperation: "", KeepTail: false, Now: now,
+		})
+		if err != nil {
+			t.Fatalf("settle stop: %v", err)
+		}
+	}
+}
+
+func driveSessionRuntimeToDeleted(t *testing.T, s *Store, bindingID string) {
+	t.Helper()
+	driveSessionRuntimeToStopped(t, s, bindingID)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cur, err := s.ReadBindingTuple(ctx, bindingID)
+	if err != nil {
+		t.Fatalf("ReadBindingTuple: %v", err)
+	}
+	opDel, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+		BindingID: bindingID, Expect: cur, NewState: "DELETING", NewPendingOperation: "delete", Kind: "destroy", Now: now,
+	})
+	if err != nil {
+		t.Fatalf("open destroy: %v", err)
+	}
+	upidDel := fmt.Sprintf("UPID:node:1:1:1:destroy:%d:root@pam:", cur.VMID)
+	opDel, err = s.RecordBindingTaskUPID(ctx, bindingID, opDel.OpID, upidDel, now)
+	if err != nil {
+		t.Fatalf("record destroy upid: %v", err)
+	}
+	_, err = s.SettleBindingIssuance(ctx, SettleInput{
+		BindingID: bindingID, OpID: opDel.OpID, Expect: opDel, Evidence: Evidence{Kind: "S1", UPID: upidDel, Outcome: "succeeded"}, NewState: "DELETED", NewPendingOperation: "", KeepTail: false, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("settle destroy: %v", err)
 	}
 }
 
@@ -589,9 +681,13 @@ func TestSessionRuntimeReplacementNeverReusesArchivedGeneration(t *testing.T) {
 	}
 }
 
-func dumpTable(t *testing.T, db *sql.DB, table string) string {
+func dumpTable(t *testing.T, db *sql.DB, table string, selectColumns ...string) string {
 	t.Helper()
-	rows, err := db.Query("SELECT * FROM " + table + " ORDER BY rowid")
+	query := "SELECT * FROM " + table + " ORDER BY rowid"
+	if len(selectColumns) > 0 {
+		query = "SELECT " + strings.Join(selectColumns, ", ") + " FROM " + table + " ORDER BY rowid"
+	}
+	rows, err := db.Query(query)
 	if err != nil {
 		t.Fatalf("dump %s: %v", table, err)
 	}
@@ -656,9 +752,20 @@ func TestMigrationV14PreservesPriorSessionRuntimeRowsExactly(t *testing.T) {
 			if head >= 9 {
 				tables = append(tables, "session_bootstrap_checkpoints")
 			}
+			tableCols := map[string][]string{}
 			before := map[string]string{}
 			for _, table := range tables {
-				before[table] = dumpTable(t, db, table)
+				rows, err := db.Query("SELECT * FROM " + table + " LIMIT 0")
+				if err != nil {
+					t.Fatalf("query columns %s: %v", table, err)
+				}
+				cols, err := rows.Columns()
+				_ = rows.Close()
+				if err != nil {
+					t.Fatalf("read columns %s: %v", table, err)
+				}
+				tableCols[table] = cols
+				before[table] = dumpTable(t, db, table, cols...)
 			}
 			if err := db.Close(); err != nil {
 				t.Fatalf("close fixture: %v", err)
@@ -670,11 +777,7 @@ func TestMigrationV14PreservesPriorSessionRuntimeRowsExactly(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = s.Close() })
 			for _, table := range tables {
-				after := dumpTable(t, s.db, table)
-				if table == "session_epochs" {
-					// v16 appends nullable thread columns; prior rows must keep them NULL.
-					after = strings.ReplaceAll(after, "thread_model_provider=<nil>;thread_model=<nil>;thread_effort=<nil>;thread_start_intent_at=<nil>;", "")
-				}
+				after := dumpTable(t, s.db, table, tableCols[table]...)
 				if after != before[table] {
 					t.Errorf("%s changed by migration:\nbefore %s\nafter  %s", table, before[table], after)
 				}
@@ -735,16 +838,62 @@ func TestOnlyUnknownAllocationWithoutCloneCanReturnToAllocating(t *testing.T) {
 func walkReplacementToDestroy(t *testing.T, s *Store, bindingID, target string, targetVMID int, targetWorkspace string) {
 	t.Helper()
 	ctx := context.Background()
-	if err := s.ReserveSessionRuntimeReplacementTarget(ctx, bindingID, target, targetVMID, time.Now().UTC()); err != nil {
+	now := time.Now().UTC()
+	if err := s.ReserveSessionRuntimeReplacementTarget(ctx, bindingID, target, targetVMID, now); err != nil {
 		t.Fatalf("ReserveSessionRuntimeReplacementTarget(%d) error = %v", targetVMID, err)
 	}
-	for _, step := range [][2]string{{ReplacementTargetReserved, ReplacementCloneRequested}, {ReplacementCloneRequested, ReplacementMoveRequested}} {
-		if err := s.AdvanceSessionRuntimeReplacement(ctx, bindingID, target, step[0], step[1], ""); err != nil {
-			t.Fatalf("Advance(%s -> %s) error = %v", step[0], step[1], err)
-		}
+	tuple, err := s.ReadReplacementTuple(ctx, bindingID, target)
+	if err != nil {
+		t.Fatalf("ReadReplacementTuple error = %v", err)
 	}
-	if err := s.AdvanceSessionRuntimeReplacement(ctx, bindingID, target, ReplacementMoveRequested, ReplacementDestroyRequested, targetWorkspace); err != nil {
-		t.Fatalf("Advance(move -> destroy) error = %v", err)
+	// clone
+	openClone, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect: tuple, NewPhase: ReplacementCloneRequested, Kind: "clone", TargetVMID: targetVMID, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("open clone: %v", err)
+	}
+	tuple, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect: openClone, OpID: openClone.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewPhase: ReplacementCloneRequested, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("settle clone: %v", err)
+	}
+	// config
+	openConfig, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect: tuple, NewPhase: ReplacementCloneRequested, Kind: "config", TargetVMID: targetVMID, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("open config: %v", err)
+	}
+	tuple, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect: openConfig, OpID: openConfig.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewPhase: ReplacementMoveRequested, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("settle config: %v", err)
+	}
+	// move
+	openMove, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect: tuple, NewPhase: ReplacementMoveRequested, Kind: "move", TargetVMID: targetVMID, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("open move: %v", err)
+	}
+	tuple, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect: openMove, OpID: openMove.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewPhase: ReplacementDestroyRequested, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("settle move: %v", err)
+	}
+	// update target workspace volume
+	res, err := s.db.ExecContext(ctx, `UPDATE session_runtime_replacements SET revision = revision + 1, target_workspace_volume_id = ?
+		WHERE runtime_binding_id = ? AND target_generation = ? AND state = 'INTENT' AND phase = ?`,
+		targetWorkspace, bindingID, target, ReplacementDestroyRequested)
+	if err != nil {
+		t.Fatalf("set target workspace: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("set target workspace rows affected = %d, err = %v", n, err)
 	}
 }
 
@@ -816,14 +965,60 @@ func TestReplacementPhasesOnlyAdvanceAndCompletionSwitchesVMIDAtomically(t *test
 	if _, err := s.db.Exec(`UPDATE session_runtime_replacements SET target_vmid = 4008`); err == nil {
 		t.Fatal("trigger allowed changing a reserved target VMID")
 	}
-	if err := s.AdvanceSessionRuntimeReplacement(ctx, "binding-1", "gen-2", ReplacementCloneRequested, ReplacementMoveRequested, ""); err != nil {
+	// In schema 17, advancing a request phase directly without a settled request is rejected by trigger srr_phase_needs_settlement.
+	if err := s.AdvanceSessionRuntimeReplacement(ctx, "binding-1", "gen-2", ReplacementCloneRequested, ReplacementMoveRequested, ""); err == nil {
+		t.Fatal("direct phase advance without settled request succeeded, want schema17 trigger rejection")
+	}
+	stepNow := time.Now().UTC()
+	repTuple, err := s.ReadReplacementTuple(ctx, "binding-1", "gen-2")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AdvanceSessionRuntimeReplacement(ctx, "binding-1", "gen-2", ReplacementMoveRequested, ReplacementDestroyRequested, "local:not-a-pool-volume"); !errors.Is(err, ErrSessionRuntimeBindingInvalid) {
-		t.Fatalf("destroy phase with non-pool workspace error = %v, want invalid", err)
+	// clone
+	openClone, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect: repTuple, NewPhase: ReplacementCloneRequested, Kind: "clone", TargetVMID: 4007, Now: stepNow,
+	})
+	if err != nil {
+		t.Fatalf("open clone: %v", err)
 	}
-	if err := s.AdvanceSessionRuntimeReplacement(ctx, "binding-1", "gen-2", ReplacementMoveRequested, ReplacementDestroyRequested, "pool:subvol-4007-disk-0"); err != nil {
-		t.Fatal(err)
+	repTuple, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect: openClone, OpID: openClone.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewPhase: ReplacementCloneRequested, Now: stepNow,
+	})
+	if err != nil {
+		t.Fatalf("settle clone: %v", err)
+	}
+	// config -> move_requested
+	openConfig, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect: repTuple, NewPhase: ReplacementCloneRequested, Kind: "config", TargetVMID: 4007, Now: stepNow,
+	})
+	if err != nil {
+		t.Fatalf("open config: %v", err)
+	}
+	repTuple, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect: openConfig, OpID: openConfig.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewPhase: ReplacementMoveRequested, Now: stepNow,
+	})
+	if err != nil {
+		t.Fatalf("settle config: %v", err)
+	}
+	// move -> destroy_requested
+	openMove, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{
+		Expect: repTuple, NewPhase: ReplacementMoveRequested, Kind: "move", TargetVMID: 4007, Now: stepNow,
+	})
+	if err != nil {
+		t.Fatalf("open move: %v", err)
+	}
+	repTuple, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{
+		Expect: openMove, OpID: openMove.OpID, Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewPhase: ReplacementDestroyRequested, Now: stepNow,
+	})
+	if err != nil {
+		t.Fatalf("settle move: %v", err)
+	}
+	// Non-pool workspace volume is rejected by CHECK constraint
+	if _, err := s.db.Exec(`UPDATE session_runtime_replacements SET revision = revision + 1, target_workspace_volume_id = 'local:not-a-pool-volume' WHERE runtime_binding_id = 'binding-1'`); err == nil {
+		t.Fatal("CHECK constraint allowed non-pool target workspace")
+	}
+	if _, err := s.db.Exec(`UPDATE session_runtime_replacements SET revision = revision + 1, target_workspace_volume_id = 'pool:subvol-4007-disk-0' WHERE runtime_binding_id = 'binding-1' AND target_generation = 'gen-2'`); err != nil {
+		t.Fatalf("set pool target workspace: %v", err)
 	}
 	if err := s.CompleteSessionRuntimeReplacement(ctx, "binding-1", "gen-1", "gen-2", time.Now().UTC()); err != nil {
 		t.Fatalf("Complete() error = %v", err)

@@ -118,15 +118,7 @@ func TestSessionBootstrapMigration13PreservesHistoricalArtifactWithoutHelperEvid
 		}
 	}
 	now := time.Now().UTC()
-	if err := legacy.CreateSession(ctx, Session{ID: "session-1", Title: "Bootstrap", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatalf("CreateSession(): %v", err)
-	}
-	if err := legacy.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-1", SessionID: "session-1", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "ACTIVE", StartedAt: now}); err != nil {
-		t.Fatalf("CreateSessionEpoch(): %v", err)
-	}
-	if err := legacy.CreateSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-1", SessionID: "session-1", EpochID: "epoch-1", VMID: 4010, Generation: "bootstrap-generation-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatalf("CreateSessionRuntimeBinding(): %v", err)
-	}
+	insertLegacyBootstrapFixture(t, legacy, "session-1", "epoch-1", "binding-1", "bootstrap-generation-1", 4010, now)
 	for _, row := range []struct {
 		generation string
 		stage      SessionBootstrapStage
@@ -263,15 +255,7 @@ func TestSessionBootstrapV12AddsImageBackupStageAndPreservesCompletedEvidence(t 
 		}
 	}
 	now := time.Now().UTC()
-	if err := legacy.CreateSession(ctx, Session{ID: "session-1", Title: "Bootstrap", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatalf("CreateSession(): %v", err)
-	}
-	if err := legacy.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-1", SessionID: "session-1", Sequence: 1, Backend: "codex-a", IdentityID: "account-a", State: "ACTIVE", StartedAt: now}); err != nil {
-		t.Fatalf("CreateSessionEpoch(): %v", err)
-	}
-	if err := legacy.CreateSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-1", SessionID: "session-1", EpochID: "epoch-1", VMID: 4010, Generation: "bootstrap-generation-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatalf("CreateSessionRuntimeBinding(): %v", err)
-	}
+	insertLegacyBootstrapFixture(t, legacy, "session-1", "epoch-1", "binding-1", "bootstrap-generation-1", 4010, now)
 	if _, err := legacy.db.ExecContext(ctx, "INSERT INTO session_bootstrap_checkpoints (runtime_binding_id, generation, stage, status, evidence_sha256) VALUES (?, ?, ?, 'COMPLETE', ?)", "binding-1", "bootstrap-generation-1", SessionBootstrapHostPin, bootstrapTestDigest); err != nil {
 		t.Fatalf("insert prior completed evidence: %v", err)
 	}
@@ -617,15 +601,7 @@ func TestSessionBootstrapMigrationPreservesExistingRuntimeBinding(t *testing.T) 
 		t.Fatalf("open pre-bootstrap Store: %v", err)
 	}
 	now := time.Now().UTC()
-	if err := db.CreateSession(ctx, Session{ID: "session-1", Title: "Bootstrap", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatalf("CreateSession(): %v", err)
-	}
-	if err := db.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-1", SessionID: "session-1", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "ACTIVE", StartedAt: now}); err != nil {
-		t.Fatalf("CreateSessionEpoch(): %v", err)
-	}
-	if err := db.CreateSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-1", SessionID: "session-1", EpochID: "epoch-1", VMID: 4010, Generation: "existing-generation", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatalf("CreateSessionRuntimeBinding(): %v", err)
-	}
+	insertLegacyBootstrapFixture(t, db, "session-1", "epoch-1", "binding-1", "existing-generation", 4010, now)
 	if err := db.Close(); err != nil {
 		t.Fatalf("close pre-bootstrap Store: %v", err)
 	}
@@ -649,15 +625,7 @@ func TestSessionBootstrapV10MigrationScrubsNoncompleteEvidenceAndPreservesComple
 		t.Fatalf("open migration 9 Store: %v", err)
 	}
 	now := time.Now().UTC()
-	if err := legacy.CreateSession(ctx, Session{ID: "session-1", Title: "Bootstrap", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatalf("CreateSession(): %v", err)
-	}
-	if err := legacy.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-1", SessionID: "session-1", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "ACTIVE", StartedAt: now}); err != nil {
-		t.Fatalf("CreateSessionEpoch(): %v", err)
-	}
-	if err := legacy.CreateSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-1", SessionID: "session-1", EpochID: "epoch-1", VMID: 4010, Generation: "bootstrap-generation-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatalf("CreateSessionRuntimeBinding(): %v", err)
-	}
+	insertLegacyBootstrapFixture(t, legacy, "session-1", "epoch-1", "binding-1", "bootstrap-generation-1", 4010, now)
 	for _, row := range []struct {
 		stage    SessionBootstrapStage
 		status   SessionBootstrapStatus
@@ -743,4 +711,25 @@ func openPreBootstrapStore(t *testing.T, path string) (*Store, error) {
 		}
 	}
 	return &Store{db: db, reservedVMIDs: map[int]struct{}{3900: {}}}, nil
+}
+
+func insertLegacyBootstrapFixture(t *testing.T, s *Store, sessionID, epochID, bindingID, gen string, vmid int, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	formattedNow := formatSessionTime(now)
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO sessions (id, title, state, preferred_backend, automatic_failover, created_at, updated_at)
+		VALUES (?, 'Bootstrap', 'READY', 'codex-a', 0, ?, ?)`, sessionID, formattedNow, formattedNow); err != nil {
+		t.Fatalf("insert legacy session: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO session_epochs (id, session_id, sequence, backend, identity_id, state, started_at)
+		VALUES (?, ?, 1, 'codex-a', 'identity-a', 'ACTIVE', ?)`, epochID, sessionID, formattedNow); err != nil {
+		t.Fatalf("insert legacy epoch: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO session_runtime_bindings (id, session_id, epoch_id, vmid, generation, state, pending_operation, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, 'ALLOCATING', 'allocate', ?, ?)`, bindingID, sessionID, epochID, vmid, gen, formattedNow, formattedNow); err != nil {
+		t.Fatalf("insert legacy binding: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET runtime_binding_id = ? WHERE id = ? AND session_id = ?`, bindingID, epochID, sessionID); err != nil {
+		t.Fatalf("link legacy epoch: %v", err)
+	}
 }

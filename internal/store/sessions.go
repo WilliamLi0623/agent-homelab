@@ -99,7 +99,7 @@ func (s *Store) SetSessionWorkspaceVolume(ctx context.Context, sessionID, volume
 	if strings.TrimSpace(sessionID) != sessionID || sessionID == "" || strings.TrimSpace(volumeID) != volumeID || !strings.HasPrefix(volumeID, "pool:") {
 		return fmt.Errorf("%w: session ID and Proxmox pool volume ID are required", ErrSessionInvalid)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE sessions SET workspace_volume_id = ?
+	result, err := s.db.ExecContext(ctx, `UPDATE sessions SET revision = revision + 1, workspace_volume_id = ?
 		WHERE id = ? AND (workspace_volume_id IS NULL OR workspace_volume_id = ?)`, volumeID, sessionID, volumeID)
 	if err != nil {
 		return fmt.Errorf("persist Session workspace volume: %w", err)
@@ -127,7 +127,7 @@ func (s *Store) BindSessionEpochProviderThread(ctx context.Context, sessionID, e
 	if strings.TrimSpace(sessionID) != sessionID || sessionID == "" || strings.TrimSpace(epochID) != epochID || epochID == "" || strings.TrimSpace(threadID) != threadID || threadID == "" || len(threadID) > 256 || strings.ContainsAny(threadID, "\x00\r\n") {
 		return fmt.Errorf("%w: session ID, epoch ID and provider thread ID are required", ErrSessionInvalid)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET provider_thread_id = ?
+	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET revision = revision + 1, provider_thread_id = ?
 		WHERE session_id = ? AND id = ? AND (provider_thread_id IS NULL OR provider_thread_id = '' OR provider_thread_id = ?)`, threadID, sessionID, epochID, threadID)
 	if err != nil {
 		return fmt.Errorf("persist Session epoch provider thread: %w", err)
