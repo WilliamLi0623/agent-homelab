@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 )
 
 type SessionEpochThreadIntentInput struct {
@@ -49,10 +51,11 @@ type ObservedSessionThread struct {
 }
 
 type SessionEpochThreadObservationInput struct {
-	Expect      LifecycleTuple
-	Threads     []ObservedSessionThread
-	ExpectedCWD string
-	Now         time.Time
+	Expect           LifecycleTuple
+	Threads          []ObservedSessionThread
+	ExpectedCWD      string
+	SenderRevocation sessionadmission.SenderRevocationProof
+	Now              time.Time
 }
 
 type SessionEpochThreadObservationResult struct {
@@ -152,7 +155,56 @@ func (s *Store) ReconcileSessionEpochThreadObservation(ctx context.Context, in S
 	// Count every returned thread; do not filter beforehand.
 	switch len(in.Threads) {
 	case 0:
-		// 0 threads, no stop fence -> no state write; event epoch.thread_start_unfenced (deduplicated)
+		// If a valid revocation proof is provided, attempt E5 fenced clearance.
+		if in.SenderRevocation.Valid() {
+			if !canReconcileFencedZeroThread(current, in.SenderRevocation) {
+				return result, ErrLifecycleConflict
+			}
+			res, err := conn.ExecContext(ctx, `UPDATE session_epochs SET
+				state = 'STARTING',
+				thread_model_provider = NULL,
+				thread_model = NULL,
+				thread_effort = NULL,
+				thread_start_intent_at = NULL,
+				thread_start_generation = NULL,
+				thread_start_binding_revision = NULL,
+				revision = revision + 1
+				WHERE session_id = ? AND id = ? AND revision = ? AND state = 'UNKNOWN'
+				  AND thread_start_intent_at IS NOT NULL AND provider_thread_id IS NULL
+				  AND thread_start_stray_thread_id IS NULL AND login_fence_generation IS NULL`,
+				current.Session.ID, current.Epoch.ID, current.Epoch.Revision)
+			if err != nil {
+				return result, fmt.Errorf("write epoch thread-start fenced clearance: %w", err)
+			}
+			if err := requireOneLifecycleRow(res); err != nil {
+				return result, err
+			}
+			if err := insertEpochStateChangedTx(ctx, conn, current, "STARTING", in.Now); err != nil {
+				return result, err
+			}
+			updated, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+			if err != nil {
+				return result, err
+			}
+			projection, err := projectSessionTx(ctx, conn, updated, in.Now)
+			if err != nil {
+				return result, err
+			}
+			projectedTuple, err := readLifecycleTupleConn(ctx, conn, in.Expect.Session.ID)
+			if err != nil {
+				return result, err
+			}
+			if err := finish(true); err != nil {
+				return result, fmt.Errorf("commit epoch thread-start fenced clearance: %w", err)
+			}
+			return SessionEpochThreadObservationResult{
+				Tuple:      projectedTuple,
+				Changed:    true,
+				Projection: projection,
+			}, nil
+		}
+
+		// 0 threads without stop fence/revocation proof -> no state write; event epoch.thread_start_unfenced (deduplicated)
 		eventID := SessionEventID("epoch.thread_start_unfenced", current.Session.ID, current.Epoch.ID,
 			append(decisionTupleFingerprint(current), "zero_threads")...)
 		payload, err := json.Marshal(struct {
@@ -512,6 +564,28 @@ func canActivateThread(tuple LifecycleTuple) bool {
 		!tupleQuarantined(tuple) && tuple.Binding.Generation == tuple.Epoch.ThreadStartGeneration &&
 		!tuple.Epoch.ThreadStartGenerationNull && tuple.Epoch.ThreadStartGeneration != "" &&
 		!tuple.Epoch.ThreadStartBindingRevNull
+}
+
+func canReconcileFencedZeroThread(tuple LifecycleTuple, proof sessionadmission.SenderRevocationProof) bool {
+	return tuple.Epoch.State == "UNKNOWN" &&
+		!tuple.Epoch.HigherSequenceExists &&
+		!tuple.Epoch.ThreadStartIntentAtNull && tuple.Epoch.ThreadStartIntentAt != "" &&
+		tuple.Epoch.ProviderThreadIDNull &&
+		tuple.Epoch.ThreadStartStrayIDNull &&
+		loginFenceAbsent(tuple.Epoch) &&
+		tuple.HasBinding &&
+		tuple.Binding.State == "READY" &&
+		tuple.Binding.PendingOperation == "" &&
+		tuple.Binding.PendingOpIDNull &&
+		tuple.Binding.PendingTaskUPIDNull &&
+		!tupleQuarantined(tuple) &&
+		!tuple.HasReplacement &&
+		tuple.Binding.Generation == tuple.Epoch.ThreadStartGeneration &&
+		!tuple.Epoch.ThreadStartGenerationNull && tuple.Epoch.ThreadStartGeneration != "" &&
+		!tuple.Binding.StoppedRevisionNull &&
+		!tuple.Epoch.ThreadStartBindingRevNull &&
+		tuple.Binding.StoppedRevision > tuple.Epoch.ThreadStartBindingRevision &&
+		proof.Matches(tuple.Session.ID, tuple.Epoch.ID, tuple.Binding.ID, tuple.Binding.StoppedRevision)
 }
 
 func tupleQuarantined(tuple LifecycleTuple) bool {
