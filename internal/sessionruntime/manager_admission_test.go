@@ -76,6 +76,63 @@ func (s admissionLoginServer) DefaultModel(context.Context) (codexsession.AppSer
 }
 func (s admissionLoginServer) Close(context.Context) error { return s.closeErr }
 
+type uncertainReapedLogin struct{ admissionLoginServer }
+
+func (s uncertainReapedLogin) WaitDeviceCodeLogin(ctx context.Context, _ string) (bool, error) {
+	select {
+	case <-s.done:
+		return false, errors.New("login outcome lost")
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+func (s uncertainReapedLogin) CancelDeviceCodeLogin(context.Context, string) (bool, error) {
+	return false, errors.New("cancel response lost")
+}
+
+func TestReapedUncertainLoginClearsOnlyAfterFreshSettledStop(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManagerAtWithEpochState(t, filepath.Join(t.TempDir(), "fenced-stop.sqlite"), runtime, "STARTING")
+	createReadyRuntime(t, manager)
+	guest := uncertainReapedLogin{admissionLoginServer{done: make(chan struct{})}}
+	account, err := sessionaccount.NewService(db, admissionResolver{}, func(context.Context, codexsession.SSHAppServerConfig) (sessionaccount.AppServer, error) {
+		return guest, nil
+	}, time.Minute, manager.admission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge, err := account.StartLogin(ctx, "session-a", "epoch-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(guest.done)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		status, err := account.LoginStatus("session-a", "epoch-a", challenge.LoginID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status != sessionaccount.LoginPending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("login cleanup did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := db.GuardSessionAccountAccess(ctx, "session-a", "epoch-a"); !errors.Is(err, store.ErrSessionLoginFenced) {
+		t.Fatalf("uncertain login lost fence before Stop: %v", err)
+	}
+	if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
+		t.Fatal(err)
+	}
+	tuple, err := db.ReadLifecycleTuple(ctx, "session-a")
+	if err != nil || !tuple.Epoch.LoginFenceGenerationNull || tuple.Binding.State != "STOPPED" {
+		t.Fatalf("reaped sender plus settled Stop retained fence: %+v %v", tuple, err)
+	}
+}
+
 func TestSharedAdmissionBlocksAllServicesThroughDetachedLoginCleanup(t *testing.T) {
 	for _, closeFails := range []bool{false, true} {
 		t.Run(map[bool]string{false: "clean", true: "failed_close"}[closeFails], func(t *testing.T) {

@@ -14,6 +14,8 @@ import (
 type Store struct {
 	db                      *sql.DB
 	capacityMu              sync.Mutex
+	loginOwnersMu           sync.Mutex
+	loginOwners             map[loginFenceKey]*OwnedSessionLogin
 	reservedVMIDs           map[int]struct{}
 	capacityStateUpdateHook func(context.Context, string, string, string) error
 }

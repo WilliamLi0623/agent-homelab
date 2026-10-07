@@ -3,9 +3,145 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func openLoginFenceStop(t *testing.T, s *Store, bindingID string) BindingTuple {
+	t.Helper()
+	ctx := context.Background()
+	binding, err := s.ReadBindingTuple(ctx, bindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{BindingID: binding.ID, Expect: binding, Kind: "stop", NewState: "STOPPING", NewPendingOperation: "stop", Now: time.Now().UTC()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return op
+}
+
+func settleLoginFenceStop(t *testing.T, s *Store, op BindingTuple) BindingTuple {
+	t.Helper()
+	ctx := context.Background()
+	upid := fmt.Sprintf("UPID:node:1:1:1:stop:%d:root@pam:", op.VMID)
+	op, err := s.RecordBindingTaskUPID(ctx, op.ID, op.OpID, upid, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail, err := s.SettleBindingIssuance(ctx, SettleInput{BindingID: op.ID, OpID: op.OpID, Expect: op, Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"}, NewState: "UNKNOWN", NewPendingOperation: "stop", KeepTail: true, Now: time.Now().UTC()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tail
+}
+
+func TestFencedStopRequiresSenderReapedBeforeFirstWrite(t *testing.T) {
+	for _, mode := range []string{"before", "direct", "after", "never", "copied"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			s, tuple := lifecycleEpochFixture(t, "login-stop-"+mode)
+			owned, err := s.BeginOwnedSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "before" || mode == "direct" {
+				owned.ConfirmSenderReaped()
+			}
+			if mode == "copied" {
+				copied := *owned
+				copied.ConfirmSenderReaped()
+			}
+			op := openLoginFenceStop(t, s, tuple.Binding.ID)
+			if mode == "after" {
+				owned.ConfirmSenderReaped()
+			}
+			if mode == "direct" {
+				upid := fmt.Sprintf("UPID:node:1:1:1:stop:%d:root@pam:", op.VMID)
+				op, err = s.RecordBindingTaskUPID(ctx, op.ID, op.OpID, upid, time.Now().UTC())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.SettleBindingIssuance(ctx, SettleInput{BindingID: op.ID, OpID: op.OpID, Expect: op, Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"}, NewState: "STOPPED", NewPendingOperation: "", Now: time.Now().UTC()}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				tail := settleLoginFenceStop(t, s, op)
+				if _, err := s.FinishBindingTail(ctx, tail, "STOPPED", time.Now().UTC()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after, err := s.ReadLifecycleTuple(ctx, tuple.Session.ID)
+			if err != nil || after.Epoch.LoginFenceGenerationNull != (mode == "before" || mode == "direct") {
+				t.Fatalf("mode %s cleared=%v err=%v", mode, after.Epoch.LoginFenceGenerationNull, err)
+			}
+		})
+	}
+}
+
+func TestFencedStopClearanceAndStopTailRollBackTogether(t *testing.T) {
+	ctx := context.Background()
+	s, tuple := lifecycleEpochFixture(t, "login-clearance-rollback")
+	owned, err := s.BeginOwnedSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned.ConfirmSenderReaped()
+	tail := settleLoginFenceStop(t, s, openLoginFenceStop(t, s, tuple.Binding.ID))
+	if _, err := s.db.Exec(`CREATE TRIGGER test_block_fenced_clearance BEFORE INSERT ON session_login_fence_clearances WHEN NEW.reason='fenced_stop' BEGIN SELECT RAISE(ABORT,'test clearance failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FinishBindingTail(ctx, tail, "STOPPED", time.Now().UTC()); err == nil {
+		t.Fatal("clearance rejection did not roll back Stop tail")
+	}
+	unchanged, err := s.ReadBindingTuple(ctx, tail.ID)
+	if err != nil || unchanged != tail {
+		t.Fatalf("failed clearance consumed tail: %+v %v", unchanged, err)
+	}
+	if _, err := s.db.Exec(`DROP TRIGGER test_block_fenced_clearance`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FinishBindingTail(ctx, tail, "STOPPED", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM session_login_fence_clearances WHERE epoch_id=? AND reason='fenced_stop'`, tuple.Epoch.ID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("clearances=%d %v", count, err)
+	}
+}
+
+func TestFencedStopOwnershipIsNotRecoveredAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	s, tuple := lifecycleEpochFixture(t, "login-stop-restart")
+	owned, err := s.BeginOwnedSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned.ConfirmSenderReaped()
+	var path string
+	if err := s.db.QueryRow(`SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	op := openLoginFenceStop(t, restarted, tuple.Binding.ID)
+	tail := settleLoginFenceStop(t, restarted, op)
+	if _, err := restarted.FinishBindingTail(ctx, tail, "STOPPED", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := restarted.ReadLifecycleTuple(ctx, tuple.Session.ID)
+	if err != nil || after.Epoch.LoginFenceGenerationNull {
+		t.Fatalf("restart reconstructed sender death: %+v %v", after, err)
+	}
+}
 
 func TestReplacementRejectsPinnedEpochAtomically(t *testing.T) {
 	ctx := context.Background()
@@ -62,6 +198,86 @@ func TestSessionLoginFenceSurvivesRestartWithoutCapability(t *testing.T) {
 type loginFenceAPI interface {
 	BeginSessionLogin(context.Context, string, string) (func(context.Context) error, error)
 	GuardSessionAccountAccess(context.Context, string, string) error
+}
+
+func TestSessionLoginOldClearanceCannotConsumeNewFence(t *testing.T) {
+	ctx := context.Background()
+	s, tuple := lifecycleEpochFixture(t, "login-clearance-replay")
+	oldClear, err := s.BeginSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := oldClear(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newClear, err := s.BeginSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.ReadLifecycleTuple(ctx, tuple.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := oldClear(ctx); !errors.Is(err, ErrLifecycleConflict) {
+		t.Fatalf("old clearance consumed successor fence: %v", err)
+	}
+	after, err := s.ReadLifecycleTuple(ctx, tuple.Session.ID)
+	if err != nil || after != before {
+		t.Fatalf("old clearance changed successor: %+v %v", after, err)
+	}
+	if err := newClear(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionLoginCopiedOwnerCannotClearFence(t *testing.T) {
+	ctx := context.Background()
+	s, tuple := lifecycleEpochFixture(t, "login-owner-copy")
+	owned, err := s.BeginOwnedSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := *owned
+	if err := copied.ClearCleanEnd(ctx); !errors.Is(err, ErrLifecycleConflict) {
+		t.Fatalf("copied owner cleared fence: %v", err)
+	}
+	if err := owned.ClearCleanEnd(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.loginOwnersMu.Lock()
+	defer s.loginOwnersMu.Unlock()
+	if len(s.loginOwners) != 0 {
+		t.Fatal("committed clearance retained private owner")
+	}
+}
+
+func TestSessionLoginClearanceRollbackRetainsOwner(t *testing.T) {
+	ctx := context.Background()
+	s, tuple := lifecycleEpochFixture(t, "login-owner-rollback")
+	owned, err := s.BeginOwnedSessionLogin(ctx, tuple.Session.ID, tuple.Epoch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`CREATE TRIGGER test_block_clean_clearance BEFORE INSERT ON session_login_fence_clearances WHEN NEW.reason='clean_end' BEGIN SELECT RAISE(ABORT,'fixture rollback'); END`); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.ReadLifecycleTuple(ctx, tuple.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owned.ClearCleanEnd(ctx); err == nil {
+		t.Fatal("fixture did not reject clearance")
+	}
+	after, err := s.ReadLifecycleTuple(ctx, tuple.Session.ID)
+	if err != nil || before != after {
+		t.Fatalf("rollback changed fence: %+v %v", after, err)
+	}
+	if _, err := s.db.Exec(`DROP TRIGGER test_block_clean_clearance`); err != nil {
+		t.Fatal(err)
+	}
+	if err := owned.ClearCleanEnd(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSessionLoginFenceRequiresExactOwnedClearance(t *testing.T) {

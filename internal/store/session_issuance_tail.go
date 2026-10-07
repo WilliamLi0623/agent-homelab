@@ -96,9 +96,17 @@ func (s *Store) FinishBindingTail(ctx context.Context, expect BindingTuple, newS
 	if n != 1 {
 		return BindingTuple{}, ErrIssuanceConflict
 	}
+	var clearedLogin *OwnedSessionLogin
+	if newState == "STOPPED" {
+		clearedLogin, err = s.clearOwnedLoginAfterStop(ctx, conn, current, current.TailOpID, now)
+		if err != nil {
+			return BindingTuple{}, err
+		}
+	}
 	if err := finish(true); err != nil {
 		return BindingTuple{}, err
 	}
+	s.forgetOwnedSessionLogin(clearedLogin)
 	current.State, current.PendingOperation, current.TailOpID = newState, "", ""
 	current.Revision++
 	return current, nil

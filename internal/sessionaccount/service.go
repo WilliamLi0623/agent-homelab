@@ -195,7 +195,20 @@ func (s *Service) StartLogin(ctx context.Context, sessionID, epochID string) (Ch
 		}
 		s.mu.Unlock()
 	}
-	clearFence, err := s.bindings.BeginSessionLogin(ctx, sessionID, epochID)
+	var clearFence func(context.Context) error
+	confirmSenderReaped := func() {}
+	if owning, ok := s.bindings.(interface {
+		BeginOwnedSessionLogin(context.Context, string, string) (*store.OwnedSessionLogin, error)
+	}); ok {
+		var owned *store.OwnedSessionLogin
+		owned, err = owning.BeginOwnedSessionLogin(ctx, sessionID, epochID)
+		if err == nil {
+			clearFence = owned.ClearCleanEnd
+			confirmSenderReaped = owned.ConfirmSenderReaped
+		}
+	} else {
+		clearFence, err = s.bindings.BeginSessionLogin(ctx, sessionID, epochID)
+	}
 	if err != nil {
 		release()
 		return Challenge{}, err
@@ -228,6 +241,8 @@ func (s *Service) StartLogin(ctx context.Context, sessionID, epochID string) (Ch
 		closeErr := closeServer(server, stopProcess)
 		if closeErr != nil {
 			releaseSlot = false
+		} else {
+			confirmSenderReaped()
 		}
 		release()
 		// A lost start response may have sent a login. Keep its durable fence,
@@ -238,11 +253,11 @@ func (s *Service) StartLogin(ctx context.Context, sessionID, epochID string) (Ch
 	reservation.id = challenge.LoginID
 	s.mu.Unlock()
 	releaseSlot = false // ownership transfers to the detached await goroutine
-	go s.await(reservation, server, challenge.LoginID, waitCtx, stopWait, stopProcess, lease, clearFence)
+	go s.await(reservation, server, challenge.LoginID, waitCtx, stopWait, stopProcess, lease, clearFence, confirmSenderReaped)
 	return Challenge{LoginID: challenge.LoginID, VerificationURL: challenge.VerificationURL, UserCode: challenge.UserCode, ExpiresAt: expiresAt}, nil
 }
 
-func (s *Service) await(current *login, server AppServer, loginID string, waitCtx context.Context, stopWait, stopProcess context.CancelFunc, lease *sessionadmission.Lease, clearFence func(context.Context) error) {
+func (s *Service) await(current *login, server AppServer, loginID string, waitCtx context.Context, stopWait, stopProcess context.CancelFunc, lease *sessionadmission.Lease, clearFence func(context.Context) error, confirmSenderReaped func()) {
 	success, err := server.WaitDeviceCodeLogin(waitCtx, loginID)
 	definite := err == nil && success
 	status := LoginFailed
@@ -265,6 +280,7 @@ func (s *Service) await(current *login, server AppServer, loginID string, waitCt
 	stopWait()
 	closeErr := closeServer(server, stopProcess)
 	if closeErr == nil {
+		confirmSenderReaped()
 		if definite {
 			clearCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 			if err := clearFence(clearCtx); err != nil {
