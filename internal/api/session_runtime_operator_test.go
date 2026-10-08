@@ -38,6 +38,9 @@ type operatorFakeRuntime struct {
 	blockObserve   bool
 	blockAvailable bool
 	calls          []string
+	// taskSeq issues ledger-unique task instances: the settlement ledger
+	// refuses any UPID that already settled.
+	taskSeq uint
 }
 
 func (r *operatorFakeRuntime) record(ctx context.Context, call string) error {
@@ -245,7 +248,25 @@ func (r *operatorFakeRuntime) SubmitMutation(ctx context.Context, request sessio
 	if err != nil {
 		return sessionruntime.MutationSubmission{Kind: sessionruntime.MutationAmbiguous}, err
 	}
-	return sessionruntime.MutationSubmission{Kind: sessionruntime.MutationSynchronousSucceeded}, nil
+	if request.Kind == "config" || request.Kind == "attach" {
+		return sessionruntime.MutationSubmission{Kind: sessionruntime.MutationSynchronousSucceeded}, nil
+	}
+	// Asynchronous steps complete through their recorded task, matching the
+	// prepared expectation: clone tasks address the source template.
+	taskType := map[string]string{"clone": "vzclone", "start": "vzstart", "stop": "vzstop", "destroy": "vzdestroy", "move": "move_volume"}[request.Kind]
+	taskID := fmt.Sprint(request.VMID)
+	switch request.Kind {
+	case "clone":
+		taskID = fmt.Sprint(request.Clone.TemplateVMID)
+	case "move":
+		taskID = fmt.Sprintf("%d-mp0>%d-mp0", request.SourceVMID, request.TargetVMID)
+	}
+	r.mu.Lock()
+	r.taskSeq++
+	seq := r.taskSeq
+	r.mu.Unlock()
+	return sessionruntime.MutationSubmission{Kind: sessionruntime.MutationTaskAccepted,
+		UPID: fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%s:root@pam!unit:", seq, taskType, taskID), Node: "pve-node"}, nil
 }
 
 func (r *operatorFakeRuntime) ObserveMutationTask(ctx context.Context, upid string) (sessionruntime.MutationTaskObservation, error) {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,6 +82,25 @@ type fakeRuntime struct {
 	onMutationSubmit  func(MutationRequest) (MutationSubmission, error)
 	onMutationObserve func(string) (MutationTaskObservation, error)
 }
+
+// taskAcceptanceSubmission builds the recorded task submission matching the
+// prepared expectation: clone tasks address the source template, other
+// workers the operation VMID. Asynchronous steps complete through their
+// recorded task, never through a synchronous claim. Each submission is a
+// distinct ledger task instance.
+func taskAcceptanceSubmission(request MutationRequest) MutationSubmission {
+	taskType, taskID := issuanceTaskType(request.Kind), fmt.Sprint(request.VMID)
+	if request.Kind == "clone" {
+		taskID = fmt.Sprint(request.Clone.TemplateVMID)
+	}
+	return MutationSubmission{Kind: MutationTaskAccepted,
+		UPID: fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%s:root@pam!unit:", fakeTaskSeq.Add(1), taskType, taskID),
+		Node: "pve-node"}
+}
+
+// fakeTaskSeq issues ledger-unique task instances across fake submissions:
+// the settlement ledger refuses any UPID that already settled.
+var fakeTaskSeq atomic.Uint64
 
 func (r *fakeRuntime) PrepareMutation(_ context.Context, request MutationRequest) (PreparedMutation, error) {
 	expected := store.TaskExpectation{Version: 1, SessionID: request.SessionID, EpochID: request.EpochID, Generation: request.Generation, Node: "pve-node", Principal: "root@pam!unit", SourceVMID: request.VMID, TargetVMID: request.VMID, TaskType: issuanceTaskType(request.Kind), TaskID: fmt.Sprint(request.VMID)}
@@ -496,7 +516,10 @@ func TestManagerMutationCutoverPersistsIssuanceBeforeEverySubmission(t *testing.
 		if tuple.OpID == "" || tuple.OpKind != request.Kind || tuple.OpVMID != request.VMID {
 			t.Errorf("%s submitted without its exact durable issuance: %+v", request.Kind, tuple)
 		}
-		return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
+		if request.Kind == "config" {
+			return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
+		}
+		return taskAcceptanceSubmission(request), nil
 	}
 	_, err := manager.Create(context.Background(), CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
 	if err != nil {

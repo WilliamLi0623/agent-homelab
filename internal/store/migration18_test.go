@@ -460,6 +460,101 @@ func TestTaskExpectationSQLRejectsBindingMove(t *testing.T) {
 	}
 }
 
+// insertRawS0 writes a synchronous settlement ledger row in raw SQL.
+func insertRawS0(t *testing.T, s *Store, tuple BindingTuple, opID, kind, outcome string) error {
+	t.Helper()
+	cols := `op_id,table_name,row_id,row_generation,kind,vmid,issued_revision,evidence,upid,node,outcome,settled_revision,settled_at`
+	_, err := s.db.Exec(`INSERT INTO session_op_settlements(`+cols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		opID, "session_runtime_bindings", tuple.ID, tuple.Generation, kind, tuple.VMID, tuple.Revision,
+		"S0", nil, nil, outcome, tuple.Revision, formatSessionTime(time.Now().UTC()))
+	return err
+}
+
+// TestTaskExpectationS0SuccessRequiresSynchronousKind proves only the
+// explicitly synchronous config/attach contract can succeed without a task:
+// S0 succeeded for clone/start/stop/destroy/move is refused through the
+// Store API, raw SQL, and handoff, while S0 rejected stays available for
+// every kind.
+func TestTaskExpectationS0SuccessRequiresSynchronousKind(t *testing.T) {
+	ctx := context.Background()
+	t.Run("api_clone_s0_success_refused", func(t *testing.T) {
+		s := taskContractStore(t)
+		defer s.Close()
+		opened := openContractClone(t, s, "b-s0-clone", 4001)
+		if _, err := s.SettleBindingIssuance(ctx, SettleInput{BindingID: opened.ID, OpID: opened.OpID, Expect: opened,
+			Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewState: "UNKNOWN", NewPendingOperation: "create", Now: time.Now().UTC()}); err == nil {
+			t.Fatal("API settled clone S0 succeeded without a task")
+		}
+		if _, err := s.SettleBindingIssuance(ctx, SettleInput{BindingID: opened.ID, OpID: opened.OpID, Expect: opened,
+			Evidence: Evidence{Kind: "S0", Outcome: "rejected"}, NewState: "UNKNOWN", NewPendingOperation: "create", Now: time.Now().UTC()}); err != nil {
+			t.Fatalf("API refused S0 rejected for clone: %v", err)
+		}
+	})
+	t.Run("raw_stop_s0_success_refused", func(t *testing.T) {
+		s := taskContractStore(t)
+		defer s.Close()
+		const opID = "51505150515051505150515051505150"
+		tuple := setupRawBindingIssuance(t, s, "b-s0-stop", opID, "stop", 4001)
+		if err := insertRawKindExpectation(t, s, tuple, opID, "stop", func(*TaskExpectation) {}); err != nil {
+			t.Fatalf("setup stop expectation: %v", err)
+		}
+		if err := insertRawS0(t, s, tuple, opID, "stop", "succeeded"); err == nil {
+			t.Fatal("SQL settled stop S0 succeeded without a task")
+		}
+		if err := insertRawS0(t, s, tuple, opID, "stop", "rejected"); err != nil {
+			t.Fatalf("SQL refused S0 rejected for stop: %v", err)
+		}
+	})
+	t.Run("handoff_clone_s0_success_refused", func(t *testing.T) {
+		s := taskContractStore(t)
+		defer s.Close()
+		opened := openContractClone(t, s, "b-s0-handoff", 4001)
+		now := time.Now().UTC()
+		if _, err := s.HandoffBindingIssuance(ctx, HandoffInput{
+			Settle: SettleInput{BindingID: opened.ID, OpID: opened.OpID, Expect: opened,
+				Evidence: Evidence{Kind: "S0", Outcome: "succeeded"}, NewState: "CREATING", NewPendingOperation: "create", Now: now},
+			Next: OpenIssuanceInput{BindingID: opened.ID, Kind: "config", NewState: "CREATING", NewPendingOperation: "create",
+				TaskExpectation: fixtureTaskExpectation(opened, "config", 3900), Now: now},
+		}); err == nil {
+			t.Fatal("handoff settled clone S0 succeeded without a task")
+		}
+	})
+}
+
+// TestTaskExpectationSQLRejectsUnicodeBlankExit proves the settlement guard
+// matches Go across the full whitespace predicate: nonbreaking, em, and
+// ideographic spaces alone are refused in raw SQL, while OK and genuine
+// failure messages still settle.
+func TestTaskExpectationSQLRejectsUnicodeBlankExit(t *testing.T) {
+	ctx := context.Background()
+	s := taskContractStore(t)
+	defer s.Close()
+	const opID = "75757575757575757575757575757575"
+	tuple := setupRawBindingIssuance(t, s, "b-uni-exit", opID, "stop", 4001)
+	if err := insertRawKindExpectation(t, s, tuple, opID, "stop", func(*TaskExpectation) {}); err != nil {
+		t.Fatalf("setup stop expectation: %v", err)
+	}
+	exp, err := s.ReadTaskExpectation(ctx, opID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, exit := range map[string]string{
+		"nbsp":        "\u00a0",
+		"em_space":    "\u2003",
+		"ideographic": "\u3000",
+	} {
+		if _, err := TaskEvidence(exp, fixtureTaskUPID("stop", 4001, 3900), "node", "vzstop", "4001", "root@pam!unit", "stopped", exit); err == nil {
+			t.Fatalf("Go accepted the %s-only exit status", name)
+		}
+		if err := insertRawSettlementFor(t, s, tuple, opID, "stop", "vzstop", "4001", fixtureTaskUPID("stop", 4001, 3900), exit); err == nil {
+			t.Fatalf("SQL settled the %s-only exit status", name)
+		}
+	}
+	if err := insertRawSettlementFor(t, s, tuple, opID, "stop", "vzstop", "4001", fixtureTaskUPID("stop", 4001, 3900), "task failed"); err != nil {
+		t.Fatalf("SQL rejected a genuine failure message: %v", err)
+	}
+}
+
 // TestTaskExpectationSQLRejectsWhitespaceExit proves the settlement guard
 // uses the same nonblank-exit predicate as Go: whitespace-only exit status
 // is refused both in raw SQL and through the Store API, while "OK" settles.

@@ -67,10 +67,11 @@ var migration18Statements = []string{
  SELECT 1 FROM session_task_expectations e WHERE e.op_id=NEW.op_id AND e.version=1
  AND e.table_name=NEW.table_name AND e.row_id=NEW.row_id AND e.row_generation=NEW.row_generation
  AND e.kind=NEW.kind AND e.operation_vmid=NEW.vmid AND e.issued_revision=NEW.issued_revision
- AND ((NEW.evidence='S0' AND NEW.task_type IS NULL AND NEW.task_id IS NULL AND NEW.task_principal IS NULL AND NEW.task_status IS NULL AND NEW.task_exit_status IS NULL)
+ AND ((NEW.evidence='S0' AND NEW.task_type IS NULL AND NEW.task_id IS NULL AND NEW.task_principal IS NULL AND NEW.task_status IS NULL AND NEW.task_exit_status IS NULL
+ AND (NEW.outcome='rejected' OR (NEW.outcome='succeeded' AND NEW.kind IN ('config','attach'))))
  OR (NEW.evidence='S1' AND e.task_type<>'' AND e.task_id<>''
  AND NEW.node=e.node AND NEW.task_type=e.task_type AND NEW.task_id=e.task_id AND NEW.task_principal=e.principal
- AND NEW.task_status='stopped' AND trim(NEW.task_exit_status,' '||char(9)||char(10)||char(11)||char(12)||char(13))<>''
+ AND NEW.task_status='stopped' AND trim(NEW.task_exit_status,' '||char(9)||char(10)||char(11)||char(12)||char(13)||char(133)||char(160)||char(5760)||char(8192)||char(8193)||char(8194)||char(8195)||char(8196)||char(8197)||char(8198)||char(8199)||char(8200)||char(8201)||char(8202)||char(8232)||char(8233)||char(8239)||char(8287)||char(12288))<>''
  AND NEW.outcome=CASE WHEN NEW.task_exit_status='OK' THEN 'succeeded' ELSE 'failed' END
  AND substr(NEW.upid,1,length('UPID:'||e.node||':'))='UPID:'||e.node||':'
  AND substr(NEW.upid,-length(':'||e.task_type||':'||e.task_id||':'||e.principal||':'))=':'||e.task_type||':'||e.task_id||':'||e.principal||':'

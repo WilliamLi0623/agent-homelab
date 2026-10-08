@@ -14,10 +14,12 @@ func TestTaskContractCloneUsesDurableSourceTemplate(t *testing.T) {
 	runtime := &fakeRuntime{available: true}
 	_, manager := setupManagerAt(t, path, runtime)
 	runtime.onMutationSubmit = func(request MutationRequest) (MutationSubmission, error) {
-		if request.Kind == "clone" {
-			return MutationSubmission{Kind: MutationTaskAccepted, UPID: "UPID:pve-node:001:002:003:vzclone:3900:root@pam!unit:", Node: "pve-node"}, nil
+		if request.Kind == "config" {
+			return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
 		}
-		return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
+		// Asynchronous steps complete through their recorded task, never
+		// through a synchronous claim.
+		return taskAcceptanceSubmission(request), nil
 	}
 	got, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
 	if err != nil || got.State != "READY" {

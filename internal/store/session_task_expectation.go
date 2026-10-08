@@ -184,6 +184,9 @@ func insertTaskSettlement(ctx context.Context, conn *sql.Conn, op taskOperation,
 			}
 			worker, id, principal, status, exit = ev.TaskType, ev.TaskID, ev.TaskPrincipal, ev.TaskStatus, ev.TaskExitStatus
 		}
+		if ev.Kind == "S0" && ev.Outcome == "succeeded" && op.Kind != "config" && op.Kind != "attach" {
+			return ErrTaskExpectationMismatch
+		}
 		columns += ",task_type,task_id,task_principal,task_status,task_exit_status"
 		placeholders += ",?,?,?,?,?"
 		args = append(args, worker, id, principal, status, exit)

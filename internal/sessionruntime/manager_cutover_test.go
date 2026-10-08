@@ -32,7 +32,7 @@ func TestMutationCutoverDestroyRetainsTailUntilDiscardedVolumeIsGone(t *testing.
 			t.Fatalf("unexpected mutation: %s", request.Kind)
 		}
 		delete(runtime.guests, request.VMID)
-		return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
+		return taskAcceptanceSubmission(request), nil
 	}
 	runtime.onWorkspaceExists = func() { runtime.workspaceVolumeID = session.WorkspaceVolumeID }
 	if err := manager.Delete(ctx, "session-a", "epoch-a", true); !errors.Is(err, ErrReconciliationNeeded) {
@@ -223,7 +223,7 @@ func TestMutationCutoverReplacementConfigCannotBeSentAgain(t *testing.T) {
 			configSends++
 			return MutationSubmission{}, ErrOutcomeUnknown
 		}
-		return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
+		return taskAcceptanceSubmission(request), nil
 	}
 	if _, err := manager.Replace(context.Background(), "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatal(err)
