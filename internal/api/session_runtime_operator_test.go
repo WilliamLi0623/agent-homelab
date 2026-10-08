@@ -199,6 +199,29 @@ func (r *operatorFakeRuntime) Delete(ctx context.Context, vmid int, discardWorks
 	return nil
 }
 
+func (r *operatorFakeRuntime) PrepareMutation(_ context.Context, request sessionruntime.MutationRequest) (sessionruntime.PreparedMutation, error) {
+	expected := store.TaskExpectation{Version: 1, SessionID: request.SessionID, EpochID: request.EpochID, Generation: request.Generation, Node: "pve-node", Principal: "root@pam!unit", SourceVMID: request.VMID, TargetVMID: request.VMID}
+	workers := map[string]string{"clone": "vzclone", "start": "vzstart", "stop": "vzstop", "destroy": "vzdestroy", "move": "move_volume"}
+	expected.TaskType = workers[request.Kind]
+	if expected.TaskType != "" {
+		expected.TaskID = fmt.Sprint(request.VMID)
+	}
+	if request.Kind == "clone" {
+		expected.SourceVMID = request.Clone.TemplateVMID
+		expected.TaskID = fmt.Sprint(expected.SourceVMID)
+	}
+	if request.Kind == "move" {
+		expected.SourceVMID, expected.TargetVMID = request.SourceVMID, request.TargetVMID
+		expected.SourceKey, expected.TargetKey, expected.VolumeID = "mp0", "mp0", request.VolumeID
+		expected.SourceDigest, expected.TargetDigest = "source-fixture-digest", "target-fixture-digest"
+		expected.TaskID = fmt.Sprintf("%d-mp0>%d-mp0", request.SourceVMID, request.TargetVMID)
+	}
+	return sessionruntime.PreparedMutation{Request: request, Expectation: expected}, nil
+}
+func (r *operatorFakeRuntime) SubmitPreparedMutation(ctx context.Context, plan sessionruntime.PreparedMutation) (sessionruntime.MutationSubmission, error) {
+	return r.SubmitMutation(ctx, plan.Request)
+}
+
 func (r *operatorFakeRuntime) SubmitMutation(ctx context.Context, request sessionruntime.MutationRequest) (sessionruntime.MutationSubmission, error) {
 	var err error
 	switch request.Kind {
@@ -234,7 +257,7 @@ func (r *operatorFakeRuntime) ObserveMutationTask(ctx context.Context, upid stri
 	if len(parts) != 9 {
 		return sessionruntime.MutationTaskObservation{}, sessionruntime.ErrOutcomeUnknown
 	}
-	return sessionruntime.MutationTaskObservation{UPID: upid, Node: "pve-node", TaskType: parts[5], TaskID: parts[6], Status: "stopped", ExitStatus: "OK", Complete: true}, nil
+	return sessionruntime.MutationTaskObservation{UPID: upid, Node: "pve-node", TaskType: parts[5], TaskID: parts[6], TaskPrincipal: parts[7], Status: "stopped", ExitStatus: "OK", Complete: true}, nil
 }
 
 func newSessionOperatorServer(t *testing.T, runtime *operatorFakeRuntime) (*Server, *store.Store) {

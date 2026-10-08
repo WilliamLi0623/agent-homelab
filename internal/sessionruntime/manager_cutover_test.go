@@ -92,7 +92,13 @@ func TestMutationCutoverPersistsTaskBeforePollAndCancelledReceipt(t *testing.T) 
 				if err != nil {
 					return MutationSubmission{}, err
 				}
-				upid := fmt.Sprintf("UPID:pve-node:%s:002:003:%s:4000:root@pam:", tuple.OpID, issuanceTaskType(request.Kind))
+				// A real PVE clone task is issued against the source template, so
+				// its task ID is the template VMID, not the destination.
+				taskID := "4000"
+				if request.Kind == "clone" {
+					taskID = fmt.Sprint(request.Clone.TemplateVMID)
+				}
+				upid := fmt.Sprintf("UPID:pve-node:%s:002:003:%s:%s:root@pam!unit:", tuple.OpID, issuanceTaskType(request.Kind), taskID)
 				if cancelled {
 					cancel()
 				}

@@ -282,11 +282,11 @@ func (m *Manager) createReserved(ctx context.Context, binding store.SessionRunti
 	if evidence.Outcome != "succeeded" {
 		return m.settleBinding(ctx, binding, cloneTuple, evidence, "FAILED", "", false)
 	}
-	configTuple, err := m.handoffBinding(ctx, cloneTuple, evidence, "UNKNOWN", "create", "config", "create", false)
+	configTuple, configPlan, err := m.handoffBinding(ctx, cloneTuple, evidence, "UNKNOWN", "create", MutationRequest{Kind: "config", Clone: runtimeRequest}, "create", false)
 	if err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
-	configTuple, configEvidence, err := m.submitBinding(ctx, configTuple, MutationRequest{Kind: "config", VMID: binding.VMID, Clone: runtimeRequest})
+	configTuple, configEvidence, err := m.submitBinding(ctx, configTuple, configPlan)
 	if err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
@@ -300,11 +300,11 @@ func (m *Manager) completeCreateConfig(ctx context.Context, binding store.Sessio
 	if err := m.verifyCreatedConfig(ctx, binding, runtimeRequest, workspace); err != nil {
 		return m.currentBindingWithError(ctx, binding, fmt.Errorf("%w: config verification: %v: %w", ErrOutcomeUnknown, err, ErrReconciliationNeeded))
 	}
-	startTuple, err := m.handoffBinding(ctx, configTuple, configEvidence, "UNKNOWN", "start", "start", "start", false)
+	startTuple, startPlan, err := m.handoffBinding(ctx, configTuple, configEvidence, "UNKNOWN", "start", MutationRequest{Kind: "start"}, "start", false)
 	if err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
-	startTuple, startEvidence, err := m.submitBinding(ctx, startTuple, MutationRequest{Kind: "start", VMID: binding.VMID})
+	startTuple, startEvidence, err := m.submitBinding(ctx, startTuple, startPlan)
 	if err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
@@ -332,13 +332,17 @@ func (m *Manager) continueCreate(ctx context.Context, binding store.SessionRunti
 	request := RuntimeRequest{VMID: binding.VMID, SessionID: binding.SessionID, EpochID: binding.EpochID, Generation: binding.Generation, TemplateVMID: m.config.TemplateVMID, SystemStorage: m.config.SystemStorage, WorkspaceStorage: m.config.WorkspaceStorage, WorkspaceSizeGiB: m.config.WorkspaceSizeGiB, WorkspaceVolumeID: session.WorkspaceVolumeID, Hostname: sessionHostname(binding.SessionID, binding.EpochID, binding.Generation)}
 	var evidence store.Evidence
 	if tuple.OpID == "" {
+		plan, prepareErr := m.prepareBinding(ctx, tuple, MutationRequest{Kind: "config", Clone: request})
+		if prepareErr != nil {
+			return binding, prepareErr
+		}
 		persistCtx, cancel := persistenceContext(ctx)
-		tuple, err = m.store.OpenBindingIssuance(persistCtx, store.OpenIssuanceInput{BindingID: tuple.ID, Expect: tuple, NewState: "UNKNOWN", NewPendingOperation: "create", Kind: "config", Now: m.clock()})
+		tuple, err = m.store.OpenBindingIssuance(persistCtx, store.OpenIssuanceInput{BindingID: tuple.ID, Expect: tuple, NewState: "UNKNOWN", NewPendingOperation: "create", Kind: "config", TaskExpectation: &plan.Expectation, Now: m.clock()})
 		cancel()
 		if err != nil {
 			return binding, fmt.Errorf("no never-sent config proof: %v: %w", err, store.ErrSessionRuntimeBindingConflict)
 		}
-		tuple, evidence, err = m.submitBinding(ctx, tuple, MutationRequest{Kind: "config", VMID: binding.VMID, Clone: request})
+		tuple, evidence, err = m.submitBinding(ctx, tuple, plan)
 		if err != nil {
 			return m.currentBindingWithError(ctx, binding, err)
 		}
@@ -590,7 +594,10 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			if err != nil {
 				return binding, err
 			}
-			var request RuntimeRequest
+			request := RuntimeRequest{VMID: target.VMID, SessionID: target.SessionID, EpochID: target.EpochID, Generation: target.Generation,
+				TemplateVMID: m.config.TemplateVMID, SystemStorage: m.config.SystemStorage, WorkspaceStorage: m.config.WorkspaceStorage,
+				WorkspaceSizeGiB: m.config.WorkspaceSizeGiB, Hostname: sessionHostname(target.SessionID, target.EpochID, target.Generation), WithoutWorkspace: true}
+			var configPlan PreparedMutation
 			if intent.Phase == store.ReplacementTargetReserved {
 				if tuple.OpID != "" {
 					return binding, fmt.Errorf("replacement clone issuance is already open: %w", ErrReconciliationNeeded)
@@ -606,15 +613,15 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 					_, settleErr := m.settleReplacement(ctx, opened, evidence, intent.Phase, "", false)
 					return binding, settleErr
 				}
-				configTuple, handoffErr := m.handoffReplacement(ctx, opened, evidence, store.ReplacementCloneRequested, "config", "")
+				configTuple, plan, handoffErr := m.handoffReplacement(ctx, opened, evidence, store.ReplacementCloneRequested, MutationRequest{Kind: "config", Clone: request}, "")
 				if handoffErr != nil {
 					return binding, handoffErr
 				}
-				tuple = configTuple
+				tuple, configPlan = configTuple, plan
 			} else if tuple.OpID == "" {
 				// The only admissible no-issuance continuation is a never-sent config:
 				// OpenReplacementIssuance checks the succeeded clone ledger atomically.
-				tuple, err = m.openReplacement(ctx, tuple, "config")
+				tuple, configPlan, err = m.openReplacement(ctx, tuple, MutationRequest{Kind: "config", Clone: request})
 				if err != nil {
 					return binding, err
 				}
@@ -633,7 +640,7 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			request = RuntimeRequest{VMID: target.VMID, SessionID: target.SessionID, EpochID: target.EpochID, Generation: target.Generation,
 				TemplateVMID: m.config.TemplateVMID, SystemStorage: m.config.SystemStorage, WorkspaceStorage: m.config.WorkspaceStorage,
 				WorkspaceSizeGiB: m.config.WorkspaceSizeGiB, Hostname: sessionHostname(target.SessionID, target.EpochID, target.Generation), WithoutWorkspace: true}
-			opened, evidence, issueErr := m.submitReplacement(ctx, tuple, MutationRequest{Kind: "config", VMID: target.VMID, Clone: request})
+			opened, evidence, issueErr := m.submitReplacement(ctx, tuple, configPlan)
 			if issueErr != nil {
 				return binding, issueErr
 			}
@@ -650,11 +657,11 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
 				return binding, fmt.Errorf("verify source ownership before move: %w", err)
 			}
-			moveTuple, handoffErr := m.handoffReplacement(ctx, opened, evidence, store.ReplacementMoveRequested, "move", "")
+			moveTuple, movePlan, handoffErr := m.handoffReplacement(ctx, opened, evidence, store.ReplacementMoveRequested, MutationRequest{Kind: "move", SourceVMID: binding.VMID, TargetVMID: target.VMID, VolumeID: intent.WorkspaceVolumeID}, "")
 			if handoffErr != nil {
 				return binding, handoffErr
 			}
-			moveTuple, moveEvidence, moveErr := m.submitReplacement(ctx, moveTuple, MutationRequest{Kind: "move", SourceVMID: binding.VMID, TargetVMID: target.VMID, VolumeID: intent.WorkspaceVolumeID})
+			moveTuple, moveEvidence, moveErr := m.submitReplacement(ctx, moveTuple, movePlan)
 			if moveErr != nil {
 				return binding, moveErr
 			}
@@ -666,12 +673,13 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			if err != nil {
 				return binding, err
 			}
+			var destroyPlan PreparedMutation
 			if status == moveNeedsAttach {
-				attachTuple, handoffErr := m.handoffReplacement(ctx, moveTuple, moveEvidence, store.ReplacementMoveRequested, "attach", "")
+				attachTuple, attachPlan, handoffErr := m.handoffReplacement(ctx, moveTuple, moveEvidence, store.ReplacementMoveRequested, MutationRequest{Kind: "attach", VolumeID: moved}, "")
 				if handoffErr != nil {
 					return binding, handoffErr
 				}
-				attachTuple, attachEvidence, attachErr := m.submitReplacement(ctx, attachTuple, MutationRequest{Kind: "attach", VMID: target.VMID, VolumeID: moved})
+				attachTuple, attachEvidence, attachErr := m.submitReplacement(ctx, attachTuple, attachPlan)
 				if attachErr != nil {
 					return binding, attachErr
 				}
@@ -682,11 +690,11 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				if mounted, err := m.runtime.WorkspaceVolume(ctx, target.VMID); err != nil || mounted != moved {
 					return binding, fmt.Errorf("attach result failed workspace verification: %w", ErrReconciliationNeeded)
 				}
-				destroyTuple, err := m.handoffReplacement(ctx, attachTuple, attachEvidence, store.ReplacementDestroyRequested, "destroy", moved)
+				destroyTuple, plan, err := m.handoffReplacement(ctx, attachTuple, attachEvidence, store.ReplacementDestroyRequested, MutationRequest{Kind: "destroy"}, moved)
 				if err != nil {
 					return binding, err
 				}
-				moveTuple = destroyTuple
+				moveTuple, destroyPlan = destroyTuple, plan
 			} else {
 				if status != moveComplete {
 					return binding, fmt.Errorf("workspace move did not settle to a complete state: %w", ErrReconciliationNeeded)
@@ -695,7 +703,7 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				if err != nil {
 					return binding, err
 				}
-				moveTuple, err = m.openReplacement(ctx, moveTuple, "destroy")
+				moveTuple, destroyPlan, err = m.openReplacement(ctx, moveTuple, MutationRequest{Kind: "destroy"})
 				if err != nil {
 					return binding, err
 				}
@@ -705,7 +713,7 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			if err := m.observeReplacementDestroyedPreflight(ctx, binding, target, moved); err != nil {
 				return binding, err
 			}
-			destroyTuple, destroyEvidence, err := m.submitReplacement(ctx, moveTuple, MutationRequest{Kind: "destroy", VMID: binding.VMID})
+			destroyTuple, destroyEvidence, err := m.submitReplacement(ctx, moveTuple, destroyPlan)
 			if err != nil {
 				return binding, err
 			}
@@ -732,13 +740,18 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 	}
 }
 
-func (m *Manager) openReplacement(ctx context.Context, tuple store.ReplacementTuple, kind string) (store.ReplacementTuple, error) {
+func (m *Manager) openReplacement(ctx context.Context, tuple store.ReplacementTuple, request MutationRequest) (store.ReplacementTuple, PreparedMutation, error) {
 	if err := ctx.Err(); err != nil {
-		return store.ReplacementTuple{}, err
+		return tuple, PreparedMutation{}, err
+	}
+	plan, err := m.prepareReplacement(ctx, tuple, request)
+	if err != nil {
+		return tuple, plan, err
 	}
 	persistCtx, cancel := persistenceContext(ctx)
 	defer cancel()
-	return m.store.OpenReplacementIssuance(persistCtx, store.OpenReplacementIssuanceInput{Expect: tuple, NewPhase: tuple.Phase, Kind: kind, Now: m.clock()})
+	opened, err := m.store.OpenReplacementIssuance(persistCtx, store.OpenReplacementIssuanceInput{Expect: tuple, NewPhase: tuple.Phase, Kind: request.Kind, TaskExpectation: &plan.Expectation, Now: m.clock()})
+	return opened, plan, err
 }
 
 func (m *Manager) observeReplacementDestroyedPreflight(ctx context.Context, binding, target store.SessionRuntimeBinding, moved string) error {
@@ -766,13 +779,17 @@ func (m *Manager) startReplacedGeneration(ctx context.Context, binding store.Ses
 	if err != nil {
 		return binding, err
 	}
+	plan, err := m.prepareBinding(ctx, bindingTuple, MutationRequest{Kind: "start"})
+	if err != nil {
+		return binding, err
+	}
 	persistCtx, cancel := persistenceContext(ctx)
-	started, err := m.store.StartReplacedGeneration(persistCtx, store.StartReplacedGenerationInput{BindingExpect: bindingTuple, ReplacementExpect: replacement, ConfigOpID: configOpID, Now: m.clock()})
+	started, err := m.store.StartReplacedGeneration(persistCtx, store.StartReplacedGenerationInput{BindingExpect: bindingTuple, ReplacementExpect: replacement, ConfigOpID: configOpID, TaskExpectation: &plan.Expectation, Now: m.clock()})
 	cancel()
 	if err != nil {
 		return binding, err
 	}
-	started, evidence, err := m.submitBinding(ctx, started, MutationRequest{Kind: "start", VMID: started.VMID})
+	started, evidence, err := m.submitBinding(ctx, started, plan)
 	if err != nil {
 		return binding, err
 	}

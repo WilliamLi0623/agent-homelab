@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -16,7 +15,7 @@ func openLoginFenceStop(t *testing.T, s *Store, bindingID string) BindingTuple {
 	if err != nil {
 		t.Fatal(err)
 	}
-	op, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{BindingID: binding.ID, Expect: binding, Kind: "stop", NewState: "STOPPING", NewPendingOperation: "stop", Now: time.Now().UTC()})
+	op, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{BindingID: binding.ID, Expect: binding, Kind: "stop", NewState: "STOPPING", NewPendingOperation: "stop", TaskExpectation: fixtureStopExpectation(t, s, binding), Now: time.Now().UTC()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,12 +25,12 @@ func openLoginFenceStop(t *testing.T, s *Store, bindingID string) BindingTuple {
 func settleLoginFenceStop(t *testing.T, s *Store, op BindingTuple) BindingTuple {
 	t.Helper()
 	ctx := context.Background()
-	upid := fmt.Sprintf("UPID:node:1:1:1:stop:%d:root@pam:", op.VMID)
+	upid, evidence := fixtureStopEvidence(t, s, op)
 	op, err := s.RecordBindingTaskUPID(ctx, op.ID, op.OpID, upid, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tail, err := s.SettleBindingIssuance(ctx, SettleInput{BindingID: op.ID, OpID: op.OpID, Expect: op, Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"}, NewState: "UNKNOWN", NewPendingOperation: "stop", KeepTail: true, Now: time.Now().UTC()})
+	tail, err := s.SettleBindingIssuance(ctx, SettleInput{BindingID: op.ID, OpID: op.OpID, Expect: op, Evidence: evidence, NewState: "UNKNOWN", NewPendingOperation: "stop", KeepTail: true, Now: time.Now().UTC()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,12 +58,12 @@ func TestFencedStopRequiresSenderReapedBeforeFirstWrite(t *testing.T) {
 				owned.ConfirmSenderReaped()
 			}
 			if mode == "direct" {
-				upid := fmt.Sprintf("UPID:node:1:1:1:stop:%d:root@pam:", op.VMID)
+				upid, evidence := fixtureStopEvidence(t, s, op)
 				op, err = s.RecordBindingTaskUPID(ctx, op.ID, op.OpID, upid, time.Now().UTC())
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := s.SettleBindingIssuance(ctx, SettleInput{BindingID: op.ID, OpID: op.OpID, Expect: op, Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"}, NewState: "STOPPED", NewPendingOperation: "", Now: time.Now().UTC()}); err != nil {
+				if _, err := s.SettleBindingIssuance(ctx, SettleInput{BindingID: op.ID, OpID: op.OpID, Expect: op, Evidence: evidence, NewState: "STOPPED", NewPendingOperation: "", Now: time.Now().UTC()}); err != nil {
 					t.Fatal(err)
 				}
 			} else {

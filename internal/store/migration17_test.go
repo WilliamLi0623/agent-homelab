@@ -29,12 +29,12 @@ func applyMigration17(ctx context.Context, s *Store) error {
 	return tx.Commit()
 }
 
-// openMigrated17Store opens a fresh Store (now automatically migrated to v17).
+// openMigrated17Store pins historical schema-17 contract tests to version 17.
 func openMigrated17Store(t *testing.T, path string) *Store {
 	t.Helper()
-	s, err := Open(path)
-	if err != nil {
-		t.Fatalf("Open(%s): %v", path, err)
+	s := openV16Store(t, path)
+	if err := applyMigration17(context.Background(), s); err != nil {
+		t.Fatal(err)
 	}
 	return s
 }

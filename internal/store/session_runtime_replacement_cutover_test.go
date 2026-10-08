@@ -22,7 +22,7 @@ func TestReplacementCutoverFinalizesOnlySettledEvidence(t *testing.T) {
 		t.Fatalf("replacement after move/attach settlement = %+v; want destroy_requested with moved volume", cur)
 	}
 
-	op, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementDestroyRequested, Kind: "destroy"})
+	op, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementDestroyRequested, Kind: "destroy", TaskExpectation: fixtureReplacementExpectation(cur, "destroy", 3900)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,7 @@ func TestReplacementCutoverFinalizesOnlySettledEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	completedEvidence, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
-		Expect: op, OpID: op.OpID, Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"}, Now: time.Now().UTC(),
+		Expect: op, OpID: op.OpID, Evidence: fixtureReplacementEvidence(t, op, "destroy", upid), Now: time.Now().UTC(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +68,7 @@ func TestReplacementCutoverRejectsOpenOrFailedDestroy(t *testing.T) {
 				t.Fatal(err)
 			}
 			cur := issueReplacementThroughDestroyRequest(t, s, "binding-1", "gen-2", 4005, "pool:subvol-4005-disk-0")
-			op, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementDestroyRequested, Kind: "destroy"})
+			op, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementDestroyRequested, Kind: "destroy", TaskExpectation: fixtureReplacementExpectation(cur, "destroy", 3900)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -78,8 +78,12 @@ func TestReplacementCutoverRejectsOpenOrFailedDestroy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				failed, err := TaskEvidence(*fixtureReplacementExpectation(op, "destroy", 3900), upid, "node", "vzdestroy", "4002", "root@pam!unit", "stopped", "task failed")
+				if err != nil {
+					t.Fatal(err)
+				}
 				if _, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
-					Expect: op, OpID: op.OpID, Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "failed"}, Now: time.Now().UTC(),
+					Expect: op, OpID: op.OpID, Evidence: failed, Now: time.Now().UTC(),
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -107,7 +111,7 @@ func TestReplacementCutoverRollsBackWhenSessionWorkspaceChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	cur := issueReplacementThroughDestroyRequest(t, s, "binding-1", "gen-2", 4005, "pool:subvol-4005-disk-0")
-	op, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementDestroyRequested, Kind: "destroy"})
+	op, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementDestroyRequested, Kind: "destroy", TaskExpectation: fixtureReplacementExpectation(cur, "destroy", 3900)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +121,7 @@ func TestReplacementCutoverRollsBackWhenSessionWorkspaceChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
-		Expect: op, OpID: op.OpID, Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"}, Now: time.Now().UTC(),
+		Expect: op, OpID: op.OpID, Evidence: fixtureReplacementEvidence(t, op, "destroy", upid), Now: time.Now().UTC(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +180,7 @@ func TestReplacementHandoffSettlesMovedWorkspaceAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clone, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementCloneRequested, Kind: "clone"})
+	clone, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementCloneRequested, Kind: "clone", TaskExpectation: fixtureReplacementExpectation(cur, "clone", 3900)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,11 +189,11 @@ func TestReplacementHandoffSettlesMovedWorkspaceAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cur, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{Expect: clone, OpID: clone.OpID, Evidence: Evidence{Kind: "S1", UPID: cloneUPID, Outcome: "succeeded"}})
+	cur, err = s.SettleReplacementIssuance(ctx, SettleReplacementInput{Expect: clone, OpID: clone.OpID, Evidence: fixtureReplacementEvidence(t, clone, "clone", cloneUPID)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementCloneRequested, Kind: "config"})
+	config, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementCloneRequested, Kind: "config", TaskExpectation: fixtureReplacementExpectation(cur, "config", 3900)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,25 +201,25 @@ func TestReplacementHandoffSettlesMovedWorkspaceAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	move, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementMoveRequested, Kind: "move"})
+	move, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementMoveRequested, Kind: "move", TaskExpectation: fixtureReplacementExpectation(cur, "move", 3900, "pool:subvol-4002-disk-1")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	moveUPID := replacementUPID(move.OpKind, move.OpTargetVMID)
+	moveUPID := replacementMoveUPID(move.VMID, move.OpTargetVMID)
 	move, err = s.RecordReplacementTaskUPID(ctx, "binding-1", "gen-2", move.OpID, moveUPID, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
 	badVolume := HandoffReplacementInput{
-		Settle: SettleReplacementInput{Expect: move, OpID: move.OpID, Evidence: Evidence{Kind: "S1", UPID: moveUPID, Outcome: "succeeded"}, NewPhase: ReplacementDestroyRequested, TargetWorkspaceVolumeID: "local:bad"},
+		Settle: SettleReplacementInput{Expect: move, OpID: move.OpID, Evidence: fixtureReplacementEvidence(t, move, "move", moveUPID, "pool:subvol-4002-disk-1"), NewPhase: ReplacementDestroyRequested, TargetWorkspaceVolumeID: "local:bad"},
 		Next:   OpenReplacementIssuanceInput{Kind: "destroy", NewPhase: ReplacementDestroyRequested},
 	}
 	if _, err := s.HandoffReplacementIssuance(ctx, badVolume); !errors.Is(err, ErrIssuanceInvalid) {
 		t.Fatalf("handoff with non-pool workspace = %v; want invalid", err)
 	}
 	handoff, err := s.HandoffReplacementIssuance(ctx, HandoffReplacementInput{
-		Settle: SettleReplacementInput{Expect: move, OpID: move.OpID, Evidence: Evidence{Kind: "S1", UPID: moveUPID, Outcome: "succeeded"}, NewPhase: ReplacementDestroyRequested, TargetWorkspaceVolumeID: "pool:subvol-4005-disk-0"},
-		Next:   OpenReplacementIssuanceInput{Kind: "destroy", NewPhase: ReplacementDestroyRequested},
+		Settle: SettleReplacementInput{Expect: move, OpID: move.OpID, Evidence: fixtureReplacementEvidence(t, move, "move", moveUPID, "pool:subvol-4002-disk-1"), NewPhase: ReplacementDestroyRequested, TargetWorkspaceVolumeID: "pool:subvol-4005-disk-0"},
+		Next:   OpenReplacementIssuanceInput{Kind: "destroy", NewPhase: ReplacementDestroyRequested, TaskExpectation: fixtureReplacementExpectation(move, "destroy", 3900)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -256,18 +260,29 @@ func issueReplacementThroughDestroyRequest(t *testing.T, s *Store, bindingID, ta
 		{ReplacementMoveRequested, "attach", "S0", ReplacementDestroyRequested, targetWorkspace},
 	}
 	for _, step := range steps {
-		opened, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: step.phase, Kind: step.kind})
+		moveVolume := ""
+		if step.kind == "move" {
+			// The move expectation volume is the replacement row's workspace
+			// volume, read back so the fixture cannot guess it.
+			if err := s.db.QueryRowContext(ctx, `SELECT workspace_volume_id FROM session_runtime_replacements WHERE runtime_binding_id=? AND target_generation=?`, bindingID, targetGeneration).Scan(&moveVolume); err != nil {
+				t.Fatalf("read replacement workspace volume: %v", err)
+			}
+		}
+		opened, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: step.phase, Kind: step.kind, TaskExpectation: fixtureReplacementExpectation(cur, step.kind, 3900, moveVolume)})
 		if err != nil {
 			t.Fatalf("open replacement %s: %v", step.kind, err)
 		}
 		var evidence Evidence
 		if step.evidence == "S1" {
 			upid := replacementUPID(opened.OpKind, opened.OpTargetVMID)
+			if step.kind == "move" {
+				upid = replacementMoveUPID(opened.VMID, opened.OpTargetVMID)
+			}
 			opened, err = s.RecordReplacementTaskUPID(ctx, bindingID, targetGeneration, opened.OpID, upid, time.Now().UTC())
 			if err != nil {
 				t.Fatalf("record replacement %s UPID: %v", step.kind, err)
 			}
-			evidence = Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"}
+			evidence = fixtureReplacementEvidence(t, opened, step.kind, upid, moveVolume)
 		} else {
 			evidence = Evidence{Kind: "S0", Outcome: "succeeded"}
 		}
@@ -289,7 +304,7 @@ func settleReplacementDestroy(t *testing.T, s *Store, bindingID, targetGeneratio
 	if err != nil {
 		t.Fatal(err)
 	}
-	op, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementDestroyRequested, Kind: "destroy"})
+	op, err := s.OpenReplacementIssuance(ctx, OpenReplacementIssuanceInput{Expect: cur, NewPhase: ReplacementDestroyRequested, Kind: "destroy", TaskExpectation: fixtureReplacementExpectation(cur, "destroy", 3900)})
 	if err != nil {
 		t.Fatalf("open replacement destroy: %v", err)
 	}
@@ -299,12 +314,32 @@ func settleReplacementDestroy(t *testing.T, s *Store, bindingID, targetGeneratio
 		t.Fatalf("record replacement destroy UPID: %v", err)
 	}
 	if _, err := s.SettleReplacementIssuance(ctx, SettleReplacementInput{
-		Expect: op, OpID: op.OpID, Evidence: Evidence{Kind: "S1", UPID: upid, Outcome: "succeeded"}, Now: time.Now().UTC(),
+		Expect: op, OpID: op.OpID, Evidence: fixtureReplacementEvidence(t, op, "destroy", upid), Now: time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("settle replacement destroy: %v", err)
 	}
 }
 
 func replacementUPID(kind string, vmid int) string {
-	return fmt.Sprintf("UPID:node:1:1:1:%s:%d:root@pam:", kind, vmid)
+	taskID := fmt.Sprint(vmid)
+	switch kind {
+	case "clone":
+		// Replacement clone tasks are issued against the source template.
+		taskID, kind = "3900", "vzclone"
+	case "destroy":
+		kind = "vzdestroy"
+	case "move":
+		kind = "move_volume"
+	}
+	// Ledger-unique pid segment: the schema-17 settlement ledger refuses any
+	// UPID that already settled, so each fixture issuance in one database
+	// records its own task instance.
+	return fmt.Sprintf("UPID:node:%X:1:1:%s:%s:root@pam!unit:", fixtureUPIDSeq.Add(1), kind, taskID)
+}
+
+// replacementMoveUPID renders the recorded task identifier for a fixture
+// move issuance: PVE move tasks carry the composite source-key>target-key
+// identity, matching the move expectation.
+func replacementMoveUPID(sourceVMID, targetVMID int) string {
+	return fmt.Sprintf("UPID:node:%X:1:1:move_volume:%d-mp0>%d-mp0:root@pam!unit:", fixtureUPIDSeq.Add(1), sourceVMID, targetVMID)
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/WilliamLi0623/codex-homelab/internal/store"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,7 +16,7 @@ import (
 
 func TestReviewMuseTaskRecordMustMatchUPIDAndToken(t *testing.T) {
 	const upid = "UPID:pve-node:001:002:003:vzstart:4001:test@pve!unit:"
-	for _, field := range []string{"valid", "upid", "node", "type", "id", "user", "tokenid", "missing_type", "missing_id", "missing_user", "missing_tokenid", "opaque_controller_token", "legacy_combined_user", "null_data"} {
+	for _, field := range []string{"valid", "upid", "node", "type", "id", "user", "tokenid", "missing_type", "missing_id", "missing_user", "missing_tokenid", "rotated_controller_token", "legacy_combined_user", "null_data"} {
 		t.Run(field, func(t *testing.T) {
 			data := map[string]string{"upid": upid, "node": "pve-node", "type": "vzstart", "id": "4001", "user": "test@pve", "tokenid": "unit", "status": "stopped", "exitstatus": "OK"}
 			token := "test@pve!unit=fixture-secret"
@@ -26,8 +27,8 @@ func TestReviewMuseTaskRecordMustMatchUPIDAndToken(t *testing.T) {
 				delete(data, "tokenid")
 			case "null_data":
 				data = nil
-			case "opaque_controller_token":
-				token = "opaque-fixture-token"
+			case "rotated_controller_token":
+				token = "test@pve!rotated=fixture-secret"
 			case "missing_type", "missing_id", "missing_user", "missing_tokenid":
 				delete(data, field[len("missing_"):])
 			default:
@@ -45,7 +46,7 @@ func TestReviewMuseTaskRecordMustMatchUPIDAndToken(t *testing.T) {
 				t.Fatal(err)
 			}
 			observation, err := runtime.ObserveMutationTask(context.Background(), upid)
-			if field == "valid" || field == "legacy_combined_user" {
+			if field == "valid" || field == "legacy_combined_user" || field == "rotated_controller_token" {
 				if err != nil || !observation.Complete {
 					t.Fatalf("valid task rejected: %+v %v", observation, err)
 				}
@@ -78,15 +79,15 @@ func TestReviewMuseWrongTaskCannotSettleBindingOrReplacement(t *testing.T) {
 					if request.Kind != "clone" {
 						return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
 					}
-					kind, vmid := "vzclone", request.VMID
+					kind, vmid := "vzclone", request.Clone.TemplateVMID
 					if wrong == "type" {
 						kind = "vzstop"
 					} else if wrong == "id" {
 						vmid++
 					} else if wrong == "source_template_id" {
-						vmid = 3900
+						vmid = 3902
 					}
-					return MutationSubmission{Kind: MutationTaskAccepted, UPID: fmt.Sprintf("UPID:pve-node:001:002:003:%s:%d:root@pam:", kind, vmid), Node: "pve-node"}, nil
+					return MutationSubmission{Kind: MutationTaskAccepted, UPID: fmt.Sprintf("UPID:pve-node:001:002:003:%s:%d:root@pam!unit:", kind, vmid), Node: "pve-node"}, nil
 				}
 				if strings.HasPrefix(wrong, "record_") {
 					runtime.onMutationObserve = func(upid string) (MutationTaskObservation, error) {
@@ -164,7 +165,7 @@ func TestReviewMuseTaskSettlementControls(t *testing.T) {
 		{"success", "start", "vzstart", "4001", "OK", true, nil, "succeeded"},
 		{"failed_task", "stop", "vzstop", "4001", "task failed", true, nil, "failed"},
 		{"running", "start", "vzstart", "4001", "OK", false, ErrOutcomeUnknown, ""},
-		{"cross_container_move", "move", "move_volume", "4001-unused0>4002-mp0", "OK", true, ErrTaskIdentityMismatch, ""},
+		{"cross_container_move", "move", "move_volume", "4001-unused0>4002-mp0", "OK", true, nil, "succeeded"},
 		{"unmapped_async_config", "config", "config", "4001", "OK", true, ErrTaskIdentityMismatch, ""},
 		{"unmapped_async_attach", "attach", "config", "4001", "OK", true, ErrTaskIdentityMismatch, ""},
 	} {
@@ -172,7 +173,11 @@ func TestReviewMuseTaskSettlementControls(t *testing.T) {
 			upid := fmt.Sprintf("UPID:pve-node:001:002:003:%s:%s:test@pve!unit:", tc.worker, tc.id)
 			observation := completeTestTaskObservation(upid)
 			observation.ExitStatus, observation.Complete = tc.exit, tc.complete
-			evidence, err := taskObservationEvidence(upid, "pve-node", tc.kind, 4001, observation)
+			expected := store.TaskExpectation{Version: 1, Node: "pve-node", Principal: "test@pve!unit", TaskType: issuanceTaskType(tc.kind), TaskID: "4001"}
+			if tc.kind == "move" {
+				expected.TaskID = "4001-unused0>4002-mp0"
+			}
+			evidence, err := taskObservationEvidence(upid, expected, observation)
 			if tc.want == nil {
 				if err != nil || evidence.Outcome != tc.outcome {
 					t.Fatalf("%+v %v", evidence, err)

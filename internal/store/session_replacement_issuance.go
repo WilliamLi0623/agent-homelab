@@ -296,11 +296,12 @@ func checkReplacementIssuanceChain(ctx context.Context, conn *sql.Conn, bindingI
 
 // OpenReplacementIssuanceInput provides the input required to open an operation issuance on a replacement row.
 type OpenReplacementIssuanceInput struct {
-	Expect     ReplacementTuple // compared inside the transaction (key, state INTENT, phase, revision, foreign_write false, no open issuance)
-	NewPhase   string           // a request phase: clone_requested | move_requested | destroy_requested (never moves backwards)
-	Kind       string           // clone | config | move | attach | destroy
-	TargetVMID int              // optional assertion: if non-zero and different from the derived request VMID, ErrIssuanceInvalid is returned
-	Now        time.Time
+	Expect          ReplacementTuple // compared inside the transaction (key, state INTENT, phase, revision, foreign_write false, no open issuance)
+	NewPhase        string           // a request phase: clone_requested | move_requested | destroy_requested (never moves backwards)
+	Kind            string           // clone | config | move | attach | destroy
+	TargetVMID      int              // optional assertion: if non-zero and different from the derived request VMID, ErrIssuanceInvalid is returned
+	Now             time.Time
+	TaskExpectation *TaskExpectation
 }
 
 // OpenReplacementIssuance writes the phase and issuance record in ONE UPDATE inside a
@@ -445,6 +446,11 @@ func (s *Store) OpenReplacementIssuance(ctx context.Context, in OpenReplacementI
 		return ReplacementTuple{}, ErrIssuanceConflict
 	}
 
+	opened := current
+	opened.OpID, opened.OpKind, opened.OpTargetVMID, opened.OpIssuedRevision = opID, in.Kind, phaseTargetVMID, newRevision
+	if err := writeTaskExpectation(ctx, conn, replacementTaskOperation(opened), in.TaskExpectation, in.Now); err != nil {
+		return ReplacementTuple{}, err
+	}
 	if err := finish(true); err != nil {
 		return ReplacementTuple{}, fmt.Errorf("commit open replacement issuance: %w", err)
 	}
@@ -734,33 +740,7 @@ func (s *Store) SettleReplacementIssuance(ctx context.Context, in SettleReplacem
 	}
 
 	// INSERT ledger row: ordinary INSERT, never REPLACE
-	var upidArg, nodeArg any
-	if in.Evidence.Kind == "S1" {
-		upidArg = in.Evidence.UPID
-	}
-	if in.Evidence.Node != "" {
-		nodeArg = in.Evidence.Node
-	}
-
-	_, err = conn.ExecContext(ctx, `INSERT INTO session_op_settlements (
-		op_id, table_name, row_id, row_generation,
-		kind, vmid, issued_revision,
-		evidence, upid, node, outcome,
-		settled_revision, settled_at
-	) VALUES (?, 'session_runtime_replacements', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		in.OpID,
-		current.RuntimeBindingID,
-		current.TargetGeneration,
-		current.OpKind,
-		current.OpTargetVMID,
-		current.OpIssuedRevision,
-		in.Evidence.Kind,
-		upidArg,
-		nodeArg,
-		in.Evidence.Outcome,
-		current.Revision,
-		formatSessionTime(in.Now),
-	)
+	err = insertTaskSettlement(ctx, conn, replacementTaskOperation(current), in.Evidence, current.Revision, in.Now)
 	if err != nil {
 		return ReplacementTuple{}, fmt.Errorf("insert replacement settlement: %w", err)
 	}
@@ -1006,33 +986,7 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 	}
 
 	// INSERT ledger row
-	var upidArg, nodeArg any
-	if in.Settle.Evidence.Kind == "S1" {
-		upidArg = in.Settle.Evidence.UPID
-	}
-	if in.Settle.Evidence.Node != "" {
-		nodeArg = in.Settle.Evidence.Node
-	}
-
-	_, err = conn.ExecContext(ctx, `INSERT INTO session_op_settlements (
-		op_id, table_name, row_id, row_generation,
-		kind, vmid, issued_revision,
-		evidence, upid, node, outcome,
-		settled_revision, settled_at
-	) VALUES (?, 'session_runtime_replacements', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		in.Settle.OpID,
-		current.RuntimeBindingID,
-		current.TargetGeneration,
-		current.OpKind,
-		current.OpTargetVMID,
-		current.OpIssuedRevision,
-		in.Settle.Evidence.Kind,
-		upidArg,
-		nodeArg,
-		in.Settle.Evidence.Outcome,
-		current.Revision,
-		formatSessionTime(in.Settle.Now),
-	)
+	err = insertTaskSettlement(ctx, conn, replacementTaskOperation(current), in.Settle.Evidence, current.Revision, in.Settle.Now)
 	if err != nil {
 		return ReplacementTuple{}, fmt.Errorf("insert handoff replacement settlement: %w", err)
 	}
@@ -1106,6 +1060,11 @@ func (s *Store) HandoffReplacementIssuance(ctx context.Context, in HandoffReplac
 		return ReplacementTuple{}, ErrIssuanceConflict
 	}
 
+	opened := current
+	opened.OpID, opened.OpKind, opened.OpTargetVMID, opened.OpIssuedRevision = nextOpID, in.Next.Kind, nextPhaseTargetVMID, finalRevision
+	if err := writeTaskExpectation(ctx, conn, replacementTaskOperation(opened), in.Next.TaskExpectation, in.Next.Now); err != nil {
+		return ReplacementTuple{}, err
+	}
 	if err := finish(true); err != nil {
 		return ReplacementTuple{}, fmt.Errorf("commit handoff replacement issuance: %w", err)
 	}
@@ -1142,6 +1101,7 @@ type StartReplacedGenerationInput struct {
 	ReplacementExpect ReplacementTuple // COMPLETE, no open issuance, foreign_write false, target generation == binding generation, target VMID == binding VMID
 	ConfigOpID        string           // op id of the SUCCEEDED 'config' ledger row of the replacement for (binding, target generation, target VMID)
 	Now               time.Time
+	TaskExpectation   *TaskExpectation
 }
 
 // StartReplacedGeneration, in ONE BEGIN IMMEDIATE transaction, re-reads and compares the binding tuple, the replacement
@@ -1328,6 +1288,11 @@ func (s *Store) StartReplacedGeneration(ctx context.Context, in StartReplacedGen
 		return BindingTuple{}, ErrIssuanceConflict
 	}
 
+	opened := binding
+	opened.OpID, opened.OpKind, opened.OpVMID, opened.OpIssuedRevision = startOpID, "start", binding.VMID, finalRevision
+	if err := writeTaskExpectation(ctx, conn, bindingTaskOperation(opened), in.TaskExpectation, in.Now); err != nil {
+		return BindingTuple{}, err
+	}
 	if err := finish(true); err != nil {
 		return BindingTuple{}, fmt.Errorf("commit start replaced generation: %w", err)
 	}

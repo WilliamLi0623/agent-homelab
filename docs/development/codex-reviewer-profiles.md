@@ -1,0 +1,119 @@
+# Current reviewer policy — Muse primary / Codex B Sol High
+
+Owner instruction, 2026-10-08: use OpenCode Muse Spark 1.3 Contributor with max
+effort as the temporary primary coder. The independent reviewer is only codex-b,
+GPT-6.1-Sol with high reasoning effort. Run `homelab-codex-batch` with no arguments.
+Both B configuration and the entry pin this model/effort; there is no A fallback.
+If B quota/auth/network fails, report an unclosed review gate. Login is not quota
+recovery; do not automatically re-enable the historical A-first policy below.
+The profiles remain separate credential/session homes, all running as dev.
+Only after both account recovery is verified may the temporary role choice be
+reassessed. Never resume a thread under another account or provider.
+
+The previous Claude-primary and A-to-B fallback guide below is retained for
+historical context and possible future restoration. It does not select the current
+primary or reviewer. The public fixed entry now runs the B-only policy.
+
+---
+
+# Development Codex reviewer accounts
+
+Owner decision, 2026-10-08: Claude Code is the primary implementation harness.
+Codex is an independent reviewer. The two account profiles are `codex-a` and
+`codex-b`; use A first and B when A explicitly exhausts its usage allowance.
+This authorization applies to development reviews, not production Session
+identity changes or Controller-managed account routing gates.
+
+## Login and isolation
+
+Both commands run as the Linux `dev` administrator. Connect through the configured
+SSH alias for dev, then log in **with two different ChatGPT accounts**:
+
+```sh
+codex-a login --device-auth
+codex-b login --device-auth
+codex-a login status
+codex-b login status
+```
+
+Each launcher sets a different `CODEX_HOME`; runtime commands select their own
+named config profile. Login/logout use the same private home without `--profile`,
+because the installed CLI does not accept that flag for authentication commands. Each home has its own configuration, credentials, sessions and cache.
+Credentials use the `file` store in the private home; do not copy, swap, commit or
+log authentication files. The plain `codex` command under dev
+defaults to `codex-a`. Existing legacy authentication is preserved separately.
+
+`--profile` alone does not isolate login identity: authentication is selected by
+`CODEX_HOME`. The wrappers also disable shared-daemon use and preserve the
+owner-authorized Full access/Danger Mode. Do not substitute `--approve-for-me`.
+Two configured directories are not proof that two distinct accounts are logged
+in; the owner must complete both logins and verify the account choice in the
+browser. Do not publish account emails, tokens or device codes in review records.
+
+Dev profile homes are `/home/dev/.codex-accounts/codex-a` and
+`/home/dev/.codex-accounts/codex-b`, each mode 0700. This separates credentials and
+sessions but is not a security boundary between processes running as dev. The previous
+Unix accounts and their configurations are retained as inactive rollback assets.
+All four CLIs were installed by root using official installer scripts.
+They run as dev, a member of the sudo group with passwordless sudo for all
+commands. This supersedes the temporary root-runtime setup; root and legacy
+account credentials are not implicitly selected by the dev launchers.
+
+## Claude invocation and quota fallback
+
+From the primary dev shell, use the already-authorized fixed entry:
+
+```sh
+/usr/local/bin/homelab-codex-batch
+```
+
+The entry accepts no arguments. It starts a fresh review with `codex-a`. If that
+attempt fails with an explicit `usage_limit_reached` error (or the CLI's explicit
+usage-exhaustion message in an error event), it starts **one fresh review** with
+`codex-b` of the same immutable input. Record the selected profile and attempt
+results. Do not resume A's thread under B and do not swap credentials.
+
+- A successful review does not consume B's account.
+- A login failure, network error, generic HTTP 429, unknown/stale quota, test
+  failure or a tool/review message merely mentioning quota is not exhaustion.
+  Report those failures; do not switch accounts or silently change providers.
+- If B is not logged in, report `login_required`; if both explicitly exhaust
+  quota, stop with `both_accounts_quota_exhausted`. Do not loop between them.
+- The entry checks HEAD, staged/working diff hashes, status and changed-file byte
+  hashes before and after each attempt. A changed input invalidates the job;
+  dev reviewers can write the primary tree, so read-only behavior is a task
+  constraint. Hold the writer at a checkpoint during review and request a new review for
+  the final candidate.
+- Reviewer standalone checkouts begin as migration snapshots. Review the actual
+  primary worktree identified by the entry, not whichever copy is convenient.
+
+Reports are saved in the configured dev-run reviewer reports directory. The entry
+prints `REVIEW_PROFILE` and `REVIEW_REPORT` on success. Event/error logs stay
+private; the orchestrator can read the report and sanitized receipt. Exit codes:
+`0` completed review, `64` login required, `71` both accounts exhausted, `75`
+input changed; other failures retain their nonzero exit or `70` for a missing
+report. These are runner results, not a product acceptance verdict.
+
+For an interactive review as dev:
+
+```sh
+homelab-review codex-a
+homelab-review codex-b
+```
+
+These create distinct tmux sessions. Interactive sessions do not automatically
+transfer to another account; on exhaustion, checkpoint the reviewed input and
+start a fresh B review. Outside a review, the two named CLI commands can be used
+directly in their assigned separate work directory.
+
+## Verification boundary
+
+Provision checks validate config parsing, permissions, independent homes,
+launcher syntax and the unauthenticated error path. Deterministic tests exercise
+quota-only fallback, generic failure rejection, no cross-account resume and
+input stability. Real login identity, account quotas and authenticated model/tool
+execution remain unverified until the owner completes both logins and real
+reviews run. Product manual-handoff, isolation and E2E gates remain unchanged.
+
+References: [official authentication documentation](https://learn.chatgpt.com/docs/auth)
+and [official config/profile reference](https://learn.chatgpt.com/docs/config-file/config-reference).

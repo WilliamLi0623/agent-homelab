@@ -38,6 +38,8 @@ jobs:
       - run: go test ./... -count=1
 
   race-packages:
+    # Owner requested deferral on 2026-10-08. Restore before V3 final acceptance.
+    if: ${{ false }}
     name: Go race detector packages (${{ matrix.scope }})
     runs-on: ubuntu-latest
     # Store and runtime race suites can run serially on a small runner. Their
@@ -76,7 +78,8 @@ jobs:
     # unsuccessful matrix result, including cancellation or a skipped suite.
     name: Go race detector (store and session runtime)
     needs: race-packages
-    if: always()
+    # Deferred with race-packages; skipped is not evidence of a passing race run.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

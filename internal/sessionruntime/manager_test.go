@@ -82,6 +82,37 @@ type fakeRuntime struct {
 	onMutationObserve func(string) (MutationTaskObservation, error)
 }
 
+func (r *fakeRuntime) PrepareMutation(_ context.Context, request MutationRequest) (PreparedMutation, error) {
+	expected := store.TaskExpectation{Version: 1, SessionID: request.SessionID, EpochID: request.EpochID, Generation: request.Generation, Node: "pve-node", Principal: "root@pam!unit", SourceVMID: request.VMID, TargetVMID: request.VMID, TaskType: issuanceTaskType(request.Kind), TaskID: fmt.Sprint(request.VMID)}
+	switch request.Kind {
+	case "clone":
+		expected.SourceVMID = request.Clone.TemplateVMID
+		expected.TaskID = fmt.Sprint(expected.SourceVMID)
+	case "config", "attach":
+		expected.TaskType, expected.TaskID = "", ""
+	case "move":
+		expected.SourceVMID, expected.TargetVMID = request.SourceVMID, request.TargetVMID
+		expected.SourceKey, expected.TargetKey, expected.VolumeID = "mp0", "mp0", request.VolumeID
+		if r.workspaceKey != "" {
+			expected.SourceKey = r.workspaceKey
+		}
+		if strings.HasPrefix(expected.SourceKey, "unused") {
+			expected.TargetKey = "unused0"
+		}
+		expected.SourceDigest, expected.TargetDigest = "source-fixture-digest", "target-fixture-digest"
+		expected.TaskID = fmt.Sprintf("%d-%s>%d-%s", expected.SourceVMID, expected.SourceKey, expected.TargetVMID, expected.TargetKey)
+	}
+	return PreparedMutation{Request: request, Expectation: expected}, nil
+}
+
+func (r *fakeRuntime) SubmitPreparedMutation(ctx context.Context, plan PreparedMutation) (MutationSubmission, error) {
+	result, err := r.SubmitMutation(ctx, plan.Request)
+	if err == nil && r.onMutationSubmit == nil && result.Kind == MutationTaskAccepted {
+		result.UPID = fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%s:root@pam!unit:", len(r.mutationCalls), plan.Expectation.TaskType, plan.Expectation.TaskID)
+	}
+	return result, err
+}
+
 // SubmitMutation is the explicit one-request test boundary. The delegated
 // legacy helpers model the same external effect, while the event list lets
 // tests assert the Manager persisted issuance and UPID before crossing it.
@@ -138,7 +169,7 @@ func (r *fakeRuntime) SubmitMutation(ctx context.Context, request MutationReques
 	if request.Kind == "config" || request.Kind == "attach" {
 		return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
 	}
-	upid := fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%d:root@pam:", len(r.mutationCalls), issuanceTaskType(request.Kind), request.VMID)
+	upid := fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%d:root@pam!unit:", len(r.mutationCalls), issuanceTaskType(request.Kind), request.VMID)
 	return MutationSubmission{Kind: MutationTaskAccepted, UPID: upid, Node: "pve-node"}, nil
 }
 
@@ -1595,5 +1626,5 @@ func completeTestTaskObservation(upid string) MutationTaskObservation {
 	if len(parts) != 9 {
 		return MutationTaskObservation{}
 	}
-	return MutationTaskObservation{UPID: upid, Node: parts[1], TaskType: parts[5], TaskID: parts[6], Status: "stopped", ExitStatus: "OK", Complete: true}
+	return MutationTaskObservation{UPID: upid, Node: parts[1], TaskType: parts[5], TaskID: parts[6], TaskPrincipal: parts[7], Status: "stopped", ExitStatus: "OK", Complete: true}
 }

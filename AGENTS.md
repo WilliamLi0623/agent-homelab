@@ -1,7 +1,7 @@
 # Agent instructions
 
 Canonical instruction file for every agent working in this repository: Claude Code
-(and Muse through `ccr code`), Codex CLI and the ChatGPT desktop app, Antigravity, and
+(and Muse through OpenCode or `ccr code`), Codex CLI and the ChatGPT desktop app, Antigravity, and
 any subagent they start. Tool-specific files (`CLAUDE.md`, `GEMINI.md`) only point
 here; do not copy rules into them. Rules here are distilled from `SECURITY.md`,
 `docs/CURRENT_STATE.md`, `docs/security.md` and the V3/P28 plans.
@@ -35,6 +35,43 @@ or the explicitly verified sanitized base; do not reconnect old history.
 Bounded workers finish their assigned task, write the result and stop. Only the
 orchestrator chooses the next task and changes dependencies.
 
+## Current implementation and reviewer policy
+
+Latest owner instruction (2026-10-08): OpenCode Muse is the temporary primary
+implementation coder until both Codex accounts recover. Use Muse Spark 1.3
+Contributor at the configured max effort. The fixed independent reviewer is
+codex-b, GPT-6.1-Sol, reasoning effort high. Invoke
+`/usr/local/bin/homelab-codex-batch` with no arguments. This entry is B-only;
+do not try codex-a, another model, or a lower effort after quota/auth/network
+failure. Record a pending review gate instead of inventing an approval.
+Read the current `docs/development/codex-reviewer-profiles.md` before use.
+
+This supersedes the previous Claude-primary/A-first development policy.
+Configured logins are not proof of quota recovery; do not silently restore old
+routing. All four harnesses still run as dev with unrestricted passwordless
+sudo and the owner-approved Full access/Danger Mode. Separate profile homes
+isolate credentials/sessions, not Unix authority. Keep exactly one implementation
+writer; the former Claude client was stopped during the owner-requested handoff.
+Review the actual frozen HEAD/diff/file hashes, keep the candidate stable during
+review, and use an exact separate scratch copy for tests that write files.
+Reviewers must not edit the primary tree. Existing Controller/Session/lifecycle,
+source deletion, production and publication gates remain unchanged.
+
+## Signed commits and GitHub verification
+
+Owner requirement (2026-10-08): every new development commit must use the
+configured GPG signer and verified GitHub noreply identity. Default signing and
+commit/push hooks are configured for dev. Never disable signing, bypass hooks,
+substitute another key, or rewrite retained history to satisfy this rule.
+Run `git verify-commit HEAD` after a commit. A valid local signature does not
+establish GitHub's Verified label before the commit is available on GitHub.
+For an already-authorized push, use `homelab-git-push` with ordinary push arguments;
+it checks outgoing signatures and then checks GitHub Verified for each outgoing
+commit. If server verification fails after transport succeeds, the helper returns
+failure: inspect the published SHA; do not blindly repeat, undo, or claim completion.
+This helper does not grant publication authority or close project release gates.
+See [the signing guide](docs/development/git-signing.md).
+
 ## Working mode
 
 - Continue autonomously through every non-destructive step needed to meet the
@@ -61,8 +98,9 @@ carry over.
   until B15 (commit identity) is closed.
 - Removing a worktree or deleting a branch, archiving or deleting another agent's
   session.
-- Using any credential beyond the one the task names, including the Codex B account for
-  product use (B5).
+- Using any credential beyond the ones the task names. The owner-authorized
+  codex-a/codex-b development reviewer profiles are named credentials for this
+  scoped workflow; Codex B product use (B5) remains separately gated.
 - Never run `git clean`, `git reset --hard`, `git stash` (bare), `--force` or
   `--no-verify` against a worktree or branch you do not own. Never overwrite
   uncommitted work you did not write; inspect ownership first and prefer precise path
@@ -97,9 +135,11 @@ carry over.
   persistent Sessions 4000-4999. Persistent Sessions are not disposable cleanup
   targets. Do not destroy VM101 or LXC210; keep V2 frozen and never run its old
   allowlist against reused IDs.
-- Automatic and cross-account switching stay disabled until the manual-handoff,
-  telemetry, isolation and E2E gates pass. Unknown, stale or malformed quota is not an
-  exhaustion signal. Never resume a Codex thread under another identity or provider.
+- Production automatic and cross-account switching stay disabled until the
+  manual-handoff, telemetry, isolation and E2E gates pass. The owner separately
+  historically authorized quota-only codex-a to codex-b fallback for fresh development reviews;
+  that policy is inactive while the current B-only reviewer policy above applies. Unknown, stale or malformed quota is not exhaustion.
+  Never resume a Codex thread under another identity or provider.
 - Infra-touching slices are implemented only in a local worktree with PVE access,
   never blind from the cloud (D6). Windows is the client, not the Session host.
 - Source tests, CLI installation, transport initialization or HTTP 200 alone do not

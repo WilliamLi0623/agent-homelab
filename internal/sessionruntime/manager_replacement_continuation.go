@@ -54,12 +54,12 @@ func (m *Manager) continueReplacementPhase(ctx context.Context, binding store.Se
 					return binding, err
 				}
 			}
-			opened, err := m.openReplacement(ctx, tuple, kind)
+			request := MutationRequest{Kind: kind, VMID: target.VMID, SourceVMID: binding.VMID, TargetVMID: target.VMID, VolumeID: volume}
+			opened, plan, err := m.openReplacement(ctx, tuple, request)
 			if err != nil {
 				return binding, fmt.Errorf("no never-sent %s claim: %v: %w", kind, err, ErrReconciliationNeeded)
 			}
-			request := MutationRequest{Kind: kind, VMID: target.VMID, SourceVMID: binding.VMID, TargetVMID: target.VMID, VolumeID: volume}
-			opened, evidence, err := m.submitReplacement(ctx, opened, request)
+			opened, evidence, err := m.submitReplacement(ctx, opened, plan)
 			if err != nil {
 				return binding, err
 			}
@@ -105,11 +105,11 @@ func (m *Manager) continueReplacementPhase(ctx context.Context, binding store.Se
 		if err := m.observeReplacementDestroyedPreflight(ctx, binding, target, tuple.TargetWorkspaceVolumeID); err != nil {
 			return binding, err
 		}
-		opened, err := m.openReplacement(ctx, tuple, "destroy")
+		opened, plan, err := m.openReplacement(ctx, tuple, MutationRequest{Kind: "destroy"})
 		if err != nil {
 			return binding, fmt.Errorf("no never-sent destroy claim: %v: %w", err, ErrReconciliationNeeded)
 		}
-		opened, evidence, err := m.submitReplacement(ctx, opened, MutationRequest{Kind: "destroy", VMID: binding.VMID})
+		opened, evidence, err := m.submitReplacement(ctx, opened, plan)
 		if err != nil {
 			return binding, err
 		}

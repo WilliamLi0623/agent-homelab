@@ -446,18 +446,18 @@ func driveSessionRuntimeToStopped(t *testing.T, s *Store, bindingID string) {
 	}
 	if cur.State == "ALLOCATING" {
 		opClone, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
-			BindingID: bindingID, Expect: cur, NewState: "CREATING", NewPendingOperation: "create", Kind: "clone", Now: now,
+			BindingID: bindingID, Expect: cur, NewState: "CREATING", NewPendingOperation: "create", Kind: "clone", TaskExpectation: fixtureTaskExpectation(cur, "clone", 3900), Now: now,
 		})
 		if err != nil {
 			t.Fatalf("open clone: %v", err)
 		}
-		upidClone := fmt.Sprintf("UPID:node:1:1:1:clone:%d:root@pam:", cur.VMID)
+		upidClone := fixtureTaskUPID("clone", cur.VMID, 3900)
 		opClone, err = s.RecordBindingTaskUPID(ctx, bindingID, opClone.OpID, upidClone, now)
 		if err != nil {
 			t.Fatalf("record clone upid: %v", err)
 		}
 		cur, err = s.SettleBindingIssuance(ctx, SettleInput{
-			BindingID: bindingID, OpID: opClone.OpID, Expect: opClone, Evidence: Evidence{Kind: "S1", UPID: upidClone, Outcome: "succeeded"}, NewState: "CREATING", NewPendingOperation: "create", KeepTail: false, Now: now,
+			BindingID: bindingID, OpID: opClone.OpID, Expect: opClone, Evidence: fixtureTaskEvidence(t, opClone, "clone", upidClone), NewState: "CREATING", NewPendingOperation: "create", KeepTail: false, Now: now,
 		})
 		if err != nil {
 			t.Fatalf("settle clone: %v", err)
@@ -465,7 +465,7 @@ func driveSessionRuntimeToStopped(t *testing.T, s *Store, bindingID string) {
 	}
 	if cur.State == "CREATING" {
 		opCfg, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
-			BindingID: bindingID, Expect: cur, NewState: "CREATING", NewPendingOperation: "create", Kind: "config", Now: now,
+			BindingID: bindingID, Expect: cur, NewState: "CREATING", NewPendingOperation: "create", Kind: "config", TaskExpectation: fixtureTaskExpectation(cur, "config", 3900), Now: now,
 		})
 		if err != nil {
 			t.Fatalf("open config: %v", err)
@@ -479,18 +479,18 @@ func driveSessionRuntimeToStopped(t *testing.T, s *Store, bindingID string) {
 	}
 	if cur.State == "STARTING" {
 		opStart, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
-			BindingID: bindingID, Expect: cur, NewState: "STARTING", NewPendingOperation: "start", Kind: "start", Now: now,
+			BindingID: bindingID, Expect: cur, NewState: "STARTING", NewPendingOperation: "start", Kind: "start", TaskExpectation: fixtureTaskExpectation(cur, "start", 3900), Now: now,
 		})
 		if err != nil {
 			t.Fatalf("open start: %v", err)
 		}
-		upidStart := fmt.Sprintf("UPID:node:1:1:1:start:%d:root@pam:", cur.VMID)
+		upidStart := fixtureTaskUPID("start", cur.VMID, 3900)
 		opStart, err = s.RecordBindingTaskUPID(ctx, bindingID, opStart.OpID, upidStart, now)
 		if err != nil {
 			t.Fatalf("record start upid: %v", err)
 		}
 		cur, err = s.SettleBindingIssuance(ctx, SettleInput{
-			BindingID: bindingID, OpID: opStart.OpID, Expect: opStart, Evidence: Evidence{Kind: "S1", UPID: upidStart, Outcome: "succeeded"}, NewState: "READY", NewPendingOperation: "", KeepTail: false, Now: now,
+			BindingID: bindingID, OpID: opStart.OpID, Expect: opStart, Evidence: fixtureTaskEvidence(t, opStart, "start", upidStart), NewState: "READY", NewPendingOperation: "", KeepTail: false, Now: now,
 		})
 		if err != nil {
 			t.Fatalf("settle start: %v", err)
@@ -498,18 +498,18 @@ func driveSessionRuntimeToStopped(t *testing.T, s *Store, bindingID string) {
 	}
 	if cur.State == "READY" {
 		opStop, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
-			BindingID: bindingID, Expect: cur, NewState: "STOPPING", NewPendingOperation: "stop", Kind: "stop", Now: now,
+			BindingID: bindingID, Expect: cur, NewState: "STOPPING", NewPendingOperation: "stop", Kind: "stop", TaskExpectation: fixtureTaskExpectation(cur, "stop", 3900), Now: now,
 		})
 		if err != nil {
 			t.Fatalf("open stop: %v", err)
 		}
-		upidStop := fmt.Sprintf("UPID:node:1:1:1:stop:%d:root@pam:", cur.VMID)
+		upidStop := fixtureTaskUPID("stop", cur.VMID, 3900)
 		opStop, err = s.RecordBindingTaskUPID(ctx, bindingID, opStop.OpID, upidStop, now)
 		if err != nil {
 			t.Fatalf("record stop upid: %v", err)
 		}
 		_, err = s.SettleBindingIssuance(ctx, SettleInput{
-			BindingID: bindingID, OpID: opStop.OpID, Expect: opStop, Evidence: Evidence{Kind: "S1", UPID: upidStop, Outcome: "succeeded"}, NewState: "STOPPED", NewPendingOperation: "", KeepTail: false, Now: now,
+			BindingID: bindingID, OpID: opStop.OpID, Expect: opStop, Evidence: fixtureTaskEvidence(t, opStop, "stop", upidStop), NewState: "STOPPED", NewPendingOperation: "", KeepTail: false, Now: now,
 		})
 		if err != nil {
 			t.Fatalf("settle stop: %v", err)
@@ -527,18 +527,18 @@ func driveSessionRuntimeToDeleted(t *testing.T, s *Store, bindingID string) {
 		t.Fatalf("ReadBindingTuple: %v", err)
 	}
 	opDel, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
-		BindingID: bindingID, Expect: cur, NewState: "DELETING", NewPendingOperation: "delete", Kind: "destroy", Now: now,
+		BindingID: bindingID, Expect: cur, NewState: "DELETING", NewPendingOperation: "delete", Kind: "destroy", TaskExpectation: fixtureTaskExpectation(cur, "destroy", 3900), Now: now,
 	})
 	if err != nil {
 		t.Fatalf("open destroy: %v", err)
 	}
-	upidDel := fmt.Sprintf("UPID:node:1:1:1:destroy:%d:root@pam:", cur.VMID)
+	upidDel := fixtureTaskUPID("destroy", cur.VMID, 3900)
 	opDel, err = s.RecordBindingTaskUPID(ctx, bindingID, opDel.OpID, upidDel, now)
 	if err != nil {
 		t.Fatalf("record destroy upid: %v", err)
 	}
 	_, err = s.SettleBindingIssuance(ctx, SettleInput{
-		BindingID: bindingID, OpID: opDel.OpID, Expect: opDel, Evidence: Evidence{Kind: "S1", UPID: upidDel, Outcome: "succeeded"}, NewState: "DELETED", NewPendingOperation: "", KeepTail: false, Now: now,
+		BindingID: bindingID, OpID: opDel.OpID, Expect: opDel, Evidence: fixtureTaskEvidence(t, opDel, "destroy", upidDel), NewState: "DELETED", NewPendingOperation: "", KeepTail: false, Now: now,
 	})
 	if err != nil {
 		t.Fatalf("settle destroy: %v", err)

@@ -47,11 +47,11 @@ func TestMutationKindsHaveExactlyOneLeafWithoutPolling(t *testing.T) {
 				if kind == "config" || kind == "attach" {
 					fmt.Fprint(w, `{"data":null}`)
 				} else {
-					fmt.Fprint(w, `{"data":"UPID:pve-node:001:002:003:task:4001:root@pam:"}`)
+					fmt.Fprint(w, `{"data":"UPID:pve-node:001:002:003:task:4001:root@pam!unit:"}`)
 				}
 			}))
 			defer s.Close()
-			r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "test-token"})
+			r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "root@pam!unit=fixture-secret"})
 			request := MutationRequest{Kind: kind, VMID: 4001, SourceVMID: 4001, TargetVMID: 4002, VolumeID: "pool:subvol-4001-disk-1", DiscardWorkspace: "pool:subvol-4001-disk-1", Clone: RuntimeRequest{VMID: 4001, TemplateVMID: 3900, SystemStorage: SessionSystemStorage, WorkspaceStorage: "pool", WorkspaceSizeGiB: 32, SessionID: "fixture-session", EpochID: "fixture-epoch", Generation: "fixture-generation", Hostname: "fixture-host"}}
 			if kind == "move" {
 				request.VMID = 4002
@@ -94,7 +94,7 @@ func TestMutationPreflight4xxNeverBecomesLeafRejection(t *testing.T) {
 		fmt.Fprint(w, `{"errors":{}}`)
 	}))
 	defer s.Close()
-	r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "test-token"})
+	r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "root@pam!unit=fixture-secret"})
 	got, err := r.SubmitMutation(context.Background(), MutationRequest{Kind: "destroy", VMID: 4001})
 	if err == nil || got.Kind != MutationAmbiguous || calls != 1 {
 		t.Fatalf("preflight forged S0: %+v %v calls=%d", got, err, calls)
@@ -108,12 +108,12 @@ func TestMutationSubmitOneRequestAndStrictEvidence(t *testing.T) {
 		kind    MutationSubmissionKind
 		wantErr bool
 	}{
-		{`{"data":"UPID:pve-node:001:002:003:vzstart:4001:root@pam:"}`, 200, MutationTaskAccepted, false},
+		{`{"data":"UPID:pve-node:001:002:003:vzstart:4001:root@pam!unit:"}`, 200, MutationTaskAccepted, false},
 		{`{"data":null}`, 200, MutationAmbiguous, true},
 		{`{}`, 200, MutationAmbiguous, true},
 		{`{"data":"bad"}`, 200, MutationAmbiguous, true},
-		{`{"data":"UPID:other:001:002:003:vzstart:4001:root@pam:"}`, 200, MutationAmbiguous, true},
-		{`{"data":"UPID:pve-node:001:002:003:vzstart:4001:root@pam:"} trailing`, 200, MutationAmbiguous, true},
+		{`{"data":"UPID:other:001:002:003:vzstart:4001:root@pam!unit:"}`, 200, MutationAmbiguous, true},
+		{`{"data":"UPID:pve-node:001:002:003:vzstart:4001:root@pam!unit:"} trailing`, 200, MutationAmbiguous, true},
 		{`{"errors":{"vmid":"denied"}}`, 403, MutationSynchronousRejected, false},
 		{`{}`, 500, MutationAmbiguous, true},
 	} {
@@ -128,7 +128,7 @@ func TestMutationSubmitOneRequestAndStrictEvidence(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			}))
 			defer s.Close()
-			r, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "test-token"})
+			r, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "root@pam!unit=fixture-secret"})
 			if err != nil {
 				t.Fatal(err)
 			}

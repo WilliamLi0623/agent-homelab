@@ -151,6 +151,7 @@ type OpenIssuanceInput struct {
 	NewState, NewPendingOperation string
 	Kind                          string // clone | config | start | stop | destroy
 	Now                           time.Time
+	TaskExpectation               *TaskExpectation
 }
 
 // checkBindingIssuanceChain enforces chain admission for binding issuances:
@@ -350,6 +351,11 @@ func (s *Store) OpenBindingIssuance(ctx context.Context, in OpenIssuanceInput) (
 	if rows != 1 {
 		return BindingTuple{}, ErrIssuanceConflict
 	}
+	opened := current
+	opened.OpID, opened.OpKind, opened.OpVMID, opened.OpIssuedRevision = opID, in.Kind, current.VMID, newRevision
+	if err := writeTaskExpectation(ctx, conn, bindingTaskOperation(opened), in.TaskExpectation, in.Now); err != nil {
+		return BindingTuple{}, err
+	}
 	// Publish the exact operation while this transaction still excludes tail
 	// finishers. A rolled-back op can never match a successful tail ledger.
 	s.recordOwnedLoginStop(loginOwner, opID)
@@ -445,10 +451,11 @@ func (s *Store) RecordBindingTaskUPID(ctx context.Context, bindingID, opID, upid
 
 // Evidence represents the settlement observation proof (S0 definite response or S1 correlated task end).
 type Evidence struct {
-	Kind    string // "S0" definite response, or "S1" correlated task end
-	UPID    string // required exactly for S1
-	Node    string // optional for S1
-	Outcome string // S0: succeeded|rejected ; S1: succeeded|failed
+	Kind                                                        string // "S0" definite response, or "S1" correlated task end
+	UPID                                                        string // required exactly for S1
+	Node                                                        string // optional for S1
+	Outcome                                                     string // S0: succeeded|rejected ; S1: succeeded|failed
+	TaskType, TaskID, TaskPrincipal, TaskStatus, TaskExitStatus string
 }
 
 // SettleInput provides parameters to settle an open operation issuance.
@@ -546,33 +553,7 @@ func (s *Store) SettleBindingIssuance(ctx context.Context, in SettleInput) (Bind
 	}
 
 	// INSERT ledger row: ordinary INSERT, never REPLACE
-	var upidArg, nodeArg any
-	if in.Evidence.Kind == "S1" {
-		upidArg = in.Evidence.UPID
-	}
-	if in.Evidence.Node != "" {
-		nodeArg = in.Evidence.Node
-	}
-
-	_, err = conn.ExecContext(ctx, `INSERT INTO session_op_settlements (
-		op_id, table_name, row_id, row_generation,
-		kind, vmid, issued_revision,
-		evidence, upid, node, outcome,
-		settled_revision, settled_at
-	) VALUES (?, 'session_runtime_bindings', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		in.OpID,
-		current.ID,
-		current.Generation,
-		current.OpKind,
-		current.OpVMID,
-		current.OpIssuedRevision,
-		in.Evidence.Kind,
-		upidArg,
-		nodeArg,
-		in.Evidence.Outcome,
-		current.Revision,
-		formatSessionTime(in.Now),
-	)
+	err = insertTaskSettlement(ctx, conn, bindingTaskOperation(current), in.Evidence, current.Revision, in.Now)
 	if err != nil {
 		return BindingTuple{}, fmt.Errorf("insert settlement: %w", err)
 	}
@@ -794,33 +775,7 @@ func (s *Store) HandoffBindingIssuance(ctx context.Context, in HandoffInput) (Bi
 	}
 
 	// INSERT ledger row
-	var upidArg, nodeArg any
-	if in.Settle.Evidence.Kind == "S1" {
-		upidArg = in.Settle.Evidence.UPID
-	}
-	if in.Settle.Evidence.Node != "" {
-		nodeArg = in.Settle.Evidence.Node
-	}
-
-	_, err = conn.ExecContext(ctx, `INSERT INTO session_op_settlements (
-		op_id, table_name, row_id, row_generation,
-		kind, vmid, issued_revision,
-		evidence, upid, node, outcome,
-		settled_revision, settled_at
-	) VALUES (?, 'session_runtime_bindings', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		in.Settle.OpID,
-		current.ID,
-		current.Generation,
-		current.OpKind,
-		current.OpVMID,
-		current.OpIssuedRevision,
-		in.Settle.Evidence.Kind,
-		upidArg,
-		nodeArg,
-		in.Settle.Evidence.Outcome,
-		current.Revision,
-		formatSessionTime(in.Settle.Now),
-	)
+	err = insertTaskSettlement(ctx, conn, bindingTaskOperation(current), in.Settle.Evidence, current.Revision, in.Settle.Now)
 	if err != nil {
 		return BindingTuple{}, fmt.Errorf("insert handoff settlement: %w", err)
 	}
@@ -938,6 +893,11 @@ func (s *Store) HandoffBindingIssuance(ctx context.Context, in HandoffInput) (Bi
 		return BindingTuple{}, ErrIssuanceConflict
 	}
 
+	opened := current
+	opened.OpID, opened.OpKind, opened.OpVMID, opened.OpIssuedRevision = nextOpID, in.Next.Kind, current.VMID, finalRevision
+	if err := writeTaskExpectation(ctx, conn, bindingTaskOperation(opened), in.Next.TaskExpectation, in.Next.Now); err != nil {
+		return BindingTuple{}, err
+	}
 	if err := finish(true); err != nil {
 		return BindingTuple{}, fmt.Errorf("commit handoff binding issuance: %w", err)
 	}
