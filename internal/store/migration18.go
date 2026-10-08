@@ -8,6 +8,10 @@ var migration18Statements = []string{
  UNION SELECT phase_op_id FROM session_runtime_replacements WHERE phase_op_id IS NOT NULL`,
 	`CREATE TRIGGER stlo_immutable_update BEFORE UPDATE ON session_task_legacy_operations BEGIN SELECT RAISE(ABORT,'legacy task marker is immutable'); END`,
 	`CREATE TRIGGER stlo_immutable_delete BEFORE DELETE ON session_task_legacy_operations BEGIN SELECT RAISE(ABORT,'legacy task marker is immutable'); END`,
+	`CREATE TRIGGER stlo_insert_guard BEFORE INSERT ON session_task_legacy_operations WHEN
+ EXISTS(SELECT 1 FROM session_task_legacy_operations WHERE op_id=NEW.op_id)
+ OR EXISTS(SELECT 1 FROM session_task_legacy_operations WHERE rowid=NEW.rowid)
+ BEGIN SELECT RAISE(ABORT,'legacy task marker is immutable'); END`,
 	`CREATE TABLE session_task_expectations (
  op_id TEXT PRIMARY KEY, version INTEGER NOT NULL CHECK(version=1),
  table_name TEXT NOT NULL CHECK(table_name IN ('session_runtime_bindings','session_runtime_replacements')),
@@ -35,6 +39,7 @@ var migration18Statements = []string{
 	`CREATE TRIGGER ste_immutable_delete BEFORE DELETE ON session_task_expectations BEGIN SELECT RAISE(ABORT,'task expectation is immutable'); END`,
 	`CREATE TRIGGER ste_insert_guard BEFORE INSERT ON session_task_expectations WHEN
  EXISTS(SELECT 1 FROM session_task_expectations WHERE op_id=NEW.op_id)
+ OR EXISTS(SELECT 1 FROM session_task_expectations WHERE rowid=NEW.rowid)
  OR EXISTS(SELECT 1 FROM session_task_legacy_operations WHERE op_id=NEW.op_id)
  OR EXISTS(SELECT 1 FROM session_op_settlements WHERE op_id=NEW.op_id)
  OR NOT (
@@ -68,6 +73,10 @@ var migration18Statements = []string{
  AND NEW.task_status='stopped' AND trim(NEW.task_exit_status)<>''
  AND NEW.outcome=CASE WHEN NEW.task_exit_status='OK' THEN 'succeeded' ELSE 'failed' END
  AND substr(NEW.upid,1,length('UPID:'||e.node||':'))='UPID:'||e.node||':'
- AND substr(NEW.upid,-length(':'||e.task_type||':'||e.task_id||':'||e.principal||':'))=':'||e.task_type||':'||e.task_id||':'||e.principal||':')))
+ AND substr(NEW.upid,-length(':'||e.task_type||':'||e.task_id||':'||e.principal||':'))=':'||e.task_type||':'||e.task_id||':'||e.principal||':'
+ AND length(NEW.upid)-length(replace(NEW.upid,':',''))=8
+ AND instr(NEW.upid,'::')=0
+ AND instr(NEW.upid,' ')=0 AND instr(NEW.upid,'/')=0 AND instr(NEW.upid,'?')=0 AND instr(NEW.upid,'#')=0
+ AND instr(NEW.upid,char(9))=0 AND instr(NEW.upid,char(10))=0 AND instr(NEW.upid,char(13))=0)))
  BEGIN SELECT RAISE(ABORT,'settlement requires its exact task expectation'); END`,
 }
