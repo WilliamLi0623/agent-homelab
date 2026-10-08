@@ -207,7 +207,14 @@ func (m *Manager) settleReplacement(ctx context.Context, tuple store.Replacement
 func (m *Manager) handoffReplacement(ctx context.Context, tuple store.ReplacementTuple, evidence store.Evidence, nextPhase string, request MutationRequest, volume string) (store.ReplacementTuple, PreparedMutation, error) {
 	plan, err := m.prepareReplacement(ctx, tuple, request)
 	if err != nil {
-		return tuple, plan, err
+		// The predecessor already succeeded: persist its exact receipt with
+		// the same settlement the handoff would have written, so the
+		// successor stays provably unsent and explicitly continuable.
+		// The predecessor is never resubmitted from this path.
+		if _, settleErr := m.settleReplacement(ctx, tuple, evidence, nextPhase, volume, false); settleErr != nil {
+			return tuple, plan, fmt.Errorf("successor preparation failed and predecessor receipt could not persist: %v: %w", settleErr, err)
+		}
+		return tuple, plan, fmt.Errorf("successor never sent; predecessor success persisted for explicit continuation: %w", err)
 	}
 	persistCtx, cancel := persistenceContext(ctx)
 	defer cancel()

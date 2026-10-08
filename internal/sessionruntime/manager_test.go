@@ -81,6 +81,10 @@ type fakeRuntime struct {
 	mutationEvents    []string
 	onMutationSubmit  func(MutationRequest) (MutationSubmission, error)
 	onMutationObserve func(string) (MutationTaskObservation, error)
+	// onPrepare overrides preparation per request; tests use it to inject a
+	// transient successor-preparation failure while the default stays
+	// available via prepareDefault.
+	onPrepare func(context.Context, MutationRequest) (PreparedMutation, error)
 }
 
 // taskAcceptanceSubmission builds the recorded task submission matching the
@@ -102,7 +106,14 @@ func taskAcceptanceSubmission(request MutationRequest) MutationSubmission {
 // the settlement ledger refuses any UPID that already settled.
 var fakeTaskSeq atomic.Uint64
 
-func (r *fakeRuntime) PrepareMutation(_ context.Context, request MutationRequest) (PreparedMutation, error) {
+func (r *fakeRuntime) PrepareMutation(ctx context.Context, request MutationRequest) (PreparedMutation, error) {
+	if r.onPrepare != nil {
+		return r.onPrepare(ctx, request)
+	}
+	return r.prepareDefault(request)
+}
+
+func (r *fakeRuntime) prepareDefault(request MutationRequest) (PreparedMutation, error) {
 	expected := store.TaskExpectation{Version: 1, SessionID: request.SessionID, EpochID: request.EpochID, Generation: request.Generation, Node: "pve-node", Principal: "root@pam!unit", SourceVMID: request.VMID, TargetVMID: request.VMID, TaskType: issuanceTaskType(request.Kind), TaskID: fmt.Sprint(request.VMID)}
 	switch request.Kind {
 	case "clone":
