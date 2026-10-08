@@ -240,6 +240,19 @@ func (m *Manager) existingCreateBinding(ctx context.Context, request CreateReque
 		continued, err := m.continueCreate(ctx, binding)
 		return continued, true, err
 	}
+	if binding.State == "UNKNOWN" && binding.PendingOperation == "start" {
+		tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+		if err != nil {
+			return binding, true, err
+		}
+		if tuple.OpID == "" {
+			// Settled config with no open issuance: continue the never-sent
+			// start instead of resubmitting config. An open start issuance
+			// still falls through to reconcile-before-retry below.
+			continued, err := m.continueCreate(ctx, binding)
+			return continued, true, err
+		}
+	}
 	if binding.State != "READY" || binding.PendingOperation != "" {
 		return binding, true, fmt.Errorf("existing Session runtime is %s with pending operation %q; reconcile before retry: %w", binding.State, binding.PendingOperation, store.ErrSessionRuntimeBindingConflict)
 	}
@@ -297,14 +310,25 @@ func (m *Manager) completeCreateConfig(ctx context.Context, binding store.Sessio
 	if configEvidence.Outcome != "succeeded" {
 		return m.settleBinding(ctx, binding, configTuple, configEvidence, "FAILED", "", false)
 	}
-	if err := m.verifyCreatedConfig(ctx, binding, runtimeRequest, workspace); err != nil {
-		return m.currentBindingWithError(ctx, binding, fmt.Errorf("%w: config verification: %v: %w", ErrOutcomeUnknown, err, ErrReconciliationNeeded))
-	}
-	startTuple, startPlan, err := m.handoffBinding(ctx, configTuple, configEvidence, "UNKNOWN", "start", MutationRequest{Kind: "start"}, "start", false)
+	// The definite config receipt persists before verification: a later
+	// failure leaves start provably unsent for explicit continuation.
+	// Pending stays on start exactly as the handoff would record it, so the
+	// create-needs-config trigger and the Create router observe the same row.
+	binding, err := m.settleBinding(ctx, binding, configTuple, configEvidence, "UNKNOWN", "start", false)
 	if err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
-	startTuple, startEvidence, err := m.submitBinding(ctx, startTuple, startPlan)
+	return m.finishVerifiedConfig(ctx, binding, runtimeRequest, workspace)
+}
+
+// finishVerifiedConfig re-verifies settled config, opens the never-sent
+// start and drives it to READY. It never resubmits config: the receipt is
+// already durable, and the verification gate still precedes the start.
+func (m *Manager) finishVerifiedConfig(ctx context.Context, binding store.SessionRuntimeBinding, runtimeRequest RuntimeRequest, workspace string) (store.SessionRuntimeBinding, error) {
+	if err := m.verifyCreatedConfig(ctx, binding, runtimeRequest, workspace); err != nil {
+		return m.currentBindingWithError(ctx, binding, fmt.Errorf("%w: config verification: %v: %w", ErrOutcomeUnknown, err, ErrReconciliationNeeded))
+	}
+	startTuple, startEvidence, err := m.issueBinding(ctx, binding, MutationRequest{Kind: "start", VMID: binding.VMID})
 	if err != nil {
 		return m.currentBindingWithError(ctx, binding, err)
 	}
@@ -332,6 +356,13 @@ func (m *Manager) continueCreate(ctx context.Context, binding store.SessionRunti
 	request := RuntimeRequest{VMID: binding.VMID, SessionID: binding.SessionID, EpochID: binding.EpochID, Generation: binding.Generation, TemplateVMID: m.config.TemplateVMID, SystemStorage: m.config.SystemStorage, WorkspaceStorage: m.config.WorkspaceStorage, WorkspaceSizeGiB: m.config.WorkspaceSizeGiB, WorkspaceVolumeID: session.WorkspaceVolumeID, Hostname: sessionHostname(binding.SessionID, binding.EpochID, binding.Generation)}
 	var evidence store.Evidence
 	if tuple.OpID == "" {
+		if _, err := m.store.SuccessfulBindingConfigOp(ctx, tuple); err == nil {
+			// Config already succeeded: re-verify and open the never-sent
+			// start instead of resubmitting config.
+			return m.finishVerifiedConfig(ctx, binding, request, session.WorkspaceVolumeID)
+		} else if !errors.Is(err, store.ErrIssuanceInvalid) {
+			return binding, err
+		}
 		plan, prepareErr := m.prepareBinding(ctx, tuple, MutationRequest{Kind: "config", Clone: request})
 		if prepareErr != nil {
 			return binding, prepareErr
@@ -648,6 +679,12 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 				_, settleErr := m.settleReplacement(ctx, opened, evidence, intent.Phase, "", false)
 				return binding, settleErr
 			}
+			// The definite config receipt persists before any readback: a later
+			// failure leaves move provably unsent for explicit continuation.
+			opened, err = m.settleReplacement(ctx, opened, evidence, store.ReplacementMoveRequested, "", false)
+			if err != nil {
+				return binding, err
+			}
 			if err := m.observeReplacementClone(ctx, target); err != nil {
 				return binding, fmt.Errorf("config result held pending ownership/isolation checks: %w", err)
 			}
@@ -657,9 +694,9 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
 				return binding, fmt.Errorf("verify source ownership before move: %w", err)
 			}
-			moveTuple, movePlan, handoffErr := m.handoffReplacement(ctx, opened, evidence, store.ReplacementMoveRequested, MutationRequest{Kind: "move", SourceVMID: binding.VMID, TargetVMID: target.VMID, VolumeID: intent.WorkspaceVolumeID}, "")
-			if handoffErr != nil {
-				return binding, handoffErr
+			moveTuple, movePlan, err := m.openReplacement(ctx, opened, MutationRequest{Kind: "move", SourceVMID: binding.VMID, TargetVMID: target.VMID, VolumeID: intent.WorkspaceVolumeID})
+			if err != nil {
+				return binding, err
 			}
 			moveTuple, moveEvidence, moveErr := m.submitReplacement(ctx, moveTuple, movePlan)
 			if moveErr != nil {
@@ -687,10 +724,16 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 					_, settleErr := m.settleReplacement(ctx, attachTuple, attachEvidence, store.ReplacementMoveRequested, "", false)
 					return binding, settleErr
 				}
+				// The definite attach receipt persists before any readback: a later
+				// failure leaves destroy provably unsent for explicit continuation.
+				attachTuple, err = m.settleReplacement(ctx, attachTuple, attachEvidence, store.ReplacementDestroyRequested, moved, false)
+				if err != nil {
+					return binding, err
+				}
 				if mounted, err := m.runtime.WorkspaceVolume(ctx, target.VMID); err != nil || mounted != moved {
 					return binding, fmt.Errorf("attach result failed workspace verification: %w", ErrReconciliationNeeded)
 				}
-				destroyTuple, plan, err := m.handoffReplacement(ctx, attachTuple, attachEvidence, store.ReplacementDestroyRequested, MutationRequest{Kind: "destroy"}, moved)
+				destroyTuple, plan, err := m.openReplacement(ctx, attachTuple, MutationRequest{Kind: "destroy"})
 				if err != nil {
 					return binding, err
 				}

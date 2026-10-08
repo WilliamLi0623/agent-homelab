@@ -145,3 +145,118 @@ func TestHandoffAttachSuccessSurvivesDestroyPrepareFailure(t *testing.T) {
 		t.Fatalf("destroy calls = %d, want exactly one send after recovery", runtime.deleteCalls)
 	}
 }
+
+// A transient readback failure after config S0 success must not lose the
+// receipt: config stays durably settled, move stays unsent, and explicit
+// continuation finishes without resending config.
+func TestHandoffConfigReceiptSurvivesReadbackFailure(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "sessions.sqlite")
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManagerAt(t, path, runtime)
+	createReadyRuntime(t, manager)
+	runtime.onCall = func(call string) {
+		if call == "clone" {
+			runtime.failObserveOnce = errors.New("transient observation failure")
+		}
+	}
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); err == nil {
+		t.Fatal("Replace succeeded despite readback failure")
+	}
+	tuple, err := db.ReadReplacementTuple(ctx, "binding-a", "gen-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tuple.Phase != store.ReplacementMoveRequested || tuple.OpID != "" {
+		t.Fatalf("replacement = %+v; want settled move_requested with no open issuance", tuple)
+	}
+	if ok, err := db.ReplacementKindSucceeded(ctx, tuple, "config"); err != nil || !ok {
+		t.Fatalf("config S0 receipt lost: ok=%t err=%v", ok, err)
+	}
+	if runtime.moveCalls != 0 {
+		t.Fatalf("move submitted %d times; successor must stay unsent", runtime.moveCalls)
+	}
+	runtime.onCall = nil
+	replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+	if err != nil || replaced.State != "READY" || replaced.Generation != "gen-2" || replaced.VMID != 4001 {
+		t.Fatalf("continuation = %+v, %v; want READY gen-2 on 4001", replaced, err)
+	}
+	if runtime.moveCalls != 1 {
+		t.Fatalf("move calls = %d, want exactly one send after recovery", runtime.moveCalls)
+	}
+}
+
+// A transient readback failure after attach S0 success keeps the attach
+// receipt settled and destroy unsent until explicit continuation.
+func TestHandoffAttachReceiptSurvivesReadbackFailure(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "sessions.sqlite")
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManagerAt(t, path, runtime)
+	createReadyRuntime(t, manager)
+	runtime.workspaceKey = "unused0"
+	runtime.onCall = func(call string) {
+		if call == "attach" {
+			runtime.failWorkspaceVolumeOnce = errors.New("transient workspace read failure")
+		}
+	}
+	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); err == nil {
+		t.Fatal("Replace succeeded despite readback failure")
+	}
+	tuple, err := db.ReadReplacementTuple(ctx, "binding-a", "gen-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tuple.Phase != store.ReplacementDestroyRequested || tuple.OpID != "" {
+		t.Fatalf("replacement = %+v; want settled destroy_requested with no open issuance", tuple)
+	}
+	if ok, err := db.ReplacementKindSucceeded(ctx, tuple, "attach"); err != nil || !ok {
+		t.Fatalf("attach S0 receipt lost: ok=%t err=%v", ok, err)
+	}
+	if runtime.deleteCalls != 0 {
+		t.Fatalf("destroy submitted %d times; successor must stay unsent", runtime.deleteCalls)
+	}
+	runtime.onCall = nil
+	replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+	if err != nil || replaced.State != "READY" || replaced.Generation != "gen-2" || replaced.VMID != 4001 {
+		t.Fatalf("continuation = %+v, %v; want READY gen-2 on 4001", replaced, err)
+	}
+	if runtime.deleteCalls != 1 {
+		t.Fatalf("destroy calls = %d, want exactly one send after recovery", runtime.deleteCalls)
+	}
+}
+
+// A transient verification failure after create-config S0 success keeps the
+// config receipt settled and start unsent until explicit Create retry
+// re-verifies and opens the never-sent start without resending config.
+func TestCreateConfigReceiptSurvivesVerifyFailure(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	runtime.onCall = func(call string) {
+		if call == "clone" {
+			runtime.failVerifyOnce = errors.New("transient ownership read failure")
+		}
+	}
+	if _, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}); err == nil {
+		t.Fatal("Create succeeded despite verification failure")
+	}
+	tuple, err := db.ReadBindingTuple(ctx, "binding-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tuple.OpID != "" {
+		t.Fatalf("binding retains an open issuance: %+v", tuple)
+	}
+	if _, err := db.SuccessfulBindingConfigOp(ctx, tuple); err != nil {
+		t.Fatalf("config S0 receipt lost: %v", err)
+	}
+	if runtime.startCalls != 0 {
+		t.Fatalf("start submitted %d times; successor must stay unsent", runtime.startCalls)
+	}
+	runtime.onCall = nil
+	created, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
+	if err != nil || created.State != "READY" || created.VMID != 4000 {
+		t.Fatalf("continuation = %+v, %v; want READY on 4000", created, err)
+	}
+}

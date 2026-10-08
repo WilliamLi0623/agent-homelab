@@ -115,8 +115,22 @@ func (s *Store) FinishBindingTail(ctx context.Context, expect BindingTuple, newS
 // SuccessfulReplacementConfigOp names the unique config settlement consumed
 // by StartReplacedGeneration's own full-tuple transaction.
 func (s *Store) SuccessfulReplacementConfigOp(ctx context.Context, tuple ReplacementTuple) (string, error) {
+
 	var op string
 	err := s.db.QueryRowContext(ctx, `SELECT op_id FROM session_op_settlements WHERE table_name='session_runtime_replacements' AND row_id=? AND row_generation=? AND vmid=? AND kind='config' AND outcome='succeeded'`, tuple.RuntimeBindingID, tuple.TargetGeneration, tuple.TargetVMID).Scan(&op)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrIssuanceInvalid
+	}
+	return op, err
+}
+
+// SuccessfulBindingConfigOp returns the succeeded config op id for a binding
+// generation, or ErrIssuanceInvalid when none is recorded. Continuations use
+// it to distinguish a settled config (open the never-sent start) from a
+// config that was never sent.
+func (s *Store) SuccessfulBindingConfigOp(ctx context.Context, tuple BindingTuple) (string, error) {
+	var op string
+	err := s.db.QueryRowContext(ctx, `SELECT op_id FROM session_op_settlements WHERE table_name='session_runtime_bindings' AND row_id=? AND row_generation=? AND vmid=? AND kind='config' AND outcome='succeeded'`, tuple.ID, tuple.Generation, tuple.VMID).Scan(&op)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrIssuanceInvalid
 	}

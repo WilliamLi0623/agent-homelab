@@ -85,6 +85,12 @@ type fakeRuntime struct {
 	// transient successor-preparation failure while the default stays
 	// available via prepareDefault.
 	onPrepare func(context.Context, MutationRequest) (PreparedMutation, error)
+	// One-shot transient failures, consumed by the next matching call, let
+	// tests inject a readback error at an exact step without disturbing
+	// earlier identical calls.
+	failVerifyOnce          error
+	failObserveOnce         error
+	failWorkspaceVolumeOnce error
 }
 
 // taskAcceptanceSubmission builds the recorded task submission matching the
@@ -271,6 +277,11 @@ func (r *fakeRuntime) key() string {
 }
 
 func (r *fakeRuntime) WorkspaceVolume(_ context.Context, vmid int) (string, error) {
+	if r.failWorkspaceVolumeOnce != nil {
+		err := r.failWorkspaceVolumeOnce
+		r.failWorkspaceVolumeOnce = nil
+		return "", err
+	}
 	if r.workspaceOwner != vmid || r.workspaceVolumeID == "" || r.key() != "mp0" {
 		return "", errors.New("Session workspace mount mp0 is missing")
 	}
@@ -369,6 +380,11 @@ func (r *fakeRuntime) Stop(_ context.Context, vmid int) error {
 
 func (r *fakeRuntime) Observe(_ context.Context, vmid int) (RuntimeState, error) {
 	r.observeCalls++
+	if r.failObserveOnce != nil {
+		err := r.failObserveOnce
+		r.failObserveOnce = nil
+		return RuntimeUnknown, err
+	}
 	if r.observeErr != nil {
 		return RuntimeUnknown, r.observeErr
 	}
@@ -380,6 +396,11 @@ func (r *fakeRuntime) Observe(_ context.Context, vmid int) (RuntimeState, error)
 
 func (r *fakeRuntime) VerifyIdentity(context.Context, store.SessionRuntimeBinding) error {
 	r.verifyCalls++
+	if r.failVerifyOnce != nil {
+		err := r.failVerifyOnce
+		r.failVerifyOnce = nil
+		return err
+	}
 	return r.verifyErr
 }
 

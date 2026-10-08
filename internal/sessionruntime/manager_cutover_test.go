@@ -248,8 +248,12 @@ func TestMutationCutoverConfigGateFailureRetainsOpenConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tuple.OpKind != "config" || tuple.OpID == "" || tuple.PendingOperation != "create" || tuple.ForeignWrite {
-		t.Fatalf("config issuance lost: %+v", tuple)
+	// The definite config receipt is settled while start stays unsent.
+	if tuple.OpID != "" {
+		t.Fatalf("config issuance still open: %+v", tuple)
+	}
+	if _, err := db.SuccessfulBindingConfigOp(context.Background(), tuple); err != nil {
+		t.Fatalf("config S0 receipt lost: %v", err)
 	}
 	for _, request := range runtime.mutationCalls {
 		if request.Kind == "start" {
@@ -258,5 +262,12 @@ func TestMutationCutoverConfigGateFailureRetainsOpenConfig(t *testing.T) {
 	}
 	if !errors.Is(manager.Stop(context.Background(), "session-a", "epoch-a"), store.ErrSessionRuntimeBindingConflict) {
 		t.Fatal("stop admitted over config")
+	}
+	// Once the gate recovers, explicit continuation re-verifies and opens
+	// the never-sent start without resending config.
+	runtime.isolatedErr = nil
+	created, err := manager.Create(context.Background(), CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
+	if err != nil || created.State != "READY" {
+		t.Fatalf("continuation = %+v, %v; want READY", created, err)
 	}
 }
