@@ -85,25 +85,31 @@ never success; success needs a result object with all expected fields
 array with terminal cursor); a nonterminal cursor past the page bound, a
 nonzero child exit, or a forced kill all fail the probe.
 
-Fresh result (Codex CLI 0.161.0):
+Fresh result (Codex CLI 0.161.0), exact command
+`python3 scripts/probes/p28-linux-appserver-handshake.py --timeout 25`
+→ exit 0:
 
 ```json
 {
   "initialize_ok": true,
   "codex_home_isolated": true,
   "account_outcome": "logged-out-null",
-  "thread_list_outcome": "result-object",
+  "thread_list_outcome": "complete",
   "thread_count": 0,
+  "thread_pages": 1,
   "child_exit": 0,
+  "child_killed": false,
   "child_reaped": true,
   "temp_home_removed": true
 }
 ```
 
-Exit 0, no stray `app-server` process remained. This proves the installed
+No stray `app-server` process remained. This proves the installed
 CLI starts over stdio with stdio held open, reports the temp home back,
-shows a null (logged-out) account and an empty thread list in a
-credential-free home, and exits cleanly on stdin EOF.
+shows a null (logged-out) account and a complete empty one-page thread
+list in a credential-free home, and exits cleanly on stdin EOF with no
+forced kill. (An earlier draft receipt showing `result-object` is
+superseded; the current script emits `complete`/`incomplete`.)
 
 Isolation-boundary incident (recorded for orchestrator evaluation, not as
 credential-free evidence): this host's `codex`/`codex-a` shims force HOME
@@ -154,18 +160,19 @@ inference-dependent capability cells must not be marked proven before that.
   - `internal/sessionthread/p28_linux_probe_test.go`
     `d6f9b64b…c78e5c382`
   - `scripts/probes/p28-linux-appserver-handshake.py`
-    `f43f6c76…d128cab5cb`
+    `be038e8d…801dd412`
   - `scripts/probes/p28-linux-handshake-negatives.py`
-    `70590922…2ce4ecc42`
+    `f81a5e17…050bede32`
 - Native binary: `/opt/agent-tools/bin/codex` (native 0.161.0),
   SHA-256 `9a820c17…84626c9c`; exact command
   `python3 scripts/probes/p28-linux-appserver-handshake.py --timeout 25`
   → exit 0 with the evidence object in section 3;
-  `python3 scripts/probes/p28-linux-handshake-negatives.py` → 8/8 PASS.
+  `python3 scripts/probes/p28-linux-handshake-negatives.py` → 12/12 PASS.
 - Mandatory gates at snapshot: `go build ./...`, `go vet ./...`,
   `go test ./... -count=1`, `git diff --check`,
   `bash scripts/check-public-hygiene.sh` (plus `--cached` on the staged
   snapshot), `bash scripts/check-commit-identity.sh <base>..<tip>`,
-  `git verify-commit HEAD`. Race checks owner-deferred (not run, not
+  `git verify-commit HEAD`, all run with the existing umask 022
+  qualification. Race checks owner-deferred (not run, not
   claimed); hosted CI not run from this lane; GitHub Verified read only
   after authorized publication.

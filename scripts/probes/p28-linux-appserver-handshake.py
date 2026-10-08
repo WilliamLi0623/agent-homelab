@@ -76,6 +76,20 @@ def is_terminal_cursor(value) -> bool:
     return value is None or value == ""
 
 
+def error_evidence(error) -> dict:
+    """Fixed-vocabulary evidence for a rejected error envelope.
+
+    Only a validated integer code is retained; any other code shape yields
+    a fixed classification so arbitrary server values never reach stdout.
+    """
+    evidence = {"rpc_error": "error-envelope"}
+    if isinstance(error, dict):
+        code = error.get("code")
+        if type(code) is int:
+            evidence["rpc_error_code"] = code
+    return evidence
+
+
 class Session:
     def __init__(self, proc: subprocess.Popen, timeout: float):
         self.proc = proc
@@ -110,16 +124,19 @@ class Session:
                 continue
             if not isinstance(message, dict):
                 continue
-            if message.get("id") != call_id:
+            reply_id = message.get("id")
+            # bool is an int subclass in Python: exclude it explicitly so a
+            # boolean id can never match an integer request id.
+            if type(reply_id) is not int or reply_id != call_id:
                 if "method" in message and "id" not in message:
                     method_name = message.get("method")
                     if isinstance(method_name, str):
                         self.notifications.append(method_name)
                 continue
-            error = message.get("error")
-            if error is not None:
-                code = error.get("code") if isinstance(error, dict) else None
-                return False, {"rpc_error_code": code}
+            # Any error member, including an explicit null, rejects the
+            # envelope: success needs result alone.
+            if "error" in message:
+                return False, error_evidence(message["error"])
             result = message.get("result")
             if isinstance(result, dict):
                 return True, result

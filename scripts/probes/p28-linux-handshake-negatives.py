@@ -22,11 +22,11 @@ PROBE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 STUB_PREAMBLE = """\
 import json, os, sys, time
 BEHAVIOR = %r
-def reply(mid, result=None, error=None):
+def reply(mid, result=None, error=None, force_error_key=False):
     msg = {"jsonrpc": "2.0", "id": mid}
     if result is not None:
         msg["result"] = result
-    if error is not None:
+    if error is not None or force_error_key:
         msg["error"] = error
     sys.stdout.write(json.dumps(msg) + "\\n")
     sys.stdout.flush()
@@ -60,10 +60,25 @@ for line in sys.stdin:
         if BEHAVIOR == "contradictory-init":
             reply(req["id"], result=init_result_for_contradiction(),
                   error={"code": -32603, "message": "fixture"})
+        elif BEHAVIOR == "error-null-init":
+            reply(req["id"], result=init_result(), error=None,
+                  force_error_key=True)
+        elif BEHAVIOR == "bool-id-init":
+            sys.stdout.write(json.dumps(
+                {"jsonrpc": "2.0", "id": True,
+                 "result": init_result()}) + "\\n")
+            sys.stdout.flush()
         else:
             reply(req["id"], result=init_result())
     elif method == "account/read":
-        reply(req["id"], result=account_result())
+        if BEHAVIOR == "string-code":
+            reply(req["id"], error={"code": "MARKER-STRING-CODE",
+                                    "message": "fixture"})
+        elif BEHAVIOR == "object-code":
+            reply(req["id"], error={"code": {"marker": "MARKER-OBJECT-CODE"},
+                                    "message": "fixture"})
+        else:
+            reply(req["id"], result=account_result())
     elif method == "thread/list":
         reply(req["id"], result=list_result())
     else:
@@ -100,7 +115,7 @@ def run_probe(stub: str):
         evidence = json.loads(completed.stdout)
     except json.JSONDecodeError:
         evidence = {"unparseable_stdout": True}
-    return completed.returncode, evidence
+    return completed.returncode, evidence, completed.stdout
 
 
 CASES = [
@@ -122,6 +137,16 @@ CASES = [
      lambda e: not e.get("codex_home_isolated")),
     ("account-present", "account-present", 1,
      lambda e: e.get("account_outcome") == "account-present"),
+    ("error-null-envelope", "error-null-init", 1,
+     lambda e: not e.get("initialize_ok")),
+    ("bool-id-envelope", "bool-id-init", 1,
+     lambda e: not e.get("initialize_ok")),
+    ("string-error-code", "string-code", 1,
+     lambda e: e.get("account_outcome") == "rpc-error"
+     and "MARKER-STRING-CODE" not in json.dumps(e, sort_keys=True)),
+    ("object-error-code", "object-code", 1,
+     lambda e: e.get("account_outcome") == "rpc-error"
+     and "MARKER-OBJECT-CODE" not in json.dumps(e, sort_keys=True)),
 ]
 
 
@@ -131,7 +156,7 @@ def main() -> int:
         for name, behavior, want_exit, predicate in CASES:
             stub = write_stub(workspace, behavior)
             try:
-                got_exit, evidence = run_probe(stub)
+                got_exit, evidence, stdout = run_probe(stub)
             except subprocess.TimeoutExpired:
                 print("FAIL %-24s probe hung" % name)
                 failures.append(name)
