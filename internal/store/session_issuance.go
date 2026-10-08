@@ -446,6 +446,7 @@ type SettleInput struct {
 	NewState            string
 	NewPendingOperation string // the resolved state written in the same UPDATE that clears the issuance
 	KeepTail            bool   // set tail_op_id = op id (R5-A1 C3) when the operation continues with bootstrap or readiness
+	DiscardWorkspace    string // optional workspace volume ID to clear from sessions table upon delete/discard
 	Now                 time.Time
 }
 
@@ -616,6 +617,16 @@ func (s *Store) SettleBindingIssuance(ctx context.Context, in SettleInput) (Bind
 	}
 	if rows != 1 {
 		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	if in.DiscardWorkspace != "" {
+		if !strings.HasPrefix(in.DiscardWorkspace, "pool:") {
+			return BindingTuple{}, fmt.Errorf("%w: discarded workspace must be a pool volume", ErrIssuanceInvalid)
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE sessions SET revision = revision + 1, workspace_volume_id = NULL
+			WHERE id = (SELECT session_id FROM session_runtime_bindings WHERE id = ?) AND workspace_volume_id = ?`, in.BindingID, in.DiscardWorkspace); err != nil {
+			return BindingTuple{}, fmt.Errorf("discard session workspace record: %w", err)
+		}
 	}
 
 	if err := finish(true); err != nil {
@@ -932,4 +943,17 @@ func (s *Store) HandoffBindingIssuance(ctx context.Context, in HandoffInput) (Bi
 		OpIssuedRevision: finalRevision,
 		TailOpID:         "",
 	}, nil
+}
+
+// HasBindingSettlement checks whether a settlement ledger row exists for the given binding, generation, and operation kind.
+func (s *Store) HasBindingSettlement(ctx context.Context, bindingID, generation, kind string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM session_op_settlements
+		WHERE table_name = 'session_runtime_bindings' AND row_id = ? AND row_generation = ? AND kind = ?
+	)`, bindingID, generation, kind).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check binding settlement: %w", err)
+	}
+	return exists, nil
 }

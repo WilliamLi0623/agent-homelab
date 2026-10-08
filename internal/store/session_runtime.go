@@ -291,8 +291,16 @@ func (s *Store) updateSessionRuntimeBindingState(ctx context.Context, id, expect
 	result, err := tx.ExecContext(ctx, `UPDATE session_runtime_bindings SET revision = revision + 1, state = ?, runtime_id = CASE WHEN ? = '' THEN runtime_id ELSE ? END,
 		pending_operation = CASE WHEN ? = 'UNKNOWN' THEN pending_operation ELSE ? END,
 		tail_op_id = CASE WHEN ? = '' THEN NULL ELSE tail_op_id END,
+		stopped_at = CASE WHEN ? = 'STOPPED' AND state != 'STOPPED' THEN ? ELSE stopped_at END,
+		stopped_revision = CASE WHEN ? = 'STOPPED' AND state != 'STOPPED' THEN revision + 1 ELSE stopped_revision END,
 		updated_at = ?
-		WHERE id = ? AND state = ? AND (pending_operation != 'replace' OR ? = 'UNKNOWN') AND (? != 'ALLOCATING' OR pending_operation = 'allocate')`, nextState, runtimeID, runtimeID, nextState, pending_op, pending_op, formatSessionTime(updatedAt), id, expectedState, nextState, nextState)
+		WHERE id = ? AND state = ? AND (pending_operation != 'replace' OR ? = 'UNKNOWN') AND (? != 'ALLOCATING' OR pending_operation = 'allocate')`,
+		nextState, runtimeID, runtimeID,
+		nextState, pending_op, pending_op,
+		nextState, formatSessionTime(updatedAt),
+		nextState,
+		formatSessionTime(updatedAt),
+		id, expectedState, nextState, nextState)
 	if err != nil {
 		return fmt.Errorf("update session runtime binding state: %w", err)
 	}

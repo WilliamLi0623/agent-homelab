@@ -644,9 +644,6 @@ func (m *Manager) advanceReplacement(ctx context.Context, binding store.SessionR
 			if err := ctx.Err(); err != nil {
 				return binding, err
 			}
-			if err := m.advancePhase(ctx, intent, store.ReplacementTargetReserved, store.ReplacementCloneRequested, ""); err != nil {
-				return m.currentBindingWithError(ctx, binding, err)
-			}
 			repTuple, err := m.store.ReadReplacementTuple(ctx, intent.RuntimeBindingID, intent.TargetGeneration)
 			if err != nil {
 				return m.currentBindingWithError(ctx, binding, err)
@@ -1369,6 +1366,20 @@ func (m *Manager) stop(ctx context.Context, sessionID, epochID string) error {
 			}
 			// A Start issued earlier (for example before a Controller restart)
 			// may still be queued in Proxmox while the guest looks stopped.
+			tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+			if err != nil {
+				return err
+			}
+			if tuple.OpID != "" {
+				return fmt.Errorf("pending start issuance is still open; refusing to record STOPPED: %w", ErrReconciliationNeeded)
+			}
+			settled, err := m.store.HasBindingSettlement(ctx, binding.ID, binding.Generation, "start")
+			if err != nil {
+				return fmt.Errorf("check start settlement before recording STOPPED: %w", err)
+			}
+			if !settled {
+				return fmt.Errorf("pending start has no settlement evidence S; refusing to record STOPPED: %w", ErrReconciliationNeeded)
+			}
 			active, err := m.runtime.ActiveTasks(ctx, binding.VMID)
 			if err != nil {
 				return fmt.Errorf("check Proxmox tasks before recording STOPPED: %w", err)
@@ -1382,13 +1393,32 @@ func (m *Manager) stop(ctx context.Context, sessionID, epochID string) error {
 			return fmt.Errorf("Session runtime is %s; refusing to stop: %w", state, ErrReconciliationNeeded)
 		}
 	}
-	if err := m.transition(ctx, binding.ID, binding.State, "STOPPING", "", m.clock()); err != nil {
+
+	tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+	if err != nil {
 		return err
 	}
-	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
+	tuple, err = m.store.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+		BindingID:           binding.ID,
+		Expect:              tuple,
+		NewState:            "STOPPING",
+		NewPendingOperation: "stop",
+		Kind:                "stop",
+		Now:                 m.clock(),
+	})
+	if err != nil {
+		return err
+	}
+	stopCtx := withTaskCallback(ctx, func(upid string) error {
+		var uErr error
+		tuple, uErr = m.store.RecordBindingTaskUPID(ctx, binding.ID, tuple.OpID, upid, m.clock())
+		return uErr
+	})
+
+	if err := m.runtime.VerifyIdentity(stopCtx, binding); err != nil {
 		return m.markUnknown(ctx, binding, "STOPPING", err)
 	}
-	if err := m.runtime.Stop(ctx, binding.VMID); err != nil {
+	if err := m.runtime.Stop(stopCtx, binding.VMID); err != nil {
 		return m.markUnknown(ctx, binding, "STOPPING", err)
 	}
 	state, err := m.runtime.Observe(ctx, binding.VMID)
@@ -1398,7 +1428,27 @@ func (m *Manager) stop(ctx context.Context, sessionID, epochID string) error {
 	if state != RuntimeStopped {
 		return m.markUnknown(ctx, binding, "STOPPING", ErrRuntimeNotReady)
 	}
-	return m.transition(ctx, binding.ID, "STOPPING", "STOPPED", "", m.clock())
+
+	stopEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+	if tuple.TaskUPID != "" {
+		stopEvidence = store.Evidence{Kind: "S1", UPID: tuple.TaskUPID, Outcome: "succeeded"}
+	}
+	persistCtx, cancel := persistenceContext(ctx)
+	defer cancel()
+	_, err = m.store.SettleBindingIssuance(persistCtx, store.SettleInput{
+		BindingID:           binding.ID,
+		OpID:                tuple.OpID,
+		Expect:              tuple,
+		Evidence:            stopEvidence,
+		NewState:            "STOPPED",
+		NewPendingOperation: "",
+		KeepTail:            false,
+		Now:                 m.clock(),
+	})
+	if err != nil {
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) Resume(ctx context.Context, sessionID, epochID string) error {
@@ -1417,15 +1467,53 @@ func (m *Manager) Resume(ctx context.Context, sessionID, epochID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := m.transition(ctx, binding.ID, "STOPPED", "RESUMING", "", m.clock()); err != nil {
+
+	tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+	if err != nil {
 		return err
 	}
-	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
+	tuple, err = m.store.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+		BindingID:           binding.ID,
+		Expect:              tuple,
+		NewState:            "RESUMING",
+		NewPendingOperation: "start",
+		Kind:                "start",
+		Now:                 m.clock(),
+	})
+	if err != nil {
+		return err
+	}
+	resumeCtx := withTaskCallback(ctx, func(upid string) error {
+		var uErr error
+		tuple, uErr = m.store.RecordBindingTaskUPID(ctx, binding.ID, tuple.OpID, upid, m.clock())
+		return uErr
+	})
+
+	if err := m.runtime.VerifyIdentity(resumeCtx, binding); err != nil {
 		return m.markUnknown(ctx, binding, "RESUMING", err)
 	}
-	if err := m.runtime.Start(ctx, binding.VMID); err != nil {
+	if err := m.runtime.Start(resumeCtx, binding.VMID); err != nil {
 		return m.markUnknown(ctx, binding, "RESUMING", err)
 	}
+
+	startEvidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+	if tuple.TaskUPID != "" {
+		startEvidence = store.Evidence{Kind: "S1", UPID: tuple.TaskUPID, Outcome: "succeeded"}
+	}
+	tuple, err = m.store.SettleBindingIssuance(ctx, store.SettleInput{
+		BindingID:           binding.ID,
+		OpID:                tuple.OpID,
+		Expect:              tuple,
+		Evidence:            startEvidence,
+		NewState:            "RESUMING",
+		NewPendingOperation: "start",
+		KeepTail:            true,
+		Now:                 m.clock(),
+	})
+	if err != nil {
+		return err
+	}
+
 	state, err := m.runtime.Observe(ctx, binding.VMID)
 	if err != nil {
 		return m.markUnknown(ctx, binding, "RESUMING", err)
@@ -1482,13 +1570,32 @@ func (m *Manager) Delete(ctx context.Context, sessionID, epochID string, discard
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := m.transition(ctx, binding.ID, binding.State, "DELETING", "", m.clock()); err != nil {
+
+	tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+	if err != nil {
 		return err
 	}
-	if err := m.runtime.VerifyIdentity(ctx, binding); err != nil {
+	tuple, err = m.store.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+		BindingID:           binding.ID,
+		Expect:              tuple,
+		NewState:            "DELETING",
+		NewPendingOperation: "delete",
+		Kind:                "destroy",
+		Now:                 m.clock(),
+	})
+	if err != nil {
+		return err
+	}
+	deleteCtx := withTaskCallback(ctx, func(upid string) error {
+		var uErr error
+		tuple, uErr = m.store.RecordBindingTaskUPID(ctx, binding.ID, tuple.OpID, upid, m.clock())
+		return uErr
+	})
+
+	if err := m.runtime.VerifyIdentity(deleteCtx, binding); err != nil {
 		return m.markUnknown(ctx, binding, "DELETING", err)
 	}
-	if err := m.runtime.Delete(ctx, binding.VMID, session.WorkspaceVolumeID); err != nil {
+	if err := m.runtime.Delete(deleteCtx, binding.VMID, session.WorkspaceVolumeID); err != nil {
 		return m.markUnknown(ctx, binding, "DELETING", err)
 	}
 	return m.finishDiscard(ctx, binding, "DELETING", session.WorkspaceVolumeID, true)
@@ -1521,6 +1628,31 @@ func (m *Manager) finishDiscard(ctx context.Context, binding store.SessionRuntim
 	}
 	persistCtx, cancel := persistenceContext(ctx)
 	defer cancel()
+
+	tuple, err := m.store.ReadBindingTuple(persistCtx, binding.ID)
+	if err != nil {
+		return fail(err)
+	}
+	if tuple.OpID != "" && tuple.OpKind == "destroy" {
+		evidence := store.Evidence{Kind: "S0", Outcome: "succeeded"}
+		if tuple.TaskUPID != "" {
+			evidence = store.Evidence{Kind: "S1", UPID: tuple.TaskUPID, Outcome: "succeeded"}
+		}
+		_, err = m.store.SettleBindingIssuance(persistCtx, store.SettleInput{
+			BindingID:           binding.ID,
+			OpID:                tuple.OpID,
+			Expect:              tuple,
+			Evidence:            evidence,
+			NewState:            "DELETED",
+			NewPendingOperation: "",
+			DiscardWorkspace:    workspace,
+			Now:                 m.clock(),
+		})
+		if err != nil {
+			return fail(err)
+		}
+		return nil
+	}
 	return m.store.DeleteSessionRuntimeDiscardingWorkspace(persistCtx, binding.ID, from, workspace, m.clock())
 }
 
@@ -1598,6 +1730,21 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 			return binding, fmt.Errorf("ambiguous create has no matching Proxmox runtime; refusing clone retry: %w", ErrReconciliationNeeded)
 		}
 	case "start":
+		tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+		if err != nil {
+			return binding, err
+		}
+		if tuple.OpID == "" {
+			settled, err := m.store.HasBindingSettlement(ctx, binding.ID, binding.Generation, "start")
+			if err != nil {
+				return binding, err
+			}
+			if !settled {
+				return binding, fmt.Errorf("ambiguous start has no open issuance or settlement evidence S; refusing status-only completion: %w", ErrReconciliationNeeded)
+			}
+		} else if tuple.OpKind != "start" {
+			return binding, fmt.Errorf("ambiguous start has mismatching issuance kind %q: %w", tuple.OpKind, ErrReconciliationNeeded)
+		}
 		if state == RuntimeRunning {
 			next = "READY"
 		} else if state == RuntimeStopped {
@@ -1606,6 +1753,21 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 			return binding, fmt.Errorf("ambiguous start runtime is missing: %w", ErrReconciliationNeeded)
 		}
 	case "stop":
+		tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+		if err != nil {
+			return binding, err
+		}
+		if tuple.OpID == "" {
+			settled, err := m.store.HasBindingSettlement(ctx, binding.ID, binding.Generation, "stop")
+			if err != nil {
+				return binding, err
+			}
+			if !settled {
+				return binding, fmt.Errorf("ambiguous stop has no open issuance or settlement evidence S; refusing status-only completion: %w", ErrReconciliationNeeded)
+			}
+		} else if tuple.OpKind != "stop" {
+			return binding, fmt.Errorf("ambiguous stop has mismatching issuance kind %q: %w", tuple.OpKind, ErrReconciliationNeeded)
+		}
 		if state == RuntimeStopped {
 			next = "STOPPED"
 		} else if state == RuntimeRunning {
@@ -1614,6 +1776,21 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 			return binding, fmt.Errorf("ambiguous stop runtime is missing: %w", ErrReconciliationNeeded)
 		}
 	case "delete":
+		tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
+		if err != nil {
+			return binding, err
+		}
+		if tuple.OpID == "" {
+			settled, err := m.store.HasBindingSettlement(ctx, binding.ID, binding.Generation, "destroy")
+			if err != nil {
+				return binding, err
+			}
+			if !settled {
+				return binding, fmt.Errorf("ambiguous delete has no open issuance or settlement evidence S; refusing status-only completion: %w", ErrReconciliationNeeded)
+			}
+		} else if tuple.OpKind != "destroy" {
+			return binding, fmt.Errorf("ambiguous delete has mismatching issuance kind %q: %w", tuple.OpKind, ErrReconciliationNeeded)
+		}
 		if state != RuntimeMissing {
 			return binding, fmt.Errorf("ambiguous delete runtime still exists; refusing to replay it: %w", ErrReconciliationNeeded)
 		}
@@ -1699,6 +1876,12 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 			binding.PendingOperation = pendingOpForState(next)
 			return binding, nil
 		}
+		if err := m.transition(ctx, binding.ID, "UNKNOWN", next, "", m.clock()); err != nil {
+			return binding, err
+		}
+		binding.State = next
+		binding.PendingOperation = pendingOpForState(next)
+		return binding, nil
 	}
 	if binding.PendingOperation == "stop" {
 		tuple, err := m.store.ReadBindingTuple(ctx, binding.ID)
@@ -1726,13 +1909,14 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 			binding.PendingOperation = pendingOpForState(next)
 			return binding, nil
 		}
+		if err := m.transition(ctx, binding.ID, "UNKNOWN", next, "", m.clock()); err != nil {
+			return binding, err
+		}
+		binding.State = next
+		binding.PendingOperation = pendingOpForState(next)
+		return binding, nil
 	}
-	if err := m.transition(ctx, binding.ID, "UNKNOWN", next, "", m.clock()); err != nil {
-		return binding, err
-	}
-	binding.State = next
-	binding.PendingOperation = ""
-	return binding, nil
+	return binding, fmt.Errorf("unsupported pending operation %q: %w", binding.PendingOperation, ErrReconciliationNeeded)
 }
 
 func (m *Manager) reconcileWorkspaceVolume(ctx context.Context, binding store.SessionRuntimeBinding) error {

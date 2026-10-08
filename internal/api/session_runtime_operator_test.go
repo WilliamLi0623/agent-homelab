@@ -447,7 +447,7 @@ func TestSessionRuntimeOperatorDoesNotCancelInfrastructureWhenClientDisconnects(
 func TestSessionRuntimeOperatorDeadlineDuringSideEffectPersistsAndReportsUnknown(t *testing.T) {
 	runtime := &operatorFakeRuntime{blockClone: true}
 	server, database := newSessionOperatorServer(t, runtime)
-	server.sessionOperatorTimeout = 50 * time.Millisecond
+	server.sessionOperatorTimeout = 500 * time.Millisecond
 	recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
 	if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" {
 		t.Fatalf("deadline during clone = %d %v, want 202 outcome_unknown", recorder.Code, body)

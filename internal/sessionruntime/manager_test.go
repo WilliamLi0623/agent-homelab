@@ -713,6 +713,17 @@ func TestReconcileRunningSessionRequiresReadinessForEveryPendingOperation(t *tes
 				if err != nil {
 					t.Fatal(err)
 				}
+				tuple, err = db.OpenBindingIssuance(ctx, store.OpenIssuanceInput{
+					BindingID:           "binding-a",
+					Expect:              tuple,
+					NewState:            "STARTING",
+					NewPendingOperation: "start",
+					Kind:                "start",
+					Now:                 now,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
 				if err := db.UpdateSessionRuntimeBindingState(ctx, "binding-a", "STARTING", "UNKNOWN", "", now); err != nil {
 					t.Fatal(err)
 				}
