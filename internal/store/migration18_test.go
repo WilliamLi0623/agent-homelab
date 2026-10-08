@@ -347,6 +347,33 @@ func TestTaskExpectationSQLRejectsIncompleteUPID(t *testing.T) {
 			t.Fatalf("SQL rejected the complete UPID: %v", err)
 		}
 	})
+	t.Run("nul_byte_upid_refused", func(t *testing.T) {
+		s := taskContractStore(t)
+		defer s.Close()
+		const opID = "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b"
+		tuple := setupRawBindingIssuance(t, s, "b-upid-nul", opID, "stop", 4001)
+		if err := insertRawKindExpectation(t, s, tuple, opID, "stop", func(*TaskExpectation) {}); err != nil {
+			t.Fatalf("setup stop expectation: %v", err)
+		}
+		exp, err := s.ReadTaskExpectation(ctx, opID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nulUPID := fixtureTaskUPID("stop", 4001, 3900) + "\x00evil"
+		if _, err := TaskEvidence(exp, nulUPID, "node", "vzstop", "4001", "root@pam!unit", "stopped", "OK"); err == nil {
+			t.Fatal("Go accepted a NUL-containing UPID")
+		}
+		if err := insertRawSettlement(t, s, tuple, opID, nulUPID); err == nil {
+			t.Fatal("SQL settled a NUL-containing UPID")
+		}
+		var count int
+		if err := s.db.QueryRow(`SELECT count(*) FROM session_op_settlements WHERE op_id=?`, opID).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("refused settlement persisted: count=%d err=%v", count, err)
+		}
+		if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET revision=revision+1, pending_op_id=NULL, pending_op_kind=NULL, pending_op_vmid=NULL, pending_op_issued_at=NULL, pending_op_issued_revision=NULL, pending_task_upid=NULL WHERE id=?`, tuple.ID); err == nil {
+			t.Fatal("issuance cleared without a settled row")
+		}
+	})
 }
 
 // TestTaskExpectationSQLRejectsLedgerRowidReplace proves a rowid-targeted

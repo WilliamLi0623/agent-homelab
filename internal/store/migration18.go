@@ -78,7 +78,8 @@ var migration18Statements = []string{
  AND length(NEW.upid)-length(replace(NEW.upid,':',''))=8
  AND instr(NEW.upid,'::')=0
  AND instr(NEW.upid,' ')=0 AND instr(NEW.upid,'/')=0 AND instr(NEW.upid,'?')=0 AND instr(NEW.upid,'#')=0
- AND instr(NEW.upid,char(9))=0 AND instr(NEW.upid,char(10))=0 AND instr(NEW.upid,char(13))=0)))
+ AND instr(NEW.upid,char(9))=0 AND instr(NEW.upid,char(10))=0 AND instr(NEW.upid,char(13))=0
+ AND instr(hex(NEW.upid),'00')=0)))
  BEGIN SELECT RAISE(ABORT,'settlement requires its exact task expectation'); END`,
 	`CREATE TRIGGER sos_insert_guard BEFORE INSERT ON session_op_settlements WHEN
  EXISTS(SELECT 1 FROM session_op_settlements WHERE op_id=NEW.op_id)
