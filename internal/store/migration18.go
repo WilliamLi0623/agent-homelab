@@ -21,15 +21,21 @@ var migration18Statements = []string{
   source_vmid INTEGER NOT NULL, target_vmid INTEGER NOT NULL,
   source_key TEXT NOT NULL, target_key TEXT NOT NULL, volume_id TEXT NOT NULL,
   source_digest TEXT NOT NULL, target_digest TEXT NOT NULL, created_at TEXT NOT NULL,
-  CHECK((kind='clone' AND task_type='vzclone' AND task_id=CAST(source_vmid AS TEXT) AND source_vmid BETWEEN 3900 AND 3902 AND target_vmid BETWEEN 4000 AND 4999 AND source_key='' AND target_key='' AND volume_id='' AND source_digest='' AND target_digest='')
+  CHECK((kind='clone' AND task_type='vzclone' AND task_id=CAST(source_vmid AS TEXT) AND source_vmid BETWEEN 3900 AND 3902 AND target_vmid=operation_vmid AND source_key='' AND target_key='' AND volume_id='' AND source_digest='' AND target_digest='')
    OR (kind IN ('start','stop','destroy') AND ((kind='start' AND task_type='vzstart') OR (kind='stop' AND task_type='vzstop') OR (kind='destroy' AND task_type='vzdestroy')) AND task_id=CAST(operation_vmid AS TEXT) AND source_vmid=operation_vmid AND target_vmid=operation_vmid AND source_key='' AND target_key='' AND volume_id='' AND source_digest='' AND target_digest='')
    OR (kind IN ('config','attach') AND task_type='' AND task_id='' AND source_vmid=operation_vmid AND target_vmid=operation_vmid AND source_key='' AND target_key='' AND volume_id='' AND source_digest='' AND target_digest='')
-   OR (kind='move' AND task_type='move_volume' AND task_id<>'' AND source_vmid<>target_vmid)),
+   OR (kind='move' AND task_type='move_volume' AND source_vmid<>target_vmid AND substr(volume_id,1,5)='pool:' AND source_digest<>'' AND target_digest<>''
+   AND task_id=CAST(source_vmid AS TEXT)||'-'||source_key||'>'||CAST(target_vmid AS TEXT)||'-'||target_key
+   AND ((substr(source_key,1,2)='mp' AND substr(source_key,3) GLOB '[0-9]*' AND substr(source_key,3) NOT GLOB '*[^0-9]*' AND substr(source_key,3)=CAST(CAST(substr(source_key,3) AS INTEGER) AS TEXT) AND CAST(substr(source_key,3) AS INTEGER) BETWEEN 0 AND 255)
+    OR (substr(source_key,1,6)='unused' AND substr(source_key,7) GLOB '[0-9]*' AND substr(source_key,7) NOT GLOB '*[^0-9]*' AND substr(source_key,7)=CAST(CAST(substr(source_key,7) AS INTEGER) AS TEXT) AND CAST(substr(source_key,7) AS INTEGER) BETWEEN 0 AND 255))
+   AND ((substr(target_key,1,2)='mp' AND substr(target_key,3) GLOB '[0-9]*' AND substr(target_key,3) NOT GLOB '*[^0-9]*' AND substr(target_key,3)=CAST(CAST(substr(target_key,3) AS INTEGER) AS TEXT) AND CAST(substr(target_key,3) AS INTEGER) BETWEEN 0 AND 255)
+    OR (substr(target_key,1,6)='unused' AND substr(target_key,7) GLOB '[0-9]*' AND substr(target_key,7) NOT GLOB '*[^0-9]*' AND substr(target_key,7)=CAST(CAST(substr(target_key,7) AS INTEGER) AS TEXT) AND CAST(substr(target_key,7) AS INTEGER) BETWEEN 0 AND 255)))),
   FOREIGN KEY(session_id,epoch_id) REFERENCES session_epochs(session_id,id))`,
 	`CREATE TRIGGER ste_immutable_update BEFORE UPDATE ON session_task_expectations BEGIN SELECT RAISE(ABORT,'task expectation is immutable'); END`,
 	`CREATE TRIGGER ste_immutable_delete BEFORE DELETE ON session_task_expectations BEGIN SELECT RAISE(ABORT,'task expectation is immutable'); END`,
 	`CREATE TRIGGER ste_insert_guard BEFORE INSERT ON session_task_expectations WHEN
- EXISTS(SELECT 1 FROM session_task_legacy_operations WHERE op_id=NEW.op_id)
+ EXISTS(SELECT 1 FROM session_task_expectations WHERE op_id=NEW.op_id)
+ OR EXISTS(SELECT 1 FROM session_task_legacy_operations WHERE op_id=NEW.op_id)
  OR EXISTS(SELECT 1 FROM session_op_settlements WHERE op_id=NEW.op_id)
  OR NOT (
  (NEW.table_name='session_runtime_bindings' AND EXISTS(SELECT 1 FROM session_runtime_bindings b
@@ -37,12 +43,16 @@ var migration18Statements = []string{
  AND b.session_id=NEW.session_id AND b.epoch_id=NEW.epoch_id AND b.foreign_write=0
  AND b.pending_op_id=NEW.op_id AND b.pending_op_kind=NEW.kind AND b.pending_op_vmid=NEW.operation_vmid
  AND b.pending_op_issued_revision=NEW.issued_revision AND b.revision=NEW.issued_revision AND b.pending_task_upid IS NULL))
- OR (NEW.table_name='session_runtime_replacements' AND EXISTS(SELECT 1 FROM session_runtime_replacements r
- WHERE r.runtime_binding_id=NEW.row_id AND r.target_generation=NEW.row_generation AND r.source_generation=NEW.source_generation
- AND r.session_id=NEW.session_id AND r.epoch_id=NEW.epoch_id AND r.foreign_write=0 AND r.state='INTENT'
- AND r.phase_op_id=NEW.op_id AND r.phase_op_kind=NEW.kind AND r.phase_target_vmid=NEW.operation_vmid
- AND r.phase_op_issued_revision=NEW.issued_revision AND r.revision=NEW.issued_revision AND r.phase_task_upid IS NULL)))
- BEGIN SELECT RAISE(ABORT,'task expectation requires a fresh exact issuance'); END`,
+  OR (NEW.table_name='session_runtime_replacements' AND EXISTS(SELECT 1 FROM session_runtime_replacements r
+  WHERE r.runtime_binding_id=NEW.row_id AND r.target_generation=NEW.row_generation AND r.source_generation=NEW.source_generation
+  AND r.session_id=NEW.session_id AND r.epoch_id=NEW.epoch_id AND r.foreign_write=0 AND r.state='INTENT'
+  AND r.phase_op_id=NEW.op_id AND r.phase_op_kind=NEW.kind AND r.phase_target_vmid=NEW.operation_vmid
+  AND r.phase_op_issued_revision=NEW.issued_revision AND r.revision=NEW.issued_revision AND r.phase_task_upid IS NULL)))
+ OR (NEW.kind='move' AND NEW.table_name='session_runtime_replacements' AND NOT EXISTS(
+  SELECT 1 FROM session_runtime_replacements r
+  WHERE r.runtime_binding_id=NEW.row_id AND r.target_generation=NEW.row_generation
+  AND r.vmid=NEW.source_vmid AND r.target_vmid=NEW.target_vmid AND r.workspace_volume_id=NEW.volume_id))
+  BEGIN SELECT RAISE(ABORT,'task expectation requires a fresh exact issuance'); END`,
 	`ALTER TABLE session_op_settlements ADD COLUMN task_type TEXT`,
 	`ALTER TABLE session_op_settlements ADD COLUMN task_id TEXT`,
 	`ALTER TABLE session_op_settlements ADD COLUMN task_principal TEXT`,
