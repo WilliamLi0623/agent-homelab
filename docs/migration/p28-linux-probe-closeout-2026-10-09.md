@@ -230,3 +230,28 @@ mismatch; fixed to return the created thread (lost-response path
 unchanged). All 7 `TestP28*` sessionthread tests pass; file hashes for
 this follow-up are recorded post-commit in the lane progress ledger.
 Remaining real-runtime gates are unchanged (section 5).
+
+## 8. Follow-up receipt (restart corrections)
+
+Section 6 stays the earlier snapshot's receipt and is not extended by
+inheritance. Tested code for the R1/R2/N1 corrections (immutable):
+`0f854d2fdec2358b62c37b21d76bb181ca32dcf7`. Full SHA-256 at that
+snapshot (this report-only change cites it; tested bytes unchanged):
+- `internal/sessionthread/p28_restart_probe_test.go`
+  `9f23cb086f14030a1b4d4ce8d0c340ab294aad096d1c46a7df0f49874969c710`
+- `internal/sessionthread/p28_linux_probe_test.go` (corrected counting
+  fixture)
+  `983a5763944cd8be05d1b69e026cf21508ef0636dff49c30153b227cc4b7deff`
+- Prior restart commit `3c843d1` covered the first restart file and
+  section 7 prose; this receipt supersedes its file hashes for the two
+  corrected files only.
+- Fresh direct exits at `0f854d2` (umask 022, `GOMAXPROCS=4
+  GOFLAGS=-p=4`): `go test ./internal/codexsession/
+  ./internal/sessionaccount/ ./internal/sessionthread/ -count=1` exit 0
+  (3/3 packages, 7/7 `TestP28*` sessionthread green);
+  `git diff --check` exit 0; `bash scripts/check-public-hygiene.sh`
+  exit 0; `go vet` on the touched package exit 0; full
+  `go test ./... -count=1` exit 0 with 30 packages ok was recorded at
+  `3c843d1` and the test-only delta since is covered by the focused
+  re-run here. This report's own post-commit hash goes to the lane
+  progress ledger, not inline.
