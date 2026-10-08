@@ -70,10 +70,11 @@ corrected to assert the actual contract).
 ## 3. Bounded native Linux process probe (no authenticated inference)
 
 Script: `scripts/probes/p28-linux-appserver-handshake.py`, plus negative
-driver `scripts/probes/p28-linux-handshake-negatives.py` (8 synthetic
+driver `scripts/probes/p28-linux-handshake-negatives.py` (12 synthetic
 stub cases: well-behaved control plus missing-account-field,
 contradictory-initialize, exit-7, EOF-hang, nonterminal-page, wrong-home,
-and account-present fixtures — all fail closed as required). The probe
+account-present, error-null-envelope, bool-id-envelope, string-error-code,
+and object-error-code fixtures — all fail closed as required). The probe
 spawns the native CLI binary directly with a scrubbed environment, a fresh
 temporary CODEX_HOME, and an isolated HOME; sends only `initialize`,
 `initialized`, non-refreshing `account/read`, and `thread/list` followed
@@ -129,8 +130,8 @@ bare `codex` must not be assumed isolated.
 
 ## 4. Source/fake/native distinctions and limits
 
-- Source: no production Go file changed; new `_test.go` files and one
-  probe script plus this report are the entire change set.
+- Source: no production Go file changed; new `_test.go` files, two probe
+  scripts, plus this report are the entire change set.
 - Fake: all service-level behavior above runs against fake App Server /
   temporary-DB fixtures (`readyStore` mocks stand in for the runtime
   manager and are not trusted-identity evidence).
@@ -150,29 +151,37 @@ inference-dependent capability cells must not be marked proven before that.
 ## 6. Tested-snapshot receipt
 
 - Base: `9f97439788a2110c1a7a92657b8d2f11794db3bf`; lane branch
-  `agent/p28-linux-probes-20261009`; prior lane commit `03b9eda`.
-- New-file SHA-256 at review time (this report's own hash is recorded
-  post-commit in the lane progress ledger to avoid a circular claim):
+  `agent/p28-linux-probes-20261009`. Tested code snapshot (immutable):
+  `f988aafdf95c1aa3190ec0205c57ff6d874c692c`; this report-only change
+  cites that commit and alters no tested byte. New-file full SHA-256 at
+  that snapshot (this report's own post-commit hash is recorded in the
+  lane progress ledger, not inline, to avoid a circular claim):
   - `internal/codexsession/p28_linux_probe_test.go`
-    `425bd2ea…9428e68728`
+    `425bd2eaf4fdfc61b2e28717c8b9d9c7a7aac0c7bc9f23fe197d6e9428e68728`
   - `internal/sessionaccount/p28_linux_probe_test.go`
-    `2e355ff4…24c4cb830`
+    `2e355ff41ab0ef32a46495442a1766def24c4cb8300e547024ff560b24d537be`
   - `internal/sessionthread/p28_linux_probe_test.go`
-    `d6f9b64b…c78e5c382`
+    `d6f9b64b4032b4d685dd5b0cf2d23483337060c39c7ec6c72ac78e5c382b20e2`
   - `scripts/probes/p28-linux-appserver-handshake.py`
-    `be038e8d…801dd412`
+    `be038e8d25025b7ea41ccfbe930771bc509d8d47f9ba08d0575b797c801dd412`
   - `scripts/probes/p28-linux-handshake-negatives.py`
-    `f81a5e17…050bede32`
+    `f81a5e17eb6a12174e7a2c1aeda6c3eb2958c960f6f6b00c7157e9a050bede32`
 - Native binary: `/opt/agent-tools/bin/codex` (native 0.161.0),
-  SHA-256 `9a820c17…84626c9c`; exact command
+  SHA-256 `9a820c17865fa825d04db416818679a9d63bd72e50835c396f496e5684626c9c`; exact command
   `python3 scripts/probes/p28-linux-appserver-handshake.py --timeout 25`
   → exit 0 with the evidence object in section 3;
-  `python3 scripts/probes/p28-linux-handshake-negatives.py` → 12/12 PASS.
-- Mandatory gates at snapshot: `go build ./...`, `go vet ./...`,
-  `go test ./... -count=1`, `git diff --check`,
-  `bash scripts/check-public-hygiene.sh` (plus `--cached` on the staged
-  snapshot), `bash scripts/check-commit-identity.sh <base>..<tip>`,
-  `git verify-commit HEAD`, all run with the existing umask 022
-  qualification. Race checks owner-deferred (not run, not
-  claimed); hosted CI not run from this lane; GitHub Verified read only
-  after authorized publication.
+  `python3 scripts/probes/p28-linux-handshake-negatives.py` → exit 0,
+  12/12 PASS.
+- Mandatory gates at snapshot, direct exits (no truncating pipes):
+  `go build ./...` exit 0; `go vet ./...` exit 0;
+  `go test ./... -count=1` exit 0 with 30 packages ok under the existing
+  umask 022 qualification; `git diff --check` exit 0;
+  `bash scripts/check-public-hygiene.sh` and `--cached` exit 0;
+  `bash scripts/check-commit-identity.sh <base>..<tip>` exit 0;
+  `git verify-commit HEAD` good local signature. Skip qualification: under
+  umask 077 three pre-existing `sessionruntime` artifact-bundle mode tests
+  fail (the fixture writes modes through the umask while the verifier
+  requires exact modes); proven unrelated by rerunning them on a pristine
+  base checkout with none of this lane's changes. Race checks
+  owner-deferred (not run, not claimed); hosted CI not run from this lane;
+  GitHub Verified read only after authorized publication.
