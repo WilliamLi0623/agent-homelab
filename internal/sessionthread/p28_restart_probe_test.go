@@ -6,17 +6,20 @@ package sessionthread
 // Fixture limitations (explicit): the guest App Server stays an in-memory
 // fake (p28CountingGuest); only the SQLite DB is really closed and
 // reopened while the Service and admission registry are reconstructed.
-// readyStore bypasses GuardSessionThreadAccess/RequireSessionThreadIdentity
-// against real SQLite for every other call; guard plumbing is covered
-// separately here by an explicitly labeled deny-store fixture. Fake
-// readyStore/JWT/account values remain non-evidence for trusted identity,
-// revocation, or A/B isolation.
+// readyStore bypasses GetSessionRuntimeBinding as well as
+// GuardSessionThreadAccess/RequireSessionThreadIdentity; the durable
+// lifecycle/thread operations use real SQLite, but guest-binding lookup
+// remains mocked. Guard plumbing is covered separately here by an
+// explicitly labeled deny-store fixture. Fake readyStore/JWT/account
+// values remain non-evidence for trusted identity, revocation, or A/B
+// isolation.
 
 import (
 	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -118,19 +121,34 @@ func TestP28UnknownIntentSurvivesRestartWithoutReplay(t *testing.T) {
 	}
 
 	service = harness.reopen(t, func(db *store.Store) Store { return readyStore{db} })
+	// Capture the original persisted intent immediately: every later
+	// check must match this exact instant, pin and binding — a replaced
+	// nonzero timestamp must fail, not pass.
+	original := harness.stored(t)
+	if original.State != "UNKNOWN" || original.ProviderThreadID != "" || original.IntentAt.IsZero() || original.Pin != testPin {
+		t.Fatalf("pre-restart stored = %+v; want UNKNOWN with intent/pin, no binding", original)
+	}
+	assertSameIntent := func(step string, wantLists int) {
+		t.Helper()
+		stored := harness.stored(t)
+		if stored.SessionID != original.SessionID || stored.EpochID != original.EpochID ||
+			stored.State != "UNKNOWN" || stored.ProviderThreadID != "" ||
+			stored.Pin != testPin || !stored.IntentAt.Equal(original.IntentAt) {
+			t.Fatalf("%s: stored = %+v; want the SAME persisted intent as %+v", step, stored, original)
+		}
+		if harness.guest.starts != 1 || harness.opens != wantLists || harness.guest.lists != wantLists {
+			t.Fatalf("%s: starts=%d opens=%d lists=%d; restart must only observe, never replay",
+				step, harness.guest.starts, harness.opens, harness.guest.lists)
+		}
+	}
 	if _, err := service.StartThread(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrThreadUnknown) {
 		t.Fatalf("post-restart StartThread() = %v; want ErrThreadUnknown", err)
 	}
+	assertSameIntent("post-restart start", 2)
 	if _, err := service.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrThreadUnknown) {
 		t.Fatalf("post-restart Reconcile() = %v; want ErrThreadUnknown", err)
 	}
-	stored := harness.stored(t)
-	if stored.State != "UNKNOWN" || stored.ProviderThreadID != "" || stored.IntentAt.IsZero() || stored.Pin != testPin {
-		t.Fatalf("stored = %+v; want UNKNOWN with the same persisted intent/pin, no binding", stored)
-	}
-	if harness.guest.starts != 1 || harness.opens != 3 || harness.guest.lists != 3 {
-		t.Fatalf("starts=%d opens=%d lists=%d; restart must only observe, never replay", harness.guest.starts, harness.opens, harness.guest.lists)
-	}
+	assertSameIntent("post-restart reconcile", 3)
 
 	harness.guest.reveal = true
 	bound, err := service.Reconcile(ctx, "session-a", "epoch-a")
@@ -139,6 +157,10 @@ func TestP28UnknownIntentSurvivesRestartWithoutReplay(t *testing.T) {
 	}
 	if harness.guest.starts != 1 || harness.guest.lists != 4 {
 		t.Fatalf("starts=%d lists=%d; binding must reuse the single pre-restart start", harness.guest.starts, harness.guest.lists)
+	}
+	final := harness.stored(t)
+	if final.State != "ACTIVE" || final.ProviderThreadID != "p28-thread-a" || final.Pin != testPin || !final.IntentAt.Equal(original.IntentAt) {
+		t.Fatalf("final persisted binding = %+v; want ACTIVE on the original intent", final)
 	}
 	if again, err := service.StartThread(ctx, "session-a", "epoch-a"); err != nil || again.ThreadID != "p28-thread-a" || harness.guest.starts != 1 {
 		t.Fatalf("repeat StartThread() = %+v, %v (starts=%d)", again, err, harness.guest.starts)
@@ -209,28 +231,42 @@ func TestP28ReconstructedServiceDeniesGuardedAccess(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			harness := newP28RestartHarness(t)
 			ctx := context.Background()
-			denied := &p28DenyStore{Store: harness.db, accessErr: test.accessErr, identityErr: test.identityErr}
-			service := harness.newService(t, denied)
+			// Real close/reopen first: the deny-store wraps the REOPENED
+			// store and the Service/registry are reconstructed around it.
+			service := harness.reopen(t, func(db *store.Store) Store {
+				return &p28DenyStore{Store: db, accessErr: test.accessErr, identityErr: test.identityErr}
+			})
 			want := test.accessErr
 			if want == nil {
 				want = test.identityErr
 			}
-			if _, err := service.StartThread(ctx, "session-a", "epoch-a"); !errors.Is(err, want) {
-				t.Fatalf("StartThread() = %v; want %v", err, want)
+			denied := func(step string, call func() error) {
+				t.Helper()
+				before := harness.stored(t)
+				if err := call(); !errors.Is(err, want) {
+					t.Fatalf("%s = %v; want %v", step, err, want)
+				}
+				// Compare the COMPLETE persisted snapshot: no field —
+				// state, pin, intent or binding — may change unnoticed.
+				if after := harness.stored(t); !reflect.DeepEqual(after, before) {
+					t.Fatalf("%s changed persisted state:\nbefore = %+v\nafter  = %+v", step, before, after)
+				}
 			}
-			if _, err := service.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, want) {
-				t.Fatalf("Reconcile() = %v; want %v", err, want)
-			}
-			if _, err := service.VerifyThread(ctx, "session-a", "epoch-a"); !errors.Is(err, want) {
-				t.Fatalf("VerifyThread() = %v; want %v", err, want)
-			}
+			denied("StartThread()", func() error {
+				_, err := service.StartThread(ctx, "session-a", "epoch-a")
+				return err
+			})
+			denied("Reconcile()", func() error {
+				_, err := service.Reconcile(ctx, "session-a", "epoch-a")
+				return err
+			})
+			denied("VerifyThread()", func() error {
+				_, err := service.VerifyThread(ctx, "session-a", "epoch-a")
+				return err
+			})
 			if harness.opens != 0 || harness.guest.starts != 0 || harness.guest.lists != 0 {
 				t.Fatalf("opens=%d starts=%d lists=%d; denial must precede any child open or guest RPC",
 					harness.opens, harness.guest.starts, harness.guest.lists)
-			}
-			stored := harness.stored(t)
-			if !stored.IntentAt.IsZero() || stored.ProviderThreadID != "" {
-				t.Fatalf("denied calls changed persisted thread state: %+v", stored)
 			}
 		})
 	}
