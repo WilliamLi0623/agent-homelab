@@ -62,14 +62,14 @@ auth headers). No other package imports it.
   `internal/domain/attempt.go:51`, writes `attempt.reconciled` event in-tx);
   `POST .../release/reconcile` → `reconcileRelease` (`server.go`): releaser-nil
   → 503, VMID/generation/kube-node/proof validated, durable claim + UNKNOWN
-  progress checked before the reconciler call, which atomically records the
-  step-bound observation with audit and either reopens exactly that step for
-  retry (`effect_absent`) or completes it without replay (`effect_observed`);
-  never DONE/COMPLETED wholesale, never deleting the claim. The observation
-  additionally binds `expected_step`, a single-use `nonce` (consumed
-  transactionally from `release_recovery_confirmations`, migration 19), and
-  the full audit tuple; stale steps, reused nonces, and ambiguous
-  resolutions are refused with UNKNOWN intact.
+  progress checked before the reconciler call. The reconciler records a
+  step-bound observation with audit: `effect_observed` on an effect step
+  completes it without replay; verification steps (`VERIFY_*`) reopen for a
+  trusted re-check and are never completed by assertion; `effect_absent`
+  and anything ambiguous keep UNKNOWN. Every observation binds the exact
+  step, the progress `updated_at` occurrence marker, and a single-use
+  `nonce` consumed transactionally from `release_recovery_confirmations`
+  (migration 19); stale steps/markers and reused nonces are refused.
 - Reusable auth primitive: `operatorOnly` + `authorizedRoutingStateRequest`
   bearer check (`session_runtime_operator.go:103`, `server.go:329`), 32-char
   minimum (`session_runtime_operator.go:26`). The Session operator token
@@ -103,8 +103,29 @@ auth headers). No other package imports it.
    settlement writes the `attempt.reconciled` event in-tx; release
    settlement writes progress and the `release.reconciled` event in-tx.
    Existing UNKNOWN/terminal CAS rules unchanged: conflicts, repeats, stale
-   identity, consumed nonces, timeouts and restarts never replay external
-   mutations or unlock UNKNOWN.
+   identity, consumed nonces, stale occurrence markers, timeouts and
+   restarts never replay external mutations or unlock UNKNOWN. Recovery
+   confirms observed facts; a genuinely stuck UNKNOWN whose effect cannot
+   be verified present stays UNKNOWN for owner escalation.
+
+## 7. Additive persistence justification (migration 19) and rollback boundary
+
+The consumed-confirmation ledger (`release_recovery_confirmations`) is the
+minimum additive persistence for single-use confirmations, adopted under the
+assignment's persistence clause. Alternatives weighed: reusing `updated_at`
+alone (collapses under same-instant writes and cannot distinguish a replayed
+request from a fresh one), and no ledger (identical replays accepted). The
+table is write-once (nonce PRIMARY KEY, no UPDATE/DELETE path) and touches
+no existing table, column, trigger, or migration statement — including
+pinned schema-17 and frozen migration-18 bytes.
+
+Rollback boundary: downgrading the binary leaves the table inert; all
+pre-19 paths keep working, including the legacy proof-only
+`ReconcileReleaseProgress` (covered by a compatibility test on a v19
+database). The table never gates normal task/attempt/release reads. A
+failed v19 application rolls back with the migration transaction and keeps
+schema version 18 with prior objects intact (covered by a conflicting-table
+test). No data migration, backfill, or deletion is involved.
 5. Tokens live in private config only; curl samples use placeholders and
    private header-file references, never real values.
 

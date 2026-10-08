@@ -139,16 +139,21 @@ type ReleaseObservation struct {
 	ExpectedStep string
 	Resolution   string
 	Nonce        string
-	Audit        ReconcileAudit
+	// ExpectedUpdatedAt binds the confirmation to the exact observed
+	// occurrence: the progress row's updated_at when the operator read it.
+	// A new UNKNOWN occurrence advances the marker, refusing old observations.
+	ExpectedUpdatedAt string
+	Audit             ReconcileAudit
 }
 
 // ReconcileReleaseObservation records an operator's observation of one exact
-// UNKNOWN release step and either reopens that step for retry (verified
-// absent) or marks it complete without replay (verified present). Step,
-// state, identity and audit settle atomically in one transaction: a stale
-// step, changed identity, ambiguous resolution, or audit failure leaves
-// UNKNOWN intact. It never advances, deletes, or skips the release sequence.
-func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attemptID string, vmid int, generation, kubeNode, expectedStep, resolution, nonce string, audit ReconcileAudit, proof string) error {
+// UNKNOWN release step. Verification steps (VERIFY_*) reopen for a trusted
+// re-check: their completion is performed, never asserted. Effect steps
+// settle only on an observed effect, advancing without replay; an absent or
+// ambiguous effect keeps UNKNOWN. Step, state, identity, nonce and audit
+// settle atomically in one transaction. It never advances, deletes, or
+// skips the release sequence.
+func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attemptID string, vmid int, generation, kubeNode, expectedStep, resolution, nonce, expectedUpdatedAt string, audit ReconcileAudit, proof string) error {
 	if vmid < 3000 || vmid > 3899 || strings.TrimSpace(generation) == "" || strings.TrimSpace(kubeNode) == "" {
 		return ErrReleaseProgressInvalid
 	}
@@ -175,24 +180,31 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 	defer func() { _ = tx.Rollback() }()
 	var step, state string
 	var rowVMID int
-	var rowGeneration, rowKubeNode string
-	err = tx.QueryRowContext(ctx, `SELECT step, state, vmid, generation, kube_node FROM release_progress WHERE task_id = ? AND attempt_id = ?`, taskID, attemptID).Scan(&step, &state, &rowVMID, &rowGeneration, &rowKubeNode)
+	var rowGeneration, rowKubeNode, rowUpdatedAt string
+	err = tx.QueryRowContext(ctx, `SELECT step, state, vmid, generation, kube_node, updated_at FROM release_progress WHERE task_id = ? AND attempt_id = ?`, taskID, attemptID).Scan(&step, &state, &rowVMID, &rowGeneration, &rowKubeNode, &rowUpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrReleaseProgressNotFound
 	}
 	if err != nil {
 		return fmt.Errorf("read release progress: %w", err)
 	}
-	if state != ReleaseStateUnknown || step != expectedStep || rowVMID != vmid || rowGeneration != generation || rowKubeNode != kubeNode {
+	if state != ReleaseStateUnknown || step != expectedStep || rowVMID != vmid || rowGeneration != generation || rowKubeNode != kubeNode || rowUpdatedAt != expectedUpdatedAt {
 		return ErrReleaseProgressReconcile
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO release_recovery_confirmations(task_id, attempt_id, step, nonce, operator, confirmation, evidence_ref, resolution, consumed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		taskID, attemptID, step, nonce, audit.Operator, strings.TrimSpace(audit.Confirmation), strings.TrimSpace(audit.EvidenceRef), resolution, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return ErrReleaseProgressReconcile
 	}
-	settled := ReleaseStatePending
-	if resolution == ReleaseResolutionObserved {
+	settled := ""
+	switch {
+	case expectedStep == ReleaseStepNone:
+		return ErrReleaseProgressReconcile
+	case strings.HasPrefix(expectedStep, "VERIFY_") && resolution == ReleaseResolutionAbsent:
+		settled = ReleaseStatePending
+	case !strings.HasPrefix(expectedStep, "VERIFY_") && resolution == ReleaseResolutionObserved:
 		settled = ReleaseStateCompleted
+	default:
+		return ErrReleaseProgressReconcile
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE release_progress SET state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ?`, settled, summary, time.Now().UTC().Format(time.RFC3339Nano), taskID, attemptID); err != nil {
 		return fmt.Errorf("reconcile release observation: %w", err)

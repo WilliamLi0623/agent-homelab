@@ -156,12 +156,16 @@ Invoke-RestMethod -Method Post -Uri "$Controller/v1/tasks/$TaskID/messages" `
   } | ConvertTo-Json)
 ```
 
-`send` currently appends a durable user follow-up message to the Task. It is
-not SSH, a TTY, or a promise that a running worker will immediately receive a
-new turn; the current API does not expose a Task-to-live-Job send endpoint.
-The worker-side continuation seam exists internally, and a future interactive
-phase must wire it to the durable message/event contract before claiming live
-conversation support.
+Appending a message records a durable user follow-up on the Task without
+creating an attempt and without promising live delivery to a running worker.
+Continuing the active worker is a separate retained path: `POST
+/v1/tasks/$TaskID/turns` (MCP `continue_task`) delivers one idempotent
+follow-up turn to the existing attempt through a configured message sender;
+it neither appends a duplicate message nor opens a new attempt. Both paths
+require their own preconditions (existing task/attempt, idempotency keys);
+neither is SSH, a TTY, or live conversation. What remains unproven in any
+given deployment is the configured sender reaching a live worker, not the
+durable message/continuation contract itself.
 
 MCP exposes the same Controller boundary through `submit_task`,
 `start_attempt`, `dispatch_task`, `get_task`, `get_task_events`, and
@@ -196,8 +200,8 @@ Replace every placeholder with the real deployment values:
 ```sh
 CONTROLLER="http://192.0.2.146:18080"
 # Private file holding one line: Authorization: Bearer <task-recovery-operator-token>
+# curl reads the header file directly; the credential never appears in argv.
 AUTH_HEADER="$HOME/.config/codex-homelab/task-recovery-auth-header"
-AUTH="$(cat "$AUTH_HEADER")"
 TASK_ID="TASK_ID"
 ATTEMPT_ID="ATTEMPT_ID"
 ```
@@ -207,7 +211,7 @@ confirm the UNKNOWN outcome (attempt state plus any prior settlement audit;
 release claim and progress when present):
 
 ```sh
-curl -s -H "$AUTH" \
+curl -s --header "@$AUTH_HEADER" \
   "$CONTROLLER/v1/tasks/$TASK_ID/attempts/$ATTEMPT_ID/recovery"
 ```
 
@@ -217,7 +221,7 @@ evidence reference (all required; arbitrary strings are not authentication
 and not PVE proof):
 
 ```sh
-curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+curl -s -X POST --header "@$AUTH_HEADER" -H 'Content-Type: application/json' \
   "$CONTROLLER/v1/tasks/$TASK_ID/attempts/$ATTEMPT_ID/reconcile" \
   -d '{
     "outcome": "EXECUTION_FAILED",
@@ -238,13 +242,16 @@ resubmitting blindly.
 
 Release reconciliation additionally binds the observed release step, the
 resolution of the external effect, a single-use confirmation nonce, and the
-durable claim identity. `effect_absent` reopens exactly the observed step
-for retry; `effect_observed` completes it without replay; anything ambiguous
-is refused. The settlement never marks the whole release done:
+progress marker (`updated_at`) from step 1, plus the durable claim identity.
+`effect_observed` completes exactly the observed step without replay;
+`effect_absent` is refused and keeps UNKNOWN, because an unverified absence
+claim cannot rule out a still-buffered mutation. Verification steps
+(`VERIFY_*`) reopen for a trusted re-check instead of completing by
+assertion. The settlement never marks the whole release done:
 
 ```sh
 NONCE="$(date +%s)-$$"
-curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+curl -s -X POST --header "@$AUTH_HEADER" -H 'Content-Type: application/json' \
   "$CONTROLLER/v1/tasks/$TASK_ID/attempts/$ATTEMPT_ID/release/reconcile" \
   -d '{
     "vmid": 3010,
@@ -252,8 +259,9 @@ curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
     "kube_node": "codex-3010",
     "proof": "observed node and guest identity",
     "expected_step": "CORDON",
-    "resolution": "effect_absent",
+    "resolution": "effect_observed",
     "nonce": "'"$NONCE"'",
+    "expected_updated_at": "PROGRESS_UPDATED_AT_FROM_STEP_1",
     "confirmation": "observed cordon fence holds",
     "evidence_ref": "evidence fixture release-0042"
   }'
@@ -261,7 +269,10 @@ curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
 
 Generate one fresh nonce per observation and never reuse a nonce: an
 identical replay after a new UNKNOWN occurrence is rejected, while a fresh
-observation for the new occurrence settles. A stale `expected_step`,
-changed VMID/generation/node, missing proof, ambiguous resolution, or a
-non-UNKNOWN progress row is rejected without state changes. Never replay an
-external mutation or report success for an uncertain outcome.
+observation (new nonce plus the current `updated_at` marker) for the new
+occurrence settles. A stale `expected_step`, changed VMID/generation/node,
+outdated marker, missing proof, ambiguous resolution, or a non-UNKNOWN
+progress row is rejected without state changes. Never replay an external
+mutation or report success for an uncertain outcome. A genuinely stuck
+UNKNOWN whose effect cannot be verified present is left UNKNOWN for owner
+escalation; recovery confirms observed facts, it never gambles on ambiguity.

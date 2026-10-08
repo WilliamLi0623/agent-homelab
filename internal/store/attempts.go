@@ -47,7 +47,7 @@ func (s *Store) ReconcileUnknownAttempt(ctx context.Context, taskID, attemptID s
 	if _, err := tx.ExecContext(ctx, "UPDATE task_attempts SET state = ? WHERE id = ?", attempt.State, attempt.ID); err != nil {
 		return domain.Attempt{}, fmt.Errorf("persist attempt reconciliation: %w", err)
 	}
-	payload, err := json.Marshal(map[string]string{"outcome": string(attempt.State), "operator": audit.Operator, "confirmation": audit.Confirmation, "evidence_ref": audit.EvidenceRef})
+	payload, err := json.Marshal(map[string]string{"task_id": taskID, "attempt_id": attempt.ID, "outcome": string(attempt.State), "operator": audit.Operator, "confirmation": audit.Confirmation, "evidence_ref": audit.EvidenceRef})
 	if err != nil {
 		return domain.Attempt{}, fmt.Errorf("encode attempt reconciliation audit: %w", err)
 	}
@@ -58,6 +58,28 @@ func (s *Store) ReconcileUnknownAttempt(ctx context.Context, taskID, attemptID s
 		return domain.Attempt{}, fmt.Errorf("commit attempt reconciliation: %w", err)
 	}
 	return attempt, nil
+}
+
+// GetAttemptReconcileAudit returns the settlement audit for one exact
+// attempt, or false when that attempt was never reconciled. Audits are
+// always read back bound to their own task and attempt.
+func (s *Store) GetAttemptReconcileAudit(ctx context.Context, taskID, attemptID string) (map[string]string, bool, error) {
+	var payload string
+	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM task_events WHERE task_id = ? AND attempt_id = ? AND event_type = 'attempt.reconciled' ORDER BY created_at DESC, id DESC LIMIT 1`, taskID, attemptID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read attempt reconciliation audit: %w", err)
+	}
+	var audit map[string]string
+	if err := json.Unmarshal([]byte(payload), &audit); err != nil {
+		return nil, false, fmt.Errorf("decode attempt reconciliation audit: %w", err)
+	}
+	if audit["task_id"] != taskID || audit["attempt_id"] != attemptID {
+		return nil, false, fmt.Errorf("attempt reconciliation audit targets another attempt")
+	}
+	return audit, true, nil
 }
 
 func getAttempt(ctx context.Context, queryer interface {

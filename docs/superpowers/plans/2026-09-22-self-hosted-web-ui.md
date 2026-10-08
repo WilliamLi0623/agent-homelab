@@ -89,7 +89,7 @@
 ### Task 5: Web UI acceptance
 
 - [ ] Create a task from the UI and verify it reaches the existing Controller API.
-- [ ] Verify the same task is visible through REST, MCP, and the UI against the same Controller task record (replaces the retired codexctl view).
+- [ ] Verify the same task is visible through REST, MCP, and the UI against the same Controller task record (codexctl retirement pending S3 approval; both CLI files still exist).
 - [ ] Verify event reconnect after a BFF restart does not duplicate events.
 - [ ] Verify a continuation reaches the same attempt or returns an explicit conflict/UNKNOWN result.
 - [ ] Verify no service token, provider key, Proxmox token, or raw hidden reasoning appears in browser network responses or logs.

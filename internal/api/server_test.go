@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -22,7 +23,7 @@ type fakeReleaseReconciler struct {
 func (f *fakeReleaseReconciler) ReconcileRelease(ctx context.Context, claim orchestrator.Claim, observation store.ReleaseObservation) error {
 	f.claim = claim
 	f.observation = observation
-	return f.store.ReconcileReleaseObservation(ctx, claim.TaskID, claim.AttemptID, claim.VMID, claim.Generation, claim.KubeNode, observation.ExpectedStep, observation.Resolution, observation.Nonce, observation.Audit, observation.Proof)
+	return f.store.ReconcileReleaseObservation(ctx, claim.TaskID, claim.AttemptID, claim.VMID, claim.Generation, claim.KubeNode, observation.ExpectedStep, observation.Resolution, observation.Nonce, observation.ExpectedUpdatedAt, observation.Audit, observation.Proof)
 }
 
 func TestHealthReportsControllerReady(t *testing.T) {
@@ -268,9 +269,13 @@ func TestReconcileReleaseUsesDurableClaimIdentity(t *testing.T) {
 	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
 		t.Fatal(err)
 	}
+	marker, err := base.store.GetReleaseProgress(context.Background(), taskID, "attempt-release")
+	if err != nil {
+		t.Fatal(err)
+	}
 	reconcile := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/"+taskID+"/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","proof":"observed node and guest identity","confirmation":"c","evidence_ref":"e"}`))
+		bytes.NewBufferString(fmt.Sprintf(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_observed","nonce":"srv-nonce","expected_updated_at":%q,"proof":"observed node and guest identity","confirmation":"c","evidence_ref":"e"}`, marker.UpdatedAt)))
 	reconcile.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, reconcile)
@@ -298,9 +303,10 @@ func TestReconcileReleaseRejectsClaimIdentityMismatch(t *testing.T) {
 	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
 		t.Fatal(err)
 	}
+	marker := "2006-01-02T15:04:05.999999999Z"
 	mismatch := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/"+taskID+"/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3011,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","proof":"observed node and guest identity","confirmation":"c","evidence_ref":"e"}`))
+		bytes.NewBufferString(fmt.Sprintf(`{"vmid":3011,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","expected_updated_at":%q,"proof":"observed node and guest identity","confirmation":"c","evidence_ref":"e"}`, marker)))
 	mismatch.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, mismatch)
@@ -342,9 +348,13 @@ func TestReconcileReleaseRequiresUnknownDurableProgress(t *testing.T) {
 	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
 		t.Fatal(err)
 	}
+	marker, err := base.store.GetReleaseProgress(context.Background(), taskID, "attempt-release")
+	if err != nil {
+		t.Fatal(err)
+	}
 	pending := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/"+taskID+"/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","proof":"observed","confirmation":"c","evidence_ref":"e"}`))
+		bytes.NewBufferString(fmt.Sprintf(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","expected_updated_at":%q,"proof":"observed","confirmation":"c","evidence_ref":"e"}`, marker.UpdatedAt)))
 	pending.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, pending)
