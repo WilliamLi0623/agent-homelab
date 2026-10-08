@@ -1,5 +1,36 @@
 # Current state (canonical)
 
+## Current checkpoint: 2026-10-08, Muse S1 finding reopened and repaired
+
+Owner-authorized codex-b continuation verified Muse's e7aed48..247af73 review
+against the selected integration line. One P1 survives at a607675: S1 did not
+correlate task type/id/controller principal. Initial regression tests reproduced
+the defect before production edits. Earlier APPROVE/green CI missed this condition;
+those records below remain historical, not current T5 acceptance.
+
+- Selected repair: `f09b6d6fadd36624c7cddc85489d62e0b9b88b54`,
+  `agent/wp01b-t6-integration-20261007`, [PR #16](https://github.com/WilliamLi0623/codex-homelab/pull/16), draft/unmerged.
+- Explicit task-record metadata and token principal are checked against the
+  receipt; Manager correlates known worker type and numeric VMID with persisted
+  issuance. Mismatch retains UNKNOWN/receipt, records a deduplicated invariant
+  event, and sends no successor/replay. All five observation sites share this check.
+- Local Windows build/vet/full tests-count1, focused regressions, Store event
+  failure/stale/dedup controls, hygiene and signed noreply identity checks pass.
+  Exact-head Gemini Standards/Spec review and
+  [Linux/race CI 37722850621](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37722850621)
+  are PENDING; a607675's green run must not be relabelled.
+- **T5 is PARTIAL / operational gate CLOSED:** the accepted numeric task.id
+  contract conflicts with actual source-template clone ids and composite
+  cross-container move ids. The strict repair refuses these real shapes;
+  positive fake tasks do not prove real clone/move compatibility. Operation-specific
+  durable expectations need a reviewed specification/schema decision before implementation.
+- T6's trusted identity / R5-A2-f and T8 owner acceptance remain open. WP-01C
+  stays gated. Config-before-issuance, status-S1, clone recovery and config/start
+  atomicity findings are already addressed on this selected line.
+- The [repair response](migration/wp01b-muse-review-response-2026-10-08.md)
+  is on PR #16; the board carrier remains `claude/repo-status-audit-da0af8`.
+  No merge, deployment, live PVE mutation or product credential use occurred.
+
 ## Current checkpoint: 2026-10-08, WP-01B working lines reconciled
 
 The owner instructed codex-b to resolve the parallel implementations. Codex-b

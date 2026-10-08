@@ -1,5 +1,15 @@
 # WP-01B work order (store transitions), 2026-10-05
 
+Current override (2026-10-08, Muse follow-up): **T5 PARTIAL, operational gate
+CLOSED**. S1 task identity gap reproduced at a607675; repair f09b6d6 on draft
+PR #16 passes local required checks. Independent exact-head review and Linux/race
+CI37722850621 are pending. The accepted numeric task.id comparison rejects real
+source-template clone ids and cross-container move composite ids; a reviewed
+operation-specific durable identity/specification decision is required. T8 owner
+acceptance, trusted identity / R5-A2-f and WP-01C remain gated. Prior APPROVE/CI
+records below are historical and missed the reproduced condition. See the newest
+checkpoint in [CURRENT_STATE](../CURRENT_STATE.md) and the response on PR #16.
+
 Current reconciliation (2026-10-08): the owner instructed codex-b to resolve
 the parallel lines. Canonical rollup is `a607675` (source checkpoint `f2d37b9`) on
 `agent/wp01b-t6-integration-20261007`, standalone main-based PR #16. The older
