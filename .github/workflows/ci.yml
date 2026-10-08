@@ -37,12 +37,20 @@ jobs:
       - run: go vet ./...
       - run: go test ./... -count=1
 
-  race:
-    name: Go race detector (store and session runtime)
+  race-packages:
+    name: Go race detector packages (${{ matrix.scope }})
     runs-on: ubuntu-latest
-    # The probe run of this step took about 10.5 minutes (modernc.org/sqlite is pure Go and slow under -race),
-    # so it is a separate job with its own limit and does not lengthen the main Go job.
+    # Store and runtime race suites can run serially on a small runner. Their
+    # combined duration exceeds this job limit; each keeps its own bounded job.
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scope: store
+            packages: ./internal/store/
+          - scope: session services
+            packages: ./internal/sessionruntime/ ./internal/sessionadmission/ ./internal/sessionaccount/ ./internal/sessionthread/
     env:
       GOFLAGS: -mod=readonly
     steps:
@@ -56,7 +64,26 @@ jobs:
       - name: Install OpenSSH test dependency
         run: sudo apt-get update && sudo apt-get install --yes openssh-client
       # Keep Go's test deadline below the job limit; schema-17 race tests exceed its default 10m.
-      - run: go test -race ./internal/store/ ./internal/sessionruntime/ ./internal/sessionadmission/ ./internal/sessionaccount/ ./internal/sessionthread/ -count=1 -timeout=25m
+      - name: Run bounded race suite
+        env:
+          RACE_PACKAGES: ${{ matrix.packages }}
+        run: |
+          read -r -a packages <<< "$RACE_PACKAGES"
+          go test -race "${packages[@]}" -count=1 -timeout=25m
+
+  race:
+    # Preserve the existing required-check name and fail closed on every
+    # unsuccessful matrix result, including cancellation or a skipped suite.
+    name: Go race detector (store and session runtime)
+    needs: race-packages
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every race suite to succeed
+        env:
+          RACE_RESULT: ${{ needs.race-packages.result }}
+        run: test "$RACE_RESULT" = success
 
   ui:
     name: UI test and build
