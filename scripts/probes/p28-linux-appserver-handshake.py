@@ -6,12 +6,22 @@ credential-free temporary CODEX_HOME (and an isolated HOME) and observes
 only:
   1. `initialize` + `initialized` handshake (stdio held open),
   2. unauthenticated `account/read` shape (expect logged-out, no values kept),
-  3. unauthenticated `thread/list` shape (no thread is started or resumed).
+  3. unauthenticated `thread/list` shape, followed through bounded pages
+     (no thread is started or resumed).
 
 Isolation guard: the probe invokes the native CLI binary directly, never a
 profile wrapper that overrides CODEX_HOME. The `initialize` result's
 reported codexHome must equal the temporary home; any mismatch aborts the
 probe (child killed and reaped) with a nonzero exit.
+
+Strictness (fail-closed): a reply carrying an `error` member is never
+accepted as success; success requires a result object with every expected
+field present (`account` explicitly null for logged-out,
+`requiresOpenaiAuth` a boolean, thread `data` an array with a terminal
+cursor). A nonterminal thread cursor is followed for at most MAX_PAGES
+pages; exceeding the bound fails. A clean result additionally requires
+child exit 0 with no forced kill — reaping a failed/hung child is reported
+but does not pass.
 
 No login, device-code flow, thread/start, model turn, credential copy, or
 network mutation is performed. The child is always reaped; both temporary
@@ -37,6 +47,8 @@ KEEP_ENV_KEYS = {"PATH", "TZ", "TERM", "LANG", "LC_ALL", "LC_CTYPE"}
 # for credential-free probes.
 DEFAULT_EXECUTABLE = "/opt/agent-tools/bin/codex"
 
+MAX_PAGES = 10
+
 
 def scrubbed_env(codex_home: str, home: str) -> dict:
     env = {k: v for k, v in os.environ.items() if k in KEEP_ENV_KEYS}
@@ -60,29 +72,59 @@ def reader_loop(proc: subprocess.Popen, out: queue.Queue) -> None:
         out.put(None)
 
 
-def wait_for_id(lines: queue.Queue, want_id: int, timeout: float):
-    deadline = time.monotonic() + timeout
-    notifications = []
-    while time.monotonic() < deadline:
-        try:
-            line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
-        except queue.Empty:
-            break
-        if line is None:
-            break
-        try:
-            message = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(message, dict):
-            continue
-        if message.get("id") == want_id:
-            return message, notifications
-        if "method" in message and "id" not in message:
-            method = message.get("method")
-            if isinstance(method, str):
-                notifications.append(method)
-    return None, notifications
+def is_terminal_cursor(value) -> bool:
+    return value is None or value == ""
+
+
+class Session:
+    def __init__(self, proc: subprocess.Popen, timeout: float):
+        self.proc = proc
+        self.timeout = timeout
+        self.lines: queue.Queue = queue.Queue()
+        self.notifications: list = []
+        reader = threading.Thread(
+            target=reader_loop, args=(proc, self.lines), daemon=True
+        )
+        reader.start()
+
+    def call(self, call_id: int, method: str, params: dict):
+        """Send one call; return (ok, result_or_error_code).
+
+        ok is True only for an unambiguous success envelope: a reply with
+        the matching id, no error member, and a result object.
+        """
+        send(self.proc, {
+            "jsonrpc": "2.0", "id": call_id, "method": method, "params": params,
+        })
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(message, dict):
+                continue
+            if message.get("id") != call_id:
+                if "method" in message and "id" not in message:
+                    method_name = message.get("method")
+                    if isinstance(method_name, str):
+                        self.notifications.append(method_name)
+                continue
+            error = message.get("error")
+            if error is not None:
+                code = error.get("code") if isinstance(error, dict) else None
+                return False, {"rpc_error_code": code}
+            result = message.get("result")
+            if isinstance(result, dict):
+                return True, result
+            return False, {"malformed": "result-not-object"}
+        return False, {"malformed": "no-reply"}
 
 
 def shape_of(value) -> str:
@@ -107,6 +149,8 @@ def main() -> int:
         "codex_home_isolated": False,
         "account_outcome": "unknown",
         "thread_list_outcome": "unknown",
+        "child_exit": None,
+        "child_killed": False,
         "child_reaped": False,
         "temp_home_removed": False,
     }
@@ -123,23 +167,16 @@ def main() -> int:
             stderr=subprocess.DEVNULL,
             env=scrubbed_env(codex_home, fake_home),
         )
-        lines: queue.Queue = queue.Queue()
-        reader = threading.Thread(target=reader_loop, args=(proc, lines), daemon=True)
-        reader.start()
+        session = Session(proc, args.timeout)
 
-        send(proc, {
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"clientInfo": {
-                "name": "p28-linux-probe",
-                "title": "P28 Linux feasibility probe",
-                "version": "0.1.0",
-            }},
-        })
-        init_reply, _ = wait_for_id(lines, 1, args.timeout)
-        result = init_reply.get("result") if isinstance(init_reply, dict) else None
-        if not isinstance(result, dict):
-            evidence["initialize_error"] = "no-success-result"
-        elif result.get("codexHome") != codex_home:
+        init_ok, init_result = session.call(1, "initialize", {"clientInfo": {
+            "name": "p28-linux-probe",
+            "title": "P28 Linux feasibility probe",
+            "version": "0.1.0",
+        }})
+        if not init_ok:
+            evidence["initialize_error"] = init_result
+        elif init_result.get("codexHome") != codex_home:
             # Fail closed: the server is not running in our credential-free
             # home (e.g. a profile wrapper overrode CODEX_HOME). Never
             # proceed against an unowned home.
@@ -150,48 +187,65 @@ def main() -> int:
             send(proc, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
             evidence["initialize_ok"] = True
 
-            send(proc, {
-                "jsonrpc": "2.0", "id": 2, "method": "account/read",
-                "params": {"refreshToken": False},
-            })
-            account_reply, _ = wait_for_id(lines, 2, args.timeout)
-            if account_reply is None:
-                evidence["account_outcome"] = "no-response"
-            elif "error" in account_reply and isinstance(account_reply["error"], dict):
+            account_ok, account_result = session.call(
+                2, "account/read", {"refreshToken": False})
+            if not account_ok:
                 evidence["account_outcome"] = "rpc-error"
-                evidence["account_error_code"] = account_reply["error"].get("code")
-            elif isinstance(account_reply.get("result"), dict):
-                result = account_reply["result"]
-                account = result.get("account")
+                if isinstance(account_result, dict):
+                    evidence.update(account_result)
+            elif "account" not in account_result or "requiresOpenaiAuth" not in account_result:
+                # A missing field is not an explicit null: malformed, never
+                # logged-out evidence.
+                evidence["account_outcome"] = "malformed-result"
+                evidence["account_shape"] = shape_of(account_result.get("account"))
+            elif not isinstance(account_result["requiresOpenaiAuth"], bool):
+                evidence["account_outcome"] = "malformed-result"
+            else:
+                account = account_result["account"]
                 evidence["account_shape"] = shape_of(account)
-                evidence["requires_auth_shape"] = shape_of(result.get("requiresOpenaiAuth"))
+                evidence["requires_auth_shape"] = "bool"
                 # Only the null-vs-present distinction is evidence; values
                 # are never recorded.
-                evidence["account_outcome"] = (
-                    "logged-out-null" if account is None else "account-present"
-                )
-            else:
-                evidence["account_outcome"] = "malformed-result"
+                if account is None:
+                    evidence["account_outcome"] = "logged-out-null"
+                elif isinstance(account, dict):
+                    evidence["account_outcome"] = "account-present"
+                else:
+                    evidence["account_outcome"] = "malformed-result"
 
-            send(proc, {
-                "jsonrpc": "2.0", "id": 3, "method": "thread/list",
-                "params": {"limit": 5, "cursor": None},
-            })
-            list_reply, _ = wait_for_id(lines, 3, args.timeout)
-            if list_reply is None:
-                evidence["thread_list_outcome"] = "no-response"
-            elif "error" in list_reply and isinstance(list_reply["error"], dict):
-                evidence["thread_list_outcome"] = "rpc-error"
-                evidence["thread_list_error_code"] = list_reply["error"].get("code")
-            elif isinstance(list_reply.get("result"), dict):
-                result = list_reply["result"]
-                data = result.get("data")
-                evidence["thread_list_outcome"] = "result-object"
-                evidence["thread_data_shape"] = shape_of(data)
-                if isinstance(data, list):
-                    evidence["thread_count"] = len(data)
-            else:
-                evidence["thread_list_outcome"] = "malformed-result"
+            total_threads = 0
+            cursor = None
+            pages = 0
+            call_id = 3
+            while True:
+                pages += 1
+                list_ok, list_result = session.call(
+                    call_id, "thread/list",
+                    {"limit": 100, "cursor": cursor})
+                call_id += 1
+                if not list_ok:
+                    evidence["thread_list_outcome"] = "rpc-error"
+                    if isinstance(list_result, dict):
+                        evidence.update(list_result)
+                    break
+                data = list_result.get("data")
+                if not isinstance(data, list) or "nextCursor" not in list_result:
+                    evidence["thread_list_outcome"] = "malformed-result"
+                    break
+                total_threads += len(data)
+                cursor = list_result["nextCursor"]
+                if is_terminal_cursor(cursor):
+                    evidence["thread_list_outcome"] = "complete"
+                    evidence["thread_data_shape"] = "array"
+                    evidence["thread_count"] = total_threads
+                    evidence["thread_pages"] = pages
+                    break
+                if not isinstance(cursor, str) or pages >= MAX_PAGES:
+                    # An incomplete observation cannot establish the home's
+                    # thread contents.
+                    evidence["thread_list_outcome"] = "incomplete"
+                    evidence["thread_pages"] = pages
+                    break
     finally:
         if proc is not None:
             try:
@@ -219,9 +273,11 @@ def main() -> int:
         evidence["initialize_ok"]
         and evidence["codex_home_isolated"]
         and evidence["account_outcome"] == "logged-out-null"
-        and evidence["thread_list_outcome"] == "result-object"
+        and evidence["thread_list_outcome"] == "complete"
         and evidence.get("thread_count") == 0
         and evidence["child_reaped"]
+        and not evidence["child_killed"]
+        and evidence["child_exit"] == 0
         and evidence["temp_home_removed"]
     )
     return 0 if ok else 1

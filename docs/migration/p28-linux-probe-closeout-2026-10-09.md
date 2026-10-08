@@ -53,25 +53,37 @@ New tests only (no existing file touched):
   pending, then succeed after completion; a failed child open releases
   admission so exactly one retry proceeds (opens == 2); a completed login
   does not block a fresh login.
-- `internal/sessionthread/p28_linux_probe_test.go` (3 tests): VerifyThread
+- `internal/sessionthread/p28_linux_probe_test.go` (4 tests): VerifyThread
   on a pin-mismatched resume returns `ErrThreadUnknown` without changing
-  the ACTIVE binding; StartThread after a lost response plus two further
-  observations bind once with exactly one `thread/start`; Reconcile with
-  no recorded intent returns `ErrEpochState` without touching the epoch.
+  the ACTIVE binding; bound-thread rereads are idempotent with exactly one
+  `thread/start`; Reconcile with no recorded intent returns `ErrEpochState`;
+  and repeated unresolved observations (3 lists) keep the epoch UNKNOWN
+  with the recorded intent pin and no binding under exactly one start,
+  then bind on reveal with no new start (owned counting fixture).
 
 Result: `go test ./internal/codexsession/ ./internal/sessionaccount/
-./internal/sessionthread/ -count=1` — all 3 packages ok (11 of 12 new
-tests passed first; the 12th caught a wrong test-side assertion about
-killed-process exit status, corrected to assert wait-returned/Done-closed).
+./internal/sessionthread/ -count=1` — all 3 packages ok (12 new tests:
+5 + 3 + 4; two early runs caught wrong test-side assertions, one about
+killed-process exit status and one about the UNKNOWN intent pin, both
+corrected to assert the actual contract).
 
 ## 3. Bounded native Linux process probe (no authenticated inference)
 
-Script: `scripts/probes/p28-linux-appserver-handshake.py`. It spawns the
-native CLI binary directly with a scrubbed environment, a fresh temporary
-CODEX_HOME, and an isolated HOME; sends only `initialize`, `initialized`,
-non-refreshing `account/read`, and `thread/list`; then closes stdin, reaps
-the child, and removes both temp homes. It records booleans/counts/exit
-codes only — never identifiers or values.
+Script: `scripts/probes/p28-linux-appserver-handshake.py`, plus negative
+driver `scripts/probes/p28-linux-handshake-negatives.py` (8 synthetic
+stub cases: well-behaved control plus missing-account-field,
+contradictory-initialize, exit-7, EOF-hang, nonterminal-page, wrong-home,
+and account-present fixtures — all fail closed as required). The probe
+spawns the native CLI binary directly with a scrubbed environment, a fresh
+temporary CODEX_HOME, and an isolated HOME; sends only `initialize`,
+`initialized`, non-refreshing `account/read`, and `thread/list` followed
+through at most 10 pages; then closes stdin, reaps the child, and removes
+both temp homes. It records booleans/counts/exit codes only — never
+identifiers or values. Strictness: any reply carrying an `error` member is
+never success; success needs a result object with all expected fields
+(`account` explicitly null, `requiresOpenaiAuth` boolean, thread `data`
+array with terminal cursor); a nonterminal cursor past the page bound, a
+nonzero child exit, or a forced kill all fail the probe.
 
 Fresh result (Codex CLI 0.161.0):
 
@@ -93,15 +105,21 @@ CLI starts over stdio with stdio held open, reports the temp home back,
 shows a null (logged-out) account and an empty thread list in a
 credential-free home, and exits cleanly on stdin EOF.
 
-Isolation finding (fail-closed guard, now in the script): this host's
-`codex`/`codex-a` shims force HOME and override CODEX_HOME to a product
-profile home — a first run through the shim reached a product home (only
-read-only `initialize`/`account/read`/`thread/list` were sent; no login,
-thread, turn, or credential access occurred, and only presence-shapes were
-observed). The committed script therefore invokes the native binary
-directly and aborts unless the `initialize` result's reported home equals
-the temporary home. Credential-free isolation on this host requires
-bypassing the shims; bare `codex` must not be assumed isolated.
+Isolation-boundary incident (recorded for orchestrator evaluation, not as
+credential-free evidence): this host's `codex`/`codex-a` shims force HOME
+and override CODEX_HOME to a product profile home. One early probe run
+went through a shim, so the App Server ran in that existing profile home
+and answered `initialize`/`account/read`/`thread/list` there with an
+account-present shape. Exact bounded facts: unintended existing-profile
+account/thread metadata reads occurred; no login, refresh, revocation,
+thread/start, turn, or model inference was submitted; no credential file
+was opened, copied, or printed and only presence/shape booleans were
+retained — but authentication-file loading by the CLI in that run cannot
+be ruled out. Do not rerun the shimmed path or inspect credentials to
+resolve this. The committed probe invokes the native binary directly and
+aborts unless the `initialize` result's reported home equals the temporary
+home. Credential-free isolation on this host requires bypassing the shims;
+bare `codex` must not be assumed isolated.
 
 ## 4. Source/fake/native distinctions and limits
 
@@ -122,3 +140,32 @@ a generation-bound guest home → effective-account check → thread start →
 stop/restart/resume with history intact → revocation/logout proof, each
 tied to artifact hashes. Authentication, A/B isolation, and
 inference-dependent capability cells must not be marked proven before that.
+
+## 6. Tested-snapshot receipt
+
+- Base: `9f97439788a2110c1a7a92657b8d2f11794db3bf`; lane branch
+  `agent/p28-linux-probes-20261009`; prior lane commit `03b9eda`.
+- New-file SHA-256 at review time (this report's own hash is recorded
+  post-commit in the lane progress ledger to avoid a circular claim):
+  - `internal/codexsession/p28_linux_probe_test.go`
+    `425bd2ea…9428e68728`
+  - `internal/sessionaccount/p28_linux_probe_test.go`
+    `2e355ff4…24c4cb830`
+  - `internal/sessionthread/p28_linux_probe_test.go`
+    `d6f9b64b…c78e5c382`
+  - `scripts/probes/p28-linux-appserver-handshake.py`
+    `f43f6c76…d128cab5cb`
+  - `scripts/probes/p28-linux-handshake-negatives.py`
+    `70590922…2ce4ecc42`
+- Native binary: `/opt/agent-tools/bin/codex` (native 0.161.0),
+  SHA-256 `9a820c17…84626c9c`; exact command
+  `python3 scripts/probes/p28-linux-appserver-handshake.py --timeout 25`
+  → exit 0 with the evidence object in section 3;
+  `python3 scripts/probes/p28-linux-handshake-negatives.py` → 8/8 PASS.
+- Mandatory gates at snapshot: `go build ./...`, `go vet ./...`,
+  `go test ./... -count=1`, `git diff --check`,
+  `bash scripts/check-public-hygiene.sh` (plus `--cached` on the staged
+  snapshot), `bash scripts/check-commit-identity.sh <base>..<tip>`,
+  `git verify-commit HEAD`. Race checks owner-deferred (not run, not
+  claimed); hosted CI not run from this lane; GitHub Verified read only
+  after authorized publication.
