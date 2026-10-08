@@ -141,7 +141,7 @@ func TestMutationSubmitOneRequestAndStrictEvidence(t *testing.T) {
 }
 
 func TestMutationObservationRequiresExplicitExitStatus(t *testing.T) {
-	upid := "UPID:pve-node:001:002:003:vzstart:4001:root@pam:"
+	upid := "UPID:pve-node:001:002:003:vzstart:4001:test@pve!unit:"
 	for _, tc := range []struct {
 		body     string
 		complete bool
@@ -149,7 +149,6 @@ func TestMutationObservationRequiresExplicitExitStatus(t *testing.T) {
 		{`{"data":{"status":"stopped","exitstatus":"OK"}}`, true},
 		{`{"data":{"status":"stopped"}}`, false},
 		{`{"data":{"status":"running","exitstatus":"OK"}}`, false},
-		{`{"data":null}`, false},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
 			calls := 0
@@ -158,10 +157,11 @@ func TestMutationObservationRequiresExplicitExitStatus(t *testing.T) {
 				if r.Method != "GET" {
 					t.Error("observation sent mutation")
 				}
-				fmt.Fprint(w, tc.body)
+				body := strings.Replace(tc.body, `"data":{`, `"data":{"upid":"`+upid+`","node":"pve-node","type":"vzstart","id":"4001","user":"test@pve","tokenid":"unit",`, 1)
+				fmt.Fprint(w, body)
 			}))
 			defer s.Close()
-			r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "test-token"})
+			r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "test@pve!unit=fixture-secret"})
 			got, err := r.ObserveMutationTask(context.Background(), upid)
 			if err != nil || got.Complete != tc.complete || got.UPID != upid || got.Node != "pve-node" || calls != 1 {
 				t.Fatalf("observation=%+v err=%v calls=%d", got, err, calls)

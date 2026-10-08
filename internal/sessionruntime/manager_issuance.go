@@ -4,21 +4,64 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
 
-func taskObservationEvidence(upid, node string, observation MutationTaskObservation) (store.Evidence, error) {
+var ErrTaskIdentityMismatch = fmt.Errorf("task identity does not match the issuance: %w", ErrOutcomeUnknown)
+
+func issuanceTaskType(kind string) string {
+	// Known PVE task types only. A PUT with an unknown asynchronous worker
+	// type remains unresolved; never guess how to correlate its task record.
+	return map[string]string{"clone": "vzclone", "start": "vzstart", "stop": "vzstop", "destroy": "vzdestroy", "move": "move_volume"}[kind]
+}
+
+func taskObservationEvidence(upid, node, kind string, vmid int, observation MutationTaskObservation) (store.Evidence, error) {
 	parts := strings.Split(upid, ":")
-	if !validMutationUPID(upid, node) || node != parts[1] || !observation.Complete || observation.UPID != upid || observation.Node != node || observation.Status != "stopped" || strings.TrimSpace(observation.ExitStatus) == "" {
-		return store.Evidence{}, fmt.Errorf("%w: task observation is incomplete or does not match its exact UPID and node", ErrOutcomeUnknown)
+	if !validMutationUPID(upid, node) {
+		return store.Evidence{}, ErrOutcomeUnknown
+	}
+	if observation.UPID != upid || observation.Node != node {
+		return store.Evidence{}, ErrTaskIdentityMismatch
+	}
+	taskType := issuanceTaskType(kind)
+	if taskType == "" || vmid <= 0 || parts[5] != taskType || parts[6] != strconv.Itoa(vmid) || observation.TaskType != taskType || observation.TaskID != strconv.Itoa(vmid) {
+		return store.Evidence{}, ErrTaskIdentityMismatch
+	}
+	if !observation.Complete || observation.Status != "stopped" || strings.TrimSpace(observation.ExitStatus) == "" {
+		return store.Evidence{}, fmt.Errorf("%w: task observation is incomplete", ErrOutcomeUnknown)
 	}
 	outcome := "succeeded"
 	if observation.ExitStatus != "OK" {
 		outcome = "failed"
 	}
 	return store.Evidence{Kind: "S1", UPID: upid, Node: node, Outcome: outcome}, nil
+}
+
+func (m *Manager) observeIssuanceTask(ctx context.Context, sessionID, epochID, opID, upid, kind string, vmid int) (store.Evidence, error) {
+	observation, err := m.mutations.ObserveMutationTask(ctx, upid)
+	if err == nil {
+		parts := strings.Split(upid, ":")
+		if len(parts) < 3 {
+			return store.Evidence{}, ErrOutcomeUnknown
+		}
+		var evidence store.Evidence
+		evidence, err = taskObservationEvidence(upid, parts[1], kind, vmid, observation)
+		if err == nil {
+			return evidence, nil
+		}
+	}
+	if errors.Is(err, ErrTaskIdentityMismatch) {
+		persistCtx, cancel := persistenceContext(ctx)
+		eventErr := m.store.RecordTaskIdentityMismatch(persistCtx, sessionID, epochID, opID, m.clock())
+		cancel()
+		if eventErr != nil {
+			return store.Evidence{}, errors.Join(err, fmt.Errorf("record task identity invariant: %w", eventErr))
+		}
+	}
+	return store.Evidence{}, err
 }
 
 func (m *Manager) issueBinding(ctx context.Context, binding store.SessionRuntimeBinding, request MutationRequest) (store.BindingTuple, store.Evidence, error) {
@@ -81,13 +124,9 @@ func (m *Manager) submitBinding(ctx context.Context, opened store.BindingTuple, 
 		if err != nil {
 			return opened, store.Evidence{}, fmt.Errorf("%w: persist %s task UPID: %v", ErrOutcomeUnknown, request.Kind, err)
 		}
-		observation, err := m.mutations.ObserveMutationTask(ctx, submission.UPID)
+		evidence, err := m.observeIssuanceTask(ctx, updated.SessionID, updated.EpochID, updated.OpID, updated.TaskUPID, updated.OpKind, updated.OpVMID)
 		if err != nil {
-			return updated, store.Evidence{}, fmt.Errorf("%w: observe %s task: %v", ErrOutcomeUnknown, request.Kind, err)
-		}
-		evidence, err := taskObservationEvidence(submission.UPID, submission.Node, observation)
-		if err != nil {
-			return updated, store.Evidence{}, err
+			return updated, store.Evidence{}, fmt.Errorf("%w: observe %s task: %w", ErrOutcomeUnknown, request.Kind, err)
 		}
 		return updated, evidence, nil
 	default:
@@ -284,13 +323,9 @@ func (m *Manager) submitReplacement(ctx context.Context, opened store.Replacemen
 		if err != nil {
 			return opened, store.Evidence{}, fmt.Errorf("%w: persist replacement %s task UPID: %v", ErrOutcomeUnknown, request.Kind, err)
 		}
-		observation, err := m.mutations.ObserveMutationTask(ctx, submission.UPID)
+		evidence, err := m.observeIssuanceTask(ctx, updated.SessionID, updated.EpochID, updated.OpID, updated.TaskUPID, updated.OpKind, updated.OpTargetVMID)
 		if err != nil {
-			return updated, store.Evidence{}, fmt.Errorf("%w: observe replacement %s task: %v", ErrOutcomeUnknown, request.Kind, err)
-		}
-		evidence, err := taskObservationEvidence(submission.UPID, submission.Node, observation)
-		if err != nil {
-			return updated, store.Evidence{}, err
+			return updated, store.Evidence{}, fmt.Errorf("%w: observe replacement %s task: %w", ErrOutcomeUnknown, request.Kind, err)
 		}
 		return updated, evidence, nil
 	default:

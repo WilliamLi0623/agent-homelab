@@ -42,5 +42,6 @@ type MutationSubmission struct {
 // another task, a running task or any read error do not establish S1.
 type MutationTaskObservation struct {
 	UPID, Node, Status, ExitStatus string
+	TaskType, TaskID               string // explicit task record fields; adapter verifies the configured token principal
 	Complete                       bool
 }

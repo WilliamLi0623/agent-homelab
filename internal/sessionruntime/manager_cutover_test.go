@@ -92,7 +92,7 @@ func TestMutationCutoverPersistsTaskBeforePollAndCancelledReceipt(t *testing.T) 
 				if err != nil {
 					return MutationSubmission{}, err
 				}
-				upid := fmt.Sprintf("UPID:pve-node:%s:002:003:%s:4000:root@pam:", tuple.OpID, request.Kind)
+				upid := fmt.Sprintf("UPID:pve-node:%s:002:003:%s:4000:root@pam:", tuple.OpID, issuanceTaskType(request.Kind))
 				if cancelled {
 					cancel()
 				}
@@ -109,7 +109,7 @@ func TestMutationCutoverPersistsTaskBeforePollAndCancelledReceipt(t *testing.T) 
 				if cancelled {
 					return MutationTaskObservation{}, ctx.Err()
 				}
-				return MutationTaskObservation{UPID: upid, Node: "pve-node", Status: "stopped", ExitStatus: "OK", Complete: true}, nil
+				return completeTestTaskObservation(upid), nil
 			}
 			got, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
 			if cancelled {
@@ -150,10 +150,10 @@ func TestMutationCutoverRecordedMoveContinuesWithNeverSentAttach(t *testing.T) {
 	}
 	runtime.workspaceKey = "unused0"
 	runtime.onMutationObserve = func(upid string) (MutationTaskObservation, error) {
-		if strings.Contains(upid, ":move:") {
+		if strings.Contains(upid, ":move_volume:") {
 			return MutationTaskObservation{}, ErrOutcomeUnknown
 		}
-		return MutationTaskObservation{UPID: upid, Node: "pve-node", Status: "stopped", ExitStatus: "OK", Complete: true}, nil
+		return completeTestTaskObservation(upid), nil
 	}
 	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatal(err)

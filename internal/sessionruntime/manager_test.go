@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -137,7 +138,7 @@ func (r *fakeRuntime) SubmitMutation(ctx context.Context, request MutationReques
 	if request.Kind == "config" || request.Kind == "attach" {
 		return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
 	}
-	upid := fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%d:root@pam:", len(r.mutationCalls), request.Kind, request.VMID)
+	upid := fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%d:root@pam:", len(r.mutationCalls), issuanceTaskType(request.Kind), request.VMID)
 	return MutationSubmission{Kind: MutationTaskAccepted, UPID: upid, Node: "pve-node"}, nil
 }
 
@@ -146,7 +147,7 @@ func (r *fakeRuntime) ObserveMutationTask(_ context.Context, upid string) (Mutat
 	if r.onMutationObserve != nil {
 		return r.onMutationObserve(upid)
 	}
-	return MutationTaskObservation{UPID: upid, Node: "pve-node", Status: "stopped", ExitStatus: "OK", Complete: true}, nil
+	return completeTestTaskObservation(upid), nil
 }
 
 func (r *fakeRuntime) called(name string) {
@@ -1586,4 +1587,13 @@ func TestReplaceAttachRequiresTheMovedVolumeOnAStoppedTarget(t *testing.T) {
 	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) || runtime.attachCalls != attaches {
 		t.Fatalf("attach of a foreign volume error = %v attaches %d -> %d; want hold", err, attaches, runtime.attachCalls)
 	}
+}
+
+// Models an explicit task record in this in-memory test adapter only.
+func completeTestTaskObservation(upid string) MutationTaskObservation {
+	parts := strings.Split(upid, ":")
+	if len(parts) != 9 {
+		return MutationTaskObservation{}
+	}
+	return MutationTaskObservation{UPID: upid, Node: parts[1], TaskType: parts[5], TaskID: parts[6], Status: "stopped", ExitStatus: "OK", Complete: true}
 }

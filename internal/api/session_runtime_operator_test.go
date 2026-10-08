@@ -230,7 +230,11 @@ func (r *operatorFakeRuntime) ObserveMutationTask(ctx context.Context, upid stri
 		<-ctx.Done()
 		return sessionruntime.MutationTaskObservation{}, ctx.Err()
 	}
-	return sessionruntime.MutationTaskObservation{UPID: upid, Node: "pve-node", Status: "stopped", ExitStatus: "OK", Complete: true}, nil
+	parts := strings.Split(upid, ":")
+	if len(parts) != 9 {
+		return sessionruntime.MutationTaskObservation{}, sessionruntime.ErrOutcomeUnknown
+	}
+	return sessionruntime.MutationTaskObservation{UPID: upid, Node: "pve-node", TaskType: parts[5], TaskID: parts[6], Status: "stopped", ExitStatus: "OK", Complete: true}, nil
 }
 
 func newSessionOperatorServer(t *testing.T, runtime *operatorFakeRuntime) (*Server, *store.Store) {

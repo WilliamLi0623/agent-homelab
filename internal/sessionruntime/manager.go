@@ -346,15 +346,7 @@ func (m *Manager) continueCreate(ctx context.Context, binding store.SessionRunti
 		if tuple.OpKind != "config" || tuple.TaskUPID == "" {
 			return binding, fmt.Errorf("existing create issuance cannot be resent: %w", store.ErrSessionRuntimeBindingConflict)
 		}
-		observation, observeErr := m.mutations.ObserveMutationTask(ctx, tuple.TaskUPID)
-		if observeErr != nil {
-			return binding, observeErr
-		}
-		parts := strings.Split(tuple.TaskUPID, ":")
-		if len(parts) < 3 {
-			return binding, ErrReconciliationNeeded
-		}
-		evidence, err = taskObservationEvidence(tuple.TaskUPID, parts[1], observation)
+		evidence, err = m.observeIssuanceTask(ctx, tuple.SessionID, tuple.EpochID, tuple.OpID, tuple.TaskUPID, tuple.OpKind, tuple.OpVMID)
 		if err != nil {
 			return binding, err
 		}
@@ -1327,15 +1319,7 @@ func (m *Manager) Reconcile(ctx context.Context, sessionID, epochID string) (sto
 	if tuple.TaskUPID == "" {
 		return binding, fmt.Errorf("issuance %s has no recorded task UPID; refusing status-based settlement: %w", tuple.OpID, ErrReconciliationNeeded)
 	}
-	observation, err := m.mutations.ObserveMutationTask(ctx, tuple.TaskUPID)
-	if err != nil {
-		return binding, fmt.Errorf("observe recorded mutation UPID: %w", err)
-	}
-	parts := strings.Split(tuple.TaskUPID, ":")
-	if len(parts) < 3 {
-		return binding, fmt.Errorf("malformed persisted UPID: %w", ErrReconciliationNeeded)
-	}
-	evidence, err := taskObservationEvidence(tuple.TaskUPID, parts[1], observation)
+	evidence, err := m.observeIssuanceTask(ctx, tuple.SessionID, tuple.EpochID, tuple.OpID, tuple.TaskUPID, tuple.OpKind, tuple.OpVMID)
 	if err != nil {
 		return binding, err
 	}
@@ -1533,15 +1517,7 @@ func (m *Manager) reconcileReplacementIssuance(ctx context.Context, binding stor
 	if tuple.TaskUPID == "" {
 		return binding, fmt.Errorf("replacement issuance has no UPID; refusing replay or status settlement: %w", ErrReconciliationNeeded)
 	}
-	observation, err := m.mutations.ObserveMutationTask(ctx, tuple.TaskUPID)
-	if err != nil {
-		return binding, err
-	}
-	parts := strings.Split(tuple.TaskUPID, ":")
-	if len(parts) < 3 {
-		return binding, fmt.Errorf("malformed persisted replacement UPID: %w", ErrReconciliationNeeded)
-	}
-	evidence, err := taskObservationEvidence(tuple.TaskUPID, parts[1], observation)
+	evidence, err := m.observeIssuanceTask(ctx, tuple.SessionID, tuple.EpochID, tuple.OpID, tuple.TaskUPID, tuple.OpKind, tuple.OpTargetVMID)
 	if err != nil {
 		return binding, err
 	}

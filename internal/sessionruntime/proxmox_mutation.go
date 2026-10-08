@@ -216,14 +216,29 @@ func (r *ProxmoxRuntime) ObserveMutationTask(ctx context.Context, upid string) (
 			Node       string `json:"node"`
 			Status     string `json:"status"`
 			ExitStatus string `json:"exitstatus"`
+			Type       string `json:"type"`
+			ID         string `json:"id"`
+			User       string `json:"user"`
+			TokenID    string `json:"tokenid"`
 		} `json:"data"`
 	}
 	path := "/nodes/" + url.PathEscape(r.node) + "/tasks/" + url.PathEscape(upid) + "/status"
 	if err := r.request(ctx, http.MethodGet, path, nil, &envelope); err != nil {
 		return MutationTaskObservation{}, err
 	}
-	if (envelope.Data.UPID != "" && envelope.Data.UPID != upid) || (envelope.Data.Node != "" && envelope.Data.Node != r.node) {
-		return MutationTaskObservation{}, fmt.Errorf("%w: task response identity mismatch", ErrOutcomeUnknown)
+	parts := strings.Split(upid, ":")
+	principal, secret, hasPrincipal := strings.Cut(r.token, "=")
+	user := envelope.Data.User
+	if envelope.Data.TokenID != "" {
+		user += "!" + envelope.Data.TokenID
 	}
-	return MutationTaskObservation{UPID: upid, Node: r.node, Status: envelope.Data.Status, ExitStatus: envelope.Data.ExitStatus, Complete: envelope.Data.Status == "stopped" && strings.TrimSpace(envelope.Data.ExitStatus) != ""}, nil
+	if !hasPrincipal || principal == "" || secret == "" || !strings.Contains(principal, "!") ||
+		envelope.Data.UPID != upid || envelope.Data.Node != r.node ||
+		envelope.Data.Type != parts[5] || envelope.Data.ID != parts[6] ||
+		user != parts[7] || user != principal {
+		// Never include observed identity or any part of the configured token
+		// in errors or events. The status API may split user and tokenid.
+		return MutationTaskObservation{}, ErrTaskIdentityMismatch
+	}
+	return MutationTaskObservation{UPID: upid, Node: r.node, TaskType: envelope.Data.Type, TaskID: envelope.Data.ID, Status: envelope.Data.Status, ExitStatus: envelope.Data.ExitStatus, Complete: envelope.Data.Status == "stopped" && strings.TrimSpace(envelope.Data.ExitStatus) != ""}, nil
 }

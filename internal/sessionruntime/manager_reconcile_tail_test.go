@@ -19,10 +19,10 @@ func TestReconcileDestroyClearFailureKeepsRetryableTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime.onMutationObserve = func(upid string) (MutationTaskObservation, error) {
-		if strings.Contains(upid, ":destroy:") {
+		if strings.Contains(upid, ":vzdestroy:") {
 			return MutationTaskObservation{}, ErrOutcomeUnknown
 		}
-		return MutationTaskObservation{UPID: upid, Node: "pve-node", Complete: true, Status: "stopped", ExitStatus: "OK"}, nil
+		return completeTestTaskObservation(upid), nil
 	}
 	if err := manager.Delete(ctx, "session-a", "epoch-a", true); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatal(err)
