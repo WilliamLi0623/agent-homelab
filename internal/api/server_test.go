@@ -22,7 +22,7 @@ type fakeReleaseReconciler struct {
 func (f *fakeReleaseReconciler) ReconcileRelease(ctx context.Context, claim orchestrator.Claim, observation store.ReleaseObservation) error {
 	f.claim = claim
 	f.observation = observation
-	return f.store.ReconcileReleaseObservation(ctx, claim.TaskID, claim.AttemptID, claim.VMID, claim.Generation, claim.KubeNode, observation.ExpectedStep, observation.Audit, observation.Proof)
+	return f.store.ReconcileReleaseObservation(ctx, claim.TaskID, claim.AttemptID, claim.VMID, claim.Generation, claim.KubeNode, observation.ExpectedStep, observation.Resolution, observation.Nonce, observation.Audit, observation.Proof)
 }
 
 func TestHealthReportsControllerReady(t *testing.T) {
@@ -270,7 +270,7 @@ func TestReconcileReleaseUsesDurableClaimIdentity(t *testing.T) {
 	}
 	reconcile := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/"+taskID+"/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","proof":"observed node and guest identity","confirmation":"c","evidence_ref":"e"}`))
+		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","proof":"observed node and guest identity","confirmation":"c","evidence_ref":"e"}`))
 	reconcile.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, reconcile)
@@ -300,7 +300,7 @@ func TestReconcileReleaseRejectsClaimIdentityMismatch(t *testing.T) {
 	}
 	mismatch := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/"+taskID+"/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3011,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","proof":"observed node and guest identity","confirmation":"c","evidence_ref":"e"}`))
+		bytes.NewBufferString(`{"vmid":3011,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","proof":"observed node and guest identity","confirmation":"c","evidence_ref":"e"}`))
 	mismatch.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, mismatch)
@@ -317,7 +317,7 @@ func TestReconcileReleaseRequiresProof(t *testing.T) {
 	}
 	blank := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/task-1/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","proof":" ","confirmation":"c","evidence_ref":"e"}`))
+		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","proof":" ","confirmation":"c","evidence_ref":"e"}`))
 	blank.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, blank)
@@ -344,7 +344,7 @@ func TestReconcileReleaseRequiresUnknownDurableProgress(t *testing.T) {
 	}
 	pending := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/"+taskID+"/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","proof":"observed","confirmation":"c","evidence_ref":"e"}`))
+		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","proof":"observed","confirmation":"c","evidence_ref":"e"}`))
 	pending.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, pending)

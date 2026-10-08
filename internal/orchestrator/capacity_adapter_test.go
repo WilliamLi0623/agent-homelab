@@ -276,7 +276,7 @@ func TestCapacityAdapterRequiresExplicitReconcileAfterUnknown(t *testing.T) {
 	if err := adapter.Release(context.Background(), claim); !errors.Is(err, ErrCapacityReleaseUnsafe) {
 		t.Fatalf("unreconciled release = %v", err)
 	}
-	if err := adapter.ReconcileRelease(context.Background(), claim, store.ReleaseObservation{Proof: "Proxmox and Kubernetes observations agree", ExpectedStep: store.ReleaseStepStop, Audit: store.ReconcileAudit{Operator: "test", Confirmation: "observed", EvidenceRef: "evidence"}}); err != nil {
+	if err := adapter.ReconcileRelease(context.Background(), claim, store.ReleaseObservation{Proof: "Proxmox and Kubernetes observations agree", ExpectedStep: store.ReleaseStepStop, Resolution: store.ReleaseResolutionAbsent, Nonce: "adapter-nonce-1", Audit: store.ReconcileAudit{Operator: "test", Confirmation: "observed", EvidenceRef: "evidence"}}); err != nil {
 		t.Fatalf("reconcile = %v", err)
 	}
 	operations.fail = ""
@@ -285,6 +285,54 @@ func TestCapacityAdapterRequiresExplicitReconcileAfterUnknown(t *testing.T) {
 	}
 	if len(operations.order) != 9 {
 		t.Fatalf("operations after resume = %v", operations.order)
+	}
+}
+
+func TestCapacityAdapterObservedEffectAdvancesWithoutReplay(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "capacity.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	runtime := &adapterRuntime{}
+	operations := &adapterReleaseOps{fail: "stop", err: capacity.ErrUnknown}
+	adapter := NewCapacityAdapterWithConfig(db, capacity.NewManager(runtime, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{TemplateVMID: 3900, Priority: 1, Hostname: "codex-3010-gen-1", ReleaseOperations: operations})
+	claim, err := adapter.Create(context.Background(), ClaimRequest{TaskID: "task", AttemptID: "attempt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Release(context.Background(), claim); !errors.Is(err, capacity.ErrUnknown) {
+		t.Fatalf("first release = %v", err)
+	}
+	stops := 0
+	for _, step := range operations.order {
+		if step == "stop" {
+			stops++
+		}
+	}
+	if stops != 1 {
+		t.Fatalf("stop operations before reconcile = %d, want exactly the ambiguous one", stops)
+	}
+	observed := store.ReleaseObservation{Proof: "guest verified stopped", ExpectedStep: store.ReleaseStepStop, Resolution: store.ReleaseResolutionObserved, Nonce: "adapter-nonce-observed", Audit: store.ReconcileAudit{Operator: "test", Confirmation: "observed", EvidenceRef: "evidence"}}
+	if err := adapter.ReconcileRelease(context.Background(), claim, observed); err != nil {
+		t.Fatalf("reconcile observed effect = %v", err)
+	}
+	operations.fail = ""
+	if err := adapter.Release(context.Background(), claim); err != nil {
+		t.Fatalf("resumed release = %v", err)
+	}
+	resumed := 0
+	for _, step := range operations.order {
+		if step == "stop" {
+			resumed++
+		}
+	}
+	if resumed != stops {
+		t.Fatalf("stop ran %d times total, want exactly the %d ambiguous one(s); settled effects must not replay", resumed, stops)
+	}
+	progress, err := db.GetReleaseProgress(context.Background(), claim.TaskID, claim.AttemptID)
+	if err != nil || progress.Step != store.ReleaseStepDone || progress.State != store.ReleaseStateCompleted {
+		t.Fatalf("progress = (%+v, %v)", progress, err)
 	}
 }
 

@@ -169,9 +169,12 @@ type listAttemptsResponse struct {
 }
 
 type reconcileAttemptRequest struct {
-	Outcome      string `json:"outcome"`
-	Confirmation string `json:"confirmation"`
-	EvidenceRef  string `json:"evidence_ref"`
+	Outcome         string `json:"outcome"`
+	Confirmation    string `json:"confirmation"`
+	EvidenceRef     string `json:"evidence_ref"`
+	ExpectedTaskID  string `json:"expected_task_id"`
+	ExpectedAttempt string `json:"expected_attempt_id"`
+	ExpectedOutcome string `json:"expected_outcome"`
 }
 
 type reconcileReleaseRequest struct {
@@ -180,6 +183,8 @@ type reconcileReleaseRequest struct {
 	KubeNode     string `json:"kube_node"`
 	Proof        string `json:"proof"`
 	ExpectedStep string `json:"expected_step"`
+	Resolution   string `json:"resolution"`
+	Nonce        string `json:"nonce"`
 	Confirmation string `json:"confirmation"`
 	EvidenceRef  string `json:"evidence_ref"`
 }
@@ -251,6 +256,7 @@ func NewServerWithRoutingStateAndRoutesAndSessionRuntime(database *store.Store, 
 	server.mux.HandleFunc("POST /v1/tasks/{id}/retry", server.retryTask)
 	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attemptID}/reconcile", server.taskRecoveryOnly(server.reconcileAttempt))
 	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attemptID}/release/reconcile", server.taskRecoveryOnly(server.reconcileRelease))
+	server.mux.HandleFunc("GET /v1/tasks/{id}/attempts/{attemptID}/recovery", server.taskRecoveryOnly(server.observeRecovery))
 	if routingStateToken != "" {
 		server.mux.HandleFunc("POST /internal/v1/routing-state", server.setRoutingState)
 	}
@@ -453,6 +459,67 @@ func (s *Server) dispatchTask(writer http.ResponseWriter, request *http.Request)
 func deterministicAttemptBranch(taskID, attemptID string) string {
 	return "refs/heads/codex/" + taskID + "/" + attemptID
 }
+
+type recoveryClaimView struct {
+	ID         string `json:"id"`
+	VMID       int    `json:"vmid"`
+	Generation string `json:"generation"`
+}
+
+type recoveryProgressView struct {
+	Step      string `json:"step"`
+	State     string `json:"state"`
+	Summary   string `json:"summary"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+type recoveryObservationResponse struct {
+	TaskID       string                `json:"task_id"`
+	AttemptID    string                `json:"attempt_id"`
+	AttemptState string                `json:"attempt_state"`
+	AttemptAudit map[string]string     `json:"attempt_audit,omitempty"`
+	Claim        *recoveryClaimView    `json:"claim,omitempty"`
+	Release      *recoveryProgressView `json:"release,omitempty"`
+}
+
+// observeRecovery serves the operator's read-only recovery observation: the
+// current attempt state with its settlement audit (if any) and the durable
+// capacity claim and release progress (if any). Normal clients never see
+// this route; it shares the task-recovery operator gate.
+func (s *Server) observeRecovery(writer http.ResponseWriter, request *http.Request) {
+	taskID := request.PathValue("id")
+	attemptID := request.PathValue("attemptID")
+	attempt, err := s.store.GetAttempt(request.Context(), taskID, attemptID)
+	if errors.Is(err, store.ErrAttemptNotFound) {
+		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "attempt not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "load attempt failed"})
+		return
+	}
+	response := recoveryObservationResponse{TaskID: taskID, AttemptID: attemptID, AttemptState: string(attempt.State)}
+	if events, err := s.store.ListTaskEvents(request.Context(), taskID); err == nil {
+		for index := len(events) - 1; index >= 0; index-- {
+			if events[index].Type != "attempt.reconciled" {
+				continue
+			}
+			var audit map[string]string
+			if err := json.Unmarshal([]byte(events[index].Payload), &audit); err == nil {
+				response.AttemptAudit = audit
+			}
+			break
+		}
+	}
+	if claim, err := s.store.GetCapacityClaim(request.Context(), taskID, attemptID); err == nil {
+		response.Claim = &recoveryClaimView{ID: claim.ID, VMID: claim.VMID, Generation: claim.Generation}
+	}
+	if progress, err := s.store.GetReleaseProgress(request.Context(), taskID, attemptID); err == nil {
+		response.Release = &recoveryProgressView{Step: progress.Step, State: progress.State, Summary: progress.ErrorSummary, UpdatedAt: progress.UpdatedAt}
+	}
+	writeJSON(writer, http.StatusOK, response)
+}
+
 func (s *Server) reconcileAttempt(writer http.ResponseWriter, request *http.Request) {
 	var input reconcileAttemptRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
@@ -468,6 +535,10 @@ func (s *Server) reconcileAttempt(writer http.ResponseWriter, request *http.Requ
 	}
 	if strings.TrimSpace(input.Confirmation) == "" || strings.TrimSpace(input.EvidenceRef) == "" {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "confirmation and evidence_ref are required"})
+		return
+	}
+	if strings.TrimSpace(input.ExpectedTaskID) != request.PathValue("id") || strings.TrimSpace(input.ExpectedAttempt) != request.PathValue("attemptID") || domain.AttemptState(input.ExpectedOutcome) != outcome {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "expected task, attempt, and outcome must match the requested reconciliation"})
 		return
 	}
 	attempt, err := s.store.ReconcileUnknownAttempt(request.Context(), request.PathValue("id"), request.PathValue("attemptID"), outcome, store.ReconcileAudit{Operator: "task-recovery-operator", Confirmation: strings.TrimSpace(input.Confirmation), EvidenceRef: strings.TrimSpace(input.EvidenceRef)})
@@ -506,6 +577,14 @@ func (s *Server) reconcileRelease(writer http.ResponseWriter, request *http.Requ
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "expected_step must name a known release step"})
 		return
 	}
+	if input.Resolution != store.ReleaseResolutionObserved && input.Resolution != store.ReleaseResolutionAbsent {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "resolution must state the observed effect"})
+		return
+	}
+	if strings.TrimSpace(input.Nonce) == "" || len(input.Nonce) > 128 {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "nonce must uniquely identify this observation"})
+		return
+	}
 	taskID := request.PathValue("id")
 	attemptID := request.PathValue("attemptID")
 	stored, err := s.store.GetCapacityClaim(request.Context(), taskID, attemptID)
@@ -542,6 +621,8 @@ func (s *Server) reconcileRelease(writer http.ResponseWriter, request *http.Requ
 	observation := store.ReleaseObservation{
 		Proof:        strings.TrimSpace(input.Proof),
 		ExpectedStep: strings.TrimSpace(input.ExpectedStep),
+		Resolution:   input.Resolution,
+		Nonce:        strings.TrimSpace(input.Nonce),
 		Audit:        store.ReconcileAudit{Operator: "task-recovery-operator", Confirmation: strings.TrimSpace(input.Confirmation), EvidenceRef: strings.TrimSpace(input.EvidenceRef)},
 	}
 	if err := s.releaser.ReconcileRelease(request.Context(), claim, observation); err != nil {

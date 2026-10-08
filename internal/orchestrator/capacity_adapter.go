@@ -285,7 +285,7 @@ func (a *CapacityAdapter) ReconcileRelease(ctx context.Context, claim Claim, obs
 	if err != nil || stored.ID != claim.ID || stored.VMID != claim.VMID || stored.Generation != claim.Generation {
 		return ErrCapacityReleaseUnsafe
 	}
-	return a.store.ReconcileReleaseObservation(ctx, claim.TaskID, claim.AttemptID, claim.VMID, claim.Generation, claim.KubeNode, observation.ExpectedStep, observation.Audit, observation.Proof)
+	return a.store.ReconcileReleaseObservation(ctx, claim.TaskID, claim.AttemptID, claim.VMID, claim.Generation, claim.KubeNode, observation.ExpectedStep, observation.Resolution, observation.Nonce, observation.Audit, observation.Proof)
 }
 
 func nextReleaseStep(step string) (capacity.ReleaseStep, error) {

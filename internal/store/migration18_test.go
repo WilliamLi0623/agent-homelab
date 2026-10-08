@@ -18,7 +18,7 @@ func TestMigration18TaskExpectationsRegistered(t *testing.T) {
 		t.Fatalf("durable task expectations missing: %v", err)
 	}
 	var version int
-	if err := s.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 18 {
+	if err := s.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version < 18 {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
 }

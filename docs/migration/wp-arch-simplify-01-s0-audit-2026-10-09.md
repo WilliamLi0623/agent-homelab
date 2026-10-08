@@ -60,12 +60,16 @@ auth headers). No other package imports it.
   (`server.go:411`, outcome must be terminal per `:943–949`, store
   `ReconcileUnknownAttempt` requires UNKNOWN, CAS via `attempt.ReconcileTo`
   `internal/domain/attempt.go:51`, writes `attempt.reconciled` event in-tx);
-  `POST .../release/reconcile` → `reconcileRelease` (`server.go:436`,
-  releaser-nil → 503, VMID/generation/kube-node/proof validated, durable
-  claim + UNKNOWN progress checked before the reconciler call, which
-  atomically records the step-bound observation with audit and reopens
-  exactly that step for retry — never DONE/COMPLETED, never deleting the
-  claim).
+  `POST .../release/reconcile` → `reconcileRelease` (`server.go`): releaser-nil
+  → 503, VMID/generation/kube-node/proof validated, durable claim + UNKNOWN
+  progress checked before the reconciler call, which atomically records the
+  step-bound observation with audit and either reopens exactly that step for
+  retry (`effect_absent`) or completes it without replay (`effect_observed`);
+  never DONE/COMPLETED wholesale, never deleting the claim. The observation
+  additionally binds `expected_step`, a single-use `nonce` (consumed
+  transactionally from `release_recovery_confirmations`, migration 19), and
+  the full audit tuple; stale steps, reused nonces, and ambiguous
+  resolutions are refused with UNKNOWN intact.
 - Reusable auth primitive: `operatorOnly` + `authorizedRoutingStateRequest`
   bearer check (`session_runtime_operator.go:103`, `server.go:329`), 32-char
   minimum (`session_runtime_operator.go:26`). The Session operator token
@@ -86,15 +90,21 @@ auth headers). No other package imports it.
    service identities gain nothing.
 2. Task, attempt, release-claim and P28 Session/epoch targets stay distinct;
    same-named reconciles never mix. Normal REST semantics unchanged.
-3. Caller first reads durable identity/state, then sends explicit
+3. Caller first reads durable identity/state through the protected
+   `GET .../recovery` observation route, then sends explicit
    `confirmation` plus `evidence_ref` with the exact expected target; blank
-   or mismatched confirmation/evidence is 400. Arbitrary caller strings are
-   not authentication and not PVE proof.
+   or mismatched confirmation/evidence is 400. Attempt requests echo the
+   observed task/attempt/outcome triple; release requests bind the observed
+   step, the effect resolution, and a fresh nonce. Arbitrary caller strings
+   are not authentication and not PVE proof.
 4. Settlement + attributable audit (operator, target, expected
    state/identity, outcome, confirmation, evidence_ref, time; secrets
-   redacted) persist in the store's existing atomic transaction. Existing
-   UNKNOWN/terminal CAS rules unchanged: conflicts, repeats, stale identity,
-   timeouts and restarts never replay external mutations or unlock UNKNOWN.
+   redacted) persist in the store's existing atomic transaction: attempt
+   settlement writes the `attempt.reconciled` event in-tx; release
+   settlement writes progress and the `release.reconciled` event in-tx.
+   Existing UNKNOWN/terminal CAS rules unchanged: conflicts, repeats, stale
+   identity, consumed nonces, timeouts and restarts never replay external
+   mutations or unlock UNKNOWN.
 5. Tokens live in private config only; curl samples use placeholders and
    private header-file references, never real values.
 
@@ -102,9 +112,11 @@ auth headers). No other package imports it.
 
 Unconfigured/absent/invalid/wrong-scope credentials fail closed with DB,
 events and releaser unchanged; malformed/missing confirmation or evidence
-ref rejected; wrong/stale target identity rejected; duplicate/conflicting
-settlement has no second effect; UNKNOWN still blocks ordinary retry;
-release wrong VMID/generation/kube-node, missing proof, or non-UNKNOWN
-progress rejected; authorized confirmed settlement persists with audit
-readback; timeout/restart never reports false success and never replays.
+ref rejected; echo/target/resolution/nonce mismatches rejected; wrong/stale
+target identity rejected; consumed nonces rejected across restart;
+duplicate/conflicting settlement has no second effect; UNKNOWN still blocks
+ordinary retry; release wrong VMID/generation/kube-node, missing proof,
+non-UNKNOWN progress, or ambiguous effect refused; authorized confirmed
+settlement persists with HTTP audit readback; timeout/restart never reports
+false success and never replays.
 All with isolated fake/fixture HTTP/DB; no production services.

@@ -63,7 +63,26 @@ func recoveryRequest(t *testing.T, method, url, token string, body any) *http.Re
 
 func createTaskAndAttempt(t *testing.T, server *Server) (string, string) {
 	t.Helper()
-	taskID := createTestTask(t, server)
+	return createKeyedTaskAndAttempt(t, server, "request-1")
+}
+
+func createKeyedTaskAndAttempt(t *testing.T, server *Server, idempotencyKey string) (string, string) {
+	t.Helper()
+	payload := []byte(`{"repository":"owner/repository","base_ref":"main","objective":"Fix the failing tests","idempotency_key":"` + idempotencyKey + `"}`)
+	created := httptest.NewRecorder()
+	server.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/v1/tasks", bytes.NewReader(payload)))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body = %s", created.Code, created.Body.String())
+	}
+	var taskBody struct {
+		Task struct {
+			ID string `json:"id"`
+		} `json:"task"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &taskBody); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	taskID := taskBody.Task.ID
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/tasks/"+taskID+"/attempts", bytes.NewReader(nil)))
 	if recorder.Code != http.StatusCreated {
@@ -98,13 +117,20 @@ func confirmedReconcileBody(outcome string) map[string]string {
 	return map[string]string{"outcome": outcome, "confirmation": testRecoveryConfirm, "evidence_ref": testRecoveryEvidence}
 }
 
+func echoedReconcileBody(taskID, attemptID, outcome string) map[string]string {
+	return map[string]string{
+		"outcome": outcome, "confirmation": testRecoveryConfirm, "evidence_ref": testRecoveryEvidence,
+		"expected_task_id": taskID, "expected_attempt_id": attemptID, "expected_outcome": outcome,
+	}
+}
+
 func TestTaskRecoveryUnconfiguredFailsClosed(t *testing.T) {
 	server, database, dbPath := newTaskRecoveryServer(t, "")
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
 	url := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/reconcile"
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, confirmedReconcileBody("EXECUTION_FAILED")))
+	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, echoedReconcileBody(taskID, attemptID, "EXECUTION_FAILED")))
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("unconfigured recovery status = %d, body = %s; want 503 fail-closed", recorder.Code, recorder.Body.String())
 	}
@@ -170,13 +196,53 @@ func TestTaskRecoveryRejectsMissingConfirmation(t *testing.T) {
 	}
 }
 
+func TestTaskRecoveryRejectsMismatchedEcho(t *testing.T) {
+	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	taskID, attemptID := createTaskAndAttempt(t, server)
+	markAttemptUnknown(t, dbPath, taskID, attemptID)
+	otherTask, _ := createKeyedTaskAndAttempt(t, server, "request-2")
+	url := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/reconcile"
+	base := echoedReconcileBody(taskID, attemptID, "EXECUTION_FAILED")
+	mutate := func(key, value string) map[string]string {
+		out := map[string]string{}
+		for k, v := range base {
+			out[k] = v
+		}
+		out[key] = value
+		return out
+	}
+	cases := map[string]map[string]string{
+		"wrong_task":         mutate("expected_task_id", otherTask),
+		"wrong_attempt":      mutate("expected_attempt_id", "attempt-other"),
+		"conflicting_result": mutate("expected_outcome", "COMPLETED"),
+		"missing_echo":       {"outcome": "EXECUTION_FAILED", "confirmation": testRecoveryConfirm, "evidence_ref": testRecoveryEvidence},
+	}
+	for name, body := range cases {
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, body))
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, body = %s; want 400", name, recorder.Code, recorder.Body.String())
+		}
+	}
+	attempt, err := database.GetAttempt(context.Background(), taskID, attemptID)
+	if err != nil || string(attempt.State) != "UNKNOWN" {
+		t.Fatalf("mismatched echo changed attempt = %+v, %v", attempt, err)
+	}
+	// A fully echoed confirmation settles.
+	settled := httptest.NewRecorder()
+	server.ServeHTTP(settled, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, echoedReconcileBody(taskID, attemptID, "EXECUTION_FAILED")))
+	if settled.Code != http.StatusOK {
+		t.Fatalf("echoed settlement status = %d, body = %s; want 200", settled.Code, settled.Body.String())
+	}
+}
+
 func TestTaskRecoverySettlesUnknownWithAudit(t *testing.T) {
 	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	taskID, attemptID := createTaskAndAttempt(t, server)
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
 	url := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/reconcile"
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, confirmedReconcileBody("EXECUTION_FAILED")))
+	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, echoedReconcileBody(taskID, attemptID, "EXECUTION_FAILED")))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("authorized settlement status = %d, body = %s; want 200", recorder.Code, recorder.Body.String())
 	}
@@ -200,7 +266,7 @@ func TestTaskRecoverySettlesUnknownWithAudit(t *testing.T) {
 	// A duplicate confirmed settlement has no second effect.
 	before := len(events)
 	again := httptest.NewRecorder()
-	server.ServeHTTP(again, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, confirmedReconcileBody("EXECUTION_FAILED")))
+	server.ServeHTTP(again, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, echoedReconcileBody(taskID, attemptID, "EXECUTION_FAILED")))
 	if again.Code != http.StatusConflict {
 		t.Fatalf("duplicate settlement status = %d, body = %s; want 409", again.Code, again.Body.String())
 	}
@@ -223,22 +289,27 @@ func TestTaskRecoveryRetryBlockedWhileUnknown(t *testing.T) {
 
 func createReleaseFixture(t *testing.T, database *store.Store, taskID string) {
 	t.Helper()
+	createReleaseFixtureFor(t, database, taskID, "attempt-release")
+}
+
+func createReleaseFixtureFor(t *testing.T, database *store.Store, taskID, attemptID string) {
+	t.Helper()
 	ctx := context.Background()
 	if _, _, err := database.ClaimCapacity(ctx, store.CapacityClaimRequest{
-		TaskID: taskID, AttemptID: "attempt-release", Generation: "gen-release", Priority: 1, VMID: 3010,
+		TaskID: taskID, AttemptID: attemptID, Generation: "gen-release", Priority: 1, VMID: 3010,
 	}); err != nil {
 		t.Fatalf("claim capacity: %v", err)
 	}
-	if _, _, err := database.EnsureReleaseProgress(ctx, store.ReleaseProgressRequest{TaskID: taskID, AttemptID: "attempt-release", VMID: 3010, Generation: "gen-release", KubeNode: "codex-3010"}); err != nil {
+	if _, _, err := database.EnsureReleaseProgress(ctx, store.ReleaseProgressRequest{TaskID: taskID, AttemptID: attemptID, VMID: 3010, Generation: "gen-release", KubeNode: "codex-3010"}); err != nil {
 		t.Fatalf("ensure release progress: %v", err)
 	}
-	if err := database.UpdateReleaseProgress(ctx, taskID, "attempt-release", store.ReleaseStepCordon, store.ReleaseStateUnknown, "external outcome unknown"); err != nil {
+	if err := database.UpdateReleaseProgress(ctx, taskID, attemptID, store.ReleaseStepCordon, store.ReleaseStateUnknown, "external outcome unknown"); err != nil {
 		t.Fatalf("mark release unknown: %v", err)
 	}
 }
 
 func confirmedReleaseBody() map[string]any {
-	return map[string]any{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed node and guest identity", "expected_step": "CORDON", "confirmation": testRecoveryConfirm, "evidence_ref": testRecoveryEvidence}
+	return map[string]any{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed node and guest identity", "expected_step": "CORDON", "resolution": "effect_absent", "nonce": "api-nonce-1", "confirmation": testRecoveryConfirm, "evidence_ref": testRecoveryEvidence}
 }
 
 func TestTaskReleaseRecoveryFailsClosedUnconfigured(t *testing.T) {
@@ -283,9 +354,9 @@ func TestTaskReleaseRecoveryRejectsMissingConfirmation(t *testing.T) {
 	createReleaseFixture(t, database, taskID)
 	url := "/v1/tasks/" + taskID + "/attempts/attempt-release/release/reconcile"
 	bodies := []map[string]any{
-		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "expected_step": "CORDON", "evidence_ref": testRecoveryEvidence},
-		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "expected_step": "CORDON", "confirmation": " "},
-		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "expected_step": "NOPE", "confirmation": "c", "evidence_ref": "e"},
+		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "expected_step": "CORDON", "resolution": "effect_absent", "nonce": "api-nonce-2", "evidence_ref": testRecoveryEvidence},
+		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "expected_step": "CORDON", "resolution": "effect_absent", "nonce": "api-nonce-3", "confirmation": " "},
+		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "expected_step": "NOPE", "resolution": "effect_absent", "nonce": "api-nonce-4", "confirmation": "c", "evidence_ref": "e"},
 	}
 	for index, body := range bodies {
 		recorder := httptest.NewRecorder()
@@ -298,15 +369,15 @@ func TestTaskReleaseRecoveryRejectsMissingConfirmation(t *testing.T) {
 
 func TestTaskReleaseRecoverySettlesWithAudit(t *testing.T) {
 	server, database, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
-	taskID := createTestTask(t, server)
-	createReleaseFixture(t, database, taskID)
-	url := "/v1/tasks/" + taskID + "/attempts/attempt-release/release/reconcile"
+	taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-release-1")
+	createReleaseFixtureFor(t, database, taskID, attemptID)
+	url := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/release/reconcile"
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, confirmedReleaseBody()))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("authorized release settlement status = %d, body = %s; want 200", recorder.Code, recorder.Body.String())
 	}
-	progress, err := database.GetReleaseProgress(context.Background(), taskID, "attempt-release")
+	progress, err := database.GetReleaseProgress(context.Background(), taskID, attemptID)
 	if err != nil || progress.State != store.ReleaseStatePending || progress.Step != store.ReleaseStepCordon {
 		t.Fatalf("release progress = %+v, %v; want PENDING at CORDON, sequence preserved", progress, err)
 	}
@@ -315,15 +386,64 @@ func TestTaskReleaseRecoverySettlesWithAudit(t *testing.T) {
 			t.Fatalf("release audit %q misses %q", progress.ErrorSummary, want)
 		}
 	}
+	events, err := database.ListTaskEvents(context.Background(), taskID)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("release events = %+v, %v", events, err)
+	}
+	if last := events[len(events)-1]; last.Type != "release.reconciled" {
+		t.Fatalf("last event = %q, want release.reconciled", last.Type)
+	} else {
+		for _, want := range []string{"CORDON", "effect_absent", "observed node and guest identity"} {
+			if !strings.Contains(last.Payload, want) {
+				t.Fatalf("release event audit %q misses %q", last.Payload, want)
+			}
+		}
+	}
 	// A duplicate confirmed settlement has no second effect.
 	again := httptest.NewRecorder()
 	server.ServeHTTP(again, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, confirmedReleaseBody()))
 	if again.Code != http.StatusConflict {
 		t.Fatalf("duplicate release settlement status = %d, body = %s; want 409", again.Code, again.Body.String())
 	}
-	progress, err = database.GetReleaseProgress(context.Background(), taskID, "attempt-release")
+	progress, err = database.GetReleaseProgress(context.Background(), taskID, attemptID)
 	if err != nil || progress.State != store.ReleaseStatePending || progress.Step != store.ReleaseStepCordon {
 		t.Fatalf("duplicate changed progress = %+v, %v", progress, err)
+	}
+	read := httptest.NewRecorder()
+	server.ServeHTTP(read, recoveryRequest(t, http.MethodGet, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/recovery", testTaskRecoveryToken, nil))
+	if read.Code != http.StatusOK {
+		t.Fatalf("release readback status = %d", read.Code)
+	}
+	var observed map[string]any
+	if err := json.Unmarshal(read.Body.Bytes(), &observed); err != nil {
+		t.Fatal(err)
+	}
+	release, _ := observed["release"].(map[string]any)
+	if release["step"] != "CORDON" || release["state"] != "PENDING" {
+		t.Fatalf("release readback = %v", observed)
+	}
+	if summary, _ := release["summary"].(string); !strings.Contains(summary, "effect_absent") {
+		t.Fatalf("release readback summary misses resolution: %v", observed)
+	}
+}
+
+func TestTaskReleaseRecoveryRejectsAmbiguousResolution(t *testing.T) {
+	server, database, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	taskID := createTestTask(t, server)
+	createReleaseFixture(t, database, taskID)
+	url := "/v1/tasks/" + taskID + "/attempts/attempt-release/release/reconcile"
+	for name, resolution := range map[string]string{"blank": "", "unknown": "maybe"} {
+		body := confirmedReleaseBody()
+		body["resolution"] = resolution
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, body))
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("%s resolution status = %d, body = %s; want 400", name, recorder.Code, recorder.Body.String())
+		}
+	}
+	progress, err := database.GetReleaseProgress(context.Background(), taskID, "attempt-release")
+	if err != nil || progress.State != store.ReleaseStateUnknown {
+		t.Fatalf("refused resolution changed progress = %+v, %v", progress, err)
 	}
 }
 
@@ -342,6 +462,98 @@ func TestTaskReleaseRecoveryRejectsStaleStep(t *testing.T) {
 	progress, err := database.GetReleaseProgress(context.Background(), taskID, "attempt-release")
 	if err != nil || progress.State != store.ReleaseStateUnknown || progress.Step != store.ReleaseStepCordon {
 		t.Fatalf("stale confirmation changed progress = %+v, %v", progress, err)
+	}
+}
+
+func TestTaskReleaseRecoveryConsumesNonceOnce(t *testing.T) {
+	server, database, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-release-1")
+	createReleaseFixtureFor(t, database, taskID, attemptID)
+	url := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/release/reconcile"
+	settle := httptest.NewRecorder()
+	server.ServeHTTP(settle, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, confirmedReleaseBody()))
+	if settle.Code != http.StatusOK {
+		t.Fatalf("first settlement status = %d, body = %s", settle.Code, settle.Body.String())
+	}
+	// The step becomes UNKNOWN again for a new ambiguous issuance.
+	if err := database.UpdateReleaseProgress(context.Background(), taskID, attemptID, store.ReleaseStepCordon, store.ReleaseStateUnknown, "ambiguous again"); err != nil {
+		t.Fatalf("reopen step: %v", err)
+	}
+	replay := httptest.NewRecorder()
+	server.ServeHTTP(replay, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, confirmedReleaseBody()))
+	if replay.Code != http.StatusConflict {
+		t.Fatalf("consumed nonce status = %d, body = %s; want 409", replay.Code, replay.Body.String())
+	}
+	fresh := confirmedReleaseBody()
+	fresh["nonce"] = "api-nonce-fresh-2"
+	lgain := httptest.NewRecorder()
+	server.ServeHTTP(lgain, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, fresh))
+	if lgain.Code != http.StatusOK {
+		t.Fatalf("fresh nonce status = %d, body = %s; want 200", lgain.Code, lgain.Body.String())
+	}
+}
+
+func TestTaskRecoveryObservationReadback(t *testing.T) {
+	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	taskID, attemptID := createTaskAndAttempt(t, server)
+	markAttemptUnknown(t, dbPath, taskID, attemptID)
+	settleURL := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/reconcile"
+	readURL := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/recovery"
+	// Unauthenticated observation is refused.
+	anon := httptest.NewRecorder()
+	server.ServeHTTP(anon, httptest.NewRequest(http.MethodGet, readURL, nil))
+	if anon.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous readback status = %d; want 401", anon.Code)
+	}
+	// Before settlement: attempt observable, no audit yet.
+	before := httptest.NewRecorder()
+	server.ServeHTTP(before, recoveryRequest(t, http.MethodGet, readURL, testTaskRecoveryToken, nil))
+	if before.Code != http.StatusOK {
+		t.Fatalf("pre-settlement readback status = %d, body = %s", before.Code, before.Body.String())
+	}
+	var pre map[string]any
+	if err := json.Unmarshal(before.Body.Bytes(), &pre); err != nil {
+		t.Fatal(err)
+	}
+	if pre["attempt_state"] != "UNKNOWN" {
+		t.Fatalf("pre-settlement observation = %v", pre)
+	}
+	if _, hasAudit := pre["attempt_audit"]; hasAudit {
+		t.Fatalf("pre-settlement observation carries audit: %v", pre)
+	}
+	// Settle, then read back state and audit over HTTP.
+	sent := httptest.NewRecorder()
+	server.ServeHTTP(sent, recoveryRequest(t, http.MethodPost, settleURL, testTaskRecoveryToken, echoedReconcileBody(taskID, attemptID, "EXECUTION_FAILED")))
+	if sent.Code != http.StatusOK {
+		t.Fatalf("settlement status = %d", sent.Code)
+	}
+	after := httptest.NewRecorder()
+	server.ServeHTTP(after, recoveryRequest(t, http.MethodGet, readURL, testTaskRecoveryToken, nil))
+	if after.Code != http.StatusOK {
+		t.Fatalf("post-settlement readback status = %d", after.Code)
+	}
+	var post map[string]any
+	if err := json.Unmarshal(after.Body.Bytes(), &post); err != nil {
+		t.Fatal(err)
+	}
+	if post["attempt_state"] != "EXECUTION_FAILED" {
+		t.Fatalf("post-settlement observation = %v", post)
+	}
+	audit, _ := post["attempt_audit"].(map[string]any)
+	for key, want := range map[string]string{"outcome": "EXECUTION_FAILED", "confirmation": testRecoveryConfirm, "evidence_ref": testRecoveryEvidence} {
+		if audit[key] != want {
+			t.Fatalf("audit %v misses %s=%s", audit, key, want)
+		}
+	}
+	_ = database
+}
+
+func TestTaskRecoveryObservationMissingAttempt(t *testing.T) {
+	server, _, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodGet, "/v1/tasks/nope/attempts/nope/recovery", testTaskRecoveryToken, nil))
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("missing observation status = %d; want 404", recorder.Code)
 	}
 }
 
@@ -405,7 +617,7 @@ func TestTaskRecoveryRestartPersistsSettlement(t *testing.T) {
 	markAttemptUnknown(t, dbPath, taskID, attemptID)
 	url := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/reconcile"
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, confirmedReconcileBody("PROVIDER_FAILED")))
+	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, echoedReconcileBody(taskID, attemptID, "PROVIDER_FAILED")))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("settlement status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
@@ -438,7 +650,7 @@ func TestTaskRecoveryCancelledRequestNeverReportsSuccess(t *testing.T) {
 	url := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/reconcile"
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	request := recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, confirmedReconcileBody("EXECUTION_FAILED")).WithContext(ctx)
+	request := recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, echoedReconcileBody(taskID, attemptID, "EXECUTION_FAILED")).WithContext(ctx)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, request)
 	if recorder.Code == http.StatusOK {

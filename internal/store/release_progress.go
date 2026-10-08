@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -121,31 +123,48 @@ func (s *Store) UpdateReleaseProgress(ctx context.Context, taskID, attemptID, st
 	return nil
 }
 
+// Release observation resolutions: the operator asserts the external
+// effect was verified present (advance without replay) or verified absent
+// (reopen this step for retry). Anything ambiguous refuses recovery.
+const (
+	ReleaseResolutionObserved = "effect_observed"
+	ReleaseResolutionAbsent   = "effect_absent"
+)
+
 // ReleaseObservation binds an operator's release confirmation to the exact
 // observed step. The proof is an external observation summary; the store
 // does not verify it, but it transactionally compares the whole tuple.
 type ReleaseObservation struct {
 	Proof        string
 	ExpectedStep string
+	Resolution   string
+	Nonce        string
 	Audit        ReconcileAudit
 }
 
 // ReconcileReleaseObservation records an operator's observation of one exact
-// UNKNOWN release step and reopens that step for retry. Step, identity and
-// audit settle atomically in one transaction: a stale step, changed
-// identity, or audit failure leaves UNKNOWN intact. It never advances,
-// completes, or deletes the release sequence.
-func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attemptID string, vmid int, generation, kubeNode, expectedStep string, audit ReconcileAudit, proof string) error {
+// UNKNOWN release step and either reopens that step for retry (verified
+// absent) or marks it complete without replay (verified present). Step,
+// state, identity and audit settle atomically in one transaction: a stale
+// step, changed identity, ambiguous resolution, or audit failure leaves
+// UNKNOWN intact. It never advances, deletes, or skips the release sequence.
+func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attemptID string, vmid int, generation, kubeNode, expectedStep, resolution, nonce string, audit ReconcileAudit, proof string) error {
 	if vmid < 3000 || vmid > 3899 || strings.TrimSpace(generation) == "" || strings.TrimSpace(kubeNode) == "" {
 		return ErrReleaseProgressInvalid
 	}
 	if _, ok := releaseStepOrder[expectedStep]; !ok {
 		return ErrReleaseProgressInvalid
 	}
+	if resolution != ReleaseResolutionObserved && resolution != ReleaseResolutionAbsent {
+		return ErrReleaseProgressInvalid
+	}
+	if strings.TrimSpace(nonce) == "" || len(nonce) > 128 {
+		return ErrReleaseProgressInvalid
+	}
 	if strings.TrimSpace(proof) == "" || len(proof) > 2048 {
 		return ErrReleaseProgressReconcile
 	}
-	summary := "reconciled: " + strings.TrimSpace(proof) + " | operator=" + audit.Operator + " confirmation=" + strings.TrimSpace(audit.Confirmation) + " evidence_ref=" + strings.TrimSpace(audit.EvidenceRef)
+	summary := "reconciled: " + strings.TrimSpace(proof) + " | resolution=" + resolution + " nonce=" + nonce + " operator=" + audit.Operator + " confirmation=" + strings.TrimSpace(audit.Confirmation) + " evidence_ref=" + strings.TrimSpace(audit.EvidenceRef)
 	if len(summary) > 2048 {
 		return ErrReleaseProgressReconcile
 	}
@@ -167,8 +186,23 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 	if state != ReleaseStateUnknown || step != expectedStep || rowVMID != vmid || rowGeneration != generation || rowKubeNode != kubeNode {
 		return ErrReleaseProgressReconcile
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE release_progress SET state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ?`, ReleaseStatePending, summary, time.Now().UTC().Format(time.RFC3339Nano), taskID, attemptID); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO release_recovery_confirmations(task_id, attempt_id, step, nonce, operator, confirmation, evidence_ref, resolution, consumed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		taskID, attemptID, step, nonce, audit.Operator, strings.TrimSpace(audit.Confirmation), strings.TrimSpace(audit.EvidenceRef), resolution, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return ErrReleaseProgressReconcile
+	}
+	settled := ReleaseStatePending
+	if resolution == ReleaseResolutionObserved {
+		settled = ReleaseStateCompleted
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE release_progress SET state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ?`, settled, summary, time.Now().UTC().Format(time.RFC3339Nano), taskID, attemptID); err != nil {
 		return fmt.Errorf("reconcile release observation: %w", err)
+	}
+	event, err := json.Marshal(map[string]string{"claim_task_id": taskID, "attempt_id": attemptID, "vmid": strconv.Itoa(vmid), "generation": generation, "kube_node": kubeNode, "step": step, "expected_step": expectedStep, "state": settled, "resolution": resolution, "nonce": nonce, "proof": strings.TrimSpace(proof), "operator": audit.Operator, "confirmation": strings.TrimSpace(audit.Confirmation), "evidence_ref": strings.TrimSpace(audit.EvidenceRef)})
+	if err != nil {
+		return fmt.Errorf("encode release reconciliation audit: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`, newStoreID("event"), taskID, attemptID, "release.reconciled", string(event), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return fmt.Errorf("record release reconciliation: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit release observation: %w", err)

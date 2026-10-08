@@ -6,11 +6,14 @@ MCP, or the task console; they do not SSH into normal workers. The dedicated
 prefer the REST/MCP paths below (equivalently available through MCP tools and
 the task console).
 
-`doctor` checks controller dependencies, provider profile health, and capacity
-permissions. `status` reports persistent guests and dynamic capacity. `reconcile`
-queries Proxmox, Kubernetes, Git, and GitHub before changing any `UNKNOWN`
-outcome. Each task event stream records observable state transitions, command
-references, validation, publication, and cleanup.
+`GET /v1/health` reports controller liveness only; it does not prove the
+dispatcher, workers, or capacity paths work. `GET /v1/status` reports the
+controller state and task counts; it is not a nodes/capacity/providers
+inventory (those Controller endpoints remain unimplemented stubs). Recovery
+never marks an UNKNOWN outcome from intuition: the protected endpoints below
+settle only an operator-observed target with explicit confirmation and
+evidence, and every write is attributable in the audit trail. Each task event
+stream records observable state transitions and reconciliation receipts.
 
 VM101 and WebCodex remain diagnostics and recovery paths. They are not the
 normal task queue, task database, autoscaler, or model router.
@@ -177,7 +180,6 @@ Invoke-RestMethod -Method Post -Uri "$Controller/v1/tasks/$TaskID/retry"
 Do not mark an UNKNOWN attempt as failed or completed from intuition. Use
 the protected recovery endpoints only after checking the Controller,
 Kubernetes, Proxmox, Git, and publication evidence.
-
 ### Protected task recovery (break-glass REST)
 
 Task/attempt and release reconciliation stay behind the dedicated
@@ -187,65 +189,79 @@ credentials. The Controller refuses recovery writes when that credential is
 unconfigured, and rejects missing, wrong-scope, or mismatched requests
 without side effects.
 
-Keep the credential in private configuration only. The samples below read
-the header from a private file that is never committed, pasted, or logged;
-replace the placeholders with the real deployment values:
+Keep the credential in private configuration only. The samples below send it
+from a private header file that is never committed, pasted, or logged.
+Replace every placeholder with the real deployment values:
 
-```powershell
-$Controller = "http://192.0.2.146:18080"
-$AuthFile = "$HOME/.config/codex-homelab/task-recovery-auth-header"
-# File content (one line): Authorization: Bearer <task-recovery-operator-token>
-$Auth = Get-Content $AuthFile -Raw
-$TaskID = "TASK_ID"
-$AttemptID = "ATTEMPT_ID"
+```sh
+CONTROLLER="http://192.0.2.146:18080"
+# Private file holding one line: Authorization: Bearer <task-recovery-operator-token>
+AUTH_HEADER="$HOME/.config/codex-homelab/task-recovery-auth-header"
+AUTH="$(cat "$AUTH_HEADER")"
+TASK_ID="TASK_ID"
+ATTEMPT_ID="ATTEMPT_ID"
 ```
 
-1. Observe the durable state first and confirm the UNKNOWN outcome:
+1. Observe the durable state first through the protected readback route and
+confirm the UNKNOWN outcome (attempt state plus any prior settlement audit;
+release claim and progress when present):
 
-```powershell
-Invoke-RestMethod -Method Get -Uri "$Controller/v1/tasks/$TaskID/attempts"
-Invoke-RestMethod -Method Get -Uri "$Controller/v1/tasks/$TaskID/events"
+```sh
+curl -s -H "$AUTH" \
+  "$CONTROLLER/v1/tasks/$TASK_ID/attempts/$ATTEMPT_ID/recovery"
 ```
 
-2. Settle the observed UNKNOWN attempt with an explicit confirmation and an
-evidence reference (both required; arbitrary strings are not authentication
+2. Settle the observed UNKNOWN attempt. The request must echo the exact
+observed target and result alongside an explicit confirmation and an
+evidence reference (all required; arbitrary strings are not authentication
 and not PVE proof):
 
-```powershell
-Invoke-RestMethod -Method Post `
-  -Uri "$Controller/v1/tasks/$TaskID/attempts/$AttemptID/reconcile" `
-  -Headers @{ Authorization = ($Auth -replace '^Authorization:\s*','') } `
-  -ContentType application/json -Body (@{
-    outcome = "EXECUTION_FAILED"
-    confirmation = "observed executor host logs: attempt lost on worker restart"
-    evidence_ref = "evidence fixture pve-task-log-0042"
-  } | ConvertTo-Json)
+```sh
+curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+  "$CONTROLLER/v1/tasks/$TASK_ID/attempts/$ATTEMPT_ID/reconcile" \
+  -d '{
+    "outcome": "EXECUTION_FAILED",
+    "expected_task_id": "TASK_ID",
+    "expected_attempt_id": "ATTEMPT_ID",
+    "expected_outcome": "EXECUTION_FAILED",
+    "confirmation": "observed executor host logs: attempt lost on worker restart",
+    "evidence_ref": "evidence fixture pve-task-log-0042"
+  }'
 ```
 
-3. Read the settlement and its audit back: the attempt carries the terminal
-state and the `attempt.reconciled` event records operator, confirmation,
-and evidence reference. A repeated confirmation is rejected without a
-second effect, and ordinary retry stays blocked while anything is UNKNOWN.
+3. Read the settlement and its audit back over the same protected route:
+the attempt carries the terminal state and `attempt_audit` records outcome,
+operator, confirmation, and evidence reference. A repeated confirmation is
+rejected without a second effect, and ordinary retry stays blocked while
+anything is UNKNOWN. After losing a response, read the state back instead of
+resubmitting blindly.
 
-Release reconciliation additionally binds the observed release step and the
-durable claim identity; the settlement reopens exactly that step for retry
-and never marks the whole release done:
+Release reconciliation additionally binds the observed release step, the
+resolution of the external effect, a single-use confirmation nonce, and the
+durable claim identity. `effect_absent` reopens exactly the observed step
+for retry; `effect_observed` completes it without replay; anything ambiguous
+is refused. The settlement never marks the whole release done:
 
-```powershell
-Invoke-RestMethod -Method Post `
-  -Uri "$Controller/v1/tasks/$TaskID/attempts/$AttemptID/release/reconcile" `
-  -Headers @{ Authorization = ($Auth -replace '^Authorization:\s*','') } `
-  -ContentType application/json -Body (@{
-    vmid = 3010
-    generation = "gen-release"
-    kube_node = "codex-3010"
-    proof = "observed node and guest identity"
-    expected_step = "CORDON"
-    confirmation = "observed cordon fence holds"
-    evidence_ref = "evidence fixture release-0042"
-  } | ConvertTo-Json)
+```sh
+NONCE="$(date +%s)-$$"
+curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+  "$CONTROLLER/v1/tasks/$TASK_ID/attempts/$ATTEMPT_ID/release/reconcile" \
+  -d '{
+    "vmid": 3010,
+    "generation": "gen-release",
+    "kube_node": "codex-3010",
+    "proof": "observed node and guest identity",
+    "expected_step": "CORDON",
+    "resolution": "effect_absent",
+    "nonce": "'"$NONCE"'",
+    "confirmation": "observed cordon fence holds",
+    "evidence_ref": "evidence fixture release-0042"
+  }'
 ```
 
-A stale `expected_step`, changed VMID/generation/node, missing proof, or a
+Generate one fresh nonce per observation and never reuse a nonce: an
+identical replay after a new UNKNOWN occurrence is rejected, while a fresh
+observation for the new occurrence settles. A stale `expected_step`,
+changed VMID/generation/node, missing proof, ambiguous resolution, or a
 non-UNKNOWN progress row is rejected without state changes. Never replay an
 external mutation or report success for an uncertain outcome.

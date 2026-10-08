@@ -11,8 +11,22 @@ import (
 	"testing"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/api"
+	"github.com/WilliamLi0623/codex-homelab/internal/executor/k3s"
+	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
+
+type smokeControllerDispatcher struct {
+	dispatches int
+}
+
+func (f *smokeControllerDispatcher) Dispatch(_ context.Context, request orchestrator.Request) (orchestrator.Dispatch, error) {
+	f.dispatches++
+	return orchestrator.Dispatch{
+		Claim: orchestrator.Claim{ID: "claim-1", VMID: 3010, TaskID: request.TaskID, AttemptID: request.AttemptID},
+		Job:   k3s.Job{ID: "job-1", TaskID: request.TaskID, AttemptID: request.AttemptID, State: k3s.JobRunning},
+	}, nil
+}
 
 type smokeMessageSender struct {
 	deliveries map[string]string
@@ -26,7 +40,7 @@ func (s *smokeMessageSender) SendMessageForAttempt(_ context.Context, attemptID,
 	return nil
 }
 
-func restCall(t *testing.T, controller *api.Server, method, path string, body any) (int, map[string]any) {
+func restCall(t *testing.T, handler http.Handler, method, path string, body any) (int, map[string]any) {
 	t.Helper()
 	var reader *bytes.Reader
 	if body == nil {
@@ -39,7 +53,7 @@ func restCall(t *testing.T, controller *api.Server, method, path string, body an
 		reader = bytes.NewReader(encoded)
 	}
 	recorder := httptest.NewRecorder()
-	controller.ServeHTTP(recorder, httptest.NewRequest(method, path, reader))
+	handler.ServeHTTP(recorder, httptest.NewRequest(method, path, reader))
 	var decoded map[string]any
 	if err := json.Unmarshal(recorder.Body.Bytes(), &decoded); err != nil {
 		t.Fatalf("decode %s %s response: %v", method, path, err)
@@ -57,20 +71,28 @@ func attemptCount(t *testing.T, database *store.Store, taskID string) int {
 }
 
 // TestNormalOperationsWithoutDedicatedCLI proves every retained normal
-// capability the codexctl client exposes also works without that binary:
-// REST create/dispatch/query, MCP submit/query, message append versus
-// worker continuation, events, cancel and retry. Recovery tools stay out of
-// the normal MCP surface.
+// capability the codexctl client exposes also works without that binary,
+// over real HTTP transport: the MCP gateway drives a shared Controller
+// through its ControllerClient while REST drives the same Controller
+// directly. It covers REST create/dispatch/query, MCP submit/query,
+// message append versus worker continuation, events, cancel and retry.
+// Recovery tools stay out of the normal MCP surface.
 func TestNormalOperationsWithoutDedicatedCLI(t *testing.T) {
 	database, err := store.Open(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
+	executor := &smokeControllerDispatcher{}
 	sender := &smokeMessageSender{}
-	dispatcher := &fakeDispatcher{}
-	controller := api.NewServerWithDispatcherCompletionReleaseAndMessageSender(database, dispatcher, nil, nil, sender)
-	gateway := NewServerWithDispatcher(database, dispatcher)
+	controller := api.NewServerWithDispatcherCompletionReleaseAndMessageSender(database, executor, nil, nil, sender)
+	upstream := httptest.NewServer(controller)
+	t.Cleanup(upstream.Close)
+	client, err := NewControllerClient(upstream.URL, "", database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := NewServerWithDispatcherAndMessageSender(database, client, client)
 
 	code, created := restCall(t, controller, http.MethodPost, "/v1/tasks", map[string]string{
 		"repository": "owner/repository", "base_ref": "main", "objective": "parity smoke", "idempotency_key": "smoke-a",
@@ -101,11 +123,16 @@ func TestNormalOperationsWithoutDedicatedCLI(t *testing.T) {
 	if started.Attempt.ID == "" {
 		t.Fatalf("MCP start_attempt = %+v", started)
 	}
+	// Dispatch traverses the gateway transport to the shared Controller,
+	// which records the executor effect.
 	dispatched := call[DispatchTaskResult](t, gateway, "dispatch_task", raw(map[string]any{
 		"task_id": taskA, "attempt_id": started.Attempt.ID, "prompt": "run", "validation_command": []string{"sh", "-c", "printf ok"},
 	}))
 	if dispatched.JobID == "" {
 		t.Fatalf("MCP dispatch_task = %+v", dispatched)
+	}
+	if executor.dispatches != 1 {
+		t.Fatalf("controller executor dispatches = %d, want exactly one via transport", executor.dispatches)
 	}
 	// Append is an observable message, not a new attempt and not a live
 	// continuation of the worker.
