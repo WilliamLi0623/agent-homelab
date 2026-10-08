@@ -28,7 +28,7 @@ var migration18Statements = []string{
   CHECK((kind='clone' AND task_type='vzclone' AND task_id=CAST(source_vmid AS TEXT) AND source_vmid BETWEEN 3900 AND 3902 AND target_vmid=operation_vmid AND source_key='' AND target_key='' AND volume_id='' AND source_digest='' AND target_digest='')
    OR (kind IN ('start','stop','destroy') AND ((kind='start' AND task_type='vzstart') OR (kind='stop' AND task_type='vzstop') OR (kind='destroy' AND task_type='vzdestroy')) AND task_id=CAST(operation_vmid AS TEXT) AND source_vmid=operation_vmid AND target_vmid=operation_vmid AND source_key='' AND target_key='' AND volume_id='' AND source_digest='' AND target_digest='')
    OR (kind IN ('config','attach') AND task_type='' AND task_id='' AND source_vmid=operation_vmid AND target_vmid=operation_vmid AND source_key='' AND target_key='' AND volume_id='' AND source_digest='' AND target_digest='')
-   OR (kind='move' AND task_type='move_volume' AND source_vmid<>target_vmid AND substr(volume_id,1,5)='pool:' AND source_digest<>'' AND target_digest<>''
+   OR (kind='move' AND table_name='session_runtime_replacements' AND target_vmid=operation_vmid AND task_type='move_volume' AND source_vmid<>target_vmid AND substr(volume_id,1,5)='pool:' AND source_digest<>'' AND target_digest<>''
    AND task_id=CAST(source_vmid AS TEXT)||'-'||source_key||'>'||CAST(target_vmid AS TEXT)||'-'||target_key
    AND ((substr(source_key,1,2)='mp' AND substr(source_key,3) GLOB '[0-9]*' AND substr(source_key,3) NOT GLOB '*[^0-9]*' AND substr(source_key,3)=CAST(CAST(substr(source_key,3) AS INTEGER) AS TEXT) AND CAST(substr(source_key,3) AS INTEGER) BETWEEN 0 AND 255)
     OR (substr(source_key,1,6)='unused' AND substr(source_key,7) GLOB '[0-9]*' AND substr(source_key,7) NOT GLOB '*[^0-9]*' AND substr(source_key,7)=CAST(CAST(substr(source_key,7) AS INTEGER) AS TEXT) AND CAST(substr(source_key,7) AS INTEGER) BETWEEN 0 AND 255))
@@ -70,7 +70,7 @@ var migration18Statements = []string{
  AND ((NEW.evidence='S0' AND NEW.task_type IS NULL AND NEW.task_id IS NULL AND NEW.task_principal IS NULL AND NEW.task_status IS NULL AND NEW.task_exit_status IS NULL)
  OR (NEW.evidence='S1' AND e.task_type<>'' AND e.task_id<>''
  AND NEW.node=e.node AND NEW.task_type=e.task_type AND NEW.task_id=e.task_id AND NEW.task_principal=e.principal
- AND NEW.task_status='stopped' AND trim(NEW.task_exit_status)<>''
+ AND NEW.task_status='stopped' AND trim(NEW.task_exit_status,' '||char(9)||char(10)||char(11)||char(12)||char(13))<>''
  AND NEW.outcome=CASE WHEN NEW.task_exit_status='OK' THEN 'succeeded' ELSE 'failed' END
  AND substr(NEW.upid,1,length('UPID:'||e.node||':'))='UPID:'||e.node||':'
  AND substr(NEW.upid,-length(':'||e.task_type||':'||e.task_id||':'||e.principal||':'))=':'||e.task_type||':'||e.task_id||':'||e.principal||':'
@@ -79,4 +79,8 @@ var migration18Statements = []string{
  AND instr(NEW.upid,' ')=0 AND instr(NEW.upid,'/')=0 AND instr(NEW.upid,'?')=0 AND instr(NEW.upid,'#')=0
  AND instr(NEW.upid,char(9))=0 AND instr(NEW.upid,char(10))=0 AND instr(NEW.upid,char(13))=0)))
  BEGIN SELECT RAISE(ABORT,'settlement requires its exact task expectation'); END`,
+	`CREATE TRIGGER sos_insert_guard BEFORE INSERT ON session_op_settlements WHEN
+ EXISTS(SELECT 1 FROM session_op_settlements WHERE op_id=NEW.op_id)
+ OR EXISTS(SELECT 1 FROM session_op_settlements WHERE rowid=NEW.rowid)
+ BEGIN SELECT RAISE(ABORT,'settlement ledger is insert-only'); END`,
 }

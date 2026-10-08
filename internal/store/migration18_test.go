@@ -274,11 +274,22 @@ func TestTaskExpectationSQLRejectsRowidReplace(t *testing.T) {
 // guard-correlated expectation, varying only the UPID under test.
 func insertRawSettlement(t *testing.T, s *Store, tuple BindingTuple, opID, upid string) error {
 	t.Helper()
+	return insertRawSettlementFor(t, s, tuple, opID, "stop", "vzstop", "4001", upid, "OK")
+}
+
+// insertRawSettlementFor writes a settlement ledger row in raw SQL with an
+// explicit kind/task identity and exit status.
+func insertRawSettlementFor(t *testing.T, s *Store, tuple BindingTuple, opID, kind, taskType, taskID, upid, exit string) error {
+	t.Helper()
+	outcome := "failed"
+	if exit == "OK" {
+		outcome = "succeeded"
+	}
 	cols := `op_id,table_name,row_id,row_generation,kind,vmid,issued_revision,evidence,upid,node,outcome,settled_revision,settled_at,task_type,task_id,task_principal,task_status,task_exit_status`
 	_, err := s.db.Exec(`INSERT INTO session_op_settlements(`+cols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		opID, "session_runtime_bindings", tuple.ID, tuple.Generation, "stop", tuple.VMID, tuple.Revision,
-		"S1", upid, "node", "succeeded", tuple.Revision, formatSessionTime(time.Now().UTC()),
-		"vzstop", "4001", "root@pam!unit", "stopped", "OK")
+		opID, "session_runtime_bindings", tuple.ID, tuple.Generation, kind, tuple.VMID, tuple.Revision,
+		"S1", upid, "node", outcome, tuple.Revision, formatSessionTime(time.Now().UTC()),
+		taskType, taskID, "root@pam!unit", "stopped", exit)
 	return err
 }
 
@@ -336,4 +347,149 @@ func TestTaskExpectationSQLRejectsIncompleteUPID(t *testing.T) {
 			t.Fatalf("SQL rejected the complete UPID: %v", err)
 		}
 	})
+}
+
+// TestTaskExpectationSQLRejectsLedgerRowidReplace proves a rowid-targeted
+// INSERT OR REPLACE cannot erase a retained settlement and recycle its
+// consumed UPID: the write is refused, the original ledger row survives,
+// no second ledger row appears, and the displaced UPID still cannot settle
+// another issuance.
+func TestTaskExpectationSQLRejectsLedgerRowidReplace(t *testing.T) {
+	ctx := context.Background()
+	s := taskContractStore(t)
+	defer s.Close()
+	// Clone A settles through the API with a complete UPID.
+	tupleA := createTestBinding(t, s, "b-ledger-a", 4001, "gen-1")
+	now := time.Now().UTC()
+	openedA, err := s.OpenBindingIssuance(ctx, OpenIssuanceInput{
+		BindingID: tupleA.ID, Expect: tupleA, NewState: "CREATING", NewPendingOperation: "create",
+		Kind: "clone", TaskExpectation: fixtureTaskExpectation(tupleA, "clone", 3900), Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upidA := fixtureTaskUPID("clone", 4001, 3900)
+	openedA, err = s.RecordBindingTaskUPID(ctx, tupleA.ID, openedA.OpID, upidA, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SettleBindingIssuance(ctx, SettleInput{
+		BindingID: tupleA.ID, OpID: openedA.OpID, Expect: openedA,
+		Evidence: fixtureTaskEvidence(t, openedA, "clone", upidA),
+		NewState: "CREATING", NewPendingOperation: "create", Now: now,
+	}); err != nil {
+		t.Fatalf("settle clone A: %v", err)
+	}
+	var rowA int64
+	if err := s.db.QueryRow(`SELECT rowid FROM session_op_settlements WHERE op_id=?`, openedA.OpID).Scan(&rowA); err != nil {
+		t.Fatal(err)
+	}
+	// Clone B opens with a valid expectation but never settles.
+	const opB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	tupleB := setupRawBindingIssuance(t, s, "b-ledger-b", opB, "clone", 4002)
+	if err := insertRawBindingExpectation(t, s, tupleB, opB, func(*TaskExpectation) {}); err != nil {
+		t.Fatalf("setup clone B expectation: %v", err)
+	}
+	upidB := fixtureTaskUPID("clone", 4002, 3900)
+	cols := `rowid,op_id,table_name,row_id,row_generation,kind,vmid,issued_revision,evidence,upid,node,outcome,settled_revision,settled_at,task_type,task_id,task_principal,task_status,task_exit_status`
+	if _, err := s.db.Exec(`INSERT OR REPLACE INTO session_op_settlements(`+cols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		rowA, opB, "session_runtime_bindings", tupleB.ID, tupleB.Generation, "clone", tupleB.VMID, tupleB.Revision,
+		"S1", upidB, "node", "succeeded", tupleB.Revision, formatSessionTime(now),
+		"vzclone", "3900", "root@pam!unit", "stopped", "OK"); err == nil {
+		t.Fatal("rowid REPLACE erased a retained settlement")
+	}
+	var gotOp, gotUPID string
+	if err := s.db.QueryRow(`SELECT op_id,upid FROM session_op_settlements WHERE rowid=?`, rowA).Scan(&gotOp, &gotUPID); err != nil || gotOp != openedA.OpID || gotUPID != upidA {
+		t.Fatalf("settlement A changed: op=%q upid=%q err=%v", gotOp, gotUPID, err)
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT count(*) FROM session_op_settlements WHERE op_id=?`, opB).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("replacement smuggled B settlement: count=%d err=%v", count, err)
+	}
+	// A's consumed UPID cannot settle clone C.
+	const opC = "cccccccccccccccccccccccccccccccc"
+	tupleC := setupRawBindingIssuance(t, s, "b-ledger-c", opC, "clone", 4003)
+	if err := insertRawBindingExpectation(t, s, tupleC, opC, func(*TaskExpectation) {}); err != nil {
+		t.Fatalf("setup clone C expectation: %v", err)
+	}
+	if err := insertRawSettlementFor(t, s, tupleC, opC, "clone", "vzclone", "3900", upidA, "OK"); err == nil {
+		t.Fatal("consumed UPID settled another issuance")
+	}
+}
+
+// TestTaskExpectationSQLRejectsBindingMove proves move expectations live
+// only on replacement rows: a binding move expectation for unrelated
+// endpoints is refused at insertion, and without an expectation neither
+// settlement nor issuance clearance can proceed. Go rejects the same
+// shape because moves never run against bindings.
+func TestTaskExpectationSQLRejectsBindingMove(t *testing.T) {
+	ctx := context.Background()
+	s := taskContractStore(t)
+	defer s.Close()
+	const opID = "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+	tuple := setupRawBindingIssuance(t, s, "b-bind-move", opID, "move", 4001)
+	// Go rejects the same shape because moves never run against bindings.
+	if err := validateTaskExpectation(bindingTaskOperation(BindingTuple{
+		ID: tuple.ID, SessionID: tuple.SessionID, EpochID: tuple.EpochID, Generation: tuple.Generation,
+		VMID: 4001, OpID: opID, OpKind: "move", OpVMID: 4001,
+	}), TaskExpectation{
+		Version: 1, SessionID: tuple.SessionID, EpochID: tuple.EpochID, Generation: tuple.Generation,
+		Node: "node", Principal: "root@pam!unit", TaskType: "move_volume", TaskID: "4002-mp0>4003-mp0",
+		SourceVMID: 4002, TargetVMID: 4003, SourceKey: "mp0", TargetKey: "mp0",
+		VolumeID: "pool:subvol-4002-disk-1", SourceDigest: "d1", TargetDigest: "d2",
+	}); err == nil {
+		t.Fatal("Go accepted a binding move expectation")
+	}
+	cols := `op_id,version,table_name,row_id,row_generation,source_generation,session_id,epoch_id,kind,operation_vmid,issued_revision,node,principal,task_type,task_id,source_vmid,target_vmid,source_key,target_key,volume_id,source_digest,target_digest,created_at`
+	upid := "UPID:node:9:1:1:move_volume:4002-mp0>4003-mp0:root@pam!unit:"
+	if _, err := s.db.Exec(`INSERT INTO session_task_expectations(`+cols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		opID, 1, "session_runtime_bindings", tuple.ID, tuple.Generation, tuple.Generation,
+		tuple.SessionID, tuple.EpochID, "move", 4001, tuple.Revision,
+		"node", "root@pam!unit", "move_volume", "4002-mp0>4003-mp0", 4002, 4003,
+		"mp0", "mp0", "pool:subvol-4002-disk-1", "d1", "d2", formatSessionTime(time.Now().UTC())); err == nil {
+		t.Fatal("SQL accepted a binding move expectation")
+	}
+	if err := insertRawSettlementFor(t, s, tuple, opID, "move", "move_volume", "4002-mp0>4003-mp0", upid, "OK"); err == nil {
+		t.Fatal("SQL settled a binding move without an expectation")
+	}
+	if _, err := s.ReadTaskExpectation(ctx, opID); err == nil {
+		t.Fatal("binding move expectation persisted")
+	}
+	if _, err := s.db.Exec(`UPDATE session_runtime_bindings SET revision=revision+1, pending_op_id=NULL, pending_op_kind=NULL, pending_op_vmid=NULL, pending_op_issued_at=NULL, pending_op_issued_revision=NULL, pending_task_upid=NULL WHERE id=?`, tuple.ID); err == nil {
+		t.Fatal("binding move issuance cleared without settlement")
+	}
+}
+
+// TestTaskExpectationSQLRejectsWhitespaceExit proves the settlement guard
+// uses the same nonblank-exit predicate as Go: whitespace-only exit status
+// is refused both in raw SQL and through the Store API, while "OK" settles.
+func TestTaskExpectationSQLRejectsWhitespaceExit(t *testing.T) {
+	ctx := context.Background()
+	s := taskContractStore(t)
+	defer s.Close()
+	const opID = "77777777777777777777777777777777"
+	tuple := setupRawBindingIssuance(t, s, "b-ws-exit", opID, "stop", 4001)
+	if err := insertRawKindExpectation(t, s, tuple, opID, "stop", func(*TaskExpectation) {}); err != nil {
+		t.Fatalf("setup stop expectation: %v", err)
+	}
+	exp, err := s.ReadTaskExpectation(ctx, opID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := "\t\n\r"
+	if _, err := TaskEvidence(exp, fixtureTaskUPID("stop", 4001, 3900), "node", "vzstop", "4001", "root@pam!unit", "stopped", ws); err == nil {
+		t.Fatal("Go accepted a whitespace-only exit status")
+	}
+	if err := insertRawSettlementFor(t, s, tuple, opID, "stop", "vzstop", "4001", fixtureTaskUPID("stop", 4001, 3900), ws); err == nil {
+		t.Fatal("SQL settled a whitespace-only exit status")
+	}
+	// The Store API refuses the same evidence before SQL is reached.
+	ev := Evidence{Kind: "S1", UPID: fixtureTaskUPID("stop", 4001, 3900), Node: "node", Outcome: "failed",
+		TaskType: "vzstop", TaskID: "4001", TaskPrincipal: "root@pam!unit", TaskStatus: "stopped", TaskExitStatus: ws}
+	if _, err := s.SettleBindingIssuance(ctx, SettleInput{BindingID: tuple.ID, OpID: opID, Expect: tuple, Evidence: ev, NewState: "STOPPED", Now: time.Now().UTC()}); err == nil {
+		t.Fatal("API settled a whitespace-only exit status")
+	}
+	if err := insertRawSettlement(t, s, tuple, opID, fixtureTaskUPID("stop", 4001, 3900)); err != nil {
+		t.Fatalf("SQL rejected the OK exit status: %v", err)
+	}
 }
