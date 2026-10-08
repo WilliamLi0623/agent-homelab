@@ -1,5 +1,43 @@
 # Current state (canonical)
 
+## Current checkpoint: 2026-10-08, WP-01B working lines reconciled
+
+The owner instructed codex-b to resolve the parallel implementations. Codex-b
+performs this bounded reconciliation on the existing board carrier; the carrier
+remains `claude/repo-status-audit-da0af8`. Older paragraphs below are historical.
+
+- Remote `main` remains `d6f398b155295661993d97ac8b91d4410213433d`.
+- **Canonical implementation:** `f2d37b9df4aeb4ce70ba3188c2ce829d133511e0`,
+  branch `agent/wp01b-t6-integration-20261007`, standalone main-based
+  [PR #16](https://github.com/WilliamLi0623/codex-homelab/pull/16), draft/unmerged.
+  Later documentation-only rollup commits must retain their own CI identity.
+- **Parallel T5 line:** `247af73` on PR #9 is SUPERSEDED for integration.
+  Its commits/reviews are retained; do not merge both implementations or
+  duplicate T6. Its focused T5 APPROVE does not close the original revocation
+  proof and incomplete-observation blockers, which remain present on that line.
+  Its latest CI failed the Store 25-minute race-test timeout.
+- **T3-T5:** implemented with original review corrections, one-shot mutation
+  transport, exact issuance/receipt lineage and retryable atomic deletion tails.
+  Full-range non-author Standards/Spec APPROVE plus exact correction supplements
+  cover the selected implementation. Historical slice claims below are not new
+  full-WP acceptance or proof that missing original RED logs were recovered.
+- **T6:** lock/admission/login fencing and private fresh-Stop authority
+  implemented/reviewed. R5-A2-f remains PARTIAL: trusted account fingerprint
+  mapping is absent, and production thread identity admission stays closed.
+- **T7:** held-VMID allocation, exact reservation prefilters and inventory
+  implemented/reviewed, with Linux and hosted race evidence.
+- **CI at f2d37b9:** [37715937553](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37715937553)
+  completed SUCCESS, all six jobs, including Store/session-service race
+  partitions and the strict original-name aggregate. Board-only CI is not
+  implementation CI. Schema 17 literal SQL remains unchanged.
+- **T8:** source review and the CI checkpoint recorded; owner acceptance and
+  the real identity matrix remain open. WP-01C is not released by this update.
+- Next: validate the documentation rollup's exact head, then complete trusted
+  identity evidence and owner acceptance. No merge, deployment or destructive
+  action was performed. See the [line reconciliation](migration/wp01b-line-reconciliation-2026-10-08.md).
+
+### Historical publication/status record (2026-10-05)
+
 Updated 2026-10-05 16:55 +08:00 by Claude (Opus 5.5), orchestrator again after codex-a's
 cleanup/publication run (board carrier branch `claude/repo-status-audit-da0af8`, worktree
 `.claude/worktrees/worktree-status-review-57e543`).
@@ -162,7 +200,7 @@ restart earlier ones.
 | G-LC | WP-01A design R1-R5 | DONE | R5 `69f5982`, acceptance `b99a4df`; adjudication `f622f6e` on the other sub-line (B12) |
 | G-LC | WP-01A amendment A1 | SUPERSEDED by A2 for C6, C8 | sanitized `591b948`; review `193c2f0`: C1, C3 closed; C6, C8 open P1. Adopted byte-identical into `claude/wp01a-a2-20261005` as `2f16b03` |
 | G-LC | WP-01A amendment A2 | ACCEPTED by the owner (D29, 22:00) at `b248125` | Reviews: codex-b rounds 1-4 CHANGES_REQUESTED (fixed), Antigravity rounds 1-2 CHANGES_REQUESTED (fixed), round 3 APPROVE; Muse had no output. C8 closed; C6 closed as an append-only VMID hold log. A2 probe 0/238 (35 mutation checks), A1 probe 0/272. Evidence is design-level on a reduced fixture; WP-01D must re-run the cases on the real migration and Linux |
-| G-LC | WP-01B store transitions | STOPPED draft | `b505cba` + backup patch, projection test RED |
+| G-LC | WP-01B store transitions | IN PROGRESS: T4b slice 2 APPROVE, CI green | T3a/T3b/T4a REVIEW (e7acbcd, bcb7538 APPROVE); T4b slice 1 (79d1113) APPROVE, slice 2 (d3edc28) APPROVE; CI [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161) all 4 jobs passed at d3edc28; T4b remainder E5r, E5, E6 and T5-T8 pending |
 | G-LC | WP-03 fake App Server, WP-03V | DONE | `babe273`; Linux revalidation `6680442` (non-author review pending) |
 | G-LC | WP-04 fake PVE/clock fixtures | PARTIAL | `58c9b93` + 3 staged files in backup; `b4c99c1` SSH fixture |
 | G-LC | WP-05 startup preflight, WP-05V | DONE | `4ec39ab`; verification `2804283` |
@@ -171,10 +209,10 @@ restart earlier ones.
 | Gov | GOV-CI | HOSTED RUNS GREEN; PR #3 open | `45d3083`: PR run 24 commits `origin/main..HEAD`, manual run 292 commits, both no leaks; negative controls: bad identity rejected (run 37293980769), fabricated secret rejected (run 37294261844, 26 commits, 1 leak) |
 | Gov | GOV-SYNC (D7) | DONE: local adoption and main/v3 publication | 32 refs / 428 commits verified; codex-b APPROVE; 29 replay refs local only; remote read back at `06c57bf` |
 
-**We are here:** layer 3, WP-01A amendment A2 in REVIEW. The selected sanitized R5+A1
-design was adopted as a bounded docs change (`2f16b03`) and A2 (`b4982ce`) answers C6 and
-C8; the third non-author review is queued, then owner acceptance. In parallel: GOV-CI fingerprint remap and hosted runs,
-board PR, and the owner's cache request. V3-ACC's historical review is complete.
+**We are here:** layer 3, WP-01B store transitions. A2 is accepted (D29). T4b slice 1
+(E1/E2/E3/E3s) and slice 2 (E4 observation/reconciliation) are verified and approved (`79d1113`, `d3edc28`).
+Muse orchestrates. Next: T4b slice 3 (E5r definite JSON-RPC error), slice 4 (E5), slice 5 (E6/startup),
+T5 cutover, T6–T8.
 
 ### 3.3 What remains, in order
 
@@ -204,7 +242,7 @@ board PR, and the owner's cache request. V3-ACC's historical review is complete.
 | WP-01A-A2 | Fix C6 and C8 | DONE: accepted by the owner (D29) | - | `claude/wp01a-a2-20261005` @ `4505d97` (design `b248125`); opened as a PR for merge. Next: WP-01B |
 | INT-WL | Adopt the cleaned P28 working line (Session runtime code of deployed twin `f1b90b4`) into the carrier line | REVIEWED for the change set (Antigravity APPROVE, evidence file `_inputs/agy-int-review/evidence.txt`: merge resolution, one exact fingerprint, token fragments); branch pushed, no PR yet | A2 acceptance is independent; PR order #2, #3, A2, this | Branch `claude/integrate-working-line-20261005` @ `1bbd7d3`: merge of `f1b90b4` (50 commits, authors and dates preserved) with AGENTS.md, CLAUDE.md and the spec resolved to the carrier, old `.claude/` policy files and the old collaboration-setup record dropped; test token written as fragments (`697552c`); GOV-CI merged in for the ignore file; one exact gitleaks fingerprint for `29706e7` added (`1bbd7d3`, surface `.github/workflows/**` reassigned from codex-b for this one line, needs a non-author review). Verified on Windows: go build and vet clean, `go test ./... -count=1` 29 packages ok; gitleaks v8.30.1 offline over `06c57bf..HEAD` (98 commits) and full history of HEAD: no leaks; identity 105/105 noreply. Linux, race and hosted CI not run |
 | B13-ADJ | Adjudicate WP-00A/B review conflict | READY (needs a verifier with PVE access, B11) | - | Re-run the deterministic probes at the deployed source; verdict per finding |
-| WP-01B | Store transitions | IN PROGRESS (T1 done, T2 dispatched) | A2 accepted (done) | Work order: [wp01b-work-order-2026-10-05.md](migration/wp01b-work-order-2026-10-05.md), branch `agent/wp01b-store-20261005` @ `4e61378`. T1: schema 17 migration from the verbatim SQL, applied explicitly in tests, NOT registered (registering breaks 20 existing tests until the store writes follow the revision discipline); real-schema tests pass: the A2 hold, login fence, legacy backfill with preflight rollback, issuance spot checks; Antigravity APPROVE. T2 (revision discipline then registration) worker: Gemini via Antigravity (GLM unusable via `claude -p`, D14). Windows: build, vet and `go test ./...` 29 packages green |
+| WP-01B | Store transitions | IN PROGRESS: T4b slice 2 APPROVE; Muse orchestrating | A2 accepted (done) | Work order: [wp01b-work-order-2026-10-05.md](migration/wp01b-work-order-2026-10-05.md), branch `agent/wp01b-store-20261005` @ `d3edc28`. T1 done, T3a/T3b/T4a reviewed, T4b slice 1 (79d1113) APPROVE, T4b slice 2 (d3edc28) APPROVE. CI [37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047) all green at e7aed48; CI [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161) at d3edc28. T4b remainder E5r, E5, E6 and T5-T8 pending. |
 | WP-01C/D, R, E, F | Reconciler, L1-L6 tests, review, dry-run, deploy | BLOCKED | WP-01B, WP-04 | as in `docs/execution/TASK_QUEUE.md` (pre-rewrite) |
 | P28-T2 | Residual Linux probes | READY (partial) | - | Close probe gaps in the plan ledger |
 | P28-T4..T14 | Sessions | BLOCKED | G-LIFECYCLE, B5 | `/v1/sessions` stays closed; automatic switching stays disabled |
