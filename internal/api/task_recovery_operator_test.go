@@ -672,6 +672,164 @@ func TestTaskRecoveryAuditIsBoundToAttempt(t *testing.T) {
 	_ = database
 }
 
+func TestTaskRecoveryObservationOmitsOnlyAbsentRows(t *testing.T) {
+	server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	taskID, attemptID := createTaskAndAttempt(t, server)
+	_ = dbPath
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodGet, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/recovery", testTaskRecoveryToken, nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("absence control status = %d", recorder.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["claim"] != nil || body["release"] != nil {
+		t.Fatalf("unexpected optional rows: %v", body)
+	}
+	if body["attempt_state"] != "CREATED" && body["attempt_state"] != "STARTING" {
+		t.Fatalf("attempt state = %v", body["attempt_state"])
+	}
+}
+
+func TestTaskRecoveryObservationRejectsUnreadableRows(t *testing.T) {
+	for _, scenario := range []string{"malformed_progress", "malformed_claim", "release_read_failure", "claim_read_failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+			taskID, attemptID := createTaskAndAttempt(t, server)
+			createReleaseFixtureFor(t, database, taskID, attemptID)
+			raw, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			query := map[string]string{
+				"malformed_progress":   `UPDATE release_progress SET updated_at='' WHERE task_id=? AND attempt_id=?`,
+				"malformed_claim":      `UPDATE capacity_nodes SET generation='' WHERE task_id=? AND attempt_id=?`,
+				"release_read_failure": `ALTER TABLE release_progress RENAME TO inaccessible_release_progress`,
+				"claim_read_failure":   `ALTER TABLE capacity_nodes RENAME TO inaccessible_capacity_nodes`,
+			}[scenario]
+			if strings.HasPrefix(scenario, "malformed") {
+				if _, err := raw.Exec(query, taskID, attemptID); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := raw.Exec(query); err != nil {
+				t.Fatal(err)
+			}
+			before, err := database.ListTaskEvents(context.Background(), taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recorder := httptest.NewRecorder()
+			server.ServeHTTP(recorder, recoveryRequest(t, http.MethodGet, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/recovery", testTaskRecoveryToken, nil))
+			after, err := database.ListTaskEvents(context.Background(), taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(after) != len(before) {
+				t.Fatal("observation changed durable event count")
+			}
+			if recorder.Code < 400 {
+				t.Fatalf("unreadable row hidden as success: %d %s", recorder.Code, recorder.Body.String())
+			}
+			if strings.Contains(recorder.Body.String(), "SQL") || strings.Contains(recorder.Body.String(), "inaccessible_") {
+				t.Fatalf("internal DB details leaked: %s", recorder.Body.String())
+			}
+		})
+	}
+}
+
+func TestTaskRecoveryObservationExposesProgressTuple(t *testing.T) {
+	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	taskID, attemptID := createTaskAndAttempt(t, server)
+	createReleaseFixtureFor(t, database, taskID, attemptID)
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE release_progress SET kube_node='pve-node-observed', generation='progress-generation-observed' WHERE task_id=? AND attempt_id=?`, taskID, attemptID); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodGet, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/recovery", testTaskRecoveryToken, nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("observation status = %d", recorder.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	release, ok := body["release"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing release view: %v", body)
+	}
+	for key, want := range map[string]any{"vmid": float64(3010), "generation": "progress-generation-observed", "kube_node": "pve-node-observed"} {
+		if release[key] != want {
+			t.Fatalf("progress %s = %v, want %v", key, release[key], want)
+		}
+	}
+	claim, _ := body["claim"].(map[string]any)
+	if claim["generation"] != "gen-release" {
+		t.Fatalf("claim replaced by progress: %v", body)
+	}
+}
+
+func TestTaskReleaseReceiptSurvivesProgressionAndRestart(t *testing.T) {
+	for _, withClaimRemoval := range []bool{false, true} {
+		name := "checkpoint"
+		if withClaimRemoval {
+			name = "done_without_claim"
+		}
+		t.Run(name, func(t *testing.T) {
+			server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+			taskID, attemptID := createTaskAndAttempt(t, server)
+			createReleaseFixtureFor(t, database, taskID, attemptID)
+			body := releaseBodyFor(t, database, taskID, attemptID, "receipt-nonce-"+name, func(b map[string]any) { b["resolution"] = "effect_observed" })
+			settle := httptest.NewRecorder()
+			server.ServeHTTP(settle, recoveryRequest(t, http.MethodPost, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/release/reconcile", testTaskRecoveryToken, body))
+			if settle.Code != http.StatusOK {
+				t.Fatalf("settlement status = %d", settle.Code)
+			}
+			step := store.ReleaseStepDrain
+			if withClaimRemoval {
+				step = store.ReleaseStepDone
+			}
+			if err := database.UpdateReleaseProgress(context.Background(), taskID, attemptID, step, store.ReleaseStateCompleted, ""); err != nil {
+				t.Fatal(err)
+			}
+			if withClaimRemoval {
+				if err := database.DeleteCapacityClaimIfState(context.Background(), taskID, attemptID, 3010, store.CapacityClaimed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := database.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := store.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+			restarted := NewServerWithDispatcherCompletionAndRelease(reopened, nil, nil, &fakeReleaseReconciler{store: reopened})
+			if err := restarted.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
+				t.Fatal(err)
+			}
+			read := httptest.NewRecorder()
+			restarted.ServeHTTP(read, recoveryRequest(t, http.MethodGet, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/recovery", testTaskRecoveryToken, nil))
+			if read.Code != http.StatusOK {
+				t.Fatalf("post-restart readback status = %d", read.Code)
+			}
+			for _, want := range []string{"receipt-nonce-" + name, testRecoveryConfirm, testRecoveryEvidence} {
+				if !strings.Contains(read.Body.String(), want) {
+					t.Fatalf("durable receipt field %q lost: %s", want, read.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func TestTaskRecoveryObservationMissingAttempt(t *testing.T) {
 	server, _, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
 	recorder := httptest.NewRecorder()
@@ -712,6 +870,91 @@ func TestTaskReleaseRecoveryConsumedNonceSurvivesRestart(t *testing.T) {
 	progress, err := reopened.GetReleaseProgress(context.Background(), taskID, attemptID)
 	if err != nil || progress.State != store.ReleaseStateCompleted {
 		t.Fatalf("restarted progress = %+v, %v", progress, err)
+	}
+}
+
+func TestTaskReleaseReceiptIsolatedByAttempt(t *testing.T) {
+	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	taskID, attempt1 := createKeyedTaskAndAttempt(t, server, "request-iso-1")
+	createReleaseFixtureFor(t, database, taskID, attempt1)
+	body := releaseBodyFor(t, database, taskID, attempt1, "api-nonce-iso-1", func(b map[string]any) { b["resolution"] = "effect_observed" })
+	settle := httptest.NewRecorder()
+	server.ServeHTTP(settle, recoveryRequest(t, http.MethodPost, "/v1/tasks/"+taskID+"/attempts/"+attempt1+"/release/reconcile", testTaskRecoveryToken, body))
+	if settle.Code != http.StatusOK {
+		t.Fatalf("settlement status = %d", settle.Code)
+	}
+	// Settle the first attempt terminally so cancel+retry opens a second one.
+	markAttemptUnknown(t, dbPath, taskID, attempt1)
+	settleAttempt := httptest.NewRecorder()
+	server.ServeHTTP(settleAttempt, recoveryRequest(t, http.MethodPost, "/v1/tasks/"+taskID+"/attempts/"+attempt1+"/reconcile", testTaskRecoveryToken, echoedReconcileBody(taskID, attempt1, "EXECUTION_FAILED")))
+	if settleAttempt.Code != http.StatusOK {
+		t.Fatalf("settle attempt 1 status = %d", settleAttempt.Code)
+	}
+	// A second attempt on the same task shows no receipt.
+	cancel := httptest.NewRecorder()
+	server.ServeHTTP(cancel, httptest.NewRequest(http.MethodPost, "/v1/tasks/"+taskID+"/cancel", nil))
+	if cancel.Code != http.StatusOK {
+		t.Fatalf("cancel status = %d", cancel.Code)
+	}
+	retry := httptest.NewRecorder()
+	server.ServeHTTP(retry, httptest.NewRequest(http.MethodPost, "/v1/tasks/"+taskID+"/retry", nil))
+	if retry.Code != http.StatusCreated {
+		t.Fatalf("retry status = %d", retry.Code)
+	}
+	var retried struct {
+		Attempt struct {
+			ID string `json:"id"`
+		} `json:"attempt"`
+	}
+	if err := json.Unmarshal(retry.Body.Bytes(), &retried); err != nil || retried.Attempt.ID == "" {
+		t.Fatalf("retry response = %s", retry.Body.String())
+	}
+	read := httptest.NewRecorder()
+	server.ServeHTTP(read, recoveryRequest(t, http.MethodGet, "/v1/tasks/"+taskID+"/attempts/"+retried.Attempt.ID+"/recovery", testTaskRecoveryToken, nil))
+	if read.Code != http.StatusOK {
+		t.Fatalf("readback status = %d", read.Code)
+	}
+	var observed map[string]any
+	if err := json.Unmarshal(read.Body.Bytes(), &observed); err != nil {
+		t.Fatal(err)
+	}
+	if release, ok := observed["release"].(map[string]any); ok {
+		if _, hasReceipt := release["receipt"]; hasReceipt {
+			t.Fatalf("attempt 2 shows attempt 1 receipt: %v", observed)
+		}
+	}
+}
+
+func TestTaskReleaseReceiptFailsClosedWhenAuditMalformed(t *testing.T) {
+	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-malformed-1")
+	createReleaseFixtureFor(t, database, taskID, attemptID)
+	body := releaseBodyFor(t, database, taskID, attemptID, "api-nonce-malformed-1", func(b map[string]any) { b["resolution"] = "effect_observed" })
+	settle := httptest.NewRecorder()
+	server.ServeHTTP(settle, recoveryRequest(t, http.MethodPost, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/release/reconcile", testTaskRecoveryToken, body))
+	if settle.Code != http.StatusOK {
+		t.Fatalf("settlement status = %d", settle.Code)
+	}
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE task_events SET payload_json='not-json{{{' WHERE event_type='release.reconciled' AND task_id=? AND attempt_id=?`, taskID, attemptID); err != nil {
+		t.Fatal(err)
+	}
+	read := httptest.NewRecorder()
+	server.ServeHTTP(read, recoveryRequest(t, http.MethodGet, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/recovery", testTaskRecoveryToken, nil))
+	if read.Code != http.StatusInternalServerError {
+		t.Fatalf("malformed audit readback status = %d; want loud failure, not a forged receipt", read.Code)
+	}
+	if strings.Contains(read.Body.String(), "json:") || strings.Contains(read.Body.String(), "SQL") || strings.Contains(read.Body.String(), "not-json") {
+		t.Fatalf("internal details leaked: %s", read.Body.String())
+	}
+	// The durable row itself is untouched by the failed read.
+	progress, err := database.GetReleaseProgress(context.Background(), taskID, attemptID)
+	if err != nil || progress.State != store.ReleaseStateCompleted {
+		t.Fatalf("failed read changed progress = %+v, %v", progress, err)
 	}
 }
 

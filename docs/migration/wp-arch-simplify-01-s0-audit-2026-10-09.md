@@ -70,6 +70,12 @@ auth headers). No other package imports it.
   step, the progress `updated_at` occurrence marker, and a single-use
   `nonce` consumed transactionally from `release_recovery_confirmations`
   (migration 19); stale steps/markers and reused nonces are refused.
+- The protected `GET .../recovery` observation route serves attempt state
+  with its exact settlement audit plus the live progress row (with its own
+  VMID/generation/node tuple) and the durable `release.reconciled` receipt,
+  so receipts survive progression, claim removal, and restart. Only precise
+  not-found sentinels read as absence; malformed rows and read failures
+  return sanitized errors without writes or detail leaks.
 - Reusable auth primitive: `operatorOnly` + `authorizedRoutingStateRequest`
   bearer check (`session_runtime_operator.go:103`, `server.go:329`), 32-char
   minimum (`session_runtime_operator.go:26`). The Session operator token

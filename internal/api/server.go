@@ -471,10 +471,14 @@ type recoveryClaimView struct {
 }
 
 type recoveryProgressView struct {
-	Step      string `json:"step"`
-	State     string `json:"state"`
-	Summary   string `json:"summary"`
-	UpdatedAt string `json:"updated_at"`
+	Step       string            `json:"step"`
+	State      string            `json:"state"`
+	Summary    string            `json:"summary"`
+	UpdatedAt  string            `json:"updated_at"`
+	VMID       int               `json:"vmid"`
+	Generation string            `json:"generation"`
+	KubeNode   string            `json:"kube_node"`
+	Receipt    map[string]string `json:"receipt,omitempty"`
 }
 
 type recoveryObservationResponse struct {
@@ -509,11 +513,31 @@ func (s *Server) observeRecovery(writer http.ResponseWriter, request *http.Reque
 	} else if found {
 		response.AttemptAudit = audit
 	}
-	if claim, err := s.store.GetCapacityClaim(request.Context(), taskID, attemptID); err == nil {
+	if claim, err := s.store.GetCapacityClaim(request.Context(), taskID, attemptID); errors.Is(err, store.ErrCapacityClaimNotFound) {
+		// Absent claim: omitted, not an error.
+	} else if err != nil {
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "load capacity claim failed"})
+		return
+	} else {
 		response.Claim = &recoveryClaimView{ID: claim.ID, VMID: claim.VMID, Generation: claim.Generation}
 	}
-	if progress, err := s.store.GetReleaseProgress(request.Context(), taskID, attemptID); err == nil {
-		response.Release = &recoveryProgressView{Step: progress.Step, State: progress.State, Summary: progress.ErrorSummary, UpdatedAt: progress.UpdatedAt}
+	progress, err := s.store.GetReleaseProgress(request.Context(), taskID, attemptID)
+	if errors.Is(err, store.ErrReleaseProgressNotFound) {
+		// Absent progress: omitted, not an error.
+	} else if err != nil {
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "load release progress failed"})
+		return
+	} else {
+		response.Release = &recoveryProgressView{Step: progress.Step, State: progress.State, Summary: progress.ErrorSummary, UpdatedAt: progress.UpdatedAt, VMID: progress.VMID, Generation: progress.Generation, KubeNode: progress.KubeNode}
+	}
+	if receipt, found, err := s.store.GetReleaseReconcileAudit(request.Context(), taskID, attemptID); err != nil {
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "load release audit failed"})
+		return
+	} else if found {
+		if response.Release == nil {
+			response.Release = &recoveryProgressView{}
+		}
+		response.Release.Receipt = receipt
 	}
 	writeJSON(writer, http.StatusOK, response)
 }

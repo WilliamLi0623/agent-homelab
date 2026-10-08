@@ -238,7 +238,9 @@ the attempt carries the terminal state and `attempt_audit` records outcome,
 operator, confirmation, and evidence reference. A repeated confirmation is
 rejected without a second effect, and ordinary retry stays blocked while
 anything is UNKNOWN. After losing a response, read the state back instead of
-resubmitting blindly.
+resubmitting blindly. Release receipts additionally survive later
+progression, claim removal, and Controller restart, because the readback
+serves the durable settlement event alongside the live progress row.
 
 Release reconciliation additionally binds the observed release step, the
 resolution of the external effect, a single-use confirmation nonce, and the

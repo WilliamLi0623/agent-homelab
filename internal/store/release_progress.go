@@ -222,6 +222,29 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 	return nil
 }
 
+// GetReleaseReconcileAudit returns the latest settlement audit for one exact
+// task and attempt, or false when that attempt was never reconciled. The
+// receipt survives later progression, claim removal, and restart because it
+// lives in the append-only event ledger, not the mutable progress row.
+func (s *Store) GetReleaseReconcileAudit(ctx context.Context, taskID, attemptID string) (map[string]string, bool, error) {
+	var payload string
+	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM task_events WHERE task_id = ? AND attempt_id = ? AND event_type = 'release.reconciled' ORDER BY created_at DESC, id DESC LIMIT 1`, taskID, attemptID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read release reconciliation audit: %w", err)
+	}
+	var audit map[string]string
+	if err := json.Unmarshal([]byte(payload), &audit); err != nil {
+		return nil, false, fmt.Errorf("decode release reconciliation audit: %w", err)
+	}
+	if audit["claim_task_id"] != taskID || audit["attempt_id"] != attemptID {
+		return nil, false, fmt.Errorf("release reconciliation audit targets another attempt")
+	}
+	return audit, true, nil
+}
+
 // ReconcileReleaseProgress is the only way to reopen an UNKNOWN step. The
 // proof is an external observation summary; this method does not verify it.
 func (s *Store) ReconcileReleaseProgress(ctx context.Context, request ReleaseProgressRequest, proof string) error {
