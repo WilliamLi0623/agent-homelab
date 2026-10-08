@@ -18,7 +18,7 @@ meets the real schema.
 | T3b | The same for replacement rows (phase issuances, keyed by binding and target generation) | replacement issuance files | cases R5-3 item 7 and A1-C1 on the store API | IMPLEMENTED through final-settlement advance `b8b0b41`; prior review findings fixed, final T8 acceptance pending |
 | T4a | Decision tuple, pure Session projection and deterministic event IDs (additive, schema-17 only) | `internal/store/session_lifecycle_{tuple,projection,events}*.go` | applicable L1/L2-c/L6 cases; no epoch/binding/replacement writes | REVIEW: `e7acbcd` fixes event recurrence, quarantine projection and binding ownership; matrix expansions verified and exact-SHA APPROVE; final T8 acceptance remains |
 | T4b | Epoch transitions E1-E6 and E3s/E5r, revision CAS, projection/events in the same transaction | new `internal/store/session_lifecycle_epochs*.go`, `internal/sessionadmission`, necessary tuple/projection helpers | L1-L6 epoch cases; second pass writes nothing; guards match accepted spec | COMPLETE: slices 1–5 (79d1113, d3edc28, 12f97f8, 9a73fef, e884926) APPROVE; PR #9 CI runs [37608557486](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37608557486) and [37611087226](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37611087226) all green |
-| T5 | CUTOVER in one change: existing store writers bump `revision`, the Manager sends each mutating PVE request once with its issuance written first and settles through S0 or S1, no time-based or status-only recovery, Stop and replacement paths require S; register migration 17; fix fixtures that violate schema-17 invariants | `internal/store`, `internal/sessionruntime` | every package green with 17 registered; negative controls for late delivery; replacement-row and create paths covered | after T4 |
+| T5 | CUTOVER in one change: existing store writers bump `revision`, the Manager sends each mutating PVE request once with its issuance written first and settles through S0 or S1, no time-based or status-only recovery, Stop and replacement paths require S; register migration 17; fix fixtures that violate schema-17 invariants | `internal/store`, `internal/sessionruntime` | every package green with 17 registered; negative controls for late delivery; replacement-row and create paths covered | COMPLETE: 8739a30 + remediation 247af73 APPROVE |
 | T6 | Login fence write path, instance lock, admission registry shared by Manager, thread service and account service | `internal/sessionruntime`, `internal/sessionthread`, `internal/sessionaccount` | A2 C8 rows R5-A2-d..f; WP00B fixture shows `opens` stays 1 after a failed cleanup | after T5 |
 | T7 | Allocator skips held VMIDs; WP-01E inventory query of held VMIDs; Linux run on hosted CI | `internal/store`, `internal/sessionruntime` | A2 C6 list | after T5 |
 | T8 | Non-author review of the exact SHA of T3-T7 and owner acceptance, then WP-01C | - | verdict recorded | after T7 |
@@ -83,5 +83,16 @@ Startup conversion delegates to E3 on restart with idempotent scan across all ti
 Exact-SHA APPROVE at `e884926` with independent tests, diff, hygiene and identity checks.
 PR #9 [CI run 37611087226](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37611087226)
 passed all 4 jobs (Go build/vet/test 1m48s, UI 17s, hygiene 1m1s, race detector 17m39s).
-All T4b slices are complete. Next: T5 coherent cutover.
+All T4b slices are complete.
+
+Task T5 (Coherent Cutover) implemented at `8739a30` and remediated at `247af73`.
+Registers migration 17, enforces revision discipline CAS across store writers,
+wires mutation issuance boundaries for all Manager mutating calls (create, stop, resume,
+replace, delete), records UPID via context callbacks before task polling, settles S0/S1
+into `session_op_settlements`, enforces settlement evidence S on stop-of-stuck-start,
+eliminates status-only reconcile fallthrough, rejects HTTP redirects on mutation transport,
+and keeps schema 17 verbatim SQL 100% untouched. Initial review on `8739a30` requested
+changes (P1 stop/resume/delete issuance, P2 stuck-start evidence S, P2 test gaps);
+remediation `247af73` resolved all findings with full test suite (30 packages) passing.
+Exact-SHA APPROVE at `247af73`. Next: T6 admission registry & instance locks.
 

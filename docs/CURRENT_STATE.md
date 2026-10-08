@@ -1,60 +1,33 @@
 # Current state (canonical)
 
-## Current checkpoint: 2026-10-07 19:05, T4b slice 5 (E6) APPROVE
+## Current checkpoint: 2026-10-08 10:15, Task T5 (Coherent Cutover) APPROVE
 
-Muse orchestrates WP-01B per the owner's instruction. T4b slices 1–5
-(`79d1113`, `d3edc28`, `12f97f8`, `9a73fef`, `e884926`) are all completed,
-verified, and approved. Merge and destructive owner gates remain in force.
+Muse orchestrates WP-01B per the owner's instruction. Task T5 coherent cutover
+(`8739a30` reviewed with changes requested; remediated and verified at `247af73`)
+is completed, verified, and approved. Merge and destructive owner gates remain in force.
 Older status paragraphs below are historical snapshots.
 
 - Live remote `main`: `d6f398b155295661993d97ac8b91d4410213433d`.
   WP-01B branch `agent/wp01b-store-20261005` HEAD is
-  `e884926c04839073985f7fe89118ae3f9124b8c2`.
-- **T4b slice 1** (`79d1113`): E1/E2/E3/E3s atomic epoch thread-start
-  transitions with full-tuple CAS, exact pin/CWD, atomic projection/events,
-  quarantine guards, login fence enforcement, stray permanence and concurrent
-  winner semantics. **Gemini exact-SHA APPROVE** at `79d1113`.
-- **T4b slice 2** (`d3edc28`): atomic epoch thread observation reconciliation
-  (E4) with complete tuple CAS, all-thread counting, CWD/pin verification, E4
-  activation (UNKNOWN -> ACTIVE), E3s-equivalent stray handling on candidate
-  mismatch, permanent pre-existing stray guard, deduplicated `epoch.thread_stray`,
-  `epoch.thread_start_unfenced`, `epoch.thread_ambiguous` events, and concurrent-winner
-  guarantees. **Exact-SHA APPROVE** at `d3edc28`. CI run [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161)
-  at HEAD `d3edc28`: **all 4 jobs passed** (Go build/vet/test 1m43s, UI 13s, hygiene 1m4s, race detector 15m48s).
-- **T4b slice 3** (`12f97f8`): definite JSON-RPC error outcome (E5r) clearing
-  all durable intent fields (`thread_model_provider`, `thread_model`, `thread_effort`,
-  `thread_start_intent_at`, `thread_start_generation`, `thread_start_binding_revision`),
-  incrementing revision, keeping epoch in STARTING and session in READY with zero state
-  change events, rejecting illegal thread data, login fences, strays or non-STARTING states,
-  and restoring unpinned STARTING state for subsequent intents. **Exact-SHA APPROVE** at `12f97f8`.
-  PR #9 CI run [37605767529](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37605767529)
-  at HEAD `12f97f8`: **all 4 jobs passed** (Go build/vet/test 1m38s, UI 13s, hygiene 1m0s, race detector 16m10s).
-- **T4b slice 4** (`9a73fef`): fenced zero-thread observation reconciliation (E5)
-  with typed, unforgeable `SenderRevocationProof` capability defined in dependency-leaf
-  package `internal/sessionadmission`. Evaluates stop fence (`binding.stopped_revision > epoch.thread_start_binding_revision`
-  per R3-ABA), transitions UNKNOWN -> STARTING, clears durable intent columns, emits
-  `epoch.state_changed` and atomically projects Session to READY with `session.state_projected`
-  in the same transaction. Unfenced observations fall back cleanly to `epoch.thread_start_unfenced`.
-  **Exact-SHA APPROVE** at `9a73fef`. PR #9 CI run [37608557486](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37608557486)
-  at HEAD `9a73fef`: **all 4 jobs passed** (Go build/vet/test 1m43s, UI 12s, hygiene 1m1s, race detector 16m54s).
-- **T4b slice 5** (`e884926`): terminal binding failure reconciliation (E6) and
-  startup conversion (`ConvertSessionEpochStartupIntent`, `ConvertAllStartupSessionEpochs`).
-  Transition E6 evaluates binding `FAILED` or `DELETED`, sets `ended_at` timestamp, bumps
-  revision, preserves `provider_thread_id` and pin, emits `epoch.state_changed`, and
-  atomically projects Session to `ERROR` (or `DELETED` if `workspace_volume_id IS NULL`) with
-  `session.state_projected` in the same transaction. Compatible with `se_login_fence_pins` (spec line 904)
-  and sticky quarantine (spec line 1099). Startup conversion delegates to E3 on restart with
-  idempotent tip-epoch scan. **Exact-SHA APPROVE** at `e884926`. PR #9 CI run [37611087226](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37611087226)
-  at HEAD `e884926`: **all 4 jobs passed** (Go build/vet/test 1m48s, UI 17s, hygiene 1m1s, race detector 17m39s).
-- Board PR #10 CI run [37612006427](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37612006427)
-  at `753a885`: **all 4 jobs passed** (Go build/vet/test 1m15s, UI 11s, hygiene 59s, race detector 5m49s).
+  `247af73aad9c5a6bcce79c2691caf44a95107811`.
+- **T4b slices 1–5** (`79d1113`, `d3edc28`, `12f97f8`, `9a73fef`, `e884926`): all completed,
+  verified, approved, and passing hosted CI on all 4 jobs.
+- **T5 Coherent Cutover** (`8739a30`, remediated at `247af73`):
+  - Register migration 17 in `sqlite.go` (`DefaultMigrations`), enforce revision discipline CAS.
+  - Manager mutation issuance boundaries: open issuance records before mutating calls (`clone`, `config`, `start`, `stop`, `destroy`, `move`, `attach`).
+  - Durable task UPID recording via context callbacks before task polling.
+  - S0/S1 ledger settlement rows written into `session_op_settlements`.
+  - Reconcile is strictly observation-only: verifies Proxmox truth, settles open ambiguous issuances without side effect replay, rejects status-only completion without evidence S (`ErrReconciliationNeeded`).
+  - Stop-of-stuck-start path strictly requires settlement evidence S (`HasBindingSettlement(..., "start")`), `tuple.OpID == ""`, and `!ActiveTasks`.
+  - Proxmox transport rejects HTTP redirects (3xx) on mutation calls.
+  - Atomic replacement phase handoffs (`ReplacementTargetReserved` -> `ReplacementCloneRequested` without intermediate redundant writes).
+  - Schema 17 verbatim SQL files remain 100% untouched.
+  - Initial implementation `8739a30` had `CHANGES_REQUESTED` on independent review (missing stop/delete/resume issuance boundaries and cutover test gaps).
+  - Remediation `247af73` resolved all findings. **Exact-SHA APPROVE** at `247af73` (`go test ./...` all 30 packages pass, build/vet/diff/hygiene/identity clean).
 - All commits signed (G). No force-push, rebase or history rewrite.
-  Schema 17 literal SQL unchanged; migration 17 unregistered until T5.
-- **T4b transitions E1–E6 and startup conversion are now COMPLETE**.
-- Next: T5 coherent cutover (register migration 17, revision discipline, Manager
-  mutation issuance, UPID polling, and S0/S1 settlement). Schema 17 remains
-  unregistered until the single T5 cutover. No runtime deployment or PR merge
-  is authorized here.
+- Schema 17 literal SQL unchanged; migration 17 registered as part of T5 cutover.
+- **Task T5 is now COMPLETE**.
+- Next: T6 (Login fence write path, instance lock, admission registry shared by Manager, thread service and account service).
 
 ### Historical publication/status record (2026-10-05)
 
