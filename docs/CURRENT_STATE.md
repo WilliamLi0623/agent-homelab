@@ -7,10 +7,11 @@ performs this bounded reconciliation on the existing board carrier; the carrier
 remains `claude/repo-status-audit-da0af8`. Older paragraphs below are historical.
 
 - Remote `main` remains `d6f398b155295661993d97ac8b91d4410213433d`.
-- **Canonical implementation:** `f2d37b9df4aeb4ce70ba3188c2ce829d133511e0`,
+- **Canonical rollup:** `a6076757d0eb202e2b2088c595577e129451d510`,
   branch `agent/wp01b-t6-integration-20261007`, standalone main-based
   [PR #16](https://github.com/WilliamLi0623/codex-homelab/pull/16), draft/unmerged.
-  Later documentation-only rollup commits must retain their own CI identity.
+  Source/tests/workflow are identical to reviewed checkpoint `f2d37b9`;
+  the rollup adds the reconciled documentation and preserves both parent lines.
 - **Parallel T5 line:** `247af73` on PR #9 is SUPERSEDED for integration.
   Its commits/reviews are retained; do not merge both implementations or
   duplicate T6. Its focused T5 APPROVE does not close the original revocation
@@ -30,10 +31,16 @@ remains `claude/repo-status-audit-da0af8`. Older paragraphs below are historical
   completed SUCCESS, all six jobs, including Store/session-service race
   partitions and the strict original-name aggregate. Board-only CI is not
   implementation CI. Schema 17 literal SQL remains unchanged.
+- **Exact rollup validation:** `a607675` [CI 37719047029](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37719047029)
+  completed SUCCESS, all six jobs. Independent exact documentation supplement
+  returned Standards and Spec/verification-integrity APPROVE. Parent confirmed
+  the clean exact HEAD and identical GitHub test merge tree. Board `7960946`
+  CI 37719041779 also passed its four documentation-carrier jobs.
 - **T8:** source review and the CI checkpoint recorded; owner acceptance and
   the real identity matrix remain open. WP-01C is not released by this update.
-- Next: validate the documentation rollup's exact head, then complete trusted
-  identity evidence and owner acceptance. No merge, deployment or destructive
+- Next: complete trusted identity evidence and owner acceptance. PR #9 and
+  supporting slice PRs #12-15 are retained drafts, not another integration path.
+  No PR merge, deployment or destructive
   action was performed. See the [line reconciliation](migration/wp01b-line-reconciliation-2026-10-08.md).
 
 ### Historical publication/status record (2026-10-05)

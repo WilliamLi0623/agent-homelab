@@ -1,12 +1,19 @@
 # WP-01B working-line reconciliation
 
 The owner instructed codex-b to resolve the divergent working lines on
-2026-10-08. The canonical implementation checkpoint is
-`f2d37b9df4aeb4ce70ba3188c2ce829d133511e0` on
+2026-10-08. The canonical rollup checkpoint is
+`a6076757d0eb202e2b2088c595577e129451d510` on
 `agent/wp01b-t6-integration-20261007`, PR #16. Main remains
 `d6f398b155295661993d97ac8b91d4410213433d`. No PR was merged.
 The board carrier remains `claude/repo-status-audit-da0af8`; codex-b performs
 this bounded reconciliation under the owner's instruction.
+
+Rollup a607675 merges reviewed source checkpoint f2d37b9 and board7960946.
+Only three documentation files differ from f2d37b9; source/tests/workflow are
+identical. The GitHub test merge44b9312 has the same tree as a607675. Its exact
+documentation supplement returned Standards and Spec/verification-integrity
+APPROVE. Parent verified the reviewed tree stayed clean, all57 identities and
+signatures passed, and full diff/public hygiene checks passed.
 
 ## Disposition of the parallel T5 implementation
 
@@ -66,8 +73,13 @@ these earlier blockers or constitute whole-WP-01B acceptance.
 PR #16 is the standalone main-based implementation rollup. PRs #12-15 remain
 supporting slice evidence, and PR #9 remains the parallel historical line.
 Do not treat those dependent PRs as a required second integration route.
-The board update is documentation only. Its later inclusion in the rollup
-requires a fresh exact-head CI result; f2d37b9's result must not be relabeled.
+The board update is documentation only. Rollup a607675 has its own exact-head
+[CI37719047029](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37719047029),
+completed SUCCESS on all six jobs. Actual race results: Store1115.618s,
+runtime392.631s, admission3.029s, account1.055s, thread25.953s. Board7960946
+CI37719041779 passed four jobs. Neither result is a relabeling of predecessor CI.
+This terminal evidence update stays on the separate documentation carrier;
+it does not change the accepted rollup source or restart its implementation CI.
 
 ## Remaining work
 
