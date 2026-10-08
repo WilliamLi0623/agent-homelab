@@ -2,6 +2,7 @@ package sessionthread
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ type fakeGuest struct {
 	lastOptions codexsession.ThreadStartOptions
 	closed      int
 	closeErr    error
+	onList      func()
 }
 
 func (g *fakeGuest) ReadAccount(context.Context) (codexsession.AppServerAccount, error) {
@@ -50,6 +52,9 @@ func (g *fakeGuest) StartThread(_ context.Context, options codexsession.ThreadSt
 }
 
 func (g *fakeGuest) ListThreads(context.Context, int, string) (codexsession.ThreadPage, error) {
+	if g.onList != nil {
+		g.onList()
+	}
 	return codexsession.ThreadPage{Threads: g.created}, nil
 }
 
@@ -81,7 +86,8 @@ func TestFailedThreadCleanupRetainsSharedAdmission(t *testing.T) {
 func newTestService(t *testing.T) (*Service, *store.Store, *fakeGuest) {
 	t.Helper()
 	ctx := context.Background()
-	database, err := store.Open(t.TempDir() + "/thread.sqlite")
+	path := t.TempDir() + "/thread.sqlite"
+	database, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,12 +99,67 @@ func newTestService(t *testing.T) (*Service, *store.Store, *fakeGuest) {
 	if err := database.CreateSessionEpoch(ctx, store.SessionEpoch{ID: "epoch-a", SessionID: "session-a", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
 		t.Fatal(err)
 	}
+	fixture, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	stamp := now.Format(time.RFC3339Nano)
+	if _, err := fixture.ExecContext(ctx, `INSERT INTO session_runtime_bindings(id,session_id,epoch_id,vmid,generation,state,pending_operation,created_at,updated_at,revision,foreign_write) VALUES('binding-a','session-a','epoch-a',4002,'g1','READY','',?,?,1,0)`, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.ExecContext(ctx, `UPDATE session_epochs SET runtime_binding_id='binding-a',revision=revision+1 WHERE id='epoch-a'`); err != nil {
+		t.Fatal(err)
+	}
 	guest := &fakeGuest{}
 	service, err := NewService(readyStore{database}, fakeResolver{}, func(context.Context, codexsession.SSHAppServerConfig) (AppServer, error) { return guest, nil }, testPin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return service, database, guest
+}
+
+func TestThreadObservationRefusesEpochSupersededDuringList(t *testing.T) {
+	ctx := context.Background()
+	service, database, guest := newTestService(t)
+	guest.startErr = errors.New("lost start response")
+	guest.onList = func() {
+		guest.onList = nil
+		if err := database.CreateSessionEpoch(ctx, store.SessionEpoch{ID: "epoch-next", SessionID: "session-a", Sequence: 2, Backend: "codex-a", IdentityID: "identity-a", State: "STOPPED", StartedAt: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := service.StartThread(ctx, "session-a", "epoch-a"); err == nil {
+		t.Fatal("stale list activated superseded epoch")
+	}
+	stored, err := database.GetSessionEpochThread(ctx, "session-a", "epoch-a")
+	if err != nil || stored.State != "UNKNOWN" || stored.ProviderThreadID != "" {
+		t.Fatalf("stale list changed epoch: %+v %v", stored, err)
+	}
+}
+
+type definiteRefusalGuest struct{ *fakeGuest }
+
+func (g definiteRefusalGuest) StartThread(_ context.Context, options codexsession.ThreadStartOptions) (codexsession.AppServerThread, error) {
+	g.starts++
+	g.lastOptions = options
+	return codexsession.AppServerThread{}, &codexsession.ProtocolRPCError{Method: "thread/start", Code: -32602}
+}
+
+func TestDefiniteThreadStartRPCRefusalClearsOnlyItsIntent(t *testing.T) {
+	ctx := context.Background()
+	service, database, guest := newTestService(t)
+	service.open = func(context.Context, codexsession.SSHAppServerConfig) (AppServer, error) {
+		return definiteRefusalGuest{guest}, nil
+	}
+	var refusal *codexsession.ProtocolRPCError
+	if _, err := service.StartThread(ctx, "session-a", "epoch-a"); !errors.As(err, &refusal) {
+		t.Fatalf("definite RPC refusal hidden: %v", err)
+	}
+	stored, err := database.GetSessionEpochThread(ctx, "session-a", "epoch-a")
+	if err != nil || stored.State != "STARTING" || !stored.IntentAt.IsZero() || stored.ProviderThreadID != "" || stored.Pin != (store.SessionThreadPin{}) || guest.starts != 1 {
+		t.Fatalf("definite refusal kept intent or replayed: %+v %v starts=%d", stored, err, guest.starts)
+	}
 }
 
 // readyStore reports a READY binding without running the runtime manager.

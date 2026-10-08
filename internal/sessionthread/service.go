@@ -42,9 +42,10 @@ type Store interface {
 	RequireSessionThreadIdentity(context.Context, string, string) error
 	GetSessionRuntimeBinding(ctx context.Context, sessionID, epochID string) (store.SessionRuntimeBinding, error)
 	GetSessionEpochThread(ctx context.Context, sessionID, epochID string) (store.SessionEpochThread, error)
-	RecordSessionEpochThreadIntent(ctx context.Context, sessionID, epochID string, pin store.SessionThreadPin, at time.Time) error
-	ActivateSessionEpochThread(ctx context.Context, sessionID, epochID, threadID string) error
-	MarkSessionEpochThreadUnknown(ctx context.Context, sessionID, epochID string) error
+	ReadLifecycleTuple(context.Context, string) (store.LifecycleTuple, error)
+	RecordLifecycleEpochThreadIntent(context.Context, store.SessionEpochThreadIntentInput) (store.SessionEpochThreadTransitionResult, error)
+	ResolveSessionEpochThreadStart(context.Context, store.SessionEpochThreadStartInput) (store.SessionEpochThreadTransitionResult, error)
+	ReconcileSessionEpochThreadObservation(context.Context, store.SessionEpochThreadObservationInput) (store.SessionEpochThreadObservationResult, error)
 }
 
 type ConfigResolver interface {
@@ -204,7 +205,15 @@ func (s *Service) StartThread(ctx context.Context, sessionID, epochID string) (r
 	} else if err != nil {
 		return Thread{}, fmt.Errorf("read guest account: %w", err)
 	}
-	if err := s.store.RecordSessionEpochThreadIntent(ctx, sessionID, epochID, s.pin, s.now()); err != nil {
+	before, err := s.store.ReadLifecycleTuple(ctx, sessionID)
+	if err != nil {
+		return Thread{}, err
+	}
+	if before.Epoch.ID != epochID {
+		return Thread{}, store.ErrLifecycleConflict
+	}
+	intent, err := s.store.RecordLifecycleEpochThreadIntent(ctx, store.SessionEpochThreadIntentInput{Expect: before, Pin: s.pin, At: s.now()})
+	if err != nil {
 		return Thread{}, err
 	}
 	thread, startErr := server.StartThread(ctx, codexsession.ThreadStartOptions{
@@ -216,24 +225,39 @@ func (s *Service) StartThread(ctx context.Context, sessionID, epochID string) (r
 	})
 	// D12 is set as the thread default here but must also be passed on every
 	// turn: thread/resume and turn/start re-apply approval and sandbox policy.
-	if startErr == nil && threadMatchesPin(thread, s.pin) {
-		if err := s.store.ActivateSessionEpochThread(ctx, sessionID, epochID, thread.ID); err != nil {
-			return Thread{}, fmt.Errorf("bind guest thread: %w", err)
+	input := store.SessionEpochThreadStartInput{Expect: intent.Tuple, Outcome: store.SessionEpochThreadStartAmbiguous, Now: s.now()}
+	var refusal *codexsession.ProtocolRPCError
+	if errors.As(startErr, &refusal) && refusal != nil && refusal.Method == "thread/start" {
+		input.Outcome = store.SessionEpochThreadStartDefiniteError
+	}
+	if startErr == nil && thread.ID != "" {
+		input.Outcome = store.SessionEpochThreadStartSucceeded
+		input.ThreadID, input.ExpectedCWD, input.ReportedCWD = thread.ID, WorkspaceDir, thread.CWD
+		input.Pin = observedThreadPin(thread)
+	}
+	resolved, err := s.store.ResolveSessionEpochThreadStart(ctx, input)
+	if err != nil {
+		// Invalid response metadata is uncertainty, never a definite refusal.
+		if input.Outcome == store.SessionEpochThreadStartSucceeded && errors.Is(err, store.ErrSessionInvalid) {
+			_, markErr := s.store.ResolveSessionEpochThreadStart(ctx, store.SessionEpochThreadStartInput{Expect: intent.Tuple, Outcome: store.SessionEpochThreadStartAmbiguous, Now: s.now()})
+			return Thread{}, errors.Join(ErrThreadUnknown, err, markErr)
 		}
+		return Thread{}, errors.Join(ErrThreadUnknown, err)
+	}
+	if startErr == nil && resolved.Tuple.Epoch.State == "ACTIVE" {
 		return s.current(ctx, sessionID, epochID)
 	}
-	// The thread may exist (lost response) or may exist outside the
-	// workspace. Either way the outcome needs observation.
-	if err := s.store.MarkSessionEpochThreadUnknown(ctx, sessionID, epochID); err != nil {
-		return Thread{}, fmt.Errorf("record UNKNOWN thread start: %w", err)
+	if input.Outcome == store.SessionEpochThreadStartDefiniteError {
+		return Thread{}, fmt.Errorf("guest thread/start refused: %w", startErr)
 	}
 	if startErr == nil {
-		return Thread{}, fmt.Errorf("%w: guest thread was not created in the Session workspace", ErrThreadUnknown)
+		return Thread{}, fmt.Errorf("%w: guest start response does not match the epoch workspace and model pin", ErrThreadUnknown)
 	}
-	if resolved, err := s.observe(ctx, server, sessionID, epochID); err == nil {
-		return resolved, nil
+	if observed, observeErr := s.observe(ctx, server, sessionID, epochID); observeErr == nil {
+		return observed, nil
+	} else {
+		return Thread{}, errors.Join(fmt.Errorf("%w: thread/start failed: %v", ErrThreadUnknown, startErr), observeErr)
 	}
-	return Thread{}, fmt.Errorf("%w: thread/start failed: %v", ErrThreadUnknown, startErr)
 }
 
 // Reconcile resolves an epoch whose thread start intent has no bound thread
@@ -269,9 +293,12 @@ func (s *Service) reconcileLocked(ctx context.Context, sessionID, epochID string
 // observe counts every thread in the epoch's unique CODEX_HOME. A zero result
 // leaves the intent UNKNOWN: it cannot revoke an outstanding sender.
 func (s *Service) observe(ctx context.Context, server AppServer, sessionID, epochID string) (Thread, error) {
-	current, err := s.store.GetSessionEpochThread(ctx, sessionID, epochID)
+	before, err := s.store.ReadLifecycleTuple(ctx, sessionID)
 	if err != nil {
 		return Thread{}, err
+	}
+	if before.Epoch.ID != epochID {
+		return Thread{}, store.ErrLifecycleConflict
 	}
 	var matches []codexsession.AppServerThread
 	cursor := ""
@@ -290,22 +317,31 @@ func (s *Service) observe(ctx context.Context, server AppServer, sessionID, epoc
 		}
 		cursor = result.NextCursor
 	}
-	switch {
-	case !complete:
+	if !complete {
 		return Thread{}, fmt.Errorf("%w: guest thread list too long to observe", ErrThreadUnknown)
-	case len(matches) == 1:
-		if !threadMatchesPin(matches[0], current.Pin) {
-			return Thread{}, fmt.Errorf("%w: observed guest thread does not match the epoch workspace and model pin", ErrThreadUnknown)
-		}
-		if err := s.store.ActivateSessionEpochThread(ctx, sessionID, epochID, matches[0].ID); err != nil {
-			return Thread{}, fmt.Errorf("bind observed guest thread: %w", err)
-		}
-		return s.current(ctx, sessionID, epochID)
-	case len(matches) == 0:
-		return Thread{}, fmt.Errorf("%w: zero threads require a revoked sender and settled Stop fence", ErrThreadUnknown)
-	default:
-		return Thread{}, fmt.Errorf("%w: %d candidate guest threads", ErrThreadUnknown, len(matches))
 	}
+	observed := make([]store.ObservedSessionThread, 0, len(matches))
+	for _, thread := range matches {
+		observed = append(observed, store.ObservedSessionThread{ID: thread.ID, CWD: thread.CWD, Pin: observedThreadPin(thread)})
+	}
+	result, err := s.store.ReconcileSessionEpochThreadObservation(ctx, store.SessionEpochThreadObservationInput{
+		Complete: true, Expect: before, Threads: observed, ExpectedCWD: WorkspaceDir, Now: s.now(),
+	})
+	if err != nil {
+		return Thread{}, errors.Join(ErrThreadUnknown, err)
+	}
+	if result.Stray || result.Ambiguous || result.Unfenced {
+		return Thread{}, ErrThreadUnknown
+	}
+	return s.current(ctx, sessionID, epochID)
+}
+
+func observedThreadPin(thread codexsession.AppServerThread) store.SessionThreadPin {
+	pin := store.SessionThreadPin{ModelProvider: thread.ModelProvider, Model: thread.Model}
+	if thread.ReasoningEffort != nil {
+		pin.Effort = *thread.ReasoningEffort
+	}
+	return pin
 }
 
 func threadMatchesPin(thread codexsession.AppServerThread, pin store.SessionThreadPin) bool {
