@@ -1,33 +1,40 @@
 # Current state (canonical)
 
-## Current checkpoint: 2026-10-08 10:15, Task T5 (Coherent Cutover) APPROVE
+## Current checkpoint: 2026-10-08, WP-01B working lines reconciled
 
-Muse orchestrates WP-01B per the owner's instruction. Task T5 coherent cutover
-(`8739a30` reviewed with changes requested; remediated and verified at `247af73`)
-is completed, verified, and approved. Merge and destructive owner gates remain in force.
-Older status paragraphs below are historical snapshots.
+The owner instructed codex-b to resolve the parallel implementations. Codex-b
+performs this bounded reconciliation on the existing board carrier; the carrier
+remains `claude/repo-status-audit-da0af8`. Older paragraphs below are historical.
 
-- Live remote `main`: `d6f398b155295661993d97ac8b91d4410213433d`.
-  WP-01B branch `agent/wp01b-store-20261005` HEAD is
-  `247af73aad9c5a6bcce79c2691caf44a95107811`.
-- **T4b slices 1–5** (`79d1113`, `d3edc28`, `12f97f8`, `9a73fef`, `e884926`): all completed,
-  verified, approved, and passing hosted CI on all 4 jobs.
-- **T5 Coherent Cutover** (`8739a30`, remediated at `247af73`):
-  - Register migration 17 in `sqlite.go` (`DefaultMigrations`), enforce revision discipline CAS.
-  - Manager mutation issuance boundaries: open issuance records before mutating calls (`clone`, `config`, `start`, `stop`, `destroy`, `move`, `attach`).
-  - Durable task UPID recording via context callbacks before task polling.
-  - S0/S1 ledger settlement rows written into `session_op_settlements`.
-  - Reconcile is strictly observation-only: verifies Proxmox truth, settles open ambiguous issuances without side effect replay, rejects status-only completion without evidence S (`ErrReconciliationNeeded`).
-  - Stop-of-stuck-start path strictly requires settlement evidence S (`HasBindingSettlement(..., "start")`), `tuple.OpID == ""`, and `!ActiveTasks`.
-  - Proxmox transport rejects HTTP redirects (3xx) on mutation calls.
-  - Atomic replacement phase handoffs (`ReplacementTargetReserved` -> `ReplacementCloneRequested` without intermediate redundant writes).
-  - Schema 17 verbatim SQL files remain 100% untouched.
-  - Initial implementation `8739a30` had `CHANGES_REQUESTED` on independent review (missing stop/delete/resume issuance boundaries and cutover test gaps).
-  - Remediation `247af73` resolved all findings. **Exact-SHA APPROVE** at `247af73` (`go test ./...` all 30 packages pass, build/vet/diff/hygiene/identity clean).
-- All commits signed (G). No force-push, rebase or history rewrite.
-- Schema 17 literal SQL unchanged; migration 17 registered as part of T5 cutover.
-- **Task T5 is now COMPLETE**.
-- Next: T6 (Login fence write path, instance lock, admission registry shared by Manager, thread service and account service).
+- Remote `main` remains `d6f398b155295661993d97ac8b91d4410213433d`.
+- **Canonical implementation:** `f2d37b9df4aeb4ce70ba3188c2ce829d133511e0`,
+  branch `agent/wp01b-t6-integration-20261007`, standalone main-based
+  [PR #16](https://github.com/WilliamLi0623/codex-homelab/pull/16), draft/unmerged.
+  Later documentation-only rollup commits must retain their own CI identity.
+- **Parallel T5 line:** `247af73` on PR #9 is SUPERSEDED for integration.
+  Its commits/reviews are retained; do not merge both implementations or
+  duplicate T6. Its focused T5 APPROVE does not close the original revocation
+  proof and incomplete-observation blockers, which remain present on that line.
+  Its latest CI failed the Store 25-minute race-test timeout.
+- **T3-T5:** implemented with original review corrections, one-shot mutation
+  transport, exact issuance/receipt lineage and retryable atomic deletion tails.
+  Full-range non-author Standards/Spec APPROVE plus exact correction supplements
+  cover the selected implementation. Historical slice claims below are not new
+  full-WP acceptance or proof that missing original RED logs were recovered.
+- **T6:** lock/admission/login fencing and private fresh-Stop authority
+  implemented/reviewed. R5-A2-f remains PARTIAL: trusted account fingerprint
+  mapping is absent, and production thread identity admission stays closed.
+- **T7:** held-VMID allocation, exact reservation prefilters and inventory
+  implemented/reviewed, with Linux and hosted race evidence.
+- **CI at f2d37b9:** [37715937553](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37715937553)
+  completed SUCCESS, all six jobs, including Store/session-service race
+  partitions and the strict original-name aggregate. Board-only CI is not
+  implementation CI. Schema 17 literal SQL remains unchanged.
+- **T8:** source review and the CI checkpoint recorded; owner acceptance and
+  the real identity matrix remain open. WP-01C is not released by this update.
+- Next: validate the documentation rollup's exact head, then complete trusted
+  identity evidence and owner acceptance. No merge, deployment or destructive
+  action was performed. See the [line reconciliation](migration/wp01b-line-reconciliation-2026-10-08.md).
 
 ### Historical publication/status record (2026-10-05)
 

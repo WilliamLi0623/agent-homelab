@@ -1,6 +1,14 @@
 # WP-01B work order (store transitions), 2026-10-05
 
-Owner: orchestrator. Writer: one worker per task, one task at a time, branch `agent/wp01b-store-20261005`
+Current reconciliation (2026-10-08): the owner instructed codex-b to resolve
+the parallel lines. Canonical implementation is `f2d37b9` on
+`agent/wp01b-t6-integration-20261007`, standalone main-based PR #16. The older
+`8739a30`/`247af73` T5 line is SUPERSEDED for integration and retained unchanged.
+The board carrier remains `claude/repo-status-audit-da0af8`. See
+[line reconciliation and exact evidence](wp01b-line-reconciliation-2026-10-08.md).
+Historical narrative below is preserved; the current task states take precedence.
+
+Historical owner: orchestrator. Writer: one worker per task, one task at a time, branch `agent/wp01b-store-20261005`
 (worktree `.claude/worktrees/wp01b-store-20261005`). Current continuation: codex-b orchestrates and independently runs
 build, vet, gofmt and tests, commits and feeds failures back. Gemini's writer stalled without edits;
 a single native fallback completed the bounded round-5 fix. Gemini reviewed the exact SHA;
@@ -14,14 +22,14 @@ meets the real schema.
 | --- | --- | --- | --- | --- |
 | T1 | Schema 17 migration from the verbatim SQL, hash pinned, applied explicitly in tests; real-schema tests of the A2 hold, login fence, legacy backfill and preflight rollback | `internal/store/schema17/*.sql` (orchestrator-extracted), `migration17*.go` | `go test ./...` green with 17 not registered; Antigravity APPROVE | DONE `7fc7f21`, `4e61378` |
 | T2 | (original) revision bumps plus registration in one step | - | - | DISCARDED, re-scoped (see finding below); patch kept in `_inputs/wp01b-t2/discarded-t2.patch` |
-| T3a | Binding issuance API, additive and schema-17 only: tuple read, open issuance with CAS, record UPID, settle S0 or S1 in one transaction, atomic handoff, settled-tail marker | `internal/store/session_issuance*.go` | the ten `TestIssuance_*` cases plus independent regression probes; whole repo stays green | REVIEW: round-5 fix `e7acbcd` and test-only `bcb7538` APPROVE; current CI race pending; final T8 acceptance remains |
+| T3a | Binding issuance API, additive and schema-17 only: tuple read, open issuance with CAS, record UPID, settle S0 or S1 in one transaction, atomic handoff, settled-tail marker | `internal/store/session_issuance*.go` | the ten `TestIssuance_*` cases plus independent regression probes; whole repo stays green | REVIEW: round-5 fixes retained in f2d37b9, full-range/supplement review and six-job CI recorded; final T8 owner acceptance remains |
 | T3b | The same for replacement rows (phase issuances, keyed by binding and target generation) | replacement issuance files | cases R5-3 item 7 and A1-C1 on the store API | IMPLEMENTED through final-settlement advance `b8b0b41`; prior review findings fixed, final T8 acceptance pending |
 | T4a | Decision tuple, pure Session projection and deterministic event IDs (additive, schema-17 only) | `internal/store/session_lifecycle_{tuple,projection,events}*.go` | applicable L1/L2-c/L6 cases; no epoch/binding/replacement writes | REVIEW: `e7acbcd` fixes event recurrence, quarantine projection and binding ownership; matrix expansions verified and exact-SHA APPROVE; final T8 acceptance remains |
-| T4b | Epoch transitions E1-E6 and E3s/E5r, revision CAS, projection/events in the same transaction | new `internal/store/session_lifecycle_epochs*.go`, `internal/sessionadmission`, necessary tuple/projection helpers | L1-L6 epoch cases; second pass writes nothing; guards match accepted spec | COMPLETE: slices 1–5 (79d1113, d3edc28, 12f97f8, 9a73fef, e884926) APPROVE; PR #9 CI runs [37608557486](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37608557486) and [37611087226](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37611087226) all green |
-| T5 | CUTOVER in one change: existing store writers bump `revision`, the Manager sends each mutating PVE request once with its issuance written first and settles through S0 or S1, no time-based or status-only recovery, Stop and replacement paths require S; register migration 17; fix fixtures that violate schema-17 invariants | `internal/store`, `internal/sessionruntime` | every package green with 17 registered; negative controls for late delivery; replacement-row and create paths covered | COMPLETE: 8739a30 + remediation 247af73 APPROVE |
-| T6 | Login fence write path, instance lock, admission registry shared by Manager, thread service and account service | `internal/sessionruntime`, `internal/sessionthread`, `internal/sessionaccount` | A2 C8 rows R5-A2-d..f; WP00B fixture shows `opens` stays 1 after a failed cleanup | after T5 |
-| T7 | Allocator skips held VMIDs; WP-01E inventory query of held VMIDs; Linux run on hosted CI | `internal/store`, `internal/sessionruntime` | A2 C6 list | after T5 |
-| T8 | Non-author review of the exact SHA of T3-T7 and owner acceptance, then WP-01C | - | verdict recorded | after T7 |
+| T4b | Epoch transitions E1-E6 and E3s/E5r, revision CAS, projection/events in the same transaction | new `internal/store/session_lifecycle_epochs*.go`, `internal/sessionadmission`, necessary tuple/projection helpers | L1-L6 epoch cases; second pass writes nothing; guards match accepted spec | REVIEW: slices 1-5 plus original review corrections and genuine Stop authority at f2d37b9; full-range and exact supplements APPROVE; CI 37715937553 all six jobs green; final owner acceptance remains |
+| T5 | CUTOVER in one change: existing store writers bump `revision`, the Manager sends each mutating PVE request once with its issuance written first and settles through S0 or S1, no time-based or status-only recovery, Stop and replacement paths require S; register migration 17; fix fixtures that violate schema-17 invariants | `internal/store`, `internal/sessionruntime` | every package green with 17 registered; negative controls for late delivery; replacement-row and create paths covered | REVIEW: selected 919052c cutover included in f2d37b9, review/CI recorded; 8739a30 + 247af73 parallel implementation SUPERSEDED for integration, not merged |
+| T6 | Login fence write path, instance lock, admission registry shared by Manager, thread service and account service | `internal/sessionruntime`, `internal/sessionthread`, `internal/sessionaccount` | A2 C8 rows R5-A2-d..f; WP00B fixture shows `opens` stays 1 after a failed cleanup | PARTIAL: lock/admission/login-fence and private Stop authority at f2d37b9 reviewed, Linux/race green; R5-A2-f real trusted identity matrix remains open, production identity gate closed |
+| T7 | Allocator skips held VMIDs; WP-01E inventory query of held VMIDs; Linux run on hosted CI | `internal/store`, `internal/sessionruntime` | A2 C6 list | REVIEW: implemented with exact held-VMID prefilters at 813d108, included in f2d37b9; negative controls, Linux tests and hosted race passed |
+| T8 | Non-author review of the exact SHA of T3-T7 and owner acceptance, then WP-01C | - | verdict recorded | PARTIAL: full-range Standards/Spec and exact supplements APPROVE through f2d37b9, six-job CI green; documentation rollup exact-head CI, real identity matrix and owner acceptance remain; WP-01C gated |
 
 Finding that re-scoped T2 (2026-10-05, T2 attempt): registering migration 17 makes the existing store unusable in three ways that
 cannot be separated. (1) The `revision` column exists only after the migration, so bumping it and registering are one step.
@@ -85,6 +93,7 @@ PR #9 [CI run 37611087226](https://github.com/WilliamLi0623/codex-homelab/action
 passed all 4 jobs (Go build/vet/test 1m48s, UI 17s, hygiene 1m1s, race detector 17m39s).
 All T4b slices are complete.
 
+Historical parallel T5 checkpoint (superseded by the 2026-10-08 reconciliation):
 Task T5 (Coherent Cutover) implemented at `8739a30` and remediated at `247af73`.
 Registers migration 17, enforces revision discipline CAS across store writers,
 wires mutation issuance boundaries for all Manager mutating calls (create, stop, resume,
@@ -94,5 +103,7 @@ eliminates status-only reconcile fallthrough, rejects HTTP redirects on mutation
 and keeps schema 17 verbatim SQL 100% untouched. Initial review on `8739a30` requested
 changes (P1 stop/resume/delete issuance, P2 stuck-start evidence S, P2 test gaps);
 remediation `247af73` resolved all findings with full test suite (30 packages) passing.
-Exact-SHA APPROVE at `247af73`. Next: T6 admission registry & instance locks.
+Exact-SHA focused T5 APPROVE at `247af73`. Its later CI 37716166010 failed the
+Store 25-minute race-test timeout. This is not whole-WP acceptance. The current
+selected line already includes T6/T7 implementation; do not restart T6 here.
 
