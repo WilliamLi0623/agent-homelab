@@ -15,6 +15,53 @@ type holdConflictError struct {
 	message string
 }
 
+func TestExactReservationsSkipHistoricalHoldBeforeWrite(t *testing.T) {
+	for _, replacement := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replacement=%t", replacement), func(t *testing.T) {
+			ctx := context.Background()
+			s := newStoppedReplacementStore(t, filepath.Join(t.TempDir(), "preflight.sqlite"))
+			t.Cleanup(func() { _ = s.Close() })
+			now := time.Now().UTC()
+			if _, err := s.db.Exec(`INSERT INTO session_runtime_binding_history(runtime_binding_id,session_id,epoch_id,vmid,generation,final_state,created_at,deleted_at) VALUES('binding-1','session-1','epoch-1',4004,'historical-gen','DELETED',?,?)`, formatSessionTime(now), formatSessionTime(now)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.db.Exec(`INSERT INTO session_net_holds(runtime_binding_id,generation,seq,vmid) VALUES('binding-1','historical-gen',1,4004)`); err != nil {
+				t.Fatal(err)
+			}
+			// A held candidate must be excluded before any reservation write,
+			// rather than depending on the literal hold trigger's error text.
+			if replacement {
+				if err := s.BeginSessionRuntimeReplacement(ctx, replacementIntent("gen-1", "gen-2")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.db.Exec(`CREATE TRIGGER test_reservation_write BEFORE UPDATE OF target_vmid ON session_runtime_replacements WHEN NEW.target_vmid=4004 BEGIN SELECT RAISE(ABORT,'held candidate reached reservation write'); END`); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.ReserveSessionRuntimeReplacementTarget(ctx, "binding-1", "gen-2", 4004, now); !errors.Is(err, ErrSessionRuntimeVMIDReserved) {
+					t.Fatalf("held replacement candidate reached write: %v", err)
+				}
+				pending, err := s.GetPendingSessionRuntimeReplacement(ctx, "binding-1")
+				if err != nil || pending.TargetVMID != 0 || pending.Phase != ReplacementReserved {
+					t.Fatalf("reservation changed on refusal: %+v %v", pending, err)
+				}
+			} else {
+				if err := s.CreateSession(ctx, Session{ID: "session-2", Title: "reservation", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.CreateSessionEpoch(ctx, SessionEpoch{ID: "epoch-2", SessionID: "session-2", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "STARTING", StartedAt: now}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.db.Exec(`CREATE TRIGGER test_reservation_write BEFORE INSERT ON session_runtime_bindings WHEN NEW.id='binding-2' BEGIN SELECT RAISE(ABORT,'held candidate reached reservation write'); END`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.ReserveSessionRuntimeBinding(ctx, SessionRuntimeBinding{ID: "binding-2", SessionID: "session-2", EpochID: "epoch-2", VMID: 4004, Generation: "gen-new", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now}); !errors.Is(err, ErrSessionRuntimeVMIDReserved) {
+					t.Fatalf("held binding candidate reached write: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestLegacyAllocatorSkipsHistoricalNetworkHold(t *testing.T) {
 	ctx := context.Background()
 	s := newNetHoldTestStore(t, filepath.Join(t.TempDir(), "allocator.sqlite"), "historical-gen", SessionVMIDMin)

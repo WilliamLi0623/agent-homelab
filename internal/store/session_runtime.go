@@ -71,7 +71,8 @@ func (s *Store) CreateSessionRuntimeBinding(ctx context.Context, binding Session
 
 // ReserveSessionRuntimeBinding reserves one exact, preflighted VMID atomically.
 // ErrSessionRuntimeVMIDReserved is returned only when another non-deleted
-// binding already owns that VMID; callers may then probe the next candidate.
+// binding, replacement target or network hold owns that VMID; callers may
+// then probe the next candidate.
 func (s *Store) ReserveSessionRuntimeBinding(ctx context.Context, binding SessionRuntimeBinding) (SessionRuntimeBinding, error) {
 	if strings.TrimSpace(binding.ID) != binding.ID || binding.ID == "" || strings.TrimSpace(binding.SessionID) != binding.SessionID || binding.SessionID == "" || strings.TrimSpace(binding.EpochID) != binding.EpochID || binding.EpochID == "" || binding.VMID < SessionVMIDMin || binding.VMID > SessionVMIDMax || strings.TrimSpace(binding.Generation) != binding.Generation || binding.Generation == "" || binding.State != "ALLOCATING" || binding.CreatedAt.IsZero() || binding.UpdatedAt.IsZero() {
 		return SessionRuntimeBinding{}, fmt.Errorf("%w: id, session, epoch, in-range vmid, generation, ALLOCATING state, and timestamps are required", ErrSessionRuntimeBindingInvalid)
@@ -86,7 +87,8 @@ func (s *Store) ReserveSessionRuntimeBinding(ctx context.Context, binding Sessio
 	result, err := tx.ExecContext(ctx, `INSERT INTO session_runtime_bindings (id, session_id, epoch_id, runtime_id, vmid, generation, state, created_at, updated_at, pending_operation, revision, foreign_write)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'allocate', 1, 0
 		WHERE NOT EXISTS (SELECT 1 FROM session_runtime_replacements WHERE state = 'INTENT' AND target_vmid = ?)
-		ON CONFLICT(vmid) WHERE vmid IS NOT NULL AND state != 'DELETED' DO NOTHING`, binding.ID, binding.SessionID, binding.EpochID, nullableString(binding.RuntimeID), binding.VMID, binding.Generation, binding.State, formatSessionTime(binding.CreatedAt), formatSessionTime(binding.UpdatedAt), binding.VMID)
+		AND NOT EXISTS (SELECT 1 FROM session_vmid_net_holds WHERE vmid = ?)
+		ON CONFLICT(vmid) WHERE vmid IS NOT NULL AND state != 'DELETED' DO NOTHING`, binding.ID, binding.SessionID, binding.EpochID, nullableString(binding.RuntimeID), binding.VMID, binding.Generation, binding.State, formatSessionTime(binding.CreatedAt), formatSessionTime(binding.UpdatedAt), binding.VMID, binding.VMID)
 	if err != nil {
 		if isHeldSessionVMIDConflict(err) {
 			return SessionRuntimeBinding{}, fmt.Errorf("VMID %d: %w", binding.VMID, ErrSessionRuntimeVMIDReserved)
@@ -483,7 +485,7 @@ func (s *Store) getSessionRuntimeReplacement(ctx context.Context, query string, 
 
 // ReserveSessionRuntimeReplacementTarget atomically records the exact,
 // preflighted Session VMID the replacement generation will be cloned to. The
-// VMID must be free of every live binding and every other pending target.
+// VMID must be free of every live binding, pending target and network hold.
 func (s *Store) ReserveSessionRuntimeReplacementTarget(ctx context.Context, bindingID, targetGeneration string, vmid int, at time.Time) error {
 	if bindingID == "" || targetGeneration == "" || vmid < SessionVMIDMin || vmid > SessionVMIDMax || at.IsZero() {
 		return fmt.Errorf("%w: binding, target generation, in-range VMID, and time are required", ErrSessionRuntimeBindingInvalid)
@@ -504,7 +506,8 @@ func (s *Store) ReserveSessionRuntimeReplacementTarget(ctx context.Context, bind
 	}
 	var taken int
 	err = tx.QueryRowContext(ctx, `SELECT 1 FROM session_runtime_bindings WHERE vmid = ? AND state != 'DELETED'
-		UNION ALL SELECT 1 FROM session_runtime_replacements WHERE state = 'INTENT' AND target_vmid = ? LIMIT 1`, vmid, vmid).Scan(&taken)
+		UNION ALL SELECT 1 FROM session_runtime_replacements WHERE state = 'INTENT' AND target_vmid = ?
+		UNION ALL SELECT 1 FROM session_vmid_net_holds WHERE vmid = ? LIMIT 1`, vmid, vmid, vmid).Scan(&taken)
 	if err == nil {
 		return fmt.Errorf("VMID %d: %w", vmid, ErrSessionRuntimeVMIDReserved)
 	}
