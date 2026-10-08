@@ -83,6 +83,13 @@ func (m *Manager) continueReplacementPhase(ctx context.Context, binding store.Se
 					return binding, ErrReconciliationNeeded
 				}
 			} else {
+				// The definite attach receipt persists before any readback: a later
+				// failure leaves destroy provably unsent for explicit continuation.
+				// Verification below still precedes destroy.
+				opened, err = m.settleReplacement(ctx, opened, evidence, store.ReplacementDestroyRequested, volume, false)
+				if err != nil {
+					return binding, err
+				}
 				mounted, err := m.runtime.WorkspaceVolume(ctx, target.VMID)
 				if err != nil || mounted != volume {
 					return binding, ErrReconciliationNeeded
@@ -93,8 +100,10 @@ func (m *Manager) continueReplacementPhase(ctx context.Context, binding store.Se
 				}
 				next, nextVolume = store.ReplacementDestroyRequested, volume
 			}
-			if _, err := m.settleReplacement(ctx, opened, evidence, next, nextVolume, false); err != nil {
-				return binding, err
+			if kind == "move" {
+				if _, err := m.settleReplacement(ctx, opened, evidence, next, nextVolume, false); err != nil {
+					return binding, err
+				}
 			}
 			intent.Phase, intent.TargetWorkspaceVolumeID = next, nextVolume
 			continue
