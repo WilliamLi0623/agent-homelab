@@ -164,9 +164,14 @@ func (s *Store) ReconcileSessionEpochThreadObservation(ctx context.Context, in S
 	// Count every returned thread; do not filter beforehand.
 	switch len(in.Threads) {
 	case 0:
-		// If a valid revocation proof is provided, attempt E5 fenced clearance.
-		if in.SenderRevocation.Valid() {
-			if !canReconcileFencedZeroThread(current, in.SenderRevocation) {
+		ownedStop, err := s.ownedStopForE5(ctx, conn, current)
+		if err != nil {
+			return result, err
+		}
+		// Only genuine process-local Stop provenance can enable E5. Public
+		// tuple-only proof construction remains invalid.
+		if ownedStop != nil || in.SenderRevocation.Valid() {
+			if ownedStop == nil && !canReconcileFencedZeroThread(current, in.SenderRevocation) {
 				return result, ErrLifecycleConflict
 			}
 			res, err := conn.ExecContext(ctx, `UPDATE session_epochs SET
@@ -206,6 +211,7 @@ func (s *Store) ReconcileSessionEpochThreadObservation(ctx context.Context, in S
 			if err := finish(true); err != nil {
 				return result, fmt.Errorf("commit epoch thread-start fenced clearance: %w", err)
 			}
+			s.forgetOwnedStop(ownedStop)
 			return SessionEpochThreadObservationResult{
 				Tuple:      projectedTuple,
 				Changed:    true,
@@ -576,6 +582,11 @@ func canActivateThread(tuple LifecycleTuple) bool {
 }
 
 func canReconcileFencedZeroThread(tuple LifecycleTuple, proof sessionadmission.SenderRevocationProof) bool {
+	return canReconcileFencedZeroThreadTuple(tuple) &&
+		proof.Matches(tuple.Session.ID, tuple.Epoch.ID, tuple.Binding.ID, tuple.Binding.StoppedRevision)
+}
+
+func canReconcileFencedZeroThreadTuple(tuple LifecycleTuple) bool {
 	return tuple.Epoch.State == "UNKNOWN" &&
 		!tuple.Epoch.HigherSequenceExists &&
 		!tuple.Epoch.ThreadStartIntentAtNull && tuple.Epoch.ThreadStartIntentAt != "" &&
@@ -593,8 +604,7 @@ func canReconcileFencedZeroThread(tuple LifecycleTuple, proof sessionadmission.S
 		!tuple.Epoch.ThreadStartGenerationNull && tuple.Epoch.ThreadStartGeneration != "" &&
 		!tuple.Binding.StoppedRevisionNull &&
 		!tuple.Epoch.ThreadStartBindingRevNull &&
-		tuple.Binding.StoppedRevision > tuple.Epoch.ThreadStartBindingRevision &&
-		proof.Matches(tuple.Session.ID, tuple.Epoch.ID, tuple.Binding.ID, tuple.Binding.StoppedRevision)
+		tuple.Binding.StoppedRevision > tuple.Epoch.ThreadStartBindingRevision
 }
 
 func tupleQuarantined(tuple LifecycleTuple) bool {

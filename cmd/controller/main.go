@@ -128,6 +128,7 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		}
 		sessionConfig := *config.SessionRuntime
 		sessionConfig.Admission = admission
+		sessionConfig.InstanceLock = instanceLock
 		if config.SessionBootstrap != nil {
 			bootstrapDriver, driverErr := sessionruntime.NewBootstrapDriver(sessionProxmoxRuntime, *config.SessionBootstrap)
 			if driverErr != nil {

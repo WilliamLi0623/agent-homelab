@@ -89,6 +89,7 @@ type Runtime interface {
 
 type Config struct {
 	Admission        *sessionadmission.Registry
+	InstanceLock     *sessionadmission.InstanceLock
 	TemplateVMID     int
 	SystemStorage    string
 	WorkspaceStorage string
@@ -117,6 +118,14 @@ type Manager struct {
 // It never waits: operations can run for many minutes, so an overlapping
 // request is refused with ErrOperationInProgress and may be retried.
 func (m *Manager) beginOperation(sessionID, epochID string) (func(), error) {
+	lease, err := m.beginOperationLease(sessionID, epochID)
+	if err != nil {
+		return nil, err
+	}
+	return lease.Release, nil
+}
+
+func (m *Manager) beginOperationLease(sessionID, epochID string) (*sessionadmission.Lease, error) {
 	lease, err := m.admission.TryAcquire(sessionID, epochID)
 	if errors.Is(err, sessionadmission.ErrBusy) {
 		return nil, errors.Join(ErrOperationInProgress, err)
@@ -124,7 +133,7 @@ func (m *Manager) beginOperation(sessionID, epochID string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	return lease.Release, nil
+	return lease, nil
 }
 
 func NewManager(db *store.Store, runtime Runtime, config Config) (*Manager, error) {
@@ -138,6 +147,9 @@ func NewManager(db *store.Store, runtime Runtime, config Config) (*Manager, erro
 	registry := config.Admission
 	if registry == nil {
 		registry = sessionadmission.NewRegistry()
+	}
+	if config.InstanceLock != nil && config.InstanceLock.AdmissionRegistry() != registry {
+		return nil, ErrInvalidConfig
 	}
 	return &Manager{store: db, runtime: runtime, mutations: mutations, config: config, admission: registry, clock: func() time.Time { return time.Now().UTC() }}, nil
 }
@@ -1062,11 +1074,16 @@ func (m *Manager) currentBindingWithError(ctx context.Context, fallback store.Se
 }
 
 func (m *Manager) Stop(ctx context.Context, sessionID, epochID string) error {
-	release, err := m.beginOperation(sessionID, epochID)
+	lease, err := m.beginOperationLease(sessionID, epochID)
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer lease.Release()
+	if m.config.InstanceLock != nil {
+		if err := m.store.PrepareSessionStopRevocation(ctx, m.config.InstanceLock, lease, sessionID, epochID); err != nil {
+			return err
+		}
+	}
 	return m.stop(ctx, sessionID, epochID)
 }
 

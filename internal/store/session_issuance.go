@@ -306,8 +306,13 @@ func (s *Store) OpenBindingIssuance(ctx context.Context, in OpenIssuanceInput) (
 	opID := newOperationID()
 	newRevision := current.Revision + 1
 	var loginOwner *OwnedSessionLogin
+	var stopOwner *ownedStopRevocation
 	if in.Kind == "stop" {
 		loginOwner = s.loginSenderBeforeStop(current)
+		stopOwner, err = s.stopSenderBeforeIssuance(ctx, conn, current)
+		if err != nil {
+			return BindingTuple{}, err
+		}
 	}
 
 	result, err := conn.ExecContext(ctx, `UPDATE session_runtime_bindings SET
@@ -348,6 +353,7 @@ func (s *Store) OpenBindingIssuance(ctx context.Context, in OpenIssuanceInput) (
 	// Publish the exact operation while this transaction still excludes tail
 	// finishers. A rolled-back op can never match a successful tail ledger.
 	s.recordOwnedLoginStop(loginOwner, opID)
+	s.recordOwnedStopIssuance(stopOwner, opID)
 
 	if err := finish(true); err != nil {
 		return BindingTuple{}, fmt.Errorf("commit open binding issuance: %w", err)
