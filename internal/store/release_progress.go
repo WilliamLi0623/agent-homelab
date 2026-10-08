@@ -121,6 +121,61 @@ func (s *Store) UpdateReleaseProgress(ctx context.Context, taskID, attemptID, st
 	return nil
 }
 
+// ReleaseObservation binds an operator's release confirmation to the exact
+// observed step. The proof is an external observation summary; the store
+// does not verify it, but it transactionally compares the whole tuple.
+type ReleaseObservation struct {
+	Proof        string
+	ExpectedStep string
+	Audit        ReconcileAudit
+}
+
+// ReconcileReleaseObservation records an operator's observation of one exact
+// UNKNOWN release step and reopens that step for retry. Step, identity and
+// audit settle atomically in one transaction: a stale step, changed
+// identity, or audit failure leaves UNKNOWN intact. It never advances,
+// completes, or deletes the release sequence.
+func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attemptID string, vmid int, generation, kubeNode, expectedStep string, audit ReconcileAudit, proof string) error {
+	if vmid < 3000 || vmid > 3899 || strings.TrimSpace(generation) == "" || strings.TrimSpace(kubeNode) == "" {
+		return ErrReleaseProgressInvalid
+	}
+	if _, ok := releaseStepOrder[expectedStep]; !ok {
+		return ErrReleaseProgressInvalid
+	}
+	if strings.TrimSpace(proof) == "" || len(proof) > 2048 {
+		return ErrReleaseProgressReconcile
+	}
+	summary := "reconciled: " + strings.TrimSpace(proof) + " | operator=" + audit.Operator + " confirmation=" + strings.TrimSpace(audit.Confirmation) + " evidence_ref=" + strings.TrimSpace(audit.EvidenceRef)
+	if len(summary) > 2048 {
+		return ErrReleaseProgressReconcile
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin release observation: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var step, state string
+	var rowVMID int
+	var rowGeneration, rowKubeNode string
+	err = tx.QueryRowContext(ctx, `SELECT step, state, vmid, generation, kube_node FROM release_progress WHERE task_id = ? AND attempt_id = ?`, taskID, attemptID).Scan(&step, &state, &rowVMID, &rowGeneration, &rowKubeNode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrReleaseProgressNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("read release progress: %w", err)
+	}
+	if state != ReleaseStateUnknown || step != expectedStep || rowVMID != vmid || rowGeneration != generation || rowKubeNode != kubeNode {
+		return ErrReleaseProgressReconcile
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE release_progress SET state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ?`, ReleaseStatePending, summary, time.Now().UTC().Format(time.RFC3339Nano), taskID, attemptID); err != nil {
+		return fmt.Errorf("reconcile release observation: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit release observation: %w", err)
+	}
+	return nil
+}
+
 // ReconcileReleaseProgress is the only way to reopen an UNKNOWN step. The
 // proof is an external observation summary; this method does not verify it.
 func (s *Store) ReconcileReleaseProgress(ctx context.Context, request ReleaseProgressRequest, proof string) error {
@@ -149,6 +204,12 @@ func validateReleaseProgressRequest(request ReleaseProgressRequest) error {
 }
 func validReleaseState(state string) bool {
 	return state == ReleaseStatePending || state == ReleaseStateRunning || state == ReleaseStateUnknown || state == ReleaseStateCompleted
+}
+
+// ValidReleaseStep reports whether step names a known release-sequence step.
+func ValidReleaseStep(step string) bool {
+	_, ok := releaseStepOrder[step]
+	return ok
 }
 func validateStoredReleaseProgress(progress ReleaseProgress) error {
 	if progress.ID == "" || progress.TaskID == "" || progress.AttemptID == "" || progress.VMID < 3000 || progress.VMID > 3899 || progress.Generation == "" || progress.KubeNode == "" || !validReleaseState(progress.State) {

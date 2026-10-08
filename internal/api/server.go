@@ -32,7 +32,7 @@ type Completer interface {
 }
 
 type ReleaseReconciler interface {
-	ReconcileRelease(context.Context, orchestrator.Claim, string) error
+	ReconcileRelease(context.Context, orchestrator.Claim, store.ReleaseObservation) error
 }
 
 type AttemptMessageSender interface {
@@ -179,6 +179,7 @@ type reconcileReleaseRequest struct {
 	Generation   string `json:"generation"`
 	KubeNode     string `json:"kube_node"`
 	Proof        string `json:"proof"`
+	ExpectedStep string `json:"expected_step"`
 	Confirmation string `json:"confirmation"`
 	EvidenceRef  string `json:"evidence_ref"`
 }
@@ -497,8 +498,12 @@ func (s *Server) reconcileRelease(writer http.ResponseWriter, request *http.Requ
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "confirmation and evidence_ref are required"})
 		return
 	}
-	if len(input.Confirmation) > 1024 || len(input.EvidenceRef) > 1024 {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "confirmation and evidence_ref must fit the audit record"})
+	if len(input.Confirmation) > 1024 || len(input.EvidenceRef) > 1024 || strings.TrimSpace(input.ExpectedStep) == "" {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "confirmation and evidence_ref must fit the audit record and expected_step must name the observed release step"})
+		return
+	}
+	if !store.ValidReleaseStep(strings.TrimSpace(input.ExpectedStep)) {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "expected_step must name a known release step"})
 		return
 	}
 	taskID := request.PathValue("id")
@@ -529,18 +534,22 @@ func (s *Server) reconcileRelease(writer http.ResponseWriter, request *http.Requ
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "release identity or state does not match durable release progress"})
 		return
 	}
-	claim := orchestrator.Claim{ID: stored.ID, VMID: stored.VMID, TaskID: stored.TaskID, AttemptID: stored.AttemptID, Generation: stored.Generation, KubeNode: progress.KubeNode}
-	if err := s.releaser.ReconcileRelease(request.Context(), claim, strings.TrimSpace(input.Proof)); err != nil {
-		writeJSON(writer, http.StatusConflict, map[string]string{"error": "release cannot be reconciled"})
+	if progress.Step != strings.TrimSpace(input.ExpectedStep) {
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": "release confirmation is stale for the current release step"})
 		return
 	}
-	summary := "operator=task-recovery-operator confirmation=" + strings.TrimSpace(input.Confirmation) + " evidence_ref=" + strings.TrimSpace(input.EvidenceRef) + " proof=" + strings.TrimSpace(input.Proof)
-	if len(summary) > 2048 {
-		summary = summary[:2048]
+	claim := orchestrator.Claim{ID: stored.ID, VMID: stored.VMID, TaskID: stored.TaskID, AttemptID: stored.AttemptID, Generation: stored.Generation, KubeNode: progress.KubeNode}
+	observation := store.ReleaseObservation{
+		Proof:        strings.TrimSpace(input.Proof),
+		ExpectedStep: strings.TrimSpace(input.ExpectedStep),
+		Audit:        store.ReconcileAudit{Operator: "task-recovery-operator", Confirmation: strings.TrimSpace(input.Confirmation), EvidenceRef: strings.TrimSpace(input.EvidenceRef)},
 	}
-	if err := s.store.UpdateReleaseProgress(request.Context(), taskID, attemptID, store.ReleaseStepDone, store.ReleaseStateCompleted, summary); err != nil {
-		log.Printf("release reconciled but audit failed task=%s attempt=%s: %v", taskID, attemptID, err)
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "release audit failed"})
+	if err := s.releaser.ReconcileRelease(request.Context(), claim, observation); err != nil {
+		if errors.Is(err, store.ErrReleaseProgressInvalid) {
+			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid release observation"})
+			return
+		}
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": "release cannot be reconciled"})
 		return
 	}
 	writeJSON(writer, http.StatusOK, map[string]string{"status": "reconciled"})

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -57,5 +58,88 @@ func TestReleaseProgressRejectsUnsafeInputs(t *testing.T) {
 		if _, _, err := s.EnsureReleaseProgress(context.Background(), request); !errors.Is(err, ErrReleaseProgressInvalid) {
 			t.Fatalf("request %+v error = %v", request, err)
 		}
+	}
+}
+
+func unknownReleaseFixture(t *testing.T, s *Store) {
+	t.Helper()
+	ctx := context.Background()
+	if _, _, err := s.EnsureReleaseProgress(ctx, ReleaseProgressRequest{TaskID: "task", AttemptID: "attempt", VMID: 3010, Generation: "gen", KubeNode: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateReleaseProgress(ctx, "task", "attempt", ReleaseStepCordon, ReleaseStateUnknown, "external outcome unknown"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReconcileReleaseObservationBindsStepAndAudit(t *testing.T) {
+	s := openCapacityTestStore(t)
+	unknownReleaseFixture(t, s)
+	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed cordon fence", EvidenceRef: "evidence-1"}
+	if err := s.ReconcileReleaseObservation(context.Background(), "task", "attempt", 3010, "gen", "node", ReleaseStepCordon, audit, "cordon fence holds"); err != nil {
+		t.Fatalf("reconcile observation: %v", err)
+	}
+	got, err := s.GetReleaseProgress(context.Background(), "task", "attempt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != ReleaseStatePending || got.Step != ReleaseStepCordon {
+		t.Fatalf("progress = %+v; want PENDING at CORDON, sequence preserved", got)
+	}
+	for _, want := range []string{"cordon fence holds", "task-recovery-operator", "observed cordon fence", "evidence-1"} {
+		if !strings.Contains(got.ErrorSummary, want) {
+			t.Fatalf("audit summary %q misses %q", got.ErrorSummary, want)
+		}
+	}
+}
+
+func TestReconcileReleaseObservationRejectsStaleStep(t *testing.T) {
+	s := openCapacityTestStore(t)
+	unknownReleaseFixture(t, s)
+	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed", EvidenceRef: "evidence-1"}
+	for name, step := range map[string]string{
+		"wrong_step":   ReleaseStepStop,
+		"unknown_step": "NOPE",
+		"blank_step":   "",
+	} {
+		err := s.ReconcileReleaseObservation(context.Background(), "task", "attempt", 3010, "gen", "node", step, audit, "proof")
+		if name == "wrong_step" && !errors.Is(err, ErrReleaseProgressReconcile) {
+			t.Fatalf("%s error = %v; want reconcile refusal", name, err)
+		}
+		if name != "wrong_step" && !errors.Is(err, ErrReleaseProgressInvalid) {
+			t.Fatalf("%s error = %v; want invalid input", name, err)
+		}
+	}
+	got, err := s.GetReleaseProgress(context.Background(), "task", "attempt")
+	if err != nil || got.State != ReleaseStateUnknown || got.Step != ReleaseStepCordon {
+		t.Fatalf("refused observation changed progress = %+v, %v", got, err)
+	}
+}
+
+func TestReconcileReleaseObservationRejectsIdentityMismatch(t *testing.T) {
+	s := openCapacityTestStore(t)
+	unknownReleaseFixture(t, s)
+	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed", EvidenceRef: "evidence-1"}
+	if err := s.ReconcileReleaseObservation(context.Background(), "task", "attempt", 3011, "gen", "node", ReleaseStepCordon, audit, "proof"); !errors.Is(err, ErrReleaseProgressReconcile) {
+		t.Fatalf("wrong VMID error = %v; want reconcile refusal", err)
+	}
+	if err := s.ReconcileReleaseObservation(context.Background(), "task", "attempt", 3010, "gen", "node", ReleaseStepCordon, audit, "   "); !errors.Is(err, ErrReleaseProgressReconcile) {
+		t.Fatalf("blank proof error = %v; want reconcile refusal", err)
+	}
+}
+
+func TestReconcileReleaseObservationAtomicOnAuditFailure(t *testing.T) {
+	s := openCapacityTestStore(t)
+	unknownReleaseFixture(t, s)
+	if _, err := s.db.Exec(`CREATE TRIGGER test_block_release_audit BEFORE UPDATE OF state ON release_progress WHEN NEW.error_summary LIKE '%boom%' BEGIN SELECT RAISE(ABORT,'fixture audit failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "boom confirmation", EvidenceRef: "evidence-1"}
+	if err := s.ReconcileReleaseObservation(context.Background(), "task", "attempt", 3010, "gen", "node", ReleaseStepCordon, audit, "proof"); err == nil {
+		t.Fatal("audit failure accepted")
+	}
+	got, err := s.GetReleaseProgress(context.Background(), "task", "attempt")
+	if err != nil || got.State != ReleaseStateUnknown || got.Step != ReleaseStepCordon {
+		t.Fatalf("failed audit changed progress = %+v, %v; UNKNOWN fence must survive", got, err)
 	}
 }

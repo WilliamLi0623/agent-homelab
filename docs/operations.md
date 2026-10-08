@@ -1,7 +1,10 @@
 # V3 operations
 
-The controller is the authoritative task interface. Operators use `codexctl`,
-the REST API, MCP, or the task console; they do not SSH into normal workers.
+The controller is the authoritative task interface. Operators use the REST API,
+MCP, or the task console; they do not SSH into normal workers. The dedicated
+`codexctl` client is pending gated retirement: do not add new CLI callers, and
+prefer the REST/MCP paths below (equivalently available through MCP tools and
+the task console).
 
 `doctor` checks controller dependencies, provider profile health, and capacity
 permissions. `status` reports persistent guests and dynamic capacity. `reconcile`
@@ -55,27 +58,29 @@ http://192.0.2.146:18080
 For a health check from Windows:
 
 ```powershell
-go run ./cmd/codexctl doctor --endpoint http://192.0.2.146:18080
-go run ./cmd/codexctl status --endpoint http://192.0.2.146:18080
+curl.exe -s http://192.0.2.146:18080/v1/health
+curl.exe -s http://192.0.2.146:18080/v1/status
 ```
 
-`codexctl run` is a convenient way to create an idempotent Task record:
+A convenient way to create an idempotent Task record over plain REST
+(equivalent: MCP `submit_task`):
 
 ```powershell
-go run ./cmd/codexctl run `
-  --endpoint http://192.0.2.146:18080 `
-  --repository owner/repo `
-  --base-ref main `
-  --objective "Inspect the repository and fix the failing test" `
-  --profile openai-primary `
-  --idempotency-key task-20260922-001
+$Controller = "http://192.0.2.146:18080"
+$Task = Invoke-RestMethod -Method Post -Uri "$Controller/v1/tasks" `
+  -ContentType application/json -Body (@{
+    repository = "owner/repo"
+    base_ref = "main"
+    objective = "Inspect the repository and fix the failing test"
+    idempotency_key = "task-20260922-001"
+  } | ConvertTo-Json)
 ```
 
-The current CLI command creates the durable Task, but the authoritative live
+The REST call above creates the durable Task, but the authoritative live
 dispatch sequence is still explicit: create an Attempt with the exact model
-profile, then dispatch that Attempt with a prompt and validation command. The
-`--profile` value on this convenience command is not a substitute for the
-explicit Attempt profile selection below.
+profile, then dispatch that Attempt with a prompt and validation command
+(MCP `start_attempt` + `dispatch_task`, or the `/attempts` and `/dispatch`
+REST endpoints below).
 
 The following PowerShell example shows the complete Controller boundary without
 placing a Proxmox token in the request:
@@ -137,12 +142,15 @@ prevents a collision fix from weakening the no-duplicate-side-effect rule.
 Use the task and event APIs, rather than an interactive shell in the worker:
 
 ```powershell
-go run ./cmd/codexctl list --endpoint http://192.0.2.146:18080
-go run ./cmd/codexctl show TASK_ID --endpoint http://192.0.2.146:18080
-go run ./cmd/codexctl logs TASK_ID --endpoint http://192.0.2.146:18080
-go run ./cmd/codexctl send TASK_ID `
-  --endpoint http://192.0.2.146:18080 `
-  --body "Also inspect the failing test output and explain the remaining issue."
+$Controller = "http://192.0.2.146:18080"
+$TaskID = "TASK_ID"
+Invoke-RestMethod -Method Get -Uri "$Controller/v1/tasks"
+Invoke-RestMethod -Method Get -Uri "$Controller/v1/tasks/$TaskID"
+Invoke-RestMethod -Method Get -Uri "$Controller/v1/tasks/$TaskID/events"
+Invoke-RestMethod -Method Post -Uri "$Controller/v1/tasks/$TaskID/messages" `
+  -ContentType application/json -Body (@{
+    body = "Also inspect the failing test output and explain the remaining issue."
+  } | ConvertTo-Json)
 ```
 
 `send` currently appends a durable user follow-up message to the Task. It is
@@ -160,10 +168,84 @@ the Controller or sends credentials to Codex.
 To cancel a task or retry a terminal task:
 
 ```powershell
-go run ./cmd/codexctl cancel TASK_ID --endpoint http://192.0.2.146:18080
-go run ./cmd/codexctl retry TASK_ID --endpoint http://192.0.2.146:18080
+$Controller = "http://192.0.2.146:18080"
+$TaskID = "TASK_ID"
+Invoke-RestMethod -Method Post -Uri "$Controller/v1/tasks/$TaskID/cancel"
+Invoke-RestMethod -Method Post -Uri "$Controller/v1/tasks/$TaskID/retry"
 ```
 
 Do not mark an UNKNOWN attempt as failed or completed from intuition. Use
-`codexctl reconcile` only after checking the Controller, Kubernetes, Proxmox,
-Git, and publication evidence.
+the protected recovery endpoints only after checking the Controller,
+Kubernetes, Proxmox, Git, and publication evidence.
+
+### Protected task recovery (break-glass REST)
+
+Task/attempt and release reconciliation stay behind the dedicated
+task-recovery operator credential (`CODEX_TASK_RECOVERY_OPERATOR_TOKEN`),
+separate from normal service, MCP/BFF, Session-operator, and routing-state
+credentials. The Controller refuses recovery writes when that credential is
+unconfigured, and rejects missing, wrong-scope, or mismatched requests
+without side effects.
+
+Keep the credential in private configuration only. The samples below read
+the header from a private file that is never committed, pasted, or logged;
+replace the placeholders with the real deployment values:
+
+```powershell
+$Controller = "http://192.0.2.146:18080"
+$AuthFile = "$HOME/.config/codex-homelab/task-recovery-auth-header"
+# File content (one line): Authorization: Bearer <task-recovery-operator-token>
+$Auth = Get-Content $AuthFile -Raw
+$TaskID = "TASK_ID"
+$AttemptID = "ATTEMPT_ID"
+```
+
+1. Observe the durable state first and confirm the UNKNOWN outcome:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "$Controller/v1/tasks/$TaskID/attempts"
+Invoke-RestMethod -Method Get -Uri "$Controller/v1/tasks/$TaskID/events"
+```
+
+2. Settle the observed UNKNOWN attempt with an explicit confirmation and an
+evidence reference (both required; arbitrary strings are not authentication
+and not PVE proof):
+
+```powershell
+Invoke-RestMethod -Method Post `
+  -Uri "$Controller/v1/tasks/$TaskID/attempts/$AttemptID/reconcile" `
+  -Headers @{ Authorization = ($Auth -replace '^Authorization:\s*','') } `
+  -ContentType application/json -Body (@{
+    outcome = "EXECUTION_FAILED"
+    confirmation = "observed executor host logs: attempt lost on worker restart"
+    evidence_ref = "evidence fixture pve-task-log-0042"
+  } | ConvertTo-Json)
+```
+
+3. Read the settlement and its audit back: the attempt carries the terminal
+state and the `attempt.reconciled` event records operator, confirmation,
+and evidence reference. A repeated confirmation is rejected without a
+second effect, and ordinary retry stays blocked while anything is UNKNOWN.
+
+Release reconciliation additionally binds the observed release step and the
+durable claim identity; the settlement reopens exactly that step for retry
+and never marks the whole release done:
+
+```powershell
+Invoke-RestMethod -Method Post `
+  -Uri "$Controller/v1/tasks/$TaskID/attempts/$AttemptID/release/reconcile" `
+  -Headers @{ Authorization = ($Auth -replace '^Authorization:\s*','') } `
+  -ContentType application/json -Body (@{
+    vmid = 3010
+    generation = "gen-release"
+    kube_node = "codex-3010"
+    proof = "observed node and guest identity"
+    expected_step = "CORDON"
+    confirmation = "observed cordon fence holds"
+    evidence_ref = "evidence fixture release-0042"
+  } | ConvertTo-Json)
+```
+
+A stale `expected_step`, changed VMID/generation/node, missing proof, or a
+non-UNKNOWN progress row is rejected without state changes. Never replay an
+external mutation or report success for an uncertain outcome.

@@ -101,9 +101,9 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 	}
 
 	config, configErr := loadEnvironmentConfig()
-	if configErr != nil && os.Getenv("CODEX_SESSION_OPERATOR_TOKEN") != "" {
+	if configErr != nil && (os.Getenv("CODEX_SESSION_OPERATOR_TOKEN") != "" || os.Getenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN") != "") {
 		closeStore()
-		return nil, nil, fmt.Errorf("Session runtime operator token is set but the Controller environment is invalid: %w", configErr)
+		return nil, nil, fmt.Errorf("operator tokens are set but the Controller environment is invalid: %w", configErr)
 	}
 	if configErr != nil {
 		return api.NewServerWithRoutingStateAndRoutes(database, nil, nil, nil, nil, routingStateTokenFromEnvironment(), modelrouter.RouteConfig{}, true), closeStore, nil
@@ -189,6 +189,16 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 				closeStore()
 				return nil, nil, fmt.Errorf("configure Session thread operator routes: %w", err)
 			}
+		}
+	}
+	// Task recovery routes are opt-in under a dedicated break-glass token
+	// that must differ from every other operator credential. A configured
+	// token that cannot be honoured is a deployment error, not a silent
+	// downgrade; otherwise recovery stays fail-closed.
+	if recoveryToken := os.Getenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN"); recoveryToken != "" {
+		if err := server.EnableTaskRecoveryOperator(recoveryToken); err != nil {
+			closeStore()
+			return nil, nil, fmt.Errorf("configure task recovery operator routes: %w", err)
 		}
 	}
 	observationDone = startObservationLoop(runtimeContext, orchestrator.NewObservationLoop(database, completer))

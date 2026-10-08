@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
 
@@ -29,7 +31,7 @@ func newTaskRecoveryServer(t *testing.T, token string) (*Server, *store.Store, s
 		t.Fatalf("store.Open() error = %v", err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	server := NewServerWithDispatcherCompletionAndRelease(database, nil, nil, &fakeReleaseReconciler{})
+	server := NewServerWithDispatcherCompletionAndRelease(database, nil, nil, &fakeReleaseReconciler{store: database})
 	if token != "" {
 		if err := server.EnableTaskRecoveryOperator(token); err != nil {
 			t.Fatalf("EnableTaskRecoveryOperator() error = %v", err)
@@ -236,7 +238,7 @@ func createReleaseFixture(t *testing.T, database *store.Store, taskID string) {
 }
 
 func confirmedReleaseBody() map[string]any {
-	return map[string]any{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed node and guest identity", "confirmation": testRecoveryConfirm, "evidence_ref": testRecoveryEvidence}
+	return map[string]any{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed node and guest identity", "expected_step": "CORDON", "confirmation": testRecoveryConfirm, "evidence_ref": testRecoveryEvidence}
 }
 
 func TestTaskReleaseRecoveryFailsClosedUnconfigured(t *testing.T) {
@@ -281,8 +283,9 @@ func TestTaskReleaseRecoveryRejectsMissingConfirmation(t *testing.T) {
 	createReleaseFixture(t, database, taskID)
 	url := "/v1/tasks/" + taskID + "/attempts/attempt-release/release/reconcile"
 	bodies := []map[string]any{
-		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "evidence_ref": testRecoveryEvidence},
-		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "confirmation": " "},
+		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "expected_step": "CORDON", "evidence_ref": testRecoveryEvidence},
+		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "expected_step": "CORDON", "confirmation": " "},
+		{"vmid": 3010, "generation": "gen-release", "kube_node": "codex-3010", "proof": "observed", "expected_step": "NOPE", "confirmation": "c", "evidence_ref": "e"},
 	}
 	for index, body := range bodies {
 		recorder := httptest.NewRecorder()
@@ -304,8 +307,13 @@ func TestTaskReleaseRecoverySettlesWithAudit(t *testing.T) {
 		t.Fatalf("authorized release settlement status = %d, body = %s; want 200", recorder.Code, recorder.Body.String())
 	}
 	progress, err := database.GetReleaseProgress(context.Background(), taskID, "attempt-release")
-	if err != nil || progress.State != store.ReleaseStateCompleted {
-		t.Fatalf("release progress = %+v, %v; want COMPLETED", progress, err)
+	if err != nil || progress.State != store.ReleaseStatePending || progress.Step != store.ReleaseStepCordon {
+		t.Fatalf("release progress = %+v, %v; want PENDING at CORDON, sequence preserved", progress, err)
+	}
+	for _, want := range []string{"observed node and guest identity", "task-recovery-operator", testRecoveryConfirm, testRecoveryEvidence} {
+		if !strings.Contains(progress.ErrorSummary, want) {
+			t.Fatalf("release audit %q misses %q", progress.ErrorSummary, want)
+		}
 	}
 	// A duplicate confirmed settlement has no second effect.
 	again := httptest.NewRecorder()
@@ -314,8 +322,26 @@ func TestTaskReleaseRecoverySettlesWithAudit(t *testing.T) {
 		t.Fatalf("duplicate release settlement status = %d, body = %s; want 409", again.Code, again.Body.String())
 	}
 	progress, err = database.GetReleaseProgress(context.Background(), taskID, "attempt-release")
-	if err != nil || progress.State != store.ReleaseStateCompleted {
+	if err != nil || progress.State != store.ReleaseStatePending || progress.Step != store.ReleaseStepCordon {
 		t.Fatalf("duplicate changed progress = %+v, %v", progress, err)
+	}
+}
+
+func TestTaskReleaseRecoveryRejectsStaleStep(t *testing.T) {
+	server, database, _ := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	taskID := createTestTask(t, server)
+	createReleaseFixture(t, database, taskID)
+	url := "/v1/tasks/" + taskID + "/attempts/attempt-release/release/reconcile"
+	stale := confirmedReleaseBody()
+	stale["expected_step"] = "STOP"
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, stale))
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("stale step status = %d, body = %s; want 409", recorder.Code, recorder.Body.String())
+	}
+	progress, err := database.GetReleaseProgress(context.Background(), taskID, "attempt-release")
+	if err != nil || progress.State != store.ReleaseStateUnknown || progress.Step != store.ReleaseStepCordon {
+		t.Fatalf("stale confirmation changed progress = %+v, %v", progress, err)
 	}
 }
 
@@ -332,6 +358,44 @@ func TestTaskRecoveryOperatorEnableValidation(t *testing.T) {
 	}
 	if err := server.EnableTaskRecoveryOperator(testWrongScopeToken); err == nil {
 		t.Fatal("second recovery operator enable accepted")
+	}
+}
+
+func TestOperatorTokenScopesStaySeparatedBothOrders(t *testing.T) {
+	newScopedServer := func(t *testing.T) *Server {
+		t.Helper()
+		database, err := store.Open(filepath.Join(t.TempDir(), "scoped.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = database.Close() })
+		runtime := &operatorFakeRuntime{}
+		manager, err := sessionruntime.NewManager(database, runtime, sessionruntime.Config{TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, nil, nil, nil, nil, testRoutingToken, modelrouter.RouteConfig{}, false, manager)
+	}
+	// Task recovery first, Session operator second with the same value.
+	first := newScopedServer(t)
+	if err := first.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.EnableSessionRuntimeOperator(testTaskRecoveryToken); err == nil {
+		t.Fatal("Session operator accepted the task recovery token")
+	}
+	// Session operator first, task recovery second with the same value.
+	second := newScopedServer(t)
+	if err := second.EnableSessionRuntimeOperator(testSessionOperatorToken); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.EnableTaskRecoveryOperator(testSessionOperatorToken); err == nil {
+		t.Fatal("task recovery accepted the Session operator token")
+	}
+	// Routing-state token is rejected by task recovery enablement.
+	third := newScopedServer(t)
+	if err := third.EnableTaskRecoveryOperator(testRoutingToken); err == nil {
+		t.Fatal("task recovery accepted the routing-state token")
 	}
 }
 
@@ -353,7 +417,7 @@ func TestTaskRecoveryRestartPersistsSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
-	restarted := NewServerWithDispatcherCompletionAndRelease(reopened, nil, nil, &fakeReleaseReconciler{})
+	restarted := NewServerWithDispatcherCompletionAndRelease(reopened, nil, nil, &fakeReleaseReconciler{store: reopened})
 	if err := restarted.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
 		t.Fatal(err)
 	}
@@ -364,5 +428,52 @@ func TestTaskRecoveryRestartPersistsSettlement(t *testing.T) {
 	events, err := reopened.ListTaskEvents(context.Background(), taskID)
 	if err != nil || len(events) == 0 || events[len(events)-1].Type != "attempt.reconciled" {
 		t.Fatalf("restarted audit = %+v, %v", events, err)
+	}
+}
+
+func TestTaskRecoveryCancelledRequestNeverReportsSuccess(t *testing.T) {
+	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+	taskID, attemptID := createTaskAndAttempt(t, server)
+	markAttemptUnknown(t, dbPath, taskID, attemptID)
+	url := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/reconcile"
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	request := recoveryRequest(t, http.MethodPost, url, testTaskRecoveryToken, confirmedReconcileBody("EXECUTION_FAILED")).WithContext(ctx)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	if recorder.Code == http.StatusOK {
+		t.Fatalf("cancelled request reported success: %s", recorder.Body.String())
+	}
+	attempt, err := database.GetAttempt(context.Background(), taskID, attemptID)
+	if err != nil || string(attempt.State) != "UNKNOWN" {
+		t.Fatalf("cancelled request changed attempt = %+v, %v", attempt, err)
+	}
+}
+
+func TestTaskRecoveryRejectsNormalServiceCredentials(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "recovery.sqlite")
+	database, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	server := NewServerWithRoutingStateToken(database, nil, nil, nil, nil, testRoutingToken)
+	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
+		t.Fatal(err)
+	}
+	taskID, attemptID := createTaskAndAttempt(t, server)
+	markAttemptUnknown(t, path, taskID, attemptID)
+	url := "/v1/tasks/" + taskID + "/attempts/" + attemptID + "/reconcile"
+	// The routing-state service credential authorizes quota state, never recovery.
+	other := recoveryRequest(t, http.MethodPost, url, "", confirmedReconcileBody("EXECUTION_FAILED"))
+	other.Header.Set("Authorization", "Bearer "+testRoutingToken)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, other)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("service credential status = %d, body = %s; want 401", recorder.Code, recorder.Body.String())
+	}
+	attempt, err := database.GetAttempt(context.Background(), taskID, attemptID)
+	if err != nil || string(attempt.State) != "UNKNOWN" {
+		t.Fatalf("service credential changed attempt = %+v, %v", attempt, err)
 	}
 }

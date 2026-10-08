@@ -82,6 +82,9 @@ func (s *Server) EnableSessionRuntimeOperator(token string) error {
 	if s.routingStateToken != "" && token == s.routingStateToken {
 		return errors.New("Session operator token must differ from the routing-state token")
 	}
+	if s.taskOperatorToken != "" && token == s.taskOperatorToken {
+		return errors.New("Session operator token must differ from the task recovery operator token")
+	}
 	s.sessionOperatorToken = token
 	s.mux.HandleFunc("POST /internal/v1/session-runtimes", s.operatorOnly(s.createSessionRuntime))
 	s.mux.HandleFunc("GET /internal/v1/session-runtimes/{session}/{epoch}", s.operatorOnly(s.readSessionRuntime))

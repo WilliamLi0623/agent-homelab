@@ -275,8 +275,9 @@ func (a *CapacityAdapter) deleteReleasedClaim(ctx context.Context, claim Claim) 
 }
 
 // ReconcileRelease records an explicit external observation before a later
-// Release call may retry an UNKNOWN step.
-func (a *CapacityAdapter) ReconcileRelease(ctx context.Context, claim Claim, proof string) error {
+// Release call may retry an UNKNOWN step. The observation stays attached to
+// its exact step with attributable audit; it never advances the sequence.
+func (a *CapacityAdapter) ReconcileRelease(ctx context.Context, claim Claim, observation store.ReleaseObservation) error {
 	if a == nil || a.store == nil || claim.ID == "" || claim.TaskID == "" || claim.AttemptID == "" || claim.Generation == "" || claim.KubeNode == "" {
 		return ErrCapacityReleaseUnsafe
 	}
@@ -284,7 +285,7 @@ func (a *CapacityAdapter) ReconcileRelease(ctx context.Context, claim Claim, pro
 	if err != nil || stored.ID != claim.ID || stored.VMID != claim.VMID || stored.Generation != claim.Generation {
 		return ErrCapacityReleaseUnsafe
 	}
-	return a.store.ReconcileReleaseProgress(ctx, store.ReleaseProgressRequest{TaskID: claim.TaskID, AttemptID: claim.AttemptID, VMID: claim.VMID, Generation: claim.Generation, KubeNode: claim.KubeNode}, proof)
+	return a.store.ReconcileReleaseObservation(ctx, claim.TaskID, claim.AttemptID, claim.VMID, claim.Generation, claim.KubeNode, observation.ExpectedStep, observation.Audit, observation.Proof)
 }
 
 func nextReleaseStep(step string) (capacity.ReleaseStep, error) {

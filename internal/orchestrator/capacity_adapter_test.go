@@ -276,7 +276,7 @@ func TestCapacityAdapterRequiresExplicitReconcileAfterUnknown(t *testing.T) {
 	if err := adapter.Release(context.Background(), claim); !errors.Is(err, ErrCapacityReleaseUnsafe) {
 		t.Fatalf("unreconciled release = %v", err)
 	}
-	if err := adapter.ReconcileRelease(context.Background(), claim, "Proxmox and Kubernetes observations agree"); err != nil {
+	if err := adapter.ReconcileRelease(context.Background(), claim, store.ReleaseObservation{Proof: "Proxmox and Kubernetes observations agree", ExpectedStep: store.ReleaseStepStop, Audit: store.ReconcileAudit{Operator: "test", Confirmation: "observed", EvidenceRef: "evidence"}}); err != nil {
 		t.Fatalf("reconcile = %v", err)
 	}
 	operations.fail = ""

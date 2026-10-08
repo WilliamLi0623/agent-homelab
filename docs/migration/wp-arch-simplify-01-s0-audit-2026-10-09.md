@@ -62,7 +62,10 @@ auth headers). No other package imports it.
   `internal/domain/attempt.go:51`, writes `attempt.reconciled` event in-tx);
   `POST .../release/reconcile` → `reconcileRelease` (`server.go:436`,
   releaser-nil → 503, VMID/generation/kube-node/proof validated, durable
-  claim + UNKNOWN progress checked before the releaser call).
+  claim + UNKNOWN progress checked before the reconciler call, which
+  atomically records the step-bound observation with audit and reopens
+  exactly that step for retry — never DONE/COMPLETED, never deleting the
+  claim).
 - Reusable auth primitive: `operatorOnly` + `authorizedRoutingStateRequest`
   bearer check (`session_runtime_operator.go:103`, `server.go:329`), 32-char
   minimum (`session_runtime_operator.go:26`). The Session operator token

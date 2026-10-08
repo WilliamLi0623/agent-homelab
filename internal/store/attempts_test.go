@@ -77,3 +77,19 @@ func insertAttempt(t *testing.T, database *Store, id, taskID string, number int,
 		t.Fatalf("insert attempt: %v", err)
 	}
 }
+
+func TestReconcileUnknownAttemptAtomicOnAuditFailure(t *testing.T) {
+	database := newTestStore(t)
+	task := failedTask(t, database, "task-1")
+	insertAttempt(t, database, "attempt-1", task.ID, 1, domain.AttemptUnknown)
+	if _, err := database.db.Exec(`CREATE TRIGGER test_block_reconcile_audit BEFORE INSERT ON task_events WHEN NEW.event_type='attempt.reconciled' BEGIN SELECT RAISE(ABORT,'fixture audit failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ReconcileUnknownAttempt(context.Background(), task.ID, "attempt-1", domain.AttemptExecutionFailed, ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "c", EvidenceRef: "e"}); err == nil {
+		t.Fatal("audit failure accepted")
+	}
+	stored, err := getAttempt(context.Background(), database.db, task.ID, "attempt-1")
+	if err != nil || stored.State != domain.AttemptUnknown {
+		t.Fatalf("failed audit changed attempt = %+v, %v; UNKNOWN fence must survive", stored, err)
+	}
+}
