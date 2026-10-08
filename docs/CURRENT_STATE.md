@@ -1,5 +1,22 @@
 # Current state (canonical)
 
+## Current checkpoint: 2026-10-08, owner accepted task identity contract direction
+
+The owner confirmed the contract proposal carried by caaf2da in the current
+codex-b conversation. The additive migration and durable operation-specific task
+expectation direction is approved for implementation, preserving literal
+schema-17. This closes the architecture-approval blocker only; implementation,
+exact-SHA review, CI, installed-version verification and final acceptance remain.
+
+Current source remains f09b6d6 on draft PR #16, with its six-job CI passing.
+No new migration or expectation implementation has been written. WP-01B T5
+is PARTIAL: next implement the approved contract, then close T6's trusted
+identity / R5-A2-f and T8 acceptance. WP-01C/D/R/E/F follow after WP-01B;
+P28 T4 bootstrap and later Session features remain behind G-LIFECYCLE.
+This confirmation does not authorize PR merge, deployment, live PVE mutation,
+product credential use or destruction of historical UNKNOWN operations.
+See the [approved design direction](migration/wp01b-task-identity-contract-proposal-2026-10-08.md).
+
 ## Current checkpoint: 2026-10-08, Muse S1 finding reopened and repaired
 
 Owner-authorized codex-b continuation verified Muse's e7aed48..247af73 review
