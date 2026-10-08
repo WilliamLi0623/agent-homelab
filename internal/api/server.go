@@ -67,6 +67,10 @@ type Server struct {
 	routingStateToken string
 	// sessionOperatorToken gates the operator-only Session runtime routes.
 	sessionOperatorToken string
+	// taskOperatorToken gates the task/attempt/release recovery routes. It is
+	// a dedicated break-glass scope: the Session operator and routing-state
+	// tokens never authorize recovery, and recovery never authorizes them.
+	taskOperatorToken string
 	// sessionOperatorTimeout bounds one operator lifecycle operation.
 	sessionOperatorTimeout time.Duration
 	routeConfig            modelrouter.RouteConfig
@@ -165,14 +169,18 @@ type listAttemptsResponse struct {
 }
 
 type reconcileAttemptRequest struct {
-	Outcome string `json:"outcome"`
+	Outcome      string `json:"outcome"`
+	Confirmation string `json:"confirmation"`
+	EvidenceRef  string `json:"evidence_ref"`
 }
 
 type reconcileReleaseRequest struct {
-	VMID       int    `json:"vmid"`
-	Generation string `json:"generation"`
-	KubeNode   string `json:"kube_node"`
-	Proof      string `json:"proof"`
+	VMID         int    `json:"vmid"`
+	Generation   string `json:"generation"`
+	KubeNode     string `json:"kube_node"`
+	Proof        string `json:"proof"`
+	Confirmation string `json:"confirmation"`
+	EvidenceRef  string `json:"evidence_ref"`
 }
 
 type startAttemptRequest struct {
@@ -240,12 +248,48 @@ func NewServerWithRoutingStateAndRoutesAndSessionRuntime(database *store.Store, 
 	server.mux.HandleFunc("POST /v1/tasks/{id}/dispatch", server.dispatchTask)
 	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attemptID}/complete", server.completeAttempt)
 	server.mux.HandleFunc("POST /v1/tasks/{id}/retry", server.retryTask)
-	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attemptID}/reconcile", server.reconcileAttempt)
-	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attemptID}/release/reconcile", server.reconcileRelease)
+	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attemptID}/reconcile", server.taskRecoveryOnly(server.reconcileAttempt))
+	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attemptID}/release/reconcile", server.taskRecoveryOnly(server.reconcileRelease))
 	if routingStateToken != "" {
 		server.mux.HandleFunc("POST /internal/v1/routing-state", server.setRoutingState)
 	}
 	return server
+}
+
+// EnableTaskRecoveryOperator gates the task/attempt/release recovery routes
+// behind a dedicated break-glass bearer token. The token must differ from
+// the routing-state and Session operator tokens: recovery scope is never
+// shared with normal service identities. Unconfigured recovery stays
+// fail-closed at request time.
+func (s *Server) EnableTaskRecoveryOperator(token string) error {
+	if s.taskOperatorToken != "" {
+		return errors.New("task recovery operator routes are already enabled")
+	}
+	if len(token) < minimumOperatorTokenLength || strings.TrimSpace(token) != token {
+		return fmt.Errorf("task recovery operator token must be at least %d characters", minimumOperatorTokenLength)
+	}
+	if s.routingStateToken != "" && token == s.routingStateToken {
+		return errors.New("task recovery operator token must differ from the routing-state token")
+	}
+	if s.sessionOperatorToken != "" && token == s.sessionOperatorToken {
+		return errors.New("task recovery operator token must differ from the Session operator token")
+	}
+	s.taskOperatorToken = token
+	return nil
+}
+
+func (s *Server) taskRecoveryOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		if s.taskOperatorToken == "" {
+			writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "task recovery operator is not configured"})
+			return
+		}
+		if !authorizedRoutingStateRequest(request, s.taskOperatorToken) {
+			writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next(writer, request)
+	}
 }
 
 func (s *Server) completeAttempt(writer http.ResponseWriter, request *http.Request) {
@@ -421,7 +465,11 @@ func (s *Server) reconcileAttempt(writer http.ResponseWriter, request *http.Requ
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "outcome must be a known terminal attempt state"})
 		return
 	}
-	attempt, err := s.store.ReconcileUnknownAttempt(request.Context(), request.PathValue("id"), request.PathValue("attemptID"), outcome)
+	if strings.TrimSpace(input.Confirmation) == "" || strings.TrimSpace(input.EvidenceRef) == "" {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "confirmation and evidence_ref are required"})
+		return
+	}
+	attempt, err := s.store.ReconcileUnknownAttempt(request.Context(), request.PathValue("id"), request.PathValue("attemptID"), outcome, store.ReconcileAudit{Operator: "task-recovery-operator", Confirmation: strings.TrimSpace(input.Confirmation), EvidenceRef: strings.TrimSpace(input.EvidenceRef)})
 	if errors.Is(err, store.ErrAttemptNotFound) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "attempt not found"})
 		return
@@ -443,6 +491,14 @@ func (s *Server) reconcileRelease(writer http.ResponseWriter, request *http.Requ
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&input); err != nil || input.VMID < 3000 || input.VMID > 3899 || strings.TrimSpace(input.Generation) == "" || strings.TrimSpace(input.KubeNode) == "" || strings.TrimSpace(input.Proof) == "" || len(input.Proof) > 2048 {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "vmid, generation, kube_node, and proof are required and valid"})
+		return
+	}
+	if strings.TrimSpace(input.Confirmation) == "" || strings.TrimSpace(input.EvidenceRef) == "" {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "confirmation and evidence_ref are required"})
+		return
+	}
+	if len(input.Confirmation) > 1024 || len(input.EvidenceRef) > 1024 {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "confirmation and evidence_ref must fit the audit record"})
 		return
 	}
 	taskID := request.PathValue("id")
@@ -476,6 +532,15 @@ func (s *Server) reconcileRelease(writer http.ResponseWriter, request *http.Requ
 	claim := orchestrator.Claim{ID: stored.ID, VMID: stored.VMID, TaskID: stored.TaskID, AttemptID: stored.AttemptID, Generation: stored.Generation, KubeNode: progress.KubeNode}
 	if err := s.releaser.ReconcileRelease(request.Context(), claim, strings.TrimSpace(input.Proof)); err != nil {
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "release cannot be reconciled"})
+		return
+	}
+	summary := "operator=task-recovery-operator confirmation=" + strings.TrimSpace(input.Confirmation) + " evidence_ref=" + strings.TrimSpace(input.EvidenceRef) + " proof=" + strings.TrimSpace(input.Proof)
+	if len(summary) > 2048 {
+		summary = summary[:2048]
+	}
+	if err := s.store.UpdateReleaseProgress(request.Context(), taskID, attemptID, store.ReleaseStepDone, store.ReleaseStateCompleted, summary); err != nil {
+		log.Printf("release reconciled but audit failed task=%s attempt=%s: %v", taskID, attemptID, err)
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "release audit failed"})
 		return
 	}
 	writeJSON(writer, http.StatusOK, map[string]string{"status": "reconciled"})

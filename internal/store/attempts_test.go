@@ -15,7 +15,7 @@ func TestReconcileUnknownAttemptRecordsTerminalOutcome(t *testing.T) {
 	task := failedTask(t, database, "task-1")
 	insertAttempt(t, database, "attempt-1", task.ID, 1, domain.AttemptUnknown)
 
-	attempt, err := database.ReconcileUnknownAttempt(context.Background(), task.ID, "attempt-1", domain.AttemptExecutionFailed)
+	attempt, err := database.ReconcileUnknownAttempt(context.Background(), task.ID, "attempt-1", domain.AttemptExecutionFailed, ReconcileAudit{})
 	if err != nil {
 		t.Fatalf("ReconcileUnknownAttempt() error = %v", err)
 	}
@@ -40,7 +40,7 @@ func TestRetryRejectsUnknownLatestAttemptUntilReconciled(t *testing.T) {
 	if _, _, err := database.RetryTask(context.Background(), task.ID); !errors.Is(err, ErrAttemptRequiresReconciliation) {
 		t.Fatalf("RetryTask() error = %v, want ErrAttemptRequiresReconciliation", err)
 	}
-	if _, err := database.ReconcileUnknownAttempt(context.Background(), task.ID, "attempt-1", domain.AttemptExecutionFailed); err != nil {
+	if _, err := database.ReconcileUnknownAttempt(context.Background(), task.ID, "attempt-1", domain.AttemptExecutionFailed, ReconcileAudit{}); err != nil {
 		t.Fatalf("ReconcileUnknownAttempt() error = %v", err)
 	}
 	if _, attempt, err := database.RetryTask(context.Background(), task.ID); err != nil || attempt.Number != 2 {

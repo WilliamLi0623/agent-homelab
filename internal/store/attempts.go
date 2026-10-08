@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -14,9 +15,18 @@ var ErrAttemptNotFound = errors.New("attempt not found")
 var ErrAttemptRequiresReconciliation = errors.New("attempt outcome requires reconciliation")
 var ErrAttemptStillActive = errors.New("attempt is still active")
 
+// ReconcileAudit attributes a recovery settlement: which operator confirmed
+// it and which evidence reference backs it. It is recorded in the same
+// transaction as the settlement.
+type ReconcileAudit struct {
+	Operator     string
+	Confirmation string
+	EvidenceRef  string
+}
+
 // ReconcileUnknownAttempt persists a verified terminal result for an attempt
 // that was previously UNKNOWN. It intentionally cannot resume an attempt.
-func (s *Store) ReconcileUnknownAttempt(ctx context.Context, taskID, attemptID string, outcome domain.AttemptState) (domain.Attempt, error) {
+func (s *Store) ReconcileUnknownAttempt(ctx context.Context, taskID, attemptID string, outcome domain.AttemptState, audit ReconcileAudit) (domain.Attempt, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Attempt{}, fmt.Errorf("begin attempt reconciliation: %w", err)
@@ -37,7 +47,11 @@ func (s *Store) ReconcileUnknownAttempt(ctx context.Context, taskID, attemptID s
 	if _, err := tx.ExecContext(ctx, "UPDATE task_attempts SET state = ? WHERE id = ?", attempt.State, attempt.ID); err != nil {
 		return domain.Attempt{}, fmt.Errorf("persist attempt reconciliation: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", newStoreID("event"), taskID, attempt.ID, "attempt.reconciled", `{"outcome":"`+string(attempt.State)+`"}`, now); err != nil {
+	payload, err := json.Marshal(map[string]string{"outcome": string(attempt.State), "operator": audit.Operator, "confirmation": audit.Confirmation, "evidence_ref": audit.EvidenceRef})
+	if err != nil {
+		return domain.Attempt{}, fmt.Errorf("encode attempt reconciliation audit: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", newStoreID("event"), taskID, attempt.ID, "attempt.reconciled", string(payload), now); err != nil {
 		return domain.Attempt{}, fmt.Errorf("record attempt reconciliation: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
