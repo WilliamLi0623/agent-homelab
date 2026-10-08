@@ -16,9 +16,11 @@ those records below remain historical, not current T5 acceptance.
   event, and sends no successor/replay. All five observation sites share this check.
 - Local Windows build/vet/full tests-count1, focused regressions, Store event
   failure/stale/dedup controls, hygiene and signed noreply identity checks pass.
-  Exact-head Gemini Standards/Spec review and
+  Exact-head Gemini Standards and narrow safety-patch Spec review APPROVE;
   [Linux/race CI 37722850621](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37722850621)
-  are PENDING; a607675's green run must not be relabelled.
+  completed SUCCESS, all six jobs. Actual race results: Store 686.379s,
+  runtime 571.017s, admission 3.034s, account 1.062s, thread 32.366s.
+  a607675's green run remains historical and missed this condition.
 - **T5 is PARTIAL / operational gate CLOSED:** the accepted numeric task.id
   contract conflicts with actual source-template clone ids and composite
   cross-container move ids. The strict repair refuses these real shapes;
@@ -28,7 +30,10 @@ those records below remain historical, not current T5 acceptance.
   stays gated. Config-before-issuance, status-S1, clone recovery and config/start
   atomicity findings are already addressed on this selected line.
 - The [repair response](migration/wp01b-muse-review-response-2026-10-08.md)
-  is on PR #16; the board carrier remains `claude/repo-status-audit-da0af8`.
+  is archived from PR #16; see [exact review and verification](migration/wp01b-s1-review-and-verification-2026-10-08.md)
+  and the [unaccepted contract proposal](migration/wp01b-task-identity-contract-proposal-2026-10-08.md).
+  The board carrier remains `claude/repo-status-audit-da0af8`; its aa6c1ef
+  documentation-only CI37723074738 passed all four jobs, separate from source CI.
   No merge, deployment, live PVE mutation or product credential use occurred.
 
 ## Current checkpoint: 2026-10-08, WP-01B working lines reconciled

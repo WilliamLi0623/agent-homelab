@@ -2,8 +2,8 @@
 
 Current override (2026-10-08, Muse follow-up): **T5 PARTIAL, operational gate
 CLOSED**. S1 task identity gap reproduced at a607675; repair f09b6d6 on draft
-PR #16 passes local required checks. Independent exact-head review and Linux/race
-CI37722850621 are pending. The accepted numeric task.id comparison rejects real
+PR #16 passes local required checks, exact-head Gemini Standards/narrow Spec
+APPROVE, and all six jobs of Linux/race CI37722850621. The accepted numeric task.id comparison rejects real
 source-template clone ids and cross-container move composite ids; a reviewed
 operation-specific durable identity/specification decision is required. T8 owner
 acceptance, trusted identity / R5-A2-f and WP-01C remain gated. Prior APPROVE/CI
