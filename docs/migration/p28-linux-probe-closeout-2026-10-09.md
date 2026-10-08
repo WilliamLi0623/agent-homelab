@@ -185,3 +185,48 @@ inference-dependent capability cells must not be marked proven before that.
   base checkout with none of this lane's changes. Race checks
   owner-deferred (not run, not claimed); hosted CI not run from this lane;
   GitHub Verified read only after authorized publication.
+
+## 7. Follow-up: restart reconstruction evidence (delegated 2026-10-08)
+
+Decision `decision-response-e371a3098d6c4a24b62107377bf67d57.json`
+(approve): the first queue at `2a741ee` stands as reviewed
+non-production evidence only; this follow-up adds the missing
+cross-service SQLite restart regressions. Inventory before writing:
+store-layer reopen tests exist (`sessions_test.go`,
+`session_runtime_test.go`, `session_login_fence_test.go`,
+`session_bootstrap_test.go`, `capacity_nodes_test.go`); the sessionthread
+service layer had no close/reopen integration test — every existing test
+retains one DB/Service object. sessionaccount needs none (login state is
+in-memory by design; restart forgets pending logins).
+
+New file `internal/sessionthread/p28_restart_probe_test.go` (3 tests,
+same `GOMAXPROCS=4 GOFLAGS=-p=4`, private temp DB, umask 022). The guest
+stays an in-memory counting fake; only SQLite is really closed/reopened
+while Service and admission registry are reconstructed. `readyStore`
+bypasses the two admission guards against otherwise-real SQLite (stated in
+the file); guard plumbing is covered by the deny fixture below. Fake
+values remain non-evidence for trusted identity, revocation, or A/B
+isolation.
+
+- `TestP28UnknownIntentSurvivesRestartWithoutReplay`: ambiguous
+  thread/start → UNKNOWN (1 start, 1 open, 1 list); after close/reopen
+  with a new Service/registry, StartThread and Reconcile stay UNKNOWN
+  (still 1 start; 3 opens/lists — observation only, never replay);
+  persisted UNKNOWN keeps the same intent/pin with no binding; reveal
+  then binds `p28-thread-a` ACTIVE with still exactly 1 start.
+- `TestP28ActiveBindingSurvivesRestartAndVerify`: ACTIVE bind before
+  restart; after reopen StartThread reuses the binding and VerifyThread
+  resumes the exact ID/pin with still 1 start; a pin-mismatched resume
+  returns `ErrThreadUnknown` without rewriting the persisted binding.
+- `TestP28ReconstructedServiceDeniesGuardedAccess` (access- and
+  identity-denied subtests, explicitly labeled deny-store fixture):
+  StartThread/Reconcile/VerifyThread are rejected before any child open
+  or guest RPC (0 opens/starts/lists) with persisted thread state
+  unchanged (no intent, no binding).
+
+One test-side defect found while writing: the counting fixture returned
+an empty thread on success, which the store correctly refused as a pin
+mismatch; fixed to return the created thread (lost-response path
+unchanged). All 7 `TestP28*` sessionthread tests pass; file hashes for
+this follow-up are recorded post-commit in the lane progress ledger.
+Remaining real-runtime gates are unchanged (section 5).

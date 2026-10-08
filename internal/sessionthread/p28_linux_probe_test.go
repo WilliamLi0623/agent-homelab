@@ -93,12 +93,16 @@ func (g *p28CountingGuest) ReadAccount(context.Context) (codexsession.AppServerA
 func (g *p28CountingGuest) StartThread(_ context.Context, options codexsession.ThreadStartOptions) (codexsession.AppServerThread, error) {
 	g.starts++
 	effort := options.Effort
-	g.server = append(g.server, codexsession.AppServerThread{
+	created := codexsession.AppServerThread{
 		ID: "p28-thread-a", CWD: options.CWD,
 		ModelProvider: options.ModelProvider, Model: options.Model,
 		ReasoningEffort: &effort,
-	})
-	return codexsession.AppServerThread{}, g.startErr
+	}
+	g.server = append(g.server, created)
+	if g.startErr != nil {
+		return codexsession.AppServerThread{}, g.startErr
+	}
+	return created, nil
 }
 
 func (g *p28CountingGuest) ListThreads(context.Context, int, string) (codexsession.ThreadPage, error) {
