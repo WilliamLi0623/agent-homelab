@@ -11,7 +11,6 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -26,6 +25,9 @@ type BridgeConfig struct {
 	UpstreamTimeout  time.Duration
 	MaxRequestBytes  int64
 	MaxActiveStreams int
+	// ListenAddress is the loopback host:port the bridge is served on. When
+	// set, the request Host must name that port.
+	ListenAddress string
 }
 
 type Bridge struct {
@@ -63,7 +65,7 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestID := nextID("req")
-	if status, class, err := checkRequestContext(r); err != nil {
+	if status, class, err := b.checkRequestContext(r); err != nil {
 		writeLocalError(w, status, class, err, requestID)
 		return
 	}
@@ -367,23 +369,41 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 
 // checkRequestContext rejects requests that did not come from a local client
 // addressing the bridge by a loopback name: a foreign Host (DNS rebinding), a
-// foreign browser Origin, or a body that is not declared JSON (a simple
-// cross-site form or text/plain POST). It runs before any upstream call.
-func checkRequestContext(r *http.Request) (int, string, error) {
-	if !loopbackHost(r.Host) {
-		return http.StatusForbidden, "forbidden_host", errors.New("request Host is not a loopback address")
+// browser Origin other than the bridge's own, or a body that is not declared
+// JSON (a simple cross-site form or text/plain POST). It runs before any
+// upstream call. Local CLI clients send no Origin.
+func (b *Bridge) checkRequestContext(r *http.Request) (int, string, error) {
+	if !loopbackHost(r.Host) || !b.hostPortMatches(r.Host) {
+		return http.StatusForbidden, "forbidden_host", errors.New("request Host is not this bridge's loopback address")
 	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		parsed, err := url.Parse(origin)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !loopbackHost(parsed.Host) {
-			return http.StatusForbidden, "forbidden_origin", errors.New("request Origin is not a loopback origin")
-		}
+	// The bridge serves plain HTTP, so its own origin is exactly http plus the
+	// Host the request addressed. Any other origin (another port, name,
+	// scheme, "null", or one with a path, query or userinfo) is foreign.
+	if origin := r.Header.Get("Origin"); origin != "" && !strings.EqualFold(origin, "http://"+r.Host) {
+		return http.StatusForbidden, "forbidden_origin", errors.New("request Origin is not this bridge's origin")
 	}
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		return http.StatusUnsupportedMediaType, "unsupported_media_type", errors.New("Content-Type must be application/json")
 	}
 	return 0, "", nil
+}
+
+// hostPortMatches requires the Host port to be the configured listen port.
+// Without a configured listen address any port is accepted.
+func (b *Bridge) hostPortMatches(authority string) bool {
+	if b.config.ListenAddress == "" {
+		return true
+	}
+	_, listenPort, err := net.SplitHostPort(b.config.ListenAddress)
+	if err != nil {
+		return false
+	}
+	_, hostPort, err := net.SplitHostPort(authority)
+	if err != nil {
+		hostPort = "80"
+	}
+	return hostPort == listenPort
 }
 
 // loopbackHost reports whether a Host or Origin authority names the loopback

@@ -33,6 +33,7 @@ func main() {
 		APIKey:          os.Getenv("CCH_API_KEY"),
 		UserAgent:       userAgent,
 		Model:           *model,
+		ListenAddress:   *listen,
 		UpstreamTimeout: 90 * time.Second,
 	})
 	server := &http.Server{Addr: *listen, Handler: bridge, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 30 * time.Second}

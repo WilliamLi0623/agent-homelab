@@ -12,11 +12,15 @@ import (
 const contextProbeBody = `{"input":"use the configured account","stream":false}`
 
 func newContextProbeBridge(calls *atomic.Int32) *Bridge {
+	return newContextProbeBridgeListening(calls, "")
+}
+
+func newContextProbeBridgeListening(calls *atomic.Int32, listenAddress string) *Bridge {
 	client := &http.Client{Transport: redirectRoundTripper(func(r *http.Request) (*http.Response, error) {
 		calls.Add(1)
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok"}}]}`)), Request: r}, nil
 	})}
-	return NewBridge(BridgeConfig{UpstreamURL: "https://upstream.example.invalid", APIKey: "synthetic", Client: client})
+	return NewBridge(BridgeConfig{UpstreamURL: "https://upstream.example.invalid", APIKey: "synthetic", Client: client, ListenAddress: listenAddress})
 }
 
 func TestBridgeRejectsForeignRequestContextsBeforeUpstream(t *testing.T) {
