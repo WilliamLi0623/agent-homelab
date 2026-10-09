@@ -61,8 +61,8 @@ func makeBootstrapGuestIdentityObserveCommand(binding store.SessionRuntimeBindin
 		"printf '%s\\n' '" + markers[2] + "'; uname -s\n" +
 		"printf '%s\\n' '" + markers[3] + "'; hostname\n" +
 		"printf '%s\\n' '" + markers[4] + "'; marker_size=$(stat -c %s " + markerPath + ") || exit 1; [ \"$marker_size\" -le 4096 ] || exit 1; capture_bounded \"$CAPTURE_TOKEN\" 8192 base64 -w 0 " + markerPath + " || exit 1; marker=$CAPTURED; printf '%s\\n' \"$marker\"\n" +
-		"printf '%s\\n' '" + markers[5] + "'; capture_bounded \"$CAPTURE_TOKEN\" 4096 ssh-keygen -y -f " + hostKeyPath + " || exit 1; derived=$CAPTURED; printf '%s\\n' \"$derived\"\n" +
-		"printf '%s\\n' '" + markers[6] + "'; pub_size=$(stat -c %s " + hostPubPath + ") || exit 1; [ \"$pub_size\" -le 8192 ] || exit 1; capture_bounded \"$CAPTURE_TOKEN\" 8192 awk 'NF >= 2 {print $1 \" \" $2}' " + hostPubPath + " || exit 1; stored=$CAPTURED; printf '%s\\n' \"$stored\"\n" +
+		"printf '%s\\n' '" + markers[5] + "'; capture_bounded \"$CAPTURE_TOKEN\" 4096 ssh-keygen -y -f " + hostKeyPath + " || exit 1; derived=$(printf '%s' \"$CAPTURED\"); printf '%s\\n' \"$derived\"\n" +
+		"printf '%s\\n' '" + markers[6] + "'; pub_size=$(stat -c %s " + hostPubPath + ") || exit 1; [ \"$pub_size\" -le 8192 ] || exit 1; capture_bounded \"$CAPTURE_TOKEN\" 8192 awk 'NF >= 2 {print $1 \" \" $2}' " + hostPubPath + " || exit 1; stored=$(printf '%s' \"$CAPTURED\"); printf '%s\\n' \"$stored\"\n" +
 		"printf '%s\\n' '" + markers[7] + "'; authorized_size=$(stat -c %s " + authorizedPath + ") || exit 1; [ \"$authorized_size\" -le 1048576 ] || exit 1; count=$(awk -v expected=\"$CLIENT_KEY\" '$0 == expected {n++} END {print n+0}' " + authorizedPath + ") || exit 1; printf '%s\\n' \"$count\"\n" +
 		"sshd -t || exit 1\n" +
 		"capture_bounded \"$CAPTURE_TOKEN\" 8192 sshd -T || exit 1; effective=$CAPTURED\n" +
