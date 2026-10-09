@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"flag"
@@ -26,6 +27,9 @@ type gatewayConfig struct {
 	AuthToken       string
 	ControllerURL   string
 	ControllerToken string
+	// PrincipalsFile optionally names a JSON file of named principals; see
+	// docs/integrations/hermes.md. Empty means the single default principal.
+	PrincipalsFile string
 }
 
 func main() {
@@ -106,7 +110,8 @@ func loadGatewayConfig(getenv func(string) string, flagListen, flagDatabase, fla
 	if controllerToken == "" {
 		controllerToken = strings.TrimSpace(getenv("MCP_GATEWAY_CONTROLLER_TOKEN"))
 	}
-	return gatewayConfig{ListenAddress: listenAddress, DatabasePath: databasePath, AuthToken: authToken, ControllerURL: controllerURL, ControllerToken: controllerToken}, nil
+	principalsFile := strings.TrimSpace(getenv("MCP_GATEWAY_PRINCIPALS_FILE"))
+	return gatewayConfig{ListenAddress: listenAddress, DatabasePath: databasePath, AuthToken: authToken, ControllerURL: controllerURL, ControllerToken: controllerToken, PrincipalsFile: principalsFile}, nil
 }
 
 func validatePrivateListenAddress(address string) error {
@@ -126,7 +131,6 @@ func newHandler(config gatewayConfig) (http.Handler, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("open controller store: %w", err)
 	}
-	auth := bearerAuthenticator{token: config.AuthToken}
 	server := mcp.NewServer(database)
 	if config.ControllerURL != "" {
 		client, err := mcp.NewControllerClient(config.ControllerURL, config.ControllerToken, database)
@@ -136,6 +140,15 @@ func newHandler(config gatewayConfig) (http.Handler, func(), error) {
 		}
 		server = mcp.NewServerWithDispatcherAndMessageSender(database, client, client)
 	}
+	auth := bearerAuthenticator{token: config.AuthToken}
+	if config.PrincipalsFile != "" {
+		credentials, err := mcp.LoadPrincipalsFile(config.PrincipalsFile, config.AuthToken, server.ToolNames())
+		if err != nil {
+			_ = database.Close()
+			return nil, nil, fmt.Errorf("load MCP_GATEWAY_PRINCIPALS_FILE: %w", err)
+		}
+		auth.principals = credentials
+	}
 	transport := mcp.NewTransport(server, auth)
 	return transport, func() {
 		if err := database.Close(); err != nil {
@@ -144,19 +157,49 @@ func newHandler(config gatewayConfig) (http.Handler, func(), error) {
 	}, nil
 }
 
+// bearerAuthenticator maps a bearer token to a principal. The shared token is
+// the default principal with every tool; each file principal is matched by the
+// SHA-256 of its token.
 type bearerAuthenticator struct {
-	token string
+	token      string
+	principals []mcp.PrincipalCredential
+	// compare defaults to subtle.ConstantTimeCompare; tests replace it to
+	// prove every credential is compared on every request.
+	compare func(a, b []byte) int
 }
 
 func (a bearerAuthenticator) Authenticate(request *http.Request) error {
+	_, err := a.AuthenticatePrincipal(request)
+	return err
+}
+
+// AuthenticatePrincipal compares the SHA-256 of the presented token against the
+// default token's hash and every principal hash, always visiting all of them,
+// so neither token length nor the matching position shows in the timing. Every
+// failure returns the same ErrUnauthorized.
+func (a bearerAuthenticator) AuthenticatePrincipal(request *http.Request) (*mcp.Principal, error) {
 	value := request.Header.Get("Authorization")
 	const prefix = "Bearer "
 	if !strings.HasPrefix(value, prefix) {
-		return mcp.ErrUnauthorized
+		return nil, mcp.ErrUnauthorized
 	}
-	provided := strings.TrimSpace(strings.TrimPrefix(value, prefix))
-	if subtle.ConstantTimeCompare([]byte(provided), []byte(a.token)) != 1 {
-		return mcp.ErrUnauthorized
+	compare := a.compare
+	if compare == nil {
+		compare = subtle.ConstantTimeCompare
 	}
-	return nil
+	provided := sha256.Sum256([]byte(strings.TrimSpace(strings.TrimPrefix(value, prefix))))
+	defaultHash := sha256.Sum256([]byte(a.token))
+	var matched *mcp.Principal
+	if compare(provided[:], defaultHash[:]) == 1 {
+		matched = mcp.DefaultPrincipal()
+	}
+	for index := range a.principals {
+		if compare(provided[:], a.principals[index].TokenSHA256[:]) == 1 {
+			matched = a.principals[index].Principal
+		}
+	}
+	if matched == nil {
+		return nil, mcp.ErrUnauthorized
+	}
+	return matched, nil
 }
