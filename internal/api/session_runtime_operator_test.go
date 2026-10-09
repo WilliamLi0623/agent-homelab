@@ -549,6 +549,52 @@ func TestSessionRuntimeOperatorDeadlineDuringSideEffectPersistsAndReportsUnknown
 	}
 }
 
+// TestSessionRuntimeOperatorExpiredDeadlineWhileCloneBlockedReportsUnknown keeps
+// the real-timer coverage that injecting the deadline error cannot give: the
+// operator context genuinely expires while Clone is blocked, so the handler
+// must still read back and report the persisted UNKNOWN binding with a dead
+// request context.
+//
+// A fixed short timer is not usable on a loaded host: it can expire during the
+// pre-reservation SQLite work, before any side effect, where "retryable" is the
+// correct answer. The test therefore grows the timer until Clone has actually
+// been entered and only asserts the side-effect boundary on that attempt. An
+// attempt that expires earlier must still be safe: retryable only when no
+// binding was reserved, outcome_unknown otherwise.
+func TestSessionRuntimeOperatorExpiredDeadlineWhileCloneBlockedReportsUnknown(t *testing.T) {
+	for timeout := time.Second; timeout <= 16*time.Second; timeout *= 2 {
+		runtime := &operatorFakeRuntime{blockClone: true}
+		server, database := newSessionOperatorServer(t, runtime)
+		server.sessionOperatorTimeout = timeout
+		recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+		if runtime.count("clone") == 0 {
+			if _, err := database.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a"); errors.Is(err, store.ErrSessionRuntimeBindingNotFound) {
+				if recorder.Code != http.StatusServiceUnavailable || body["error"] != "retryable" {
+					t.Fatalf("timeout %v before reservation = %d %v, want 503 retryable", timeout, recorder.Code, body)
+				}
+			} else if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" {
+				t.Fatalf("timeout %v after reservation, before clone = %d %v (%v), want 202 outcome_unknown", timeout, recorder.Code, body, err)
+			}
+			continue
+		}
+		if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" {
+			t.Fatalf("timeout %v expired during clone = %d %v, want 202 outcome_unknown", timeout, recorder.Code, body)
+		}
+		if runtimeField(t, body, "state") != "UNKNOWN" || runtimeField(t, body, "pending_operation") != "create" {
+			t.Fatalf("reported runtime = %v, want persisted UNKNOWN create", body["runtime"])
+		}
+		binding, err := database.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
+		if err != nil || binding.State != "UNKNOWN" || binding.PendingOperation != "create" {
+			t.Fatalf("persisted binding = %+v, %v; want UNKNOWN create", binding, err)
+		}
+		if runtime.count("clone") != 1 {
+			t.Fatalf("clone calls = %d, want 1", runtime.count("clone"))
+		}
+		return
+	}
+	t.Fatal("Clone was never reached before the largest operator timeout")
+}
+
 func TestSessionRuntimeOperatorConcurrentCreatesNeverReturnServerError(t *testing.T) {
 	runtime := &operatorFakeRuntime{}
 	server, _ := newSessionOperatorServer(t, runtime)
