@@ -98,7 +98,8 @@ func (s *Store) GetReleaseProgress(ctx context.Context, taskID, attemptID string
 }
 
 // UpdateReleaseProgress permits idempotent checkpoints, forward-only steps,
-// and explicit UNKNOWN at the current step. It never infers external progress.
+// and explicit UNKNOWN. It never infers external progress and never leaves
+// UNKNOWN.
 func (s *Store) UpdateReleaseProgress(ctx context.Context, taskID, attemptID, step, state, errorSummary string) error {
 	if _, ok := releaseStepOrder[step]; !ok || !validReleaseState(state) || len(errorSummary) > 2048 {
 		return ErrReleaseProgressInvalid
@@ -110,15 +111,25 @@ func (s *Store) UpdateReleaseProgress(ctx context.Context, taskID, attemptID, st
 	if releaseStepOrder[step] < releaseStepOrder[current.Step] {
 		return ErrReleaseProgressRegress
 	}
-	if current.State == ReleaseStateUnknown && state != ReleaseStateUnknown && state != ReleaseStateCompleted {
+	// An unresolved step is settled only by ReconcileReleaseObservation, which
+	// binds an exact observation. A checkpoint can neither complete it nor
+	// move past it.
+	if current.State == ReleaseStateUnknown && state != ReleaseStateUnknown {
 		return ErrReleaseProgressReconcile
 	}
 	if releaseStepOrder[step] == releaseStepOrder[current.Step] && current.State == ReleaseStateCompleted && state != ReleaseStateCompleted {
 		return ErrReleaseProgressRegress
 	}
-	_, err = s.db.ExecContext(ctx, "UPDATE release_progress SET step = ?, state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ?", step, state, errorSummary, time.Now().UTC().Format(time.RFC3339Nano), taskID, attemptID)
+	// The write is conditional on the row that was just validated, so a
+	// concurrent settlement cannot be overwritten by a stale checkpoint.
+	result, err := s.db.ExecContext(ctx, "UPDATE release_progress SET step = ?, state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ? AND step = ? AND state = ? AND updated_at = ?", step, state, errorSummary, time.Now().UTC().Format(time.RFC3339Nano), taskID, attemptID, current.Step, current.State, current.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("update release progress: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return fmt.Errorf("update release progress: %w", err)
+	} else if changed != 1 {
+		return fmt.Errorf("%w: release progress changed while it was being updated", ErrReleaseProgressConflict)
 	}
 	return nil
 }
