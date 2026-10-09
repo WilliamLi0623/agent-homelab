@@ -1,6 +1,40 @@
 # Current state (canonical)
 
-## Current checkpoint: 2026-10-09 03:00 UTC, Hermes decisions, Muse paused, B17
+## Current checkpoint: 2026-10-09 05:10 UTC, codexctl retired on the WP-01B branch, PRs merged, B17 measured
+
+- **Merged (merge commits, SHAs kept):** PR #19 (Hermes assessment) and PR #10 (board) into
+  `main` (`ac151c3`); PR #18 (P28 residual probes, codex-b APPROVE at `25f48ec`) and PR #17
+  (WP-ARCH-SIMPLIFY-01, below) into `agent/wp01b-t6-integration-20261007`, all with green hosted
+  CI. PR #16 (that branch to `main`) stays an open draft: T6 trusted identity / R5-A2-f, T8 owner
+  acceptance, race and the real identity matrix are not done. PRs #9 and #12-#15 are
+  superseded drafts; closing them is the owner's.
+- **WP-ARCH-SIMPLIFY-01 S0-S3 DONE as reviewed source evidence:** codex-b APPROVE at `40465cb`
+  after five CHANGES_REQUESTED rounds (receipt validation, occurrence markers, bookkeeping
+  settlement, trailing JSON, latest-receipt ordering; one procedural P1 about the S3
+  authorization record was answered by the decision log). The owner confirmed deleting exactly
+  `cmd/codexctl/main.go` and `main_test.go`; the client is retired and the protected REST recovery
+  path plus curl runbook replace it. **P4 and G2b are NOT closed by this**: they still need real
+  evidence for the Controller, MCP, SQLite and recovery paths, and live consumers of a codexctl
+  binary on other machines were not inventoried. Open P3: qualify `effect_absent` in the S0 audit
+  document (mutation steps stay UNKNOWN, `VERIFY_*` reopen as PENDING). Revert: `git revert cff8c6e`.
+- **B17 measured, remediation not applied:** production Controller `--listen 0.0.0.0:18080`;
+  Proxmox firewall disabled; guest 210 rules accept; guests 230 and 231 reach the port; unauthenticated
+  `GET /v1/tasks` from 230 returned 29 tasks; write routes unauthenticated in source, not probed on the
+  running service. A 30-minute read-only sample (04:06-04:36 UTC, every 2 s) saw zero established
+  connections to the port. codex-a review: PARTIALLY_SUPPORTED, remediation order firewall, then
+  rebinding, then Controller authentication; deployed binary identity not proven. The exact firewall
+  change is pending the owner's immediate confirmation (production Controller).
+- **WP-HERMES-01:** guest 231 `hermes-ops` (privileged LXC, owner-created) runs Hermes v0.21.6 for
+  the unprivileged user `hermes`, GLM 5.3 Flash on the shared cch key (owner has only that key), with
+  an operator SOUL.md; 230 has the development SOUL.md. Behavior test passed (refused direct
+  Controller access, refused to bypass a missing gateway tool). 231 still exposes terminal-class tools:
+  closing them is an H3 acceptance item done with H2 (gateway read-only annotations and a Hermes
+  principal, touches `internal/mcp`, now unblocked by the merge of #17 into the WP-01B branch).
+  SSH keys: 230 to 231 (user `hermes`) and 230 to the Proxmox host (root, source-address restricted,
+  read-only use) are configured; no other direction is.
+- Critical path unchanged: WP-01B acceptance (T6, T8) then WP-01C/D/R/E/F, then P28 T4.
+
+## Checkpoint: 2026-10-09 03:00 UTC, Hermes decisions, Muse paused, B17
 
 - **Owner decisions on WP-HERMES-01:** H-D1 approved and H1 executed: Hermes v0.21.6
   (commit `818c13b`) installed for `dev` in the development LXC, `hermes doctor` without
