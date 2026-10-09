@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -226,5 +227,43 @@ func TestCommitNeverRunsRemoteOrPush(t *testing.T) {
 		if strings.Contains(call, "remote") || strings.Contains(call, "push") {
 			t.Fatalf("forbidden operation: %s", call)
 		}
+	}
+}
+
+// validationProbeRunner answers the repository queries Commit makes before
+// validation and delegates everything else to the real command runner, so the
+// validation subprocess environment is the production one.
+type validationProbeRunner struct{ workspace string }
+
+func (r validationProbeRunner) Run(ctx context.Context, dir, name string, args ...string) (string, error) {
+	if name == "git" && len(args) > 1 && args[0] == "rev-parse" {
+		if args[1] == "--show-toplevel" {
+			return r.workspace, nil
+		}
+		return strings.Repeat("a", 40), nil
+	}
+	return (commandRunner{}).Run(ctx, dir, name, args...)
+}
+
+func TestCommitValidationDoesNotInheritProviderCredentials(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses /bin/sh")
+	}
+	const canary = "synthetic-provider-credential-canary"
+	for _, name := range []string{"CODEX_API_KEY", "OPENAI_API_KEY", "REVIEW_PROVIDER_CANARY"} {
+		t.Setenv(name, canary)
+	}
+	t.Setenv("GIT_AUTHOR_NAME", "codex-agent")
+	workspace := t.TempDir()
+	script := `printf 'key=%s|openai=%s|other=%s|author=%s|path=%s' "$CODEX_API_KEY" "$OPENAI_API_KEY" "$REVIEW_PROVIDER_CANARY" "$GIT_AUTHOR_NAME" "$PATH"; exit 1`
+	_, err := Commit(context.Background(), workspace, []string{"/bin/sh", "-c", script}, "message", validationProbeRunner{workspace})
+	if err == nil {
+		t.Fatal("expected validation failure")
+	}
+	if strings.Contains(err.Error(), canary) {
+		t.Fatalf("provider credential reached the validation subprocess and the Commit error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "key=|openai=|other=|author=codex-agent|path=/") {
+		t.Fatalf("validation environment lost the Git identity or PATH: %v", err)
 	}
 }

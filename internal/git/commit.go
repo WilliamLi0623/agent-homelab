@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -21,11 +22,39 @@ type commandRunner struct{}
 func (commandRunner) Run(ctx context.Context, dir, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
+	cmd.Env = subprocessEnvironment(os.Environ())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), err
 	}
 	return string(out), nil
+}
+
+// subprocessEnvironmentNames lists the only variables validation and Git
+// subprocesses inherit: locations, locale and the Git identity. Everything
+// else, notably provider credentials such as CODEX_API_KEY, is dropped so a
+// validation command cannot read it and its output cannot carry it into an
+// error.
+var subprocessEnvironmentNames = map[string]bool{
+	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true, "LANG": true, "LANGUAGE": true,
+	"TZ": true, "TERM": true, "TMPDIR": true, "TEMP": true, "TMP": true,
+	"GOCACHE": true, "GOMODCACHE": true, "GOPATH": true, "GOROOT": true, "GOTMPDIR": true,
+	"GIT_AUTHOR_NAME": true, "GIT_AUTHOR_EMAIL": true, "GIT_COMMITTER_NAME": true, "GIT_COMMITTER_EMAIL": true,
+	"SYSTEMROOT": true, "WINDIR": true, "COMSPEC": true, "PATHEXT": true, "USERPROFILE": true,
+}
+
+func subprocessEnvironment(environ []string) []string {
+	var kept []string
+	for _, entry := range environ {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if upper := strings.ToUpper(name); subprocessEnvironmentNames[upper] || strings.HasPrefix(upper, "LC_") {
+			kept = append(kept, entry)
+		}
+	}
+	return kept
 }
 
 var sha40 = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
