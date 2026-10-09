@@ -163,7 +163,7 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 	if resolution != ReleaseResolutionObserved && resolution != ReleaseResolutionAbsent {
 		return ErrReleaseProgressInvalid
 	}
-	if strings.TrimSpace(nonce) == "" || len(nonce) > 128 {
+	if strings.TrimSpace(nonce) == "" || len(nonce) > 128 || !validOccurrenceMarker(expectedUpdatedAt) {
 		return ErrReleaseProgressInvalid
 	}
 	if strings.TrimSpace(proof) == "" || len(proof) > 2048 {
@@ -187,6 +187,9 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 	}
 	if err != nil {
 		return fmt.Errorf("read release progress: %w", err)
+	}
+	if !validOccurrenceMarker(rowUpdatedAt) {
+		return ErrReleaseProgressInvalid
 	}
 	if state != ReleaseStateUnknown || step != expectedStep || rowVMID != vmid || rowGeneration != generation || rowKubeNode != kubeNode || rowUpdatedAt != expectedUpdatedAt {
 		return ErrReleaseProgressReconcile
@@ -240,6 +243,14 @@ func (s *Store) GetReleaseReconcileAudit(ctx context.Context, taskID, attemptID 
 	return audit, true, nil
 }
 
+// validOccurrenceMarker is the single timestamp contract for a release
+// occurrence marker (release_progress.updated_at and a receipt's
+// expected_updated_at): a well-formed RFC3339Nano instant, nothing else.
+func validOccurrenceMarker(marker string) bool {
+	_, err := time.Parse(time.RFC3339Nano, marker)
+	return err == nil
+}
+
 // settledReleaseState is the one settlement rule shared by the writer and the
 // receipt validator: verification steps are re-checked, never asserted, so an
 // absent observation reopens them as PENDING; every other effect step settles
@@ -284,7 +295,7 @@ func (s *Store) validateReleaseReconcileAudit(ctx context.Context, taskID, attem
 	if err != nil || strconv.Itoa(vmid) != audit["vmid"] || vmid < 3000 || vmid > 3899 {
 		return invalid("names an invalid worker VMID")
 	}
-	if _, err := time.Parse(time.RFC3339Nano, audit["expected_updated_at"]); err != nil {
+	if !validOccurrenceMarker(audit["expected_updated_at"]) {
 		return invalid("names an invalid occurrence marker")
 	}
 	if audit["expected_step"] != audit["step"] {
@@ -356,7 +367,7 @@ func validateStoredReleaseProgress(progress ReleaseProgress) error {
 	if progress.ID == "" || progress.TaskID == "" || progress.AttemptID == "" || progress.VMID < 3000 || progress.VMID > 3899 || progress.Generation == "" || progress.KubeNode == "" || !validReleaseState(progress.State) {
 		return ErrReleaseProgressInvalid
 	}
-	if _, ok := releaseStepOrder[progress.Step]; !ok || progress.UpdatedAt == "" {
+	if _, ok := releaseStepOrder[progress.Step]; !ok || !validOccurrenceMarker(progress.UpdatedAt) {
 		return ErrReleaseProgressInvalid
 	}
 	return nil
