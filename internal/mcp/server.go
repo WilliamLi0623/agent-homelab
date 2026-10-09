@@ -146,6 +146,14 @@ type AttemptMessageSender interface {
 	SendMessageForAttempt(context.Context, string, string) error
 }
 
+// ContinuationForwarder is implemented by message senders that hand a
+// continuation to the authoritative Controller together with its original
+// task, attempt and idempotency identity. The Controller then performs the one
+// durable insertion and delivery; the gateway persists nothing itself.
+type ContinuationForwarder interface {
+	ForwardContinuation(ctx context.Context, taskID, attemptID, idempotencyKey, body string) (ContinueTaskResult, error)
+}
+
 type AttemptCreator interface {
 	StartAttempt(context.Context, string, string) (domain.Task, domain.Attempt, error)
 	RetryTask(context.Context, string) (domain.Task, domain.Attempt, error)
@@ -302,6 +310,9 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 		}
 		if s.messageSender == nil {
 			return nil, ErrContinuationUnavailable
+		}
+		if forwarder, ok := s.messageSender.(ContinuationForwarder); ok {
+			return forwarder.ForwardContinuation(ctx, input.TaskID, input.AttemptID, input.IdempotencyKey, input.Body)
 		}
 		continuation, _, err := s.store.DeliverContinuation(ctx, input.TaskID, input.AttemptID, input.IdempotencyKey, input.Body, s.messageSender.SendMessageForAttempt)
 		if err != nil && !errors.Is(err, store.ErrExecutionHandleNotFound) && !errors.Is(err, store.ErrContinuationDeliveryUnknown) {

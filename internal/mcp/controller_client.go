@@ -108,6 +108,53 @@ func (c *ControllerClient) SendMessageForAttempt(ctx context.Context, attemptID,
 	}
 }
 
+// ForwardContinuation sends a continuation to the Controller with the caller's
+// original task, attempt and idempotency key, so the Controller records the one
+// message, continuation and delivery. An identical retry returns the original
+// record and is never re-sent to the worker. A transport failure or Controller
+// 5xx leaves the outcome unknown: it is reported as UNKNOWN without an ID and
+// is reconciled by retrying the same key, never by a new key.
+func (c *ControllerClient) ForwardContinuation(ctx context.Context, taskID, attemptID, idempotencyKey, body string) (ContinueTaskResult, error) {
+	attemptID = strings.TrimSpace(attemptID)
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	unknown := ContinueTaskResult{TaskID: taskID, AttemptID: attemptID, IdempotencyKey: idempotencyKey, State: store.ContinuationUnknown, ErrorSummary: "delivery outcome unknown"}
+	status, payload, err := c.postJSONStatus(ctx, "/v1/tasks/"+url.PathEscape(taskID)+"/turns", map[string]any{
+		"attempt_id":      attemptID,
+		"body":            body,
+		"idempotency_key": idempotencyKey,
+	})
+	if err != nil {
+		return unknown, nil
+	}
+	var response ContinueTaskResult
+	decodeErr := json.Unmarshal(payload, &response)
+	switch {
+	case status == http.StatusAccepted, status == http.StatusConflict && decodeErr == nil && response.ID != "":
+		if decodeErr != nil || response.ID == "" || response.TaskID != taskID || response.AttemptID != attemptID || response.IdempotencyKey != idempotencyKey {
+			return unknown, nil
+		}
+		return response, nil
+	case status == http.StatusConflict:
+		return ContinueTaskResult{}, store.ErrContinuationConflict
+	case status == http.StatusNotFound:
+		var failure struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(payload, &failure)
+		if strings.HasPrefix(failure.Error, "attempt") {
+			return ContinueTaskResult{}, store.ErrAttemptNotFound
+		}
+		return ContinueTaskResult{}, store.ErrTaskNotFound
+	case status == http.StatusBadRequest:
+		return ContinueTaskResult{}, fmt.Errorf("%w: Controller rejected the continuation", ErrInvalidArguments)
+	case status == http.StatusServiceUnavailable:
+		return ContinueTaskResult{}, ErrContinuationUnavailable
+	case status >= http.StatusInternalServerError:
+		return unknown, nil
+	}
+	return ContinueTaskResult{}, fmt.Errorf("Controller request returned HTTP %d", status)
+}
+
 func (c *ControllerClient) findTaskForAttempt(ctx context.Context, attemptID string) (string, error) {
 	tasks, err := c.store.ListTasks(ctx)
 	if err != nil {
@@ -152,6 +199,34 @@ func (c *ControllerClient) postJSON(ctx context.Context, path string, input, out
 	return nil
 }
 
+// postJSONStatus is postJSON for callers that map the HTTP status themselves.
+// A returned error means the request or its response was lost in transit.
+func (c *ControllerClient) postJSONStatus(ctx context.Context, path string, input any) (int, []byte, error) {
+	body, err := json.Marshal(input)
+	if err != nil {
+		return 0, nil, fmt.Errorf("encode Controller request: %w", err)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL.String()+path, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, fmt.Errorf("create Controller request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json")
+	if c.token != "" {
+		request.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	response, err := c.httpClient.Do(request)
+	if err != nil {
+		return 0, nil, fmt.Errorf("Controller request failed: %w", err)
+	}
+	defer response.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return 0, nil, fmt.Errorf("read Controller response: %w", err)
+	}
+	return response.StatusCode, payload, nil
+}
+
 func newContinuationKey(attemptID string) string {
 	return fmt.Sprintf("mcp-continuation-%s-%d", attemptID, time.Now().UnixNano())
 }
@@ -178,10 +253,10 @@ func (r controllerAttemptResponse) domainValues(expectedTaskID string) (domain.T
 		return domain.Task{}, domain.Attempt{}, fmt.Errorf("controller returned an invalid attempt response")
 	}
 	return domain.Task{
-		ID: r.Task.ID, Repository: r.Task.Repository, BaseRef: r.Task.BaseRef, Objective: r.Task.Objective,
-		ExecutionClass: domain.ExecutionClass(r.Task.ExecutionClass), State: domain.TaskState(r.Task.State),
-	}, domain.Attempt{
-		ID: r.Attempt.ID, TaskID: r.Task.ID, Number: r.Attempt.Number, ModelProfile: r.Attempt.ModelProfile,
-		State: domain.AttemptState(r.Attempt.State),
-	}, nil
+			ID: r.Task.ID, Repository: r.Task.Repository, BaseRef: r.Task.BaseRef, Objective: r.Task.Objective,
+			ExecutionClass: domain.ExecutionClass(r.Task.ExecutionClass), State: domain.TaskState(r.Task.State),
+		}, domain.Attempt{
+			ID: r.Attempt.ID, TaskID: r.Task.ID, Number: r.Attempt.Number, ModelProfile: r.Attempt.ModelProfile,
+			State: domain.AttemptState(r.Attempt.State),
+		}, nil
 }
