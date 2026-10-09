@@ -3,8 +3,11 @@ package agentd
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestClientInitializesThenStartsThreadAndTurn(t *testing.T) {
@@ -62,5 +65,46 @@ func TestClientResumesThreadAndInterruptsTurn(t *testing.T) {
 		if !strings.Contains(output.String(), method) {
 			t.Fatalf("outbound messages missing %s: %s", method, output.String())
 		}
+	}
+}
+
+func TestClientCallReturnsAtContextDeadlineWhenAppServerIsSilent(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	defer reader.Close()
+	client := NewClient(reader, io.Discard)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- client.Initialize(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Initialize() error = %v; want the context deadline", err)
+		}
+		if !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("Initialize() error = %v; a submitted request whose reply was not read must be reported as outcome unknown", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Initialize() stayed blocked in the transport read after its context deadline")
+	}
+}
+
+func TestClientCollectTurnEventsReturnsAtContextDeadlineWhenAppServerIsSilent(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	defer reader.Close()
+	client := NewClient(reader, io.Discard)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := client.CollectTurnEvents(ctx); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CollectTurnEvents() error = %v; want the context deadline", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("CollectTurnEvents() stayed blocked in the transport read after its context deadline")
 	}
 }

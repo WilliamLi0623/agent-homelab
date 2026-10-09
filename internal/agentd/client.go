@@ -7,9 +7,15 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 )
+
+// ErrOutcomeUnknown marks a request that was written to the App Server but
+// whose reply was not read before the context ended: the server may have acted
+// on it, so the caller must reconcile instead of replaying it.
+var ErrOutcomeUnknown = errors.New("app server request outcome unknown")
 
 type Event struct {
 	Method string          `json:"method"`
@@ -17,7 +23,8 @@ type Event struct {
 }
 
 type Client struct {
-	reader      *bufio.Scanner
+	input       io.Reader
+	lines       chan scannedLine
 	writer      io.Writer
 	nextID      int
 	initialized bool
@@ -25,7 +32,45 @@ type Client struct {
 }
 
 func NewClient(input io.Reader, output io.Writer) *Client {
-	return &Client{reader: bufio.NewScanner(input), writer: output, nextID: 1}
+	return &Client{input: input, writer: output, nextID: 1}
+}
+
+// scannedLine is one JSONL line or the terminal read result: err is nil for a
+// line, the scanner error for a failed read, and io.EOF at the end of input.
+type scannedLine struct {
+	line []byte
+	err  error
+}
+
+// nextLine returns the next transport line. Reads happen in one goroutine so
+// that a silent App Server cannot block the caller past its context; the
+// goroutine ends when the transport reaches EOF or fails (Process.Close
+// closes it) and is otherwise parked on the blocked read, never on a lock.
+func (c *Client) nextLine(ctx context.Context) ([]byte, error) {
+	if c.lines == nil {
+		c.lines = make(chan scannedLine, 1)
+		go func(input io.Reader, lines chan<- scannedLine) {
+			scanner := bufio.NewScanner(input)
+			for scanner.Scan() {
+				lines <- scannedLine{line: append([]byte(nil), scanner.Bytes()...)}
+			}
+			err := scanner.Err()
+			if err == nil {
+				err = io.EOF
+			}
+			lines <- scannedLine{err: err}
+			close(lines)
+		}(c.input, c.lines)
+	}
+	select {
+	case next, ok := <-c.lines:
+		if !ok {
+			return nil, io.EOF
+		}
+		return next.line, next.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (c *Client) Initialize(ctx context.Context) error {
@@ -128,14 +173,18 @@ func (c *Client) CollectTurnEvents(ctx context.Context) ([]Event, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !c.reader.Scan() {
-			if err := c.reader.Err(); err != nil {
-				return nil, fmt.Errorf("read app server event: %w", err)
-			}
+		line, err := c.nextLine(ctx)
+		if errors.Is(err, io.EOF) {
 			return nil, io.EOF
 		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("read app server event: %w", err)
+		}
 		var message wireMessage
-		if err := json.Unmarshal(c.reader.Bytes(), &message); err != nil {
+		if err := json.Unmarshal(line, &message); err != nil {
 			return nil, fmt.Errorf("decode app server event: %w", err)
 		}
 		if message.Method == "" {
@@ -159,14 +208,18 @@ func (c *Client) call(ctx context.Context, method string, params any) (map[strin
 		return nil, err
 	}
 	for {
-		if !c.reader.Scan() {
-			if err := c.reader.Err(); err != nil {
-				return nil, fmt.Errorf("read app server response: %w", err)
-			}
+		line, err := c.nextLine(ctx)
+		if errors.Is(err, io.EOF) {
 			return nil, io.EOF
 		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("%w: app server %s: %w", ErrOutcomeUnknown, method, ctx.Err())
+			}
+			return nil, fmt.Errorf("read app server response: %w", err)
+		}
 		var message wireMessage
-		if err := json.Unmarshal(c.reader.Bytes(), &message); err != nil {
+		if err := json.Unmarshal(line, &message); err != nil {
 			return nil, fmt.Errorf("decode app server response: %w", err)
 		}
 		if message.Method != "" {
