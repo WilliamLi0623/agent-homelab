@@ -1,5 +1,9 @@
 # WP-01B response to Muse, 2026-10-08
 
+Archive note: this response is copied from the verified f09b6d6 source commit.
+Its final-check list describes the state when that commit was authored; subsequent
+exact-SHA results are in [review and verification](wp01b-s1-review-and-verification-2026-10-08.md).
+
 TASK: verify the supplied review and repair surviving findings.
 ROLE: codex-b, owner-authorized continuation.
 BRANCH: agent/wp01b-t6-integration-20261007, draft PR #16 against main.

@@ -1,12 +1,27 @@
 # WP-01B work order (store transitions), 2026-10-05
 
+Current override (2026-10-08, Muse follow-up): **T5 PARTIAL, operational gate
+CLOSED**. S1 task identity gap reproduced at a607675; repair f09b6d6 on draft
+PR #16 passes local required checks, exact-head Gemini Standards/narrow Spec
+APPROVE, and all six jobs of Linux/race CI37722850621. The accepted numeric task.id comparison rejects real
+source-template clone ids and cross-container move composite ids; a reviewed
+operation-specific durable identity/specification decision is required. T8 owner
+acceptance, trusted identity / R5-A2-f and WP-01C remain gated. Prior APPROVE/CI
+records below are historical and missed the reproduced condition. See the newest
+checkpoint in [CURRENT_STATE](../CURRENT_STATE.md) and the response on PR #16.
+
 Current reconciliation (2026-10-08): the owner instructed codex-b to resolve
-the parallel lines. Canonical implementation is `f2d37b9` on
+the parallel lines. Canonical rollup is `a607675` (source checkpoint `f2d37b9`) on
 `agent/wp01b-t6-integration-20261007`, standalone main-based PR #16. The older
 `8739a30`/`247af73` T5 line is SUPERSEDED for integration and retained unchanged.
 The board carrier remains `claude/repo-status-audit-da0af8`. See
 [line reconciliation and exact evidence](wp01b-line-reconciliation-2026-10-08.md).
 Historical narrative below is preserved; the current task states take precedence.
+
+Terminal rollup evidence: exact a607675 CI37719047029 completed SUCCESS on all
+six jobs; exact documentation supplement Standards/Spec APPROVE. Board7960946
+CI37719041779 passed four jobs on its documentation-only tree. Supporting PRs
+9 and 12-15 remain drafts, with their commits and historical reports preserved.
 
 Historical owner: orchestrator. Writer: one worker per task, one task at a time, branch `agent/wp01b-store-20261005`
 (worktree `.claude/worktrees/wp01b-store-20261005`). Current continuation: codex-b orchestrates and independently runs
@@ -29,7 +44,7 @@ meets the real schema.
 | T5 | CUTOVER in one change: existing store writers bump `revision`, the Manager sends each mutating PVE request once with its issuance written first and settles through S0 or S1, no time-based or status-only recovery, Stop and replacement paths require S; register migration 17; fix fixtures that violate schema-17 invariants | `internal/store`, `internal/sessionruntime` | every package green with 17 registered; negative controls for late delivery; replacement-row and create paths covered | REVIEW: selected 919052c cutover included in f2d37b9, review/CI recorded; 8739a30 + 247af73 parallel implementation SUPERSEDED for integration, not merged |
 | T6 | Login fence write path, instance lock, admission registry shared by Manager, thread service and account service | `internal/sessionruntime`, `internal/sessionthread`, `internal/sessionaccount` | A2 C8 rows R5-A2-d..f; WP00B fixture shows `opens` stays 1 after a failed cleanup | PARTIAL: lock/admission/login-fence and private Stop authority at f2d37b9 reviewed, Linux/race green; R5-A2-f real trusted identity matrix remains open, production identity gate closed |
 | T7 | Allocator skips held VMIDs; WP-01E inventory query of held VMIDs; Linux run on hosted CI | `internal/store`, `internal/sessionruntime` | A2 C6 list | REVIEW: implemented with exact held-VMID prefilters at 813d108, included in f2d37b9; negative controls, Linux tests and hosted race passed |
-| T8 | Non-author review of the exact SHA of T3-T7 and owner acceptance, then WP-01C | - | verdict recorded | PARTIAL: full-range Standards/Spec and exact supplements APPROVE through f2d37b9, six-job CI green; documentation rollup exact-head CI, real identity matrix and owner acceptance remain; WP-01C gated |
+| T8 | Non-author review of the exact SHA of T3-T7 and owner acceptance, then WP-01C | - | verdict recorded | PARTIAL: full-range Standards/Spec and exact supplements APPROVE through a607675, exact rollup six-job CI green; real identity matrix and owner acceptance remain; WP-01C gated |
 
 Finding that re-scoped T2 (2026-10-05, T2 attempt): registering migration 17 makes the existing store unusable in three ways that
 cannot be separated. (1) The `revision` column exists only after the migration, so bumping it and registering are one step.
