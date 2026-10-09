@@ -1,6 +1,54 @@
 # Current state (canonical)
 
-## Current checkpoint: 2026-10-09 05:10 UTC, codexctl retired on the WP-01B branch, PRs merged, B17 measured
+## Current checkpoint: 2026-10-09 16:45 UTC, WP-01B on main, B17 mitigated, reviewer codex-a, D35-D37
+
+- **Main is at or after `2fd73eb`.** PR #23 brought the whole WP-01B line (migration 18, codexctl
+  retirement S0-S3, P28 probes, H2 MCP principals) into `main`; #16 closed as merged. Hosted CI on
+  `main` pushes: success at `f8418b1` and `2fd73eb`; one failure (`6c13ef8`) was the
+  agentd pipe defect below. P29 therefore has hosted push evidence, but is not closed: Go 1.22 is
+  untested and the race job is skipped on push (owner deferred; must be restored before final V3
+  acceptance).
+- **WP-01B state:** T1, T3-T5, T7 implemented and reviewed (codex-b APPROVE through `9f97439`, codex-a
+  APPROVE for H2 `db029a3`); migration 18 is not applied to any live database. Still open: T6 R5-A2-f
+  (trusted account fingerprint registry; design `r5a2f-account-fingerprint-design-2026-10-09.md`
+  written, under review; implementation needs B5 and one owner-run interactive enrollment login)
+  and the T8 owner acceptance with the real identity matrix. WP-01C/D/R/E/F stay gated behind T8.
+- **B17 mitigated, not closed:** nftables table `codex_b17` on the Controller guest restricts port 18080 to
+  loopback and the guest's own address (owner-confirmed, applied and verified 2026-10-09, persistent,
+  rollback is `b17-firewall.sh rollback` on the Proxmox host). A 30-minute sample saw no external client.
+  The Controller itself still has no request authentication; design
+  `controller-request-auth-design-2026-10-09.md` (codex-a APPROVE, design only) is merged; implementation
+  and its redeploy gate are not started.
+- **D35 coding and review routing (owner):** all coding runs as Claude Code (Sonnet 5.5, effort high) in tmux
+  on the development LXC, one sole writer per worktree, tasks and results under `_inputs/<task>/`; Muse
+  services are stopped and refuse manual start; independent review runs on codex-a (owner, codex-b weekly
+  quota 99% used), each run fresh, with stdin closed (a codex exec run with an open stdin hangs).
+- **D36 Hermes (approved, H1-H2 done):** Hermes v0.21.6 for `dev` on 230 and for `hermes` on guest 231
+  (`hermes-ops`, privileged LXC, owner-created), GLM 5.3 Flash, SOUL.md written for both; the MCP gateway
+  supports named principals with per-principal tool allowlists and read-only annotations (H2). H3 still
+  needs the gateway deployment (runtime gate B8), a Hermes token (owner credential action) and closing
+  the terminal-class tools on 231; H4 is blocked until 231 is proven unable to reach the Controller port
+  (the firewall now does this: verified).
+- **D37 model routing (owner, 2026-10-09):** repo search, test runs and log analysis by subagents use
+  DeepSeek V4.1 Flash at `high`; Hermes reasons with GLM 5.3 Flash at `medium`; MiMo is not adopted (2.5 and
+  2.6 are 1.8-2.5x slower with no accuracy gain). DeepSeek and Muse share one provider quota window (same
+  reset timestamp), GLM does not; so Muse must not take bulk work while DeepSeek subagents run. Bake-off,
+  9 + 2 runs of 8 checked prompts: speed per prompt GLM and DeepSeek 36-39 s at medium/high, 60-80 s at max,
+  MiMo 68-93 s at any level; accuracy equal after reading the answers (the automatic checks mis-scored the
+  Chinese answers to two prompts). Max effort gave no accuracy gain.
+- **Full-repository review by codex-a** (read-only, five areas, snapshot of `f8418b1`, outputs under
+  `/srv/agents/codex-review/fullrepo-f8418b1/out/`): area 01 found 6 confirmed issues (2 P1: credential-bearing
+  redirects allow an https-to-http downgrade, the Responses bridge accepts foreign Host/Origin; 4 P2) fixed
+  test-first on `agent/fix-api-auth-20261009` (review queued); areas 02-05 are running in order and wait for
+  the 5-hour window when needed. Findings are triaged by the orchestrator; PLAUSIBLE ones are not treated as defects.
+- **Defect found through a CI flake:** `internal/agentd/process.go` closed a child's stdout pipe too early, so a
+  response written just before the child exited could be lost (read on a closed file); fixed with a
+  deterministic regression test on `agent/flake-codexrouting-20261009` (review queued). The other flaky test
+  (operator deadline) was already fixed on main; its extra coverage test is in review round 2.
+- **In flight (Claude Code workers):** P18 failure-injection matrix on fakes, P30 operator documentation
+  accuracy pass. No live infrastructure, no credential, no deletion in any of them.
+
+## Checkpoint: 2026-10-09 05:10 UTC, codexctl retired on the WP-01B branch, PRs merged, B17 measured
 
 - **Merged (merge commits, SHAs kept):** PR #19 (Hermes assessment) and PR #10 (board) into
   `main` (`ac151c3`); PR #18 (P28 residual probes, codex-b APPROVE at `25f48ec`) and PR #17
