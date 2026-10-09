@@ -202,7 +202,30 @@ func proxyController(writer http.ResponseWriter, request *http.Request, config u
 		}
 	}
 	writer.WriteHeader(response.StatusCode)
+	if flusher, ok := writer.(http.Flusher); ok && strings.HasPrefix(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
+		// Push the headers now and every chunk as it arrives, so a quiet
+		// event stream is not held in the server's output buffer.
+		flusher.Flush()
+		copyAndFlush(writer, flusher, response.Body)
+		return
+	}
 	_, _ = io.Copy(writer, response.Body)
+}
+
+func copyAndFlush(writer io.Writer, flusher http.Flusher, body io.Reader) {
+	buffer := make([]byte, 4<<10)
+	for {
+		n, readErr := body.Read(buffer)
+		if n > 0 {
+			if _, err := writer.Write(buffer[:n]); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+		if readErr != nil {
+			return
+		}
+	}
 }
 
 func writeUIError(writer http.ResponseWriter, status int, message string) {
