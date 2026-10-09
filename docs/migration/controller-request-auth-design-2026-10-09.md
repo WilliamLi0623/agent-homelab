@@ -248,8 +248,11 @@ upgrade, before anyone could create their tokens, and would turn the security fi
 ### 3.4 Rollout steps
 
 Each live step follows the project's runtime-change rule (target identity, recorded intent, one
-submission, read back). The Controller restart in steps 3 and 5 is owner-confirmed production
-action (B8 deployment gate).
+submission, read back). Each Controller restart (steps 1, 3 and 5) and each BFF or gateway
+restart is an owner-confirmed production action (B8 deployment gate) and interrupts open
+connections, including event streams; clients reconnect, and an interrupted mutation is read
+back, never replayed. Schedule the restarts for a quiet window and do not restart while a
+`dispatch` or `complete` is in flight.
 
 1. Merge and review the code; deploy it with no configuration (mode off). Verify the warning line.
 2. Owner generates three tokens (7.1), writes the hash file (mode 0640, owned by the Controller's
@@ -313,8 +316,10 @@ controller auth principal=anonymous route="GET /v1/tasks" outcome=would-unauthor
 - Scheme `Bearer`, case-insensitive, one space, then a token matching `^[A-Za-z0-9._~+/=-]+$`
   (RFC 6750 b64token) of at least 32 characters. A shorter, empty, whitespace-only (including
   Unicode spaces such as U+00A0 and U+3000), embedded-space, control-character, `Basic`, or
-  query-string token is refused before hashing. The length floor makes a hand-chosen weak token
-  unusable even if someone writes its hash into the file (the file cannot show token length).
+  query-string token is refused before hashing. The 32-character minimum is a length floor, not an
+  entropy guarantee: a long predictable string passes it. It only stops short hand-chosen tokens
+  from being usable (the file holds hashes and cannot show token length). Strength comes from
+  mandatory random generation (7.1), which no runtime check can verify.
 - Tokens in query strings or cookies are never read.
 
 5.2 Responses
@@ -428,8 +433,10 @@ loader bits (`O_NONBLOCK`, FIFO) run on Linux.
 
 7.1 Issue
 
-- Generate 32 random bytes, hex or base64url encoded (at least 43 characters; the runtime floor is
-  32), on the machine that will hold it, with no shell echo into history, e.g.
+- **Mandatory:** generate every token from at least 32 bytes of a cryptographic random source, hex
+  or base64url encoded (at least 43 characters; the runtime floor of 32 characters is only a
+  length check, see 5.1). Never derive a token from a passphrase, a name, a date or any
+  human-chosen text, even a long one. Generate it on the machine that will hold it, with no shell echo into history, e.g.
   `umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > token-file`.
 - Hash the exact bytes: `sha256sum < token-file | cut -d' ' -f1`. Do not use `echo "$T" |
   sha256sum` (adds a newline; the hash will never match, see 5.5).
@@ -438,11 +445,22 @@ loader bits (`O_NONBLOCK`, FIFO) run on Linux.
   in the repository, a chat, a ticket or a command line argument. One credential per principal;
   never share a token between two principals.
 
-7.2 Rotate (no outage, restart-based in v1)
+7.2 Rotate (credential overlap, restart-based in v1)
+
+The overlap is in the credentials, not in the processes: while both entries are in the file, the
+Controller accepts the old and the new token, and a caller can switch at its own pace. It is not
+an uninterrupted service. Every Controller restart and every caller restart closes open
+connections, including `events/stream`. In-flight requests can fail and clients must reconnect.
+A restart during an in-flight `dispatch` or `complete` leaves the outcome for the caller
+unknown; the caller must read the task back and must not replay the mutation (UNKNOWN rule).
+Rotation therefore needs two Controller restarts (steps 1 and 4) and one restart of the caller
+(step 2), and is scheduled in a quiet window by the runtime operator, as in 3.4.
 
 1. Add a second entry for the same caller with the next generation in the name, for example
-   `task-ui-bff.g2`, same scopes, new hash. Restart the Controller (or reload, 7.4).
-2. Change the caller's token variable and restart the caller.
+   `task-ui-bff.g2`, same scopes, new hash. Restart the Controller (or reload, 7.4). The old
+   token keeps working.
+2. Change the caller's token variable and restart the caller (the old process may keep using the
+   old token until then).
 3. Watch the audit: only `task-ui-bff.g2` appears for that caller for at least one caller cycle.
 4. Remove the old entry; restart the Controller. Confirm the old token now gets 401 (probe once).
 
