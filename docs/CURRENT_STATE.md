@@ -1,6 +1,34 @@
 # Current state (canonical)
 
-## Current checkpoint: 2026-10-09, coder routing change and Hermes track
+## Current checkpoint: 2026-10-09 03:00 UTC, Hermes decisions, Muse paused, B17
+
+- **Owner decisions on WP-HERMES-01:** H-D1 approved and H1 executed: Hermes v0.21.6
+  (commit `818c13b`) installed for `dev` in the development LXC, `hermes doctor` without
+  blocking issues, model GLM 5.3 Flash on the existing cch endpoint through `key_cmd` (no
+  second copy of the key), no Controller/gateway/infrastructure credential on the host.
+  H-D2: GLM 5.3 Flash answered all three bake-off prompts correctly and drove one read-only
+  Claude Code and one OpenCode delegation correctly; DeepSeek V4.1 Flash shares the
+  exhausted cch weekly plan (HTTP 503, reset 11:39 UTC) and stays the fallback; Gemini 3.8
+  Flash would need a new credential. H-D3: privileged LXC with the fixed VMID 231
+  (`hermes-ops`), MCP toolset only; creation script for the PVE host is in the handover
+  directory because the development LXC has no PVE credential. H-D4: the ChatGPT MCP tunnel
+  retires in H5, after the H4 parallel run. Record: assessment @ `52f3963`.
+- **Muse paused (D35 executed):** the two Muse lane services and the shared OpenCode
+  backend are stopped, disabled and refuse manual start (drop-in
+  `99-paused-d35-20261009.conf`, verified); no OpenCode session was busy or retrying.
+- **Lanes:** primary `da96d8d` re-review CHANGES_REQUESTED (two P2: release and attempt
+  recovery receipts are returned without full value/consistency validation, 12 negative
+  probe cases); Claude Code worker `claude-impl:primary-receipts` repairs it. P28 `25f48ec`
+  (approved test-only flake fix, RED reproduced with GOMAXPROCS=1 and -race) is in review;
+  the lane registry allows that one existing file (backup kept, decision logged).
+- **B17 SEC-CTRL-AUTH (new):** historical records put the production Controller on
+  `0.0.0.0:18080` while ordinary `/v1` routes have no request authentication, so any host
+  reaching that port could create, dispatch, complete, cancel or retry tasks. Historical
+  evidence, not a fresh probe. Next: runtime operator reads the live listen address and
+  firewall; then loopback/private binding or Controller request authentication. Hermes H4
+  waits until guest 231 is proven unable to reach the Controller port.
+
+## Checkpoint: 2026-10-09, coder routing change and Hermes track
 
 Recorded by Claude (Opus 5.5) as orchestrator, running inside the development LXC
 (guest 230), from Git, review receipts and lane ledgers read at 02:00-02:30 UTC.
