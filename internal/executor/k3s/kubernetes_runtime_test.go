@@ -928,3 +928,53 @@ func TestKubernetesRuntimeCleanupDoesNotDeleteOrphanPodWithoutKnownJobUID(t *tes
 		t.Fatalf("deleted %d orphan Pod(s) without a known Job UID", podDeletes)
 	}
 }
+
+func TestKubernetesRuntimeProductionWorkerRoutesProduceValidKubernetesLabels(t *testing.T) {
+	routes := map[string]modelrouter.ResolvedRoute{
+		"normal":   {Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "high", BaseURL: "https://openai.example.invalid/v1", SecretName: "openai-model-gateway", SecretKey: "api-key"},
+		"fallback": {Mode: modelrouter.ModeQuotaFallback, Generation: 1, Role: modelrouter.RoleWorker, Provider: "cch", Model: "glm-5.3-flash", WireAPI: modelrouter.WireAPIChatCompletions, ReasoningEffort: "max", BaseURL: "https://cc-hub.example.invalid/v1", SecretName: "cch-model-gateway", SecretKey: "api-key"},
+	}
+	for name, route := range routes {
+		t.Run(name, func(t *testing.T) {
+			var manifest struct {
+				Metadata struct {
+					Labels map[string]string `json:"labels"`
+				} `json:"metadata"`
+				Spec struct {
+					Template struct {
+						Metadata struct {
+							Labels map[string]string `json:"labels"`
+						} `json:"metadata"`
+					} `json:"template"`
+				} `json:"spec"`
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if err := json.NewDecoder(r.Body).Decode(&manifest); err != nil {
+					t.Fatal(err)
+				}
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"metadata":{"name":"job"}}`))
+			}))
+			defer server.Close()
+			r := NewProductionKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "default", Token: "secret", WorkerImage: "worker:latest", ServiceAccount: "sa", HTTPClient: server.Client()})
+			route := route
+			if _, err := r.CreateJob(context.Background(), JobRequest{TaskID: "task", AttemptID: "attempt", Route: &route}); err != nil {
+				t.Fatal(err)
+			}
+			for scope, labels := range map[string]map[string]string{"job": manifest.Metadata.Labels, "pod": manifest.Spec.Template.Metadata.Labels} {
+				if labels["codex-route-fingerprint"] == "" {
+					t.Fatalf("%s labels lack the route fingerprint: %v", scope, labels)
+				}
+				for key, value := range labels {
+					if !validLabelValue(value) {
+						t.Errorf("%s label %s has an invalid Kubernetes label value of length %d: %q", scope, key, len(value), value)
+					}
+				}
+			}
+		})
+	}
+}

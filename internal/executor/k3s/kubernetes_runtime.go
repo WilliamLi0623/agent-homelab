@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -308,10 +309,13 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobPending}, nil
 }
 
+// routeFingerprint is the full SHA-256 of the route, encoded as 52 lowercase
+// base32 characters so it fits a Kubernetes label value (63 characters at
+// most); the 64-character hex form is rejected by the API server.
 func routeFingerprint(route modelrouter.ResolvedRoute) string {
 	encoded, _ := json.Marshal(route)
 	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:])
+	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:]))
 }
 
 func workerCommand(config KubernetesConfig) string {
