@@ -226,6 +226,15 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 	if progress.Step == store.ReleaseStepDone && progress.State == store.ReleaseStateCompleted {
 		return a.deleteReleasedClaim(ctx, claim)
 	}
+	if progress.State == store.ReleaseStateRunning && releaseStepMutates(progress.Step) {
+		// The step was submitted (or may have been) and its outcome never
+		// reached the ledger: the external result is unknown, not absent.
+		summary := fmt.Sprintf("release step %s was in flight and its outcome was not recorded; external outcome is unknown", progress.Step)
+		if err := a.store.UpdateReleaseProgress(ctx, claim.TaskID, claim.AttemptID, progress.Step, store.ReleaseStateUnknown, summary); err != nil {
+			return fmt.Errorf("%w: persist UNKNOWN for in-flight step %s: %w", ErrCapacityReleaseUnsafe, progress.Step, err)
+		}
+		return fmt.Errorf("%w: step %s is UNKNOWN until reconciled", ErrCapacityReleaseUnsafe, progress.Step)
+	}
 	start := capacity.ReleaseStepCordon
 	if progress.Step != store.ReleaseStepNone {
 		if progress.State == store.ReleaseStateUnknown {
@@ -247,6 +256,9 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 		}
 	}
 	node := capacity.Node{VMID: claim.VMID, Generation: claim.Generation, TaskID: claim.TaskID, AttemptID: claim.AttemptID, KubeNode: claim.KubeNode, State: capacity.NodeStopped}
+	intent := func(intentCtx context.Context, _ capacity.Node, step capacity.ReleaseStep) error {
+		return a.store.UpdateReleaseProgress(intentCtx, claim.TaskID, claim.AttemptID, string(step), store.ReleaseStateRunning, "")
+	}
 	checkpoint := func(checkpointCtx context.Context, _ capacity.Node, step capacity.ReleaseStep, stepErr error) error {
 		// The operation has already been submitted: its outcome, notably
 		// UNKNOWN, must be persisted even when the caller cancelled the
@@ -264,7 +276,7 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 		}
 		return a.store.UpdateReleaseProgress(checkpointCtx, claim.TaskID, claim.AttemptID, string(step), state, summary)
 	}
-	if err := capacity.ReleaseWorkerFromStep(ctx, node, a.releaseOps, start, checkpoint); err != nil {
+	if err := capacity.ReleaseWorkerFromStepWithIntent(ctx, node, a.releaseOps, start, intent, checkpoint); err != nil {
 		return err
 	}
 	if err := a.store.UpdateReleaseProgress(ctx, claim.TaskID, claim.AttemptID, store.ReleaseStepDone, store.ReleaseStateCompleted, ""); err != nil {
@@ -296,6 +308,16 @@ func (a *CapacityAdapter) ReconcileRelease(ctx context.Context, claim Claim, obs
 		return ErrCapacityReleaseUnsafe
 	}
 	return a.store.ReconcileReleaseObservation(ctx, claim.TaskID, claim.AttemptID, claim.VMID, claim.Generation, claim.KubeNode, observation.ExpectedStep, observation.Resolution, observation.Nonce, observation.ExpectedUpdatedAt, observation.Audit, observation.Proof)
+}
+
+// releaseStepMutates reports whether a store release step submits an external
+// mutation. Verification steps only observe and may be re-run.
+func releaseStepMutates(step string) bool {
+	switch step {
+	case store.ReleaseStepCordon, store.ReleaseStepDrain, store.ReleaseStepRemoveNode, store.ReleaseStepStop, store.ReleaseStepDestroy:
+		return true
+	}
+	return false
 }
 
 func nextReleaseStep(step string) (capacity.ReleaseStep, error) {
