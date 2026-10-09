@@ -48,13 +48,22 @@ func startProcessCommand(cmd *exec.Cmd, environment []string) (*Process, error) 
 	if err != nil {
 		return nil, fmt.Errorf("open App Server stdin: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Use our own pipe instead of cmd.StdoutPipe: Wait closes a StdoutPipe read
+	// end as soon as the child exits, which would discard a final response that
+	// the child wrote just before exiting but the client has not read yet.
+	stdout, stdoutWriter, err := os.Pipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, fmt.Errorf("open App Server stdout: %w", err)
 	}
+	cmd.Stdout = stdoutWriter
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stdoutWriter.Close()
 		return nil, fmt.Errorf("start App Server: %w", err)
 	}
+	_ = stdoutWriter.Close()
 	process := &Process{Client: NewClient(stdout, stdin), cmd: cmd, stdin: stdin, stdout: stdout, done: make(chan struct{})}
 	go func() {
 		err := cmd.Wait()
@@ -121,6 +130,7 @@ func (p *Process) Close() error {
 		}
 	}
 	<-p.done
+	_ = p.stdout.Close()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.wait != nil {

@@ -59,6 +59,38 @@ func TestAgentdHelperProcess(t *testing.T) {
 	os.Exit(1)
 }
 
+// A child that writes its final response and exits immediately must not lose
+// that response: the reaper goroutine may observe the exit before the client
+// has read the buffered stdout line.
+func TestProcessDeliversResponseWrittenBeforeChildExit(t *testing.T) {
+	if os.Getenv("GO_WANT_AGENTD_EXIT_HELPER") == "1" {
+		scanner := bufio.NewScanner(os.Stdin)
+		if scanner.Scan() {
+			fmt.Fprintln(os.Stdout, `{"id":1,"result":{"ok":true}}`)
+		}
+		return
+	}
+	process, err := StartProcess(context.Background(), os.Args[0], []string{"-test.run=TestProcessDeliversResponseWrittenBeforeChildExit", "--", "app-server"}, []string{"GO_WANT_AGENTD_EXIT_HELPER=1"})
+	if err != nil {
+		t.Fatalf("StartProcess() error = %v", err)
+	}
+	t.Cleanup(func() { _ = process.Close() })
+	if err := process.Client.write(map[string]any{"id": 1, "method": "ping", "params": map[string]any{}}); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	select {
+	case <-process.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("child did not exit")
+	}
+	if !process.Client.reader.Scan() {
+		t.Fatalf("response written before child exit was lost: %v", process.Client.reader.Err())
+	}
+	if got := process.Client.reader.Text(); got != `{"id":1,"result":{"ok":true}}` {
+		t.Fatalf("response = %q", got)
+	}
+}
+
 func TestProcessCloseStopsChild(t *testing.T) {
 	if os.Getenv("GO_WANT_AGENTD_SLEEP_HELPER") == "1" {
 		select {}
