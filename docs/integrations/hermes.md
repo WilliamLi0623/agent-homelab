@@ -16,8 +16,13 @@ Hermes operator guest  ->  MCP gateway (private address, port 8090)  ->  Control
 - The operator guest reaches the **gateway port only**. It must never have a network path
   to the Controller port: ordinary Controller `/v1` routes have no request
   authentication, so network placement is their only protection (blocker B17,
-  assessment section 9). Do not start the Hermes parallel run (phase H4) until that path
-  is proven closed from the guest.
+  assessment section 9). A host firewall on the Controller guest restricts the Controller
+  port (applied 2026-10-09 per the orchestrator's task record; the rules are not in this
+  repository and this pass did not verify them from the Hermes guest). The design for
+  Controller request authentication is
+  `docs/migration/controller-request-auth-design-2026-10-09.md`; it is design only and
+  not implemented. Do not start the Hermes parallel run (phase H4) until the path is
+  proven closed from the guest.
 - The guest holds one credential for this integration: the Hermes gateway token. It holds
   no Controller, Proxmox, Kubernetes, Session or recovery-operator credential.
 - The gateway listens on loopback by default. Reaching it from another guest needs a
@@ -87,6 +92,8 @@ gateway. Set `MCP_GATEWAY_PRINCIPALS_FILE` in the existing `EnvironmentFile`
 
 ### Enforcement and audit
 
+- Authentication runs before the request body is parsed, so it applies to every `POST`,
+  notifications included (`internal/mcp/transport.go:131-145`).
 - `tools/list` returns only the principal's tools.
 - `tools/call` for any other name returns the JSON-RPC error `-32001 Tool not permitted`,
   identical for existing and non-existing tools, before any store or Controller code runs.
@@ -114,6 +121,24 @@ gateway. Set `MCP_GATEWAY_PRINCIPALS_FILE` in the existing `EnvironmentFile`
 `destructiveHint` and `openWorldHint` are `false` on every tool (none deletes data or
 reaches outside the Controller) and are always sent explicitly, because the MCP default
 for both is `true`.
+
+### What the principal does not give you
+
+- The principal limits which gateway tools Hermes may call; it is not Controller
+  authentication. `submit_task`, `send_message`, `cancel_task` and the three read tools
+  read or write the Controller SQLite file directly, so the Controller's HTTP layer never
+  sees them (`internal/mcp/server.go:213-392`). `continue_task` and, from H4,
+  `start_attempt` and `dispatch_task` reach the Controller as the gateway itself, with the
+  single `MCP_GATEWAY_CONTROLLER_TOKEN` (ignored by ordinary Controller routes), so
+  Controller-side logs cannot tell Hermes from another gateway client. Gateway log lines
+  carry the principal name.
+- `retry_task` goes through the Controller only when `MCP_GATEWAY_CONTROLLER_URL` is set;
+  `cancel_task` records `CANCELLED` and a `task.cancelled` event and, in the code read for
+  this pass, does not stop a running Job or release its worker
+  (`internal/store/tasks.go:94-124`). After a cancel, read `get_task_events` and leave
+  worker state to the operator recovery runbook.
+- Hermes stays an interaction layer: it never becomes an authority for task state,
+  routing, capacity or recovery (`docs/migration/hermes-interaction-assessment-2026-10-09.md`).
 
 ## Hermes configuration
 

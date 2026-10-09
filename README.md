@@ -2,7 +2,7 @@
 
 An experimental control plane for isolated, headless coding tasks on dynamic Proxmox LXCs.
 
-Codex Homelab V3 accepts a task through an API, MCP, CLI, or task console; the controller selects a model and execution class; a dedicated LXC joins K3s; Codex produces a local commit; and the controller publishes a branch and PR.
+Codex Homelab V3 accepts a task through the Controller REST API, the MCP gateway or the Web UI/BFF (the `codexctl` CLI is retired); the Controller resolves the model route and execution class; a dedicated LXC joins K3s; Codex produces a local commit; and the Controller records validation and the local ref and releases the worker. Branch push and PR creation (`internal/publication`) are not wired into any shipped binary: no `cmd/` or other package imports it.
 
 ## Status
 
@@ -24,10 +24,11 @@ The command is read-only. It prints `PLAN_VERSION=v3-final` followed by P0 throu
 
 - **Normal tasks:** `dedicated-lxc` is the default. One active task receives one disposable LXC in VMID range 3000–3899; privileged worker templates are reserved in 3900–3902.
 - **Special tasks:** `vm-special` uses VM101 only for incompatible, dangerous, or recovery work. Normal tasks must not route there.
-- **Models:** OpenAI/Codex remains the primary route. GLM-5.3 Flash now uses the coding-agent User-Agent through the GLM Chat Completions adapter; the updated worker image completed a Controller-dispatched task. This does not establish the full Responses/tool-use, OpenAI regression, or failure-injection matrix. Muse Spark remains the configured full-coding fallback; verify its live provider path before relying on it.
+- **Models:** the Controller resolves one fixed route per routing mode and role (`internal/modelrouter/routes.go:121-143`): in `normal` mode OpenAI `gpt-6-luna` over Responses at `high` effort for both roles; in `quota_fallback` mode GLM-5.3 Flash over Chat Completions at `max` effort for the worker role and Muse Spark over Responses at `xhigh` for the orchestrator role. The router performs no health-based selection or failover, and the mode changes only through the protected routing-state endpoint. Historical evidence (2026-09-22): one Controller-dispatched GLM-5.3 Flash task completed on the updated worker image. That does not establish the OpenAI or Muse worker paths, automatic switching, or the failure-injection matrix; see [operations](docs/operations.md).
 - **Secrets:** Runtime model credentials are never committed, embedded in an LXC template, or mounted from Proxmox into a task.
+- **Authentication:** ordinary Controller `/v1` routes carry no request authentication (finding B17); only recovery, Session-operator and routing-state routes have bearer tokens. Network placement is the protection today. See [security](docs/security.md).
 
-Read [architecture](docs/architecture.md) for responsibility boundaries, [deployment](docs/deployment.md) for staged gates, [operations](docs/operations.md) for task workflows, and [security](docs/security.md) for isolation rules.
+Read [architecture](docs/architecture.md) for responsibility boundaries, [deployment](docs/deployment.md) for staged gates and process configuration, [operations](docs/operations.md) for task workflows and the protected recovery runbook, [recovery](docs/recovery.md) for reconciliation rules, [security](docs/security.md) for isolation rules, and `docs/integrations/` for the [MCP gateway and Hermes](docs/integrations/hermes.md), [ChatGPT MCP app](docs/integrations/chatgpt-mcp-app.md) and [self-hosted UI](docs/integrations/self-hosted-ui.md) clients.
 
 ## License
 

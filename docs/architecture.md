@@ -6,21 +6,45 @@ The controller decides **what** logical task happens. The model router decides *
 
 | Resource | Role | Normal coding work |
 | --- | --- | --- |
-| LXC210 `codex-control` | controller API, MCP, SQLite, task console, router, broker, capacity manager | forbidden |
+| LXC210 `codex-control` | Controller API (`cmd/controller`), SQLite, model router, execution broker, capacity manager | forbidden |
+| MCP gateway, task UI BFF | separate processes (`cmd/mcp-gateway`, `cmd/task-ui-bff`); the gateway opens the Controller SQLite file directly, so it runs where that file is readable | not applicable |
 | LXC220 `k3s-control` | privileged K3s server and control-plane services | forbidden by taint |
 | VM101 `codex-special-runner` | exceptional compatibility, recovery, and dangerous workloads | explicit `vm-special` only |
 | LXC3000–3899 | dedicated or shared K3s agent capacity | default path |
 
+The roles are the V3 design. Guest names, taints and live placement are deployment facts that source code cannot prove; this document does not claim they were re-checked, and the canonical live state is `docs/CURRENT_STATE.md`. What the code does enforce: dynamic VMIDs are allocated only inside 3000–3899 (`cmd/controller/config.go:17-18`), the template VMID must lie in 3900–3902 (`cmd/controller/config.go:19-20`), and the Controller never allocates the reserved IDs 3004, 3005, 3006, 3013, 3090 and 3900–3902 (`cmd/controller/main.go:80`).
+
 ## Task path
 
-`REST/MCP/UI → Controller → Model Router → Execution Broker → Capacity Manager → Proxmox LXC → K3s agent → task Job → codex-agentd → Codex → validation → immutable commit → controller publication`.
+`REST/MCP gateway/Web UI → Controller (BFF and gateway are separate processes) → model route → Execution Broker → Capacity Manager → Proxmox LXC → K3s agent → task Job → codex-agentd → Codex or the built-in tool loop → validation → local commit → durable completion record and worker release`.
 
-Every attempt uses an isolated worktree and attempt-specific `CODEX_HOME`. Provider failure starts a fresh attempt from the recorded base commit; a dirty workspace is never handed from OpenAI to Muse or GLM-5.3 Flash. Full-coding routes OpenAI primary then Muse. GLM-5.3 Flash is the coding-agent-only low-cost worker and remains fail-closed until its adapter is implemented.
+- REST is served by the Controller itself (`internal/api/server.go:244-265`). The UI BFF forwards a fixed allowlist of those routes (`cmd/task-ui-bff/main.go:134-165`).
+- The MCP gateway does **not** call the Controller for every tool. `submit_task`, `get_task`, `list_tasks`, `send_message`, `cancel_task` and `get_task_events` read or write the Controller SQLite file directly (`internal/mcp/server.go:213-392`). Only `start_attempt`, `retry_task`, `dispatch_task` and `continue_task` go through the Controller HTTP API, and only when `MCP_GATEWAY_CONTROLLER_URL` is set (`internal/mcp/server.go:171-176`, `internal/mcp/controller_client.go:42-109`). Without it, `dispatch_task` and `continue_task` fail closed while `start_attempt` and `retry_task` write the store directly.
+- A background loop in the Controller observes dispatched attempts every five seconds and completes them (`cmd/controller/main.go:204,216-225`); `POST /v1/tasks/{id}/attempts/{attemptID}/complete` is a manual trigger of the same completion step. Completion records validation and a local ref and then releases capacity (`internal/orchestrator/result_consumer.go:134-138`).
+- Branch push and PR creation exist only as a package (`internal/publication`). No `cmd/` binary or other package imports it, so the shipped Controller does not publish a branch or open a PR. Treat any earlier statement that it does as design intent.
+
+Every attempt uses an isolated workspace and attempt-specific `CODEX_HOME`: `codex-agentd` refuses to start unless the final directory of `CODEX_HOME` equals `CODEX_ATTEMPT_ID` (`cmd/agentd/main.go:579-591`).
+
+## Model routing
+
+A route is resolved per attempt from the Controller's routing state and frozen on the attempt (`internal/api/server.go:679-707,1083-1108`, `internal/modelrouter/routes.go:121-143`):
+
+| Mode | Role | Provider / model | Wire API | Effort |
+| --- | --- | --- | --- | --- |
+| `normal` | orchestrator, worker | OpenAI `gpt-6-luna` | Responses | `high` |
+| `quota_fallback` | orchestrator | Muse Spark 1.3 Contributor (CC Hub) | Responses | `xhigh` |
+| `quota_fallback` | worker | GLM-5.3 Flash (CC Hub) | Chat Completions | `max` |
+
+`Resolve` is a pure lookup. It performs no health-based selection, retry or failover (`internal/modelrouter/routes.go:119-120`). The mode changes only through the protected routing-state endpoint, and production automatic or cross-account switching stays disabled (`AGENTS.md`). A new or retried attempt is a new Attempt with a freshly resolved route; a dirty workspace is never handed to a different provider. The `profile` field on attempt and task requests is only a legacy role marker that maps to `worker` (`internal/api/server.go:1063-1081`); it cannot choose a provider or model.
+
+## Authentication boundary
+
+Only these Controller routes check a bearer token: task recovery (`CODEX_TASK_RECOVERY_OPERATOR_TOKEN`), Session runtime, account and thread operator routes (`CODEX_SESSION_OPERATOR_TOKEN`), and routing state (`CODEX_ROUTING_STATE_TOKEN`). The ordinary `/v1` routes (create, list, read, message, turn, attempt, dispatch, complete, cancel, retry, events) have no request authentication (finding B17). The design for named Controller service principals is `docs/migration/controller-request-auth-design-2026-10-09.md`; it is design only and nothing in it is implemented. Network placement and a host firewall on the Controller guest are the current protection; see [security](security.md).
 
 ## Invariants
 
 - `dedicated-lxc` is the global default; shared LXC and VM101 require policy.
-- Only Capacity Manager may mutate VMIDs 3000–3899. Its runtime identity may not modify persistent or protected guests.
+- Only Capacity Manager may mutate VMIDs 3000–3899. Its runtime identity may not modify persistent or protected guests. The VMID range is enforced in code; the Proxmox-side token privileges are a deployment fact not checked here.
 - Dynamic workers contain no provider key, Proxmox credential, GitHub token, private SSH key, or task data before claim.
 - `UNKNOWN` is a reconciliation state, not permission to replay a mutation.
 - Observable events may contain commands and model-provided summaries, never hidden chain-of-thought.
