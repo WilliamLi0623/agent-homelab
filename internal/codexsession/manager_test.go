@@ -252,6 +252,16 @@ func TestSessionManagerCreateTurnApprovalResumeSecondTurnKeepsRoutePinned(t *tes
 	if err := manager.RespondApproval(ctx, approval, "accept"); err != nil {
 		t.Fatal(err)
 	}
+	// forwardEvent clears the active turn before it publishes the notice, so
+	// reading turn-1's completion here proves the StartTurn fence is released.
+	select {
+	case notice := <-session.Notices:
+		if notice.Event == nil || notice.Event.Method != "turn/completed" {
+			t.Fatalf("completion notice=%+v", notice)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first-turn completion was not dispatched")
+	}
 	resumed, err := manager.ResumeThread(ctx, session.Thread.ID)
 	if err != nil {
 		t.Fatal(err)

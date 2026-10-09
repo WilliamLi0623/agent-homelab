@@ -257,3 +257,32 @@ snapshot (this report-only change cites it; tested bytes unchanged):
   `3c843d1` and the test-only delta since is covered by the focused
   re-run here. This report's own post-commit hash goes to the lane
   progress ledger, not inline.
+
+## Inherited flake follow-up
+
+- Decision: the orchestrator approved a test-only synchronization change in
+  `TestSessionManagerCreateTurnApprovalResumeSecondTurnKeepsRoutePinned`
+  (`internal/codexsession/manager_test.go`) after the reviewer's full-suite
+  gate failed once at line 264. No production code, fence or timeout changed.
+- Mechanism (inferred from source, consistent with the failures below):
+  `forwardEvent` clears `activeTurnID` on `turn/completed` asynchronously, so
+  `ResumeThread` plus the second `StartTurn` could run first and the
+  active/UNKNOWN fence correctly refused.
+- Reproduction (observed; umask 022, TMPDIR/GOTMPDIR/GOCACHE on local disk,
+  `GOFLAGS=-p=4`), before the fix, focused test `-count=300`:
+  - `GOMAXPROCS=1`, plain: exit 0, no failure.
+  - `GOMAXPROCS=1 -race`: exit 1; several iterations failed with
+    `manager_test.go:264: ... session has an active or ambiguous turn outcome`
+    (then `manager_test.go:217: EOF` from the fake server). This is the
+    reviewer's failure, reproduced.
+  - `GOMAXPROCS=4` plain with six busy-loop CPU hogs: exit 0, no failure.
+  - Full package `-count=20` (GOMAXPROCS=4): exit 0, no failure.
+- Fix: after `RespondApproval`, the test reads turn-1's `turn/completed`
+  notice from `session.Notices` (the pattern already used in the overlap
+  test). `forwardEvent` clears the active turn before publishing the notice,
+  so the fence is released before `ResumeThread`. Assertions are unchanged.
+- After the fix (GOMAXPROCS=4 `GOFLAGS=-p=4` unless noted): focused
+  `-count=300` exit 0; `-race -count=50` exit 0; `GOMAXPROCS=1 -race
+  -count=300` (the failing configuration) exit 0; `go build ./...` 0;
+  `go vet ./...` 0; `go test ./... -count=1` 0; `git diff --check` 0;
+  `check-public-hygiene.sh` 0.
