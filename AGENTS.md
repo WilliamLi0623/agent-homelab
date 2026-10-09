@@ -30,7 +30,7 @@ or the explicitly verified sanitized base; do not reconnect old history.
 | Implementer | one agent per write surface, named on the board | one bounded task: implement, test, commit, report the hash to the orchestrator, stop | pick its next task or change the plan |
 | Reviewer | an agent that is not the author | reviews an exact SHA or immutable range, records a verdict | edit the reviewed tree |
 | Verifier | usually Antigravity (Linux/PVE access) | runs the reviewed SHA in the stated environment, records evidence | mutate infrastructure beyond its written scope |
-| Subagent | started by another agent, routed by role (board D14): Muse Spark through `ccr` is the first choice for execution; repo search, test runs and log analysis use GLM or Muse Spark; Sonnet 5.5 is the native fallback; Opus plans only | bounded help for its parent: read-only search, scans and checks, or a change inside the parent's own write surface | own a separate write surface, or commit on another agent's surface |
+| Subagent | started by another agent, routed by role (board D14, amended by D37): repo search, test runs and log analysis use DeepSeek V4.1 Flash at `high`; coding workers are Claude Code (Sonnet 5.5) while Muse is out of quota (D35); Muse Spark through `ccr` returns only when the orchestrator reassigns a lane; GLM 5.3 Flash is the Hermes reasoning model; Opus plans only | bounded help for its parent: read-only search, scans and checks, or a change inside the parent's own write surface | own a separate write surface, or commit on another agent's surface |
 
 Bounded workers finish their assigned task, write the result and stop. Only the
 orchestrator chooses the next task and changes dependencies.
