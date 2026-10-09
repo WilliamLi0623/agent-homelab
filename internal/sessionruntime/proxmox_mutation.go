@@ -104,10 +104,8 @@ func (r *ProxmoxRuntime) PrepareMutation(ctx context.Context, request MutationRe
 		if config["lock"] != "" {
 			return PreparedMutation{}, ErrGuestLocked
 		}
-		for _, volume := range poolVolumeReferences(config) {
-			if request.DiscardWorkspace == "" || volume != request.DiscardWorkspace {
-				return PreparedMutation{}, ErrWorkspaceStillReferenced
-			}
+		if len(undiscardedMountReferences(config, request.DiscardWorkspace)) != 0 {
+			return PreparedMutation{}, ErrWorkspaceStillReferenced
 		}
 		method = http.MethodDelete
 		path += "?" + url.Values{"destroy-unreferenced-disks": {"0"}, "purge": {"0"}}.Encode()

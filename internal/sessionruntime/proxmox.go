@@ -287,6 +287,25 @@ func poolVolumeReferences(config map[string]string) map[string]string {
 	return references
 }
 
+// undiscardedMountReferences returns every mp*/unused* mount of a guest config
+// that destroying the guest would delete although it is not exactly the
+// explicitly discarded workspace volume. PVE destroys every mp*/unused* volume
+// with the guest whatever storage it is on, so the check is deliberately not
+// limited to "pool:" volumes: any other mount, storage-backed or not, fails
+// closed.
+func undiscardedMountReferences(config map[string]string, discardWorkspace string) map[string]string {
+	references := make(map[string]string)
+	for key, value := range config {
+		if !strings.HasPrefix(key, "mp") && !strings.HasPrefix(key, "unused") {
+			continue
+		}
+		if volumeID := volumeIDFromMount(value); discardWorkspace == "" || volumeID != discardWorkspace {
+			references[key] = volumeID
+		}
+	}
+	return references
+}
+
 // MoveWorkspace reassigns the exact workspace volume to the target guest with
 // PVE move_volume --target-vmid, guarded by both config digests so that a
 // concurrent config change aborts instead of moving the wrong state. It is
@@ -580,10 +599,8 @@ func (r *ProxmoxRuntime) Delete(ctx context.Context, vmid int, discardWorkspace 
 	if err != nil {
 		return err
 	}
-	for key, volumeID := range poolVolumeReferences(config) {
-		if discardWorkspace == "" || volumeID != discardWorkspace {
-			return fmt.Errorf("%w: %s references %s", ErrWorkspaceStillReferenced, key, volumeID)
-		}
+	for key, volumeID := range undiscardedMountReferences(config, discardWorkspace) {
+		return fmt.Errorf("%w: %s references %s", ErrWorkspaceStillReferenced, key, volumeID)
 	}
 	// PVE rejects a DELETE request body (501); options go in the query.
 	options := url.Values{"destroy-unreferenced-disks": {"0"}, "purge": {"0"}}
