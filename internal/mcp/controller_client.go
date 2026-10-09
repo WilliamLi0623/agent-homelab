@@ -130,7 +130,7 @@ func (c *ControllerClient) ForwardContinuation(ctx context.Context, taskID, atte
 	decodeErr := json.Unmarshal(payload, &response)
 	switch {
 	case status == http.StatusAccepted, status == http.StatusConflict && decodeErr == nil && response.ID != "":
-		if decodeErr != nil || response.ID == "" || response.TaskID != taskID || response.AttemptID != attemptID || response.IdempotencyKey != idempotencyKey {
+		if decodeErr != nil || !validContinuationReceipt(status, response, taskID, attemptID, idempotencyKey) {
 			return unknown, nil
 		}
 		return response, nil
@@ -153,6 +153,23 @@ func (c *ControllerClient) ForwardContinuation(ctx context.Context, taskID, atte
 		return unknown, nil
 	}
 	return ContinueTaskResult{}, fmt.Errorf("Controller request returned HTTP %d", status)
+}
+
+// validContinuationReceipt accepts only a receipt that names the request's
+// task, attempt and idempotency key, carries a continuation ID and a known
+// state, and whose state fits the HTTP status: 202 may report any recorded
+// state, 409 only a REJECTED continuation.
+func validContinuationReceipt(status int, receipt ContinueTaskResult, taskID, attemptID, idempotencyKey string) bool {
+	if receipt.ID == "" || receipt.TaskID != taskID || receipt.AttemptID != attemptID || receipt.IdempotencyKey != idempotencyKey {
+		return false
+	}
+	switch receipt.State {
+	case store.ContinuationDelivered, store.ContinuationUnknown, store.ContinuationPending:
+		return status == http.StatusAccepted
+	case store.ContinuationRejected:
+		return status == http.StatusAccepted || status == http.StatusConflict
+	}
+	return false
 }
 
 func (c *ControllerClient) findTaskForAttempt(ctx context.Context, attemptID string) (string, error) {
