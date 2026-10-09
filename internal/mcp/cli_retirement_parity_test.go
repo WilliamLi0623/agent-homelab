@@ -71,7 +71,7 @@ func attemptCount(t *testing.T, database *store.Store, taskID string) int {
 }
 
 // TestNormalOperationsWithoutDedicatedCLI proves every retained normal
-// capability the codexctl client exposes also works without that binary,
+// capability the retired codexctl client exposed also works without it,
 // over real HTTP transport: the MCP gateway drives a shared Controller
 // through its ControllerClient while REST drives the same Controller
 // directly. It covers REST create/dispatch/query, MCP submit/query,

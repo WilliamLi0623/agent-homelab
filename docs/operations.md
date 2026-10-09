@@ -2,9 +2,10 @@
 
 The controller is the authoritative task interface. Operators use the REST API,
 MCP, or the task console; they do not SSH into normal workers. The dedicated
-`codexctl` client is pending gated retirement: do not add new CLI callers, and
-prefer the REST/MCP paths below (equivalently available through MCP tools and
-the task console).
+`codexctl` client is retired (removed in S3); there is no CLI to install or
+call. Use the REST/MCP paths below (equivalently available through MCP tools
+and the task console), and the protected `curl` recovery runbook in this
+document for UNKNOWN attempt and release settlement.
 
 `GET /v1/health` reports controller liveness only; it does not prove the
 dispatcher, workers, or capacity paths work. `GET /v1/status` reports the
