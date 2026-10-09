@@ -1024,46 +1024,45 @@ func TestTaskReleaseReceiptPreservesOccurrenceAndEvent(t *testing.T) {
 	}
 }
 
+// Each receipt type is corrupted on its own fixture so the reader under test
+// is the one that fails: a shared fixture would let the attempt reader reject
+// first and never exercise the release reader's checks.
 func TestTaskRecoveryMalformedSemanticReceiptFailsClosed(t *testing.T) {
-	server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
-	taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-semantic-1")
-	createReleaseFixtureFor(t, database, taskID, attemptID)
-	body := releaseBodyFor(t, database, taskID, attemptID, "api-nonce-semantic-1", func(b map[string]any) { b["resolution"] = "effect_observed" })
-	settle := httptest.NewRecorder()
-	server.ServeHTTP(settle, recoveryRequest(t, http.MethodPost, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/release/reconcile", testTaskRecoveryToken, body))
-	if settle.Code != http.StatusOK {
-		t.Fatalf("settlement status = %d", settle.Code)
-	}
-	markAttemptUnknown(t, dbPath, taskID, attemptID)
-	if _, err := database.ReconcileUnknownAttempt(context.Background(), taskID, attemptID, "EXECUTION_FAILED", store.ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "c", EvidenceRef: "e"}); err != nil {
-		t.Fatalf("attempt settlement: %v", err)
-	}
-	raw, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	// Replace both audits with identifier-only JSON: structurally valid but
-	// semantically empty (no operator, confirmation, evidence, outcome).
-	if _, err := raw.Exec(`UPDATE task_events SET payload_json='{"task_id":"` + taskID + `","attempt_id":"` + attemptID + `"}' WHERE event_type IN ('attempt.reconciled','release.reconciled')`); err != nil {
-		t.Fatal(err)
-	}
-	before, err := database.ListTaskEvents(context.Background(), taskID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	read := httptest.NewRecorder()
-	server.ServeHTTP(read, recoveryRequest(t, http.MethodGet, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/recovery", testTaskRecoveryToken, nil))
-	if read.Code == http.StatusOK {
-		t.Fatalf("incomplete audits presented as receipts: %s", read.Body.String())
-	}
-	after, err := database.ListTaskEvents(context.Background(), taskID)
-	if err != nil || len(after) != len(before) {
-		t.Fatalf("read changed events %d -> %d", len(before), len(after))
-	}
-	if strings.Contains(read.Body.String(), "SQL") || strings.Contains(read.Body.String(), "payload_json") {
-		t.Fatalf("internal details leaked: %s", read.Body.String())
-	}
+	t.Run("attempt_receipt_only", func(t *testing.T) {
+		server, _, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+		taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-semantic-attempt")
+		markAttemptUnknown(t, dbPath, taskID, attemptID)
+		settle := httptest.NewRecorder()
+		server.ServeHTTP(settle, recoveryRequest(t, http.MethodPost, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/reconcile", testTaskRecoveryToken, echoedReconcileBody(taskID, attemptID, "EXECUTION_FAILED")))
+		if settle.Code != http.StatusOK {
+			t.Fatalf("settlement status = %d", settle.Code)
+		}
+		raw := openRawFixture(t, dbPath)
+		corruptEventPayload(t, raw, "attempt.reconciled", map[string]any{"outcome": nil, "operator": nil, "confirmation": nil, "evidence_ref": nil})
+		before := durableSnapshot(t, raw)
+		assertSanitizedFailure(t, authedObserveRecoveryHTTP(t, server, taskID, attemptID), attemptAuditFailure)
+		if durableSnapshot(t, raw) != before {
+			t.Fatal("failed read changed durable state")
+		}
+	})
+	t.Run("release_receipt_only", func(t *testing.T) {
+		server, database, dbPath := newTaskRecoveryServer(t, testTaskRecoveryToken)
+		taskID, attemptID := createKeyedTaskAndAttempt(t, server, "request-semantic-release")
+		createReleaseFixtureFor(t, database, taskID, attemptID)
+		body := releaseBodyFor(t, database, taskID, attemptID, "api-nonce-semantic-1", func(b map[string]any) { b["resolution"] = "effect_observed" })
+		settle := httptest.NewRecorder()
+		server.ServeHTTP(settle, recoveryRequest(t, http.MethodPost, "/v1/tasks/"+taskID+"/attempts/"+attemptID+"/release/reconcile", testTaskRecoveryToken, body))
+		if settle.Code != http.StatusOK {
+			t.Fatalf("settlement status = %d", settle.Code)
+		}
+		raw := openRawFixture(t, dbPath)
+		corruptEventPayload(t, raw, "release.reconciled", map[string]any{"operator": nil, "confirmation": nil, "evidence_ref": nil, "proof": nil, "nonce": nil})
+		before := durableSnapshot(t, raw)
+		assertSanitizedFailure(t, authedObserveRecoveryHTTP(t, server, taskID, attemptID), releaseAuditFailure)
+		if durableSnapshot(t, raw) != before {
+			t.Fatal("failed read changed durable state")
+		}
+	})
 }
 
 func TestTaskRecoveryOperatorEnableValidation(t *testing.T) {

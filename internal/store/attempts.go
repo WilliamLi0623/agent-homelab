@@ -16,6 +16,11 @@ var ErrAttemptNotFound = errors.New("attempt not found")
 var ErrAttemptRequiresReconciliation = errors.New("attempt outcome requires reconciliation")
 var ErrAttemptStillActive = errors.New("attempt is still active")
 
+// ErrReconcileAuditInvalid marks a persisted settlement receipt that is
+// incomplete, malformed, or contradicts the durable state it describes. Readers
+// fail closed on it; it never carries stored values.
+var ErrReconcileAuditInvalid = errors.New("persisted reconciliation audit is invalid")
+
 // ReconcileAudit attributes a recovery settlement: which operator confirmed
 // it and which evidence reference backs it. It is recorded in the same
 // transaction as the settlement.
@@ -78,17 +83,25 @@ func (s *Store) GetAttemptReconcileAudit(ctx context.Context, taskID, attemptID 
 		return nil, false, fmt.Errorf("decode attempt reconciliation audit: %w", err)
 	}
 	if audit["task_id"] != taskID || audit["attempt_id"] != attemptID {
-		return nil, false, fmt.Errorf("attempt reconciliation audit targets another attempt")
+		return nil, false, fmt.Errorf("%w: attempt reconciliation audit targets another attempt", ErrReconcileAuditInvalid)
 	}
-	switch domain.AttemptState(audit["outcome"]) {
-	case domain.AttemptProviderFailed, domain.AttemptExecutionFailed, domain.AttemptValidationFailed, domain.AttemptCompleted, domain.AttemptCancelled:
-	default:
-		return nil, false, fmt.Errorf("attempt reconciliation audit names an unknown outcome")
+	if err := validateAuditEvent(id, createdAt); err != nil {
+		return nil, false, err
 	}
 	for _, key := range []string{"operator", "confirmation", "evidence_ref"} {
 		if strings.TrimSpace(audit[key]) == "" {
-			return nil, false, fmt.Errorf("attempt reconciliation audit misses %s", key)
+			return nil, false, fmt.Errorf("%w: attempt reconciliation audit misses %s", ErrReconcileAuditInvalid, key)
 		}
+	}
+	// The recorded outcome must be the exact terminal state the settlement
+	// left the durable attempt in; terminal attempts never move again.
+	attempt, err := getAttempt(ctx, s.db, taskID, attemptID)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: attempt reconciliation audit has no readable attempt", ErrReconcileAuditInvalid)
+	}
+	outcome := domain.AttemptState(audit["outcome"])
+	if !reconciledOutcome(outcome) || outcome != attempt.State {
+		return nil, false, fmt.Errorf("%w: attempt reconciliation audit outcome contradicts the attempt", ErrReconcileAuditInvalid)
 	}
 	audit["event_id"] = id
 	audit["created_at"] = createdAt
@@ -106,4 +119,24 @@ func getAttempt(ctx context.Context, queryer interface {
 	}
 	attempt.State = domain.AttemptState(state)
 	return attempt, nil
+}
+
+// validateAuditEvent checks the event identity and time of a persisted
+// settlement receipt before it is exposed.
+func validateAuditEvent(id, createdAt string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("%w: event identity is empty", ErrReconcileAuditInvalid)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, createdAt); err != nil {
+		return fmt.Errorf("%w: event time is not a timestamp", ErrReconcileAuditInvalid)
+	}
+	return nil
+}
+
+func reconciledOutcome(state domain.AttemptState) bool {
+	switch state {
+	case domain.AttemptProviderFailed, domain.AttemptExecutionFailed, domain.AttemptValidationFailed, domain.AttemptCompleted, domain.AttemptCancelled:
+		return true
+	}
+	return false
 }

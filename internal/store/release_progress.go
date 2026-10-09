@@ -195,15 +195,8 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 		taskID, attemptID, step, nonce, audit.Operator, strings.TrimSpace(audit.Confirmation), strings.TrimSpace(audit.EvidenceRef), resolution, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return ErrReleaseProgressReconcile
 	}
-	settled := ""
-	switch {
-	case expectedStep == ReleaseStepNone:
-		return ErrReleaseProgressReconcile
-	case strings.HasPrefix(expectedStep, "VERIFY_") && resolution == ReleaseResolutionAbsent:
-		settled = ReleaseStatePending
-	case !strings.HasPrefix(expectedStep, "VERIFY_") && resolution == ReleaseResolutionObserved:
-		settled = ReleaseStateCompleted
-	default:
+	settled, ok := settledReleaseState(expectedStep, resolution)
+	if !ok {
 		return ErrReleaseProgressReconcile
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE release_progress SET state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ?`, settled, summary, time.Now().UTC().Format(time.RFC3339Nano), taskID, attemptID); err != nil {
@@ -239,26 +232,89 @@ func (s *Store) GetReleaseReconcileAudit(ctx context.Context, taskID, attemptID 
 	if err := json.Unmarshal([]byte(payload), &audit); err != nil {
 		return nil, false, fmt.Errorf("decode release reconciliation audit: %w", err)
 	}
-	if audit["claim_task_id"] != taskID || audit["attempt_id"] != attemptID {
-		return nil, false, fmt.Errorf("release reconciliation audit targets another attempt")
-	}
-	if _, ok := releaseStepOrder[audit["step"]]; !ok {
-		return nil, false, fmt.Errorf("release reconciliation audit names an unknown step")
-	}
-	if audit["state"] != ReleaseStatePending && audit["state"] != ReleaseStateCompleted {
-		return nil, false, fmt.Errorf("release reconciliation audit names an unknown state")
-	}
-	if audit["resolution"] != ReleaseResolutionObserved && audit["resolution"] != ReleaseResolutionAbsent {
-		return nil, false, fmt.Errorf("release reconciliation audit names an unknown resolution")
-	}
-	for _, key := range []string{"vmid", "generation", "kube_node", "expected_step", "expected_updated_at", "nonce", "proof", "operator", "confirmation", "evidence_ref"} {
-		if strings.TrimSpace(audit[key]) == "" {
-			return nil, false, fmt.Errorf("release reconciliation audit misses %s", key)
-		}
+	if err := s.validateReleaseReconcileAudit(ctx, taskID, attemptID, audit, id, createdAt); err != nil {
+		return nil, false, err
 	}
 	audit["event_id"] = id
 	audit["created_at"] = createdAt
 	return audit, true, nil
+}
+
+// settledReleaseState is the one settlement rule shared by the writer and the
+// receipt validator: verification steps are re-checked, never asserted, so an
+// absent observation reopens them as PENDING; every other effect step settles
+// COMPLETED only on an observed effect. Anything else is not a settlement.
+func settledReleaseState(step, resolution string) (string, bool) {
+	if _, ok := releaseStepOrder[step]; !ok || step == ReleaseStepNone {
+		return "", false
+	}
+	verify := strings.HasPrefix(step, "VERIFY_")
+	switch {
+	case verify && resolution == ReleaseResolutionAbsent:
+		return ReleaseStatePending, true
+	case !verify && resolution == ReleaseResolutionObserved:
+		return ReleaseStateCompleted, true
+	}
+	return "", false
+}
+
+// validateReleaseReconcileAudit checks a persisted release settlement receipt
+// as a record of that settlement: well-formed identity and occurrence marker,
+// an internally possible step/resolution/state combination, event identity and
+// time, agreement with the immutable release identity and with the
+// single-use confirmation ledger row written in the same transaction. It does
+// not compare the receipt with the current progress step, state or marker,
+// which legitimately move on after the settlement.
+func (s *Store) validateReleaseReconcileAudit(ctx context.Context, taskID, attemptID string, audit map[string]string, eventID, createdAt string) error {
+	invalid := func(reason string) error {
+		return fmt.Errorf("%w: release reconciliation audit %s", ErrReconcileAuditInvalid, reason)
+	}
+	if audit["claim_task_id"] != taskID || audit["attempt_id"] != attemptID {
+		return invalid("targets another attempt")
+	}
+	if err := validateAuditEvent(eventID, createdAt); err != nil {
+		return err
+	}
+	for _, key := range []string{"vmid", "generation", "kube_node", "step", "expected_step", "expected_updated_at", "state", "resolution", "nonce", "proof", "operator", "confirmation", "evidence_ref"} {
+		if strings.TrimSpace(audit[key]) == "" {
+			return invalid("misses " + key)
+		}
+	}
+	vmid, err := strconv.Atoi(audit["vmid"])
+	if err != nil || strconv.Itoa(vmid) != audit["vmid"] || vmid < 3000 || vmid > 3899 {
+		return invalid("names an invalid worker VMID")
+	}
+	if _, err := time.Parse(time.RFC3339Nano, audit["expected_updated_at"]); err != nil {
+		return invalid("names an invalid occurrence marker")
+	}
+	if audit["expected_step"] != audit["step"] {
+		return invalid("settles a different step than it observed")
+	}
+	if settled, ok := settledReleaseState(audit["step"], audit["resolution"]); !ok || settled != audit["state"] {
+		return invalid("records an impossible settlement")
+	}
+	var progressVMID int
+	var progressGeneration, progressNode string
+	err = s.db.QueryRowContext(ctx, `SELECT vmid, generation, kube_node FROM release_progress WHERE task_id = ? AND attempt_id = ?`, taskID, attemptID).Scan(&progressVMID, &progressGeneration, &progressNode)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return fmt.Errorf("read release progress identity: %w", err)
+	case progressVMID != vmid || progressGeneration != audit["generation"] || progressNode != audit["kube_node"]:
+		return invalid("names a different release identity")
+	}
+	var ledgerTask, ledgerAttempt, ledgerStep, ledgerOperator, ledgerConfirmation, ledgerEvidence, ledgerResolution string
+	err = s.db.QueryRowContext(ctx, `SELECT task_id, attempt_id, step, operator, confirmation, evidence_ref, resolution FROM release_recovery_confirmations WHERE nonce = ?`, audit["nonce"]).Scan(&ledgerTask, &ledgerAttempt, &ledgerStep, &ledgerOperator, &ledgerConfirmation, &ledgerEvidence, &ledgerResolution)
+	if errors.Is(err, sql.ErrNoRows) {
+		return invalid("has no consumed confirmation")
+	}
+	if err != nil {
+		return fmt.Errorf("read release confirmation ledger: %w", err)
+	}
+	if ledgerTask != taskID || ledgerAttempt != attemptID || ledgerStep != audit["step"] || ledgerOperator != audit["operator"] || ledgerConfirmation != audit["confirmation"] || ledgerEvidence != audit["evidence_ref"] || ledgerResolution != audit["resolution"] {
+		return invalid("disagrees with its consumed confirmation")
+	}
+	return nil
 }
 
 // ReconcileReleaseProgress is the only way to reopen an UNKNOWN step. The

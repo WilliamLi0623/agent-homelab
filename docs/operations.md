@@ -240,7 +240,12 @@ rejected without a second effect, and ordinary retry stays blocked while
 anything is UNKNOWN. After losing a response, read the state back instead of
 resubmitting blindly. Release receipts additionally survive later
 progression, claim removal, and Controller restart, because the readback
-serves the durable settlement event alongside the live progress row.
+serves the durable settlement event alongside the live progress row. The
+readback validates a receipt before returning it (event identity and time,
+worker VMID and occurrence marker, an attempt outcome equal to the durable
+attempt state, a release step/resolution/state combination the settlement can
+produce, and agreement with the consumed confirmation); an invalid or
+contradictory record yields a sanitized `500` and is never shown as a receipt.
 
 Release reconciliation additionally binds the observed release step, the
 resolution of the external effect, a single-use confirmation nonce, and the
