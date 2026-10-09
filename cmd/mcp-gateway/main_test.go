@@ -227,7 +227,7 @@ func TestBearerAuthenticatorComparesEveryCredentialWithoutEarlyExit(t *testing.T
 		comparisons++
 		return subtle.ConstantTimeCompare(a, b)
 	}}
-	for _, token := range []string{"first-token", "third-token", "default", "nothing-matches", ""} {
+	for _, token := range []string{"first-token", "third-token", "default", "nothing-matches", "x"} {
 		comparisons = 0
 		request := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 		request.Header.Set("Authorization", "Bearer "+token)

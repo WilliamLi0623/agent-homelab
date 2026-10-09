@@ -63,11 +63,20 @@ printf %s "$TOKEN" | sha256sum | cut -d' ' -f1
 
 The gateway refuses to start when any of these holds:
 
-- the file is not a regular file, or its mode is wider than `0640` (use `0640` or `0600`,
-  for example owner `root`, group `codex-mcp`);
+- the file is not a regular file (a FIFO or device is refused immediately, never opened
+  for reading), the path itself is a symlink (give the real path), or its mode is wider
+  than `0640` (use `0640` or `0600`, for example owner `root`, group `codex-mcp`);
 - the list is empty, a name is empty, repeated, not `[A-Za-z0-9._-]{1,64}`, or `default`;
 - a hash is missing, not exactly 64 hex characters, repeated, or the hash of
   `MCP_GATEWAY_TOKEN`;
+- a hash is that of an empty or whitespace-only token: the empty string (what the command
+  below prints when `$TOKEN` is unset), or any one- or two-character whitespace string
+  such as `"\n"` (what `echo "$TOKEN" | sha256sum` prints). Check that `$TOKEN` is set
+  before hashing. Longer whitespace-only tokens are not enumerated, but cannot
+  authenticate either (see below);
+- `MCP_GATEWAY_TOKEN` is empty after trimming whitespace (leading and trailing Unicode
+  whitespace is trimmed from the configured token and from the presented credential
+  alike);
 - `tools` is empty, repeats a tool, or names a tool that is not in the gateway's tool table;
 - the file has unknown fields or more than one JSON value.
 
@@ -81,6 +90,9 @@ gateway. Set `MCP_GATEWAY_PRINCIPALS_FILE` in the existing `EnvironmentFile`
 - `tools/list` returns only the principal's tools.
 - `tools/call` for any other name returns the JSON-RPC error `-32001 Tool not permitted`,
   identical for existing and non-existing tools, before any store or Controller code runs.
+- A credential that is empty after trimming (nothing, spaces, tabs, or Unicode whitespace
+  such as U+00A0, U+2003 or U+3000) is refused before any comparison, whatever the
+  configured hashes are.
 - A missing, malformed or unknown credential gets the same `401` body as before; it never
   says which part failed. Tokens are compared in constant time through their SHA-256.
 - Each `tools/call` writes one log line with the principal name, tool name and outcome

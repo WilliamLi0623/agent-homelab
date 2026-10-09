@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strings"
+	"unicode"
 )
 
 const (
@@ -23,6 +25,31 @@ const (
 )
 
 var principalNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// blankTokenHashes holds SHA-256 of tokens that carry no secret: the empty
+// string (what `printf %s "$TOKEN" | sha256sum` yields when TOKEN is unset) and
+// every whitespace-only string of one or two characters, where whitespace is
+// exactly what strings.TrimSpace removes (unicode.IsSpace). That includes "\n"
+// (`echo "$TOKEN" | sha256sum` with TOKEN unset) and "\r\n". Longer whitespace
+// runs are not enumerated: the authenticator refuses every credential that is
+// empty after trimming before it hashes anything, so such a hash can never
+// authenticate; this list only catches common configuration mistakes at start.
+var blankTokenHashes = func() map[[sha256.Size]byte]struct{} {
+	var spaces []rune
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if unicode.IsSpace(r) {
+			spaces = append(spaces, r)
+		}
+	}
+	hashes := map[[sha256.Size]byte]struct{}{sha256.Sum256(nil): {}}
+	for _, first := range spaces {
+		hashes[sha256.Sum256([]byte(string(first)))] = struct{}{}
+		for _, second := range spaces {
+			hashes[sha256.Sum256([]byte(string([]rune{first, second})))] = struct{}{}
+		}
+	}
+	return hashes
+}()
 
 // Principal is an authenticated gateway client. A nil allowlist permits every
 // tool, which is the behavior of the single shared token.
@@ -79,7 +106,7 @@ type principalEntry struct {
 // regular file whose mode is no wider than 0640. Error text never contains
 // hash or token values.
 func LoadPrincipalsFile(path, defaultToken string, toolNames []string) ([]PrincipalCredential, error) {
-	file, err := os.Open(path)
+	file, err := openPrincipalsFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("open principals file: %w", unwrapPathError(err))
 	}
@@ -121,6 +148,9 @@ func parsePrincipals(data []byte, defaultToken string, toolNames []string) ([]Pr
 	for _, name := range toolNames {
 		known[name] = struct{}{}
 	}
+	if strings.TrimSpace(defaultToken) == "" {
+		return nil, errors.New("the shared gateway token is empty")
+	}
 	defaultHash := sha256.Sum256([]byte(defaultToken))
 	names := make(map[string]struct{}, len(entries))
 	hashes := make(map[[sha256.Size]byte]struct{}, len(entries))
@@ -147,6 +177,9 @@ func parsePrincipals(data []byte, defaultToken string, toolNames []string) ([]Pr
 		}
 		var hash [sha256.Size]byte
 		copy(hash[:], raw)
+		if _, blank := blankTokenHashes[hash]; blank {
+			return nil, fmt.Errorf("principal %q: token_sha256 is the hash of an empty or whitespace-only token", name)
+		}
 		if subtle.ConstantTimeCompare(hash[:], defaultHash[:]) == 1 {
 			return nil, fmt.Errorf("principal %q: must not reuse the shared gateway token", name)
 		}

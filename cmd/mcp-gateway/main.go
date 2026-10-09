@@ -127,6 +127,12 @@ func validatePrivateListenAddress(address string) error {
 }
 
 func newHandler(config gatewayConfig) (http.Handler, func(), error) {
+	// The loader trims the token with strings.TrimSpace; trim here too so callers
+	// that build a config by hand agree with it, and refuse a token that is empty.
+	config.AuthToken = strings.TrimSpace(config.AuthToken)
+	if config.AuthToken == "" {
+		return nil, nil, fmt.Errorf("MCP_GATEWAY_TOKEN is required")
+	}
 	database, err := store.Open(config.DatabasePath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open controller store: %w", err)
@@ -183,11 +189,19 @@ func (a bearerAuthenticator) AuthenticatePrincipal(request *http.Request) (*mcp.
 	if !strings.HasPrefix(value, prefix) {
 		return nil, mcp.ErrUnauthorized
 	}
+	// strings.TrimSpace is the trimming the token loader applies, so both sides
+	// agree on what the secret is. A credential that is empty after trimming
+	// (including Unicode whitespace such as U+00A0, U+2003, U+3000) carries no
+	// secret and is refused before any comparison, whatever the hashes are.
+	presented := strings.TrimSpace(strings.TrimPrefix(value, prefix))
+	if presented == "" {
+		return nil, mcp.ErrUnauthorized
+	}
 	compare := a.compare
 	if compare == nil {
 		compare = subtle.ConstantTimeCompare
 	}
-	provided := sha256.Sum256([]byte(strings.TrimSpace(strings.TrimPrefix(value, prefix))))
+	provided := sha256.Sum256([]byte(presented))
 	defaultHash := sha256.Sum256([]byte(a.token))
 	var matched *mcp.Principal
 	if compare(provided[:], defaultHash[:]) == 1 {

@@ -148,3 +148,22 @@ func TestPrincipalAllows(t *testing.T) {
 		t.Fatal("nil principal must allow nothing")
 	}
 }
+
+func TestLoadPrincipalsFileRejectsBlankTokenHashes(t *testing.T) {
+	blanks := []string{"", " ", "  ", "\t", "\n", "\r\n", " ", " ", "　", "\u0085", " "}
+	for _, blank := range blanks {
+		body := `[{"name":"hermes","token_sha256":"` + hashOf(blank) + `","tools":["get_task"]}]`
+		if _, err := loadForTest(t, 0o600, body); err == nil {
+			t.Errorf("hash of %q accepted", blank)
+		}
+	}
+}
+
+func TestLoadPrincipalsFileRefusesBlankDefaultToken(t *testing.T) {
+	path := writePrincipalsFile(t, 0o600, `[{"name":"hermes","token_sha256":"`+hashOf("hermes-token")+`","tools":["get_task"]}]`)
+	for _, blank := range []string{"", " ", " ", "　\n"} {
+		if _, err := LoadPrincipalsFile(path, blank, newTestServerNames()); err == nil {
+			t.Errorf("blank default token %q accepted", blank)
+		}
+	}
+}
