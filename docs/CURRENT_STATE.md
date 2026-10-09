@@ -1,5 +1,173 @@
 # Current state (canonical)
 
+## Current checkpoint: 2026-10-09 03:00 UTC, Hermes decisions, Muse paused, B17
+
+- **Owner decisions on WP-HERMES-01:** H-D1 approved and H1 executed: Hermes v0.21.6
+  (commit `818c13b`) installed for `dev` in the development LXC, `hermes doctor` without
+  blocking issues, model GLM 5.3 Flash on the existing cch endpoint through `key_cmd` (no
+  second copy of the key), no Controller/gateway/infrastructure credential on the host.
+  H-D2: GLM 5.3 Flash answered all three bake-off prompts correctly and drove one read-only
+  Claude Code and one OpenCode delegation correctly; DeepSeek V4.1 Flash shares the
+  exhausted cch weekly plan (HTTP 503, reset 11:39 UTC) and stays the fallback; Gemini 3.8
+  Flash would need a new credential. H-D3: privileged LXC with the fixed VMID 231
+  (`hermes-ops`), MCP toolset only; creation script for the PVE host is in the handover
+  directory because the development LXC has no PVE credential. H-D4: the ChatGPT MCP tunnel
+  retires in H5, after the H4 parallel run. Record: assessment @ `52f3963`.
+- **Muse paused (D35 executed):** the two Muse lane services and the shared OpenCode
+  backend are stopped, disabled and refuse manual start (drop-in
+  `99-paused-d35-20261009.conf`, verified); no OpenCode session was busy or retrying.
+- **Lanes:** primary `da96d8d` re-review CHANGES_REQUESTED (two P2: release and attempt
+  recovery receipts are returned without full value/consistency validation, 12 negative
+  probe cases); Claude Code worker `claude-impl:primary-receipts` repairs it. P28 `25f48ec`
+  (approved test-only flake fix, RED reproduced with GOMAXPROCS=1 and -race) is in review;
+  the lane registry allows that one existing file (backup kept, decision logged).
+- **B17 SEC-CTRL-AUTH (new):** historical records put the production Controller on
+  `0.0.0.0:18080` while ordinary `/v1` routes have no request authentication, so any host
+  reaching that port could create, dispatch, complete, cancel or retry tasks. Historical
+  evidence, not a fresh probe. Next: runtime operator reads the live listen address and
+  firewall; then loopback/private binding or Controller request authentication. Hermes H4
+  waits until guest 231 is proven unable to reach the Controller port.
+
+## Checkpoint: 2026-10-09, coder routing change and Hermes track
+
+Recorded by Claude (Opus 5.5) as orchestrator, running inside the development LXC
+(guest 230), from Git, review receipts and lane ledgers read at 02:00-02:30 UTC.
+Detailed lane assignments and delegated decisions live in the handover plan
+(`/srv/handover/current/Plan.md`, outside the repository); this board stays the only
+status record.
+
+- Remote `main` is still `d6f398b`. Draft PR #16 on the remote is still `f09b6d6`.
+- **WP-01B T5 implementation:** local `agent/wp01b-t6-integration-20261007` @
+  `9f97439` adds migration 18 and operation-specific durable task expectations
+  (9 commits on `f09b6d6`). codex-b APPROVE for `f09b6d6..9f97439` (receipt
+  `20261008T142011Z`): build, vet, 30 packages, hygiene and rollback probes pass under
+  umask 022. Not pushed; race and hosted CI not run on it; T6 trusted identity /
+  R5-A2-f and T8 owner acceptance remain open.
+- **WP-ARCH-SIMPLIFY-01 S0-S2** (codexctl retirement preparation, protected REST
+  recovery): `agent/codexctl-recovery-prep-20261009` @ `da96d8d` on `9f97439`.
+  Review of `018b27e` was CHANGES_REQUESTED; `da96d8d` carries the fixes. Its fresh
+  review failed at 00:13 UTC on the codex-b usage limit (no verdict); the orchestrator
+  re-requests it at 02:45 UTC. S3 deletion of `cmd/codexctl` stays gated.
+- **P28-T2 residual Linux probes:** `agent/p28-linux-probes-20261009` @ `a72f0f8`.
+  First queue `2a741ee` accepted after APPROVE; follow-up `12123c4` CHANGES_REQUESTED,
+  fixes at `a72f0f8`; its review also hit the usage limit. The lane's request for a
+  test-only synchronization fix in `internal/codexsession/manager_test.go` (inherited
+  full-suite-only flake, production fence untouched) was approved and assigned.
+- **D35 coder routing (owner, 2026-10-09):** Muse reached its weekly limit (provider
+  reset time 2026-10-09 11:39 UTC). All coding now runs as Claude Code in tmux inside
+  the development LXC; no code is written or tested on Windows. Workers use Sonnet 5.5
+  (the D14 native fallback); Opus plans. The reviewer is unchanged (codex-b Sol High,
+  fixed `homelab-codex-batch`). The two Muse lane services are stopped; restarting
+  Muse on a lane requires the orchestrator to reassign it first, so a lane never has
+  two writers.
+- **D36 Hermes (PROPOSED, off the critical path):** `WP-HERMES-01`, assessment
+  `docs/migration/hermes-interaction-assessment-2026-10-09.md` on branch
+  `claude/hermes-codex-homelab-integration-d0d708` @ `97b3f3b`. Hermes is an
+  interaction layer through the existing MCP gateway; the Controller keeps all
+  authority; no Controller credential in the development LXC; pin v0.21.6. Phases
+  H1-H5 wait for owner decisions H-D1 to H-D4. Critical path is unchanged:
+  WP-01B acceptance -> WP-01C/D/R/E/F -> P28 T4.
+- No push, merge, deployment, live PVE mutation, credential change or deletion was
+  performed in this update.
+
+## Checkpoint: 2026-10-08, owner accepted task identity contract direction
+
+The owner confirmed the contract proposal carried by caaf2da in the current
+codex-b conversation. The additive migration and durable operation-specific task
+expectation direction is approved for implementation, preserving literal
+schema-17. This closes the architecture-approval blocker only; implementation,
+exact-SHA review, CI, installed-version verification and final acceptance remain.
+
+Current source remains f09b6d6 on draft PR #16, with its six-job CI passing.
+No new migration or expectation implementation has been written. WP-01B T5
+is PARTIAL: next implement the approved contract, then close T6's trusted
+identity / R5-A2-f and T8 acceptance. WP-01C/D/R/E/F follow after WP-01B;
+P28 T4 bootstrap and later Session features remain behind G-LIFECYCLE.
+This confirmation does not authorize PR merge, deployment, live PVE mutation,
+product credential use or destruction of historical UNKNOWN operations.
+See the [approved design direction](migration/wp01b-task-identity-contract-proposal-2026-10-08.md).
+
+## Current checkpoint: 2026-10-08, Muse S1 finding reopened and repaired
+
+Owner-authorized codex-b continuation verified Muse's e7aed48..247af73 review
+against the selected integration line. One P1 survives at a607675: S1 did not
+correlate task type/id/controller principal. Initial regression tests reproduced
+the defect before production edits. Earlier APPROVE/green CI missed this condition;
+those records below remain historical, not current T5 acceptance.
+
+- Selected repair: `f09b6d6fadd36624c7cddc85489d62e0b9b88b54`,
+  `agent/wp01b-t6-integration-20261007`, [PR #16](https://github.com/WilliamLi0623/codex-homelab/pull/16), draft/unmerged.
+- Explicit task-record metadata and token principal are checked against the
+  receipt; Manager correlates known worker type and numeric VMID with persisted
+  issuance. Mismatch retains UNKNOWN/receipt, records a deduplicated invariant
+  event, and sends no successor/replay. All five observation sites share this check.
+- Local Windows build/vet/full tests-count1, focused regressions, Store event
+  failure/stale/dedup controls, hygiene and signed noreply identity checks pass.
+  Exact-head Gemini Standards and narrow safety-patch Spec review APPROVE;
+  [Linux/race CI 37722850621](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37722850621)
+  completed SUCCESS, all six jobs. Actual race results: Store 686.379s,
+  runtime 571.017s, admission 3.034s, account 1.062s, thread 32.366s.
+  a607675's green run remains historical and missed this condition.
+- **T5 is PARTIAL / operational gate CLOSED:** the accepted numeric task.id
+  contract conflicts with actual source-template clone ids and composite
+  cross-container move ids. The strict repair refuses these real shapes;
+  positive fake tasks do not prove real clone/move compatibility. Operation-specific
+  durable expectations need a reviewed specification/schema decision before implementation.
+- T6's trusted identity / R5-A2-f and T8 owner acceptance remain open. WP-01C
+  stays gated. Config-before-issuance, status-S1, clone recovery and config/start
+  atomicity findings are already addressed on this selected line.
+- The [repair response](migration/wp01b-muse-review-response-2026-10-08.md)
+  is archived from PR #16; see [exact review and verification](migration/wp01b-s1-review-and-verification-2026-10-08.md)
+  and the [unaccepted contract proposal](migration/wp01b-task-identity-contract-proposal-2026-10-08.md).
+  The board carrier remains `claude/repo-status-audit-da0af8`; its aa6c1ef
+  documentation-only CI37723074738 passed all four jobs, separate from source CI.
+  No merge, deployment, live PVE mutation or product credential use occurred.
+
+## Current checkpoint: 2026-10-08, WP-01B working lines reconciled
+
+The owner instructed codex-b to resolve the parallel implementations. Codex-b
+performs this bounded reconciliation on the existing board carrier; the carrier
+remains `claude/repo-status-audit-da0af8`. Older paragraphs below are historical.
+
+- Remote `main` remains `d6f398b155295661993d97ac8b91d4410213433d`.
+- **Canonical rollup:** `a6076757d0eb202e2b2088c595577e129451d510`,
+  branch `agent/wp01b-t6-integration-20261007`, standalone main-based
+  [PR #16](https://github.com/WilliamLi0623/codex-homelab/pull/16), draft/unmerged.
+  Source/tests/workflow are identical to reviewed checkpoint `f2d37b9`;
+  the rollup adds the reconciled documentation and preserves both parent lines.
+- **Parallel T5 line:** `247af73` on PR #9 is SUPERSEDED for integration.
+  Its commits/reviews are retained; do not merge both implementations or
+  duplicate T6. Its focused T5 APPROVE does not close the original revocation
+  proof and incomplete-observation blockers, which remain present on that line.
+  Its latest CI failed the Store 25-minute race-test timeout.
+- **T3-T5:** implemented with original review corrections, one-shot mutation
+  transport, exact issuance/receipt lineage and retryable atomic deletion tails.
+  Full-range non-author Standards/Spec APPROVE plus exact correction supplements
+  cover the selected implementation. Historical slice claims below are not new
+  full-WP acceptance or proof that missing original RED logs were recovered.
+- **T6:** lock/admission/login fencing and private fresh-Stop authority
+  implemented/reviewed. R5-A2-f remains PARTIAL: trusted account fingerprint
+  mapping is absent, and production thread identity admission stays closed.
+- **T7:** held-VMID allocation, exact reservation prefilters and inventory
+  implemented/reviewed, with Linux and hosted race evidence.
+- **CI at f2d37b9:** [37715937553](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37715937553)
+  completed SUCCESS, all six jobs, including Store/session-service race
+  partitions and the strict original-name aggregate. Board-only CI is not
+  implementation CI. Schema 17 literal SQL remains unchanged.
+- **Exact rollup validation:** `a607675` [CI 37719047029](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37719047029)
+  completed SUCCESS, all six jobs. Independent exact documentation supplement
+  returned Standards and Spec/verification-integrity APPROVE. Parent confirmed
+  the clean exact HEAD and identical GitHub test merge tree. Board `7960946`
+  CI 37719041779 also passed its four documentation-carrier jobs.
+- **T8:** source review and the CI checkpoint recorded; owner acceptance and
+  the real identity matrix remain open. WP-01C is not released by this update.
+- Next: complete trusted identity evidence and owner acceptance. PR #9 and
+  supporting slice PRs #12-15 are retained drafts, not another integration path.
+  No PR merge, deployment or destructive
+  action was performed. See the [line reconciliation](migration/wp01b-line-reconciliation-2026-10-08.md).
+
+### Historical publication/status record (2026-10-05)
+
 Updated 2026-10-05 16:55 +08:00 by Claude (Opus 5.5), orchestrator again after codex-a's
 cleanup/publication run (board carrier branch `claude/repo-status-audit-da0af8`, worktree
 `.claude/worktrees/worktree-status-review-57e543`).
@@ -162,7 +330,7 @@ restart earlier ones.
 | G-LC | WP-01A design R1-R5 | DONE | R5 `69f5982`, acceptance `b99a4df`; adjudication `f622f6e` on the other sub-line (B12) |
 | G-LC | WP-01A amendment A1 | SUPERSEDED by A2 for C6, C8 | sanitized `591b948`; review `193c2f0`: C1, C3 closed; C6, C8 open P1. Adopted byte-identical into `claude/wp01a-a2-20261005` as `2f16b03` |
 | G-LC | WP-01A amendment A2 | ACCEPTED by the owner (D29, 22:00) at `b248125` | Reviews: codex-b rounds 1-4 CHANGES_REQUESTED (fixed), Antigravity rounds 1-2 CHANGES_REQUESTED (fixed), round 3 APPROVE; Muse had no output. C8 closed; C6 closed as an append-only VMID hold log. A2 probe 0/238 (35 mutation checks), A1 probe 0/272. Evidence is design-level on a reduced fixture; WP-01D must re-run the cases on the real migration and Linux |
-| G-LC | WP-01B store transitions | STOPPED draft | `b505cba` + backup patch, projection test RED |
+| G-LC | WP-01B store transitions | IN PROGRESS: T4b slice 2 APPROVE, CI green | T3a/T3b/T4a REVIEW (e7acbcd, bcb7538 APPROVE); T4b slice 1 (79d1113) APPROVE, slice 2 (d3edc28) APPROVE; CI [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161) all 4 jobs passed at d3edc28; T4b remainder E5r, E5, E6 and T5-T8 pending |
 | G-LC | WP-03 fake App Server, WP-03V | DONE | `babe273`; Linux revalidation `6680442` (non-author review pending) |
 | G-LC | WP-04 fake PVE/clock fixtures | PARTIAL | `58c9b93` + 3 staged files in backup; `b4c99c1` SSH fixture |
 | G-LC | WP-05 startup preflight, WP-05V | DONE | `4ec39ab`; verification `2804283` |
@@ -171,10 +339,10 @@ restart earlier ones.
 | Gov | GOV-CI | HOSTED RUNS GREEN; PR #3 open | `45d3083`: PR run 24 commits `origin/main..HEAD`, manual run 292 commits, both no leaks; negative controls: bad identity rejected (run 37293980769), fabricated secret rejected (run 37294261844, 26 commits, 1 leak) |
 | Gov | GOV-SYNC (D7) | DONE: local adoption and main/v3 publication | 32 refs / 428 commits verified; codex-b APPROVE; 29 replay refs local only; remote read back at `06c57bf` |
 
-**We are here:** layer 3, WP-01A amendment A2 in REVIEW. The selected sanitized R5+A1
-design was adopted as a bounded docs change (`2f16b03`) and A2 (`b4982ce`) answers C6 and
-C8; the third non-author review is queued, then owner acceptance. In parallel: GOV-CI fingerprint remap and hosted runs,
-board PR, and the owner's cache request. V3-ACC's historical review is complete.
+**We are here:** layer 3, WP-01B store transitions. A2 is accepted (D29). T4b slice 1
+(E1/E2/E3/E3s) and slice 2 (E4 observation/reconciliation) are verified and approved (`79d1113`, `d3edc28`).
+Muse orchestrates. Next: T4b slice 3 (E5r definite JSON-RPC error), slice 4 (E5), slice 5 (E6/startup),
+T5 cutover, T6–T8.
 
 ### 3.3 What remains, in order
 
@@ -204,7 +372,7 @@ board PR, and the owner's cache request. V3-ACC's historical review is complete.
 | WP-01A-A2 | Fix C6 and C8 | DONE: accepted by the owner (D29) | - | `claude/wp01a-a2-20261005` @ `4505d97` (design `b248125`); opened as a PR for merge. Next: WP-01B |
 | INT-WL | Adopt the cleaned P28 working line (Session runtime code of deployed twin `f1b90b4`) into the carrier line | REVIEWED for the change set (Antigravity APPROVE, evidence file `_inputs/agy-int-review/evidence.txt`: merge resolution, one exact fingerprint, token fragments); branch pushed, no PR yet | A2 acceptance is independent; PR order #2, #3, A2, this | Branch `claude/integrate-working-line-20261005` @ `1bbd7d3`: merge of `f1b90b4` (50 commits, authors and dates preserved) with AGENTS.md, CLAUDE.md and the spec resolved to the carrier, old `.claude/` policy files and the old collaboration-setup record dropped; test token written as fragments (`697552c`); GOV-CI merged in for the ignore file; one exact gitleaks fingerprint for `29706e7` added (`1bbd7d3`, surface `.github/workflows/**` reassigned from codex-b for this one line, needs a non-author review). Verified on Windows: go build and vet clean, `go test ./... -count=1` 29 packages ok; gitleaks v8.30.1 offline over `06c57bf..HEAD` (98 commits) and full history of HEAD: no leaks; identity 105/105 noreply. Linux, race and hosted CI not run |
 | B13-ADJ | Adjudicate WP-00A/B review conflict | READY (needs a verifier with PVE access, B11) | - | Re-run the deterministic probes at the deployed source; verdict per finding |
-| WP-01B | Store transitions | IN PROGRESS (T1 done, T2 dispatched) | A2 accepted (done) | Work order: [wp01b-work-order-2026-10-05.md](migration/wp01b-work-order-2026-10-05.md), branch `agent/wp01b-store-20261005` @ `4e61378`. T1: schema 17 migration from the verbatim SQL, applied explicitly in tests, NOT registered (registering breaks 20 existing tests until the store writes follow the revision discipline); real-schema tests pass: the A2 hold, login fence, legacy backfill with preflight rollback, issuance spot checks; Antigravity APPROVE. T2 (revision discipline then registration) worker: Gemini via Antigravity (GLM unusable via `claude -p`, D14). Windows: build, vet and `go test ./...` 29 packages green |
+| WP-01B | Store transitions | IN PROGRESS: T4b slice 2 APPROVE; Muse orchestrating | A2 accepted (done) | Work order: [wp01b-work-order-2026-10-05.md](migration/wp01b-work-order-2026-10-05.md), branch `agent/wp01b-store-20261005` @ `d3edc28`. T1 done, T3a/T3b/T4a reviewed, T4b slice 1 (79d1113) APPROVE, T4b slice 2 (d3edc28) APPROVE. CI [37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047) all green at e7aed48; CI [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161) at d3edc28. T4b remainder E5r, E5, E6 and T5-T8 pending. |
 | WP-01C/D, R, E, F | Reconciler, L1-L6 tests, review, dry-run, deploy | BLOCKED | WP-01B, WP-04 | as in `docs/execution/TASK_QUEUE.md` (pre-rewrite) |
 | P28-T2 | Residual Linux probes | READY (partial) | - | Close probe gaps in the plan ledger |
 | P28-T4..T14 | Sessions | BLOCKED | G-LIFECYCLE, B5 | `/v1/sessions` stays closed; automatic switching stays disabled |
