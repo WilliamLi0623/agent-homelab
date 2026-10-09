@@ -371,6 +371,7 @@ func TestReleaseReceiptInvalidRecordsFailClosed(t *testing.T) {
 		"step_empty":                 {payload: map[string]any{"step": "", "expected_step": ""}},
 		"step_missing":               {payload: map[string]any{"step": nil}},
 		"step_lowercase":             {payload: map[string]any{"step": "cordon", "expected_step": "cordon"}},
+		"step_done_bookkeeping":      {payload: map[string]any{"step": "DONE", "expected_step": "DONE"}, ledger: `step = 'DONE'`},
 		"step_sentinel_none":         {payload: map[string]any{"step": "NONE", "expected_step": "NONE"}},
 		"expected_step_mismatch":     {payload: map[string]any{"expected_step": "DESTROY"}},
 		"expected_step_unknown":      {payload: map[string]any{"expected_step": "BOGUS"}, leak: "BOGUS"},

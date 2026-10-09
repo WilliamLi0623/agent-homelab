@@ -542,11 +542,24 @@ func (s *Server) observeRecovery(writer http.ResponseWriter, request *http.Reque
 	writeJSON(writer, http.StatusOK, response)
 }
 
+// decodeSingleJSONObject decodes exactly one JSON value from a privileged
+// request body. Only whitespace may follow it: trailing garbage, a second
+// value or over-limit trailing data fail before any state is written.
+func decodeSingleJSONObject(decoder *json.Decoder, target any) error {
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("request body must be a single JSON object")
+	}
+	return nil
+}
+
 func (s *Server) reconcileAttempt(writer http.ResponseWriter, request *http.Request) {
 	var input reconcileAttemptRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
+	if err := decodeSingleJSONObject(decoder, &input); err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid reconciliation request"})
 		return
 	}
@@ -583,7 +596,7 @@ func (s *Server) reconcileRelease(writer http.ResponseWriter, request *http.Requ
 	var input reconcileReleaseRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil || input.VMID < 3000 || input.VMID > 3899 || strings.TrimSpace(input.Generation) == "" || strings.TrimSpace(input.KubeNode) == "" || strings.TrimSpace(input.Proof) == "" || len(input.Proof) > 2048 {
+	if err := decodeSingleJSONObject(decoder, &input); err != nil || input.VMID < 3000 || input.VMID > 3899 || strings.TrimSpace(input.Generation) == "" || strings.TrimSpace(input.KubeNode) == "" || strings.TrimSpace(input.Proof) == "" || len(input.Proof) > 2048 {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "vmid, generation, kube_node, and proof are required and valid"})
 		return
 	}

@@ -194,12 +194,12 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 	if state != ReleaseStateUnknown || step != expectedStep || rowVMID != vmid || rowGeneration != generation || rowKubeNode != kubeNode || rowUpdatedAt != expectedUpdatedAt {
 		return ErrReleaseProgressReconcile
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO release_recovery_confirmations(task_id, attempt_id, step, nonce, operator, confirmation, evidence_ref, resolution, consumed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		taskID, attemptID, step, nonce, audit.Operator, strings.TrimSpace(audit.Confirmation), strings.TrimSpace(audit.EvidenceRef), resolution, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return ErrReleaseProgressReconcile
-	}
 	settled, ok := settledReleaseState(expectedStep, resolution)
 	if !ok {
+		return ErrReleaseProgressReconcile
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO release_recovery_confirmations(task_id, attempt_id, step, nonce, operator, confirmation, evidence_ref, resolution, consumed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		taskID, attemptID, step, nonce, audit.Operator, strings.TrimSpace(audit.Confirmation), strings.TrimSpace(audit.EvidenceRef), resolution, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return ErrReleaseProgressReconcile
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE release_progress SET state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ?`, settled, summary, time.Now().UTC().Format(time.RFC3339Nano), taskID, attemptID); err != nil {
@@ -253,10 +253,14 @@ func validOccurrenceMarker(marker string) bool {
 
 // settledReleaseState is the one settlement rule shared by the writer and the
 // receipt validator: verification steps are re-checked, never asserted, so an
-// absent observation reopens them as PENDING; every other effect step settles
-// COMPLETED only on an observed effect. Anything else is not a settlement.
+// absent observation reopens them as PENDING; the external-effect steps
+// (CORDON, DRAIN, REMOVE_NODE, STOP, DESTROY) settle COMPLETED only on an
+// observed effect. Anything else, including NONE and DONE, is not a settlement.
 func settledReleaseState(step, resolution string) (string, bool) {
-	if _, ok := releaseStepOrder[step]; !ok || step == ReleaseStepNone {
+	// NONE and DONE are bookkeeping markers, not external effects: observing
+	// one cannot settle anything, and DONE would let the adapter drop the
+	// claim without any release operation having run.
+	if _, ok := releaseStepOrder[step]; !ok || step == ReleaseStepNone || step == ReleaseStepDone {
 		return "", false
 	}
 	verify := strings.HasPrefix(step, "VERIFY_")
