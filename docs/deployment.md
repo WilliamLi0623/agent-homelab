@@ -33,7 +33,11 @@ follow-up turn. The worker requires non-empty `CODEX_HOME` and
 `CODEX_ATTEMPT_ID`; the final directory name of `CODEX_HOME` must equal the
 safe attempt ID. For a persistent Pod worker, pass `--listen 0.0.0.0:8080`;
 the worker then exposes `GET /v1/healthz` and `POST /v1/messages` over the
-Pod proxy while preserving one Codex thread. Build a Linux amd64 artifact with:
+Pod proxy while preserving one Codex thread. `POST /v1/messages` requires the
+per-attempt secret the Controller injects as `CODEX_AGENTD_AUTH_TOKEN` (at least
+32 characters), sent in the `X-Codex-Worker-Token` header; without a configured
+token the worker answers 503 and with a missing or wrong one 401, and neither
+runs the agent. Build a Linux amd64 artifact with:
 
 ```powershell
 $env:GOOS = "linux"

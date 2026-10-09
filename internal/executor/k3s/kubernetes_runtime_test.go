@@ -978,3 +978,72 @@ func TestKubernetesRuntimeProductionWorkerRoutesProduceValidKubernetesLabels(t *
 		})
 	}
 }
+
+func TestKubernetesRuntimeCreateJobInjectsPerAttemptWorkerToken(t *testing.T) {
+	tokens := map[string]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var manifest map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&manifest); err != nil {
+			t.Fatal(err)
+		}
+		labels := manifest["metadata"].(map[string]any)["labels"].(map[string]any)
+		spec := manifest["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+		env := spec["containers"].([]any)[0].(map[string]any)["env"].([]any)
+		entry, ok := findEnv(env, "CODEX_AGENTD_AUTH_TOKEN")
+		if !ok {
+			t.Errorf("worker Job has no CODEX_AGENTD_AUTH_TOKEN: %v", env)
+		} else if value, _ := entry["value"].(string); len(value) < 32 {
+			t.Errorf("worker token %q is shorter than 32 characters", value)
+		} else {
+			tokens[labels["attempt_id"].(string)] = value
+			if strings.Contains(fmt.Sprint(labels), value) {
+				t.Errorf("worker token leaked into labels: %v", labels)
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"metadata":{"name":"job"}}`))
+	}))
+	defer server.Close()
+	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "default", Token: "secret", WorkerImage: "worker:latest", ServiceAccount: "sa", HTTPClient: server.Client()})
+	for _, attempt := range []string{"attempt-a", "attempt-b"} {
+		if _, err := r.CreateJob(context.Background(), JobRequest{TaskID: "task", AttemptID: attempt, Prompt: "hello"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(tokens) != 2 || tokens["attempt-a"] == tokens["attempt-b"] {
+		t.Fatalf("each attempt needs its own random worker token: %v", tokens)
+	}
+}
+
+func TestKubernetesRuntimeSendMessagePresentsWorkerToken(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	var gotHeader, gotAuthorization string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/apis/batch/v1/namespaces/ns/jobs/job":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"metadata":{"name":"job","uid":"uid-1","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}},"spec":{"template":{"spec":{"containers":[{"name":"worker","env":[{"name":"CODEX_ATTEMPT_ID","value":"attempt"},{"name":"CODEX_AGENTD_AUTH_TOKEN","value":"`+token+`"}]}]}}},"status":{"active":1}}`)
+		case r.URL.Path == "/api/v1/namespaces/ns/pods":
+			serveExecutionPodFixture(w)
+		default:
+			gotHeader = r.Header.Get("X-Codex-Worker-Token")
+			gotAuthorization = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "ns", Token: "kube-token", WorkerImage: "image", ServiceAccount: "sa", HTTPClient: server.Client()})
+	if err := r.SendMessage(context.Background(), "job", "task", "attempt", "follow up"); err != nil {
+		t.Fatal(err)
+	}
+	if gotHeader != token {
+		t.Fatalf("worker token header = %q; want the Job's CODEX_AGENTD_AUTH_TOKEN", gotHeader)
+	}
+	if gotAuthorization != "Bearer kube-token" {
+		t.Fatalf("Authorization = %q; the Kubernetes credential must stay on the API request", gotAuthorization)
+	}
+}

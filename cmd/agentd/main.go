@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -402,6 +404,34 @@ func waitForHTTPServer(ctx context.Context) {
 	<-ctx.Done()
 }
 
+// workerTokenHeader carries the per-attempt credential the Controller sends to
+// the worker. Authorization is not used: the Kubernetes API server consumes it
+// on the Pod proxy path before forwarding.
+const workerTokenHeader = "X-Codex-Worker-Token"
+
+// workerTokenEnvironment names the per-attempt secret the Controller injects
+// into the worker. Without a token of at least minWorkerTokenLength the worker
+// refuses every message instead of running unauthenticated.
+const (
+	workerTokenEnvironment = "CODEX_AGENTD_AUTH_TOKEN"
+	minWorkerTokenLength   = 32
+)
+
+// workerRequestStatus returns 0 when the request carries the configured worker
+// token, http.StatusServiceUnavailable when none is configured, and
+// http.StatusUnauthorized otherwise.
+func workerRequestStatus(configured, presented string) int {
+	if len(configured) < minWorkerTokenLength {
+		return http.StatusServiceUnavailable
+	}
+	want := sha256.Sum256([]byte(configured))
+	got := sha256.Sum256([]byte(presented))
+	if subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
+		return http.StatusUnauthorized
+	}
+	return 0
+}
+
 func newHTTPHandler(session *session) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -426,6 +456,14 @@ func newHTTPHandler(session *session) http.Handler {
 	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeHTTPError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		switch workerRequestStatus(session.environment[workerTokenEnvironment], r.Header.Get(workerTokenHeader)) {
+		case http.StatusServiceUnavailable:
+			writeHTTPError(w, http.StatusServiceUnavailable, "worker authentication is not configured")
+			return
+		case http.StatusUnauthorized:
+			writeHTTPError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		reader := http.MaxBytesReader(w, r.Body, maxRequestLine)

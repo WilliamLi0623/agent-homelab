@@ -3,6 +3,7 @@ package k3s
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
@@ -132,6 +133,18 @@ type kJob struct {
 		Labels map[string]string `json:"labels"`
 		UID    string            `json:"uid"`
 	} `json:"metadata"`
+	Spec struct {
+		Template struct {
+			Spec struct {
+				Containers []struct {
+					Env []struct {
+						Name  string `json:"name"`
+						Value string `json:"value"`
+					} `json:"env"`
+				} `json:"containers"`
+			} `json:"spec"`
+		} `json:"template"`
+	} `json:"spec"`
 	Status struct {
 		Active    int `json:"active"`
 		Succeeded int `json:"succeeded"`
@@ -241,6 +254,11 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	if request.WorkspacePath != "" {
 		env = append(env, map[string]string{"name": "CODEX_WORKSPACE", "value": request.WorkspacePath})
 	}
+	workerToken, err := newWorkerToken()
+	if err != nil {
+		return Job{}, err
+	}
+	env = append(env, map[string]string{"name": workerTokenEnvironment, "value": workerToken})
 	if len(request.ValidationCommand) != 0 {
 		validationJSON, err := json.Marshal(request.ValidationCommand)
 		if err != nil {
@@ -312,6 +330,22 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 // routeFingerprint is the full SHA-256 of the route, encoded as 52 lowercase
 // base32 characters so it fits a Kubernetes label value (63 characters at
 // most); the 64-character hex form is rejected by the API server.
+// workerTokenEnvironment and workerTokenHeader are the per-attempt secret the
+// worker requires on /v1/messages. The header is custom because the API server
+// consumes Authorization before forwarding a Pod proxy request.
+const (
+	workerTokenEnvironment = "CODEX_AGENTD_AUTH_TOKEN"
+	workerTokenHeader      = "X-Codex-Worker-Token"
+)
+
+func newWorkerToken() (string, error) {
+	random := make([]byte, 32)
+	if _, err := rand.Read(random); err != nil {
+		return "", errors.New("generate worker token")
+	}
+	return hex.EncodeToString(random), nil
+}
+
 func routeFingerprint(route modelrouter.ResolvedRoute) string {
 	encoded, _ := json.Marshal(route)
 	sum := sha256.Sum256(encoded)
@@ -353,11 +387,15 @@ func (r *KubernetesRuntime) SendMessage(ctx context.Context, id, taskID, attempt
 	if err := r.config.ValidateConfig(); err != nil {
 		return err
 	}
-	pod, err := r.workerPod(ctx, id, taskID, attemptID)
+	pod, workerToken, err := r.workerPod(ctx, id, taskID, attemptID)
 	if err != nil {
 		return err
 	}
-	return r.doJSON(ctx, http.MethodPost, r.podProxyPath(pod, "messages"), map[string]string{"prompt": message}, nil)
+	var header http.Header
+	if workerToken != "" {
+		header = http.Header{workerTokenHeader: []string{workerToken}}
+	}
+	return r.doJSONWithHeader(ctx, http.MethodPost, r.podProxyPath(pod, "messages"), header, map[string]string{"prompt": message}, nil)
 }
 
 func (r *KubernetesRuntime) Cancel(ctx context.Context, id, taskID, attemptID string) error {
@@ -399,7 +437,7 @@ func (r *KubernetesRuntime) CollectResult(ctx context.Context, id, taskID, attem
 	if err := r.config.ValidateConfig(); err != nil {
 		return Result{}, err
 	}
-	pod, err := r.workerPod(ctx, id, taskID, attemptID)
+	pod, _, err := r.workerPod(ctx, id, taskID, attemptID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -446,25 +484,27 @@ func (r *KubernetesRuntime) executionJob(ctx context.Context, id, taskID, attemp
 	return job, nil
 }
 
-func (r *KubernetesRuntime) workerPod(ctx context.Context, id, taskID, attemptID string) (string, error) {
+// workerPod returns the identity-checked worker Pod and the Job's worker
+// token ("" for a Job created without one).
+func (r *KubernetesRuntime) workerPod(ctx context.Context, id, taskID, attemptID string) (string, string, error) {
 	job, err := r.executionJob(ctx, id, taskID, attemptID)
 	if errors.Is(err, ErrExecutionNotFound) {
-		return "", ErrUnknown
+		return "", "", ErrUnknown
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var pods kPodList
 	selector := url.QueryEscape("job-name=" + id + ",task_id=" + taskID + ",attempt_id=" + attemptID)
 	if err := r.doJSON(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if len(pods.Items) == 0 {
-		return "", ErrWorkerNotReady
+		return "", "", ErrWorkerNotReady
 	}
 	for _, pod := range pods.Items {
 		if !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
-			return "", errors.New("Kubernetes worker Pod identity mismatch")
+			return "", "", errors.New("Kubernetes worker Pod identity mismatch")
 		}
 		ownedByJob := false
 		for _, owner := range pod.Metadata.OwnerReferences {
@@ -474,10 +514,21 @@ func (r *KubernetesRuntime) workerPod(ctx context.Context, id, taskID, attemptID
 			}
 		}
 		if !ownedByJob {
-			return "", errors.New("Kubernetes worker Pod owner mismatch")
+			return "", "", errors.New("Kubernetes worker Pod owner mismatch")
 		}
 	}
-	return pods.Items[0].Metadata.Name, nil
+	return pods.Items[0].Metadata.Name, workerTokenFromJob(job), nil
+}
+
+func workerTokenFromJob(job kJob) string {
+	for _, container := range job.Spec.Template.Spec.Containers {
+		for _, env := range container.Env {
+			if env.Name == workerTokenEnvironment {
+				return env.Value
+			}
+		}
+	}
+	return ""
 }
 
 func (r *KubernetesRuntime) podProxyPath(pod, endpoint string) string {
@@ -510,6 +561,10 @@ func (r *KubernetesRuntime) read(ctx context.Context, method, endpoint string) (
 	return body, nil
 }
 func (r *KubernetesRuntime) doJSON(ctx context.Context, method, endpoint string, input any, output any) error {
+	return r.doJSONWithHeader(ctx, method, endpoint, nil, input, output)
+}
+
+func (r *KubernetesRuntime) doJSONWithHeader(ctx context.Context, method, endpoint string, header http.Header, input any, output any) error {
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -528,6 +583,11 @@ func (r *KubernetesRuntime) doJSON(ctx context.Context, method, endpoint string,
 			contentType = "application/strategic-merge-patch+json"
 		}
 		req.Header.Set("Content-Type", contentType)
+	}
+	for name, values := range header {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
 	}
 	if r.config.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+r.config.Token)

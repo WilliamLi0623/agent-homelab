@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,7 +18,7 @@ import (
 )
 
 func TestHTTPHealthz(t *testing.T) {
-	h := newHTTPHandler(newSession(&httpFakeRunner{}))
+	h := newHTTPHandler(newAuthorizedSession(&httpFakeRunner{}))
 	r := httptest.NewRecorder()
 	h.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/v1/healthz", nil))
 	if r.Code != http.StatusOK || r.Header().Get("Content-Type") != "application/json" {
@@ -26,7 +27,7 @@ func TestHTTPHealthz(t *testing.T) {
 }
 
 func TestHTTPResultInitiallyNotFound(t *testing.T) {
-	h := newHTTPHandler(newSession(&httpFakeRunner{}))
+	h := newHTTPHandler(newAuthorizedSession(&httpFakeRunner{}))
 	r := httptest.NewRecorder()
 	h.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/v1/result", nil))
 	if r.Code != http.StatusNotFound {
@@ -35,9 +36,9 @@ func TestHTTPResultInitiallyNotFound(t *testing.T) {
 }
 
 func TestHTTPResultReturnsMostRecentSuccessfulResponse(t *testing.T) {
-	h := newHTTPHandler(newSession(&httpFakeRunner{}))
+	h := newHTTPHandler(newAuthorizedSession(&httpFakeRunner{}))
 	post := httptest.NewRecorder()
-	h.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"first"}`)))
+	h.ServeHTTP(post, authorizedMessageRequest(strings.NewReader(`{"prompt":"first"}`)))
 	if post.Code != http.StatusOK {
 		t.Fatalf("post status=%d body=%s", post.Code, post.Body.String())
 	}
@@ -78,9 +79,9 @@ func TestHTTPResultNotChangedByFailedRequest(t *testing.T) {
 	t.Setenv("CODEX_COMMIT_SHA_FILE", commitSHAFile)
 
 	runner := &httpFakeRunner{}
-	h := newHTTPHandler(newSession(runner))
+	h := newHTTPHandler(newAuthorizedSession(runner))
 	first := httptest.NewRecorder()
-	h.ServeHTTP(first, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"first"}`)))
+	h.ServeHTTP(first, authorizedMessageRequest(strings.NewReader(`{"prompt":"first"}`)))
 	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), oldSHA) {
 		t.Fatalf("first status=%d body=%s", first.Code, first.Body.String())
 	}
@@ -89,7 +90,7 @@ func TestHTTPResultNotChangedByFailedRequest(t *testing.T) {
 	}
 	runner.err = errors.New("prompt must not leak")
 	failed := httptest.NewRecorder()
-	h.ServeHTTP(failed, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"secret-prompt"}`)))
+	h.ServeHTTP(failed, authorizedMessageRequest(strings.NewReader(`{"prompt":"secret-prompt"}`)))
 	if strings.Contains(failed.Body.String(), "secret-prompt") || strings.Contains(failed.Body.String(), "prompt must not leak") || strings.Contains(failed.Body.String(), oldSHA) || strings.Contains(failed.Body.String(), newSHA) {
 		t.Fatalf("error leaked sensitive data: %s", failed.Body.String())
 	}
@@ -109,10 +110,10 @@ func TestHTTPResultNotChangedByFailedRequest(t *testing.T) {
 
 func TestHTTPMessagesShareSessionAcrossFollowUp(t *testing.T) {
 	runner := &httpFakeRunner{}
-	h := newHTTPHandler(newSession(runner))
+	h := newHTTPHandler(newAuthorizedSession(runner))
 	post := func(prompt string) response {
 		r := httptest.NewRecorder()
-		h.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"`+prompt+`"}`)))
+		h.ServeHTTP(r, authorizedMessageRequest(strings.NewReader(`{"prompt":"`+prompt+`"}`)))
 		if r.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", r.Code, r.Body.String())
 		}
@@ -136,9 +137,9 @@ func TestHTTPResultIncludesCommitSHAFromAbsoluteAttemptFile(t *testing.T) {
 	}
 	t.Setenv("CODEX_COMMIT_SHA_FILE", commitSHAFile)
 
-	h := newHTTPHandler(newSession(&httpFakeRunner{}))
+	h := newHTTPHandler(newAuthorizedSession(&httpFakeRunner{}))
 	r := httptest.NewRecorder()
-	h.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"first"}`)))
+	h.ServeHTTP(r, authorizedMessageRequest(strings.NewReader(`{"prompt":"first"}`)))
 	if r.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", r.Code, r.Body.String())
 	}
@@ -169,9 +170,9 @@ func TestHTTPResultOmitsCommitSHAWhenFileIsMissingOrInvalid(t *testing.T) {
 			}
 			t.Setenv("CODEX_COMMIT_SHA_FILE", commitSHAFile)
 
-			h := newHTTPHandler(newSession(&httpFakeRunner{}))
+			h := newHTTPHandler(newAuthorizedSession(&httpFakeRunner{}))
 			r := httptest.NewRecorder()
-			h.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"first"}`)))
+			h.ServeHTTP(r, authorizedMessageRequest(strings.NewReader(`{"prompt":"first"}`)))
 			if r.Code != http.StatusOK {
 				t.Fatalf("status=%d body=%s", r.Code, r.Body.String())
 			}
@@ -191,10 +192,10 @@ func TestHTTPFollowUpRefreshesCommitSHA(t *testing.T) {
 	}
 	t.Setenv("CODEX_COMMIT_SHA_FILE", commitSHAFile)
 
-	h := newHTTPHandler(newSession(&httpFakeRunner{}))
+	h := newHTTPHandler(newAuthorizedSession(&httpFakeRunner{}))
 	post := func(prompt string) response {
 		r := httptest.NewRecorder()
-		h.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"`+prompt+`"}`)))
+		h.ServeHTTP(r, authorizedMessageRequest(strings.NewReader(`{"prompt":"`+prompt+`"}`)))
 		if r.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", r.Code, r.Body.String())
 		}
@@ -229,11 +230,11 @@ func TestHTTPFollowUpRefreshesCommitSHA(t *testing.T) {
 
 func TestHTTPMessagesRejectInvalidRequestsWithoutRunner(t *testing.T) {
 	runner := &httpFakeRunner{}
-	h := newHTTPHandler(newSession(runner))
+	h := newHTTPHandler(newAuthorizedSession(runner))
 	for _, body := range []string{`{}`, `{"prompt":""}`, `{"prompt":"ok","extra":1}`, `{"prompt":"ok"}{}`,
 		`{"prompt":"` + strings.Repeat("x", maxRequestLine) + `"}`} {
 		r := httptest.NewRecorder()
-		h.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+		h.ServeHTTP(r, authorizedMessageRequest(strings.NewReader(body)))
 		if r.Code < 400 || r.Code >= 500 {
 			t.Fatalf("body=%q status=%d", body[:min(len(body), 30)], r.Code)
 		}
@@ -245,16 +246,16 @@ func TestHTTPMessagesRejectInvalidRequestsWithoutRunner(t *testing.T) {
 
 func TestHTTPMessagesRejectConcurrentRequest(t *testing.T) {
 	runner := &httpFakeRunner{block: make(chan struct{}), started: make(chan struct{})}
-	h := newHTTPHandler(newSession(runner))
+	h := newHTTPHandler(newAuthorizedSession(runner))
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		r := httptest.NewRecorder()
-		h.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"first"}`)))
+		h.ServeHTTP(r, authorizedMessageRequest(strings.NewReader(`{"prompt":"first"}`)))
 		done <- r
 	}()
 	<-runner.started
 	r := httptest.NewRecorder()
-	h.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"second"}`)))
+	h.ServeHTTP(r, authorizedMessageRequest(strings.NewReader(`{"prompt":"second"}`)))
 	if r.Code != http.StatusConflict {
 		t.Fatalf("status=%d", r.Code)
 	}
@@ -266,9 +267,9 @@ func TestHTTPMessagesRejectConcurrentRequest(t *testing.T) {
 
 func TestHTTPMessagesReturnRunnerError(t *testing.T) {
 	runner := &httpFakeRunner{err: errors.New("runner failed")}
-	h := newHTTPHandler(newSession(runner))
+	h := newHTTPHandler(newAuthorizedSession(runner))
 	r := httptest.NewRecorder()
-	h.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"x"}`)))
+	h.ServeHTTP(r, authorizedMessageRequest(strings.NewReader(`{"prompt":"x"}`)))
 	if r.Code != http.StatusInternalServerError || len(runner.calls) != 1 {
 		t.Fatalf("status=%d calls=%v", r.Code, runner.calls)
 	}
@@ -329,4 +330,66 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+const testWorkerToken = "test-worker-token-0123456789abcdef0123456789"
+
+// newAuthorizedSession is newSession with a worker token configured, so the
+// handler tests exercise /v1/messages the way the Controller reaches it.
+func newAuthorizedSession(runner runner) *session {
+	return newSessionWithEnvironment(runner, append(os.Environ(), workerTokenEnvironment+"="+testWorkerToken), nil)
+}
+
+func authorizedMessageRequest(body io.Reader) *http.Request {
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages", body)
+	request.Header.Set(workerTokenHeader, testWorkerToken)
+	return request
+}
+
+func TestHTTPMessagesRequireWorkerToken(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	post := func(h http.Handler, header, value string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"prompt":"execute"}`))
+		if header != "" {
+			request.Header.Set(header, value)
+		}
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, request)
+		return r
+	}
+	configured := []string{"CODEX_AGENTD_AUTH_TOKEN=" + token}
+	for name, tc := range map[string]struct {
+		environment []string
+		header      string
+		value       string
+		wantStatus  int
+		wantCalls   int
+	}{
+		"no credential":            {configured, "", "", http.StatusUnauthorized, 0},
+		"wrong credential":         {configured, workerTokenHeader, token + "x", http.StatusUnauthorized, 0},
+		"bearer is not the header": {configured, "Authorization", "Bearer " + token, http.StatusUnauthorized, 0},
+		"worker has no token":      {nil, workerTokenHeader, token, http.StatusServiceUnavailable, 0},
+		"short configured token":   {[]string{"CODEX_AGENTD_AUTH_TOKEN=short"}, workerTokenHeader, "short", http.StatusServiceUnavailable, 0},
+		"valid credential":         {configured, workerTokenHeader, token, http.StatusOK, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := &httpFakeRunner{}
+			h := newHTTPHandler(newSessionWithEnvironment(runner, tc.environment, nil))
+			r := post(h, tc.header, tc.value)
+			if r.Code != tc.wantStatus || len(runner.calls) != tc.wantCalls {
+				t.Fatalf("status=%d (want %d) runner calls=%v (want %d)", r.Code, tc.wantStatus, runner.calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestHTTPResultAndHealthzStayOpenWithoutWorkerToken(t *testing.T) {
+	h := newHTTPHandler(newSessionWithEnvironment(&httpFakeRunner{}, []string{"CODEX_AGENTD_AUTH_TOKEN=0123456789abcdef0123456789abcdef"}, nil))
+	for path, want := range map[string]int{"/v1/healthz": http.StatusOK, "/v1/result": http.StatusNotFound} {
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, httptest.NewRequest(http.MethodGet, path, nil))
+		if r.Code != want {
+			t.Fatalf("%s status=%d want %d", path, r.Code, want)
+		}
+	}
 }
