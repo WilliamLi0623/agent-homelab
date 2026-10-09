@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 
@@ -31,11 +32,27 @@ func (f AuthenticatorFunc) Authenticate(request *http.Request) error {
 type Transport struct {
 	Server *Server
 	Auth   Authenticator
+	// Audit receives one line per tools/call: principal name, tool name and
+	// outcome only. Nil disables the audit log.
+	Audit *log.Logger
 }
 
 func NewTransport(server *Server, auth Authenticator) *Transport {
-	return &Transport{Server: server, Auth: auth}
+	return &Transport{Server: server, Auth: auth, Audit: log.Default()}
 }
+
+const (
+	auditOK     = "ok"
+	auditDenied = "denied"
+	auditError  = "error"
+
+	// maxAuditToolName bounds the client-controlled tool name in audit lines.
+	maxAuditToolName = 64
+)
+
+// errToolNotPermitted is the JSON-RPC error for a tool outside the principal's
+// allowlist. It is identical for existing and non-existing tool names.
+var errToolNotPermitted = rpcError{Code: -32001, Message: "Tool not permitted"}
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -112,8 +129,15 @@ func (t *Transport) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 		writeHTTPError(writer, http.StatusMethodNotAllowed, "MCP transport requires POST")
 		return
 	}
+	principal := DefaultPrincipal()
 	if t.Auth != nil {
-		if err := t.Auth.Authenticate(request); err != nil {
+		var err error
+		if identifying, ok := t.Auth.(PrincipalAuthenticator); ok {
+			principal, err = identifying.AuthenticatePrincipal(request)
+		} else {
+			err = t.Auth.Authenticate(request)
+		}
+		if err != nil || principal == nil {
 			writer.Header().Set("WWW-Authenticate", "Bearer")
 			writeHTTPError(writer, http.StatusUnauthorized, "MCP authentication failed")
 			return
@@ -134,7 +158,7 @@ func (t *Transport) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 		return
 	}
 
-	result, rpcErr := t.handle(request, input)
+	result, rpcErr := t.handle(request, input, principal)
 	if rpcErr != nil {
 		writeRPCError(writer, http.StatusOK, input.ID, rpcErr.Code, rpcErr.Message)
 		return
@@ -149,7 +173,7 @@ func (t *Transport) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 	writeRPCResult(writer, http.StatusOK, input.ID, result)
 }
 
-func (t *Transport) handle(request *http.Request, input rpcRequest) (any, *rpcError) {
+func (t *Transport) handle(request *http.Request, input rpcRequest, principal *Principal) (any, *rpcError) {
 	switch input.Method {
 	case "initialize":
 		var params initializeParams
@@ -173,14 +197,29 @@ func (t *Transport) handle(request *http.Request, input rpcRequest) (any, *rpcEr
 		if t.Server == nil {
 			return nil, &rpcError{Code: -32603, Message: "MCP server is not configured"}
 		}
-		return toolsListResult{Tools: t.Server.Tools()}, nil
+		tools := t.Server.Tools()
+		visible := make([]Tool, 0, len(tools))
+		for _, tool := range tools {
+			if principal.Allows(tool.Name) {
+				visible = append(visible, tool)
+			}
+		}
+		return toolsListResult{Tools: visible}, nil
 	case "tools/call":
 		var params toolCallParams
 		if err := decodeParams(input.Params, &params); err != nil || strings.TrimSpace(params.Name) == "" {
+			t.audit(principal, "", auditError)
 			return nil, &rpcError{Code: -32602, Message: "Invalid params"}
 		}
 		if t.Server == nil {
 			return nil, &rpcError{Code: -32603, Message: "MCP server is not configured"}
+		}
+		// The allowlist is enforced before any tool code runs: a denied call
+		// reaches neither the store nor the Controller.
+		if !principal.Allows(params.Name) {
+			t.audit(principal, params.Name, auditDenied)
+			denied := errToolNotPermitted
+			return nil, &denied
 		}
 		arguments := params.Arguments
 		if len(arguments) == 0 || string(arguments) == "null" {
@@ -188,16 +227,32 @@ func (t *Transport) handle(request *http.Request, input rpcRequest) (any, *rpcEr
 		}
 		value, err := t.Server.CallTool(request.Context(), params.Name, arguments)
 		if err != nil {
+			t.audit(principal, params.Name, auditError)
 			return toolCallResult{IsError: true, Content: []toolContent{{Type: "text", Text: toolErrorText(err)}}}, nil
 		}
 		encoded, err := json.Marshal(value)
 		if err != nil {
+			t.audit(principal, params.Name, auditError)
 			return toolCallResult{IsError: true, Content: []toolContent{{Type: "text", Text: "tool result encoding failed"}}}, nil
 		}
+		t.audit(principal, params.Name, auditOK)
 		return toolCallResult{Content: []toolContent{{Type: "text", Text: string(encoded)}}}, nil
 	default:
 		return nil, &rpcError{Code: -32601, Message: "Method not found"}
 	}
+}
+
+// audit writes one line naming the principal, the tool and the outcome. It
+// never receives tokens, hashes, arguments or results. The tool name comes from
+// the client, so it is quoted and bounded.
+func (t *Transport) audit(principal *Principal, tool, outcome string) {
+	if t.Audit == nil {
+		return
+	}
+	if len(tool) > maxAuditToolName {
+		tool = tool[:maxAuditToolName]
+	}
+	t.Audit.Printf("mcp tools/call principal=%s tool=%q outcome=%s", principal.Name, tool, outcome)
 }
 
 func decodeParams(raw json.RawMessage, destination any) error {
