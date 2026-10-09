@@ -126,4 +126,65 @@ those lanes have ready work.
 | Credentials readable in LXC230 | No Controller/gateway credential in LXC230 (C2) |
 | Hermes churn breaks the setup | Tag pin, no auto-update, smoke test before upgrade, backup before upgrade |
 | Untrusted repository config runs during Hermes git calls | v0.21.6 minimum (C3) |
-| Ordinary Controller routes are unauthenticated | Hermes never gets a network path to the Controller port; adding request authentication to `/v1` is a separate hardening item, not a Hermes prerequisite |
+| Ordinary Controller routes are unauthenticated | Hermes never gets a network path to the Controller port; see section 9 (SEC-CTRL-AUTH) |
+
+## 8. Owner decisions (2026-10-09) and H1 result
+
+| Decision | Owner answer | Consequence |
+| --- | --- | --- |
+| H-D1 install in LXC230 | Approved | H1 executed (below) |
+| H-D2 Hermes reasoning model | Asked whether flash-class models suffice | GLM 5.3 Flash adopted as default after the bake-off below; DeepSeek V4.1 Flash kept as configured fallback; Gemini 3.8 Flash not adopted |
+| H-D3 operator guest | Privileged LXC; orchestrator picks a fixed VMID | VMID **231**, hostname `hermes-ops`, outside every reserved range; creation script for the PVE host prepared (the development LXC has no PVE credential, by design). Because a privileged container's root is close to host root after any escape, guest 231 runs Hermes with the MCP toolset only (no terminal, code execution, browser or coding-agent CLIs) and holds only the Hermes gateway token |
+| H-D4 retire the ChatGPT MCP tunnel | Approved | Executed in H5, after the Hermes parallel run (H4) passes, so the current entry is not removed before its replacement works |
+
+**H1 (executed 2026-10-09, LXC230, user `dev`).** Installer from tag `v0.21.6` run with
+`--commit 818c13be1dc4fd28987e1e881a9408224afd4535 --non-interactive`; `hermes --version`
+reports v0.21.6 and the checkout is at that commit. `hermes doctor`: no blocking issue (only
+optional tools without dependencies, and npm advisories in optional browser/web workspaces).
+Curator background maintenance paused. Configuration: custom provider `cch` (the
+OpenAI-compatible endpoint already approved for OpenCode); the key is read through
+`key_cmd` from the existing private key file, so no second copy of the credential exists.
+No Controller, MCP gateway or infrastructure credential is on the host. Observed: Hermes
+detects and uses `dev`'s GitHub CLI login automatically, like every other agent in this
+LXC. The passive update check (GitHub API, at most once a day) cannot be switched off by a
+documented key; updates are never applied without `hermes update`.
+
+Delegation check (Hermes on GLM 5.3 Flash, bundled skills, read-only, scratch copy):
+`claude-code` skill ran `claude -p ... --model claude-sonnet-5-5 --allowedTools Read`
+and reported the correct answer (6 test files) in 38 s; `opencode` skill ran
+`opencode run --model cch/glm-5.3-flash ...` and reported the correct 9 `cmd/` entries in
+39 s. No file in the scratch copy changed. The `codex` skill was not exercised, to keep the
+codex accounts' quota for reviews. H1 acceptance is met except that Codex cell.
+
+**H-D2 bake-off (same three read-only prompts per model, scratch copy of `da96d8d`).**
+
+| Prompt | GLM 5.3 Flash | DeepSeek V4.1 Flash |
+| --- | --- | --- |
+| s1 quote a review receipt and a lane directive without inference | correct, exact quotes, 21 s | not run: endpoint answered HTTP 503 "weekly usage limit", reset 2026-10-09 11:39 UTC (the same plan limit that stopped Muse) |
+| s2 count `cmd/` entries, list MCP tool names, count MCP tests, with commands | correct (9, 10 tools, 6 tests), 25 s | stopped |
+| s3 production listen address and `/v1` authentication, separating source from deployment | correct and found the documented `0.0.0.0:18080` (section 9); hit the 20-iteration cap, then summarized | stopped |
+
+Assessment: Hermes here routes, delegates, asks for approval and summarizes; the heavy
+reasoning stays with the delegated coding agents, the reviewer and the planner, and safety
+rests on deterministic controls (allowlist, approval, no credentials), so a flash-class
+model is sufficient. What matters is tool-calling reliability and faithful reporting, which
+GLM 5.3 Flash showed. DeepSeek shares the exhausted weekly plan on this endpoint and is
+retested after the reset. Gemini 3.8 Flash is reachable here only through Antigravity's
+OAuth; Hermes would need a new Google API or Vertex credential, with no shown benefit.
+
+## 9. New finding: SEC-CTRL-AUTH (raised by this assessment)
+
+Historical records state the production Controller `codex-controller-v3` listened on
+`0.0.0.0:18080` (`docs/migration/p22-p25-runtime-2026-09-22.md:14`,
+`docs/migration/p27-dual-interface-2026-09-22.md:31`), and `docs/operations.md` shows
+cross-host calls to port 18080. Together with section 3 (no request authentication on
+ordinary `/v1` routes), any host that can reach that port, including every agent in the
+development LXC, could create, dispatch, complete, cancel or retry tasks without a token.
+This is historical evidence (2026-09-22), not a fresh probe.
+
+Plan: (1) the runtime operator reads the live listen address and firewall rules (read
+only); (2) if the port is reachable beyond the Controller host, bind it to loopback or a
+private interface reachable only by the BFF/gateway hosts, or add Controller request
+authentication with named service principals; (3) H4 does not start until the operator
+guest 231 is proven unable to reach the Controller port. This item is independent of
+Hermes and is recorded as blocker B17 on the board.
