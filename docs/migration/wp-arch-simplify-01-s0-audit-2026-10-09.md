@@ -66,7 +66,9 @@ auth headers). No other package imports it.
   step-bound observation with audit: `effect_observed` on an effect step
   completes it without replay; verification steps (`VERIFY_*`) reopen for a
   trusted re-check and are never completed by assertion; `effect_absent`
-  and anything ambiguous keep UNKNOWN. Every observation binds the exact
+  on a `VERIFY_*` step reopens it as PENDING, while `effect_absent` on a
+  mutation step (CORDON, DRAIN, REMOVE_NODE, STOP, DESTROY) and anything
+  ambiguous keep UNKNOWN; NONE and DONE are never settleable. Every observation binds the exact
   step, the progress `updated_at` occurrence marker, and a single-use
   `nonce` consumed transactionally from `release_recovery_confirmations`
   (migration 19); stale steps/markers and reused nonces are refused.
