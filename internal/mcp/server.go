@@ -28,9 +28,35 @@ var (
 )
 
 type Tool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	InputSchema map[string]any   `json:"inputSchema"`
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
+}
+
+// ToolAnnotations is the MCP 2025-06-18 tool annotations object. Every hint is
+// always serialized so clients never depend on the spec defaults, which are
+// true for destructiveHint and openWorldHint.
+type ToolAnnotations struct {
+	ReadOnlyHint    bool `json:"readOnlyHint"`
+	DestructiveHint bool `json:"destructiveHint"`
+	IdempotentHint  bool `json:"idempotentHint"`
+	OpenWorldHint   bool `json:"openWorldHint"`
+}
+
+// toolAnnotations classifies every tool. None deletes data and none reaches
+// outside the Controller, so destructiveHint and openWorldHint are false.
+var toolAnnotations = map[string]ToolAnnotations{
+	"get_task":        {ReadOnlyHint: true, IdempotentHint: true},
+	"list_tasks":      {ReadOnlyHint: true, IdempotentHint: true},
+	"get_task_events": {ReadOnlyHint: true, IdempotentHint: true},
+	"submit_task":     {IdempotentHint: true},
+	"continue_task":   {IdempotentHint: true},
+	"send_message":    {},
+	"cancel_task":     {},
+	"retry_task":      {},
+	"start_attempt":   {},
+	"dispatch_task":   {},
 }
 
 type Task struct {
@@ -170,6 +196,16 @@ func (s *Server) Tools() []Tool {
 		tool("get_task_events", "List observable task events without hidden chain-of-thought.", taskIDSchema()),
 		tool("dispatch_task", "Dispatch a task attempt to the configured executor with its explicit validation command.", objectSchema([]string{"task_id", "attempt_id", "prompt", "validation_command"}, map[string]any{"task_id": stringSchema(), "attempt_id": stringSchema(), "prompt": stringSchema(), "validation_command": stringArraySchema()})),
 	}
+}
+
+// ToolNames lists the names in the tool table, in table order.
+func (s *Server) ToolNames() []string {
+	tools := s.Tools()
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		names = append(names, tool.Name)
+	}
+	return names
 }
 
 func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMessage) (any, error) {
@@ -434,7 +470,11 @@ func newTaskID() string {
 }
 
 func tool(name, description string, schema map[string]any) Tool {
-	return Tool{Name: name, Description: description, InputSchema: schema}
+	result := Tool{Name: name, Description: description, InputSchema: schema}
+	if annotations, ok := toolAnnotations[name]; ok {
+		result.Annotations = &annotations
+	}
+	return result
 }
 
 func taskIDSchema() map[string]any {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,14 +15,15 @@ import (
 )
 
 type fakeReleaseReconciler struct {
-	claim orchestrator.Claim
-	proof string
+	store       *store.Store
+	claim       orchestrator.Claim
+	observation store.ReleaseObservation
 }
 
-func (f *fakeReleaseReconciler) ReconcileRelease(_ context.Context, claim orchestrator.Claim, proof string) error {
+func (f *fakeReleaseReconciler) ReconcileRelease(ctx context.Context, claim orchestrator.Claim, observation store.ReleaseObservation) error {
 	f.claim = claim
-	f.proof = proof
-	return nil
+	f.observation = observation
+	return f.store.ReconcileReleaseObservation(ctx, claim.TaskID, claim.AttemptID, claim.VMID, claim.Generation, claim.KubeNode, observation.ExpectedStep, observation.Resolution, observation.Nonce, observation.ExpectedUpdatedAt, observation.Audit, observation.Proof)
 }
 
 func TestHealthReportsControllerReady(t *testing.T) {
@@ -235,8 +237,13 @@ func TestRetryCreatesNewAttemptForCancelledTask(t *testing.T) {
 
 func TestReconcileAttemptRejectsUnknownOutcome(t *testing.T) {
 	server := newTestServer(t)
+	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/tasks/task-1/attempts/attempt-1/reconcile", bytes.NewBufferString(`{"outcome":"UNKNOWN","confirmation":"c","evidence_ref":"e"}`))
+	request.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
 	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/tasks/task-1/attempts/attempt-1/reconcile", bytes.NewBufferString(`{"outcome":"UNKNOWN"}`)))
+	server.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
@@ -257,20 +264,29 @@ func TestReconcileReleaseUsesDurableClaimIdentity(t *testing.T) {
 	if err := base.store.UpdateReleaseProgress(context.Background(), taskID, "attempt-release", store.ReleaseStepCordon, store.ReleaseStateUnknown, "external outcome unknown"); err != nil {
 		t.Fatalf("mark release unknown: %v", err)
 	}
-	reconciler := &fakeReleaseReconciler{}
+	reconciler := &fakeReleaseReconciler{store: base.store}
 	server := NewServerWithDispatcherCompletionAndRelease(base.store, nil, nil, reconciler)
-	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost,
+	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := base.store.GetReleaseProgress(context.Background(), taskID, "attempt-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconcile := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/"+taskID+"/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","proof":"observed node and guest identity"}`)))
+		bytes.NewBufferString(fmt.Sprintf(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_observed","nonce":"srv-nonce","expected_updated_at":%q,"proof":"observed node and guest identity","confirmation":"c","evidence_ref":"e"}`, marker.UpdatedAt)))
+	reconcile.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, reconcile)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
 	if reconciler.claim.ID != claim.ID || reconciler.claim.VMID != 3010 || reconciler.claim.Generation != "gen-release" || reconciler.claim.KubeNode != "codex-3010" {
 		t.Fatalf("reconciled claim = %+v, want durable identity", reconciler.claim)
 	}
-	if reconciler.proof != "observed node and guest identity" {
-		t.Fatalf("proof = %q", reconciler.proof)
+	if reconciler.observation.Proof != "observed node and guest identity" {
+		t.Fatalf("proof = %q", reconciler.observation.Proof)
 	}
 }
 
@@ -282,12 +298,18 @@ func TestReconcileReleaseRejectsClaimIdentityMismatch(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("claim capacity: %v", err)
 	}
-	reconciler := &fakeReleaseReconciler{}
+	reconciler := &fakeReleaseReconciler{store: base.store}
 	server := NewServerWithDispatcherCompletionAndRelease(base.store, nil, nil, reconciler)
-	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost,
+	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
+		t.Fatal(err)
+	}
+	marker := "2006-01-02T15:04:05.999999999Z"
+	mismatch := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/"+taskID+"/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3011,"generation":"gen-release","kube_node":"codex-3010","proof":"observed node and guest identity"}`)))
+		bytes.NewBufferString(fmt.Sprintf(`{"vmid":3011,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","expected_updated_at":%q,"proof":"observed node and guest identity","confirmation":"c","evidence_ref":"e"}`, marker)))
+	mismatch.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, mismatch)
 	if recorder.Code != http.StatusConflict || reconciler.claim.ID != "" {
 		t.Fatalf("status = %d, body = %s, reconciler = %+v; want conflict without call", recorder.Code, recorder.Body.String(), reconciler)
 	}
@@ -295,11 +317,16 @@ func TestReconcileReleaseRejectsClaimIdentityMismatch(t *testing.T) {
 
 func TestReconcileReleaseRequiresProof(t *testing.T) {
 	base := newTestServer(t)
-	server := NewServerWithDispatcherCompletionAndRelease(base.store, nil, nil, &fakeReleaseReconciler{})
-	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost,
+	server := NewServerWithDispatcherCompletionAndRelease(base.store, nil, nil, &fakeReleaseReconciler{store: base.store})
+	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
+		t.Fatal(err)
+	}
+	blank := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/task-1/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","proof":" "}`)))
+		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","proof":" ","confirmation":"c","evidence_ref":"e"}`))
+	blank.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, blank)
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %s; want bad request", recorder.Code, recorder.Body.String())
 	}
@@ -316,12 +343,21 @@ func TestReconcileReleaseRequiresUnknownDurableProgress(t *testing.T) {
 	if _, _, err := base.store.EnsureReleaseProgress(context.Background(), store.ReleaseProgressRequest{TaskID: taskID, AttemptID: "attempt-release", VMID: 3010, Generation: "gen-release", KubeNode: "codex-3010"}); err != nil {
 		t.Fatalf("ensure release progress: %v", err)
 	}
-	reconciler := &fakeReleaseReconciler{}
+	reconciler := &fakeReleaseReconciler{store: base.store}
 	server := NewServerWithDispatcherCompletionAndRelease(base.store, nil, nil, reconciler)
-	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost,
+	if err := server.EnableTaskRecoveryOperator(testTaskRecoveryToken); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := base.store.GetReleaseProgress(context.Background(), taskID, "attempt-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := httptest.NewRequest(http.MethodPost,
 		"/v1/tasks/"+taskID+"/attempts/attempt-release/release/reconcile",
-		bytes.NewBufferString(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","proof":"observed"}`)))
+		bytes.NewBufferString(fmt.Sprintf(`{"vmid":3010,"generation":"gen-release","kube_node":"codex-3010","expected_step":"CORDON","resolution":"effect_absent","nonce":"srv-nonce","expected_updated_at":%q,"proof":"observed","confirmation":"c","evidence_ref":"e"}`, marker.UpdatedAt)))
+	pending.Header.Set("Authorization", "Bearer "+testTaskRecoveryToken)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, pending)
 	if recorder.Code != http.StatusConflict || reconciler.claim.ID != "" {
 		t.Fatalf("status = %d, body = %s, reconciler = %+v; want conflict without call", recorder.Code, recorder.Body.String(), reconciler)
 	}

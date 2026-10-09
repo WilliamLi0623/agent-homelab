@@ -2,10 +2,13 @@ package sessionruntime
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,7 +76,146 @@ type fakeRuntime struct {
 	lastClone       RuntimeRequest
 	// onCall runs at the start of every state-changing call (clone, move,
 	// delete) so tests can read durable state at that instant.
-	onCall func(string)
+	onCall            func(string)
+	mutationCalls     []MutationRequest
+	mutationEvents    []string
+	onMutationSubmit  func(MutationRequest) (MutationSubmission, error)
+	onMutationObserve func(string) (MutationTaskObservation, error)
+	// onPrepare overrides preparation per request; tests use it to inject a
+	// transient successor-preparation failure while the default stays
+	// available via prepareDefault.
+	onPrepare func(context.Context, MutationRequest) (PreparedMutation, error)
+	// One-shot transient failures, consumed by the next matching call, let
+	// tests inject a readback error at an exact step without disturbing
+	// earlier identical calls.
+	failVerifyOnce          error
+	failObserveOnce         error
+	failWorkspaceVolumeOnce error
+}
+
+// taskAcceptanceSubmission builds the recorded task submission matching the
+// prepared expectation: clone tasks address the source template, other
+// workers the operation VMID. Asynchronous steps complete through their
+// recorded task, never through a synchronous claim. Each submission is a
+// distinct ledger task instance.
+func taskAcceptanceSubmission(request MutationRequest) MutationSubmission {
+	taskType, taskID := issuanceTaskType(request.Kind), fmt.Sprint(request.VMID)
+	if request.Kind == "clone" {
+		taskID = fmt.Sprint(request.Clone.TemplateVMID)
+	}
+	return MutationSubmission{Kind: MutationTaskAccepted,
+		UPID: fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%s:root@pam!unit:", fakeTaskSeq.Add(1), taskType, taskID),
+		Node: "pve-node"}
+}
+
+// fakeTaskSeq issues ledger-unique task instances across fake submissions:
+// the settlement ledger refuses any UPID that already settled.
+var fakeTaskSeq atomic.Uint64
+
+func (r *fakeRuntime) PrepareMutation(ctx context.Context, request MutationRequest) (PreparedMutation, error) {
+	if r.onPrepare != nil {
+		return r.onPrepare(ctx, request)
+	}
+	return r.prepareDefault(request)
+}
+
+func (r *fakeRuntime) prepareDefault(request MutationRequest) (PreparedMutation, error) {
+	expected := store.TaskExpectation{Version: 1, SessionID: request.SessionID, EpochID: request.EpochID, Generation: request.Generation, Node: "pve-node", Principal: "root@pam!unit", SourceVMID: request.VMID, TargetVMID: request.VMID, TaskType: issuanceTaskType(request.Kind), TaskID: fmt.Sprint(request.VMID)}
+	switch request.Kind {
+	case "clone":
+		expected.SourceVMID = request.Clone.TemplateVMID
+		expected.TaskID = fmt.Sprint(expected.SourceVMID)
+	case "config", "attach":
+		expected.TaskType, expected.TaskID = "", ""
+	case "move":
+		expected.SourceVMID, expected.TargetVMID = request.SourceVMID, request.TargetVMID
+		expected.SourceKey, expected.TargetKey, expected.VolumeID = "mp0", "mp0", request.VolumeID
+		if r.workspaceKey != "" {
+			expected.SourceKey = r.workspaceKey
+		}
+		if strings.HasPrefix(expected.SourceKey, "unused") {
+			expected.TargetKey = "unused0"
+		}
+		expected.SourceDigest, expected.TargetDigest = "source-fixture-digest", "target-fixture-digest"
+		expected.TaskID = fmt.Sprintf("%d-%s>%d-%s", expected.SourceVMID, expected.SourceKey, expected.TargetVMID, expected.TargetKey)
+	}
+	return PreparedMutation{Request: request, Expectation: expected}, nil
+}
+
+func (r *fakeRuntime) SubmitPreparedMutation(ctx context.Context, plan PreparedMutation) (MutationSubmission, error) {
+	result, err := r.SubmitMutation(ctx, plan.Request)
+	if err == nil && r.onMutationSubmit == nil && result.Kind == MutationTaskAccepted {
+		result.UPID = fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%s:root@pam!unit:", len(r.mutationCalls), plan.Expectation.TaskType, plan.Expectation.TaskID)
+	}
+	return result, err
+}
+
+// SubmitMutation is the explicit one-request test boundary. The delegated
+// legacy helpers model the same external effect, while the event list lets
+// tests assert the Manager persisted issuance and UPID before crossing it.
+func (r *fakeRuntime) SubmitMutation(ctx context.Context, request MutationRequest) (MutationSubmission, error) {
+	r.mutationCalls = append(r.mutationCalls, request)
+	r.mutationEvents = append(r.mutationEvents, "submit:"+request.Kind)
+	var declared *MutationSubmission
+	if r.onMutationSubmit != nil {
+		result, err := r.onMutationSubmit(request)
+		if err != nil {
+			return result, err
+		}
+		declared = &result
+		if result.Kind == MutationSynchronousRejected {
+			return result, nil
+		}
+	}
+	switch request.Kind {
+	case "clone":
+		_, err := r.Clone(ctx, request.Clone)
+		if err != nil {
+			return MutationSubmission{Kind: MutationAmbiguous}, err
+		}
+	case "config":
+		if request.Clone.WorkspaceVolumeID != "" {
+			r.workspaceVolumeID, r.workspaceOwner, r.workspaceKey = request.Clone.WorkspaceVolumeID, request.VMID, "mp0"
+		}
+	case "start":
+		if err := r.Start(ctx, request.VMID); err != nil {
+			return MutationSubmission{Kind: MutationAmbiguous}, err
+		}
+	case "stop":
+		if err := r.Stop(ctx, request.VMID); err != nil {
+			return MutationSubmission{Kind: MutationAmbiguous}, err
+		}
+	case "destroy":
+		if err := r.Delete(ctx, request.VMID, request.DiscardWorkspace); err != nil {
+			return MutationSubmission{Kind: MutationAmbiguous}, err
+		}
+	case "move":
+		if _, err := r.MoveWorkspace(ctx, request.SourceVMID, request.VolumeID, request.TargetVMID); err != nil {
+			return MutationSubmission{Kind: MutationAmbiguous}, err
+		}
+	case "attach":
+		if err := r.AttachWorkspace(ctx, request.VMID, request.VolumeID); err != nil {
+			return MutationSubmission{Kind: MutationAmbiguous}, err
+		}
+	default:
+		return MutationSubmission{Kind: MutationAmbiguous}, errors.New("unexpected mutation kind")
+	}
+	if declared != nil {
+		return *declared, nil
+	}
+	if request.Kind == "config" || request.Kind == "attach" {
+		return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
+	}
+	upid := fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%d:root@pam!unit:", len(r.mutationCalls), issuanceTaskType(request.Kind), request.VMID)
+	return MutationSubmission{Kind: MutationTaskAccepted, UPID: upid, Node: "pve-node"}, nil
+}
+
+func (r *fakeRuntime) ObserveMutationTask(_ context.Context, upid string) (MutationTaskObservation, error) {
+	r.mutationEvents = append(r.mutationEvents, "observe:"+upid)
+	if r.onMutationObserve != nil {
+		return r.onMutationObserve(upid)
+	}
+	return completeTestTaskObservation(upid), nil
 }
 
 func (r *fakeRuntime) called(name string) {
@@ -135,6 +277,11 @@ func (r *fakeRuntime) key() string {
 }
 
 func (r *fakeRuntime) WorkspaceVolume(_ context.Context, vmid int) (string, error) {
+	if r.failWorkspaceVolumeOnce != nil {
+		err := r.failWorkspaceVolumeOnce
+		r.failWorkspaceVolumeOnce = nil
+		return "", err
+	}
 	if r.workspaceOwner != vmid || r.workspaceVolumeID == "" || r.key() != "mp0" {
 		return "", errors.New("Session workspace mount mp0 is missing")
 	}
@@ -174,9 +321,6 @@ func (r *fakeRuntime) MoveWorkspace(_ context.Context, source int, volumeID stri
 	}
 	if r.key() != "mp0" {
 		r.workspaceKey = "unused0"
-		if err := r.AttachWorkspace(context.Background(), target, r.workspaceVolumeID); err != nil {
-			return "", fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)
-		}
 	}
 	return r.workspaceVolumeID, nil
 }
@@ -236,6 +380,11 @@ func (r *fakeRuntime) Stop(_ context.Context, vmid int) error {
 
 func (r *fakeRuntime) Observe(_ context.Context, vmid int) (RuntimeState, error) {
 	r.observeCalls++
+	if r.failObserveOnce != nil {
+		err := r.failObserveOnce
+		r.failObserveOnce = nil
+		return RuntimeUnknown, err
+	}
 	if r.observeErr != nil {
 		return RuntimeUnknown, r.observeErr
 	}
@@ -247,6 +396,11 @@ func (r *fakeRuntime) Observe(_ context.Context, vmid int) (RuntimeState, error)
 
 func (r *fakeRuntime) VerifyIdentity(context.Context, store.SessionRuntimeBinding) error {
 	r.verifyCalls++
+	if r.failVerifyOnce != nil {
+		err := r.failVerifyOnce
+		r.failVerifyOnce = nil
+		return err
+	}
 	return r.verifyErr
 }
 
@@ -306,6 +460,10 @@ func setupManager(t *testing.T, runtime Runtime) (*store.Store, *Manager) {
 }
 
 func setupManagerAt(t *testing.T, path string, runtime Runtime) (*store.Store, *Manager) {
+	return setupManagerAtWithEpochState(t, path, runtime, "ACTIVE")
+}
+
+func setupManagerAtWithEpochState(t *testing.T, path string, runtime Runtime, epochState string) (*store.Store, *Manager) {
 	t.Helper()
 	db, err := store.Open(path)
 	if err != nil {
@@ -316,7 +474,7 @@ func setupManagerAt(t *testing.T, path string, runtime Runtime) (*store.Store, *
 	if err := db.CreateSession(context.Background(), store.Session{ID: "session-a", Title: "A", State: "READY", PreferredBackend: "codex-a", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatalf("CreateSession() error = %v", err)
 	}
-	if err := db.CreateSessionEpoch(context.Background(), store.SessionEpoch{ID: "epoch-a", SessionID: "session-a", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: "ACTIVE", StartedAt: now}); err != nil {
+	if err := db.CreateSessionEpoch(context.Background(), store.SessionEpoch{ID: "epoch-a", SessionID: "session-a", Sequence: 1, Backend: "codex-a", IdentityID: "identity-a", State: epochState, StartedAt: now}); err != nil {
 		t.Fatalf("CreateSessionEpoch() error = %v", err)
 	}
 	manager, err := NewManager(db, runtime, Config{TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32})
@@ -370,8 +528,43 @@ func TestCreateStopResumeDeleteSessionRuntimeLifecycle(t *testing.T) {
 	if err != nil || got.State != "DELETED" || got.PendingOperation != "" {
 		t.Fatalf("deleted binding=%+v error=%v, want DELETED with no pending operation", got, err)
 	}
-	if runtime.cloneCalls != 2 || runtime.startCalls != 3 || runtime.stopCalls != 3 || runtime.verifyCalls != 10 || runtime.deleteCalls != 2 {
+	if runtime.cloneCalls != 2 || runtime.startCalls != 3 || runtime.stopCalls != 3 || runtime.verifyCalls != 12 || runtime.deleteCalls != 2 {
 		t.Fatalf("runtime calls clone/start/stop/verify/delete=%d/%d/%d/%d/%d", runtime.cloneCalls, runtime.startCalls, runtime.stopCalls, runtime.verifyCalls, runtime.deleteCalls)
+	}
+}
+
+func TestManagerMutationCutoverPersistsIssuanceBeforeEverySubmission(t *testing.T) {
+	runtime := &fakeRuntime{available: true}
+	db, manager := setupManager(t, runtime)
+	runtime.onMutationSubmit = func(request MutationRequest) (MutationSubmission, error) {
+		binding, err := db.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
+		if err != nil {
+			return MutationSubmission{}, err
+		}
+		tuple, err := db.ReadBindingTuple(context.Background(), binding.ID)
+		if err != nil {
+			return MutationSubmission{}, err
+		}
+		if tuple.OpID == "" || tuple.OpKind != request.Kind || tuple.OpVMID != request.VMID {
+			t.Errorf("%s submitted without its exact durable issuance: %+v", request.Kind, tuple)
+		}
+		if request.Kind == "config" {
+			return MutationSubmission{Kind: MutationSynchronousSucceeded}, nil
+		}
+		return taskAcceptanceSubmission(request), nil
+	}
+	_, err := manager.Create(context.Background(), CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
+	if err != nil {
+		t.Fatalf("Create(): %v", err)
+	}
+	want := []string{"clone", "config", "start"}
+	if len(runtime.mutationCalls) != len(want) {
+		t.Fatalf("mutating submissions = %v, want %v", runtime.mutationCalls, want)
+	}
+	for i, kind := range want {
+		if runtime.mutationCalls[i].Kind != kind {
+			t.Fatalf("submission %d kind=%q, want %q", i, runtime.mutationCalls[i].Kind, kind)
+		}
 	}
 }
 
@@ -589,35 +782,37 @@ func TestResumeRunningSessionWaitsForRuntimeReadiness(t *testing.T) {
 }
 
 func TestReconcileRunningSessionRequiresReadinessForEveryPendingOperation(t *testing.T) {
+
 	for _, pending := range []string{"create", "start", "stop"} {
 		t.Run(pending, func(t *testing.T) {
-			runtime := &fakeRuntime{available: true, guests: map[int]*fakeGuest{4000: {state: RuntimeRunning}}, readyErr: ErrRuntimeNotReady, workspaceVolumeID: "pool:subvol-4000-disk-1", workspaceOwner: 4000}
-			db, manager := setupManager(t, runtime)
+			runtime := &fakeRuntime{available: true, readyErr: ErrRuntimeNotReady}
+			path := filepath.Join(t.TempDir(), "legacy.sqlite")
+			db, manager := setupManagerAt(t, path, runtime)
 			ctx := context.Background()
 			now := time.Now().UTC()
-			_, err := db.AllocateSessionRuntimeBinding(ctx, store.SessionRuntimeBinding{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1", State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
+			// A historical markerless UNKNOWN is not a proven successful tail.
+			err := db.CreateSessionRuntimeBinding(ctx, store.SessionRuntimeBinding{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1", VMID: 4000, State: "ALLOCATING", CreatedAt: now, UpdatedAt: now})
 			if err != nil {
 				t.Fatal(err)
 			}
-			states := []string{"ALLOCATING", "CREATING"}
-			if pending != "create" {
-				states = append(states, "STARTING")
+			fixture, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if pending == "stop" {
-				states = append(states, "READY", "STOPPING")
+			_, err = fixture.ExecContext(ctx, `UPDATE session_runtime_bindings SET state='UNKNOWN',pending_operation=?,revision=revision+1 WHERE id='binding-a'`, pending)
+			_ = fixture.Close()
+			if err != nil {
+				t.Fatal(err)
 			}
-			states = append(states, "UNKNOWN")
-			for i := 1; i < len(states); i++ {
-				if err := db.UpdateSessionRuntimeBindingState(ctx, "binding-a", states[i-1], states[i], "", now); err != nil {
-					t.Fatal(err)
-				}
+			if _, err := manager.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrReconciliationNeeded) {
+				t.Fatal(err)
 			}
-			if _, err := manager.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrRuntimeNotReady) {
-				t.Fatalf("Reconcile() error=%v, want readiness rejection", err)
+			got, err := db.ReadBindingTuple(ctx, "binding-a")
+			if err != nil || got.State != "UNKNOWN" || got.PendingOperation != pending || got.OpID != "" || got.ForeignWrite {
+				t.Fatalf("legacy changed: %+v %v", got, err)
 			}
-			binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a")
-			if err != nil || binding.State != "UNKNOWN" || binding.PendingOperation != pending || runtime.startCalls != 0 || runtime.cloneCalls != 0 || runtime.stopCalls != 0 {
-				t.Fatalf("binding=%+v error=%v; reconciliation must retain UNKNOWN without mutation", binding, err)
+			if len(runtime.mutationCalls) != 0 || runtime.readyCalls != 0 {
+				t.Fatal("legacy readback admitted effects or readiness")
 			}
 		})
 	}
@@ -643,20 +838,22 @@ func TestUnknownCreateIsReconciledByObservationWithoutRetry(t *testing.T) {
 	}
 }
 
-func TestUnknownCreateWithMatchingStoppedLXCReconcilesWithoutCloningAgain(t *testing.T) {
+func TestUnknownCreateWithMatchingStoppedLXCKeepsUnrecordedIssuanceOpen(t *testing.T) {
+
 	runtime := &fakeRuntime{available: true, cloneErr: ErrOutcomeUnknown, cloneTakesEffect: true}
-	_, manager := setupManager(t, runtime)
+	db, manager := setupManager(t, runtime)
 	ctx := context.Background()
-	_, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"})
-	if !errors.Is(err, ErrOutcomeUnknown) {
-		t.Fatalf("Create() error = %v, want unknown outcome", err)
+	if _, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatal(err)
 	}
-	binding, err := manager.Reconcile(ctx, "session-a", "epoch-a")
-	if err != nil || binding.State != "STOPPED" {
-		t.Fatalf("Reconcile() binding=%+v error=%v, want verified STOPPED runtime", binding, err)
+	before, err := db.ReadBindingTuple(ctx, "binding-a")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if runtime.cloneCalls != 1 || runtime.verifyCalls != 1 {
-		t.Fatalf("clone/identity calls = %d/%d, want 1/1", runtime.cloneCalls, runtime.verifyCalls)
+	got, err := manager.Reconcile(ctx, "session-a", "epoch-a")
+	after, _ := db.ReadBindingTuple(ctx, "binding-a")
+	if !errors.Is(err, ErrReconciliationNeeded) || got.State != "UNKNOWN" || before != after || runtime.cloneCalls != 1 || runtime.startCalls != 0 {
+		t.Fatalf("status fabricated settlement: %+v %v before=%+v after=%+v", got, err, before, after)
 	}
 }
 
@@ -676,22 +873,18 @@ func TestExhaustedOccupiedSessionVMIDRangeDoesNotPersistBinding(t *testing.T) {
 }
 
 func TestStopRefusesRuntimeWhenOwnershipIdentityDoesNotMatch(t *testing.T) {
+
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
-	ctx := context.Background()
-	if _, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}); err != nil {
-		t.Fatalf("Create() error = %v", err)
-	}
+	createReadyRuntime(t, manager)
+	before, _ := db.ReadBindingTuple(context.Background(), "binding-a")
 	runtime.verifyErr = errors.New("foreign owner")
-	if err := manager.Stop(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrOutcomeUnknown) {
-		t.Fatalf("Stop() error = %v, want fail-closed UNKNOWN", err)
+	if err := manager.Stop(context.Background(), "session-a", "epoch-a"); !errors.Is(err, runtime.verifyErr) {
+		t.Fatal(err)
 	}
-	if runtime.stopCalls != 0 {
-		t.Fatalf("Stop() external calls = %d, want zero when identity check fails", runtime.stopCalls)
-	}
-	binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a")
-	if err != nil || binding.State != "UNKNOWN" || binding.PendingOperation != "stop" {
-		t.Fatalf("persisted identity mismatch binding=%+v error=%v", binding, err)
+	after, _ := db.ReadBindingTuple(context.Background(), "binding-a")
+	if before != after || runtime.stopCalls != 0 {
+		t.Fatalf("read-only rejection changed tuple: %+v -> %+v", before, after)
 	}
 }
 
@@ -812,10 +1005,10 @@ func TestReplacePersistsEachPhaseBeforeItsSideEffect(t *testing.T) {
 	}
 }
 
-// Each external step's acknowledgement is lost after it took effect; the
-// Controller restarts; observation-only reconcile and a retry finish the
-// replacement without replaying any step.
+// Lost acknowledgements without a durable UPID remain unresolved across
+// restart. Neither observation nor an explicit retry resends the step.
 func TestReplaceAmbiguousStepSurvivesRestartWithoutReplay(t *testing.T) {
+
 	for _, step := range []string{"clone", "move", "delete"} {
 		t.Run(step, func(t *testing.T) {
 			ctx := context.Background()
@@ -832,32 +1025,31 @@ func TestReplaceAmbiguousStepSurvivesRestartWithoutReplay(t *testing.T) {
 				runtime.deleteErr, runtime.deleteTakesEffect = ErrOutcomeUnknown, true
 			}
 			if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrOutcomeUnknown) {
-				t.Fatalf("Replace() error = %v, want unknown outcome", err)
+				t.Fatal(err)
+			}
+			intent, err := db.GetPendingSessionRuntimeReplacement(ctx, "binding-a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := db.ReadReplacementTuple(ctx, "binding-a", intent.TargetGeneration)
+			if err != nil {
+				t.Fatal(err)
 			}
 			_ = db.Close()
 			runtime.cloneErr, runtime.moveErr, runtime.deleteErr = nil, nil, nil
 			db, manager = reopenManager(t, path, runtime)
-			persisted, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a")
-			if err != nil || persisted.State != "UNKNOWN" || persisted.PendingOperation != "replace" {
-				t.Fatalf("binding after restart = %+v, %v; want UNKNOWN replace", persisted, err)
+			calls := len(runtime.mutationCalls)
+			for i := 0; i < 2; i++ {
+				if _, err := manager.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrReconciliationNeeded) {
+					t.Fatal(err)
+				}
+				if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) {
+					t.Fatal(err)
+				}
 			}
-			before := runtime.calls()
-			if _, err := manager.Reconcile(ctx, "session-a", "epoch-a"); err != nil {
-				t.Fatalf("Reconcile() error = %v", err)
-			}
-			if after := runtime.calls(); after.clone != before.clone || after.move != before.move || after.del != before.del || after.start != before.start {
-				t.Fatalf("Reconcile() issued side effects %+v -> %+v", before, after)
-			}
-			replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
-			if err != nil || replaced.State != "READY" || replaced.VMID != 4001 || replaced.Generation != "gen-2" {
-				t.Fatalf("Replace(retry) = %+v, %v; want READY gen-2 on 4001", replaced, err)
-			}
-			if runtime.cloneCalls != 2 || runtime.moveCalls != 1 || runtime.deleteCalls != 1 {
-				t.Fatalf("clone/move/delete = %d/%d/%d, want 2/1/1 (no replay)", runtime.cloneCalls, runtime.moveCalls, runtime.deleteCalls)
-			}
-			session, err := db.GetSession(ctx, "session-a")
-			if err != nil || session.WorkspaceVolumeID != runtime.workspaceVolumeID || runtime.workspaceOwner != 4001 {
-				t.Fatalf("workspace record %q vs actual %q on %d", session.WorkspaceVolumeID, runtime.workspaceVolumeID, runtime.workspaceOwner)
+			after, _ := db.ReadReplacementTuple(ctx, "binding-a", "gen-2")
+			if before != after || calls != len(runtime.mutationCalls) {
+				t.Fatalf("ambiguous %s replayed: %+v -> %+v", step, before, after)
 			}
 		})
 	}
@@ -957,8 +1149,8 @@ func TestReplaceTargetPreflightFailureChangesNothingAndRetryContinues(t *testing
 		t.Fatalf("Replace() error = %v, want plain preflight failure", err)
 	}
 	binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a")
-	if err != nil || binding.State != "REPLACING" {
-		t.Fatalf("binding = %+v, %v; want REPLACING with nothing issued", binding, err)
+	if err != nil || binding.State != "UNKNOWN" {
+		t.Fatalf("binding = %+v, %v; want UNKNOWN reserved with nothing issued", binding, err)
 	}
 	if intent, err := db.GetPendingSessionRuntimeReplacement(ctx, binding.ID); err != nil || intent.Phase != store.ReplacementReserved || intent.TargetVMID != 0 {
 		t.Fatalf("intent = %+v, %v; want reserved with no target", intent, err)
@@ -1032,6 +1224,9 @@ func TestReplaceInterruptedDuringStoreCompletionResumesWithoutSideEffectReplay(t
 	}
 	runtime.onWorkspaceExists = nil
 	db, manager = reopenManager(t, path, runtime)
+	if _, err := manager.Reconcile(ctx, "session-a", "epoch-a"); err != nil {
+		t.Fatalf("recover persisted task: %v", err)
+	}
 	replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
 	if err != nil || replaced.State != "READY" || replaced.Generation != "gen-2" || replaced.VMID != 4001 {
 		t.Fatalf("Replace(after restart) = %+v, %v; want READY gen-2 on 4001", replaced, err)
@@ -1045,36 +1240,44 @@ func TestReplaceInterruptedDuringStoreCompletionResumesWithoutSideEffectReplay(t
 }
 
 func TestConcurrentReconcileDuringInFlightReplaceCompletesOnce(t *testing.T) {
+
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	createReadyRuntime(t, manager)
-	other, err := NewManager(db, runtime, Config{TemplateVMID: 3900, SystemStorage: "local", WorkspaceStorage: "pool", WorkspaceSizeGiB: 32})
+	other, err := NewManager(db, runtime, manager.config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var reconciled store.SessionRuntimeBinding
-	var reconcileErr error
-	once := false
+	injected := false
 	runtime.onWorkspaceExists = func() {
-		if !once {
-			once = true
-			reconciled, reconcileErr = other.Reconcile(ctx, "session-a", "epoch-a")
+		if !injected {
+			injected = true
+			before := len(runtime.mutationCalls)
+			_, err := other.Reconcile(ctx, "session-a", "epoch-a")
+			if err != nil {
+				t.Errorf("correlated task recovery failed: %v", err)
+			}
+			if len(runtime.mutationCalls) != before {
+				t.Error("recovery issued mutation")
+			}
 		}
 	}
-	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, store.ErrSessionRuntimeBindingConflict) {
-		t.Fatalf("in-flight Replace() error = %v, want completion conflict after concurrent reconcile", err)
-	}
-	if reconcileErr != nil || reconciled.State != "CREATING" || reconciled.Generation != "gen-2" || reconciled.VMID != 4001 {
-		t.Fatalf("concurrent Reconcile() = %+v, %v; want completed CREATING gen-2 on 4001", reconciled, reconcileErr)
+	got, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+	if !errors.Is(err, store.ErrIssuanceConflict) {
+		t.Fatalf("lost CAS must refuse stale continuation: %+v %v", got, err)
 	}
 	runtime.onWorkspaceExists = nil
-	replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
-	if err != nil || replaced.State != "READY" || runtime.cloneCalls != 2 || runtime.startCalls != 2 {
-		t.Fatalf("Replace(retry) = %+v, %v clone/start=%d/%d; want READY with no replay", replaced, err, runtime.cloneCalls, runtime.startCalls)
+	got, err = manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+	if err != nil || got.State != "READY" {
+		t.Fatalf("replace=%+v %v", got, err)
 	}
-	if history, err := db.ListSessionRuntimeBindingHistory(ctx, "session-a", "epoch-a"); err != nil || len(history) != 1 {
-		t.Fatalf("history = %+v, %v; want exactly one archived generation", history, err)
+	if !injected || runtime.cloneCalls != 2 || runtime.moveCalls != 1 || runtime.deleteCalls != 1 {
+		t.Fatal("incorrect concurrent mutation counts")
+	}
+	history, err := db.ListSessionRuntimeBindingHistory(ctx, "session-a", "epoch-a")
+	if err != nil || len(history) != 1 {
+		t.Fatalf("history=%+v %v", history, err)
 	}
 }
 
@@ -1111,7 +1314,8 @@ func TestDeleteRequiresExplicitWorkspaceDiscard(t *testing.T) {
 	}
 }
 
-func TestAmbiguousDiscardDeleteReconcilesWithoutRetry(t *testing.T) {
+func TestAmbiguousDiscardDeleteWithoutUPIDKeepsWorkspaceRecord(t *testing.T) {
+
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
@@ -1119,22 +1323,19 @@ func TestAmbiguousDiscardDeleteReconcilesWithoutRetry(t *testing.T) {
 	if err := manager.Stop(ctx, "session-a", "epoch-a"); err != nil {
 		t.Fatal(err)
 	}
+	workspace := runtime.workspaceVolumeID
 	runtime.deleteErr, runtime.deleteTakesEffect = ErrOutcomeUnknown, true
 	if err := manager.Delete(ctx, "session-a", "epoch-a", true); !errors.Is(err, ErrOutcomeUnknown) {
-		t.Fatalf("Delete() error = %v, want unknown outcome", err)
+		t.Fatal(err)
 	}
-	binding, err := manager.Reconcile(ctx, "session-a", "epoch-a")
-	if err != nil || binding.State != "DELETED" {
-		t.Fatalf("Reconcile() = %+v, %v; want DELETED", binding, err)
+	before, _ := db.ReadBindingTuple(ctx, "binding-a")
+	if _, err := manager.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrReconciliationNeeded) {
+		t.Fatal(err)
 	}
-	if runtime.deleteCalls != 1 {
-		t.Fatalf("delete calls = %d, want 1", runtime.deleteCalls)
-	}
-	if session, err := db.GetSession(ctx, "session-a"); err != nil || session.WorkspaceVolumeID != "" {
-		t.Fatalf("Session workspace = %q, %v; want discarded", session.WorkspaceVolumeID, err)
-	}
-	if history, err := db.ListSessionRuntimeBindingHistory(ctx, "session-a", "epoch-a"); err != nil || len(history) != 1 || history[0].VMID != binding.VMID {
-		t.Fatalf("history = %+v, %v", history, err)
+	after, _ := db.ReadBindingTuple(ctx, "binding-a")
+	session, _ := db.GetSession(ctx, "session-a")
+	if before != after || runtime.deleteCalls != 1 || session.WorkspaceVolumeID != workspace {
+		t.Fatalf("guest absence fabricated destroy settlement: %+v -> %+v", before, after)
 	}
 }
 
@@ -1275,8 +1476,8 @@ func TestProvisionRefusesToStartAGuestThatIsNotIsolated(t *testing.T) {
 	if _, err := manager.Create(ctx, CreateRequest{ID: "binding-a", SessionID: "session-a", EpochID: "epoch-a", Generation: "gen-1"}); !errors.Is(err, ErrReconciliationNeeded) {
 		t.Fatalf("Create() error = %v, want reconciliation needed", err)
 	}
-	if binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); err != nil || binding.State != "CREATING" || runtime.startCalls != 0 {
-		t.Fatalf("binding = %+v, %v starts=%d; want CREATING and never started", binding, err, runtime.startCalls)
+	if binding, err := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); err != nil || binding.State != "UNKNOWN" || runtime.startCalls != 0 {
+		t.Fatalf("binding = %+v, %v starts=%d; want UNKNOWN with open config and never started", binding, err, runtime.startCalls)
 	}
 }
 
@@ -1330,35 +1531,31 @@ func TestReplaceReservedPhaseProvesSourceAndWorkspaceBeforeCloning(t *testing.T)
 	}
 }
 
-// A workspace move that observation proves never happened (source still holds
-// the existing volume, target holds nothing, neither config is locked) is a
-// proven-safe next step, not a replay: Reconcile clears UNKNOWN and a retry
-// re-issues it.
-func TestReplaceRetriesMoveOnlyWhenObservationProvesItDidNotHappen(t *testing.T) {
+// Guest state, retained source volumes and absence of locks cannot prove that
+// an ambiguous move was never submitted. The open issuance prohibits replay.
+func TestReplaceNeverRetriesAmbiguousMoveFromGuestObservation(t *testing.T) {
+
 	ctx := context.Background()
 	runtime := &fakeRuntime{available: true}
 	db, manager := setupManager(t, runtime)
 	created := createReadyRuntime(t, manager)
 	runtime.moveErr = ErrOutcomeUnknown
 	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrOutcomeUnknown) {
-		t.Fatalf("Replace() error = %v, want unknown outcome", err)
+		t.Fatal(err)
 	}
 	runtime.moveErr = nil
-	runtime.lockedVMIDs = map[int]bool{created.VMID: true}
-	if _, err := manager.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrGuestLocked) {
-		t.Fatalf("Reconcile() on a locked guest error = %v, want hold", err)
+	for _, locked := range []bool{true, false} {
+		runtime.lockedVMIDs = map[int]bool{created.VMID: locked}
+		if _, err := manager.Reconcile(ctx, "session-a", "epoch-a"); !errors.Is(err, ErrReconciliationNeeded) {
+			t.Fatal(err)
+		}
+		if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) {
+			t.Fatal(err)
+		}
 	}
-	if binding, _ := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a"); binding.State != "UNKNOWN" {
-		t.Fatalf("binding = %+v; want UNKNOWN held while locked", binding)
-	}
-	runtime.lockedVMIDs = nil
-	reconciled, err := manager.Reconcile(ctx, "session-a", "epoch-a")
-	if err != nil || reconciled.State != "REPLACING" || runtime.moveCalls != 1 {
-		t.Fatalf("Reconcile() = %+v, %v moves=%d; want REPLACING with no move", reconciled, err, runtime.moveCalls)
-	}
-	replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
-	if err != nil || replaced.State != "READY" || replaced.VMID != 4001 || runtime.moveCalls != 2 || runtime.deleteCalls != 1 {
-		t.Fatalf("Replace(retry) = %+v, %v move/delete=%d/%d; want READY after one re-issued move", replaced, err, runtime.moveCalls, runtime.deleteCalls)
+	got, _ := db.GetSessionRuntimeBinding(ctx, "session-a", "epoch-a")
+	if got.State != "UNKNOWN" || runtime.moveCalls != 1 || runtime.deleteCalls != 0 || runtime.workspaceOwner != created.VMID {
+		t.Fatalf("unlocked config authorized replay: %+v moves=%d", got, runtime.moveCalls)
 	}
 }
 
@@ -1408,6 +1605,10 @@ func TestReplaceMovesLegacyUnusedWorkspaceAndAttachesIt(t *testing.T) {
 				}
 				runtime.attachErr = nil
 				replaced, err = manager.Replace(ctx, "session-a", "epoch-a", "gen-2")
+				if !errors.Is(err, ErrReconciliationNeeded) || runtime.attachCalls != 1 || runtime.deleteCalls != 0 {
+					t.Fatalf("ambiguous attach replayed: %+v %v", replaced, err)
+				}
+				return
 			}
 			if err != nil || replaced.State != "READY" || replaced.VMID != 4001 {
 				t.Fatalf("Replace() = %+v, %v; want READY on 4001", replaced, err)
@@ -1443,8 +1644,8 @@ func TestReplaceNeverReissuesMoveWhileAProxmoxTaskIsActive(t *testing.T) {
 		t.Fatalf("binding = %+v; want UNKNOWN held", binding)
 	}
 	runtime.activeTaskVMIDs = nil
-	if replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); err != nil || replaced.State != "READY" || runtime.moveCalls != 2 {
-		t.Fatalf("Replace(retry) = %+v, %v moves=%d; want READY after one re-issue", replaced, err, runtime.moveCalls)
+	if replaced, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) || replaced.State != "UNKNOWN" || runtime.moveCalls != 1 {
+		t.Fatalf("Replace(retry) = %+v, %v moves=%d; want UNKNOWN with no re-issue", replaced, err, runtime.moveCalls)
 	}
 }
 
@@ -1472,4 +1673,13 @@ func TestReplaceAttachRequiresTheMovedVolumeOnAStoppedTarget(t *testing.T) {
 	if _, err := manager.Replace(ctx, "session-a", "epoch-a", "gen-2"); !errors.Is(err, ErrReconciliationNeeded) || runtime.attachCalls != attaches {
 		t.Fatalf("attach of a foreign volume error = %v attaches %d -> %d; want hold", err, attaches, runtime.attachCalls)
 	}
+}
+
+// Models an explicit task record in this in-memory test adapter only.
+func completeTestTaskObservation(upid string) MutationTaskObservation {
+	parts := strings.Split(upid, ":")
+	if len(parts) != 9 {
+		return MutationTaskObservation{}
+	}
+	return MutationTaskObservation{UPID: upid, Node: parts[1], TaskType: parts[5], TaskID: parts[6], TaskPrincipal: parts[7], Status: "stopped", ExitStatus: "OK", Complete: true}
 }

@@ -63,9 +63,9 @@ func TestNewHandlerFromEnvironmentFailsClosedWithoutLeakingSecrets(t *testing.T)
 	t.Setenv("PROXMOX_TOKEN", token)
 	t.Setenv("KUBERNETES_BASE_URL", "")
 
-	handler, closeStore, err := newHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
+	handler, closeStore, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
-		t.Fatalf("newHandlerFromEnvironment() error = %v", err)
+		t.Fatalf("newTestHandlerFromEnvironment() error = %v", err)
 	}
 	t.Cleanup(closeStore)
 
@@ -95,9 +95,9 @@ func TestNewHandlerFromEnvironmentServesReadyWithCompleteConfig(t *testing.T) {
 	t.Setenv("PROXMOX_TOKEN", proxmoxToken)
 	t.Setenv("KUBERNETES_TOKEN", kubernetesToken)
 
-	handler, closeStore, err := newHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
+	handler, closeStore, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
-		t.Fatalf("newHandlerFromEnvironment() error = %v", err)
+		t.Fatalf("newTestHandlerFromEnvironment() error = %v", err)
 	}
 	t.Cleanup(closeStore)
 
@@ -129,9 +129,9 @@ func TestNewHandlerFromEnvironmentConstructsOptionalSessionRuntime(t *testing.T)
 	t.Setenv("SESSION_WORKSPACE_SIZE_GIB", "32")
 	t.Setenv("SESSION_PROXMOX_TOKEN", "independent-session-proxmox-token")
 
-	handler, closeStore, err := newHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
+	handler, closeStore, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
-		t.Fatalf("newHandlerFromEnvironment() error = %v", err)
+		t.Fatalf("newTestHandlerFromEnvironment() error = %v", err)
 	}
 	t.Cleanup(closeStore)
 	recorder := httptest.NewRecorder()
@@ -175,9 +175,9 @@ func TestNewHandlerFromEnvironmentConstructsSessionBootstrapWithoutExposingAPI(t
 	t.Setenv("SESSION_BOOTSTRAP_HELPER_SHA256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	t.Setenv("SESSION_SSH_EXECUTABLE", "/usr/bin/ssh")
 
-	handler, closeStore, err := newHandlerFromEnvironment(filepath.Join(root, "controller.sqlite"))
+	handler, closeStore, err := newTestHandlerFromEnvironment(filepath.Join(root, "controller.sqlite"))
 	if err != nil {
-		t.Fatalf("newHandlerFromEnvironment() with explicit bootstrap config: %v", err)
+		t.Fatalf("newTestHandlerFromEnvironment() with explicit bootstrap config: %v", err)
 	}
 	t.Cleanup(closeStore)
 	ready := httptest.NewRecorder()
@@ -229,7 +229,7 @@ func TestNewHandlerFromEnvironmentEnablesSessionOperatorOnlyWithRuntimeAndToken(
 	t.Setenv("PROXMOX_BASE_URL", proxmoxServer.URL)
 	t.Setenv("KUBERNETES_BASE_URL", proxmoxServer.URL)
 	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "operator-token-0123456789abcdef-0123")
-	if _, _, err := newHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
+	if _, _, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
 		t.Fatal("operator token without a Session runtime was accepted, want explicit configuration error")
 	}
 
@@ -237,14 +237,14 @@ func TestNewHandlerFromEnvironmentEnablesSessionOperatorOnlyWithRuntimeAndToken(
 	t.Setenv("SESSION_WORKSPACE_SIZE_GIB", "32")
 	t.Setenv("SESSION_PROXMOX_TOKEN", "independent-session-proxmox-token")
 	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "short")
-	if _, _, err := newHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
+	if _, _, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
 		t.Fatal("short operator token was accepted")
 	}
 
 	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "operator-token-0123456789abcdef-0123")
-	handler, closeStore, err := newHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
+	handler, closeStore, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
-		t.Fatalf("newHandlerFromEnvironment() with operator token: %v", err)
+		t.Fatalf("newTestHandlerFromEnvironment() with operator token: %v", err)
 	}
 	t.Cleanup(closeStore)
 	recorder := httptest.NewRecorder()
@@ -262,11 +262,11 @@ func TestNewHandlerFromEnvironmentEnablesSessionOperatorOnlyWithRuntimeAndToken(
 func TestNewHandlerFromEnvironmentFailsWhenOperatorTokenSetButEnvironmentInvalid(t *testing.T) {
 	t.Setenv("PROXMOX_BASE_URL", "")
 	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "operator-token-0123456789abcdef-0123")
-	if _, _, err := newHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
+	if _, _, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
 		t.Fatal("operator token was silently ignored in degraded mode, want startup error")
 	}
 	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "")
-	handler, closeStore, err := newHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
+	handler, closeStore, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
 	if err != nil {
 		t.Fatalf("degraded mode without operator token: %v", err)
 	}
@@ -275,5 +275,52 @@ func TestNewHandlerFromEnvironmentFailsWhenOperatorTokenSetButEnvironmentInvalid
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/internal/v1/session-runtimes/session-a/epoch-a", nil))
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("operator route in degraded mode = %d, want 404", recorder.Code)
+	}
+}
+
+func TestNewHandlerFromEnvironmentEnablesTaskRecoveryOperator(t *testing.T) {
+	setControllerEnvironment(t)
+	t.Setenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN", "task-recovery-operator-token-0123456789abcdef")
+	handler, closeStore, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite"))
+	if err != nil {
+		t.Fatalf("newTestHandlerFromEnvironment() with recovery token: %v", err)
+	}
+	t.Cleanup(closeStore)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/tasks/task-1/attempts/attempt-1/reconcile", nil))
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated recovery route status = %d, want 401", recorder.Code)
+	}
+}
+
+func TestNewHandlerFromEnvironmentRejectsBadTaskRecoveryToken(t *testing.T) {
+	setControllerEnvironment(t)
+	t.Setenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN", "short")
+	if _, _, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
+		t.Fatal("short recovery token was accepted")
+	}
+}
+
+func TestNewHandlerFromEnvironmentRejectsSharedRecoveryToken(t *testing.T) {
+	proxmoxServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(proxmoxServer.Close)
+	setControllerEnvironment(t)
+	t.Setenv("PROXMOX_BASE_URL", proxmoxServer.URL)
+	t.Setenv("KUBERNETES_BASE_URL", proxmoxServer.URL)
+	t.Setenv("SESSION_RUNTIME_TEMPLATE_VMID", "3900")
+	t.Setenv("SESSION_WORKSPACE_SIZE_GIB", "32")
+	t.Setenv("SESSION_PROXMOX_TOKEN", "independent-session-proxmox-token")
+	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "operator-token-0123456789abcdef-0123")
+	t.Setenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN", "operator-token-0123456789abcdef-0123")
+	if _, _, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
+		t.Fatal("shared recovery/session token was accepted")
+	}
+}
+
+func TestNewHandlerFromEnvironmentFailsWhenRecoveryTokenSetButEnvironmentInvalid(t *testing.T) {
+	t.Setenv("PROXMOX_BASE_URL", "")
+	t.Setenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN", "task-recovery-operator-token-0123456789abcdef")
+	if _, _, err := newTestHandlerFromEnvironment(filepath.Join(t.TempDir(), "controller.sqlite")); err == nil {
+		t.Fatal("recovery token was silently ignored in degraded mode, want startup error")
 	}
 }

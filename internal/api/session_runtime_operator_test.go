@@ -38,6 +38,9 @@ type operatorFakeRuntime struct {
 	blockObserve   bool
 	blockAvailable bool
 	calls          []string
+	// taskSeq issues ledger-unique task instances: the settlement ledger
+	// refuses any UPID that already settled.
+	taskSeq uint
 }
 
 func (r *operatorFakeRuntime) record(ctx context.Context, call string) error {
@@ -197,6 +200,85 @@ func (r *operatorFakeRuntime) Delete(ctx context.Context, vmid int, discardWorks
 		r.workspace, r.workspaceOwner = "", 0
 	}
 	return nil
+}
+
+func (r *operatorFakeRuntime) PrepareMutation(_ context.Context, request sessionruntime.MutationRequest) (sessionruntime.PreparedMutation, error) {
+	expected := store.TaskExpectation{Version: 1, SessionID: request.SessionID, EpochID: request.EpochID, Generation: request.Generation, Node: "pve-node", Principal: "root@pam!unit", SourceVMID: request.VMID, TargetVMID: request.VMID}
+	workers := map[string]string{"clone": "vzclone", "start": "vzstart", "stop": "vzstop", "destroy": "vzdestroy", "move": "move_volume"}
+	expected.TaskType = workers[request.Kind]
+	if expected.TaskType != "" {
+		expected.TaskID = fmt.Sprint(request.VMID)
+	}
+	if request.Kind == "clone" {
+		expected.SourceVMID = request.Clone.TemplateVMID
+		expected.TaskID = fmt.Sprint(expected.SourceVMID)
+	}
+	if request.Kind == "move" {
+		expected.SourceVMID, expected.TargetVMID = request.SourceVMID, request.TargetVMID
+		expected.SourceKey, expected.TargetKey, expected.VolumeID = "mp0", "mp0", request.VolumeID
+		expected.SourceDigest, expected.TargetDigest = "source-fixture-digest", "target-fixture-digest"
+		expected.TaskID = fmt.Sprintf("%d-mp0>%d-mp0", request.SourceVMID, request.TargetVMID)
+	}
+	return sessionruntime.PreparedMutation{Request: request, Expectation: expected}, nil
+}
+func (r *operatorFakeRuntime) SubmitPreparedMutation(ctx context.Context, plan sessionruntime.PreparedMutation) (sessionruntime.MutationSubmission, error) {
+	return r.SubmitMutation(ctx, plan.Request)
+}
+
+func (r *operatorFakeRuntime) SubmitMutation(ctx context.Context, request sessionruntime.MutationRequest) (sessionruntime.MutationSubmission, error) {
+	var err error
+	switch request.Kind {
+	case "clone":
+		_, err = r.Clone(ctx, request.Clone)
+	case "config":
+		err = r.record(ctx, "config")
+	case "start":
+		err = r.Start(ctx, request.VMID)
+	case "stop":
+		err = r.Stop(ctx, request.VMID)
+	case "destroy":
+		err = r.Delete(ctx, request.VMID, request.DiscardWorkspace)
+	case "move":
+		_, err = r.MoveWorkspace(ctx, request.SourceVMID, request.VolumeID, request.TargetVMID)
+	case "attach":
+		err = r.AttachWorkspace(ctx, request.VMID, request.VolumeID)
+	default:
+		err = errors.New("unexpected mutation kind")
+	}
+	if err != nil {
+		return sessionruntime.MutationSubmission{Kind: sessionruntime.MutationAmbiguous}, err
+	}
+	if request.Kind == "config" || request.Kind == "attach" {
+		return sessionruntime.MutationSubmission{Kind: sessionruntime.MutationSynchronousSucceeded}, nil
+	}
+	// Asynchronous steps complete through their recorded task, matching the
+	// prepared expectation: clone tasks address the source template.
+	taskType := map[string]string{"clone": "vzclone", "start": "vzstart", "stop": "vzstop", "destroy": "vzdestroy", "move": "move_volume"}[request.Kind]
+	taskID := fmt.Sprint(request.VMID)
+	switch request.Kind {
+	case "clone":
+		taskID = fmt.Sprint(request.Clone.TemplateVMID)
+	case "move":
+		taskID = fmt.Sprintf("%d-mp0>%d-mp0", request.SourceVMID, request.TargetVMID)
+	}
+	r.mu.Lock()
+	r.taskSeq++
+	seq := r.taskSeq
+	r.mu.Unlock()
+	return sessionruntime.MutationSubmission{Kind: sessionruntime.MutationTaskAccepted,
+		UPID: fmt.Sprintf("UPID:pve-node:%08X:00000001:00000001:%s:%s:root@pam!unit:", seq, taskType, taskID), Node: "pve-node"}, nil
+}
+
+func (r *operatorFakeRuntime) ObserveMutationTask(ctx context.Context, upid string) (sessionruntime.MutationTaskObservation, error) {
+	if r.blockObserve {
+		<-ctx.Done()
+		return sessionruntime.MutationTaskObservation{}, ctx.Err()
+	}
+	parts := strings.Split(upid, ":")
+	if len(parts) != 9 {
+		return sessionruntime.MutationTaskObservation{}, sessionruntime.ErrOutcomeUnknown
+	}
+	return sessionruntime.MutationTaskObservation{UPID: upid, Node: "pve-node", TaskType: parts[5], TaskID: parts[6], TaskPrincipal: parts[7], Status: "stopped", ExitStatus: "OK", Complete: true}, nil
 }
 
 func newSessionOperatorServer(t *testing.T, runtime *operatorFakeRuntime) (*Server, *store.Store) {
@@ -445,9 +527,12 @@ func TestSessionRuntimeOperatorDoesNotCancelInfrastructureWhenClientDisconnects(
 }
 
 func TestSessionRuntimeOperatorDeadlineDuringSideEffectPersistsAndReportsUnknown(t *testing.T) {
-	runtime := &operatorFakeRuntime{blockClone: true}
+	// Inject the leaf deadline after Clone has been called. A short global
+	// timer can expire during SQLite reservation on a loaded CI host, testing
+	// preflight interruption instead of the intended side-effect boundary.
+	runtime := &operatorFakeRuntime{cloneErr: context.DeadlineExceeded}
 	server, database := newSessionOperatorServer(t, runtime)
-	server.sessionOperatorTimeout = 50 * time.Millisecond
+	server.sessionOperatorTimeout = time.Minute
 	recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
 	if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" {
 		t.Fatalf("deadline during clone = %d %v, want 202 outcome_unknown", recorder.Code, body)
@@ -521,6 +606,13 @@ func TestSessionRuntimeOperatorReadOnlyTimeoutsAreRetryableNotUnknown(t *testing
 			t.Fatalf("setup ambiguous create = %d, want 202", recorder.Code)
 		}
 		runtime.blockObserve = true
+		tuple, err := database.ReadBindingTuple(context.Background(), "binding-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.RecordBindingTaskUPID(context.Background(), tuple.ID, tuple.OpID, "UPID:pve-node:001:002:003:vzclone:4000:root@pam:", time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
 		server.sessionOperatorTimeout = 50 * time.Millisecond
 		recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes/session-a/epoch-a/reconcile", testSessionOperatorToken, nil)
 		if recorder.Code != http.StatusServiceUnavailable || body["error"] != "retryable" {

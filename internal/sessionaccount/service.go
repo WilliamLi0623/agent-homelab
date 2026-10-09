@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
 
@@ -54,6 +55,8 @@ type Opener func(context.Context, codexsession.SSHAppServerConfig) (AppServer, e
 
 type BindingReader interface {
 	GetSessionRuntimeBinding(ctx context.Context, sessionID, epochID string) (store.SessionRuntimeBinding, error)
+	BeginSessionLogin(context.Context, string, string) (func(context.Context) error, error)
+	GuardSessionAccountAccess(context.Context, string, string) error
 }
 
 type ConfigResolver interface {
@@ -80,10 +83,11 @@ type login struct {
 }
 
 type Service struct {
-	bindings BindingReader
-	resolver ConfigResolver
-	open     Opener
-	timeout  time.Duration
+	bindings  BindingReader
+	resolver  ConfigResolver
+	open      Opener
+	timeout   time.Duration
+	admission *sessionadmission.Registry
 
 	mu sync.Mutex
 	// logins keeps only the latest login per epoch, so memory stays bounded
@@ -91,11 +95,18 @@ type Service struct {
 	logins map[epochKey]*login
 }
 
-func NewService(bindings BindingReader, resolver ConfigResolver, open Opener, timeout time.Duration) (*Service, error) {
+func NewService(bindings BindingReader, resolver ConfigResolver, open Opener, timeout time.Duration, registries ...*sessionadmission.Registry) (*Service, error) {
 	if bindings == nil || resolver == nil || open == nil || timeout <= 0 {
 		return nil, errors.New("guest login service configuration is invalid")
 	}
-	return &Service{bindings: bindings, resolver: resolver, open: open, timeout: timeout, logins: make(map[epochKey]*login)}, nil
+	registry := sessionadmission.NewRegistry()
+	if len(registries) > 1 || (len(registries) == 1 && registries[0] == nil) {
+		return nil, errors.New("invalid admission registry")
+	}
+	if len(registries) == 1 {
+		registry = registries[0]
+	}
+	return &Service{bindings: bindings, resolver: resolver, open: open, timeout: timeout, admission: registry, logins: make(map[epochKey]*login)}, nil
 }
 
 // SSHOpener opens a guest App Server over the pinned SSH transport.
@@ -150,6 +161,19 @@ func (s *Service) resolve(ctx context.Context, sessionID, epochID string) (codex
 // HTTP request that started the login ends long before the operator finishes
 // signing in.
 func (s *Service) StartLogin(ctx context.Context, sessionID, epochID string) (Challenge, error) {
+	lease, err := s.admission.TryAcquire(sessionID, epochID)
+	if err != nil {
+		if errors.Is(err, sessionadmission.ErrBusy) {
+			return Challenge{}, errors.Join(ErrLoginInProgress, err)
+		}
+		return Challenge{}, err
+	}
+	releaseSlot := true
+	defer func() {
+		if releaseSlot {
+			lease.Release()
+		}
+	}()
 	key := epochKey{sessionID, epochID}
 	s.mu.Lock()
 	if current, ok := s.logins[key]; ok && (current.id == "" || current.status == LoginPending) {
@@ -171,11 +195,34 @@ func (s *Service) StartLogin(ctx context.Context, sessionID, epochID string) (Ch
 		}
 		s.mu.Unlock()
 	}
+	var clearFence func(context.Context) error
+	confirmSenderReaped := func() {}
+	if owning, ok := s.bindings.(interface {
+		BeginOwnedSessionLogin(context.Context, string, string) (*store.OwnedSessionLogin, error)
+	}); ok {
+		var owned *store.OwnedSessionLogin
+		owned, err = owning.BeginOwnedSessionLogin(ctx, sessionID, epochID)
+		if err == nil {
+			clearFence = owned.ClearCleanEnd
+			confirmSenderReaped = owned.ConfirmSenderReaped
+		}
+	} else {
+		clearFence, err = s.bindings.BeginSessionLogin(ctx, sessionID, epochID)
+	}
+	if err != nil {
+		release()
+		return Challenge{}, err
+	}
+	clearBeforeOpen := func() error {
+		clearCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		defer cancel()
+		return clearFence(clearCtx)
+	}
 
 	config, err := s.resolve(ctx, sessionID, epochID)
 	if err != nil {
 		release()
-		return Challenge{}, err
+		return Challenge{}, errors.Join(err, clearBeforeOpen())
 	}
 	// The process context is cancelled only after Close; cancelling it first
 	// would kill the guest App Server before the login could be cancelled.
@@ -184,26 +231,35 @@ func (s *Service) StartLogin(ctx context.Context, sessionID, epochID string) (Ch
 	if err != nil {
 		stopProcess()
 		release()
-		return Challenge{}, fmt.Errorf("open guest App Server: %w", err)
+		return Challenge{}, errors.Join(fmt.Errorf("open guest App Server: %w", err), clearBeforeOpen())
 	}
 	waitCtx, stopWait := context.WithTimeout(processCtx, s.timeout)
 	expiresAt := time.Now().Add(s.timeout)
 	challenge, err := server.StartDeviceCodeLogin(waitCtx)
 	if err != nil {
 		stopWait()
-		closeServer(server, stopProcess)
+		closeErr := closeServer(server, stopProcess)
+		if closeErr != nil {
+			releaseSlot = false
+		} else {
+			confirmSenderReaped()
+		}
 		release()
-		return Challenge{}, fmt.Errorf("start guest device login: %w", err)
+		// A lost start response may have sent a login. Keep its durable fence,
+		// even if the child was reaped; no definite completion was received.
+		return Challenge{}, errors.Join(fmt.Errorf("start guest device login: %w", err), closeErr)
 	}
 	s.mu.Lock()
 	reservation.id = challenge.LoginID
 	s.mu.Unlock()
-	go s.await(reservation, server, challenge.LoginID, waitCtx, stopWait, stopProcess)
+	releaseSlot = false // ownership transfers to the detached await goroutine
+	go s.await(reservation, server, challenge.LoginID, waitCtx, stopWait, stopProcess, lease, clearFence, confirmSenderReaped)
 	return Challenge{LoginID: challenge.LoginID, VerificationURL: challenge.VerificationURL, UserCode: challenge.UserCode, ExpiresAt: expiresAt}, nil
 }
 
-func (s *Service) await(current *login, server AppServer, loginID string, waitCtx context.Context, stopWait, stopProcess context.CancelFunc) {
+func (s *Service) await(current *login, server AppServer, loginID string, waitCtx context.Context, stopWait, stopProcess context.CancelFunc, lease *sessionadmission.Lease, clearFence func(context.Context) error, confirmSenderReaped func()) {
 	success, err := server.WaitDeviceCodeLogin(waitCtx, loginID)
+	definite := err == nil && success
 	status := LoginFailed
 	switch {
 	case err == nil && success:
@@ -211,21 +267,42 @@ func (s *Service) await(current *login, server AppServer, loginID string, waitCt
 	case err != nil && errors.Is(waitCtx.Err(), context.DeadlineExceeded):
 		status = LoginExpired
 		cancelCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-		_, _ = server.CancelDeviceCodeLogin(cancelCtx, loginID)
+		cancelled, cancelErr := server.CancelDeviceCodeLogin(cancelCtx, loginID)
+		definite = cancelErr == nil && cancelled
+		cancel()
+	}
+	if !definite && status != LoginExpired {
+		cancelCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		cancelled, cancelErr := server.CancelDeviceCodeLogin(cancelCtx, loginID)
+		definite = cancelErr == nil && cancelled
 		cancel()
 	}
 	stopWait()
-	closeServer(server, stopProcess)
+	closeErr := closeServer(server, stopProcess)
+	if closeErr == nil {
+		confirmSenderReaped()
+		if definite {
+			clearCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+			if err := clearFence(clearCtx); err != nil {
+				status = LoginFailed
+			}
+			cancel()
+		}
+	}
 	s.mu.Lock()
 	current.status = status
+	if closeErr == nil {
+		lease.Release()
+	}
 	s.mu.Unlock()
 }
 
-func closeServer(server AppServer, stopProcess context.CancelFunc) {
+func closeServer(server AppServer, stopProcess context.CancelFunc) error {
 	closeCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-	_ = server.Close(closeCtx)
+	err := server.Close(closeCtx)
 	cancel()
 	stopProcess()
+	return err
 }
 
 // LoginStatus reports the status of the epoch's latest login.
@@ -270,6 +347,22 @@ func (s *Service) DefaultModel(ctx context.Context, sessionID, epochID string) (
 
 // withGuest runs one read against a fresh guest App Server.
 func (s *Service) withGuest(ctx context.Context, sessionID, epochID string, read func(context.Context, AppServer) error) error {
+	lease, err := s.admission.TryAcquire(sessionID, epochID)
+	if err != nil {
+		if errors.Is(err, sessionadmission.ErrBusy) {
+			return errors.Join(ErrLoginInProgress, err)
+		}
+		return err
+	}
+	releaseSlot := true
+	defer func() {
+		if releaseSlot {
+			lease.Release()
+		}
+	}()
+	if err := s.bindings.GuardSessionAccountAccess(ctx, sessionID, epochID); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	current, ok := s.logins[epochKey{sessionID, epochID}]
 	pending := ok && (current.id == "" || current.status == LoginPending)
@@ -289,7 +382,10 @@ func (s *Service) withGuest(ctx context.Context, sessionID, epochID string, read
 	}
 	readErr := read(ctx, server)
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), cleanupTimeout)
-	_ = server.Close(closeCtx)
+	closeErr := server.Close(closeCtx)
+	if closeErr != nil {
+		releaseSlot = false
+	}
 	closeCancel()
-	return readErr
+	return errors.Join(readErr, closeErr)
 }

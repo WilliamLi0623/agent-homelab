@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
@@ -80,6 +81,9 @@ func (s *Server) EnableSessionRuntimeOperator(token string) error {
 	}
 	if s.routingStateToken != "" && token == s.routingStateToken {
 		return errors.New("Session operator token must differ from the routing-state token")
+	}
+	if s.taskOperatorToken != "" && token == s.taskOperatorToken {
+		return errors.New("Session operator token must differ from the task recovery operator token")
 	}
 	s.sessionOperatorToken = token
 	s.mux.HandleFunc("POST /internal/v1/session-runtimes", s.operatorOnly(s.createSessionRuntime))
@@ -340,6 +344,16 @@ func (s *Server) sideEffectMayBePending(ctx context.Context, sessionID, epochID,
 
 func classifySessionRuntimeError(err error) (int, string) {
 	switch {
+	case errors.Is(err, sessionadmission.ErrBusy):
+		return http.StatusConflict, "operation_in_progress"
+	case errors.Is(err, store.ErrSessionLoginFenced):
+		return http.StatusConflict, "login_cleanup_unresolved"
+	case errors.Is(err, store.ErrIssuanceQuarantined):
+		return http.StatusConflict, "issuance_quarantined"
+	case errors.Is(err, store.ErrLifecycleConflict):
+		return http.StatusConflict, "epoch_state_conflict"
+	case errors.Is(err, store.ErrSessionBootstrapConflict):
+		return http.StatusConflict, "bootstrap_unresolved"
 	case errors.Is(err, sessionruntime.ErrOutcomeUnknown), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		// A deadline may interrupt a request whose Proxmox task still runs.
 		return http.StatusAccepted, "outcome_unknown"

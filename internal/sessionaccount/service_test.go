@@ -15,6 +15,11 @@ const testLoginID = "b8675a78-9052-4f83-b76a-8ae4f5f44821"
 
 type fakeBindings struct{ binding store.SessionRuntimeBinding }
 
+func (f *fakeBindings) BeginSessionLogin(context.Context, string, string) (func(context.Context) error, error) {
+	return func(context.Context) error { return nil }, nil
+}
+func (f *fakeBindings) GuardSessionAccountAccess(context.Context, string, string) error { return nil }
+
 func (f *fakeBindings) GetSessionRuntimeBinding(_ context.Context, sessionID, epochID string) (store.SessionRuntimeBinding, error) {
 	if sessionID != f.binding.SessionID || epochID != f.binding.EpochID {
 		return store.SessionRuntimeBinding{}, store.ErrSessionRuntimeBindingNotFound

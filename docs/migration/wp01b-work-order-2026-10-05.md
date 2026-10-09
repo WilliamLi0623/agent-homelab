@@ -121,4 +121,3 @@ remediation `247af73` resolved all findings with full test suite (30 packages) p
 Exact-SHA focused T5 APPROVE at `247af73`. Its later CI 37716166010 failed the
 Store 25-minute race-test timeout. This is not whole-WP acceptance. The current
 selected line already includes T6/T7 implementation; do not restart T6 here.
-

@@ -16,6 +16,7 @@ import (
 	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionaccount"
+	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
 	"github.com/WilliamLi0623/codex-homelab/internal/sessionthread"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
@@ -46,12 +47,46 @@ func newHandler(databasePath string) (http.Handler, func(), error) {
 }
 
 func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error) {
+	return newHandlerFromEnvironmentWithInstanceLock(databasePath, sessionadmission.AcquireInstanceLock)
+}
+
+func newHandlerFromEnvironmentWithLock(databasePath string, acquire func(string) error) (http.Handler, func(), error) {
+	if acquire == nil {
+		return nil, nil, errors.New("controller instance lock is required")
+	}
+	return newHandlerFromEnvironmentWithInstanceLock(databasePath, func(path string) (*sessionadmission.InstanceLock, error) {
+		return nil, acquire(path)
+	})
+}
+
+func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func(string) (*sessionadmission.InstanceLock, error)) (http.Handler, func(), error) {
+	if acquire == nil {
+		return nil, nil, errors.New("controller instance lock is required")
+	}
+	instanceLock, err := acquire(databasePath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("acquire controller lifetime lock before SQLite: %w", err)
+	}
+	admission := sessionadmission.NewRegistry()
+	if instanceLock != nil {
+		admission = instanceLock.AdmissionRegistry()
+		if admission == nil {
+			return nil, nil, errors.New("controller acquired no genuine instance admission registry")
+		}
+	}
 	// 3900-3902 are privileged template containers. The legacy template IDs
 	// remain reserved during migration, and 3006 is the dedicated P13 worker;
 	// none of them may be allocated dynamically.
 	database, err := store.OpenWithCapacityConfig(databasePath, store.CapacityConfig{ReservedVMIDs: []int{3004, 3005, 3006, 3013, 3090, 3900, 3901, 3902}})
 	if err != nil {
 		return nil, nil, fmt.Errorf("open controller store: %w", err)
+	}
+	startupCtx, startupCancel := context.WithTimeout(context.Background(), time.Minute)
+	err = database.PrepareSessionStartup(startupCtx, time.Now().UTC())
+	startupCancel()
+	if err != nil {
+		_ = database.Close()
+		return nil, nil, fmt.Errorf("prepare Session startup before admission: %w", err)
 	}
 	runtimeContext, cancelRuntime := context.WithCancel(context.Background())
 	var observationDone <-chan struct{}
@@ -66,9 +101,9 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 	}
 
 	config, configErr := loadEnvironmentConfig()
-	if configErr != nil && os.Getenv("CODEX_SESSION_OPERATOR_TOKEN") != "" {
+	if configErr != nil && (os.Getenv("CODEX_SESSION_OPERATOR_TOKEN") != "" || os.Getenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN") != "") {
 		closeStore()
-		return nil, nil, fmt.Errorf("Session runtime operator token is set but the Controller environment is invalid: %w", configErr)
+		return nil, nil, fmt.Errorf("operator tokens are set but the Controller environment is invalid: %w", configErr)
 	}
 	if configErr != nil {
 		return api.NewServerWithRoutingStateAndRoutes(database, nil, nil, nil, nil, routingStateTokenFromEnvironment(), modelrouter.RouteConfig{}, true), closeStore, nil
@@ -92,6 +127,8 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 			return nil, nil, fmt.Errorf("configure Session Proxmox runtime: %w", runtimeErr)
 		}
 		sessionConfig := *config.SessionRuntime
+		sessionConfig.Admission = admission
+		sessionConfig.InstanceLock = instanceLock
 		if config.SessionBootstrap != nil {
 			bootstrapDriver, driverErr := sessionruntime.NewBootstrapDriver(sessionProxmoxRuntime, *config.SessionBootstrap)
 			if driverErr != nil {
@@ -109,7 +146,7 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 				closeStore()
 				return nil, nil, fmt.Errorf("configure Session App Server resolver: %w", resolverErr)
 			}
-			accountService, resolverErr = sessionaccount.NewService(database, resolver, sessionaccount.SSHOpener, guestLoginTimeout)
+			accountService, resolverErr = sessionaccount.NewService(database, resolver, sessionaccount.SSHOpener, guestLoginTimeout, admission)
 			if resolverErr != nil {
 				closeStore()
 				return nil, nil, fmt.Errorf("configure Session account service: %w", resolverErr)
@@ -118,7 +155,7 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 				closeStore()
 				return nil, nil, pinErr
 			} else if enabled {
-				threadService, resolverErr = sessionthread.NewService(database, resolver, sessionthread.SSHOpener, pin)
+				threadService, resolverErr = sessionthread.NewService(database, resolver, sessionthread.SSHOpener, pin, admission)
 				if resolverErr != nil {
 					closeStore()
 					return nil, nil, fmt.Errorf("configure Session thread service: %w", resolverErr)
@@ -152,6 +189,16 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 				closeStore()
 				return nil, nil, fmt.Errorf("configure Session thread operator routes: %w", err)
 			}
+		}
+	}
+	// Task recovery routes are opt-in under a dedicated break-glass token
+	// that must differ from every other operator credential. A configured
+	// token that cannot be honoured is a deployment error, not a silent
+	// downgrade; otherwise recovery stays fail-closed.
+	if recoveryToken := os.Getenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN"); recoveryToken != "" {
+		if err := server.EnableTaskRecoveryOperator(recoveryToken); err != nil {
+			closeStore()
+			return nil, nil, fmt.Errorf("configure task recovery operator routes: %w", err)
 		}
 	}
 	observationDone = startObservationLoop(runtimeContext, orchestrator.NewObservationLoop(database, completer))
