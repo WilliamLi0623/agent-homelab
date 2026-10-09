@@ -218,13 +218,14 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 	return nil
 }
 
-// GetReleaseReconcileAudit returns the latest settlement audit for one exact
-// task and attempt, or false when that attempt was never reconciled. The
+// GetReleaseReconcileAudit returns the latest settlement audit (by durable
+// append order, never by timestamp text, which is not chronological across
+// RFC3339Nano precisions or a stepped clock) for one exact task and attempt, or false when that attempt was never reconciled. The
 // receipt survives later progression, claim removal, and restart because it
 // lives in the append-only event ledger, not the mutable progress row.
 func (s *Store) GetReleaseReconcileAudit(ctx context.Context, taskID, attemptID string) (map[string]string, bool, error) {
 	var id, payload, createdAt string
-	err := s.db.QueryRowContext(ctx, `SELECT id, payload_json, created_at FROM task_events WHERE task_id = ? AND attempt_id = ? AND event_type = 'release.reconciled' ORDER BY created_at DESC, id DESC LIMIT 1`, taskID, attemptID).Scan(&id, &payload, &createdAt)
+	err := s.db.QueryRowContext(ctx, `SELECT id, payload_json, created_at FROM task_events WHERE task_id = ? AND attempt_id = ? AND event_type = 'release.reconciled' ORDER BY rowid DESC LIMIT 1`, taskID, attemptID).Scan(&id, &payload, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}

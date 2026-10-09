@@ -66,12 +66,13 @@ func (s *Store) ReconcileUnknownAttempt(ctx context.Context, taskID, attemptID s
 	return attempt, nil
 }
 
-// GetAttemptReconcileAudit returns the settlement audit for one exact
+// GetAttemptReconcileAudit returns the latest settlement audit (by durable
+// append order, not timestamp text) for one exact
 // attempt, or false when that attempt was never reconciled. Audits are
 // always read back bound to their own task and attempt.
 func (s *Store) GetAttemptReconcileAudit(ctx context.Context, taskID, attemptID string) (map[string]string, bool, error) {
 	var id, payload, createdAt string
-	err := s.db.QueryRowContext(ctx, `SELECT id, payload_json, created_at FROM task_events WHERE task_id = ? AND attempt_id = ? AND event_type = 'attempt.reconciled' ORDER BY created_at DESC, id DESC LIMIT 1`, taskID, attemptID).Scan(&id, &payload, &createdAt)
+	err := s.db.QueryRowContext(ctx, `SELECT id, payload_json, created_at FROM task_events WHERE task_id = ? AND attempt_id = ? AND event_type = 'attempt.reconciled' ORDER BY rowid DESC LIMIT 1`, taskID, attemptID).Scan(&id, &payload, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
