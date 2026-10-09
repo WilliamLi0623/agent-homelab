@@ -90,3 +90,37 @@ func shortOutputCommand() string {
 	}
 	return "printf ok"
 }
+
+func TestTerminalTimeoutKillsDescendantsAndBoundsElapsed(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process groups and /proc are Linux-specific")
+	}
+	workspace := t.TempDir()
+	terminal := NewTerminalWithLimits(workspace, 500*time.Millisecond, 1024, 1)
+	started := time.Now()
+	_, err := terminal.Run(context.Background(), "sleep 20 & echo $! > child.pid; wait")
+	elapsed := time.Since(started)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("error = %v; want timeout", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("500ms timeout returned after %v: a descendant holding the output pipe kept Run waiting", elapsed)
+	}
+	data, readErr := os.ReadFile(filepath.Join(workspace, "child.pid"))
+	if readErr != nil {
+		t.Fatalf("read child pid: %v", readErr)
+	}
+	pid := strings.TrimSpace(string(data))
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		stat, statErr := os.ReadFile("/proc/" + pid + "/stat")
+		// A killed child may remain as a zombie until its reaper runs.
+		if statErr != nil || strings.Contains(string(stat), ") Z ") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("descendant process %s survived the terminal timeout: %s", pid, stat)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

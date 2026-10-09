@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+// terminalWaitDelay bounds how long Run waits for output pipes that a
+// descendant keeps open after the shell exited or was killed.
+const terminalWaitDelay = 500 * time.Millisecond
+
 type ToolResult struct {
 	ExitCode  int    `json:"exit_code"`
 	Stdout    string `json:"stdout"`
@@ -60,6 +64,8 @@ func (t *Terminal) Run(parent context.Context, command string) (ToolResult, erro
 	}
 	defer cancel()
 	cmd := terminalCommand(ctx, command)
+	confineTerminalProcess(cmd)
+	cmd.WaitDelay = terminalWaitDelay
 	cmd.Dir = t.Workspace
 	cmd.Env = safeTerminalEnvironment(t.Workspace)
 	stdout := &limitedBuffer{limit: t.MaxOutputBytes}
