@@ -177,13 +177,17 @@ func TestP18DuplicateStartAndRetryWhileActiveCreateNoSecondAttempt(t *testing.T)
 // production code writes either (see KNOWN DEFECT P18-D3 in the matrix
 // document).
 func TestP18RetryAfterFailureFailsOverToNewRouteOnFreshAttempt(t *testing.T) {
-	server, database, path := p18Server(t, nil)
+	dispatcher := &fakeDispatcher{}
+	server, database, path := p18Server(t, dispatcher)
 	ctx := context.Background()
 	if err := database.SetRoutingState(ctx, store.RoutingState{Mode: "normal", ObservedAt: time.Now().UTC(), Generation: 3}); err != nil {
 		t.Fatal(err)
 	}
 	taskID := createTestTask(t, server)
 	first := startIntegrationAttempt(t, server, taskID)
+	if recorder := p18Post(server, "/v1/tasks/"+taskID+"/dispatch", p18DispatchBody(first, "go", "test")); recorder.Code != http.StatusAccepted {
+		t.Fatalf("first dispatch status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
 	p18FailAttempt(t, path, taskID, first, "PROVIDER_FAILED")
 	if err := database.SetRoutingState(ctx, store.RoutingState{Mode: "quota_fallback", ObservedAt: time.Now().UTC().Add(time.Second), Generation: 4}); err != nil {
 		t.Fatal(err)
@@ -206,6 +210,21 @@ func TestP18RetryAfterFailureFailsOverToNewRouteOnFreshAttempt(t *testing.T) {
 		t.Fatalf("retry attempt route = %+v err=%v; want quota_fallback GLM at generation 4", newRoute, err)
 	}
 	if second == first || deterministicAttemptBranch(taskID, first) == deterministicAttemptBranch(taskID, second) {
-		t.Fatalf("attempts %q and %q share identity or branch; a fresh attempt must not reuse the failed workspace", first, second)
+		t.Fatalf("attempts %q and %q share identity or branch", first, second)
+	}
+	// Dispatch the retry for real: the recorded dispatch requests carry the
+	// workspace each worker would be given.
+	if recorder := p18Post(server, "/v1/tasks/"+taskID+"/dispatch", p18DispatchBody(second, "go", "test")); recorder.Code != http.StatusAccepted {
+		t.Fatalf("retry dispatch status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if len(dispatcher.requests) != 2 {
+		t.Fatalf("dispatcher calls = %d, want 2", len(dispatcher.requests))
+	}
+	firstRequest, secondRequest := dispatcher.requests[0], dispatcher.requests[1]
+	if firstRequest.WorkspacePath != "/workspace/"+first || secondRequest.WorkspacePath != "/workspace/"+second || firstRequest.WorkspacePath == secondRequest.WorkspacePath {
+		t.Fatalf("dispatch workspaces %q and %q; each attempt needs its own attempt-scoped workspace", firstRequest.WorkspacePath, secondRequest.WorkspacePath)
+	}
+	if firstRequest.Route == nil || secondRequest.Route == nil || firstRequest.Route.Model != "gpt-6-luna" || secondRequest.Route.Model != "glm-5.3-flash" {
+		t.Fatalf("dispatched routes = %+v / %+v, want the failed attempt's route and the new route", firstRequest.Route, secondRequest.Route)
 	}
 }

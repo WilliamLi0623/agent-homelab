@@ -31,6 +31,7 @@ type p18Runtime struct {
 	observed   k3s.JobState
 	created    int
 	observes   int
+	collects   int
 	cancelled  int
 }
 
@@ -58,6 +59,7 @@ func (r *p18Runtime) Cancel(context.Context, string, string, string) error {
 	return nil
 }
 func (r *p18Runtime) CollectResult(context.Context, string, string, string) (k3s.Result, error) {
+	r.collects++
 	return k3s.Result{CommitSHA: resultTestCommitSHA}, nil
 }
 

@@ -29,9 +29,11 @@ func p18RealBroker(database *store.Store, proxmox *adapterRuntime, kubernetes *p
 	return New(adapter, k3s.New(kubernetes, database))
 }
 
-// P18 cell (c) Controller restart between intent and submit: the capacity
-// claim is durable but the Job was never submitted. After restart a dispatch
-// completes the submission without a second Proxmox create.
+// P18 cell C14a, restart between capacity CREATION and Job submit: the worker
+// was created and the claim is complete, the Job was never submitted. After
+// restart a dispatch completes the submission without a second Proxmox create.
+// The earlier checkpoint (restart right after the durable reservation, before
+// any worker create) is C14b, TestP18RestartAfterReservationBeforeWorkerCreate...
 func TestP18RestartBetweenCapacityIntentAndJobSubmitCompletesWithoutSecondCreate(t *testing.T) {
 	database, path, task, attempt := p18Fixture(t)
 	proxmox := &adapterRuntime{}
@@ -133,6 +135,9 @@ func TestP18ExecutorLossBecomesUnknownWithoutReplayCompletionOrRelease(t *testin
 	if kubernetes.observes != 1 {
 		t.Fatalf("runtime observes = %d, want 1: the UNKNOWN handle must stop further probing", kubernetes.observes)
 	}
+	if kubernetes.collects != 0 {
+		t.Fatalf("runtime result collections = %d, want 0: an UNKNOWN execution must never be collected", kubernetes.collects)
+	}
 	handle, err := database.GetExecutionHandle(ctx, attempt.ID)
 	if err != nil || handle.State != string(k3s.HandleUnknown) {
 		t.Fatalf("handle=%+v err=%v, want UNKNOWN", handle, err)
@@ -231,5 +236,62 @@ func TestP18FailedWorkerJobIsRecordedOnTheAttempt(t *testing.T) {
 	case domain.AttemptProviderFailed, domain.AttemptExecutionFailed, domain.AttemptUnknown:
 	default:
 		t.Fatalf("attempt state after a FAILED worker Job = %s, want a recorded failure", got.State)
+	}
+}
+
+// P18 cell C14b, restart between the durable capacity RESERVATION and the
+// worker create: the ledger holds the claim but Proxmox has never been asked to
+// create the worker. After restart a dispatch must create the worker before it
+// submits a Job to that node; it must never submit a Job to an absent worker.
+//
+// KNOWN DEFECT P18-D7: a freshly reserved claim is stored in the same state
+// (CLAIMED) as a completed one, so CapacityAdapter.claim returns it as done
+// ("!created" branch) and Dispatch submits the Job with zero worker creates.
+func TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWorker(t *testing.T) {
+	p18KnownDefect(t, "P18-D7")
+	database, path, task, attempt := p18Fixture(t)
+	if _, _, err := database.ClaimCapacity(context.Background(), store.CapacityClaimRequest{TaskID: task.ID, AttemptID: attempt.ID, Generation: deterministicGeneration(task.ID, attempt.ID), Priority: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// The Controller process dies here: reservation durable, no worker created.
+	database = p18Reopen(t, database, path)
+	proxmox := &adapterRuntime{}
+	kubernetes := &p18Runtime{}
+	dispatch, err := p18RealBroker(database, proxmox, kubernetes).Dispatch(context.Background(), p18Request(task, attempt))
+	if err == nil && proxmox.createCalls == 0 && kubernetes.created > 0 {
+		t.Fatalf("Job %q submitted to VMID %d with zero worker creates (proxmox creates=%d, job creates=%d)", dispatch.Job.ID, dispatch.Claim.VMID, proxmox.createCalls, kubernetes.created)
+	}
+	if err == nil && proxmox.createCalls != 1 {
+		t.Fatalf("dispatch succeeded with proxmox creates=%d, want exactly 1", proxmox.createCalls)
+	}
+}
+
+// lostHandleRecord fails every execution-handle write, standing in for a
+// persistence failure after the Job was accepted by the cluster.
+type lostHandleRecord struct{ *store.Store }
+
+func (lostHandleRecord) RecordExecutionHandle(context.Context, string, string, string, string, string) (store.ExecutionHandle, bool, error) {
+	return store.ExecutionHandle{}, false, errors.New("injected handle persistence failure")
+}
+
+// P18 cell C15b, Broker level: the cluster accepted the Job but the Controller
+// could not persist the execution handle. The Job may be running on the claimed
+// worker, so the claim must be kept for reconciliation, not released.
+//
+// KNOWN DEFECT P18-D6: Executor.CreateJob returns a plain error here (not
+// ErrUnknown); Broker.Dispatch treats every non-UNKNOWN error as "no Job was
+// created" and releases the claim that hosts the accepted Job. The executor-only
+// half (C15a) passes: a later create adopts the existing Job.
+func TestP18AcceptedJobWithLostHandleRecordKeepsTheHostingClaim(t *testing.T) {
+	p18KnownDefect(t, "P18-D6")
+	database, _, task, attempt := p18Fixture(t)
+	runtime := &p18Runtime{}
+	capacity := &fakeCapacity{}
+	broker := New(capacity, k3s.New(runtime, lostHandleRecord{database}))
+	if _, err := broker.Dispatch(context.Background(), p18Request(task, attempt)); err == nil || runtime.created != 1 {
+		t.Fatalf("setup: Dispatch() err=%v job creates=%d, want an error after exactly one accepted submission", err, runtime.created)
+	}
+	if len(capacity.released) != 0 {
+		t.Fatalf("capacity released = %v although the cluster accepted a Job on that claim", capacity.released)
 	}
 }
