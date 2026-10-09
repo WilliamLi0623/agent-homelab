@@ -38,10 +38,15 @@ func (s HTTPModeSink) Publish(ctx context.Context, state RoutingState) error {
 	if s.Token == "" {
 		return errors.New("routing-state sink token is required")
 	}
-	client := s.Client
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
+	// The sink targets a fixed endpoint and sends a bearer token: never follow
+	// a redirect, whatever the injected client's own policy says. A 3xx is a
+	// failed publication.
+	noRedirect := http.Client{Timeout: 5 * time.Second}
+	if s.Client != nil {
+		noRedirect = *s.Client
 	}
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := &noRedirect
 	// Keep the bound even when an injected client has no Client.Timeout.
 	requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

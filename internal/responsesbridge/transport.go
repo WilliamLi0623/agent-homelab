@@ -29,10 +29,14 @@ func (u HTTPUpstream) Do(ctx context.Context, request ChatRequest) (*http.Respon
 	if err != nil {
 		return nil, fmt.Errorf("encode Chat request: %w", err)
 	}
-	client := u.Client
-	if client == nil {
-		client = &http.Client{}
+	// The upstream is a fixed endpoint carrying a credential: never follow a
+	// redirect, whatever the injected client's own policy says.
+	noRedirect := http.Client{}
+	if u.Client != nil {
+		noRedirect = *u.Client
 	}
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := &noRedirect
 	requestCtx := ctx
 	var cancel context.CancelFunc
 	if u.Timeout > 0 {
@@ -76,6 +80,9 @@ func (u HTTPUpstream) Do(ctx context.Context, request ChatRequest) (*http.Respon
 			cancel()
 		}
 		class := "provider_failure"
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return nil, &UpstreamError{Status: http.StatusBadGateway, Class: "redirect_refused"}
+		}
 		switch resp.StatusCode {
 		case 400:
 			class = "invalid_request"
