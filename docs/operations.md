@@ -251,11 +251,16 @@ contradictory record yields a sanitized `500` and is never shown as a receipt.
 Release reconciliation additionally binds the observed release step, the
 resolution of the external effect, a single-use confirmation nonce, and the
 progress marker (`updated_at`) from step 1, plus the durable claim identity.
-`effect_observed` completes exactly the observed step without replay;
+Which resolution a step accepts depends on its kind. For the mutation steps
+(`CORDON`, `DRAIN`, `REMOVE_NODE`, `STOP`, `DESTROY`), `effect_observed`
+settles the observed step as `COMPLETED` without replaying it, and
 `effect_absent` is refused and keeps UNKNOWN, because an unverified absence
-claim cannot rule out a still-buffered mutation. Verification steps
-(`VERIFY_*`) reopen for a trusted re-check instead of completing by
-assertion. The settlement never marks the whole release done:
+claim cannot rule out a still-buffered mutation. For the `VERIFY_*` steps,
+`effect_absent` reopens the step as `PENDING` (no external effect happened, so
+the trusted re-check runs again), and `effect_observed` is refused because a
+verification is performed, never completed by assertion. `NONE` and `DONE` are
+bookkeeping markers and are never settleable. The settlement never marks the
+whole release done:
 
 ```sh
 NONCE="$(date +%s)-$$"
