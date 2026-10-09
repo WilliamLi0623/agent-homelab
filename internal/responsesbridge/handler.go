@@ -341,7 +341,7 @@ func (b *Bridge) nonStreamResponse(w http.ResponseWriter, resp *http.Response, r
 			return
 		}
 		if _, exists := seenCallIDs[call.ID]; exists {
-			writeLocalError(w, http.StatusBadGateway, "malformed_upstream", fmt.Errorf("upstream tool call has duplicate call_id %q", call.ID), requestID)
+			writeLocalError(w, http.StatusBadGateway, "malformed_upstream", fmt.Errorf("upstream tool call has duplicate call_id"), requestID)
 			return
 		}
 		if !json.Valid([]byte(call.Function.Arguments)) {

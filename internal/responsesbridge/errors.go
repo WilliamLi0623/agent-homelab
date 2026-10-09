@@ -48,20 +48,26 @@ func streamErrorClass(err error) string {
 	return "bridge_stream_error"
 }
 
-// streamErrorDiagnostic returns parser-generated details only. It deliberately
-// does not include upstream payloads, prompts, tool arguments, or response text.
+// streamErrorDiagnostic returns a fixed description of the error class and
+// nothing from the error itself, so upstream payloads, prompts, tool call
+// types or IDs, arguments, and response text can never reach the logs.
 func streamErrorDiagnostic(err error) string {
 	if err == nil {
 		return "none"
 	}
-	detail := strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, err.Error())
-	if len(detail) > 160 {
-		detail = detail[:160]
+	switch streamErrorClass(err) {
+	case "client_cancelled":
+		return "client cancelled the request"
+	case "upstream_timeout":
+		return "upstream timed out"
+	case "malformed_sse":
+		return "upstream stream chunk could not be decoded"
+	case "malformed_upstream":
+		return "upstream stream completed without output"
+	case "invalid_tool_call":
+		return "upstream tool call is invalid"
+	case "stream_interrupted":
+		return "upstream stream was interrupted"
 	}
-	return detail
+	return "bridge stream error"
 }

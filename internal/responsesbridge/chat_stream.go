@@ -86,7 +86,7 @@ func StreamChatSSE(r io.Reader, onDelta func(ChatDelta) error) error {
 			Usage *ChatUsage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			return fmt.Errorf("decode upstream SSE: %w", err)
+			return fmt.Errorf("decode upstream SSE chunk")
 		}
 		if len(chunk.Choices) > 1 {
 			return fmt.Errorf("upstream SSE contains multiple choices")
@@ -102,7 +102,7 @@ func StreamChatSSE(r io.Reader, onDelta func(ChatDelta) error) error {
 					return fmt.Errorf("tool call has missing index")
 				}
 				if call.Type != "" && call.Type != "function" {
-					return fmt.Errorf("tool call has unsupported type %q", call.Type)
+					return fmt.Errorf("tool call has unsupported type")
 				}
 				index := *call.Index
 				item := assembled[index]
@@ -115,7 +115,7 @@ func StreamChatSSE(r io.Reader, onDelta func(ChatDelta) error) error {
 						return fmt.Errorf("tool call index %d has conflicting IDs", index)
 					}
 					if previous, exists := idIndexes[call.ID]; exists && previous != index {
-						return fmt.Errorf("duplicate tool call ID %q", call.ID)
+						return fmt.Errorf("duplicate tool call ID")
 					}
 					idIndexes[call.ID] = index
 					item.ID = call.ID
