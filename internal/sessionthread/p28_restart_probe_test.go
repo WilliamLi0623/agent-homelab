@@ -120,14 +120,14 @@ func TestP28UnknownIntentSurvivesRestartWithoutReplay(t *testing.T) {
 		t.Fatalf("starts=%d opens=%d lists=%d; want 1/1/1", harness.guest.starts, harness.opens, harness.guest.lists)
 	}
 
-	service = harness.reopen(t, func(db *store.Store) Store { return readyStore{db} })
-	// Capture the original persisted intent immediately: every later
-	// check must match this exact instant, pin and binding — a replaced
-	// nonzero timestamp must fail, not pass.
+	// Capture the original persisted intent BEFORE close/reopen: every
+	// later check must match this exact instant, pin and binding — a
+	// timestamp rewritten during reopen must fail, not pass.
 	original := harness.stored(t)
 	if original.State != "UNKNOWN" || original.ProviderThreadID != "" || original.IntentAt.IsZero() || original.Pin != testPin {
 		t.Fatalf("pre-restart stored = %+v; want UNKNOWN with intent/pin, no binding", original)
 	}
+	service = harness.reopen(t, func(db *store.Store) Store { return readyStore{db} })
 	assertSameIntent := func(step string, wantLists int) {
 		t.Helper()
 		stored := harness.stored(t)

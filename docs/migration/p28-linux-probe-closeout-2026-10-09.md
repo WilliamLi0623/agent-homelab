@@ -203,10 +203,12 @@ New file `internal/sessionthread/p28_restart_probe_test.go` (3 tests,
 same `GOMAXPROCS=4 GOFLAGS=-p=4`, private temp DB, umask 022). The guest
 stays an in-memory counting fake; only SQLite is really closed/reopened
 while Service and admission registry are reconstructed. `readyStore`
-bypasses the two admission guards against otherwise-real SQLite (stated in
-the file); guard plumbing is covered by the deny fixture below. Fake
-values remain non-evidence for trusted identity, revocation, or A/B
-isolation.
+bypasses `GetSessionRuntimeBinding` and the two admission guards; the
+durable lifecycle/thread operations use real SQLite, but guest-binding
+lookup remains mocked and proves nothing about production binding
+resolution or trusted identity. Guard plumbing is covered by the deny
+fixture below. Fake values remain non-evidence for trusted identity,
+revocation, or A/B isolation.
 
 - `TestP28UnknownIntentSurvivesRestartWithoutReplay`: ambiguous
   thread/start → UNKNOWN (1 start, 1 open, 1 list); after close/reopen
