@@ -42,11 +42,13 @@ Decisions this document makes (all open to the reviewer and the owner):
 | --- | --- |
 | D-1 | Keyed HMAC-SHA256 with a Controller-only key, domain separated, truncated to 128 bits. Plain hash rejected. |
 | D-2 | Identifier is read inside `internal/codexsession` and never leaves it. Callers get digests per loaded key id. |
-| D-3 | Registry is additive: migration 20, five new tables, no change to an existing table. Registry rows and revocations are append-only. |
+| D-3 | Registry is additive: migration 20, four new tables (registry, revocations, epoch receipts, enrollment attempts) and one partial unique index, no change to an existing table. Registry rows, revocations and receipts are append-only. |
 | D-4 | Enrollment is an owner-run interactive tool using a throwaway staging CODEX_HOME on a non-guest host, native binary invoked directly. An agent never runs it. |
-| D-5 | The compare, the pin row and the E1 intent are one `BEGIN IMMEDIATE` transaction. A failed compare writes a separate deduplicated event. |
+| D-5 | The compare, a per-attempt receipt and the E1 intent are one `BEGIN IMMEDIATE` transaction. A second E1 after E5/E5r verifies afresh and writes a new receipt. A failed compare writes a separate deduplicated event whose id uses the complete decision tuple. |
 | D-6 | Revocation blocks new thread start and new work. Read-only reconciliation of an UNKNOWN thread start stays admitted. |
 | D-7 | Out of scope: `spark-glm`, per-turn re-verification, same-identity re-auth, the staged-login-and-swap design. |
+| D-8 | At most one enrollment attempt is incomplete at any time (global fence, enforced by a partial unique index). Every external effect has a state written before it; the pre-login abort has its own guarded `INTENT -> CLOSED` transition. |
+| D-9 | Enrollment decides per key id between reuse of an identical row, insertion of a missing row, and abort on a conflict, all in one transaction, so key rotation cannot trip the uniqueness triggers. E1 requires every loaded-key row of the label to match. |
 
 ## 1. Trust boundary
 
@@ -58,7 +60,7 @@ Decisions this document makes (all open to the reviewer and the owner):
 | Registry row (identity_id to fingerprint) | the owner, once per account, by the enrollment tool (3.3). Written by the Controller store. | Yes, as far as the owner's enrollment act and the staging host are trusted. This is the only trusted statement that "this label is this account". |
 | Observed account (email, type, plan) | the App Server process on the guest, over the pinned SSH stdio channel | Only as honest as the guest at that moment (1.2). |
 | Fingerprint of an observation | the Controller process, in memory, from the observed identifier and the Controller-only key | Yes. The guest never sees the key or the digest. |
-| Comparison and pin | the Controller store, inside one transaction | Yes. |
+| Comparison and receipt | the Controller store, inside one transaction | Yes. |
 
 ### 1.2 What the guest is and is not trusted for
 
@@ -227,17 +229,22 @@ fingerprint: lowercase hex of tag[0:16]     // 128 bits, 32 hex characters
   (thread start is gated off anyway).
 - **Rotation.** The Controller does not keep the identifier, so it cannot re-derive a digest
   under a new key. Rotation is: (1) owner adds key id `key-2026b` to the key file; (2) the
-  owner re-runs enrollment for every identity (one staging login each), which computes digests
-  under **all** loaded key ids and writes a row for each id; (3) once every identity has a row
-  under the new id, the owner revokes the old rows with reason `key_rotated` and removes the
-  old key. During overlap, a registry row under any loaded id that matches is sufficient,
-  because every such row was written by the same enrollment act for the same identity.
+  owner re-runs enrollment for every identity (one staging login each, one at a time under the
+  global enrollment fence, 3.3), which computes digests under **all** loaded key ids. For each
+  key id the single enrollment transaction either **reuses** the identical existing row or
+  **inserts** the missing one, and aborts on any conflicting row (the exact rules and
+  uniqueness keys are in 3.3.1, so rotation does not collide with the uniqueness triggers of
+  3.1); (3) once every identity has a row under the new id, the owner revokes the old rows
+  with reason `key_rotated` and removes the old key. During overlap E1 requires **every**
+  ENABLED row of the epoch's label whose key id is loaded to match the observed digest for
+  that id, and at least one such row to exist (4.2 S5). A disagreement between two rows of one
+  label is therefore a refusal, not a pass.
 - **Key compromise** (key and database both exposed): an attacker can confirm guessed
   emails against the digests. It does not let anyone forge guest evidence, and it exposes no
   credential. Response: rotate as above and record `compromise_suspected` on the old rows.
 - **Key loss**: every registry row becomes unverifiable and E1 is refused until the owner
-  re-enrolls. Already pinned epochs are not affected, because the post-E1 gate (5.2) reads
-  registry and pin state, not the key. An offline copy of the key (owner custody) avoids a
+  re-enrolls. Epochs with a valid receipt are not affected, because the post-E1 gate (5.2) reads
+  registry and receipt state, not the key. An offline copy of the key (owner custody) avoids a
   full re-enrollment.
 
 ## 3. The identity registry
@@ -279,23 +286,42 @@ CREATE TABLE account_identity_revocations (
   revoked_at TEXT NOT NULL
 ) WITHOUT ROWID;
 
--- write-once record that E1 was admitted for this epoch against this registry entry
+-- append-only receipt of ONE admitted E1 attempt: the identity verification that the
+-- intent written at epoch revision `intent_revision` relied on. One epoch can have several
+-- receipts over its life (a definite refusal or an authorized intent clearance returns it to
+-- STARTING and a later E1 verifies afresh); only the receipt that matches the epoch's
+-- CURRENT intent is valid (5.2).
 CREATE TABLE session_epoch_identity_pins (
-  epoch_id TEXT PRIMARY KEY REFERENCES session_epochs(id),
+  epoch_id TEXT NOT NULL REFERENCES session_epochs(id),
+  intent_revision INTEGER NOT NULL CHECK (intent_revision >= 1),  -- epoch.revision produced by that intent write
+  intent_at TEXT NOT NULL,                  -- the exact thread_start_intent_at that write stored
   registry_id TEXT NOT NULL REFERENCES account_identity_registry(id),
-  epoch_revision INTEGER NOT NULL,          -- revision the intent was written against
-  pinned_at TEXT NOT NULL
+  pinned_at TEXT NOT NULL,
+  PRIMARY KEY (epoch_id, intent_revision)
 ) WITHOUT ROWID;
 
--- durable intent for an enrollment's external effect (the staging login)
+-- durable intent for an enrollment's external effect (the staging login); at most one
+-- attempt is incomplete at any time (global fence, 3.3)
 CREATE TABLE account_enrollment_attempts (
   id TEXT PRIMARY KEY CHECK (length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
   backend TEXT NOT NULL CHECK (backend IN ('codex-a', 'codex-b')),
   identity_id TEXT NOT NULL CHECK (identity_id <> ''),
   authorization_ref TEXT NOT NULL CHECK (authorization_ref <> ''),
-  state TEXT NOT NULL CHECK (state IN ('INTENT', 'BOUND', 'CLOSED', 'UNKNOWN')),
-  started_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  state TEXT NOT NULL CHECK (state IN ('INTENT', 'LOGIN_ISSUED', 'BOUND', 'UNKNOWN', 'CLOSED')),
+  staging_token TEXT NOT NULL CHECK (length(staging_token) = 32 AND staging_token NOT GLOB '*[^0-9a-f]*'),
+                                            -- names the staging directory under the configured staging root
+  cleanup_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_confirmed IN (0, 1)),
+  owner_ack INTEGER NOT NULL DEFAULT 0 CHECK (owner_ack IN (0, 1)),
+  closed_reason TEXT CHECK (closed_reason IS NULL OR closed_reason IN
+    ('aborted_before_login', 'completed', 'login_failed', 'reconciled')),
+  rows_inserted INTEGER NOT NULL DEFAULT 0, rows_reused INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  CHECK ((state = 'CLOSED') = (closed_reason IS NOT NULL))
 );
+-- global enrollment fence: a constant-expression partial unique index admits at most one
+-- row that is not CLOSED, atomically, with no application-side check to race
+CREATE UNIQUE INDEX account_enrollment_one_incomplete
+  ON account_enrollment_attempts ((1)) WHERE state <> 'CLOSED';
 ```
 
 Constraints enforced by triggers (design requirement, drafted in the slice):
@@ -303,23 +329,31 @@ Constraints enforced by triggers (design requirement, drafted in the slice):
 - `account_identity_registry`, `account_identity_revocations`,
   `session_epoch_identity_pins`: `BEFORE UPDATE` and `BEFORE DELETE` abort (house style:
   clearances, holds, binding history). Revocation is an insert, never an update.
-- **One ENABLED row per `(backend, identity_id, key_id)`**: `BEFORE INSERT` aborts while a
-  non-revoked row with the same triple exists. (A partial unique index cannot see the
-  revocation table, hence a trigger.)
-- **One account, one label**: `BEFORE INSERT` aborts while a non-revoked row with the same
-  `(identifier_kind, key_id, fingerprint)` exists under any backend or identity. This is the
-  enrollment-time A/B distinctness check: the owner cannot enroll one account as both
-  `codex-a` and `codex-b`.
-- `account_enrollment_attempts.state` only moves INTENT to BOUND or UNKNOWN, BOUND to
-  CLOSED or UNKNOWN, UNKNOWN to CLOSED (owner reconciliation); no deletes.
-- `session_epoch_identity_pins.registry_id` must name a row whose `backend` and
-  `identity_id` equal the epoch's (trigger on insert), so a pin cannot be written against an
-  entry of another label.
+- **Uniqueness keys of the registry** (both over non-revoked rows only; a partial unique
+  index cannot see the revocation table, hence `BEFORE INSERT` triggers):
+  - **U1 label key** `(backend, identity_id, key_id)`: `BEFORE INSERT` aborts while a
+    non-revoked row with the same triple exists.
+  - **U2 account key** `(identifier_kind, key_id, fingerprint)`: `BEFORE INSERT` aborts while
+    a non-revoked row with the same triple exists under any backend or identity. This is the
+    enrollment-time A/B distinctness check: the owner cannot enroll one account as both
+    `codex-a` and `codex-b`.
+  - U1 and U2 apply only to **inserts**. The enrollment transaction decides, per key id,
+    between reuse and insert (3.3.1) so that rotation never trips them.
+- **Enrollment attempt transition table**: see 3.3.2. A trigger rejects every transition not
+  listed there, every `DELETE`, and any `UPDATE` that changes `id`, `backend`,
+  `identity_id`, `authorization_ref` or `staging_token`.
+- **Receipts** (`session_epoch_identity_pins`, name kept from the first version): on insert, `registry_id` must name a row
+  whose `backend` and `identity_id` equal the epoch's, the epoch must be STARTING, and
+  `intent_revision` must be greater than any earlier receipt of that epoch. A receipt is
+  inserted **before** the intent `UPDATE`, in the same transaction, with
+  `intent_revision = epoch.revision + 1` (the revision the intent write produces); if the
+  `UPDATE` does not apply, the transaction rolls back and no receipt remains.
 - Optional hardening, not required for slice 1 (Q10): `BEFORE UPDATE OF
   thread_start_intent_at ON session_epochs` aborts when the column goes from NULL to a value
-  and no pin row exists. It makes a writer that skips the service unable to record an intent,
-  and it would require the eight existing call sites of `RecordLifecycleEpochThreadIntent`
-  in tests to seed a pin first.
+  and no receipt exists with `(epoch_id, intent_revision = NEW.revision, intent_at =
+  NEW.thread_start_intent_at)`. It makes a writer that skips the service unable to record an
+  intent, and it would require the eight existing call sites of
+  `RecordLifecycleEpochThreadIntent` in tests to seed a receipt first.
 
 `spark-glm` has no ChatGPT account and is not representable in the registry
 (`backend` check). `RequireSessionThreadIdentity` keeps refusing it (`backend_unsupported`)
@@ -332,14 +366,18 @@ up to N through a raw handle, then `Open`).
 
 | Test | Proves |
 | --- | --- |
-| Registered at 20 | `Open` on an empty path creates the five tables and `MAX(version) = 20`. The existing `TestMigration19ConfirmationLedgerRegistered` asserts `version == 19` and must become `>= 19` (named in the change list). |
+| Registered at 20 | `Open` on an empty path creates the four tables and the partial unique index and `MAX(version) = 20`. The existing `TestMigration19ConfirmationLedgerRegistered` asserts `version == 19` and must become `>= 19` (named in the change list). |
 | Upgrade from 19 with data | A v19 database with sessions, epochs (STARTING, ACTIVE, with intents and a thread), bindings and events keeps every row byte-identical (row counts and a checksum over each existing table before and after), `PRAGMA foreign_key_check` is empty, and the new tables are empty. |
 | Epoch tuple unchanged | `ReadLifecycleTuple` over the upgraded database equals the pre-upgrade tuple for every epoch. |
 | Fail closed after upgrade | On the upgraded, empty registry, `RequireSessionThreadIdentity` returns `ErrSessionThreadIdentityUnverified` for every epoch. |
 | Atomicity | A forced failure of the last statement of migration 20 (fault injection through the migration statement list) leaves the database at 19 with no partial table, because the runner applies one migration in one transaction. |
 | Rollback by older binary | The v19 migration list opened against a v20 database applies nothing and does not error (the runner only applies versions missing from `schema_migrations`; the test proves it) and existing session operations still pass. The new tables are inert. |
 | Rollback of the feature | Reverting the Store method to the unconditional refusal (the `f8418b1` behavior) with the v20 tables present leaves E1 refused. Dropping tables is not part of any rollback. |
-| Immutability and uniqueness | Each trigger above has an attack test: update, delete, `INSERT OR REPLACE`, the duplicate-label insert, the duplicate-fingerprint insert across backends, and a pin against another label's entry, each aborting. `INSERT OR REPLACE` is named because earlier reviews found that path repeatedly. |
+| Immutability and uniqueness | Each trigger above has an attack test: update, delete, `INSERT OR REPLACE`, the duplicate-label insert (U1), the duplicate-fingerprint insert across backends (U2), and a receipt against another label's entry, each aborting. `INSERT OR REPLACE` is named because earlier reviews found that path repeatedly. |
+| Global enrollment fence | A second attempt row inserted while any row is `INTENT`, `LOGIN_ISSUED`, `BOUND` or `UNKNOWN` fails on `account_enrollment_one_incomplete`, for the same and for a different backend and identity; after `CLOSED` the next insert succeeds. Run on the SQLite build the Go driver embeds (the index is a constant-expression partial unique index; if that build rejects it, the fallback is a `BEFORE INSERT` trigger with the same predicate, and the design is otherwise unchanged). |
+| Attempt transition table | Every pair of states is exercised: each listed transition succeeds with its guard satisfied and aborts with it unsatisfied; every unlisted pair, every `DELETE` and every identity-column `UPDATE` aborts (3.3.2). |
+| Rotation rows | The reuse/insert/abort cases of 3.3.1 against real triggers (3.3.1 table). |
+| Receipts over time | Receipts for several intents of one epoch coexist; a non-increasing `intent_revision` aborts; a receipt inserted without the matching `UPDATE` leaves nothing after rollback. |
 
 Operational rollback (owner action) is restoring the pre-upgrade database copy; the
 migration is not reversed in place.
@@ -361,44 +399,136 @@ metadata. The tool must (as the committed handshake probe does) spawn the native
 with a scrubbed environment and a fresh private `CODEX_HOME` (mode `0700`, on tmpfs where
 available), and abort unless the `initialize` result reports that exact home.
 
-Sequence, with the durable intent first:
+Sequence, with the durable intent first. The attempt row is the tool's durable record; every
+external effect has its own state written **before** the effect:
 
-1. **Durable intent.** Insert `account_enrollment_attempts` (`state = INTENT`, backend,
-   identity_id, authorization_ref, start time). This is written before the staging login
-   exists, because the login creates an OAuth session at the provider that must be
-   reconciled if the tool dies. If an earlier attempt for the same backend is `INTENT` or
-   `UNKNOWN`, the tool refuses until the owner reconciles it (3.4).
-2. Open the App Server in the staging home. `account/read` must return the logged-out shape
-   (`account` null). Anything else aborts, and the attempt moves to `UNKNOWN` if a login
-   might have been started, otherwise `CLOSED`.
-3. Start the device-code login with the existing client method. The user code and URL are
-   shown only on the owner's terminal, not logged, not stored, not passed to any agent.
+1. **Fence and intent.** Insert `account_enrollment_attempts` with `state = INTENT`,
+   `backend`, `identity_id`, `authorization_ref`, a random `staging_token`, and the start
+   time. The global fence (3.1, `account_enrollment_one_incomplete`) makes this insert fail
+   while **any** attempt is not `CLOSED`, whatever its backend or identity and whatever
+   state it stopped in (`INTENT`, `LOGIN_ISSUED`, `BOUND` or `UNKNOWN`). A failed insert
+   sends the tool to reconciliation (3.4), not to a retry. The fence is global rather than
+   per account because enrollment is rare, owner-run and sequential, one lock is simpler to
+   prove than a family of them, and two staging homes on one host are never needed.
+   INTENT is local only: nothing external has been done, so no provider-side effect can exist.
+2. Create the staging home (named by `staging_token` under the configured staging root,
+   mode `0700`) and open the App Server in it. `account/read` must return the logged-out
+   shape (`account` null) and `initialize` must report that exact home. Anything else aborts:
+   the tool removes the home and closes the attempt with `INTENT -> CLOSED`
+   (`aborted_before_login`, guard in 3.3.2). It may do so only because LOGIN_ISSUED was never
+   written, so no login request was ever sent.
+3. **Login intent.** Update the attempt `INTENT -> LOGIN_ISSUED`. Only then start the
+   device-code login with the existing client method. The user code and URL are shown only
+   on the owner's terminal, not logged, not stored, not passed to any agent.
 4. On success, `account/read`; compute digests for **every loaded key id** in process.
 5. Print only: `type`, `planType`, the short form of the new fingerprint, and any existing
    enrollment it collides with (by registry id). Not the email. The owner confirms by typing
    the `identity_id` back. This confirmation is the binding act: **the owner is stating that
    the account they just logged in is the account that label means.**
-6. `EnrollAccountIdentity` in one `BEGIN IMMEDIATE` transaction: duplicate-label and
-   duplicate-fingerprint triggers apply, rows are written for every key id, the attempt moves
-   to `BOUND`. A duplicate fingerprint under another label aborts with `duplicate_account`.
-7. **Cleanup.** Ask the App Server to log out, stop it and confirm it exited, then remove the
-   staging home. Move the attempt to `CLOSED` only after both succeed. Whether a logout
-   revokes the session at the provider, or only deletes local state, is not known (6.3);
-   if cleanup is not confirmed the attempt is `UNKNOWN` and the owner is told to end the
-   session at the provider by hand.
+6. `EnrollAccountIdentity`, one `BEGIN IMMEDIATE` transaction: apply the per-key
+   reuse/insert/abort rules (3.3.1), record `rows_inserted` and `rows_reused`, and move the
+   attempt `LOGIN_ISSUED -> BOUND`. A conflict aborts the whole transaction (nothing is
+   written) and the attempt stays `LOGIN_ISSUED` for cleanup.
+7. **Cleanup.** Ask the App Server to log out, stop it and confirm it exited, remove the
+   staging home, and set `cleanup_confirmed = 1`. Then the owner acknowledges (`owner_ack = 1`)
+   that the provider-side session is ended (logout may delete only local state; 6.3 R8).
+   Only then does the attempt move `BOUND -> CLOSED` (`completed`). Until it is `CLOSED` the
+   global fence holds.
 
-Re-running a completed enrollment for the same account and label is a no-op that reports the
-existing registry id; the staging login is repeatable and discarded each time. An enrollment
-whose bind outcome is unknown (crash after step 6 started) is resolved by reading the
-registry, never by repeating step 6 blindly.
+**What a crash does.** A crash, power loss or kill at any step leaves the attempt in the last
+state written, and that state is by construction not `CLOSED`, so no new enrollment can
+start (the case the review found: a crash after step 6 left `BOUND` and previously allowed
+the next attempt while cleanup was unconfirmed). The registry rows written at step 6 are
+already valid and usable by E1; the fence protects the **staging home and provider session**,
+not the rows. Revocation (3.5) is not blocked by the fence: it has no external effect.
 
-### 3.4 Reconciling an UNKNOWN enrollment attempt
+#### 3.3.1 Rotation and re-enrollment: reuse, insert, abort
 
-`UNKNOWN` means a staging OAuth session or staging directory may still exist. The tool lists
-the attempt and the staging path variable name; the owner confirms removal and ends the
-provider session by hand, then marks the attempt `CLOSED` with a reason. A new enrollment
-for that backend is refused until then. This follows AGENTS.md "an unknown outcome is never
-permission to retry".
+Step 6 runs, for the observed identifier and the label `(backend, identity_id)`, once per
+loaded key id `k`, inside one transaction. Let `L(k)` be the non-revoked row with label key
+`(backend, identity_id, k)` (uniqueness key U1) and `A(k)` the non-revoked row with account
+key `(identifier_kind, k, fingerprint_k)` (U2), if any.
+
+| Case for key id `k` | Action |
+| --- | --- |
+| `L(k)` exists and its fingerprint equals `fingerprint_k` | **Reuse.** Insert nothing, count `rows_reused`. The row is immutable and already says the right thing. |
+| `L(k)` exists and its fingerprint differs | **Abort the whole transaction** with `label_bound_to_other_account`. The label is enrolled for a different account under this key. The owner must revoke it first (`account_changed`) and then enroll. |
+| `L(k)` does not exist, `A(k)` exists | **Abort the whole transaction** with `duplicate_account`: this account is already enrolled under another label. |
+| `L(k)` does not exist, `A(k)` does not exist | **Insert** a row, count `rows_inserted`. |
+
+Rules around the table:
+
+- All key ids are decided in one transaction: either every key id ends with exactly one
+  non-revoked row for the label whose fingerprint equals the observed one, or nothing is
+  written. A partial result (one key reused, another conflicting) cannot commit.
+- U1 and U2 are not weakened. Reuse never inserts, so it cannot collide; an insert happens
+  only when no non-revoked row exists under that key's U1 and U2 key, so it cannot collide
+  either. The triggers stay as the backstop for any writer that skips this method.
+- **Key rotation**: key `A` is already enrolled and key `B` was added. The owner logs in
+  once; for `A` the row exists and matches (reuse), for `B` no row exists (insert). Result:
+  `rows_reused = 1`, `rows_inserted = 1`. If the owner logs in as a different account by
+  mistake, `A` is a `label_bound_to_other_account` abort, not a second row.
+- **Repeat after success**: a re-run for the same account and label reuses every row
+  (`rows_inserted = 0`); the attempt still goes through the full state machine, because the
+  staging login still happened.
+- **Account changed**: revoke the old row (`account_changed`), then enroll; `L(k)` is then
+  absent (revoked rows are not counted), so the insert proceeds. The old row stays as
+  history and its receipts stay blocked (3.5).
+- E1 uses the stricter reading described in 2.5 and 4.2 S5, so a label that ever holds two
+  non-revoked rows that disagree is refused rather than passed.
+
+#### 3.3.2 Attempt state machine and transition table
+
+States: `INTENT` (local only), `LOGIN_ISSUED` (a provider login may exist), `BOUND`
+(registry rows written, cleanup pending), `UNKNOWN` (the tool lost track of an effect),
+`CLOSED` (terminal). Every state except `CLOSED` holds the global fence.
+
+| From | To | Written by | Guard enforced by the trigger |
+| --- | --- | --- | --- |
+| `INTENT` | `LOGIN_ISSUED` | enrollment tool, immediately before the login request | none beyond the table |
+| `INTENT` | `CLOSED` | enrollment tool, or reconciliation | `closed_reason = 'aborted_before_login'` **and** `cleanup_confirmed = 1`. `owner_ack` is not required: the OLD state `INTENT` proves no login request was ever issued, because `LOGIN_ISSUED` is written first. The staging home is removed (`cleanup_confirmed`). **This is the transition the first version forbade; it is needed because a failed step 2 would otherwise leave the fence held forever by an attempt that never touched the provider.** |
+| `INTENT` | `UNKNOWN` | reconciliation | the tool died and the staging home state is not confirmed |
+| `LOGIN_ISSUED` | `BOUND` | `EnrollAccountIdentity`, same transaction as the registry rows | `rows_inserted + rows_reused` equals the number of loaded key ids at that moment |
+| `LOGIN_ISSUED` | `CLOSED` | enrollment tool or reconciliation | `closed_reason = 'login_failed'`, `cleanup_confirmed = 1` **and** `owner_ack = 1` (the owner attests that no provider session remains or that it was ended by hand) |
+| `LOGIN_ISSUED` | `UNKNOWN` | reconciliation, or the tool on a failed cleanup | none |
+| `BOUND` | `CLOSED` | enrollment tool | `closed_reason = 'completed'`, `cleanup_confirmed = 1` **and** `owner_ack = 1` |
+| `BOUND` | `UNKNOWN` | the tool on a failed cleanup | none |
+| `UNKNOWN` | `CLOSED` | reconciliation (3.4) | `closed_reason = 'reconciled'`, `cleanup_confirmed = 1` **and** `owner_ack = 1` |
+
+Every other pair aborts (including any move out of `CLOSED`, any backward move, any
+`UNKNOWN -> INTENT` or `-> LOGIN_ISSUED` or `-> BOUND`), and so does every `DELETE`. The
+`CHECK ((state = 'CLOSED') = (closed_reason IS NOT NULL))` in 3.1 keeps the reason and the
+terminal state in step. `cleanup_confirmed` and `owner_ack` only go `0 -> 1`.
+
+Why `LOGIN_ISSUED -> BOUND` rather than a direct `INTENT -> BOUND`: the extra state is the
+durable intent for the one external effect (the provider login), written before it, so a
+crash between "login requested" and "bind committed" is distinguishable from a crash before
+any login.
+
+Re-running a completed enrollment is not a shortcut around the fence: it is a new attempt
+and needs the previous one `CLOSED`.
+
+### 3.4 Reconciling an incomplete enrollment attempt
+
+An incomplete attempt (`INTENT`, `LOGIN_ISSUED`, `BOUND` or `UNKNOWN`) means a staging
+directory, a staging App Server process or a provider-side OAuth session may still exist.
+At startup the tool looks for such an attempt **before** anything else and, if one exists,
+runs only reconciliation:
+
+1. Show the attempt (backend, identity_id, state, start time, `staging_token`; never an
+   identifier or code).
+2. Clean up idempotently: stop any process still running in the staging home, remove the
+   directory named by `staging_token` if present, and record `cleanup_confirmed = 1` when it
+   is verified absent. A directory that cannot be removed leaves the attempt as it is (or
+   `UNKNOWN`).
+3. For an attempt that reached `LOGIN_ISSUED`, `BOUND` or `UNKNOWN`, the owner ends any
+   provider-side session by hand and acknowledges (`owner_ack = 1`).
+4. Close it with the guarded transition for its state (3.3.2). For `BOUND`, the registry rows
+   are read back and reported (`rows_inserted`/`rows_reused` against the registry); they are
+   not rewritten.
+
+A new enrollment is refused until the fence is clear. This follows AGENTS.md "an unknown
+outcome is never permission to retry".
 
 ### 3.5 Revocation and B5
 
@@ -408,9 +538,9 @@ a reason code and an `authorization_ref`. Effects:
 | Situation | Effect |
 | --- | --- |
 | New epoch, STARTING, no intent | `RequireSessionThreadIdentity` refuses (`registry_revoked`); E1 not taken. |
-| Pinned epoch (intent or thread exists) | New work is refused: `StartThread` return of a bound thread, `VerifyThread` and any future turn admission call the full gate and get `registry_revoked`. |
-| Pinned epoch, thread start outcome UNKNOWN | `Reconcile` (observation-only: lists threads, sends nothing to the model) stays admitted through the pin-exists gate, so an UNKNOWN epoch is never stuck forever behind a revocation. |
-| Same label, new account | Owner revokes with `account_changed`, enrolls again: a new registry id. Old pins keep pointing at the revoked id and stay blocked. New epochs use the new row. |
+| Epoch with a valid receipt (its current intent or thread exists) | New work is refused: `StartThread` return of a bound thread, `VerifyThread` and any future turn admission call the full gate and get `registry_revoked`. |
+| Pinned epoch, thread start outcome UNKNOWN | `Reconcile` (observation-only: lists threads, sends nothing to the model) stays admitted through the valid-receipt gate, so an UNKNOWN epoch is never stuck forever behind a revocation. |
+| Same label, new account | Owner revokes with `account_changed`, enrolls again: a new registry id. Old receipts keep pointing at the revoked id and stay blocked. New epochs, and a later E1 of an epoch whose intent was cleared, use the new row. |
 
 Revocation in the Controller is **not** revocation of the credential. Credentials in a
 guest's CODEX_HOME and OAuth sessions at the provider are ended by the owner (log out,
@@ -427,7 +557,7 @@ login of Codex B creates a Codex B credential in the product's tooling, so this 
   gate is the owner running the tool. The document says so rather than implying a
   cryptographic check.
 - Each account is gated separately: an approval for one account does not cover another, and
-  each enrollment attempt records its own `authorization_ref` at step 1.
+  each enrollment attempt records its own `authorization_ref` at step 1 (3.3).
 - `codex-a` enrollment records the owner instruction it relies on, in the same field.
 - Withdrawing B5 means revoking the `codex-b` entries with `b5_withdrawn`.
 - This design does not close B5. Using the enrolled B entry for a real Session turn is still
@@ -450,7 +580,7 @@ intent, in both orders.
 | S2 | Open the guest App Server on the epoch's binding (existing `openGuest`). | no (child process) | existing errors |
 | S3 | `ObserveAccount`: `account/read` with `refreshToken: false`; build digests for all loaded key ids; classify (4.3). | no | refuse, S9 |
 | S4 | `ReadLifecycleTuple` (the CAS basis `before`). | no | existing |
-| S5 | `RecordLifecycleEpochThreadIntent` with `Identity = observation`. One `BEGIN IMMEDIATE` transaction: re-read the tuple and require `== Expect`; read the epoch's `(backend, identity_id)`; find ENABLED registry rows for it; require a row whose `key_id` is among the observed ids and whose fingerprint equals the observed digest for that id (constant-time, in Go); insert the pin row; write the intent `UPDATE` (existing statement with its `login_fence_generation IS NULL` predicate); commit. | **yes, first and only mutation** | rollback; no intent; typed error; S9 |
+| S5 | `RecordLifecycleEpochThreadIntent` with `Identity = observation`. One `BEGIN IMMEDIATE` transaction: re-read the tuple and require `== Expect`; read the epoch's `(backend, identity_id)`; find ENABLED registry rows for it; let `R` be the ENABLED rows whose `key_id` is among the observed ids; require `R` non-empty and **every** row of `R` to equal the observed digest for its key id (constant-time, in Go; a row whose key id is not loaded is ignored, and if none is loaded the result is `key_unavailable`); insert a **receipt** `(epoch_id, intent_revision = epoch.revision + 1, intent_at, registry_id)`; write the intent `UPDATE` (existing statement with its `login_fence_generation IS NULL` predicate); commit. The receipt belongs to this attempt only (4.2.1). | **yes, first and only mutation** | rollback; no intent; typed error; S9 |
 | S6 | Only now `thread/start` on the same App Server connection, exactly as today. | external | existing UNKNOWN handling |
 | S7 | `ResolveSessionEpochThreadStart` (existing). | yes | existing |
 | S8 | Close the App Server (existing). | no | existing |
@@ -460,7 +590,7 @@ Why this order is safe:
 
 - **Durable intent first.** The only external mutation of E1 is `thread/start`. Its intent
   (S5) is written before it, and S5 is the same transaction as the identity decision, so there
-  is no committed state with an intent and no pin, and none with a pin on a revoked entry
+  is no committed state with an intent and no receipt for it, and none with a receipt on a revoked entry
   (the registry is read inside the transaction; revocation inserts take the same write lock).
 - **No intent on refusal.** S5 aborts before the `UPDATE`. R5-A2-f requires "no intent, no
   `thread/start`"; both hold.
@@ -469,6 +599,52 @@ Why this order is safe:
 - **Same connection.** S3 and S6 use one App Server process, so the account that was read
   is, absent a mid-process credential reload, the one `thread/start` runs under. Whether the
   App Server re-reads credentials mid-process is unknown (6.3, R7).
+
+### 4.2.1 Receipts are per attempt: a second E1 verifies afresh
+
+The first version made the epoch pin write-once per epoch. That blocks a legitimate second
+E1: after a definite `thread/start` refusal (E5r) or an authorized fenced clearance (E5) the
+epoch returns to STARTING with its intent cleared and the lifecycle allows a new E1, but a
+one-row-per-epoch pin would already exist, so the second attempt could neither insert a pin
+nor safely reuse the first. Decision: **attempt-specific receipts with fresh verification on
+every E1.** Reuse of an old receipt is rejected, because the credentials in the guest may have
+changed between the attempts (a refusal is exactly the moment an operator tends to log in
+again), so a verdict about the first attempt says nothing about the second.
+
+A receipt is identified by `(epoch_id, intent_revision)`, where `intent_revision` is the epoch
+revision that the intent write produces. Revisions only increase, so two intents of one epoch
+never share one. It is **valid** exactly while the epoch's current intent is the one it was
+written for: `epoch.thread_start_intent_at` is not NULL and equals `receipt.intent_at`, and
+`receipt.intent_revision` is the highest of the epoch's receipts. When E5 or E5r clears the
+intent, no receipt is valid and the epoch is again "STARTING with no intent". Old receipts
+stay as history (append-only).
+
+```text
+state                                   how it changes
+PRE_E1   STARTING, no intent,           --S1..S5 succeed (receipt R_n + intent, one transaction)-->  VERIFIED(R_n)
+         no valid receipt
+VERIFIED(R_n)  STARTING, intent set     --thread/start succeeds, thread bound (E2)------------------>  BOUND(R_n)   ACTIVE
+                                        --ambiguous outcome (E3)------------------------------------>  UNKNOWN(R_n)
+                                        --definite refusal (E5r)------------------------------------>  PRE_E1  (intent cleared)
+UNKNOWN(R_n)   intent set, no thread    --observation binds the thread (E4)------------------------>  BOUND(R_n)
+                                        --zero threads and a stop fence (E5)------------------------>  PRE_E1  (intent cleared)
+BOUND(R_n)                              R_n stays valid until the epoch ends
+PRE_E1 after a clearance                R_n is history; the next E1 observes and compares again and writes R_{n+1}
+```
+
+Consequences, each tested (6.1):
+
+- After E5r or E5 a second `StartThread` takes the full S1 to S5 path again: fresh
+  `account/read`, fresh compare, a new receipt `R_{n+1}` with a higher `intent_revision`.
+- If the guest was re-logged-in to another account between the attempts, the second attempt
+  is refused (`mismatch`) even though the first passed. The first receipt gives it no credit.
+- If the registry entry was revoked between the attempts, the second attempt is refused at S1
+  (`registry_revoked`). The first receipt gives it no credit.
+- A stale receipt never validates a different intent: the gate compares `intent_at` and
+  highest `intent_revision` (5.2).
+- The receipt records which registry entry was used, not an observation, so it holds no
+  account data. It is not evidence of anything beyond "the compare passed in that
+  transaction".
 
 ### 4.3 Classification of the `account/read` result
 
@@ -492,10 +668,10 @@ first real run will show it and the rule is settled then (Q4).
   not taken.
 - An unknown outcome of the S5 commit (an SQLite error reported after the commit may have
   succeeded) is handled by the existing rule: the service does not send `thread/start`
-  without a confirmed intent. A later `StartThread` reads the tuple; if an intent and a pin
+  without a confirmed intent. A later `StartThread` reads the tuple; if an intent and its valid receipt
   exist it goes to `reconcileLocked` (observation only), never to a second `thread/start`.
 - UNKNOWN after `thread/start` (S6/S7) is the existing machinery (`epoch.thread_ambiguous`,
-  `Reconcile`). Identity is not re-compared on `Reconcile`; the pin written at S5 stands.
+  `Reconcile`). Identity is not re-compared on `Reconcile`; the receipt written at S5 stands while its intent is the current one (4.2.1).
 - Enrollment UNKNOWN is a separate state (3.4).
 
 ### 4.5 The `epoch.identity_mismatch` event
@@ -503,17 +679,38 @@ first real run will show it and the rule is settled then (Q4).
 - Written with `insertSessionEventTx` (`INSERT ... ON CONFLICT(id) DO NOTHING`), no schema
   change (`session_events` has no event-type constraint at `f8418b1`).
 - Observation event class (spec: "fingerprint = the decision tuple plus the canonical observed
-  facts"). Id = `SessionEventID("epoch.identity_mismatch", sessionID, epochID, reason,
-  registry_id, key_id, observed_digest, decimal(epoch.revision), binding.generation)`. Fields
-  that do not apply are the empty string. A retry loop over unchanged rows reproduces the same
-  id and inserts nothing; any epoch row change or a different observed account yields one new
-  event. The observed digest appears only inside the hash input.
+  facts"). The first version of this design used only a few epoch and binding fields, which
+  omitted the Session and replacement parts of the decision tuple and so could suppress a
+  legitimate recurrence. The id is now built from the **complete** tuple:
+
+  ```text
+  id = SessionEventID("epoch.identity_mismatch", sessionID, epochID,
+         decisionTupleFingerprint(current)...,        // the existing function, unchanged:
+                                                      //   Session part  (id, state, revision, workspace-null, foreign_write)
+                                                      //   Epoch part    (id, sequence, state, revision, thread/model/effort,
+                                                      //                  intent, generation, binding revision, stray, login fence,
+                                                      //                  foreign_write, higher-sequence flag)
+                                                      //   Binding part  (has-binding, id, generation, vmid, state, revision,
+                                                      //                  pending operation/op id/task UPID, foreign_write, stopped revision)
+                                                      //   Replacement part (has-replacement, binding id, target generation,
+                                                      //                  state, revision, phase, phase op id, target vmid, phase task UPID, ...)
+         reason, registry_id, key_id, observed_digest)  // the observed facts, in this order
+  ```
+
+  `decisionTupleFingerprint(tuple)` is reused as is, so this event follows exactly the same
+  recurrence rule as `epoch.thread_ambiguous` and `epoch.thread_start_unfenced`. `current` is
+  the tuple re-read **inside the S9 transaction**, not the S4 tuple, so the id describes the
+  rows the event was inserted against. Fields that do not apply are the empty string. A retry
+  loop over unchanged rows (same tuple, same reason, same observed account) reproduces the
+  same id and inserts nothing; a change in **any** part of the tuple (Session, epoch, binding
+  or replacement) or a different observed account or reason yields one new event. The
+  observed digest appears only inside the hash input.
 - Payload (canonical JSON, a few fields): `{"reason":"mismatch","registry_id":"<id>",
   "key_id":"key-2026a"}`, plus `"observed_registry_id"` when present. Reason is one of
   `mismatch`, `not_authenticated`, `unverifiable`, `registry_missing`, `registry_revoked`,
   `key_unavailable`, `backend_unsupported`. No email, token, claim, digest, plan or error text.
 - Optionally a success event `epoch.identity_verified` (payload: registry id, key id) in the
-  S5 transaction, for audit. Not required; the pin row is the durable fact.
+  S5 transaction, for audit. Not required; the receipt is the durable fact.
 
 ### 4.6 Failure matrix (extends R5-A2-f)
 
@@ -524,7 +721,7 @@ first real run will show it and the rule is settled then (Q4).
 | 3 | `account/read` fails (transport, timeout, EOF, malformed, incomplete) | refused `unverifiable` | none | none | 1 | retry allowed, read-only |
 | 4 | `account/read` ok, account null | refused `not_authenticated` | none | none | 1 | API still returns `ErrNotLoggedIn` |
 | 5 | `account/read` ok, account present, `type` not `chatgpt` | refused `not_authenticated` | none | none | 1 | |
-| 6 | Same failure repeated with unchanged rows | refused | none | none | 0 new | dedup by id |
+| 6 | Same failure repeated with an unchanged complete tuple | refused | none | none | 0 new | dedup by id; a change in any Session, epoch, binding or replacement part gives one new event (6.1 recurrence rows) |
 | 7 | No registry row for `(backend, identity_id)` | refused `registry_missing` at S1 | none | none (guest not opened) | 1 | |
 | 8 | Registry row revoked | refused `registry_revoked` | none | none | 1 | |
 | 9 | Keyring empty or the row's key id not loaded | refused `key_unavailable` | none | none | 1 | |
@@ -537,8 +734,13 @@ first real run will show it and the rule is settled then (Q4).
 | 16 | Match, guest was lying | **passes** | recorded | sent | none | 1.5; not detectable here |
 | 17 | Match, credential swapped in the guest after S5 | **undetected** | recorded | sent | none | needs re-verification (D-7) |
 | 18 | Match, token expired or revoked at the provider | passes (cached label) | recorded | fails or succeeds per provider | none | needs an authenticated request |
+| 19 | First E1 passed, `thread/start` got a definite JSON-RPC refusal (E5r), intent cleared; second `StartThread` with the guest unchanged | second attempt observes and compares afresh, passes | new intent, new receipt `R_{n+1}` | sent once for this intent | none | the case the first version blocked; the old receipt gives no credit (4.2.1) |
+| 20 | As 19, but the guest was re-logged-in to another account between the attempts | second attempt refused `mismatch` | none (previous intent already cleared) | none | 1 (tuple changed, so not suppressed) | fresh verification each attempt |
+| 21 | As 19, but the registry entry was revoked between the attempts | second attempt refused `registry_revoked` at S1 | none | none | 1 | |
+| 22 | UNKNOWN epoch cleared by a fenced E5 (zero threads, stop fence), then `StartThread` | full S1 to S5 again, new receipt | new | sent once for the new intent | none | the same path as 19 |
+| 23 | An ACTIVE or UNKNOWN epoch whose current intent has no matching receipt (pre-registry data, or a receipt for an earlier intent) | gate refuses `registry_missing` | n/a | none | 1 | fails closed; no stale receipt validates a newer intent |
 
-Rows 16 to 18 are listed so no reviewer reads the matrix as closing them.
+Rows 16 to 18 are listed so no reviewer reads the matrix as closing them. Rows 19 to 23 were added in round 2 (receipts per attempt).
 
 ## 5. Implementing `RequireSessionThreadIdentity` and the test seams
 
@@ -556,17 +758,20 @@ epoch's identity possibly be verified, and was it?"
 RequireSessionThreadIdentity(ctx, sessionID, epochID):
   tuple := ReadLifecycleTuple(sessionID)           // epoch must match, else ErrLifecycleConflict
   if backend not in {codex-a, codex-b}             -> unverified(backend_unsupported)
-  if a pin row exists for epochID:
-        entry := registry row named by the pin
-        if entry has a revocation row              -> unverified(registry_revoked)
+  if the epoch has a current intent (thread_start_intent_at not NULL), a thread or a stray:
+        r := the epoch's receipt with the highest intent_revision
+        if r is absent, or r.intent_at != epoch.thread_start_intent_at
+                                                   -> unverified(registry_missing)   // fail closed; a receipt of an
+                                                                                      // earlier intent never validates this one
+        entry := registry row named by r
         if entry label != epoch (backend, identity_id) -> unverified(registry_missing)
+        if entry has a revocation row              -> unverified(registry_revoked)
         return nil
-  if the epoch already has an intent, thread or stray (pre-registry state)
-                                                   -> unverified(registry_missing)   // fail closed
-  // STARTING with no intent: E1 not taken yet
+  // STARTING with no intent (never started, or cleared by E5/E5r): the next E1 verifies afresh;
+  // any receipt the epoch has is history and is not consulted
   rows := ENABLED registry rows for (backend, identity_id)
-  if none                                          -> unverified(registry_missing) or (registry_revoked if all revoked)
-  return nil                                       // the compare happens at S5
+  if none                                          -> unverified(registry_missing), or registry_revoked if every row is revoked
+  return nil                                       // the compare and the new receipt happen at S5
 ```
 
 Every refusal wraps `ErrSessionThreadIdentityUnverified` (so `errors.Is` and the existing
@@ -574,22 +779,25 @@ service and test behavior hold) with a typed reason the service uses for the S9 
 `key_unavailable` is decided in the service (the keyring is a service-side object) before S3.
 
 A second method, `RequireSessionThreadObservationIdentity`, is the same minus the revocation
-check, and `Reconcile` uses it (D-6). It still requires the pin, so a never-verified epoch
-cannot be reconciled into existence.
+check, and `Reconcile` uses it (D-6). It still requires the valid receipt of the current
+intent, so a never-verified epoch cannot be reconciled into existence.
 
-### 5.3 The compare and pin (store)
+### 5.3 The compare and receipt (store)
 
 `SessionEpochThreadIntentInput` gains `Identity *SessionIdentityObservation`
 (`Digests map[string]string`, `Class`). `RecordLifecycleEpochThreadIntent` returns
 `ErrSessionThreadIdentityUnverified` when it is nil. The production service always sets it, so
-there is no unverified path to an intent through the service. Without the optional trigger
+there is no unverified path to an intent through the service. When the compare passes, the
+same transaction inserts the receipt first and then writes the intent (3.1, 4.2.1). Without the optional trigger
 (3.1), a direct caller could still use an observation it fabricated; the trigger is what makes
 the database, not the service, the enforcement point (Q10).
 
 New exported store surface: `EnrollAccountIdentity`, `RevokeAccountIdentity`,
 `BeginAccountEnrollment`, `SettleAccountEnrollment`, `ListAccountIdentities` (operator view:
 registry id, backend, identity_id, kind, key id, short fingerprint, state, authorization ref;
-never an identifier), `RecordSessionIdentityRefusal`.
+never an identifier), `RecordSessionIdentityRefusal`. `EnrollAccountIdentity` implements the
+reuse/insert/abort rules of 3.3.1; `BeginAccountEnrollment` fails on the global fence and
+`SettleAccountEnrollment` applies only the transitions of 3.3.2.
 
 ### 5.4 Test seams so tests never need a real account
 
@@ -615,11 +823,15 @@ the repository; the test matrix adds a grep-style assertion over a populated tes
 | Fingerprint | known-answer vector with the test key; normalization (case, padding, control characters, over-length, empty); domain separation (different kind, provider, key id, version each change the digest); two key ids give different digests; truncation length; constant-time compare path; the identifier never in the returned value, error text, `String()` or logs (assert by scanning captured output) |
 | Keyring | loader accepts a good file; rejects wrong mode, symlink, oversize, malformed line, duplicate id, empty; absent file gives empty keyring and `key_unavailable`; key variable and file absent from the guest process environment |
 | Registry | enroll once; duplicate label; duplicate fingerprint under another label and under the other backend; same account enrolled under two key ids; revoke; re-enroll after `account_changed`; every trigger attack incl. `INSERT OR REPLACE` and `UPDATE` and `DELETE`; B5 reference required for `codex-b` |
-| Gate | each reason of 5.2; `Reconcile` gate admits a revoked pinned epoch; a pre-registry epoch with an intent is refused |
-| E1 | the matrix rows 1 to 15 against real SQLite: no intent column set, no pin row, zero `thread/start` calls, event count; dedup (same id twice inserts one row; a changed epoch revision inserts a second); revocation racing the intent (rows 13); concurrent `StartThread`; commit-unknown path; login fence race in both orders |
+| Rotation (3.3.1) | key `A` enrolled, key `B` added, same account: `A` reused, `B` inserted (`rows_reused = 1`, `rows_inserted = 1`); repeat run: both reused, nothing inserted; different account under the same label: `label_bound_to_other_account`, nothing written (also when `B` would have been insertable); account enrolled under another label: `duplicate_account`, nothing written; conflict on the second key id rolls back the first key id's insert; after `account_changed` revocation the label inserts again; E1 with two rows that agree passes, with two rows that disagree is refused, with one row whose key is not loaded and one loaded passes on the loaded one, with none loaded gives `key_unavailable` |
+| Gate | each reason of 5.2; `Reconcile` gate admits a revoked epoch whose current intent has a valid receipt; a pre-registry epoch with an intent is refused; a receipt of an earlier intent does not validate the current one; a cleared intent returns the gate to the pre-E1 path |
+| Receipts (4.2.1) | matrix rows 19 to 23: E5r then second `StartThread` (fresh observation, new receipt with a higher `intent_revision`, old receipt kept, exactly one `thread/start` per intent); re-login to another account between attempts refused; revocation between attempts refused; fenced E5 then second `StartThread`; ACTIVE epoch keeps its receipt valid; a receipt inserted without its intent `UPDATE` leaves nothing after rollback; concurrent second attempts produce one receipt |
+| E1 | the matrix rows 1 to 15 against real SQLite: no intent column set, no receipt row, zero `thread/start` calls, event count; revocation racing the intent (row 13); concurrent `StartThread`; commit-unknown path; login fence race in both orders |
+| Event recurrence (4.5) | the same refusal with an unchanged complete tuple twice inserts exactly one event. Each part of the tuple is then changed **alone**, with the reason and observed account held constant, and each change inserts exactly one new event: **Session part** (session revision, session state, workspace-volume null flag, session `foreign_write`); **epoch part** (epoch revision, state, intent fields, stray, login fence fields, higher-sequence flag); **binding part** (binding id/generation, state, revision, pending operation, pending op id, stopped revision); **replacement part** (has-replacement flag, replacement binding id, target generation, state, revision, phase, phase op id, target VMID). Then the tail alone: reason, `registry_id`, `key_id`, observed digest. Each row asserts event count before and after. Finally the id equals `SessionEventID(..., decisionTupleFingerprint(current)..., tail...)` for the tuple re-read in the S9 transaction, and differs from the id computed with the S4 tuple when a row changed between S4 and S9 |
 | No leakage | after the full suite on a populated database, a scan of every table and of captured logs for the test emails, the test key bytes and the digests (digests only allowed in the registry table) |
 | Migration | 3.2 |
-| Enrollment tool | happy path; abort on non-null account in the staging home; abort when `initialize` reports another home; duplicate fingerprint; owner types the wrong `identity_id`; cleanup failure leaves `UNKNOWN` and blocks the next attempt; cancel mid-login; the user code never appears in captured output |
+| Enrollment tool | happy path through `INTENT -> LOGIN_ISSUED -> BOUND -> CLOSED`; abort on non-null account in the staging home and abort when `initialize` reports another home, each closing `INTENT -> CLOSED (aborted_before_login)` with the staging home removed and **not** requiring `owner_ack`; the same abort attempted after `LOGIN_ISSUED` is refused by the trigger; duplicate fingerprint; owner types the wrong `identity_id`; cancel mid-login (`LOGIN_ISSUED -> CLOSED (login_failed)` only with `cleanup_confirmed` and `owner_ack`); the user code never appears in captured output |
+| Enrollment fence and crash points | kill the tool at every step boundary (after INTENT; after staging home creation; after `LOGIN_ISSUED`; after login success; mid-transaction at step 6; after `BOUND`; after cleanup but before `owner_ack`), restart, and assert for each: the leftover attempt is in the last written state, a new enrollment for the same and for another backend is refused by the fence, reconciliation (3.4) cleans up idempotently and can close it only with the guarded transition, and only then does a new attempt start. Specifically the case the review found: crash after `BOUND` with the staging home still present blocks the next enrollment. Registry rows written before the crash stay usable by E1, and revocation is not blocked by the fence. |
 
 Merge gate for the implementation slice is the AGENTS.md gate (`go build`, `go vet`,
 `go test ./... -count=1`, `git diff --check`, `scripts/check-public-hygiene.sh`), plus
@@ -650,7 +862,7 @@ authorized Linux host run. `codex-b` cells are additionally behind B5.
 | R7 | Does the App Server re-read credentials mid-process, and does `thread/start` use the account `account/read` reported on that connection | outcome | owner approval |
 | R8 | Staging cleanup: does logout end the provider-side session, and does anything remain in the staging home | outcome, residue booleans | owner approval |
 | R9 | Hygiene: scan the database, events, logs, shell history captured by the tool and the verifier's record for the email and the key | zero matches | verifier |
-| R10 | Restart: the pin survives Controller restart and `VerifyThread` still admits | pass or fail | G-LIFECYCLE environment |
+| R10 | Restart: the receipt survives Controller restart and `VerifyThread` still admits | pass or fail | G-LIFECYCLE environment |
 
 Until R1 to R5 are recorded, no document may describe this registry as proving
 authentication, account isolation or readiness. D23 (thread start off until G-LIFECYCLE) is
@@ -663,11 +875,11 @@ unaffected by this design.
 | Slice | Content | Estimate |
 | --- | --- | --- |
 | S-1 | `internal/codexsession`: normalization, fingerprinter, `ObserveAccount`, redaction, keyring loader, tests | 0.75 |
-| S-2 | Migration 20, triggers, store methods, gate, E1 compare and pin, refusal event, migration and attack tests | 2.0 |
+| S-2 | Migration 20, triggers (uniqueness, transition table, receipts, fence index), store methods incl. reuse/insert/abort enrollment, gate, E1 compare and per-attempt receipt, refusal event on the complete tuple, migration and attack tests | 2.5 |
 | S-3 | `internal/sessionthread` wiring and fakes; update the eight intent call sites and the three store fakes | 0.75 |
-| S-4 | Owner-run enrollment and revocation tool, attempts state machine, configuration, deploy notes | 1.25 |
+| S-4 | Owner-run enrollment and revocation tool, five-state attempt machine with reconcile-first startup, crash-point tests, configuration, deploy notes | 1.5 |
 | S-5 | Spec amendment text (R5-A3), invariants, matrix rows, review fixes | 0.75 |
-| Total | | about 5.5 (range 4.5 to 6.5) |
+| Total | | about 6.25 (range 5.25 to 7.25); round 2 added about 0.75 to the first estimate of 5.5 |
 
 Real-runtime checks (6.3): about 0.5 to 1 day of elapsed verifier time, gated on owner
 availability and B5; not part of the estimate above.
@@ -690,7 +902,7 @@ Changed:
 - `internal/store/session_login_fence.go` (`RequireSessionThreadIdentity` real implementation,
   second gate method)
 - `internal/store/session_lifecycle_epochs.go` (`SessionEpochThreadIntentInput.Identity`,
-  compare and pin inside `RecordLifecycleEpochThreadIntent`)
+  compare and receipt inside `RecordLifecycleEpochThreadIntent`)
 - `internal/store/session_lifecycle_events.go` (refusal event helper)
 - `internal/store/migration19_test.go` (`version == 19` assertion becomes `>= 19`)
 - `internal/store/session_lifecycle_epochs_test.go` (six call sites),
@@ -718,9 +930,9 @@ Not changed: `session_epochs`, any schema17 literal, `LifecycleTuple`, `SessionE
 | Q5 | Which host may run the enrollment tool (not a Session guest, native Codex binary path, tmpfs available)? | Deployment facts; real hostnames and paths stay in configuration. |
 | Q6 | Key custody: file or `LoadCredential=`, where it lives, who holds the offline copy, how it is excluded from backups. | Owner operations decision. |
 | Q7 | B5: is a staging device login of Codex B covered by B5, and what record format is the `authorization_ref`? Does `codex-a` need a recorded approval of its own? | Owner authorization policy. |
-| Q8 | Revocation of an already pinned epoch: block new work and keep reconciliation (this design), or also block reconciliation? | Policy trade-off (D-6). |
+| Q8 | Revocation of an epoch that already has a valid receipt: block new work and keep reconciliation (this design), or also block reconciliation? | Policy trade-off (D-6). |
 | Q9 | `spark-glm`: confirm it stays refused until it has its own identity design. | Scope decision. |
-| Q10 | Land the database trigger that forbids an intent without a pin in the same slice, or later? | Cost versus enforcement point (3.1, 5.3). |
+| Q10 | Land the database trigger that forbids an intent without a receipt in the same slice, or later? | Cost versus enforcement point (3.1, 5.3). |
 | Q11 | Should a plain logged-out guest also write an `epoch.identity_mismatch` event (this design: yes, deduplicated), or only the unexpected cases? | Spec wording says "unverifiable result"; operator preference. |
 | Q12 | Is E1-only verification enough for this slice, or must resume and each turn re-verify before the product can use a thread? | Risk decision; re-verification costs one App Server open per check. |
 | Q13 | Does this become spec amendment R5-A3 with its own independent review before implementation? | Process decision for the orchestrator and owner. |
@@ -734,7 +946,7 @@ exists, E1 stays refused" in R5-A2 C8 item 3 with a reference to this design, an
 "The account fingerprint is a keyed digest of an identifier read by the Controller from the
 guest's `account/read`; it is a label-level check at E1, not proof of the guest's
 credentials. The registry is written only by an owner-run enrollment in a throwaway home.
-The E1 compare, the pin row and the intent are one transaction." Rename the spec's event
+The E1 compare, a per-attempt receipt and the intent are one transaction; a later E1 after a cleared intent verifies afresh." Rename the spec's event
 "fingerprint" to "dedup tuple" in that paragraph to remove the term collision noted in 2.4.
 
 ## 9. What this document did and did not do
@@ -752,3 +964,44 @@ file, token, device code or email read or used; no login; no Go build, vet or te
 file changed). The statement that the `account/read` reply has no stable ID rests on the
 2026-10-02 probe record of Codex 0.155.0 and on the client code; it is not re-measured on
 0.161.0.
+
+## 10. Round 2 (answers to the codex-a review of `ccd967b`)
+
+Review verdict was CHANGES_REQUESTED with four findings. All four are design changes in this
+file; nothing else in the repository changed.
+
+| Finding | Change | Where |
+| --- | --- | --- |
+| P1 write-once epoch pin blocks a legitimate second E1 | Per-attempt, append-only receipts keyed by `(epoch_id, intent_revision)` with the stored `intent_at`; valid only while it matches the epoch's current intent; a second E1 always observes and compares afresh (an old receipt gets no credit). State diagram, gate pseudocode, matrix rows 19 to 23 and test rows added. | 3.1, 4.2, 4.2.1, 4.6, 5.2, 5.3, 6.1 |
+| P1 crash after `BOUND` allows another enrollment; pre-login abort needs a forbidden transition | Global fence by a partial unique index over all non-`CLOSED` attempts; new `LOGIN_ISSUED` state written before the provider login; full transition table with guards, including the new `INTENT -> CLOSED (aborted_before_login)` (guard: `cleanup_confirmed`, and the OLD state proves no login was issued); reconcile-first tool startup; crash-point tests. | 3.1, 3.3, 3.3.2, 3.4, 6.1 |
+| P2 rotation conflicts with the uniqueness constraints | Per key id: reuse an identical row, insert a missing row, abort on a conflicting one, all in one transaction; U1 and U2 spelled out and unchanged; E1 requires every loaded-key row of the label to match. | 2.5, 3.1, 3.3.1, 4.2 S5, 6.1 |
+| P2 event dedup omits Session, binding and replacement parts | Id uses the whole `decisionTupleFingerprint(current)` plus reason, registry id, key id and observed digest; tuple re-read in the S9 transaction; one recurrence test row per tuple part. | 4.5, 6.1 |
+
+Corrections found while editing:
+
+- The first version said "five new tables"; it listed four. Migration 20 is **four tables and
+  one partial unique index**.
+- The first version required `owner_ack` nowhere and let `BOUND` be a resting state with no
+  fence. Both are fixed above.
+
+What did not change, stated so round 2 is not read as strengthening the claim: the check is
+still label-level (an email digest), still passes a lying guest (matrix row 16), still misses
+a credential swap after E1 (row 17) and an expired token (row 18), and the real-runtime
+checks R1 to R10 are all still open. The global fence and the transition table protect the
+**enrollment staging effects** (a staging home and a provider-side session); they do not make
+the registry's content more trustworthy than the owner's enrollment act. The receipts make a
+retried E1 correct; they do not add evidence about the account.
+
+Not verified in round 2:
+
+- The constant-expression partial unique index (`ON t ((1)) WHERE state <> 'CLOSED'`) was
+  tried only in a scratch in-memory database with the system `python3` `sqlite3` module
+  (SQLite 3.45.1): the second incomplete row was rejected and a new row was accepted after
+  `CLOSED`. It was **not** tried on the SQLite build the Go driver embeds. The test plan
+  (3.2) runs it there; the fallback is a `BEFORE INSERT` trigger with the same predicate.
+- `E4` and `E5`/`E5r` names and their meaning in the state diagram follow the spec's E-table
+  (lines 259 to 266 of the P28 design); the lifecycle code paths were read for the intent
+  clearance (`ClearSessionEpochThreadIntent` is a rejected legacy API that points to the
+  full E5/E5r transaction), not run.
+- The claim that a retried E1 after E5r/E5 is lifecycle-legal rests on the spec table and on
+  `canRecordThreadIntent` requiring a NULL intent; no test was run.
