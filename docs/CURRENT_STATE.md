@@ -1,6 +1,48 @@
 # Current state (canonical)
 
-## Current checkpoint: 2026-10-08, owner accepted task identity contract direction
+## Current checkpoint: 2026-10-09, coder routing change and Hermes track
+
+Recorded by Claude (Opus 5.5) as orchestrator, running inside the development LXC
+(guest 230), from Git, review receipts and lane ledgers read at 02:00-02:30 UTC.
+Detailed lane assignments and delegated decisions live in the handover plan
+(`/srv/handover/current/Plan.md`, outside the repository); this board stays the only
+status record.
+
+- Remote `main` is still `d6f398b`. Draft PR #16 on the remote is still `f09b6d6`.
+- **WP-01B T5 implementation:** local `agent/wp01b-t6-integration-20261007` @
+  `9f97439` adds migration 18 and operation-specific durable task expectations
+  (9 commits on `f09b6d6`). codex-b APPROVE for `f09b6d6..9f97439` (receipt
+  `20261008T142011Z`): build, vet, 30 packages, hygiene and rollback probes pass under
+  umask 022. Not pushed; race and hosted CI not run on it; T6 trusted identity /
+  R5-A2-f and T8 owner acceptance remain open.
+- **WP-ARCH-SIMPLIFY-01 S0-S2** (codexctl retirement preparation, protected REST
+  recovery): `agent/codexctl-recovery-prep-20261009` @ `da96d8d` on `9f97439`.
+  Review of `018b27e` was CHANGES_REQUESTED; `da96d8d` carries the fixes. Its fresh
+  review failed at 00:13 UTC on the codex-b usage limit (no verdict); the orchestrator
+  re-requests it at 02:45 UTC. S3 deletion of `cmd/codexctl` stays gated.
+- **P28-T2 residual Linux probes:** `agent/p28-linux-probes-20261009` @ `a72f0f8`.
+  First queue `2a741ee` accepted after APPROVE; follow-up `12123c4` CHANGES_REQUESTED,
+  fixes at `a72f0f8`; its review also hit the usage limit. The lane's request for a
+  test-only synchronization fix in `internal/codexsession/manager_test.go` (inherited
+  full-suite-only flake, production fence untouched) was approved and assigned.
+- **D35 coder routing (owner, 2026-10-09):** Muse reached its weekly limit (provider
+  reset time 2026-10-09 11:39 UTC). All coding now runs as Claude Code in tmux inside
+  the development LXC; no code is written or tested on Windows. Workers use Sonnet 5.5
+  (the D14 native fallback); Opus plans. The reviewer is unchanged (codex-b Sol High,
+  fixed `homelab-codex-batch`). The two Muse lane services are stopped; restarting
+  Muse on a lane requires the orchestrator to reassign it first, so a lane never has
+  two writers.
+- **D36 Hermes (PROPOSED, off the critical path):** `WP-HERMES-01`, assessment
+  `docs/migration/hermes-interaction-assessment-2026-10-09.md` on branch
+  `claude/hermes-codex-homelab-integration-d0d708` @ `97b3f3b`. Hermes is an
+  interaction layer through the existing MCP gateway; the Controller keeps all
+  authority; no Controller credential in the development LXC; pin v0.21.6. Phases
+  H1-H5 wait for owner decisions H-D1 to H-D4. Critical path is unchanged:
+  WP-01B acceptance -> WP-01C/D/R/E/F -> P28 T4.
+- No push, merge, deployment, live PVE mutation, credential change or deletion was
+  performed in this update.
+
+## Checkpoint: 2026-10-08, owner accepted task identity contract direction
 
 The owner confirmed the contract proposal carried by caaf2da in the current
 codex-b conversation. The additive migration and durable operation-specific task
