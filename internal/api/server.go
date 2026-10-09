@@ -311,7 +311,7 @@ func (s *Server) completeAttempt(writer http.ResponseWriter, request *http.Reque
 	var input completeRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil || len(input.ValidationCommand) == 0 {
+	if err := decodeSingleJSONObject(decoder, &input); err != nil || len(input.ValidationCommand) == 0 {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "validation_command is required"})
 		return
 	}
@@ -400,7 +400,7 @@ func (s *Server) dispatchTask(writer http.ResponseWriter, request *http.Request)
 	var input dispatchRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil || strings.TrimSpace(input.AttemptID) == "" || strings.TrimSpace(input.Prompt) == "" || len(input.ValidationCommand) == 0 {
+	if err := decodeSingleJSONObject(decoder, &input); err != nil || strings.TrimSpace(input.AttemptID) == "" || strings.TrimSpace(input.Prompt) == "" || len(input.ValidationCommand) == 0 {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "attempt_id, prompt, and validation_command are required"})
 		return
 	}
@@ -542,9 +542,10 @@ func (s *Server) observeRecovery(writer http.ResponseWriter, request *http.Reque
 	writeJSON(writer, http.StatusOK, response)
 }
 
-// decodeSingleJSONObject decodes exactly one JSON value from a privileged
-// request body. Only whitespace may follow it: trailing garbage, a second
-// value or over-limit trailing data fail before any state is written.
+// decodeSingleJSONObject decodes exactly one JSON value from a request body.
+// Only whitespace may follow it: trailing garbage, a second value or
+// over-limit trailing data fail before any state is written. An empty body
+// returns io.EOF unchanged for routes that allow one.
 func decodeSingleJSONObject(decoder *json.Decoder, target any) error {
 	if err := decoder.Decode(target); err != nil {
 		return err
@@ -681,7 +682,7 @@ func (s *Server) startAttempt(writer http.ResponseWriter, request *http.Request)
 	if request.Body != nil {
 		decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
 		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeSingleJSONObject(decoder, &input); err != nil && !errors.Is(err, io.EOF) {
 			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid attempt request"})
 			return
 		}
@@ -718,7 +719,7 @@ func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 	if request.Body != nil {
 		decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
 		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeSingleJSONObject(decoder, &input); err != nil && !errors.Is(err, io.EOF) {
 			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid retry request"})
 			return
 		}
@@ -775,7 +776,7 @@ func (s *Server) continueTask(writer http.ResponseWriter, request *http.Request)
 	var input continuationRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil || strings.TrimSpace(input.AttemptID) == "" || strings.TrimSpace(input.Body) == "" || strings.TrimSpace(input.IdempotencyKey) == "" {
+	if err := decodeSingleJSONObject(decoder, &input); err != nil || strings.TrimSpace(input.AttemptID) == "" || strings.TrimSpace(input.Body) == "" || strings.TrimSpace(input.IdempotencyKey) == "" {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "attempt_id, body, and idempotency_key are required"})
 		return
 	}
@@ -825,7 +826,8 @@ func toContinuationResponse(continuation store.TaskContinuation) continuationRes
 
 func (s *Server) appendMessage(writer http.ResponseWriter, request *http.Request) {
 	var input messageRequest
-	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20)).Decode(&input); err != nil || strings.TrimSpace(input.Body) == "" {
+	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
+	if err := decodeSingleJSONObject(decoder, &input); err != nil || strings.TrimSpace(input.Body) == "" {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "message body is required"})
 		return
 	}
@@ -1030,7 +1032,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 	var input createTaskRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
+	if err := decodeSingleJSONObject(decoder, &input); err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid task request"})
 		return
 	}
