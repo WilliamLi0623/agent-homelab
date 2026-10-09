@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -59,6 +63,10 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestID := nextID("req")
+	if status, class, err := checkRequestContext(r); err != nil {
+		writeLocalError(w, status, class, err, requestID)
+		return
+	}
 	request, err := readRequest(r, b.config.MaxRequestBytes)
 	if err != nil {
 		writeLocalError(w, http.StatusBadRequest, "invalid_request", err, requestID)
@@ -355,6 +363,42 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+// checkRequestContext rejects requests that did not come from a local client
+// addressing the bridge by a loopback name: a foreign Host (DNS rebinding), a
+// foreign browser Origin, or a body that is not declared JSON (a simple
+// cross-site form or text/plain POST). It runs before any upstream call.
+func checkRequestContext(r *http.Request) (int, string, error) {
+	if !loopbackHost(r.Host) {
+		return http.StatusForbidden, "forbidden_host", errors.New("request Host is not a loopback address")
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		parsed, err := url.Parse(origin)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !loopbackHost(parsed.Host) {
+			return http.StatusForbidden, "forbidden_origin", errors.New("request Origin is not a loopback origin")
+		}
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return http.StatusUnsupportedMediaType, "unsupported_media_type", errors.New("Content-Type must be application/json")
+	}
+	return 0, "", nil
+}
+
+// loopbackHost reports whether a Host or Origin authority names the loopback
+// interface: localhost, 127.0.0.0/8 or ::1, with or without a port.
+func loopbackHost(authority string) bool {
+	host := authority
+	if h, _, err := net.SplitHostPort(authority); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func writeLocalError(w http.ResponseWriter, status int, class string, err error, requestID string) {
