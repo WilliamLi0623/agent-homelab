@@ -172,16 +172,52 @@ func (c *ChatHTTPClient) CreateResponse(ctx context.Context, request Request) (R
 		return Response{}, fmt.Errorf("read Muse Chat response: %w", err)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		detail := strings.TrimSpace(string(responseBody))
-		if len(detail) > 512 {
-			detail = detail[:512] + "..."
+		// The provider's error body is never copied: it may echo request or
+		// credential material and these errors reach agentd's stderr. Only a
+		// code from a fixed list of known error classes is reported.
+		if class := providerErrorClass(responseBody); class != "" {
+			return Response{}, fmt.Errorf("Muse Chat provider returned status %d: %s", response.StatusCode, class)
 		}
-		if detail == "" {
-			return Response{}, fmt.Errorf("Muse Chat provider returned status %d", response.StatusCode)
-		}
-		return Response{}, fmt.Errorf("Muse Chat provider returned status %d: %s", response.StatusCode, detail)
+		return Response{}, fmt.Errorf("Muse Chat provider returned status %d", response.StatusCode)
 	}
 	return decodeChatResponse(responseBody)
+}
+
+// providerErrorClasses are the only provider error codes reported to callers.
+var providerErrorClasses = map[string]bool{
+	"no_available_providers": true, "invalid_request_error": true, "authentication_error": true,
+	"permission_error": true, "not_found_error": true, "rate_limit_error": true,
+	"rate_limit_exceeded": true, "insufficient_quota": true, "invalid_api_key": true,
+	"context_length_exceeded": true, "model_not_found": true, "server_error": true,
+	"overloaded_error": true, "service_unavailable": true,
+}
+
+// providerErrorClass returns the provider's error code when it is exactly one
+// of providerErrorClasses, and "" otherwise.
+func providerErrorClass(body []byte) string {
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) != nil || len(envelope.Error) == 0 {
+		return ""
+	}
+	var code string
+	if json.Unmarshal(envelope.Error, &code) == nil && providerErrorClasses[code] {
+		return code
+	}
+	var detail struct {
+		Code string `json:"code"`
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(envelope.Error, &detail) != nil {
+		return ""
+	}
+	for _, candidate := range []string{detail.Code, detail.Type} {
+		if providerErrorClasses[candidate] {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func toolChoiceForRequest(request Request) string {

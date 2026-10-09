@@ -162,3 +162,32 @@ func TestChatHTTPClientAllowsFinalResponseAfterToolResult(t *testing.T) {
 	}
 	_ = client
 }
+
+func TestChatHTTPClientErrorOmitsProviderResponseBody(t *testing.T) {
+	const canary = "synthetic-provider-error-canary"
+	for name, body := range map[string]string{
+		"nested message":    `{"error":{"message":"invalid key ` + canary + `"}}`,
+		"plain text":        canary,
+		"unknown error id":  `{"error":"` + canary + `"}`,
+		"unknown error key": `{"error":{"code":"` + canary + `","type":"` + canary + `"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+			client := NewChatHTTPClient(server.URL, "test-key", server.Client())
+			_, err := client.CreateResponse(context.Background(), Request{Model: "glm-5.3-flash"})
+			if err == nil {
+				t.Fatal("expected provider error")
+			}
+			if strings.Contains(err.Error(), canary) {
+				t.Fatalf("provider response body reached the returned error: %v", err)
+			}
+			if !strings.Contains(err.Error(), "status 401") {
+				t.Fatalf("error = %v; want the HTTP status", err)
+			}
+		})
+	}
+}
