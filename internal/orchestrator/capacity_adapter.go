@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/capacity"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
@@ -15,6 +16,10 @@ var (
 	ErrCapacityLedgerReconciliation = errors.New("capacity ledger requires reconciliation")
 	ErrCapacityReleaseUnsafe        = errors.New("capacity release is not safe to perform")
 )
+
+// releaseCheckpointTimeout bounds persisting one release outcome after its
+// external operation was submitted.
+const releaseCheckpointTimeout = 10 * time.Second
 
 var _ Capacity = (*CapacityAdapter)(nil)
 
@@ -243,6 +248,11 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 	}
 	node := capacity.Node{VMID: claim.VMID, Generation: claim.Generation, TaskID: claim.TaskID, AttemptID: claim.AttemptID, KubeNode: claim.KubeNode, State: capacity.NodeStopped}
 	checkpoint := func(checkpointCtx context.Context, _ capacity.Node, step capacity.ReleaseStep, stepErr error) error {
+		// The operation has already been submitted: its outcome, notably
+		// UNKNOWN, must be persisted even when the caller cancelled the
+		// context the operation ran under, or the next Release would replay it.
+		checkpointCtx, cancel := context.WithTimeout(context.WithoutCancel(checkpointCtx), releaseCheckpointTimeout)
+		defer cancel()
 		state := store.ReleaseStateCompleted
 		summary := ""
 		if stepErr != nil {
