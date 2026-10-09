@@ -182,7 +182,9 @@ func (r *museRunner) StartTurn(ctx context.Context, _ string, prompt string) (st
 	if err != nil {
 		return "", err
 	}
-	r.thread = result.ResponseID
+	// The session thread is the first turn's response ID and stays fixed: the
+	// enclosing session resumes by that ID, so a continuation's own response ID
+	// is only the turn ID here.
 	r.pending = toAgentdEvents(result.Events)
 	return result.ResponseID, nil
 }

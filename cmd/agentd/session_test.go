@@ -3,12 +3,14 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/agentd"
+	"github.com/WilliamLi0623/codex-homelab/internal/muse"
 	"github.com/WilliamLi0623/codex-homelab/internal/workspace"
 )
 
@@ -148,6 +150,38 @@ func TestSessionFollowUpResumesSameThread(t *testing.T) {
 			if got[i] != want[i] {
 				t.Fatalf("calls = %v, want %v", got, want)
 			}
+		}
+	}
+}
+
+// toolThenCompleteResponses answers every Run with one terminal tool call
+// followed by a completed response, minting a fresh response ID each time.
+type toolThenCompleteResponses struct{ calls int }
+
+func (f *toolThenCompleteResponses) CreateResponse(context.Context, muse.Request) (muse.Response, error) {
+	f.calls++
+	id := fmt.Sprintf("response-%d", f.calls)
+	if f.calls%2 == 1 {
+		return muse.Response{ID: id, Status: "requires_action", Output: []json.RawMessage{json.RawMessage(`{"type":"function_call","call_id":"call","name":"terminal","arguments":"{\"command\":\"printf ok\"}"}`)}}, nil
+	}
+	return muse.Response{ID: id, Status: "completed"}, nil
+}
+
+func TestSessionMuseRunnerKeepsSessionThreadAcrossThreeTurns(t *testing.T) {
+	loop := muse.NewRunner(&toolThenCompleteResponses{}, muse.NewTerminal(t.TempDir()), "glm-5.3-flash")
+	loop.ManualContinuation = true
+	s := newSessionWithEnvironment(&museRunner{runner: loop}, []string{"CODEX_MODEL=glm-5.3-flash"}, nil)
+	var first string
+	for turn := 1; turn <= 3; turn++ {
+		result, err := s.run(context.Background(), request{Prompt: "continue"})
+		if err != nil {
+			t.Fatalf("turn %d: %v", turn, err)
+		}
+		if turn == 1 {
+			first = result.ThreadID
+		}
+		if result.ThreadID != first {
+			t.Fatalf("turn %d thread = %q; the session thread must stay %q", turn, result.ThreadID, first)
 		}
 	}
 }
