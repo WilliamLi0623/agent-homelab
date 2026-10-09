@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/domain"
@@ -64,8 +65,8 @@ func (s *Store) ReconcileUnknownAttempt(ctx context.Context, taskID, attemptID s
 // attempt, or false when that attempt was never reconciled. Audits are
 // always read back bound to their own task and attempt.
 func (s *Store) GetAttemptReconcileAudit(ctx context.Context, taskID, attemptID string) (map[string]string, bool, error) {
-	var payload string
-	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM task_events WHERE task_id = ? AND attempt_id = ? AND event_type = 'attempt.reconciled' ORDER BY created_at DESC, id DESC LIMIT 1`, taskID, attemptID).Scan(&payload)
+	var id, payload, createdAt string
+	err := s.db.QueryRowContext(ctx, `SELECT id, payload_json, created_at FROM task_events WHERE task_id = ? AND attempt_id = ? AND event_type = 'attempt.reconciled' ORDER BY created_at DESC, id DESC LIMIT 1`, taskID, attemptID).Scan(&id, &payload, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -79,6 +80,18 @@ func (s *Store) GetAttemptReconcileAudit(ctx context.Context, taskID, attemptID 
 	if audit["task_id"] != taskID || audit["attempt_id"] != attemptID {
 		return nil, false, fmt.Errorf("attempt reconciliation audit targets another attempt")
 	}
+	switch domain.AttemptState(audit["outcome"]) {
+	case domain.AttemptProviderFailed, domain.AttemptExecutionFailed, domain.AttemptValidationFailed, domain.AttemptCompleted, domain.AttemptCancelled:
+	default:
+		return nil, false, fmt.Errorf("attempt reconciliation audit names an unknown outcome")
+	}
+	for _, key := range []string{"operator", "confirmation", "evidence_ref"} {
+		if strings.TrimSpace(audit[key]) == "" {
+			return nil, false, fmt.Errorf("attempt reconciliation audit misses %s", key)
+		}
+	}
+	audit["event_id"] = id
+	audit["created_at"] = createdAt
 	return audit, true, nil
 }
 

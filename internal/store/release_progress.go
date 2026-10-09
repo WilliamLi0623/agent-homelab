@@ -209,7 +209,7 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 	if _, err := tx.ExecContext(ctx, `UPDATE release_progress SET state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ?`, settled, summary, time.Now().UTC().Format(time.RFC3339Nano), taskID, attemptID); err != nil {
 		return fmt.Errorf("reconcile release observation: %w", err)
 	}
-	event, err := json.Marshal(map[string]string{"claim_task_id": taskID, "attempt_id": attemptID, "vmid": strconv.Itoa(vmid), "generation": generation, "kube_node": kubeNode, "step": step, "expected_step": expectedStep, "state": settled, "resolution": resolution, "nonce": nonce, "proof": strings.TrimSpace(proof), "operator": audit.Operator, "confirmation": strings.TrimSpace(audit.Confirmation), "evidence_ref": strings.TrimSpace(audit.EvidenceRef)})
+	event, err := json.Marshal(map[string]string{"claim_task_id": taskID, "attempt_id": attemptID, "vmid": strconv.Itoa(vmid), "generation": generation, "kube_node": kubeNode, "step": step, "expected_step": expectedStep, "expected_updated_at": rowUpdatedAt, "state": settled, "resolution": resolution, "nonce": nonce, "proof": strings.TrimSpace(proof), "operator": audit.Operator, "confirmation": strings.TrimSpace(audit.Confirmation), "evidence_ref": strings.TrimSpace(audit.EvidenceRef)})
 	if err != nil {
 		return fmt.Errorf("encode release reconciliation audit: %w", err)
 	}
@@ -227,8 +227,8 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 // receipt survives later progression, claim removal, and restart because it
 // lives in the append-only event ledger, not the mutable progress row.
 func (s *Store) GetReleaseReconcileAudit(ctx context.Context, taskID, attemptID string) (map[string]string, bool, error) {
-	var payload string
-	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM task_events WHERE task_id = ? AND attempt_id = ? AND event_type = 'release.reconciled' ORDER BY created_at DESC, id DESC LIMIT 1`, taskID, attemptID).Scan(&payload)
+	var id, payload, createdAt string
+	err := s.db.QueryRowContext(ctx, `SELECT id, payload_json, created_at FROM task_events WHERE task_id = ? AND attempt_id = ? AND event_type = 'release.reconciled' ORDER BY created_at DESC, id DESC LIMIT 1`, taskID, attemptID).Scan(&id, &payload, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -242,6 +242,22 @@ func (s *Store) GetReleaseReconcileAudit(ctx context.Context, taskID, attemptID 
 	if audit["claim_task_id"] != taskID || audit["attempt_id"] != attemptID {
 		return nil, false, fmt.Errorf("release reconciliation audit targets another attempt")
 	}
+	if _, ok := releaseStepOrder[audit["step"]]; !ok {
+		return nil, false, fmt.Errorf("release reconciliation audit names an unknown step")
+	}
+	if audit["state"] != ReleaseStatePending && audit["state"] != ReleaseStateCompleted {
+		return nil, false, fmt.Errorf("release reconciliation audit names an unknown state")
+	}
+	if audit["resolution"] != ReleaseResolutionObserved && audit["resolution"] != ReleaseResolutionAbsent {
+		return nil, false, fmt.Errorf("release reconciliation audit names an unknown resolution")
+	}
+	for _, key := range []string{"vmid", "generation", "kube_node", "expected_step", "expected_updated_at", "nonce", "proof", "operator", "confirmation", "evidence_ref"} {
+		if strings.TrimSpace(audit[key]) == "" {
+			return nil, false, fmt.Errorf("release reconciliation audit misses %s", key)
+		}
+	}
+	audit["event_id"] = id
+	audit["created_at"] = createdAt
 	return audit, true, nil
 }
 
