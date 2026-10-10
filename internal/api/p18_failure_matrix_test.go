@@ -220,6 +220,19 @@ func TestP18RetryAfterFailureFailsOverToNewRouteOnFreshAttempt(t *testing.T) {
 	if len(dispatcher.requests) != 2 {
 		t.Fatalf("dispatcher calls = %d, want 2", len(dispatcher.requests))
 	}
+	// The branch each dispatch persisted (the execution spec is what completion
+	// later checks out and publishes) must be attempt-scoped and distinct.
+	firstSpec, err := database.GetAttemptExecutionSpec(ctx, taskID, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondSpec, err := database.GetAttemptExecutionSpec(ctx, taskID, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstSpec.Branch != "refs/heads/codex/"+taskID+"/"+first || secondSpec.Branch != "refs/heads/codex/"+taskID+"/"+second || firstSpec.Branch == secondSpec.Branch {
+		t.Fatalf("persisted branches %q and %q; each attempt needs its own attempt-scoped branch", firstSpec.Branch, secondSpec.Branch)
+	}
 	firstRequest, secondRequest := dispatcher.requests[0], dispatcher.requests[1]
 	if firstRequest.WorkspacePath != "/workspace/"+first || secondRequest.WorkspacePath != "/workspace/"+second || firstRequest.WorkspacePath == secondRequest.WorkspacePath {
 		t.Fatalf("dispatch workspaces %q and %q; each attempt needs its own attempt-scoped workspace", firstRequest.WorkspacePath, secondRequest.WorkspacePath)
