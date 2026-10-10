@@ -46,7 +46,7 @@ not a fresh probe; the P30 pass read code and documents only and did not run
 anything against a host. Current status and blockers are in
 `docs/CURRENT_STATE.md`.
 
-At the 2026-09-22 checkpoint the active Controller was LXC210 with worker image
+At the 2026-09-23 updated-image checkpoint (`docs/migration/p27-scale-out-preflight-2026-09-23.md`, section "updated GLM worker image") the active Controller was LXC210 with worker image
 `localhost/codex-worker:agentd-glm-chat-ua-b88eb21e`. A GLM-5.3 Flash task on
 that image was recorded as passing Controller validation, creating a local
 commit, and completing the guarded worker-release lifecycle. The coding-agent

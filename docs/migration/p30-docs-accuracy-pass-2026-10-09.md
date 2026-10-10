@@ -62,12 +62,15 @@ its ten tool names match `internal/mcp/server.go:178-199`.)
 
 ### README.md
 - Verified: `-ShowPlan` is read-only and prints `PLAN_VERSION=v3-final` then P0-P30
-  (`deploy/bootstrap/v3/Invoke-V3Migration.ps1:8-47`); VMID ranges and execution
-  classes (`internal/domain/task.go:8-10`, `cmd/controller/config.go:17-20`).
+  (`deploy/bootstrap/v3/Invoke-V3Migration.ps1:8-47`); VMID ranges
+  (`cmd/controller/config.go:17-20`). Round 4 correction: the earlier note that execution
+  classes were verified checked only the enum constants (`internal/domain/task.go:8-10`),
+  which is not an executable route; see Round 4.
 - Corrected: CLI claim, publication claim, models bullet (item 4), added the
   authentication bullet and links to recovery and the three integration docs.
-- Not verifiable: GLM task result of 2026-09-22 (kept as dated historical evidence);
-  VM101 routing policy (design statement).
+- Not verifiable: GLM updated-image task result (dated 2026-09-23 in
+  `p27-scale-out-preflight-2026-09-23.md`, kept as historical evidence); VM101 routing
+  policy (design intent, not implemented).
 
 ### docs/operations.md
 - Verified: all route paths and verbs (`server.go:244-265`); request/response
@@ -276,3 +279,28 @@ its sender, `ControllerClient.SendMessageForAttempt`
 with a generated key; that route runs `DeliverContinuation` again. One MCP
 continuation therefore appears to create two continuation records and two user
 messages. This was read in round 2 and exercised by the round 3 probe above.
+
+## Round 4
+
+Findings from the codex-a review of 8fee0fd, all docs only.
+
+- P2 execution class: at this source `SharedLXC` and `VMSpecial` are enum declarations only
+  (`internal/domain/task.go:8-10`); intake sets `DedicatedLXC` (`task.go:40-48`); REST intake
+  rejects `execution_class` (`internal/api/server.go:84-91`); MCP submit has no such argument
+  (`internal/mcp/server.go:401-407`); the broker carries no class (`internal/orchestrator/broker.go:33-43,57-81`).
+  README (intro and execution model) and `architecture.md` (intro, VM101 row, invariant) now say
+  dedicated-lxc is the only class in use and mark shared/VM101 routing as design intent. The
+  earlier claim here that execution classes were verified checked enum constants only.
+  Reviewer probe `TestP30ReviewerSpecialExecutionClassUnavailable` reproduced on a scratch export
+  of 8fee0fd (log `_inputs/claude-p30-20261009/r4-logs/red-r4-candidate.log`).
+- P3 deployment.md: the invalid-environment startup refusal checks `CODEX_SESSION_OPERATOR_TOKEN` and
+  `CODEX_TASK_RECOVERY_OPERATOR_TOKEN` only (`cmd/controller/main.go:103-109`); a routing-state token does
+  not trigger it (probe `TestP30ReviewerRoutingTokenDoesNotFenceInvalidEnvironment`). Named explicitly.
+- P3 date: the updated-image GLM receipt is under the 2026-09-23 heading of
+  `p27-scale-out-preflight-2026-09-23.md` (lines 85-128); README and operations.md now say 2026-09-23.
+  The migration records themselves are unchanged.
+- README re-scan: sentence by sentence. Besides the two items above, the "Authentication", "Models",
+  "Secrets" and the publication statements are source-cited or already qualified; the plan-inspection
+  command is read-only per the earlier check. No other design-intent statement is presented as implemented.
+  The "Secrets" bullet was a policy statement worded as fact; it is now labelled policy, with the
+  source-verified Secret-reference point cited and the template/Proxmox-mount claim marked unverified.

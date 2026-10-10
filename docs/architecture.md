@@ -1,6 +1,6 @@
 # V3 architecture
 
-The controller decides **what** logical task happens. The model router decides **which** model handles an attempt. The execution broker decides **which execution class** applies. Capacity Manager creates and removes dynamic LXCs; K3s places Pods; Kueue later controls admission and quota. These responsibilities must remain separate.
+The controller decides **what** logical task happens. The model router decides **which** model handles an attempt. The execution broker is meant to decide **which execution class** applies (design intent: today every task is `dedicated-lxc` and the broker has no class selector). Capacity Manager creates and removes dynamic LXCs; K3s places Pods; Kueue later controls admission and quota. These responsibilities must remain separate.
 
 ## Persistent roles
 
@@ -9,7 +9,7 @@ The controller decides **what** logical task happens. The model router decides *
 | LXC210 `codex-control` | Controller API (`cmd/controller`), SQLite, model router, execution broker, capacity manager | forbidden |
 | MCP gateway, task UI BFF | separate processes (`cmd/mcp-gateway`, `cmd/task-ui-bff`); the gateway opens the Controller SQLite file directly, so it runs where that file is readable | not applicable |
 | LXC220 `k3s-control` | privileged K3s server and control-plane services | forbidden by taint |
-| VM101 `codex-special-runner` | exceptional compatibility, recovery, and dangerous workloads | explicit `vm-special` only |
+| VM101 `codex-special-runner` | exceptional compatibility, recovery, and dangerous workloads | design intent: explicit `vm-special` only; not implemented, no code routes there |
 | LXC3000–3899 | dedicated or shared K3s agent capacity | default path |
 
 The roles are the V3 design. Guest names, taints and live placement are deployment facts that source code cannot prove; this document does not claim they were re-checked, and the canonical live state is `docs/CURRENT_STATE.md`. What the code does enforce: dynamic VMIDs are allocated only inside 3000–3899 (`cmd/controller/config.go:17-18`), the template VMID must lie in 3900–3902 (`cmd/controller/config.go:19-20`), and the Controller never allocates the reserved IDs 3004, 3005, 3006, 3013, 3090 and 3900–3902 (`cmd/controller/main.go:80`).
@@ -43,7 +43,7 @@ Only these Controller routes check a bearer token: task recovery (`CODEX_TASK_RE
 
 ## Invariants
 
-- `dedicated-lxc` is the global default; shared LXC and VM101 require policy.
+- `dedicated-lxc` is the only class the code uses; shared LXC and VM101 routing are design intent (enum values only, `internal/domain/task.go:8-10`).
 - Only Capacity Manager may mutate VMIDs 3000–3899. Its runtime identity may not modify persistent or protected guests. The VMID range is enforced in code; the Proxmox-side token privileges are a deployment fact not checked here.
 - Dynamic workers contain no provider key, Proxmox credential, GitHub token, private SSH key, or task data before claim.
 - `UNKNOWN` is a reconciliation state, not permission to replay a mutation.
