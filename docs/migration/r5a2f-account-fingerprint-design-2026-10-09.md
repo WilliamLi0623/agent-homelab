@@ -47,8 +47,9 @@ Decisions this document makes (all open to the reviewer and the owner):
 | D-5 | The compare, a per-attempt receipt and the E1 intent are one `BEGIN IMMEDIATE` transaction. A second E1 after E5/E5r verifies afresh and writes a new receipt. A failed compare writes a separate deduplicated event whose id uses the complete decision tuple. |
 | D-6 | Revocation blocks new thread start and new work. Read-only reconciliation of an UNKNOWN thread start stays admitted. |
 | D-7 | Out of scope: `spark-glm`, per-turn re-verification, same-identity re-auth, the staged-login-and-swap design. |
-| D-8 | At most one enrollment attempt is incomplete at any time (global fence, enforced by a partial unique index). Every external effect has a state written before it; the pre-login abort has its own guarded `INTENT -> CLOSED` transition. |
+| D-8 | At most one enrollment attempt is incomplete at any time (global fence, enforced by `BEFORE INSERT` guard triggers with a partial unique index as backstop). Every external effect has a state written before it; the pre-login abort has its own guarded `INTENT -> CLOSED` transition. |
 | D-9 | Enrollment decides per key id between reuse of an identical row, insertion of a missing row, and abort on a conflict, all in one transaction, so key rotation cannot trip the uniqueness triggers. E1 requires every loaded-key row of the label to match. |
+| D-10 | Every added table follows one write rule: append-only, no REPLACE/IGNORE/UPSERT overwrite, collision = abort by a `BEFORE INSERT` guard (3.6). Guards do not rely on delete triggers or `recursive_triggers`. All four tables are `WITHOUT ROWID`. |
 
 ## 1. Trust boundary
 
@@ -317,37 +318,38 @@ CREATE TABLE account_enrollment_attempts (
   rows_inserted INTEGER NOT NULL DEFAULT 0, rows_reused INTEGER NOT NULL DEFAULT 0,
   started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   CHECK ((state = 'CLOSED') = (closed_reason IS NOT NULL))
-);
--- global enrollment fence: a constant-expression partial unique index admits at most one
--- row that is not CLOSED, atomically, with no application-side check to race
+) WITHOUT ROWID;                            -- no implicit rowid: `id` is the only row key
+-- global enrollment fence, second line of defence: a constant-expression partial unique index
+-- admits at most one row that is not CLOSED. It is NOT the guard: under INSERT OR REPLACE
+-- SQLite resolves a conflict on this index by DELETING the old row, silently. The guard is
+-- the BEFORE INSERT trigger set of 3.6, which runs before any conflict is resolved.
 CREATE UNIQUE INDEX account_enrollment_one_incomplete
   ON account_enrollment_attempts ((1)) WHERE state <> 'CLOSED';
 ```
 
-Constraints enforced by triggers (design requirement, drafted in the slice):
+Constraints enforced by triggers. The **table-by-table write rule and the exact guard set
+are in 3.6**; the summary here is only what each guard is for:
 
-- `account_identity_registry`, `account_identity_revocations`,
-  `session_epoch_identity_pins`: `BEFORE UPDATE` and `BEFORE DELETE` abort (house style:
-  clearances, holds, binding history). Revocation is an insert, never an update.
 - **Uniqueness keys of the registry** (both over non-revoked rows only; a partial unique
   index cannot see the revocation table, hence `BEFORE INSERT` triggers):
-  - **U1 label key** `(backend, identity_id, key_id)`: `BEFORE INSERT` aborts while a
-    non-revoked row with the same triple exists.
-  - **U2 account key** `(identifier_kind, key_id, fingerprint)`: `BEFORE INSERT` aborts while
-    a non-revoked row with the same triple exists under any backend or identity. This is the
-    enrollment-time A/B distinctness check: the owner cannot enroll one account as both
-    `codex-a` and `codex-b`.
-  - U1 and U2 apply only to **inserts**. The enrollment transaction decides, per key id,
-    between reuse and insert (3.3.1) so that rotation never trips them.
-- **Enrollment attempt transition table**: see 3.3.2. A trigger rejects every transition not
-  listed there, every `DELETE`, and any `UPDATE` that changes `id`, `backend`,
-  `identity_id`, `authorization_ref` or `staging_token`.
-- **Receipts** (`session_epoch_identity_pins`, name kept from the first version): on insert, `registry_id` must name a row
-  whose `backend` and `identity_id` equal the epoch's, the epoch must be STARTING, and
-  `intent_revision` must be greater than any earlier receipt of that epoch. A receipt is
-  inserted **before** the intent `UPDATE`, in the same transaction, with
+  - **U1 label key** `(backend, identity_id, key_id)`.
+  - **U2 account key** `(identifier_kind, key_id, fingerprint)`, across all backends and
+    identities. This is the enrollment-time A/B distinctness check: the owner cannot enroll
+    one account as both `codex-a` and `codex-b`.
+  - U1 and U2 are conflicts between **different** ids. They do not protect an existing id
+    from being overwritten; the primary-key collision guard of 3.6 does. The enrollment
+    transaction decides, per key id, between reuse and insert (3.3.1) so that rotation never
+    trips U1 or U2.
+- **Enrollment attempt transition table**: 3.3.2, with the insert guards of 3.6.
+- **Receipts** (`session_epoch_identity_pins`, name kept from the first version): on insert,
+  `registry_id` must name a row whose `backend` and `identity_id` equal the epoch's, the epoch
+  must be STARTING, and `intent_revision` must be greater than any earlier receipt of that
+  epoch. A receipt is inserted **before** the intent `UPDATE`, in the same transaction, with
   `intent_revision = epoch.revision + 1` (the revision the intent write produces); if the
   `UPDATE` does not apply, the transaction rolls back and no receipt remains.
+- **`key_rotated` revocation needs a successor** (3.5): a revocation with that reason is
+  inserted only while another non-revoked row of the same label and kind exists under a
+  different key id.
 - Optional hardening, not required for slice 1 (Q10): `BEFORE UPDATE OF
   thread_start_intent_at ON session_epochs` aborts when the column goes from NULL to a value
   and no receipt exists with `(epoch_id, intent_revision = NEW.revision, intent_at =
@@ -373,8 +375,8 @@ up to N through a raw handle, then `Open`).
 | Atomicity | A forced failure of the last statement of migration 20 (fault injection through the migration statement list) leaves the database at 19 with no partial table, because the runner applies one migration in one transaction. |
 | Rollback by older binary | The v19 migration list opened against a v20 database applies nothing and does not error (the runner only applies versions missing from `schema_migrations`; the test proves it) and existing session operations still pass. The new tables are inert. |
 | Rollback of the feature | Reverting the Store method to the unconditional refusal (the `f8418b1` behavior) with the v20 tables present leaves E1 refused. Dropping tables is not part of any rollback. |
-| Immutability and uniqueness | Each trigger above has an attack test: update, delete, `INSERT OR REPLACE`, the duplicate-label insert (U1), the duplicate-fingerprint insert across backends (U2), and a receipt against another label's entry, each aborting. `INSERT OR REPLACE` is named because earlier reviews found that path repeatedly. |
-| Global enrollment fence | A second attempt row inserted while any row is `INTENT`, `LOGIN_ISSUED`, `BOUND` or `UNKNOWN` fails on `account_enrollment_one_incomplete`, for the same and for a different backend and identity; after `CLOSED` the next insert succeeds. Run on the SQLite build the Go driver embeds (the index is a constant-expression partial unique index; if that build rejects it, the fallback is a `BEFORE INSERT` trigger with the same predicate, and the design is otherwise unchanged). |
+| Write rules and replacement attacks | The per-table matrix of 3.6.3, run against the migrated database: every statement form (`INSERT OR REPLACE`, `REPLACE INTO`, `INSERT OR IGNORE`, `INSERT ... ON CONFLICT DO UPDATE`, plain duplicate insert, `UPDATE`, `UPDATE OR REPLACE`, `DELETE`) on every table, every existing-row state, with a before/after comparison of all four tables. |
+| Global enrollment fence | A second attempt inserted while any row is `INTENT`, `LOGIN_ISSUED`, `BOUND` or `UNKNOWN` is rejected, for the same and for a different backend and identity, **with plain `INSERT`, `INSERT OR REPLACE`, `REPLACE INTO`, `INSERT OR IGNORE` and `ON CONFLICT DO UPDATE`**; after `CLOSED` the next insert succeeds. Run on the SQLite build the Go driver embeds. The `BEFORE INSERT` trigger is the guard; the partial unique index is a backstop. |
 | Attempt transition table | Every pair of states is exercised: each listed transition succeeds with its guard satisfied and aborts with it unsatisfied; every unlisted pair, every `DELETE` and every identity-column `UPDATE` aborts (3.3.2). |
 | Rotation rows | The reuse/insert/abort cases of 3.3.1 against real triggers (3.3.1 table). |
 | Receipts over time | Receipts for several intents of one epoch coexist; a non-increasing `intent_revision` aborts; a receipt inserted without the matching `UPDATE` leaves nothing after rollback. |
@@ -404,7 +406,7 @@ external effect has its own state written **before** the effect:
 
 1. **Fence and intent.** Insert `account_enrollment_attempts` with `state = INTENT`,
    `backend`, `identity_id`, `authorization_ref`, a random `staging_token`, and the start
-   time. The global fence (3.1, `account_enrollment_one_incomplete`) makes this insert fail
+   time. The global fence (the `BEFORE INSERT` guards of 3.6.2; the partial unique index of 3.1 is only a backstop) makes this insert fail
    while **any** attempt is not `CLOSED`, whatever its backend or identity and whatever
    state it stopped in (`INTENT`, `LOGIN_ISSUED`, `BOUND` or `UNKNOWN`). A failed insert
    sends the tool to reconciliation (3.4), not to a retry. The fence is global rather than
@@ -488,7 +490,7 @@ States: `INTENT` (local only), `LOGIN_ISSUED` (a provider login may exist), `BOU
 | `INTENT` | `LOGIN_ISSUED` | enrollment tool, immediately before the login request | none beyond the table |
 | `INTENT` | `CLOSED` | enrollment tool, or reconciliation | `closed_reason = 'aborted_before_login'` **and** `cleanup_confirmed = 1`. `owner_ack` is not required: the OLD state `INTENT` proves no login request was ever issued, because `LOGIN_ISSUED` is written first. The staging home is removed (`cleanup_confirmed`). **This is the transition the first version forbade; it is needed because a failed step 2 would otherwise leave the fence held forever by an attempt that never touched the provider.** |
 | `INTENT` | `UNKNOWN` | reconciliation | the tool died and the staging home state is not confirmed |
-| `LOGIN_ISSUED` | `BOUND` | `EnrollAccountIdentity`, same transaction as the registry rows | `rows_inserted + rows_reused` equals the number of loaded key ids at that moment |
+| `LOGIN_ISSUED` | `BOUND` | `EnrollAccountIdentity`, same transaction as the registry rows | trigger: `rows_inserted + rows_reused >= 1`. That the sum equals the number of loaded key ids is checked by `EnrollAccountIdentity` in Go, because a trigger cannot see the keyring |
 | `LOGIN_ISSUED` | `CLOSED` | enrollment tool or reconciliation | `closed_reason = 'login_failed'`, `cleanup_confirmed = 1` **and** `owner_ack = 1` (the owner attests that no provider session remains or that it was ended by hand) |
 | `LOGIN_ISSUED` | `UNKNOWN` | reconciliation, or the tool on a failed cleanup | none |
 | `BOUND` | `CLOSED` | enrollment tool | `closed_reason = 'completed'`, `cleanup_confirmed = 1` **and** `owner_ack = 1` |
@@ -540,6 +542,7 @@ a reason code and an `authorization_ref`. Effects:
 | New epoch, STARTING, no intent | `RequireSessionThreadIdentity` refuses (`registry_revoked`); E1 not taken. |
 | Epoch with a valid receipt (its current intent or thread exists) | New work is refused: `StartThread` return of a bound thread, `VerifyThread` and any future turn admission call the full gate and get `registry_revoked`. |
 | Pinned epoch, thread start outcome UNKNOWN | `Reconcile` (observation-only: lists threads, sends nothing to the model) stays admitted through the valid-receipt gate, so an UNKNOWN epoch is never stuck forever behind a revocation. |
+| Referenced row revoked with `key_rotated` (found in round 3) | Does **not** block. Without this, step (3) of key rotation (2.5) would have blocked every running epoch whose receipt names the old-key row, although the account is unchanged. The gate treats such a receipt as valid while a non-revoked successor row of the same label and identifier kind exists under another key id, and otherwise answers `registry_revoked`. The revocation insert itself is refused unless that successor exists (guard in 3.6.2), and a successor can only have been inserted by an enrollment that matched the same account (3.3.1), so the exception cannot be used to retire the only row of a label. |
 | Same label, new account | Owner revokes with `account_changed`, enrolls again: a new registry id. Old receipts keep pointing at the revoked id and stay blocked. New epochs, and a later E1 of an epoch whose intent was cleared, use the new row. |
 
 Revocation in the Controller is **not** revocation of the credential. Credentials in a
@@ -562,6 +565,173 @@ login of Codex B creates a Codex B credential in the product's tooling, so this 
 - Withdrawing B5 means revoking the `codex-b` entries with `b5_withdrawn`.
 - This design does not close B5. Using the enrolled B entry for a real Session turn is still
   P28-T6 work behind B5, G-LIFECYCLE and D23.
+
+### 3.6 Write rules per table: append-only, no REPLACE, collision means abort
+
+Both reviews found the same class of defect: a guard written for `UPDATE` and `DELETE` (or for
+an ordinary duplicate `INSERT`) that a replacement-style statement walks around. The production
+Store does not enable `recursive_triggers`, so the implicit delete performed by `INSERT OR
+REPLACE`, `REPLACE INTO` or `UPDATE OR REPLACE` **does not fire `BEFORE DELETE` triggers**, and
+SQLite resolves a unique-index conflict by deleting the old row before the new one is written.
+Round 3 states one rule for every table this design adds and checks it with an executable
+probe on the repository's SQLite driver (3.6.2).
+
+#### 3.6.1 The rule
+
+1. **Append-only.** A row, once inserted, is never changed or removed, except the listed
+   state transitions of `account_enrollment_attempts` (3.3.2). `UPDATE` and `DELETE` abort.
+2. **No REPLACE, no IGNORE, no UPSERT overwrite.** No statement form may overwrite an
+   existing row or silently skip a conflicting one: `INSERT OR REPLACE`, `REPLACE INTO`,
+   `UPDATE OR REPLACE`, `INSERT OR IGNORE` and `INSERT ... ON CONFLICT DO UPDATE` all end in
+   an error and leave every table unchanged. A silently ignored enrollment insert would
+   look like success to the caller.
+3. **Collision means abort, decided by a `BEFORE INSERT` trigger.** Every table has a
+   `BEFORE INSERT` guard that tests for an existing row with the same key and raises
+   `ABORT`. `BEFORE INSERT` triggers run before SQLite resolves any conflict, for every
+   statement form above, so the guard does not depend on delete triggers or on turning
+   `recursive_triggers` on. Primary keys are guarded explicitly; a unique index is never
+   the guard (it only chooses *how* the old row is deleted).
+4. **One key space per table.** The four tables are `WITHOUT ROWID` (round 3 changes
+   `account_enrollment_attempts`, which still had an implicit rowid), so there is no second
+   key to collide on and no explicit-`rowid` attack.
+5. **Rows enter the table in their initial shape.** An attempt can only be inserted as
+   `INTENT` with flags 0, no `closed_reason` and zero row counters, so a `CLOSED` or `BOUND`
+   row cannot be forged by insert to open the fence or fake history.
+6. **Guards live in the schema, not in the Go code.** A raw SQL writer, a repair script or a
+   second code path meets the same triggers. The Go methods apply the same checks first so
+   that the error is typed, not so that the guard exists.
+7. **Referents survive.** Because registry ids can never be overwritten (rule 3), a
+   receipt's `registry_id` always resolves to the row it was written for. The gate still
+   cross-checks the referent's label against the epoch's (5.2), as a second line.
+
+Not covered, and not claimed: schema tampering (`DROP TRIGGER`, `PRAGMA writable_schema`),
+file-level edits, restoring an older database copy, and a writer with database access who
+**inserts a new, valid-looking row** for a label that has none (nothing in SQL can tell an
+owner's enrollment from a raw insert; the registry is only as trustworthy as the set of
+processes that can write the database file, which is the same trust the lifecycle tables
+already rest on). Inherited and unchanged: `session_events` has no immutability triggers at
+`f8418b1`; this design writes `epoch.identity_mismatch` with `ON CONFLICT(id) DO NOTHING` and
+no admission decision reads an event, so a forged or deleted event cannot change E1.
+
+#### 3.6.2 The guard set, checked on the repository's driver
+
+The SQL below is the guard set for the four tables of 3.1 (the DDL of 3.1 is authoritative
+for the tables; the receipts' extra check that the epoch is STARTING and carries the same label
+needs the `session_epochs` columns and is described in 3.1 rather than reproduced). It is a
+design sketch, not the migration literal.
+
+```sql
+-- registry: append-only
+CREATE TRIGGER air_no_update BEFORE UPDATE ON account_identity_registry BEGIN SELECT RAISE(ABORT,'registry is append-only'); END;
+CREATE TRIGGER air_no_delete BEFORE DELETE ON account_identity_registry BEGIN SELECT RAISE(ABORT,'registry is append-only'); END;
+CREATE TRIGGER air_pk_collision BEFORE INSERT ON account_identity_registry
+  WHEN EXISTS (SELECT 1 FROM account_identity_registry r WHERE r.id = NEW.id)
+  BEGIN SELECT RAISE(ABORT,'registry id collision'); END;
+CREATE TRIGGER air_u1 BEFORE INSERT ON account_identity_registry
+  WHEN EXISTS (SELECT 1 FROM account_identity_registry r WHERE r.backend=NEW.backend AND r.identity_id=NEW.identity_id AND r.key_id=NEW.key_id
+               AND NOT EXISTS (SELECT 1 FROM account_identity_revocations v WHERE v.registry_id=r.id))
+  BEGIN SELECT RAISE(ABORT,'U1 label key'); END;
+CREATE TRIGGER air_u2 BEFORE INSERT ON account_identity_registry
+  WHEN EXISTS (SELECT 1 FROM account_identity_registry r WHERE r.identifier_kind=NEW.identifier_kind AND r.key_id=NEW.key_id AND r.fingerprint=NEW.fingerprint
+               AND NOT EXISTS (SELECT 1 FROM account_identity_revocations v WHERE v.registry_id=r.id))
+  BEGIN SELECT RAISE(ABORT,'U2 account key'); END;
+-- revocations: append-only, one per registry row
+CREATE TRIGGER aiv_no_update BEFORE UPDATE ON account_identity_revocations BEGIN SELECT RAISE(ABORT,'revocations are append-only'); END;
+CREATE TRIGGER aiv_no_delete BEFORE DELETE ON account_identity_revocations BEGIN SELECT RAISE(ABORT,'revocations are append-only'); END;
+CREATE TRIGGER aiv_pk_collision BEFORE INSERT ON account_identity_revocations
+  WHEN EXISTS (SELECT 1 FROM account_identity_revocations v WHERE v.registry_id = NEW.registry_id)
+  BEGIN SELECT RAISE(ABORT,'revocation collision'); END;
+-- receipts: append-only, monotonic
+CREATE TRIGGER seip_no_update BEFORE UPDATE ON session_epoch_identity_pins BEGIN SELECT RAISE(ABORT,'receipts are append-only'); END;
+CREATE TRIGGER seip_no_delete BEFORE DELETE ON session_epoch_identity_pins BEGIN SELECT RAISE(ABORT,'receipts are append-only'); END;
+CREATE TRIGGER seip_pk_collision BEFORE INSERT ON session_epoch_identity_pins
+  WHEN EXISTS (SELECT 1 FROM session_epoch_identity_pins p WHERE p.epoch_id = NEW.epoch_id AND p.intent_revision = NEW.intent_revision)
+  BEGIN SELECT RAISE(ABORT,'receipt collision'); END;
+CREATE TRIGGER seip_monotonic BEFORE INSERT ON session_epoch_identity_pins
+  WHEN EXISTS (SELECT 1 FROM session_epoch_identity_pins p WHERE p.epoch_id = NEW.epoch_id AND p.intent_revision >= NEW.intent_revision)
+  BEGIN SELECT RAISE(ABORT,'receipt revision must increase'); END;
+-- attempts: insert guards (run before SQLite resolves any uniqueness conflict, so REPLACE/IGNORE/UPSERT never get to delete or skip)
+CREATE TRIGGER aea_insert_fence BEFORE INSERT ON account_enrollment_attempts
+  WHEN EXISTS (SELECT 1 FROM account_enrollment_attempts a WHERE a.state <> 'CLOSED')
+  BEGIN SELECT RAISE(ABORT,'an enrollment attempt is incomplete'); END;
+CREATE TRIGGER aea_insert_id BEFORE INSERT ON account_enrollment_attempts
+  WHEN EXISTS (SELECT 1 FROM account_enrollment_attempts a WHERE a.id = NEW.id)
+  BEGIN SELECT RAISE(ABORT,'attempt id collision'); END;
+CREATE TRIGGER aea_insert_start BEFORE INSERT ON account_enrollment_attempts
+  WHEN NOT (NEW.state='INTENT' AND NEW.cleanup_confirmed=0 AND NEW.owner_ack=0 AND NEW.closed_reason IS NULL AND NEW.rows_inserted=0 AND NEW.rows_reused=0)
+  BEGIN SELECT RAISE(ABORT,'an attempt starts as INTENT'); END;
+CREATE TRIGGER aea_no_delete BEFORE DELETE ON account_enrollment_attempts BEGIN SELECT RAISE(ABORT,'attempts are never deleted'); END;
+CREATE TRIGGER aea_update_identity BEFORE UPDATE ON account_enrollment_attempts
+  WHEN NEW.id<>OLD.id OR NEW.backend<>OLD.backend OR NEW.identity_id<>OLD.identity_id OR NEW.authorization_ref<>OLD.authorization_ref
+    OR NEW.staging_token<>OLD.staging_token OR NEW.started_at<>OLD.started_at
+    OR NEW.cleanup_confirmed<OLD.cleanup_confirmed OR NEW.owner_ack<OLD.owner_ack
+  BEGIN SELECT RAISE(ABORT,'attempt identity columns and flags are monotonic'); END;
+CREATE TRIGGER aea_update_transition BEFORE UPDATE ON account_enrollment_attempts
+  WHEN NEW.state<>OLD.state AND NOT (
+       (OLD.state='INTENT' AND NEW.state IN ('LOGIN_ISSUED','UNKNOWN'))
+    OR (OLD.state='LOGIN_ISSUED' AND NEW.state IN ('BOUND','UNKNOWN'))
+    OR (OLD.state='BOUND' AND NEW.state='UNKNOWN')
+    OR (OLD.state='INTENT' AND NEW.state='CLOSED' AND NEW.closed_reason='aborted_before_login' AND NEW.cleanup_confirmed=1)
+    OR (OLD.state='LOGIN_ISSUED' AND NEW.state='CLOSED' AND NEW.closed_reason='login_failed' AND NEW.cleanup_confirmed=1 AND NEW.owner_ack=1)
+    OR (OLD.state='BOUND' AND NEW.state='CLOSED' AND NEW.closed_reason='completed' AND NEW.cleanup_confirmed=1 AND NEW.owner_ack=1)
+    OR (OLD.state='UNKNOWN' AND NEW.state='CLOSED' AND NEW.closed_reason='reconciled' AND NEW.cleanup_confirmed=1 AND NEW.owner_ack=1))
+  BEGIN SELECT RAISE(ABORT,'transition not allowed'); END;
+CREATE TRIGGER aea_update_closed BEFORE UPDATE ON account_enrollment_attempts
+  WHEN OLD.state='CLOSED'
+  BEGIN SELECT RAISE(ABORT,'CLOSED is terminal'); END;
+CREATE TRIGGER aea_update_bound BEFORE UPDATE ON account_enrollment_attempts
+  WHEN NEW.state='BOUND' AND OLD.state<>'BOUND' AND NEW.rows_inserted + NEW.rows_reused < 1
+  BEGIN SELECT RAISE(ABORT,'BOUND needs at least one registry row'); END;
+-- a key_rotated revocation is only allowed while another non-revoked row of the same label and kind exists under a different key
+CREATE TRIGGER aiv_key_rotated BEFORE INSERT ON account_identity_revocations
+  WHEN NEW.reason_code = 'key_rotated' AND NOT EXISTS (
+    SELECT 1 FROM account_identity_registry old JOIN account_identity_registry succ
+      ON succ.backend=old.backend AND succ.identity_id=old.identity_id AND succ.identifier_kind=old.identifier_kind AND succ.key_id<>old.key_id
+    WHERE old.id = NEW.registry_id
+      AND NOT EXISTS (SELECT 1 FROM account_identity_revocations v WHERE v.registry_id = succ.id))
+  BEGIN SELECT RAISE(ABORT,'key_rotated needs a non-revoked successor row'); END;
+```
+
+How it was checked (round 3, a scratch program outside the repository; the sources and logs
+are kept next to `RESULT.md` in `probe-r3/`, not in the repository):
+
+- Driver `modernc.org/sqlite v1.34.5` (the version in `go.mod`), SQLite 3.46.0, in-memory
+  database, `foreign_keys=ON`, `recursive_triggers=0` (the Store's settings), one connection.
+- 98 checks, all passing: for each of the four tables, each statement form of rule 2 plus
+  plain duplicate `INSERT`, `UPDATE`, `UPDATE OR REPLACE` of the key, and `DELETE`, against an
+  existing attempt in each of `INTENT`, `LOGIN_ISSUED`, `BOUND`, `UNKNOWN`, `CLOSED`, against
+  a referenced, an unreferenced and a revoked registry row, and against existing revocation
+  and receipt rows. After **every** rejected statement the probe compares the complete
+  contents of all four tables with a snapshot taken before it (so "unchanged" means the
+  original row is byte-identical, and a receipt's join to the registry still returns the
+  original key id and fingerprint). Controls confirm that a plain insert is admitted after
+  `CLOSED`, that a higher-revision receipt for the same epoch is admitted, and that a
+  `key_rotated` revocation is admitted once a successor row exists.
+- Negative control: with the six insert-time guards removed (`air_pk_collision`,
+  `aea_insert_fence`, `aea_insert_id`, `aiv_pk_collision`, `seip_pk_collision`,
+  `seip_monotonic`) the same probe fails 88 checks, including both review counterexamples
+  (the second attempt's `INSERT OR REPLACE` deleting a `LOGIN_ISSUED` attempt, and the
+  registry row behind an existing receipt being replaced by a different key id and
+  fingerprint). So the probe detects the defect it is meant to prevent.
+- What this proves: the SQL sketch behaves as stated on this driver and version for the
+  enumerated statements. What it does not prove: the final migration literal, file-backed or
+  concurrent connections, statement forms not listed, or anything about production data.
+
+#### 3.6.3 Matrix: one row per table (all become tests in the slice)
+
+Every row asserts: the statement fails (an error, never a silent success); the complete
+contents of the table, and of the tables that reference it, are byte-identical afterwards;
+and no external effect was started (the enrollment tool's fake login counter and the fake
+App Server's `thread/start` counter stay at their previous values).
+
+| Table | Statement forms attacked | Existing-row states and variations | Extra assertions |
+| --- | --- | --- | --- |
+| `account_enrollment_attempts` | `INSERT OR REPLACE`, `REPLACE INTO`, `INSERT OR IGNORE`, `INSERT ... ON CONFLICT(id) DO UPDATE`, plain `INSERT`; `UPDATE OR REPLACE` of `id`; `UPDATE` of state backward or out of `CLOSED`; `DELETE` | existing attempt in each of `INTENT`, `LOGIN_ISSUED`, `BOUND`, `UNKNOWN`, `CLOSED`; the new row with a different id, with the **same** id as the existing row, and inserted directly as `CLOSED` or `BOUND`; a `CLOSED` history row plus a separate incomplete row, attacking the history row's id | the original row, including `updated_at`, flags and counters, is identical; the fence still refuses a plain insert afterwards; the tool does not submit a login; only the guarded reconciliation transition (3.4) releases the fence, after which a plain insert is admitted (control) |
+| `account_identity_registry` | `INSERT OR REPLACE`, `REPLACE INTO`, `INSERT OR IGNORE`, `INSERT ... ON CONFLICT(id) DO UPDATE`, plain `INSERT`; `UPDATE OR REPLACE` of `id` onto another row; `UPDATE`; `DELETE` | existing row that is referenced by a receipt, unreferenced, and revoked; the attacking row with the **same id** and each of `key_id`, `fingerprint`, `identifier_kind`, `backend`, `identity_id` varied **independently** and all together, and with identical content; a different id that collides on U1 and, separately, on U2 | the registry rows are identical; every existing receipt still joins to its original `key_id`, `fingerprint`, label and kind; the gate result for the epoch is unchanged |
+| `account_identity_revocations` | same five insert forms on an existing `registry_id` (different reason); `UPDATE`; `UPDATE OR REPLACE` of the key; `DELETE` (un-revoke); insert for a `registry_id` that does not exist; `key_rotated` without a successor | existing revocation of each reason code; registry row revoked once and attacked twice | the revoked row stays revoked with the original reason and time; `key_rotated` with a successor row is admitted (control) |
+| `session_epoch_identity_pins` | same five insert forms on an existing `(epoch_id, intent_revision)` retargeting `registry_id`; insert with a lower or an equal `intent_revision`; `UPDATE`; `UPDATE OR REPLACE`; `DELETE` | one epoch with receipts for several intents; a receipt for the current intent and one for an earlier intent | every receipt row identical; the receipt for the current intent still validates the epoch and the earlier one still does not; a higher-revision receipt is admitted (control) |
+| `session_events` (existing, inherited) | the design's only write is `INSERT ... ON CONFLICT(id) DO NOTHING` | the recurrence rows of 4.5 | no admission decision reads `session_events` (asserted by a test that deletes every identity event and re-runs the gate: same result); the missing immutability triggers are reported as an inherited gap, not fixed here |
+| `session_epochs` (existing) | the intent `UPDATE` of `RecordLifecycleEpochThreadIntent`, which gains the receipt insert before it; existing R5-A2 triggers unchanged | an epoch replaced by `INSERT OR REPLACE` under the same id with another `identity_id` after a receipt exists | the gate's label cross-check (5.2) turns the receipt into `registry_missing`; this is the one place the design relies on a check instead of a guard, because `session_epochs` belongs to the lifecycle surface this design does not change |
 
 ## 4. The E1 check
 
@@ -739,8 +909,12 @@ first real run will show it and the rule is settled then (Q4).
 | 21 | As 19, but the registry entry was revoked between the attempts | second attempt refused `registry_revoked` at S1 | none | none | 1 | |
 | 22 | UNKNOWN epoch cleared by a fenced E5 (zero threads, stop fence), then `StartThread` | full S1 to S5 again, new receipt | new | sent once for the new intent | none | the same path as 19 |
 | 23 | An ACTIVE or UNKNOWN epoch whose current intent has no matching receipt (pre-registry data, or a receipt for an earlier intent) | gate refuses `registry_missing` | n/a | none | 1 | fails closed; no stale receipt validates a newer intent |
+| 24 | A raw writer runs `INSERT OR REPLACE` / `REPLACE INTO` / `OR IGNORE` / `ON CONFLICT DO UPDATE` over the registry row an epoch's receipt names, with a different key id and fingerprint | statement fails; registry unchanged | n/a | n/a | n/a | the second review's counterexample; the receipt still resolves to the original row, the gate result is unchanged (3.6.3) |
+| 25 | The same statement forms over a receipt, a revocation, or an attempt row | statement fails; table unchanged | n/a | n/a | n/a | an unresolved `LOGIN_ISSUED` / `BOUND` / `UNKNOWN` attempt is never deleted by a second attempt (the first review's counterexample); no new login is submitted |
+| 26 | A key rotation retires the old-key row with `key_rotated` while an epoch holds a receipt for it | gate continues to admit the epoch | recorded | n/a | none | only while a non-revoked successor row of the same label exists |
+| 27 | `key_rotated` revocation of the only row of a label | revocation insert refused | n/a | n/a | n/a | guard in 3.6.2 |
 
-Rows 16 to 18 are listed so no reviewer reads the matrix as closing them. Rows 19 to 23 were added in round 2 (receipts per attempt).
+Rows 16 to 18 are listed so no reviewer reads the matrix as closing them. Rows 19 to 23 were added in round 2 (receipts per attempt), rows 24 to 27 in round 3 (replacement statements and `key_rotated`).
 
 ## 5. Implementing `RequireSessionThreadIdentity` and the test seams
 
@@ -765,7 +939,11 @@ RequireSessionThreadIdentity(ctx, sessionID, epochID):
                                                                                       // earlier intent never validates this one
         entry := registry row named by r
         if entry label != epoch (backend, identity_id) -> unverified(registry_missing)
-        if entry has a revocation row              -> unverified(registry_revoked)
+        if entry has a revocation row:
+              if its reason is key_rotated and a non-revoked successor row of the same
+                 (backend, identity_id, identifier_kind) exists under another key_id
+                                                   -> continue          // same account, newer key
+              else                                 -> unverified(registry_revoked)
         return nil
   // STARTING with no intent (never started, or cleared by E5/E5r): the next E1 verifies afresh;
   // any receipt the epoch has is history and is not consulted
@@ -822,7 +1000,9 @@ the repository; the test matrix adds a grep-style assertion over a populated tes
 | --- | --- |
 | Fingerprint | known-answer vector with the test key; normalization (case, padding, control characters, over-length, empty); domain separation (different kind, provider, key id, version each change the digest); two key ids give different digests; truncation length; constant-time compare path; the identifier never in the returned value, error text, `String()` or logs (assert by scanning captured output) |
 | Keyring | loader accepts a good file; rejects wrong mode, symlink, oversize, malformed line, duplicate id, empty; absent file gives empty keyring and `key_unavailable`; key variable and file absent from the guest process environment |
-| Registry | enroll once; duplicate label; duplicate fingerprint under another label and under the other backend; same account enrolled under two key ids; revoke; re-enroll after `account_changed`; every trigger attack incl. `INSERT OR REPLACE` and `UPDATE` and `DELETE`; B5 reference required for `codex-b` |
+| Registry | enroll once; duplicate label (U1); duplicate fingerprint under another label and under the other backend (U2); same account enrolled under two key ids; revoke; re-enroll after `account_changed`; B5 reference required for `codex-b`. Every statement form against every table: **the per-table matrix 3.6.3** (replacement attacks on attempts, registry, revocations and receipts, with before/after comparison of all four tables and the receipt-referent assertions) |
+| Write rules (3.6) | one test per row of 3.6.3 and per statement form of rule 2; the negative control (build a database without the six insert-time guards and require the same tests to fail, so a test that cannot fail is caught); `recursive_triggers` is **not** set by any test, to prove the guards do not depend on it; a raw-SQL writer helper that bypasses every Go method is used for all attacks; the gate result for a set of epochs is recorded before and after each attack and must be equal |
+| `key_rotated` | revocation refused with no successor; admitted with one; a receipt naming the retired row keeps admitting its epoch while the successor exists and answers `registry_revoked` if the successor is later revoked for another reason |
 | Rotation (3.3.1) | key `A` enrolled, key `B` added, same account: `A` reused, `B` inserted (`rows_reused = 1`, `rows_inserted = 1`); repeat run: both reused, nothing inserted; different account under the same label: `label_bound_to_other_account`, nothing written (also when `B` would have been insertable); account enrolled under another label: `duplicate_account`, nothing written; conflict on the second key id rolls back the first key id's insert; after `account_changed` revocation the label inserts again; E1 with two rows that agree passes, with two rows that disagree is refused, with one row whose key is not loaded and one loaded passes on the loaded one, with none loaded gives `key_unavailable` |
 | Gate | each reason of 5.2; `Reconcile` gate admits a revoked epoch whose current intent has a valid receipt; a pre-registry epoch with an intent is refused; a receipt of an earlier intent does not validate the current one; a cleared intent returns the gate to the pre-E1 path |
 | Receipts (4.2.1) | matrix rows 19 to 23: E5r then second `StartThread` (fresh observation, new receipt with a higher `intent_revision`, old receipt kept, exactly one `thread/start` per intent); re-login to another account between attempts refused; revocation between attempts refused; fenced E5 then second `StartThread`; ACTIVE epoch keeps its receipt valid; a receipt inserted without its intent `UPDATE` leaves nothing after rollback; concurrent second attempts produce one receipt |
@@ -875,11 +1055,11 @@ unaffected by this design.
 | Slice | Content | Estimate |
 | --- | --- | --- |
 | S-1 | `internal/codexsession`: normalization, fingerprinter, `ObserveAccount`, redaction, keyring loader, tests | 0.75 |
-| S-2 | Migration 20, triggers (uniqueness, transition table, receipts, fence index), store methods incl. reuse/insert/abort enrollment, gate, E1 compare and per-attempt receipt, refusal event on the complete tuple, migration and attack tests | 2.5 |
+| S-2 | Migration 20, triggers (insert-time collision guards, uniqueness, transition table, receipts, `key_rotated` successor, fence index), store methods incl. reuse/insert/abort enrollment, gate, E1 compare and per-attempt receipt, refusal event on the complete tuple, migration tests and the per-table replacement attack suite with its negative control | 3.0 |
 | S-3 | `internal/sessionthread` wiring and fakes; update the eight intent call sites and the three store fakes | 0.75 |
 | S-4 | Owner-run enrollment and revocation tool, five-state attempt machine with reconcile-first startup, crash-point tests, configuration, deploy notes | 1.5 |
 | S-5 | Spec amendment text (R5-A3), invariants, matrix rows, review fixes | 0.75 |
-| Total | | about 6.25 (range 5.25 to 7.25); round 2 added about 0.75 to the first estimate of 5.5 |
+| Total | | about 6.75 (range 5.75 to 7.75); round 2 added about 0.75 to the first estimate of 5.5, round 3 added 0.5 (the attack suite and guard set) |
 
 Real-runtime checks (6.3): about 0.5 to 1 day of elapsed verifier time, gated on owner
 availability and B5; not part of the estimate above.
@@ -1005,3 +1185,46 @@ Not verified in round 2:
   full E5/E5r transaction), not run.
 - The claim that a retried E1 after E5r/E5 is lifecycle-legal rests on the spec table and on
   `canRecordThreadIntent` requiring a NULL intent; no test was run.
+
+## 11. Round 3 (answers to the second codex-a review, of `56da639`)
+
+Verdict CHANGES_REQUESTED, two P1 findings, no others (the review's non-blocking section lists
+none and confirms that the round 2 receipt flow, rotation rules and event tuple "address their
+earlier stated cases at the design level"). The reviewer reproduced both counterexamples on the
+repository's driver; round 3 reproduced them too and then checked the fix the same way (3.6.2).
+
+| Finding | Change | Where |
+| --- | --- | --- |
+| P1 `INSERT OR REPLACE` bypasses the enrollment fence and deletes an unresolved attempt | `BEFORE INSERT` guards on `account_enrollment_attempts` that run before SQLite resolves any conflict: reject while any attempt is not `CLOSED`, reject an existing id (this also protects `CLOSED` history), reject any initial shape other than `INTENT`. The table becomes `WITHOUT ROWID` (no implicit rowid). The partial unique index is kept only as a backstop and the text no longer calls it the guard. Replacement-attack matrix over every statement form and every existing state; the assertion includes that no new login is submitted. | 3.1, 3.3.2, 3.6.1 to 3.6.3 |
+| P1 the guards permit replacement of a registry row that a receipt references | `BEFORE INSERT` primary-key collision guards for `account_identity_registry` (id), `account_identity_revocations` (registry_id) and `session_epoch_identity_pins` (epoch_id, intent_revision, plus monotonic revision); U1 and U2 kept for distinct label/account conflicts; the attack row varies id, label, backend, key id, kind and fingerprint independently, over referenced, unreferenced and revoked rows, and asserts every receipt still resolves to its original referent. | 3.1, 3.6.2, 3.6.3 |
+| Recurring theme (task instruction) | One section (3.6) states the table-by-table rule (append-only, no REPLACE, collision = abort) and the matrix has one row per table, including the two existing tables the design touches. Failure rows 24 to 27 added. | 3.6, 4.6 |
+
+Self-found while editing, flagged because it changes behavior and was not requested:
+
+- **Key rotation blocked live epochs.** Rotation (2.5) revokes old-key rows with
+  `key_rotated`, and the round 2 gate answered `registry_revoked` for any receipt naming a
+  revoked row, so a rotation would have stopped every running epoch although the account
+  never changed. Fixed in 3.5 and 5.2: a `key_rotated` revocation is admitted only while a
+  non-revoked successor row of the same label and kind exists, and a receipt naming such a
+  row stays valid while that successor exists. The guard SQL for the revocation insert was
+  checked in the same probe.
+- **A guard the SQL could not express.** 3.3.2 said the `LOGIN_ISSUED -> BOUND` trigger
+  checks that the row counters equal the number of loaded key ids; a trigger cannot see the
+  keyring. The trigger now checks `rows_inserted + rows_reused >= 1` and the Go method checks
+  the equality.
+- `session_events` has no immutability triggers at `f8418b1` (pre-existing). Recorded as an
+  inherited gap in 3.6.1; no admission decision reads an event.
+
+The round 2 "not verified" item about the constant-expression index (section 10) is now
+closed for the repository's driver (modernc.org/sqlite v1.34.5, SQLite 3.46.0, in-memory), and
+it is also shown to be insufficient on its own under `INSERT OR REPLACE`.
+
+Effort: S-2 grows from 2.5 to 3.0 worker days; total about 6.75 (range 5.75 to 7.75).
+
+What did not change: the check is still label-level, still passes a lying guest, still misses
+a credential swap after E1 and an expired token; R1 to R10 are all open. The probe shows that
+a SQL sketch behaves as stated on one driver and SQLite version for the listed statements.
+It is not the migration, not a test of the Go methods, and not evidence about authentication
+or A/B isolation. The probe sources are scratch work outside the repository
+(`_inputs/claude-r5a2f-20261009/probe-r3/`); the implementation slice re-creates them as
+repository tests.
