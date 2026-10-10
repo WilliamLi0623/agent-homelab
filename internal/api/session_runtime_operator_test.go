@@ -38,6 +38,12 @@ type operatorFakeRuntime struct {
 	blockObserve   bool
 	blockAvailable bool
 	calls          []string
+	// cloneEntered is closed the first time Clone starts blocking with a
+	// still-live context. Unlike calls, which also records a call made with an
+	// already-expired context, it proves the side effect boundary was reached
+	// before the deadline.
+	cloneEntered       chan struct{}
+	cloneEnteredClosed bool
 	// taskSeq issues ledger-unique task instances: the settlement ledger
 	// refuses any UPID that already settled.
 	taskSeq uint
@@ -84,6 +90,41 @@ func (r *operatorFakeRuntime) guestState(vmid int) sessionruntime.RuntimeState {
 	return sessionruntime.RuntimeMissing
 }
 
+// entered returns the channel closed once Clone blocked with a live context.
+func (r *operatorFakeRuntime) entered() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.enteredLocked()
+}
+
+func (r *operatorFakeRuntime) enteredLocked() chan struct{} {
+	if r.cloneEntered == nil {
+		r.cloneEntered = make(chan struct{})
+	}
+	return r.cloneEntered
+}
+
+// signalCloneEntered closes the entered channel only if ctx is still live at
+// this point, so a deadline that already fired never counts as entry.
+func (r *operatorFakeRuntime) signalCloneEntered(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entered := r.enteredLocked()
+	if ctx.Err() == nil && !r.cloneEnteredClosed {
+		r.cloneEnteredClosed = true
+		close(entered)
+	}
+}
+
+func (r *operatorFakeRuntime) hasEntered() bool {
+	select {
+	case <-r.entered():
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *operatorFakeRuntime) TargetAvailable(ctx context.Context, vmid int) (bool, error) {
 	if err := r.record(ctx, "available"); err != nil {
 		return false, err
@@ -99,6 +140,7 @@ func (r *operatorFakeRuntime) Clone(ctx context.Context, request sessionruntime.
 		return "", err
 	}
 	if r.blockClone {
+		r.signalCloneEntered(ctx)
 		<-ctx.Done()
 		return "", ctx.Err()
 	}
@@ -557,42 +599,108 @@ func TestSessionRuntimeOperatorDeadlineDuringSideEffectPersistsAndReportsUnknown
 //
 // A fixed short timer is not usable on a loaded host: it can expire during the
 // pre-reservation SQLite work, before any side effect, where "retryable" is the
-// correct answer. The test therefore grows the timer until Clone has actually
-// been entered and only asserts the side-effect boundary on that attempt. An
-// attempt that expires earlier must still be safe: retryable only when no
-// binding was reserved, outcome_unknown otherwise.
+// correct answer. The test therefore grows the timer until the fake signals
+// that Clone was entered with a live context, and only that attempt asserts the
+// side-effect boundary. An attempt whose deadline fired before that signal is
+// retried and never satisfies the test.
 func TestSessionRuntimeOperatorExpiredDeadlineWhileCloneBlockedReportsUnknown(t *testing.T) {
 	for timeout := time.Second; timeout <= 16*time.Second; timeout *= 2 {
+		if runExpiredDeadlineAttempt(t, timeout) {
+			return
+		}
+	}
+	t.Fatal("Clone was never entered with a live context before the largest operator timeout")
+}
+
+// TestSessionRuntimeOperatorDeadlineBeforeCloneEntryDoesNotSatisfyBoundaryTest is
+// the negative control: a deadline that fires before Clone is entered must not
+// count as reaching the side-effect boundary.
+func TestSessionRuntimeOperatorDeadlineBeforeCloneEntryDoesNotSatisfyBoundaryTest(t *testing.T) {
+	t.Run("fake clone with an expired context is recorded but not entered", func(t *testing.T) {
 		runtime := &operatorFakeRuntime{blockClone: true}
-		server, database := newSessionOperatorServer(t, runtime)
-		server.sessionOperatorTimeout = timeout
-		recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
-		if runtime.count("clone") == 0 {
-			if _, err := database.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a"); errors.Is(err, store.ErrSessionRuntimeBindingNotFound) {
-				if recorder.Code != http.StatusServiceUnavailable || body["error"] != "retryable" {
-					t.Fatalf("timeout %v before reservation = %d %v, want 503 retryable", timeout, recorder.Code, body)
-				}
-			} else if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" {
-				t.Fatalf("timeout %v after reservation, before clone = %d %v (%v), want 202 outcome_unknown", timeout, recorder.Code, body, err)
-			}
-			continue
-		}
-		if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" {
-			t.Fatalf("timeout %v expired during clone = %d %v, want 202 outcome_unknown", timeout, recorder.Code, body)
-		}
-		if runtimeField(t, body, "state") != "UNKNOWN" || runtimeField(t, body, "pending_operation") != "create" {
-			t.Fatalf("reported runtime = %v, want persisted UNKNOWN create", body["runtime"])
-		}
-		binding, err := database.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
-		if err != nil || binding.State != "UNKNOWN" || binding.PendingOperation != "create" {
-			t.Fatalf("persisted binding = %+v, %v; want UNKNOWN create", binding, err)
+		expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		if _, err := runtime.Clone(expired, sessionruntime.RuntimeRequest{VMID: 4000}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Clone() error = %v, want context deadline exceeded", err)
 		}
 		if runtime.count("clone") != 1 {
-			t.Fatalf("clone calls = %d, want 1", runtime.count("clone"))
+			t.Fatalf("clone calls = %d, want the expired call recorded once", runtime.count("clone"))
 		}
-		return
+		if runtime.hasEntered() {
+			t.Fatal("expired-context Clone was signalled as entered")
+		}
+	})
+	t.Run("fake clone with a live context is entered before it unblocks", func(t *testing.T) {
+		runtime := &operatorFakeRuntime{blockClone: true}
+		live, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := runtime.Clone(live, sessionruntime.RuntimeRequest{VMID: 4000})
+			done <- err
+		}()
+		select {
+		case <-runtime.entered():
+		case <-time.After(10 * time.Second):
+			t.Fatal("live-context Clone was never signalled as entered")
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Clone() error = %v, want context canceled", err)
+		}
+	})
+	t.Run("operator deadline that fires before entry is not accepted", func(t *testing.T) {
+		// 1ms cannot cover the pre-reservation SQLite work, so the deadline
+		// fires before Clone. Entry within 1ms is not credible; skip rather
+		// than assert if it ever happens.
+		if runExpiredDeadlineAttempt(t, time.Millisecond) {
+			t.Skip("Clone was entered within 1ms; no pre-entry expiry to observe")
+		}
+	})
+}
+
+// runExpiredDeadlineAttempt creates a Session runtime whose operator deadline
+// is timeout against a Clone that blocks until its context ends. It reports
+// whether Clone was entered with a live context. Only then are the side-effect
+// assertions made (202 outcome_unknown, persisted UNKNOWN create, one clone);
+// otherwise the deadline fired before the side effect and the attempt is only
+// checked for safety: 503 retryable if no binding was reserved, 202
+// outcome_unknown if one was, and the attempt does not count.
+func runExpiredDeadlineAttempt(t *testing.T, timeout time.Duration) bool {
+	t.Helper()
+	runtime := &operatorFakeRuntime{blockClone: true}
+	server, database := newSessionOperatorServer(t, runtime)
+	server.sessionOperatorTimeout = timeout
+	recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+	if !runtime.hasEntered() {
+		_, err := database.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
+		switch {
+		case errors.Is(err, store.ErrSessionRuntimeBindingNotFound):
+			if recorder.Code != http.StatusServiceUnavailable || body["error"] != "retryable" {
+				t.Fatalf("timeout %v before reservation = %d %v, want 503 retryable", timeout, recorder.Code, body)
+			}
+		case err != nil:
+			t.Fatalf("read binding after timeout %v: %v", timeout, err)
+		default:
+			if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" {
+				t.Fatalf("timeout %v after reservation, before clone entry = %d %v, want 202 outcome_unknown", timeout, recorder.Code, body)
+			}
+		}
+		return false
 	}
-	t.Fatal("Clone was never reached before the largest operator timeout")
+	if recorder.Code != http.StatusAccepted || body["error"] != "outcome_unknown" {
+		t.Fatalf("timeout %v expired during clone = %d %v, want 202 outcome_unknown", timeout, recorder.Code, body)
+	}
+	if runtimeField(t, body, "state") != "UNKNOWN" || runtimeField(t, body, "pending_operation") != "create" {
+		t.Fatalf("reported runtime = %v, want persisted UNKNOWN create", body["runtime"])
+	}
+	binding, err := database.GetSessionRuntimeBinding(context.Background(), "session-a", "epoch-a")
+	if err != nil || binding.State != "UNKNOWN" || binding.PendingOperation != "create" {
+		t.Fatalf("persisted binding = %+v, %v; want UNKNOWN create", binding, err)
+	}
+	if runtime.count("clone") != 1 {
+		t.Fatalf("clone calls = %d, want 1", runtime.count("clone"))
+	}
+	return true
 }
 
 func TestSessionRuntimeOperatorConcurrentCreatesNeverReturnServerError(t *testing.T) {
