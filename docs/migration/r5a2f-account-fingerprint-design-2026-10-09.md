@@ -42,7 +42,7 @@ Decisions this document makes (all open to the reviewer and the owner):
 | --- | --- |
 | D-1 | Keyed HMAC-SHA256 with a Controller-only key, domain separated, truncated to 128 bits. Plain hash rejected. |
 | D-2 | Identifier is read inside `internal/codexsession` and never leaves it. Callers get digests per loaded key id. |
-| D-3 | Registry is additive: migration 20, four new tables (registry, revocations, epoch receipts, enrollment attempts) and one partial unique index, no change to an existing table. Registry rows, revocations and receipts are append-only. |
+| D-3 | Registry is additive: migration 20, four new tables (registry, revocations, epoch receipts, enrollment attempts) and one partial unique index, plus two read-only views (round 4), no change to an existing table. Registry rows, revocations and receipts are append-only. |
 | D-4 | Enrollment is an owner-run interactive tool using a throwaway staging CODEX_HOME on a non-guest host, native binary invoked directly. An agent never runs it. |
 | D-5 | The compare, a per-attempt receipt and the E1 intent are one `BEGIN IMMEDIATE` transaction. A second E1 after E5/E5r verifies afresh and writes a new receipt. A failed compare writes a separate deduplicated event whose id uses the complete decision tuple. |
 | D-6 | Revocation blocks new thread start and new work. Read-only reconciliation of an UNKNOWN thread start stays admitted. |
@@ -50,6 +50,7 @@ Decisions this document makes (all open to the reviewer and the owner):
 | D-8 | At most one enrollment attempt is incomplete at any time (global fence, enforced by `BEFORE INSERT` guard triggers with a partial unique index as backstop). Every external effect has a state written before it; the pre-login abort has its own guarded `INTENT -> CLOSED` transition. |
 | D-9 | Enrollment decides per key id between reuse of an identical row, insertion of a missing row, and abort on a conflict, all in one transaction, so key rotation cannot trip the uniqueness triggers. E1 requires every loaded-key row of the label to match. |
 | D-10 | Every added table follows one write rule: append-only, no REPLACE/IGNORE/UPSERT overwrite, collision = abort by a `BEFORE INSERT` guard (3.6). Guards do not rely on delete triggers or `recursive_triggers`. All four tables are `WITHOUT ROWID`. |
+| D-11 | Account lineage (round 4). Every registry row carries an immutable `lineage_id`: the set of rows that one owner enrollment chain verified to be the same account (rotation reuses a matching row and joins its lineage). A `key_rotated` revocation names its successor row explicitly (same lineage, one-to-one). A terminal revocation (any reason other than `key_rotated`) of any row ends the **whole lineage**: receipts naming any of its rows, including rows retired earlier by rotation, are refused for good. Re-enrolling a label, for the same or another account, starts a fresh lineage and never restores an ended one. |
 
 ## 1. Trust boundary
 
@@ -235,8 +236,11 @@ fingerprint: lowercase hex of tag[0:16]     // 128 bits, 32 hex characters
   key id the single enrollment transaction either **reuses** the identical existing row or
   **inserts** the missing one, and aborts on any conflicting row (the exact rules and
   uniqueness keys are in 3.3.1, so rotation does not collide with the uniqueness triggers of
-  3.1); (3) once every identity has a row under the new id, the owner revokes the old rows
-  with reason `key_rotated` and removes the old key. During overlap E1 requires **every**
+  3.1); (3) once every identity has a row under the new id, the owner revokes each old row
+  with reason `key_rotated`, **naming the successor row it was rotated into** (same lineage,
+  3.1; the revocation is refused otherwise), and only then removes the old key. Removing a
+  key while an ENABLED row under it exists makes the next enrollment of that label abort
+  with `label_has_unverifiable_row` (3.3.1), so the order matters. During overlap E1 requires **every**
   ENABLED row of the epoch's label whose key id is loaded to match the observed digest for
   that id, and at least one such row to exist (4.2 S5). A disagreement between two rows of one
   label is therefore a refusal, not a pass.
@@ -253,7 +257,7 @@ fingerprint: lowercase hex of tag[0:16]     // 128 bits, 32 hex characters
 ### 3.1 Schema: additive migration 20
 
 Migration 19 is the latest at `f8418b1`. Migration 20 is forward-only like the others
-(`schema_migrations`), creates tables, indexes and triggers only, and **changes no existing
+(`schema_migrations`), creates tables, indexes, triggers and two read-only views only, and **changes no existing
 table, column, index or trigger**, so no existing statement, tuple read (`LifecycleTuple`)
 or schema17 literal is touched. No backfill: the registry starts empty, which keeps E1
 refused until the owner enrolls. A justification for adding tables instead of columns:
@@ -274,18 +278,36 @@ CREATE TABLE account_identity_registry (
   key_id TEXT NOT NULL CHECK (length(key_id) BETWEEN 1 AND 32 AND key_id NOT GLOB '*[^a-z0-9-]*'),
   fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 32 AND fingerprint NOT GLOB '*[^0-9a-f]*'),
   authorization_ref TEXT NOT NULL CHECK (authorization_ref <> ''),   -- owner decision / B5 record id
-  attempt_id TEXT NOT NULL REFERENCES account_enrollment_attempts(id),
+  lineage_id TEXT NOT NULL CHECK (length(lineage_id) = 32 AND lineage_id NOT GLOB '*[^0-9a-f]*'),
+                                            -- immutable: rows of one lineage are one account as verified by the
+                                            -- enrollment chain that created them (3.3.1); one label and kind per lineage
+  attempt_id TEXT NOT NULL REFERENCES account_enrollment_attempts(id),   -- the enrollment event that inserted this row
   enrolled_at TEXT NOT NULL
 ) WITHOUT ROWID;
 
--- append-only revocation; an entry is ENABLED iff it has no row here
+-- append-only revocation. `key_rotated` is the only NON-terminal reason and names the successor row
+-- (the explicit rotation edge, one-to-one); every other reason is terminal for the whole lineage
 CREATE TABLE account_identity_revocations (
-  registry_id TEXT PRIMARY KEY REFERENCES account_identity_registry(id),
+  registry_id TEXT PRIMARY KEY REFERENCES account_identity_registry(id),   -- the predecessor / the revoked row
   reason_code TEXT NOT NULL CHECK (reason_code IN
     ('owner_revoked', 'b5_withdrawn', 'key_rotated', 'account_changed', 'compromise_suspected')),
+  successor_id TEXT REFERENCES account_identity_registry(id),
   authorization_ref TEXT NOT NULL CHECK (authorization_ref <> ''),
-  revoked_at TEXT NOT NULL
+  revoked_at TEXT NOT NULL,
+  CHECK ((reason_code = 'key_rotated') = (successor_id IS NOT NULL))
 ) WITHOUT ROWID;
+
+-- a lineage is DEAD once any of its rows carries a revocation other than key_rotated
+CREATE VIEW account_identity_lineage_dead AS
+  SELECT DISTINCT r.lineage_id AS lineage_id
+    FROM account_identity_registry r JOIN account_identity_revocations v ON v.registry_id = r.id
+   WHERE v.reason_code <> 'key_rotated';
+-- ENABLED = not revoked itself AND its lineage is not dead. This is the only definition of
+-- "enabled" used by U1, U2, the lineage guards, E1 and the gate.
+CREATE VIEW account_identity_enabled AS
+  SELECT r.* FROM account_identity_registry r
+   WHERE NOT EXISTS (SELECT 1 FROM account_identity_revocations v WHERE v.registry_id = r.id)
+     AND r.lineage_id NOT IN (SELECT lineage_id FROM account_identity_lineage_dead);
 
 -- append-only receipt of ONE admitted E1 attempt: the identity verification that the
 -- intent written at epoch revision `intent_revision` relied on. One epoch can have several
@@ -330,8 +352,8 @@ CREATE UNIQUE INDEX account_enrollment_one_incomplete
 Constraints enforced by triggers. The **table-by-table write rule and the exact guard set
 are in 3.6**; the summary here is only what each guard is for:
 
-- **Uniqueness keys of the registry** (both over non-revoked rows only; a partial unique
-  index cannot see the revocation table, hence `BEFORE INSERT` triggers):
+- **Uniqueness keys of the registry** (both over ENABLED rows only, see the view above; a
+  partial unique index cannot see the revocation table, hence `BEFORE INSERT` triggers):
   - **U1 label key** `(backend, identity_id, key_id)`.
   - **U2 account key** `(identifier_kind, key_id, fingerprint)`, across all backends and
     identities. This is the enrollment-time A/B distinctness check: the owner cannot enroll
@@ -342,14 +364,40 @@ are in 3.6**; the summary here is only what each guard is for:
     trips U1 or U2.
 - **Enrollment attempt transition table**: 3.3.2, with the insert guards of 3.6.
 - **Receipts** (`session_epoch_identity_pins`, name kept from the first version): on insert,
-  `registry_id` must name a row whose `backend` and `identity_id` equal the epoch's, the epoch
-  must be STARTING, and `intent_revision` must be greater than any earlier receipt of that
-  epoch. A receipt is inserted **before** the intent `UPDATE`, in the same transaction, with
+  `registry_id` must name an **ENABLED** row (round 4: a revoked row, or a row of a dead
+  lineage, cannot be named by a new receipt) whose `backend` and `identity_id` equal the epoch's,
+  the epoch must be STARTING, and `intent_revision` must be greater than any earlier receipt
+  of that epoch. A receipt is inserted **before** the intent `UPDATE`, in the same transaction, with
   `intent_revision = epoch.revision + 1` (the revision the intent write produces); if the
   `UPDATE` does not apply, the transaction rolls back and no receipt remains.
-- **`key_rotated` revocation needs a successor** (3.5): a revocation with that reason is
-  inserted only while another non-revoked row of the same label and kind exists under a
-  different key id.
+- **Lineage** (round 4, review of `f155a95`). A reusable label is not an account lineage, so
+  the lineage is stored. The guards (SQL in 3.6.2) are structural and do not need the
+  keyring:
+  - **L1** a `lineage_id` belongs to one `(backend, identity_id, identifier_kind)`;
+  - **L2** if the label has an ENABLED row, a new row must carry **its** `lineage_id`
+    (enrollment into a live label joins it, never forks it);
+  - **L3** if the label has no ENABLED row, the new row's `lineage_id` must not exist in the
+    registry at all (a fresh lineage; an ended lineage id can never be reused, so no
+    enrollment can restore authorization to receipts of an earlier enrollment).
+  That the rows of one lineage are really one account is established by the Go enrollment
+  method (3.3.1: a new row joins a lineage only after at least one existing row of that
+  lineage matched the observed account under its own key), not by the trigger, because a
+  trigger cannot compute a keyed digest. A raw writer can claim a lineage; that is the same
+  "a raw insert of a valid-looking row" limit as in 3.6.1, not a new one.
+- **`key_rotated` revocation names an explicit successor** (3.5): the revocation row carries
+  `successor_id`, required exactly for that reason (CHECK). The insert is refused unless the
+  successor is an ENABLED row of the **same lineage**, another row, under a **different key
+  id** (so it cannot name itself, a row of another label or lineage, a revoked row, or a
+  row of a dead lineage), and **no earlier revocation names the same successor** (one
+  predecessor per successor; the predecessor side is one-to-one by the revocation primary
+  key). The successor's `attempt_id` identifies the enrollment event of the rotation. A
+  merge of two old keys into one new key therefore needs two new key ids (or two rotations in
+  sequence); that cost is accepted for an unambiguous chain.
+- **Terminal revocation is lineage-wide.** Any revocation whose reason is not `key_rotated`
+  makes every row of the lineage non-ENABLED (view `account_identity_lineage_dead`), including
+  rows that were retired earlier by `key_rotated` and whose revocation can never be rewritten
+  (append-only). This is what keeps a rotated-out receipt dead after `account_changed`,
+  `owner_revoked`, `b5_withdrawn` or `compromise_suspected` (5.2).
 - Optional hardening, not required for slice 1 (Q10): `BEFORE UPDATE OF
   thread_start_intent_at ON session_epochs` aborts when the column goes from NULL to a value
   and no receipt exists with `(epoch_id, intent_revision = NEW.revision, intent_at =
@@ -368,7 +416,7 @@ up to N through a raw handle, then `Open`).
 
 | Test | Proves |
 | --- | --- |
-| Registered at 20 | `Open` on an empty path creates the four tables and the partial unique index and `MAX(version) = 20`. The existing `TestMigration19ConfirmationLedgerRegistered` asserts `version == 19` and must become `>= 19` (named in the change list). |
+| Registered at 20 | `Open` on an empty path creates the four tables, the partial unique index and the two views and `MAX(version) = 20`. The existing `TestMigration19ConfirmationLedgerRegistered` asserts `version == 19` and must become `>= 19` (named in the change list). |
 | Upgrade from 19 with data | A v19 database with sessions, epochs (STARTING, ACTIVE, with intents and a thread), bindings and events keeps every row byte-identical (row counts and a checksum over each existing table before and after), `PRAGMA foreign_key_check` is empty, and the new tables are empty. |
 | Epoch tuple unchanged | `ReadLifecycleTuple` over the upgraded database equals the pre-upgrade tuple for every epoch. |
 | Fail closed after upgrade | On the upgraded, empty registry, `RequireSessionThreadIdentity` returns `ErrSessionThreadIdentityUnverified` for every epoch. |
@@ -379,6 +427,7 @@ up to N through a raw handle, then `Open`).
 | Global enrollment fence | A second attempt inserted while any row is `INTENT`, `LOGIN_ISSUED`, `BOUND` or `UNKNOWN` is rejected, for the same and for a different backend and identity, **with plain `INSERT`, `INSERT OR REPLACE`, `REPLACE INTO`, `INSERT OR IGNORE` and `ON CONFLICT DO UPDATE`**; after `CLOSED` the next insert succeeds. Run on the SQLite build the Go driver embeds. The `BEFORE INSERT` trigger is the guard; the partial unique index is a backstop. |
 | Attempt transition table | Every pair of states is exercised: each listed transition succeeds with its guard satisfied and aborts with it unsatisfied; every unlisted pair, every `DELETE` and every identity-column `UPDATE` aborts (3.3.2). |
 | Rotation rows | The reuse/insert/abort cases of 3.3.1 against real triggers (3.3.1 table). |
+| Lineage and rotation edge | The lineage sequences of 6.1 (reviewer's revival sequence, same-account re-enrollment, successive rotations, overlap) and the guards L1 to L3, the successor edge and the `ENABLED` receipt check, against the migrated database; the same sequences run on a database built **without** the lineage guards and without the lineage-dead view must fail (negative controls). |
 | Receipts over time | Receipts for several intents of one epoch coexist; a non-increasing `intent_revision` aborts; a receipt inserted without the matching `UPDATE` leaves nothing after rollback. |
 
 Operational rollback (owner action) is restoring the pre-upgrade database copy; the
@@ -446,9 +495,30 @@ not the rows. Revocation (3.5) is not blocked by the fence: it has no external e
 
 #### 3.3.1 Rotation and re-enrollment: reuse, insert, abort
 
-Step 6 runs, for the observed identifier and the label `(backend, identity_id)`, once per
-loaded key id `k`, inside one transaction. Let `L(k)` be the non-revoked row with label key
-`(backend, identity_id, k)` (uniqueness key U1) and `A(k)` the non-revoked row with account
+Step 6 runs, for the observed identifier and the label `(backend, identity_id)`, inside one
+transaction. "Non-revoked" below always means **ENABLED** (3.1: not revoked and lineage not
+dead). Let `E` be **all** ENABLED rows of the label, whatever their key id or identifier kind.
+
+**Step 0 (round 4): the label must be fully verifiable.** If `E` contains a row whose key id
+is not in the keyring or whose `identifier_kind` is not the observed kind, the transaction
+aborts with `label_has_unverifiable_row` before anything is written. Reason: the method can
+only prove "same account" for a row whose key it holds, and a new row must not join (or
+silently sit next to) a lineage that was not fully re-verified. The owner resolves it by
+revoking the unverifiable row (terminal reason, or `key_rotated` naming its successor) and
+enrolling again, or by loading the missing key.
+
+**Lineage of the rows this transaction inserts.** If `E` is non-empty, all rows of `E` share one
+lineage (guard L2 makes that an invariant) and every inserted row **joins it**; each row of `E`
+was either reused (its fingerprint equals the observed one under its own key, so the observed
+account is the account that lineage was enrolled for) or the whole transaction aborted
+(`label_bound_to_other_account`). If `E` is empty the transaction generates a **fresh random
+`lineage_id`** and every inserted row carries it; a new lineage is never derived from, or
+equal to, an ended one (guard L3). The Go method checks the observed account against every row
+of `E` before inserting any row; the triggers enforce the shape (L1 to L3) for every other
+writer.
+
+Then, once per loaded key id `k`: let `L(k)` be the ENABLED row with label key
+`(backend, identity_id, k)` (uniqueness key U1) and `A(k)` the ENABLED row with account
 key `(identifier_kind, k, fingerprint_k)` (U2), if any.
 
 | Case for key id `k` | Action |
@@ -461,10 +531,10 @@ key `(identifier_kind, k, fingerprint_k)` (U2), if any.
 Rules around the table:
 
 - All key ids are decided in one transaction: either every key id ends with exactly one
-  non-revoked row for the label whose fingerprint equals the observed one, or nothing is
+  ENABLED row for the label whose fingerprint equals the observed one, or nothing is
   written. A partial result (one key reused, another conflicting) cannot commit.
 - U1 and U2 are not weakened. Reuse never inserts, so it cannot collide; an insert happens
-  only when no non-revoked row exists under that key's U1 and U2 key, so it cannot collide
+  only when no ENABLED row exists under that key's U1 and U2 key, so it cannot collide
   either. The triggers stay as the backstop for any writer that skips this method.
 - **Key rotation**: key `A` is already enrolled and key `B` was added. The owner logs in
   once; for `A` the row exists and matches (reuse), for `B` no row exists (insert). Result:
@@ -473,11 +543,18 @@ Rules around the table:
 - **Repeat after success**: a re-run for the same account and label reuses every row
   (`rows_inserted = 0`); the attempt still goes through the full state machine, because the
   staging login still happened.
-- **Account changed**: revoke the old row (`account_changed`), then enroll; `L(k)` is then
-  absent (revoked rows are not counted), so the insert proceeds. The old row stays as
-  history and its receipts stay blocked (3.5).
+- **Account changed** (and every terminal revocation, same account or not): revoke the label
+  (`account_changed`, `owner_revoked`, ...), then enroll. The lineage is dead, so `E` is empty,
+  `L(k)` and `A(k)` are absent and the insert proceeds with a **fresh lineage**. The old rows
+  stay as history and their receipts stay blocked **for good**: a dead lineage is never
+  joined, so enrolling a different account, or even the same account again, cannot restore
+  authorization to the old receipts (3.5, matrix rows 28 to 31). New epochs use the new
+  rows.
+- **Rotation chain**: key `A` -> `B` -> `C` over time keeps one lineage; each retirement is a
+  `key_rotated` revocation naming the next row. A terminal revocation anywhere in the chain
+  ends all of it.
 - E1 uses the stricter reading described in 2.5 and 4.2 S5, so a label that ever holds two
-  non-revoked rows that disagree is refused rather than passed.
+  ENABLED rows that disagree is refused rather than passed.
 
 #### 3.3.2 Attempt state machine and transition table
 
@@ -542,8 +619,9 @@ a reason code and an `authorization_ref`. Effects:
 | New epoch, STARTING, no intent | `RequireSessionThreadIdentity` refuses (`registry_revoked`); E1 not taken. |
 | Epoch with a valid receipt (its current intent or thread exists) | New work is refused: `StartThread` return of a bound thread, `VerifyThread` and any future turn admission call the full gate and get `registry_revoked`. |
 | Pinned epoch, thread start outcome UNKNOWN | `Reconcile` (observation-only: lists threads, sends nothing to the model) stays admitted through the valid-receipt gate, so an UNKNOWN epoch is never stuck forever behind a revocation. |
-| Referenced row revoked with `key_rotated` (found in round 3) | Does **not** block. Without this, step (3) of key rotation (2.5) would have blocked every running epoch whose receipt names the old-key row, although the account is unchanged. The gate treats such a receipt as valid while a non-revoked successor row of the same label and identifier kind exists under another key id, and otherwise answers `registry_revoked`. The revocation insert itself is refused unless that successor exists (guard in 3.6.2), and a successor can only have been inserted by an enrollment that matched the same account (3.3.1), so the exception cannot be used to retire the only row of a label. |
-| Same label, new account | Owner revokes with `account_changed`, enrolls again: a new registry id. Old receipts keep pointing at the revoked id and stay blocked. New epochs, and a later E1 of an epoch whose intent was cleared, use the new row. |
+| Referenced row revoked with `key_rotated` (found in round 3, made lineage-bound in round 4) | Does **not** block **while the row's lineage is alive**. Without this, step (3) of key rotation (2.5) would have blocked every running epoch whose receipt names the old-key row, although the account is unchanged. Round 3 accepted *any* ENABLED row of the label as the successor, which the second review broke: rotation, then a terminal revocation of the successor, then another account enrolled under the label made the old receipt valid again. The gate now asks about the **lineage**: the receipt is valid only if no row of the lineage carries a terminal revocation (`account_identity_lineage_dead`) and at least one row of the lineage is ENABLED. The revocation insert is refused unless it names an ENABLED successor of the same lineage under another key (3.6.2), and the lineage only ever grows by an enrollment that matched the same account (3.3.1), so the exception cannot be used to retire the only row of a label, or to hand a receipt to another account. |
+| Terminal revocation of any row of a lineage (`owner_revoked`, `b5_withdrawn`, `account_changed`, `compromise_suspected`) | Ends the **whole lineage**, also its rows that rotation retired earlier. The revoked row's own `key_rotated` revocation cannot be rewritten (append-only; the primary-key guard refuses a second revocation), so the lineage is what carries the verdict. The command revokes every ENABLED row of the lineage in one transaction for tidiness; correctness does not depend on it (a still-unrevoked sibling is no longer ENABLED either). |
+| Same label, new account or the same account again | Owner revokes (terminal), enrolls again: a new registry id in a **fresh lineage**. Old receipts keep naming the old lineage and stay blocked, whatever is enrolled later under the label (reviewer's revival sequence, matrix rows 28 to 31). New epochs, and a later E1 of an epoch whose intent was cleared, use the new row. |
 
 Revocation in the Controller is **not** revocation of the credential. Credentials in a
 guest's CODEX_HOME and OAuth sessions at the provider are ended by the owner (log out,
@@ -603,11 +681,17 @@ probe on the repository's SQLite driver (3.6.2).
 7. **Referents survive.** Because registry ids can never be overwritten (rule 3), a
    receipt's `registry_id` always resolves to the row it was written for. The gate still
    cross-checks the referent's label against the epoch's (5.2), as a second line.
+8. **Lineage is immutable and terminal revocation is final** (round 4). A row's `lineage_id`
+   is set at insert and never changes (rule 1); a lineage id that has existed is never reused
+   for a new row once the label has no ENABLED row (L3); a revocation other than `key_rotated`
+   ends the lineage and nothing in the schema can un-end it. A label is a reusable name; a
+   lineage is the identity of one enrollment chain, and receipts are judged by the lineage.
 
 Not covered, and not claimed: schema tampering (`DROP TRIGGER`, `PRAGMA writable_schema`),
 file-level edits, restoring an older database copy, and a writer with database access who
-**inserts a new, valid-looking row** for a label that has none (nothing in SQL can tell an
-owner's enrollment from a raw insert; the registry is only as trustworthy as the set of
+**inserts a new, valid-looking row** for a label that has none, or a row that claims a live
+lineage without the Go enrollment having verified the account (nothing in SQL can tell an
+owner's enrollment from a raw insert, and a trigger cannot compute the keyed digest; the registry is only as trustworthy as the set of
 processes that can write the database file, which is the same trust the lifecycle tables
 already rest on). Inherited and unchanged: `session_events` has no immutability triggers at
 `f8418b1`; this design writes `epoch.identity_mismatch` with `ON CONFLICT(id) DO NOTHING` and
@@ -628,25 +712,43 @@ CREATE TRIGGER air_pk_collision BEFORE INSERT ON account_identity_registry
   WHEN EXISTS (SELECT 1 FROM account_identity_registry r WHERE r.id = NEW.id)
   BEGIN SELECT RAISE(ABORT,'registry id collision'); END;
 CREATE TRIGGER air_u1 BEFORE INSERT ON account_identity_registry
-  WHEN EXISTS (SELECT 1 FROM account_identity_registry r WHERE r.backend=NEW.backend AND r.identity_id=NEW.identity_id AND r.key_id=NEW.key_id
-               AND NOT EXISTS (SELECT 1 FROM account_identity_revocations v WHERE v.registry_id=r.id))
+  WHEN EXISTS (SELECT 1 FROM account_identity_enabled r WHERE r.backend=NEW.backend AND r.identity_id=NEW.identity_id AND r.key_id=NEW.key_id)
   BEGIN SELECT RAISE(ABORT,'U1 label key'); END;
 CREATE TRIGGER air_u2 BEFORE INSERT ON account_identity_registry
-  WHEN EXISTS (SELECT 1 FROM account_identity_registry r WHERE r.identifier_kind=NEW.identifier_kind AND r.key_id=NEW.key_id AND r.fingerprint=NEW.fingerprint
-               AND NOT EXISTS (SELECT 1 FROM account_identity_revocations v WHERE v.registry_id=r.id))
+  WHEN EXISTS (SELECT 1 FROM account_identity_enabled r WHERE r.identifier_kind=NEW.identifier_kind AND r.key_id=NEW.key_id AND r.fingerprint=NEW.fingerprint)
   BEGIN SELECT RAISE(ABORT,'U2 account key'); END;
+-- lineage (round 4): one label and kind per lineage; a label with an ENABLED row is joined, never forked;
+-- a lineage id that exists is never reused for a label that has no ENABLED row
+CREATE TRIGGER air_lineage_label BEFORE INSERT ON account_identity_registry
+  WHEN EXISTS (SELECT 1 FROM account_identity_registry r WHERE r.lineage_id=NEW.lineage_id
+               AND (r.backend<>NEW.backend OR r.identity_id<>NEW.identity_id OR r.identifier_kind<>NEW.identifier_kind))
+  BEGIN SELECT RAISE(ABORT,'a lineage belongs to one label and one identifier kind'); END;
+CREATE TRIGGER air_lineage_join BEFORE INSERT ON account_identity_registry
+  WHEN EXISTS (SELECT 1 FROM account_identity_enabled r WHERE r.backend=NEW.backend AND r.identity_id=NEW.identity_id AND r.lineage_id<>NEW.lineage_id)
+  BEGIN SELECT RAISE(ABORT,'the label has an enabled lineage: a new row must join it'); END;
+CREATE TRIGGER air_lineage_fresh BEFORE INSERT ON account_identity_registry
+  WHEN NOT EXISTS (SELECT 1 FROM account_identity_enabled r WHERE r.backend=NEW.backend AND r.identity_id=NEW.identity_id)
+   AND EXISTS (SELECT 1 FROM account_identity_registry r WHERE r.lineage_id=NEW.lineage_id)
+  BEGIN SELECT RAISE(ABORT,'the label has no enabled row: the lineage must be new'); END;
 -- revocations: append-only, one per registry row
 CREATE TRIGGER aiv_no_update BEFORE UPDATE ON account_identity_revocations BEGIN SELECT RAISE(ABORT,'revocations are append-only'); END;
 CREATE TRIGGER aiv_no_delete BEFORE DELETE ON account_identity_revocations BEGIN SELECT RAISE(ABORT,'revocations are append-only'); END;
 CREATE TRIGGER aiv_pk_collision BEFORE INSERT ON account_identity_revocations
   WHEN EXISTS (SELECT 1 FROM account_identity_revocations v WHERE v.registry_id = NEW.registry_id)
   BEGIN SELECT RAISE(ABORT,'revocation collision'); END;
--- receipts: append-only, monotonic
+-- a successor row succeeds exactly one predecessor (a unique index would DELETE the other revocation under REPLACE, so it is a guard)
+CREATE TRIGGER aiv_successor_unique BEFORE INSERT ON account_identity_revocations
+  WHEN NEW.successor_id IS NOT NULL AND EXISTS (SELECT 1 FROM account_identity_revocations v WHERE v.successor_id = NEW.successor_id)
+  BEGIN SELECT RAISE(ABORT,'a successor row succeeds exactly one predecessor'); END;
+-- receipts: append-only, monotonic, ENABLED referent
 CREATE TRIGGER seip_no_update BEFORE UPDATE ON session_epoch_identity_pins BEGIN SELECT RAISE(ABORT,'receipts are append-only'); END;
 CREATE TRIGGER seip_no_delete BEFORE DELETE ON session_epoch_identity_pins BEGIN SELECT RAISE(ABORT,'receipts are append-only'); END;
 CREATE TRIGGER seip_pk_collision BEFORE INSERT ON session_epoch_identity_pins
   WHEN EXISTS (SELECT 1 FROM session_epoch_identity_pins p WHERE p.epoch_id = NEW.epoch_id AND p.intent_revision = NEW.intent_revision)
   BEGIN SELECT RAISE(ABORT,'receipt collision'); END;
+CREATE TRIGGER seip_enabled BEFORE INSERT ON session_epoch_identity_pins
+  WHEN NOT EXISTS (SELECT 1 FROM account_identity_enabled r WHERE r.id = NEW.registry_id)
+  BEGIN SELECT RAISE(ABORT,'a receipt can only name an ENABLED registry row'); END;
 CREATE TRIGGER seip_monotonic BEFORE INSERT ON session_epoch_identity_pins
   WHEN EXISTS (SELECT 1 FROM session_epoch_identity_pins p WHERE p.epoch_id = NEW.epoch_id AND p.intent_revision >= NEW.intent_revision)
   BEGIN SELECT RAISE(ABORT,'receipt revision must increase'); END;
@@ -682,14 +784,12 @@ CREATE TRIGGER aea_update_closed BEFORE UPDATE ON account_enrollment_attempts
 CREATE TRIGGER aea_update_bound BEFORE UPDATE ON account_enrollment_attempts
   WHEN NEW.state='BOUND' AND OLD.state<>'BOUND' AND NEW.rows_inserted + NEW.rows_reused < 1
   BEGIN SELECT RAISE(ABORT,'BOUND needs at least one registry row'); END;
--- a key_rotated revocation is only allowed while another non-revoked row of the same label and kind exists under a different key
+-- a key_rotated revocation names its successor: an ENABLED row of the SAME lineage, another row, under another key id
 CREATE TRIGGER aiv_key_rotated BEFORE INSERT ON account_identity_revocations
   WHEN NEW.reason_code = 'key_rotated' AND NOT EXISTS (
-    SELECT 1 FROM account_identity_registry old JOIN account_identity_registry succ
-      ON succ.backend=old.backend AND succ.identity_id=old.identity_id AND succ.identifier_kind=old.identifier_kind AND succ.key_id<>old.key_id
-    WHERE old.id = NEW.registry_id
-      AND NOT EXISTS (SELECT 1 FROM account_identity_revocations v WHERE v.registry_id = succ.id))
-  BEGIN SELECT RAISE(ABORT,'key_rotated needs a non-revoked successor row'); END;
+    SELECT 1 FROM account_identity_registry old JOIN account_identity_enabled succ ON succ.id = NEW.successor_id
+     WHERE old.id = NEW.registry_id AND succ.id <> old.id AND succ.lineage_id = old.lineage_id AND succ.key_id <> old.key_id)
+  BEGIN SELECT RAISE(ABORT,'key_rotated needs an enabled successor row of the same lineage'); END;
 ```
 
 How it was checked (round 3, a scratch program outside the repository; the sources and logs
@@ -717,6 +817,37 @@ are kept next to `RESULT.md` in `probe-r3/`, not in the repository):
   enumerated statements. What it does not prove: the final migration literal, file-backed or
   concurrent connections, statement forms not listed, or anything about production data.
 
+Round 4 probe (lineage, same driver and settings; sources and logs in
+`_inputs/claude-r5a2f-20261009/probe-r4/`, outside the repository):
+
+- **RED first on the candidate.** The reviewer's schema (byte-identical to the round 3 sketch,
+  SHA-256 `882b9e40...888c57`) with the same scenarios, asserting the *desired* behavior:
+  5 failures of 19 checks: the revival after rotation -> terminal successor revocation ->
+  different account under the label (the review's sequence), the same sequence with the same
+  account re-enrolled, and the same after two successive rotations. The reviewer's own
+  counterexample program prints the same revival (copied to `reviewer-independent-probe.log`).
+- **GREEN on the round 4 sketch**: 54 checks, 0 failures. They cover the sequences above (old
+  receipts refused, a fresh epoch admitted on the new enrollment), the lineage guards L1 to
+  L3 with raw inserts (fresh lineage into a live label, a lineage claimed by another label,
+  kind or backend, reuse of an ended lineage id), the successor edge (no successor, itself,
+  another lineage, missing, revoked, already named; `INSERT OR REPLACE`, `REPLACE INTO`,
+  `INSERT OR IGNORE`, `ON CONFLICT DO UPDATE`, `UPDATE`, `DELETE` and an attempted upgrade of a
+  `key_rotated` revocation to a terminal reason), the overlap case (terminal revocation of
+  one of two ENABLED rows), receipts on non-ENABLED rows, and the enrollment rules around a
+  live label (`label_bound_to_other_account`, `label_has_unverifiable_row`). Every rejected
+  statement is followed by a byte comparison of all four tables.
+- **Regression**: the round 3 probe (98 checks) was ported to the new column lists and passes
+  unchanged in intent: 98 PASS, 0 failures.
+- **Negative controls**: without the five new insert-time guards (`air_lineage_label`,
+  `air_lineage_join`, `air_lineage_fresh`, `aiv_successor_unique`, `seip_enabled`) 17 of 53
+  checks fail; with the dead-lineage view emptied (terminal revocation no longer reaches the
+  lineage) 5 of 54 fail; with the new schema but the round 3 label-based gate query 7 of 54
+  fail, including the review's revival. So the new tests can fail, and the gate query matters
+  as much as the schema.
+- Limits: the gate is modelled as a SQL query; the Go gate, the enrollment method and the
+  per-epoch label check on receipts are not implemented, only sketched; in-memory, one
+  connection.
+
 #### 3.6.3 Matrix: one row per table (all become tests in the slice)
 
 Every row asserts: the statement fails (an error, never a silent success); the complete
@@ -727,9 +858,9 @@ App Server's `thread/start` counter stay at their previous values).
 | Table | Statement forms attacked | Existing-row states and variations | Extra assertions |
 | --- | --- | --- | --- |
 | `account_enrollment_attempts` | `INSERT OR REPLACE`, `REPLACE INTO`, `INSERT OR IGNORE`, `INSERT ... ON CONFLICT(id) DO UPDATE`, plain `INSERT`; `UPDATE OR REPLACE` of `id`; `UPDATE` of state backward or out of `CLOSED`; `DELETE` | existing attempt in each of `INTENT`, `LOGIN_ISSUED`, `BOUND`, `UNKNOWN`, `CLOSED`; the new row with a different id, with the **same** id as the existing row, and inserted directly as `CLOSED` or `BOUND`; a `CLOSED` history row plus a separate incomplete row, attacking the history row's id | the original row, including `updated_at`, flags and counters, is identical; the fence still refuses a plain insert afterwards; the tool does not submit a login; only the guarded reconciliation transition (3.4) releases the fence, after which a plain insert is admitted (control) |
-| `account_identity_registry` | `INSERT OR REPLACE`, `REPLACE INTO`, `INSERT OR IGNORE`, `INSERT ... ON CONFLICT(id) DO UPDATE`, plain `INSERT`; `UPDATE OR REPLACE` of `id` onto another row; `UPDATE`; `DELETE` | existing row that is referenced by a receipt, unreferenced, and revoked; the attacking row with the **same id** and each of `key_id`, `fingerprint`, `identifier_kind`, `backend`, `identity_id` varied **independently** and all together, and with identical content; a different id that collides on U1 and, separately, on U2 | the registry rows are identical; every existing receipt still joins to its original `key_id`, `fingerprint`, label and kind; the gate result for the epoch is unchanged |
-| `account_identity_revocations` | same five insert forms on an existing `registry_id` (different reason); `UPDATE`; `UPDATE OR REPLACE` of the key; `DELETE` (un-revoke); insert for a `registry_id` that does not exist; `key_rotated` without a successor | existing revocation of each reason code; registry row revoked once and attacked twice | the revoked row stays revoked with the original reason and time; `key_rotated` with a successor row is admitted (control) |
-| `session_epoch_identity_pins` | same five insert forms on an existing `(epoch_id, intent_revision)` retargeting `registry_id`; insert with a lower or an equal `intent_revision`; `UPDATE`; `UPDATE OR REPLACE`; `DELETE` | one epoch with receipts for several intents; a receipt for the current intent and one for an earlier intent | every receipt row identical; the receipt for the current intent still validates the epoch and the earlier one still does not; a higher-revision receipt is admitted (control) |
+| `account_identity_registry` | `INSERT OR REPLACE`, `REPLACE INTO`, `INSERT OR IGNORE`, `INSERT ... ON CONFLICT(id) DO UPDATE`, plain `INSERT`; `UPDATE OR REPLACE` of `id` onto another row; `UPDATE`; `DELETE` | existing row that is referenced by a receipt, unreferenced, and revoked; the attacking row with the **same id** and each of `key_id`, `fingerprint`, `identifier_kind`, `backend`, `identity_id` varied **independently** and all together, and with identical content; a different id that collides on U1 and, separately, on U2; **lineage (round 4)**: a new row for a live label with a fresh lineage id, with the lineage id of another label, backend or kind, and, for a label with no ENABLED row, with the id of an ended lineage (revival), each by every insert form; the control is a joining row, then a fresh lineage after the label has no ENABLED row | the registry rows are identical; every existing receipt still joins to its original `key_id`, `fingerprint`, label and kind (and `lineage_id`); the gate result for the epoch is unchanged |
+| `account_identity_revocations` | same five insert forms on an existing `registry_id` (different reason); `UPDATE`; `UPDATE OR REPLACE` of the key; `DELETE` (un-revoke); insert for a `registry_id` that does not exist; `key_rotated` without a successor | existing revocation of each reason code; registry row revoked once and attacked twice; **round 4**: `key_rotated` with no successor, naming itself, a row of another lineage, a missing row, a revoked row or a row already named by another revocation; a terminal reason carrying a successor; an attempt to rewrite a `key_rotated` revocation into a terminal one (`INSERT OR REPLACE`, `UPDATE`) | the revoked row stays revoked with the original reason, successor and time; `key_rotated` naming an ENABLED same-lineage successor is admitted, and so is the next link of a chain (control); a terminal revocation of any row of a lineage makes the receipts of all its rows (including rotated-out ones) refuse |
+| `session_epoch_identity_pins` | same five insert forms on an existing `(epoch_id, intent_revision)` retargeting `registry_id`; insert with a lower or an equal `intent_revision`; `UPDATE`; `UPDATE OR REPLACE`; `DELETE` | one epoch with receipts for several intents; a receipt for the current intent and one for an earlier intent; **round 4**: a new receipt naming a revoked row, and one naming an unrevoked row of a dead lineage | every receipt row identical; the receipt for the current intent still validates the epoch and the earlier one still does not; a higher-revision receipt is admitted (control); the two non-ENABLED receipts are refused |
 | `session_events` (existing, inherited) | the design's only write is `INSERT ... ON CONFLICT(id) DO NOTHING` | the recurrence rows of 4.5 | no admission decision reads `session_events` (asserted by a test that deletes every identity event and re-runs the gate: same result); the missing immutability triggers are reported as an inherited gap, not fixed here |
 | `session_epochs` (existing) | the intent `UPDATE` of `RecordLifecycleEpochThreadIntent`, which gains the receipt insert before it; existing R5-A2 triggers unchanged | an epoch replaced by `INSERT OR REPLACE` under the same id with another `identity_id` after a receipt exists | the gate's label cross-check (5.2) turns the receipt into `registry_missing`; this is the one place the design relies on a check instead of a guard, because `session_epochs` belongs to the lifecycle surface this design does not change |
 
@@ -911,10 +1042,16 @@ first real run will show it and the rule is settled then (Q4).
 | 23 | An ACTIVE or UNKNOWN epoch whose current intent has no matching receipt (pre-registry data, or a receipt for an earlier intent) | gate refuses `registry_missing` | n/a | none | 1 | fails closed; no stale receipt validates a newer intent |
 | 24 | A raw writer runs `INSERT OR REPLACE` / `REPLACE INTO` / `OR IGNORE` / `ON CONFLICT DO UPDATE` over the registry row an epoch's receipt names, with a different key id and fingerprint | statement fails; registry unchanged | n/a | n/a | n/a | the second review's counterexample; the receipt still resolves to the original row, the gate result is unchanged (3.6.3) |
 | 25 | The same statement forms over a receipt, a revocation, or an attempt row | statement fails; table unchanged | n/a | n/a | n/a | an unresolved `LOGIN_ISSUED` / `BOUND` / `UNKNOWN` attempt is never deleted by a second attempt (the first review's counterexample); no new login is submitted |
-| 26 | A key rotation retires the old-key row with `key_rotated` while an epoch holds a receipt for it | gate continues to admit the epoch | recorded | n/a | none | only while a non-revoked successor row of the same label exists |
-| 27 | `key_rotated` revocation of the only row of a label | revocation insert refused | n/a | n/a | n/a | guard in 3.6.2 |
+| 26 | A key rotation retires the old-key row with `key_rotated` (naming its successor) while an epoch holds a receipt for it | gate continues to admit the epoch | recorded | n/a | none | only while the receipt's **lineage** is alive: no terminal revocation in it and an ENABLED row in it (round 4; round 3 said "a successor of the same label", which was too weak) |
+| 27 | `key_rotated` revocation with no ENABLED same-lineage successor (only row of a label, successor missing, itself, another lineage or label, revoked, already named) | revocation insert refused | n/a | n/a | n/a | guards `aiv_key_rotated` and `aiv_successor_unique` in 3.6.2 |
+| 28 | The review's sequence: rotation X: key-a -> key-b (receipt for the key-a row), the key-b row revoked `account_changed`, a **different** account Y enrolled under the same label | Y's enrollment is admitted (fresh lineage); the old epoch stays refused `registry_revoked` | n/a | none | 1 on the next attempt | the ended lineage is never joined; a fresh epoch is admitted on Y's row |
+| 29 | As 28, but the **same** account X is enrolled again after the terminal revocation | the old epoch stays refused | n/a | none | 1 | re-enrollment starts a new lineage; new epochs use it |
+| 30 | Successive rotations a -> b -> c, then a terminal revocation of the c row, then re-enrollment | epochs whose receipts name the a row or the b row are refused | n/a | none | 1 | terminal revocation reaches rows retired earlier; their `key_rotated` revocations were never rewritten |
+| 31 | Overlap: two ENABLED rows of one lineage, a terminal revocation of only one | the other row is no longer ENABLED; its receipts are refused; E1 for the label gives `registry_revoked` | n/a | none | 1 | lineage-wide; the command revokes both anyway |
+| 32 | Enrollment of an account into a label whose ENABLED rows include one under an unloaded key or another identifier kind | `label_has_unverifiable_row`; nothing written | n/a | none | n/a | step 0 of 3.3.1; the owner revokes the row or loads the key |
+| 33 | A raw writer inserts a registry row that claims a live lineage, a fresh lineage into a live label, or an ended lineage id | statement fails (guards L1 to L3), except a row that claims the live lineage of its own label, which no SQL guard can tell from an enrollment | n/a | n/a | n/a | limit stated in 3.1 and 3.6.1 |
 
-Rows 16 to 18 are listed so no reviewer reads the matrix as closing them. Rows 19 to 23 were added in round 2 (receipts per attempt), rows 24 to 27 in round 3 (replacement statements and `key_rotated`).
+Rows 16 to 18 are listed so no reviewer reads the matrix as closing them. Rows 19 to 23 were added in round 2 (receipts per attempt), rows 24 to 27 in round 3 (replacement statements and `key_rotated`), rows 28 to 33 and the rewrite of rows 26 and 27 in round 4 (lineage).
 
 ## 5. Implementing `RequireSessionThreadIdentity` and the test seams
 
@@ -939,16 +1076,20 @@ RequireSessionThreadIdentity(ctx, sessionID, epochID):
                                                                                       // earlier intent never validates this one
         entry := registry row named by r
         if entry label != epoch (backend, identity_id) -> unverified(registry_missing)
-        if entry has a revocation row:
-              if its reason is key_rotated and a non-revoked successor row of the same
-                 (backend, identity_id, identifier_kind) exists under another key_id
-                                                   -> continue          // same account, newer key
-              else                                 -> unverified(registry_revoked)
+        if entry.lineage_id is DEAD                -> unverified(registry_revoked)
+              // DEAD = any row of that lineage carries a revocation whose reason is not
+              // key_rotated. This covers the entry's own terminal revocation and the terminal
+              // revocation of a successor, so a row rotated out earlier is refused too.
+        if entry has a revocation row:             // by the line above its reason is key_rotated
+              if no row of entry.lineage_id is ENABLED -> unverified(registry_revoked)
+              // otherwise continue: same lineage = same account as the enrollment chain verified,
+              // newer key. The gate never looks at other rows of the label: a label is reusable,
+              // a lineage is not.
         return nil
   // STARTING with no intent (never started, or cleared by E5/E5r): the next E1 verifies afresh;
   // any receipt the epoch has is history and is not consulted
   rows := ENABLED registry rows for (backend, identity_id)
-  if none                                          -> unverified(registry_missing), or registry_revoked if every row is revoked
+  if none                                          -> unverified(registry_missing), or registry_revoked if the label has rows but none is ENABLED
   return nil                                       // the compare and the new receipt happen at S5
 ```
 
@@ -1000,9 +1141,9 @@ the repository; the test matrix adds a grep-style assertion over a populated tes
 | --- | --- |
 | Fingerprint | known-answer vector with the test key; normalization (case, padding, control characters, over-length, empty); domain separation (different kind, provider, key id, version each change the digest); two key ids give different digests; truncation length; constant-time compare path; the identifier never in the returned value, error text, `String()` or logs (assert by scanning captured output) |
 | Keyring | loader accepts a good file; rejects wrong mode, symlink, oversize, malformed line, duplicate id, empty; absent file gives empty keyring and `key_unavailable`; key variable and file absent from the guest process environment |
-| Registry | enroll once; duplicate label (U1); duplicate fingerprint under another label and under the other backend (U2); same account enrolled under two key ids; revoke; re-enroll after `account_changed`; B5 reference required for `codex-b`. Every statement form against every table: **the per-table matrix 3.6.3** (replacement attacks on attempts, registry, revocations and receipts, with before/after comparison of all four tables and the receipt-referent assertions) |
-| Write rules (3.6) | one test per row of 3.6.3 and per statement form of rule 2; the negative control (build a database without the six insert-time guards and require the same tests to fail, so a test that cannot fail is caught); `recursive_triggers` is **not** set by any test, to prove the guards do not depend on it; a raw-SQL writer helper that bypasses every Go method is used for all attacks; the gate result for a set of epochs is recorded before and after each attack and must be equal |
-| `key_rotated` | revocation refused with no successor; admitted with one; a receipt naming the retired row keeps admitting its epoch while the successor exists and answers `registry_revoked` if the successor is later revoked for another reason |
+| Registry | enroll once; first enrollment generates a fresh lineage and rotation joins the existing one; duplicate label (U1); duplicate fingerprint under another label and under the other backend (U2); same account enrolled under two key ids; revoke; re-enroll after `account_changed`; B5 reference required for `codex-b`. Every statement form against every table: **the per-table matrix 3.6.3** (replacement attacks on attempts, registry, revocations and receipts, with before/after comparison of all four tables and the receipt-referent assertions) |
+| Write rules (3.6) | one test per row of 3.6.3 and per statement form of rule 2; the negative control (build a database without the insert-time guards, six in round 3 and five more in round 4, and require the same tests to fail, so a test that cannot fail is caught); `recursive_triggers` is **not** set by any test, to prove the guards do not depend on it; a raw-SQL writer helper that bypasses every Go method is used for all attacks; the gate result for a set of epochs is recorded before and after each attack and must be equal |
+| `key_rotated` and lineage (rounds 3 and 4) | revocation refused with no successor, naming itself, a row of another lineage or label, a revoked row, a row already named by another revocation, or with a terminal reason plus a successor; admitted with an ENABLED same-lineage successor; a receipt naming the retired row keeps admitting its epoch while its lineage is alive. **Sequences, each ending with the old epoch refused and a fresh epoch admitted where a row is enrolled** (matrix rows 28 to 31): (a) the reviewer's: rotation X key-a -> key-b, key-b row `account_changed`, a different account enrolled under the label; (b) the same, with the same account enrolled again; (c) successive rotations a -> b -> c, terminal revocation of c, re-enrollment of another and of the same account; (d) overlap: two ENABLED rows, terminal revocation of one; (e) each terminal reason (`owner_revoked`, `b5_withdrawn`, `account_changed`, `compromise_suspected`) in place of `account_changed`. Plus: a new receipt on a revoked or dead-lineage row is refused; the gate result of every earlier epoch is recorded before and after each enrollment and must not change; `label_has_unverifiable_row` for an unloaded key and for another kind; the lineage guards L1 to L3 and the successor uniqueness by raw SQL in every insert form; the negative controls (without the five new guards, with an empty dead-lineage view, with the round 3 label-based gate) must fail these tests |
 | Rotation (3.3.1) | key `A` enrolled, key `B` added, same account: `A` reused, `B` inserted (`rows_reused = 1`, `rows_inserted = 1`); repeat run: both reused, nothing inserted; different account under the same label: `label_bound_to_other_account`, nothing written (also when `B` would have been insertable); account enrolled under another label: `duplicate_account`, nothing written; conflict on the second key id rolls back the first key id's insert; after `account_changed` revocation the label inserts again; E1 with two rows that agree passes, with two rows that disagree is refused, with one row whose key is not loaded and one loaded passes on the loaded one, with none loaded gives `key_unavailable` |
 | Gate | each reason of 5.2; `Reconcile` gate admits a revoked epoch whose current intent has a valid receipt; a pre-registry epoch with an intent is refused; a receipt of an earlier intent does not validate the current one; a cleared intent returns the gate to the pre-E1 path |
 | Receipts (4.2.1) | matrix rows 19 to 23: E5r then second `StartThread` (fresh observation, new receipt with a higher `intent_revision`, old receipt kept, exactly one `thread/start` per intent); re-login to another account between attempts refused; revocation between attempts refused; fenced E5 then second `StartThread`; ACTIVE epoch keeps its receipt valid; a receipt inserted without its intent `UPDATE` leaves nothing after rollback; concurrent second attempts produce one receipt |
@@ -1055,11 +1196,11 @@ unaffected by this design.
 | Slice | Content | Estimate |
 | --- | --- | --- |
 | S-1 | `internal/codexsession`: normalization, fingerprinter, `ObserveAccount`, redaction, keyring loader, tests | 0.75 |
-| S-2 | Migration 20, triggers (insert-time collision guards, uniqueness, transition table, receipts, `key_rotated` successor, fence index), store methods incl. reuse/insert/abort enrollment, gate, E1 compare and per-attempt receipt, refusal event on the complete tuple, migration tests and the per-table replacement attack suite with its negative control | 3.0 |
+| S-2 | Migration 20, triggers (insert-time collision guards, uniqueness over ENABLED, lineage guards, transition table, receipts, `key_rotated` successor edge, fence index), two views, store methods incl. lineage-aware reuse/insert/abort enrollment, gate, E1 compare and per-attempt receipt, refusal event on the complete tuple, migration tests, the per-table replacement attack suite and the lineage sequences, each with negative controls | 3.5 |
 | S-3 | `internal/sessionthread` wiring and fakes; update the eight intent call sites and the three store fakes | 0.75 |
 | S-4 | Owner-run enrollment and revocation tool, five-state attempt machine with reconcile-first startup, crash-point tests, configuration, deploy notes | 1.5 |
 | S-5 | Spec amendment text (R5-A3), invariants, matrix rows, review fixes | 0.75 |
-| Total | | about 6.75 (range 5.75 to 7.75); round 2 added about 0.75 to the first estimate of 5.5, round 3 added 0.5 (the attack suite and guard set) |
+| Total | | about 7.25 (range 6.25 to 8.25); round 2 added about 0.75 to the first estimate of 5.5, round 3 added 0.5 (the attack suite and guard set), round 4 added 0.5 (lineage column, views, edge, enrollment step 0, sequences) |
 
 Real-runtime checks (6.3): about 0.5 to 1 day of elapsed verifier time, gated on owner
 availability and B5; not part of the estimate above.
@@ -1207,7 +1348,8 @@ Self-found while editing, flagged because it changes behavior and was not reques
   never changed. Fixed in 3.5 and 5.2: a `key_rotated` revocation is admitted only while a
   non-revoked successor row of the same label and kind exists, and a receipt naming such a
   row stays valid while that successor exists. The guard SQL for the revocation insert was
-  checked in the same probe.
+  checked in the same probe. **Superseded in round 4 (section 12):** "a successor of the same
+  label" was too weak; the rule is now bound to the lineage.
 - **A guard the SQL could not express.** 3.3.2 said the `LOGIN_ISSUED -> BOUND` trigger
   checks that the row counters equal the number of loaded key ids; a trigger cannot see the
   keyring. The trigger now checks `rows_inserted + rows_reused >= 1` and the Go method checks
@@ -1227,4 +1369,43 @@ a SQL sketch behaves as stated on one driver and SQLite version for the listed s
 It is not the migration, not a test of the Go methods, and not evidence about authentication
 or A/B isolation. The probe sources are scratch work outside the repository
 (`_inputs/claude-r5a2f-20261009/probe-r3/`); the implementation slice re-creates them as
+repository tests.
+
+## 12. Round 4 (answers to the third codex-a review, of `f155a95`)
+
+Verdict CHANGES_REQUESTED, one P1, no non-blocking findings. The reviewer reproduced the defect
+with an executable counterexample on the repository's driver and confirmed that the rest of
+the range (build, vet, 29 test packages, hygiene, signatures, identity, the 98-check probe and
+its negative control) is sound.
+
+| Finding | Change | Where |
+| --- | --- | --- |
+| P1 the `key_rotated` exception accepts any enabled row of the label as a successor, so rotation -> terminal revocation of the successor -> another account enrolled under the label makes the old receipt valid again, and the original `key_rotated` revocation cannot be upgraded because revocations are append-only | A label is a reusable name, not an account lineage. Registry rows get an immutable `lineage_id`; enrollment into a live label joins its lineage, enrollment into a label with no ENABLED row starts a fresh one, and an ended lineage id is never reused (guards L1 to L3). A `key_rotated` revocation records its successor (`successor_id`: same lineage, another row, another key id, ENABLED, one predecessor per successor). A terminal revocation of any row ends the whole lineage (view `account_identity_lineage_dead`), including rows retired earlier by rotation. The gate judges the receipt by its lineage and never looks at other rows of the label. | 3.1, 3.3.1, 3.5, 3.6.1 rule 8, 3.6.2, 5.2 |
+| Required negative cases: rotation -> terminal successor revocation -> re-enrollment of a different account and of the same account; successive rotations; the old epoch must remain refused; a fresh epoch may use the new enrollment; no comparison of digests across HMAC keys | Matrix rows 28 to 31 and test sequences (a) to (e) in 6.1; the probe asserts each, including that a fresh epoch is admitted on the new enrollment. No step compares digests across key ids: the same-account evidence for a rotation is a reused row **under its own key** (3.3.1). | 4.6, 6.1 |
+
+Consequences and additions that were not requested (flagged for the reviewer):
+
+- **Enrollment step 0** (`label_has_unverifiable_row`): an enrollment aborts when the label has
+  an ENABLED row whose key is not loaded or whose identifier kind differs. Without it a lineage
+  could be extended, or a second account enrolled next to an unverifiable row, without every
+  existing row having been re-verified. It adds an ordering rule to rotation (revoke the old
+  rows before removing the old key, 2.5).
+- **Receipts can only name an ENABLED row** (guard `seip_enabled`).
+- **Uniqueness U1 and U2 and "enabled" now use one definition** (the view), so a partially
+  revoked lineage cannot leave an unrevoked sibling that blocks or confuses a later enrollment.
+- **One-to-one rotation edge** has a cost: merging two old keys into one new key needs two new
+  key ids or two rotations in sequence (3.1).
+- Observation, not change: the terminal revocation command revokes every ENABLED row of the
+  lineage, but correctness no longer depends on it.
+
+Effort: S-2 grows from 3.0 to 3.5 worker days; total about 7.25 (range 6.25 to 8.25).
+
+What did not change: the check is still label-level, passes a lying guest, misses a credential
+swap after E1 and an expired token; R1 to R10 are open. Lineage records that the **owner's
+enrollment chain** treated rows as one account on the basis of matching label-level
+digests; it is not stronger evidence about the account than the digests themselves, and a raw
+SQL writer can still claim a live lineage (3.6.1). The probe is a SQL sketch on one driver,
+in memory; the gate is modelled as a query; the Go enrollment and gate are not written. The
+probe sources and logs are scratch work outside the repository
+(`_inputs/claude-r5a2f-20261009/probe-r4/`); the implementation slice re-creates them as
 repository tests.
