@@ -68,8 +68,13 @@ Typical flow (steps 1 and 2 are writes; steps 3 and 4 are read-only):
 
 1. `submit_task` with repository, base ref, objective, and an idempotency key.
 2. `start_attempt` with the returned task ID. `profile` is only a legacy worker-role
-   marker (default `openai-primary`, which means the `worker` role); the Controller
-   resolves the real route.
+   marker (default `openai-primary`, which means the `worker` role). Only with
+   `MCP_GATEWAY_CONTROLLER_URL` set does the Controller resolve and freeze the real
+   route. Without it, `start_attempt` (and `retry_task`) write the attempt straight to
+   SQLite with no frozen route, and a later dispatch returns `409 attempt has no frozen
+   route snapshot` (`internal/mcp/server.go:238-246,336-340`; `internal/api/server.go:432-435`).
+   Set the URL before creating executable attempts; enabling it later does not repair
+   existing attempts.
 3. `get_task` and `get_task_events` to observe durable state.
 4. `list_tasks` to reconcile the task list after reconnecting.
 
@@ -86,7 +91,8 @@ scheduler, task state, or execution handles; the Controller remains
 authoritative. If the URL is omitted, `dispatch_task` and `continue_task` fail
 closed. That is not a read-only mode: without the URL, `submit_task`,
 `send_message`, `cancel_task`, `start_attempt` and `retry_task` still write the
-Controller SQLite file directly.
+Controller SQLite file directly; the attempts it creates have no frozen route and
+cannot be dispatched later.
 
 ## Confirmation and recovery rules
 

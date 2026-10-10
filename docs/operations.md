@@ -73,7 +73,9 @@ for the worker role; `internal/modelrouter/routes.go:121-143`) and the
 configuration `POST /v1/tasks/{id}/attempts` and `.../retry` return `503`
 "worker route is not available" (`internal/api/server.go:693-707,734-741`).
 The route is frozen on the attempt and revalidated at dispatch
-(`internal/api/server.go:423-436`). When an attempt carries a snapshot, the
+(`internal/api/server.go:423-436`). This applies to Controller-backed creation: MCP
+`start_attempt` and `retry_task` without `MCP_GATEWAY_CONTROLLER_URL` store no
+snapshot, and dispatch then returns `409` (`internal/api/server.go:432-435`). When an attempt carries a snapshot, the
 Job's model, wire API, reasoning effort, base URL and Secret reference come from
 that snapshot rather than from the Controller's static `CODEX_MODEL*` variables
 (`internal/executor/k3s/kubernetes_runtime.go:178-183`); without a snapshot, a request whose model profile differs from the adapter's configured one is rejected at Job creation (`kubernetes_runtime.go:173-175`). What the live
@@ -238,9 +240,18 @@ creating an attempt and without promising live delivery to a running worker.
 Continuing the active worker is a separate retained path: `POST
 /v1/tasks/$TaskID/turns` (MCP `continue_task`) with `attempt_id`, `body` and
 `idempotency_key` delivers one idempotent follow-up turn to the existing
-attempt through a configured message sender; it neither appends a duplicate
-message nor opens a new attempt, and answers `503` when no sender is configured
-(`internal/api/server.go:770-824`). Both paths
+attempt through a configured message sender; it does not open a new
+attempt, and answers `503` when no sender is configured
+(`internal/api/server.go:770-824`). The REST route alone records one continuation
+and one user message per key. The MCP `continue_task` path does not: with a
+Controller URL the gateway records a continuation under the caller's key
+(`internal/mcp/server.go:306`) and its Controller client then posts `/turns` with a
+generated key (`internal/mcp/controller_client.go:89-96`), so the Controller records a
+second continuation and a second user message. A review probe on 48e744d recorded
+two durable user messages per MCP call (DELIVERED and UNKNOWN). This is a known source
+limitation on main; it holds as a single message only once the unmerged Controller-backed
+fix lands. Repeating the exact original key still returns the stored record and makes no
+second worker call, but does not repair the extra message. Never send a new key. Both paths
 require their own preconditions (existing task/attempt, idempotency keys);
 neither is SSH, a TTY, or live conversation. What remains unproven in any
 given deployment is the configured sender reaching a live worker, not the

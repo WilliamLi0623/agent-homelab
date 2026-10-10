@@ -88,7 +88,8 @@ The gateway is **not** read-only in general. It opens the Controller SQLite
 file directly, so `submit_task`, `send_message` and `cancel_task` write the
 store without the Controller HTTP layer, and `start_attempt` and `retry_task`
 do too unless `MCP_GATEWAY_CONTROLLER_URL` is set (`internal/mcp/server.go:213-392`).
-Without that URL only `dispatch_task` and `continue_task` fail closed. With it,
+Without that URL only `dispatch_task` and `continue_task` fail closed, and attempts
+created that way carry no frozen route, so a later dispatch returns `409`. With it,
 dispatch, continuation, `start_attempt` and `retry_task` are forwarded to the
 existing Controller HTTP API; the adapter may not open a second K3s/Proxmox
 execution path or silently fall back to append-only `send_message`. The

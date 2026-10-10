@@ -262,10 +262,17 @@ Rechecked for the same kind of overstatement (every occurrence of "Hermes",
   annotations) were rechecked against `internal/mcp/principals.go`, `transport.go` and
   `server.go` and are unchanged.
 
-Observation (not documented as fact, no code changed): the gateway's `continue_task`
+Round 3 update: the codex-a probes against 48e744d were re-run here on a scratch copy
+(log `_inputs/claude-p30-20261009/r3-logs/red-r3-candidate.log`): one MCP `continue_task`
+leaves two durable user messages (DELIVERED and UNKNOWN), same-key readback returns the
+same record with one worker call; offline `start_attempt` stores no route and dispatch
+returns 409. operations.md, chatgpt-mcp-app.md, security.md and deployment.md now say so;
+the fix is outside this docs lane. Original round-2 observation:
+
+Observation (no code changed): the gateway's `continue_task`
 calls `DeliverContinuation` in the shared SQLite store with the caller's key and, as
 its sender, `ControllerClient.SendMessageForAttempt`
 (`internal/mcp/controller_client.go:83-109`), which posts to `/v1/tasks/{id}/turns`
 with a generated key; that route runs `DeliverContinuation` again. One MCP
 continuation therefore appears to create two continuation records and two user
-messages. This was read, not exercised; it is for the orchestrator to confirm.
+messages. This was read in round 2 and exercised by the round 3 probe above.

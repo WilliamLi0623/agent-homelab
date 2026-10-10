@@ -157,8 +157,9 @@ Of the ten tools, `get_task`, `list_tasks`, `get_task_events`, `submit_task`,
 SQLite state. `dispatch_task` and `continue_task` need
 `MCP_GATEWAY_CONTROLLER_URL` and fail closed without it; with it they, and
 `start_attempt` and `retry_task`, are forwarded to the existing Controller HTTP
-API (`internal/mcp/server.go:171-176,228-250,295-345`). The gateway never adds a
-second scheduler.
+API (`internal/mcp/server.go:171-176,228-250,295-345`). Attempts created without
+the URL have no frozen route and cannot be dispatched later; set the URL first. The
+gateway never adds a second scheduler.
 
 The live P22–P25 evidence, including the successful GLM Chat Completions
 terminal loop and release reconciliation, is recorded in
