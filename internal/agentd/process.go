@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 )
 
 var ErrMissingCodexHome = errors.New("agentd requires an explicit attempt-specific CODEX_HOME")
@@ -20,7 +21,7 @@ type Process struct {
 	Client *Client
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
-	stdout io.ReadCloser
+	stdout *stdoutPump
 	done   chan struct{}
 	mu     sync.Mutex
 	wait   error
@@ -29,7 +30,7 @@ type Process struct {
 func StartProcess(ctx context.Context, executable string, arguments, environment []string) (*Process, error) {
 	cmd := exec.CommandContext(ctx, executable, arguments...)
 	cmd.Env = append(os.Environ(), environment...)
-	return startProcessCommand(cmd, environment)
+	return startProcessCommand(ctx, cmd, environment)
 }
 
 // StartIsolatedProcess launches a child with exactly the supplied environment
@@ -37,10 +38,10 @@ func StartProcess(ctx context.Context, executable string, arguments, environment
 func StartIsolatedProcess(ctx context.Context, executable string, arguments, environment []string) (*Process, error) {
 	cmd := exec.CommandContext(ctx, executable, arguments...)
 	cmd.Env = append([]string(nil), environment...)
-	return startProcessCommand(cmd, environment)
+	return startProcessCommand(ctx, cmd, environment)
 }
 
-func startProcessCommand(cmd *exec.Cmd, environment []string) (*Process, error) {
+func startProcessCommand(ctx context.Context, cmd *exec.Cmd, environment []string) (*Process, error) {
 	if workspace := environmentValue(environment, "CODEX_WORKSPACE"); workspace != "" {
 		cmd.Dir = workspace
 	}
@@ -51,7 +52,7 @@ func startProcessCommand(cmd *exec.Cmd, environment []string) (*Process, error) 
 	// Use our own pipe instead of cmd.StdoutPipe: Wait closes a StdoutPipe read
 	// end as soon as the child exits, which would discard a final response that
 	// the child wrote just before exiting but the client has not read yet.
-	stdout, stdoutWriter, err := os.Pipe()
+	stdoutReader, stdoutWriter, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("open App Server stdout: %w", err)
@@ -59,11 +60,12 @@ func startProcessCommand(cmd *exec.Cmd, environment []string) (*Process, error) 
 	cmd.Stdout = stdoutWriter
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		_ = stdout.Close()
+		_ = stdoutReader.Close()
 		_ = stdoutWriter.Close()
 		return nil, fmt.Errorf("start App Server: %w", err)
 	}
 	_ = stdoutWriter.Close()
+	stdout := newStdoutPump(stdoutReader)
 	process := &Process{Client: NewClient(stdout, stdin), cmd: cmd, stdin: stdin, stdout: stdout, done: make(chan struct{})}
 	go func() {
 		err := cmd.Wait()
@@ -72,6 +74,7 @@ func startProcessCommand(cmd *exec.Cmd, environment []string) (*Process, error) 
 		process.mu.Unlock()
 		close(process.done)
 	}()
+	go process.releaseStdout(ctx, stdout)
 	return process, nil
 }
 
@@ -109,6 +112,38 @@ func environmentValue(environment []string, name string) string {
 		}
 	}
 	return ""
+}
+
+// stdoutDrainGrace bounds how long output may stay open after the child has
+// exited. Normally EOF follows immediately; the bound only matters when a
+// descendant inherited stdout and keeps the pipe open.
+var stdoutDrainGrace = 2 * time.Second
+
+// releaseStdout unblocks a pending read once the process can no longer answer.
+// Cancellation releases it immediately. After a normal exit, buffered output
+// stays readable until EOF; if a descendant keeps the pipe open, the read side
+// is released once the pump has been idle for a grace period.
+func (p *Process) releaseStdout(ctx context.Context, stdout *stdoutPump) {
+	select {
+	case <-ctx.Done():
+		_ = stdout.Close()
+		return
+	case <-p.done:
+	}
+	for {
+		select {
+		case <-stdout.done:
+			return
+		case <-ctx.Done():
+			_ = stdout.Close()
+			return
+		case <-time.After(stdoutDrainGrace):
+			if stdout.idle() {
+				_ = stdout.Close()
+				return
+			}
+		}
+	}
 }
 
 func (p *Process) Done() <-chan struct{} {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +89,109 @@ func TestProcessDeliversResponseWrittenBeforeChildExit(t *testing.T) {
 	}
 	if got := process.Client.reader.Text(); got != `{"id":1,"result":{"ok":true}}` {
 		t.Fatalf("response = %q", got)
+	}
+}
+
+// startDescendantHelper starts the test binary as a parent that spawns a
+// grandchild inheriting stdout and outliving it. role is "hang" (parent blocks
+// after signalling readiness) or "exit" (parent answers one request, then exits
+// while the grandchild keeps stdout open).
+func startDescendantHelper(t *testing.T, ctx context.Context, role string) (*Process, string) {
+	t.Helper()
+	ready := t.TempDir() + "/ready"
+	process, err := StartProcess(ctx, os.Args[0], []string{"-test.run=^TestDescendantHelperProcess$"}, []string{"AGENTD_DESCENDANT_ROLE=" + role, "AGENTD_DESCENDANT_READY=" + ready})
+	if err != nil {
+		t.Fatalf("StartProcess() error = %v", err)
+	}
+	t.Cleanup(func() { _ = process.Close() })
+	return process, ready
+}
+
+func TestDescendantHelperProcess(t *testing.T) {
+	role := os.Getenv("AGENTD_DESCENDANT_ROLE")
+	switch role {
+	case "":
+		return
+	case "grandchild":
+		time.Sleep(4 * time.Second)
+		os.Exit(0)
+	}
+	grandchild := exec.Command(os.Args[0], "-test.run=^TestDescendantHelperProcess$")
+	grandchild.Env = []string{"AGENTD_DESCENDANT_ROLE=grandchild"}
+	grandchild.Stdout = os.Stdout
+	if err := grandchild.Start(); err != nil {
+		os.Exit(2)
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	if !scanner.Scan() {
+		os.Exit(3)
+	}
+	if role == "exit" {
+		fmt.Fprintln(os.Stdout, `{"id":1,"result":{"ok":true}}`)
+		os.Exit(0)
+	}
+	_ = os.WriteFile(os.Getenv("AGENTD_DESCENDANT_READY"), []byte("ready"), 0600)
+	select {}
+}
+
+// Cancelling a pending read must not wait for a descendant that inherited
+// stdout and outlives the killed child.
+func TestProcessCancellationUnblocksReadHeldByDescendant(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	process, ready := startDescendantHelper(t, ctx, "hang")
+	result := make(chan error, 1)
+	go func() {
+		_, err := process.Client.call(ctx, "ping", map[string]any{})
+		result <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("helper never received the request")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	started := time.Now()
+	cancel()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("call() succeeded after cancellation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("read still blocked %s after cancellation because a descendant holds stdout", time.Since(started))
+	}
+	select {
+	case <-process.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("child was not reaped after cancellation")
+	}
+}
+
+// After a normal exit the buffered response stays readable even though a
+// descendant keeps stdout open, and the read side is then released instead of
+// blocking until the descendant exits.
+func TestProcessReleasesStdoutAfterExitWhenDescendantHoldsIt(t *testing.T) {
+	previous := stdoutDrainGrace
+	stdoutDrainGrace = 100 * time.Millisecond
+	t.Cleanup(func() { stdoutDrainGrace = previous })
+	process, _ := startDescendantHelper(t, context.Background(), "exit")
+	if err := process.Client.write(map[string]any{"id": 1, "method": "ping", "params": map[string]any{}}); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	<-process.Done()
+	if !process.Client.reader.Scan() || process.Client.reader.Text() != `{"id":1,"result":{"ok":true}}` {
+		t.Fatalf("response written before exit was lost: %v", process.Client.reader.Err())
+	}
+	started := time.Now()
+	for process.Client.reader.Scan() {
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("stdout stayed open %s after exit because a descendant holds it", elapsed)
 	}
 }
 
