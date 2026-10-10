@@ -47,6 +47,7 @@ func newGuestIdentityObserverFixture(t *testing.T, sshdOutput func(paths map[str
 		bootstrapGuestIdentityMarkerPath:         string(expected),
 		bootstrapGuestIdentityHostPublicKeyPath:  hostKey + "\n",
 		bootstrapGuestIdentityAuthorizedKeysPath: "existing-key-line\n" + key + "\n",
+		bootstrapGuestIdentityAuthorizedKeysFile: key + "\n",
 	} {
 		if err := os.WriteFile(paths[production], []byte(fixture), 0600); err != nil {
 			t.Fatal(err)
@@ -85,10 +86,17 @@ func (f guestIdentityObserverFixture) parser() *bootstrapGuestIdentityObserveOut
 	}
 }
 
-// installedGuestSSHDOutput is the effective sshd configuration of an installed
-// guest, with the production host key path the parser pins.
-func installedGuestSSHDOutput(map[string]string) string {
+// guestSSHDBaseOutput is the effective sshd configuration of an installed
+// guest, with the production host key path the parser pins, before the
+// authorization directives.
+func guestSSHDBaseOutput() string {
 	return "passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\nhostkey " + bootstrapGuestIdentityHostKeyPath
+}
+
+// installedGuestSSHDOutput adds the dedicated authorization file as the only
+// effective root authorization source.
+func installedGuestSSHDOutput(map[string]string) string {
+	return guestSSHDBaseOutput() + "\nauthorizedkeysfile " + bootstrapGuestIdentityAuthorizedKeysFile + "\nauthorizedkeyscommand none\ntrustedusercakeys none"
 }
 
 // Review finding 04-04: capture_bounded preserves the command's trailing

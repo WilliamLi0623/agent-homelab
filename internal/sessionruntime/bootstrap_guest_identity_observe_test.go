@@ -168,7 +168,7 @@ func TestObserveBootstrapGuestIdentityRejectsIncorrectGuestFacts(t *testing.T) {
 		{name: "derived host key differs", derived: "ssh-ed25519 DIFFERENT_PUBLIC_KEY", want: ErrConsoleMalformedOutput},
 		{name: "authorized key absent", keyCount: "0", want: ErrConsoleMalformedOutput},
 		{name: "authorized key duplicated", keyCount: "2", want: ErrConsoleMalformedOutput},
-		{name: "password enabled", sshd: "hostkey /etc/ssh/ssh_host_p28_ed25519_key\npasswordauthentication yes\nkbdinteractiveauthentication no\npubkeyauthentication yes", want: ErrConsoleMalformedOutput},
+		{name: "password enabled", sshd: "hostkey /etc/ssh/ssh_host_p28_ed25519_key\npasswordauthentication yes\nkbdinteractiveauthentication no\npubkeyauthentication yes\nauthorizedkeysfile " + bootstrapGuestIdentityAuthorizedKeysFile + "\nauthorizedkeyscommand none\ntrustedusercakeys none", want: ErrConsoleMalformedOutput},
 		{name: "extra effective host key", sshd: validGuestIdentitySSHDOutput() + "\nhostkey /etc/ssh/ssh_host_ed25519_key", want: ErrConsoleMalformedOutput},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -330,5 +330,5 @@ func guestIdentityObserveScriptFromFrame(frame string) (string, bool) {
 }
 
 func validGuestIdentitySSHDOutput() string {
-	return "hostkey /etc/ssh/ssh_host_p28_ed25519_key\npasswordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes"
+	return "hostkey /etc/ssh/ssh_host_p28_ed25519_key\npasswordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\nauthorizedkeysfile " + bootstrapGuestIdentityAuthorizedKeysFile + "\nauthorizedkeyscommand none\ntrustedusercakeys none"
 }

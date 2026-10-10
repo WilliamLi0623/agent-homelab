@@ -109,7 +109,7 @@ func TestBootstrapGuestIdentityCommandInstallsSafelyInLinuxFixture(t *testing.T)
 	writeGuestIdentityShim(t, shimDir, "stat", "if [ \"$1\" = -c ] && [ \"$2\" = %u ]; then printf '0\\n'; elif [ \"$1\" = -c ] && [ \"$2\" = '%u %h' ]; then links=$(/usr/bin/stat -c %h -- \"$4\") || exit 1; printf '0 %s\\n' \"$links\"; else exec /usr/bin/stat \"$@\"; fi\n")
 	hostKey := publicMaterialFixture(t)
 	writeGuestIdentityShim(t, shimDir, "ssh-keygen", "#!/bin/sh\nif [ \"$1\" = -y ]; then printf '%s\\n' '"+hostKey+"'; exit 0; fi\n[ \"$1\" = -q ] || exit 71\nshift 5\n[ \"$1\" = -f ] || exit 72\nkey=$2\n[ ! -e \"$key\" ] && [ ! -e \"$key.pub\" ] || exit 73\nprintf 'fixture-private\\n' > \"$key\"\nprintf '%s\\n' '"+hostKey+"' > \"$key.pub\"\n")
-	writeGuestIdentityShim(t, shimDir, "sshd", "case \"$*\" in *-t*) exit 0;; *-T*) printf 'passwordauthentication no\\nkbdinteractiveauthentication no\\npubkeyauthentication yes\\nhostkey "+paths[bootstrapGuestIdentityHostKeyPath]+"\\n';; *) exit 74;; esac\n")
+	writeGuestIdentityShim(t, shimDir, "sshd", "case \"$*\" in *-t*) exit 0;; *-T*) printf 'passwordauthentication no\\nkbdinteractiveauthentication no\\npubkeyauthentication yes\\nhostkey "+paths[bootstrapGuestIdentityHostKeyPath]+"\\nauthorizedkeysfile "+paths[bootstrapGuestIdentityAuthorizedKeysFile]+"\\nauthorizedkeyscommand none\\ntrustedusercakeys none\\n';; *) exit 74;; esac\n")
 	writeGuestIdentityShim(t, shimDir, "systemctl", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GUEST_FIXTURE_SYSTEMCTL_LOG\"\n")
 	log := filepath.Join(root, "systemctl.log")
 	cmd := exec.Command("sh", "-c", script)
@@ -343,6 +343,7 @@ func makeGuestIdentityFixturePaths(t *testing.T, root string) map[string]string 
 		bootstrapGuestIdentityHostKeyPath:        filepath.Join(root, "etc", "ssh", "ssh_host_p28_ed25519_key"),
 		bootstrapGuestIdentityHostPublicKeyPath:  filepath.Join(root, "etc", "ssh", "ssh_host_p28_ed25519_key.pub"),
 		bootstrapGuestIdentityDropinPath:         filepath.Join(root, "etc", "ssh", "sshd_config.d", "00-p28-session.conf"),
+		bootstrapGuestIdentityAuthorizedKeysFile: filepath.Join(root, "etc", "ssh", "p28_session_authorized_keys"),
 		bootstrapGuestIdentityMarkerPath:         filepath.Join(root, "etc", "codex-session", "bootstrap-identity.json"),
 		"/root":                                  filepath.Join(root, "root"),
 		bootstrapGuestIdentityAuthorizedKeysPath: filepath.Join(root, "root", ".ssh", "authorized_keys"),

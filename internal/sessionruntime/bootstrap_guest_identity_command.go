@@ -17,6 +17,7 @@ const (
 	bootstrapGuestIdentitySSHDirectory         = "/etc/ssh"
 	bootstrapGuestIdentityDropinDirectory      = "/etc/ssh/sshd_config.d"
 	bootstrapGuestIdentityDropinPath           = "/etc/ssh/sshd_config.d/00-p28-session.conf"
+	bootstrapGuestIdentityAuthorizedKeysFile   = "/etc/ssh/p28_session_authorized_keys"
 	bootstrapGuestIdentitySessionDirectory     = "/etc/codex-session"
 	bootstrapGuestIdentityMarkerPath           = "/etc/codex-session/bootstrap-identity.json"
 	bootstrapGuestIdentityRootSSHDirectory     = "/root/.ssh"
@@ -76,10 +77,10 @@ func makeBootstrapGuestIdentityCommand(binding store.SessionRuntimeBinding, clie
 		"for path in /etc/codex-session /root/.ssh " + bootstrapGuestIdentityCodexHomeParent + "; do if [ -e \"$path\" ] || [ -L \"$path\" ]; then check_dir \"$path\"; fi; done\n" +
 		"[ -d /etc/ssh ] && [ -d /etc/ssh/sshd_config.d ] || fail\n" +
 		"[ -d /root ] || fail\n" +
-		"for path in " + bootstrapGuestIdentityHostKeyPath + " " + bootstrapGuestIdentityHostPublicKeyPath + " " + bootstrapGuestIdentityDropinPath + " " + bootstrapGuestIdentityMarkerPath + " " + home + "; do [ ! -e \"$path\" ] && [ ! -L \"$path\" ] || fail; done\n" +
+		"for path in " + bootstrapGuestIdentityHostKeyPath + " " + bootstrapGuestIdentityHostPublicKeyPath + " " + bootstrapGuestIdentityDropinPath + " " + bootstrapGuestIdentityAuthorizedKeysFile + " " + bootstrapGuestIdentityMarkerPath + " " + home + "; do [ ! -e \"$path\" ] && [ ! -L \"$path\" ] || fail; done\n" +
 		"[ ! -L " + bootstrapGuestIdentityAuthorizedKeysPath + " ] || fail\n" +
 		"if [ -e " + bootstrapGuestIdentityAuthorizedKeysPath + " ]; then [ -f " + bootstrapGuestIdentityAuthorizedKeysPath + " ] || fail; metadata=$(stat -c '%u %h' -- " + bootstrapGuestIdentityAuthorizedKeysPath + " 2>/dev/null) || fail; set -- $metadata; [ \"$#\" = 2 ] && [ \"$1\" = 0 ] && [ \"$2\" = 1 ] || fail; unsafe=$(find " + bootstrapGuestIdentityAuthorizedKeysPath + " -maxdepth 0 -perm /022 -print 2>/dev/null) || fail; [ -z \"$unsafe\" ] || fail; fi\n" +
-		"for path in " + bootstrapGuestIdentityHostKeyPath + " " + bootstrapGuestIdentityHostPublicKeyPath + " " + bootstrapGuestIdentityDropinPath + " " + bootstrapGuestIdentityMarkerPath + " " + bootstrapGuestIdentityAuthorizedKeysPath + "; do if [ -e \"$path\" ] || [ -L \"$path\" ]; then mount=$(findmnt --noheadings --output TARGET --target \"$path\" 2>/dev/null) || fail; [ \"$mount\" = / ] || fail; fi; done\n" +
+		"for path in " + bootstrapGuestIdentityHostKeyPath + " " + bootstrapGuestIdentityHostPublicKeyPath + " " + bootstrapGuestIdentityDropinPath + " " + bootstrapGuestIdentityAuthorizedKeysFile + " " + bootstrapGuestIdentityMarkerPath + " " + bootstrapGuestIdentityAuthorizedKeysPath + "; do if [ -e \"$path\" ] || [ -L \"$path\" ]; then mount=$(findmnt --noheadings --output TARGET --target \"$path\" 2>/dev/null) || fail; [ \"$mount\" = / ] || fail; fi; done\n" +
 		"[ -d /etc/codex-session ] || mkdir -m 700 /etc/codex-session || fail\n" +
 		"[ -d /root/.ssh ] || mkdir -m 700 /root/.ssh || fail\n" +
 		// `codex app-server` refuses a CODEX_HOME that does not exist.
@@ -96,13 +97,20 @@ func makeBootstrapGuestIdentityCommand(binding store.SessionRuntimeBinding, clie
 		"stored=$(awk 'NF >= 2 {print $1 \" \" $2}' " + bootstrapGuestIdentityHostPublicKeyPath + " 2>/dev/null) || fail\n" +
 		"[ -n \"$derived\" ] && [ \"$derived\" = \"$stored\" ] || fail\n" +
 		"printf '%s\\n' '" + markers[4] + "'; cat -- " + bootstrapGuestIdentityHostPublicKeyPath + "\n" +
-		"printf '%s\\n' 'HostKey " + bootstrapGuestIdentityHostKeyPath + "' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' > " + bootstrapGuestIdentityDropinPath + " 2>/dev/null || fail\n" +
+		// The generation key is the only root authorization sshd consults: the
+		// inherited authorized_keys/authorized_keys2, an AuthorizedKeysCommand
+		// or a trusted user CA from the template are all made ineffective, and
+		// the effective configuration is read back below.
+		"printf '%s\\n' \"$CLIENT_KEY\" > " + bootstrapGuestIdentityAuthorizedKeysFile + " 2>/dev/null || fail\n" +
+		"chmod 600 " + bootstrapGuestIdentityAuthorizedKeysFile + " 2>/dev/null || fail\n" +
+		"awk -v expected=\"$CLIENT_KEY\" 'NR == 1 && $0 == expected {n = 1; next} {bad = 1} END {if (n != 1 || bad) exit 1}' " + bootstrapGuestIdentityAuthorizedKeysFile + " || fail\n" +
+		"printf '%s\\n' 'HostKey " + bootstrapGuestIdentityHostKeyPath + "' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' 'AuthorizedKeysFile " + bootstrapGuestIdentityAuthorizedKeysFile + "' 'AuthorizedKeysCommand none' 'TrustedUserCAKeys none' > " + bootstrapGuestIdentityDropinPath + " 2>/dev/null || fail\n" +
 		"chmod 600 " + bootstrapGuestIdentityDropinPath + " 2>/dev/null || fail\n" +
 		"if [ -s " + bootstrapGuestIdentityAuthorizedKeysPath + " ]; then last_newline=$(tail -c 1 " + bootstrapGuestIdentityAuthorizedKeysPath + " | wc -l) || fail; [ \"$last_newline\" -gt 0 ] || printf '\\n' >> " + bootstrapGuestIdentityAuthorizedKeysPath + " || fail; fi\n" +
 		"printf '%s\\n' \"$CLIENT_KEY\" >> " + bootstrapGuestIdentityAuthorizedKeysPath + " || fail\n" +
 		"sshd -t 2>/dev/null || fail\n" +
 		"effective=$(sshd -T 2>/dev/null) || fail\n" +
-		"printf '%s\\n' \"$effective\" | awk 'BEGIN {hostkeys=0; ok=1} $1==\"hostkey\" {hostkeys++; if ($2!=\"" + bootstrapGuestIdentityHostKeyPath + "\") ok=0} $1==\"passwordauthentication\" && $2==\"no\" {password=1} $1==\"kbdinteractiveauthentication\" && $2==\"no\" {keyboard=1} $1==\"pubkeyauthentication\" && $2==\"yes\" {pubkey=1} END {if (hostkeys!=1 || !password || !keyboard || !pubkey || !ok) exit 1}' || fail\n" +
+		"printf '%s\\n' \"$effective\" | awk 'BEGIN {hostkeys=0; ok=1} $1==\"hostkey\" {hostkeys++; if ($2!=\"" + bootstrapGuestIdentityHostKeyPath + "\") ok=0} $1==\"passwordauthentication\" && $2==\"no\" {password=1} $1==\"kbdinteractiveauthentication\" && $2==\"no\" {keyboard=1} $1==\"pubkeyauthentication\" && $2==\"yes\" {pubkey=1} $1==\"authorizedkeysfile\" {keyfiles++; if (NF!=2 || $2!=\"" + bootstrapGuestIdentityAuthorizedKeysFile + "\") ok=0} $1==\"authorizedkeyscommand\" {keycommands++; if (NF!=2 || $2!=\"none\") ok=0} $1==\"trustedusercakeys\" {usercas++; if (NF!=2 || $2!=\"none\") ok=0} END {if (hostkeys!=1 || !password || !keyboard || !pubkey || keyfiles!=1 || keycommands!=1 || usercas!=1 || !ok) exit 1}' || fail\n" +
 		// The guest network is still fenced here. A running sshd listener keeps
 		// the host keys it loaded at start, so it must reload the pinned key.
 		"systemctl try-restart ssh.service 2>/dev/null || fail\n" +

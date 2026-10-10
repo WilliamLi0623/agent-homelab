@@ -46,7 +46,10 @@ func makeBootstrapGuestIdentityObserveCommand(binding store.SessionRuntimeBindin
 	markerPath := bootstrapGuestIdentityMarkerPath
 	hostKeyPath := bootstrapGuestIdentityHostKeyPath
 	hostPubPath := bootstrapGuestIdentityHostPublicKeyPath
-	authorizedPath := bootstrapGuestIdentityAuthorizedKeysPath
+	// The dedicated file is the only root authorization sshd may consult; the
+	// observer proves it holds exactly the generation key and that sshd's
+	// effective configuration names no other source.
+	authorizedPath := bootstrapGuestIdentityAuthorizedKeysFile
 	script := "set -eu\n" +
 		"exec 2>/dev/null\n" +
 		"LC_ALL=C; export LC_ALL\n" +
@@ -63,11 +66,11 @@ func makeBootstrapGuestIdentityObserveCommand(binding store.SessionRuntimeBindin
 		"printf '%s\\n' '" + markers[4] + "'; marker_size=$(stat -c %s " + markerPath + ") || exit 1; [ \"$marker_size\" -le 4096 ] || exit 1; capture_bounded \"$CAPTURE_TOKEN\" 8192 base64 -w 0 " + markerPath + " || exit 1; marker=$CAPTURED; printf '%s\\n' \"$marker\"\n" +
 		"printf '%s\\n' '" + markers[5] + "'; capture_bounded \"$CAPTURE_TOKEN\" 4096 ssh-keygen -y -f " + hostKeyPath + " || exit 1; derived=$(printf '%s' \"$CAPTURED\"); printf '%s\\n' \"$derived\"\n" +
 		"printf '%s\\n' '" + markers[6] + "'; pub_size=$(stat -c %s " + hostPubPath + ") || exit 1; [ \"$pub_size\" -le 8192 ] || exit 1; capture_bounded \"$CAPTURE_TOKEN\" 8192 awk 'NF >= 2 {print $1 \" \" $2}' " + hostPubPath + " || exit 1; stored=$(printf '%s' \"$CAPTURED\"); printf '%s\\n' \"$stored\"\n" +
-		"printf '%s\\n' '" + markers[7] + "'; authorized_size=$(stat -c %s " + authorizedPath + ") || exit 1; [ \"$authorized_size\" -le 1048576 ] || exit 1; count=$(awk -v expected=\"$CLIENT_KEY\" '$0 == expected {n++} END {print n+0}' " + authorizedPath + ") || exit 1; printf '%s\\n' \"$count\"\n" +
+		"printf '%s\\n' '" + markers[7] + "'; authorized_size=$(stat -c %s " + authorizedPath + ") || exit 1; [ \"$authorized_size\" -le 1048576 ] || exit 1; count=$(awk -v expected=\"$CLIENT_KEY\" '$0 == expected {n++; next} {other++} END {print (other ? 0 : n+0)}' " + authorizedPath + ") || exit 1; printf '%s\\n' \"$count\"\n" +
 		"sshd -t || exit 1\n" +
 		"capture_bounded \"$CAPTURE_TOKEN\" 8192 sshd -T || exit 1; effective=$CAPTURED\n" +
 		"[ ${#effective} -le 16384 ] || exit 1\n" +
-		"printf '%s\\n' '" + markers[8] + "'; printf '%s\\n' \"$effective\" | awk '$1 == \"hostkey\" || $1 == \"passwordauthentication\" || $1 == \"kbdinteractiveauthentication\" || $1 == \"pubkeyauthentication\"'\n" +
+		"printf '%s\\n' '" + markers[8] + "'; printf '%s\\n' \"$effective\" | awk '$1 == \"hostkey\" || $1 == \"passwordauthentication\" || $1 == \"kbdinteractiveauthentication\" || $1 == \"pubkeyauthentication\" || $1 == \"authorizedkeysfile\" || $1 == \"authorizedkeyscommand\" || $1 == \"trustedusercakeys\"'\n" +
 		"printf '%s\\n' '" + markers[9] + "'\n"
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
 	return markers, consoleScriptCommandEncoded(encoded, "bash"), expectedMarker, nil
@@ -263,6 +266,9 @@ type bootstrapGuestIdentityObserveOutputParser struct {
 	passwordNo      bool
 	kbdNo           bool
 	pubkeyYes       bool
+	keyFileCount    int
+	keyCommandNone  bool
+	userCANone      bool
 }
 
 func (parser *bootstrapGuestIdentityObserveOutputParser) consume(chunk []byte) (bootstrapGuestIdentityObserveObservation, bool, error) {
@@ -305,7 +311,7 @@ func (parser *bootstrapGuestIdentityObserveOutputParser) consumeLine(line string
 	}
 	if parser.state == 16 {
 		if markerIndex == 9 {
-			if parser.hostKeyCount != 1 || !parser.passwordNo || !parser.kbdNo || !parser.pubkeyYes {
+			if parser.hostKeyCount != 1 || !parser.passwordNo || !parser.kbdNo || !parser.pubkeyYes || parser.keyFileCount != 1 || !parser.keyCommandNone || !parser.userCANone {
 				return false, errors.New("effective SSH configuration is incomplete")
 			}
 			return true, nil
@@ -417,6 +423,23 @@ func (parser *bootstrapGuestIdentityObserveOutputParser) consumeSSHDLine(line st
 			return errors.New("public key authentication is disabled")
 		}
 		parser.pubkeyYes = true
+	case "authorizedkeysfile":
+		// Exactly the dedicated file: any additional or default source would
+		// keep inherited root authorizations effective.
+		parser.keyFileCount++
+		if parser.keyFileCount != 1 || fields[1] != bootstrapGuestIdentityAuthorizedKeysFile {
+			return errors.New("unexpected effective authorized keys file")
+		}
+	case "authorizedkeyscommand":
+		if parser.keyCommandNone || fields[1] != "none" {
+			return errors.New("authorized keys command is effective")
+		}
+		parser.keyCommandNone = true
+	case "trustedusercakeys":
+		if parser.userCANone || fields[1] != "none" {
+			return errors.New("trusted user CA keys are effective")
+		}
+		parser.userCANone = true
 	default:
 		return errors.New("unexpected effective SSH directive")
 	}
