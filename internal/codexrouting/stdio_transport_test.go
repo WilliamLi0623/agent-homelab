@@ -88,6 +88,27 @@ func TestCodexAppServerTransportHonorsCancellationAndCleansUpChild(t *testing.T)
 	}
 }
 
+func TestCodexAppServerTransportCancellationIsNotHeldByDescendantStdout(t *testing.T) {
+	helper, marker := buildStdioTransportHelper(t, "descendant-hang")
+	transport := CodexAppServerTransport{Executable: helper, Environment: helperEnvironment(t, marker, "descendant-hang")}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	started := time.Now()
+	_, err := transport.Call(ctx, accountRateLimitsReadMethod, struct{}{})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Call() error = %v, want context deadline exceeded", err)
+	}
+	// The descendant keeps stdout open for several seconds; Call must return
+	// shortly after the deadline instead of waiting for it.
+	if elapsed := time.Since(started); elapsed > 2500*time.Millisecond {
+		t.Fatalf("Call() took %s; a descendant holding stdout delayed cancellation", elapsed)
+	}
+	if !markerContains(t, marker, accountRateLimitsReadMethod) {
+		t.Fatalf("helper marker does not show rate-limits request: %s", readMarker(t, marker))
+	}
+}
+
 func TestCodexAppServerTransportStopsChildAfterSuccessfulCall(t *testing.T) {
 	helper, marker := buildStdioTransportHelper(t, "exit")
 	transport := CodexAppServerTransport{Executable: helper, Environment: helperEnvironment(t, marker, "exit")}
@@ -168,12 +189,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"time"
 )
 
 func main() {
 	marker := os.Getenv("P27_STDIO_HELPER_MARKER")
 	mode := os.Getenv("P27_STDIO_HELPER_MODE")
+	if mode == "descendant-holder" {
+		time.Sleep(4 * time.Second)
+		return
+	}
 	appendMarker := func(value string) {
 		file, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err != nil {
@@ -220,6 +246,16 @@ func main() {
 				return
 			case "missing":
 				return
+			case "descendant-hang":
+				holder := exec.Command(os.Args[0])
+				holder.Env = []string{"P27_STDIO_HELPER_MODE=descendant-holder"}
+				holder.Stdout = os.Stdout
+				if holder.Start() != nil {
+					return
+				}
+				for {
+					time.Sleep(time.Second)
+				}
 			case "hang":
 				for {
 					time.Sleep(time.Second)
