@@ -163,6 +163,9 @@ func (c *ControllerClient) ForwardContinuation(ctx context.Context, taskID, atte
 	return ContinueTaskResult{}, fmt.Errorf("Controller request returned HTTP %d", status)
 }
 
+// maxControllerResponseBytes bounds a Controller reply read by postJSONStatus.
+const maxControllerResponseBytes = 1 << 20
+
 // controllerConflictMessage is the error the Controller's turns endpoint
 // returns when an idempotency key is reused with a different body.
 const controllerConflictMessage = "idempotency key conflicts with prior continuation"
@@ -250,7 +253,8 @@ func (c *ControllerClient) postJSON(ctx context.Context, path string, input, out
 }
 
 // postJSONStatus is postJSON for callers that map the HTTP status themselves.
-// A returned error means the request or its response was lost in transit.
+// A returned error means the request or its response was lost in transit or
+// the response exceeded maxControllerResponseBytes.
 func (c *ControllerClient) postJSONStatus(ctx context.Context, path string, input any) (int, []byte, error) {
 	body, err := json.Marshal(input)
 	if err != nil {
@@ -270,9 +274,14 @@ func (c *ControllerClient) postJSONStatus(ctx context.Context, path string, inpu
 		return 0, nil, fmt.Errorf("Controller request failed: %w", err)
 	}
 	defer response.Body.Close()
-	payload, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	// Read one byte past the bound so an oversized reply is detected rather
+	// than silently truncated into a complete-looking prefix.
+	payload, err := io.ReadAll(io.LimitReader(response.Body, maxControllerResponseBytes+1))
 	if err != nil {
 		return 0, nil, fmt.Errorf("read Controller response: %w", err)
+	}
+	if len(payload) > maxControllerResponseBytes {
+		return 0, nil, fmt.Errorf("Controller response exceeds %d bytes", maxControllerResponseBytes)
 	}
 	return response.StatusCode, payload, nil
 }
