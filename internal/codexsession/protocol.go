@@ -9,12 +9,16 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
 	maxProtocolLineBytes = 8 << 20
 	eventQueueSize       = 256
 	requestQueueSize     = 32
+	// writeInterruptGrace is how long a write that outlived its context may
+	// still complete before the stream is abandoned.
+	writeInterruptGrace = 50 * time.Millisecond
 )
 
 var ErrProtocolClosed = errors.New("App Server protocol client closed")
@@ -71,7 +75,9 @@ type ProtocolClient struct {
 	reader io.ReadCloser
 	writer io.Writer
 
-	writeMu     sync.Mutex
+	// writeSem admits one writer at a time. It is a channel, not a mutex, so a
+	// caller queued behind a stalled writer still honors its own deadline.
+	writeSem    chan struct{}
 	mu          sync.Mutex
 	pending     map[string]rpcCall
 	nextID      atomic.Uint64
@@ -81,6 +87,7 @@ type ProtocolClient struct {
 	startedFlag atomic.Bool
 	startErr    error
 	err         error
+	abortErr    error
 	done        chan struct{}
 	events      chan Event
 	requests    chan ServerRequest
@@ -91,6 +98,7 @@ func NewProtocolClient(reader io.ReadCloser, writer io.Writer) *ProtocolClient {
 		reader:   reader,
 		writer:   writer,
 		pending:  make(map[string]rpcCall),
+		writeSem: make(chan struct{}, 1),
 		done:     make(chan struct{}),
 		events:   make(chan Event, eventQueueSize),
 		requests: make(chan ServerRequest, requestQueueSize),
@@ -155,7 +163,7 @@ func (c *ProtocolClient) Call(ctx context.Context, method string, params, result
 		Method string `json:"method"`
 		Params any    `json:"params"`
 	}{ID: id, Method: method, Params: params}
-	if err := c.writeJSON(request); err != nil {
+	if err := c.writeJSON(ctx, request); err != nil {
 		c.removePending(key)
 		return fmt.Errorf("write App Server RPC %s: %w", method, err)
 	}
@@ -206,7 +214,7 @@ func (c *ProtocolClient) Notify(ctx context.Context, method string, params any) 
 	if method == "" {
 		return errors.New("App Server notification method is required")
 	}
-	return c.writeJSON(struct {
+	return c.writeJSON(ctx, struct {
 		Method string `json:"method"`
 		Params any    `json:"params"`
 	}{Method: method, Params: params})
@@ -222,7 +230,7 @@ func (c *ProtocolClient) Respond(ctx context.Context, id json.RawMessage, result
 	if len(id) == 0 || !json.Valid(id) || string(id) == "null" {
 		return errors.New("App Server server-request ID is invalid")
 	}
-	return c.writeJSON(struct {
+	return c.writeJSON(ctx, struct {
 		ID     json.RawMessage `json:"id"`
 		Result any             `json:"result"`
 	}{ID: id, Result: result})
@@ -244,7 +252,7 @@ func (c *ProtocolClient) RespondError(ctx context.Context, id json.RawMessage, c
 	if code == 0 || message == "" {
 		return errors.New("App Server rejection requires an error code and message")
 	}
-	return c.writeJSON(struct {
+	return c.writeJSON(ctx, struct {
 		ID    json.RawMessage `json:"id"`
 		Error struct {
 			Code    int    `json:"code"`
@@ -272,10 +280,13 @@ func (c *ProtocolClient) Close() error {
 func (c *ProtocolClient) readLoop() {
 	var terminalErr error
 	defer func() {
+		c.mu.Lock()
+		if c.abortErr != nil {
+			terminalErr = c.abortErr
+		}
 		if terminalErr == nil {
 			terminalErr = io.EOF
 		}
-		c.mu.Lock()
 		c.closed = true
 		c.err = terminalErr
 		for key, pending := range c.pending {
@@ -341,27 +352,84 @@ func (c *ProtocolClient) readLoop() {
 	}
 }
 
-func (c *ProtocolClient) writeJSON(value any) error {
+// writeJSON sends one message. Both the admission to write and the write
+// itself honor ctx: an App Server that stops draining stdin must not hold a
+// caller, or every later writer, past its deadline. A write interrupted by ctx
+// may have delivered all, part or none of the line, so the stream is abandoned
+// and the request outcome stays ambiguous; callers must not replay it.
+func (c *ProtocolClient) writeJSON(ctx context.Context, value any) error {
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("encode App Server JSON-RPC message: %w", err)
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	select {
+	case c.writeSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return c.closedError()
+	}
 	c.mu.Lock()
 	closed := c.closed
-	err = c.err
 	c.mu.Unlock()
 	if closed {
+		<-c.writeSem
+		return c.closedError()
+	}
+	written := make(chan error, 1)
+	go func() {
+		_, err := c.writer.Write(append(encoded, '\n'))
+		<-c.writeSem
+		written <- err
+	}()
+	finish := func(err error) error {
 		if err != nil {
-			return err
+			return fmt.Errorf("write App Server JSON-RPC stream: %w", err)
 		}
-		return ErrProtocolClosed
+		return nil
 	}
-	if _, err := c.writer.Write(append(encoded, '\n')); err != nil {
-		return fmt.Errorf("write App Server JSON-RPC stream: %w", err)
+	select {
+	case err := <-written:
+		return finish(err)
+	case <-ctx.Done():
+		// A write that finishes just as ctx ends has delivered the request
+		// to a healthy stream; give it a moment so a cancellation racing a
+		// completed write does not poison the stream.
+		grace := time.NewTimer(writeInterruptGrace)
+		defer grace.Stop()
+		select {
+		case err := <-written:
+			return finish(err)
+		case <-grace.C:
+		}
+		c.abandon(ctx.Err())
+		return ctx.Err()
 	}
-	return nil
+}
+
+func (c *ProtocolClient) closedError() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return c.err
+	}
+	return ErrProtocolClosed
+}
+
+// abandon tears the stream down after an interrupted write. Closing the
+// transport also releases the blocked write goroutine and fails every other
+// pending call with the abandonment error.
+func (c *ProtocolClient) abandon(cause error) {
+	c.mu.Lock()
+	if c.abortErr == nil {
+		c.abortErr = fmt.Errorf("App Server stream abandoned after an interrupted write: %w", cause)
+	}
+	c.closed = true
+	c.mu.Unlock()
+	_ = c.reader.Close()
+	if closer, ok := c.writer.(io.Closer); ok {
+		_ = closer.Close()
+	}
 }
 
 func (c *ProtocolClient) removePending(key string) {
