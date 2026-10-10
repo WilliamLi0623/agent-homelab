@@ -257,9 +257,12 @@ func TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWorker
 	database = p18Reopen(t, database, path)
 	proxmox := &adapterRuntime{}
 	kubernetes := &p18Runtime{}
-	dispatch, err := p18RealBroker(database, proxmox, kubernetes).Dispatch(context.Background(), p18Request(task, attempt))
-	if err == nil && proxmox.createCalls == 0 && kubernetes.created > 0 {
-		t.Fatalf("Job %q submitted to VMID %d with zero worker creates (proxmox creates=%d, job creates=%d)", dispatch.Job.ID, dispatch.Claim.VMID, proxmox.createCalls, kubernetes.created)
+	_, err := p18RealBroker(database, proxmox, kubernetes).Dispatch(context.Background(), p18Request(task, attempt))
+	// The side effects are checked whatever Dispatch returned: an error after
+	// the submission does not undo a Job that already reached the cluster.
+	claim, claimErr := database.GetCapacityClaim(context.Background(), task.ID, attempt.ID)
+	if kubernetes.created > 0 && proxmox.createCalls == 0 {
+		t.Fatalf("Job submitted to a worker that was never created (dispatch err=%v, claim=%+v/%v, proxmox creates=%d, job creates=%d)", err, claim, claimErr, proxmox.createCalls, kubernetes.created)
 	}
 	if err == nil && proxmox.createCalls != 1 {
 		t.Fatalf("dispatch succeeded with proxmox creates=%d, want exactly 1", proxmox.createCalls)

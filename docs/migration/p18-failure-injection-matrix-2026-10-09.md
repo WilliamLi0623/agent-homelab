@@ -9,7 +9,7 @@ fakes (`httptest` loopback servers, scripted runtimes, temporary SQLite).
 **This record does not close P18.** V3 acceptance row P18 (`v3-acceptance-2026-10-05.md`)
 stays OPEN. Fake-based proof is not a live run; the live cells in §6 remain OPEN
 and say what a live run needs. Several fake-based cells found real defects
-(§5, D1-D7); those are recorded as failing regressions, not fixed.
+(§5, D1-D8); those are recorded as failing regressions, not fixed.
 
 ## 1. Status vocabulary
 
@@ -26,13 +26,13 @@ only maps RUNNING; the remaining counter mapping is now `TestP18JobStateMapsKube
 
 ## 2. Running the known-defect regressions
 
-Eight tests assert the invariant a correct Controller must hold and **fail** on
+Nine tests assert the invariant a correct Controller must hold and **fail** on
 current code. To keep `go test ./...` (the merge gate) green they skip unless
 `P18_KNOWN_DEFECTS=1`:
 
 ```sh
 P18_KNOWN_DEFECTS=1 go test ./internal/orchestrator ./internal/api \
-  -run 'TestP18(CancelDuringExecution|RedispatchWhileCreateIsUnknown|FailedWorkerJob|DispatchAfterCancel|RestartAfterReservation|AcceptedJobWithLostHandle|CancelDuringExecutionStops|CancelDuringDispatchStops)' -count=1 -v
+  -run 'TestP18(CancelDuringExecution|RedispatchWhileCreateIsUnknown|FailedWorkerJob|DispatchAfterCancel|RestartAfterReservation|AcceptedJobWithLostHandle|CancelDuringExecutionStops|CancelDuringDispatchStops|RedispatchAfterRejectedCreate)' -count=1 -v
 ```
 
 Each prints the violated invariant. Whoever fixes a defect removes the
@@ -107,11 +107,12 @@ attempt to `CANCELLED`.
 | C12 retry while UNKNOWN, dispatch level | A repeated dispatch over an UNKNOWN create neither resubmits nor releases the claim hosting the possibly running Job | New `TestP18RedispatchWhileCreateIsUnknownNeitherResubmitsNorReleasesClaim` (gated): no resubmission (holds), but the claim **is released** | **DEFECT D2** |
 | C13 lost response after a side effect | Every mutating call has a replay-safe answer: create-task (C1), dispatch (C5), complete (C8), Job create (below), continuation, operator reconcile | New `TestP18CreateJobLostResponseIsUnknownAndRetryDoesNotPostAgain` (`internal/executor/k3s/p18_runtime_test.go`: the API server creates the Job, the response is too slow → `ErrUnknown`; a later create adopts the existing Job, one POST); M17 and M18 kill it. Existing `TestContinueTaskIsIdempotentAndDeliversOnce`, `TestContinueTaskPersistsUnknownDeliveryWithoutReplay`, `TestTaskRecoverySettlesUnknownWithAudit` (duplicate settlement → 409, state readable), `TestTaskReleaseRecoveryConsumesNonceOnce` | PROVEN (fake) |
 | C14a restart after worker creation, before Job submit | Worker created and claim complete, Job never submitted; after a store reopen a dispatch completes the submission with one Proxmox create and one Job create, same VMID and generation | New `TestP18RestartBetweenCapacityIntentAndJobSubmitCompletesWithoutSecondCreate` (real `CapacityAdapter`; the claim comes from `adapter.Create`, i.e. the worker already exists; store closed and reopened); M16 kills it. Existing `TestClaimCapacityIsIdempotentAcrossRestartAndPreservesGeneration` | PROVEN (fake) |
-| C14b restart right after the durable reservation, before any worker create | Ledger holds the reservation, Proxmox was never asked to create the worker; after restart the worker is created before any Job is submitted to it | New `TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWorker` (gated; the claim comes from `Store.ClaimCapacity` only). Fails: Job submitted with `proxmox creates=0` to VMID 3000. Reviewer probe `intent-boundary-probe.log` reproduced the same | **DEFECT D7** |
+| C14b restart right after the durable reservation, before any worker create | Ledger holds the reservation, Proxmox was never asked to create the worker; after restart the worker is created before any Job is submitted to it | New `TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWorker` (gated; the claim comes from `Store.ClaimCapacity` only). Fails: Job submitted with `proxmox creates=0` to VMID 3000. Round 4: the side effects are checked independently of the dispatch error (M24). Reviewer probe `intent-boundary-probe.log` reproduced the same | **DEFECT D7** |
 | C15a restart between submit and handle record, executor level | Job exists, no handle: next create adopts the existing Job by deterministic name; no second POST | New `TestP18CrashBetweenJobCreateAndHandleRecordAdoptsExistingJob`; M17 kills it. Existing `TestKubernetesRuntimeCreateJobIsDeterministicAndIdempotent` | PROVEN (fake) |
 | C15b handle record fails after the Job was accepted, Broker level | The claim hosting an accepted Job is kept for reconciliation | New `TestP18AcceptedJobWithLostHandleRecordKeepsTheHostingClaim` (gated; every handle write fails, the Job is accepted once). Fails: claim released. Reviewer probe `post-submit-probe.log` reproduced the same | **DEFECT D6** |
 | C16 restart after submit | Re-dispatch after a store reopen reuses claim and Job, submits nothing | New `TestP18RestartAfterSubmitReusesClaimAndJobWithoutResubmitting`; M1 kills it | PROVEN (fake) |
 | C17 restart with UNKNOWN create | The UNKNOWN handle survives restart: a repeated dispatch fails, the runtime is neither re-created nor probed, the loop reports UNKNOWN and nothing completes | New `TestP18RestartWithUnknownCreateNeverReplaysAndObservationReportsUnknown`; M2 kills it | PROVEN (fake) |
+| C21 rejection, cleanup, re-dispatch (release lineage) | A rejected Job create releases the first worker (full teardown); re-dispatching the same attempt claims a second worker, and releasing that one runs its own full teardown | New `TestP18RedispatchAfterRejectedCreateTearsDownTheSecondWorker` (gated; real `CapacityAdapter` and `Broker`, fake Proxmox and release operations). With the flag: first release runs 8 steps, the second worker (VMID 3000 again) is completed with 0 steps. Reviewer probe of `5f6e0e2` reproduced the same | **DEFECT D8** |
 | C18 restart after durable completion | Only the release half is retried; the worker result is never recollected | Existing `TestObserveAndCompleteStoredRetriesOnlyReleaseAfterDurableCompletion`, `TestResultConsumerDoesNotRecollectAfterDurableCompletionWhenReleaseWasUnknown`, `TestResultConsumerPersistsCompletionBeforeReleasingCapacity` | PROVEN (fake) |
 | C19 restart and settlement persistence | Operator settlements and consumed nonces survive restart | Existing `TestTaskRecoveryRestartPersistsSettlement`, `TestTaskReleaseRecoveryConsumedNonceSurvivesRestart`, `TestLatestReleaseReceiptSurvivesRestartWithRolledBackClock` | PROVEN (fake) |
 | C20 Controller restart against real infrastructure | Killing the Controller at each persisted-intent boundary leaves exactly one VMID and one Job per attempt | P26 recorded idle reboot and one active restart (`p26-recovery-2026-09-22.md`; `v3-acceptance` P26 row): same Job completed after restart. The per-boundary kill matrix was never run | HISTORICAL (single scenario); matrix OPEN (§6 L6) |
@@ -138,7 +139,7 @@ New test files (all `TestP18*`; only `_test.go` files, no production change):
 | File | Tests |
 | --- | --- |
 | `internal/orchestrator/p18_helpers_test.go` | fixtures: `p18Runtime`, `p18Fixture`, `p18KnownDefect` |
-| `internal/orchestrator/p18_duplicate_dispatch_test.go` | `TestP18DuplicateDispatchSubmitsOneJobAndKeepsTheClaim`, `TestP18RedispatchWhileCreateIsUnknownNeitherResubmitsNorReleasesClaim` (gated), `TestP18DefiniteCreateFailureReleasesClaimOnceAndAllowsFreshDispatch` |
+| `internal/orchestrator/p18_duplicate_dispatch_test.go` | `TestP18DuplicateDispatchSubmitsOneJobAndKeepsTheClaim`, `TestP18RedispatchWhileCreateIsUnknownNeitherResubmitsNorReleasesClaim` (gated), `TestP18DefiniteCreateFailureReleasesClaimOnceAndAllowsFreshDispatch`, `TestP18RedispatchAfterRejectedCreateTearsDownTheSecondWorker` (gated, D8) |
 | `internal/orchestrator/p18_cancel_race_test.go` | `TestP18CancelDuringExecutionThenWorkerFinishesReleasesCapacity` (gated), `TestP18LateCompletionNeverPromotesCancelledTask` |
 | `internal/orchestrator/p18_recovery_test.go` | `TestP18RestartBetweenCapacityIntentAndJobSubmitCompletesWithoutSecondCreate`, `TestP18RestartAfterSubmitReusesClaimAndJobWithoutResubmitting`, `TestP18RestartWithUnknownCreateNeverReplaysAndObservationReportsUnknown`, `TestP18ExecutorLossBecomesUnknownWithoutReplayCompletionOrRelease`, `TestP18DuplicateCompleteCollectsOnceAndRecordsOneCompletion`, `TestP18DuplicateCompleteWithDifferentCommandConflicts`, `TestP18FailedWorkerJobIsRecordedOnTheAttempt` (gated), `TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWorker` (gated, D7), `TestP18AcceptedJobWithLostHandleRecordKeepsTheHostingClaim` (gated, D6) |
 | `internal/api/p18_cancel_reaches_executor_test.go` | `TestP18CancelDuringDispatchStopsTheJobAndReleasesTheClaim` (gated, D5), `TestP18CancelDuringExecutionStopsTheRunningJobAndReleasesTheClaim` (gated, D5) |
@@ -178,6 +179,7 @@ discarded; the repository tree was never mutated.
 | M22 both attempts dispatched with one shared workspace path | A9 |
 | M23 `deterministicAttemptBranch` returns one shared branch | A9 (already by the old fresh-call comparison) |
 | M23b only the **persisted** execution-spec branch forced equal (the review's surviving mutation) | A9 (persisted-branch assertion, round 3) |
+| M24 `Broker.Dispatch` returns an error after a successful Job submit (round 4) | C14b: the earlier D7 test passed under M24 (both checks required `err == nil`, a false pass); the rewritten test checks Job submissions and worker creates independently of the error and fails |
 
 Survivors, reported rather than hidden: M4 and M4b (removing only one of the three
 finalize guards: the finalize refusal, the terminal check in `Task.TransitionTo`, the
@@ -186,8 +188,8 @@ leave the tests green. That is defense in depth, not a test hole: the composite
 mutations M4c and M9c are killed. M7b did not die in the concurrent test alone, which
 is why the serial orders were added. `TestP18DuplicateDispatchSubmitsOneJobAndKeepsTheClaim`
 and `TestP18DefiniteCreateFailure...` passed on first run (they pin existing
-behaviour); their value is shown by M1 and M14. Before round 2, M20-M22 survived (review of `5aac4db`: no collection counter in W2, no dispatch in A9); the counter and the real dispatch were added and the three mutations are now killed. The eight gated tests were not
-mutation-tested: they already fail on unmodified production code, which is the proof.
+behaviour); their value is shown by M1 and M14. Before round 2, M20-M22 survived (review of `5aac4db`: no collection counter in W2, no dispatch in A9); the counter and the real dispatch were added and the three mutations are now killed. Round 4: the D7 test was rewritten to check its side effects independently of the dispatch error (M24). The nine gated tests were not
+mutation-tested against absent defects: they already fail on unmodified production code, which is the proof. For D8 a fix-shaped scratch change (a DONE release record is not reused for a new claim in `EnsureReleaseProgress`) makes the test pass, so it can go green.
 
 ## 5. Defects and exact interleavings
 
@@ -258,6 +260,16 @@ Test: `TestP18AcceptedJobWithLostHandleRecordKeepsTheHostingClaim`. Same family 
 Result: Job submitted to VMID 3000 with `proxmox creates=0`; the Job stays pending on an absent node. The same state value means both "reserved" and "worker created and started", so recovery cannot tell them apart. This is the earlier checkpoint than C14a (which passes).
 Observed: `Job "job-attempt-..." submitted to VMID 3000 with zero worker creates (proxmox creates=0, job creates=1)`.
 Test: `TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWorker`.
+
+### D8 — a completed release record is reused for the next worker of the same attempt
+
+1. Dispatch claims worker 1 (VMID 3000, deterministic generation); `CreateJob` is rejected; `Broker.Dispatch` releases the claim: full 8-step teardown, `release_progress` for (task, attempt) ends `DONE/COMPLETED`, ledger row deleted.
+2. The same attempt is dispatched again (`TestP18DefiniteCreateFailure...` shows this is allowed). The lowest free VMID is 3000 again and the generation is deterministic, so worker 2 carries the same identity as worker 1.
+3. `Broker.Complete` → `CapacityAdapter.Release` → `EnsureReleaseProgress` finds the old row (VMID, generation and node match, so no conflict) with step `DONE`, state `COMPLETED`, and goes straight to `deleteReleasedClaim`.
+
+Result: no teardown step runs for worker 2, its ledger row is deleted, and the VM stays running unrecorded. Release progress is keyed by (task, attempt) only, with no per-claim lineage. If the VMID differed, the same lookup would instead return `ErrReleaseProgressConflict` and wedge the release.
+Observed: `second worker VMID 3000 teardown steps = 0, want 8: completion skipped the teardown`.
+Test: `TestP18RedispatchAfterRejectedCreateTearsDownTheSecondWorker`. Numbering: TASK-r4 calls this P18-D7, which already names the reservation defect, so it is D8 here.
 
 ### Observations (not cells, no action taken)
 
