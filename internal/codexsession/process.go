@@ -14,6 +14,15 @@ import (
 	"time"
 )
 
+const (
+	// appServerWaitDelay bounds how long reaping the process may stay pinned
+	// to stdout/stderr pipes that a descendant inherited.
+	appServerWaitDelay = time.Second
+	// appServerCloseReapGrace is how long Close, after its deadline passed and
+	// the process was killed, still waits for the reaper before returning.
+	appServerCloseReapGrace = 100 * time.Millisecond
+)
+
 // AppServerProcess owns one isolated Codex App Server child and its JSON-RPC
 // client. The process receives CODEX_HOME but not provider API-key variables.
 type AppServerProcess struct {
@@ -98,6 +107,7 @@ func startAppServerCommand(ctx context.Context, executable string, arguments, en
 		return nil, fmt.Errorf("open App Server stdout: %w", err)
 	}
 	cmd.Stderr = io.Discard
+	cmd.WaitDelay = appServerWaitDelay
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("start Codex App Server: %w", err)
@@ -151,7 +161,17 @@ func (p *AppServerProcess) Close(ctx context.Context) error {
 			if p.cmd.Process != nil {
 				_ = p.cmd.Process.Kill()
 			}
-			<-p.done
+			// Killing the child does not close stdout while a descendant
+			// holds it, and the reaper waits for protocol EOF. Closing the
+			// reader ends the stream regardless. The deadline has passed, so
+			// a clean exit is never claimed; descendants are not signalled.
+			_ = p.protocol.Close()
+			grace := time.NewTimer(appServerCloseReapGrace)
+			select {
+			case <-p.done:
+			case <-grace.C:
+			}
+			grace.Stop()
 			p.closeErr = ctx.Err()
 		}
 		_ = p.protocol.Close()
