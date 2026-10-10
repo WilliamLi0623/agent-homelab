@@ -56,10 +56,17 @@ Current mitigation: network placement, plus a host firewall on the Controller
 guest that restricts port 18080 (applied 2026-10-09 per the orchestrator's
 task record). The rules, their persistence across reboot and the deployed
 binary identity are not reproduced in this repository and were not verified by
-the documentation pass; treat them as reported, not proven. Clients that need
-the Controller (the Hermes guest, the BFF host, the gateway host) must be
-admitted explicitly, and the Hermes guest must have no route to the Controller
-port at all (see [Hermes](integrations/hermes.md)).
+the documentation pass; treat them as reported, not proven.
+
+The rule the firewall is meant to implement, stated as policy and not as a
+description of what is currently configured: the Controller port admits
+loopback and the Controller guest's own address only, plus any host the owner
+explicitly adds (for example a separate gateway host, a BFF host or an operator
+workstation). The Hermes operator guest is never one of them. Hermes reaches the
+MCP gateway port only; because ordinary Controller routes have no request
+authentication, any Hermes path to the Controller port would bypass the
+gateway's named principal and tool allowlist (see
+[Hermes](integrations/hermes.md)).
 
 The design for named Controller service principals, scopes, rollout modes and
 audit is `docs/migration/controller-request-auth-design-2026-10-09.md`. It is

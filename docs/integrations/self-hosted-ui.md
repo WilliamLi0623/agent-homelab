@@ -96,12 +96,33 @@ ID equals the previous one, backs off from 250 ms doubling to 5 s, and closes on
 a terminal event (`ui/src/api/events.ts:28-74`). Event history remains
 authoritative in the Controller store.
 
-Continuation requests send a durable idempotency key generated per submit
+Continuation requests send an idempotency key generated per submit
 (`ui/src/App.tsx:12-14`, `ui/src/components/TaskDetail.tsx:99-110`) and the UI
-does not resubmit on its own. The returned continuation state is shown as text;
-this pass did not find UI code that renders an `UNKNOWN` delivery specially, so
-an ambiguous outcome must be read back through the task events and reconciled by
-the operator, never retried with a new key merely because a response was lost.
+does not resubmit on its own. The returned continuation state is shown as plain
+text; this pass found no UI code that renders an `UNKNOWN` delivery specially,
+and the UI does not keep the key after the submit.
+
+Task events cannot show whether a continuation was delivered. `GET .../events`
+and the event stream carry only an event ID, type and time
+(`internal/api/server.go:134-138`); a continuation writes one
+`task.continuation_requested` event when it is requested, and its later
+`DELIVERED`, `REJECTED` or `UNKNOWN` state is updated in the continuation record
+without any event (`internal/store/continuations.go:98,148-175`). `GET
+.../messages` lists the follow-up text but not its state
+(`internal/api/server.go:144-149`). There is no `GET` route for continuations.
+The one readback that exists is to repeat `POST .../turns` with the exact
+original `attempt_id`, `body` and `idempotency_key`: a stored request returns its
+existing record and state (`202`) without calling the worker again, and a
+different `body` under the same key is a `409`
+(`internal/store/continuations.go:56-73,148-154`,
+`internal/api/server.go:796-798`). That needs the original key, which the UI does
+not retain, so use a client that logged it. Never use a new key to "retry": it
+appends another message and sends again.
+
+There is no continuation settlement view or route. The attempt and release
+recovery routes settle attempts and release steps only. An `UNKNOWN`
+continuation therefore stays `UNKNOWN` and is escalated to the owner; nothing in
+the API or UI marks it resolved.
 Destructive or infrastructure-changing controls remain guarded by the Controller
 and are not implemented by the BFF. Cancelling from the UI records `CANCELLED`;
 the Controller code read for this pass does not stop a running worker on cancel.

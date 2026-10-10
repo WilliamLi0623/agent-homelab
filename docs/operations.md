@@ -12,7 +12,7 @@ attempt and release settlement.
 authentication (finding B17, `internal/api/server.go:244-260`): anyone who can
 reach the Controller port can read tasks and start work. Network placement is
 the protection; a host firewall on the Controller guest restricts port 18080
-(applied 2026-10-09; the rules are not in this repository and were not verified
+(reported applied 2026-10-09; the rules are not in this repository and were not verified
 by the P30 pass). Only the recovery, Session-operator and routing-state routes
 check a bearer token. The design for Controller request authentication is
 `docs/migration/controller-request-auth-design-2026-10-09.md`; it is design
@@ -97,8 +97,10 @@ directly to `pveproxy`, a dynamic LXC, or a K3s Pod.
 The examples below use `http://192.0.2.146:18080`, a documentation-range
 placeholder. The real Controller address and port are deployment configuration
 (`--listen`, default `127.0.0.1:8080`; `cmd/controller/main.go:29`) and are not
-recorded in this repository. Reach the Controller only from a host the firewall
-admits (see "Authentication today" above); the examples are PowerShell and `sh`
+recorded in this repository. Reach the Controller only from loopback, the
+Controller guest itself or a host the owner has explicitly added to the
+firewall (see "Authentication today" above and [security](security.md));
+the Hermes guest is never such a host; the examples are PowerShell and `sh`
 but any HTTP client works.
 
 ```text

@@ -112,7 +112,7 @@ its ten tool names match `internal/mcp/server.go:178-199`.)
   (`internal/mcp/transport.go:119-243`).
 - Corrected: agentd text said it "does not infer the SHA or run Git"; it prepares the
   workspace, validates and commits locally (`internal/worker/commit.go`), falling
-  back to `CODEX_COMMIT_SHA_FILE`; added the undocumented `GET /v1/result`;
+  back to `CODEX_COMMIT_SHA_FILE` only when the commit configuration is wholly absent (round 2: partial or invalid configuration fails the turn before that file is read); added the undocumented `GET /v1/result`;
   added the Controller process section (flags, required env, route env, ready
   behavior, no unit in repo); added `MCP_GATEWAY_PRINCIPALS_FILE`; path is not checked
   by the gateway; "dispatch/continuation fail closed" completed with the
@@ -203,3 +203,69 @@ its ten tool names match `internal/mcp/server.go:178-199`.)
   the auth design (A2).
 - The recovery audit operator is a constant, so recovery writes cannot be attributed
   to a person without the free-text confirmation.
+
+## Round 2 (codex-a review of aff1f45, CHANGES_REQUESTED, 2026-10-10)
+
+Findings and fixes (docs only):
+
+1. **P1 firewall admission** (`docs/security.md`): removed Hermes from the list of
+   Controller clients to admit. The rule is now stated the other way round: the
+   Controller port admits loopback and the Controller guest's own address, plus
+   hosts the owner explicitly adds; the Hermes guest is never one of them and
+   reaches the gateway port only, because admitting it would bypass the gateway
+   principal and tool allowlist. It is written as policy, not as a description of the
+   live firewall (no firewall receipt exists in this repository).
+2. **P2 continuation readback** (`self-hosted-ui.md`, also `hermes.md`,
+   `chatgpt-mcp-app.md`): the round-1 text said an ambiguous outcome could be read
+   back through task events. Code: events expose only ID, type and time
+   (`internal/api/server.go:134-138`); `task.continuation_requested` is written at
+   request time (`internal/store/continuations.go:98`) and the later
+   DELIVERED/REJECTED/UNKNOWN state is updated without an event
+   (`continuations.go:148-175`); there is no GET route for continuations
+   (`server.go:244-265`); `GET .../messages` shows text, not state
+   (`server.go:144-149`). Documented the one readback that exists, repeating
+   `POST .../turns` or `continue_task` with the exact original attempt, body and key
+   (existing record returned, no sender call, `continuations.go:56-73,148-154`,
+   `server.go:796-798`; different body is 409), that the UI does not keep the key,
+   that a new key must never be used, and that there is no continuation settlement:
+   an unresolved UNKNOWN stays open for escalation.
+3. **P2 commit-file fallback** (`deployment.md`): `CommitConfiguredWorkspace` rejects
+   one-of-two configuration and an invalid command (`internal/worker/commit.go:18-33`)
+   and `session.resultFor` returns that error before reading the file
+   (`cmd/agentd/main.go:115-121`); `git.Commit` never returns an empty SHA without an
+   error (`internal/git/commit.go:35-80`); tool-loop workers always have a workspace
+   (`main.go:215-218`). The fallback is documented as available only when
+   `CODEX_WORKSPACE` and `CODEX_VALIDATION_COMMAND` are both absent. The round-1
+   verification claim in this report was corrected accordingly (agentd entry).
+4. **P2 Hermes client guarantees** (`hermes.md`): approval, replay, `outcome_uncertain`,
+   `readOnlyHint` handling and fail-closed `${VAR}` expansion are marked UNVERIFIED
+   client behavior at the point of use, the configuration section is titled
+   "proposed; client behavior unverified", and the verification section says the probe
+   proves only gateway authentication and the tool list. Server-side allowlist,
+   annotation and audit claims, which were verified in code, are kept.
+
+Rechecked for the same kind of overstatement (every occurrence of "Hermes",
+"firewall" and "admit" in the nine in-scope documents):
+- `hermes.md` intro and topology: "reaches the Controller only through the gateway"
+  and "the guest holds one credential" were stated as fact; now "is meant to" /
+  "required configuration (not verified on the live guest)", and the guest is stated
+  as never admitted to the Controller port.
+- `operations.md`, `security.md`, `hermes.md`: the firewall is "reported applied
+  2026-10-09" everywhere, never as verified; "a host the firewall admits" in
+  `operations.md` and `chatgpt-mcp-app.md` replaced with the explicit admission rule.
+- `chatgpt-mcp-app.md`: the UNKNOWN procedure pointed at `get_task_events`; replaced
+  with the same-key readback and the no-settlement statement. Its H-D4 retirement
+  note quotes the assessment's decision table and was left as a quotation.
+- `architecture.md`, `README.md`, `deployment.md`, `recovery.md`: mention Hermes or
+  the firewall only by link or by the unauthenticated-route statement; no change.
+- Gateway-side Hermes claims (principal file validation, `-32001`, audit line,
+  annotations) were rechecked against `internal/mcp/principals.go`, `transport.go` and
+  `server.go` and are unchanged.
+
+Observation (not documented as fact, no code changed): the gateway's `continue_task`
+calls `DeliverContinuation` in the shared SQLite store with the caller's key and, as
+its sender, `ControllerClient.SendMessageForAttempt`
+(`internal/mcp/controller_client.go:83-109`), which posts to `/v1/tasks/{id}/turns`
+with a generated key; that route runs `DeliverContinuation` again. One MCP
+continuation therefore appears to create two continuation records and two user
+messages. This was read, not exercised; it is for the orchestrator to confirm.

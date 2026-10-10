@@ -45,12 +45,25 @@ a thread; later requests resume the same thread and start a new turn. A result
 holds `thread_id`, the event method names and, when known, `commit_sha`. After a
 turn agentd validates and commits the workspace itself when `CODEX_WORKSPACE`
 and `CODEX_VALIDATION_COMMAND` (a JSON command array) are both set, running Git
-locally and never pushing (`internal/worker/commit.go:14-36`). Otherwise
-`CODEX_COMMIT_SHA_FILE` (an absolute, attempt-scoped path written by an external
-flow) is read, and `commit_sha` is set only when the file holds exactly 40
-hexadecimal characters (`cmd/agentd/main.go:111-122,647-658`). Missing,
-unreadable, or invalid files leave the field absent. Both are evaluated again
-after each successful follow-up turn.
+locally and never pushing (`internal/worker/commit.go:14-36`). If only one of
+the two is set, or the command is not a non-empty JSON array of non-blank
+strings, the turn **fails** with a commit-configuration error
+(`internal/worker/commit.go:18-33`), and that error is returned before the
+external commit file is read (`cmd/agentd/main.go:115-118`). A failed validation
+or Git commit also fails the turn (`internal/git/commit.go:35-80`); the commit
+helper never returns an empty SHA without an error. A tool-loop worker always
+has `CODEX_WORKSPACE` (it refuses to start without it,
+`cmd/agentd/main.go:215-218`), so for it `CODEX_VALIDATION_COMMAND` is
+effectively required.
+
+The external fallback applies only when the commit configuration is wholly
+absent (neither `CODEX_WORKSPACE` nor `CODEX_VALIDATION_COMMAND` set; the helper
+then returns an empty SHA). In that case `CODEX_COMMIT_SHA_FILE` (an absolute,
+attempt-scoped path written by an external flow) is read, and `commit_sha` is
+set only when the file holds exactly 40 hexadecimal characters
+(`cmd/agentd/main.go:119-121,647-658`). A missing, unreadable, or invalid file
+leaves the field absent. Both paths are evaluated again after each successful
+follow-up turn.
 
 For a persistent Pod worker, pass `--listen 0.0.0.0:8080`; the worker then
 serves `GET /v1/healthz`, `GET /v1/result` and `POST /v1/messages` while

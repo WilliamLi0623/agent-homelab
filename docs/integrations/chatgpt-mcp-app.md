@@ -96,12 +96,19 @@ Controller SQLite file directly.
 - Show the target task ID, attempt ID, repository, and intended operation before
   a write confirmation.
 - Never place a secret in tool arguments to make an operation work.
-- If a tool returns `UNKNOWN`, inspect `get_task_events` and reconcile through
-  the existing Controller rules; do not retry the same side-effecting request
-  with a new key.
+- If a tool returns `UNKNOWN`, do not retry the side-effecting request with a
+  new key. `get_task_events` shows only event IDs, types and times, never a
+  continuation's delivery state, so it cannot confirm or settle a
+  `continue_task` outcome. The only readback is to repeat `continue_task` with
+  the exact original `task_id`, `attempt_id`, `body` and `idempotency_key`: an
+  already stored request returns its existing record (including `UNKNOWN`) and
+  does not call the worker again (`internal/store/continuations.go:56-73,148-154`);
+  a changed `body` under the same key is a conflict. There is no continuation
+  settlement tool or route, so an unresolved `UNKNOWN` stays open for operator
+  escalation.
 - If the gateway is unavailable, use the self-hosted UI/BFF or the Controller REST
-  API from a host the Controller firewall admits. Do not expose the Controller or
-  Proxmox API to ChatGPT.
+  API from loopback, the Controller guest or a host the owner has explicitly
+  admitted. Do not expose the Controller or Proxmox API to ChatGPT.
 
 ## Local smoke probe
 
