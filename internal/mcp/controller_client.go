@@ -129,13 +129,21 @@ func (c *ControllerClient) ForwardContinuation(ctx context.Context, taskID, atte
 	var response ContinueTaskResult
 	decodeErr := json.Unmarshal(payload, &response)
 	switch {
-	case status == http.StatusAccepted, status == http.StatusConflict && decodeErr == nil && response.ID != "":
+	case status == http.StatusAccepted:
 		if decodeErr != nil || !validContinuationReceipt(status, response, taskID, attemptID, idempotencyKey) {
 			return unknown, nil
 		}
 		return response, nil
 	case status == http.StatusConflict:
-		return ContinueTaskResult{}, store.ErrContinuationConflict
+		// Only the Controller's own conflict envelope is a conflict; anything
+		// else must be a valid REJECTED receipt or the outcome is unknown.
+		if genuineContinuationConflict(payload, taskID, attemptID, idempotencyKey) {
+			return ContinueTaskResult{}, store.ErrContinuationConflict
+		}
+		if decodeErr != nil || !validContinuationReceipt(status, response, taskID, attemptID, idempotencyKey) {
+			return unknown, nil
+		}
+		return response, nil
 	case status == http.StatusNotFound:
 		var failure struct {
 			Error string `json:"error"`
@@ -153,6 +161,31 @@ func (c *ControllerClient) ForwardContinuation(ctx context.Context, taskID, atte
 		return unknown, nil
 	}
 	return ContinueTaskResult{}, fmt.Errorf("Controller request returned HTTP %d", status)
+}
+
+// controllerConflictMessage is the error the Controller's turns endpoint
+// returns when an idempotency key is reused with a different body.
+const controllerConflictMessage = "idempotency key conflicts with prior continuation"
+
+// genuineContinuationConflict reports whether payload is exactly the
+// Controller's conflict envelope: one JSON object with the known error text and
+// no unknown fields; any identity it names must be the request's.
+func genuineContinuationConflict(payload []byte, taskID, attemptID, idempotencyKey string) bool {
+	var envelope struct {
+		Error          string `json:"error"`
+		TaskID         string `json:"task_id"`
+		AttemptID      string `json:"attempt_id"`
+		IdempotencyKey string `json:"idempotency_key"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&envelope); err != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		return false
+	}
+	return envelope.Error == controllerConflictMessage &&
+		(envelope.TaskID == "" || envelope.TaskID == taskID) &&
+		(envelope.AttemptID == "" || envelope.AttemptID == attemptID) &&
+		(envelope.IdempotencyKey == "" || envelope.IdempotencyKey == idempotencyKey)
 }
 
 // validContinuationReceipt accepts only a receipt that names the request's
