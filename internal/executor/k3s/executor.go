@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
@@ -13,6 +14,15 @@ import (
 
 const executorName = "k3s"
 const unknownExternalPrefix = "unknown:"
+
+// fenceTimeout bounds persisting an UNKNOWN fence after an operation was
+// submitted. The fence must not depend on the caller's context: a cancelled
+// context is itself a common cause of an unknown outcome.
+const fenceTimeout = 10 * time.Second
+
+func fenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), fenceTimeout)
+}
 
 var (
 	ErrUnknown           = errors.New("external K3s operation outcome is unknown")
@@ -107,7 +117,9 @@ func (e *Executor) CreateJob(ctx context.Context, request JobRequest) (Job, erro
 		if external == "" {
 			external = unknownExternalPrefix + request.AttemptID
 		}
-		_, _, recordErr := e.handles.RecordExecutionHandle(ctx, request.TaskID, request.AttemptID, executorName, external, string(HandleUnknown))
+		fenceCtx, cancel := fenceContext(ctx)
+		defer cancel()
+		_, _, recordErr := e.handles.RecordExecutionHandle(fenceCtx, request.TaskID, request.AttemptID, executorName, external, string(HandleUnknown))
 		if recordErr != nil {
 			return Job{}, fmt.Errorf("record unknown K3s create: %w", recordErr)
 		}
@@ -183,7 +195,9 @@ func (e *Executor) CollectResult(ctx context.Context, jobID string) (Result, err
 	}
 	result, err := e.runtime.CollectResult(ctx, jobID, handle.TaskID, handle.AttemptID)
 	if errors.Is(err, ErrUnknown) {
-		_ = e.handles.UpdateExecutionHandleState(ctx, jobID, string(HandleUnknown))
+		fenceCtx, cancel := fenceContext(ctx)
+		defer cancel()
+		_ = e.handles.UpdateExecutionHandleState(fenceCtx, jobID, string(HandleUnknown))
 		return Result{}, ErrUnknown
 	}
 	if err != nil {
@@ -211,7 +225,9 @@ func (e *Executor) observeHandle(ctx context.Context, handle store.ExecutionHand
 	}
 	job, err := e.runtime.Observe(ctx, handle.ExternalID, handle.TaskID, handle.AttemptID)
 	if errors.Is(err, ErrUnknown) {
-		_ = e.handles.UpdateExecutionHandleState(ctx, handle.ExternalID, string(HandleUnknown))
+		fenceCtx, cancel := fenceContext(ctx)
+		defer cancel()
+		_ = e.handles.UpdateExecutionHandleState(fenceCtx, handle.ExternalID, string(HandleUnknown))
 		return Job{}, ErrUnknown
 	}
 	if err != nil {
@@ -234,7 +250,9 @@ func (e *Executor) mutate(ctx context.Context, jobID string, operation func(stor
 		return ErrUnknownUnresolved
 	}
 	if err := operation(handle); errors.Is(err, ErrUnknown) {
-		_ = e.handles.UpdateExecutionHandleState(ctx, jobID, string(HandleUnknown))
+		fenceCtx, cancel := fenceContext(ctx)
+		defer cancel()
+		_ = e.handles.UpdateExecutionHandleState(fenceCtx, jobID, string(HandleUnknown))
 		return ErrUnknown
 	} else {
 		return err

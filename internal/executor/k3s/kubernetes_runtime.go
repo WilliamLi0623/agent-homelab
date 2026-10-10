@@ -537,11 +537,20 @@ func (r *KubernetesRuntime) doJSON(ctx context.Context, method, endpoint string,
 	if err != nil {
 		return unknown(err)
 	}
+	// A mutation whose response is a server error or an undecodable success
+	// may have been applied: its outcome is unknown, not a rejection.
+	mutation := method != http.MethodGet
 	if resp.StatusCode >= 400 {
+		if mutation && resp.StatusCode >= 500 {
+			return fmt.Errorf("%w: %w", ErrUnknown, statusError(resp.StatusCode, data))
+		}
 		return statusError(resp.StatusCode, data)
 	}
 	if output != nil && len(data) != 0 {
 		if err := json.Unmarshal(data, output); err != nil {
+			if mutation {
+				return fmt.Errorf("%w: decode Kubernetes %s response: %v", ErrUnknown, method, err)
+			}
 			return fmt.Errorf("decode Kubernetes response: %w", err)
 		}
 	}
