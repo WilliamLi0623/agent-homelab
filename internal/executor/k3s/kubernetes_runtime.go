@@ -303,6 +303,12 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	}
 	var created kJob
 	if err := r.doJSON(ctx, http.MethodPost, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs"), body, &created); err != nil {
+		if errors.Is(err, ErrUnknown) {
+			// The Job may exist under its deterministic name. Report that
+			// identity with the unknown outcome so it is reconciled by
+			// observing it, never by submitting the creation again.
+			return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, err
+		}
 		return Job{}, err
 	}
 	return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobPending}, nil
