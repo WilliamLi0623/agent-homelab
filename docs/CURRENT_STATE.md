@@ -1,5 +1,60 @@
 # Current state (canonical)
 
+## Current checkpoint: 2026-10-11, codex-a orchestration takeover
+
+The owner assigned codex-a to orchestrate the homelab engineering lanes formerly coordinated by
+Claude. This checkpoint supersedes older orchestrator assignments below. Board carrier:
+`agent/codex-a-board-20261011`, based on published `origin/main` `0978f6a`.
+Only codex-a writes this board. Coding remains with the existing sole Claude Code Sonnet workers;
+independent code review uses the fixed Codex reviewer workflow. The owner authorized ordinary lane
+integration, identity-checked pushes, hosted CI and merge commits after independent exact-HEAD
+APPROVE. Production changes, credential use and architectural decisions remain owner-only.
+Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
+
+- **Fresh repository evidence:** fetched `origin/main` is `0978f6a`; PRs #33 (P18 matrix)
+  and #34 (P30 docs) are merged. Existing draft PRs #29–32 contain older lane heads; none of
+  those remote heads represents the latest local review target. No new lane is approved here.
+- **Risk order:** release/replay, execution safety, Session runtime, API/auth, Store completion,
+  P18 defects, UI/CI/scripts. Merge current main into each candidate before its final independent
+  review. Shared result-consumer work needs deliberate integration and combined replay tests.
+- **Release/replay:** `28621d2`, round 6, is being integrated with current main before review.
+  Inherited Store/publication blockers remain dependencies. Migration 20 stays source-only.
+- **Execution safety:** exact `d32e78e` review CHANGES_REQUESTED: successful commit quiescence,
+  descriptor-only descendant proof, non-commit hook effects, successful commit identity and duplicate
+  tool-action identity. Existing sole writer assigned native regressions, exhaustive call-site audit,
+  exact-history synthetic-secret scan repair and current-main integration.
+- **Session runtime:** exact `9eb1290` review CHANGES_REQUESTED: default sshd configuration
+  checks do not prove the service's actual executable/configuration/options. Private native probes
+  reproduce alternate startup configuration false completion. No live SSH proof is claimed.
+- **API/auth:** `833ffd4` repairs the previous redirect/refusal findings; current-main integration
+  and a fresh independent review are still required.
+- **Store completion:** exact `cc777c9` review CHANGES_REQUESTED: uncertain CANCEL replay,
+  raw binding REPLACE, epoch ABA, foreign completion branch, UNKNOWN publication replay.
+  Code-only fixes assigned to existing writer; additive migration 21 proposal remains unapproved,
+  including VMID-only conflict coverage. Cancellation depends on the release/replay protocol.
+- **P18 defects:** `16b58e2`, independent review queued; fake-source evidence cannot close live cells.
+- **UI/CI/scripts:** `6f7c02d`, independent review active; preserve review inputs until the verdict.
+- **Attempt settlement design:** exact `b41fdce` fresh independent review CHANGES_REQUESTED:
+  missing RELEASED handle behavior, generalized absence recovery beyond CANCEL, and a legacy census
+  that misses failed-Job candidates. Earlier seven P2 fixes are substantially present. Correct design,
+  then obtain independent approval and owner cancellation/settlement/enforcement decisions.
+- **Worker quota blocker:** all four dispatched Claude workers reached the weekly limit,
+  reset October 16. The release/replay worktree has an unfinished merge of current main;
+  staged work is preserved. Do not review it as a clean integrated candidate or assign a second
+  writer until an explicit routing transfer. Other candidate tips remain as listed above.
+  Owner routing decision requested; independent reviews and read-only decision preparation continue.
+- **Backlog:** restore race CI before V3 acceptance (PR #11 itself is owner-held); address P30/P18
+  minor accuracy follow-ups; Controller HTTP authentication source implementation remains open.
+  Controller auth rollout, B5/enrollment, runtime identity matrix and live V3 rows remain gated.
+
+Historical evidence below is retained. Current main and the old `pub/main` anchor have different
+roots. A fresh Git comparison finds `c673c00` in current main with the exact `06c57bf` tree:
+all 269 reachable commits uniquely match by tree and subject, with identical mapped parent topology.
+This establishes content/graph equivalence across the reported re-signing; it does not verify every
+historical signature or authorize another rewrite. No old refs are reconnected. Further publication
+must validate the current-main base, outgoing identities/signatures and hygiene. This checkpoint
+does not claim deployment, account isolation, full race acceptance or V3 completion.
+
 ## Current checkpoint: 2026-10-09 16:45 UTC, WP-01B on main, B17 mitigated, reviewer codex-a, D35-D37
 
 - **Main is at or after `2fd73eb`.** PR #23 brought the whole WP-01B line (migration 18, codexctl
