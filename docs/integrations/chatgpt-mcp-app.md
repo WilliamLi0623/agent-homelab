@@ -81,7 +81,11 @@ Typical flow (steps 1 and 2 are writes; steps 3 and 4 are read-only):
 The append-only `send_message` tool records a message for audit purposes. The
 worker continuation path is `continue_task`, which additionally requires the
 active attempt ID and a message idempotency key. A repeated key returns the
-existing delivery record and never resends the message. A transport failure is
+existing delivery record and never resends the message. Known limitation on main: one
+MCP `continue_task` currently leaves two continuation records and two user messages,
+because the gateway's Controller client posts `/turns` with a generated key
+(`internal/mcp/controller_client.go:92-96`); see "Appending a message" in
+[operations](../operations.md). A transport failure is
 reported as `UNKNOWN`; it is not automatically replayed.
 
 When `MCP_GATEWAY_CONTROLLER_URL` is configured, the gateway uses an HTTP adapter

@@ -197,7 +197,9 @@ mcp_servers:
     state without calling the worker again
     (`internal/store/continuations.go:56-73,148-154`). There is no continuation
     settlement, so an unresolved `UNKNOWN` stays open for operator escalation. Never
-    send a new key.
+    send a new key. Known limitation on main: one `continue_task` currently records two
+    continuations and two user messages (`internal/mcp/controller_client.go:92-96`;
+    see [operations](../operations.md)); readback does not repair or add to that.
   - `cancel_task`, `retry_task`: read `get_task` for the task state; neither reports
     worker state.
 - `include` is a convenience, not the control: the gateway principal above enforces the

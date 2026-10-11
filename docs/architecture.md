@@ -35,7 +35,7 @@ A route is resolved per attempt from the Controller's routing state and frozen o
 | `quota_fallback` | orchestrator | Muse Spark 1.3 Contributor (CC Hub) | Responses | `xhigh` |
 | `quota_fallback` | worker | GLM-5.3 Flash (CC Hub) | Chat Completions | `max` |
 
-`Resolve` is a pure lookup. It performs no health-based selection, retry or failover (`internal/modelrouter/routes.go:119-120`). The mode changes only through the protected routing-state endpoint, and production automatic or cross-account switching stays disabled (`AGENTS.md`). A new or retried attempt is a new Attempt with a freshly resolved route; a dirty workspace is never handed to a different provider. The `profile` field on attempt and task requests is only a legacy role marker that maps to `worker` (`internal/api/server.go:1063-1081`); it cannot choose a provider or model.
+`Resolve` is a pure lookup. It performs no health-based selection, retry or failover (`internal/modelrouter/routes.go:119-120`). The mode changes only through the protected routing-state endpoint, which is also the sink of an automatic switch: `cmd/codex-routing-agent` polls Codex quota (every 30 s by default) and, on a `rate_limit_reached`, credit or usage-depletion signal or `OrdinaryUsageAllowed=false`, posts `quota_fallback` with `CODEX_ROUTING_STATE_TOKEN` to the endpoint (`cmd/codex-routing-agent/main.go:29-74,96-97`, `internal/codexrouting/quota.go:26-48`). Running that agent with the routing token therefore enables automatic same-account provider switching. Policy (`AGENTS.md`, D5) keeps automatic switching disabled until its gates pass, so the agent must not be deployed in production; whether it runs anywhere was not verified by this pass. A new or retried attempt is a new Attempt with a freshly resolved route; a dirty workspace is never handed to a different provider. The `profile` field on attempt and task requests is only a legacy role marker that maps to `worker` (`internal/api/server.go:1063-1081`); it cannot choose a provider or model.
 
 ## Authentication boundary
 
@@ -44,7 +44,7 @@ Only these Controller routes check a bearer token: task recovery (`CODEX_TASK_RE
 ## Invariants
 
 - `dedicated-lxc` is the only class the code uses; shared LXC and VM101 routing are design intent (enum values only, `internal/domain/task.go:8-10`).
-- Only Capacity Manager may mutate VMIDs 3000–3899. Its runtime identity may not modify persistent or protected guests. The VMID range is enforced in code; the Proxmox-side token privileges are a deployment fact not checked here.
-- Dynamic workers contain no provider key, Proxmox credential, GitHub token, private SSH key, or task data before claim.
+- Intended rule: only the Capacity Manager mutates VMIDs 3000–3899 and its identity does not touch persistent or protected guests. What the code does: the Controller's capacity manager allocates only in that range (`cmd/controller/config.go:17-18`, `main.go:113`); the Proxmox-side token privileges are a deployment fact not checked here, and with the Session runtime configured a separate `SESSION_PROXMOX_TOKEN` manages persistent guests in 4000–4999 (see [security](security.md)).
+- Design intent, not code-enforced here: dynamic workers contain no provider key, Proxmox credential, GitHub token, private SSH key, or task data before claim. The Controller passes route Secret references to the Job, not values (`cmd/controller/config.go:207-233`); template contents and guest state are deployment facts this pass did not verify.
 - `UNKNOWN` is a reconciliation state, not permission to replay a mutation.
 - Observable events may contain commands and model-provided summaries, never hidden chain-of-thought.

@@ -117,8 +117,10 @@ its ten tool names match `internal/mcp/server.go:178-199`.)
   workspace, validates and commits locally (`internal/worker/commit.go`), falling
   back to `CODEX_COMMIT_SHA_FILE` only when the commit configuration is wholly absent (round 2: partial or invalid configuration fails the turn before that file is read); added the undocumented `GET /v1/result`;
   added the Controller process section (flags, required env, route env, ready
-  behavior, no unit in repo); added `MCP_GATEWAY_PRINCIPALS_FILE`; path is not checked
-  by the gateway; "dispatch/continuation fail closed" completed with the
+  behavior, no unit in repo); added `MCP_GATEWAY_PRINCIPALS_FILE` (environment-only; the gateway has no flag for it,
+  `cmd/mcp-gateway/main.go:113`; the file itself is checked: regular file, no symlink on
+  unix, mode at most 0640, `internal/mcp/principals.go:106-122`,
+  `principals_open_unix.go:21-23`; the earlier note that the path is not checked was wrong); "dispatch/continuation fail closed" completed with the
   start/retry behavior; image and storage notes relabelled historical.
 - Not verifiable: image presence in templates 3900-3902, LXC privilege/DHCP/storage
   facts, the 32G/100G sizes (cited to the 2026-09-22 migration note).
@@ -304,3 +306,33 @@ Findings from the codex-a review of 8fee0fd, all docs only.
   command is read-only per the earlier check. No other design-intent statement is presented as implemented.
   The "Secrets" bullet was a policy statement worded as fact; it is now labelled policy, with the
   source-verified Secret-reference point cited and the template/Proxmox-mount claim marked unverified.
+
+## Round 5
+
+Findings from the independent Opus review of d3faac4 (docs only). Each was checked against the code first.
+
+- P2-1 Proxmox identity (security.md, architecture.md invariants): `PROXMOX_TOKEN` capacity range 3000-3899 is a code
+  constant (`cmd/controller/config.go:17-18,109`, `main.go:113`), but with the Session runtime configured a second,
+  distinct `SESSION_PROXMOX_TOKEN` is required (`config.go:64-72`) and handed to the Session Proxmox runtime
+  (`main.go:123-127,208-213`), which allocates persistent guests in 4000-4999 (`internal/store/session_runtime.go:13-14`,
+  `internal/sessionruntime/manager.go:189`). The old "narrow identity ... cannot modify persistent guests ... enforced in
+  code" text contradicted `deployment.md:23`; reworded, Proxmox-side privileges marked unverified.
+- P2-2 routing agent (README, architecture, operations x2): `cmd/codex-routing-agent` polls every 30 s (default,
+  `main.go:36-45`), classifies `rate_limit_reached`, credit/usage depletion and `OrdinaryUsageAllowed=false` as
+  `quota_fallback` (`internal/codexrouting/quota.go:26-48`) and posts it with `CODEX_ROUTING_STATE_TOKEN`
+  (`main.go:65,96-97`). All four places now say the protected route is the sink of an automatic switch, running the agent
+  enables automatic same-account switching, policy (AGENTS.md, D5) forbids it in production, deployment not verified.
+- P2-3 gateway unit (security.md): `UnsetEnvironment` in `deploy/systemd/codex-mcp-gateway.service` names only
+  `PROXMOX_TOKEN KUBERNETES_TOKEN CCH_API_KEY CODEX_MODEL_SECRET_KEY`; the BFF unit also unsets `GITHUB_TOKEN`. Text now
+  lists exactly that and says the rest is a deployment rule for the environment file.
+- P3: operations.md dispatch `409` covers an UNKNOWN Job creation (`broker.go:73-75`, `api/server.go:454-458`); the MCP
+  duplicate-message caveat now has pointers in chatgpt-mcp-app.md and hermes.md; security.md no longer suggests a separate
+  gateway host (the gateway opens the SQLite file directly); the architecture invariant for dynamic workers and the VMID rule
+  are marked design intent; the observation loop exits for good when `RunOnce` fails (pending-spec listing error), logged only
+  (`observation_loop.go:35-40,69-78`, `main.go:216-225`); the principals-file entry above is corrected (environment-only).
+- Re-scan for design intent or deployment fact written as enforced fact, across README, architecture, security, deployment,
+  operations, recovery and the three integration docs (grep for enforced, never, cannot, must not, only, guarantee, fail
+  closed, then read each hit in context). One more found and fixed: the CC Hub / key-handling paragraph in security.md
+  (root-owned 0600 file, keys absent from templates and images) is now policy/unverified. Others rechecked and left: Hermes
+  client behavior (already marked unverified), VMID template list and reserved IDs (cited to config.go), commit helper
+  (cited), recovery "never gambles" (procedural), gateway auth statements (cited to principals.go and transport.go).

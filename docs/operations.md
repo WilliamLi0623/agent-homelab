@@ -81,9 +81,9 @@ that snapshot rather than from the Controller's static `CODEX_MODEL*` variables
 (`internal/executor/k3s/kubernetes_runtime.go:178-183`); without a snapshot, a request whose model profile differs from the adapter's configured one is rejected at Job creation (`kubernetes_runtime.go:173-175`). What the live
 deployment is configured with, and whether OpenAI or Muse attempts work end to
 end through the Controller, is not proven here and must not be inferred from the
-standalone Codex CLI test. Production automatic and cross-account switching stay
-disabled; the routing mode changes only through the protected
-`POST /internal/v1/routing-state` route (see "Other protected routes").
+standalone Codex CLI test. The routing mode changes only through the protected
+`POST /internal/v1/routing-state` route (see "Other protected routes"), and that
+route is the sink of an automatic switch: `cmd/codex-routing-agent` polls Codex quota (every 30 s by default) and, on a `rate_limit_reached`, credit or usage-depletion signal or `OrdinaryUsageAllowed=false`, posts `quota_fallback` with `CODEX_ROUTING_STATE_TOKEN` to this route (`cmd/codex-routing-agent/main.go:29-74,96-97`, `internal/codexrouting/quota.go:26-48`). Running that agent with the routing token therefore enables automatic same-account provider switching. Policy (`AGENTS.md`, D5) keeps automatic switching disabled until its gates pass, so the agent must not be deployed in production; whether it runs anywhere was not verified by this pass.
 
 P28 secret/isolation evidence is in
 [`p28-secret-isolation-audit-2026-09-23.md`](migration/p28-secret-isolation-audit-2026-09-23.md);
@@ -149,7 +149,11 @@ The following PowerShell example shows the complete Controller boundary without
 placing a Proxmox token in the request. `validation_command` must be a
 non-empty array; the Controller appends a fixed execution-contract sentence to
 the prompt, and answers `202` on acceptance, `409` when dispatch fails or the
-execution spec conflicts with a prior dispatch of the same attempt, and `503`
+execution spec conflicts with a prior dispatch of the same attempt (every dispatcher
+error maps to the same `409` body, including an `UNKNOWN` Job creation, where the
+broker keeps the capacity claim: `internal/orchestrator/broker.go:73-75`,
+`internal/api/server.go:454-458`; read the attempt and recovery state before any
+re-dispatch), and `503`
 when no dispatcher is configured (`internal/api/server.go:395-461`):
 
 ```powershell
@@ -187,7 +191,12 @@ Controller
 ```
 
 A background loop in the Controller observes dispatched attempts every five
-seconds and completes them; `POST /v1/tasks/{id}/attempts/{attemptID}/complete`
+seconds and completes them. Per-attempt errors are collected in the pass report and
+do not stop the loop, but if listing the pending attempts fails (or the loop is
+unavailable) `RunOnce` returns an error, `Run` returns, and `startObservationLoop`
+logs `controller observation loop stopped` and does not restart it: completion then
+happens only through the manual trigger until the Controller restarts
+(`internal/orchestrator/observation_loop.go:35-40,69-78`, `cmd/controller/main.go:216-225`); `POST /v1/tasks/{id}/attempts/{attemptID}/complete`
 is a manual trigger of the same step (`cmd/controller/main.go:204,216-225`).
 Branch push and PR creation are not part of this path: `internal/publication`
 is not wired into any binary.
@@ -436,5 +445,5 @@ neither covered by the runbook above:
   with `generation` at least 1 and `observed_at` within five minutes of the
   Controller's clock; a stale generation is `409`
   (`internal/api/server.go:337-382`, `cmd/controller/config.go:236-242`). This
-  route is the only way the mode changes. It does not enable automatic or
-  cross-account switching, which stay disabled in production.
+  route is the only way the mode changes, but it is also what an automatic switch
+  calls: `cmd/codex-routing-agent` polls Codex quota (every 30 s by default) and, on a `rate_limit_reached`, credit or usage-depletion signal or `OrdinaryUsageAllowed=false`, posts `quota_fallback` with `CODEX_ROUTING_STATE_TOKEN` to this route (`cmd/codex-routing-agent/main.go:29-74,96-97`, `internal/codexrouting/quota.go:26-48`). Running that agent with the routing token therefore enables automatic same-account provider switching. Policy (`AGENTS.md`, D5) keeps automatic switching disabled until its gates pass, so the agent must not be deployed in production; whether it runs anywhere was not verified by this pass.

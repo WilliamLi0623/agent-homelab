@@ -1,20 +1,29 @@
 # V3 security model
 
-The controller runtime uses a narrow Proxmox identity limited to dynamic VMIDs
-3000–3899. It cannot modify protected LXCs, persistent guests, host network,
-or host storage. Static migration uses separately protected administration
-credentials. The VMID range is enforced in code (`cmd/controller/config.go:17-18`,
-`internal/api/server.go:599` rejects release reconciliation VMIDs outside 3000–3899); the Proxmox
-token privileges themselves are a deployment fact that source code cannot prove,
-so this document does not claim they were re-checked.
+The dynamic-worker Proxmox identity (`PROXMOX_TOKEN`) is meant to be limited to
+dynamic VMIDs 3000–3899, and the Controller's capacity manager allocates only in
+that range (`cmd/controller/config.go:17-18,109`, `cmd/controller/main.go:113`);
+`internal/api/server.go:599` also rejects release reconciliation VMIDs outside it.
+When the Session runtime is configured the Controller additionally holds a
+distinct `SESSION_PROXMOX_TOKEN` (required, and it must differ from
+`PROXMOX_TOKEN`: `cmd/controller/config.go:64-72`) that `cmd/controller/main.go:123-127,208-213`
+gives to the Session Proxmox runtime, which manages persistent Session guests in
+4000–4999 (`internal/store/session_runtime.go:13-14`,
+`internal/sessionruntime/manager.go:189`). The Proxmox-side privileges of both
+tokens, and what either can or cannot modify (protected LXCs, host network, host
+storage), are deployment facts that source code cannot prove and this document
+does not verify. Static migration uses separately protected administration
+credentials.
 
 The CC Hub key host, key path, and dashboard URL belong only in private runtime
-configuration. The source file is root-owned `0600`; the dashboard is not
-assumed to be the API Base URL. Bootstrap creates a scoped Kubernetes Secret
-when a CC Hub ModelProfile needs it. Keys, OpenAI authentication, GitHub tokens,
-Proxmox credentials, and private SSH keys are absent from Git, worker templates,
-images, logs, and task worktrees. (Handling rules for private configuration are
-policy; `bash scripts/check-public-hygiene.sh` enforces the Git part only.)
+configuration. The intended handling is a root-owned `0600` source file, and the
+dashboard is not assumed to be the API Base URL. Bootstrap is meant to create a
+scoped Kubernetes Secret when a CC Hub ModelProfile needs it. The policy is that
+keys, OpenAI authentication, GitHub tokens, Proxmox credentials, and private SSH
+keys stay out of Git, worker templates, images, logs, and task worktrees. These
+are deployment and policy statements, not checked here:
+`bash scripts/check-public-hygiene.sh` enforces the Git part only, and the file
+mode, template and image contents were not verified by this pass.
 
 Every task has a clean worktree and attempt-specific `CODEX_HOME`. Windows is
 limited to `C:\WebCodexWorkspace`; it is administration and recovery, not
@@ -61,8 +70,9 @@ the documentation pass; treat them as reported, not proven.
 The rule the firewall is meant to implement, stated as policy and not as a
 description of what is currently configured: the Controller port admits
 loopback and the Controller guest's own address only, plus any host the owner
-explicitly adds (for example a separate gateway host, a BFF host or an operator
-workstation). The Hermes operator guest is never one of them. Hermes reaches the
+explicitly adds (for example a BFF host or an operator workstation; the MCP
+gateway opens the Controller SQLite file directly, so it runs where that file is
+readable). The Hermes operator guest is never one of them. Hermes reaches the
 MCP gateway port only; because ordinary Controller routes have no request
 authentication, any Hermes path to the Controller port would bypass the
 gateway's named principal and tool allowlist (see
@@ -81,8 +91,12 @@ Tunnel. The gateway has its own bearer token (`MCP_GATEWAY_TOKEN`), optionally
 named per-client principals with tool allowlists
 (`MCP_GATEWAY_PRINCIPALS_FILE`, see [Hermes](integrations/hermes.md)), and must
 not receive Proxmox, Kubernetes, CCH, GitHub, or OpenAI credentials as tool
-arguments. The systemd unit unsets those variables for the process
-(`deploy/systemd/codex-mcp-gateway.service`).
+arguments. The gateway unit unsets only `PROXMOX_TOKEN`, `KUBERNETES_TOKEN`,
+`CCH_API_KEY` and `CODEX_MODEL_SECRET_KEY` for the process
+(`deploy/systemd/codex-mcp-gateway.service`, `UnsetEnvironment`); it does not
+unset `SESSION_PROXMOX_TOKEN`, `GITHUB_TOKEN` or any OpenAI variable (the BFF unit
+unsets `GITHUB_TOKEN`). Keep those out of the gateway's environment file; that is
+a deployment rule, not something the unit enforces.
 
 The gateway is **not** read-only in general. It opens the Controller SQLite
 file directly, so `submit_task`, `send_message` and `cancel_task` write the
