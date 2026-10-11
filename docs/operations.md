@@ -83,7 +83,7 @@ deployment is configured with, and whether OpenAI or Muse attempts work end to
 end through the Controller, is not proven here and must not be inferred from the
 standalone Codex CLI test. The routing mode changes only through the protected
 `POST /internal/v1/routing-state` route (see "Other protected routes"), and that
-route is the sink of an automatic switch: `cmd/codex-routing-agent` polls Codex quota (every 30 s by default) and, on a `rate_limit_reached`, credit or usage-depletion signal or `OrdinaryUsageAllowed=false`, posts `quota_fallback` with `CODEX_ROUTING_STATE_TOKEN` to this route (`cmd/codex-routing-agent/main.go:29-74,96-97`, `internal/codexrouting/quota.go:26-48`). Running that agent with the routing token therefore enables automatic same-account provider switching. Policy (`AGENTS.md`, D5) keeps automatic switching disabled until its gates pass, so the agent must not be deployed in production; whether it runs anywhere was not verified by this pass.
+route is the sink of an automatic switch: `cmd/codex-routing-agent` polls Codex quota (every 30 s by default) and, on a `rate_limit_reached`, credit or usage-depletion signal or `OrdinaryUsageAllowed=false`, posts `quota_fallback`, and posts `normal` again when ordinary usage is allowed (it also republishes its saved state at startup, `internal/codexrouting/coordinator.go:121-160`), with `CODEX_ROUTING_STATE_TOKEN` to this route (`cmd/codex-routing-agent/main.go:29-74,96-97`, `internal/codexrouting/quota.go:26-48`). Running that agent with the routing token therefore enables automatic same-account provider switching. Policy (`AGENTS.md`, D5) keeps automatic switching disabled until its gates pass, so the agent must not be deployed in production; whether it runs anywhere was not verified by this pass.
 
 P28 secret/isolation evidence is in
 [`p28-secret-isolation-audit-2026-09-23.md`](migration/p28-secret-isolation-audit-2026-09-23.md);
@@ -153,7 +153,10 @@ execution spec conflicts with a prior dispatch of the same attempt (every dispat
 error maps to the same `409` body, including an `UNKNOWN` Job creation, where the
 broker keeps the capacity claim: `internal/orchestrator/broker.go:73-75`,
 `internal/api/server.go:454-458`; read the attempt and recovery state before any
-re-dispatch), and `503`
+re-dispatch). The handler also answers `400` for a missing
+`attempt_id`, `prompt` or `validation_command` or an invalid execution spec, `404` for
+an unknown task or an attempt that does not belong to it, `409` for a missing or invalid
+frozen route snapshot, `500` when loading the task, attempt or route fails, and `503`
 when no dispatcher is configured (`internal/api/server.go:395-461`):
 
 ```powershell
@@ -219,7 +222,8 @@ the uncreated ledger claim is removed and the next candidate is selected
 (`internal/capacity/manager.go:128`, `internal/capacity/proxmox.go:305-306`).
 
 Network failures, timeouts, malformed responses, and other ambiguous provider
-errors remain `UNKNOWN` and are never automatically replayed. This distinction
+errors in the clone path remain `UNKNOWN` and are not replayed by that path (the
+release path has the separate restart gap described in [recovery](recovery.md)). This distinction
 prevents a collision fix from weakening the no-duplicate-side-effect rule.
 
 ## Interacting with Codex after dispatch
@@ -446,4 +450,4 @@ neither covered by the runbook above:
   Controller's clock; a stale generation is `409`
   (`internal/api/server.go:337-382`, `cmd/controller/config.go:236-242`). This
   route is the only way the mode changes, but it is also what an automatic switch
-  calls: `cmd/codex-routing-agent` polls Codex quota (every 30 s by default) and, on a `rate_limit_reached`, credit or usage-depletion signal or `OrdinaryUsageAllowed=false`, posts `quota_fallback` with `CODEX_ROUTING_STATE_TOKEN` to this route (`cmd/codex-routing-agent/main.go:29-74,96-97`, `internal/codexrouting/quota.go:26-48`). Running that agent with the routing token therefore enables automatic same-account provider switching. Policy (`AGENTS.md`, D5) keeps automatic switching disabled until its gates pass, so the agent must not be deployed in production; whether it runs anywhere was not verified by this pass.
+  calls: `cmd/codex-routing-agent` polls Codex quota (every 30 s by default) and, on a `rate_limit_reached`, credit or usage-depletion signal or `OrdinaryUsageAllowed=false`, posts `quota_fallback`, and posts `normal` again when ordinary usage is allowed (it also republishes its saved state at startup, `internal/codexrouting/coordinator.go:121-160`), with `CODEX_ROUTING_STATE_TOKEN` to this route (`cmd/codex-routing-agent/main.go:29-74,96-97`, `internal/codexrouting/quota.go:26-48`). Running that agent with the routing token therefore enables automatic same-account provider switching. Policy (`AGENTS.md`, D5) keeps automatic switching disabled until its gates pass, so the agent must not be deployed in production; whether it runs anywhere was not verified by this pass.

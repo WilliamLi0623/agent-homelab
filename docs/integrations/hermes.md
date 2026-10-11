@@ -39,7 +39,9 @@ Hermes operator guest  ->  MCP gateway (private address, port 8090)  ->  Control
 
 Without `MCP_GATEWAY_PRINCIPALS_FILE` the gateway behaves exactly as before: the single
 `MCP_GATEWAY_TOKEN` is one principal named `default` that may use every tool. The shared
-token stays required when a principals file is used.
+token stays required when a principals file is used, and it still authenticates as
+`default` with every tool (`cmd/mcp-gateway/main.go:204-213`). Never give Hermes the
+shared token.
 
 `MCP_GATEWAY_PRINCIPALS_FILE` points to a JSON list. Each entry holds the principal name,
 the hex SHA-256 of its token (never the token) and the tools it may use:
@@ -199,7 +201,7 @@ mcp_servers:
     settlement, so an unresolved `UNKNOWN` stays open for operator escalation. Never
     send a new key. Known limitation on main: one `continue_task` currently records two
     continuations and two user messages (`internal/mcp/controller_client.go:92-96`;
-    see [operations](../operations.md)); readback does not repair or add to that.
+    see "Interacting with Codex after dispatch" in [operations](../operations.md)); readback does not repair or add to that.
   - `cancel_task`, `retry_task`: read `get_task` for the task state; neither reports
     worker state.
 - `include` is a convenience, not the control: the gateway principal above enforces the

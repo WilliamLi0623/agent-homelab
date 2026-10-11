@@ -72,7 +72,7 @@ description of what is currently configured: the Controller port admits
 loopback and the Controller guest's own address only, plus any host the owner
 explicitly adds (for example a BFF host or an operator workstation; the MCP
 gateway opens the Controller SQLite file directly, so it runs where that file is
-readable). The Hermes operator guest is never one of them. Hermes reaches the
+readable and writable; the unit's `ReadWritePaths` is `/var/lib/codex-controller`). The Hermes operator guest is never one of them. Hermes reaches the
 MCP gateway port only; because ordinary Controller routes have no request
 authentication, any Hermes path to the Controller port would bypass the
 gateway's named principal and tool allowlist (see

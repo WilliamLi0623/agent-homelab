@@ -318,7 +318,7 @@ Findings from the independent Opus review of d3faac4 (docs only). Each was check
   `internal/sessionruntime/manager.go:189`). The old "narrow identity ... cannot modify persistent guests ... enforced in
   code" text contradicted `deployment.md:23`; reworded, Proxmox-side privileges marked unverified.
 - P2-2 routing agent (README, architecture, operations x2): `cmd/codex-routing-agent` polls every 30 s (default,
-  `main.go:36-45`), classifies `rate_limit_reached`, credit/usage depletion and `OrdinaryUsageAllowed=false` as
+  `main.go:46-53`), classifies `rate_limit_reached`, credit/usage depletion and `OrdinaryUsageAllowed=false` as
   `quota_fallback` (`internal/codexrouting/quota.go:26-48`) and posts it with `CODEX_ROUTING_STATE_TOKEN`
   (`main.go:65,96-97`). All four places now say the protected route is the sink of an automatic switch, running the agent
   enables automatic same-account switching, policy (AGENTS.md, D5) forbids it in production, deployment not verified.
@@ -336,3 +336,32 @@ Findings from the independent Opus review of d3faac4 (docs only). Each was check
   (root-owned 0600 file, keys absent from templates and images) is now policy/unverified. Others rechecked and left: Hermes
   client behavior (already marked unverified), VMID template list and reserved IDs (cited to config.go), commit helper
   (cited), recovery "never gambles" (procedural), gateway auth statements (cited to principals.go and transport.go).
+
+## Round 6
+
+Second independent Opus review of 9d14e73 (docs only); each finding checked against the code.
+
+- P2-A recovery.md opening rule: rewritten as design intent plus the real gap. The release checkpoint is written after a
+  step returns (`COMPLETED`, or `UNKNOWN` on error: `internal/orchestrator/capacity_adapter.go:245-256`); restart resumes after
+  the last `COMPLETED` step (`:226-231`); a `COMPLETED` attempt whose `release_progress` is not `DONE`/`COMPLETED` stays in the
+  pending list (`internal/store/execution_specs.go:106-118`), so the observation loop (`cmd/controller/main.go:204,216-225`)
+  re-runs the step with no reconciliation. Stated as "tracked in an open work item"; no file link, since the audit document
+  is not on main.
+- P2-B deployment.md gateway unit: only `PROXMOX_TOKEN KUBERNETES_TOKEN CCH_API_KEY CODEX_MODEL_SECRET_KEY` are unset
+  (`deploy/systemd/codex-mcp-gateway.service` line 12); other credentials must stay out of the environment file.
+- P3: (1) routing agent also posts `normal` when ordinary usage is allowed and republishes saved state at startup
+  (`internal/codexrouting/coordinator.go:121-160`): README, architecture, operations x2. (2) hermes.md: the shared token still
+  authenticates as `default` with every tool (`cmd/mcp-gateway/main.go:204-213`); never give it to Hermes. (3) chatgpt-mcp-app.md
+  and hermes.md pointed at a non-existent heading; now "Interacting with Codex after dispatch". (4) deployment.md marks the
+  principals file environment-only. (5) security.md and architecture.md: the gateway needs the SQLite file readable and
+  writable (`ReadWritePaths=/var/lib/codex-controller`). (6) the 30 s routing-agent default is at
+  `cmd/codex-routing-agent/main.go:46-53`. (7) chatgpt-mcp-app.md mirrors the dispatch UNKNOWN note and states that
+  `dispatch_task` carries no idempotency key (`internal/mcp/controller_client.go:150-155`, request body at `:62-66`).
+  (8) operations.md lists every dispatch status: 202, 400, 404, 409, 500, 503 (`internal/api/server.go:395-461`).
+  (9) recovery.md: publication timeouts marked not wired.
+- Sweep: every sentence containing never, always, only, enforced, enforces, cannot, must not or guarantee in the nine
+  in-scope documents was read in context: 158 sentences (README 7, architecture 10, security 16, recovery 4, deployment 22,
+  operations 42, chatgpt-mcp-app 14, hermes 35, self-hosted-ui 8). Changed: operations.md "never automatically replayed"
+  (scoped to the clone path), architecture.md event "never chain-of-thought" (design intent), chatgpt-mcp-app.md "tool results
+  contain no credentials" (fixed fields; scrubbing unverified), self-hosted-ui.md "never embeds a secret" (cites `ui/src`).
+  The rest are cited in place, procedural policy, or already marked reported/unverified.

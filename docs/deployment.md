@@ -121,7 +121,7 @@ from `cmd/mcp-gateway` and installed as `codex-mcp-gateway` (the name the unit's
 `ExecStart` uses). It wraps the transport-neutral `internal/mcp` tools; it adds
 no scheduler or second task database, but it does open the Controller SQLite
 file directly (see [architecture](architecture.md)). Settings are flags with
-environment fallbacks (`cmd/mcp-gateway/main.go:35-41,72-115`):
+environment fallbacks (except `MCP_GATEWAY_PRINCIPALS_FILE`, which is environment only) (`cmd/mcp-gateway/main.go:35-41,72-115`):
 
 ```text
 MCP_GATEWAY_LISTEN=127.0.0.1:8090          # default; 0.0.0.0, :: and * are refused
@@ -129,7 +129,7 @@ MCP_GATEWAY_DATABASE=/var/lib/codex-controller/controller.sqlite   # required
 MCP_GATEWAY_TOKEN=<operator-managed bearer token>                  # required
 MCP_GATEWAY_CONTROLLER_URL=http://127.0.0.1:18080                  # optional
 MCP_GATEWAY_CONTROLLER_TOKEN=<optional bearer sent to the Controller>
-MCP_GATEWAY_PRINCIPALS_FILE=/etc/codex/mcp-gateway-principals.json # optional
+MCP_GATEWAY_PRINCIPALS_FILE=/etc/codex/mcp-gateway-principals.json # optional, environment only (no flag)
 ```
 
 The token is supplied through `/etc/codex/mcp-gateway.env` with restrictive file
@@ -140,8 +140,11 @@ Controller, but ordinary Controller routes do not verify it today (finding B17;
 principals and per-tool allowlists are described in
 [Hermes](integrations/hermes.md).
 Install `deploy/systemd/codex-mcp-gateway.service` under a dedicated
-`codex-mcp` user. The unit deliberately unsets Proxmox, Kubernetes, CCH, and
-model-secret environment variables. Keep the database path within the unit's
+`codex-mcp` user. The unit's `UnsetEnvironment` covers only `PROXMOX_TOKEN`,
+`KUBERNETES_TOKEN`, `CCH_API_KEY` and `CODEX_MODEL_SECRET_KEY`
+(`deploy/systemd/codex-mcp-gateway.service`); keep every other credential
+(`SESSION_PROXMOX_TOKEN`, `GITHUB_TOKEN`, OpenAI keys) out of
+`/etc/codex/mcp-gateway.env` (see [security](security.md)). Keep the database path within the unit's
 `ReadWritePaths` and do not bind the gateway to `0.0.0.0`.
 
 The transport serves JSON-RPC over HTTP `POST` and supports MCP `initialize`,

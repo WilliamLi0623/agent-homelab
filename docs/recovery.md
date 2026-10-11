@@ -1,7 +1,12 @@
 # V3 recovery
 
-Persist intent before every infrastructure mutation. A timeout or interrupted
-process produces `UNKNOWN`, never an automatic replay. Reconciliation queries
+Rule (design intent): persist intent before every infrastructure mutation; a
+timeout or interrupted process must produce `UNKNOWN`, never an automatic replay.
+The release path does not yet meet this: a step that fails is checkpointed
+`UNKNOWN`, but a crash between a step's external effect and its checkpoint leaves
+the previous checkpoint, and the observation loop re-runs that step after restart
+(see "Release order" below). This gap is tracked in an open work item.
+Reconciliation queries
 the deterministic identity before deciding whether to continue:
 
 - Proxmox: VMID, generation metadata, guest type, and exact name.
@@ -40,7 +45,11 @@ step is settled only through the protected recovery routes below. The code does
 not write an intent record before each individual step; a crash between a
 step's external effect and its checkpoint resumes from the previous recorded
 step, which is why the steps must stay idempotent (the code states this for
-`STOP`, `release_operations.go:71-73`).
+`STOP`, `release_operations.go:71-73`). On restart the release resumes at the step
+after the last `COMPLETED` one (`capacity_adapter.go:226-231`), and a `COMPLETED`
+attempt whose `release_progress` is not `DONE`/`COMPLETED` stays in the pending list,
+so the observation loop retries it with no reconciliation
+(`internal/store/execution_specs.go:106-118`, `cmd/controller/main.go:204,216-225`).
 
 ## Settling an UNKNOWN outcome
 
@@ -62,6 +71,6 @@ Reconciliation confirms observed facts; a genuinely stuck UNKNOWN whose effect
 cannot be verified is left UNKNOWN for owner escalation.
 
 Controller restart, K3s restart, worker loss, provider failure, gateway outage,
-and publication timeouts are release gates, not manual-retry exceptions. Their
+and publication timeouts (publication is not wired into any binary, so there is no live publication path to time out) are release gates, not manual-retry exceptions. Their
 acceptance state is tracked in `docs/CURRENT_STATE.md` and is not claimed
 proven by this document.

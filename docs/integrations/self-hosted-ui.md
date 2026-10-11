@@ -78,7 +78,7 @@ no protection until Controller request authentication is implemented.
 `TASK_UI_AUTH_TOKEN` is required. The browser must not receive this token. A
 private reverse proxy or an authenticated operator gateway should inject the
 BFF `Authorization: Bearer ...` header for an authorized request. The static
-UI itself uses same-origin `/ui/api` requests and never embeds a secret.
+UI itself uses same-origin `/ui/api` requests and embeds no secret (no non-test file under `ui/src` reads a token).
 
 The systemd unit (`deploy/systemd/codex-task-ui-bff.service`) runs as `codex-ui`
 with `EnvironmentFile=-/etc/codex/task-ui-bff.env`, applies process hardening,

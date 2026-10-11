@@ -58,9 +58,9 @@ Content-Type: application/json
 ```
 
 The checked-in tool contract is
-`docs/integrations/chatgpt-mcp-tool-contract.json`. Tool results contain
-sanitized task state and event metadata only; they do not contain credentials,
-raw environment variables, or hidden reasoning.
+`docs/integrations/chatgpt-mcp-tool-contract.json`. Tool results are built from fixed task, attempt and event fields, and the
+gateway adds no credentials or environment values to them; caller-supplied objective
+and message text is returned as stored, and scrubbing of it was not verified.
 
 ## Tool usage
 
@@ -84,8 +84,8 @@ active attempt ID and a message idempotency key. A repeated key returns the
 existing delivery record and never resends the message. Known limitation on main: one
 MCP `continue_task` currently leaves two continuation records and two user messages,
 because the gateway's Controller client posts `/turns` with a generated key
-(`internal/mcp/controller_client.go:92-96`); see "Appending a message" in
-[operations](../operations.md). A transport failure is
+(`internal/mcp/controller_client.go:92-96`); see "Interacting with Codex after dispatch"
+in [operations](../operations.md). A transport failure is
 reported as `UNKNOWN`; it is not automatically replayed.
 
 When `MCP_GATEWAY_CONTROLLER_URL` is configured, the gateway uses an HTTP adapter
@@ -97,6 +97,11 @@ closed. That is not a read-only mode: without the URL, `submit_task`,
 `send_message`, `cancel_task`, `start_attempt` and `retry_task` still write the
 Controller SQLite file directly; the attempts it creates have no frozen route and
 cannot be dispatched later.
+
+An error from `dispatch_task` (a wrapped Controller HTTP `409` or a transport error,
+`internal/mcp/controller_client.go:150-155`) may hide an `UNKNOWN` Job creation, and
+`dispatch_task` takes no idempotency key. Read `get_task` and the attempt state, and
+escalate to the operator recovery runbook, before dispatching again.
 
 ## Confirmation and recovery rules
 
