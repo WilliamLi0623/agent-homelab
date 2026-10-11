@@ -1,8 +1,10 @@
 # Hermes integration (MCP gateway client)
 
-Hermes is an interaction and delegation layer above the Controller. It reaches the
-Controller only through the existing MCP gateway (`cmd/mcp-gateway`), with its own named
-gateway principal, a server-enforced tool allowlist and read-only tool annotations. The
+Hermes is an interaction and delegation layer above the Controller. It is meant to reach
+the Controller only through the existing MCP gateway (`cmd/mcp-gateway`), with its own
+named gateway principal, a server-enforced tool allowlist and read-only tool annotations
+(the gateway side is verified in code; the live guest's network path and credentials
+were not verified by the P30 pass). The
 Controller stays the only authority for task state, routing, capacity and recovery. See
 `docs/migration/hermes-interaction-assessment-2026-10-09.md` (corrections C1, C2, C5).
 
@@ -13,13 +15,20 @@ Hermes operator guest  ->  MCP gateway (private address, port 8090)  ->  Control
         (only route)            named principal "hermes"
 ```
 
-- The operator guest reaches the **gateway port only**. It must never have a network path
-  to the Controller port: ordinary Controller `/v1` routes have no request
+- The operator guest must reach the **gateway port only**. It must never have a network
+  path to the Controller port, and is never a host admitted to it (admitting it would let
+  it bypass the gateway's principal and tool allowlist): ordinary Controller `/v1` routes have no request
   authentication, so network placement is their only protection (blocker B17,
-  assessment section 9). Do not start the Hermes parallel run (phase H4) until that path
-  is proven closed from the guest.
-- The guest holds one credential for this integration: the Hermes gateway token. It holds
-  no Controller, Proxmox, Kubernetes, Session or recovery-operator credential.
+  assessment section 9). A host firewall on the Controller guest restricts the Controller
+  port (applied 2026-10-09 per the orchestrator's task record; the rules are not in this
+  repository and this pass did not verify them from the Hermes guest). The design for
+  Controller request authentication is
+  `docs/migration/controller-request-auth-design-2026-10-09.md`; it is design only and
+  not implemented. Do not start the Hermes parallel run (phase H4) until the path is
+  proven closed from the guest.
+- Required configuration (not verified on the live guest): the guest holds one credential
+  for this integration, the Hermes gateway token, and no Controller, Proxmox, Kubernetes,
+  Session or recovery-operator credential.
 - The gateway listens on loopback by default. Reaching it from another guest needs a
   private, non-wildcard `MCP_GATEWAY_LISTEN` address (the gateway refuses `0.0.0.0`,
   `::` and `*`) and a firewall rule that admits only the operator guest. The bearer token
@@ -30,7 +39,9 @@ Hermes operator guest  ->  MCP gateway (private address, port 8090)  ->  Control
 
 Without `MCP_GATEWAY_PRINCIPALS_FILE` the gateway behaves exactly as before: the single
 `MCP_GATEWAY_TOKEN` is one principal named `default` that may use every tool. The shared
-token stays required when a principals file is used.
+token stays required when a principals file is used, and it still authenticates as
+`default` with every tool (`cmd/mcp-gateway/main.go:204-213`). Never give Hermes the
+shared token.
 
 `MCP_GATEWAY_PRINCIPALS_FILE` points to a JSON list. Each entry holds the principal name,
 the hex SHA-256 of its token (never the token) and the tools it may use:
@@ -87,6 +98,8 @@ gateway. Set `MCP_GATEWAY_PRINCIPALS_FILE` in the existing `EnvironmentFile`
 
 ### Enforcement and audit
 
+- Authentication runs before the request body is parsed, so it applies to every `POST`,
+  notifications included (`internal/mcp/transport.go:131-145`).
 - `tools/list` returns only the principal's tools.
 - `tools/call` for any other name returns the JSON-RPC error `-32001 Tool not permitted`,
   identical for existing and non-existing tools, before any store or Controller code runs.
@@ -102,8 +115,12 @@ gateway. Set `MCP_GATEWAY_PRINCIPALS_FILE` in the existing `EnvironmentFile`
 
 ### Tool annotations
 
-`tools/list` carries MCP 2025-06-18 annotations on every tool. Hermes uses
-`readOnlyHint` to auto-allow reads and to ask approval for everything else.
+`tools/list` carries MCP 2025-06-18 annotations on every tool (server side,
+verified: `internal/mcp/server.go:39-58`). The intended Hermes behavior is to use
+`readOnlyHint` to auto-allow reads and ask approval for everything else; that is
+**unverified client behavior** (no Hermes client code or receipt is in this
+repository; it is a phase H2/H4 acceptance check). Only the server-side
+allowlist described above is enforced by this repository.
 
 | Tool | readOnlyHint | idempotentHint |
 | --- | --- | --- |
@@ -115,11 +132,36 @@ gateway. Set `MCP_GATEWAY_PRINCIPALS_FILE` in the existing `EnvironmentFile`
 reaches outside the Controller) and are always sent explicitly, because the MCP default
 for both is `true`.
 
-## Hermes configuration
+### What the principal does not give you
+
+- The principal limits which gateway tools Hermes may call; it is not Controller
+  authentication. `submit_task`, `send_message`, `cancel_task` and the three read tools
+  read or write the Controller SQLite file directly, so the Controller's HTTP layer never
+  sees them (`internal/mcp/server.go:213-392`). `continue_task` and, from H4,
+  `start_attempt` and `dispatch_task` reach the Controller as the gateway itself, with the
+  single `MCP_GATEWAY_CONTROLLER_TOKEN` (ignored by ordinary Controller routes), so
+  Controller-side logs cannot tell Hermes from another gateway client. Gateway log lines
+  carry the principal name.
+- `retry_task` goes through the Controller only when `MCP_GATEWAY_CONTROLLER_URL` is set;
+  `cancel_task` records `CANCELLED` and a `task.cancelled` event and, in the code read for
+  this pass, does not stop a running Job or release its worker
+  (`internal/store/tasks.go:94-124`). After a cancel, read `get_task_events` and leave
+  worker state to the operator recovery runbook.
+- Hermes stays an interaction layer: it never becomes an authority for task state,
+  routing, capacity or recovery (`docs/migration/hermes-interaction-assessment-2026-10-09.md`).
+
+## Hermes configuration (proposed; client behavior unverified)
+
+Everything in this section describes how the Hermes client is meant to behave and
+should be configured. None of it has been verified against a Hermes client in this
+repository: the gateway's tests prove the gateway side only (authentication,
+allowlist, annotations, audit), not approvals, replay or environment-variable
+handling. Treat the client statements as proposed until the H2/H4 receipts exist.
 
 Put the token in the Hermes profile's private `.env` (variable name
-`CODEX_GATEWAY_HERMES_TOKEN`) and reference it; do not write it into `config.yaml`. An
-unset variable in `headers` makes Hermes fail the connection closed.
+`CODEX_GATEWAY_HERMES_TOKEN`) and reference it; do not write it into `config.yaml`.
+Hermes is expected to fail the connection closed on an unset variable in `headers`
+(unverified client behavior; confirm in H2 before relying on it).
 
 ```yaml
 mcp_servers:
@@ -142,10 +184,26 @@ mcp_servers:
       prompts: false
 ```
 
-- `trust: untrusted` makes every tool without `readOnlyHint: true` require approval, and
-  only read-only calls are replayed after a transport session expires; a write returns
-  `outcome_uncertain` and must be checked with `get_task` / `get_task_events`, never
-  repeated blindly (an `UNKNOWN` outcome is not permission to replay a mutation).
+- `trust: untrusted` is expected to make every tool without `readOnlyHint: true` require
+  approval, to replay only read-only calls after a transport session expires, and to
+  return `outcome_uncertain` for a write. **These are UNVERIFIED Hermes client
+  behaviors** taken from Hermes documentation (assessment correction C1); this
+  repository has no client implementation or receipt for them. Whatever the client does,
+  an `UNKNOWN` or uncertain outcome is never permission to replay a mutation, and the
+  readback differs by tool:
+  - `submit_task`: repeat with the same `idempotency_key`; the existing task is returned.
+  - `continue_task`: `get_task` and `get_task_events` cannot show delivery state (events
+    carry only ID, type and time, and the continuation state is updated without an
+    event). The only readback is to repeat the call with the exact original `task_id`,
+    `attempt_id`, `body` and `idempotency_key`; a stored request returns its record and
+    state without calling the worker again
+    (`internal/store/continuations.go:56-73,148-154`). There is no continuation
+    settlement, so an unresolved `UNKNOWN` stays open for operator escalation. Never
+    send a new key. Known limitation on main: one `continue_task` currently records two
+    continuations and two user messages (`internal/mcp/controller_client.go:92-96`;
+    see "Interacting with Codex after dispatch" in [operations](../operations.md)); readback does not repair or add to that.
+  - `cancel_task`, `retry_task`: read `get_task` for the task state; neither reports
+    worker state.
 - `include` is a convenience, not the control: the gateway principal above enforces the
   same list even if this client configuration is wrong or changed. Keep the two lists
   identical.
@@ -167,4 +225,6 @@ curl -sS -X POST https://gateway.example.invalid/mcp \
 ```
 
 A passing probe or an HTTP 200 does not by itself prove approvals, replay behavior or
-network isolation; those are the phase H2 and H4 acceptance checks.
+network isolation; those are the phase H2 and H4 acceptance checks, and until their
+receipts exist the Hermes client behavior in this document is unverified. The probe
+verifies only the gateway's authentication and tool list.
