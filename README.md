@@ -8,7 +8,8 @@ Codex Homelab V3 accepts a task through the Controller REST API, the MCP gateway
 
 Canonical current status, tasks, blockers and decisions: [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md).
 
-V3 migration is in progress. The former V2 bootstrap is frozen in the runtime environment and cannot run. Do not treat this repository as a production orchestration system until compatibility, failure-injection, and security gates pass.
+V3 migration is in progress. The former V2 bootstrap refuses to run when the V3 runtime freeze marker exists
+(`deploy/bootstrap/rebuild.ps1`); this pass did not verify that deployment marker. Do not treat this repository as a production orchestration system until compatibility, failure-injection, and security gates pass.
 
 ## Inspect the migration plan
 

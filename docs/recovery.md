@@ -2,12 +2,14 @@
 
 Rule (design intent): persist intent before every infrastructure mutation; a
 timeout or interrupted process must produce `UNKNOWN`, never an automatic replay.
-The release path does not yet meet this: a step that fails is checkpointed
-`UNKNOWN`, but a crash between a step's external effect and its checkpoint leaves
-the previous checkpoint, and the observation loop re-runs that step after restart
-(see "Release order" below). This gap is tracked in an open work item.
-Reconciliation queries
-the deterministic identity before deciding whether to continue:
+The release path does not yet meet this: a failed step is checkpointed `UNKNOWN`
+only if its checkpoint write succeeds. A crash or failed checkpoint after an
+external effect leaves the previous checkpoint, and a later observation-loop pass
+can run the step again, even without a restart (see "Release order" below).
+This gap is tracked in an open work item. Automatic release steps check external
+identity before continuing; the protected reconcile routes record operator-supplied
+observations without querying Proxmox or Kubernetes themselves. Relevant identities
+and source checks are:
 
 - Proxmox: VMID, generation metadata, guest type, and exact name.
 - Kubernetes: deterministic Job and Node names, and the `task_id`/`attempt_id`
@@ -45,8 +47,8 @@ step is settled only through the protected recovery routes below. The code does
 not write an intent record before each individual step; a crash between a
 step's external effect and its checkpoint resumes from the previous recorded
 step, which is why the steps must stay idempotent (the code states this for
-`STOP`, `release_operations.go:71-73`). On restart the release resumes at the step
-after the last `COMPLETED` one (`capacity_adapter.go:226-231`), and a `COMPLETED`
+`STOP`, `release_operations.go:71-73`). On a later pass, including after restart,
+the release resumes at the step after the last `COMPLETED` one (`capacity_adapter.go:226-231`), and a `COMPLETED`
 attempt whose `release_progress` is not `DONE`/`COMPLETED` stays in the pending list,
 so the observation loop retries it with no reconciliation
 (`internal/store/execution_specs.go:106-118`, `cmd/controller/main.go:204,216-225`).

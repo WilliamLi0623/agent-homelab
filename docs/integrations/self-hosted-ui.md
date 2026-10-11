@@ -123,8 +123,9 @@ There is no continuation settlement view or route. The attempt and release
 recovery routes settle attempts and release steps only. An `UNKNOWN`
 continuation therefore stays `UNKNOWN` and is escalated to the owner; nothing in
 the API or UI marks it resolved.
-Destructive or infrastructure-changing controls remain guarded by the Controller
-and are not implemented by the BFF. Cancelling from the UI records `CANCELLED`;
+Destructive or infrastructure-changing controls are not forwarded by the BFF.
+This allowlist does not add authentication to the Controller's ordinary routes;
+B17 remains open. Cancelling from the UI records `CANCELLED`;
 the Controller code read for this pass does not stop a running worker on cancel.
 
 ## Rollback
