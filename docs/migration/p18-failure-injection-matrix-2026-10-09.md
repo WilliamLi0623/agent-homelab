@@ -9,7 +9,7 @@ fakes (`httptest` loopback servers, scripted runtimes, temporary SQLite).
 **This record does not close P18.** V3 acceptance row P18 (`v3-acceptance-2026-10-05.md`)
 stays OPEN. Fake-based proof is not a live run; the live cells in §6 remain OPEN
 and say what a live run needs. Several fake-based cells found real defects
-(§5, D1-D8); those are recorded as failing regressions, not fixed.
+(§5, D1-D9); those are recorded as failing regressions, not fixed.
 
 ## 1. Status vocabulary
 
@@ -26,13 +26,13 @@ only maps RUNNING; the remaining counter mapping is now `TestP18JobStateMapsKube
 
 ## 2. Running the known-defect regressions
 
-Nine tests assert the invariant a correct Controller must hold and **fail** on
+Ten tests assert the invariant a correct Controller must hold and **fail** on
 current code. To keep `go test ./...` (the merge gate) green they skip unless
 `P18_KNOWN_DEFECTS=1`:
 
 ```sh
 P18_KNOWN_DEFECTS=1 go test ./internal/orchestrator ./internal/api \
-  -run 'TestP18(CancelDuringExecution|RedispatchWhileCreateIsUnknown|FailedWorkerJob|DispatchAfterCancel|RestartAfterReservation|AcceptedJobWithLostHandle|CancelDuringExecutionStops|CancelDuringDispatchStops|RedispatchAfterRejectedCreate)' -count=1 -v
+  -run 'TestP18(CancelDuringExecution|RedispatchWhileCreateIsUnknown|FailedWorkerJob|DispatchAfterCancel|RestartAfterReservation|AcceptedJobWithLostHandle|CancelDuringExecutionStops|CancelDuringDispatchStops|RedispatchAfterRejectedCreate|DuplicateCompleteAfterRealRelease)' -count=1 -v
 ```
 
 Each prints the violated invariant. Whoever fixes a defect removes the
@@ -100,12 +100,12 @@ attempt to `CANCELLED`.
 | C5 duplicate dispatch | Same attempt dispatched twice: one K3s submission, same Job, claim kept | New `TestP18DuplicateDispatchSubmitsOneJobAndKeepsTheClaim` (real executor and store, scripted runtime); M1 kills it. Existing `TestCreateJobIsIdempotentPerAttempt`, `TestCapacityAdapterSameAttemptIsIdempotentAndDoesNotCreateTwice`, `TestClaimCapacitySameAttemptConcurrentIsIdempotent` | PROVEN (fake) |
 | C6 conflicting duplicate dispatch | Same attempt with a different validation command is rejected before the dispatcher | New `TestP18DuplicateDispatchIdenticalAcceptedConflictingRejected` (HTTP: identical → 202 twice, conflicting → 409, dispatcher called twice); M8 kills it. Existing `TestAttemptExecutionSpecIsIdempotentAndConflictSafe` | PROVEN (fake) |
 | C7 definite create failure | A rejected (non-UNKNOWN) Job create releases the claim exactly once and leaves no handle, so the next dispatch is a fresh submission | New `TestP18DefiniteCreateFailureReleasesClaimOnceAndAllowsFreshDispatch`; M14 kills it | PROVEN (fake) |
-| C8 duplicate complete | Second `Complete` collects nothing, returns the identical completion, records one `attempt.completed` event; task stays `SUCCEEDED` | New `TestP18DuplicateCompleteCollectsOnceAndRecordsOneCompletion`; M5 kills it. Existing `TestRecordAttemptCompletionReplayIsIdempotentAndConflictsAreExplicit`, `TestObservationLoopSkipsRunningAndCompletesSucceededOnce` | PROVEN (fake) |
+| C8 duplicate complete | Second `Complete` collects nothing, returns the identical completion, records one `attempt.completed` event; task stays `SUCCEEDED` | New `TestP18DuplicateCompleteCollectsOnceAndRecordsOneCompletion`; M5 kills it, but that test (and the existing ones cited here) use a release fake that **keeps** the claim. With the real `CapacityAdapter` the duplicate fails: new gated `TestP18DuplicateCompleteAfterRealReleaseReturnsTheDurableCompletion` (same process and after restart; `internal/orchestrator/p18_real_adapter_test.go`) → `load capacity claim: capacity claim not found`. Existing `TestRecordAttemptCompletionReplayIsIdempotentAndConflictsAreExplicit`, `TestObservationLoopSkipsRunningAndCompletesSucceededOnce` | PROVEN (fake release) for store idempotency and no recollection; **DEFECT D9** with the real adapter |
 | C9 conflicting duplicate complete | A second completion with a different validation command conflicts; the first commit stands | New `TestP18DuplicateCompleteWithDifferentCommandConflicts` | PROVEN (fake) |
 | C10 retry while UNKNOWN, attempt level | Retry is refused while the latest attempt is UNKNOWN | Existing `TestTaskRecoveryRetryBlockedWhileUnknown`, `TestRetryRejectsUnknownLatestAttemptUntilReconciled` | PROVEN (fake) |
 | C11 retry while UNKNOWN, executor and capacity level | An UNKNOWN Job create or capacity claim is never replayed | Existing `TestUnknownCreateCannotReplayAndCanReconcile`, `TestCapacityAdapterRecordsUnknownAndDoesNotReplayCreateOrRelease`, `TestManagerRecordsUnknownAndDoesNotReplayMutation`, `TestSendMessageForAttemptDoesNotReplayUnknownDelivery` | PROVEN (fake) |
 | C12 retry while UNKNOWN, dispatch level | A repeated dispatch over an UNKNOWN create neither resubmits nor releases the claim hosting the possibly running Job | New `TestP18RedispatchWhileCreateIsUnknownNeitherResubmitsNorReleasesClaim` (gated): no resubmission (holds), but the claim **is released** | **DEFECT D2** |
-| C13 lost response after a side effect | Every mutating call has a replay-safe answer: create-task (C1), dispatch (C5), complete (C8), Job create (below), continuation, operator reconcile | New `TestP18CreateJobLostResponseIsUnknownAndRetryDoesNotPostAgain` (`internal/executor/k3s/p18_runtime_test.go`: the API server creates the Job, the response is too slow → `ErrUnknown`; a later create adopts the existing Job, one POST); M17 and M18 kill it. Existing `TestContinueTaskIsIdempotentAndDeliversOnce`, `TestContinueTaskPersistsUnknownDeliveryWithoutReplay`, `TestTaskRecoverySettlesUnknownWithAudit` (duplicate settlement → 409, state readable), `TestTaskReleaseRecoveryConsumesNonceOnce` | PROVEN (fake) |
+| C13 lost response after a side effect | Every mutating call has a replay-safe answer: create-task (C1), dispatch (C5), complete (C8), Job create (below), continuation, operator reconcile | New `TestP18CreateJobLostResponseIsUnknownAndRetryDoesNotPostAgain` (`internal/executor/k3s/p18_runtime_test.go`: the API server creates the Job, the response is too slow → `ErrUnknown`; a later create adopts the existing Job, one POST); M17 and M18 kill it. Complete (C8) holds only with a fake release; with the real adapter it is D9. Existing `TestContinueTaskIsIdempotentAndDeliversOnce`, `TestContinueTaskPersistsUnknownDeliveryWithoutReplay`, `TestTaskRecoverySettlesUnknownWithAudit` (duplicate settlement → 409, state readable), `TestTaskReleaseRecoveryConsumesNonceOnce` | PROVEN (fake) except complete-after-release (D9) |
 | C14a restart after worker creation, before Job submit | Worker created and claim complete, Job never submitted; after a store reopen a dispatch completes the submission with one Proxmox create and one Job create, same VMID and generation | New `TestP18RestartBetweenCapacityIntentAndJobSubmitCompletesWithoutSecondCreate` (real `CapacityAdapter`; the claim comes from `adapter.Create`, i.e. the worker already exists; store closed and reopened); M16 kills it. Existing `TestClaimCapacityIsIdempotentAcrossRestartAndPreservesGeneration` | PROVEN (fake) |
 | C14b restart right after the durable reservation, before any worker create | Ledger holds the reservation, Proxmox was never asked to create the worker; after restart the worker is created before any Job is submitted to it | New `TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWorker` (gated; the claim comes from `Store.ClaimCapacity` only). Fails: Job submitted with `proxmox creates=0` to VMID 3000. Round 4: the side effects are checked independently of the dispatch error (M24). Reviewer probe `intent-boundary-probe.log` reproduced the same | **DEFECT D7** |
 | C15a restart between submit and handle record, executor level | Job exists, no handle: next create adopts the existing Job by deterministic name; no second POST | New `TestP18CrashBetweenJobCreateAndHandleRecordAdoptsExistingJob`; M17 kills it. Existing `TestKubernetesRuntimeCreateJobIsDeterministicAndIdempotent` | PROVEN (fake) |
@@ -126,7 +126,7 @@ attempt to `CANCELLED`.
 | W3 UNKNOWN never becomes success or failure by guess | Only the protected operator path settles an UNKNOWN attempt, only to a known terminal state, with audit, once | Existing `TestUnknownAttemptCanBeReconciledOnlyToKnownTerminalOutcome`, `TestReconciliationRejectsActiveAndUnknownOutcomes`, `TestTaskRecoverySettlesUnknownWithAudit`, `TestTaskRecoveryRejectsMissingConfirmation`, `TestTaskRecoveryRejectsMismatchedEcho`, `TestFinalizeAttemptSuccessRejectsUnknownAndTerminalFailures` | PROVEN (fake) |
 | W4 UNKNOWN reachable in production | The Controller itself moves an attempt to UNKNOWN when its execution is UNKNOWN | Nothing in `cmd/` or `internal/` (outside tests and the Session runtime) writes attempt state `UNKNOWN`; only the execution **handle** goes UNKNOWN. The operator reconcile route requires attempt state UNKNOWN, so it cannot settle a handle-only UNKNOWN. Same root cause as D3 (defect) | **DEFECT D3** |
 | W5 worker Job FAILED | See A11 | `TestP18FailedWorkerJobIsRecordedOnTheAttempt` (gated); Job counter mapping `TestP18JobStateMapsKubernetesCounters` (M19 kills it) | **DEFECT D3** |
-| W6 capacity UNKNOWN | Capacity create/start UNKNOWN is persisted, never retried, and release of an UNKNOWN claim is refused | Existing `TestCapacityAdapterRecordsUnknownAndDoesNotReplayCreateOrRelease`, `TestCapacityAdapterReturnsUnknownWhenUnknownPersistenceFailsAndNeverRetries`, `TestManagerReconcileResolvesUnknownFromObservedState` | PROVEN (fake) |
+| W6 capacity UNKNOWN | Capacity create/start UNKNOWN is persisted, never retried (also across restart), and release of an UNKNOWN claim is refused by the state guard before any teardown step | New `TestP18UnknownCapacityClaimIsRefusedByReleaseGuardAndNeverReplayed` (`internal/orchestrator/p18_real_adapter_test.go`; create and start phases; valid claim identity, valid release operations; asserts `ErrCapacityReleaseUnsafe`, zero teardown steps, ledger row kept, and after a store reopen `ErrCapacityUnknown` with no repeated create/start). M25 (state guard removed) and M26 (UNKNOWN short-circuit in `claim` removed) kill it. The earlier citations `TestCapacityAdapterRecordsUnknownAndDoesNotReplayCreateOrRelease` and `TestCapacityAdapterReturnsUnknownWhenUnknownPersistenceFailsAndNeverRetries` prove create/persist behaviour only: their `Release` calls carry no Generation/KubeNode or no release operations, so they are refused before the state guard and stay green with it removed (M25). Existing `TestManagerReconcileResolvesUnknownFromObservedState` | PROVEN (fake) |
 | W7 release UNKNOWN | Teardown stops at the failing step; UNKNOWN is not retried; operator observation is bound to step, marker, nonce and claim identity | Existing `TestReleaseWorkerStopsAtEveryFailureAndUnknownIsNotRetried` (all 8 steps), `TestCapacityAdapterDelayedStopIsNotReplayedAfterRefusedAbsent`, `TestTaskReleaseRecoveryRefusesAbsentEffect`, `TestTaskReleaseRecoveryRejectsStaleStep`, `TestEveryEffectStepSettlesAndReadsBack` | PROVEN (fake) |
 | W8 agentd continuation after losing in-memory state | A follow-up resumes the persisted thread rather than starting a new one | Existing `TestServiceResumesPersistedThreadForFollowUp` (persisted thread record present → `thread/resume`, never `thread/start`; no process is killed in the test) | PROVEN (fake) |
 | W9 worker LXC or K3s node lost mid-attempt | Loss is detected, becomes UNKNOWN, is reconciled against the real VMID and Node, never replayed | none | OPEN (§6 L3) |
@@ -141,6 +141,7 @@ New test files (all `TestP18*`; only `_test.go` files, no production change):
 | `internal/orchestrator/p18_helpers_test.go` | fixtures: `p18Runtime`, `p18Fixture`, `p18KnownDefect` |
 | `internal/orchestrator/p18_duplicate_dispatch_test.go` | `TestP18DuplicateDispatchSubmitsOneJobAndKeepsTheClaim`, `TestP18RedispatchWhileCreateIsUnknownNeitherResubmitsNorReleasesClaim` (gated), `TestP18DefiniteCreateFailureReleasesClaimOnceAndAllowsFreshDispatch`, `TestP18RedispatchAfterRejectedCreateTearsDownTheSecondWorker` (gated, D8) |
 | `internal/orchestrator/p18_cancel_race_test.go` | `TestP18CancelDuringExecutionThenWorkerFinishesReleasesCapacity` (gated), `TestP18LateCompletionNeverPromotesCancelledTask` |
+| `internal/orchestrator/p18_real_adapter_test.go` | `TestP18UnknownCapacityClaimIsRefusedByReleaseGuardAndNeverReplayed`, `TestP18DuplicateCompleteAfterRealReleaseReturnsTheDurableCompletion` (gated, D9) |
 | `internal/orchestrator/p18_recovery_test.go` | `TestP18RestartBetweenCapacityIntentAndJobSubmitCompletesWithoutSecondCreate`, `TestP18RestartAfterSubmitReusesClaimAndJobWithoutResubmitting`, `TestP18RestartWithUnknownCreateNeverReplaysAndObservationReportsUnknown`, `TestP18ExecutorLossBecomesUnknownWithoutReplayCompletionOrRelease`, `TestP18DuplicateCompleteCollectsOnceAndRecordsOneCompletion`, `TestP18DuplicateCompleteWithDifferentCommandConflicts`, `TestP18FailedWorkerJobIsRecordedOnTheAttempt` (gated), `TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWorker` (gated, D7), `TestP18AcceptedJobWithLostHandleRecordKeepsTheHostingClaim` (gated, D6) |
 | `internal/api/p18_cancel_reaches_executor_test.go` | `TestP18CancelDuringDispatchStopsTheJobAndReleasesTheClaim` (gated, D5), `TestP18CancelDuringExecutionStopsTheRunningJobAndReleasesTheClaim` (gated, D5) |
 | `internal/api/p18_failure_matrix_test.go` | `TestP18DispatchAfterCancelDoesNotReachDispatcher` (gated), `TestP18RepeatedCancelIsIdempotentWithOneEvent`, `TestP18CancelAfterCompletionIsRejectedAndKeepsSucceeded`, `TestP18DuplicateDispatchIdenticalAcceptedConflictingRejected`, `TestP18DuplicateStartAndRetryWhileActiveCreateNoSecondAttempt`, `TestP18RetryAfterFailureFailsOverToNewRouteOnFreshAttempt` |
@@ -179,6 +180,8 @@ discarded; the repository tree was never mutated.
 | M22 both attempts dispatched with one shared workspace path | A9 |
 | M23 `deterministicAttemptBranch` returns one shared branch | A9 (already by the old fresh-call comparison) |
 | M23b only the **persisted** execution-spec branch forced equal (the review's surviving mutation) | A9 (persisted-branch assertion, round 3) |
+| M25 `CapacityAdapter.Release` state guard (`stored.State != CLAIMED`) removed (round 5) | W6: the two previously cited tests stay green (guard unproven); `TestP18UnknownCapacityClaim...` fails in both phases |
+| M26 UNKNOWN short-circuit in `CapacityAdapter.claim` removed (round 5) | W6 (restart non-replay half) |
 | M24 `Broker.Dispatch` returns an error after a successful Job submit (round 4) | C14b: the earlier D7 test passed under M24 (both checks required `err == nil`, a false pass); the rewritten test checks Job submissions and worker creates independently of the error and fails |
 
 Survivors, reported rather than hidden: M4 and M4b (removing only one of the three
@@ -188,7 +191,7 @@ leave the tests green. That is defense in depth, not a test hole: the composite
 mutations M4c and M9c are killed. M7b did not die in the concurrent test alone, which
 is why the serial orders were added. `TestP18DuplicateDispatchSubmitsOneJobAndKeepsTheClaim`
 and `TestP18DefiniteCreateFailure...` passed on first run (they pin existing
-behaviour); their value is shown by M1 and M14. Before round 2, M20-M22 survived (review of `5aac4db`: no collection counter in W2, no dispatch in A9); the counter and the real dispatch were added and the three mutations are now killed. Round 4: the D7 test was rewritten to check its side effects independently of the dispatch error (M24). The nine gated tests were not
+behaviour); their value is shown by M1 and M14. Before round 2, M20-M22 survived (review of `5aac4db`: no collection counter in W2, no dispatch in A9); the counter and the real dispatch were added and the three mutations are now killed. Round 4: the D7 test was rewritten to check its side effects independently of the dispatch error (M24). The ten gated tests were not
 mutation-tested against absent defects: they already fail on unmodified production code, which is the proof. For D8 a fix-shaped scratch change (a DONE release record is not reused for a new claim in `EnsureReleaseProgress`) makes the test pass, so it can go green.
 
 ## 5. Defects and exact interleavings
@@ -270,6 +273,16 @@ Test: `TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWork
 Result: no teardown step runs for worker 2, its ledger row is deleted, and the VM stays running unrecorded. Release progress is keyed by (task, attempt) only, with no per-claim lineage. If the VMID differed, the same lookup would instead return `ErrReleaseProgressConflict` and wedge the release.
 Observed: `second worker VMID 3000 teardown steps = 0, want 8: completion skipped the teardown`.
 Test: `TestP18RedispatchAfterRejectedCreateTearsDownTheSecondWorker`. Numbering: TASK-r4 calls this P18-D7, which already names the reservation defect, so it is D8 here.
+
+### D9 — duplicate completion fails once the real release has deleted the claim
+
+1. `ResultConsumer.Complete` collects, records the completion, finalizes the attempt and calls `CapacityAdapter.Release`, which tears the worker down and deletes the ledger row.
+2. A duplicate `Complete` (lost response, client retry) first calls `Store.GetCapacityClaim`, before it looks at the durable completion: `capacity claim not found`.
+3. After a restart `ObserveAndCompleteStored` finds the durable completion but `releaseCompletedAttempt` loads the same, now deleted, claim and fails too.
+
+Result: the operation is not idempotent against the real adapter even though the work is done; callers get an error and the observation loop would keep reporting one for a finished attempt. The fake used by C8 retains the claim, so the existing proof hid this. Nothing is collected or released twice (collections stay 1, teardown steps unchanged).
+Observed: `duplicate completion = {...}, err = load capacity claim: capacity claim not found` (log `r5-d9-red.log`).
+Test: `TestP18DuplicateCompleteAfterRealReleaseReturnsTheDurableCompletion`. Numbering: TASK-r5 calls this P18-D8, which is the release-lineage defect from round 4, so it is D9 here.
 
 ### Observations (not cells, no action taken)
 
