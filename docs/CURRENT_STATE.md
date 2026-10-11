@@ -26,14 +26,18 @@ Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
 - **Session runtime:** exact `9eb1290` review CHANGES_REQUESTED: default sshd configuration
   checks do not prove the service's actual executable/configuration/options. Private native probes
   reproduce alternate startup configuration false completion. No live SSH proof is claimed.
-- **API/auth:** `833ffd4` repairs the previous redirect/refusal findings; current-main integration
-  and a fresh independent review are still required.
+- **API/auth:** `11ac90f` cleanly merges current main into `833ffd4`, which repaired the
+  previous redirect/refusal findings. The worker stopped on quota after the signed merge;
+  final gates and fresh independent exact-HEAD review remain required.
 - **Store completion:** exact `cc777c9` review CHANGES_REQUESTED: uncertain CANCEL replay,
   raw binding REPLACE, epoch ABA, foreign completion branch, UNKNOWN publication replay.
   Code-only fixes assigned to existing writer; additive migration 21 proposal remains unapproved,
   including VMID-only conflict coverage. Cancellation depends on the release/replay protocol.
 - **P18 defects:** `16b58e2`, independent review queued; fake-source evidence cannot close live cells.
-- **UI/CI/scripts:** `6f7c02d`, independent review active; preserve review inputs until the verdict.
+- **UI/CI/scripts:** exact `6f7c02d` independent review CHANGES_REQUESTED: intake and
+  continuation registries can clobber each other's UNKNOWN key, a later 401/403 can erase an
+  unresolved identity, and attempt completion prematurely closes the task event subscription.
+  Correction and separate race-CI restoration tasks are prepared; coding is quota-blocked.
 - **Attempt settlement design:** exact `b41fdce` fresh independent review CHANGES_REQUESTED:
   missing RELEASED handle behavior, generalized absence recovery beyond CANCEL, and a legacy census
   that misses failed-Job candidates. Earlier seven P2 fixes are substantially present. Correct design,
@@ -41,7 +45,8 @@ Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
 - **Worker quota blocker:** all four dispatched Claude workers reached the weekly limit,
   reset October 16. The release/replay worktree has an unfinished merge of current main;
   staged work is preserved. Do not review it as a clean integrated candidate or assign a second
-  writer until an explicit routing transfer. Other candidate tips remain as listed above.
+  writer until an explicit routing transfer. API/auth completed its main merge before stopping;
+  final verification is still open. Other candidate tips remain as listed above.
   Owner routing decision requested; independent reviews and read-only decision preparation continue.
 - **Backlog:** restore race CI before V3 acceptance (PR #11 itself is owner-held); address P30/P18
   minor accuracy follow-ups; Controller HTTP authentication source implementation remains open.
