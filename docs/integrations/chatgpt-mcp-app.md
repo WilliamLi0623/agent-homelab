@@ -98,10 +98,13 @@ closed. That is not a read-only mode: without the URL, `submit_task`,
 Controller SQLite file directly; the attempts it creates have no frozen route and
 cannot be dispatched later.
 
-An error from `dispatch_task` (a wrapped Controller HTTP `409` or a transport error,
-`internal/mcp/controller_client.go:150-155`) may hide an `UNKNOWN` Job creation, and
-`dispatch_task` takes no idempotency key. Read `get_task` and the attempt state, and
-escalate to the operator recovery runbook, before dispatching again.
+An error from `dispatch_task` may hide a created worker or Job, including an
+`UNKNOWN` outcome. Non-2xx replies, transport failures, decode failures and invalid
+dispatch responses become the generic MCP error `tool execution failed`
+(`internal/mcp/controller_client.go:67-76,140-150`, `internal/mcp/transport.go:288`).
+`dispatch_task` takes no idempotency key. Do not dispatch again from that error.
+Use `get_task` to inspect the task, then the operator recovery runbook to inspect
+attempt and recovery state; MCP has no tool for reading an attempt.
 
 ## Confirmation and recovery rules
 

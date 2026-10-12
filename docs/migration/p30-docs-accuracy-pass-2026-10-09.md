@@ -349,14 +349,14 @@ Second independent Opus review of 9d14e73 (docs only); each finding checked agai
   is not on main.
 - P2-B deployment.md gateway unit: only `PROXMOX_TOKEN KUBERNETES_TOKEN CCH_API_KEY CODEX_MODEL_SECRET_KEY` are unset
   (`deploy/systemd/codex-mcp-gateway.service` line 12); other credentials must stay out of the environment file.
-- P3: (1) routing agent also posts `normal` when ordinary usage is allowed and republishes saved state at startup
-  (`internal/codexrouting/coordinator.go:121-160`): README, architecture, operations x2. (2) hermes.md: the shared token still
+- P3: (1) routing agent also posts `normal` when ordinary usage is allowed; at startup it republishes the saved generation only after
+  a fresh quota read confirms its mode (`internal/codexrouting/coordinator.go:47-60,121-160`): README, architecture, operations x2. (2) hermes.md: the shared token still
   authenticates as `default` with every tool (`cmd/mcp-gateway/main.go:204-213`); never give it to Hermes. (3) chatgpt-mcp-app.md
   and hermes.md pointed at a non-existent heading; now "Interacting with Codex after dispatch". (4) deployment.md marks the
   principals file environment-only. (5) security.md and architecture.md: the gateway needs the SQLite file readable and
   writable (`ReadWritePaths=/var/lib/codex-controller`). (6) the 30 s routing-agent default is at
   `cmd/codex-routing-agent/main.go:46-53`. (7) chatgpt-mcp-app.md mirrors the dispatch UNKNOWN note and states that
-  `dispatch_task` carries no idempotency key (`internal/mcp/controller_client.go:150-155`, request body at `:62-66`).
+  `dispatch_task` carries no idempotency key (`internal/mcp/controller_client.go:140-150`, request body at `:67-71`).
   (8) operations.md lists every dispatch status: 202, 400, 404, 409, 500, 503 (`internal/api/server.go:395-461`).
   (9) recovery.md: publication timeouts marked not wired.
 - Sweep: every sentence containing never, always, only, enforced, enforces, cannot, must not or guarantee in the nine
