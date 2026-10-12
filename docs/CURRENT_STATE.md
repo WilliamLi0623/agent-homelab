@@ -5,21 +5,26 @@
 The owner assigned codex-a to orchestrate the homelab engineering lanes formerly coordinated by
 Claude. This checkpoint supersedes older orchestrator assignments below. Board carrier:
 `agent/codex-a-board-20261011`, created from published `0978f6a` and advanced to
-`origin/main` `c9d2a6a` before this checkpoint.
-Only codex-a writes this board. Coding remains with the existing sole Claude Code Sonnet workers;
-independent code review uses the fixed Codex reviewer workflow. The owner authorized ordinary lane
+`origin/main` `02c30bc` before this checkpoint.
+Only codex-a writes this board. On October 12 the owner explicitly authorized transfer of
+implementation to fresh Codex workers. The eight prior Claude CLI writers are stopped with their sessions
+and worktrees retained; their write leases are revoked. Release/replay, execution safety and Session
+runtime have one fresh Codex writer each; remaining lanes await dispatch. Independent non-author
+code review uses the fixed Codex reviewer workflow. The owner authorized ordinary lane
 integration, identity-checked pushes, hosted CI and merge commits after independent exact-HEAD
 APPROVE. Production changes, credential use and architectural decisions remain owner-only.
 Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
 
-- **Fresh repository evidence:** fetched `origin/main` is `c9d2a6a`. Board PR #36
+- **Fresh repository evidence:** fetched `origin/main` is `02c30bc`. Board PR #36
   (`8044522`, merge `ee3a530`) and P30 minor documentation PR #37 (`005ddea`, merge `69d1e90`)
   passed independent exact-SHA APPROVE, noreply identity, local signatures, GitHub Verified
   read-back and hosted CI before merge commits. PR CI runs `38197735442` and `38197935888`
   succeeded; post-merge main run `38198148780` also succeeded at `69d1e90`.
   Final checkpoint PR #38 (`d3402c6`, merge `c9d2a6a`) passed independent APPROVE and
   CI `38199702926`; post-merge main CI `38200105759` also succeeded. The PR workflows
-  explicitly skipped the two deferred race jobs. No product-code approval or
+  explicitly skipped the two deferred race jobs. Final review checkpoint PR #39 (`a24e7d6`,
+  merge `02c30bc`) passed independent APPROVE and CI `38201545298`; exact-main CI
+  `38201856441` succeeded with both race jobs skipped. No product-code approval or
   race acceptance follows. Draft PRs #29–32 still contain older lane heads.
 - **Risk order:** release/replay, execution safety, Session runtime, API/auth, Store completion,
   P18 defects, UI/CI/scripts. Merge current main into each candidate before its final independent
@@ -58,17 +63,19 @@ Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
 - **UI/CI/scripts:** exact `6f7c02d` independent review CHANGES_REQUESTED: intake and
   continuation registries can clobber each other's UNKNOWN key, a later 401/403 can erase an
   unresolved identity, and attempt completion prematurely closes the task event subscription.
-  Correction and separate race-CI restoration tasks are prepared; coding is quota-blocked.
+  Correction and separate race-CI restoration tasks are prepared and await a free Codex writer.
 - **Attempt settlement design:** exact `b41fdce` fresh independent review CHANGES_REQUESTED:
   missing RELEASED handle behavior, generalized absence recovery beyond CANCEL, and a legacy census
   that misses failed-Job candidates. Earlier seven P2 fixes are substantially present. Correct design,
   then obtain independent approval and owner cancellation/settlement/enforcement decisions.
-- **Worker quota blocker:** all four dispatched Claude workers reached the weekly limit,
-  reset October 16. The release/replay worktree has an unfinished merge of current main;
-  staged work is preserved. Do not review it as a clean integrated candidate or assign a second
-  writer until an explicit routing transfer. API/auth completed its main merge before stopping;
-  final verification is still open. Other candidate tips remain as listed above.
-  Owner routing decision requested; independent reviews and read-only decision preparation continue.
+- **Worker routing transfer:** the owner explicitly authorized fresh Codex implementation workers
+  on October 12, superseding the Claude-only coding route in D35 for these eight lanes.
+  Prior Claude CLI writers are stopped with sessions retained, so no lane has two active writers.
+  Release/replay, execution safety and Session runtime repairs are dispatched on their existing
+  worktrees; API, Store, P18, UI and design follow as capacity and dependencies permit.
+  The release unfinished merge and staged work are preserved for its assigned writer.
+  All historical verdicts remain CHANGES_REQUESTED until a fresh independent exact-HEAD review.
+  Migration 21, settlement architecture, credentials and production remain separate owner gates.
 - **Backlog:** P30 minor source-accuracy corrections are merged through #37; the excluded
   integration document was left unchanged. P18 cell-label/serialization followups are prepared.
   Race CI restoration is prepared but not implemented (PR #11 remains owner-held). Controller HTTP
