@@ -5,19 +5,21 @@
 The owner assigned codex-a to orchestrate the homelab engineering lanes formerly coordinated by
 Claude. This checkpoint supersedes older orchestrator assignments below. Board carrier:
 `agent/codex-a-board-20261011`, created from published `0978f6a` and advanced to
-`origin/main` `69d1e90` before this checkpoint.
+`origin/main` `c9d2a6a` before this checkpoint.
 Only codex-a writes this board. Coding remains with the existing sole Claude Code Sonnet workers;
 independent code review uses the fixed Codex reviewer workflow. The owner authorized ordinary lane
 integration, identity-checked pushes, hosted CI and merge commits after independent exact-HEAD
 APPROVE. Production changes, credential use and architectural decisions remain owner-only.
 Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
 
-- **Fresh repository evidence:** fetched `origin/main` is `69d1e90`. Board PR #36
+- **Fresh repository evidence:** fetched `origin/main` is `c9d2a6a`. Board PR #36
   (`8044522`, merge `ee3a530`) and P30 minor documentation PR #37 (`005ddea`, merge `69d1e90`)
   passed independent exact-SHA APPROVE, noreply identity, local signatures, GitHub Verified
   read-back and hosted CI before merge commits. PR CI runs `38197735442` and `38197935888`
   succeeded; post-merge main run `38198148780` also succeeded at `69d1e90`.
-  Both PR workflows explicitly skipped the two deferred race jobs. No product-code approval or
+  Final checkpoint PR #38 (`d3402c6`, merge `c9d2a6a`) passed independent APPROVE and
+  CI `38199702926`; post-merge main CI `38200105759` also succeeded. The PR workflows
+  explicitly skipped the two deferred race jobs. No product-code approval or
   race acceptance follows. Draft PRs #29–32 still contain older lane heads.
 - **Risk order:** release/replay, execution safety, Session runtime, API/auth, Store completion,
   P18 defects, UI/CI/scripts. Merge current main into each candidate before its final independent
@@ -38,14 +40,21 @@ Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
 - **API/auth:** `11ac90f` cleanly merges current main into `833ffd4`, which repaired the
   previous redirect/refusal findings. The worker stopped on quota after the signed merge;
   a corrected outgoing-range/scope registry permits its fresh independent exact-HEAD review.
-  Current review artifacts reproduce mutation-redirect retry, credential-bearing Session read
-  redirects, incomplete MCP success envelopes and an inherited P18 fixture integration failure.
-  Final review receipts and any approval remain open; fixes are prepared, not implemented.
+  Exact `11ac90f` final review is CHANGES_REQUESTED: refused mutation redirects still permit
+  retry, credential-bearing Session reads follow plaintext redirects, MCP accepts incomplete
+  success envelopes, and the inherited P18 outage fixture fails its required 502 assertion.
+  Ordinary full tests fail; nine race packages and a smaller MCP selection pass, while the broader
+  MCP selection times out. Session read policy is assigned to its existing owner; fixes remain
+  prepared, not implemented.
 - **Store completion:** exact `cc777c9` review CHANGES_REQUESTED: uncertain CANCEL replay,
   raw binding REPLACE, epoch ABA, foreign completion branch, UNKNOWN publication replay.
   Code-only fixes assigned to existing writer; additive migration 21 proposal remains unapproved,
   including VMID-only conflict coverage. Cancellation depends on the release/replay protocol.
-- **P18 defects:** `16b58e2`, independent review queued; fake-source evidence cannot close live cells.
+- **P18 defects:** exact `16b58e2` final review CHANGES_REQUESTED: two persistence-error
+  boundaries trigger unsafe teardown, and a lost handle permits another Job POST after restart.
+  Ordinary full tests pass; enabling known-defect tests still fails D1/D3/D5 and D7. D7 is now
+  explicitly assigned as a release/replay dependency; the original gate is not waived. Both P1
+  cases must be tested on the actual combined tree before approval. Live cells remain open.
 - **UI/CI/scripts:** exact `6f7c02d` independent review CHANGES_REQUESTED: intake and
   continuation registries can clobber each other's UNKNOWN key, a later 401/403 can erase an
   unresolved identity, and attempt completion prematurely closes the task event subscription.
