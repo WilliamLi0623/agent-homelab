@@ -1,24 +1,33 @@
 # Current state (canonical)
 
-## Current checkpoint: 2026-10-11, codex-a orchestration takeover
+## Current checkpoint: 2026-10-12, codex-a orchestration and review gates
 
 The owner assigned codex-a to orchestrate the homelab engineering lanes formerly coordinated by
 Claude. This checkpoint supersedes older orchestrator assignments below. Board carrier:
-`agent/codex-a-board-20261011`, based on published `origin/main` `0978f6a`.
+`agent/codex-a-board-20261011`, created from published `0978f6a` and advanced to
+`origin/main` `69d1e90` before this checkpoint.
 Only codex-a writes this board. Coding remains with the existing sole Claude Code Sonnet workers;
 independent code review uses the fixed Codex reviewer workflow. The owner authorized ordinary lane
 integration, identity-checked pushes, hosted CI and merge commits after independent exact-HEAD
 APPROVE. Production changes, credential use and architectural decisions remain owner-only.
 Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
 
-- **Fresh repository evidence:** fetched `origin/main` is `0978f6a`; PRs #33 (P18 matrix)
-  and #34 (P30 docs) are merged. Existing draft PRs #29–32 contain older lane heads; none of
-  those remote heads represents the latest local review target. No new lane is approved here.
+- **Fresh repository evidence:** fetched `origin/main` is `69d1e90`. Board PR #36
+  (`8044522`, merge `ee3a530`) and P30 minor documentation PR #37 (`005ddea`, merge `69d1e90`)
+  passed independent exact-SHA APPROVE, noreply identity, local signatures, GitHub Verified
+  read-back and hosted CI before merge commits. PR CI runs `38197735442` and `38197935888`
+  succeeded; post-merge main run `38198148780` also succeeded at `69d1e90`.
+  Both PR workflows explicitly skipped the two deferred race jobs. No product-code approval or
+  race acceptance follows. Draft PRs #29–32 still contain older lane heads.
 - **Risk order:** release/replay, execution safety, Session runtime, API/auth, Store completion,
   P18 defects, UI/CI/scripts. Merge current main into each candidate before its final independent
   review. Shared result-consumer work needs deliberate integration and combined replay tests.
-- **Release/replay:** `28621d2`, round 6, is being integrated with current main before review.
-  Inherited Store/publication blockers remain dependencies. Migration 20 stays source-only.
+- **Release/replay:** exact immutable `28621d2` fresh review CHANGES_REQUESTED:
+  Unicode-equivalent JSON keys falsely acknowledge MESSAGE/CANCEL/DESTROY, and default HTTP 307
+  handling submits another DELETE under one CANCEL intent. Five previous round-6 blocker families
+  pass their probes; six inherited blockers remain. The unfinished merge is preserved, not an
+  approved integration. Round 7 assignment is prepared; redirect fixes also depend on API/auth
+  integration. Migration 20 stays source-only.
 - **Execution safety:** exact `d32e78e` review CHANGES_REQUESTED: successful commit quiescence,
   descriptor-only descendant proof, non-commit hook effects, successful commit identity and duplicate
   tool-action identity. Existing sole writer assigned native regressions, exhaustive call-site audit,
@@ -28,7 +37,10 @@ Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
   reproduce alternate startup configuration false completion. No live SSH proof is claimed.
 - **API/auth:** `11ac90f` cleanly merges current main into `833ffd4`, which repaired the
   previous redirect/refusal findings. The worker stopped on quota after the signed merge;
-  final gates and fresh independent exact-HEAD review remain required.
+  a corrected outgoing-range/scope registry permits its fresh independent exact-HEAD review.
+  Current review artifacts reproduce mutation-redirect retry, credential-bearing Session read
+  redirects, incomplete MCP success envelopes and an inherited P18 fixture integration failure.
+  Final review receipts and any approval remain open; fixes are prepared, not implemented.
 - **Store completion:** exact `cc777c9` review CHANGES_REQUESTED: uncertain CANCEL replay,
   raw binding REPLACE, epoch ABA, foreign completion branch, UNKNOWN publication replay.
   Code-only fixes assigned to existing writer; additive migration 21 proposal remains unapproved,
@@ -48,9 +60,12 @@ Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
   writer until an explicit routing transfer. API/auth completed its main merge before stopping;
   final verification is still open. Other candidate tips remain as listed above.
   Owner routing decision requested; independent reviews and read-only decision preparation continue.
-- **Backlog:** restore race CI before V3 acceptance (PR #11 itself is owner-held); address P30/P18
-  minor accuracy follow-ups; Controller HTTP authentication source implementation remains open.
-  Controller auth rollout, B5/enrollment, runtime identity matrix and live V3 rows remain gated.
+- **Backlog:** P30 minor source-accuracy corrections are merged through #37; the excluded
+  integration document was left unchanged. P18 cell-label/serialization followups are prepared.
+  Race CI restoration is prepared but not implemented (PR #11 remains owner-held). Controller HTTP
+  authentication has an external implementation brief, route/scope matrix and test-first task
+  breakdown; source is not implemented. Local policy questions remain separate from credential and
+  production rollout barriers. B5/enrollment, runtime identity matrix and live V3 rows remain gated.
 
 Historical evidence below is retained. Current main and the old `pub/main` anchor have different
 roots. A fresh Git comparison finds `c673c00` in current main with the exact `06c57bf` tree:
