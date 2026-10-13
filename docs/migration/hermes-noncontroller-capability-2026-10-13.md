@@ -25,9 +25,13 @@ MCP server wrapping the Proxmox API + SSH forced commands).
 > that "a 75-requeue does NOT replay the card's completed work". That
 > claim is wrong or incomplete: exit 75 requeues UNCONDITIONALLY
 > (rate-limited run, no failure counted, no breaker trip regardless of
-> `max_retries`/`failure_limit`), the card is dispatched again, and any
-> mutation the previous worker already performed is re-executed from the
-> source phase. The Q3 exit-code evidence in the companion is otherwise
+> `max_retries`/`failure_limit`), the card is re-dispatched, and previous
+> mutations MAY be repeated — there is no at-most-once guarantee. What
+> was observed: the same card dispatched again (two spawns, two runs);
+> what was NOT observed: the fake-spawn probes make no tool calls, and a
+> retry worker receives prior attempts as context, so the next model can
+> reconcile, skip an idempotent operation, or block instead of repeating.
+> The Q3 exit-code evidence in the companion is otherwise
 > unaffected; only the "subsumes into a block" / "completed work is not
 > replayed" conclusion is superseded by the Q3+Q6 evidence below.
 
@@ -93,8 +97,14 @@ constraint — no provider key).
   `planner` profile's `.env` is not visible to `scheduler`/`runner`
   turns — provided the operator does NOT also export it in the parent
   process environment (global vars pass through; `config.py:2894-2900`).
-  OAuth grants (`auth.json`, `.anthropic_oauth.json`) are per-profile
-  credential files too (`profiles.py:155-158`).
+  Legacy profiles predating per-profile `.env` seeding were backfilled
+  with a COPY of the default install's `.env`
+  (`backfill_profile_envs`, `profiles.py:1566-1591`) — so profile `.env`
+  files are a logical credential scope, not demonstrated OS/account
+  isolation, and a real deployment's credential separation still needs
+  its own acceptance evidence. OAuth grants (`auth.json`,
+  `.anthropic_oauth.json`) are per-profile credential files too
+  (`profiles.py:155-158`).
 - Resolution order for the Anthropic token (no key was present to exercise
   it — NOT_PROBED live): explicit `ANTHROPIC_TOKEN` /
   `CLAUDE_CODE_OAUTH_TOKEN` env, then `ANTHROPIC_API_KEY`, then pool /
@@ -139,10 +149,26 @@ no model turn was run, only config-layer reads).
   are reaped before respawn (`mcp_tool_transport.py:392-397`,
   lifecycle reaper `tools/mcp_tool_lifecycle.py:244-391`); connect-retry
   cooldowns are dropped on restart so recovery re-attempts immediately
-  (`mcp_tool_lifecycle.py:109-117`). An in-flight tool call that was
-  holding the dead session fails (the call does NOT transparently replay
-  — the model sees the error and retries as a new call); the child
-  stderr is preserved to the MCP stderr log for diagnosis
+  (`mcp_tool_lifecycle.py:109-117`). A dead child found BEFORE dispatch is
+  safe to recover: the transport respawns and retries the call once (no
+  call reached the server), and a child that dies again immediately parks
+  with "do NOT retry this tool"
+  (`tools/mcp_tool_handlers.py:35-40,_handle_stdio_child_exited_and_retry`,
+  `:273-304`). A MID-CALL stdio death is instead ambiguous outcome: the
+  server may have applied a side effect before its response pipe
+  disappeared, so Hermes reconnects for future calls but NEVER replays
+  that operation — it returns `outcome_uncertain=True` with "Do NOT retry
+  automatically; inspect the external state first"
+  (`tools/mcp_tool_handlers.py:43-44`, `:303-304`). The same UNKNOWN
+  boundary holds for an expired transport session mid-write
+  (`_SESSION_OUTCOME_UNCERTAIN_MSG`, `:48-52`: "NOT automatically retried
+  to avoid a duplicate side effect … Verify whether the operation took
+  effect (e.g. with a read-only tool) before re-invoking it"). No live
+  model turn was run here, so a subsequent model retry is NOT_PROBED and
+  must not be assumed: after an outcome-uncertain error the next mutation
+  requires reconciliation (read-only state check) before any re-invocation,
+  per the AGENTS.md invariant that UNKNOWN never permits replay. The
+  child stderr is preserved to the MCP stderr log for diagnosis
   (`mcp_tool_transport.py:415-426`, `hermes_cli/logs.py:51`).
 
 ## Q3 — Exit codes 0/1/75/78 → card fate; never-retry config for mutating cards
