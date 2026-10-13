@@ -1,0 +1,58 @@
+# =============================================================================
+# Hermes profile config template: runner
+# Scheme: no-Controller (Kanban schedule on guest 231, P6 live setup).
+# Status: TEMPLATE ONLY — nothing here is live. Documentation values only:
+# 192.0.2.0/24, example.invalid, pve-node, <pve-ssh-alias>, <user>.
+# No credentials, no real hosts, no secret values anywhere in this file.
+# =============================================================================
+# Provenance: P1b hermes-noncontroller-capability-2026-10-13.md + WP1
+# hermes-kanban-capability-2026-10-12.md, subject Hermes Agent v0.21.6.
+# PROVEN keys used below: model.provider / model.default,
+# mcp_servers.<name>.{command,args,env,cwd,connect_timeout,tools.include,
+# tools.exclude,tool_timeout}. Live model calls NOT_PROBED (no key in P1b).
+# OPEN (confirm live during P6 setup; never assert as capability):
+# - exact GLM model catalog string;
+# - key_cmd spelling (owner-specified H1 pattern; confirm against live
+#   cli-config.yaml.example before relying on it);
+# - exact homelab-ops-mcp mutating tool names and their idempotency_key
+#   parameter spelling (surface design; confirm against the probe server).
+# Minimum version: v0.21.6 (observed; upgrading is an owner gate).
+
+model:
+  provider: "zai" # PROVEN provider value for the GLM backend (P1b Q1).
+  default: "glm-5.3-flash" # OWNER-SPECIFIED, one process per card; live call
+    # NOT_PROBED. Exact catalog string: confirm live (OPEN).
+  # Credential follows the existing key_cmd pattern (repo H1, owner design):
+  # read from the existing private key file — no second copy, no value in
+  # config.yaml or .env. COMMENTED OUT so the template loads as-is; the
+  # operator uncomments and wires it live after confirming spelling (OPEN):
+  # key_cmd: ["sh", "-c", "cat \"$GLM_KEY_FILE\""]  # names only, never values
+
+mcp_servers:
+  homelab-ops-mcp:
+    command: "/usr/local/bin/homelab-ops-mcp" # placeholder; confirm live (OPEN)
+    args: ["stdio"] # operator-defined; confirm against the probe server (OPEN)
+    cwd: "/home/<user>" # documentation value; set live to the Hermes home
+    connect_timeout: 60 # PROVEN default, seconds.
+    tool_timeout: 300 # PROVEN observed default, seconds.
+    env: {} # ${VAR} / ${env:VAR} refs resolve from THIS profile's secret
+      # scope (PROVEN). Names only here — never values.
+    tools:
+      # Runner executes cards: one process per card. Hermes reaches execution
+      # ONLY through this server; terminal, code-execution, browser and
+      # coding-CLI toolsets stay disabled on guest 231 (owner design —
+      # enforced by their absence here). Exact ops tool names are
+      # operator-defined at P6; confirm live (OPEN). fnmatch globs accepted;
+      # include wins over exclude (PROVEN).
+      include:
+        - "inspect_*"
+        - "instance_*"
+        - "run_*"
+        - "reconcile_*"
+      exclude: []
+      # MUTATION RULE (owner design, exit-75 hole): every mutating tool call
+      # MUST carry idempotency_key=<card_id>:<step>. Exit 75 (EX_TEMPFAIL)
+      # ALWAYS requeues past --max-retries 0 (PROVEN, no disable switch —
+      # ABSENT), so the mutation itself must be idempotent or externally
+      # fenced. An outcome_uncertain result exits 78 and may be settled ONLY
+      # by the reconcile_* tools — never resend the mutation.

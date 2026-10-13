@@ -1,0 +1,48 @@
+# =============================================================================
+# Hermes profile config template: planner
+# Scheme: no-Controller (Kanban schedule on guest 231, P6 live setup).
+# Status: TEMPLATE ONLY — nothing here is live. Documentation values only:
+# 192.0.2.0/24, example.invalid, pve-node, <pve-ssh-alias>, <user>.
+# No credentials, no real hosts, no secret values anywhere in this file.
+# =============================================================================
+# Provenance: P1b hermes-noncontroller-capability-2026-10-13.md + WP1
+# hermes-kanban-capability-2026-10-12.md, subject Hermes Agent v0.21.6.
+# PROVEN keys used below: model.provider / model.default / model.base_url,
+# mcp_servers.<name>.{command,args,env,cwd,connect_timeout,tools.include,
+# tools.exclude,tool_timeout}. Live model calls NOT_PROBED (no key in P1b).
+# OPEN (confirm live during P6 setup; never assert as capability):
+# - exact model catalog strings for Sonnet 5.5 / Opus 5.5;
+# - "model.default" vs "model.model" spelling (both seen in source paths).
+# Minimum version: v0.21.6 (observed; upgrading is an owner gate).
+
+model:
+  provider: "anthropic" # PROVEN provider value (P1b Q1).
+  default: "claude-sonnet-5-5" # OWNER-SPECIFIED default; escalate to Opus 5.5
+    # ("claude-opus-5-5") when a decomposition is complex. Exact catalog
+    # strings: confirm live (OPEN).
+  # base_url omitted: use the provider default. api_key is only for explicit
+  # custom endpoints (PROVEN) — never put a key in this file.
+  # Credential: ANTHROPIC_API_KEY lives ONLY in this profile's private 0600
+  # .env (variable NAME referenced here by name only). Never export it in the
+  # parent process environment, or it passes through into other profiles'
+  # scope (PROVEN passthrough, config.py:2894-2900).
+
+mcp_servers:
+  homelab-ops-mcp:
+    command: "/usr/local/bin/homelab-ops-mcp" # placeholder; confirm live (OPEN)
+    args: ["stdio"] # operator-defined; confirm against the probe server (OPEN)
+    cwd: "/home/<user>" # documentation value; set live to the Hermes home
+    connect_timeout: 60 # PROVEN default, seconds.
+    tool_timeout: 300 # PROVEN observed default, seconds.
+    env: {} # ${VAR} / ${env:VAR} refs resolve from THIS profile's secret
+      # scope (PROVEN). Names only here — never values.
+    tools:
+      # Hermes reaches execution ONLY through this server. Terminal,
+      # code-execution, browser and coding-CLI toolsets stay disabled on
+      # guest 231 (owner design — enforced by their absence here).
+      # Exact ops tool names are operator-defined at P6; confirm live (OPEN).
+      # fnmatch globs are accepted in include/exclude; include wins (PROVEN).
+      include:
+        - "inspect_*"
+        - "reconcile_*"
+      exclude: []

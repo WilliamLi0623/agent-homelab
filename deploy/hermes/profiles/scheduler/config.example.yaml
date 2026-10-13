@@ -1,0 +1,49 @@
+# =============================================================================
+# Hermes profile config template: scheduler
+# Scheme: no-Controller (Kanban schedule on guest 231, P6 live setup).
+# Status: TEMPLATE ONLY — nothing here is live. Documentation values only:
+# 192.0.2.0/24, example.invalid, pve-node, <pve-ssh-alias>, <user>.
+# No credentials, no real hosts, no secret values anywhere in this file.
+# =============================================================================
+# Provenance: P1b hermes-noncontroller-capability-2026-10-13.md + WP1
+# hermes-kanban-capability-2026-10-12.md, subject Hermes Agent v0.21.6.
+# PROVEN keys used below: model.provider / model.default,
+# mcp_servers.<name>.{command,args,env,cwd,connect_timeout,tools.include,
+# tools.exclude,tool_timeout}. Live model calls NOT_PROBED (no key in P1b).
+# OPEN (confirm live during P6 setup; never assert as capability):
+# - exact GLM model catalog string;
+# - key_cmd spelling (owner-specified H1 pattern; confirm against live
+#   cli-config.yaml.example before relying on it).
+# Minimum version: v0.21.6 (observed; upgrading is an owner gate).
+
+model:
+  provider: "zai" # PROVEN provider value for the GLM backend (P1b Q1).
+  default: "glm-5.3-flash" # OWNER-SPECIFIED (medium reasoning per board D14
+    # routing); live call NOT_PROBED. Exact catalog string: confirm live (OPEN).
+  # base_url omitted unless the deployment uses an explicit custom endpoint.
+  # Credential follows the existing key_cmd pattern (repo H1, owner design):
+  # the key is read from the existing private key file — no second copy, no
+  # value in config.yaml or .env. The command below is COMMENTED OUT so this
+  # template loads on v0.21.6 as-is; the operator uncomments and wires it live
+  # after confirming the key spelling (OPEN):
+  # key_cmd: ["sh", "-c", "cat \"$GLM_KEY_FILE\""]  # names only, never values
+
+mcp_servers:
+  homelab-ops-mcp:
+    command: "/usr/local/bin/homelab-ops-mcp" # placeholder; confirm live (OPEN)
+    args: ["stdio"] # operator-defined; confirm against the probe server (OPEN)
+    cwd: "/home/<user>" # documentation value; set live to the Hermes home
+    connect_timeout: 60 # PROVEN default, seconds.
+    tool_timeout: 300 # PROVEN observed default, seconds.
+    env: {} # ${VAR} / ${env:VAR} refs resolve from THIS profile's secret
+      # scope (PROVEN). Names only here — never values.
+    tools:
+      # Scheduler inspects (quota, instances, board state) and routes; it
+      # does not mutate Proxmox/SSH state itself. Terminal, code-execution,
+      # browser and coding-CLI toolsets stay disabled on guest 231 (owner
+      # design — enforced by their absence here). Exact ops tool names are
+      # operator-defined at P6; confirm live (OPEN).
+      include:
+        - "inspect_*"
+        - "kanban_*"
+      exclude: []

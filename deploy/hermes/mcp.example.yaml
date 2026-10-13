@@ -1,0 +1,48 @@
+# =============================================================================
+# Local stdio MCP server template: homelab-ops-mcp (no-Controller scheme).
+# Status: TEMPLATE ONLY — nothing here is live. Documentation values only:
+# 192.0.2.0/24, example.invalid, pve-node, <pve-ssh-alias>, <user>.
+# Hermes reaches execution ONLY through this ONE server (owner design).
+# Each profile declares its OWN homelab-ops-mcp entry in its config.yaml
+# (mcp_servers is read from the ACTIVE profile's config — PROVEN); the
+# per-profile allowlists live in profiles/*/config.example.yaml, this file
+# documents the shared entry shape.
+# =============================================================================
+# Provenance: P1b hermes-noncontroller-capability-2026-10-13.md Q2
+# (Hermes Agent v0.21.6). PROVEN entry keys: command, args, env, cwd,
+# connect_timeout (default 60 s), tool_timeout (observed default 300 s),
+# tools.include / tools.exclude (fnmatch globs accepted; include wins;
+# explicit include: [] registers nothing). ${VAR} / ${env:VAR} refs resolve
+# from the ACTIVE profile's secret scope with process-environment fallback
+# (PROVEN). A dead mid-call session respawns (reconnect, re-handshake) but
+# the in-flight call FAILS — the model sees the error and retries as a NEW
+# call (PROVEN: no transparent replay; child stderr preserved to the MCP log).
+# OPEN (confirm against the non-mutating probe server before any
+# Proxmox-mutating tool is wired): the exact executable, its argv, and every
+# tool name + the idempotency_key parameter spelling on mutating tools.
+
+mcp_servers:
+  homelab-ops-mcp:
+    command: "/usr/local/bin/homelab-ops-mcp" # placeholder; confirm live (OPEN)
+    args: ["stdio"] # operator-defined; confirm against probe server (OPEN)
+    cwd: "/home/<user>" # documentation value; set live to the Hermes home
+    connect_timeout: 60 # PROVEN default, seconds.
+    tool_timeout: 300 # PROVEN observed default, seconds.
+    env:
+      # String values may use ${VAR} / ${env:VAR} (PROVEN). Put the MCP token
+      # (if any) in the ACTIVE profile's 0600 .env and reference it BY NAME
+      # only — never a value in this file. Example shape (names only):
+      # HOMELAB_OPS_MCP_TOKEN: "${HOMELAB_OPS_MCP_TOKEN}"
+      PROXMOX_API_URL: "https://pve-node.example.invalid:8006/api2/json" # doc value
+      PROXMOX_SSH_TARGET: "<pve-ssh-alias>" # deployment config; name only
+    tools:
+      # One allowlist per profile (see profiles/*/config.example.yaml).
+      # Shape reminder: include wins over exclude; include: [] = nothing.
+      # Terminal, code-execution, browser and coding-CLI toolsets stay
+      # disabled on guest 231 — they must NEVER appear here (owner design).
+      # Mutating tools MUST accept idempotency_key=<card_id>:<step> (owner
+      # design; parameter spelling OPEN until the probe server confirms it):
+      # exit 75 ALWAYS requeues, so only the key makes retry safe.
+      include: [] # template default: register NOTHING until P6 wires the
+        # probed tool list. Per-profile templates carry the intended globs.
+      exclude: []
