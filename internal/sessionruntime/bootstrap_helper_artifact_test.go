@@ -12,13 +12,23 @@ import (
 	"github.com/WilliamLi0623/codex-homelab/internal/store"
 )
 
+// Helper cache verification requires protected ancestors even with umask 0002.
+func bootstrapHelperTestDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // These tests catch accepting changed bytes or unsafe cache paths before the
 // Controller sends a trusted root helper to a generation-pinned guest.
 func TestBootstrapHelperArtifactVerifiesExactBytesBeforeTransfer(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("helper filesystem trust is Linux-specific")
 	}
-	root := t.TempDir()
+	root := bootstrapHelperTestDir(t)
 	file := filepath.Join(root, "helper")
 	data := []byte("isolated helper fixture")
 	if err := os.WriteFile(file, data, 0700); err != nil {
@@ -72,7 +82,7 @@ func TestBootstrapHelperArtifactRejectsUnsafeModesLinksAndCancellation(t *testin
 	}
 	for _, kind := range []string{"mode", "symlink", "parent", "empty", "large", "pin", "cancel"} {
 		t.Run(kind, func(t *testing.T) {
-			root := t.TempDir()
+			root := bootstrapHelperTestDir(t)
 			file := filepath.Join(root, "helper")
 			data := []byte("helper fixture")
 			if err := os.WriteFile(file, data, 0700); err != nil {

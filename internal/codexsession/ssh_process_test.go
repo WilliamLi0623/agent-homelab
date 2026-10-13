@@ -164,7 +164,7 @@ func TestBuildSSHAppServerCommandAcceptsIPv6WithoutAmbiguousPortSyntax(t *testin
 func TestBuildSSHAppServerCommandRejectsMissingSymlinkedAndInsecurePinMaterial(t *testing.T) {
 	config := newSSHTestConfig(t)
 	missing := config
-	missing.IdentityFile = filepath.Join(t.TempDir(), "missing-key")
+	missing.IdentityFile = filepath.Join(privateSSHTestDir(t), "missing-key")
 	if _, _, _, err := BuildSSHAppServerCommand(missing, nil); err == nil {
 		t.Fatal("missing identity file was accepted")
 	}
@@ -177,14 +177,14 @@ func TestBuildSSHAppServerCommandRejectsMissingSymlinkedAndInsecurePinMaterial(t
 		edit func(*testing.T, *SSHAppServerConfig)
 	}{
 		{"symlink identity", func(t *testing.T, c *SSHAppServerConfig) {
-			link := filepath.Join(t.TempDir(), "identity-link")
+			link := filepath.Join(privateSSHTestDir(t), "identity-link")
 			if err := os.Symlink(c.IdentityFile, link); err != nil {
 				t.Fatal(err)
 			}
 			c.IdentityFile = link
 		}},
 		{"symlink executable", func(t *testing.T, c *SSHAppServerConfig) {
-			link := filepath.Join(t.TempDir(), "ssh-link")
+			link := filepath.Join(privateSSHTestDir(t), "ssh-link")
 			if err := os.Symlink(c.SSHExecutable, link); err != nil {
 				t.Fatal(err)
 			}
@@ -196,7 +196,7 @@ func TestBuildSSHAppServerCommandRejectsMissingSymlinkedAndInsecurePinMaterial(t
 			}
 		}},
 		{"symlink known hosts", func(t *testing.T, c *SSHAppServerConfig) {
-			link := filepath.Join(t.TempDir(), "known-hosts-link")
+			link := filepath.Join(privateSSHTestDir(t), "known-hosts-link")
 			if err := os.Symlink(c.KnownHostsFile, link); err != nil {
 				t.Fatal(err)
 			}
@@ -223,7 +223,7 @@ func TestBuildSSHAppServerCommandRejectsSymlinkedParentDirectories(t *testing.T)
 		t.Skip("POSIX parent traversal check")
 	}
 	config := newSSHTestConfig(t)
-	root := t.TempDir()
+	root := privateSSHTestDir(t)
 	target := filepath.Join(root, "real")
 	if err := os.Mkdir(target, 0o700); err != nil {
 		t.Fatal(err)
@@ -270,7 +270,7 @@ func TestStartSSHAppServerProcessUsesSanitizedEnvironmentAndClosesOnEOF(t *testi
 		t.Skip("fake OpenSSH subprocess lifecycle harness requires Linux")
 	}
 	config := newSSHTestConfig(t)
-	dir := t.TempDir()
+	dir := privateSSHTestDir(t)
 	sshPath := filepath.Join(dir, "fake-ssh")
 	argvPath := filepath.Join(dir, "argv")
 	envPath := filepath.Join(dir, "environment")
@@ -328,9 +328,19 @@ func TestStartSSHAppServerProcessRejectsUnsupportedHost(t *testing.T) {
 	}
 }
 
-func newSSHTestConfig(t *testing.T) SSHAppServerConfig {
+// t.TempDir's leaf mode depends on umask; SSH paths require protected ancestors.
+func privateSSHTestDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func newSSHTestConfig(t *testing.T) SSHAppServerConfig {
+	t.Helper()
+	dir := privateSSHTestDir(t)
 	ssh := filepath.Join(dir, "ssh")
 	identity := filepath.Join(dir, "identity")
 	knownHosts := filepath.Join(dir, "known-hosts")

@@ -160,6 +160,11 @@ func TestNewHandlerFromEnvironmentConstructsSessionBootstrapWithoutExposingAPI(t
 	t.Setenv("SESSION_PROXMOX_TOKEN", "independent-session-proxmox-token")
 	t.Setenv("SESSION_BOOTSTRAP_ENABLED", "true")
 	root := t.TempDir()
+	// The private bootstrap directories also require a protected ancestor;
+	// t.TempDir's leaf is group-writable under the dev runner's umask 0002.
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatalf("protect fixture ancestor: %v", err)
+	}
 	materialRoot := filepath.Join(root, "ssh")
 	backupRoot := filepath.Join(root, "backups")
 	for _, dir := range []string{materialRoot, backupRoot} {
