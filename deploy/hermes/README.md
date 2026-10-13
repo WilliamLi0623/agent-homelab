@@ -207,3 +207,30 @@ probe B1-B3) is the documented alternative needing no orchestrator.
 - `git diff --check` clean. No Go/UI/scripts changes, so no further gates.
   (README scope note: template validation only — not runtime acceptance or
   a merge-gate waiver.)
+- Structural assert (run from the repo root after any edit to
+  `kanban.example.yaml` — `safe_load` success alone does NOT prove nesting;
+  `auxiliary:` is top-level per `cli-config.yaml.example:899` and must not
+  interrupt the `kanban:` mapping):
+
+```sh
+python3 -c "
+import yaml
+cfg = yaml.safe_load(open('deploy/hermes/kanban.example.yaml'))
+k = cfg['kanban']
+assert (k['dispatch_in_gateway'], k['dispatch_profiles'], k['auto_decompose'],
+        k['reconcile_orphans'], k['dispatch_stale_timeout_seconds'],
+        k['failure_limit'], k['max_in_progress'],
+        k['max_in_progress_per_profile']) == (
+    True, ['planner', 'runner', 'vm101-runner'], False, True, 14400, 1,
+    None, 1)
+assert (cfg['auxiliary']['kanban_decomposer']['provider'],
+        cfg['auxiliary']['kanban_decomposer']['model']) == (
+    'anthropic', 'claude-sonnet-5-5')
+print('kanban/auxiliary nesting OK')"
+```
+
+- Same indentation risk in every other `deploy/hermes` YAML: assert the
+  key paths `model`, `agent`, `platform_toolsets`, `mcp_servers` (profile
+  configs) and `mcp_servers` (mcp template) exist at top level, e.g.
+  `python3 -c "import yaml; [print(f, sorted(yaml.safe_load(open(f)))) for
+  f in [...]]"`.

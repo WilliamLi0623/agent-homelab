@@ -54,7 +54,7 @@ agent:
   # (kanban_tools.py:83-102,301-308).
 
 # Explicit platform allowlist (authoritative — tools_config.py:637-640;
-# verified: platform_toolsets.cli=[kanban] resolves to exactly {kanban}).
+# verified: platform_toolsets.cli=[kanban] selects precisely the Kanban built-ins (with the parsed configs the resolver returns {kanban, homelab-ops-mcp} — the MCP server-name merge is intentional)).
 platform_toolsets:
   cli: ["kanban"]
 

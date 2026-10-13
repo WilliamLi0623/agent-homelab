@@ -60,7 +60,7 @@ agent:
   # granularity (model_tools.py:331-336) so hermes-cli cannot re-enable them.
 
 # Explicit platform allowlist (authoritative — tools_config.py:637-640;
-# verified: platform_toolsets.cli=[kanban] resolves to exactly {kanban}).
+# verified: platform_toolsets.cli=[kanban] selects precisely the Kanban built-ins (with the parsed configs the resolver returns {kanban, homelab-ops-mcp} — the MCP server-name merge is intentional)).
 # CLI platform key "cli" (platforms.py:15). MCP entry merged separately
 # (tools_config.py:698-710).
 platform_toolsets:

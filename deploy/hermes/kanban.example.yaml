@@ -1,7 +1,11 @@
 # =============================================================================
 # Kanban dispatcher config template (no-Controller scheme, P6 live setup).
 # Status: TEMPLATE ONLY — nothing here is live. Documentation values only.
-# Copy the kanban: mapping into the live config on guest 231 during P6 setup.
+# Copy BOTH the kanban: mapping AND the auxiliary: mapping into the live
+# config on guest 231 during P6 setup, in every relevant served/launch
+# home (review P2-1: copying kanban: alone omits the decomposer route, so
+# manual CLI/dashboard decomposition from a GLM home would inherit GLM).
+# Validate both mappings live after install (assert command in README).
 # dispatch_in_gateway MUST be true on exactly one host (231, owner design):
 # one dispatcher per profile per board DB — two dispatchers on one kanban.db
 # race for claims (PROVEN caveat). The CLI `dispatch` verb is DEPRECATED in
@@ -38,21 +42,17 @@ kanban:
   # the ACTIVE home's main model by default (config_defaults.py:755,794) —
   # a manual call from a GLM home would still plan with GLM. Chosen value:
   # planner-model route below (decomposition runs as the planner model,
-  # never GLM); exact catalog string confirmed live (OPEN). Deployment
+  # never GLM); exact catalog string: confirm live (OPEN). Deployment
   # routing for CLI/dashboard manual calls is NOT_PROBED — validate live
   # that manual decomposition from any served home uses this entry.
   # dispatch_profiles/SOUL routing alone does NOT constrain it (review P2).
+  # The auxiliary.kanban_decomposer route is pinned in the SEPARATE
+  # top-level auxiliary: mapping AFTER the complete kanban: block below
+  # (auxiliary: is top-level per cli-config.yaml.example:899 — it MUST NOT
+  # interrupt the kanban: mapping, or the settings after it silently become
+  # auxiliary.* and the caps below are lost).
   auto_decompose: false
   auto_decompose_per_tick: 3 # PROVEN default; cap only matters if re-enabled.
-
-auxiliary:
-  kanban_decomposer: # explicit planner-model route (chosen value; MANUAL
-    # calls use this too — kanban_decompose.py:317-326). Exact model string
-    # confirmed live (OPEN); deployment routing NOT_PROBED — validate that
-    # CLI/dashboard manual calls from any served home use this entry.
-    provider: "anthropic" # planner model (P1b Q1); must NEVER be the GLM home.
-    model: "claude-sonnet-5-5" # OWNER-SPECIFIED planner default; Opus 5.5
-      # for complex graphs. Exact catalog string: confirm live (OPEN).
 
   # --- orphan / stale handling ---
   reconcile_orphans: true # PROVEN default true.
@@ -104,3 +104,18 @@ auxiliary:
   # --- completed/blocked fire in worker) ---
   # kanban_task_claimed / kanban_task_completed / kanban_task_blocked.
   # Wire only if P6 needs them; no hooks are defined by this template.
+
+# =============================================================================
+# SEPARATE top-level mapping (NOT under kanban:). auxiliary: lives at top
+# level per cli-config.yaml.example:899. Placing it mid-file closes the
+# kanban: mapping early and silently drops every dispatcher setting after
+# it — keep it AFTER the complete kanban: block. Install BOTH mappings.
+# =============================================================================
+auxiliary:
+  kanban_decomposer: # explicit planner-model route (chosen value; MANUAL
+    # calls use this too — kanban_decompose.py:317-326). Exact model string:
+    # confirm live (OPEN); deployment routing NOT_PROBED — validate live
+    # that CLI/dashboard manual calls from any served home use this entry.
+    provider: "anthropic" # planner model (P1b Q1); must NEVER be the GLM home.
+    model: "claude-sonnet-5-5" # OWNER-SPECIFIED planner default; Opus 5.5
+      # for complex graphs. Exact catalog string: confirm live (OPEN).

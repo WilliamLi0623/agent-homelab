@@ -51,7 +51,7 @@ agent:
   # Subtracted LAST at tool granularity (model_tools.py:331-336).
 
 # Explicit platform allowlist (authoritative — tools_config.py:637-640;
-# verified: platform_toolsets.cli=[kanban] resolves to exactly {kanban}).
+# verified: platform_toolsets.cli=[kanban] selects precisely the Kanban built-ins (with the parsed configs the resolver returns {kanban, homelab-ops-mcp} — the MCP server-name merge is intentional)).
 platform_toolsets:
   cli: ["kanban"]
 
@@ -84,15 +84,18 @@ mcp_servers:
     tools:
       # VM101 lane only: snapshot/rollback + instance/run lifecycle +
       # settle-only reconcile. Exact P2 names (P2-TASK.md:8-10); rollback
-      # needs its extra explicit confirmation argument (P2). ID fencing
-      # (destroy 3000-3899 only; VM101/LXC210/templates/Sessions never
-      # destroyed or touched) is a MANDATORY independently reviewed
+      # needs its extra explicit confirmation argument (P2). Protection rule
+      # (unconditional): NEVER destroy VM101, LXC210, templates 3900-3902/
+      # 3990 or persistent Sessions 4000-4999; NEVER touch LXC210, templates
+      # or Sessions in ANY way. VM101 itself is used ONLY through the
+      # approved snapshot-first, concurrency-1 procedure of this lane
+      # (snapshot before any mutation; rollback only with explicit
+      # confirmation). ID fencing is a MANDATORY independently reviewed
       # homelab-ops-mcp implementation + deployment acceptance dependency:
       # NO implementation SHA is approved yet (P2 lane CHANGES_REQUESTED),
-      # so none is named here — this file states the REQUIRED rule (which
-      # must cover EVERY tool's no-touch protection, not just
-      # destroy_worker), not implemented fact. Until that implementation is
-      # reviewed, approved and deployed, this lane MUST NOT serve live.
+      # so none is named here — this file states the REQUIRED rule, not
+      # implemented fact. Until that implementation is reviewed, approved
+      # and deployed, this lane MUST NOT serve live.
       include:
         - "snapshot_vm101"
         - "rollback_vm101"

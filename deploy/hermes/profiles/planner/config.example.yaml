@@ -72,7 +72,7 @@ agent:
 
 # Explicit platform allowlist (authoritative over the legacy toolsets key
 # below — tools_config.py:637-640; verified: platform_toolsets.cli=[kanban]
-# resolves to exactly {kanban}, while legacy toolsets:[kanban] alone falls
+# selects precisely the Kanban built-ins (with the parsed configs the resolver returns {kanban, homelab-ops-mcp} — the MCP server-name merge is intentional), while legacy toolsets:[kanban] alone falls
 # back to the hermes-cli composite incl. cronjob+file). The CLI platform key
 # is "cli" (platforms.py:15, default_toolset hermes-cli). MCP server entry
 # homelab-ops-mcp below is unaffected (merged separately —
