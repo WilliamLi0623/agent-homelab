@@ -8,8 +8,8 @@
 # Provenance: P1b hermes-noncontroller-capability-2026-10-13.md
 # (branch agent/p1b-v2-20261013 @ 942b75c (corrected revision; original 233a67e superseded)) + WP1
 # hermes-kanban-capability-2026-10-12.md (agent/wp1-hermes-kanban-20261012 @
-# 9f4620e) + P1c-v2 hermes-escalation-probe-2026-10-13.md (corrected; @
-# db41084). Subject Hermes Agent v0.21.6 (upstream 908e4a4b, install stamp
+# 9f4620e) + P1c-v2 hermes-escalation-probe-2026-10-13.md (APPROVED; @
+# 904da96). Subject Hermes Agent v0.21.6 (upstream 908e4a4b, install stamp
 # 818c13be). Keys verified read-only against that pinned checkout.
 # PROVEN keys used below: model.provider / model.default (cli-config.yaml.
 # example:75-77 accepts BOTH "default" and "model"), mcp_servers.<name>.
@@ -83,7 +83,10 @@ platform_toolsets:
 toolsets: ["kanban"] # legacy profile-wide opt-in, fallback only (a saved
   # platform_toolsets list is authoritative over it — tools_config.py:637-640).
   # Preserved so orchestrator-side (UNBOUND, no HERMES_KANBAN_TASK) planner
-  # turns expose kanban_list/kanban_unblock for the release step. Dispatched
+  # turns expose kanban_list/kanban_unblock (factual toolset visibility —
+  # NOT an escalation release step: Shape B returns cards via
+  # request_changes, no unblock involved; owner decision 2026-10-13).
+  # Dispatched
   # workers get lifecycle tools via the dispatcher binding regardless
   # (model_tools.py:319-323), but NEVER list/unblock (env-bound refusal).
   # DEPLOYMENT ACCEPTANCE (NOT_PROBED live): rerun tool-name resolution +

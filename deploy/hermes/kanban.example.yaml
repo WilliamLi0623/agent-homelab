@@ -54,6 +54,19 @@ kanban:
   auto_decompose: false
   auto_decompose_per_tick: 3 # PROVEN default; cap only matters if re-enabled.
 
+  # --- review lane (owner design: Shape B escalation, 2026-10-13) ---
+  # kanban.review_dispatch enables dispatcher spawn of review cards
+  # (default true — config_defaults.py:1899; PROVEN live: review card with
+  # no open run claimed review -> running with a NEW reviewer run via
+  # claim_review_task — probe B2 @ 904da96). Set explicitly true here so
+  # the Shape B return path never depends on the default. Reservation
+  # note: the review-lane reservation (ready_budget holdback when spawnable
+  # review rows exist — kanban_db_dispatch.py:2380-2394) can hold a ready
+  # card back one slot under backlog: size max_spawn so the reservation
+  # cannot starve the planner lane. The exact multi-tick starvation
+  # boundary is NOT_PROBED (needs a live backlog).
+  review_dispatch: true
+
   # --- orphan / stale handling ---
   reconcile_orphans: true # PROVEN default true.
   dispatch_stale_timeout_seconds: 14400 # PROVEN default; 0 = off.

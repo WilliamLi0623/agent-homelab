@@ -8,8 +8,8 @@
 # Provenance: P1b hermes-noncontroller-capability-2026-10-13.md
 # (agent/p1b-v2-20261013 @ 942b75c (corrected revision; original 233a67e superseded)) + WP1
 # hermes-kanban-capability-2026-10-12.md (agent/wp1-hermes-kanban-20261012 @
-# 9f4620e) + P1c-v2 hermes-escalation-probe-2026-10-13.md (corrected; @
-# db41084). Subject Hermes Agent v0.21.6 (upstream 908e4a4b, install stamp
+# 9f4620e) + P1c-v2 hermes-escalation-probe-2026-10-13.md (APPROVED; @
+# 904da96). Subject Hermes Agent v0.21.6 (upstream 908e4a4b, install stamp
 # 818c13be). Keys verified read-only against that pinned checkout.
 # PROVEN keys used below: model.provider / model.default (cli-config.yaml.
 # example:75-77 accepts BOTH "default" and "model"), mcp_servers.<name>.

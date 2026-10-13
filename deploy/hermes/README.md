@@ -11,29 +11,30 @@ as CORRECTED on branch `agent/p1b-v2-20261013` @ `942b75c` (the original @
 `233a67e` contains superseded uncertainty/retry claims — use the corrected
 revision) + `WP1 hermes-kanban-capability-2026-10-12.md`
 (`agent/wp1-hermes-kanban-20261012` @ `9f4620e`) + `P1c-v2
-hermes-escalation-probe-2026-10-13.md` (corrected after independent review;
-@ `db41084`). Config keys verified read-only against that pinned checkout
+hermes-escalation-probe-2026-10-13.md` (APPROVED; @ `904da96` — Shape B
+sections B1-B3; earlier draft @ `db41084` superseded). Config keys verified
+read-only against that pinned checkout
 (incl. a live resolver run: `platform_toolsets.cli: [kanban]` selects
 precisely the Kanban built-ins; with the actual parsed configs the
 resolver returns `{kanban, homelab-ops-mcp}` — the MCP server-name merge
 is intentional, `tools_config.py:698-710`); anything those documents label NOT_PROBED/ABSENT is an
-open item below, never a capability. Independently reviewed twice
-(CHANGES_REQUESTED both); this revision addresses the re-review's 2 P1 +
-3 P2 (+ P3 provenance).
+open item below, never a capability. Independently reviewed five times
+(latest p6ar4 verdict APPROVE @ `cd74076`); this revision implements the
+owner escalation decision (Shape B, 2026-10-13) on top of that approval.
 
 ## Files
 
 | Template | Maps to P6 live setup as |
 |---|---|
 | `profiles/planner/config.example.yaml` | `planner` profile `config.yaml`: `provider: anthropic` (PROVEN), Sonnet 5.5 default / Opus 5.5 escalation (owner design). `ANTHROPIC_API_KEY` lives ONLY in the planner profile's private 0600 `.env`, referenced by NAME, never in config (source-proven profile secret lookup; deployment isolation NOT_PROBED — legacy default `.env` backfill noted, `profiles.py:1566-1591`). Built-ins disabled via `agent.disabled_toolsets` + explicit `platform_toolsets: {cli: [kanban]}`. Least-authority ops list (read + reconcile only). |
-| `profiles/planner/SOUL.example.md` | Planner SOUL: A-relay (comment on original + complete own esc card; cannot unblock), GLM-never-plans rule, unconditional protected targets. |
+| `profiles/planner/SOUL.example.md` | Planner SOUL: Shape B review answers via `kanban_request_changes` only (never complete/unblock another card), idempotent for the shared-counter trade-off, GLM-never-plans rule, unconditional protected targets. |
 | `profiles/scheduler/config.example.yaml` | `scheduler` profile `config.yaml`: `provider: zai` (PROVEN), GLM credential via `providers.<name>.key_cmd` STRING (shape in-file; validate live). Built-ins disabled + explicit platform allowlist. Read-only ops list. |
-| `profiles/scheduler/SOUL.example.md` | Scheduler SOUL: routing table, A-relay escalation, Shape B documented as alternative, unconditional protected targets. |
+| `profiles/scheduler/SOUL.example.md` | Scheduler SOUL: routing table, Shape B escalation, unconditional protected targets. |
 | `profiles/runner/config.example.yaml` | `runner` profile `config.yaml`: same model surface as scheduler, one process per card, exact P2 tool names (no `rollback_vm101`) + `idempotency_key` rule. Built-ins disabled + explicit platform allowlist. |
-| `profiles/runner/SOUL.example.md` | Runner SOUL: work-the-card loop, A-relay escalation, unconditional protected targets. |
+| `profiles/runner/SOUL.example.md` | Runner SOUL: work-the-card loop, Shape B escalation (`kanban_request_review`), unconditional protected targets. |
 | `profiles/vm101-runner/config.example.yaml` | `vm101-runner` profile `config.yaml`: same as runner + `snapshot_vm101`/`rollback_vm101` (rollback needs explicit confirmation); VM101-class work only, concurrency 1, snapshot first. Built-ins disabled + explicit platform allowlist. |
-| `profiles/vm101-runner/SOUL.example.md` | vm101-runner SOUL: STANDALONE (Hermes loads one SOUL.md per profile — no import mechanism; shared sections kept in sync by hand). Snapshot-first, concurrency-1, A-relay, unconditional protected targets. |
-| `kanban.example.yaml` | `kanban:` mapping documents `auto_decompose: false` (default true would call the aux LLM inheriting the dispatching home's model before dispatch — `config_defaults.py:1941`, `kanban_watchers.py:304-307`, `kanban_decompose.py:303-326`; MANUAL decomposition still calls `auxiliary.kanban_decomposer` via the same path — `kanban.py:1316`, `plugin_api.py:1603-1606` — so the template pins `auxiliary.kanban_decomposer` to the planner model below), `dispatch_in_gateway: true` (only on 231), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner, vm101-runner]`, `failure_limit: 1` with per-card `--max-retries 0` for mutating cards (first-crash block is NOT released by raising `failure_limit` or fresh-profile assignment — explicit unblock required), `max_in_progress_per_profile: 1` (caveats in-file). |
+| `profiles/vm101-runner/SOUL.example.md` | vm101-runner SOUL: STANDALONE (Hermes loads one SOUL.md per profile — no import mechanism; shared sections kept in sync by hand). Snapshot-first, concurrency-1, Shape B escalation, unconditional protected targets. |
+| `kanban.example.yaml` | `kanban:` mapping documents `auto_decompose: false`, `review_dispatch: true` (Shape B lane), `dispatch_in_gateway: true` (only on 231), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner, vm101-runner]`, `failure_limit: 1` with per-card `--max-retries 0` for mutating cards, `max_in_progress_per_profile: 1` (caveats in-file); plus the top-level `auxiliary.kanban_decomposer` planner-model route. Install BOTH mappings in every served/launch home. |
 | `mcp.example.yaml` | Shared entry shape for the ONE local stdio server `homelab-ops-mcp`; per-profile allowlists live in the profile configs. Accepted timeout key `timeout`. Mid-call stdio loss = outcome_uncertain, do NOT retry, settle via reconcile_* only. Default `include: []` (registers nothing) until P6 wires the probed tool list. |
 
 Each profile declares its OWN `homelab-ops-mcp` entry (`mcp_servers` is read
@@ -82,36 +83,38 @@ fires a script). Exception: the approved GLM credential helper
 minting, not task execution — it stays. Re-run this inventory after every
 config change.
 
-## Escalation — A-relay (Shape A as written does NOT work end to end)
+## Escalation — Shape B (owner decision 2026-10-13)
 
-A dispatched planner worker CANNOT release the blocked original: bound
-exactly as `_default_spawn` binds it (`HERMES_KANBAN_TASK` +
-`HERMES_KANBAN_RUN_ID` + `HERMES_KANBAN_CLAIM_LOCK`), the probe observed
-`kanban_list`/`kanban_unblock` orchestrator-only errors and cross-task
-`kanban_complete` refused (`kanban_tools.py:83-102,250-308`; P1c-v2 A4).
-No profile naming or toolset configuration changes this — deterministic
-source refusal. End-to-end release needs the relay:
+Escalation uses `kanban_request_review` / `kanban_request_changes`
+same-card handoff. There is no escalation card, no `kanban_block`, no
+unbound-orchestrator release step and no profile that unblocks — the
+release-actor question from earlier drafts is closed by this decision.
+Provenance: approved probe `hermes-escalation-probe-2026-10-13.md` @
+`904da96`, sections B1-B3 (subject Hermes Agent v0.21.6).
 
-1. Runner: `kanban_create(assignee=planner,
-   idempotency_key=<orig-id>:escalate:round-<n>, reason + facts + origin +
-   round)` (unique per round — same key after esc `done` returns the done
-   card; probe A1) — original card created with `max_retries=0` (required;
-   probe A3).
-2. Runner: `kanban_block` original with `kind=needs_input`, optional edge
-   ONLY as `esc->orig` (reverse deadlocks dispatch; probe A2), exit 0
-   immediately (probe C1).
-3. Planner worker: `kanban_comment` decision on the ORIGINAL (its only
-   write path there) + `kanban_complete` its OWN esc card (done before
-   release if the edge exists; probe GATE).
-4. UNBOUND orchestrator/operator step (no `HERMES_KANBAN_TASK` — never a
-   dispatched worker): `kanban_list(blocked)` -> `kanban_show(esc)` done ->
-   `kanban_unblock(original)` -> ready, failures reset, re-dispatched.
-
-This release actor MUST exist in the deployment. Where it lives is an OPEN
-OWNER DECISION (operator, cron-orchestrator, or a gateway turn) — no
-profile here pretends to be it. Without it both cards stall (monitor
-blocked age). Shape B (`request_review`/`request_changes` round-trip,
-probe B1-B3) is the documented alternative needing no orchestrator.
+1. Runner (or vm101-runner) stuck/uncovered/refused/outcome_uncertain/
+   failed twice/needs splitting/ambiguous: `kanban_request_review` on its
+   OWN card with reviewer="planner" (installed profile) and
+   summary="<attempted> / <blocker> / <planner must decide> / round <n>".
+   No artifacts required (B1 PROVEN: running -> review, reassigned to
+   planner; run-id fence enforced). Per-round marker in the summary —
+   idempotency keys do NOT apply (no new card). Then stop: no heartbeat,
+   no completion.
+2. The dispatcher spawns the review lane (kanban.review_dispatch, default
+   true — set explicitly in kanban.example.yaml; reviewer claims via
+   claim_review_task, review -> running with a NEW reviewer run — B2).
+   Reservation note: ready_budget holdback can stall a ready card one slot
+   under backlog — size max_spawn so it cannot starve the planner lane;
+   the exact starvation boundary is NOT_PROBED.
+3. Planner answers ONLY through `kanban_request_changes`
+   (reason=<decision/instructions>): card returns to ready on the original
+   implementer profile (B3 PROVEN — requires the planner's active review
+   run). It never completes, unblocks or edits another card.
+4. Accepted trade-off (B2): consecutive_failures PRESERVED across review
+   moves and the card keeps max_retries=0, so a planner-side crash during
+   review blocks the shared card on the first failure (PARTIAL,
+   source-read). The planner SOUL is idempotent and avoids crash-counted
+   exits; exit 75 always requeues.
 
 ## What is NOT done here
 
@@ -144,10 +147,11 @@ probe B1-B3) is the documented alternative needing no orchestrator.
    here).
 6. Per-profile-only concurrency mapping (NOT_PROBED — the PROVEN key is one
    int for all profiles; this template sets `1` and documents the caveat).
-7. Shape B failure coupling: failures preserved across review transitions,
-   `max_retries=0` kept — reviewer-side crash blocks the shared card on
-   first failure (PARTIAL, mechanism-read; probe B2). Prefer A-relay for
-   failure isolation.
+7. Shape B failure coupling (accepted trade-off): failures preserved
+   across review transitions, `max_retries=0` kept — planner-side crash
+   during review blocks the shared card on first failure (PARTIAL,
+   source-read; probe B2). The planner SOUL is idempotent for this
+   reason.
 8. CLI boot fault: the installed `hermes` launcher refused to boot in the
    P1b/WP1 environments (`no dependency environment is committed`);
    CLI-surface evidence is source + venv-import level except Q3 (live at the
@@ -156,8 +160,9 @@ probe B1-B3) is the documented alternative needing no orchestrator.
    minimum NOT_PROBED/unknown; upgrading is an owner gate. Profile secret
    lookup (`.env` scoping) is source-proven only; deployment isolation
    (OS/account) is NOT_PROBED (review P2-2).
-10. UNBOUND release actor placement (operator / cron-orchestrator / gateway
-    turn) — OPEN OWNER DECISION. No profile here pretends to be it.
+10. REMOVED (owner decision 2026-10-13): Shape B needs no release actor —
+    no escalation card, no block, no unblock step. There is no open
+    owner decision on actor placement.
 11. Platform guard enforcement (VMID fencing, idempotency, uncertain
     settlement, limits, audit) is a MANDATORY P2/deployment acceptance
     dependency: the homelab-ops-mcp implementation lane is reviewed
@@ -182,21 +187,18 @@ probe B1-B3) is the documented alternative needing no orchestrator.
    (P2-2 corrected: `1`-block needs explicit unblock; sticky 78/0-blocks;
    75 requeue with untouched counter). Confirms the never-retry recipe
    before any mutating card.
-3. **A-relay end-to-end (NOT A-as-written — refuted at library level, must
-   NOT be attempted live as designed).** Runner escalates with a round key,
-   blocks with `needs_input`, exits 0; planner worker comments + completes
-   esc; UNBOUND orchestrator/operator step unblocks the original; original
-   resumes — with worker-log exit trailers confirming no requeue on either
-   side. Also confirm esc->orig gating order (esc done before unblock).
-4. **Shape B round-trip.** `kanban_request_review(reviewer=planner)`:
-   review-lane dispatch + claim, reviewer `kanban_request_changes`, card
-   back ready on the implementer; observe failure-counter coupling.
-5. **Exit-75-during-escalation** (quota wall between create and block),
-   **exit-78 on the planner card** (sticky block, operator unblock),
+3. **Shape B end-to-end.** Runner calls `kanban_request_review
+   (reviewer=planner)` with run-id fence + round marker in the summary,
+   then stops; dispatcher spawns the review lane; planner claims via
+   `claim_review_task` and answers ONLY via `kanban_request_changes`;
+   card returns ready on the implementer and resumes — with worker-log
+   exit trailers confirming no requeue on either side. Observe the
+   failure-counter coupling (B2 trade-off).
+4. **Exit-75-during-review** (quota wall on the shared card),
+   **exit-78 on the planner review run** (sticky block, operator unblock),
    **`dispatch_profiles` + `max_in_progress_per_profile=1`** under the real
-   two-profile dispatcher layout incl. review-lane reservation, and
-   **toolset wiring as deployed** (planner sees list/unblock unbound;
-   runner never does).
+   dispatcher layout incl. review-lane reservation sizing (starvation
+   boundary NOT_PROBED), and **toolset wiring as deployed**.
 
 ## Validation of this template set
 
