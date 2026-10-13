@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,7 +66,7 @@ func TestReviewInjectedCredentialNotInLog(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", secret)
 	bin := t.TempDir()
 	os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\nprintf '%s\\n' \"$OPENAI_API_KEY\"\nprintf '%s\\n' '"+base64.StdEncoding.EncodeToString([]byte(secret))+"'\n"), 0700)
-	t.Setenv("PATH", bin)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	os.MkdirAll(s.runDir(c.RunID), 0700)
 	s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "running"})
 	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err != nil {
@@ -159,6 +161,7 @@ func TestReviewCollectPinsBranchAndIncludesMetadata(t *testing.T) {
 	}
 	code := 7
 	r.State = "finished"
+	r.ResultCommit = r.Base
 	r.ExitCode = &code
 	if err := s.write(r); err != nil {
 		t.Fatal(err)
@@ -197,7 +200,7 @@ func TestReviewCancelDoesNotLeaveDetachedDescendant(t *testing.T) {
 	os.MkdirAll(s.root, 0700)
 	script := "#!/usr/bin/python3\nimport os,time\np=os.fork()\nif p==0:\n os.setsid()\n open(" + strconvQuote(marker) + ",'w').write(str(os.getpid()))\n time.sleep(30)\nelse:\n time.sleep(30)\n"
 	os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700)
-	t.Setenv("PATH", bin)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	os.MkdirAll(s.runDir(c.RunID), 0700)
 	s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "running"})
 	done := make(chan error, 1)
@@ -292,7 +295,7 @@ func TestReviewOutputPipeDoesNotHangAfterParentExit(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	os.MkdirAll(s.runDir(c.RunID), 0700)
 	if err := s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "running"}); err != nil {
 		t.Fatal(err)
@@ -424,7 +427,7 @@ func TestReviewTruncationCannotExposeCredential(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	os.MkdirAll(s.runDir(c.RunID), 0700)
 	if err := s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "running"}); err != nil {
 		t.Fatal(err)
@@ -451,5 +454,222 @@ func TestReviewExternalOutputIsBounded(t *testing.T) {
 	}
 	if len(out) > maxLine {
 		t.Fatal("external output unbounded")
+	}
+}
+
+func TestFreshWrappedCredentialNeverLogged(t *testing.T) {
+	s, c := startFixture(t, "exit 0\n")
+	secret := strings.Repeat("inert-synthetic/credential+", 12)
+	t.Setenv("OPENAI_API_KEY", secret)
+	if err := os.MkdirAll(s.runDir(c.RunID), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.write(record{ID: c.RunID, Harness: c.Harness}); err != nil {
+		t.Fatal(err)
+	}
+	var percent strings.Builder
+	for _, c := range []byte(secret) {
+		fmt.Fprintf(&percent, "%%%02X", c)
+	}
+	forms := []string{percent.String(), strings.ToLower(percent.String()), secret, base64.StdEncoding.EncodeToString([]byte(secret)), url.QueryEscape(secret), url.PathEscape(secret)}
+	for _, form := range forms {
+		sink := &lineSink{s: s, id: c.RunID}
+		var wrapped strings.Builder
+		for i := 0; i < len(form); i += 76 {
+			end := i + 76
+			if end > len(form) {
+				end = len(form)
+			}
+			wrapped.WriteString(form[i:end])
+			wrapped.WriteString("\r\n \t")
+		}
+		output := "ordinary output\n" + wrapped.String() + "\nend marker\n"
+		for i := 0; i < len(output); i += 7 {
+			end := i + 7
+			if end > len(output) {
+				end = len(output)
+			}
+			if _, err := sink.Write([]byte(output[i:end])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sink.flush()
+		b, err := os.ReadFile(filepath.Join(s.runDir(c.RunID), "events.ndjson"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Check the second line, which the old per-line redactor cannot recognize.
+		if strings.Contains(string(b), form[76:152]) {
+			t.Fatal("wrapped credential suffix persisted")
+		}
+		tail, err := s.Execute(Command{Action: "tail", RunID: c.RunID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(tail, form[76:152]) {
+			t.Fatal("wrapped credential suffix returned")
+		}
+		if !strings.Contains(string(b), "ordinary output") || !strings.Contains(string(b), "end marker") {
+			t.Fatal("ordinary output lost")
+		}
+	}
+}
+
+func TestFreshCollectNeverReturnsAnotherRunsTip(t *testing.T) {
+	s, c := startFixture(t, "exit 0\n")
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", c.Worktree}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git fixture: %v", err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	later := git("rev-parse", "HEAD")
+	own := git("rev-parse", "HEAD~1")
+	base := git("rev-parse", "HEAD~2")
+	git("update-ref", "refs/heads/run", base)
+	if _, err := s.Start(c); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	// Mutate only this temporary fixture, using immutable existing objects.
+	script := "#!/bin/sh\n/usr/bin/git -C '" + c.Worktree + "' update-ref refs/heads/run " + own + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.read(c.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.ResultCommit != own {
+		t.Fatal("completion did not record its own HEAD")
+	}
+	r.ResultCommit = later
+	if err := s.write(r); err == nil {
+		t.Fatal("completed identity could be overwritten")
+	}
+	c.RunID = "two"
+	if _, err := s.Start(c); err != nil {
+		t.Fatal("completed lease not released", err)
+	}
+	git("update-ref", "refs/heads/run", later)
+	for i := 0; i < 2; i++ {
+		result, err := s.Execute(Command{Action: "collect", RunID: "one"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload struct{ Bundle struct{ Path string } }
+		if err := json.Unmarshal([]byte(result), &payload); err != nil {
+			t.Fatal(err)
+		}
+		heads, err := exec.Command("git", "bundle", "list-heads", payload.Bundle.Path).CombinedOutput()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(heads), own+" refs/heads/run") || strings.Contains(string(heads), later) {
+			t.Fatal("collection exported another run's tip")
+		}
+		dest := filepath.Join(t.TempDir(), "import")
+		if err := exec.Command("git", "init", "--bare", "--quiet", dest).Run(); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.Command("git", "-C", dest, "fetch", "--quiet", c.Worktree, base).Run(); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.Command("git", "-C", dest, "fetch", "--quiet", payload.Bundle.Path, "refs/heads/run").Run(); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.Command("git", "-C", dest, "cat-file", "-e", later+"^{commit}").Run(); err == nil {
+			t.Fatal("later commit object exported")
+		}
+	}
+}
+
+func TestFreshWrappedCredentialWorkerOutput(t *testing.T) {
+	s, c := startFixture(t, "exit 0\n")
+	secret := strings.Repeat("inert-worker-credential/", 12)
+	t.Setenv("OPENAI_API_KEY", secret)
+	if _, err := s.Start(c); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	script := "#!/usr/bin/python3\nimport os,base64,sys\nsys.stdout.buffer.write(base64.encodebytes(os.environ['OPENAI_API_KEY'].encode()))\n"
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(s.runDir(c.RunID), "events.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(secret))
+	if strings.Contains(string(b), encoded[76:152]) {
+		t.Fatal("worker persisted MIME credential suffix")
+	}
+}
+
+func TestFreshCompletionWithoutHEADRetainsLease(t *testing.T) {
+	s, c := startFixture(t, "exit 0\n")
+	if _, err := s.Start(c); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	script := "#!/bin/sh\n/usr/bin/git -C '" + c.Worktree + "' update-ref -d refs/heads/run\n"
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err == nil {
+		t.Fatal("missing HEAD settled completion")
+	}
+	r, err := s.read(c.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.State != "outcome_uncertain" || r.ResultCommit != "" {
+		t.Fatal("missing identity did not remain uncertain")
+	}
+	c.RunID = "two"
+	if _, err := s.Start(c); err == nil {
+		t.Fatal("unresolved result released lease")
+	}
+	if _, err := s.Execute(Command{Action: "collect", RunID: "one"}); err == nil {
+		t.Fatal("unresolved result collected")
+	}
+}
+
+func TestFreshCredentialPrefixOverlap(t *testing.T) {
+	s, c := startFixture(t, "exit 0\n")
+	short := "inert-shared-credential"
+	long := short + "-private-suffix"
+	t.Setenv("OPENAI_API_KEY", short)
+	t.Setenv("CODEX_API_KEY", long)
+	if err := os.MkdirAll(s.runDir(c.RunID), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.write(record{ID: c.RunID, Harness: c.Harness}); err != nil {
+		t.Fatal(err)
+	}
+	sink := &lineSink{s: s, id: c.RunID}
+	for _, text := range []string{long, short, " marker\n"} {
+		if _, err := sink.Write([]byte(text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sink.flush()
+	b, err := os.ReadFile(filepath.Join(s.runDir(c.RunID), "events.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "private-suffix") || strings.Contains(string(b), short) {
+		t.Fatal("overlapping credential suffix exposed")
 	}
 }

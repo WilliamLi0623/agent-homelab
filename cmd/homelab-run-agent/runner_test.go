@@ -89,12 +89,13 @@ func TestWorkerCapturesBoundedRedactedOutputAndExit(t *testing.T) {
 	if err := os.WriteFile(fake, []byte("#!/bin/sh\nprintf 'token=hidden\\n'\nprintf 'partial'\nexit 7\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	store := NewStore(root, []string{root}, "", "")
 	work := filepath.Join(root, "repo")
 	if err := os.Mkdir(work, 0700); err != nil {
 		t.Fatal(err)
 	}
+	gitFixture(t, work)
 	if err := os.Mkdir(store.runDir("run"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +188,7 @@ func TestCancelKillsAndVerifiesWorkerProcessGroup(t *testing.T) {
 	if err := os.WriteFile(tmux, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	store := NewStore(filepath.Join(root, "state"), []string{root}, tmux, "")
 	if err := os.MkdirAll(store.runDir("cancel"), 0700); err != nil {
 		t.Fatal(err)

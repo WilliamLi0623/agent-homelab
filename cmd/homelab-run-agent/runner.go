@@ -207,6 +207,7 @@ type record struct {
 	Created                               time.Time
 	Version                               uint64
 	Branch, Base, Token, ProcessStart     string
+	ResultCommit                          string `json:"result_commit,omitempty"`
 	WorkerStarted, CancelRequested        bool
 	ExitCode                              *int `json:"exit_code,omitempty"`
 	ProcessGroup                          int  `json:"process_group,omitempty"`
@@ -343,6 +344,9 @@ func atomicFile(path string, b []byte) error {
 func (s *Store) writeUnlocked(r record) error {
 	old, e := s.read(r.ID)
 	if e == nil {
+		if old.ResultCommit != "" && r.ResultCommit != old.ResultCommit {
+			return errors.New("result identity is immutable")
+		}
 		if old.Version != r.Version {
 			return errors.New("stale record version")
 		}
@@ -411,6 +415,11 @@ func credentialForms(harness string) []string {
 		if x == "" {
 			continue
 		}
+		var percent strings.Builder
+		for _, c := range []byte(x) {
+			fmt.Fprintf(&percent, "%%%02X", c)
+		}
+		forms = append(forms, percent.String(), strings.ToLower(percent.String()))
 		j, _ := json.Marshal(x)
 		forms = append(forms, x, string(j[1:len(j)-1]), url.QueryEscape(x), url.PathEscape(x), base64.StdEncoding.EncodeToString([]byte(x)), base64.RawStdEncoding.EncodeToString([]byte(x)), base64.URLEncoding.EncodeToString([]byte(x)), base64.RawURLEncoding.EncodeToString([]byte(x)), hex.EncodeToString([]byte(x)))
 	}
@@ -628,14 +637,14 @@ func (s *Store) Execute(c Command) (string, error) {
 		if e != nil {
 			return "", e
 		}
-		if r.State != "finished" || r.ExitCode == nil {
+		if r.State != "finished" || r.ExitCode == nil || r.ResultCommit == "" {
 			return "", errors.New("no completed result")
 		}
 		if _, e = ValidateWorktree(r.Worktree, s.roots); e != nil {
 			return "", e
 		}
 		bundle := filepath.Join(s.runDir(c.RunID), "result.bundle")
-		if _, e = external("git", nil, "-C", r.Worktree, "bundle", "create", bundle, r.Branch, r.Base); e != nil {
+		if e = s.resultBundle(r, bundle); e != nil {
 			return "", errors.New("bundle creation failed")
 		}
 		f, e := os.Open(bundle)
@@ -667,6 +676,38 @@ func (s *Store) Execute(c Command) (string, error) {
 		}{bundle, hex.EncodeToString(h.Sum(nil)), size}}), nil
 	}
 	return "", errors.New("unsupported command")
+}
+
+// Use an isolated ref store so the bundle's named head is immutable even when
+// another run owns and advances the original branch. Never change worktree refs.
+func (s *Store) resultBundle(r record, bundle string) error {
+	scratch, e := os.MkdirTemp(s.runDir(r.ID), "collect-")
+	if e != nil {
+		return e
+	}
+	defer os.RemoveAll(scratch)
+	if _, e = external("git", nil, "init", "--bare", "--quiet", scratch); e != nil {
+		return e
+	}
+	objects, e := external("git", nil, "-C", r.Worktree, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if e != nil {
+		return e
+	}
+	if e = os.WriteFile(filepath.Join(scratch, "objects", "info", "alternates"), []byte(strings.TrimSpace(objects)+"\n"), 0600); e != nil {
+		return e
+	}
+	if _, e = external("git", nil, "-C", scratch, "update-ref", r.Branch, r.ResultCommit); e != nil {
+		return e
+	}
+	if _, e = external("git", nil, "-C", scratch, "merge-base", "--is-ancestor", r.Base, r.ResultCommit); e != nil {
+		return errors.New("result does not descend from recorded base")
+	}
+	args := []string{"-C", scratch, "bundle", "create", bundle, r.Branch}
+	if r.ResultCommit != r.Base {
+		args = append(args, "^"+r.Base)
+	}
+	_, e = external("git", nil, args...)
+	return e
 }
 func jsonString(v any) string { b, _ := json.Marshal(v); return string(b) }
 
@@ -852,17 +893,35 @@ func processGroupExists(group int) bool {
 	return false
 }
 
-// lineSink retains a bounded prefix but redacts before truncation and persistence.
+// lineSink holds possible credential prefixes across writes and line boundaries.
+// No candidate bytes reach the line buffer until a match is resolved.
 type lineSink struct {
-	s         *Store
-	id        string
-	mu        sync.Mutex
-	line      []byte
-	err       error
-	truncated bool
+	s           *Store
+	id          string
+	mu          sync.Mutex
+	line        []byte
+	pending     []byte
+	value       []byte
+	matched     int
+	forms       []string
+	initialized bool
+	err         error
+	truncated   bool
 }
 
-func (w *lineSink) flush() {
+func streamWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'
+}
+func unwrapped(b []byte) string {
+	out := make([]byte, 0, len(b))
+	for _, c := range b {
+		if !streamWhitespace(c) {
+			out = append(out, c)
+		}
+	}
+	return string(out)
+}
+func (w *lineSink) emitLine() {
 	if len(w.line) == 0 && !w.truncated {
 		return
 	}
@@ -876,17 +935,99 @@ func (w *lineSink) flush() {
 	w.line = nil
 	w.truncated = false
 }
-func (w *lineSink) harness() string { r, _ := w.s.read(w.id); return r.Harness }
-func (w *lineSink) Write(b []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+func (w *lineSink) emit(b []byte) {
 	for _, c := range b {
 		if c == '\n' {
-			w.flush()
+			w.emitLine()
 		} else if len(w.line) < maxLine {
 			w.line = append(w.line, c)
 		} else {
 			w.truncated = true
+		}
+	}
+}
+func (w *lineSink) flush() {
+	// At EOF, an unresolved prefix is sensitive even if output was interrupted.
+	if len(w.pending) > 0 {
+		w.emit([]byte("[REDACTED]"))
+		w.pending = nil
+		w.value = nil
+		w.matched = 0
+	}
+	w.emitLine()
+}
+func (w *lineSink) harness() string { r, _ := w.s.read(w.id); return r.Harness }
+func (w *lineSink) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.initialized {
+		for _, v := range credentialForms(w.harness()) {
+			if v = unwrapped([]byte(v)); v != "" {
+				w.forms = append(w.forms, v)
+			}
+		}
+		w.initialized = true
+	}
+	for _, c := range b {
+		if len(w.pending) == 0 && streamWhitespace(c) {
+			w.emit([]byte{c})
+			continue
+		}
+		w.pending = append(w.pending, c)
+		if !streamWhitespace(c) {
+			w.value = append(w.value, c)
+		}
+		for len(w.pending) > 0 {
+			candidate := string(w.value)
+			prefix, full, longer := false, false, false
+			for _, v := range w.forms {
+				if strings.HasPrefix(v, candidate) {
+					prefix = true
+					if v == candidate {
+						full = true
+					} else {
+						longer = true
+					}
+				}
+			}
+			if full {
+				w.matched = len(w.pending)
+			}
+			if full && !longer {
+				w.emit([]byte("[REDACTED]"))
+				w.pending = nil
+				w.value = nil
+				w.matched = 0
+				break
+			}
+			if prefix {
+				// Excessive inserted whitespace must not grow the pending buffer forever.
+				// Keep the unwrapped candidate; these bytes remain withheld until resolved.
+				if len(w.pending) > len(candidate)+maxLine {
+					if w.matched > 0 {
+						w.matched = len(unwrapped(w.pending[:w.matched]))
+					}
+					w.pending = []byte(candidate)
+				}
+				break
+			}
+			if w.matched > 0 {
+				w.emit([]byte("[REDACTED]"))
+				w.pending = w.pending[w.matched:]
+				w.value = []byte(unwrapped(w.pending))
+				w.matched = 0
+				continue
+			}
+			w.emit(w.pending[:1])
+			if !streamWhitespace(w.pending[0]) {
+				w.value = w.value[1:]
+			}
+			w.pending = w.pending[1:]
+			// Leading whitespace cannot start an encoded credential.
+			for len(w.pending) > 0 && streamWhitespace(w.pending[0]) {
+				w.emit(w.pending[:1])
+				w.pending = w.pending[1:]
+			}
 		}
 	}
 	return len(b), w.err
@@ -1076,12 +1217,18 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 			code = ee.ExitCode()
 		}
 	}
+	// Record completion and HEAD in one transaction before releasing the lease.
 	r, e = s.update(id, func(r *record) error {
 		r.ExitCode = &code
 		if r.CancelRequested {
 			r.State = "cancelled"
 			r.Quiescent = true
 		} else {
+			head, err := external("git", nil, "-C", canonical, "rev-parse", "--verify", "HEAD^{commit}")
+			if err != nil {
+				return errors.New("completed result identity unresolved")
+			}
+			r.ResultCommit = strings.TrimSpace(head)
 			r.State = "finished"
 			r.Quiescent = true
 		}
