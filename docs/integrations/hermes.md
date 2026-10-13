@@ -1,4 +1,36 @@
-# Hermes integration (MCP gateway client)
+# Hermes integration (D38 scheduler design)
+
+## Selected guest 231 roles (design target)
+
+Under the no-Controller decision recorded as D38, guest 231 additionally runs the
+Hermes Kanban dispatcher and one local stdio MCP server. Hermes reaches worker
+operations through the `homelab-ops-mcp` tools and `homelab-run-agent` forced command;
+it does not call Proxmox or K3s directly. The platform boundary enforces access. These
+are selected roles, not a claim that guest configuration, tools or deployment are
+complete.
+
+The profile responsibilities are:
+
+| Profile | Responsibility | Model / limits |
+| --- | --- | --- |
+| `planner` | Plan work and handle exceptions; unavailable planning blocks cards. | Claude planner profile. GLM does not plan around a missing Claude planner. |
+| `scheduler` | Apply routine scheduling decisions to Kanban cards and choose worker profile/harness. | GLM 5.3 Flash. |
+| `runner` | Perform one dispatched card through the authorized MCP and forced-command runner path. | GLM 5.3 Flash; no direct Proxmox/K3s access. |
+| `vm101-runner` | Run a task assigned to the special VM101 runner slot. | GLM 5.3 Flash; VM101 remains a special runner, not a general cleanup target. |
+
+Guest 231 still has no terminal, code-execution, browser or coding-CLI toolsets, no
+Proxmox root access and no generic shell key. Documentation examples use `192.0.2.0/24`,
+`example.invalid`, `pve-node` and `<pve-ssh-alias>`; real deployment values belong in
+configuration. The WP1 capability record is on `agent/wp1-hermes-kanban-20261012` at
+`9f4620e0c712ece884d47e34c9ea513cf917da2e2`
+(`docs/migration/hermes-kanban-capability-2026-10-12.md`); it is evidence about pinned
+Hermes source and its limits, not deployment evidence.
+
+## Superseded Hermes-to-Controller integration notes
+
+The material below documents the former Hermes-as-Controller-client design and is
+retained for history. It is superseded by D38 and does not describe the selected
+scheduler integration.
 
 Hermes is an interaction and delegation layer above the Controller. It is meant to reach
 the Controller only through the existing MCP gateway (`cmd/mcp-gateway`), with its own

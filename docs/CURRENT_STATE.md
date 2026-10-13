@@ -1,5 +1,35 @@
 # Current state (canonical)
 
+## Current checkpoint: 2026-10-13, no-Controller scheduler direction (D38)
+
+The owner selected the no-Controller scheme on 2026-10-12/13 and delegated gate O1 to
+the dispatcher on 2026-10-13. This records the decision and lane dispositions; it does
+not authorize deployment, credentials, guest changes or the remaining owner gates.
+The scheduler plan is the dispatcher handoff `scheduler-plan-b-20261013` (working
+input, not yet a repository document). WP1 capability evidence is recorded on
+`agent/wp1-hermes-kanban-20261012` at `9f4620e0c712ece884d47e34c9ea513cf917da2e2`
+(`docs/migration/hermes-kanban-capability-2026-10-12.md`).
+Its source findings support the design; the installed CLI bootstrap issue remains
+unresolved and runtime capability is not claimed here.
+
+| Lane | O1 disposition | Preserved state |
+| --- | --- | --- |
+| release/replay (`agent/fix-release-replay-20261009`) | Keep through current round r11 and one independent review, then freeze regardless of verdict | Record open findings; Controller-only executor/orchestrator/store work stays unmerged; reusable `internal/capacity` hardening remains available to P2 |
+| API/auth (`agent/fix-api-auth-20261009`) | Finish running round cw-api2, then freeze | Reusable MCP reply bounding/redirect refusal remains available to P2; Controller-only remainder stays unmerged |
+| Store completion (`agent/fix-store-completion-20261009`) | Finish running round cw-store2, then freeze | Controller SQLite work preserved, not merged |
+| P18 failure injection (`agent/fix-p18-defects-20261009`) | Freeze; do not restart | Controller orchestration tests and open findings preserved |
+| Attempt-settlement, Controller-auth and R5-A2-f designs | Freeze | Controller design records preserved |
+| UI/CI (`agent/fix-ui-ci-scripts-20261009`) | Freeze as-is; functionally closed but final review remains open | Keep CI race-matrix change as reference for the CI owner |
+| Migrations 20/21 | Remain source-only on the release branch | Never applied; irrelevant unless the Controller is revived |
+| LXC210, VM101 and persistent Sessions 4000+ | Leave untouched; Controller accepts no new tasks | Nothing is destroyed; preserve code and resources |
+| Old Plan A and WP2-WP5 | Superseded by the no-Controller plan | WP1 capability document remains input to P1/P1b |
+
+The Hermes scheduler direction assigns task decomposition, harness/resource choice,
+instance lifecycle decisions and scheduling to Hermes Kanban and its profiles. The
+platform-side runner and Proxmox restrictions enforce allowed actions. Existing
+Controller lanes are frozen as above; this decision does not assert that the new
+platform is implemented or deployed.
+
 ## Current checkpoint: 2026-10-12, codex-a orchestration and review gates
 
 The owner assigned codex-a to orchestrate the homelab engineering lanes formerly coordinated by
@@ -557,6 +587,12 @@ No release tag is permitted until the applicable acceptance matrix passes.
 
 | ID | Class | Affects | Evidence | Resolution | Owner |
 | --- | --- | --- | --- | --- | --- |
+| B-D38-RELEASE | preserved Controller lane | release/replay | O1 keeps current r11 plus one independent review, then freezes regardless of verdict. | Finish that review, record open findings, then freeze; retain reusable `internal/capacity` changes for P2. | Dispatcher / reviewer |
+| B-D38-API | preserved Controller lane | API/auth | O1 keeps running cw-api2, then freezes; MCP reply bounding/redirect refusal is reusable by P2. | Finish that review, record open findings, preserve Controller-only remainder unmerged. | Dispatcher / reviewer |
+| B-D38-STORE | preserved Controller lane | Store completion | O1 keeps running cw-store2, then freezes. | Finish that review, record open findings; preserve unmerged. | Dispatcher / reviewer |
+| B-D38-P18 | preserved Controller lane | P18 failure injection | O1 freezes the lane without restarting it. | Preserve branch and review findings; owner may revive. | Dispatcher |
+| B-D38-DESIGNS | preserved Controller lane | attempt-settlement, Controller-auth, R5-A2-f | O1 freezes these Controller design records. | Preserve unchanged; owner may revive. | Dispatcher |
+| B-D38-UI-CI | preserved Controller lane | UI/CI | O1 freezes the lane as-is; final review is open, and the race-matrix change is reference material. | Preserve unchanged; CI owner may use the reference. | Dispatcher / CI owner |
 | **B9** | history divergence | unpublished product work | 29 sanitized replay refs adopted locally with complete mapped-graph/content verification and codex-b APPROVE. | Local replay gate closed; publish only explicitly selected sanitized refs; never reconnect retained old history. | Owner / replay operator |
 | **B15** | identity leak | every push | CLOSED for the 428-commit adopted scope: 72 fields remapped; full identity guard passes. Configuration is noreply. Retained recovery refs remain outside scope. | Run identity guard on every exact outgoing range; never use `--all` against the shared repo containing old refs. | Orchestrator |
 | **B14** | security residual | published history, D7 | RESOLVED ON PUBLISHED BRANCHES: 137 changed blob variants; original-rule and personal identity checks return zero; codex-b independently APPROVE; `main`/`codex-homelab-v3` read back at `06c57bf`. | Old objects stay reachable on GitHub through `refs/pull/1/head` and caches until the owner's GitHub cache request. Four scanner fingerprints and unchanged replay test token are separate CI follow-ups. | Owner / replay operator |
@@ -598,6 +634,7 @@ V2 bootstrap defects on old `main` are SUPERSEDED; V2 is frozen (`Freeze-V2.ps1`
 | D12 | Board carrier remains `claude/repo-status-audit-da0af8`. Orchestrator: Claude until 15:10, codex-a for cleanup and publication, Claude (Opus 5.5) again from 16:52. | In force (owner handovers, 2026-10-05) |
 | D14 | Model routing (owner, 22:00, supersedes the 16:52 and 18:20 versions): the Claude planner plans only; WORKERS (implementation, search, test runs, logs) run through `ccr` on GLM 5.3 at maximum reasoning (`--model cch,glm-5.3-flash`, router `reasoning_effort` max); REVIEWERS are Muse Spark (`ccr`) and Antigravity (`gemini-3.8-flash-high`) in parallel until codex-b returns, Muse dropped on an inactivity watchdog if it stays silent; codex-b is used again for reviews as Sol 6.1 at medium effort, no higher. Sonnet 5.5 stays the native fallback. | In force |
 | D16 | Goal (owner, 22:00): complete the plan from the board in dependency order with the D14 routing, stopping only at the owner gates in `AGENTS.md`. A2 accepted under D29; PRs #2 and #3 merged by the orchestrator through gh. | In force |
+| D38 | No-Controller scheduler scheme: owner decision 2026-10-12/13; O1 delegated to the dispatcher 2026-10-13. Hermes Kanban owns scheduling decisions; `homelab-ops-mcp` and forced-command `homelab-run-agent` are the documented worker action path, with platform restrictions enforcing scope. Legacy Controller LXC210 accepts no new tasks and is preserved. Lane-specific freeze/keep decisions are recorded in the 2026-10-13 checkpoint above. | Decision recorded; implementation and deployment not established |
 | D15 | The 2026-10-05 consolidated plan's Sign in with ChatGPT plan-usage amendments M1-M7 are assessed, not adopted. They stay optional additions that keep Controller authority, epoch identity pins, the C6/C8 fences, UNKNOWN settlement and single writers; a Plus worker adds no allowance and model availability needs real admission checks. D14 routing is unchanged. | Proposed; owner decision pending |
 | D13 | Round-2 multi-agent plan (section 7): work that does not depend on D7 starts now; the critical path waits for D7. | In force (orchestrator, owner request 13:25) |
 
