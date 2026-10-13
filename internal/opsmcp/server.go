@@ -42,15 +42,16 @@ const (
 )
 
 var (
-	ErrVMIDRefused         = errors.New("vmid is refused: outside the dynamic worker range")
-	ErrPoolMismatch        = errors.New("guest is not in pool codex-workers")
-	ErrTagMismatch         = errors.New("guest lacks the required codex-worker/card tags")
-	ErrInvalidArguments    = errors.New("invalid tool arguments")
-	ErrNotFound            = errors.New("resource not found")
-	ErrIdempotencyConflict = errors.New("idempotency key already used with different parameters")
-	ErrOutcomeUncertain    = errors.New("outcome_uncertain")
-	ErrLimitExceeded       = errors.New("deployment-configured limit exceeded")
-	ErrUnknownUnresolved   = errors.New("unknown outcome must be reconciled before mutation")
+	ErrUnsupportedRunContract = errors.New("unsupported_run_contract: P3 cannot deliver and verify base_ref and objective_file")
+	ErrVMIDRefused            = errors.New("vmid is refused: outside the dynamic worker range")
+	ErrPoolMismatch           = errors.New("guest is not in pool codex-workers")
+	ErrTagMismatch            = errors.New("guest lacks the required codex-worker/card tags")
+	ErrInvalidArguments       = errors.New("invalid tool arguments")
+	ErrNotFound               = errors.New("resource not found")
+	ErrIdempotencyConflict    = errors.New("idempotency key already used with different parameters")
+	ErrOutcomeUncertain       = errors.New("outcome_uncertain")
+	ErrLimitExceeded          = errors.New("deployment-configured limit exceeded")
+	ErrUnknownUnresolved      = errors.New("unknown outcome must be reconciled before mutation")
 )
 
 // Profile is the worker size class.
@@ -405,7 +406,7 @@ func (s *Server) CreateWorker(ctx context.Context, r CreateWorkerRequest) (Worke
 	if r.Profile != ProfileStandard && r.Profile != ProfileLarge {
 		return WorkerView{}, ErrInvalidArguments
 	}
-	v, err := s.mutate(ctx, "create_worker", r.CardID, r.IdempotencyKey, "create", r, func(o *operation) (any, error) {
+	v, err := s.mutate(ctx, "create_worker", r.CardID, r.IdempotencyKey, "create", r, func(ctx context.Context, o *operation) (any, error) {
 		o.Profile = r.Profile
 		g, found, err := s.proxmox.FindByCard(ctx, r.CardID)
 		if err != nil {
@@ -505,7 +506,7 @@ func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error
 	if err := validateVMID(r.VMID); err != nil {
 		return err
 	}
-	_, err := s.mutate(ctx, "destroy_worker", r.CardID, r.IdempotencyKey, "destroy", r, func(o *operation) (any, error) {
+	_, err := s.mutate(ctx, "destroy_worker", r.CardID, r.IdempotencyKey, "destroy", r, func(ctx context.Context, o *operation) (any, error) {
 		g, err := s.proxmox.GetGuest(ctx, r.VMID)
 		if err != nil {
 			return nil, err
@@ -528,7 +529,8 @@ func (s *Server) SnapshotVM101(ctx context.Context, card, key, label string) err
 	if !identifier.MatchString(label) {
 		return ErrInvalidArguments
 	}
-	_, err := s.mutate(ctx, "snapshot_vm101", card, key, "snapshot", map[string]string{"label": label}, func(o *operation) (any, error) {
+	_, err := s.mutate(ctx, "snapshot_vm101", card, key, "snapshot", map[string]string{"label": label}, func(ctx context.Context, o *operation) (any, error) {
+		o.VMID = 101
 		if err := s.submit(o); err != nil {
 			return nil, err
 		}
@@ -548,7 +550,8 @@ func (s *Server) RollbackVM101(ctx context.Context, r RollbackParams) error {
 	if !r.Confirm || r.Confirmation != "rollback-vm101:"+r.CardID || !identifier.MatchString(r.Snapshot) {
 		return ErrInvalidArguments
 	}
-	_, err := s.mutate(ctx, "rollback_vm101", r.CardID, r.IdempotencyKey, "rollback", r, func(o *operation) (any, error) {
+	_, err := s.mutate(ctx, "rollback_vm101", r.CardID, r.IdempotencyKey, "rollback", r, func(ctx context.Context, o *operation) (any, error) {
+		o.VMID = 101
 		if err := s.submit(o); err != nil {
 			return nil, err
 		}
@@ -568,7 +571,12 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 	if !contains(s.config.SSHHosts, r.Host) || !validHarness(r.Harness, s.config.AllowedHarnesses) || r.Repo == "" || r.BaseRef == "" || r.ObjectiveFile == "" {
 		return RunRecord{}, ErrInvalidArguments
 	}
-	v, err := s.mutate(ctx, "start_run", r.CardID, r.IdempotencyKey, "start", r, func(o *operation) (any, error) {
+	if validator, ok := s.ssh.(interface{ ValidateStart(StartRunRequest) error }); ok {
+		if err := validator.ValidateStart(r); err != nil {
+			return RunRecord{}, err
+		}
+	}
+	v, err := s.mutate(ctx, "start_run", r.CardID, r.IdempotencyKey, "start", r, func(ctx context.Context, o *operation) (any, error) {
 		o.Start = &r
 		if r.Host == s.config.VM101Host {
 			count := 0
@@ -632,10 +640,11 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) ([]string, e
 	}
 	total := 0
 	for i, line := range out {
+		line = s.redact(line)
 		if len(line) > 4096 {
 			line = line[:4096]
 		}
-		out[i] = s.redact(line)
+		out[i] = line
 		total += len(out[i])
 		if total > 65536 {
 			return nil, ErrInvalidArguments
@@ -644,7 +653,7 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) ([]string, e
 	return out, nil
 }
 func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
-	_, err := s.mutate(ctx, "cancel_run", card, key, "cancel", map[string]string{"run_id": id}, func(o *operation) (any, error) {
+	_, err := s.mutate(ctx, "cancel_run", card, key, "cancel", map[string]string{"run_id": id}, func(ctx context.Context, o *operation) (any, error) {
 		r, err := s.GetRun(ctx, id)
 		if err != nil {
 			return nil, err
@@ -848,7 +857,7 @@ func (s *Server) callTool(ctx context.Context, name string, arguments json.RawMe
 		if err := s.SnapshotVM101(ctx, cardID, key, label); err != nil {
 			return nil, err
 		}
-		return map[string]any{"snapshot": snapshotName(label, key)}, nil
+		return map[string]any{"snapshot": snapshotName(label, key), "vmid": 101}, nil
 	case "rollback_vm101":
 		cardID, err := callString(args, "card_id", true)
 		if err != nil {
@@ -873,7 +882,7 @@ func (s *Server) callTool(ctx context.Context, name string, arguments json.RawMe
 		if err := s.RollbackVM101(ctx, RollbackParams{CardID: cardID, IdempotencyKey: key, Snapshot: snapshot, Confirm: confirm, Confirmation: confirmation}); err != nil {
 			return nil, err
 		}
-		return map[string]any{"rollback": snapshot}, nil
+		return map[string]any{"rollback": snapshot, "vmid": 101}, nil
 	case "start_run":
 		host, err := callString(args, "host", true)
 		if err != nil {
@@ -996,10 +1005,10 @@ func (s *Server) redact(text string) string {
 	if s.token != "" {
 		text = strings.ReplaceAll(text, s.token, "[redacted]")
 	}
-	return text
+	return redactCredentials(text)
 }
 func safeError(err error) error {
-	for _, known := range []error{ErrOutcomeUncertain, ErrInvalidArguments, ErrVMIDRefused, ErrPoolMismatch, ErrTagMismatch, ErrNotFound, ErrIdempotencyConflict, ErrLimitExceeded, ErrUnknownUnresolved} {
+	for _, known := range []error{ErrUnsupportedRunContract, ErrOutcomeUncertain, ErrInvalidArguments, ErrVMIDRefused, ErrPoolMismatch, ErrTagMismatch, ErrNotFound, ErrIdempotencyConflict, ErrLimitExceeded, ErrUnknownUnresolved} {
 		if errors.Is(err, known) {
 			return known
 		}
@@ -1014,7 +1023,24 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 	card := ""
 	run := ""
 	vmid := 0
-	defer func() {
+	audited := false
+	var target *operation
+	ctx = context.WithValue(ctx, auditTargetContext{}, func(o *operation) { target = o })
+	finish := func() error {
+		audited = true
+		if target != nil {
+			if target.VMID != 0 {
+				vmid = target.VMID
+			}
+			if target.RunID != "" {
+				run = target.RunID
+			} else if target.Start != nil {
+				run = runIdentity(*target.Start)
+			}
+			if target.Kind == "snapshot_vm101" || target.Kind == "rollback_vm101" {
+				vmid = 101
+			}
+		}
 		result := "ok"
 		if err != nil {
 			result = "error"
@@ -1022,6 +1048,8 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 				result = "uncertain"
 			}
 			err = safeError(err)
+			// An error's zero-value result must not replace the pinned target.
+			value = nil
 		}
 		encoded, e := json.Marshal(value)
 		if e != nil || len(encoded) > 1<<19 {
@@ -1062,15 +1090,39 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 		if !identifier.MatchString(name) || s.hasToken(name) {
 			name = "invalid"
 		}
+		card = redactCredentials(card)
+		run = redactCredentials(run)
+		if !identifier.MatchString(card) {
+			card = ""
+		}
+		if !identifier.MatchString(run) {
+			run = ""
+		}
 		if e = s.audit.Write(profile, name, card, result, vmid, run, start); e != nil {
 			value = nil
 			err = ErrOutcomeUncertain
 		}
+		return err
+	}
+	defer func() {
+		if !audited {
+			_ = finish()
+		}
 	}()
+	ctx = context.WithValue(ctx, auditFenceContext{}, func(v any) error {
+		value = v
+		return finish()
+	})
 	var metadata map[string]any
 	_ = json.Unmarshal(args, &metadata)
 	card, _ = metadata["card_id"].(string)
 	run, _ = metadata["run_id"].(string)
+	if id, ok := metadata["vmid"].(float64); ok && id == float64(int(id)) {
+		vmid = int(id)
+	}
+	if name == "snapshot_vm101" || name == "rollback_vm101" {
+		vmid = 101
+	}
 	if s.audit == nil || s.audit.writer == nil {
 		return nil, ErrOutcomeUncertain
 	}

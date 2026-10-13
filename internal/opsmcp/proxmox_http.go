@@ -77,6 +77,23 @@ func (p *ProxmoxHTTP) do(ctx context.Context, method, path string, form url.Valu
 	if form != nil {
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
+	if method != http.MethodGet && method != http.MethodHead {
+		// Keep even an empty body non-nil and non-replayable: NewRequest's
+		// http.NoBody optimization otherwise permits bodyless mutations with
+		// Idempotency-Key to replay on a reused connection after disconnect.
+		encoded := ""
+		if form != nil {
+			encoded = form.Encode()
+		}
+		request.Body = io.NopCloser(strings.NewReader(encoded))
+		request.GetBody = nil
+		request.Close = true
+		if record, ok := ctx.Value(wireJournalContext{}).(func(string, string) error); ok {
+			if record(method, path) != nil {
+				return nil, ErrOutcomeUncertain
+			}
+		}
+	}
 	response, err := p.client.Do(request)
 	if err != nil {
 		return nil, ErrOutcomeUncertain

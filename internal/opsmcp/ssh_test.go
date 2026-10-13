@@ -30,7 +30,14 @@ func TestForcedSSHUsesPinnedP3RecordAndBoundedRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := s.StartRun(context.Background(), req)
+	if _, err = s.StartRun(context.Background(), req); !errors.Is(err, ErrUnsupportedRunContract) {
+		t.Fatal(err)
+	}
+	// Reading a previously pinned run remains supported; no new start is allowed.
+	if err = s.pin(req); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.GetRun(context.Background(), runIdentity(req))
 	if err != nil || first.RunID != runIdentity(req) {
 		t.Fatal(first, err)
 	}

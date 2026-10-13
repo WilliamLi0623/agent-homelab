@@ -214,6 +214,8 @@ func toolErrorText(err error) string {
 	switch {
 	case errors.Is(err, opsmcp.ErrInvalidArguments):
 		return "invalid tool arguments"
+	case errors.Is(err, opsmcp.ErrUnsupportedRunContract):
+		return opsmcp.ErrUnsupportedRunContract.Error()
 	case errors.Is(err, opsmcp.ErrOutcomeUncertain):
 		return "outcome_uncertain"
 	case errors.Is(err, opsmcp.ErrIdempotencyConflict):

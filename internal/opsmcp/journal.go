@@ -23,7 +23,40 @@ type operation struct {
 	Start    *StartRunRequest
 	Receipt  string
 	Released bool
+	Wire     []wireSubmission
 }
+
+// wireSubmission records intent for each distinct HTTP mutation before transport.
+type wireSubmission struct{ Method, Path string }
+type wireJournalContext struct{}
+type auditFenceContext struct{}
+type auditTargetContext struct{}
+
+func auditTarget(ctx context.Context, o *operation) {
+	if set, ok := ctx.Value(auditTargetContext{}).(func(*operation)); ok {
+		set(o)
+	}
+}
+
+func (s *Server) settle(ctx context.Context, o *operation, v any) error {
+	o.Unknown = true
+	s.operations[o.Key] = o
+	if s.save() != nil {
+		return ErrOutcomeUncertain
+	}
+	if audit, ok := ctx.Value(auditFenceContext{}).(func(any) error); ok {
+		if audit(v) != nil {
+			return ErrOutcomeUncertain
+		}
+	}
+	o.Unknown = false
+	if s.save() != nil {
+		o.Unknown = true
+		return ErrOutcomeUncertain
+	}
+	return nil
+}
+
 type journal struct {
 	Version    int
 	Operations map[string]*operation
@@ -113,7 +146,7 @@ func (s *Server) submit(o *operation) error {
 	}
 	return nil
 }
-func (s *Server) mutate(ctx context.Context, kind, card, key, step string, params any, call func(*operation) (any, error)) (any, error) {
+func (s *Server) mutate(ctx context.Context, kind, card, key, step string, params any, call func(context.Context, *operation) (any, error)) (any, error) {
 	if err := checkIdempotencyKey(card, key, step); err != nil {
 		return nil, err
 	}
@@ -127,6 +160,7 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 	}
 	defer unlock()
 	if old, ok := s.operations[key]; ok {
+		auditTarget(ctx, old)
 		if old.Kind != kind || old.Card != card || string(old.Params) != string(data) {
 			return nil, ErrIdempotencyConflict
 		}
@@ -139,14 +173,22 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 			_ = s.save()
 			return nil, ErrOutcomeUncertain
 		}
-		if err = s.save(); err != nil {
-			return nil, ErrOutcomeUncertain
+		if err = s.settle(ctx, old, v); err != nil {
+			return nil, err
 		}
 		s.setLastReply(v)
 		return v, nil
 	}
 	o := &operation{Kind: kind, Card: card, Key: key, Params: data}
-	v, err := call(o)
+	auditTarget(ctx, o)
+	wireCtx := context.WithValue(ctx, wireJournalContext{}, func(method, path string) error {
+		if s.operations[key] != o || !o.Unknown {
+			return ErrOutcomeUncertain
+		}
+		o.Wire = append(o.Wire, wireSubmission{method, path})
+		return s.save()
+	})
+	v, err := call(wireCtx, o)
 	if err != nil {
 		if _, submitted := s.operations[key]; submitted {
 			o.Unknown = true
@@ -155,11 +197,8 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 		}
 		return nil, err
 	}
-	o.Unknown = false
-	s.operations[key] = o
-	if err = s.save(); err != nil {
-		o.Unknown = true
-		return nil, ErrOutcomeUncertain
+	if err = s.settle(ctx, o, v); err != nil {
+		return nil, err
 	}
 	s.setLastReply(v)
 	return v, nil
@@ -221,7 +260,7 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		if err != nil || !done {
 			return nil, ErrOutcomeUncertain
 		}
-		return map[string]any{"settled": true}, nil
+		return map[string]any{"settled": true, "vmid": 101}, nil
 	case "start_run":
 		if o.Start == nil {
 			return nil, ErrOutcomeUncertain
@@ -268,14 +307,13 @@ func (s *Server) reconcile(ctx context.Context, card, key string) (any, error) {
 	if !ok || o.Card != card {
 		return nil, ErrNotFound
 	}
+	auditTarget(ctx, o)
 	v, err := s.observe(ctx, o)
 	if err != nil {
 		return nil, ErrOutcomeUncertain
 	}
-	o.Unknown = false
-	if err = s.save(); err != nil {
-		o.Unknown = true
-		return nil, ErrOutcomeUncertain
+	if err = s.settle(ctx, o, v); err != nil {
+		return nil, err
 	}
 	return v, nil
 }

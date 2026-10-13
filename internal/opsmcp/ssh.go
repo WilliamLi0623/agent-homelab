@@ -160,15 +160,12 @@ func decodePlatformRun(b []byte, r StartRunRequest) (RunRecord, error) {
 	rec := RunRecord{RunID: p.ID, Status: status, CardID: r.CardID, Host: r.Host, Harness: r.Harness}
 	return rec, validateRun(rec, p.ID, &r)
 }
+
+// ValidateStart fails before intent or SSH: the pinned P3 contract has no
+// base/objective arguments or authoritative evidence for these semantics.
+func (s *ForcedSSH) ValidateStart(StartRunRequest) error { return ErrUnsupportedRunContract }
 func (s *ForcedSSH) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, error) {
-	if err := s.pin(r); err != nil {
-		return RunRecord{}, err
-	}
-	b, err := s.command(ctx, r, "start")
-	if err != nil {
-		return RunRecord{}, err
-	}
-	return decodePlatformRun(b, r)
+	return RunRecord{}, s.ValidateStart(r)
 }
 func (s *ForcedSSH) GetRun(ctx context.Context, id string) (RunRecord, error) {
 	r, err := s.requestFor(id)

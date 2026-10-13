@@ -3,6 +3,7 @@ package opsmcp
 import (
 	"encoding/json"
 	"io"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -66,4 +67,19 @@ func ScrubForTest(text string) bool {
 		}
 	}
 	return false
+}
+
+// Redact complete credential values before reply truncation. Quoted env values
+// may contain spaces; header credentials consume the rest of the log line.
+var credentialPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?im)(authorization\s*[:=]\s*)([^\r\n]+)`),
+	regexp.MustCompile(`(?i)(\b(?:bearer|basic)\s+)([^\s,;]+)`),
+	regexp.MustCompile(`(?i)(\b[A-Za-z0-9_]*(?:token|secret|password|passwd|credential|api_key|apikey|access_key|private_key)[A-Za-z0-9_]*\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)`),
+}
+
+func redactCredentials(text string) string {
+	for _, pattern := range credentialPatterns {
+		text = pattern.ReplaceAllString(text, "${1}[redacted]")
+	}
+	return text
 }
