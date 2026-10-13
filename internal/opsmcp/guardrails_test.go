@@ -3,6 +3,7 @@ package opsmcp
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 )
 
@@ -63,12 +64,12 @@ func (f *fakeProxmox) CreateGuest(_ context.Context, req CreateWorkerRequest, vm
 	if f.createErr != nil {
 		return ProxmoxGuest{}, f.createErr
 	}
-	g := ProxmoxGuest{VMID: vmid, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-" + req.CardID}, Status: WorkerStatusCreating, CardID: req.CardID, Profile: req.Profile}
+	g := ProxmoxGuest{VMID: vmid, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-" + req.CardID}, Status: WorkerStatusCreating, CardID: req.CardID, IdempotencyKey: req.IdempotencyKey, Profile: req.Profile}
 	f.guests[vmid] = g
 	return g, nil
 }
 
-func (f *fakeProxmox) DestroyGuest(_ context.Context, vmid int) error {
+func (f *fakeProxmox) DestroyGuest(_ context.Context, vmid int, key string) error {
 	f.destroyCalls = append(f.destroyCalls, vmid)
 	if f.onMutate != nil {
 		f.onMutate()
@@ -80,9 +81,14 @@ func (f *fakeProxmox) DestroyGuest(_ context.Context, vmid int) error {
 	return nil
 }
 
-func (f *fakeProxmox) SnapshotVM101(_ context.Context, _ string) error { return nil }
+func (f *fakeProxmox) SnapshotVM101(_ context.Context, _, _ string) (string, error) {
+	return "snapshot-receipt", nil
+}
 
-func (f *fakeProxmox) RollbackVM101(_ context.Context, _, _ string) error { return nil }
+func (f *fakeProxmox) RollbackVM101(_ context.Context, _, _, _ string) (string, error) {
+	return "rollback-receipt", nil
+}
+func (f *fakeProxmox) ObserveVM101(context.Context, string, string) (bool, error) { return true, nil }
 
 type fakeSSH struct {
 	runs        map[string]RunRecord
@@ -98,7 +104,7 @@ func (f *fakeSSH) StartRun(_ context.Context, req StartRunRequest) (RunRecord, e
 	if f.startErr != nil {
 		return RunRecord{}, f.startErr
 	}
-	rec := RunRecord{RunID: "run-" + req.CardID + "-1", Status: RunStatusRunning, CardID: req.CardID, Host: req.Host, Harness: req.Harness}
+	rec := RunRecord{RunID: runIdentity(req), Status: RunStatusRunning, CardID: req.CardID, Host: req.Host, Harness: req.Harness}
 	f.runs[rec.RunID] = rec
 	return rec, nil
 }
@@ -118,7 +124,7 @@ func (f *fakeSSH) TailRun(_ context.Context, runID string, _ int) ([]string, err
 	return []string{"line1"}, nil
 }
 
-func (f *fakeSSH) CancelRun(_ context.Context, runID string) error {
+func (f *fakeSSH) CancelRun(_ context.Context, runID, key string) error {
 	f.cancelCalls = append(f.cancelCalls, runID)
 	rec, ok := f.runs[runID]
 	if !ok {
@@ -129,20 +135,22 @@ func (f *fakeSSH) CancelRun(_ context.Context, runID string) error {
 	return nil
 }
 
-func (f *fakeSSH) CollectRun(_ context.Context, runID string) (CollectResult, error) {
+func (f *fakeSSH) CollectRun(_ context.Context, runID, key string) (CollectResult, error) {
 	if _, ok := f.runs[runID]; !ok {
 		return CollectResult{}, ErrNotFound
 	}
 	return CollectResult{RunID: runID, Status: RunStatusDone}, nil
 }
 
-func testConfig() Config {
+func testConfig(t *testing.T) Config {
 	return Config{
+		StatePath:         filepath.Join(t.TempDir(), "operations.json"),
+		VM101Host:         "vm101",
 		PVEBaseURL:        "https://pve-node.example.invalid:8006",
 		PVENode:           "pve-node",
 		Pool:              PoolCodexWorkers,
 		Limits:            Limits{MaxWorkers: 10, MaxLarge: 2, VM101MaxRuns: 1},
-		SSHHosts:          []string{"<pve-ssh-alias>"},
+		SSHHosts:          []string{"<pve-ssh-alias>", "vm101", "worker-1"},
 		AllowedHarnesses:  []string{"codex", "claude-code", "opencode"},
 		TokenEnvVar:       "HOMELAB_OPS_MCP_PVE_TOKEN",
 		AuditPath:         "",
@@ -155,7 +163,7 @@ func TestH2RefusesProtectedVMIDsBeforeAPICall(t *testing.T) {
 	fake := newFakeProxmox()
 	// Seed a protected guest that must never be touched even if present in fake.
 	fake.guests[101] = ProxmoxGuest{VMID: 101, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-c1"}, Status: WorkerStatusRunning}
-	srv := NewServer(fake, newFakeSSH(), testConfig(), NullAudit())
+	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	for _, vmid := range []int{101, 210, 3900, 3901, 3902, 3990, 4000, 4999, 2999, 3900} {
 		_, err := srv.GetWorker(context.Background(), vmid)
 		if !errors.Is(err, ErrVMIDRefused) {
@@ -178,7 +186,7 @@ func TestH2RefusesProtectedVMIDsBeforeAPICall(t *testing.T) {
 func TestH2UntaggedInstanceCannotBeDeleted(t *testing.T) {
 	fake := newFakeProxmox()
 	fake.guests[3010] = ProxmoxGuest{VMID: 3010, Pool: PoolCodexWorkers, Tags: []string{"something-else"}, Status: WorkerStatusRunning, CardID: "c1"}
-	srv := NewServer(fake, newFakeSSH(), testConfig(), NullAudit())
+	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	err := srv.DestroyWorker(context.Background(), DestroyWorkerParams{VMID: 3010, CardID: "c1", IdempotencyKey: "c1:destroy"})
 	if !errors.Is(err, ErrTagMismatch) {
 		t.Fatalf("DestroyWorker(untagged) = %v, want ErrTagMismatch", err)
@@ -197,8 +205,8 @@ func TestH2UntaggedInstanceCannotBeDeleted(t *testing.T) {
 	// Missing card tag.
 	fake.guests[3012] = ProxmoxGuest{VMID: 3012, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-other"}, Status: WorkerStatusRunning, CardID: "other"}
 	err = srv.DestroyWorker(context.Background(), DestroyWorkerParams{VMID: 3012, CardID: "c1", IdempotencyKey: "c1:destroy"})
-	if !errors.Is(err, ErrTagMismatch) {
-		t.Fatalf("DestroyWorker(wrong card tag) = %v, want ErrTagMismatch", err)
+	if !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatalf("DestroyWorker(wrong card tag) = %v, want ErrOutcomeUncertain", err)
 	}
 	if len(fake.destroyCalls) != 0 {
 		t.Fatalf("guarded destroy reached API: %v", fake.destroyCalls)
@@ -207,7 +215,7 @@ func TestH2UntaggedInstanceCannotBeDeleted(t *testing.T) {
 
 func TestH3SameKeySameParamsReturnsSameResult(t *testing.T) {
 	fake := newFakeProxmox()
-	srv := NewServer(fake, newFakeSSH(), testConfig(), NullAudit())
+	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
 	first, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:create"})
 	if err != nil {
@@ -227,7 +235,7 @@ func TestH3SameKeySameParamsReturnsSameResult(t *testing.T) {
 
 func TestH3SameKeyDifferentParamsConflicts(t *testing.T) {
 	fake := newFakeProxmox()
-	srv := NewServer(fake, newFakeSSH(), testConfig(), NullAudit())
+	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
 	_, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:create"})
 	if err != nil {
@@ -241,7 +249,7 @@ func TestH3SameKeyDifferentParamsConflicts(t *testing.T) {
 
 func TestH3IdempotencyKeyMustMatchCardStep(t *testing.T) {
 	fake := newFakeProxmox()
-	srv := NewServer(fake, newFakeSSH(), testConfig(), NullAudit())
+	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	_, err := srv.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "wrong:format"})
 	if !errors.Is(err, ErrInvalidArguments) {
 		t.Fatalf("bad key format = %v, want ErrInvalidArguments", err)
@@ -255,7 +263,7 @@ func TestH3IdempotencyKeyMustMatchCardStep(t *testing.T) {
 func TestH4TimeoutGivesUncertainExit78NoRetry(t *testing.T) {
 	fake := newFakeProxmox()
 	fake.createErr = context.DeadlineExceeded
-	srv := NewServer(fake, newFakeSSH(), testConfig(), NullAudit())
+	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	_, err := srv.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-9", IdempotencyKey: "card-9:create"})
 	if !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatalf("timeout CreateWorker = %v, want ErrOutcomeUncertain", err)
@@ -273,7 +281,7 @@ func TestH4TimeoutGivesUncertainExit78NoRetry(t *testing.T) {
 
 func TestH7LimitsEnforcedFromConfig(t *testing.T) {
 	fake := newFakeProxmox()
-	cfg := testConfig()
+	cfg := testConfig(t)
 	cfg.Limits = Limits{MaxWorkers: 1, MaxLarge: 0, VM101MaxRuns: 1}
 	srv2 := NewServer(fake, newFakeSSH(), cfg, NullAudit())
 	ctx := context.Background()
@@ -289,4 +297,13 @@ func TestH7LimitsEnforcedFromConfig(t *testing.T) {
 	if !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("large CreateWorker with MaxLarge=0 = %v, want ErrLimitExceeded", err)
 	}
+}
+
+func (f *fakeSSH) FindRun(ctx context.Context, req StartRunRequest) (RunRecord, error) {
+	for _, r := range f.runs {
+		if r.CardID == req.CardID {
+			return r, nil
+		}
+	}
+	return RunRecord{}, ErrNotFound
 }

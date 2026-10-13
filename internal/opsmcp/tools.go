@@ -48,7 +48,7 @@ func ToolTable() []ToolDefinition {
 			map[string]any{"vmid": map[string]any{"type": "integer"}, "card_id": stringSchema(), "idempotency_key": stringSchema()},
 		), Annotations: destructive},
 		{Name: "reconcile_worker", Description: "Settle an uncertain instance operation by reading the platform record.", InputSchema: objectSchema(
-			[]string{"vmid", "card_id"}, map[string]any{"vmid": map[string]any{"type": "integer"}, "card_id": stringSchema()},
+			[]string{"card_id", "idempotency_key"}, map[string]any{"card_id": stringSchema(), "idempotency_key": stringSchema()},
 		), Annotations: readOnly},
 		{Name: "snapshot_vm101", Description: "Snapshot VM101.", InputSchema: objectSchema(
 			[]string{"card_id", "idempotency_key", "label"},
@@ -72,11 +72,11 @@ func ToolTable() []ToolDefinition {
 			[]string{"run_id", "card_id", "idempotency_key"},
 			map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stringSchema()},
 		), Annotations: destructive},
-		{Name: "collect_run", Description: "Collect a finished run.", InputSchema: objectSchema(
-			[]string{"run_id"}, map[string]any{"run_id": stringSchema()},
-		), Annotations: write},
+		{Name: "collect_run", Description: "Read a finished run’s completion metadata (no bundle export).", InputSchema: objectSchema(
+			[]string{"run_id", "card_id", "idempotency_key"}, map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stringSchema()},
+		), Annotations: readOnly},
 		{Name: "reconcile_run", Description: "Settle an uncertain run by reading the run record.", InputSchema: objectSchema(
-			[]string{"run_id"}, map[string]any{"run_id": stringSchema()},
+			[]string{"card_id", "idempotency_key"}, map[string]any{"card_id": stringSchema(), "idempotency_key": stringSchema()},
 		), Annotations: readOnly},
 	}
 }

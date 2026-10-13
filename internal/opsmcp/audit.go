@@ -1,10 +1,8 @@
 package opsmcp
 
 import (
-	"bytes"
 	"encoding/json"
 	"io"
-	"log"
 	"strings"
 	"sync"
 	"time"
@@ -15,12 +13,12 @@ import (
 // credentials or full prompts.
 type AuditLogger struct {
 	mutex  sync.Mutex
-	logger *log.Logger
+	writer io.Writer
 }
 
 // NewAuditLogger builds an audit logger writing to writer.
 func NewAuditLogger(writer io.Writer) *AuditLogger {
-	return &AuditLogger{logger: log.New(writer, "", 0)}
+	return &AuditLogger{writer: writer}
 }
 
 // NullAudit discards audit lines (tests that do not assert on audit).
@@ -28,10 +26,10 @@ func NullAudit() *AuditLogger {
 	return NewAuditLogger(io.Discard)
 }
 
-// Log writes one NDJSON line: time, profile, tool, card, result, vmid/run id.
-func (a *AuditLogger) Log(profile, tool, card, result string, vmid int, runID string, start time.Time) {
-	if a == nil || a.logger == nil {
-		return
+// Write writes one NDJSON line: time, profile, tool, card, result, vmid/run id.
+func (a *AuditLogger) Write(profile, tool, card, result string, vmid int, runID string, start time.Time) error {
+	if a == nil || a.writer == nil {
+		return io.ErrClosedPipe
 	}
 	entry := map[string]any{
 		"time":    start.UTC().Format(time.RFC3339Nano),
@@ -48,11 +46,15 @@ func (a *AuditLogger) Log(profile, tool, card, result string, vmid int, runID st
 	}
 	encoded, err := json.Marshal(entry)
 	if err != nil {
-		return
+		return io.ErrClosedPipe
 	}
 	a.mutex.Lock()
 	defer a.mutex.Unlock()
-	a.logger.Printf("%s", encoded)
+	n, err := a.writer.Write(append(encoded, '\n'))
+	if err == nil && n != len(encoded)+1 {
+		err = io.ErrShortWrite
+	}
+	return err
 }
 
 // ScrubForTest reports whether text carries secret-looking material.
@@ -65,5 +67,3 @@ func ScrubForTest(text string) bool {
 	}
 	return false
 }
-
-var _ = bytes.MinRead

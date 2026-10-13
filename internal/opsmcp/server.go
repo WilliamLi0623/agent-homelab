@@ -13,6 +13,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -111,12 +116,13 @@ func ParseRunStatus(raw string) (RunStatus, error) {
 
 // ProxmoxGuest is the platform record for one guest.
 type ProxmoxGuest struct {
-	VMID    int
-	Pool    string
-	Tags    []string
-	Status  WorkerStatus
-	CardID  string
-	Profile Profile
+	IdempotencyKey string
+	VMID           int
+	Pool           string
+	Tags           []string
+	Status         WorkerStatus
+	CardID         string
+	Profile        Profile
 }
 
 // ProxmoxAPI is the narrow Proxmox boundary. Implementations must refuse
@@ -126,9 +132,10 @@ type ProxmoxAPI interface {
 	GetGuest(ctx context.Context, vmid int) (ProxmoxGuest, error)
 	FindByCard(ctx context.Context, cardID string) (ProxmoxGuest, bool, error)
 	CreateGuest(ctx context.Context, req CreateWorkerRequest, vmid int) (ProxmoxGuest, error)
-	DestroyGuest(ctx context.Context, vmid int) error
-	SnapshotVM101(ctx context.Context, label string) error
-	RollbackVM101(ctx context.Context, label string, confirm string) error
+	DestroyGuest(ctx context.Context, vmid int, key string) error
+	SnapshotVM101(ctx context.Context, label, key string) (string, error)
+	RollbackVM101(ctx context.Context, label, confirm, key string) (string, error)
+	ObserveVM101(ctx context.Context, receipt, kind string) (bool, error)
 }
 
 // SSHExecutor runs run-agent forced commands over SSH. Tests use a fake.
@@ -136,8 +143,9 @@ type SSHExecutor interface {
 	StartRun(ctx context.Context, req StartRunRequest) (RunRecord, error)
 	GetRun(ctx context.Context, runID string) (RunRecord, error)
 	TailRun(ctx context.Context, runID string, lines int) ([]string, error)
-	CancelRun(ctx context.Context, runID string) error
-	CollectRun(ctx context.Context, runID string) (CollectResult, error)
+	CancelRun(ctx context.Context, runID, key string) error
+	CollectRun(ctx context.Context, runID, key string) (CollectResult, error)
+	FindRun(ctx context.Context, req StartRunRequest) (RunRecord, error)
 }
 
 // Limits come from deployment configuration, never from tool arguments (H7).
@@ -150,6 +158,10 @@ type Limits struct {
 // Config carries deployment configuration. Real values come from env vars
 // or a config file; source/docs/tests use documentation values only.
 type Config struct {
+	StatePath         string
+	VM101Host         string
+	SSHBinary         string
+	Token             string
 	PVEBaseURL        string
 	PVENode           string
 	Pool              string
@@ -181,20 +193,40 @@ func LoadConfig(env map[string]string) (Config, error) {
 		TemplateVMIDLarge: 3901,
 		TemplateVMIDStd:   3900,
 	}
-	cfg.Limits = Limits{MaxWorkers: 16, MaxLarge: 2, VM101MaxRuns: 1}
-	if raw := strings.TrimSpace(env["HOMELAB_OPS_MCP_MAX_WORKERS"]); raw != "" {
-		var n int
-		if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n < 0 {
-			return Config{}, fmt.Errorf("%w: bad HOMELAB_OPS_MCP_MAX_WORKERS", ErrInvalidArguments)
+	for _, item := range []struct {
+		name string
+		dst  *int
+	}{
+		{"HOMELAB_OPS_MCP_MAX_WORKERS", &cfg.Limits.MaxWorkers},
+		{"HOMELAB_OPS_MCP_MAX_LARGE", &cfg.Limits.MaxLarge},
+		{"HOMELAB_OPS_MCP_VM101_MAX_RUNS", &cfg.Limits.VM101MaxRuns},
+	} {
+		n, err := strconv.Atoi(env[item.name])
+		if err != nil || n < 0 {
+			return Config{}, ErrInvalidArguments
 		}
-		cfg.Limits.MaxWorkers = n
+		*item.dst = n
 	}
-	if raw := strings.TrimSpace(env["HOMELAB_OPS_MCP_MAX_LARGE"]); raw != "" {
-		var n int
-		if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n < 0 {
-			return Config{}, fmt.Errorf("%w: bad HOMELAB_OPS_MCP_MAX_LARGE", ErrInvalidArguments)
+	cfg.StatePath = env["HOMELAB_OPS_MCP_STATE_PATH"]
+	cfg.AuditPath = env["HOMELAB_OPS_MCP_AUDIT_PATH"]
+	cfg.VM101Host = env["HOMELAB_OPS_MCP_VM101_HOST"]
+	cfg.SSHBinary = env["HOMELAB_OPS_MCP_SSH_BINARY"]
+	cfg.Token = env[cfg.TokenEnvVar]
+	if !filepath.IsAbs(cfg.StatePath) || !filepath.IsAbs(cfg.AuditPath) || cfg.VM101Host == "" || cfg.SSHBinary == "" || cfg.Token == "" {
+		return Config{}, ErrInvalidArguments
+	}
+	for i, host := range cfg.SSHHosts {
+		cfg.SSHHosts[i] = strings.TrimSpace(host)
+		if cfg.SSHHosts[i] == "" {
+			return Config{}, ErrInvalidArguments
 		}
-		cfg.Limits.MaxLarge = n
+	}
+	if !contains(cfg.SSHHosts, cfg.VM101Host) {
+		return Config{}, ErrInvalidArguments
+	}
+	parsed, err := url.Parse(cfg.PVEBaseURL)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || !identifier.MatchString(cfg.PVENode) || cfg.Limits.MaxLarge > cfg.Limits.MaxWorkers || cfg.Limits.VM101MaxRuns > 1 || !filepath.IsAbs(cfg.SSHBinary) {
+		return Config{}, ErrInvalidArguments
 	}
 	return cfg, nil
 }
@@ -262,676 +294,422 @@ type CollectResult struct {
 	Status RunStatus `json:"status"`
 }
 
-// idempotencyEntry pins one key to its exact parameters (H3).
-type idempotencyEntry struct {
-	kind   string
-	params string
-	vmid   int
-	runID  string
-}
-
-// Server owns the tool surface and its guardrails.
+// Server serializes admission and submissions, including other local processes
+// using the same durable journal. An intent remains UNKNOWN until read-back.
 type Server struct {
-	proxmox ProxmoxAPI
-	ssh     SSHExecutor
-	config  Config
-	audit   *AuditLogger
-	token   string
-
-	mutex     sync.Mutex
-	keys      map[string]idempotencyEntry
-	nextVMID  int
-	vm101Runs map[string]RunRecord
-	lastReply any
+	proxmox     ProxmoxAPI
+	ssh         SSHExecutor
+	config      Config
+	audit       *AuditLogger
+	token       string
+	mutex       sync.Mutex
+	operationMu sync.Mutex
+	operations  map[string]*operation
+	lastReply   any
 }
 
-// NewServer builds a Server. Audit may be nil (then NullAudit is used).
-func NewServer(proxmox ProxmoxAPI, ssh SSHExecutor, config Config, audit *AuditLogger) *Server {
-	if audit == nil {
-		audit = NullAudit()
-	}
-	if config.Pool == "" {
-		config.Pool = PoolCodexWorkers
-	}
-	return &Server{
-		proxmox:   proxmox,
-		ssh:       ssh,
-		config:    config,
-		audit:     audit,
-		keys:      make(map[string]idempotencyEntry),
-		nextVMID:  DynamicVMIDMin,
-		vm101Runs: make(map[string]RunRecord),
-	}
-}
+func NewServer(p ProxmoxAPI, ssh SSHExecutor, cfg Config, audit *AuditLogger) *Server {
 
-// SetTokenForTest injects a token value for redaction tests. The token is
-// never written to audit lines or replies.
+	return &Server{proxmox: p, ssh: ssh, config: cfg, audit: audit, token: cfg.Token, operations: map[string]*operation{}}
+}
 func (s *Server) SetTokenForTest(token string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.token = token
 }
-
-// LastReplyForTest returns the most recent bounded reply.
-func (s *Server) LastReplyForTest() any {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	return s.lastReply
-}
-
-// ExitCodeFor maps an uncertain outcome to process exit code 78 (H4).
+func (s *Server) LastReplyForTest() any { s.mutex.Lock(); defer s.mutex.Unlock(); return s.lastReply }
+func (s *Server) setLastReply(v any)    { s.mutex.Lock(); defer s.mutex.Unlock(); s.lastReply = v }
 func ExitCodeFor(err error) int {
 	if errors.Is(err, ErrOutcomeUncertain) {
-		return ExitOutcomeUncertain
+		return 78
 	}
 	return 0
 }
-
-// validateVMID rejects anything outside 3000-3899 before any API call (H2).
-// VM101, LXC210, templates 3900-3902, 3990 and 4000-4999 are always refused.
-func validateVMID(vmid int) error {
-	if vmid < DynamicVMIDMin || vmid > DynamicVMIDMax {
-		return fmt.Errorf("%w: %d not in %d-%d", ErrVMIDRefused, vmid, DynamicVMIDMin, DynamicVMIDMax)
+func validateVMID(id int) error {
+	if id < DynamicVMIDMin || id > DynamicVMIDMax {
+		return ErrVMIDRefused
 	}
 	return nil
 }
 
-// checkIdempotencyKey requires key format <card_id>:<step> (H3).
-func checkIdempotencyKey(cardID, key, step string) error {
-	if strings.TrimSpace(cardID) == "" || strings.TrimSpace(key) == "" || strings.TrimSpace(step) == "" {
-		return fmt.Errorf("%w: card, key and step are required", ErrInvalidArguments)
-	}
-	parts := strings.Split(key, ":")
-	if len(parts) != 2 || parts[0] != cardID || parts[1] != step {
-		return fmt.Errorf("%w: idempotency_key must be <card_id>:<step>", ErrInvalidArguments)
-	}
-	return nil
-}
+var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$`)
 
-// requireGuardedGuest enforces H2: the guest must be in pool codex-workers
-// AND tagged codex-worker AND tagged card-<id>.
-func requireGuardedGuest(guest ProxmoxGuest, cardID string) error {
-	if guest.Pool != PoolCodexWorkers {
-		return fmt.Errorf("%w: pool %q", ErrPoolMismatch, guest.Pool)
-	}
-	var hasWorker, hasCard bool
-	for _, tag := range guest.Tags {
-		if tag == TagWorker {
-			hasWorker = true
-		}
-		if tag == CardTagPrefix+cardID {
-			hasCard = true
-		}
-	}
-	if !hasWorker || !hasCard {
-		return fmt.Errorf("%w: vmid %d", ErrTagMismatch, guest.VMID)
-	}
-	return nil
-}
-
-// isUncertain reports timeout/disconnect/read-back mismatch (H4).
-func isUncertain(err error) bool {
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, context.Canceled) ||
-		errors.Is(err, ErrOutcomeUncertain)
-}
-
-// toUncertain converts transport failures to outcome_uncertain (H4).
-func toUncertain(op string, err error) error {
-	if isUncertain(err) {
-		return fmt.Errorf("%s: %w", op, ErrOutcomeUncertain)
-	}
-	return err
-}
-
-// CreateWorker creates or returns the existing instance for the card (H3:
-// the Proxmox tag is the source of truth).
-func (s *Server) CreateWorker(ctx context.Context, req CreateWorkerRequest) (WorkerView, error) {
-	start := time.Now()
-	result := "ok"
-	var card string
-	defer func() { s.audit.Log("scheduler", "create_worker", card, result, 0, "", start) }()
-	card = req.CardID
-	if req.Profile != ProfileStandard && req.Profile != ProfileLarge {
-		result = "error"
-		return WorkerView{}, fmt.Errorf("%w: profile must be standard|large", ErrInvalidArguments)
-	}
-	if err := checkIdempotencyKey(req.CardID, req.IdempotencyKey, "create"); err != nil {
-		result = "error"
-		return WorkerView{}, err
-	}
-	s.mutex.Lock()
-	if entry, ok := s.keys[req.IdempotencyKey]; ok {
-		want := string(req.Profile) + "\x00" + req.CardID
-		if entry.kind != "create_worker" || entry.params != want {
-			s.mutex.Unlock()
-			result = "error"
-			return WorkerView{}, fmt.Errorf("%w: key %q", ErrIdempotencyConflict, req.IdempotencyKey)
-		}
-		vmid := entry.vmid
-		s.mutex.Unlock()
-		// Same key, same params: read back the live platform record (H3).
-		// A missing record keeps UNKNOWN unresolved; never recreate here.
-		guest, err := s.proxmox.GetGuest(ctx, vmid)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				result = "error"
-				return WorkerView{}, fmt.Errorf("%w: prior instance %d is gone; reconcile before retry", ErrUnknownUnresolved, vmid)
-			}
-			if isUncertain(err) {
-				result = "uncertain"
-				return WorkerView{}, toUncertain("create_worker", err)
-			}
-			result = "error"
-			return WorkerView{}, err
-		}
-		view := WorkerView{VMID: guest.VMID, Profile: guest.Profile, CardID: guest.CardID, Status: guest.Status}
-		s.setLastReply(view)
-		return view, nil
-	}
-	s.mutex.Unlock()
-
-	// Tag is the source of truth: read back before create.
-	existing, found, err := s.proxmox.FindByCard(ctx, req.CardID)
-	if err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return WorkerView{}, toUncertain("create_worker", err)
-		}
-		result = "error"
-		return WorkerView{}, err
-	}
-	if found {
-		// Same card, different params (e.g. profile) is a conflict (H3).
-		if existing.Profile != "" && existing.Profile != req.Profile {
-			result = "error"
-			return WorkerView{}, fmt.Errorf("%w: card %q already exists with profile %q", ErrIdempotencyConflict, req.CardID, existing.Profile)
-		}
-		s.mutex.Lock()
-		s.keys[req.IdempotencyKey] = idempotencyEntry{kind: "create_worker", params: string(req.Profile) + "\x00" + req.CardID, vmid: existing.VMID}
-		s.mutex.Unlock()
-		view := WorkerView{VMID: existing.VMID, Profile: existing.Profile, CardID: existing.CardID, Status: existing.Status}
-		s.setLastReply(view)
-		return view, nil
-	}
-
-	// Limits from deployment configuration (H7).
-	workers, err := s.proxmox.ListWorkers(ctx)
-	if err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return WorkerView{}, toUncertain("create_worker", err)
-		}
-		result = "error"
-		return WorkerView{}, err
-	}
-	large := 0
-	for _, w := range workers {
-		if w.Profile == ProfileLarge {
-			large++
-		}
-	}
-	if len(workers) >= s.config.Limits.MaxWorkers {
-		result = "error"
-		return WorkerView{}, fmt.Errorf("%w: workers %d >= max %d", ErrLimitExceeded, len(workers), s.config.Limits.MaxWorkers)
-	}
-	if req.Profile == ProfileLarge && large >= s.config.Limits.MaxLarge {
-		result = "error"
-		return WorkerView{}, fmt.Errorf("%w: large workers %d >= max %d", ErrLimitExceeded, large, s.config.Limits.MaxLarge)
-	}
-
-	vmid, err := s.allocateVMID(workers)
-	if err != nil {
-		result = "error"
-		return WorkerView{}, err
-	}
-	guest, err := s.proxmox.CreateGuest(ctx, req, vmid)
-	if err != nil {
-		if isUncertain(err) {
-			// H4: no retry here. The caller must reconcile, which reads the tag.
-			result = "uncertain"
-			return WorkerView{}, toUncertain("create_worker", err)
-		}
-		result = "error"
-		return WorkerView{}, err
-	}
-	s.mutex.Lock()
-	s.keys[req.IdempotencyKey] = idempotencyEntry{kind: "create_worker", params: string(req.Profile) + "\x00" + req.CardID, vmid: guest.VMID}
-	s.mutex.Unlock()
-	view := WorkerView{VMID: guest.VMID, Profile: req.Profile, CardID: req.CardID, Status: guest.Status, Created: true}
-	s.setLastReply(view)
-	return view, nil
-}
-
-func (s *Server) allocateVMID(workers []ProxmoxGuest) (int, error) {
-	used := make(map[int]bool, len(workers))
-	for _, w := range workers {
-		used[w.VMID] = true
-	}
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	for vmid := s.nextVMID; vmid <= DynamicVMIDMax; vmid++ {
-		if !used[vmid] {
-			s.nextVMID = vmid + 1
-			return vmid, nil
-		}
-	}
-	for vmid := DynamicVMIDMin; vmid < s.nextVMID; vmid++ {
-		if !used[vmid] {
-			s.nextVMID = vmid + 1
-			return vmid, nil
-		}
-	}
-	return 0, fmt.Errorf("%w: no free VMID in %d-%d", ErrLimitExceeded, DynamicVMIDMin, DynamicVMIDMax)
-}
-
-// ListWorkers lists worker instances (read-only).
-func (s *Server) ListWorkers(ctx context.Context) ([]WorkerView, error) {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "list_workers", "", result, 0, "", start) }()
-	workers, err := s.proxmox.ListWorkers(ctx)
-	if err != nil {
-		result = "error"
-		return nil, err
-	}
-	out := make([]WorkerView, 0, len(workers))
-	for _, w := range workers {
-		out = append(out, WorkerView{VMID: w.VMID, Profile: w.Profile, CardID: w.CardID, Status: w.Status})
-	}
-	s.setLastReply(out)
-	return out, nil
-}
-
-// GetWorker reads one worker. Protected VMIDs are refused before any call.
-func (s *Server) GetWorker(ctx context.Context, vmid int) (WorkerView, error) {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "get_worker", "", result, vmid, "", start) }()
-	if err := validateVMID(vmid); err != nil {
-		result = "error"
-		return WorkerView{}, err
-	}
-	guest, err := s.proxmox.GetGuest(ctx, vmid)
-	if err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return WorkerView{}, toUncertain("get_worker", err)
-		}
-		result = "error"
-		return WorkerView{}, err
-	}
-	view := WorkerView{VMID: guest.VMID, Profile: guest.Profile, CardID: guest.CardID, Status: guest.Status}
-	s.setLastReply(view)
-	return view, nil
-}
-
-// DestroyWorker destroys a guarded worker (H2). Destructive.
-func (s *Server) DestroyWorker(ctx context.Context, params DestroyWorkerParams) error {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "destroy_worker", params.CardID, result, params.VMID, "", start) }()
-	if err := validateVMID(params.VMID); err != nil {
-		result = "error"
-		return err
-	}
-	if err := checkIdempotencyKey(params.CardID, params.IdempotencyKey, "destroy"); err != nil {
-		result = "error"
-		return err
-	}
-	guest, err := s.proxmox.GetGuest(ctx, params.VMID)
-	if err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return toUncertain("destroy_worker", err)
-		}
-		result = "error"
-		return err
-	}
-	if err := requireGuardedGuest(guest, params.CardID); err != nil {
-		result = "error"
-		return err
-	}
-	if err := s.proxmox.DestroyGuest(ctx, params.VMID); err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return toUncertain("destroy_worker", err)
-		}
-		result = "error"
-		return err
-	}
-	s.setLastReply(map[string]any{"vmid": params.VMID, "destroyed": true})
-	return nil
-}
-
-// ReconcileWorker settles an uncertain instance operation by reading the
-// Proxmox tag, never by repeating the operation (H4).
-func (s *Server) ReconcileWorker(ctx context.Context, vmid int, cardID string) (WorkerView, error) {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "reconcile_worker", cardID, result, vmid, "", start) }()
-	if err := validateVMID(vmid); err != nil {
-		result = "error"
-		return WorkerView{}, err
-	}
-	guest, err := s.proxmox.GetGuest(ctx, vmid)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			result = "error"
-			return WorkerView{}, err
-		}
-		if isUncertain(err) {
-			result = "uncertain"
-			return WorkerView{}, toUncertain("reconcile_worker", err)
-		}
-		result = "error"
-		return WorkerView{}, err
-	}
-	view := WorkerView{VMID: guest.VMID, Profile: guest.Profile, CardID: guest.CardID, Status: guest.Status}
-	s.setLastReply(view)
-	return view, nil
-}
-
-// ReconcileCreate settles an uncertain create by reading the Proxmox tag for
-// the card, never by repeating the clone (H4).
-func (s *Server) ReconcileCreate(ctx context.Context, cardID string) (WorkerView, error) {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "reconcile_worker", cardID, result, 0, "", start) }()
-	if strings.TrimSpace(cardID) == "" {
-		result = "error"
-		return WorkerView{}, fmt.Errorf("%w: card id is required", ErrInvalidArguments)
-	}
-	guest, found, err := s.proxmox.FindByCard(ctx, cardID)
-	if err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return WorkerView{}, toUncertain("reconcile_worker", err)
-		}
-		result = "error"
-		return WorkerView{}, err
-	}
-	if !found {
-		result = "error"
-		return WorkerView{}, fmt.Errorf("%w: no instance tagged for card %q", ErrNotFound, cardID)
-	}
-	view := WorkerView{VMID: guest.VMID, Profile: guest.Profile, CardID: guest.CardID, Status: guest.Status}
-	s.setLastReply(view)
-	return view, nil
-}
-
-// SnapshotVM101 snapshots VM101.
-func (s *Server) SnapshotVM101(ctx context.Context, cardID, key, label string) error {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "snapshot_vm101", cardID, result, 0, "", start) }()
-	if err := checkIdempotencyKey(cardID, key, "snapshot"); err != nil {
-		result = "error"
-		return err
-	}
-	if err := s.proxmox.SnapshotVM101(ctx, label); err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return toUncertain("snapshot_vm101", err)
-		}
-		result = "error"
-		return err
-	}
-	s.setLastReply(map[string]any{"snapshot": label})
-	return nil
-}
-
-// RollbackVM101 rolls VM101 back. It needs an extra explicit confirmation
-// argument; without it the call is refused. Destructive.
-func (s *Server) RollbackVM101(ctx context.Context, params RollbackParams) error {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "rollback_vm101", params.CardID, result, 0, "", start) }()
-	if err := checkIdempotencyKey(params.CardID, params.IdempotencyKey, "rollback"); err != nil {
-		result = "error"
-		return err
-	}
-	if !params.Confirm || params.Confirmation != "rollback-vm101:"+params.CardID {
-		result = "error"
-		return fmt.Errorf("%w: rollback_vm101 needs explicit confirmation", ErrInvalidArguments)
-	}
-	if err := s.proxmox.RollbackVM101(ctx, params.Snapshot, params.Confirmation); err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return toUncertain("rollback_vm101", err)
-		}
-		result = "error"
-		return err
-	}
-	s.setLastReply(map[string]any{"rollback": params.Snapshot})
-	return nil
-}
-
-// StartRun starts a run through SSH to the forced command (H7: VM101 one
-// run at a time; limits from config).
-func (s *Server) StartRun(ctx context.Context, req StartRunRequest) (RunRecord, error) {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "start_run", req.CardID, result, 0, "", start) }()
-	if err := checkIdempotencyKey(req.CardID, req.IdempotencyKey, "start"); err != nil {
-		result = "error"
-		return RunRecord{}, err
-	}
-	if !validHarness(req.Harness, s.config.AllowedHarnesses) {
-		result = "error"
-		return RunRecord{}, fmt.Errorf("%w: harness must be codex|claude-code|opencode", ErrInvalidArguments)
-	}
-	if strings.TrimSpace(req.Host) == "" || strings.TrimSpace(req.Repo) == "" || strings.TrimSpace(req.BaseRef) == "" || strings.TrimSpace(req.ObjectiveFile) == "" {
-		result = "error"
-		return RunRecord{}, fmt.Errorf("%w: host, repo, base_ref and objective_file are required", ErrInvalidArguments)
-	}
-	s.mutex.Lock()
-	if entry, ok := s.keys[req.IdempotencyKey]; ok {
-		if entry.kind == "start_run" && entry.params == startRunParams(req) {
-			runID := entry.runID
-			s.mutex.Unlock()
-			rec, err := s.ssh.GetRun(ctx, runID)
-			if err != nil {
-				result = "error"
-				return RunRecord{}, err
-			}
-			s.setLastReply(boundedRun(rec))
-			return rec, nil
-		}
-		s.mutex.Unlock()
-		result = "error"
-		return RunRecord{}, fmt.Errorf("%w: key %q", ErrIdempotencyConflict, req.IdempotencyKey)
-	}
-	// VM101 admits one run at a time (deployment-configured limit).
-	if isVM101Host(req.Host) {
-		for _, rec := range s.vm101Runs {
-			if rec.Status == RunStatusRunning {
-				s.mutex.Unlock()
-				result = "error"
-				return RunRecord{}, fmt.Errorf("%w: vm101 already runs %s", ErrLimitExceeded, rec.RunID)
-			}
-		}
-	}
-	s.mutex.Unlock()
-	rec, err := s.ssh.StartRun(ctx, req)
-	if err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return RunRecord{}, toUncertain("start_run", err)
-		}
-		result = "error"
-		return RunRecord{}, err
-	}
-	s.mutex.Lock()
-	s.keys[req.IdempotencyKey] = idempotencyEntry{kind: "start_run", params: startRunParams(req), runID: rec.RunID}
-	if isVM101Host(req.Host) {
-		s.vm101Runs[rec.RunID] = rec
-	}
-	s.mutex.Unlock()
-	s.setLastReply(boundedRun(rec))
-	return rec, nil
-}
-
-func startRunParams(req StartRunRequest) string {
-	return strings.Join([]string{req.Host, string(req.Harness), req.Repo, req.BaseRef, req.ObjectiveFile, req.CardID}, "\x00")
-}
-
-func validHarness(h Harness, allowed []string) bool {
-	if len(allowed) == 0 {
-		return h == HarnessCodex || h == HarnessClaudeCode || h == HarnessOpencode
-	}
-	for _, a := range allowed {
-		if string(h) == a {
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
 			return true
 		}
 	}
 	return false
 }
-
-func isVM101Host(host string) bool {
-	trimmed := strings.TrimSpace(strings.ToLower(host))
-	return trimmed == "vm101" || trimmed == "vm-101"
-}
-
-// GetRun reads one run record.
-func (s *Server) GetRun(ctx context.Context, runID string) (RunRecord, error) {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "get_run", "", result, 0, runID, start) }()
-	if strings.TrimSpace(runID) == "" {
-		result = "error"
-		return RunRecord{}, fmt.Errorf("%w: run id is required", ErrInvalidArguments)
+func checkIdempotencyKey(card, key, step string) error {
+	if !identifier.MatchString(card) || key != card+":"+step {
+		return ErrInvalidArguments
 	}
-	rec, err := s.ssh.GetRun(ctx, runID)
-	if err != nil {
-		result = "error"
-		return RunRecord{}, err
-	}
-	if _, err := ParseRunStatus(string(rec.Status)); err != nil {
-		result = "error"
-		return RunRecord{}, err
-	}
-	s.setLastReply(boundedRun(rec))
-	return rec, nil
-}
-
-// TailRun tails run output.
-func (s *Server) TailRun(ctx context.Context, runID string, lines int) ([]string, error) {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "tail_run", "", result, 0, runID, start) }()
-	if strings.TrimSpace(runID) == "" {
-		result = "error"
-		return nil, fmt.Errorf("%w: run id is required", ErrInvalidArguments)
-	}
-	out, err := s.ssh.TailRun(ctx, runID, lines)
-	if err != nil {
-		result = "error"
-		return nil, err
-	}
-	if len(out) > 200 {
-		out = out[len(out)-200:]
-	}
-	s.setLastReply(map[string]any{"run_id": runID, "lines": len(out)})
-	return out, nil
-}
-
-// CancelRun cancels a run. Destructive.
-func (s *Server) CancelRun(ctx context.Context, runID, cardID, key string) error {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "cancel_run", cardID, result, 0, runID, start) }()
-	if strings.TrimSpace(runID) == "" {
-		result = "error"
-		return fmt.Errorf("%w: run id is required", ErrInvalidArguments)
-	}
-	if err := checkIdempotencyKey(cardID, key, "cancel"); err != nil {
-		result = "error"
-		return err
-	}
-	if err := s.ssh.CancelRun(ctx, runID); err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return toUncertain("cancel_run", err)
-		}
-		result = "error"
-		return err
-	}
-	s.mutex.Lock()
-	delete(s.vm101Runs, runID)
-	s.mutex.Unlock()
-	s.setLastReply(map[string]any{"run_id": runID, "canceled": true})
 	return nil
 }
-
-// CollectRun collects a finished run.
-func (s *Server) CollectRun(ctx context.Context, runID string) (CollectResult, error) {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "collect_run", "", result, 0, runID, start) }()
-	if strings.TrimSpace(runID) == "" {
-		result = "error"
-		return CollectResult{}, fmt.Errorf("%w: run id is required", ErrInvalidArguments)
+func requireGuardedGuest(g ProxmoxGuest, card string) error {
+	if g.Pool != PoolCodexWorkers {
+		return ErrPoolMismatch
 	}
-	collected, err := s.ssh.CollectRun(ctx, runID)
-	if err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return CollectResult{}, toUncertain("collect_run", err)
-		}
-		result = "error"
-		return CollectResult{}, err
+	if !contains(g.Tags, TagWorker) || !contains(g.Tags, CardTagPrefix+card) {
+		return ErrTagMismatch
 	}
-	if _, err := ParseRunStatus(string(collected.Status)); err != nil {
-		// Malformed/unproven replies never settle an operation.
-		result = "error"
-		return CollectResult{}, err
-	}
-	s.mutex.Lock()
-	delete(s.vm101Runs, runID)
-	s.mutex.Unlock()
-	s.setLastReply(collected)
-	return collected, nil
+	return nil
 }
-
-// ReconcileRun settles an uncertain run by reading the run record, never by
-// re-executing (H4). A malformed reply keeps the record untouched.
-func (s *Server) ReconcileRun(ctx context.Context, runID string) (RunRecord, error) {
-	start := time.Now()
-	result := "ok"
-	defer func() { s.audit.Log("scheduler", "reconcile_run", "", result, 0, runID, start) }()
-	if strings.TrimSpace(runID) == "" {
-		result = "error"
-		return RunRecord{}, fmt.Errorf("%w: run id is required", ErrInvalidArguments)
+func validateGuest(g ProxmoxGuest, id int, card string, profile Profile) error {
+	if validateVMID(g.VMID) != nil || (id != 0 && g.VMID != id) || !identifier.MatchString(g.CardID) || (card != "" && g.CardID != card) {
+		return ErrOutcomeUncertain
 	}
-	rec, err := s.ssh.GetRun(ctx, runID)
-	if err != nil {
-		if isUncertain(err) {
-			result = "uncertain"
-			return RunRecord{}, toUncertain("reconcile_run", err)
+	if err := requireGuardedGuest(g, g.CardID); err != nil {
+		return err
+	}
+	if _, err := ParseWorkerStatus(string(g.Status)); err != nil || g.Status == WorkerStatusUnknown {
+		return ErrOutcomeUncertain
+	}
+	if g.Profile != ProfileStandard && g.Profile != ProfileLarge {
+		return ErrOutcomeUncertain
+	}
+	if g.IdempotencyKey != g.CardID+":create" {
+		return ErrOutcomeUncertain
+	}
+	if profile != "" && g.Profile != profile {
+		return ErrIdempotencyConflict
+	}
+	return nil
+}
+func validateRun(r RunRecord, id string, req *StartRunRequest) error {
+	if !identifier.MatchString(r.RunID) || !identifier.MatchString(r.CardID) || (id != "" && r.RunID != id) {
+		return ErrOutcomeUncertain
+	}
+	if _, err := ParseRunStatus(string(r.Status)); err != nil || r.Status == RunStatusUnknown {
+		return ErrOutcomeUncertain
+	}
+	if req != nil && (r.RunID != runIdentity(*req) || r.CardID != req.CardID || r.Host != req.Host || r.Harness != req.Harness) {
+		return ErrOutcomeUncertain
+	}
+	return nil
+}
+func terminal(status RunStatus) bool {
+	return status == RunStatusDone || status == RunStatusFailed || status == RunStatusCanceled
+}
+func workerView(g ProxmoxGuest) WorkerView {
+	return WorkerView{VMID: g.VMID, Profile: g.Profile, CardID: g.CardID, Status: g.Status}
+}
+func boundedRun(r RunRecord) map[string]any {
+	return map[string]any{"run_id": r.RunID, "status": r.Status, "card_id": r.CardID, "host": r.Host, "harness": r.Harness}
+}
+func validHarness(h Harness, allowed []string) bool { return contains(allowed, string(h)) }
+
+func (s *Server) CreateWorker(ctx context.Context, r CreateWorkerRequest) (WorkerView, error) {
+	if r.Profile != ProfileStandard && r.Profile != ProfileLarge {
+		return WorkerView{}, ErrInvalidArguments
+	}
+	v, err := s.mutate(ctx, "create_worker", r.CardID, r.IdempotencyKey, "create", r, func(o *operation) (any, error) {
+		o.Profile = r.Profile
+		g, found, err := s.proxmox.FindByCard(ctx, r.CardID)
+		if err != nil {
+			return nil, err
 		}
-		result = "error"
+		if found {
+			if err = validateGuest(g, 0, r.CardID, r.Profile); err != nil {
+				return nil, err
+			}
+			o.VMID = g.VMID
+			return workerView(g), nil
+		}
+		workers, err := s.proxmox.ListWorkers(ctx)
+		if err != nil {
+			return nil, err
+		}
+		used := map[int]bool{}
+		large := 0
+		total := 0
+		for _, g := range workers {
+			if err = validateGuest(g, 0, "", ""); err != nil {
+				return nil, err
+			}
+			used[g.VMID] = true
+			total++
+			if g.Profile == ProfileLarge {
+				large++
+			}
+		}
+		for _, prior := range s.operations {
+			if prior.Kind == "create_worker" && prior.VMID != 0 && !used[prior.VMID] && (prior.Unknown || !prior.Released) {
+				used[prior.VMID] = true
+				total++
+				if prior.Profile == ProfileLarge {
+					large++
+				}
+			}
+		}
+		if total >= s.config.Limits.MaxWorkers || (r.Profile == ProfileLarge && large >= s.config.Limits.MaxLarge) {
+			return nil, ErrLimitExceeded
+		}
+		for id := DynamicVMIDMin; id <= DynamicVMIDMax; id++ {
+			if !used[id] {
+				o.VMID = id
+				break
+			}
+		}
+		if o.VMID == 0 {
+			return nil, ErrLimitExceeded
+		}
+		o.Profile = r.Profile
+		if err = s.submit(o); err != nil {
+			return nil, err
+		}
+		g, err = s.proxmox.CreateGuest(ctx, r, o.VMID)
+		if err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		if err = validateGuest(g, o.VMID, r.CardID, r.Profile); err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		return workerView(g), nil
+	})
+	if err != nil {
+		return WorkerView{}, err
+	}
+	return v.(WorkerView), nil
+}
+func (s *Server) ListWorkers(ctx context.Context) ([]WorkerView, error) {
+	gs, err := s.proxmox.ListWorkers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []WorkerView{}
+	for _, g := range gs {
+		if err = validateGuest(g, 0, "", ""); err != nil {
+			return nil, err
+		}
+		out = append(out, workerView(g))
+	}
+	return out, nil
+}
+func (s *Server) GetWorker(ctx context.Context, id int) (WorkerView, error) {
+	if err := validateVMID(id); err != nil {
+		return WorkerView{}, err
+	}
+	g, err := s.proxmox.GetGuest(ctx, id)
+	if err != nil {
+		return WorkerView{}, err
+	}
+	if err = validateGuest(g, id, "", ""); err != nil {
+		return WorkerView{}, err
+	}
+	return workerView(g), nil
+}
+func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error {
+	if err := validateVMID(r.VMID); err != nil {
+		return err
+	}
+	_, err := s.mutate(ctx, "destroy_worker", r.CardID, r.IdempotencyKey, "destroy", r, func(o *operation) (any, error) {
+		g, err := s.proxmox.GetGuest(ctx, r.VMID)
+		if err != nil {
+			return nil, err
+		}
+		if err = validateGuest(g, r.VMID, r.CardID, ""); err != nil {
+			return nil, err
+		}
+		o.VMID = r.VMID
+		if err = s.submit(o); err != nil {
+			return nil, err
+		}
+		if err = s.proxmox.DestroyGuest(ctx, r.VMID, r.IdempotencyKey); err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		return s.observe(ctx, o)
+	})
+	return err
+}
+func (s *Server) SnapshotVM101(ctx context.Context, card, key, label string) error {
+	if !identifier.MatchString(label) {
+		return ErrInvalidArguments
+	}
+	_, err := s.mutate(ctx, "snapshot_vm101", card, key, "snapshot", map[string]string{"label": label}, func(o *operation) (any, error) {
+		if err := s.submit(o); err != nil {
+			return nil, err
+		}
+		receipt, err := s.proxmox.SnapshotVM101(ctx, label, key)
+		o.Receipt = receipt
+		if err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		if err = s.save(); err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		return s.observe(ctx, o)
+	})
+	return err
+}
+func (s *Server) RollbackVM101(ctx context.Context, r RollbackParams) error {
+	if !r.Confirm || r.Confirmation != "rollback-vm101:"+r.CardID || !identifier.MatchString(r.Snapshot) {
+		return ErrInvalidArguments
+	}
+	_, err := s.mutate(ctx, "rollback_vm101", r.CardID, r.IdempotencyKey, "rollback", r, func(o *operation) (any, error) {
+		if err := s.submit(o); err != nil {
+			return nil, err
+		}
+		receipt, err := s.proxmox.RollbackVM101(ctx, r.Snapshot, r.Confirmation, r.IdempotencyKey)
+		o.Receipt = receipt
+		if err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		if err = s.save(); err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		return s.observe(ctx, o)
+	})
+	return err
+}
+func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, error) {
+	if !contains(s.config.SSHHosts, r.Host) || !validHarness(r.Harness, s.config.AllowedHarnesses) || r.Repo == "" || r.BaseRef == "" || r.ObjectiveFile == "" {
+		return RunRecord{}, ErrInvalidArguments
+	}
+	v, err := s.mutate(ctx, "start_run", r.CardID, r.IdempotencyKey, "start", r, func(o *operation) (any, error) {
+		o.Start = &r
+		if r.Host == s.config.VM101Host {
+			count := 0
+			for _, prior := range s.operations {
+				if prior.Kind == "start_run" && prior.Start != nil && prior.Start.Host == r.Host && !prior.Released {
+					count++
+				}
+			}
+			if count >= s.config.Limits.VM101MaxRuns {
+				return nil, ErrLimitExceeded
+			}
+		}
+		if err := s.submit(o); err != nil {
+			return nil, err
+		}
+		rec, err := s.ssh.StartRun(ctx, r)
+		if err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		if err = validateRun(rec, "", &r); err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		o.RunID = rec.RunID
+		o.Released = terminal(rec.Status)
+		return rec, nil
+	})
+	if err != nil {
 		return RunRecord{}, err
 	}
-	if _, err := ParseRunStatus(string(rec.Status)); err != nil {
-		result = "error"
-		return RunRecord{}, fmt.Errorf("reconcile_run keeps unproven status: %w", err)
+	return v.(RunRecord), nil
+}
+func (s *Server) GetRun(ctx context.Context, id string) (RunRecord, error) {
+	if !identifier.MatchString(id) {
+		return RunRecord{}, ErrInvalidArguments
 	}
-	s.setLastReply(boundedRun(rec))
-	return rec, nil
+	r, err := s.ssh.GetRun(ctx, id)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	if !contains(s.config.SSHHosts, r.Host) || !validHarness(r.Harness, s.config.AllowedHarnesses) {
+		return RunRecord{}, ErrOutcomeUncertain
+	}
+	if err = validateRun(r, id, nil); err != nil {
+		return RunRecord{}, err
+	}
+	return r, nil
+}
+func (s *Server) TailRun(ctx context.Context, id string, lines int) ([]string, error) {
+	if !identifier.MatchString(id) || lines < 1 {
+		return nil, ErrInvalidArguments
+	}
+	if lines > 200 {
+		lines = 200
+	}
+	out, err := s.ssh.TailRun(ctx, id, lines)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > lines {
+		out = out[len(out)-lines:]
+	}
+	total := 0
+	for i, line := range out {
+		if len(line) > 4096 {
+			line = line[:4096]
+		}
+		out[i] = s.redact(line)
+		total += len(out[i])
+		if total > 65536 {
+			return nil, ErrInvalidArguments
+		}
+	}
+	return out, nil
+}
+func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
+	_, err := s.mutate(ctx, "cancel_run", card, key, "cancel", map[string]string{"run_id": id}, func(o *operation) (any, error) {
+		r, err := s.GetRun(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if r.CardID != card || s.validatePinnedRun(r) != nil {
+			return nil, ErrInvalidArguments
+		}
+		o.RunID = id
+		if err = s.submit(o); err != nil {
+			return nil, err
+		}
+		if err = s.ssh.CancelRun(ctx, id, key); err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		return s.observe(ctx, o)
+	})
+	return err
 }
 
-func boundedRun(rec RunRecord) map[string]any {
-	return map[string]any{"run_id": rec.RunID, "status": string(rec.Status), "card_id": rec.CardID, "host": rec.Host, "harness": string(rec.Harness)}
+// CollectRun reads bounded completion metadata. It does not export a bundle:
+// P3's export command has no read-only keyed receipt and cannot be reconciled.
+func (s *Server) CollectRun(ctx context.Context, id, card, key string) (CollectResult, error) {
+	if err := checkIdempotencyKey(card, key, "collect"); err != nil {
+		return CollectResult{}, err
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return CollectResult{}, err
+	}
+	defer unlock()
+	r, err := s.GetRun(ctx, id)
+	if err != nil {
+		return CollectResult{}, err
+	}
+	if r.CardID != card || s.validatePinnedRun(r) != nil || !terminal(r.Status) {
+		return CollectResult{}, ErrOutcomeUncertain
+	}
+	s.releaseRun(r.RunID)
+	if err = s.save(); err != nil {
+		return CollectResult{}, ErrOutcomeUncertain
+	}
+	return CollectResult{RunID: r.RunID, Status: r.Status}, nil
 }
-
-func (s *Server) setLastReply(value any) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	s.lastReply = value
+func (s *Server) ReconcileWorker(ctx context.Context, id int, card string) (WorkerView, error) {
+	if err := validateVMID(id); err != nil {
+		return WorkerView{}, err
+	}
+	g, err := s.proxmox.GetGuest(ctx, id)
+	if err != nil {
+		return WorkerView{}, err
+	}
+	if err = validateGuest(g, id, card, ""); err != nil {
+		return WorkerView{}, err
+	}
+	return workerView(g), nil
+}
+func (s *Server) ReconcileCreate(ctx context.Context, card string) (WorkerView, error) {
+	v, err := s.reconcile(ctx, card, card+":create")
+	if err != nil {
+		return WorkerView{}, err
+	}
+	return v.(WorkerView), nil
+}
+func (s *Server) ReconcileRun(ctx context.Context, id string) (RunRecord, error) {
+	return s.GetRun(ctx, id)
 }
 
 // callInt extracts an integer argument.
@@ -991,7 +769,7 @@ func callBool(args map[string]any, key string) (bool, error) {
 // CallTool dispatches one stdio MCP tool call to the guardrailed server
 // methods. Unknown names are errors; replies are bounded and never carry
 // tokens, credentials or prompts.
-func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMessage) (any, error) {
+func (s *Server) callTool(ctx context.Context, name string, arguments json.RawMessage) (any, error) {
 	args := map[string]any{}
 	if len(bytesTrimSpaceJSON(arguments)) != 0 && string(bytesTrimSpaceJSON(arguments)) != "null" {
 		decoder := json.NewDecoder(strings.NewReader(string(arguments)))
@@ -1000,7 +778,7 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 			return nil, fmt.Errorf("%w: arguments must be one JSON object", ErrInvalidArguments)
 		}
 		var extra struct{}
-		if err := decoder.Decode(&extra); err == nil {
+		if err := decoder.Decode(&extra); err != io.EOF {
 			return nil, fmt.Errorf("%w: arguments must be one JSON object", ErrInvalidArguments)
 		}
 	}
@@ -1044,16 +822,16 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 			return nil, err
 		}
 		return map[string]any{"vmid": vmid, "destroyed": true}, nil
-	case "reconcile_worker":
-		vmid, err := callInt(args, "vmid")
+	case "reconcile_worker", "reconcile_run":
+		card, err := callString(args, "card_id", true)
 		if err != nil {
 			return nil, err
 		}
-		cardID, err := callString(args, "card_id", true)
+		key, err := callString(args, "idempotency_key", true)
 		if err != nil {
 			return nil, err
 		}
-		return s.ReconcileWorker(ctx, vmid, cardID)
+		return s.reconcile(ctx, card, key)
 	case "snapshot_vm101":
 		cardID, err := callString(args, "card_id", true)
 		if err != nil {
@@ -1070,7 +848,7 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 		if err := s.SnapshotVM101(ctx, cardID, key, label); err != nil {
 			return nil, err
 		}
-		return map[string]any{"snapshot": label}, nil
+		return map[string]any{"snapshot": snapshotName(label, key)}, nil
 	case "rollback_vm101":
 		cardID, err := callString(args, "card_id", true)
 		if err != nil {
@@ -1185,21 +963,19 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 		}
 		return map[string]any{"run_id": runID, "canceled": true}, nil
 	case "collect_run":
-		runID, err := callString(args, "run_id", true)
+		id, err := callString(args, "run_id", true)
 		if err != nil {
 			return nil, err
 		}
-		return s.CollectRun(ctx, runID)
-	case "reconcile_run":
-		runID, err := callString(args, "run_id", true)
+		card, err := callString(args, "card_id", true)
 		if err != nil {
 			return nil, err
 		}
-		rec, err := s.ReconcileRun(ctx, runID)
+		key, err := callString(args, "idempotency_key", true)
 		if err != nil {
 			return nil, err
 		}
-		return boundedRun(rec), nil
+		return s.CollectRun(ctx, id, card, key)
 	default:
 		return nil, fmt.Errorf("unknown tool: %s", name)
 	}
@@ -1207,4 +983,99 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 
 func bytesTrimSpaceJSON(raw json.RawMessage) json.RawMessage {
 	return json.RawMessage(bytes.TrimSpace(raw))
+}
+
+func (s *Server) hasToken(text string) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.token != "" && strings.Contains(text, s.token)
+}
+func (s *Server) redact(text string) string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.token != "" {
+		text = strings.ReplaceAll(text, s.token, "[redacted]")
+	}
+	return text
+}
+func safeError(err error) error {
+	for _, known := range []error{ErrOutcomeUncertain, ErrInvalidArguments, ErrVMIDRefused, ErrPoolMismatch, ErrTagMismatch, ErrNotFound, ErrIdempotencyConflict, ErrLimitExceeded, ErrUnknownUnresolved} {
+		if errors.Is(err, known) {
+			return known
+		}
+	}
+	return errors.New("tool execution failed")
+}
+
+// CallTool is the single audit/reply boundary, including rejected arguments.
+func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage) (value any, err error) {
+	start := time.Now()
+	profile := "scheduler"
+	card := ""
+	run := ""
+	vmid := 0
+	defer func() {
+		result := "ok"
+		if err != nil {
+			result = "error"
+			if errors.Is(err, ErrOutcomeUncertain) {
+				result = "uncertain"
+			}
+			err = safeError(err)
+		}
+		encoded, e := json.Marshal(value)
+		if e != nil || len(encoded) > 1<<19 {
+			value = nil
+			err = ErrOutcomeUncertain
+			result = "uncertain"
+		} else if s.hasToken(string(encoded)) {
+			value = nil
+			err = ErrOutcomeUncertain
+			result = "uncertain"
+		}
+		if g, ok := value.(WorkerView); ok {
+			vmid = g.VMID
+			profile = string(g.Profile)
+			card = g.CardID
+		}
+		if r, ok := value.(CollectResult); ok {
+			run = r.RunID
+		}
+		if r, ok := value.(RunRecord); ok {
+			run = r.RunID
+			card = r.CardID
+		}
+		if m, ok := value.(map[string]any); ok {
+			if id, ok := m["vmid"].(int); ok {
+				vmid = id
+			}
+			if id, ok := m["run_id"].(string); ok {
+				run = id
+			}
+		}
+		if !identifier.MatchString(card) || s.hasToken(card) {
+			card = ""
+		}
+		if !identifier.MatchString(run) || s.hasToken(run) {
+			run = ""
+		}
+		if !identifier.MatchString(name) || s.hasToken(name) {
+			name = "invalid"
+		}
+		if e = s.audit.Write(profile, name, card, result, vmid, run, start); e != nil {
+			value = nil
+			err = ErrOutcomeUncertain
+		}
+	}()
+	var metadata map[string]any
+	_ = json.Unmarshal(args, &metadata)
+	card, _ = metadata["card_id"].(string)
+	run, _ = metadata["run_id"].(string)
+	if s.audit == nil || s.audit.writer == nil {
+		return nil, ErrOutcomeUncertain
+	}
+	if s.hasToken(string(args)) {
+		return nil, ErrInvalidArguments
+	}
+	return s.callTool(ctx, name, args)
 }

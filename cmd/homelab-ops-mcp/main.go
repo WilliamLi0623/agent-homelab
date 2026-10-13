@@ -38,28 +38,41 @@ type rpcError struct {
 func main() {
 	if err := run(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "homelab-ops-mcp: %v\n", err)
-		os.Exit(1)
+		code := opsmcp.ExitCodeFor(err)
+		if code == 0 {
+			code = 1
+		}
+		os.Exit(code)
 	}
 }
 
 func run(stdin io.Reader, stdout io.Writer) error {
 	// Configuration only through env vars or a config file. Real values are
 	// deployment configuration; this binary never embeds them.
-	env := map[string]string{
-		"HOMELAB_OPS_MCP_PVE_BASE_URL": os.Getenv("HOMELAB_OPS_MCP_PVE_BASE_URL"),
-		"HOMELAB_OPS_MCP_PVE_NODE":     os.Getenv("HOMELAB_OPS_MCP_PVE_NODE"),
-		"HOMELAB_OPS_MCP_SSH_HOSTS":    os.Getenv("HOMELAB_OPS_MCP_SSH_HOSTS"),
-		"HOMELAB_OPS_MCP_MAX_WORKERS":  os.Getenv("HOMELAB_OPS_MCP_MAX_WORKERS"),
-		"HOMELAB_OPS_MCP_MAX_LARGE":    os.Getenv("HOMELAB_OPS_MCP_MAX_LARGE"),
+	env := map[string]string{}
+	for _, name := range []string{"PVE_BASE_URL", "PVE_NODE", "SSH_HOSTS", "MAX_WORKERS", "MAX_LARGE", "VM101_MAX_RUNS", "VM101_HOST", "STATE_PATH", "AUDIT_PATH", "SSH_BINARY", "PVE_TOKEN"} {
+		key := "HOMELAB_OPS_MCP_" + name
+		env[key] = os.Getenv(key)
 	}
 	config, err := opsmcp.LoadConfig(env)
 	if err != nil {
 		return err
 	}
-	_ = config
-	backend := newUnconfiguredBackend()
+	auditFile, err := os.OpenFile(config.AuditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return errors.New("audit sink unavailable")
+	}
+	defer auditFile.Close()
+	pve := opsmcp.NewProxmoxHTTP(opsmcp.ProxmoxHTTPConfig{BaseURL: config.PVEBaseURL, Node: config.PVENode, Pool: config.Pool, Token: config.Token})
+	ssh, err := opsmcp.NewSSHExecutor(config)
+	if err != nil {
+		return err
+	}
+	backend := newBackend(opsmcp.NewServer(pve, ssh, config, opsmcp.NewAuditLogger(auditFile)))
+	return serve(stdin, stdout, backend)
+}
+func serve(stdin io.Reader, stdout io.Writer, backend *stdioBackend) error {
 	writer := bufio.NewWriter(stdout)
-	defer writer.Flush()
 	scanner := bufio.NewScanner(stdin)
 	scanner.Buffer(make([]byte, 64*1024), maxPayload)
 	for scanner.Scan() {
@@ -68,35 +81,43 @@ func run(stdin io.Reader, stdout io.Writer) error {
 			continue
 		}
 		if len(line) > maxPayload {
-			writeResponse(writer, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "Parse error"}})
+			if err := writeResponse(writer, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "Parse error"}}); err != nil {
+				return err
+			}
 			continue
 		}
 		var input rpcRequest
 		if err := json.Unmarshal(line, &input); err != nil {
-			writeResponse(writer, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "Parse error"}})
+			if err := writeResponse(writer, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "Parse error"}}); err != nil {
+				return err
+			}
 			continue
 		}
-		writeResponse(writer, backend.dispatch(input))
+		response := backend.dispatch(input)
+		if len(input.ID) != 0 {
+			if err := writeResponse(writer, response); err != nil {
+				if backend.uncertain {
+					return opsmcp.ErrOutcomeUncertain
+				}
+				return err
+			}
+		}
+		if backend.uncertain {
+			return opsmcp.ErrOutcomeUncertain
+		}
 	}
 	return scanner.Err()
 }
 
 func bytesTrimSpace(line []byte) []byte { return []byte(strings.TrimSpace(string(line))) }
 
-// stdioBackend owns the MCP framing plus the guardrailed server. Source
-// only: production Proxmox/SSH wiring is deployment configuration; tests
-// inject fakes through newBackendForTest.
+// stdioBackend owns MCP framing and the configured guardrailed server.
 type stdioBackend struct {
-	server *opsmcp.Server
+	server    *opsmcp.Server
+	uncertain bool
 }
 
-// newUnconfiguredBackend reports "tool backend not configured" for every
-// tools/call until the deployment review wires the Proxmox HTTP and SSH
-// executor backends. Framing (initialize/list/errors/bounds) is live.
-func newUnconfiguredBackend() *stdioBackend { return &stdioBackend{} }
-
-// newBackendForTest injects a guardrailed server (tests use fakes).
-func newBackendForTest(server *opsmcp.Server) *stdioBackend { return &stdioBackend{server: server} }
+func newBackend(server *opsmcp.Server) *stdioBackend { return &stdioBackend{server: server} }
 
 type toolCallParams struct {
 	Name      string          `json:"name"`
@@ -114,6 +135,7 @@ type toolContent struct {
 }
 
 func (b *stdioBackend) dispatch(input rpcRequest) rpcResponse {
+	b.uncertain = false
 	id := input.ID
 	if len(id) == 0 {
 		id = json.RawMessage("null")
@@ -149,21 +171,12 @@ func (b *stdioBackend) dispatch(input rpcRequest) rpcResponse {
 		if err := json.Unmarshal(firstObject(input.Params), &params); err != nil || strings.TrimSpace(params.Name) == "" {
 			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "Invalid params"}}
 		}
-		known := false
-		for _, tool := range opsmcp.ToolTable() {
-			if tool.Name == params.Name {
-				known = true
-				break
-			}
-		}
-		if !known {
-			return toolResult(id, "unknown tool", true)
-		}
 		if b.server == nil {
 			return toolResult(id, "tool backend not configured", true)
 		}
 		value, err := b.server.CallTool(context.Background(), params.Name, params.Arguments)
 		if err != nil {
+			b.uncertain = errors.Is(err, opsmcp.ErrOutcomeUncertain)
 			return toolResult(id, toolErrorText(err), true)
 		}
 		encoded, err := json.Marshal(value)
@@ -220,13 +233,13 @@ func toolErrorText(err error) string {
 	}
 }
 
-func writeResponse(writer *bufio.Writer, response rpcResponse) {
+func writeResponse(writer *bufio.Writer, response rpcResponse) error {
 	encoded, err := json.Marshal(response)
 	if err != nil || len(encoded) > maxPayload {
-		_, _ = writer.WriteString("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}\n")
-		_ = writer.Flush()
-		return
+		return errors.New("reply exceeds transport bounds")
 	}
-	_, _ = writer.Write(append(encoded, '\n'))
-	_ = writer.Flush()
+	if _, err = writer.Write(append(encoded, '\n')); err != nil {
+		return err
+	}
+	return writer.Flush()
 }
