@@ -1,24 +1,28 @@
 # =============================================================================
 # Hermes profile config template: vm101-runner
 # Scheme: no-Controller (Kanban schedule on guest 231, P6 live setup).
-# Same model surface as runner, but fixed on VM101, concurrency 1, snapshot
-# first (owner design).
+# Same model surface as runner, but VM101-class work only: snapshot first,
+# concurrency 1, never destroy VM101 or touch LXC210 (owner design).
 # Status: TEMPLATE ONLY — nothing here is live. Documentation values only:
 # 192.0.2.0/24, example.invalid, pve-node, <pve-ssh-alias>, <user>.
 # No credentials, no real hosts, no secret values anywhere in this file.
 # =============================================================================
-# Provenance: P1b hermes-noncontroller-capability-2026-10-13.md + WP1
-# hermes-kanban-capability-2026-10-12.md, subject Hermes Agent v0.21.6.
+# Provenance: P1b (agent/p1b-hermes-capability-20261013 @ 233a67e) + WP1
+# (agent/wp1-hermes-kanban-20261012 @ 9f4620e) + P1c-v2 (corrected; @
+# db41084). Subject Hermes Agent v0.21.6 (upstream 908e4a4b, install stamp
+# 818c13be). Keys verified read-only against that pinned checkout.
 # PROVEN keys used below: model.provider / model.default,
-# mcp_servers.<name>.{command,args,env,cwd,connect_timeout,tools.include,
-# tools.exclude,tool_timeout}, kanban.max_in_progress_per_profile (cap 1 —
-# see ../kanban.example.yaml for the single-int caveat). Live model calls
+# mcp_servers.<name>.{command,args,env,cwd,connect_timeout,timeout,
+# tools.include,tools.exclude}, agent.disabled_toolsets (subtracted LAST —
+# model_tools.py:331-336), kanban.max_in_progress_per_profile (cap 1 — see
+# ../kanban.example.yaml for the single-int caveat). Live model calls
 # NOT_PROBED (no key in P1b).
 # OPEN (confirm live during P6 setup; never assert as capability):
 # - exact GLM model catalog string;
-# - key_cmd spelling (owner-specified H1 pattern);
-# - exact homelab-ops-mcp snapshot/instance tool names and their
-#   idempotency_key parameter spelling (confirm against the probe server);
+# - GLM credential as providers.<name>.key_cmd STRING (cli-config.yaml.
+#   example:223-255) — validate shape before use;
+# - exact homelab-ops-mcp parameter spelling for idempotency_key and the
+#   rollback_vm101 explicit-confirmation argument (P2-TASK.md:8);
 # - per-profile-only cap mapping (NOT_PROBED — the proven key is one int for
 #   every profile, so 1 also caps planner/runner spawns; see kanban template).
 # Minimum version: v0.21.6 (observed; upgrading is an owner gate).
@@ -27,11 +31,23 @@ model:
   provider: "zai" # PROVEN provider value for the GLM backend (P1b Q1).
   default: "glm-5.3-flash" # OWNER-SPECIFIED, concurrency 1; live call
     # NOT_PROBED. Exact catalog string: confirm live (OPEN).
-  # Credential follows the existing key_cmd pattern (repo H1, owner design):
-  # read from the existing private key file — no second copy, no value in
-  # config.yaml or .env. COMMENTED OUT so the template loads as-is; the
-  # operator uncomments and wires it live after confirming spelling (OPEN):
-  # key_cmd: ["sh", "-c", "cat \"$GLM_KEY_FILE\""]  # names only, never values
+  # Credential via providers.<name>.key_cmd STRING (see scheduler template
+  # for the shape); COMMENTED skeleton only — names, never values:
+  # providers:
+  #   glm-gateway:
+  #     base_url: "https://gateway.example.invalid/v1"  # doc value
+  #     api_mode: chat_completions
+  #     key_cmd: "existing-helper print-token"  # token NAME/command only
+
+# Built-in tool boundary (owner design; enforced HERE, not by MCP globs):
+agent:
+  disabled_toolsets: ["terminal", "browser", "code_execution", "delegation"]
+  # Fixed-target runner: VM101-class work only through homelab-ops-mcp.
+  # Subtracted LAST at tool granularity (model_tools.py:331-336).
+
+toolsets: ["kanban"] # profile-wide opt-in, fallback only
+  # (tools_config.py:637-640). Worker lifecycle subset in practice;
+  # list/unblock env-refused for HERMES_KANBAN_TASK workers (probe A4).
 
 mcp_servers:
   homelab-ops-mcp:
@@ -39,22 +55,30 @@ mcp_servers:
     args: ["stdio"] # operator-defined; confirm against the probe server (OPEN)
     cwd: "/home/<user>" # documentation value; set live to the Hermes home
     connect_timeout: 60 # PROVEN default, seconds.
-    tool_timeout: 300 # PROVEN observed default, seconds.
+    timeout: 300 # PROVEN accepted per-server key (mcp_tool_common.py:44-57).
     env: {} # ${VAR} / ${env:VAR} refs resolve from THIS profile's secret
       # scope (PROVEN). Names only here — never values.
     tools:
-      # Fixed-target runner: VM101-class work only (snapshot first,
-      # concurrency 1 — enforced by the kanban cap, not by this list).
-      # Hermes reaches execution ONLY through this server; terminal,
-      # code-execution, browser and coding-CLI toolsets stay disabled on
-      # guest 231 (owner design — enforced by their absence here). Exact ops
-      # tool names are operator-defined at P6; confirm live (OPEN).
+      # VM101 lane only: snapshot/rollback + instance/run lifecycle +
+      # settle-only reconcile. Exact P2 names (P2-TASK.md:8-10); rollback
+      # needs its extra explicit confirmation argument (P2). destroy_worker
+      # is platform-guarded to worker IDs 3000-3899 (P2 H2) — VM101, LXC210,
+      # templates 3900-3902/3990 and Sessions 4000-4999 are always refused,
+      # so this lane can NEVER destroy VM101 or touch LXC210 (review P1-4).
       include:
-        - "inspect_*"
-        - "snapshot_*"
-        - "instance_*"
-        - "run_*"
-        - "reconcile_*"
+        - "snapshot_vm101"
+        - "rollback_vm101"
+        - "create_worker"
+        - "list_workers"
+        - "get_worker"
+        - "destroy_worker"
+        - "start_run"
+        - "get_run"
+        - "tail_run"
+        - "cancel_run"
+        - "collect_run"
+        - "reconcile_worker"
+        - "reconcile_run"
       exclude: []
       # SNAPSHOT-FIRST + MUTATION RULE (owner design): snapshot VM101 before
       # any mutation; every mutating tool call MUST carry

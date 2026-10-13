@@ -6,17 +6,27 @@
 # Each profile declares its OWN homelab-ops-mcp entry in its config.yaml
 # (mcp_servers is read from the ACTIVE profile's config — PROVEN); the
 # per-profile allowlists live in profiles/*/config.example.yaml, this file
-# documents the shared entry shape.
+# documents the shared entry shape. Built-in terminal/browser/code-execution/
+# delegation toolsets are disabled in each profile config via
+# agent.disabled_toolsets — an MCP filter alone never disables built-ins
+# (review P1-1; tools_config.py:577-588; model_tools.py:331-336).
 # =============================================================================
 # Provenance: P1b hermes-noncontroller-capability-2026-10-13.md Q2
-# (Hermes Agent v0.21.6). PROVEN entry keys: command, args, env, cwd,
-# connect_timeout (default 60 s), tool_timeout (observed default 300 s),
+# (agent/p1b-hermes-capability-20261013 @ 233a67e; Hermes Agent v0.21.6).
+# PROVEN entry keys: command, args, env, cwd, connect_timeout (default 60 s),
+# timeout (per-server tool-call timeout: mcp_servers.<name>.timeout >
+# timeouts.mcp.tool_call > 300 s default — mcp_tool_common.py:44-57;
+# "tool_timeout" is an internal attribute, NOT the entry key — review P2-1),
 # tools.include / tools.exclude (fnmatch globs accepted; include wins;
 # explicit include: [] registers nothing). ${VAR} / ${env:VAR} refs resolve
 # from the ACTIVE profile's secret scope with process-environment fallback
-# (PROVEN). A dead mid-call session respawns (reconnect, re-handshake) but
-# the in-flight call FAILS — the model sees the error and retries as a NEW
-# call (PROVEN: no transparent replay; child stderr preserved to the MCP log).
+# (PROVEN).
+# Mid-call stdio loss: the operation may have completed, so Hermes does NOT
+# replay it — outcome_uncertain=True, "Do NOT retry automatically; inspect
+# the external state first" (mcp_tool_handlers.py:43-50,272-304: reconnect
+# for future calls, never replay that operation; pre-dispatch death is the
+# separate branch that respawns and retries ONCE). Settle uncertain
+# mutations ONLY with the reconcile_* tools, never by resending.
 # OPEN (confirm against the non-mutating probe server before any
 # Proxmox-mutating tool is wired): the exact executable, its argv, and every
 # tool name + the idempotency_key parameter spelling on mutating tools.
@@ -27,7 +37,7 @@ mcp_servers:
     args: ["stdio"] # operator-defined; confirm against probe server (OPEN)
     cwd: "/home/<user>" # documentation value; set live to the Hermes home
     connect_timeout: 60 # PROVEN default, seconds.
-    tool_timeout: 300 # PROVEN observed default, seconds.
+    timeout: 300 # PROVEN accepted per-server key (mcp_tool_common.py:44-57).
     env:
       # String values may use ${VAR} / ${env:VAR} (PROVEN). Put the MCP token
       # (if any) in the ACTIVE profile's 0600 .env and reference it BY NAME
@@ -38,11 +48,13 @@ mcp_servers:
     tools:
       # One allowlist per profile (see profiles/*/config.example.yaml).
       # Shape reminder: include wins over exclude; include: [] = nothing.
-      # Terminal, code-execution, browser and coding-CLI toolsets stay
-      # disabled on guest 231 — they must NEVER appear here (owner design).
-      # Mutating tools MUST accept idempotency_key=<card_id>:<step> (owner
-      # design; parameter spelling OPEN until the probe server confirms it):
-      # exit 75 ALWAYS requeues, so only the key makes retry safe.
+      # Built-in toolsets are disabled per-profile via agent.disabled_toolsets
+      # (review P1-1) — they must NEVER be re-enabled to compensate for this
+      # list. Mutating tools MUST accept idempotency_key=<card_id>:<step>
+      # (owner design; parameter spelling OPEN until the probe server
+      # confirms it): exit 75 ALWAYS requeues, so only the key makes retry
+      # safe. Uncertain outcomes settle ONLY via reconcile_* (never resend).
       include: [] # template default: register NOTHING until P6 wires the
-        # probed tool list. Per-profile templates carry the intended globs.
+        # probed tool list. Per-profile templates carry the least-authority
+        # P2 tool names (P2-TASK.md:8-10).
       exclude: []

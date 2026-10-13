@@ -33,8 +33,11 @@ kanban:
   # - 0 while still running (no terminal board call) -> protocol_violation +
   #   gave_up -> blocked, STICKY (needs `hermes kanban unblock`).
   # - 1 (ordinary failure) -> crashed + gave_up -> blocked, COUNTER-HELD
-  #   (NOT sticky: raising failure_limit later or assign_task to a fresh
-  #   profile releases it).
+  #   but NOT released by raising failure_limit or by assigning a fresh
+  #   profile: with max_retries=0 the per-task override still beats the
+  #   dispatcher limit (failures >= 0 stays true even after the counter is
+  #   reset — kanban_db.py:2097-2107; probe-verified). Explicit unblock (or
+  #   a task-policy change) is required (review P2-2).
   # - 75 (EX_TEMPFAIL, quota wall) -> rate_limited -> back to ready, failure
   #   counter untouched. ALWAYS requeues past --max-retries 0 — NO disable
   #   switch exists (ABSENT as a named toggle). Mutations MUST be idempotent.
