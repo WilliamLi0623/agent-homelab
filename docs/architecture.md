@@ -16,7 +16,7 @@ The legacy Controller in LXC210 accepts no new tasks and is preserved, not destr
 An unknown outcome is settled by reading the platform's own record (Proxmox tags or
 run-agent records); it is never permission to repeat a mutation. See [current state](CURRENT_STATE.md)
 for D38 scope. WP1 capability evidence is on `agent/wp1-hermes-kanban-20261012` at
-`9f4620e0c712ece884d47e34c9ea513cf917da2e2` (`docs/migration/hermes-kanban-capability-2026-10-12.md`).
+`9f4620e0c712ece884d47e34c9ea513cf917da2e` (`docs/migration/hermes-kanban-capability-2026-10-12.md`).
 
 ## Legacy V3 architecture and code snapshot
 

@@ -7,7 +7,7 @@ the dispatcher on 2026-10-13. This records the decision and lane dispositions; i
 not authorize deployment, credentials, guest changes or the remaining owner gates.
 The scheduler plan is the dispatcher handoff `scheduler-plan-b-20261013` (working
 input, not yet a repository document). WP1 capability evidence is recorded on
-`agent/wp1-hermes-kanban-20261012` at `9f4620e0c712ece884d47e34c9ea513cf917da2e2`
+`agent/wp1-hermes-kanban-20261012` at `9f4620e0c712ece884d47e34c9ea513cf917da2e`
 (`docs/migration/hermes-kanban-capability-2026-10-12.md`).
 Its source findings support the design; the installed CLI bootstrap issue remains
 unresolved and runtime capability is not claimed here.

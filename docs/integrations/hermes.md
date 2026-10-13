@@ -22,7 +22,7 @@ Guest 231 still has no terminal, code-execution, browser or coding-CLI toolsets,
 Proxmox root access and no generic shell key. Documentation examples use `192.0.2.0/24`,
 `example.invalid`, `pve-node` and `<pve-ssh-alias>`; real deployment values belong in
 configuration. The WP1 capability record is on `agent/wp1-hermes-kanban-20261012` at
-`9f4620e0c712ece884d47e34c9ea513cf917da2e2`
+`9f4620e0c712ece884d47e34c9ea513cf917da2e`
 (`docs/migration/hermes-kanban-capability-2026-10-12.md`); it is evidence about pinned
 Hermes source and its limits, not deployment evidence.
 
