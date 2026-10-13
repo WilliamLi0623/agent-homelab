@@ -20,6 +20,24 @@ kanban:
     # None = any profile; a set = fail-closed allowlist. List OWNER-SPECIFIED.
     # NOTE: scheduler is deliberately absent — it routes, it is not spawned.
 
+  # --- automatic decomposition (owner design: GLM never plans) ---
+  # kanban.auto_decompose defaults TRUE (config_defaults.py:1941): every
+  # tick auto-runs the decomposer on Triage tasks (up to
+  # auto_decompose_per_tick: 3) BEFORE dispatch fans out
+  # (kanban_watchers.py:304-307), via the auxiliary LLM
+  # auxiliary.kanban_decomposer (aux inherits the main model by default —
+  # "auto" = main agent's model, config_defaults.py:755; decompose call
+  # kanban_decompose.py:303-326), independent of dispatch_profiles
+  # (kanban_watchers_dispatcher.py:247-290). The scheme says GLM never
+  # plans, so this template sets auto_decompose: false — decomposition is
+  # manual (`hermes kanban decompose <id>` / dashboard button) or a
+  # planner-model turn, never a scheduler/runner aux call. If P6 later
+  # wants automatic decomposition, route auxiliary.kanban_decomposer to the
+  # planner model AND validate live that triage decomposition calls it —
+  # dispatch_profiles/SOUL routing alone does NOT constrain it (review P2-1).
+  auto_decompose: false
+  auto_decompose_per_tick: 3 # PROVEN default; cap only matters if re-enabled.
+
   # --- orphan / stale handling ---
   reconcile_orphans: true # PROVEN default true.
   dispatch_stale_timeout_seconds: 14400 # PROVEN default; 0 = off.

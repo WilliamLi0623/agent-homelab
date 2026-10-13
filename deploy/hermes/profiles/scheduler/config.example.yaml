@@ -24,10 +24,12 @@
 # - exact GLM model catalog string;
 # - GLM credential via a SHORT-LIVED-helper custom provider entry
 #   (providers.<name>.key_cmd, cli-config.yaml.example:223-255,
-#   runtime_provider_custom.py:567-573) — the commented argv-list shape below
-#   is NOT the demonstrated string shape; validate before use. Contract:
-#   print ONLY the token on stdout (bare or JSON access_token).
-# Minimum version: v0.21.6 (observed; upgrading is an owner gate).
+#   runtime_provider_custom.py:159-161,567-573) — the commented shape below
+#   is a key_cmd STRING (review P3: not an argv list); validate before use.
+#   Contract: print ONLY the token on stdout (bare or JSON access_token).
+# Checked/sufficient pinned version: v0.21.6 (true minimum NOT_PROBED/
+# unknown; upgrading is an owner gate). Profile secret lookup is
+# source-proven only; deployment isolation NOT_PROBED.
 
 model:
   provider: "zai" # PROVEN provider value for the GLM backend (P1b Q1).
@@ -48,15 +50,29 @@ model:
 
 # Built-in tool boundary (owner design; enforced HERE, not by MCP globs):
 agent:
-  disabled_toolsets: ["terminal", "browser", "code_execution", "delegation"]
+  disabled_toolsets: ["terminal", "browser", "code_execution", "delegation",
+    "cronjob", "file", "computer_use", "skills"]
   # Scheduler inspects (quota, instances, board state) and routes; it never
-  # executes mutations. Subtracted LAST at tool granularity
-  # (model_tools.py:331-336) so hermes-cli cannot re-enable them.
+  # executes mutations. cronjob_manage is a SEPARATE script executor
+  # (cronjob_tools.py:1110-1121; cron/scheduler_script.py:400-430,486 —
+  # outside MCP); file/computer_use/skills are further local
+  # script/file-execution paths (toolsets.py). Subtracted LAST at tool
+  # granularity (model_tools.py:331-336) so hermes-cli cannot re-enable them.
+
+# Explicit platform allowlist (authoritative — tools_config.py:637-640;
+# verified: platform_toolsets.cli=[kanban] resolves to exactly {kanban}).
+# CLI platform key "cli" (platforms.py:15). MCP entry merged separately
+# (tools_config.py:698-710).
+platform_toolsets:
+  cli: ["kanban"]
 
 toolsets: ["kanban"] # profile-wide opt-in, fallback only (a saved
   # platform_toolsets list is authoritative — tools_config.py:637-640).
   # Scheduler is NOT in dispatch_profiles (it routes, it is not spawned);
   # this opt-in covers orchestrator-side board reads only.
+  # DEPLOYMENT ACCEPTANCE (NOT_PROBED live): rerun tool-name resolution +
+  # availability checks on the guest after wiring; extend disabled_toolsets
+  # if the resolver exposes any further execution-capable built-in.
 
 mcp_servers:
   homelab-ops-mcp:

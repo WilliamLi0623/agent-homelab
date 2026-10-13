@@ -33,7 +33,10 @@
 # - key_cmd placement: ONLY on custom-provider entries
 #   (providers.<name>.key_cmd, cli-config.yaml.example:223-255,
 #   runtime_provider_custom.py:567-573) — NOT a bare model.key_cmd list.
-# Minimum version: v0.21.6 (observed; upgrading is an owner gate).
+# Checked/sufficient pinned version: v0.21.6 (observed in the P1b/WP1/P1c-v2
+# probes; true minimum NOT_PROBED/unknown; upgrading is an owner gate).
+# Profile secret lookup (.env scoping) is source-proven only; deployment
+# isolation (OS/account) is NOT_PROBED.
 
 model:
   provider: "anthropic" # PROVEN provider value (P1b Q1).
@@ -49,15 +52,33 @@ model:
 
 # Built-in tool boundary (owner design; enforced HERE, not by MCP globs):
 agent:
-  disabled_toolsets: ["terminal", "browser", "code_execution", "delegation"]
+  disabled_toolsets: ["terminal", "browser", "code_execution", "delegation",
+    "cronjob", "file", "computer_use", "skills"]
   # terminal: terminal/process_manage; browser: browser_* (incl. exec/vault);
   # code_execution: execute_code; delegation: delegate_task (coding-CLI
-  # delegation AND async subagent spawn). Subtracted LAST at tool granularity
-  # (model_tools.py:331-336), so the hermes-cli composite cannot re-enable
-  # them. Kanban tools are NOT disabled here: the planner needs the kanban
-  # toolset for orchestrator-side turns (list/unblock visible only WITHOUT
-  # HERMES_KANBAN_TASK — kanban_tools.py:83-102,301-308; a dispatched planner
-  # worker is refused them regardless of toolset — probe A4).
+  # delegation AND async subagent spawn); cronjob: cronjob_manage — a
+  # SEPARATE script executor (script/no_agent jobs run .sh via bash else
+  # python through subprocess.Popen OUTSIDE MCP — cronjob_tools.py:1110-1121,
+  # cron/scheduler_script.py:400-430,486; disabling execute_code/terminal
+  # does NOT close it); file: read_file/write_file/patch/search_files;
+  # computer_use: desktop control via cua-driver (toolsets.py);
+  # skills: skill_view/skill_manage can load+run skill-bundled instructions.
+  # Subtracted LAST at tool granularity (model_tools.py:331-336), so the
+  # hermes-cli composite cannot re-enable them. Kanban tools are NOT
+  # disabled here: the planner needs the kanban toolset for
+  # orchestrator-side turns (list/unblock visible only WITHOUT
+  # HERMES_KANBAN_TASK — kanban_tools.py:83-102,301-308; a dispatched
+  # planner worker is refused them regardless of toolset — probe A4).
+
+# Explicit platform allowlist (authoritative over the legacy toolsets key
+# below — tools_config.py:637-640; verified: platform_toolsets.cli=[kanban]
+# resolves to exactly {kanban}, while legacy toolsets:[kanban] alone falls
+# back to the hermes-cli composite incl. cronjob+file). The CLI platform key
+# is "cli" (platforms.py:15, default_toolset hermes-cli). MCP server entry
+# homelab-ops-mcp below is unaffected (merged separately —
+# tools_config.py:698-710).
+platform_toolsets:
+  cli: ["kanban"]
 
 toolsets: ["kanban"] # legacy profile-wide opt-in, fallback only (a saved
   # platform_toolsets list is authoritative over it — tools_config.py:637-640).
@@ -65,6 +86,9 @@ toolsets: ["kanban"] # legacy profile-wide opt-in, fallback only (a saved
   # turns expose kanban_list/kanban_unblock for the release step. Dispatched
   # workers get lifecycle tools via the dispatcher binding regardless
   # (model_tools.py:319-323), but NEVER list/unblock (env-bound refusal).
+  # DEPLOYMENT ACCEPTANCE (NOT_PROBED live): rerun tool-name resolution +
+  # availability checks on the guest after wiring; if the resolver exposes
+  # any further execution-capable built-in, extend disabled_toolsets above.
 
 mcp_servers:
   homelab-ops-mcp:

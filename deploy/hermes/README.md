@@ -7,14 +7,17 @@ hosts, no secret values. Documentation values only: `192.0.2.0/24`,
 
 Subject: Hermes Agent v0.21.6 (upstream `908e4a4b`, install stamp
 `818c13be`). Provenance: `P1b hermes-noncontroller-capability-2026-10-13.md`
-(branch `agent/p1b-hermes-capability-20261013` @ `233a67e`) + `WP1
-hermes-kanban-capability-2026-10-12.md`
+as CORRECTED on branch `agent/p1b-v2-20261013` @ `942b75c` (the original @
+`233a67e` contains superseded uncertainty/retry claims — use the corrected
+revision) + `WP1 hermes-kanban-capability-2026-10-12.md`
 (`agent/wp1-hermes-kanban-20261012` @ `9f4620e`) + `P1c-v2
 hermes-escalation-probe-2026-10-13.md` (corrected after independent review;
-@ `db41084`). Config keys verified read-only against that pinned checkout;
-anything those documents label NOT_PROBED/ABSENT is an open item below,
-never a capability. Independently reviewed once (CHANGES_REQUESTED);
-this revision addresses all 4 P1 + the P2s.
+@ `db41084`). Config keys verified read-only against that pinned checkout
+(incl. a live resolver run: `platform_toolsets.cli: [kanban]` resolves to
+exactly `{kanban}`); anything those documents label NOT_PROBED/ABSENT is an
+open item below, never a capability. Independently reviewed twice
+(CHANGES_REQUESTED both); this revision addresses the re-review's 2 P1 +
+3 P2 (+ P3 provenance).
 
 ## Files
 
@@ -28,19 +31,36 @@ this revision addresses all 4 P1 + the P2s.
 | `profiles/runner/SOUL.example.md` | Runner SOUL: work-the-card loop, A-relay escalation, unconditional protected targets. |
 | `profiles/vm101-runner/config.example.yaml` | `vm101-runner` profile `config.yaml`: same as runner + `snapshot_vm101`/`rollback_vm101` (rollback needs explicit confirmation); VM101-class work only, concurrency 1, snapshot first. Built-ins disabled; `toolsets: [kanban]`. |
 | `profiles/vm101-runner/SOUL.example.md` | vm101-runner SOUL: STANDALONE (Hermes loads one SOUL.md per profile — no import mechanism; shared sections kept in sync by hand). Snapshot-first, concurrency-1, A-relay, unconditional protected targets. |
-| `kanban.example.yaml` | `kanban:` mapping in the live config on 231: `dispatch_in_gateway: true` (only on 231), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner, vm101-runner]`, `failure_limit: 1` with per-card `--max-retries 0` for mutating cards (P2-2 corrected: first-crash block is NOT released by raising `failure_limit` or fresh-profile assignment — explicit unblock required), `max_in_progress_per_profile: 1` (caveats in-file). |
+| `kanban.example.yaml` |    `kanban:` mapping documents `auto_decompose: false` (default true would
+   call the aux LLM inheriting the dispatching home's model before
+   dispatch — `config_defaults.py:1941`, `kanban_watchers.py:304-307`,
+   `kanban_decompose.py:303-326`; routing it to the planner model is a P6
+   live decision, not set here), `dispatch_in_gateway: true` (only on
+   231), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner, vm101-runner]`, `failure_limit: 1` with per-card `--max-retries 0` for mutating cards (P2-2 corrected: first-crash block is NOT released by raising `failure_limit` or fresh-profile assignment — explicit unblock required), `max_in_progress_per_profile: 1` (caveats in-file). |
 | `mcp.example.yaml` | Shared entry shape for the ONE local stdio server `homelab-ops-mcp`; per-profile allowlists live in the profile configs. Accepted timeout key `timeout` (P2-1 corrected). Mid-call stdio loss = outcome_uncertain, do NOT retry, settle via reconcile_* only. Default `include: []` (registers nothing) until P6 wires the probed tool list. |
 
 Each profile declares its OWN `homelab-ops-mcp` entry (`mcp_servers` is read
-from the active profile's config — PROVEN) AND disables the forbidden
+from the active profile's config — PROVEN), disables the forbidden
 built-in toolsets in its own config via `agent.disabled_toolsets:
-[terminal, browser, code_execution, delegation]` — subtracted LAST at tool
-granularity even when the `hermes-cli` composite re-enables them
-(`model_tools.py:331-336`, issue `17309`). An MCP `include` filter affects
-only that server and NEVER disables built-ins (`tools_config.py:577-588`
-falls back to the default CLI bundle otherwise). Hermes reaches execution
-ONLY through `homelab-ops-mcp`; terminal, code-execution, browser and
-coding-CLI (delegation) toolsets stay disabled on guest 231 (review P1-1).
+[terminal, browser, code_execution, delegation, cronjob, file,
+computer_use, skills]` — subtracted LAST at tool granularity even when
+the `hermes-cli` composite re-enables them (`model_tools.py:331-336`,
+issue `17309`) — AND pins the explicit platform allowlist
+`platform_toolsets: {cli: [kanban]}` (authoritative over the legacy
+`toolsets` key, which alone falls back to the composite incl.
+cronjob+file — `tools_config.py:637-640`; verified by resolver run).
+Why both: `disabled_toolsets` alone leaves the composite's remaining
+built-ins (cronjob_manage = a SEPARATE script executor running .sh via
+bash else python through `subprocess.Popen` OUTSIDE MCP —
+`cronjob_tools.py:1110-1121`, `cron/scheduler_script.py:400-430,486`;
+plus file/computer_use/skills local paths), and `toolsets: [kanban]`
+alone is only a legacy opt-in, not a restrictive allowlist. An MCP
+`include` filter affects only that server and NEVER disables built-ins
+(`tools_config.py:577-588`). Hermes reaches execution ONLY through
+`homelab-ops-mcp`. DEPLOYMENT ACCEPTANCE (NOT_PROBED live): rerun
+tool-name resolution + availability checks on the guest after wiring and
+extend `disabled_toolsets` if the resolver exposes any further
+execution-capable built-in (review P1-1).
 
 ## Escalation — A-relay (Shape A as written does NOT work end to end)
 
@@ -112,9 +132,19 @@ probe B1-B3) is the documented alternative needing no orchestrator.
    P1b/WP1 environments (`no dependency environment is committed`);
    CLI-surface evidence is source + venv-import level except Q3 (live at the
    DB layer). Owner gate to repair before end-to-end CLI evidence.
-9. Minimum version v0.21.6 observed; upgrading is an owner gate.
+9. Checked/sufficient pinned version v0.21.6 observed in the probes; true
+   minimum NOT_PROBED/unknown; upgrading is an owner gate. Profile secret
+   lookup (`.env` scoping) is source-proven only; deployment isolation
+   (OS/account) is NOT_PROBED (review P2-2).
 10. UNBOUND release actor placement (operator / cron-orchestrator / gateway
     turn) — OPEN OWNER DECISION. No profile here pretends to be it.
+11. Platform guard enforcement (VMID fencing, idempotency, uncertain
+    settlement, limits, audit) is a MANDATORY P2/deployment acceptance
+    dependency: the homelab-ops-mcp implementation lane is reviewed
+    separately, its review verdict is CHANGES_REQUESTED, and NO
+    implementation SHA is approved — none is named here as implemented
+    fact. In particular a destroy_worker ID guard alone does not prove
+    every other tool can never touch LXC210 (review P2-3).
 
 ## Live probe plan (P6, in order — owner/operator runs these, not this task)
 

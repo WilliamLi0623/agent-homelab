@@ -25,7 +25,9 @@
 #   rollback_vm101 explicit-confirmation argument (P2-TASK.md:8);
 # - per-profile-only cap mapping (NOT_PROBED — the proven key is one int for
 #   every profile, so 1 also caps planner/runner spawns; see kanban template).
-# Minimum version: v0.21.6 (observed; upgrading is an owner gate).
+# Checked/sufficient pinned version: v0.21.6 (true minimum NOT_PROBED/
+# unknown; upgrading is an owner gate). Profile secret lookup is
+# source-proven only; deployment isolation NOT_PROBED.
 
 model:
   provider: "zai" # PROVEN provider value for the GLM backend (P1b Q1).
@@ -41,13 +43,24 @@ model:
 
 # Built-in tool boundary (owner design; enforced HERE, not by MCP globs):
 agent:
-  disabled_toolsets: ["terminal", "browser", "code_execution", "delegation"]
+  disabled_toolsets: ["terminal", "browser", "code_execution", "delegation",
+    "cronjob", "file", "computer_use", "skills"]
   # Fixed-target runner: VM101-class work only through homelab-ops-mcp.
+  # cronjob_manage is a SEPARATE script executor outside MCP
+  # (cronjob_tools.py:1110-1121; cron/scheduler_script.py:400-430,486).
   # Subtracted LAST at tool granularity (model_tools.py:331-336).
+
+# Explicit platform allowlist (authoritative — tools_config.py:637-640;
+# verified: platform_toolsets.cli=[kanban] resolves to exactly {kanban}).
+platform_toolsets:
+  cli: ["kanban"]
 
 toolsets: ["kanban"] # profile-wide opt-in, fallback only
   # (tools_config.py:637-640). Worker lifecycle subset in practice;
   # list/unblock env-refused for HERMES_KANBAN_TASK workers (probe A4).
+  # DEPLOYMENT ACCEPTANCE (NOT_PROBED live): rerun tool-name resolution +
+  # availability checks on the guest after wiring; extend disabled_toolsets
+  # if the resolver exposes any further execution-capable built-in.
 
 mcp_servers:
   homelab-ops-mcp:
