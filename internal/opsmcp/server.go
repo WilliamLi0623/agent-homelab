@@ -163,6 +163,7 @@ type Config struct {
 	VM101Host         string
 	SSHBinary         string
 	Token             string
+	Secrets           []string
 	PVEBaseURL        string
 	PVENode           string
 	Pool              string
@@ -213,6 +214,11 @@ func LoadConfig(env map[string]string) (Config, error) {
 	cfg.VM101Host = env["HOMELAB_OPS_MCP_VM101_HOST"]
 	cfg.SSHBinary = env["HOMELAB_OPS_MCP_SSH_BINARY"]
 	cfg.Token = env[cfg.TokenEnvVar]
+	for name, value := range env {
+		if credentialName(name) && value != "" {
+			cfg.Secrets = append(cfg.Secrets, value)
+		}
+	}
 	if !filepath.IsAbs(cfg.StatePath) || !filepath.IsAbs(cfg.AuditPath) || cfg.VM101Host == "" || cfg.SSHBinary == "" || cfg.Token == "" {
 		return Config{}, ErrInvalidArguments
 	}
@@ -635,12 +641,12 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) ([]string, e
 	if err != nil {
 		return nil, err
 	}
+	out = strings.Split(s.redact(strings.Join(out, "\n")), "\n")
 	if len(out) > lines {
 		out = out[len(out)-lines:]
 	}
 	total := 0
 	for i, line := range out {
-		line = s.redact(line)
 		if len(line) > 4096 {
 			line = line[:4096]
 		}
@@ -953,7 +959,7 @@ func (s *Server) callTool(ctx context.Context, name string, arguments json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"run_id": runID, "lines": out}, nil
+		return map[string]any{"run_id": runID, "lines": out, "untrusted": true}, nil
 	case "cancel_run":
 		runID, err := callString(args, "run_id", true)
 		if err != nil {
@@ -997,15 +1003,13 @@ func bytesTrimSpaceJSON(raw json.RawMessage) json.RawMessage {
 func (s *Server) hasToken(text string) bool {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return s.token != "" && strings.Contains(text, s.token)
+	return redactKnown(text, append([]string{s.token}, s.config.Secrets...)) != text
 }
 func (s *Server) redact(text string) string {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if s.token != "" {
-		text = strings.ReplaceAll(text, s.token, "[redacted]")
-	}
-	return redactCredentials(text)
+	secrets := append([]string{s.token}, s.config.Secrets...)
+	return redactTail(text, secrets)
 }
 func safeError(err error) error {
 	for _, known := range []error{ErrUnsupportedRunContract, ErrOutcomeUncertain, ErrInvalidArguments, ErrVMIDRefused, ErrPoolMismatch, ErrTagMismatch, ErrNotFound, ErrIdempotencyConflict, ErrLimitExceeded, ErrUnknownUnresolved} {
@@ -1016,8 +1020,26 @@ func safeError(err error) error {
 	return errors.New("tool execution failed")
 }
 
+// RefuseToolCall audits dispatch refusals with a fixed identity and no caller data.
+func (s *Server) RefuseToolCall() error {
+	if err := s.audit.Write("scheduler", "invalid", "", "refused", 0, "", time.Now()); err != nil {
+		return ErrOutcomeUncertain
+	}
+	return ErrInvalidArguments
+}
+
 // CallTool is the single audit/reply boundary, including rejected arguments.
 func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage) (value any, err error) {
+	known := false
+	for _, tool := range ToolTable() {
+		if tool.Name == name {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return nil, s.RefuseToolCall()
+	}
 	start := time.Now()
 	profile := "scheduler"
 	card := ""
@@ -1044,6 +1066,9 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 		result := "ok"
 		if err != nil {
 			result = "error"
+			if errors.Is(err, ErrInvalidArguments) {
+				result = "refused"
+			}
 			if errors.Is(err, ErrOutcomeUncertain) {
 				result = "uncertain"
 			}

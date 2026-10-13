@@ -50,9 +50,11 @@ func run(stdin io.Reader, stdout io.Writer) error {
 	// Configuration only through env vars or a config file. Real values are
 	// deployment configuration; this binary never embeds them.
 	env := map[string]string{}
-	for _, name := range []string{"PVE_BASE_URL", "PVE_NODE", "SSH_HOSTS", "MAX_WORKERS", "MAX_LARGE", "VM101_MAX_RUNS", "VM101_HOST", "STATE_PATH", "AUDIT_PATH", "SSH_BINARY", "PVE_TOKEN"} {
-		key := "HOMELAB_OPS_MCP_" + name
-		env[key] = os.Getenv(key)
+	for _, entry := range os.Environ() {
+		name, value, ok := strings.Cut(entry, "=")
+		if ok {
+			env[name] = value
+		}
 	}
 	config, err := opsmcp.LoadConfig(env)
 	if err != nil {
@@ -169,6 +171,13 @@ func (b *stdioBackend) dispatch(input rpcRequest) rpcResponse {
 	case "tools/call":
 		var params toolCallParams
 		if err := json.Unmarshal(firstObject(input.Params), &params); err != nil || strings.TrimSpace(params.Name) == "" {
+			if b.server != nil {
+				err := b.server.RefuseToolCall()
+				if errors.Is(err, opsmcp.ErrOutcomeUncertain) {
+					b.uncertain = true
+					return toolResult(id, toolErrorText(err), true)
+				}
+			}
 			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "Invalid params"}}
 		}
 		if b.server == nil {

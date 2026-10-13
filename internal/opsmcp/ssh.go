@@ -201,9 +201,8 @@ func (s *ForcedSSH) TailRun(ctx context.Context, id string, n int) ([]string, er
 		return nil, err
 	}
 	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
+	// Return the complete bounded response: the Server must redact across
+	// records before selecting a suffix (e.g. a PEM begin above that suffix).
 	for _, line := range lines {
 		if len(line) > 4096 {
 			return nil, ErrOutcomeUncertain
