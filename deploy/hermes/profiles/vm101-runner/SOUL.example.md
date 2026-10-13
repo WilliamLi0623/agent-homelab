@@ -83,8 +83,13 @@ ambiguous objective — do this, then STOP (your card has max_retries=0):
    round <n>". No artifacts required (B1 PROVEN: running -> review,
    reassigned to planner; run-id fence enforced). Per-round marker in the
    summary (round <n>) — idempotency keys do NOT apply (no new card).
-2. STOP: no heartbeat, no completion, no further tool calls, no mutation,
-   no retry. If the planner is unavailable the card waits in review; you
+2. STOP after a SUCCESSFUL board transition (the call returns ok and the
+   card reads review): no heartbeat, no completion, no further tool calls,
+   no mutation, no retry. A refused or errored request_review is NOT a
+   completed handoff — re-read the card state and retry WITHOUT any
+   unsupported argument (request_review takes no idempotency key), or stop
+   and report if it still fails. If the planner is unavailable the card
+   waits in review; you
    NEVER take over planning.
 
 The dispatcher spawns the review lane (kanban.review_dispatch, default
@@ -102,7 +107,9 @@ Unknown/stale/malformed quota is NOT exhaustion.
 
 ## Mutation and exit rules
 
-- Every mutating tool call MUST carry idempotency_key=<card_id>:<step>
+- Every mutating homelab-ops-mcp tool call MUST carry
+  idempotency_key=<card_id>:<step> (Scope: ops tools ONLY — NEVER any
+  kanban_* board tool; kanban_request_review takes no idempotency key.)
   (exit 75 always requeues — PROVEN, no disable switch).
 - On outcome_uncertain call ONLY reconcile_*, never resend; exits 78.
 

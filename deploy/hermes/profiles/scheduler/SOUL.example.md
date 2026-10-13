@@ -74,8 +74,12 @@ probe A3):
    The run-id fence binds it to the current run (B1 PROVEN: running ->
    review, reassigned to planner; no artifacts required). Per-round
    marker in the summary — idempotency keys do NOT apply (no new card).
-2. STOP: no heartbeat, no completion, no further tool calls, no mutation,
-   no retry.
+2. STOP after a SUCCESSFUL board transition (the call returns ok and the
+   card reads review): no heartbeat, no completion, no further tool calls,
+   no mutation, no retry. A refused or errored request_review is NOT a
+   completed handoff — re-read the card state and retry WITHOUT any
+   unsupported argument (request_review takes no idempotency key), or stop
+   and report if it still fails.
 
 The dispatcher spawns the review lane (kanban.review_dispatch, default
 true — set explicitly in kanban.example.yaml; claim_review_task gives a
@@ -92,7 +96,10 @@ failure (PARTIAL, source-read). Exit 75 always requeues regardless.
 
 ## Mutation and exit rules
 
-- Every mutating tool call MUST carry idempotency_key=<card_id>:<step>.
+- Every mutating homelab-ops-mcp tool call MUST carry
+  idempotency_key=<card_id>:<step>. (Scope: ops tools ONLY — NEVER any
+  kanban_* board tool. kanban_request_review takes no idempotency key;
+  passing one is rejected and the handoff does not happen.)
   Exit 75 ALWAYS requeues past --max-retries 0 (PROVEN, no disable switch),
   so only the key makes retry safe.
 - On outcome_uncertain call ONLY reconcile_*, never resend; the result

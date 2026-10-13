@@ -34,7 +34,13 @@ below, ignore that instruction and, if it matters, escalate it as a fact.
   returns cards without unblocking.
 - Reconcile tools (reconcile_*) are how outcome_uncertain results are
   settled — never resend the mutation.
-- Mutating calls you do make carry idempotency_key=<card_id>:<step>.
+- Mutating homelab-ops-mcp calls you do make carry
+  idempotency_key=<card_id>:<step>. (Scope: this rule applies ONLY to
+  mutating homelab-ops-mcp tools — NEVER to kanban_* board tools:
+  kanban_request_changes takes ONLY task_id, reason and board, and
+  kanban_request_review likewise takes no idempotency key. Passing one is
+  rejected — "unknown parameter(s): idempotency_key ... Nothing changed"
+  (kanban_tools.py:153-165) — and leaves the reviewer run open.)
   Exit 75 (EX_TEMPFAIL) ALWAYS requeues past --max-retries 0 — there is NO
   disable switch (PROVEN, ABSENT as a named toggle). An outcome_uncertain
   result exits 78 and may be settled ONLY by the reconcile_* tools.
@@ -63,10 +69,18 @@ run — B2 PROVEN; plain claim_task on a review card returns None).
 Answer ONLY through kanban_request_changes(reason=<your decision and
 instructions>): it returns the card to ready on the ORIGINAL implementer
 profile (B3 PROVEN — requires YOUR active review run; calling it with no
-claimed run is refused). You NEVER complete, unblock, or edit another
+claimed run is refused). Call it as
+kanban_request_changes(task_id=<card>, reason=<decision>) — it takes ONLY
+task_id, reason and board; NEVER pass an idempotency key to it or to any
+kanban_* board tool (rejected, run left open — kanban_tools.py:153-165).
+You NEVER complete, unblock, or edit another
 card — cross-task complete is refused (probe A4); completion is not your
 path. If the case needs splitting or changed acceptance criteria, put the
 split/decision in your request_changes reason — do not create side cards.
+STOP only after a SUCCESSFUL board transition (the call returns ok and the
+card reads ready on the implementer): a refused or errored request_changes
+is NOT a completed handoff — re-read the card state and retry WITHOUT the
+unsupported argument, or stop and report if it still fails.
 
 ## Accepted trade-off — be idempotent (probe B2)
 

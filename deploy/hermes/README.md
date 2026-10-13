@@ -220,11 +220,11 @@ import yaml
 cfg = yaml.safe_load(open('deploy/hermes/kanban.example.yaml'))
 k = cfg['kanban']
 assert (k['dispatch_in_gateway'], k['dispatch_profiles'], k['auto_decompose'],
-        k['reconcile_orphans'], k['dispatch_stale_timeout_seconds'],
-        k['failure_limit'], k['max_in_progress'],
-        k['max_in_progress_per_profile']) == (
-    True, ['planner', 'runner', 'vm101-runner'], False, True, 14400, 1,
-    None, 1)
+        k['review_dispatch'], k['reconcile_orphans'],
+        k['dispatch_stale_timeout_seconds'], k['failure_limit'],
+        k['max_in_progress'], k['max_in_progress_per_profile']) == (
+    True, ['planner', 'runner', 'vm101-runner'], False, True, True, 14400,
+    1, None, 1)
 assert (cfg['auxiliary']['kanban_decomposer']['provider'],
         cfg['auxiliary']['kanban_decomposer']['model']) == (
     'anthropic', 'claude-sonnet-5-5')
