@@ -201,13 +201,21 @@ each claim as exactly one command; only what one replay proves is PROVEN:
   resolved to `[runner]`); with a present-but-empty list, NO cards were selected
   (fail-closed, allowlist `[]`). `profile_exists`: `planner=True`, `runner=True`,
   `ghost-profile-xyz=False`.
-- E-budget (PARTIAL, mechanism read + observed symptom): in a mixed tick the
-  review-lane reservation (`ready_budget` holdback when spawnable review rows
-  exist, `kanban_db_dispatch.py:2380-2394`) can hold a ready planner card back
-  one slot even under cap — one mixed-tick observation left a second planner
-  card neither spawned nor capped. Size `max_spawn` so the reservation cannot
-  starve the planner lane; the exact starvation boundary is NOT_PROBED (needs a
-  live multi-tick backlog).
+- E-budget (PROVEN, `fix2_budget.py` on an isolated home, tuple-aware reads of
+  the raw dispatcher fields). Correction: the earlier `fix_e.py` mixed-tick
+  "observed symptom" is WITHDRAWN — it tested a task-id string for membership
+  in `skipped_per_profile_capped`, which holds `(task_id, profile, count)`
+  tuples, so its false/empty cap output proved nothing. Correct re-run (one
+  ready runner + two ready planners, NO review rows, cap=1): `spawned=[runner,
+  planner-one]`, `skipped_per_profile_capped=[(planner-two, planner, 1)]` — the
+  second planner WAS capped; the reservation cannot explain anything with no
+  review rows present. Reservation isolation (one fresh ready planner + one
+  `review` row, `max_spawn=1`, no per-profile cap): `spawned=[review-card]`,
+  the ready planner deferred — the `ready_budget` holdback
+  (`kanban_db_dispatch.py:2380-2394`) observably reserves the single slot for
+  the review lane. Practical rule: size `max_spawn` so the reservation cannot
+  stall the planner lane under backlog; the exact multi-tick starvation
+  boundary is NOT_PROBED (needs a live backlog, listed below).
 
 ## Shape B — `kanban_request_review(reviewer=planner)` same-card handoff
 
@@ -323,13 +331,15 @@ first:
    planner card; the planner worker writes its decision with `kanban_comment`
    on the ORIGINAL (cross-task commenting is open and observed `{ok: true}`)
    and `kanban_complete`s its OWN esc card; a separately identified UNBOUND
-   orchestrator/operator step (no `HERMES_KANBAN_TASK`) then runs
-   `kanban_unblock(orig)` — observed `blocked → ready`, failures reset, card
-   re-selected by the next dispatch tick. If the `esc → orig` parent edge is
-   used, the orchestrator step MUST complete esc first (else unblock lands orig
-   in `todo`); either order works once esc is `done` (observed: unblock after
-   esc-done → `ready` → re-dispatched). The orchestrator release is a new
-   required actor — it cannot be the dispatched planner worker.
+   orchestrator/operator step (no `HERMES_KANBAN_TASK`) first confirms the esc
+   card is `done` (via `kanban_list`/`kanban_show`, which only the unbound
+   context can call) and then runs `kanban_unblock(orig)` — observed
+   `blocked → ready`, failures reset, card re-selected by the next dispatch
+   tick. If the `esc → orig` parent edge is used, completing esc before
+   unblocking is REQUIRED (else unblock lands orig in `todo`, observed);
+   with esc `done`, unblock → `ready` → re-dispatched (observed). The release
+   step belongs to the unbound orchestrator/operator — it cannot be the
+   dispatched planner worker, which never gains list/unblock authority.
 2. **B (demonstrated worker-to-worker return, no orchestrator needed):**
    `request_review(reviewer=planner)` → dispatcher spawns the review lane
    (observed claim `review → running` with a reviewer run) → reviewer
@@ -391,7 +401,7 @@ Runner (dispatched, own card <orig-id>, card created with max_retries=0):
 Planner (dispatched on <esc-id>; CANNOT unblock <orig-id> — deterministic refusal):
 5. kanban_comment(task_id=<orig-id>, body="Planner decision round <n>: <do X>").
    Cross-task comments are the planner worker's ONLY write path to the original.
-6. kanban_complete(task_id=<esc-id>, summary="<decision>", result="<do X>).
+6. kanban_complete(task_id=<esc-id>, summary="<decision>", result="<do X>").
    The esc card MUST reach done before release if the esc->orig edge exists.
 Orchestrator/operator (UNBOUND context — no HERMES_KANBAN_TASK; a dispatched
 worker of any profile will be refused):
@@ -417,7 +427,8 @@ worker of any profile will be refused):
    two-profile dispatcher layout (one dispatcher per profile per DB), including
    the review-lane reservation under backlog.
 5. `kanban.dispatch_profiles` / `review_dispatch` / toolset wiring as deployed on
-   the guest (planner sees list/unblock; runner does not).
+   the guest (unbound orchestrator sees list/unblock; dispatched workers of any
+   profile do not).
 6. Real stdio MCP + model turns for both profiles (credential isolation,
    per-profile provider routing) — explicitly out of scope here.
 7. Stale-reclaim TTL path with a real dead worker PID (kill -9 mid-card) rather
@@ -425,20 +436,109 @@ worker of any profile will be refused):
 
 ## Method note (reproducibility)
 
-Read-only source inspection of the installed checkout plus scratch scripts
-(original round: `probe_a/b/c/d.py`; fix round: `fix_p1.py`, `fix_e.py`,
-`fix_cap.py`, `fix_gate.py`, plus the review-lane and A-relay one-liners quoted
-above) run with the dependency-venv interpreter against throwaway `HERMES_HOME`s
-(`init_db`; `planner`/`runner` profile dirs; per-home `HERMES_KANBAN_DB`;
-fake `HERMES_KANBAN_TASK`/`HERMES_KANBAN_RUN_ID`/`HERMES_KANBAN_CLAIM_LOCK`
-worker binding; stub `spawn_fn` returning dead PID `999999` — a stub tick still
-CLAIMS the card through the real dispatch path;
-`HERMES_KANBAN_CRASH_GRACE_SECONDS=0` where noted).
-No CLI invocation, gateway, model call, provider key, network use, or write to
-the real Hermes home. Claim locks are rendered `<host>:<pid>` throughout; no
-hostnames, addresses, tokens, or emails appear. All verdicts above rest on the
-scratch DB rows/events observed, with source file/line anchors where the code
-explains the mechanism.
+Hermes source provenance (immutable, read-only): Hermes Agent v0.21.6,
+install-stamp commit `818c13be1dc4fd28987e1e881a9408224afd4535`
+(upstream `908e4a4b`); `hermes --version` reports
+`Hermes Agent v0.21.6 (2026.9.24)`. Probes import `hermes_cli` + `tools` from
+that installed checkout via the dependency-venv interpreter:
+
+```sh
+VPY=.../installs/fbd349722a12ab71/environments/796bec1979364ccfad50cbba3f449547/venv/bin/python
+HERMES_HOME=/home/dev/scratch/<probe-home-0700> \
+PYTHONPATH=<installed-hermes-agent> \
+PYTHONDONTWRITEBYTECODE=1 \
+HERMES_KANBAN_DB=/home/dev/scratch/<probe-home-0700>/kanban.db \
+"$VPY" <probe-script>.py
+```
+
+Each probe home holds `profiles/planner/config.yaml` + `profiles/runner/
+config.yaml` (each `{}`), created by the script before `kb.init_db()`.
+Worker binding mirrors `_default_spawn` (`kanban_db_dispatch.py:2888`):
+`HERMES_KANBAN_TASK=<id>`, `HERMES_KANBAN_RUN_ID=<run>`,
+`HERMES_KANBAN_CLAIM_LOCK=<lock>`. A stub `spawn_fn` returns dead PID `999999`
+after appending the `[kanban-worker-exit] rc=N` trailer — the tick still CLAIMS
+the card through the real dispatch path; only the worker subprocess is fake.
+`HERMES_KANBAN_CRASH_GRACE_SECONDS=0` where noted.
+
+Exact reproduction snippets (sanitized; scratch task ids differ per run):
+
+Review-lane dispatch (E-review, isolated home — unclaimed `review` card IS
+dispatched and claimed with a reviewer run):
+
+```python
+v = kb.create_task(conn, title='rev review card', assignee='runner',
+                   max_retries=0, workspace_kind='scratch')
+assert kb.claim_task(conn, v) is not None
+os.environ['HERMES_KANBAN_TASK'] = v
+os.environ['HERMES_KANBAN_RUN_ID'] = str(kb.get_task(conn, v).current_run_id)
+kt._handle_request_review({'task_id': v, 'summary': 'need review',
+                           'reviewer': 'planner'})
+del os.environ['HERMES_KANBAN_TASK']; del os.environ['HERMES_KANBAN_RUN_ID']
+got = []
+kbd.dispatch_once(conn, spawn_fn=lambda task, *a, **k: (got.append(task.id), 999999)[1],
+                  reconcile_orphans=False, max_spawn=8, max_in_progress=8)
+t = kb.get_task(conn, v)  # running, new reviewer run, 'claimed'+'spawned' events
+```
+
+```json
+// observed output (ids synthetic):
+// request_review: {"ok": true, "status": "review"}
+// pre-tick: review planner
+// stub_spawned: ["t_..."]  post-tick: running planner, new run id
+// events: created, claimed, review_requested, claimed, tip_scratch_workspace, spawned
+```
+
+A-relay end-to-end (several commands — the first combined attempt failed, and
+the failure is part of the evidence):
+
+1. Combined create+block+link+dispatch+claim in one command FAILED at the
+   post-dispatch manual `claim_task(esc)`: the stub tick had ALREADY claimed
+   the card (`status: running`), so the redundant claim returned `None`
+   (`AssertionError`). Lesson: after a stub/real dispatch tick, bind to the
+   tick-opened run instead of claiming again.
+2. Binding to the tick-opened run, `kanban_comment(orig)` → `{ok: true}` and
+   `kanban_complete(esc)` closed the run (`completed` event, esc `done`) — but
+   the ad-hoc output parser raised `KeyError: 'status'` because the complete
+   reply carries no `status` field (`{ok, task_id, run_id, attachments}`).
+   Re-reading the reply keys and the DB gave: `comment_ok: true`,
+   `final: {orig: blocked, esc: done, orig_failures: 0}`.
+3. Orchestrator release (env cleared): `kb.unblock_task(conn, orig)` →
+   `{ok: true, orig: ready, failures: 0}`; next stub tick re-selected the
+   original (`orig_redispatch_selected: true`). Exact commands:
+
+```python
+# runner turn (bound to claimed orig):
+esc = json.loads(kt._handle_create(
+    {'title': 'arel esc', 'assignee': 'planner', 'body': 'decide X; origin ' + orig,
+     'idempotency_key': orig + ':escalate:round1',
+     'workspace_kind': 'scratch'}))['task_id']
+kt._handle_block({'task_id': orig, 'reason': 'waiting on ' + esc, 'kind': 'needs_input'})
+kb.link_tasks(conn, esc, orig)  # gated=false; statuses unchanged
+kbd.dispatch_once(conn, spawn_fn=stub999999, reconcile_orphans=False,
+                  max_spawn=8, max_in_progress=8)  # selects esc, opens run 2
+# planner turn (bound to the TICK-OPENED run — do NOT claim_task again):
+os.environ['HERMES_KANBAN_TASK'] = esc
+os.environ['HERMES_KANBAN_RUN_ID'] = str(kb.get_task(conn, esc).current_run_id)
+kt._handle_comment({'task_id': orig, 'body': 'planner decision: do X'})  # ok:true
+kt._handle_complete({'task_id': esc, 'summary': 'decided X', 'result': 'do X'})
+# orchestrator release (no HERMES_KANBAN_* env):
+kb.unblock_task(conn, orig)  # ok:true, blocked -> ready, failures 0
+```
+
+```json
+// observed final state: {"comment_ok": true, "final": {"orig": "blocked", "esc": "done",
+//   "orig_failures": 0}, "orig_redispatch_selected": false}
+// then after unblock: {"unblock_after_esc_done": {"ok": true, "orig": "ready",
+//   "failures": 0}, "redispatch": {"selected_orig": true}}
+```
+
+Scripts: original round `probe_a/b/c/d.py`; fix round `fix_p1.py`, `fix_e.py`,
+`fix_cap.py`, `fix_gate.py`, `fix2_budget.py` (all under scratch; all exited 0
+on replay). No CLI invocation, gateway, model call, provider key, network use,
+or write to the real Hermes home. Claim locks are rendered `<host>:<pid>`
+throughout; no hostnames, addresses, tokens, or emails appear. All verdicts
+above rest on the scratch DB rows/events observed, with source file/line
+anchors where the code explains the mechanism.
 
 ## Correction record (2026-10-13, after independent review of 20738cb)
 
@@ -468,3 +568,24 @@ evidence, not by rewording:
 - Review item 3 (Go test failures in `cmd/controller`, `internal/codexsession`,
   `internal/sessionruntime`): per FIX task, ignored — they reproduce on the
   base and no product file is touched by this docs-only change.
+
+## Correction record 2 (2026-10-13, after re-review of db41084)
+
+Re-review (`p1cvr-REVIEW.md`, codex-b, CHANGES_REQUESTED, 1 P1 + 3 P2) closed
+the release-authority, E-cap, E-allowlist, re-gating, retry-prerequisite,
+run-fence, round-key and companion items; this revision closes the remainder:
+
+- P1 (blocking): `fix_e.py` E-budget withdrawn (tuple-membership reporting bug —
+  task-id string tested against `(task_id, profile, count)` tuples). Correct
+  re-run `fix2_budget.py`: no-review-rows tick capped the second planner
+  `(id, planner, 1)`; reservation isolation (1 ready planner + 1 review row,
+  `max_spawn=1`) selected the review card and deferred the ready planner —
+  E-budget now PROVEN with exact raw outputs.
+- P2 release wording: orchestrator confirms esc `done` then lists/unblocks;
+  "MUST complete esc first" / "either order works" / "planner sees list/unblock"
+  removed.
+- P2 reproducibility: interpreter invocation, per-home setup, worker bindings,
+  E-review + A-relay snippets with observed outputs and the two instructive
+  failures (redundant claim `AssertionError`; complete-reply `KeyError`) now in
+  the Method note, with Hermes `v0.21.6` / `818c13be` provenance.
+- P3: `result="<do X>"` quote closed.
