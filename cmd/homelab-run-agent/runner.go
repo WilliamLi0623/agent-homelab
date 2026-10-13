@@ -1,10 +1,17 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +27,9 @@ const (
 	maxLine  = 32 << 10
 	maxTotal = 512 << 10
 )
+
+var ErrOutcomeUncertain = errors.New("launch outcome uncertain")
+var errWorkerCancelled = errors.New("worker cancelled before launch")
 
 var secretPatterns = []*regexp.Regexp{regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^\s,;]+`), regexp.MustCompile(`(?i)("?(?:access[_-]?token|refresh[_-]?token|api[_-]?key|token|password|secret)"?\s*[:=]\s*"?)[^\s,;"}]+`)}
 
@@ -143,6 +153,11 @@ func split(s string) ([]string, error) {
 }
 
 func ValidateWorktree(path string, roots []string) (string, error) {
+	for _, part := range strings.Split(path, string(filepath.Separator)) {
+		if part == ".." {
+			return "", errors.New("traversal rejected")
+		}
+	}
 	abs, e := filepath.Abs(path)
 	if e != nil {
 		return "", e
@@ -185,8 +200,14 @@ func ValidateWorktree(path string, roots []string) (string, error) {
 }
 
 type record struct {
+	Quiescent                             bool
+	LiveProcesses                         int
+	ProofPath                             string
 	ID, Worktree, Harness, Session, State string
 	Created                               time.Time
+	Version                               uint64
+	Branch, Base, Token, ProcessStart     string
+	WorkerStarted, CancelRequested        bool
 	ExitCode                              *int `json:"exit_code,omitempty"`
 	ProcessGroup                          int  `json:"process_group,omitempty"`
 }
@@ -208,7 +229,9 @@ func NewStore(root string, roots []string, tmux string, _ string) *Store {
 	if tmux == "" {
 		tmux = "tmux"
 	}
-	if absolute, err := filepath.Abs(root); err == nil { root = absolute }
+	if absolute, err := filepath.Abs(root); err == nil {
+		root = absolute
+	}
 	return &Store{root: root, roots: roots, tmux: tmux, binaries: map[string]string{"codex": "codex", "claude-code": "claude", "opencode": "opencode"}}
 }
 func (s *Store) runDir(id string) string { return filepath.Join(s.root, id) }
@@ -251,29 +274,169 @@ func selectedEnvironment(harness string) []string {
 
 func shellQuote(value string) string         { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
 func (s *Store) recordPath(id string) string { return filepath.Join(s.runDir(id), "run.json") }
+
+// A store-wide flock serializes durable lease and record transactions across processes.
+func (s *Store) locked(fn func() error) error {
+	if err := os.MkdirAll(s.root, 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(s.root, "transactions.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return fn()
+}
+func readBounded(path string, limit int64) ([]byte, error) {
+	f, e := os.Open(path)
+	if e != nil {
+		return nil, e
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(b)) > limit {
+		return nil, errors.New("file exceeds limit")
+	}
+	return b, e
+}
 func (s *Store) read(id string) (record, error) {
 	var r record
-	b, e := os.ReadFile(s.recordPath(id))
-	if e != nil {
-		return r, e
+	b, e := readBounded(s.recordPath(id), maxTotal)
+	if e == nil {
+		e = json.Unmarshal(b, &r)
 	}
-	e = json.Unmarshal(b, &r)
 	return r, e
 }
-func (s *Store) write(r record) error {
+func atomicFile(path string, b []byte) error {
+	f, e := os.CreateTemp(filepath.Dir(path), ".transaction-*")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	if e = f.Chmod(0600); e == nil {
+		_, e = f.Write(b)
+	}
+	if e == nil {
+		e = f.Sync()
+	}
+	ce := f.Close()
+	if e == nil {
+		e = ce
+	}
+	if e != nil {
+		return e
+	}
+	if e = os.Rename(f.Name(), path); e != nil {
+		return e
+	}
+	d, e := os.Open(filepath.Dir(path))
+	if e != nil {
+		return e
+	}
+	defer d.Close()
+	return d.Sync()
+}
+func (s *Store) writeUnlocked(r record) error {
+	old, e := s.read(r.ID)
+	if e == nil {
+		if old.Version != r.Version {
+			return errors.New("stale record version")
+		}
+		if terminal(old.State) && old.State != r.State && r.State != "cancelled" {
+			return errors.New("terminal transition rejected")
+		}
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
+	r.Version++
 	b, e := json.Marshal(r)
 	if e != nil {
 		return e
 	}
-	tmp := s.recordPath(r.ID) + ".tmp"
-	if e = os.WriteFile(tmp, b, 0600); e != nil {
-		return e
+	return atomicFile(s.recordPath(r.ID), b)
+}
+func (s *Store) write(r record) error { return s.locked(func() error { return s.writeUnlocked(r) }) }
+func (s *Store) update(id string, fn func(*record) error) (record, error) {
+	var r record
+	e := s.locked(func() error {
+		var e error
+		r, e = s.read(id)
+		if e != nil {
+			return e
+		}
+		if e = fn(&r); e != nil {
+			return e
+		}
+		if e = s.writeUnlocked(r); e != nil {
+			return e
+		}
+		r.Version++
+		return nil
+	})
+	return r, e
+}
+func terminal(state string) bool {
+	return state == "finished" || state == "cancelled" || state == "failed"
+}
+func (s *Store) leasePath(work string) string {
+	h := sha256.Sum256([]byte(work))
+	return filepath.Join(s.root, "lease-"+hex.EncodeToString(h[:]))
+}
+func (s *Store) release(r record) error {
+	return s.locked(func() error {
+		b, e := os.ReadFile(s.leasePath(r.Worktree))
+		if errors.Is(e, os.ErrNotExist) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if string(b) != r.ID {
+			return nil
+		}
+		return os.Remove(s.leasePath(r.Worktree))
+	})
+}
+func credentialForms(harness string) []string {
+	var forms []string
+	for _, v := range selectedEnvironment(harness) {
+		k, x, _ := strings.Cut(v, "=")
+		if !strings.Contains(k, "KEY") && !strings.Contains(k, "TOKEN") && !strings.Contains(k, "PASSWORD") {
+			continue
+		}
+		if x == "" {
+			continue
+		}
+		j, _ := json.Marshal(x)
+		forms = append(forms, x, string(j[1:len(j)-1]), url.QueryEscape(x), url.PathEscape(x), base64.StdEncoding.EncodeToString([]byte(x)), base64.RawStdEncoding.EncodeToString([]byte(x)), base64.URLEncoding.EncodeToString([]byte(x)), base64.RawURLEncoding.EncodeToString([]byte(x)), hex.EncodeToString([]byte(x)))
 	}
-	return os.Rename(tmp, s.recordPath(r.ID))
+	return forms
+}
+func redactValues(text, harness string) string {
+	for _, v := range credentialForms(harness) {
+		text = strings.ReplaceAll(text, v, "[REDACTED]") // Also mask prefixes at truncation/chunk boundaries.
+		for n := len(v) - 1; n >= 1; n-- {
+			if strings.HasSuffix(text, v[:n]) {
+				text = strings.TrimSuffix(text, v[:n]) + "[REDACTED]"
+				break
+			}
+		}
+	}
+	return Redact(text)
 }
 func (s *Store) append(id, typ, text string) error {
+	return s.locked(func() error { return s.appendUnlocked(id, typ, text) })
+}
+func (s *Store) appendUnlocked(id, typ, text string) error {
+	if r, e := s.read(id); e == nil {
+		text = redactValues(text, r.Harness)
+	}
 	p := filepath.Join(s.runDir(id), "events.ndjson")
-	prior, readErr := os.ReadFile(p)
+	prior, readErr := readBounded(p, maxTotal)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		return readErr
 	}
@@ -305,113 +468,160 @@ func (s *Store) append(id, typ, text string) error {
 	_, e = f.Write(append(b, '\n'))
 	return e
 }
-func (s *Store) Start(c Command) (record, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	dir := s.runDir(c.RunID)
-	if r, e := s.read(c.RunID); e == nil {
-		return r, nil
+
+type cappedOutput struct{ b bytes.Buffer }
+
+func (w *cappedOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	if w.b.Len() < maxLine {
+		keep := maxLine - w.b.Len()
+		if keep > n {
+			keep = n
+		}
+		w.b.Write(p[:keep])
 	}
+	return n, nil
+}
+func external(binary string, env []string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, args...)
+	if env != nil {
+		cmd.Env = env
+	}
+	w := &cappedOutput{}
+	cmd.Stdout = w
+	cmd.Stderr = w
+	cmd.WaitDelay = time.Second
+	e := cmd.Run()
+	return w.b.String(), e
+}
+func (s *Store) Start(c Command) (record, error) {
 	work, e := ValidateWorktree(c.Worktree, s.roots)
 	if e != nil {
 		return record{}, e
 	}
-	if e = os.MkdirAll(dir, 0700); e != nil {
-		return record{}, e
+	var r record
+	existing := false
+	e = s.locked(func() error {
+		if old, err := s.read(c.RunID); err == nil {
+			if old.Worktree != work || old.Harness != c.Harness {
+				return errors.New("run identity conflict")
+			}
+			r = old
+			existing = true
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if _, err := os.Stat(s.leasePath(work)); err == nil {
+			return errors.New("worktree already leased")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		branch, err := external("git", nil, "-C", work, "symbolic-ref", "HEAD")
+		if err != nil {
+			return errors.New("worktree requires a branch")
+		}
+		base, err := external("git", nil, "-C", work, "rev-parse", "HEAD")
+		if err != nil {
+			return errors.New("invalid worktree base")
+		}
+		token := make([]byte, 32)
+		if _, err = rand.Read(token); err != nil {
+			return err
+		}
+		r = record{ID: c.RunID, Worktree: work, Harness: c.Harness, Session: "hra-" + c.RunID, State: "starting", Created: time.Now().UTC(), Branch: strings.TrimSpace(branch), Base: strings.TrimSpace(base), Token: hex.EncodeToString(token)}
+		if err = os.MkdirAll(s.runDir(c.RunID), 0700); err != nil {
+			return err
+		}
+		if err = atomicFile(s.leasePath(work), []byte(c.RunID)); err != nil {
+			return err
+		}
+		if err = s.writeUnlocked(r); err != nil {
+			return err
+		}
+		r.Version++
+		return s.appendUnlocked(c.RunID, "started", "")
+	})
+	if e != nil || existing {
+		return r, e
 	}
-	lock := filepath.Join(dir, "writer.lock")
-	lf, e := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		return record{}, errors.New("run lock exists")
-	}
-	defer lf.Close()
-	r := record{ID: c.RunID, Worktree: work, Harness: c.Harness, Session: "hra-" + c.RunID, State: "starting", Created: time.Now().UTC()}
-	if e = s.write(r); e != nil {
-		return record{}, e
-	}
-	_ = s.append(c.RunID, "started", "")
 	exe, e := os.Executable()
 	if e != nil {
-		return record{}, e
+		return r, e
 	}
-	commandParts := []string{exe, "__worker", c.RunID, c.Harness, work}
-	for i := range commandParts {
-		commandParts[i] = shellQuote(commandParts[i])
+	parts := []string{exe, "__worker", c.RunID, c.Harness, work}
+	for i := range parts {
+		parts[i] = shellQuote(parts[i])
 	}
-	command := strings.Join(commandParts, " ")
-	args := []string{"-L", "hra-" + c.RunID, "new-session", "-d", "-s", r.Session, "-c", work, command}
-	tmuxCmd := exec.Command(s.tmux, args...)
-	tmuxCmd.Env = selectedEnvironment(c.Harness)
-	tmuxCmd.Env = append(tmuxCmd.Env, "HOMELAB_RUN_AGENT_STATE="+s.root)
-	if out, e := tmuxCmd.CombinedOutput(); e != nil {
-		r.State = "failed"
-		_ = s.write(r)
-		return r, fmt.Errorf("tmux start failed: %s", boundLine(string(out), 1024))
-	}
-	// The tmux worker can finish before new-session returns. Preserve its durable
-	// completion record instead of racing it with a stale running update.
-	if latest, readErr := s.read(c.RunID); readErr == nil && latest.State == "starting" {
-		latest.State = "running"
-		if e = s.write(latest); e != nil {
-			return record{}, e
+	env := append(selectedEnvironment(c.Harness), "HOMELAB_RUN_AGENT_STATE="+s.root)
+	_, launchErr := external(s.tmux, env, "-L", "hra-"+c.RunID, "new-session", "-d", "-s", r.Session, "-c", work, strings.Join(parts, " "))
+	r, e = s.update(c.RunID, func(r *record) error {
+		if !r.WorkerStarted && !terminal(r.State) {
+			r.State = "outcome_uncertain"
 		}
-		r = latest
-	} else if readErr == nil {
-		r = latest
+		return nil
+	})
+	if e != nil {
+		return r, e
+	}
+	if launchErr != nil {
+		return r, ErrOutcomeUncertain
 	}
 	return r, nil
+}
+func (s *Store) reconcile(id string) (record, error) {
+	return s.update(id, func(r *record) error {
+		owned, e := ownedProcesses(*r)
+		if e != nil {
+			return e
+		}
+		r.LiveProcesses = len(owned)
+		if !terminal(r.State) {
+			if len(owned) > 0 && r.WorkerStarted && !r.CancelRequested {
+				r.State = "running"
+			} else if len(owned) == 0 {
+				r.State = "outcome_uncertain"
+			}
+		}
+		return nil
+	})
 }
 func (s *Store) Execute(c Command) (string, error) {
 	switch c.Action {
 	case "start":
 		r, e := s.Start(c)
-		if e != nil {
-			return "", e
-		}
-		return jsonString(r), nil
+		return jsonString(r), e
 	case "status", "reconcile":
-		r, e := s.read(c.RunID)
-		if e != nil {
-			return "", e
-		}
-		return jsonString(r), nil
+		r, e := s.reconcile(c.RunID)
+		return jsonString(r), e
 	case "tail":
-		b, e := os.ReadFile(filepath.Join(s.runDir(c.RunID), "events.ndjson"))
-		return string(b), e
+		b, e := readBounded(filepath.Join(s.runDir(c.RunID), "events.ndjson"), maxTotal)
+		r, re := s.read(c.RunID)
+		if re != nil {
+			return "", re
+		}
+		return redactValues(string(b), r.Harness), e
 	case "cancel":
-		r, e := s.read(c.RunID)
+		r, e := s.update(c.RunID, func(r *record) error { r.CancelRequested = true; return nil })
 		if e != nil {
 			return "", e
 		}
-		if r.State == "finished" || r.State == "cancelled" {
-			return jsonString(r), nil
+		// Publication of the process handle and spawn are in the same transaction as cancellation.
+		if !r.WorkerStarted && !terminal(r.State) {
+			return jsonString(r), ErrOutcomeUncertain
 		}
-		if r.State != "running" && r.State != "starting" {
-			return "", errors.New("run state does not permit cancellation")
-		}
-		if r.ProcessGroup > 0 {
-			_ = syscall.Kill(-r.ProcessGroup, syscall.SIGTERM)
-			deadline := time.Now().Add(2 * time.Second)
-			for processGroupExists(r.ProcessGroup) && time.Now().Before(deadline) {
-				time.Sleep(20 * time.Millisecond)
-			}
-			if processGroupExists(r.ProcessGroup) {
-				_ = syscall.Kill(-r.ProcessGroup, syscall.SIGKILL)
-			}
-			deadline = time.Now().Add(time.Second)
-			for processGroupExists(r.ProcessGroup) && time.Now().Before(deadline) {
-				time.Sleep(20 * time.Millisecond)
-			}
-			if processGroupExists(r.ProcessGroup) {
-				return "", errors.New("run process group remains after cancellation")
-			}
-		}
-		if _, e = exec.Command(s.tmux, "-L", "hra-"+c.RunID, "kill-session", "-t", r.Session).CombinedOutput(); e != nil {
+		if e = quiesce(r); e != nil {
 			return "", e
 		}
-		_, _ = exec.Command(s.tmux, "-L", "hra-"+c.RunID, "kill-server").CombinedOutput()
-		r.State = "cancelled"
-		_ = s.write(r)
+		r, e = s.update(c.RunID, func(r *record) error { r.State = "cancelled"; r.Quiescent = true; return nil })
+		if e != nil {
+			return "", e
+		}
+		if e = s.release(r); e != nil {
+			return "", e
+		}
 		return jsonString(r), nil
 	case "collect":
 		r, e := s.read(c.RunID)
@@ -419,112 +629,472 @@ func (s *Store) Execute(c Command) (string, error) {
 			return "", e
 		}
 		if r.State != "finished" || r.ExitCode == nil {
-			return "", errors.New("run has no completed result")
+			return "", errors.New("no completed result")
+		}
+		if _, e = ValidateWorktree(r.Worktree, s.roots); e != nil {
+			return "", e
 		}
 		bundle := filepath.Join(s.runDir(c.RunID), "result.bundle")
-		branch, e := exec.Command("git", "-C", r.Worktree, "branch", "--show-current").Output()
-		if e != nil || strings.TrimSpace(string(branch)) == "" {
-			return "", errors.New("run worktree has no current branch")
+		if _, e = external("git", nil, "-C", r.Worktree, "bundle", "create", bundle, r.Branch, r.Base); e != nil {
+			return "", errors.New("bundle creation failed")
 		}
-		if out, e := exec.Command("git", "-C", r.Worktree, "bundle", "create", bundle, strings.TrimSpace(string(branch))).CombinedOutput(); e != nil {
-			return "", fmt.Errorf("bundle creation failed: %s", boundLine(string(out), 512))
+		f, e := os.Open(bundle)
+		if e != nil {
+			return "", e
 		}
-		return bundle, nil
+		h := sha256.New()
+		size, e := io.Copy(h, f)
+		f.Close()
+		if e != nil {
+			return "", e
+		}
+		events, e := readBounded(filepath.Join(s.runDir(c.RunID), "events.ndjson"), maxTotal)
+		if e != nil {
+			return "", e
+		}
+		return jsonString(struct {
+			Run    record `json:"run"`
+			Events string `json:"events"`
+			Bundle struct {
+				Path   string `json:"path"`
+				SHA256 string `json:"sha256"`
+				Size   int64  `json:"size"`
+			} `json:"bundle"`
+		}{Run: r, Events: redactValues(string(events), r.Harness), Bundle: struct {
+			Path   string `json:"path"`
+			SHA256 string `json:"sha256"`
+			Size   int64  `json:"size"`
+		}{bundle, hex.EncodeToString(h.Sum(nil)), size}}), nil
 	}
 	return "", errors.New("unsupported command")
 }
 func jsonString(v any) string { b, _ := json.Marshal(v); return string(b) }
 
-func processGroupExists(group int) bool {
-	return syscall.Kill(-group, 0) == nil || errors.Is(syscall.Kill(-group, 0), syscall.EPERM)
+// Linux process identities are bound to /proc start ticks; run tokens survive setsid and reparenting.
+type processIdentity struct {
+	PID    int
+	Parent int
+	Start  string
 }
 
-// Worker is the only tmux command; all caller strings have already been reduced to validated fields.
-func (s *Store) Worker(id, harness, worktree string) error {
+func processInfo(pid int) (processIdentity, int, byte, error) {
+	b, e := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if e != nil {
+		return processIdentity{}, 0, 0, e
+	}
+	i := strings.LastIndex(string(b), ") ")
+	if i < 0 {
+		return processIdentity{}, 0, 0, errors.New("invalid stat")
+	}
+	fields := strings.Fields(string(b[i+2:]))
+	if len(fields) < 20 {
+		return processIdentity{}, 0, 0, errors.New("short stat")
+	}
+	group, e := strconv.Atoi(fields[2])
+	parent, pe := strconv.Atoi(fields[1])
+	if pe != nil {
+		return processIdentity{}, 0, 0, pe
+	}
+	return processIdentity{PID: pid, Parent: parent, Start: fields[19]}, group, fields[0][0], e
+}
+func ownedProcesses(r record) ([]processIdentity, error) {
+	entries, e := os.ReadDir("/proc")
+	if e != nil {
+		return nil, e
+	}
+	var out []processIdentity
+	all := map[int]processIdentity{}
+	for _, ent := range entries {
+		pid, err := strconv.Atoi(ent.Name())
+		if err != nil {
+			continue
+		}
+		p, _, _, err := processInfo(pid)
+		if err == nil {
+			all[pid] = p
+		}
+	}
+	leader, hasLeader := all[r.ProcessGroup]
+	boundLeader := hasLeader && r.ProcessStart != "" && leader.Start == r.ProcessStart
+	for _, ent := range entries {
+		pid, e := strconv.Atoi(ent.Name())
+		if e != nil {
+			continue
+		}
+		p, g, state, e := processInfo(pid)
+		if e != nil || state == 'Z' {
+			continue
+		}
+		owned := false
+		if boundLeader {
+			for cursor := p; cursor.PID > 0; {
+				if cursor.PID == r.ProcessGroup {
+					owned = true
+					break
+				}
+				parent, ok := all[cursor.Parent]
+				if !ok || parent.PID == cursor.PID {
+					break
+				}
+				cursor = parent
+			}
+		}
+		if r.Token != "" {
+			b, e := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+			if e == nil {
+				for _, v := range bytes.Split(b, []byte{0}) {
+					if string(v) == "HOMELAB_RUN_TOKEN="+r.Token {
+						owned = true
+					}
+				}
+			} else if !errors.Is(e, os.ErrNotExist) && !errors.Is(e, os.ErrPermission) {
+				return nil, e
+			}
+		}
+		if r.ProcessGroup > 0 && g == r.ProcessGroup {
+			leader, _, _, e := processInfo(r.ProcessGroup)
+			if e == nil && r.ProcessStart != "" && leader.Start == r.ProcessStart {
+				owned = true
+			}
+		}
+		if owned {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+func quiesce(r record) error {
+	if r.ProcessGroup > 0 && r.ProcessStart == "" {
+		return errors.New("unbound process identity")
+	}
+	leader, _, _, le := processInfo(r.ProcessGroup)
+	bound := le == nil && r.ProcessStart != "" && leader.Start == r.ProcessStart
+	if r.WorkerStarted && !bound && !r.Quiescent {
+		proof, e := readBounded(r.ProofPath, 256)
+		if e != nil || string(proof) != r.ProcessStart || r.ProcessStart == "" {
+			return ErrOutcomeUncertain
+		}
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	seen := map[int]processIdentity{}
+	for {
+		ps, e := ownedProcesses(r)
+		if e != nil {
+			return e
+		}
+		for _, p := range ps {
+			seen[p.PID] = p
+			current, _, state, e := processInfo(p.PID)
+			if e == nil && state != 'Z' && current.Start == p.Start {
+				if e = signalIdentity(p, syscall.SIGSTOP); e != nil {
+					return e
+				}
+			}
+		}
+		// Rescan after all observed processes are stopped; newly forked descendants must also stop.
+		next, e := ownedProcesses(r)
+		if e != nil {
+			return e
+		}
+		stable := true
+		for _, p := range next {
+			if prior, ok := seen[p.PID]; !ok || prior.Start != p.Start {
+				stable = false
+			}
+		}
+		if stable {
+			for pid, p := range seen {
+				if pid == r.ProcessGroup {
+					continue
+				}
+				if e = killIdentity(p); e != nil {
+					return e
+				}
+			}
+			if p, ok := seen[r.ProcessGroup]; ok {
+				if e = killIdentity(p); e != nil {
+					return e
+				}
+			}
+		}
+		remaining := false
+		for pid, p := range seen {
+			current, _, state, e := processInfo(pid)
+			if e == nil && current.Start == p.Start && state != 'Z' {
+				remaining = true
+			}
+		}
+		if stable && !remaining {
+			ps, e = ownedProcesses(r)
+			if e != nil {
+				return e
+			}
+			if len(ps) == 0 {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return errors.New("descendant quiescence unproven")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+func killIdentity(p processIdentity) error { return signalIdentity(p, syscall.SIGKILL) }
+func processGroupExists(group int) bool {
+	entries, _ := os.ReadDir("/proc")
+	for _, ent := range entries {
+		pid, _ := strconv.Atoi(ent.Name())
+		_, g, state, e := processInfo(pid)
+		if e == nil && g == group && state != 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+// lineSink retains a bounded prefix but redacts before truncation and persistence.
+type lineSink struct {
+	s         *Store
+	id        string
+	mu        sync.Mutex
+	line      []byte
+	err       error
+	truncated bool
+}
+
+func (w *lineSink) flush() {
+	if len(w.line) == 0 && !w.truncated {
+		return
+	}
+	text := string(w.line)
+	if w.truncated {
+		text = redactValues(text, w.harness()) + "[TRUNCATED]"
+	}
+	if e := w.s.append(w.id, "output", text); e != nil {
+		w.err = e
+	}
+	w.line = nil
+	w.truncated = false
+}
+func (w *lineSink) harness() string { r, _ := w.s.read(w.id); return r.Harness }
+func (w *lineSink) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, c := range b {
+		if c == '\n' {
+			w.flush()
+		} else if len(w.line) < maxLine {
+			w.line = append(w.line, c)
+		} else {
+			w.truncated = true
+		}
+	}
+	return len(b), w.err
+}
+func (s *Store) Worker(id, harness, worktree string) (result error) {
+	spawned := false
+	defer func() {
+		if result != nil {
+			latest, e := s.update(id, func(r *record) error {
+				if terminal(r.State) {
+					return nil
+				}
+				if r.WorkerStarted && !terminal(r.State) {
+					r.State = "outcome_uncertain"
+				}
+				if !r.WorkerStarted && !r.CancelRequested {
+					if spawned {
+						r.State = "outcome_uncertain"
+					} else {
+						r.State = "failed"
+						r.Quiescent = true
+					}
+				}
+				return nil
+			})
+			if e != nil {
+				result = e
+			} else if latest.State == "failed" {
+				if e = s.release(latest); e != nil {
+					result = e
+				}
+			}
+		}
+	}()
+	acknowledged := false
+	var cancelled record
+	if e := s.locked(func() error {
+		r, e := s.read(id)
+		if e != nil {
+			return e
+		}
+		if r.Harness != harness || r.Worktree != worktree {
+			return errors.New("worker identity conflict")
+		}
+		if r.CancelRequested && !r.WorkerStarted && !terminal(r.State) {
+			r.State = "cancelled"
+			r.Quiescent = true
+			if e = s.writeUnlocked(r); e != nil {
+				return e
+			}
+			cancelled = r
+			acknowledged = true
+		}
+		return nil
+	}); e != nil {
+		return e
+	}
+	if acknowledged {
+		return s.release(cancelled)
+	}
 	binary, ok := s.binaries[harness]
 	if !ok {
 		return errors.New("unknown harness")
 	}
-	env, e := s.runEnvironment(id, worktree, nil)
+	canonical, e := ValidateWorktree(worktree, s.roots)
+	if e != nil {
+		return e
+	}
+	env, e := s.runEnvironment(id, canonical, selectedEnvironment(harness))
 	if e != nil {
 		return e
 	}
 	prompt := "Inspect the current worktree and complete the task described by its instructions. Make the needed changes, run relevant checks, and report the result."
 	args := map[string][]string{"codex": {"exec", "--json", prompt}, "claude-code": {"-p", "--output-format", "stream-json", "--verbose", prompt}, "opencode": {"run", "--format", "json", prompt}}[harness]
-	cmd := exec.Command(binary, args...)
-	cmd.Dir = worktree
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	for k, v := range env {
-		cmd.Env = append(cmd.Env, k+"="+v)
+	if _, e := exec.LookPath(binary); e != nil {
+		return e
 	}
-	cmd.Env = append(cmd.Env, selectedEnvironment(harness)...)
-	pipe, e := cmd.StdoutPipe()
+	exe, e := os.Executable()
 	if e != nil {
 		return e
 	}
-	cmd.Stderr = cmd.Stdout
-	if e = cmd.Start(); e != nil {
+	supervisorArgs := append([]string{"__supervisor", binary}, args...)
+	cmd := exec.Command(exe, supervisorArgs...)
+	cmd.Dir = canonical
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = time.Second
+	sink := &lineSink{s: s, id: id}
+	cmd.Stdout = sink
+	cmd.Stderr = sink
+	var r record
+	e = s.locked(func() error {
+		var e error
+		r, e = s.read(id)
+		if e != nil {
+			return e
+		}
+		if checked, err := ValidateWorktree(worktree, s.roots); err != nil || checked != canonical {
+			return errors.New("worktree changed before launch")
+		}
+		if r.Harness != harness || r.Worktree != canonical {
+			return errors.New("worker identity conflict")
+		}
+		if r.CancelRequested && !r.WorkerStarted && !terminal(r.State) {
+			r.State = "cancelled"
+			r.Quiescent = true
+			if e = s.writeUnlocked(r); e != nil {
+				return e
+			}
+			return errWorkerCancelled
+		}
+		if terminal(r.State) || r.CancelRequested || r.WorkerStarted {
+			return errors.New("worker launch rejected")
+		}
+		if r.Token == "" {
+			token := make([]byte, 32)
+			if _, e = rand.Read(token); e != nil {
+				return e
+			}
+			r.Token = hex.EncodeToString(token)
+		}
+		for k, v := range env {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+		r.ProofPath = filepath.Join(s.runDir(id), "quiescence-"+r.Token)
+		cmd.Env = append(cmd.Env, "HOMELAB_RUN_TOKEN="+r.Token, "HOMELAB_RUN_PROOF="+r.ProofPath)
+		if e = cmd.Start(); e != nil {
+			r.State = "failed"
+			r.Quiescent = true
+			if we := s.writeUnlocked(r); we != nil {
+				return we
+			}
+			return e
+		}
+		spawned = true
+		p, _, _, e := processInfo(cmd.Process.Pid)
+		if e != nil {
+			return e
+		}
+		r.ProcessGroup = p.PID
+		r.ProcessStart = p.Start
+		r.WorkerStarted = true
+		r.State = "running"
+		if e = s.writeUnlocked(r); e != nil {
+			return e
+		}
+		r.Version++
+		return nil
+	})
+	if errors.Is(e, errWorkerCancelled) {
+		return s.release(r)
+	}
+	if e != nil {
+		if spawned {
+			if qe := quiesce(r); qe != nil {
+				return qe
+			}
+			_ = cmd.Wait()
+		}
 		return e
 	}
-	if r, re := s.read(id); re == nil {
-		r.ProcessGroup = cmd.Process.Pid
-		_ = s.write(r)
-	}
-	reader := bufio.NewReaderSize(pipe, 16<<10)
-	for {
-		var line strings.Builder
-		truncated := false
-		for {
-			fragment, readErr := reader.ReadSlice('\n')
-			if line.Len() < maxLine {
-				keep := maxLine - line.Len()
-				if len(fragment) > keep {
-					fragment = fragment[:keep]
-					truncated = true
-				}
-				_, _ = line.Write(fragment)
-			} else if len(fragment) > 0 {
-				truncated = true
-			}
-			if readErr == bufio.ErrBufferFull {
-				continue
-			}
-			if line.Len() > 0 {
-				value := strings.TrimSuffix(line.String(), "\n")
-				if truncated {
-					value = boundLine(value, maxLine-len("[TRUNCATED]")) + "[TRUNCATED]"
-				}
-				_ = s.append(id, "output", value)
-			}
-			if readErr != nil {
-				break
-			}
-			break
+	// Observe parent termination independently of inherited output descriptors.
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	var wait error
+	select {
+	case wait = <-waited:
+	case <-time.After(24 * time.Hour):
+		if e = quiesce(r); e != nil {
+			return e
 		}
-		if _, err := reader.Peek(1); err != nil {
-			break
+		wait = <-waited
+	}
+	if e = quiesce(r); e != nil {
+		return e
+	}
+	sink.mu.Lock()
+	sink.flush()
+	sink.mu.Unlock()
+	if sink.err != nil {
+		return sink.err
+	}
+	code := 0
+	if wait != nil {
+		code = 1
+		var ee *exec.ExitError
+		if errors.As(wait, &ee) {
+			code = ee.ExitCode()
 		}
 	}
-	wait := cmd.Wait()
-	r, re := s.read(id)
-	if re == nil {
-		code := 0
-		if wait != nil {
-			code = 1
-			var ee *exec.ExitError
-			if errors.As(wait, &ee) {
-				code = ee.ExitCode()
-			}
-		}
+	r, e = s.update(id, func(r *record) error {
 		r.ExitCode = &code
-		if r.State != "cancelled" {
+		if r.CancelRequested {
+			r.State = "cancelled"
+			r.Quiescent = true
+		} else {
 			r.State = "finished"
+			r.Quiescent = true
 		}
-		_ = s.write(r)
-		_ = s.append(id, "exit", strconv.Itoa(code))
+		return nil
+	})
+	if e != nil {
+		return e
 	}
-	// Each run owns a private tmux server because its environment contains only
-	// that harness's credentials. Stop the server when the harness finishes.
-	_, _ = exec.Command(s.tmux, "-L", "hra-"+id, "kill-server").CombinedOutput()
+	if e = s.append(id, "exit", strconv.Itoa(code)); e != nil {
+		return e
+	}
+	if e = s.release(r); e != nil {
+		return e
+	}
 	return wait
 }

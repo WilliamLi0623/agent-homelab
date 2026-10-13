@@ -123,6 +123,7 @@ func TestDuplicateRunIDNeverStartsAnotherWorker(t *testing.T) {
 	if err := os.Mkdir(work, 0700); err != nil {
 		t.Fatal(err)
 	}
+	gitFixture(t, work)
 	marker := filepath.Join(root, "calls")
 	tmux := filepath.Join(root, "fake-tmux")
 	script := "#!/bin/sh\nprintf x >> '" + marker + "'\n"
@@ -179,7 +180,7 @@ func TestCancelKillsAndVerifiesWorkerProcessGroup(t *testing.T) {
 	if err := os.Mkdir(work, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\nsleep 30 &\nwait\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\n/bin/sleep 30 &\nwait\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	tmux := filepath.Join(root, "fake-tmux")

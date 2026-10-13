@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,11 @@ func main() {
 	}
 	out, err := configuredStore().Execute(c)
 	if err != nil {
+		if errors.Is(err, ErrOutcomeUncertain) {
+			fmt.Print(out)
+			fmt.Fprintln(os.Stderr, "run outcome uncertain")
+			os.Exit(3)
+		}
 		fmt.Fprintln(os.Stderr, "run agent operation failed")
 		os.Exit(1)
 	}
