@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -671,5 +672,232 @@ func TestFreshCredentialPrefixOverlap(t *testing.T) {
 	}
 	if strings.Contains(string(b), "private-suffix") || strings.Contains(string(b), short) {
 		t.Fatal("overlapping credential suffix exposed")
+	}
+}
+
+func TestCanonicalCredentialEncodingMatrix(t *testing.T) {
+	secret := strings.Repeat("Q9z-inert/credential+\"'\\\t", 9) + "Z7!"
+	t.Setenv("OPENAI_API_KEY", secret)
+	var percent strings.Builder
+	for _, b := range []byte(secret) {
+		fmt.Fprintf(&percent, "%%%02X", b)
+	}
+	j, _ := json.Marshal(secret)
+	forms := map[string]string{
+		"raw": secret, "std": base64.StdEncoding.EncodeToString([]byte(secret)),
+		"url":    base64.URLEncoding.EncodeToString([]byte(secret)),
+		"rawstd": base64.RawStdEncoding.EncodeToString([]byte(secret)),
+		"rawurl": base64.RawURLEncoding.EncodeToString([]byte(secret)),
+		"hex":    hex.EncodeToString([]byte(secret)), "upperhex": strings.ToUpper(hex.EncodeToString([]byte(secret))),
+		"percent": percent.String(), "lowerpercent": strings.ToLower(percent.String()),
+		"query": url.QueryEscape(secret), "path": url.PathEscape(secret),
+		"json": string(j[1 : len(j)-1]), "shell": "'" + strings.ReplaceAll(secret, "'", "'\\''") + "'",
+	}
+	for name, form := range forms {
+		t.Run(name+"/eof-prefix", func(t *testing.T) {
+			s := NewStore(t.TempDir(), nil, "", "")
+			if err := os.MkdirAll(s.runDir("one"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.write(record{ID: "one", Harness: "codex"}); err != nil {
+				t.Fatal(err)
+			}
+			sink := &lineSink{s: s, id: "one"}
+			prefix := form[:len(form)/2]
+			for i, b := range []byte(prefix) {
+				if i > 0 && i%17 == 0 {
+					if _, err := sink.Write([]byte(`\r\n`)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := sink.Write([]byte{b}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sink.flush()
+			data, err := os.ReadFile(filepath.Join(s.runDir("one"), "events.ndjson"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var e struct{ Text string }
+			if err := json.Unmarshal(data, &e); err != nil {
+				t.Fatal(err)
+			}
+			if e.Text != "[REDACTED]" {
+				t.Fatal("EOF credential prefix was released")
+			}
+		})
+		for _, width := range []int{0, 64, 76} {
+			for _, noise := range []string{"\n", "\r\n", `\n`, `\r\n`, "'\"\\\n+\t"} {
+				for _, chunk := range []int{1, 4096} {
+					t.Run(fmt.Sprintf("%s/%d/%q/%d", name, width, noise, chunk), func(t *testing.T) {
+						root := t.TempDir()
+						s := NewStore(root, nil, "", "")
+						c := Command{RunID: "one", Harness: "codex"}
+						if err := os.MkdirAll(s.runDir(c.RunID), 0700); err != nil {
+							t.Fatal(err)
+						}
+						if err := s.write(record{ID: c.RunID, Harness: c.Harness}); err != nil {
+							t.Fatal(err)
+						}
+						var wrapped strings.Builder
+						for i, b := range []byte(form) {
+							if width > 0 && i > 0 && i%width == 0 {
+								wrapped.WriteString(noise)
+							}
+							wrapped.WriteByte(b)
+						}
+						sink := &lineSink{s: s, id: c.RunID}
+						output := "ordinary Q9z text!\n" + wrapped.String() + "\nend marker!\n"
+						for i := 0; i < len(output); i += chunk {
+							end := i + chunk
+							if end > len(output) {
+								end = len(output)
+							}
+							if _, err := sink.Write([]byte(output[i:end])); err != nil {
+								t.Fatal(err)
+							}
+						}
+						sink.flush()
+						data, err := os.ReadFile(filepath.Join(s.runDir(c.RunID), "events.ndjson"))
+						if err != nil {
+							t.Fatal(err)
+						}
+						var texts []string
+						for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+							var e struct {
+								Text string `json:"text"`
+							}
+							if err := json.Unmarshal([]byte(line), &e); err != nil {
+								t.Fatal(err)
+							}
+							texts = append(texts, e.Text)
+						}
+						joined := strings.Join(texts, "\n")
+						const before = "ordinary Q9z text!\n"
+						const after = "\nend marker!"
+						middle := strings.TrimSuffix(strings.TrimPrefix(joined, before), after)
+						if name == "shell" {
+							middle = strings.Trim(strings.ReplaceAll(middle, noise, ""), "'\r\n")
+						}
+						if !strings.HasPrefix(joined, before) || !strings.HasSuffix(joined, after) || middle != "[REDACTED]" {
+							t.Fatalf("credential span leaked or ordinary output changed: middle length=%d, markers=%d, prefix=%t, suffix=%t", len(middle), strings.Count(middle, "[REDACTED]"), strings.HasPrefix(joined, before), strings.HasSuffix(joined, after))
+						}
+						t.Setenv("OPENAI_API_KEY", "")
+						tail, err := s.Execute(Command{Action: "tail", RunID: c.RunID})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if tail != string(data) {
+							t.Fatal("tail differs from persisted redacted events")
+						}
+						t.Setenv("OPENAI_API_KEY", secret)
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestCanonicalCredentialPendingAndNoiseWindow(t *testing.T) {
+	secret := "Q9z-inert-credential-Z7!"
+	t.Setenv("OPENAI_API_KEY", secret)
+	for _, input := range []string{
+		"Q9z-inert" + `\n`,
+		"Q9z" + strings.Repeat(`\r\n\t`, maxLine) + "-inert-credential-Z7!",
+		"Q9z" + strings.Repeat("'\"\\\n+\t", maxLine) + "-inert-credential-Z7!",
+	} {
+		s := NewStore(t.TempDir(), nil, "", "")
+		if err := os.MkdirAll(s.runDir("one"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.write(record{ID: "one", Harness: "codex"}); err != nil {
+			t.Fatal(err)
+		}
+		sink := &lineSink{s: s, id: "one"}
+		for _, b := range []byte(input) {
+			if _, err := sink.Write([]byte{b}); err != nil {
+				t.Fatal(err)
+			}
+			if len(sink.pending) > sink.window {
+				t.Fatal("raw matcher window exceeded bound")
+			}
+		}
+		sink.flush()
+		data, err := os.ReadFile(filepath.Join(s.runDir("one"), "events.ndjson"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var e struct{ Text string }
+		if err := json.Unmarshal(data, &e); err != nil {
+			t.Fatal(err)
+		}
+		if e.Text != "[REDACTED]" {
+			t.Fatal("pending or noise-heavy credential leaked")
+		}
+	}
+}
+
+func TestCanonicalJSONWrappedWorkerNeverPersists(t *testing.T) {
+	s, c := startFixture(t, "exit 0\n")
+	secret := strings.Repeat("inert-json-worker/credential+", 12)
+	t.Setenv("OPENAI_API_KEY", secret)
+	if _, err := s.Start(c); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	script := "#!/usr/bin/python3\nimport os,base64,json,sys\nvalue=json.dumps({'type':'message','content':base64.encodebytes(os.environ['OPENAI_API_KEY'].encode()).decode()})+'\\n'\nfor b in value.encode():\n sys.stdout.buffer.write(bytes([b]))\n sys.stdout.buffer.flush()\n"
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENAI_API_KEY", "")
+	data, err := os.ReadFile(filepath.Join(s.runDir(c.RunID), "events.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail, err := s.Execute(Command{Action: "tail", RunID: c.RunID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(secret))
+	for _, text := range []string{string(data), tail} {
+		if strings.Contains(text, encoded[76:152]) {
+			t.Fatal("JSON-wrapped credential suffix exposed")
+		}
+		if !strings.Contains(text, "[REDACTED]") {
+			t.Fatal("worker credential was not masked")
+		}
+	}
+}
+
+func TestCanonicalCredentialOrdinaryQuotedEOF(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "Q9z-inert-credential-Z7!")
+	s := NewStore(t.TempDir(), nil, "", "")
+	if err := os.MkdirAll(s.runDir("one"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.write(record{ID: "one", Harness: "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	sink := &lineSink{s: s, id: "one"}
+	const ordinary = `ordinary Q9z text! "'`
+	if _, err := sink.Write([]byte(ordinary)); err != nil {
+		t.Fatal(err)
+	}
+	sink.flush()
+	data, err := os.ReadFile(filepath.Join(s.runDir("one"), "events.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e struct{ Text string }
+	if err := json.Unmarshal(data, &e); err != nil {
+		t.Fatal(err)
+	}
+	if e.Text != ordinary {
+		t.Fatal("ordinary suffix outside credential span was masked")
 	}
 }

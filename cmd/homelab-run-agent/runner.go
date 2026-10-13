@@ -421,7 +421,7 @@ func credentialForms(harness string) []string {
 		}
 		forms = append(forms, percent.String(), strings.ToLower(percent.String()))
 		j, _ := json.Marshal(x)
-		forms = append(forms, x, string(j[1:len(j)-1]), url.QueryEscape(x), url.PathEscape(x), base64.StdEncoding.EncodeToString([]byte(x)), base64.RawStdEncoding.EncodeToString([]byte(x)), base64.URLEncoding.EncodeToString([]byte(x)), base64.RawURLEncoding.EncodeToString([]byte(x)), hex.EncodeToString([]byte(x)))
+		forms = append(forms, x, string(j[1:len(j)-1]), url.QueryEscape(x), url.PathEscape(x), base64.StdEncoding.EncodeToString([]byte(x)), base64.RawStdEncoding.EncodeToString([]byte(x)), base64.URLEncoding.EncodeToString([]byte(x)), base64.RawURLEncoding.EncodeToString([]byte(x)), hex.EncodeToString([]byte(x)), strings.ToUpper(hex.EncodeToString([]byte(x))), shellQuote(x))
 	}
 	return forms
 }
@@ -429,7 +429,7 @@ func redactValues(text, harness string) string {
 	for _, v := range credentialForms(harness) {
 		text = strings.ReplaceAll(text, v, "[REDACTED]") // Also mask prefixes at truncation/chunk boundaries.
 		for n := len(v) - 1; n >= 1; n-- {
-			if strings.HasSuffix(text, v[:n]) {
+			if strings.HasSuffix(text, v[:n]) && canonicalCredential([]byte(v[:n])) != "" {
 				text = strings.TrimSuffix(text, v[:n]) + "[REDACTED]"
 				break
 			}
@@ -901,7 +901,11 @@ type lineSink struct {
 	mu          sync.Mutex
 	line        []byte
 	pending     []byte
-	value       []byte
+	matchers    []credentialMatcher
+	scanned     int
+	escaped     bool
+	masked      bool
+	window      int
 	matched     int
 	forms       []string
 	initialized bool
@@ -912,15 +916,76 @@ type lineSink struct {
 func streamWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'
 }
-func unwrapped(b []byte) string {
+
+// Canonical forms remove single-byte transport decoration. Escape letters stay
+// significant here: the subsequence matcher can either consume them as credential
+// content or ignore them as escaped wrapping. This avoids ambiguous decoding.
+func streamNoise(c byte) bool {
+	return streamWhitespace(c) || c == '\\' || c == '\'' || c == '"' || c == '+'
+}
+func canonicalCredential(b []byte) string {
 	out := make([]byte, 0, len(b))
 	for _, c := range b {
-		if !streamWhitespace(c) {
+		if !streamNoise(c) {
 			out = append(out, c)
 		}
 	}
 	return string(out)
 }
+
+// Each encoding retains every viable progress position. An escaped n/r/t
+// branches between literal content and wrapping noise; no guessed decoding can
+// release a still-viable credential. Positions are bounded by encoding length.
+type credentialMatcher struct {
+	form      string
+	positions map[int]bool
+}
+
+func (w *lineSink) resetMatcher() {
+	w.matchers = nil
+	for _, form := range w.forms {
+		w.matchers = append(w.matchers, credentialMatcher{form, map[int]bool{0: true}})
+	}
+	w.scanned = 0
+	w.escaped = false
+}
+func (w *lineSink) matchPending() (prefix, full bool) {
+	for _, c := range w.pending[w.scanned:] {
+		if streamNoise(c) {
+			w.escaped = c == '\\'
+			continue
+		}
+		for i := range w.matchers {
+			m := &w.matchers[i]
+			if len(m.positions) == 0 {
+				continue
+			}
+			next := make(map[int]bool)
+			for pos := range m.positions {
+				if w.escaped && (c == 'n' || c == 'r' || c == 't') {
+					next[pos] = true
+				}
+				if pos < len(m.form) && m.form[pos] == c {
+					next[pos+1] = true
+				}
+			}
+			m.positions = next
+		}
+		w.escaped = false
+	}
+	w.scanned = len(w.pending)
+	for _, m := range w.matchers {
+		for pos := range m.positions {
+			if pos == len(m.form) {
+				full = true
+			} else {
+				prefix = true
+			}
+		}
+	}
+	return prefix, full
+}
+
 func (w *lineSink) emitLine() {
 	if len(w.line) == 0 && !w.truncated {
 		return
@@ -947,13 +1012,25 @@ func (w *lineSink) emit(b []byte) {
 	}
 }
 func (w *lineSink) flush() {
-	// At EOF, an unresolved prefix is sensitive even if output was interrupted.
-	if len(w.pending) > 0 {
-		w.emit([]byte("[REDACTED]"))
-		w.pending = nil
-		w.value = nil
-		w.matched = 0
+	// EOF may interrupt a credential at any read boundary. Already-masked
+	// oversized candidates need no second marker.
+	if len(w.pending) > 0 && !w.masked {
+		sensitive := false
+		for _, m := range w.matchers {
+			for pos := range m.positions {
+				sensitive = sensitive || pos > 0
+			}
+		}
+		if sensitive {
+			w.emit([]byte("[REDACTED]"))
+		} else {
+			w.emit(w.pending)
+		}
 	}
+	w.pending = nil
+	w.matched = 0
+	w.masked = false
+	w.resetMatcher()
 	w.emitLine()
 }
 func (w *lineSink) harness() string { r, _ := w.s.read(w.id); return r.Harness }
@@ -961,73 +1038,81 @@ func (w *lineSink) Write(b []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.initialized {
+		seen := make(map[string]bool)
 		for _, v := range credentialForms(w.harness()) {
-			if v = unwrapped([]byte(v)); v != "" {
+			if len(v) > w.window {
+				w.window = len(v)
+			}
+			v = canonicalCredential([]byte(v))
+			if v != "" && !seen[v] {
 				w.forms = append(w.forms, v)
+				seen[v] = true
 			}
 		}
+		w.window += maxLine // encoded length plus generous transport-noise slack
+		w.resetMatcher()
 		w.initialized = true
 	}
 	for _, c := range b {
-		if len(w.pending) == 0 && streamWhitespace(c) {
+		if len(w.pending) == 0 && !w.masked && streamWhitespace(c) {
 			w.emit([]byte{c})
 			continue
 		}
 		w.pending = append(w.pending, c)
-		if !streamWhitespace(c) {
-			w.value = append(w.value, c)
-		}
 		for len(w.pending) > 0 {
-			candidate := string(w.value)
-			prefix, full, longer := false, false, false
-			for _, v := range w.forms {
-				if strings.HasPrefix(v, candidate) {
-					prefix = true
-					if v == candidate {
-						full = true
-					} else {
-						longer = true
-					}
-				}
-			}
+			prefix, full := w.matchPending()
 			if full {
 				w.matched = len(w.pending)
 			}
-			if full && !longer {
-				w.emit([]byte("[REDACTED]"))
+			if full && !prefix {
+				if !w.masked {
+					w.emit([]byte("[REDACTED]"))
+				}
 				w.pending = nil
-				w.value = nil
 				w.matched = 0
+				w.masked = false
+				w.resetMatcher()
 				break
 			}
-			if prefix {
-				// Excessive inserted whitespace must not grow the pending buffer forever.
-				// Keep the unwrapped candidate; these bytes remain withheld until resolved.
-				if len(w.pending) > len(candidate)+maxLine {
-					if w.matched > 0 {
-						w.matched = len(unwrapped(w.pending[:w.matched]))
+			if prefix || full {
+				if len(w.pending) > w.window {
+					// Arbitrarily much noise cannot force unbounded storage or release
+					// sensitive bytes. Mask the withheld span and retain all automaton
+					// states across the sliding raw window until resolution.
+					if !w.masked {
+						w.emit([]byte("[REDACTED]"))
 					}
-					w.pending = []byte(candidate)
+					w.masked = true
+					w.pending = nil
+					w.scanned = 0
+					w.matched = 0
 				}
 				break
+			}
+			if w.masked {
+				// Earlier candidate bytes were already masked; only the byte that
+				// disproved every candidate can start ordinary output or a new match.
+				last := w.pending[len(w.pending)-1]
+				w.pending = []byte{last}
+				w.masked = false
+				w.matched = 0
+				w.resetMatcher()
+				continue
 			}
 			if w.matched > 0 {
 				w.emit([]byte("[REDACTED]"))
 				w.pending = w.pending[w.matched:]
-				w.value = []byte(unwrapped(w.pending))
 				w.matched = 0
+				w.resetMatcher()
 				continue
 			}
 			w.emit(w.pending[:1])
-			if !streamWhitespace(w.pending[0]) {
-				w.value = w.value[1:]
-			}
 			w.pending = w.pending[1:]
-			// Leading whitespace cannot start an encoded credential.
 			for len(w.pending) > 0 && streamWhitespace(w.pending[0]) {
 				w.emit(w.pending[:1])
 				w.pending = w.pending[1:]
 			}
+			w.resetMatcher()
 		}
 	}
 	return len(b), w.err
