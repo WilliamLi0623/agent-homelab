@@ -12,7 +12,7 @@
 # (review P1-1; tools_config.py:577-588; model_tools.py:331-336).
 # =============================================================================
 # Provenance: P1b hermes-noncontroller-capability-2026-10-13.md Q2
-# (agent/p1b-hermes-capability-20261013 @ 233a67e; Hermes Agent v0.21.6).
+# (agent/p1b-v2-20261013 @ 942b75c (corrected revision; original 233a67e superseded); Hermes Agent v0.21.6).
 # PROVEN entry keys: command, args, env, cwd, connect_timeout (default 60 s),
 # timeout (per-server tool-call timeout: mcp_servers.<name>.timeout >
 # timeouts.mcp.tool_call > 300 s default — mcp_tool_common.py:44-57;

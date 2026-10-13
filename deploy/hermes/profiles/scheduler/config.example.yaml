@@ -6,7 +6,7 @@
 # No credentials, no real hosts, no secret values anywhere in this file.
 # =============================================================================
 # Provenance: P1b hermes-noncontroller-capability-2026-10-13.md
-# (agent/p1b-hermes-capability-20261013 @ 233a67e) + WP1
+# (agent/p1b-v2-20261013 @ 942b75c (corrected revision; original 233a67e superseded)) + WP1
 # hermes-kanban-capability-2026-10-12.md (agent/wp1-hermes-kanban-20261012 @
 # 9f4620e) + P1c-v2 hermes-escalation-probe-2026-10-13.md (corrected; @
 # db41084). Subject Hermes Agent v0.21.6 (upstream 908e4a4b, install stamp
@@ -73,6 +73,16 @@ toolsets: ["kanban"] # profile-wide opt-in, fallback only (a saved
   # DEPLOYMENT ACCEPTANCE (NOT_PROBED live): rerun tool-name resolution +
   # availability checks on the guest after wiring; extend disabled_toolsets
   # if the resolver exposes any further execution-capable built-in.
+  # What disabled_toolsets does NOT close (mandatory ACCEPTANCE GATES —
+  # verify on the live guest BEFORE serving): the gateway's OWN cron
+  # scheduler over profile homes (gateway/run.py:5623-5670;
+  # cron/scheduler.py:1517-1544; scheduler_script.py:486) and config-owned
+  # shell hooks (main.py:2998-3003; shell_hooks.py:141-176 ignores
+  # disabled_toolsets, :339 Popen; workers pass --accept-hooks —
+  # kanban_db_dispatch.py:2752-2754). Gate: `hermes cron list` shows NO
+  # script/no_agent jobs for this profile (pass = empty), its home has NO
+  # hooks: block (pass = hooks: {} or absent), cron scheduler disabled or
+  # empty stores for it. Re-run after every config change.
 
 mcp_servers:
   homelab-ops-mcp:

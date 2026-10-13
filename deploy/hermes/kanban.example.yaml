@@ -29,14 +29,30 @@ kanban:
   # "auto" = main agent's model, config_defaults.py:755; decompose call
   # kanban_decompose.py:303-326), independent of dispatch_profiles
   # (kanban_watchers_dispatcher.py:247-290). The scheme says GLM never
-  # plans, so this template sets auto_decompose: false — decomposition is
-  # manual (`hermes kanban decompose <id>` / dashboard button) or a
-  # planner-model turn, never a scheduler/runner aux call. If P6 later
-  # wants automatic decomposition, route auxiliary.kanban_decomposer to the
-  # planner model AND validate live that triage decomposition calls it —
-  # dispatch_profiles/SOUL routing alone does NOT constrain it (review P2-1).
+  # plans, so this template sets auto_decompose: false — and ALSO pins the
+  # auxiliary explicitly, because MANUAL decomposition still calls the SAME
+  # path: the CLI (hermes_cli/kanban.py:1316) and the dashboard
+  # (plugins/kanban/dashboard/plugin_api.py:1603-1606) both call
+  # decompose_task, which calls auxiliary.kanban_decomposer
+  # (kanban_decompose.py:317-326, via kanban_specify.py:146-168), inheriting
+  # the ACTIVE home's main model by default (config_defaults.py:755,794) —
+  # a manual call from a GLM home would still plan with GLM. Chosen value:
+  # planner-model route below (decomposition runs as the planner model,
+  # never GLM); exact catalog string confirmed live (OPEN). Deployment
+  # routing for CLI/dashboard manual calls is NOT_PROBED — validate live
+  # that manual decomposition from any served home uses this entry.
+  # dispatch_profiles/SOUL routing alone does NOT constrain it (review P2).
   auto_decompose: false
   auto_decompose_per_tick: 3 # PROVEN default; cap only matters if re-enabled.
+
+auxiliary:
+  kanban_decomposer: # explicit planner-model route (chosen value; MANUAL
+    # calls use this too — kanban_decompose.py:317-326). Exact model string
+    # confirmed live (OPEN); deployment routing NOT_PROBED — validate that
+    # CLI/dashboard manual calls from any served home use this entry.
+    provider: "anthropic" # planner model (P1b Q1); must NEVER be the GLM home.
+    model: "claude-sonnet-5-5" # OWNER-SPECIFIED planner default; Opus 5.5
+      # for complex graphs. Exact catalog string: confirm live (OPEN).
 
   # --- orphan / stale handling ---
   reconcile_orphans: true # PROVEN default true.

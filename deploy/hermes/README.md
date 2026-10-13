@@ -13,8 +13,10 @@ revision) + `WP1 hermes-kanban-capability-2026-10-12.md`
 (`agent/wp1-hermes-kanban-20261012` @ `9f4620e`) + `P1c-v2
 hermes-escalation-probe-2026-10-13.md` (corrected after independent review;
 @ `db41084`). Config keys verified read-only against that pinned checkout
-(incl. a live resolver run: `platform_toolsets.cli: [kanban]` resolves to
-exactly `{kanban}`); anything those documents label NOT_PROBED/ABSENT is an
+(incl. a live resolver run: `platform_toolsets.cli: [kanban]` selects
+precisely the Kanban built-ins; with the actual parsed configs the
+resolver returns `{kanban, homelab-ops-mcp}` — the MCP server-name merge
+is intentional, `tools_config.py:698-710`); anything those documents label NOT_PROBED/ABSENT is an
 open item below, never a capability. Independently reviewed twice
 (CHANGES_REQUESTED both); this revision addresses the re-review's 2 P1 +
 3 P2 (+ P3 provenance).
@@ -23,21 +25,16 @@ open item below, never a capability. Independently reviewed twice
 
 | Template | Maps to P6 live setup as |
 |---|---|
-| `profiles/planner/config.example.yaml` | `planner` profile `config.yaml`: `provider: anthropic` (PROVEN), Sonnet 5.5 default / Opus 5.5 escalation (owner design). `ANTHROPIC_API_KEY` lives ONLY in the planner profile's private 0600 `.env`, referenced by NAME, never in config (PROVEN isolation). Built-ins disabled via `agent.disabled_toolsets` + `toolsets: [kanban]`. Least-authority ops list (read + reconcile only). |
+| `profiles/planner/config.example.yaml` | `planner` profile `config.yaml`: `provider: anthropic` (PROVEN), Sonnet 5.5 default / Opus 5.5 escalation (owner design). `ANTHROPIC_API_KEY` lives ONLY in the planner profile's private 0600 `.env`, referenced by NAME, never in config (source-proven profile secret lookup; deployment isolation NOT_PROBED — legacy default `.env` backfill noted, `profiles.py:1566-1591`). Built-ins disabled via `agent.disabled_toolsets` + explicit `platform_toolsets: {cli: [kanban]}`. Least-authority ops list (read + reconcile only). |
 | `profiles/planner/SOUL.example.md` | Planner SOUL: A-relay (comment on original + complete own esc card; cannot unblock), GLM-never-plans rule, unconditional protected targets. |
-| `profiles/scheduler/config.example.yaml` | `scheduler` profile `config.yaml`: `provider: zai` (PROVEN), GLM credential via `providers.<name>.key_cmd` STRING (shape in-file; validate live). Built-ins disabled via `agent.disabled_toolsets` + `toolsets: [kanban]`. Read-only ops list. |
+| `profiles/scheduler/config.example.yaml` | `scheduler` profile `config.yaml`: `provider: zai` (PROVEN), GLM credential via `providers.<name>.key_cmd` STRING (shape in-file; validate live). Built-ins disabled + explicit platform allowlist. Read-only ops list. |
 | `profiles/scheduler/SOUL.example.md` | Scheduler SOUL: routing table, A-relay escalation, Shape B documented as alternative, unconditional protected targets. |
-| `profiles/runner/config.example.yaml` | `runner` profile `config.yaml`: same model surface as scheduler, one process per card, exact P2 tool names (no `rollback_vm101`) + `idempotency_key` rule. Built-ins disabled; `toolsets: [kanban]`. |
+| `profiles/runner/config.example.yaml` | `runner` profile `config.yaml`: same model surface as scheduler, one process per card, exact P2 tool names (no `rollback_vm101`) + `idempotency_key` rule. Built-ins disabled + explicit platform allowlist. |
 | `profiles/runner/SOUL.example.md` | Runner SOUL: work-the-card loop, A-relay escalation, unconditional protected targets. |
-| `profiles/vm101-runner/config.example.yaml` | `vm101-runner` profile `config.yaml`: same as runner + `snapshot_vm101`/`rollback_vm101` (rollback needs explicit confirmation); VM101-class work only, concurrency 1, snapshot first. Built-ins disabled; `toolsets: [kanban]`. |
+| `profiles/vm101-runner/config.example.yaml` | `vm101-runner` profile `config.yaml`: same as runner + `snapshot_vm101`/`rollback_vm101` (rollback needs explicit confirmation); VM101-class work only, concurrency 1, snapshot first. Built-ins disabled + explicit platform allowlist. |
 | `profiles/vm101-runner/SOUL.example.md` | vm101-runner SOUL: STANDALONE (Hermes loads one SOUL.md per profile — no import mechanism; shared sections kept in sync by hand). Snapshot-first, concurrency-1, A-relay, unconditional protected targets. |
-| `kanban.example.yaml` |    `kanban:` mapping documents `auto_decompose: false` (default true would
-   call the aux LLM inheriting the dispatching home's model before
-   dispatch — `config_defaults.py:1941`, `kanban_watchers.py:304-307`,
-   `kanban_decompose.py:303-326`; routing it to the planner model is a P6
-   live decision, not set here), `dispatch_in_gateway: true` (only on
-   231), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner, vm101-runner]`, `failure_limit: 1` with per-card `--max-retries 0` for mutating cards (P2-2 corrected: first-crash block is NOT released by raising `failure_limit` or fresh-profile assignment — explicit unblock required), `max_in_progress_per_profile: 1` (caveats in-file). |
-| `mcp.example.yaml` | Shared entry shape for the ONE local stdio server `homelab-ops-mcp`; per-profile allowlists live in the profile configs. Accepted timeout key `timeout` (P2-1 corrected). Mid-call stdio loss = outcome_uncertain, do NOT retry, settle via reconcile_* only. Default `include: []` (registers nothing) until P6 wires the probed tool list. |
+| `kanban.example.yaml` | `kanban:` mapping documents `auto_decompose: false` (default true would call the aux LLM inheriting the dispatching home's model before dispatch — `config_defaults.py:1941`, `kanban_watchers.py:304-307`, `kanban_decompose.py:303-326`; MANUAL decomposition still calls `auxiliary.kanban_decomposer` via the same path — `kanban.py:1316`, `plugin_api.py:1603-1606` — so the template pins `auxiliary.kanban_decomposer` to the planner model below), `dispatch_in_gateway: true` (only on 231), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner, vm101-runner]`, `failure_limit: 1` with per-card `--max-retries 0` for mutating cards (first-crash block is NOT released by raising `failure_limit` or fresh-profile assignment — explicit unblock required), `max_in_progress_per_profile: 1` (caveats in-file). |
+| `mcp.example.yaml` | Shared entry shape for the ONE local stdio server `homelab-ops-mcp`; per-profile allowlists live in the profile configs. Accepted timeout key `timeout`. Mid-call stdio loss = outcome_uncertain, do NOT retry, settle via reconcile_* only. Default `include: []` (registers nothing) until P6 wires the probed tool list. |
 
 Each profile declares its OWN `homelab-ops-mcp` entry (`mcp_servers` is read
 from the active profile's config — PROVEN), disables the forbidden
@@ -60,7 +57,30 @@ alone is only a legacy opt-in, not a restrictive allowlist. An MCP
 `homelab-ops-mcp`. DEPLOYMENT ACCEPTANCE (NOT_PROBED live): rerun
 tool-name resolution + availability checks on the guest after wiring and
 extend `disabled_toolsets` if the resolver exposes any further
-execution-capable built-in (review P1-1).
+execution-capable built-in (review P1-1). What `disabled_toolsets` does
+NOT close (mandatory deployment ACCEPTANCE GATES, NOT_PROBED here — do
+not claim the boundary closed):
+- The gateway's OWN cron scheduler over profile homes
+  (`gateway/run.py:5623-5670`; no_agent/script jobs run pre-agent via
+  `cron/scheduler.py:1517-1544`, script launched at
+  `cron/scheduler_script.py:486`) — independent of `disabled_toolsets`.
+- Config-owned shell hooks (`hermes_cli/main.py:2998-3003` registers;
+  `agent/shell_hooks.py:141-176` ignores `disabled_toolsets`, `:339`
+  executes via `subprocess.Popen`; workers always pass `--accept-hooks` —
+  `kanban_db_dispatch.py:2752-2754`). The templates define NO hooks
+  (fresh defaults have `hooks: {}`), but resolver checks cannot prove
+  absence on the live guest.
+- Execution-capable plugin callbacks in any served/launch home.
+Gate (run on the live guest BEFORE serving any profile; operator-owned,
+names only — no values recorded):
+`hermes cron list` shows NO script/no_agent jobs for these profiles (pass
+= empty job stores), every served/launch profile home contains NO `hooks:`
+block (pass = `hooks: {}` or absent everywhere), and the cron scheduler
+is disabled or has empty job stores for these profiles (pass = no tick
+fires a script). Exception: the approved GLM credential helper
+(`providers.<name>.key_cmd` STRING printing ONLY the token) is credential
+minting, not task execution — it stays. Re-run this inventory after every
+config change.
 
 ## Escalation — A-relay (Shape A as written does NOT work end to end)
 
