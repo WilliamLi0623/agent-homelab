@@ -119,7 +119,7 @@ func redactJSON(value any) any {
 		}
 	case string:
 		// Strings can themselves contain labelled credentials or private-key blocks.
-		return redactPEM(redactAssignments(v))
+		return redactFallback(v)
 	}
 	return value
 }
@@ -145,20 +145,111 @@ func redactPEM(text string) string {
 	return out.String()
 }
 
-func redactCredentials(text string) string {
-	var value any
-	decoder := json.NewDecoder(strings.NewReader(text))
-	decoder.UseNumber()
-	if decoder.Decode(&value) == nil {
-		var extra any
-		if decoder.Decode(&extra) == io.EOF {
-			encoded, err := json.Marshal(redactJSON(value))
-			if err == nil {
-				return string(encoded)
+// Sensitive fallback values retain their scope across physical lines. A malformed
+// or unfinished quoted/container value is suppressed through end of stream.
+var sensitivePrefix = regexp.MustCompile(`(?i)["']?([a-z0-9_-]+)["']?\s*[:=]\s*`)
+
+func scopedValueEnd(text string, start int) int {
+	if start == len(text) {
+		return start
+	}
+	quote := byte(0)
+	var stack []byte
+	for i := start; i < len(text); i++ {
+		ch := text[i]
+		if quote != 0 {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+				if len(stack) == 0 {
+					return i + 1
+				}
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			quote = ch
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) == 0 || stack[len(stack)-1] != ch {
+				return len(text)
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return i + 1
 			}
 		}
 	}
-	return redactPEM(redactAssignments(text))
+	return len(text)
+}
+
+func redactFallback(text string) string {
+	var out strings.Builder
+	cursor := 0
+	for _, match := range sensitivePrefix.FindAllStringSubmatchIndex(text, -1) {
+		if match[0] < cursor || !credentialName(text[match[2]:match[3]]) {
+			continue
+		}
+		start, end := match[1], match[1]
+		if start < len(text) {
+			switch text[start] {
+			case '{', '[', '"', '\'':
+				end = scopedValueEnd(text, start)
+			default:
+				// A bare value has no reliable nested structure: suppress its full
+				// assignment region through a separator, never just its first word.
+				for end < len(text) && !strings.ContainsRune(",;\r\n}", rune(text[end])) {
+					end++
+				}
+			}
+		}
+		out.WriteString(text[cursor:start])
+		out.WriteString("[redacted]")
+		cursor = end
+	}
+	out.WriteString(text[cursor:])
+	return redactPEM(redactAssignments(out.String()))
+}
+
+func redactCredentials(text string) string {
+	// Decode complete values from the whole stream, including concatenated JSON.
+	// On the first unclassifiable region, conservatively scrub all remaining text
+	// with the scoped fallback; decoder errors never expose raw trailing records.
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	var out strings.Builder
+	offset := 0
+	for {
+		var value any
+		err := decoder.Decode(&value)
+		if err == io.EOF {
+			out.WriteString(text[offset:])
+			break
+		}
+		if err != nil {
+			out.WriteString(redactFallback(text[offset:]))
+			break
+		}
+		next := int(decoder.InputOffset())
+		region := text[offset:next]
+		leading := len(region) - len(strings.TrimLeftFunc(region, unicode.IsSpace))
+		out.WriteString(region[:leading])
+		encoded, err := json.Marshal(redactJSON(value))
+		if err != nil {
+			out.WriteString("[redacted]")
+		} else {
+			out.Write(encoded)
+		}
+		offset = next
+	}
+	return out.String()
 }
 
 // Normalise a stream for known-secret matching, retaining byte positions so
@@ -227,9 +318,5 @@ func redactKnown(text string, secrets []string) string {
 
 func redactTail(text string, secrets []string) string {
 	text = redactPEM(redactKnown(text, secrets))
-	records := strings.Split(text, "\n")
-	for i, record := range records {
-		records[i] = redactCredentials(record)
-	}
-	return strings.Join(records, "\n")
+	return redactCredentials(text)
 }
