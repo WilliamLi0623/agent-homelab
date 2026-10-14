@@ -1,5 +1,17 @@
 # V3 security model
 
+> **Frozen legacy guide:** The remainder of this document describes the preserved
+> Controller/K3s security model. Those documents, services and bootstrap scripts
+> are frozen archival material, **not the supported installation**, and **must not
+> be used for new setups**. The selected design uses Hermes Kanban for planning
+> and scheduling, `homelab-ops-mcp` for worker operations and the forced-command
+> `homelab-run-agent` for execution. See the [public overview](../README.md),
+> [architecture](architecture.md) and [Hermes templates](../deploy/hermes/README.md)
+> for source status and open gates. The repository is a work in progress, not yet
+> a turnkey reproducible install; its replication plan is being designed. This
+> historical guide does not establish security or deployment acceptance for the
+> no-Controller path. The legacy Controller accepts no new tasks.
+
 The dynamic-worker Proxmox identity (`PROXMOX_TOKEN`) is meant to be limited to
 dynamic VMIDs 3000–3899, and the Controller's capacity manager allocates only in
 that range (`cmd/controller/config.go:17-18,109`, `cmd/controller/main.go:113`);
