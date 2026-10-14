@@ -1,0 +1,256 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
+)
+
+const protocolVersion = "2025-06-18"
+const maxPayload = 1 << 20
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func main() {
+	if err := run(os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "homelab-ops-mcp: %v\n", err)
+		code := opsmcp.ExitCodeFor(err)
+		if code == 0 {
+			code = 1
+		}
+		os.Exit(code)
+	}
+}
+
+func run(stdin io.Reader, stdout io.Writer) error {
+	// Configuration only through env vars or a config file. Real values are
+	// deployment configuration; this binary never embeds them.
+	env := map[string]string{}
+	for _, entry := range os.Environ() {
+		name, value, ok := strings.Cut(entry, "=")
+		if ok {
+			env[name] = value
+		}
+	}
+	config, err := opsmcp.LoadConfig(env)
+	if err != nil {
+		return err
+	}
+	auditFile, err := os.OpenFile(config.AuditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return errors.New("audit sink unavailable")
+	}
+	defer auditFile.Close()
+	pve := opsmcp.NewProxmoxHTTP(opsmcp.ProxmoxHTTPConfig{BaseURL: config.PVEBaseURL, Node: config.PVENode, Pool: config.Pool, Token: config.Token})
+	ssh, err := opsmcp.NewSSHExecutor(config)
+	if err != nil {
+		return err
+	}
+	backend := newBackend(opsmcp.NewServer(pve, ssh, config, opsmcp.NewAuditLogger(auditFile)))
+	return serve(stdin, stdout, backend)
+}
+func serve(stdin io.Reader, stdout io.Writer, backend *stdioBackend) error {
+	writer := bufio.NewWriter(stdout)
+	scanner := bufio.NewScanner(stdin)
+	scanner.Buffer(make([]byte, 64*1024), maxPayload)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(bytesTrimSpace(line)) == 0 {
+			continue
+		}
+		if len(line) > maxPayload {
+			if err := writeResponse(writer, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "Parse error"}}); err != nil {
+				return err
+			}
+			continue
+		}
+		var input rpcRequest
+		if err := json.Unmarshal(line, &input); err != nil {
+			if err := writeResponse(writer, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "Parse error"}}); err != nil {
+				return err
+			}
+			continue
+		}
+		response := backend.dispatch(input)
+		if len(input.ID) != 0 {
+			if err := writeResponse(writer, response); err != nil {
+				if backend.uncertain {
+					return opsmcp.ErrOutcomeUncertain
+				}
+				return err
+			}
+		}
+		if backend.uncertain {
+			return opsmcp.ErrOutcomeUncertain
+		}
+	}
+	return scanner.Err()
+}
+
+func bytesTrimSpace(line []byte) []byte { return []byte(strings.TrimSpace(string(line))) }
+
+// stdioBackend owns MCP framing and the configured guardrailed server.
+type stdioBackend struct {
+	server    *opsmcp.Server
+	uncertain bool
+}
+
+func newBackend(server *opsmcp.Server) *stdioBackend { return &stdioBackend{server: server} }
+
+type toolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type toolCallResult struct {
+	Content []toolContent `json:"content"`
+	IsError bool          `json:"isError,omitempty"`
+}
+
+type toolContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+func (b *stdioBackend) dispatch(input rpcRequest) rpcResponse {
+	b.uncertain = false
+	id := input.ID
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	if input.JSONRPC != "2.0" || strings.TrimSpace(input.Method) == "" {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32600, Message: "Invalid Request"}}
+	}
+	switch input.Method {
+	case "initialize":
+		result := map[string]any{
+			"protocolVersion": protocolVersion,
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]any{"name": "homelab-ops-mcp", "version": "v1"},
+		}
+		encoded, _ := json.Marshal(result)
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: encoded}
+	case "notifications/initialized":
+		return rpcResponse{JSONRPC: "2.0", ID: id}
+	case "ping":
+		encoded, _ := json.Marshal(map[string]any{})
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: encoded}
+	case "tools/list":
+		encoded, err := json.Marshal(map[string]any{"tools": opsmcp.ToolTable()})
+		if err != nil {
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "Internal error"}}
+		}
+		if len(encoded) > maxPayload {
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "Internal error"}}
+		}
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: encoded}
+	case "tools/call":
+		var params toolCallParams
+		if err := json.Unmarshal(firstObject(input.Params), &params); err != nil || strings.TrimSpace(params.Name) == "" {
+			if b.server != nil {
+				err := b.server.RefuseToolCall()
+				if errors.Is(err, opsmcp.ErrOutcomeUncertain) {
+					b.uncertain = true
+					return toolResult(id, toolErrorText(err), true)
+				}
+			}
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "Invalid params"}}
+		}
+		if b.server == nil {
+			return toolResult(id, "tool backend not configured", true)
+		}
+		value, err := b.server.CallTool(context.Background(), params.Name, params.Arguments)
+		if err != nil {
+			b.uncertain = errors.Is(err, opsmcp.ErrOutcomeUncertain)
+			return toolResult(id, toolErrorText(err), true)
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil || len(encoded) > maxPayload {
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "Internal error"}}
+		}
+		return toolResult(id, string(encoded), false)
+	default:
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32601, Message: "Method not found"}}
+	}
+}
+
+func firstObject(raw json.RawMessage) json.RawMessage {
+	if len(bytesTrimSpace(raw)) == 0 || string(bytesTrimSpace(raw)) == "null" {
+		return json.RawMessage(`{}`)
+	}
+	return raw
+}
+
+// toolResult frames one bounded text reply. Error text is generic except for
+// argument/unknown-tool cases; tokens, credentials and prompts never appear.
+func toolResult(id json.RawMessage, text string, isError bool) rpcResponse {
+	result := toolCallResult{Content: []toolContent{{Type: "text", Text: text}}, IsError: isError}
+	encoded, err := json.Marshal(result)
+	if err != nil || len(encoded) > maxPayload {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "Internal error"}}
+	}
+	return rpcResponse{JSONRPC: "2.0", ID: id, Result: encoded}
+}
+
+// toolErrorText maps guardrail errors to bounded reply text. Uncertain
+// outcomes keep their outcome_uncertain marker so the caller exits 78 and
+// reconciles instead of retrying.
+func toolErrorText(err error) string {
+	switch {
+	case errors.Is(err, opsmcp.ErrInvalidArguments):
+		return "invalid tool arguments"
+	case errors.Is(err, opsmcp.ErrUnsupportedRunContract):
+		return opsmcp.ErrUnsupportedRunContract.Error()
+	case errors.Is(err, opsmcp.ErrOutcomeUncertain):
+		return "outcome_uncertain"
+	case errors.Is(err, opsmcp.ErrIdempotencyConflict):
+		return "idempotency conflict"
+	case errors.Is(err, opsmcp.ErrLimitExceeded):
+		return "limit exceeded"
+	case errors.Is(err, opsmcp.ErrVMIDRefused):
+		return "vmid refused"
+	case errors.Is(err, opsmcp.ErrPoolMismatch), errors.Is(err, opsmcp.ErrTagMismatch):
+		return "worker identity mismatch"
+	case errors.Is(err, opsmcp.ErrNotFound):
+		return "not found"
+	case errors.Is(err, opsmcp.ErrUnknownUnresolved):
+		return "unknown outcome must be reconciled"
+	default:
+		return "tool execution failed"
+	}
+}
+
+func writeResponse(writer *bufio.Writer, response rpcResponse) error {
+	encoded, err := json.Marshal(response)
+	if err != nil || len(encoded) > maxPayload {
+		return errors.New("reply exceeds transport bounds")
+	}
+	if _, err = writer.Write(append(encoded, '\n')); err != nil {
+		return err
+	}
+	return writer.Flush()
+}

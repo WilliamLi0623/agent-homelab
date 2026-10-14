@@ -34,3 +34,10 @@ Read [architecture](docs/architecture.md) for responsibility boundaries, [deploy
 ## License
 
 See [LICENSE](LICENSE).
+
+The source-only `homelab-ops-mcp` tail replies are labelled `untrusted` and
+bounded to 200 lines, 4096 bytes per line and 64 KiB total. Redaction handles
+credential fields in JSON, labelled assignments and headers, private-key blocks
+(including truncated blocks), and configured secret values across whitespace and
+escapes. Unknown unlabelled secrets cannot be recognised; raw logs stay on the
+worker. Redaction does not establish that arbitrary log text is safe to disclose.
