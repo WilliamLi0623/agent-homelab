@@ -27,11 +27,27 @@ that complements manual review and gitleaks; success does not prove comprehensiv
 enforcement or absence of secrets. File modes, template and image contents were
 not verified by this pass.
 
-The checker decodes JSON member names and auth values, checks normalized URL
-addresses, and scans key backups as well as ordinary key paths. Its bare-hostname
-check remains a suffix heuristic: arbitrary names outside URLs and recognized
-host settings still need manual review. BOM-marked UTF-16/32 files are rejected;
-convert text to UTF-8. Tunnel examples accept simple YAML mappings/sequences and
+The checker decodes JSON member names and auth values, including JSON serialized
+inside strings and Go interpreted source strings. Each enclosing string is decoded
+once before inspecting its members, so literal backslashes are not treated as extra
+member-name escapes. Auth inspection allows eight enclosing string layers, at most
+1,048,576 characters per encoded string and 8,388,608 decoded characters per file;
+exceeding these limits is rejected with a source-line diagnostic. It does not evaluate source
+expressions or discover arbitrary base64/other encoded secrets.
+
+Key-path checks cover backups, absolute Unix key-file paths, and Windows drive and
+UNC paths, including service profiles and custom roots. Windows separators and case
+are normalized; macOS home-root casing is recognized. Exact public-key/certificate
+exceptions remain, as does the standard OS guest TLS filename used by the fixed
+archive protocol in `internal/sessionruntime/bootstrap_archive_console.go`; its
+backups and alternate locations are rejected. These are text classifications, not
+filesystem lookups or proof of native filesystem behavior.
+
+URL authorities receive one percent-decoding pass. Repeated percent encoding, bare
+encoded addresses and HTML entities are not generally normalized. The bare-hostname
+check remains a suffix heuristic: arbitrary names outside URLs and recognized host
+settings still need manual review. BOM-marked UTF-16/32 files are rejected; convert
+text to UTF-8. Tunnel examples accept simple YAML mappings/sequences and
 flow collections (including JSON), with every tunnel value equal to `<tunnel-id>`.
 Unsupported YAML syntax, including explicit or multiline keys, anchors, aliases,
 merge keys, tags and block scalars, is rejected rather than left unchecked.

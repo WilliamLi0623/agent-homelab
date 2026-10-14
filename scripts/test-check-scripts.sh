@@ -57,8 +57,8 @@ assert "hygiene passes on a clean tree" '[ "$rc" -eq 0 ]'
 
 # Each bypass is tested alone, in both the working tree and index. Synthetic
 # values are assembled here; failures must print locations, never their contents.
-fixture() { # name, path, expected status, contents, optional encoding and line
-  local name=$1 path=$2 expected=$3 contents=$4 encoding=${5:-utf-8} location=${6:-1} mode out rc
+fixture() { # name, path, expected status, contents, optional encoding, line, hidden value and category
+  local name=$1 path=$2 expected=$3 contents=$4 encoding=${5:-utf-8} location=${6:-1} hidden=${7:-$4} category=${8:-} mode out rc
   mkdir -p "$(dirname "$path")"
   printf '%s\n' "$contents" > "$path"
   # Include bytes on both sides of NULs, not just a file classified as binary.
@@ -75,8 +75,11 @@ fixture() { # name, path, expected status, contents, optional encoding and line
     fi
     assert "$name ($mode)" '[ "$rc" -eq "$expected" ]'
     if [ "$expected" -ne 0 ]; then
-      assert "$name reports location ($mode)" 'printf "%s" "$out" | grep -qF "$path:$location"'
-      assert "$name hides content ($mode)" '! printf "%s" "$out" | grep -qF -- "$contents"'
+      assert "$name reports location ($mode)" 'printf "%s\n" "$out" | grep -qxF "  $path:$location"'
+      assert "$name hides content ($mode)" '! printf "%s" "$out" | grep -qF -- "$hidden"'
+      if [ -n "$category" ]; then
+        assert "$name reports category ($mode)" 'printf "%s\n" "$out" | grep -qxF "FAIL: $category"'
+      fi
     fi
   done
   setup git rm -q --cached -- "$path"
@@ -244,6 +247,105 @@ for encoding in utf-16-le utf-16-be; do
   fixture 'UTF-16 auth rejected' encoded.json 1 "$auth" "$encoding"
   fixture 'UTF-16 lockfile rejected' ui/package-lock.json 1 "$auth" "$encoding"
 done
+
+# HYGIENE-GAPS-FIX-2: source strings must be decoded one enclosing layer at a
+# time. A literal backslash in a member is not a Unicode escape in that member.
+serialize() { python3 -c 'import json, sys; print(json.dumps(sys.stdin.read()))'; }
+for key in 'access\u005ftoken' 'refr\u0065sh_token' '\u0069d_\u0074oken' 'refresh_token'; do
+  serialized='{"tokens":{"'"$key"'":"synthetic-auth-value"}}'
+  setup python3 -c 'import json, sys; tokens = json.loads(sys.argv[1])["tokens"]; assert list(tokens) in [["access_token"], ["refresh_token"], ["id_token"]]' "$serialized"
+  for depth in 1 2 3; do
+    serialized=$(printf '%s' "$serialized" | serialize)
+    fixture "R1 serialized auth Go depth $depth" leak.go 1 "package fixture
+var auth = $serialized" utf-8 2 synthetic-auth-value
+    fixture "R1 serialized auth lockfile depth $depth" ui/package-lock.json 1 "{
+\"metadata\": $serialized}" utf-8 2 synthetic-auth-value
+    fixture "R1 serialized auth NUL adjacency depth $depth" leak.bin 1 "$serialized" utf-8 1 synthetic-auth-value
+  done
+done
+for value in '<token>' '${AUTH_TOKEN}' '$AUTH_TOKEN' 'env:AUTH_TOKEN' ''; do
+  serialized='{"access\u005ftoken":'"$(printf '%s' "$value" | serialize)"'}'
+  for depth in 1 2 3; do
+    serialized=$(printf '%s' "$serialized" | serialize)
+    fixture "R1 serialized placeholder depth $depth" ui/package-lock.json 0 "$serialized"
+  done
+done
+serialized='{"access\\u005ftoken":"synthetic-auth-value"}'
+for depth in 0 1 2 3; do
+  fixture "R1 literal backslash member depth $depth" auth.json 0 "$serialized"
+  serialized=$(printf '%s' "$serialized" | serialize)
+done
+for value in null false 12345 '{}' '[]'; do
+  serialized=$(printf '{"id\\u005ftoken":%s}' "$value" | serialize)
+  fixture 'R1 serialized non-string credential' ui/package-lock.json 1 "$serialized"
+done
+serialized=$(printf '{"refresh\\u005ftoken":"synthetic-auth-value","refresh_token":"<token>"}' | serialize)
+fixture 'R1 serialized duplicate key cannot hide credential' auth.json 1 "$serialized" utf-8 1 synthetic-auth-value
+fixture 'R1 marker does not exempt serialized credential' leak_test.go 1 "$serialized // hygiene:allow-synthetic: credential-rejection fixture" utf-8 1 synthetic-auth-value
+serialized=$(printf '{\n"access\\u005ftoken":\n"synthetic-auth-value"\n}' | serialize)
+fixture 'R1 decoded newlines preserve physical source line' leak.go 1 "package fixture
+
+var auth = $serialized" utf-8 3 synthetic-auth-value
+fixture 'R1 raw multiline source keeps member line' leak.go 1 'package fixture
+var auth = `{
+"access\u005f'"token"'":"synthetic-auth-value"
+}`' utf-8 3 synthetic-auth-value
+for escape in '\x72' '\162' '\U00000072'; do
+  fixture 'R1 Go outer string escape rules' leak.go 1 'package fixture
+var auth = "{\"'"$escape"'efresh\\u005ftoken\":\"synthetic-auth-value\"}"' utf-8 2 synthetic-auth-value
+done
+serialized=$auth
+deep_placeholder='{"access_token":"<token>"}'
+for depth in 1 2 3 4 5 6 7 8; do
+  serialized=$(printf '%s' "$serialized" | serialize)
+  deep_placeholder=$(printf '%s' "$deep_placeholder" | serialize)
+done
+fixture 'R1 bounded repeated serialization' auth.json 1 "$serialized" utf-8 1 synthetic-oauth-value 'OAuth/auth JSON value'
+fixture 'R1 placeholder at depth limit' auth.json 0 "$deep_placeholder"
+serialized=$(printf '%s' "$serialized" | serialize)
+fixture 'R1 excessive serialization fails closed' auth.json 1 "$serialized" utf-8 1 synthetic-oauth-value 'auth decoding depth limit exceeded'
+oversized=$(python3 -c 'import json; print(json.dumps(" " * (1024 * 1024) + json.dumps({"refresh_" + "token": "synthetic-large-auth-value"})))')
+fixture 'R1 oversized string fails closed' auth.json 1 "$oversized" utf-8 1 synthetic-large-auth-value 'auth string size limit exceeded'
+oversized=$(python3 -c 'import json; print(json.dumps(["synthetic-budget-" + "x" * (1024 * 1024 - 32)] * 9))')
+fixture 'R1 aggregate decoding size fails closed' ui/package-lock.json 1 "$oversized" utf-8 1 synthetic-budget- 'auth decoding size limit exceeded'
+
+# Windows profile casing, drive casing and separators are independent. A Go
+# fixture username prevents the generic profile rule from masking key detection.
+for root in 'C:\'"uSeRs\\test" 'c:\'"users\\test" 'C:/'"USERS/test" 'c:\'"UsErS/test" \
+  'C:\\'"uSeRs\\\\test" 'C:\Windows\ServiceProfiles\LocalService' \
+  'd:/WINDOWS/system32/config/systemprofile' 'E:\custom\fixture' \
+  '\\fixture-server\share\fixture' '//fixture-server/share/fixture' \
+  '\\fixture-server/share\fixture' '\\?\C:\custom\fixture' \
+  '\\?\UNC\fixture-server\share\fixture'; do
+  for leaf in 'client.PEM.bak' '.ssh\id_ed25519.old' 'signing.KEY.save'; do
+    fixture 'R2 Windows sensitive path variants' leak_test.go 1 "$root/archive/$leaf" utf-8 1 "$root/archive/$leaf" 'private home key or credential path'
+  done
+done
+for root in /custom/fixture /uSeRs/fixture; do
+  for suffix in '' .bak .old '~' .orig .save .20261014; do
+    fixture 'R2 alternate root key extension' leak.md 1 "$root/archive/signing.key$suffix"
+  done
+done
+fixture 'R2 macOS case variant sensitive directory' leak.md 1 '/uSeRs/fixture/archive/'"secret-material"
+private_root='c:\'"uSeRs\\fixture\\archive"
+fixture 'R2 mixed Windows key with NULs' leak.bin 1 "$private_root/client.pem.bak"
+private_root='C:\custom\Users\<user>'
+fixture 'R2 placeholder component cannot hide concrete Windows root' leak_test.go 1 "$private_root/archive/client.pem.bak"
+for root in 'C:\Users\<user>' 'c:/uSeRs/<user>' '/Users/<user>' '/uSeRs/<user>'; do
+  fixture 'R2 documentation home placeholders' clean.md 0 "$root/archive/client.pem.bak"
+done
+for value in /root/.ssh /root/.ssh/authorized_keys /root/.ssh/known_hosts '~/.ssh/authorized_keys' \
+  /etc/ssl/certs/ssl-cert-snakeoil.pem /etc/pve/pve-root-ca.pem; do
+  fixture 'R2 exact public destination exception' clean.md 0 "$value"
+  fixture 'R2 public destination exception is exact' leak.md 1 "$value.bak"
+done
+fixture 'R2 ordinary Windows path remains clean' clean.md 0 'C:/Windows/System32/example.txt'
+fixture 'R2 ordinary UNC path remains clean' clean.md 0 '//fixture-server/share/example.txt'
+guest_key='/etc/ssl/private/'"ssl-cert-snakeoil.key"
+fixture 'R2 standard guest TLS artifact reference' clean.md 0 "$guest_key"
+fixture 'R2 guest TLS artifact backup is private' leak.md 1 "$guest_key.bak"
+fixture 'R2 guest TLS artifact exception is exact' leak.md 1 "/custom$guest_key"
+fixture 'R2 relative archive rejection fixture is not absolute path' clean.md 0 "etc/../../${guest_key#/}"
 
 # --cached scans the staged snapshot, not the working copy.
 printf 'host %s\n' "$ip" > staged.md

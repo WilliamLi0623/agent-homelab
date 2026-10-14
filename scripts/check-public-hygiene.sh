@@ -31,6 +31,7 @@ import json
 import re
 import subprocess
 import sys
+from bisect import bisect_right
 from urllib.parse import unquote, urlsplit
 
 
@@ -85,9 +86,16 @@ credential_patterns = {
     "credential-shaped token": rx(r"\bghp_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}|\bsk-[A-Za-z0-9_-]{20,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abp]-[A-Za-z0-9-]{10,}"),
     "Proxmox API token": rx(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9._-]+![A-Za-z0-9._-]+=([^\s\"'`,;\x00]+)"),
 }
-json_member = rx(r'("(?:\\.|[^"\\])*")\s*:\s*')
+# Consume escaped quotes outside literals as well, so an inner quote cannot be
+# mistaken for the start of an enclosing string. Inspect every member, including
+# duplicates, rather than loading whole objects into a last-key-wins dictionary.
+auth_string = rx(r'\\.|"(?:\\.|[^"\\])*"', re.S)
+member_colon = rx(r'\s*:\s*')
 auth_keys = {"access_token", "refresh_token", "id_token"}
 json_decoder = json.JSONDecoder()
+max_auth_depth = 8
+max_auth_string = 1024 * 1024
+max_auth_decoded = 8 * max_auth_string
 email = rx(r"[A-Za-z0-9._%+\[\]-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 allowed_email = rx(r"(?:[A-Za-z0-9._%+-]+@example\.(?:invalid|com|org|net)|(?:[0-9]+\+)?[A-Za-z0-9._-]+(?:\[bot\])?@users\.noreply\.github\.com|noreply@(?:github|anthropic)\.com)", re.I)
 ipv4 = rx(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9]|\.[0-9])")
@@ -102,6 +110,9 @@ go_quoted_or_comment = rx(r'''//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)
 public_key_paths = {"/root/.ssh", "/root/.ssh/authorized_keys", "/root/.ssh/known_hosts", "~/.ssh/authorized_keys"}
 # Source-defined public certificates, never private identities or their backups.
 public_certificate_paths = {"/etc/ssl/certs/ssl-cert-snakeoil.pem", "/etc/pve/pve-root-ca.pem"}
+# Standard OS guest artifact referenced by the fixed archive/removal protocol,
+# not a deployment host key location. No backup, alternate root or case alias.
+guest_artifact_paths = {"/etc/ssl/private/ssl-cert-snakeoil.key"}
 # These exact installer templates contain only injected public keys/backups.
 # A variable appearing in an arbitrary private path does not exempt that path.
 public_key_templates = {"/root/" + suffix for suffix in (
@@ -110,14 +121,19 @@ public_key_templates = {"/root/" + suffix for suffix in (
     ".ssh/authorized_keys.missing-pre-codex-key-__STAMP__",
     "codex-ssh-key-backups-$stamp", "codex-homelab-key-$stamp.pub",
 )}
-home_path = rx(r"(?:/(?:home|Users|var/lib|var/home|srv|export/home)/[^/\s`\"']+|/root|~)/[^\s`\"',;)\x00]+")
-sensitive_path = rx(r"(?:^|/)(?:\.ssh|\.codex-accounts)(?:/|$)|ssh[-_]|[-_]ssh(?:[-_.]|$)|key|secret|token|id_(?:rsa|dsa|ecdsa|ed25519)|\.(?:pem|p12|pfx)(?:[.~_-].*)?$", re.I)
+home_path = rx(r"(?:/(?:home|(?i:Users)|var/lib|var/home|srv|export/home)/[^/\s`\"']+|/root|~)/[^\s`\"',;)\x00]+")
+home_placeholder = rx(r"(?:/home|/(?i:Users))/<user>/")
+sensitive_path = rx(r"(?:^|/)(?:\.ssh|\.codex-accounts)(?:[/.~_-]|$)|ssh[-_]|[-_]ssh(?:[-_.]|$)|key|secret|token|id_(?:rsa|dsa|ecdsa|ed25519)|\.(?:pem|p12|pfx)(?:[.~_-].*)?$", re.I)
 # SSH identity components identify private home material even under custom roots.
-absolute_path = rx(r"(?<![\w:/~])/(?:[^\s`\"',;)\x00]+)")
-key_identity_path = rx(r"(?:^|/)(?:\.ssh(?:/|$)|id_(?:rsa|dsa|ecdsa|ed25519)(?:[.~_-]|$))|\.(?:pem|p12|pfx)(?:[.~_-].*)?$", re.I)
+absolute_path = rx(r"(?<![\w:./~])/(?:[^\s`\"',;)\x00]+)")
+key_identity_path = rx(r"(?:^|/)(?:\.ssh(?:[/.~_-]|$)|id_(?:rsa|dsa|ecdsa|ed25519)(?:[.~_-]|$))|\.(?:key|pem|p12|pfx)(?:[.~_-].*)?$", re.I)
 external_backup = rx(r"\bExternal backup:\s*`(/[^`]+)`", re.I)
-windows_home = rx(r'[A-Za-z]:\\{1,2}Users\\{1,2}([^\\<"`\' ]+)')
-windows_path = rx(r'''[A-Za-z]:\\{1,2}Users\\{1,2}[^\s`"']+''')
+windows_home = rx(r'''[A-Za-z]:[\\/]+Users[\\/]+([^\\/<"`'\s]+)''', re.I)
+# Drive-qualified and UNC paths include service profiles and custom roots. Both
+# slash styles (including source-doubled backslashes) normalize before matching.
+# Do not interpret the authority separators in a URL as the start of a UNC path.
+windows_path = rx(r'''(?<!\w)(?:[A-Za-z]:[\\/]+|(?<![:/\\])[\\/]{2,})[^\s`"',;)\x00]+''', re.I)
+windows_placeholder = rx(r'[A-Za-z]:/Users/<user>/', re.I)
 url = rx(r"\b(?:https?|wss?|ssh|ftp)://([^\s<>\"'`\\]+)", re.I)
 public_hosts = {
     "github.com", "api.github.com", "docs.github.com", "raw.githubusercontent.com",
@@ -134,6 +150,130 @@ dns = rx(r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+(?:com|net|org|io|ai
 # Literal config settings; Go Host fields often contain runtime expressions.
 host_setting = rx(r'''(?:^|[{,])\s*["']?(?:hostname|host|provider_host)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._-]*)(?=["']|\s*(?:$|[,}#]))''', re.I)
 tunnel_keys = {"tunnel_id", "tunnel-id", "tunnel"}
+
+
+def decode_auth_string(token, go_source=False):
+    try:
+        return json.loads(token)
+    except ValueError:
+        if not go_source:
+            raise
+    # Go interpreted source literals additionally support octal, byte, long
+    # Unicode, bell and vertical-tab escapes. Decode bytes before UTF-8, never
+    # apply unicode_escape to already decoded JSON member names or values.
+    result = bytearray()
+    simple = {'a': 7, 'b': 8, 'f': 12, 'n': 10, 'r': 13, 't': 9, 'v': 11,
+              '\\': 92, '"': 34}
+    pos = 1
+    while pos < len(token) - 1:
+        char = token[pos]
+        pos += 1
+        if char != '\\':
+            if ord(char) < 32 or char == '"':
+                raise ValueError()
+            result.extend(char.encode('utf-8'))
+            continue
+        char = token[pos]
+        pos += 1
+        if char in simple:
+            result.append(simple[char])
+            continue
+        if char in '01234567':
+            pos -= 1
+            width, base, pattern = 3, 8, r'[0-7]{3}'
+        elif char in 'xuU':
+            width = {'x': 2, 'u': 4, 'U': 8}[char]
+            base, pattern = 16, r'[0-9a-fA-F]{%d}' % width
+        else:
+            raise ValueError()
+        digits = token[pos:pos + width]
+        if not re.fullmatch(pattern, digits):
+            raise ValueError()
+        code = int(digits, base)
+        pos += width
+        if char in 'uU':
+            result.extend(chr(code).encode('utf-8'))
+        else:
+            result.append(code)
+    return result.decode('utf-8', 'surrogateescape')
+
+
+def check_auth(path, text, lines):
+    starts = [0] + [m.end() for m in re.finditer('\n', text)]
+    remaining = max_auth_decoded
+
+    def scan(source, depth=0, origin=None):
+        def location(pos):
+            return origin if origin is not None else lines[bisect_right(starts, pos) - 1][0]
+
+        def decode(token, number):
+            nonlocal remaining
+            if len(token) - 2 > max_auth_string:
+                report(path, number, 'auth string size limit exceeded')
+                return None
+            if remaining < 0:
+                report(path, number, 'auth decoding size limit exceeded')
+                return None
+            try:
+                value = decode_auth_string(token, path.endswith('.go') and depth == 0)
+            except (ValueError, UnicodeError):
+                return None
+            remaining -= len(value)
+            if remaining < 0:
+                report(path, number, 'auth decoding size limit exceeded')
+                return None
+            return value
+
+        def embedded(value, number):
+            if value is None or '"' not in value:
+                return
+            if depth >= max_auth_depth:
+                report(path, number, 'auth decoding depth limit exceeded')
+                return
+            # Valid JSON/Go interpreted strings have no physical newlines.
+            # Newlines produced by escapes still belong to the enclosing line.
+            scan(value, depth + 1, number)
+
+        def fragment(start, end):
+            # Retain support for unquoted source-escaped examples, but decode
+            # them as string contents, not by deleting selected backslashes.
+            # Complete string tokens never enter this path (literal \\u stays
+            # literal when it is the actual decoded member name).
+            for line in source[start:end].splitlines(keepends=True):
+                if '\\"' in line:
+                    number = location(start)
+                    embedded(decode('"' + line.rstrip('\r\n') + '"', number), number)
+                start += len(line)
+
+        end = 0
+        for match in auth_string.finditer(source):
+            if not match[0].startswith('"'):
+                continue
+            fragment(end, match.start())
+            end = match.end()
+            number = location(match.start())
+            value = decode(match[0], number)
+            if value is None:
+                continue
+            colon = member_colon.match(source, match.end())
+            if colon:
+                if value.lower() not in auth_keys:
+                    continue
+                try:
+                    credential, _ = json_decoder.raw_decode(source, colon.end())
+                except RecursionError:
+                    credential = None
+                except ValueError:
+                    if not source[colon.end():].startswith('"'):
+                        continue  # Source expressions are not JSON literals.
+                    credential = None  # Malformed string credentials fail closed.
+                if not isinstance(credential, str) or not placeholder(credential):
+                    report(path, number, 'OAuth/auth JSON value')
+            else:
+                embedded(value, number)
+        fragment(end, len(source))
+
+    scan(text)
 
 
 def private_address(host):
@@ -260,25 +400,7 @@ for path, lines in files.items():
     text = "\n".join(line for _, line in lines)
     if text.startswith(("\udcff\udcfe", "\udcfe\udcff", "\x00\x00\udcfe\udcff")):
         report(path, lines[0][0], "unsupported UTF-16/32 encoding; use UTF-8")
-    # Decode both JSON member names and values, including embedded examples and
-    # duplicate keys. Source-escaped JSON gets a second, bounded textual scan.
-    for auth_text in (text, text.replace('\\"', '"')):
-        for match in json_member.finditer(auth_text):
-            try:
-                key = json.loads(match[1])
-            except ValueError:
-                continue  # Non-JSON source string, not a decoded member name.
-            if key.lower() not in auth_keys:
-                continue
-            try:
-                value, _ = json_decoder.raw_decode(auth_text, match.end())
-            except ValueError:
-                if not auth_text[match.end():].startswith('"'):
-                    continue  # A source expression is not a JSON literal.
-                value = None  # Malformed/non-string credentials fail closed.
-            if not isinstance(value, str) or not placeholder(value):
-                number = lines[auth_text.count("\n", 0, match.start())][0]
-                report(path, number, "OAuth/auth JSON value")
+    check_auth(path, text, lines)
     fixture_lines = set()
     if path.endswith("_test.go"):
         number, end = 1, 0
@@ -310,15 +432,20 @@ for path, lines in files.items():
         for match in external_backup.finditer(line):
             if not match[1].startswith(("/home/<user>/", "/Users/<user>/")):
                 report(path, number, "sensitive backup location")
+        windows_matches = list(windows_path.finditer(line))
         for match in list(home_path.finditer(line)) + [m for m in absolute_path.finditer(line) if key_identity_path.search(m[0])]:
+            # A slash following <user> within a Windows path is not a new Unix
+            # root. Classify the entire Windows path once, after normalization.
+            if any(w.start() <= match.start() < w.end() for w in windows_matches):
+                continue
             value = match[0]
-            if value.startswith(("/home/<user>/", "/Users/<user>/")) or value in public_key_paths or value in public_certificate_paths or (path == "deploy/proxmox/Inject-AuthorizedKey.ps1" and value in public_key_templates):
+            if home_placeholder.match(value) or value in public_key_paths or value in public_certificate_paths or value in guest_artifact_paths or (path == "deploy/proxmox/Inject-AuthorizedKey.ps1" and value in public_key_templates):
                 continue
             if sensitive_path.search(value):
                 report(path, number, "private home key or credential path")
-        for match in windows_path.finditer(line):
-            value = re.sub(r"\\+", "/", match[0])
-            if "/Users/<user>/" not in value and sensitive_path.search(value):
+        for match in windows_matches:
+            value = re.sub(r"[\\/]+", "/", match[0])
+            if not windows_placeholder.match(value) and sensitive_path.search(value):
                 report(path, number, "private home key or credential path")
         for match in windows_home.finditer(line):
             if not (path.endswith("_test.go") and match[1].lower() in {"test", "user", "public", "default"}):
