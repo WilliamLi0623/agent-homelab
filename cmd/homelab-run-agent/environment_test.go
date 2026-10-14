@@ -17,6 +17,17 @@ var environmentProbeSecrets = []string{
 	"GIT_ACCESS_TOKEN", "GIT_PRIVATE_KEY", "GIT_PASSWORD", "GIT_SECRET",
 	"LC_ACCESS_TOKEN", "LC_PRIVATE_KEY", "LC_PASSWORD", "LC_SECRET",
 	"LC_TOKEN_FILE", "LC_CREDENTIALS", "LC_AUTH", "LC_api_key",
+	"LC_SESSION_COOKIE", "LC_BEARER", "LC_JWT",
+}
+
+var environmentProbeUnknownLocales = []string{
+	"LC_", "LC_UNRECOGNIZED", "LC_ALL_EXTRA", "LC_ctype",
+}
+
+var environmentProbeLocales = []string{
+	"LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY",
+	"LC_NUMERIC", "LC_TIME", "LC_PAPER", "LC_NAME", "LC_ADDRESS",
+	"LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION",
 }
 
 // Record names only, even when a negative control inherits synthetic secrets.
@@ -59,14 +70,20 @@ func TestP3GCredentialsDoNotReachGit(t *testing.T) {
 			for _, name := range environmentProbeSecrets {
 				t.Setenv(name, "synthetic-p3env-value")
 			}
+			for _, name := range environmentProbeUnknownLocales {
+				t.Setenv(name, "synthetic-p3env-value")
+			}
 			// Unknown Git variables must not pass a blanket GIT_* allowlist.
 			t.Setenv("GIT_UNRECOGNIZED", "synthetic-p3env-value")
 			t.Setenv("UNRELATED_SETTING", "synthetic-p3env-value")
 			ordinary := map[string]string{
 				"HOME": t.TempDir(), "LANG": "C", "LANGUAGE": "C",
-				"LC_ALL": "C", "LC_CTYPE": "C", "TZ": "UTC", "TMPDIR": t.TempDir(),
+				"TZ": "UTC", "TMPDIR": t.TempDir(),
 				"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
 				"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+			}
+			for _, name := range environmentProbeLocales {
+				ordinary[name] = "C"
 			}
 			for name, value := range ordinary {
 				t.Setenv(name, value)
@@ -96,6 +113,11 @@ func TestP3GCredentialsDoNotReachGit(t *testing.T) {
 				}
 				for i, names := range calls[checked:] {
 					for _, name := range append(append([]string{}, environmentProbeSecrets...), "GIT_UNRECOGNIZED", "UNRELATED_SETTING") {
+						if names[name] {
+							t.Errorf("%s Git call %d inherited %s", stage, i+1, name)
+						}
+					}
+					for _, name := range environmentProbeUnknownLocales {
 						if names[name] {
 							t.Errorf("%s Git call %d inherited %s", stage, i+1, name)
 						}
@@ -156,6 +178,7 @@ func TestExternalHelperEnvironment(t *testing.T) {
 			}
 			ordinary := []string{"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "GIT_DIR", "GIT_WORK_TREE"}
 			blocked := append(append([]string{}, environmentProbeSecrets...), "GIT_UNRECOGNIZED", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_VALUE_0", "UNRELATED_SETTING")
+			blocked = append(blocked, environmentProbeUnknownLocales...)
 			var env []string
 			for _, name := range append(append([]string{}, ordinary...), blocked...) {
 				t.Setenv(name, "synthetic-p3env-value")
@@ -183,6 +206,50 @@ func TestExternalHelperEnvironment(t *testing.T) {
 			for _, name := range ordinary {
 				if names[name] != (mode == "inherited" || mode == "explicit") {
 					t.Errorf("incorrect ordinary variable presence: %s", name)
+				}
+			}
+		})
+	}
+}
+
+func TestExternalHelperLocaleCategories(t *testing.T) {
+	for _, mode := range []string{"inherited", "explicit"} {
+		t.Run(mode, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "names")
+			helper := filepath.Join(t.TempDir(), "helper")
+			if err := os.WriteFile(helper, []byte(environmentRecorder(marker)), 0700); err != nil {
+				t.Fatal(err)
+			}
+			var env []string
+			for _, name := range environmentProbeLocales {
+				t.Setenv(name, "C")
+				if mode == "explicit" {
+					env = append(env, name+"=C")
+				}
+			}
+			// Prefix extensions and case variants are not locale categories.
+			var blocked []string
+			for _, name := range environmentProbeLocales {
+				blocked = append(blocked, name+"_EXTRA", strings.ToLower(name))
+			}
+			for _, name := range blocked {
+				t.Setenv(name, "synthetic-p3env-value")
+				if mode == "explicit" {
+					env = append(env, name+"=synthetic-p3env-value")
+				}
+			}
+			if _, err := external(helper, env); err != nil {
+				t.Fatal(err)
+			}
+			names := readEnvironmentNames(t, marker)[0]
+			for _, name := range environmentProbeLocales {
+				if !names[name] {
+					t.Errorf("helper missing locale category: %s", name)
+				}
+			}
+			for _, name := range blocked {
+				if names[name] {
+					t.Errorf("helper inherited unknown locale name: %s", name)
 				}
 			}
 		})

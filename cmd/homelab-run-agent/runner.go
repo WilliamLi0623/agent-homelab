@@ -248,11 +248,16 @@ func selectedEnvironment(harness string) []string {
 }
 
 // Helpers get only ordinary process/Git settings, never provider credentials.
+// All names are exact: LC_ is not a safe namespace for arbitrary variables.
 // Keep Git names explicit: GIT_CONFIG_PARAMETERS and GIT_CONFIG_VALUE_* can
 // carry credentials even though their names do not look like secrets.
 func helperEnvironment(source []string) []string {
 	wanted := map[string]bool{
 		"PATH": true, "HOME": true, "LANG": true, "LANGUAGE": true,
+		"LC_ALL": true, "LC_CTYPE": true, "LC_COLLATE": true, "LC_MESSAGES": true,
+		"LC_MONETARY": true, "LC_NUMERIC": true, "LC_TIME": true, "LC_PAPER": true,
+		"LC_NAME": true, "LC_ADDRESS": true, "LC_TELEPHONE": true,
+		"LC_MEASUREMENT": true, "LC_IDENTIFICATION": true,
 		"TZ": true, "TMPDIR": true, "TERM": true, "XDG_CONFIG_HOME": true,
 		"GIT_DIR": true, "GIT_WORK_TREE": true, "GIT_COMMON_DIR": true,
 		"GIT_INDEX_FILE": true, "GIT_OBJECT_DIRECTORY": true,
@@ -265,11 +270,11 @@ func helperEnvironment(source []string) []string {
 	selected := make([]string, 0, len(source))
 	for _, item := range source {
 		name, _, ok := strings.Cut(item, "=")
-		if !ok || (!wanted[name] && !strings.HasPrefix(name, "LC_")) {
+		if !ok || !wanted[name] {
 			continue
 		}
-		// Deny secret-like names before allowing even a locale variable. The
-		// check is case-insensitive and includes compound names such as TOKEN_FILE.
+		// Defense in depth for future allowlist additions: deny secret-like
+		// names case-insensitively, including compound names such as TOKEN_FILE.
 		secret := false
 		upper := strings.ToUpper(name)
 		for _, marker := range []string{"TOKEN", "KEY", "PASSWORD", "SECRET", "CREDENTIAL", "AUTH"} {
