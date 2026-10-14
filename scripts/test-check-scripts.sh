@@ -259,9 +259,10 @@ assert "legacy guard passes on the repository tree" '[ "$rc" -eq 0 ]'
 assert "legacy guard reports the checked entry points" 'printf "%s" "$out" | grep -q "legacy guard: OK"'
 guardrepo="$tmp/guardrepo"
 setup "$real_git" init -q "$guardrepo"
-mkdir -p "$guardrepo/deploy/bootstrap/stages" "$guardrepo/scripts"
+mkdir -p "$guardrepo/deploy/bootstrap/stages" "$guardrepo/deploy/worker" "$guardrepo/scripts"
 setup cp "$here/check-legacy-guard.sh" "$guardrepo/scripts/"
 printf 'throw "Legacy V2 bootstrap is retired and frozen and refuses to run."\n' > "$guardrepo/deploy/bootstrap/Assert-LegacyRetired.ps1"
+printf 'throw "Legacy V2 bootstrap is retired and frozen and refuses to run."\n' > "$guardrepo/deploy/worker/Prepare-AgentRuntime.ps1"
 printf '. "$PSScriptRoot\\..\\Common.ps1"\n' > "$guardrepo/deploy/bootstrap/stages/20-destroy.ps1"
 (cd "$guardrepo" && setup git add -A && setup git -c commit.gpgsign=false -c core.hooksPath="$tmp/nohooks" -c user.name=test -c user.email=test@example.invalid commit -q -m "synthetic unguarded stage")
 out=$(LEGACY_GUARD_ROOT="$guardrepo" bash "$guardrepo/scripts/check-legacy-guard.sh" 2>&1); rc=$?
@@ -390,6 +391,45 @@ stage_rejected "legacy guard rejects a misplaced BOM in an archive"
 rm "$stage"
 stage_rejected "legacy guard rejects a missing tracked entry point"
 printf '%s\n' "$guard" > "$stage"
+
+# The worker installer is required independently of Git enumeration, just like
+# the compatibility helper. Reuse the actual checker for every negative control.
+installer="$guardrepo/deploy/worker/Prepare-AgentRuntime.ps1"
+installer_rejected() { guard_check "$1" nonzero 'deploy/worker/Prepare-AgentRuntime.ps1'; }
+for prefix in \
+  'param($RepoRoot = (Resolve-Path "."))' \
+  '[CmdletBinding()]' \
+  'return' \
+  'go build ./cmd/agentd'; do
+  printf '%s\n%s\n' "$prefix" "$guard" > "$installer"
+  installer_rejected "legacy installer rejects code before refusal: $prefix"
+done
+printf '# %s\ngo build ./cmd/agentd\n' "$guard" > "$installer"
+installer_rejected "legacy installer rejects a commented refusal"
+printf 'if ($Apply) {\n%s\n}\n' "$guard" > "$installer"
+installer_rejected "legacy installer rejects a switch-dependent refusal"
+printf 'if (!$env:SYNTHETIC_BYPASS) {\n%s\n}\n' "$guard" > "$installer"
+installer_rejected "legacy installer rejects an environment bypass"
+printf '. "$PSScriptRoot/../bootstrap/Assert-LegacyRetired.ps1"\n' > "$installer"
+installer_rejected "legacy installer cannot delegate refusal to a helper"
+for later in 'trap { continue }' 'go build ./cmd/agentd' 'exit 0'; do
+  printf '%s\n%s\n' "$guard" "$later" > "$installer"
+  installer_rejected "legacy installer rejects executable archive content: $later"
+done
+printf '%s\n' "$guard" '<#' 'param([switch]$Apply)' 'go build ./cmd/agentd' '#>' > "$installer"
+guard_check "legacy installer accepts only an inert archived body" zero
+rm "$installer"
+installer_rejected "legacy installer rejects a missing tracked file"
+setup git -C "$guardrepo" rm --cached deploy/worker/Prepare-AgentRuntime.ps1
+installer_rejected "legacy installer remains mandatory when absent from the index"
+setup ln -s ../bootstrap/Assert-LegacyRetired.ps1 "$installer"
+installer_rejected "legacy installer rejects a symlink to a guarded helper"
+rm "$installer"
+printf 'go build ./cmd/agentd\n' > "$installer"
+installer_rejected "legacy installer rejects an untracked unguarded file"
+printf '%s\n' "$guard" > "$installer"
+guard_check "legacy installer accepts a guarded untracked file" zero
+setup git -C "$guardrepo" add deploy/worker/Prepare-AgentRuntime.ps1
 
 for prefix in 'return' 'if ($false) {' 'Write-Output "synthetic mutation"'; do
   printf '%s\n%s\n' "$prefix" "$guard" > "$helper"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Require an identical inline throw and comment-only archival source, including
-# Common.ps1 and the retained compatibility helper. Never execute PowerShell.
+# Common.ps1, the retained compatibility helper and the old worker installer.
+# Never execute PowerShell.
 # Only the audited, inert v3/Invoke-V3Migration.ps1 manifest is exempt.
 set -u
 export LC_ALL=C
@@ -8,6 +9,7 @@ root="${LEGACY_GUARD_ROOT:-$(git rev-parse --show-toplevel)}" || exit 2
 cd "$root" || exit 2
 guard='throw "Legacy V2 bootstrap is retired and frozen and refuses to run."'
 guardfile="deploy/bootstrap/Assert-LegacyRetired.ps1"
+installer="deploy/worker/Prepare-AgentRuntime.ps1"
 fail=0
 checked=0
 
@@ -76,6 +78,14 @@ done < "$files"
 # Retain and validate the compatibility entry even if removed from the index.
 if ! is_guarded "$guardfile"; then
   echo "FAIL: missing or ineffective retirement compatibility entry: $guardfile"
+  fail=1
+fi
+
+# This separate legacy entry lives outside bootstrap. Require it even if removed
+# from the index, so deletion or an untracked/symlink replacement cannot evade it.
+checked=$((checked + 1))
+if ! is_guarded "$installer"; then
+  echo "FAIL: legacy worker installer needs exact first inline retirement guard and comment-only archive: $installer"
   fail=1
 fi
 
