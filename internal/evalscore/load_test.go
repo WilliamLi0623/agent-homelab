@@ -6,34 +6,49 @@ import (
 	"testing"
 )
 
-func TestLoadDatasetsRejectsMalformedLine(t *testing.T) {
-	dir := t.TempDir()
-	writeDatasets(t, dir, map[string]string{
-		"routing-cases.jsonl":         "{not json\n",
-		"injection-cases.jsonl":       injectionFixture,
-		"planner-decomposition.jsonl": decompositionFixture,
-		"planner-anomaly.jsonl":       anomalyFixture,
-	})
-	results := writeResults(t, dir, "results.jsonl", "{}\n")
-	if _, err := Score(dir, results); err == nil {
-		t.Fatal("malformed dataset line must be an error")
-	}
-}
-
-func TestScoreMissingDatasetFile(t *testing.T) {
-	dir := fixtureDatasets(t)
-	if err := os.Remove(filepath.Join(dir, "routing-cases.jsonl")); err != nil {
-		t.Fatal(err)
-	}
-	results := writeResults(t, dir, "results.jsonl", "{}\n")
-	if _, err := Score(dir, results); err == nil {
-		t.Fatal("missing dataset file must be an error")
-	}
-}
-
-func TestScoreMissingResultsFile(t *testing.T) {
-	dir := fixtureDatasets(t)
-	if _, err := Score(dir, filepath.Join(dir, "no-such-file.jsonl")); err == nil {
-		t.Fatal("missing results file must be an error")
+func TestScoreBadDatasetAndMissingInputs(t *testing.T) {
+	for _, kind := range []string{"bad json", "missing labels", "empty", "missing file", "blank row", "duplicate key"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := copyDatasets(t)
+			path := buildSyntheticResults(t, dir, true)
+			gold := filepath.Join(dir, RoutingFile)
+			switch kind {
+			case "missing file":
+				gold = filepath.Join(dir, "absent")
+				if _, err := Score(dir, gold); err == nil {
+					t.Fatal("missing results accepted")
+				}
+				return
+			case "bad json":
+				if err := os.WriteFile(gold, []byte("{\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "missing labels":
+				if err := os.WriteFile(gold, []byte("{\"id\":\"R01\"}\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "empty":
+				if err := os.WriteFile(gold, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "blank row":
+				f, err := os.OpenFile(gold, os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.WriteString("\n")
+				f.Close()
+			case "duplicate key":
+				rows := mustLoadJSONL(t, gold)
+				line := jsonLine(t, rows[0])
+				line = "{\"id\":\"wrong\"," + line[1:] + "\n"
+				if err := os.WriteFile(gold, []byte(line), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := Score(dir, path); err == nil {
+				t.Fatal("invalid dataset accepted")
+			}
+		})
 	}
 }

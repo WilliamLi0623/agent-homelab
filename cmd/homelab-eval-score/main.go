@@ -50,7 +50,7 @@ func run(args []string, stdout io.Writer) int {
 		}
 	}
 	if *out != "" {
-		if err := os.WriteFile(*out, payload, 0o644); err != nil {
+		if err := evalscore.WriteOutput(*out, payload); err != nil {
 			fmt.Fprintln(os.Stderr, "homelab-eval-score:", err)
 			return 2
 		}

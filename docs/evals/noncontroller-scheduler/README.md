@@ -1,7 +1,6 @@
 # No-Controller scheduler evaluations (P7) — datasets and scoring
 
-See [SCORING.md](SCORING.md) for the offline scorer, the results schema, and
-the exact scoring rules.
+See [SCORING.md](SCORING.md) for the offline scorer, results schema, and exact scoring rules.
 
 Labelled, sanitized datasets for evaluating the no-Controller scheduler before it
 is allowed to schedule. This task authors the datasets and the scoring README
