@@ -5,14 +5,238 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 )
+
+const testClientSecret = "synthetic-local-client-secret"
+const testAllowedHost = "127.0.0.1:17842"
+
+func newTestBridge(t *testing.T, config BridgeConfig) *Bridge {
+	t.Helper()
+	if config.AllowedHost == "" {
+		config.AllowedHost = testAllowedHost
+	}
+	config.ClientSecret = testClientSecret
+	config.AllowLoopbackHTTP = true
+	b, err := NewBridge(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func boundaryBridge(t *testing.T, client *http.Client) *Bridge {
+	return newTestBridge(t, BridgeConfig{UpstreamURL: "https://example.invalid/v1", Client: client, MaxActiveStreams: 1})
+}
+
+func authorizedRequest(method, path string, body io.Reader) *http.Request {
+	r := httptest.NewRequest(method, path, body)
+	r.Host = testAllowedHost
+	r.Header.Set("Authorization", "Bearer "+testClientSecret)
+	r.Header.Set("Content-Type", "application/json")
+	return r
+}
+
+type readProbe struct{ reads int }
+
+func (p *readProbe) Read([]byte) (int, error) {
+	p.reads++
+	return 0, errors.New("synthetic-body-detail")
+}
+
+func TestBridgeBoundaryRejectsBeforeReadingOrAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*http.Request)
+		status int
+	}{
+		{"foreign origin", func(r *http.Request) { r.Header.Set("Origin", "https://example.invalid") }, 403},
+		{"same origin browser", func(r *http.Request) { r.Header.Set("Origin", "http://"+testAllowedHost) }, 403},
+		{"null origin", func(r *http.Request) { r.Header.Set("Origin", "null") }, 403},
+		{"empty origin", func(r *http.Request) { r.Header["Origin"] = []string{""} }, 403},
+		{"rebound host", func(r *http.Request) { r.Host = "example.invalid:17842" }, 403},
+		{"other loopback host", func(r *http.Request) { r.Host = "127.0.0.2:17842" }, 403},
+		{"wrong port", func(r *http.Request) { r.Host = "127.0.0.1:17843" }, 403},
+		{"missing host", func(r *http.Request) { r.Host = "" }, 403},
+		{"missing origin and auth", func(r *http.Request) { r.Header.Del("Authorization") }, 401},
+		{"invalid secret", func(r *http.Request) { r.Header.Set("Authorization", "Bearer synthetic-wrong-secret") }, 401},
+		{"duplicate auth", func(r *http.Request) { r.Header.Add("Authorization", "Bearer "+testClientSecret) }, 401},
+		{"query secret", func(r *http.Request) { r.Header.Del("Authorization"); r.URL.RawQuery = "secret=" + testClientSecret }, 401},
+		{"simple text post", func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") }, 415},
+		{"missing media type", func(r *http.Request) { r.Header.Del("Content-Type") }, 415},
+		{"duplicate media type", func(r *http.Request) { r.Header.Add("Content-Type", "text/plain") }, 415},
+		{"malformed media type", func(r *http.Request) { r.Header.Set("Content-Type", "application/json; charset") }, 415},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			bridge := boundaryBridge(t, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				return nil, errors.New("unexpected upstream call")
+			})})
+			bridge.semaphore <- struct{}{} // Rejections cannot wait for a stream slot.
+			probe := &readProbe{}
+			r := authorizedRequest(http.MethodPost, "/v1/responses", probe)
+			tc.change(r)
+			ctx, cancel := context.WithCancel(r.Context())
+			cancel() // Bound a broken admission path without a timing assertion.
+			w := httptest.NewRecorder()
+			bridge.ServeHTTP(w, r.WithContext(ctx))
+			if w.Code != tc.status || probe.reads != 0 || calls != 0 || len(bridge.semaphore) != 1 {
+				t.Fatalf("status=%d want=%d reads=%d upstream_calls=%d slots=%d", w.Code, tc.status, probe.reads, calls, len(bridge.semaphore))
+			}
+			if w.Header().Get("Access-Control-Allow-Origin") != "" || strings.Contains(w.Body.String(), testClientSecret) {
+				t.Fatal("rejection exposed a secret or enabled CORS")
+			}
+		})
+	}
+}
+
+func TestBridgeBoundaryAcceptsAuthenticatedCLIJSON(t *testing.T) {
+	for _, mediaType := range []string{"application/json", "application/json; charset=utf-8"} {
+		calls := 0
+		bridge := boundaryBridge(t, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if strings.Contains(r.Header.Get("Authorization"), testClientSecret) {
+				t.Error("local client secret forwarded upstream")
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok"}}]}`)), Header: make(http.Header)}, nil
+		})})
+		r := authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"hello"}`))
+		r.Header.Set("Content-Type", mediaType)
+		w := httptest.NewRecorder()
+		bridge.ServeHTTP(w, r)
+		if w.Code != 200 || calls != 1 || !strings.Contains(w.Body.String(), `"status":"completed"`) {
+			t.Fatalf("status=%d calls=%d", w.Code, calls)
+		}
+	}
+}
+
+func TestBridgeBoundaryErrorsAreBoundedAndSanitized(t *testing.T) {
+	secret := strings.Repeat("synthetic-private-detail", 400)
+	for _, body := range []string{`{"input":"hello","` + secret + `":true}`, `{"model":"` + secret + `","input":"hello"}`} {
+		bridge := boundaryBridge(t, nil)
+		w := httptest.NewRecorder()
+		bridge.ServeHTTP(w, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
+		if w.Code != 400 || len(w.Body.Bytes()) > 512 || strings.Contains(w.Body.String(), "synthetic-private-detail") {
+			t.Fatalf("status=%d response_bytes=%d; error was not bounded and sanitized", w.Code, w.Body.Len())
+		}
+	}
+}
+
+func TestBridgeBoundaryRejectsUnconfiguredAuthentication(t *testing.T) {
+	for _, change := range []func(*BridgeConfig){
+		func(c *BridgeConfig) { c.ClientSecret = "" },
+		func(c *BridgeConfig) { c.ClientSecret = c.APIKey },
+		func(c *BridgeConfig) { c.AllowedHost = "" },
+		func(c *BridgeConfig) { c.AllowedHost = "example.invalid:17842" },
+	} {
+		config := BridgeConfig{AllowedHost: testAllowedHost, ClientSecret: testClientSecret, APIKey: "synthetic-provider-secret", UpstreamURL: "https://example.invalid/v1"}
+		change(&config)
+		if b, err := NewBridge(config); err == nil || b != nil {
+			t.Fatal("invalid boundary configuration accepted")
+		}
+	}
+}
+
+func TestBridgeBoundaryCancellationWhileWaitingForAdmission(t *testing.T) {
+	calls := 0
+	b := boundaryBridge(t, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("unexpected upstream call")
+	})})
+	b.semaphore <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := httptest.NewRecorder()
+	b.ServeHTTP(w, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"hello"}`)).WithContext(ctx))
+	if w.Code != http.StatusRequestTimeout || calls != 0 || len(b.semaphore) != 1 {
+		t.Fatalf("status=%d calls=%d slots=%d", w.Code, calls, len(b.semaphore))
+	}
+}
+
+func TestBridgeBoundaryCancellationClosesActiveStream(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	started := make(chan context.Context, 1)
+	b := boundaryBridge(t, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		started <- r.Context()
+		return &http.Response{StatusCode: 200, Body: reader, Header: make(http.Header)}, nil
+	})})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.ServeHTTP(w, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"hello","stream":true}`)).WithContext(ctx))
+	}()
+	var upstreamCtx context.Context
+	select {
+	case upstreamCtx = <-started:
+	case <-time.After(time.Second):
+		t.Fatal("upstream did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("bridge did not honor cancellation")
+	}
+	if upstreamCtx.Err() != context.Canceled || len(b.semaphore) != 0 || strings.Contains(w.Body.String(), "response.completed") {
+		t.Fatal("cancellation did not propagate, leaked admission or emitted completion")
+	}
+	if _, err := writer.Write([]byte("ignored")); err != io.ErrClosedPipe {
+		t.Fatalf("upstream body was not closed: %v", err)
+	}
+}
+
+type privateErrorReader struct{}
+
+func (privateErrorReader) Read([]byte) (int, error) {
+	return 0, errors.New("synthetic-private-stream-detail")
+}
+
+func TestBridgeBoundarySanitizesUpstreamFailuresAndLogs(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previous)
+	for _, stream := range []bool{false, true} {
+		b := boundaryBridge(t, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(privateErrorReader{}), Header: make(http.Header)}, nil
+		})})
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{"input":"hello","stream":%t}`, stream))))
+		if strings.Contains(w.Body.String()+logs.String(), "synthetic-private") || w.Body.Len() > 2048 || strings.Contains(w.Body.String(), "response.completed") {
+			t.Fatal("upstream failure leaked details, exceeded bound or emitted completion")
+		}
+		if stream && !strings.Contains(w.Body.String(), "event: error") {
+			t.Fatal("stream failure missing error event")
+		}
+		if !stream && w.Code != 502 {
+			t.Fatalf("nonstream failure status=%d", w.Code)
+		}
+	}
+}
+
+func TestBridgeBoundaryAuthenticatedInMemoryStreamCompletes(t *testing.T) {
+	b := boundaryBridge(t, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")), Header: make(http.Header)}, nil
+	})})
+	w := httptest.NewRecorder()
+	b.ServeHTTP(w, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"hello","stream":true}`)))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "response.completed") || len(b.semaphore) != 0 {
+		t.Fatalf("stream status=%d; completion or stream release missing", w.Code)
+	}
+}
 
 func parseBridgeEvents(t *testing.T, body string) []map[string]any {
 	t.Helper()
@@ -43,8 +267,8 @@ func TestBridgeTextStreamEmitsCompletedOnlyAfterUpstreamDone(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: "glm-5.3-flash"})
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"Reply with exactly BRIDGE_OK"}`))
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: "glm-5.3-flash"})
+	req := authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"Reply with exactly BRIDGE_OK"}`))
 	res := httptest.NewRecorder()
 	bridge.ServeHTTP(res, req)
 	if res.Code != http.StatusOK {
@@ -68,7 +292,9 @@ func TestBridgeSendsProgressHeartbeatDuringLongUpstreamThink(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	bridgeServer := httptest.NewServer(NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel}))
+	bridgeServer := httptest.NewUnstartedServer(nil)
+	bridgeServer.Config.Handler = newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel, AllowedHost: bridgeServer.Listener.Addr().String()})
+	bridgeServer.Start()
 	defer bridgeServer.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -76,6 +302,8 @@ func TestBridgeSendsProgressHeartbeatDuringLongUpstreamThink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("Authorization", "Bearer "+testClientSecret)
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := bridgeServer.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -120,9 +348,9 @@ func TestBridgeTextStreamEmitsCompleteResponsesMessageLifecycle(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
 	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`)))
+	bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`)))
 
 	var lifecycle []string
 	for _, event := range parseBridgeEvents(t, res.Body.String()) {
@@ -152,9 +380,9 @@ func TestBridgeResponsesEventsUseOfficialEnvelopesAndUsageFields(t *testing.T) {
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}))
 	defer upstream.Close()
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
 	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`)))
+	bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`)))
 	events := parseBridgeEvents(t, res.Body.String())
 	created, completed := events[0], events[len(events)-1]
 	if created["type"] != "response.created" || created["response"] == nil {
@@ -183,9 +411,9 @@ func TestBridgeMixedTextAndToolsUseDistinctOutputIndexes(t *testing.T) {
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}))
 	defer upstream.Close()
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
 	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello","tools":[{"type":"function","name":"a","parameters":{"type":"object"}}]}`)))
+	bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello","tools":[{"type":"function","name":"a","parameters":{"type":"object"}}]}`)))
 	var indexes []float64
 	var textIndex, argsIndex any
 	for _, event := range parseBridgeEvents(t, res.Body.String()) {
@@ -229,10 +457,10 @@ func TestBridgeFlattensNamespaceToolAndRestoresCodexNamespaceCall(t *testing.T) 
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}))
 	defer upstream.Close()
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
 	body, _ := json.Marshal(map[string]any{"model": DefaultModel, "stream": true, "input": "run agent tool", "tools": []ResponseTool{namespaceTool}})
 	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body)))
+	bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body)))
 	if !strings.Contains(res.Body.String(), `"type":"response.completed"`) || !strings.Contains(res.Body.String(), `"name":"wait_agent"`) || !strings.Contains(res.Body.String(), `"namespace":"agents"`) {
 		t.Fatalf("namespace call was not restored in Responses output: %s", res.Body.String())
 	}
@@ -244,8 +472,8 @@ func TestBridgeUpstreamFailureDoesNotEmitCompleted(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: "glm-5.3-flash"})
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`))
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: "glm-5.3-flash"})
+	req := authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`))
 	res := httptest.NewRecorder()
 	bridge.ServeHTTP(res, req)
 	if res.Code != http.StatusServiceUnavailable {
@@ -263,8 +491,8 @@ func TestBridgeInterruptedStreamDoesNotEmitCompleted(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: "glm-5.3-flash"})
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`))
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: "glm-5.3-flash"})
+	req := authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`))
 	res := httptest.NewRecorder()
 	bridge.ServeHTTP(res, req)
 	if strings.Contains(res.Body.String(), "response.completed") {
@@ -284,9 +512,9 @@ func TestBridgeMalformedStreamEmitsStructuredError(t *testing.T) {
 		_, _ = io.WriteString(w, "data: {not-json}\n\n")
 	}))
 	defer upstream.Close()
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
 	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`)))
+	bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`)))
 	if strings.Contains(res.Body.String(), "response.completed") || !strings.Contains(res.Body.String(), "malformed_sse") {
 		t.Fatalf("malformed stream body = %s", res.Body.String())
 	}
@@ -300,9 +528,9 @@ func TestBridgeEmptyDoneFixtureEmitsErrorWithoutCompleted(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
 	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`)))
+	bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`)))
 	body := res.Body.String()
 	if strings.Contains(body, "response.completed") {
 		t.Fatal("empty upstream stream emitted response.completed")
@@ -319,9 +547,9 @@ func TestBridgeStreamToolValidationPreventsCompleted(t *testing.T) {
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}))
 	defer upstream.Close()
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
 	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello","tools":[{"type":"function","name":"x","parameters":{"type":"object"}}]}`)))
+	bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello","tools":[{"type":"function","name":"x","parameters":{"type":"object"}}]}`)))
 	if strings.Contains(res.Body.String(), "response.completed") || !strings.Contains(res.Body.String(), "invalid_tool_call") {
 		t.Fatalf("invalid tool stream body = %s", res.Body.String())
 	}
@@ -330,9 +558,9 @@ func TestBridgeStreamToolValidationPreventsCompleted(t *testing.T) {
 func TestBridgeRejectsEmptySuccessfulChatResponse(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `{}`) }))
 	defer upstream.Close()
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
 	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","input":"hello"}`)))
+	bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","input":"hello"}`)))
 	if res.Code != http.StatusBadGateway || !strings.Contains(res.Body.String(), "malformed_upstream") {
 		t.Fatalf("status/body = %d %s", res.Code, res.Body.String())
 	}
@@ -343,9 +571,9 @@ func TestBridgeRejectsMultipleNonStreamChoices(t *testing.T) {
 		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"one"}},{"message":{"content":"two"}}]}`)
 	}))
 	defer upstream.Close()
-	bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
 	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","input":"hello"}`)))
+	bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","input":"hello"}`)))
 	if res.Code != http.StatusBadGateway || !strings.Contains(res.Body.String(), "malformed_upstream") {
 		t.Fatalf("status/body = %d %s", res.Code, res.Body.String())
 	}
@@ -365,9 +593,9 @@ func TestBridgeRejectsMalformedNonStreamToolCalls(t *testing.T) {
 			}))
 			defer upstream.Close()
 
-			bridge := NewBridge(BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
+			bridge := newTestBridge(t, BridgeConfig{UpstreamURL: upstream.URL, Model: DefaultModel})
 			res := httptest.NewRecorder()
-			bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","input":"hello"}`)))
+			bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","input":"hello"}`)))
 			if res.Code != http.StatusBadGateway || !strings.Contains(res.Body.String(), "malformed_upstream") {
 				t.Fatalf("status/body = %d %s", res.Code, res.Body.String())
 			}
@@ -376,7 +604,7 @@ func TestBridgeRejectsMalformedNonStreamToolCalls(t *testing.T) {
 }
 
 func TestBridgeRoutesOnlyExpectedEndpoints(t *testing.T) {
-	bridge := NewBridge(BridgeConfig{UpstreamURL: "http://127.0.0.1:1", Model: "glm-5.3-flash"})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: "http://127.0.0.1:1", Model: "glm-5.3-flash"})
 	for _, tc := range []struct {
 		method string
 		path   string
@@ -387,7 +615,7 @@ func TestBridgeRoutesOnlyExpectedEndpoints(t *testing.T) {
 		{http.MethodPost, "/v1/models", http.StatusNotFound},
 	} {
 		res := httptest.NewRecorder()
-		req := httptest.NewRequest(tc.method, tc.path, nil).WithContext(context.Background())
+		req := authorizedRequest(tc.method, tc.path, nil).WithContext(context.Background())
 		bridge.ServeHTTP(res, req)
 		if res.Code != tc.status {
 			t.Errorf("%s %s = %d, want %d", tc.method, tc.path, res.Code, tc.status)
