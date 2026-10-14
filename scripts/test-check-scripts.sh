@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Regression tests for check-public-hygiene.sh and check-commit-identity.sh.
-# Runs both scripts against a throwaway repository with synthetic values that are
+# Regression tests for repository hygiene, commit identity and CI runner policy.
+# Runs the scripts against a throwaway repository with synthetic values that are
 # assembled at run time, so this file itself stays clean. The throwaway repository
 # disables signing and hooks so global configuration cannot change the result.
 # Usage:
@@ -122,5 +122,74 @@ assert "identity fails when the address extractor errors" '[ "$rc" -ne 0 ]'
 
 out=$(bash scripts/check-commit-identity.sh no-such-ref..HEAD 2>&1); rc=$?
 assert "identity fails on an unknown range" '[ "$rc" -ne 0 ]'
+
+# Runner policy: check the real workflow and independent synthetic workflows.
+policy="$here/check-ci-runner-policy.sh"
+out=$(bash "$policy" 2>&1); rc=$?
+assert "CI workflow guards every self-hosted job" '[ "$rc" -eq 0 ]'
+
+guard="github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+workflow="$tmp/workflow.yml"
+cat > "$workflow" <<EOF
+jobs:
+  guarded:
+    if: $guard
+    runs-on: [self-hosted, Linux, X64]
+  deferred:
+    runs-on: self-hosted
+    if: \${{ false && ($guard) }}
+EOF
+out=$(bash "$policy" "$workflow" 2>&1); rc=$?
+assert "runner policy accepts guarded and deferred jobs" '[ "$rc" -eq 0 ]'
+
+# A second job must not inherit the first job guard, even if a comment or step
+# contains the expected expression. Cover inline and block runner labels.
+for runner in '[self-hosted, Linux, X64]' self-hosted $'\n      - self-hosted\n      - Linux'; do
+  cat > "$workflow" <<EOF
+jobs:
+  guarded:
+    if: $guard
+    runs-on: self-hosted
+  unguarded:
+    # if: $guard
+    runs-on: $runner
+    steps:
+      - if: $guard
+        run: echo synthetic
+EOF
+  out=$(bash "$policy" "$workflow" 2>&1); rc=$?
+  assert "runner policy rejects an unguarded job with inline or block labels" '[ "$rc" -eq 1 ]'
+done
+
+for condition in 'false' "$guard || true" "github.event_name != 'pull_ request' || github.event.pull_request.head.repo.full_name == github.repository"; do
+  cat > "$workflow" <<EOF
+jobs:
+  unsafe:
+    if: \${{ $condition }}
+    runs-on: self-hosted
+EOF
+  out=$(bash "$policy" "$workflow" 2>&1); rc=$?
+  assert "runner policy rejects a missing or weakened fork guard" '[ "$rc" -eq 1 ]'
+done
+
+cat > "$workflow" <<EOF
+jobs:
+  multiline:
+    if: >-
+      \${{ $guard }}
+    runs-on:
+      - self-hosted
+      - Linux
+  hosted:
+    runs-on: ubuntu-latest
+EOF
+out=$(bash "$policy" "$workflow" 2>&1); rc=$?
+assert "runner policy accepts a folded guard and hosted jobs" '[ "$rc" -eq 0 ]'
+
+: > "$workflow"
+out=$(bash "$policy" "$workflow" 2>&1); rc=$?
+assert "runner policy rejects an empty workflow" '[ "$rc" -ne 0 ]'
+out=$(bash "$policy" "$tmp/missing.yml" 2>&1); rc=$?
+assert "runner policy rejects a missing workflow" '[ "$rc" -ne 0 ]'
 
 exit "$fail"
