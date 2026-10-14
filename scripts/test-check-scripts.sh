@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regression tests for check-public-hygiene.sh and check-commit-identity.sh.
+# Regression tests for repository guards and administrative key-injection preflight.
 # Runs both scripts against a throwaway repository with synthetic values that are
 # assembled at run time, so this file itself stays clean. The throwaway repository
 # disables signing and hooks so global configuration cannot change the result.
@@ -122,5 +122,25 @@ assert "identity fails when the address extractor errors" '[ "$rc" -ne 0 ]'
 
 out=$(bash scripts/check-commit-identity.sh no-such-ref..HEAD 2>&1); rc=$?
 assert "identity fails on an unknown range" '[ "$rc" -ne 0 ]'
+
+# Static fallback only: the behavioral suite still requires PowerShell and bash.
+# Check executable guard text and call ordering, not just a matching comment.
+inject="$here/../deploy/proxmox/Inject-AuthorizedKey.ps1"
+out=$(awk '
+  /^if \(\$VmUser -cnotmatch / && index($0, "\\A[a-z_][a-z0-9_-]{0,31}\\z") && /throw/ { guard = NR }
+  /^function / && !first_function { first_function = NR }
+  END { exit !(guard && first_function && guard < first_function) }
+' "$inject"); rc=$?
+assert "key injection validates username grammar before any target contact" '[ "$rc" -eq 0 ]'
+out=$(awk '
+  /throw "raw-image injection is disabled/ { refusal = NR }
+  /^foreach \(\$id in \$LxcId\) \{ Assert-LxcInjectionTarget \$id \}$/ { preflight = NR }
+  /^if \(\$WhatIf\)/ { preview = NR }
+  /^Invoke-Pve "install / { staging = NR }
+  END { exit !(refusal && preflight && preview && staging && refusal < preflight && preflight < preview && preview < staging) }
+' "$inject"); rc=$?
+assert "key injection refuses raw templates during preflight before staging" '[ "$rc" -eq 0 ]'
+out=$(grep -nE 'Invoke-LxcRawTemplateInjection|qemu-nbd|pvesm path|mount "\$dev"' "$inject"); rc=$?
+assert "key injection has no raw-image writer" '[ "$rc" -eq 1 ]'
 
 exit "$fail"
