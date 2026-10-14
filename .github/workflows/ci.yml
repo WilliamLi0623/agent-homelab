@@ -13,11 +13,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# These jobs run on a self-hosted runner. Pull requests from forks must never run here.
-# The repository is private; if it becomes public, switch pull_request jobs back to
-# hosted runners or require approval for outside contributors.
+# Job-level conditions skip fork pull requests on every self-hosted job.
+# Pushes, manual runs and same-repository pull requests retain existing behavior.
+# Making the repository public requires moving pull_request checks to hosted runners.
 jobs:
   go:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Go build, vet and test
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
@@ -42,7 +43,7 @@ jobs:
 
   race-packages:
     # Owner requested deferral on 2026-10-08. Restore before V3 final acceptance.
-    if: ${{ false }}
+    if: ${{ false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     name: Go race detector packages (${{ matrix.scope }})
     runs-on: [self-hosted, Linux, X64]
     # Store and runtime race suites can run serially on a small runner. Their
@@ -82,7 +83,7 @@ jobs:
     name: Go race detector (store and session runtime)
     needs: race-packages
     # Deferred with race-packages; skipped is not evidence of a passing race run.
-    if: ${{ false }}
+    if: ${{ false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 2
     steps:
@@ -92,6 +93,7 @@ jobs:
         run: test "$RACE_RESULT" = success
 
   ui:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: UI test and build
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
@@ -112,6 +114,7 @@ jobs:
       - run: npm run build
 
   secrets:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Secret scan and public hygiene
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
@@ -159,6 +162,8 @@ jobs:
           gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.github/workflows/.gitleaksignore .
       - name: Check repository public hygiene
         run: bash scripts/check-public-hygiene.sh
+      - name: Check self-hosted runner fork policy
+        run: bash scripts/check-ci-runner-policy.sh
       - name: Check pull request commit identity
         if: github.event_name == 'pull_request'
         env:
