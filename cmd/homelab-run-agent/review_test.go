@@ -16,17 +16,38 @@ import (
 	"time"
 )
 
+// fixtureGit ignores host Git configuration and repository-selection variables.
+func fixtureGit(args ...string) *exec.Cmd {
+	cmd := exec.Command("git", args...)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"), "LC_ALL=C",
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+	}
+	return cmd
+}
+
 func gitFixture(t *testing.T, work string) {
 	t.Helper()
-	source, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, args := range [][]string{{"init", "--quiet", work}, {"-C", work, "fetch", "--quiet", source, "HEAD"}, {"-C", work, "update-ref", "refs/heads/run", "FETCH_HEAD"}, {"-C", work, "symbolic-ref", "HEAD", "refs/heads/run"}} {
-		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := fixtureGit(append([]string{"-C", work}, args...)...).CombinedOutput(); err != nil {
 			t.Fatalf("git fixture: %v %s", err, out)
 		}
 	}
+	git("-c", "init.defaultBranch=run", "-c", "init.templateDir=", "init", "--quiet")
+	for _, config := range [][2]string{
+		{"user.name", "Fixture"}, {"user.email", "fixture@example.invalid"},
+		{"commit.gpgsign", "false"}, {"core.hooksPath", "/dev/null"},
+	} {
+		git("config", "--local", config[0], config[1])
+	}
+	if err := os.WriteFile(filepath.Join(work, "fixture.txt"), []byte("fixture\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "fixture.txt")
+	git("commit", "--quiet", "-m", "fixture base")
+	git("update-ref", "refs/heads/run", "HEAD")
+	git("symbolic-ref", "HEAD", "refs/heads/run")
 }
 func startFixture(t *testing.T, tmuxScript string) (*Store, Command) {
 	t.Helper()
@@ -170,7 +191,7 @@ func TestReviewCollectPinsBranchAndIncludesMetadata(t *testing.T) {
 	if err := s.append(c.RunID, "output", "event-marker"); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command("git", "-C", c.Worktree, "symbolic-ref", "HEAD", "refs/heads/other").CombinedOutput()
+	out, err := fixtureGit("-C", c.Worktree, "symbolic-ref", "HEAD", "refs/heads/other").CombinedOutput()
 	if err != nil {
 		t.Fatal(err, string(out))
 	}
@@ -189,7 +210,7 @@ func TestReviewCollectPinsBranchAndIncludesMetadata(t *testing.T) {
 	if err := json.Unmarshal([]byte(result), &payload); err != nil {
 		t.Fatal(err)
 	}
-	refs, err := exec.Command("git", "bundle", "list-heads", payload.Bundle.Path).CombinedOutput()
+	refs, err := fixtureGit("bundle", "list-heads", payload.Bundle.Path).CombinedOutput()
 	if err != nil || !strings.Contains(string(refs), "refs/heads/run") {
 		t.Fatalf("pinned branch absent: %v %s", err, refs)
 	}
@@ -520,15 +541,17 @@ func TestFreshCollectNeverReturnsAnotherRunsTip(t *testing.T) {
 	s, c := startFixture(t, "exit 0\n")
 	git := func(args ...string) string {
 		t.Helper()
-		out, err := exec.Command("git", append([]string{"-C", c.Worktree}, args...)...).CombinedOutput()
+		out, err := fixtureGit(append([]string{"-C", c.Worktree}, args...)...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("git fixture: %v", err)
 		}
 		return strings.TrimSpace(string(out))
 	}
+	base := git("rev-parse", "HEAD")
+	git("commit", "--quiet", "--allow-empty", "-m", "own result")
+	own := git("rev-parse", "HEAD")
+	git("commit", "--quiet", "--allow-empty", "-m", "later result")
 	later := git("rev-parse", "HEAD")
-	own := git("rev-parse", "HEAD~1")
-	base := git("rev-parse", "HEAD~2")
 	git("update-ref", "refs/heads/run", base)
 	if _, err := s.Start(c); err != nil {
 		t.Fatal(err)
@@ -568,7 +591,7 @@ func TestFreshCollectNeverReturnsAnotherRunsTip(t *testing.T) {
 		if err := json.Unmarshal([]byte(result), &payload); err != nil {
 			t.Fatal(err)
 		}
-		heads, err := exec.Command("git", "bundle", "list-heads", payload.Bundle.Path).CombinedOutput()
+		heads, err := fixtureGit("bundle", "list-heads", payload.Bundle.Path).CombinedOutput()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -576,16 +599,16 @@ func TestFreshCollectNeverReturnsAnotherRunsTip(t *testing.T) {
 			t.Fatal("collection exported another run's tip")
 		}
 		dest := filepath.Join(t.TempDir(), "import")
-		if err := exec.Command("git", "init", "--bare", "--quiet", dest).Run(); err != nil {
+		if err := fixtureGit("-c", "init.defaultBranch=run", "-c", "init.templateDir=", "init", "--bare", "--quiet", dest).Run(); err != nil {
 			t.Fatal(err)
 		}
-		if err := exec.Command("git", "-C", dest, "fetch", "--quiet", c.Worktree, base).Run(); err != nil {
+		if err := fixtureGit("-C", dest, "fetch", "--quiet", c.Worktree, base).Run(); err != nil {
 			t.Fatal(err)
 		}
-		if err := exec.Command("git", "-C", dest, "fetch", "--quiet", payload.Bundle.Path, "refs/heads/run").Run(); err != nil {
+		if err := fixtureGit("-C", dest, "fetch", "--quiet", payload.Bundle.Path, "refs/heads/run").Run(); err != nil {
 			t.Fatal(err)
 		}
-		if err := exec.Command("git", "-C", dest, "cat-file", "-e", later+"^{commit}").Run(); err == nil {
+		if err := fixtureGit("-C", dest, "cat-file", "-e", later+"^{commit}").Run(); err == nil {
 			t.Fatal("later commit object exported")
 		}
 	}
