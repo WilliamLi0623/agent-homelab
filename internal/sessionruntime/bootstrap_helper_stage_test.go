@@ -25,7 +25,7 @@ func TestBootstrapHelperStageVerifiesCacheAndPinsGenerationWithoutRetry(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	file := filepath.Join(t.TempDir(), "helper")
+	file := filepath.Join(bootstrapHelperTestDir(t), "helper")
 	data := []byte("isolated verified helper fixture")
 	if err := os.WriteFile(file, data, 0700); err != nil {
 		t.Fatal(err)
@@ -94,7 +94,7 @@ func TestBootstrapHelperStageCarriesTypedResolveCauseWithoutInstalling(t *testin
 	if err := registry.Pin(binding, publicMaterialFixture(t)); err != nil {
 		t.Fatal(err)
 	}
-	file := filepath.Join(t.TempDir(), "helper")
+	file := filepath.Join(bootstrapHelperTestDir(t), "helper")
 	data := []byte("isolated verified helper fixture")
 	if err := os.WriteFile(file, data, 0700); err != nil {
 		t.Fatal(err)
