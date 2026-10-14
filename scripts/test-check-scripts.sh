@@ -55,6 +55,102 @@ commit "remove synthetic leak"
 out=$(bash scripts/check-public-hygiene.sh 2>&1); rc=$?
 assert "hygiene passes on a clean tree" '[ "$rc" -eq 0 ]'
 
+# Each bypass is tested alone, in both the working tree and index. Synthetic
+# values are assembled here; failures must print locations, never their contents.
+fixture() { # name, path, expected status, contents
+  local name=$1 path=$2 expected=$3 contents=$4 mode out rc
+  mkdir -p "$(dirname "$path")"
+  printf '%s\n' "$contents" > "$path"
+  # Include bytes on both sides of NULs, not just a file classified as binary.
+  if [[ "$path" = *.bin ]]; then printf '\0%s\0\n' "$contents" > "$path"; fi
+  setup git add -- "$path"
+  for mode in tree index; do
+    if [ "$mode" = index ]; then
+      out=$(bash scripts/check-public-hygiene.sh --cached 2>&1); rc=$?
+    else
+      out=$(bash scripts/check-public-hygiene.sh 2>&1); rc=$?
+    fi
+    assert "$name ($mode)" '[ "$rc" -eq "$expected" ]'
+    if [ "$expected" -ne 0 ]; then
+      assert "$name reports location ($mode)" 'printf "%s" "$out" | grep -qF "$path:1"'
+      assert "$name hides content ($mode)" '! printf "%s" "$out" | grep -qF -- "$contents"'
+    fi
+  done
+  setup git rm -q --cached -- "$path"
+  rm -- "$path"
+}
+email="fixture@""synthetic-account.""net"
+sshpath="/home/fixture/backup/"".ssh/id_ed25519"
+provider="https:""//api.synthetic-provider.""internal/v1"
+secret="ghp_$(printf '%036d' 7)"
+auth="{\"access_""token\":\"synthetic-oauth-value\"}"
+pvetoken="fixture@pam""!demo=synthetic-proxmox-value"
+fixture 'account email' leak.md 1 "$email"
+fixture 'email inside URL userinfo' leak.md 1 "https:""//$email@example.invalid/"
+fixture 'short account email' leak.md 1 "a@""synthetic-account.""net"
+fixture 'noreply suffix spoof' leak.md 1 "a@""users.noreply.github.com.synthetic.invalid"
+fixture 'nested home SSH key' leak.md 1 "$sshpath"
+fixture 'variable suffix cannot hide private path' leak.md 1 "${sshpath}_"'${BACKUP_SUFFIX}'
+fixture 'nested SSH backup directory' leak.md 1 '/root/archive/'"ssh-backup-synthetic"
+fixture 'nested root SSH key' leak.md 1 "/root/backup/"".ssh/id_ed25519"
+fixture 'nested macOS private key' leak.md 1 "/Users/fixture/backup/""client.pem"
+fixture 'tilde private key' leak.md 1 "~/backup/""id_rsa"
+fixture 'Windows nested key with fixture username' leak_test.go 1 'D:\'"Users\\test\\backup\\"".ssh\id_ed25519"
+fixture 'private provider' leak.md 1 "$provider"
+fixture 'example path does not exempt provider' leak.md 1 "$provider/example.invalid"
+fixture 'encoded provider authority' leak.md 1 "https:""//%61pi.synthetic-provider.""internal/v1"
+fixture 'provider suffix spoof' leak.md 1 "https:""//api.openai.com.synthetic-provider.""internal/v1"
+fixture 'example userinfo does not exempt provider' leak.md 1 "https:""//example.invalid@""api.synthetic-provider.""internal/v1"
+fixture 'bare private hostname' leak.md 1 "api.synthetic-provider.""internal"
+fixture 'JSON hostname configuration' config.json 1 '{"hostname":"synthetic-private-node"}'
+fixture 'environment hostname configuration' config.env 1 'PROVIDER_HOST=synthetic-private-node'
+fixture 'hostname configuration' leak.md 1 'hostname:'" synthetic-private-node"
+fixture 'OAuth access JSON' auth.json 1 "$auth"
+fixture 'OAuth refresh JSON' auth.json 1 '{"refresh_'"token"'":"synthetic-refresh-value"}'
+fixture 'OAuth ID JSON' auth.json 1 '{"id_'"token"'":"synthetic-id-value"}'
+fixture 'multiline OAuth JSON' auth.json 1 '{"refresh_'"token"'":
+"synthetic-refresh-value"}'
+fixture 'OAuth value beginning with escaped quote' auth.json 1 '{"access_'"token"'":"\"synthetic-token"}'
+fixture 'OAuth escaped JSON' leak.md 1 "{\\\"access_""token\\\":\\\"synthetic-oauth-value\\\"}"
+fixture 'Proxmox API token' leak.md 1 "$pvetoken"
+fixture 'private IP with sentence punctuation' leak.md 1 "Address $ip."
+fixture 'private IP with trailing DNS dot' leak.md 1 "https:""//$ip./"
+fixture 'unmarked private IP in Go test' leak_test.go 1 "$ip"
+fixture 'unmarked CGNAT in Go test' leak_test.go 1 "$cgnat"
+fixture 'unmarked ULA in Go test' leak_test.go 1 "$ula"
+fixture 'synthetic marker needs reason' leak_test.go 1 "$ip // hygiene:allow-synthetic"
+fixture 'synthetic IP with reason' leak_test.go 0 "$ip // hygiene:allow-synthetic: private-address validation fixture"
+fixture 'synthetic CGNAT with reason' leak_test.go 0 "$cgnat // hygiene:allow-synthetic: rejected address fixture"
+fixture 'marker does not exempt production' leak.go 1 "$ip // hygiene:allow-synthetic: fixture"
+fixture 'marker does not exempt credentials' leak_test.go 1 "$secret // hygiene:allow-synthetic: fixture"
+fixture 'marker does not exempt another line' leak_test.go 1 "$ip
+// hygiene:allow-synthetic: fixture"
+for path in ui/package-lock.json go.sum versions.lock nested/deps.lock nested/checksums.txt; do
+  fixture 'credential in dependency metadata' "$path" 1 "$secret"
+  fixture 'OAuth in dependency metadata' "$path" 1 "$auth"
+  fixture 'Proxmox in dependency metadata' "$path" 1 "$pvetoken"
+done
+fixture 'credential with NULs' leak.bin 1 "$secret"
+fixture 'OAuth with NULs' leak.bin 1 "$auth"
+fixture 'email with NULs' leak.bin 1 "$email"
+fixture 'key path with NULs' leak.bin 1 "$sshpath"
+for tunnel in synthetic-tunnel 00000000000000000000000000000000 "$(printf '%08d-%04d-%04d-%04d-%012d' 0 0 0 0 0)"; do
+  fixture 'tunnel identifier of arbitrary shape' deploy/tunnel-client/test.yaml 1 "tunnel_id: $tunnel"
+done
+fixture 'quoted tunnel key' deploy/tunnel-client/test.yaml 1 '"tunnel_id": "synthetic-tunnel"'
+fixture 'inline tunnel mapping' deploy/tunnel-client/test.yaml 1 '{tunnel_id: synthetic-tunnel}'
+fixture 'tunnel placeholder suffix' deploy/tunnel-client/test.yaml 1 'tunnel_id: <tunnel-id>-extra'
+fixture 'tunnel placeholder in comment' deploy/tunnel-client/test.yaml 1 'tunnel_id: synthetic-tunnel # <tunnel-id>'
+fixture 'tunnel block scalar' deploy/tunnel-client/test.yaml 1 'tunnel_id: |'
+fixture 'tunnel empty scalar' deploy/tunnel-client/test.yaml 1 'tunnel_id:'
+fixture 'tunnel placeholder' deploy/tunnel-client/test.yaml 0 'tunnel_id: "<tunnel-id>" # deployment configuration'
+fixture 'inline tunnel placeholder' deploy/tunnel-client/test.yaml 0 '{"tunnel_id": "<tunnel-id>"}'
+fixture 'documentation values' clean.md 0 '192.0.2.1 https://pve-node.example.invalid /home/<user>/.ssh/id_ed25519'
+fixture 'documentation emails' clean.md 0 'test@example.invalid noreply@github.com 123+fixture@users.noreply.github.com'
+fixture 'public upstream and clone URL' clean.md 0 'https://api.openai.com git@github.com:owner/repo.git'
+fixture 'auth placeholders' auth.json 0 '{"access_token":"<access-token>","refresh_token":"${REFRESH_TOKEN}","id_token":""}'
+fixture 'checksums and upstream package URL' ui/package-lock.json 0 '{"resolved":"https://registry.npmjs.org/example/-/example-10.'"2.3.4"'.tgz","integrity":"sha512-synthetic-checksum"}'
+
 # --cached scans the staged snapshot, not the working copy.
 printf 'host %s\n' "$ip" > staged.md
 setup git add staged.md
@@ -65,6 +161,26 @@ out=$(bash scripts/check-public-hygiene.sh --cached 2>&1); rc=$?
 assert "--cached scan fails when the index holds a value" '[ "$rc" -ne 0 ]'
 setup git rm -q --cached -f staged.md
 rm -f staged.md
+
+# New rules must use the requested snapshot, including raw binary bytes.
+for value in "$email" "$sshpath" "$provider" "$auth" "$pvetoken" "$secret"; do
+  printf '\0%s\0\n' "$value" > snapshot.bin
+  setup git add snapshot.bin
+  printf 'clean\n' > snapshot.bin
+  out=$(bash scripts/check-public-hygiene.sh 2>&1); rc=$?
+  assert 'new-rule working tree excludes staged binary leak' '[ "$rc" -eq 0 ]'
+  out=$(bash scripts/check-public-hygiene.sh --cached 2>&1); rc=$?
+  assert 'new-rule index detects staged binary leak' '[ "$rc" -eq 1 ]'
+  assert 'staged binary output hides value' '! printf "%s" "$out" | grep -qF -- "$value"'
+  setup git add snapshot.bin
+  printf '\0%s\0\n' "$value" > snapshot.bin
+  out=$(bash scripts/check-public-hygiene.sh 2>&1); rc=$?
+  assert 'new-rule working tree detects unstaged binary leak' '[ "$rc" -eq 1 ]'
+  out=$(bash scripts/check-public-hygiene.sh --cached 2>&1); rc=$?
+  assert 'new-rule index excludes unstaged binary leak' '[ "$rc" -eq 0 ]'
+  setup git rm -q --cached -f snapshot.bin
+  rm snapshot.bin
+done
 
 # A failing search must not be reported as OK.
 mkdir "$tmp/bin-grep" "$tmp/bin-log"
@@ -84,9 +200,9 @@ assert "hygiene fails when git grep errors" '[ "$rc" -ne 0 ]'
 assert "hygiene does not print OK when git grep errors" '! printf "%s" "$out" | grep -q "hygiene: OK"'
 
 # Identity: non-noreply addresses fail and are never printed, even one-character ones.
-short="a@corp.example"
-two="bc@corp.example"
-inmsg="zz@corp.example"
+short="a@""corp.example"
+two="bc@""corp.example"
+inmsg="zz@""corp.example"
 echo one > one.txt
 setup git add one.txt
 GIT_AUTHOR_EMAIL="$short" GIT_COMMITTER_EMAIL="$two" commit "contact $inmsg"

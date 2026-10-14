@@ -6,7 +6,7 @@ GPT-6.1-Sol with high reasoning effort. Run `homelab-codex-batch` with no argume
 Both B configuration and the entry pin this model/effort; there is no A fallback.
 If B quota/auth/network fails, report an unclosed review gate. Login is not quota
 recovery; do not automatically re-enable the historical A-first policy below.
-The profiles remain separate credential/session homes, all running as dev.
+The profiles remain separate credential/session homes, all running as `<user>`.
 Only after both account recovery is verified may the temporary role choice be
 reassessed. Never resume a thread under another account or provider.
 
@@ -26,8 +26,8 @@ identity changes or Controller-managed account routing gates.
 
 ## Login and isolation
 
-Both commands run as the Linux `dev` administrator. Connect through the configured
-SSH alias for dev, then log in **with two different ChatGPT accounts**:
+Both commands run as the Linux `<user>` administrator. Connect through the configured
+SSH alias for `<user>`, then log in **with two different ChatGPT accounts**:
 
 ```sh
 codex-a login --device-auth
@@ -40,7 +40,7 @@ Each launcher sets a different `CODEX_HOME`; runtime commands select their own
 named config profile. Login/logout use the same private home without `--profile`,
 because the installed CLI does not accept that flag for authentication commands. Each home has its own configuration, credentials, sessions and cache.
 Credentials use the `file` store in the private home; do not copy, swap, commit or
-log authentication files. The plain `codex` command under dev
+log authentication files. The plain `codex` command under `<user>`
 defaults to `codex-a`. Existing legacy authentication is preserved separately.
 
 `--profile` alone does not isolate login identity: authentication is selected by
@@ -50,12 +50,12 @@ Two configured directories are not proof that two distinct accounts are logged
 in; the owner must complete both logins and verify the account choice in the
 browser. Do not publish account emails, tokens or device codes in review records.
 
-Dev profile homes are `/home/dev/.codex-accounts/codex-a` and
-`/home/dev/.codex-accounts/codex-b`, each mode 0700. This separates credentials and
-sessions but is not a security boundary between processes running as dev. The previous
+Dev profile homes are `/home/<user>/.codex-accounts/codex-a` and
+`/home/<user>/.codex-accounts/codex-b`, each mode 0700. This separates credentials and
+sessions but is not a security boundary between processes running as `<user>`. The previous
 Unix accounts and their configurations are retained as inactive rollback assets.
 All four CLIs were installed by root using official installer scripts.
-They run as dev, a member of the sudo group with passwordless sudo for all
+They run as `<user>`, a member of the sudo group with passwordless sudo for all
 commands. This supersedes the temporary root-runtime setup; root and legacy
 account credentials are not implicitly selected by the dev launchers.
 
@@ -94,7 +94,7 @@ private; the orchestrator can read the report and sanitized receipt. Exit codes:
 input changed; other failures retain their nonzero exit or `70` for a missing
 report. These are runner results, not a product acceptance verdict.
 
-For an interactive review as dev:
+For an interactive review as `<user>`:
 
 ```sh
 homelab-review codex-a

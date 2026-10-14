@@ -152,7 +152,7 @@ func TestSessionOwnershipAcceptsOnlyOneTerminalPVELineEnding(t *testing.T) {
 
 func TestDHCPBootstrapFencesExistingAndAdditionalInterfaces(t *testing.T) {
 	for _, test := range []struct{ input, want string }{
-		{"name=eth0,ip=10.0.0.1/24,link_down=0,tag=20", "name=eth0,ip=dhcp,link_down=1,tag=20"},
+		{"name=eth0,ip=10.0.0.1/24,link_down=0,tag=20", "name=eth0,ip=dhcp,link_down=1,tag=20"}, // hygiene:allow-synthetic: private guest address response
 		{"name=eth1,bridge=vmbr0", "name=eth1,bridge=vmbr0,ip=dhcp,link_down=1"},
 	} {
 		if got := withDHCP(test.input); got != test.want {

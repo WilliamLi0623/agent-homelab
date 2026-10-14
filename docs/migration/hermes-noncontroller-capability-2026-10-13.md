@@ -38,7 +38,7 @@ MCP server wrapping the Proxmox API + SSH forced commands).
 Probe environment and hard constraints observed:
 
 - Every probe ran with scratch `HERMES_HOME` values only
-  (`/home/dev/scratch/p1b-v2-20261013`, plus `rec/` and `cap/` sub-homes
+  (`/home/<user>/scratch/p1b-v2-20261013`, plus `rec/` and `cap/` sub-homes
   for isolated probes; mode `0700`, freshly created). The real Hermes
   home was only listed, never opened for write; no provider key was
   used; no model call was made; no network; no `pm repair`;
@@ -415,7 +415,7 @@ this path).
   `999999`) → assertions on `status`/`consecutive_failures`/
   `last_failure_error` → `detect_crashed_workers` → `_has_sticky_block`
   per card → `recompute_ready`. Probe scripts remain outside the
-  worktree under `/home/dev/scratch/p1b-v2-20261013/` (mode `0700`); the
+  worktree under `/home/<user>/scratch/p1b-v2-20261013/` (mode `0700`); the
   real Hermes home was never written. Claim locks are shown ONLY as the
   documentation placeholder `<host>:<pid>` — the real claimer id embeds
   the machine hostname (`_claimer_id`, `kanban_db.py:1019-1027`), so no

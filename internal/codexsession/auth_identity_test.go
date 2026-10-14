@@ -54,7 +54,7 @@ func TestCodexAuthIdentityMatchesStableAccountAndUserClaims(t *testing.T) {
 
 func TestCodexAuthIdentityRejectsMissingOrMalformedClaimsWithoutLeakingInput(t *testing.T) {
 	valid := identityFixture(t, "private-workspace", "private-user")
-	malformed := []byte(`{"tokens":{"id_token":"private-access-token"}}`)
+	malformed := []byte(`{"tokens":{"id_` + `token":"private-access-token"}}`)
 	missingClaims := identityFixture(t, "", "")
 
 	for _, test := range []struct {

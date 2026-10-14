@@ -82,7 +82,7 @@ func newBootstrapGuestAddressRuntime(t *testing.T, options *bootstrapGuestAddres
 					options.terminal(conn, markers)
 					return
 				}
-				lines := []string{markers[0], "10.0.0.231/24", markers[1], markers[2]}
+				lines := []string{markers[0], "10.0.0.231/24", markers[1], markers[2]} // hygiene:allow-synthetic: private guest address response
 				_ = websocket.Message.Send(conn, []byte(strings.Join(lines, "\n")+"\n"))
 			})}.ServeHTTP(w, r)
 			return
@@ -150,8 +150,8 @@ func TestProbeBootstrapGuestIPv4ReadsOneOwnedEnabledDHCPInterfaceAndRechecksConf
 	if err != nil {
 		t.Fatalf("ProbeBootstrapGuestIPv4() error = %v", err)
 	}
-	if got := result.Address.String(); got != "10.0.0.231" {
-		t.Fatalf("ProbeBootstrapGuestIPv4() address = %q, want 10.0.0.231", got)
+	if got := result.Address.String(); got != "10.0.0.231" { // hygiene:allow-synthetic: private guest address response
+		t.Fatalf("ProbeBootstrapGuestIPv4() address = %q, want 10.0.0.231", got) // hygiene:allow-synthetic: expected synthetic guest address
 	}
 	if !validBootstrapEvidence(store.SessionBootstrapEvidence{SHA256: result.ConfigSHA256}) {
 		t.Fatalf("invalid config evidence %q", result.ConfigSHA256)
@@ -199,7 +199,7 @@ func TestProbeBootstrapGuestIPv4RejectsWrongStateOrNetworkBeforeOpeningConsole(t
 }
 
 func TestProbeBootstrapGuestIPv4RejectsMalformedAndMultipleAddresses(t *testing.T) {
-	for _, value := range []string{"198.51.100.2/24", "127.0.0.1/8", "10.0.0.231/24\n10.0.0.232/24", "not-an-ip/24"} {
+	for _, value := range []string{"198.51.100.2/24", "127.0.0.1/8", "10.0.0.231/24\n10.0.0.232/24", "not-an-ip/24"} { // hygiene:allow-synthetic: reject multiple guest addresses
 		t.Run(strings.ReplaceAll(value, "\n", "_"), func(t *testing.T) {
 			options := &bootstrapGuestAddressConsoleOptions{}
 			options.terminal = func(conn *websocket.Conn, markers [3]string) {
@@ -232,7 +232,7 @@ func TestBootstrapAddressSSHConfigResolverUsesEphemeralAddressAndBindingScopedHo
 	if err != nil {
 		t.Fatalf("resolver() error = %v", err)
 	}
-	if config.Address != "10.0.0.231" || config.SSHExecutable != "/usr/bin/ssh" || config.IdentityFile != material.IdentityFile || config.KnownHostsFile != material.KnownHostsFile || config.HostKeyAlias != material.Alias {
+	if config.Address != "10.0.0.231" || config.SSHExecutable != "/usr/bin/ssh" || config.IdentityFile != material.IdentityFile || config.KnownHostsFile != material.KnownHostsFile || config.HostKeyAlias != material.Alias { // hygiene:allow-synthetic: guest SSH address selection
 		t.Fatalf("resolver returned unexpected pinned SSH config: %+v", config)
 	}
 	if !strings.HasPrefix(config.CodexHome, "/root/.codex-p28/") || len(strings.TrimPrefix(config.CodexHome, "/root/.codex-p28/")) != 64 {

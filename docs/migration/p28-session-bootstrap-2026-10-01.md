@@ -38,7 +38,7 @@ This is a fixed-target, operator-authorized spike, not a public arbitrary-comman
 | IP discovery | Session-token `/interfaces` API found DHCP `192.0.2.91`; this address is a snapshot, not a static allocation |
 | Codex | `codex-cli 0.155.0`; installed binary SHA-256 below matched source, transport staging and installed guest |
 | App Server | Through LXC210 pinned SSH, matching `initialize` response, then `initialized`, `account/read`, and empty `thread/list`; stdin remained open through responses |
-| Authentication | `account` was null; no `/root/.codex/auth.json`; no login or model turn |
+| Authentication | `account` was null; no `$CODEX_HOME/auth.json`; no login or model turn |
 | Process shutdown | App Server closed after probe; final guest process inspection found no remaining `codex` process |
 | Existing state | Template3900 and diagnostic4000 config hashes unchanged; no production Controller binary deployment/restart, ACL broadening, Session API or routing enablement |
 
@@ -78,8 +78,8 @@ Task 4 also still needs reviewed/tested production bootstrap integration, post-r
 LXC4001 is running, DHCP, in `codex-sessions`, `onboot=0`, SSH active, k3s-agent masked, no Codex account auth or active App Server. It is retained as a diagnostic spike, not a ready Session. Do not recreate or delete it automatically.
 
 - PVE source/clone config backups: `/var/tmp/p28-bootstrap-4001-kxxb57vj`, `/var/tmp/p28-bootstrap-4001-config-ckfg8v42` (root-only).
-- Guest original SSH configuration/private keys and moved worker unit: `/root/p28-bootstrap-4001-backup` (root-only, sensitive).
-- Controller-side per-instance identity/pin and staged binary: `/var/lib/codex-controller/session-bootstrap-spikes/4001-20261001` (root-only, sensitive private key retained).
+- Guest original SSH configuration/private keys and moved worker unit: `SESSION_BOOTSTRAP_BACKUP_ROOT` (root-only, sensitive; exact retained location belongs in private operator records).
+- Controller-side per-instance identity/pin and staged binary: `SESSION_SSH_MATERIAL_ROOT` (root-only, sensitive private key retained; exact location belongs in private operator records).
 - PVE binary staging: `/var/tmp/p28-codex-4001-eb7irmwb`.
 - Helpers are retained at their distinct `/var/tmp/*4001*20261001*` paths; the final fixed console binary is `/var/tmp/console-4001-finish-20261001`, SHA-256 `f229ddea3f25debf413e65533c02ba69709c96d7809af248d8024a05e66418af`.
 - Existing template3900 config SHA-256: `bafe51301f727e8308fd27c9b02ee71629b8c008f263944bccd0000553edc316`.
@@ -95,7 +95,7 @@ Fresh `go test ./internal/sessionruntime ./internal/codexsession -count=1` and `
 
 The user explicitly confirmed the proposed backup and deletion. A fresh non-destructive preview verified ownership of running LXC4001, all ten targets existed without root symlinks, and no target contained a live mount. The fixed-target helper used unconditional guards, required the clone hostname/pool/rootfs/workspace metadata, no Codex/k3s process or account auth, and masked k3s-agent. It was not a production bootstrap adapter.
 
-Before deletion, all ten targets were streamed directly from guest tar to a PVE-host backup; private material never passed through Windows or stdout. The PVE directory is `/var/tmp/p28-sanitize-4001-svgxne67` (root/0700); `inherited-sensitive-state.tar` and `manifest.json` are root/0600. The tar metadata was parsed, all approved roots were present, and every archive member was within those roots (34,227 members). Backup SHA-256:
+Before deletion, all ten targets were streamed directly from guest tar to a PVE-host backup; private material never passed through Windows or stdout. The PVE directory is `SESSION_BOOTSTRAP_SANITIZE_BACKUP_ROOT` (root/0700); `inherited-sensitive-state.tar` and `manifest.json` are root/0600. The tar metadata was parsed, all approved roots were present, and every archive member was within those roots (34,227 members). Backup SHA-256:
 
 ```text
 5ee1e906b4f6d6c72340197b180c0a0e645a20918336d6c6576813f7e19cb010
@@ -106,7 +106,7 @@ Deleted **only inside LXC4001**, after that backup:
 - `/etc/rancher`
 - `/var/lib/rancher/k3s`
 - `/etc/systemd/system/k3s-agent.service.env`
-- `/root/p28-bootstrap-4001-backup`
+- `SESSION_BOOTSTRAP_BACKUP_ROOT`
 - `/etc/ssh/ssh_host_rsa_key` and `/etc/ssh/ssh_host_rsa_key.pub`
 - `/etc/ssh/ssh_host_ecdsa_key` and `/etc/ssh/ssh_host_ecdsa_key.pub`
 - `/etc/ssh/ssh_host_ed25519_key` and `/etc/ssh/ssh_host_ed25519_key.pub`
@@ -359,7 +359,7 @@ A Linux-only handler integration test now constructs the real production bootstr
 
 Read-only follow-up on LXC210 found the active service is `codex-controller-v3.service`; its existing environment files are `static.env`, `proxmox.env` (0600), and `k3s.env`. The expected SSH-material and backup directories are absent. No bootstrap variables are configured. This is an explicit live-bootstrap blocker: do not enable the gate, generate/install a Controller SSH identity, change systemd confinement/environment, or restart the Controller until the least-privilege material lifecycle and exact runtime paths are reviewed. The staged Codex artifact cache does exist with root:root ownership; it is not sufficient by itself.
 
-Read-only Codex A source inspection on LXC3006 used the exact installed 0.155.0 CLI path; `codex login status` returned logged in. `/root/.codex/auth.json` is root:root mode 0600 (4116 bytes); only JSON key names/value types were inspected (`tokens` object, `OPENAI_API_KEY` null), never token contents. The guest also has 18 sleeping process leaders with PPID 1 and elapsed lifetimes over eight days. Follow-up confirmed every executable is a retained `/run/codex-responses-bridge-p27-20260924-final*` bridge copy, not Codex/App Server, and none was interrupted; their full arguments were not read. They do not explain/use the Codex A auth file. No credential was copied. Safe identity import still needs a generation-bound implementation, single-shot transfer/reconciliation, account identity verification, and a concurrency test before permitting multiple simultaneous Codex A Session runtimes.
+Read-only Codex A source inspection on LXC3006 used the exact installed 0.155.0 CLI path; `codex login status` returned logged in. `$CODEX_HOME/auth.json` is root:root mode 0600 (4116 bytes); only JSON key names/value types were inspected (`tokens` object, `OPENAI_API_KEY` null), never token contents. The guest also has 18 sleeping process leaders with PPID 1 and elapsed lifetimes over eight days. Follow-up confirmed every executable is a retained `/run/codex-responses-bridge-p27-20260924-final*` bridge copy, not Codex/App Server, and none was interrupted; their full arguments were not read. They do not explain/use the Codex A auth file. No credential was copied. Safe identity import still needs a generation-bound implementation, single-shot transfer/reconciliation, account identity verification, and a concurrency test before permitting multiple simultaneous Codex A Session runtimes.
 
 ### Private Controller bootstrap roots prepared — 2026-10-02
 

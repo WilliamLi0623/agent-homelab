@@ -22,8 +22,10 @@ scoped Kubernetes Secret when a CC Hub ModelProfile needs it. The policy is that
 keys, OpenAI authentication, GitHub tokens, Proxmox credentials, and private SSH
 keys stay out of Git, worker templates, images, logs, and task worktrees. These
 are deployment and policy statements, not checked here:
-`bash scripts/check-public-hygiene.sh` enforces the Git part only, and the file
-mode, template and image contents were not verified by this pass.
+`bash scripts/check-public-hygiene.sh` is a partial guard for tracked Git content
+that complements manual review and gitleaks; success does not prove comprehensive
+enforcement or absence of secrets. File modes, template and image contents were
+not verified by this pass.
 
 Every task has a clean worktree and attempt-specific `CODEX_HOME`. Windows is
 limited to `C:\WebCodexWorkspace`; it is administration and recovery, not

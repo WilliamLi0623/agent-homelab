@@ -19,7 +19,7 @@ func TestReviewMuseTaskRecordMustMatchUPIDAndToken(t *testing.T) {
 	for _, field := range []string{"valid", "upid", "node", "type", "id", "user", "tokenid", "missing_type", "missing_id", "missing_user", "missing_tokenid", "rotated_controller_token", "legacy_combined_user", "null_data"} {
 		t.Run(field, func(t *testing.T) {
 			data := map[string]string{"upid": upid, "node": "pve-node", "type": "vzstart", "id": "4001", "user": "test@pve", "tokenid": "unit", "status": "stopped", "exitstatus": "OK"}
-			token := "test@pve!unit=fixture-secret"
+			token := "test@pve!unit=" + "fixture-secret"
 			switch field {
 			case "valid":
 			case "legacy_combined_user":
@@ -28,7 +28,7 @@ func TestReviewMuseTaskRecordMustMatchUPIDAndToken(t *testing.T) {
 			case "null_data":
 				data = nil
 			case "rotated_controller_token":
-				token = "test@pve!rotated=fixture-secret"
+				token = "test@pve!rotated=" + "fixture-secret"
 			case "missing_type", "missing_id", "missing_user", "missing_tokenid":
 				delete(data, field[len("missing_"):])
 			default:
