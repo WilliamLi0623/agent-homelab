@@ -30,7 +30,7 @@ or the explicitly verified sanitized base; do not reconnect old history.
 | Implementer | one agent per write surface, named on the board | one bounded task: implement, test, commit, report the hash to the orchestrator, stop | pick its next task or change the plan |
 | Reviewer | an agent that is not the author | reviews an exact SHA or immutable range, records a verdict | edit the reviewed tree |
 | Verifier | usually Antigravity (Linux/PVE access) | runs the reviewed SHA in the stated environment, records evidence | mutate infrastructure beyond its written scope |
-| Subagent | started by another agent, routed by role (board D14, amended by D37): repo search, test runs and log analysis use DeepSeek V4.1 Flash at `high`; coding workers are Claude Code (Sonnet 5.5) while Muse is out of quota (D35); Muse Spark through `ccr` returns only when the orchestrator reassigns a lane; GLM 5.3 Flash is the Hermes reasoning model; Opus plans only | bounded help for its parent: read-only search, scans and checks, or a change inside the parent's own write surface | own a separate write surface, or commit on another agent's surface |
+| Subagent | started by another agent, routed by role (board D14, amended by D37): repo search, test runs and log analysis use DeepSeek V4.1 Flash at `high`; GLM 5.3 Flash is the routine Hermes Kanban scheduler/runner model; planning and exception handling use a Claude planner profile, and cards wait blocked if it is unavailable; Opus plans only | bounded help for its parent: read-only search, scans and checks, or a change inside the parent's own write surface | own a separate write surface, or commit on another agent's surface |
 
 Bounded workers finish their assigned task, write the result and stop. Only the
 orchestrator chooses the next task and changes dependencies.
@@ -127,8 +127,21 @@ carry over.
 
 ## Project invariants
 
-- The Controller owns capacity and execution. Protocol adapters and UIs never become
-  second controllers or schedule Proxmox/K3s work directly.
+- Scheduling and execution are owned by Hermes Kanban and its agents (planner,
+  scheduler/runner profiles). Worker instances (VMID 3000-3899) are created and
+  destroyed, and runs are started, cancelled and collected, only through the
+  homelab-ops-mcp tools and the forced-command homelab-run-agent; the platform (the
+  codex-workers Proxmox pool and restricted token, tag checks, SSH forced commands,
+  per-run isolation, deployment-configured limits) enforces what an agent can touch,
+  not agent prompts. Protocol adapters and UIs never become a second scheduler or call
+  Proxmox/K3s directly. The legacy Controller (LXC210) is frozen: it accepts no new
+  tasks, is not destroyed, and its code is preserved. UNKNOWN is a reconciliation
+  state, never permission to replay a mutation; an operation of unknown outcome is
+  settled only by reading back the platform's own record (Proxmox tags, run-agent run
+  records), never by repeating it.
+- H-D3: guest 231 additionally runs the Kanban dispatcher and one local stdio MCP
+  server. It still has no terminal, code-execution, browser or coding-CLI toolsets, no
+  Proxmox root access and no generic shell key.
 - Keep durable task, attempt and Session-generation identity idempotent. `UNKNOWN` is a
   reconciliation state, never permission to replay a mutation or tool action.
 - VMID ranges: workers 3000-3899, templates 3900-3902, key-source template 3990,
