@@ -1,3 +1,4 @@
+. "$PSScriptRoot\..\Assert-LegacyRetired.ps1"
 . "$PSScriptRoot\..\Common.ps1"
 $stage="19-readiness-gate"
 Write-StageLog $stage "start"

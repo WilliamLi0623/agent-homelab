@@ -25,20 +25,28 @@ Describe "Get-CredentialRecoveryAssets" {
   }
 }
 
-Describe "rebuild stage guard" {
-  It "requires AllowDestruction only for stage 20" {
+Describe "legacy retirement guard" {
+  It "refuses to run rebuild.ps1 before any other statement" {
     $scriptText = Get-Content (Join-Path $bootstrapRoot "rebuild.ps1") -Raw
 
-    $scriptText | Should Match 'if\(\$s\.N -eq 20 -and !\$AllowDestruction\)'
+    $scriptText | Should Match 'Assert-LegacyRetired\.ps1'
+  }
+
+  It "refuses to run 20-destroy.ps1 before dot-sourcing Common.ps1" {
+    $stageText = Get-Content (Join-Path $bootstrapRoot "stages\20-destroy.ps1") -Raw
+    $guardPos = $stageText.IndexOf("Assert-LegacyRetired.ps1")
+    $commonPos = $stageText.IndexOf("Common.ps1")
+
+    $guardPos | Should BeGreaterThan -1
+    $guardPos | Should BeLessThan $commonPos
   }
 }
 
 Describe "V3 migration freeze" {
-  It "blocks the superseded V2 rebuild entrypoint when the freeze marker exists" {
+  It "retires the superseded V2 rebuild entrypoint unconditionally" {
     $scriptText = Get-Content (Join-Path $bootstrapRoot "rebuild.ps1") -Raw
 
-    $scriptText | Should Match 'v3-plan-freeze\.json'
-    $scriptText | Should Match 'V2 bootstrap is frozen'
+    $scriptText | Should Match 'Assert-LegacyRetired\.ps1'
   }
 
   It "persists V3 supersession without deleting existing bootstrap state" {

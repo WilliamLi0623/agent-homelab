@@ -1,4 +1,5 @@
 param([string]$BootstrapRoot)
+. "$PSScriptRoot\..\Assert-LegacyRetired.ps1"
 $ErrorActionPreference="Stop"
 $resultPath=Join-Path $BootstrapRoot "independence-result.json"
 $childLog=Join-Path $BootstrapRoot "logs\18-independence-child.log"

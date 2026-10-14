@@ -1,3 +1,4 @@
+. "$PSScriptRoot\..\Assert-LegacyRetired.ps1"
 . "$PSScriptRoot\..\Common.ps1"
 $stage="50-configure-control"
 Write-StageLog $stage "start"

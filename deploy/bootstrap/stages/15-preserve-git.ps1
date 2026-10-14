@@ -1,3 +1,4 @@
+. "$PSScriptRoot\..\Assert-LegacyRetired.ps1"
 . "$PSScriptRoot\..\Common.ps1"
 $stage="15-preserve-git"
 Write-StageLog $stage "start"

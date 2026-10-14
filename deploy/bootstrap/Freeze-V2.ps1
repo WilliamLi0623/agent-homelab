@@ -2,6 +2,7 @@
 param(
   [string]$RuntimeRoot = $PSScriptRoot
 )
+. "$PSScriptRoot\Assert-LegacyRetired.ps1"
 
 $ErrorActionPreference = "Stop"
 $RuntimeRoot = (Resolve-Path -LiteralPath $RuntimeRoot).Path

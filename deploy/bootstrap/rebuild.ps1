@@ -4,6 +4,7 @@ param(
   [int]$ToStage=19,
   [switch]$AllowDestruction
 )
+. "$PSScriptRoot\Assert-LegacyRetired.ps1"
 $ErrorActionPreference="Stop"
 $root=Split-Path -Parent $MyInvocation.MyCommand.Path
 $freezePath=Join-Path $root "v3-plan-freeze.json"

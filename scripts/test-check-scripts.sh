@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Regression tests for check-public-hygiene.sh and check-commit-identity.sh.
-# Runs both scripts against a throwaway repository with synthetic values that are
+# Regression tests for check-public-hygiene.sh, check-commit-identity.sh and
+# check-legacy-guard.sh.
+# Runs the scripts against a throwaway repository with synthetic values that are
 # assembled at run time, so this file itself stays clean. The throwaway repository
 # disables signing and hooks so global configuration cannot change the result.
 # Usage:
@@ -30,7 +31,7 @@ setup git config user.email test@example.invalid
 setup git config core.autocrlf false
 setup git config commit.gpgsign false
 mkdir scripts
-setup cp "$here/check-public-hygiene.sh" "$here/check-commit-identity.sh" scripts/
+setup cp "$here/check-public-hygiene.sh" "$here/check-commit-identity.sh" "$here/check-legacy-guard.sh" scripts/
 
 # Synthetic sensitive values (built so no regex matches this source file).
 ip="10.$((1 + 1)).3.4"
@@ -122,5 +123,22 @@ assert "identity fails when the address extractor errors" '[ "$rc" -ne 0 ]'
 
 out=$(bash scripts/check-commit-identity.sh no-such-ref..HEAD 2>&1); rc=$?
 assert "identity fails on an unknown range" '[ "$rc" -ne 0 ]'
+
+# Legacy-guard: the real tree checked into this repo must pass, and a
+# synthetic unguarded entry point in a scratch tree must fail.
+top=$(cd "$here/.." && pwd)
+out=$(LEGACY_GUARD_ROOT="$top" bash scripts/check-legacy-guard.sh 2>&1); rc=$?
+assert "legacy guard passes on the repository tree" '[ "$rc" -eq 0 ]'
+assert "legacy guard reports the checked entry points" 'printf "%s" "$out" | grep -q "legacy guard: OK"'
+guardrepo="$tmp/guardrepo"
+setup "$real_git" init -q "$guardrepo"
+mkdir -p "$guardrepo/deploy/bootstrap/stages" "$guardrepo/scripts"
+setup cp "$here/check-legacy-guard.sh" "$guardrepo/scripts/"
+printf 'throw "Legacy V2 bootstrap is retired and frozen and refuses to run."\n' > "$guardrepo/deploy/bootstrap/Assert-LegacyRetired.ps1"
+printf '. "$PSScriptRoot\\..\\Common.ps1"\n' > "$guardrepo/deploy/bootstrap/stages/20-destroy.ps1"
+(cd "$guardrepo" && setup git add -A && setup git -c commit.gpgsign=false -c core.hooksPath="$tmp/nohooks" -c user.name=test -c user.email=test@example.invalid commit -q -m "synthetic unguarded stage")
+out=$(LEGACY_GUARD_ROOT="$guardrepo" bash "$guardrepo/scripts/check-legacy-guard.sh" 2>&1); rc=$?
+assert "legacy guard fails on a synthetic unguarded stage" '[ "$rc" -ne 0 ]'
+assert "legacy guard names the synthetic stage" 'printf "%s" "$out" | grep -q "20-destroy.ps1"'
 
 exit "$fail"
