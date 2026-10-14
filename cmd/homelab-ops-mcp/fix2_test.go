@@ -12,7 +12,7 @@ import (
 	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
 )
 
-func TestFix2CompiledExecutableRedactsHarnessCredentials(t *testing.T) {
+func TestFix2CompiledExecutableWithholdsHarnessCredentials(t *testing.T) {
 	configureEnv(t, "https://example.invalid")
 	binary := filepath.Join(t.TempDir(), "homelab-ops-mcp")
 	build := exec.Command("go", "build", "-o", binary, ".")
@@ -47,8 +47,8 @@ func TestFix2CompiledExecutableRedactsHarnessCredentials(t *testing.T) {
 	if bytes.Contains(out, []byte(inert)) || bytes.Contains(audit, []byte(inert)) {
 		t.Fatalf("credential exposed: %s", out)
 	}
-	if !bytes.Contains(out, []byte("[redacted]")) || bytes.Contains(out, []byte(`"isError":true`)) {
-		t.Fatalf("not a redacted success: %s", out)
+	if !bytes.Contains(out, []byte("events")) || bytes.Contains(out, []byte(`"isError":true`)) {
+		t.Fatalf("not a structured success: %s", out)
 	}
 	if bytes.Count(audit, []byte("\n")) != 1 || !bytes.Contains(audit, []byte(id)) {
 		t.Fatalf("audit: %s", audit)

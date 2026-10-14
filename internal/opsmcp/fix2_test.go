@@ -123,22 +123,6 @@ type credentialSSH struct {
 func (s credentialSSH) TailRun(context.Context, string, int) ([]string, error) {
 	return append([]string(nil), s.lines...), nil
 }
-func TestFix2TailCredentialsRedactedBeforeBounds(t *testing.T) {
-	inert := "inert-harness-credential"
-	token := "inert-configured-token"
-	lines := []string{"Authorization: Bearer " + inert, "Authorization: Basic " + inert, "token=" + inert, "OPENAI_API_KEY=" + inert, "AWS_SECRET_ACCESS_KEY=" + inert, "password='" + inert + "'", strings.Repeat("x", 4090) + token}
-	var audit bytes.Buffer
-	s := NewServer(newFakeProxmox(), credentialSSH{newFakeSSH(), lines}, testConfig(t), NewAuditLogger(&audit))
-	s.SetTokenForTest(token)
-	v, e := s.CallTool(context.Background(), "tail_run", json.RawMessage(`{"run_id":"r-safe","lines":20}`))
-	if e != nil {
-		t.Fatal(e)
-	}
-	b, _ := json.Marshal(v)
-	if strings.Contains(string(b)+audit.String(), inert) || strings.Contains(string(b), "inert-config") {
-		t.Fatalf("credential leaked: %s", b)
-	}
-}
 func TestFix2VM101AuditIdentity(t *testing.T) {
 	var b bytes.Buffer
 	s := NewServer(newFakeProxmox(), newFakeSSH(), testConfig(t), NewAuditLogger(&b))

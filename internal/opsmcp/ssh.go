@@ -88,15 +88,15 @@ func (s *ForcedSSH) pin(r StartRunRequest) error {
 
 // boundedCapture stops a peer from materializing an unbounded reply in memory.
 type boundedCapture struct {
-	bytes.Buffer
-	max int
+	buffer bytes.Buffer
+	max    int
 }
 
 func (b *boundedCapture) Write(p []byte) (int, error) {
-	if len(p) > b.max-b.Len() {
+	if len(p) > b.max-b.buffer.Len() {
 		return 0, ErrOutcomeUncertain
 	}
-	return b.Buffer.Write(p)
+	return b.buffer.Write(p)
 }
 
 var sshHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]{0,253}$`)
@@ -127,7 +127,7 @@ func (s *ForcedSSH) command(ctx context.Context, r StartRunRequest, action strin
 	if err := cmd.Run(); err != nil {
 		return nil, ErrOutcomeUncertain
 	}
-	return out.Bytes(), nil
+	return out.buffer.Bytes(), nil
 }
 func decodePlatformRun(b []byte, r StartRunRequest) (RunRecord, error) {
 	var p struct {
@@ -200,15 +200,16 @@ func (s *ForcedSSH) TailRun(ctx context.Context, id string, n int) ([]string, er
 	if err != nil {
 		return nil, err
 	}
-	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
-	// Return the complete bounded response: the Server must redact across
-	// records before selecting a suffix (e.g. a PEM begin above that suffix).
-	for _, line := range lines {
-		if len(line) > 4096 {
-			return nil, ErrOutcomeUncertain
+	// The run-agent tail contract is now NDJSON status telemetry only. Older
+	// agents returning raw logs yield no events; raw bytes never cross this API.
+	records := []string{}
+	for _, line := range strings.Split(string(b), "\n") {
+		if event, ok := decodeStatusEvent(line, id); ok {
+			encoded, _ := json.Marshal(event)
+			records = append(records, string(encoded))
 		}
 	}
-	return lines, nil
+	return records, nil
 }
 func (s *ForcedSSH) CancelRun(ctx context.Context, id, key string) error {
 	r, err := s.requestFor(id)

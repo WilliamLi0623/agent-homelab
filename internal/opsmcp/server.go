@@ -139,7 +139,8 @@ type ProxmoxAPI interface {
 	ObserveVM101(ctx context.Context, receipt, kind string) (bool, error)
 }
 
-// SSHExecutor runs run-agent forced commands over SSH. Tests use a fake.
+// SSHExecutor runs run-agent forced commands over SSH. TailRun transports
+// bounded NDJSON StatusEvent records, never trusted worker output. Tests use a fake.
 type SSHExecutor interface {
 	StartRun(ctx context.Context, req StartRunRequest) (RunRecord, error)
 	GetRun(ctx context.Context, runID string) (RunRecord, error)
@@ -630,33 +631,35 @@ func (s *Server) GetRun(ctx context.Context, id string) (RunRecord, error) {
 	}
 	return r, nil
 }
-func (s *Server) TailRun(ctx context.Context, id string, lines int) ([]string, error) {
+func (s *Server) TailRun(ctx context.Context, id string, lines int) (TailResult, error) {
+	result := TailResult{RunID: id, Events: []StatusEvent{}}
 	if !identifier.MatchString(id) || lines < 1 {
-		return nil, ErrInvalidArguments
+		return TailResult{}, ErrInvalidArguments
 	}
 	if lines > 200 {
 		lines = 200
 	}
-	out, err := s.ssh.TailRun(ctx, id, lines)
+	records, err := s.ssh.TailRun(ctx, id, lines)
 	if err != nil {
-		return nil, err
-	}
-	out = strings.Split(s.redact(strings.Join(out, "\n")), "\n")
-	if len(out) > lines {
-		out = out[len(out)-lines:]
+		return TailResult{}, err
 	}
 	total := 0
-	for i, line := range out {
-		if len(line) > 4096 {
-			line = line[:4096]
-		}
-		out[i] = line
-		total += len(out[i])
+	for _, record := range records {
+		total += len(record)
 		if total > 65536 {
-			return nil, ErrInvalidArguments
+			return TailResult{}, ErrOutcomeUncertain
+		}
+		if event, ok := decodeStatusEvent(record, id); ok {
+			result.Events = append(result.Events, event)
+			result.Truncated = result.Truncated || event.Truncated
 		}
 	}
-	return out, nil
+	if len(result.Events) > lines {
+		result.Events = result.Events[len(result.Events)-lines:]
+		result.Truncated = true
+	}
+	result.EventCount = len(result.Events)
+	return result, nil
 }
 func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
 	_, err := s.mutate(ctx, "cancel_run", card, key, "cancel", map[string]string{"run_id": id}, func(ctx context.Context, o *operation) (any, error) {
@@ -959,7 +962,7 @@ func (s *Server) callTool(ctx context.Context, name string, arguments json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"run_id": runID, "lines": out, "untrusted": true}, nil
+		return out, nil
 	case "cancel_run":
 		runID, err := callString(args, "run_id", true)
 		if err != nil {
@@ -1003,13 +1006,16 @@ func bytesTrimSpaceJSON(raw json.RawMessage) json.RawMessage {
 func (s *Server) hasToken(text string) bool {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return redactKnown(text, append([]string{s.token}, s.config.Secrets...)) != text
-}
-func (s *Server) redact(text string) string {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	secrets := append([]string{s.token}, s.config.Secrets...)
-	return redactTail(text, secrets)
+	for _, secret := range append([]string{s.token}, s.config.Secrets...) {
+		if secret == "" {
+			continue
+		}
+		encoded, _ := json.Marshal(secret)
+		if strings.Contains(text, secret) || strings.Contains(text, string(encoded[1:len(encoded)-1])) {
+			return true
+		}
+	}
+	return false
 }
 func safeError(err error) error {
 	for _, known := range []error{ErrUnsupportedRunContract, ErrOutcomeUncertain, ErrInvalidArguments, ErrVMIDRefused, ErrPoolMismatch, ErrTagMismatch, ErrNotFound, ErrIdempotencyConflict, ErrLimitExceeded, ErrUnknownUnresolved} {
@@ -1091,6 +1097,9 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 			profile = string(g.Profile)
 			card = g.CardID
 		}
+		if r, ok := value.(TailResult); ok {
+			run = r.RunID
+		}
 		if r, ok := value.(CollectResult); ok {
 			run = r.RunID
 		}
@@ -1115,8 +1124,6 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 		if !identifier.MatchString(name) || s.hasToken(name) {
 			name = "invalid"
 		}
-		card = redactCredentials(card)
-		run = redactCredentials(run)
 		if !identifier.MatchString(card) {
 			card = ""
 		}

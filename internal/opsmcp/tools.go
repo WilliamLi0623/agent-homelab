@@ -65,7 +65,7 @@ func ToolTable() []ToolDefinition {
 		{Name: "get_run", Description: "Get one run record.", InputSchema: objectSchema(
 			[]string{"run_id"}, map[string]any{"run_id": stringSchema()},
 		), Annotations: readOnly},
-		{Name: "tail_run", Description: "Tail run output.", InputSchema: objectSchema(
+		{Name: "tail_run", Description: "Read structured run status events; raw logs remain on the worker.", InputSchema: objectSchema(
 			[]string{"run_id"}, map[string]any{"run_id": stringSchema(), "lines": map[string]any{"type": "integer"}},
 		), Annotations: readOnly},
 		{Name: "cancel_run", Description: "Cancel a run.", InputSchema: objectSchema(
