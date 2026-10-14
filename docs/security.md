@@ -30,14 +30,20 @@ not verified by this pass.
 The checker decodes JSON member names and auth values, including JSON serialized
 inside strings and Go interpreted source strings. Each enclosing string is decoded
 once before inspecting its members, so literal backslashes are not treated as extra
-member-name escapes. Auth inspection allows eight enclosing string layers, at most
+member-name escapes. Go comments, raw literals and interpreted literals are separate
+lexical regions; comment and raw-string contents remain subject to auth checks.
+JSON/YAML quoting and comments cannot lend a stray quote to a later literal, and
+malformed interpreted quotation recovers at physical newlines or invalid token
+boundaries. Auth inspection allows eight enclosing string layers, at most
 1,048,576 characters per encoded string and 8,388,608 decoded characters per file;
 exceeding these limits is rejected with a source-line diagnostic. It does not evaluate source
 expressions or discover arbitrary base64/other encoded secrets.
 
 Key-path checks cover backups, absolute Unix key-file paths, and Windows drive and
 UNC paths, including service profiles and custom roots. Windows separators and case
-are normalized; macOS home-root casing is recognized. Exact public-key/certificate
+are normalized; macOS home-root casing is recognized. Single-, double- and
+backtick-quoted paths retain spaces and escaped quotes; unquoted paths are also
+checked for sensitive leaf names after spaces. Exact public-key/certificate
 exceptions remain, as does the standard OS guest TLS filename used by the fixed
 archive protocol in `internal/sessionruntime/bootstrap_archive_console.go`; its
 backups and alternate locations are rejected. These are text classifications, not

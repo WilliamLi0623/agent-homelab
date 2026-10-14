@@ -86,10 +86,12 @@ credential_patterns = {
     "credential-shaped token": rx(r"\bghp_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}|\bsk-[A-Za-z0-9_-]{20,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abp]-[A-Za-z0-9-]{10,}"),
     "Proxmox API token": rx(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9._-]+![A-Za-z0-9._-]+=([^\s\"'`,;\x00]+)"),
 }
-# Consume escaped quotes outside literals as well, so an inner quote cannot be
-# mistaken for the start of an enclosing string. Inspect every member, including
-# duplicates, rather than loading whole objects into a last-key-wins dictionary.
-auth_string = rx(r'\\.|"(?:\\.|[^"\\])*"', re.S)
+# Interpreted Go/JSON strings cannot cross physical newlines. Comments and raw
+# literals are separate lexical regions, not surrounding double-quoted tokens.
+auth_boundary = rx(r'''\\[^\r\n]|//|/\*|(?<!\S)\#|["'`]''')
+auth_interpreted = rx(r'"(?:\\[^\r\n]|[^"\\\r\n])*"')
+auth_single = rx(r"'(?:\\[^\r\n]|''|[^'\\\r\n])*'")
+auth_invalid_suffix = rx(r'''[\w{"'`\\]''')
 member_colon = rx(r'\s*:\s*')
 auth_keys = {"access_token", "refresh_token", "id_token"}
 json_decoder = json.JSONDecoder()
@@ -134,6 +136,14 @@ windows_home = rx(r'''[A-Za-z]:[\\/]+Users[\\/]+([^\\/<"`'\s]+)''', re.I)
 # Do not interpret the authority separators in a URL as the start of a UNC path.
 windows_path = rx(r'''(?<!\w)(?:[A-Za-z]:[\\/]+|(?<![:/\\])[\\/]{2,})[^\s`"',;)\x00]+''', re.I)
 windows_placeholder = rx(r'[A-Za-z]:/Users/<user>/', re.I)
+# Quoted paths are whole spans, including spaces and source-escaped quotes.
+quoted_path = rx(r'''"(?:\\.|[^"\\])*"|'(?:\\.|''|[^'\\])*'|`(?:\\.|[^`\\])*`''')
+path_root = rx(r'''(?<!\w)(?:[A-Za-z]:[\\/]+|(?<![:/\\])[\\/]{2,})|(?<![\w:./~>\\])(?:/|~/)''')
+path_end = rx(r'''[\r\n`"',;)\x00]''')
+# Unquoted whitespace is ambiguous. Look for a sensitive leaf after each root,
+# rather than truncating at the first space or classifying trailing prose as a
+# credential directory. Keep each root independent of preceding placeholders.
+private_leaf = rx(r'''[/\\](?:\.ssh|\.codex-accounts|id_(?:rsa|dsa|ecdsa|ed25519)|[^/\\\r\n`"',;)\x00]*\.(?:key|pem|p12|pfx))(?:[.~_-][^\s/\\`"',;)\x00]*)?(?:[/\\][^\s`"',;)\x00]+)?(?=$|[\s/\\`"',;)\x00])''', re.I)
 url = rx(r"\b(?:https?|wss?|ssh|ftp)://([^\s<>\"'`\\]+)", re.I)
 public_hosts = {
     "github.com", "api.github.com", "docs.github.com", "raw.githubusercontent.com",
@@ -198,13 +208,52 @@ def decode_auth_string(token, go_source=False):
     return result.decode('utf-8', 'surrogateescape')
 
 
+def auth_regions(source, context):
+    """Yield disjoint literal/comment spans; unclosed quotes recover at a newline.
+
+    Contents of comments and raw literals are inspected separately, never exempted.
+    Escaped quotes outside strings remain fragment data for the legacy examples.
+    """
+    pos = 0
+    while match := auth_boundary.search(source, pos):
+        start, pos = match.span()
+        token = match[0]
+        if token.startswith('\\'):
+            continue
+        if (context == 'go' and token == '//') or (context == 'yaml' and token == '#'):
+            end = source.find('\n', pos)
+            pos = len(source) if end < 0 else end
+            yield 'contents', start, pos, match.end(), pos
+        elif context == 'go' and token == '/*':
+            end = source.find('*/', pos)
+            pos = len(source) if end < 0 else end + 2
+            yield 'contents', start, pos, match.end(), len(source) if end < 0 else end
+        elif token == '`' and context != 'json':
+            end = source.find('`', pos)
+            pos = len(source) if end < 0 else end + 1
+            yield 'contents', start, pos, match.end(), len(source) if end < 0 else end
+        elif token == '"' or (token == "'" and context != 'json'):
+            literal = (auth_interpreted if token == '"' else auth_single).match(source, start)
+            if literal:
+                if token == '"' and auth_invalid_suffix.match(source, literal.end()):
+                    # In malformed surrounding text the apparent closing quote
+                    # may actually open the next valid literal/member. A string
+                    # directly followed by a name, object or quote is not a
+                    # valid Go/JSON token boundary; reconsider that last quote.
+                    pos = literal.end() - 1
+                    continue
+                pos = literal.end()
+                kind = 'string' if token == '"' else 'contents'
+                yield kind, start, pos, start + 1, pos - 1
+
+
 def check_auth(path, text, lines):
     starts = [0] + [m.end() for m in re.finditer('\n', text)]
     remaining = max_auth_decoded
 
-    def scan(source, depth=0, origin=None):
+    def scan(source, depth=0, origin=None, offset=0, context='json'):
         def location(pos):
-            return origin if origin is not None else lines[bisect_right(starts, pos) - 1][0]
+            return origin if origin is not None else lines[bisect_right(starts, offset + pos) - 1][0]
 
         def decode(token, number):
             nonlocal remaining
@@ -215,7 +264,7 @@ def check_auth(path, text, lines):
                 report(path, number, 'auth decoding size limit exceeded')
                 return None
             try:
-                value = decode_auth_string(token, path.endswith('.go') and depth == 0)
+                value = decode_auth_string(token, context == 'go')
             except (ValueError, UnicodeError):
                 return None
             remaining -= len(value)
@@ -246,16 +295,20 @@ def check_auth(path, text, lines):
                 start += len(line)
 
         end = 0
-        for match in auth_string.finditer(source):
-            if not match[0].startswith('"'):
+        for kind, start, stop, content_start, content_end in auth_regions(source, context):
+            fragment(end, start)
+            end = stop
+            if kind == 'contents':
+                # No decoding layer is consumed by raw text. Its newlines keep
+                # their physical locations, unlike newlines decoded from escapes.
+                scan(source[content_start:content_end], depth, origin,
+                     offset + content_start)
                 continue
-            fragment(end, match.start())
-            end = match.end()
-            number = location(match.start())
-            value = decode(match[0], number)
+            number = location(start)
+            value = decode(source[start:stop], number)
             if value is None:
                 continue
-            colon = member_colon.match(source, match.end())
+            colon = member_colon.match(source, stop)
             if colon:
                 if value.lower() not in auth_keys:
                     continue
@@ -273,7 +326,8 @@ def check_auth(path, text, lines):
                 embedded(value, number)
         fragment(end, len(source))
 
-    scan(text)
+    context = 'go' if path.endswith('.go') else 'yaml' if path.endswith(('.yaml', '.yml')) else 'text'
+    scan(text, context=context)
 
 
 def private_address(host):
@@ -295,6 +349,35 @@ def allowed_host(host):
         return addr.is_loopback or addr.is_unspecified or addr in ipaddress.ip_network("192.0.2.0/24")
     except ValueError:
         return False
+
+
+def key_path_candidates(line):
+    """Return (path, is_windows) without broadening any path exceptions."""
+    windows_matches = list(windows_path.finditer(line))
+    for match in windows_matches:
+        yield match[0], True
+    for match in list(home_path.finditer(line)) + list(absolute_path.finditer(line)):
+        if not any(w.start() <= match.start() < w.end() for w in windows_matches):
+            yield match[0], False
+
+    for match in quoted_path.finditer(line):
+        value = re.sub(r'''\\(["'`])''', r'\1', match[0][1:-1]).strip()
+        roots = list(path_root.finditer(value))
+        if roots and roots[0].start() == 0:
+            for i, root in enumerate(roots):
+                end = roots[i + 1].start() if i + 1 < len(roots) else len(value)
+                candidate = value[root.start():end].rstrip()
+                yield candidate, bool(windows_path.match(candidate))
+
+    roots = list(path_root.finditer(line))
+    for i, root in enumerate(roots):
+        limit = roots[i + 1].start() if i + 1 < len(roots) else len(line)
+        end = path_end.search(line, root.end(), limit)
+        value = line[root.start():end.start() if end else limit].rstrip()
+        # Each root ends before the next one: neither a documentation path nor
+        # a public file can lend its exception to a later concrete key path.
+        for leaf in private_leaf.finditer(value):
+            yield value[:leaf.end()], bool(windows_path.match(value))
 
 
 # Tunnel examples deliberately accept only simple YAML mappings/sequences and
@@ -432,20 +515,15 @@ for path, lines in files.items():
         for match in external_backup.finditer(line):
             if not match[1].startswith(("/home/<user>/", "/Users/<user>/")):
                 report(path, number, "sensitive backup location")
-        windows_matches = list(windows_path.finditer(line))
-        for match in list(home_path.finditer(line)) + [m for m in absolute_path.finditer(line) if key_identity_path.search(m[0])]:
-            # A slash following <user> within a Windows path is not a new Unix
-            # root. Classify the entire Windows path once, after normalization.
-            if any(w.start() <= match.start() < w.end() for w in windows_matches):
+        for value, windows in key_path_candidates(line):
+            if windows:
+                value = re.sub(r"[\\/]+", "/", value)
+                if not windows_placeholder.match(value) and sensitive_path.search(value):
+                    report(path, number, "private home key or credential path")
                 continue
-            value = match[0]
             if home_placeholder.match(value) or value in public_key_paths or value in public_certificate_paths or value in guest_artifact_paths or (path == "deploy/proxmox/Inject-AuthorizedKey.ps1" and value in public_key_templates):
                 continue
-            if sensitive_path.search(value):
-                report(path, number, "private home key or credential path")
-        for match in windows_matches:
-            value = re.sub(r"[\\/]+", "/", match[0])
-            if not windows_placeholder.match(value) and sensitive_path.search(value):
+            if (home_path.match(value) or key_identity_path.search(value)) and sensitive_path.search(value):
                 report(path, number, "private home key or credential path")
         for match in windows_home.finditer(line):
             if not (path.endswith("_test.go") and match[1].lower() in {"test", "user", "public", "default"}):

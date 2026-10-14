@@ -347,6 +347,111 @@ fixture 'R2 guest TLS artifact backup is private' leak.md 1 "$guest_key.bak"
 fixture 'R2 guest TLS artifact exception is exact' leak.md 1 "/custom$guest_key"
 fixture 'R2 relative archive rejection fixture is not absolute path' clean.md 0 "etc/../../${guest_key#/}"
 
+# HYGIENE-GAPS-FIX-3: harmless quotation in earlier Go data must not consume
+# the next real literal. All six combinations below are valid Go source.
+auth_json='{"id_'"token"'":"synthetic-auth-value"}'
+for preceding in '// an unmatched " in a line comment' \
+  '/* an unmatched " in a block comment */' \
+  'var note = `an unmatched " in raw data`'; do
+  for literal in "\`$auth_json\`" "$(printf '%s' "$auth_json" | serialize)"; do
+    fixture 'R3-A preceding Go quote cannot swallow auth' leak.go 1 "package fixture
+$preceding
+var auth = $literal" utf-8 3 synthetic-auth-value 'OAuth/auth JSON value'
+  done
+done
+
+# Every root is tested without an IP marker; the Windows test username also
+# prevents the profile-name rule from masking a key-path extraction failure.
+spaced_paths=(
+  '/Users/fixture/Library/Application Support/'"client.pem"
+  '/custom/fixture/archive folder/'"signing.key"
+  'C:\'"Users\\test\\App Data\\"'client.pem'
+  'C:\Windows\ServiceProfiles\LocalService\App Data\'"signing.key"
+  '\\fixture-server\shared folder\'"client.pem"
+  'D:/custom/fixture/archive folder/'"signing.key"
+)
+for value in "${spaced_paths[@]}"; do
+  fixture 'R3-B quoted path with spaces' leak_test.go 1 "\"$value\"" utf-8 1 "$value" 'private home key or credential path'
+  for quote in "'" '`' ''; do
+    fixture 'R3-B other quotes and unquoted spaced path' leak_test.go 1 "$quote$value$quote" utf-8 1 "$value" 'private home key or credential path'
+  done
+done
+
+# Comments/raw data are inspected, and physical lines survive lexical isolation.
+for contents in "// $auth_json" "/* $auth_json */" "var auth = \`$auth_json\`"; do
+  fixture 'R3-A credentials in Go comment or raw data' leak.go 1 "package fixture
+$contents" utf-8 2 synthetic-auth-value 'OAuth/auth JSON value'
+done
+for opener in '/*' 'var auth = `'; do
+  closer='*/'
+  if [ "$opener" != '/*' ]; then closer='`'; fi
+  fixture 'R3-A multiline raw or comment preserves location' leak.go 1 "package fixture
+$opener
+an unmatched quotation: \"
+$auth_json
+$closer" utf-8 4 synthetic-auth-value 'OAuth/auth JSON value'
+done
+for preceding in '/* unmatched " */' 'var note = `unmatched "`;'; do
+  fixture 'R3-A same-line lexical boundary' leak.go 1 "package fixture
+$preceding var auth = \`$auth_json\`" utf-8 2 synthetic-auth-value 'OAuth/auth JSON value'
+done
+for path in leak.go auth.json config.yaml; do
+  fixture 'R3-A invalid quotation recovers on next line' "$path" 1 "\"unfinished quotation
+$auth_json" utf-8 2 synthetic-auth-value 'OAuth/auth JSON value'
+done
+for preceding in '# an unmatched " in a YAML comment' "note: 'an unmatched \" in single quotes'"; do
+  fixture 'R3-A YAML lexical boundary' config.yaml 1 "$preceding
+auth: '$auth_json'" utf-8 2 synthetic-auth-value 'OAuth/auth JSON value'
+done
+fixture 'R3-A YAML comment contents checked' config.yaml 1 "# $auth_json" utf-8 1 synthetic-auth-value 'OAuth/auth JSON value'
+for contents in "// stray \" before $auth_json" "/* stray \" before $auth_json */" \
+  "var auth = \`stray \" before $auth_json\`"; do
+  fixture 'R3-A invalid inline quotation cannot swallow member' leak.go 1 "package fixture
+$contents" utf-8 2 synthetic-auth-value 'OAuth/auth JSON value'
+done
+serialized=$(printf '%s' "$auth_json" | serialize)
+fixture 'R3-A invalid inline quotation cannot swallow literal' leak.go 1 "package fixture
+var bad = \"unfinished; var auth = $serialized" utf-8 2 synthetic-auth-value 'OAuth/auth JSON value'
+serialized=$(printf '%s' "$auth_json" | serialize)
+fixture 'R3-A interpreted literal keeps physical line' leak.go 1 "package fixture
+// an unmatched \"
+var auth = $serialized" utf-8 3 synthetic-auth-value 'OAuth/auth JSON value'
+for contents in "$auth_json" "$serialized"; do
+  fixture 'R3-A raw Go contents retain recursive decoding' leak.go 1 "package fixture
+var auth = \`$contents\`" utf-8 2 synthetic-auth-value 'OAuth/auth JSON value'
+done
+duplicate_auth='{"id_'"token"'":"synthetic-auth-value","id_'"token"'":"<token>"}'
+fixture 'R3-A raw Go duplicate keys remain checked' leak.go 1 "package fixture
+var auth = \`$duplicate_auth\`" utf-8 2 synthetic-auth-value 'OAuth/auth JSON value'
+fixture 'R3-A comments and literals with placeholders stay clean' clean.go 0 'package fixture
+// stray " followed by safe JSON below
+var auth = `{"id_token":"<token>"}`
+/* {"access_token":"${AUTH_TOKEN}"} */'
+
+for quote in '"' "'" '`'; do
+  value='/custom/fixture/a '\\"$quote"'quoted'\\"$quote"' directory/'"signing.key"
+  fixture 'R3-B escaped quote inside path' leak_test.go 1 "$quote$value$quote" utf-8 1 "$value" 'private home key or credential path'
+done
+value='/custom/fixture/space directory/'"client.pem.bak"
+fixture 'R3-B source-escaped enclosing quotes' leak_test.go 1 "\\\"$value\\\"" utf-8 1 "$value" 'private home key or credential path'
+fixture 'R3-B doubled Windows separators and escaped quotes' leak_test.go 1 "$(printf '%s' "${spaced_paths[2]}" | serialize)" utf-8 1 client.pem 'private home key or credential path'
+for leaf in '.ssh/id_ed25519.old' 'id_rsa.save' 'my signing.key.20261014'; do
+  value='/custom/fixture/space directory/'"$leaf"
+  fixture 'R3-B unquoted sensitive leaf after spaces' leak.md 1 "$value" utf-8 1 "$value" 'private home key or credential path'
+done
+for value in '/home/<user>/Library/Application Support/client.pem' \
+  '/Users/<user>/Library/Application Support/client.pem' \
+  'C:/Users/<user>/App Data/client.pem' '/custom/space directory/example.txt'; do
+  for quote in '"' "'" '`' ''; do
+    fixture 'R3-B spaced documentation or ordinary path' clean.md 0 "$quote$value$quote"
+  done
+done
+fixture 'R3-B adjacent public paths stay separate' clean.md 0 '/root/.ssh /root/.ssh/authorized_keys /etc/pve/pve-root-ca.pem'
+fixture 'R3-B quoted adjacent public paths stay separate' clean.md 0 '"/root/.ssh /root/.ssh/authorized_keys /etc/pve/pve-root-ca.pem"'
+value='/custom/fixture/space directory/'"client.pem"
+fixture 'R3-B preceding placeholder cannot exempt second path' leak.md 1 "/home/<user>/space directory/client.pem $value" utf-8 1 "$value" 'private home key or credential path'
+fixture 'R3-B preceding public file cannot exempt second path' leak.md 1 "/etc/pve/pve-root-ca.pem $value" utf-8 1 "$value" 'private home key or credential path'
+
 # --cached scans the staged snapshot, not the working copy.
 printf 'host %s\n' "$ip" > staged.md
 setup git add staged.md
