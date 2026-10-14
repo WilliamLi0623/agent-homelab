@@ -1,4 +1,5 @@
 throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 . "$PSScriptRoot\..\Common.ps1"
 $stage="18-independence-test"
 Write-StageLog $stage "start"
@@ -20,3 +21,4 @@ $created=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments
 if($created.ReturnValue -ne 0){throw "Win32_Process.Create failed: $($created.ReturnValue)"}
 Write-StageLog $stage ("detached_child_started pid="+$created.ProcessId)
 Write-Output "Independence child launched detached via Win32_Process PID=$($created.ProcessId). Re-run stage 18 after WebCodex reconnects to verify the result."
+#>

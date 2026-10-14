@@ -1,4 +1,5 @@
 throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 
 # Uninvoked script block preserves the original parameter declarations and body.
 {
@@ -36,3 +37,5 @@ foreach($s in $stages){
   & (Join-Path $stageDir $s.F)
 }
 }
+
+#>

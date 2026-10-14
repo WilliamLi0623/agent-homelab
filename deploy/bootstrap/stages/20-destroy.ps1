@@ -1,4 +1,5 @@
 throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 . "$PSScriptRoot\..\Common.ps1"
 $stage="20-destroy"
 Write-StageLog $stage "start"
@@ -37,3 +38,5 @@ foreach($id in $order){
 foreach($g in $script:Denylist){[void](Assert-Guest $g)}
 Set-Stage "destroy" "success"
 Write-StageLog $stage "success"
+
+#>

@@ -1,4 +1,5 @@
 throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 . "$PSScriptRoot\..\Common.ps1"
 $stage="75-restrict-windows-runner"
 Write-StageLog $stage "start"
@@ -14,3 +15,4 @@ Write-Utf8 $cfgFile.FullName $text
 Copy-Item -Recurse -Force "$script:BootstrapRoot\*" "$workspace\bootstrap\" -ErrorAction SilentlyContinue
 Set-Stage "windows_runner_restricted" "success"
 Write-StageLog $stage "config updated; runner restart/re-registration verification required"
+#>

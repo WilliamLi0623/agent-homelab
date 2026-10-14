@@ -1,4 +1,5 @@
 throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -202,3 +203,5 @@ function Test-RemoteFile([string]$Path) {
   $out=Invoke-Proxmox "test -f '$Path' && echo YES || echo NO"
   return (($out -join "`n").Trim() -eq "YES")
 }
+
+#>

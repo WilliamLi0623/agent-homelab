@@ -10,19 +10,26 @@ throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
 Refusal is inline and does not depend on loading `Assert-LegacyRetired.ps1`
 or on the inherited error preference. It reads no parameters or state, so no switch
 (`-AllowDestruction`) or retained readiness flag (`ready_for_destruction`)
-can bypass it. The original bodies are preserved below the guard as archival
-source only. In `rebuild.ps1`, `Freeze-V2.ps1` and `18-independence-child.ps1`, an
-uninvoked script block holds the original parameter declarations and body. This
-keeps their syntax valid without binding parameters or evaluating defaults before
-the throw. The compatibility entry `Assert-LegacyRetired.ps1` also starts with
+can bypass it. The original bodies are preserved byte for byte below the guard
+inside block comments (`<#` and `#>` on their own lines), including the earlier
+uninvoked script-block wrappers in `rebuild.ps1`, `Freeze-V2.ps1` and
+`18-independence-child.ps1`. Commenting the entire archive prevents declarations
+such as a later `trap` from intercepting the first throw, and keeps parameter
+defaults and all other archived code inert. The compatibility entry
+`Assert-LegacyRetired.ps1` also starts with
 the same throw, but no legacy script relies on it.
 
 `scripts/check-legacy-guard.sh` requires this exact first executable line. It
-accepts a leading UTF-8 BOM, CRLF, blank lines and ordinary full-line comments.
-It rejects preceding attributes, parameter blocks, block comments and strings;
-it also rejects `#requires` directives anywhere because module requirements can
-execute before the throw. `scripts/test-check-scripts.sh` covers these rules
-using synthetic source files without executing PowerShell.
+accepts one leading UTF-8 BOM, ASCII source, CRLF, blank lines and ordinary
+full-line comments. Before the throw it rejects attributes, parameter blocks,
+block comments and strings. After the throw it accepts only comments, with
+standalone block-comment delimiters and no nesting. This deliberately uses the
+comment-only archival format: even uninvoked script blocks must be commented,
+so the checker does not need to parse PowerShell expressions or strings to prove
+that no top-level code can handle or override the guard. It rejects `#requires`
+directives throughout the file, including the archive, and rejects bare CRs,
+NULs and misplaced BOMs. `scripts/test-check-scripts.sh` covers these rules,
+including both later-trap review probes, without executing PowerShell.
 
 Guarded (18, including the compatibility entry): `Common.ps1`,
 `Assert-LegacyRetired.ps1`, `rebuild.ps1`, `Freeze-V2.ps1` (writes state and the

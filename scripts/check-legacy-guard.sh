@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Require an identical inline throw before any legacy bootstrap code, including
+# Require an identical inline throw and comment-only archival source, including
 # Common.ps1 and the retained compatibility helper. Never execute PowerShell.
 # Only the audited, inert v3/Invoke-V3Migration.ps1 manifest is exempt.
 set -u
@@ -13,9 +13,13 @@ checked=0
 
 is_guarded() {
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
-  # This is deliberately a narrow source format, not a PowerShell parser.
-  # Accept one initial UTF-8 BOM, CRLF, blanks and full-line # comments only.
-  # Reject block comments, strings, attributes and param blocks before the throw.
+  # This is deliberately a narrow source format, not a PowerShell parser:
+  # one initial UTF-8 BOM, ASCII text, CRLF, blanks and full-line # comments;
+  # the exact throw; then comments only. Archive delimiters must be standalone
+  # <# / #> lines, with no nesting. Reject ALL later executable syntax, including
+  # traps (which affect the whole scope), functions, preferences and invocations.
+  # Archive even uninvoked script blocks as comments so proving inertness does not
+  # depend on parsing braces inside PowerShell strings, expansions or here-strings.
   # #requires can import modules before execution even below the throw: reject
   # such directive lines throughout the file rather than treating them as comments.
   awk -v guard="$guard" '
@@ -23,14 +27,25 @@ is_guarded() {
       line=$0
       if (NR == 1) sub(/^\357\273\277/, "", line)
       sub(/\r$/, "", line)
-      # A bare CR could end a PowerShell comment within this awk record.
-      if (line ~ /\r/) bad=1
+      # Reject bare CR, NUL, misplaced BOMs and alternate line/quote encodings.
+      if (line ~ /[^\t -~]/) bad=1
       if (tolower(line) ~ /^[ \t]*#[ \t]*requires([^a-z0-9_]|$)/) bad=1
-      if (seen || line ~ /^[ \t]*($|#)/) next
-      seen=1
-      if (line != guard) bad=1
+      if (archive) {
+        if (line == "#>") archive=0
+        else if (index(line, "<#") || index(line, "#>")) bad=1
+        next
+      }
+      if (line ~ /^[ \t]*($|#)/) next
+      if (!seen) {
+        seen=1
+        if (line != guard) bad=1
+      } else if (line == "<#") {
+        archive=1
+      } else {
+        bad=1
+      }
     }
-    END { exit (!seen || bad) }
+    END { exit (!seen || archive || bad) }
   ' "$1"
 }
 
@@ -52,7 +67,7 @@ while IFS= read -r -d '' f; do
   fi
   checked=$((checked + 1))
   if ! is_guarded "$f"; then
-    echo "FAIL: legacy bootstrap entry point without exact first inline retirement guard: $f"
+    echo "FAIL: legacy bootstrap entry point needs exact first inline retirement guard and comment-only archive: $f"
     fail=1
   fi
 done < "$files"

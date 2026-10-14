@@ -1,4 +1,5 @@
 throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 
 # Uninvoked script block preserves the original parameter declarations and body.
 {
@@ -46,3 +47,5 @@ try {
 Add-Content -Path $childLog -Value ((Get-Date).ToUniversalTime().ToString("o")+" detached child complete stop_ok="+$r.stop_ok+" ssh_ok="+$r.ssh_ok+" inventory_ok="+$r.inventory_ok+" restart_ok="+$r.restart_ok+" error="+$r.error)
 if(!($r.stop_ok -and $r.ssh_ok -and $r.inventory_ok -and $r.restart_ok)){exit 1}
 }
+
+#>

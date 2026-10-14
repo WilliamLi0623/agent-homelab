@@ -201,6 +201,65 @@ printf '%s\n#requires -Modules SyntheticModule\n' "$guard" > "$stage"
 stage_rejected "legacy guard rejects requirements even below the throw"
 printf '%s `\n+ (Write-Output "synthetic operand")\n' "$guard" > "$stage"
 stage_rejected "legacy guard rejects a continued throw expression"
+
+# A later trap applies to the whole script scope, including the first throw.
+# Keep both independent review probes verbatim as source-only negative controls.
+printf '%s\n' "$guard" 'trap { continue }' 'Write-Output "synthetic body reached"' > "$stage"
+stage_rejected "legacy guard rejects the review trap-continue bypass"
+printf '%s\n' "$guard" 'trap { New-Item -ItemType Directory "synthetic-output"; continue }' > "$stage"
+stage_rejected "legacy guard rejects the review trap-side-effect bypass"
+
+# The archival format permits comments only after the guard, not a denylist of
+# commands. These cases must each fail even though the first line is exact.
+for later in \
+  'TrAp [System.Exception] { continue }' \
+  'exit 0' \
+  'return' \
+  '$ErrorActionPreference = "SilentlyContinue"' \
+  'Set-Variable ErrorActionPreference Ignore' \
+  'Set-StrictMode -Off' \
+  'Remove-Item Function:\throw' \
+  'Remove-Item Function:\Assert-LegacyRetired' \
+  'function throw { return }' \
+  'function Assert-LegacyRetired { return }' \
+  'Set-Alias throw Write-Output' \
+  'Write-Output "synthetic body reached"' \
+  '. "synthetic-helper.ps1"' \
+  '& { Write-Output "synthetic body reached" }' \
+  '{ Write-Output "synthetic body reached" }.Invoke()' \
+  '{ exit 0 }' \
+  'using module SyntheticModule'; do
+  printf '%s\n%s\n' "$guard" "$later" > "$stage"
+  stage_rejected "legacy guard rejects executable archive content: $later"
+done
+
+printf '%s\n' "$guard" '<#' 'trap { continue }' 'exit 0' 'return' \
+  '$ErrorActionPreference = "Ignore"' '#>' '# ordinary final comment' > "$stage"
+guard_check "legacy guard accepts inert archival block comments" zero
+printf '\357\273\277# ordinary comment\r\n%s\r\n<#\r\nreturn\r\n#>\r\n' "$guard" > "$stage"
+guard_check "legacy guard accepts a BOM and CRLF with archival comments" zero
+
+printf '%s\n' "$guard" '<#' 'archived source' '#> trap { continue }' > "$stage"
+stage_rejected "legacy guard rejects code on the archive closing line"
+printf '%s\n' "$guard" '<#' 'archived source' '#>' 'trap { continue }' > "$stage"
+stage_rejected "legacy guard rejects code after the archive"
+printf '%s\n' "$guard" '<# trap { continue } #>' > "$stage"
+stage_rejected "legacy guard requires a standalone archive opening delimiter"
+printf '%s\n' "$guard" '<#' 'archived source' > "$stage"
+stage_rejected "legacy guard rejects an unterminated archive"
+printf '%s\n' "$guard" '<#' '<# nested comment #>' '#>' > "$stage"
+stage_rejected "legacy guard rejects nested archive delimiters"
+printf '%s\n' "$guard" '<#' '"#>"' 'trap { continue }' '#>' > "$stage"
+stage_rejected "legacy guard rejects a quoted archive closing delimiter"
+printf '%s\n' "$guard" '<#' '#requires -Modules SyntheticModule' '#>' > "$stage"
+stage_rejected "legacy guard still rejects requirements inside an archive"
+printf '%s\n<#\n' "$guard" > "$stage"
+printf '\000#>\n' >> "$stage"
+stage_rejected "legacy guard rejects NUL in an archive"
+printf '%s\n<#\n' "$guard" > "$stage"
+printf '\357\273\277#>\n' >> "$stage"
+stage_rejected "legacy guard rejects a misplaced BOM in an archive"
+
 rm "$stage"
 stage_rejected "legacy guard rejects a missing tracked entry point"
 printf '%s\n' "$guard" > "$stage"

@@ -1,4 +1,5 @@
 throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 . "$PSScriptRoot\..\Common.ps1"
 $stage="10-snapshot"
 Write-StageLog $stage "start"
@@ -37,3 +38,5 @@ try {
   Write-StageLog $stage ("failed: "+$_.Exception.Message)
   throw
 }
+
+#>

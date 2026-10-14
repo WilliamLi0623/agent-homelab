@@ -1,4 +1,5 @@
 throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 
 # Uninvoked script block preserves the original parameter declarations and body.
 {
@@ -42,3 +43,5 @@ $temporaryMarker = "$markerPath.tmp.$PID"
 Move-Item -LiteralPath $temporaryMarker -Destination $markerPath -Force
 Write-StageLog "v3-migration" "V2 bootstrap frozen; V3 migration state persisted"
 }
+
+#>
