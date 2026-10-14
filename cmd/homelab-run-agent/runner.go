@@ -247,6 +247,44 @@ func selectedEnvironment(harness string) []string {
 	return selected
 }
 
+// Helpers get only ordinary process/Git settings, never provider credentials.
+// Keep Git names explicit: GIT_CONFIG_PARAMETERS and GIT_CONFIG_VALUE_* can
+// carry credentials even though their names do not look like secrets.
+func helperEnvironment(source []string) []string {
+	wanted := map[string]bool{
+		"PATH": true, "HOME": true, "LANG": true, "LANGUAGE": true,
+		"TZ": true, "TMPDIR": true, "TERM": true, "XDG_CONFIG_HOME": true,
+		"GIT_DIR": true, "GIT_WORK_TREE": true, "GIT_COMMON_DIR": true,
+		"GIT_INDEX_FILE": true, "GIT_OBJECT_DIRECTORY": true,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES": true, "GIT_CEILING_DIRECTORIES": true,
+		"GIT_DISCOVERY_ACROSS_FILESYSTEM": true,
+		"GIT_CONFIG_GLOBAL":               true, "GIT_CONFIG_SYSTEM": true, "GIT_CONFIG_NOSYSTEM": true,
+		"GIT_ATTR_NOSYSTEM": true, "GIT_TERMINAL_PROMPT": true, "GIT_OPTIONAL_LOCKS": true,
+	}
+	// A non-nil empty slice prevents exec.Cmd from falling back to inheritance.
+	selected := make([]string, 0, len(source))
+	for _, item := range source {
+		name, _, ok := strings.Cut(item, "=")
+		if !ok || (!wanted[name] && !strings.HasPrefix(name, "LC_")) {
+			continue
+		}
+		// Deny secret-like names before allowing even a locale variable. The
+		// check is case-insensitive and includes compound names such as TOKEN_FILE.
+		secret := false
+		upper := strings.ToUpper(name)
+		for _, marker := range []string{"TOKEN", "KEY", "PASSWORD", "SECRET", "CREDENTIAL", "AUTH"} {
+			if strings.Contains(upper, marker) {
+				secret = true
+				break
+			}
+		}
+		if !secret {
+			selected = append(selected, item)
+		}
+	}
+	return selected
+}
+
 func shellQuote(value string) string         { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
 func (s *Store) recordPath(id string) string { return filepath.Join(s.runDir(id), "run.json") }
 
@@ -394,12 +432,22 @@ func (w *cappedOutput) Write(p []byte) (int, error) {
 	return n, nil
 }
 func external(binary string, env []string, args ...string) (string, error) {
+	if env == nil {
+		env = os.Environ()
+	}
+	return externalWithEnvironment(binary, helperEnvironment(env), args...)
+}
+
+// Only the selected-harness transport may bypass the helper environment filter.
+// It must supply an explicit environment; nil must never imply inheritance.
+func externalWithEnvironment(binary string, env []string, args ...string) (string, error) {
+	if env == nil {
+		return "", errors.New("explicit subprocess environment required")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, args...)
-	if env != nil {
-		cmd.Env = env
-	}
+	cmd.Env = env
 	w := &cappedOutput{}
 	cmd.Stdout = w
 	cmd.Stderr = w
@@ -470,7 +518,7 @@ func (s *Store) Start(c Command) (record, error) {
 		parts[i] = shellQuote(parts[i])
 	}
 	env := append(selectedEnvironment(c.Harness), "HOMELAB_RUN_AGENT_STATE="+s.root)
-	_, launchErr := external(s.tmux, env, "-L", "hra-"+c.RunID, "new-session", "-d", "-s", r.Session, "-c", work, strings.Join(parts, " "))
+	_, launchErr := externalWithEnvironment(s.tmux, env, "-L", "hra-"+c.RunID, "new-session", "-d", "-s", r.Session, "-c", work, strings.Join(parts, " "))
 	r, e = s.update(c.RunID, func(r *record) error {
 		if !r.WorkerStarted && !terminal(r.State) {
 			r.State = "outcome_uncertain"
