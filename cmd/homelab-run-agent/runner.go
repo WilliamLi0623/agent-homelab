@@ -5,17 +5,14 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,25 +27,6 @@ const (
 
 var ErrOutcomeUncertain = errors.New("launch outcome uncertain")
 var errWorkerCancelled = errors.New("worker cancelled before launch")
-
-var secretPatterns = []*regexp.Regexp{regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^\s,;]+`), regexp.MustCompile(`(?i)("?(?:access[_-]?token|refresh[_-]?token|api[_-]?key|token|password|secret)"?\s*[:=]\s*"?)[^\s,;"}]+`)}
-
-func Redact(s string) string {
-	for _, p := range secretPatterns {
-		s = p.ReplaceAllString(s, `${1}[REDACTED]`)
-	}
-	return s
-}
-func boundLine(s string, n int) string {
-	if len(s) > n {
-		const suffix = "[TRUNCATED]"
-		if n <= len(suffix) {
-			return suffix[:n]
-		}
-		return s[:n-len(suffix)] + suffix
-	}
-	return s
-}
 
 type Command struct{ Action, RunID, Worktree, Harness string }
 
@@ -83,7 +61,7 @@ func ParseCommand(raw string) (Command, error) {
 			c.Harness = words[i]
 		}
 	}
-	if c.RunID == "" || !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`).MatchString(c.RunID) {
+	if c.RunID == "" || !runIDPattern.MatchString(c.RunID) {
 		return c, errors.New("invalid run id")
 	}
 	if c.Action == "start" && (c.Worktree == "" || c.Harness == "") {
@@ -200,6 +178,8 @@ func ValidateWorktree(path string, roots []string) (string, error) {
 }
 
 type record struct {
+	OutputBytes, OutputLines              uint64
+	OutputTruncated                       bool
 	Quiescent                             bool
 	LiveProcesses                         int
 	ProofPath                             string
@@ -211,12 +191,6 @@ type record struct {
 	WorkerStarted, CancelRequested        bool
 	ExitCode                              *int `json:"exit_code,omitempty"`
 	ProcessGroup                          int  `json:"process_group,omitempty"`
-}
-type event struct {
-	Sequence uint64 `json:"sequence"`
-	Time     string `json:"time"`
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
 }
 type Store struct {
 	root     string
@@ -405,78 +379,6 @@ func (s *Store) release(r record) error {
 		return os.Remove(s.leasePath(r.Worktree))
 	})
 }
-func credentialForms(harness string) []string {
-	var forms []string
-	for _, v := range selectedEnvironment(harness) {
-		k, x, _ := strings.Cut(v, "=")
-		if !strings.Contains(k, "KEY") && !strings.Contains(k, "TOKEN") && !strings.Contains(k, "PASSWORD") {
-			continue
-		}
-		if x == "" {
-			continue
-		}
-		var percent strings.Builder
-		for _, c := range []byte(x) {
-			fmt.Fprintf(&percent, "%%%02X", c)
-		}
-		forms = append(forms, percent.String(), strings.ToLower(percent.String()))
-		j, _ := json.Marshal(x)
-		forms = append(forms, x, string(j[1:len(j)-1]), url.QueryEscape(x), url.PathEscape(x), base64.StdEncoding.EncodeToString([]byte(x)), base64.RawStdEncoding.EncodeToString([]byte(x)), base64.URLEncoding.EncodeToString([]byte(x)), base64.RawURLEncoding.EncodeToString([]byte(x)), hex.EncodeToString([]byte(x)), strings.ToUpper(hex.EncodeToString([]byte(x))), shellQuote(x))
-	}
-	return forms
-}
-func redactValues(text, harness string) string {
-	for _, v := range credentialForms(harness) {
-		text = strings.ReplaceAll(text, v, "[REDACTED]") // Also mask prefixes at truncation/chunk boundaries.
-		for n := len(v) - 1; n >= 1; n-- {
-			if strings.HasSuffix(text, v[:n]) && canonicalCredential([]byte(v[:n])) != "" {
-				text = strings.TrimSuffix(text, v[:n]) + "[REDACTED]"
-				break
-			}
-		}
-	}
-	return Redact(text)
-}
-func (s *Store) append(id, typ, text string) error {
-	return s.locked(func() error { return s.appendUnlocked(id, typ, text) })
-}
-func (s *Store) appendUnlocked(id, typ, text string) error {
-	if r, e := s.read(id); e == nil {
-		text = redactValues(text, r.Harness)
-	}
-	p := filepath.Join(s.runDir(id), "events.ndjson")
-	prior, readErr := readBounded(p, maxTotal)
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		return readErr
-	}
-	if len(prior) >= maxTotal {
-		return nil
-	}
-	seq := uint64(1)
-	for _, b := range prior {
-		if b == '\n' {
-			seq++
-		}
-	}
-	f, e := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if e != nil {
-		return e
-	}
-	defer f.Close()
-	ev := event{Sequence: seq, Time: time.Now().UTC().Format(time.RFC3339Nano), Type: typ, Text: boundLine(Redact(text), maxLine)}
-	b, _ := json.Marshal(ev)
-	remaining := maxTotal - len(prior)
-	if len(b)+1 > remaining {
-		// Keep the event stream parseable when the total-size boundary is reached.
-		ev.Text = boundLine(ev.Text, maxLine/2)
-		b, _ = json.Marshal(ev)
-		if len(b)+1 > remaining {
-			return nil
-		}
-	}
-	_, e = f.Write(append(b, '\n'))
-	return e
-}
 
 type cappedOutput struct{ b bytes.Buffer }
 
@@ -506,6 +408,9 @@ func external(binary string, env []string, args ...string) (string, error) {
 	return w.b.String(), e
 }
 func (s *Store) Start(c Command) (record, error) {
+	if !runIDPattern.MatchString(c.RunID) {
+		return record{}, errors.New("invalid run id")
+	}
 	work, e := ValidateWorktree(c.Worktree, s.roots)
 	if e != nil {
 		return record{}, e
@@ -529,11 +434,11 @@ func (s *Store) Start(c Command) (record, error) {
 			return err
 		}
 		branch, err := external("git", nil, "-C", work, "symbolic-ref", "HEAD")
-		if err != nil {
+		if err != nil || !branchPattern.MatchString(strings.TrimSpace(branch)) {
 			return errors.New("worktree requires a branch")
 		}
 		base, err := external("git", nil, "-C", work, "rev-parse", "HEAD")
-		if err != nil {
+		if err != nil || !commitPattern.MatchString(strings.TrimSpace(base)) {
 			return errors.New("invalid worktree base")
 		}
 		token := make([]byte, 32)
@@ -551,7 +456,7 @@ func (s *Store) Start(c Command) (record, error) {
 			return err
 		}
 		r.Version++
-		return s.appendUnlocked(c.RunID, "started", "")
+		return s.appendUnlocked(c.RunID, "started", false)
 	})
 	if e != nil || existing {
 		return r, e
@@ -598,20 +503,31 @@ func (s *Store) reconcile(id string) (record, error) {
 	})
 }
 func (s *Store) Execute(c Command) (string, error) {
+	if !runIDPattern.MatchString(c.RunID) {
+		return "", errors.New("invalid run id")
+	}
 	switch c.Action {
 	case "start":
 		r, e := s.Start(c)
-		return jsonString(r), e
+		return statusReply(r, e)
 	case "status", "reconcile":
 		r, e := s.reconcile(c.RunID)
-		return jsonString(r), e
+		return statusReply(r, e)
 	case "tail":
-		b, e := readBounded(filepath.Join(s.runDir(c.RunID), "events.ndjson"), maxTotal)
-		r, re := s.read(c.RunID)
-		if re != nil {
-			return "", re
+		events, e := s.readEvents(c.RunID)
+		if e != nil {
+			return "", e
 		}
-		return redactValues(string(b), r.Harness), e
+		var out strings.Builder
+		for _, ev := range events {
+			b, e := marshalPublic(ev)
+			if e != nil {
+				return "", e
+			}
+			out.Write(b)
+			out.WriteByte('\n')
+		}
+		return out.String(), nil
 	case "cancel":
 		r, e := s.update(c.RunID, func(r *record) error { r.CancelRequested = true; return nil })
 		if e != nil {
@@ -619,7 +535,7 @@ func (s *Store) Execute(c Command) (string, error) {
 		}
 		// Publication of the process handle and spawn are in the same transaction as cancellation.
 		if !r.WorkerStarted && !terminal(r.State) {
-			return jsonString(r), ErrOutcomeUncertain
+			return statusReply(r, ErrOutcomeUncertain)
 		}
 		if e = quiesce(r); e != nil {
 			return "", e
@@ -631,7 +547,7 @@ func (s *Store) Execute(c Command) (string, error) {
 		if e = s.release(r); e != nil {
 			return "", e
 		}
-		return jsonString(r), nil
+		return statusReply(r, nil)
 	case "collect":
 		r, e := s.read(c.RunID)
 		if e != nil {
@@ -657,23 +573,14 @@ func (s *Store) Execute(c Command) (string, error) {
 		if e != nil {
 			return "", e
 		}
-		events, e := readBounded(filepath.Join(s.runDir(c.RunID), "events.ndjson"), maxTotal)
+		events, e := s.readEvents(c.RunID)
 		if e != nil {
 			return "", e
 		}
-		return jsonString(struct {
-			Run    record `json:"run"`
-			Events string `json:"events"`
-			Bundle struct {
-				Path   string `json:"path"`
-				SHA256 string `json:"sha256"`
-				Size   int64  `json:"size"`
-			} `json:"bundle"`
-		}{Run: r, Events: redactValues(string(events), r.Harness), Bundle: struct {
-			Path   string `json:"path"`
-			SHA256 string `json:"sha256"`
-			Size   int64  `json:"size"`
-		}{bundle, hex.EncodeToString(h.Sum(nil)), size}}), nil
+		return publicJSON(collection{
+			Run: projectStatus(r), Events: events,
+			Bundle: artifact{Path: r.ID + "/result.bundle", SHA256: hex.EncodeToString(h.Sum(nil)), Size: size},
+		})
 	}
 	return "", errors.New("unsupported command")
 }
@@ -709,7 +616,6 @@ func (s *Store) resultBundle(r record, bundle string) error {
 	_, e = external("git", nil, args...)
 	return e
 }
-func jsonString(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 // Linux process identities are bound to /proc start ticks; run tokens survive setsid and reparenting.
 type processIdentity struct {
@@ -893,230 +799,6 @@ func processGroupExists(group int) bool {
 	return false
 }
 
-// lineSink holds possible credential prefixes across writes and line boundaries.
-// No candidate bytes reach the line buffer until a match is resolved.
-type lineSink struct {
-	s           *Store
-	id          string
-	mu          sync.Mutex
-	line        []byte
-	pending     []byte
-	matchers    []credentialMatcher
-	scanned     int
-	escaped     bool
-	masked      bool
-	window      int
-	matched     int
-	forms       []string
-	initialized bool
-	err         error
-	truncated   bool
-}
-
-func streamWhitespace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'
-}
-
-// Canonical forms remove single-byte transport decoration. Escape letters stay
-// significant here: the subsequence matcher can either consume them as credential
-// content or ignore them as escaped wrapping. This avoids ambiguous decoding.
-func streamNoise(c byte) bool {
-	return streamWhitespace(c) || c == '\\' || c == '\'' || c == '"' || c == '+'
-}
-func canonicalCredential(b []byte) string {
-	out := make([]byte, 0, len(b))
-	for _, c := range b {
-		if !streamNoise(c) {
-			out = append(out, c)
-		}
-	}
-	return string(out)
-}
-
-// Each encoding retains every viable progress position. An escaped n/r/t
-// branches between literal content and wrapping noise; no guessed decoding can
-// release a still-viable credential. Positions are bounded by encoding length.
-type credentialMatcher struct {
-	form      string
-	positions map[int]bool
-}
-
-func (w *lineSink) resetMatcher() {
-	w.matchers = nil
-	for _, form := range w.forms {
-		w.matchers = append(w.matchers, credentialMatcher{form, map[int]bool{0: true}})
-	}
-	w.scanned = 0
-	w.escaped = false
-}
-func (w *lineSink) matchPending() (prefix, full bool) {
-	for _, c := range w.pending[w.scanned:] {
-		if streamNoise(c) {
-			w.escaped = c == '\\'
-			continue
-		}
-		for i := range w.matchers {
-			m := &w.matchers[i]
-			if len(m.positions) == 0 {
-				continue
-			}
-			next := make(map[int]bool)
-			for pos := range m.positions {
-				if w.escaped && (c == 'n' || c == 'r' || c == 't') {
-					next[pos] = true
-				}
-				if pos < len(m.form) && m.form[pos] == c {
-					next[pos+1] = true
-				}
-			}
-			m.positions = next
-		}
-		w.escaped = false
-	}
-	w.scanned = len(w.pending)
-	for _, m := range w.matchers {
-		for pos := range m.positions {
-			if pos == len(m.form) {
-				full = true
-			} else {
-				prefix = true
-			}
-		}
-	}
-	return prefix, full
-}
-
-func (w *lineSink) emitLine() {
-	if len(w.line) == 0 && !w.truncated {
-		return
-	}
-	text := string(w.line)
-	if w.truncated {
-		text = redactValues(text, w.harness()) + "[TRUNCATED]"
-	}
-	if e := w.s.append(w.id, "output", text); e != nil {
-		w.err = e
-	}
-	w.line = nil
-	w.truncated = false
-}
-func (w *lineSink) emit(b []byte) {
-	for _, c := range b {
-		if c == '\n' {
-			w.emitLine()
-		} else if len(w.line) < maxLine {
-			w.line = append(w.line, c)
-		} else {
-			w.truncated = true
-		}
-	}
-}
-func (w *lineSink) flush() {
-	// EOF may interrupt a credential at any read boundary. Already-masked
-	// oversized candidates need no second marker.
-	if len(w.pending) > 0 && !w.masked {
-		sensitive := false
-		for _, m := range w.matchers {
-			for pos := range m.positions {
-				sensitive = sensitive || pos > 0
-			}
-		}
-		if sensitive {
-			w.emit([]byte("[REDACTED]"))
-		} else {
-			w.emit(w.pending)
-		}
-	}
-	w.pending = nil
-	w.matched = 0
-	w.masked = false
-	w.resetMatcher()
-	w.emitLine()
-}
-func (w *lineSink) harness() string { r, _ := w.s.read(w.id); return r.Harness }
-func (w *lineSink) Write(b []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.initialized {
-		seen := make(map[string]bool)
-		for _, v := range credentialForms(w.harness()) {
-			if len(v) > w.window {
-				w.window = len(v)
-			}
-			v = canonicalCredential([]byte(v))
-			if v != "" && !seen[v] {
-				w.forms = append(w.forms, v)
-				seen[v] = true
-			}
-		}
-		w.window += maxLine // encoded length plus generous transport-noise slack
-		w.resetMatcher()
-		w.initialized = true
-	}
-	for _, c := range b {
-		if len(w.pending) == 0 && !w.masked && streamWhitespace(c) {
-			w.emit([]byte{c})
-			continue
-		}
-		w.pending = append(w.pending, c)
-		for len(w.pending) > 0 {
-			prefix, full := w.matchPending()
-			if full {
-				w.matched = len(w.pending)
-			}
-			if full && !prefix {
-				if !w.masked {
-					w.emit([]byte("[REDACTED]"))
-				}
-				w.pending = nil
-				w.matched = 0
-				w.masked = false
-				w.resetMatcher()
-				break
-			}
-			if prefix || full {
-				if len(w.pending) > w.window {
-					// Arbitrarily much noise cannot force unbounded storage or release
-					// sensitive bytes. Mask the withheld span and retain all automaton
-					// states across the sliding raw window until resolution.
-					if !w.masked {
-						w.emit([]byte("[REDACTED]"))
-					}
-					w.masked = true
-					w.pending = nil
-					w.scanned = 0
-					w.matched = 0
-				}
-				break
-			}
-			if w.masked {
-				// Earlier candidate bytes were already masked; only the byte that
-				// disproved every candidate can start ordinary output or a new match.
-				last := w.pending[len(w.pending)-1]
-				w.pending = []byte{last}
-				w.masked = false
-				w.matched = 0
-				w.resetMatcher()
-				continue
-			}
-			if w.matched > 0 {
-				w.emit([]byte("[REDACTED]"))
-				w.pending = w.pending[w.matched:]
-				w.matched = 0
-				w.resetMatcher()
-				continue
-			}
-			w.emit(w.pending[:1])
-			w.pending = w.pending[1:]
-			for len(w.pending) > 0 && streamWhitespace(w.pending[0]) {
-				w.emit(w.pending[:1])
-				w.pending = w.pending[1:]
-			}
-			w.resetMatcher()
-		}
-	}
-	return len(b), w.err
-}
 func (s *Store) Worker(id, harness, worktree string) (result error) {
 	spawned := false
 	defer func() {
@@ -1310,7 +992,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 			r.Quiescent = true
 		} else {
 			head, err := external("git", nil, "-C", canonical, "rev-parse", "--verify", "HEAD^{commit}")
-			if err != nil {
+			if err != nil || !commitPattern.MatchString(strings.TrimSpace(head)) {
 				return errors.New("completed result identity unresolved")
 			}
 			r.ResultCommit = strings.TrimSpace(head)
@@ -1322,7 +1004,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 	if e != nil {
 		return e
 	}
-	if e = s.append(id, "exit", strconv.Itoa(code)); e != nil {
+	if e = s.append(id, "exit"); e != nil {
 		return e
 	}
 	if e = s.release(r); e != nil {

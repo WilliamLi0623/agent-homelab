@@ -21,17 +21,17 @@ func main() {
 	}
 	c, err := ParseCommand(os.Getenv("SSH_ORIGINAL_COMMAND"))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "invalid command")
+		fmt.Fprintln(os.Stderr, diagnostic("invalid_command"))
 		os.Exit(2)
 	}
 	out, err := configuredStore().Execute(c)
 	if err != nil {
 		if errors.Is(err, ErrOutcomeUncertain) {
 			fmt.Print(out)
-			fmt.Fprintln(os.Stderr, "run outcome uncertain")
+			fmt.Fprintln(os.Stderr, diagnostic("outcome_uncertain"))
 			os.Exit(3)
 		}
-		fmt.Fprintln(os.Stderr, "run agent operation failed")
+		fmt.Fprintln(os.Stderr, diagnostic("operation_failed"))
 		os.Exit(1)
 	}
 	fmt.Print(out)

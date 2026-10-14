@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,20 +51,6 @@ func TestRootAndSymlinkEscapeRejected(t *testing.T) {
 	}
 }
 
-func TestRedactionAndEventLimits(t *testing.T) {
-	got := Redact("token=secret Authorization: Bearer abcdefghijklmnop")
-	if strings.Contains(got, "secret") || strings.Contains(got, "abcdefghijklmnop") {
-		t.Fatal("secret fields were not redacted")
-	}
-	if len(boundLine("x", 8)) > 8 {
-		t.Fatal("line limit exceeded")
-	}
-	jsonOutput := Redact(`{"api_key":"marker123","status":"ok"}`)
-	if strings.Contains(jsonOutput, "marker123") || !strings.Contains(jsonOutput, "[REDACTED]") {
-		t.Fatal("structured secret was not masked")
-	}
-}
-
 func TestRunEnvironmentIsolated(t *testing.T) {
 	root := t.TempDir()
 	store := NewStore(root, []string{root}, "", "")
@@ -82,7 +67,7 @@ func TestRunEnvironmentIsolated(t *testing.T) {
 	}
 }
 
-func TestWorkerCapturesBoundedRedactedOutputAndExit(t *testing.T) {
+func TestWorkerCountsOutputAndExit(t *testing.T) {
 	root := t.TempDir()
 	bin := t.TempDir()
 	fake := filepath.Join(bin, "codex")
@@ -113,7 +98,7 @@ func TestWorkerCapturesBoundedRedactedOutputAndExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(events), "hidden") || !strings.Contains(string(events), "[REDACTED]") || !strings.Contains(string(events), "partial") {
+	if strings.Contains(string(events), "hidden") || strings.Contains(string(events), "partial") || !strings.Contains(string(events), "harness_output") {
 		t.Fatalf("unexpected event output: %s", events)
 	}
 }
@@ -145,32 +130,6 @@ func TestDuplicateRunIDNeverStartsAnotherWorker(t *testing.T) {
 	}
 	if string(calls) != "x" {
 		t.Fatalf("tmux start count=%d", len(calls))
-	}
-}
-
-func TestEventLogHonorsTotalByteCap(t *testing.T) {
-	root := t.TempDir()
-	store := NewStore(root, []string{root}, "", "")
-	if err := os.Mkdir(store.runDir("bounded"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 20; i++ {
-		if err := store.append("bounded", "output", strings.Repeat("x", maxLine)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	b, err := os.ReadFile(filepath.Join(store.runDir("bounded"), "events.ndjson"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(b) > maxTotal {
-		t.Fatalf("event log size %d exceeds %d", len(b), maxTotal)
-	}
-	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-		var e event
-		if err := json.Unmarshal([]byte(line), &e); err != nil {
-			t.Fatalf("invalid event: %v", err)
-		}
 	}
 }
 
