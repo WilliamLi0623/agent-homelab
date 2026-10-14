@@ -5,6 +5,15 @@ guest 231, P6 live setup). Nothing here is live: no credentials, no real
 hosts, no secret values. Documentation values only: `192.0.2.0/24`,
 `example.invalid`, `pve-node`, `<pve-ssh-alias>`, `<user>`.
 
+WP-7 adds a read-only [offline prerequisite/artifact contract](../../docs/provisioning/prerequisites.md)
+with a [schema](../../artifacts/manifest.schema.json) and deliberately
+[unresolved manifest example](../../artifacts/manifest.example.json). C-07 remains
+partial: the Hermes dependency environment/launcher, real verified artifacts and
+clean disposable guest evidence must still be supplied by their assigned owners.
+The root [versions.lock](../../versions.lock) is legacy V3/Controller inventory,
+not an authoritative D38 lock. An offline preflight pass does not establish
+installation or deployment readiness.
+
 Subject: Hermes Agent v0.21.6 (upstream `908e4a4b`, install stamp
 `818c13be`). Provenance: `P1b hermes-noncontroller-capability-2026-10-13.md`
 as CORRECTED on branch `agent/p1b-v2-20261013` @ `942b75c` (the original @

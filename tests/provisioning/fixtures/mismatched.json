@@ -1,0 +1,190 @@
+{
+  "manifest_revision": 1,
+  "site": {
+    "os": "ubuntu-24.04",
+    "architecture": "amd64",
+    "storage": "local-directory",
+    "network": {
+      "mode": "bridge",
+      "egress": "restricted",
+      "pve_transport": "https",
+      "ssh": "forced-command"
+    },
+    "worker_vmids": {
+      "first": 3000,
+      "last": 3099
+    },
+    "template_vmids": [
+      3900,
+      3901
+    ],
+    "ops_inputs": [
+      "HOMELAB_OPS_MCP_PVE_BASE_URL",
+      "HOMELAB_OPS_MCP_PVE_NODE",
+      "HOMELAB_OPS_MCP_SSH_HOSTS",
+      "HOMELAB_OPS_MCP_MAX_WORKERS",
+      "HOMELAB_OPS_MCP_MAX_LARGE",
+      "HOMELAB_OPS_MCP_VM101_MAX_RUNS",
+      "HOMELAB_OPS_MCP_STATE_PATH",
+      "HOMELAB_OPS_MCP_AUDIT_PATH",
+      "HOMELAB_OPS_MCP_VM101_HOST",
+      "HOMELAB_OPS_MCP_SSH_BINARY",
+      "HOMELAB_OPS_MCP_PVE_TOKEN"
+    ],
+    "limits": {
+      "max_workers": 2,
+      "max_large": 1,
+      "vm101_max_runs": 1
+    },
+    "private_state": {
+      "directory": "/var/lib/example.invalid/ops-a",
+      "directory_mode": "0700",
+      "file_mode": "0600",
+      "owner": "service-account",
+      "state_path": "/var/lib/example.invalid/ops-a/state.json",
+      "audit_path": "/var/lib/example.invalid/ops-a/audit.jsonl"
+    }
+  },
+  "artifacts": [
+    {
+      "id": "hermes-environment",
+      "consumer": "hermes-environment",
+      "status": "resolved",
+      "version": "1.0.0",
+      "revision": "1111111111111111111111111111111111111111",
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "hermes-environment.txt",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "build_recipe": {
+        "file": "recipe.txt",
+        "sha256": "b96bf41f44cc29b3efd48024e7d692127d3e61f5f8a80cacf6d65f0298646c15"
+      },
+      "provenance": {
+        "upstream": "https://example.invalid/source",
+        "notice": {
+          "file": "NOTICE.txt",
+          "sha256": "995c820efc0a286b993a4c923dd8254b3d26c56150930f3ba535e86a7a050fe9"
+        }
+      },
+      "requires": []
+    },
+    {
+      "id": "hermes-launcher",
+      "consumer": "hermes-launcher",
+      "status": "resolved",
+      "version": "1.0.0",
+      "revision": "1111111111111111111111111111111111111111",
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "hermes-launcher.txt",
+      "sha256": "32553fe24a8fe5fcdb0a7dfff9c64905d6a85401d492ab635cdef9d4772c8e1b",
+      "build_recipe": {
+        "file": "recipe.txt",
+        "sha256": "b96bf41f44cc29b3efd48024e7d692127d3e61f5f8a80cacf6d65f0298646c15"
+      },
+      "provenance": {
+        "upstream": "https://example.invalid/source",
+        "notice": {
+          "file": "NOTICE.txt",
+          "sha256": "995c820efc0a286b993a4c923dd8254b3d26c56150930f3ba535e86a7a050fe9"
+        }
+      },
+      "requires": [
+        "hermes-environment"
+      ]
+    },
+    {
+      "id": "homelab-ops-mcp",
+      "consumer": "homelab-ops-mcp",
+      "status": "resolved",
+      "version": "1.0.0",
+      "revision": "1111111111111111111111111111111111111111",
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "homelab-ops-mcp.txt",
+      "sha256": "89406a47bad7854c72b3fba20c8b0acd25719e1c0b776ed285d243e452f34adc",
+      "build_recipe": {
+        "file": "recipe.txt",
+        "sha256": "b96bf41f44cc29b3efd48024e7d692127d3e61f5f8a80cacf6d65f0298646c15"
+      },
+      "provenance": {
+        "upstream": "https://example.invalid/source",
+        "notice": {
+          "file": "NOTICE.txt",
+          "sha256": "995c820efc0a286b993a4c923dd8254b3d26c56150930f3ba535e86a7a050fe9"
+        }
+      },
+      "requires": []
+    },
+    {
+      "id": "homelab-run-agent",
+      "consumer": "homelab-run-agent",
+      "status": "resolved",
+      "version": "1.0.0",
+      "revision": "1111111111111111111111111111111111111111",
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "homelab-run-agent.txt",
+      "sha256": "b19216f491c66ae61173a6840d4ca3f52e4f9f722b50abce11fa1b013b46e638",
+      "build_recipe": {
+        "file": "recipe.txt",
+        "sha256": "b96bf41f44cc29b3efd48024e7d692127d3e61f5f8a80cacf6d65f0298646c15"
+      },
+      "provenance": {
+        "upstream": "https://example.invalid/source",
+        "notice": {
+          "file": "NOTICE.txt",
+          "sha256": "995c820efc0a286b993a4c923dd8254b3d26c56150930f3ba535e86a7a050fe9"
+        }
+      },
+      "requires": []
+    },
+    {
+      "id": "worker-template-standard",
+      "consumer": "worker-template-standard",
+      "status": "resolved",
+      "version": "1.0.0",
+      "revision": "1111111111111111111111111111111111111111",
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "worker-template-standard.txt",
+      "sha256": "ed9c49c76b946f11b427056ea3abed6644550f892a3b47042629692291dd0536",
+      "build_recipe": {
+        "file": "recipe.txt",
+        "sha256": "b96bf41f44cc29b3efd48024e7d692127d3e61f5f8a80cacf6d65f0298646c15"
+      },
+      "provenance": {
+        "upstream": "https://example.invalid/source",
+        "notice": {
+          "file": "NOTICE.txt",
+          "sha256": "995c820efc0a286b993a4c923dd8254b3d26c56150930f3ba535e86a7a050fe9"
+        }
+      },
+      "requires": []
+    },
+    {
+      "id": "worker-template-large",
+      "consumer": "worker-template-large",
+      "status": "resolved",
+      "version": "1.0.0",
+      "revision": "1111111111111111111111111111111111111111",
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "worker-template-large.txt",
+      "sha256": "da302af03b79e3d209b1556c7d3fdf7575479c7bdbcdaaf2063d8160944256a9",
+      "build_recipe": {
+        "file": "recipe.txt",
+        "sha256": "b96bf41f44cc29b3efd48024e7d692127d3e61f5f8a80cacf6d65f0298646c15"
+      },
+      "provenance": {
+        "upstream": "https://example.invalid/source",
+        "notice": {
+          "file": "NOTICE.txt",
+          "sha256": "995c820efc0a286b993a4c923dd8254b3d26c56150930f3ba535e86a7a050fe9"
+        }
+      },
+      "requires": []
+    }
+  ]
+}
