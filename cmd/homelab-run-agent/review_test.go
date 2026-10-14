@@ -266,6 +266,7 @@ func pidString(pid int) string { b, _ := json.Marshal(pid); return string(b) }
 func TestReviewFinishedCancelStillKillsGroup(t *testing.T) {
 	s, c := startFixture(t, "exit 0\n")
 	cmd := exec.Command("/bin/sleep", "30")
+	cmd.Env = []string{}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -290,6 +291,7 @@ func TestReviewFinishedCancelStillKillsGroup(t *testing.T) {
 func TestReviewReusedPIDIsNeverSignalled(t *testing.T) {
 	s, c := startFixture(t, "exit 0\n")
 	cmd := exec.Command("/bin/sleep", "30")
+	cmd.Env = []string{}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -414,6 +416,7 @@ func TestReviewUnexpectedSupervisorDeathRemainsUncertain(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("/bin/sleep", "30")
+	cmd.Env = []string{}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err = cmd.Start(); err != nil {
 		t.Fatal(err)

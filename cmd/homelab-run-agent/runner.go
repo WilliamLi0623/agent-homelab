@@ -225,7 +225,11 @@ func (s *Store) runEnvironment(id, worktree string, extra []string) (map[string]
 	}
 	return env, nil
 }
-func selectedEnvironment(harness string) []string {
+
+// Run state is admitted only at the supervisor's final hop. Earlier hops must
+// create private directories and process-proof identity instead of importing
+// those fields from the caller's ambient environment.
+func selectedEnvironment(harness string, source []string, includeRunState bool) []string {
 	wanted := map[string]bool{"PATH": true, "LANG": true, "TERM": true, "HOMELAB_RUN_AGENT_STATE": true, "HOMELAB_RUN_AGENT_ROOTS": true, "HOMELAB_RUN_AGENT_TMUX": true}
 	switch harness {
 	case "codex":
@@ -237,8 +241,17 @@ func selectedEnvironment(harness string) []string {
 	case "opencode":
 		wanted["OPENCODE_SERVER_PASSWORD"] = true
 	}
-	var selected []string
-	for _, item := range os.Environ() {
+	if includeRunState {
+		for _, name := range []string{
+			"HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR",
+			"CODEX_WORKSPACE", "HOMELAB_RUN_TOKEN", "HOMELAB_RUN_PROOF",
+		} {
+			wanted[name] = true
+		}
+	}
+	// Even an empty selection must disable exec.Cmd's implicit inheritance.
+	selected := make([]string, 0, len(source))
+	for _, item := range source {
 		name, _, ok := strings.Cut(item, "=")
 		if ok && wanted[name] {
 			selected = append(selected, item)
@@ -522,7 +535,7 @@ func (s *Store) Start(c Command) (record, error) {
 	for i := range parts {
 		parts[i] = shellQuote(parts[i])
 	}
-	env := append(selectedEnvironment(c.Harness), "HOMELAB_RUN_AGENT_STATE="+s.root)
+	env := append(selectedEnvironment(c.Harness, os.Environ(), false), "HOMELAB_RUN_AGENT_STATE="+s.root)
 	_, launchErr := externalWithEnvironment(s.tmux, env, "-L", "hra-"+c.RunID, "new-session", "-d", "-s", r.Session, "-c", work, strings.Join(parts, " "))
 	r, e = s.update(c.RunID, func(r *record) error {
 		if !r.WorkerStarted && !terminal(r.State) {
@@ -916,7 +929,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 	if e != nil {
 		return e
 	}
-	env, e := s.runEnvironment(id, canonical, selectedEnvironment(harness))
+	env, e := s.runEnvironment(id, canonical, selectedEnvironment(harness, os.Environ(), false))
 	if e != nil {
 		return e
 	}
@@ -931,6 +944,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 	}
 	supervisorArgs := append([]string{"__supervisor", binary}, args...)
 	cmd := exec.Command(exe, supervisorArgs...)
+	cmd.Env = make([]string, 0, len(env)+2)
 	cmd.Dir = canonical
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = time.Second

@@ -18,8 +18,9 @@ func init() {
 	if len(os.Args) < 3 || os.Args[1] != "__supervisor" {
 		return
 	}
-	allowed := map[string]bool{"codex": true, "claude": true, "opencode": true}
-	if !allowed[os.Args[2]] {
+	allowed := map[string]string{"codex": "codex", "claude": "claude-code", "opencode": "opencode"}
+	harness, ok := allowed[os.Args[2]]
+	if !ok {
 		os.Exit(2)
 	}
 	_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, 36, 1, 0, 0, 0, 0) // PR_SET_CHILD_SUBREAPER
@@ -29,6 +30,7 @@ func init() {
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[2], os.Args[3:]...)
+	cmd.Env = selectedEnvironment(harness, os.Environ(), true)
 	cmd.Stdin = nil
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
