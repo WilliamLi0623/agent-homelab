@@ -124,6 +124,133 @@ assert "identity fails when the address extractor errors" '[ "$rc" -ne 0 ]'
 out=$(bash scripts/check-commit-identity.sh no-such-ref..HEAD 2>&1); rc=$?
 assert "identity fails on an unknown range" '[ "$rc" -ne 0 ]'
 
+# Static fallback only: the behavioral suite still requires PowerShell and bash.
+# Check executable guard text and call ordering, not just a matching comment.
+inject="$here/../deploy/proxmox/Inject-AuthorizedKey.ps1"
+out=$(awk '
+  /^if \(\$VmUser -cnotmatch / && index($0, "\\A[a-z_][a-z0-9_-]{0,31}\\z") && /throw/ { guard = NR }
+  /^function / && !first_function { first_function = NR }
+  END { exit !(guard && first_function && guard < first_function) }
+' "$inject"); rc=$?
+assert "key injection validates username grammar before any target contact" '[ "$rc" -eq 0 ]'
+check_lxc_template_preflight() {
+  awk '
+    # Strip line and block comments, preserving quoted text on each source line.
+    function uncomment(line, result, i, c, pair, quote) {
+      for (i = 1; i <= length(line); i++) {
+        c = substr(line, i, 1); pair = substr(line, i, 2)
+        if (block) {
+          if (pair == "<#") { block++; i++ }
+          else if (pair == "#>") { block--; i++ }
+        } else if (quote != "") {
+          result = result c
+          if (c == "`" && quote == "\"") { result = result substr(line, ++i, 1) }
+          else if (c == quote) { quote = "" }
+        } else if (pair == "<#") {
+          block++; i++; result = result " "
+        } else if (c == "#") {
+          break
+        } else {
+          result = result c
+          if (c == "\"" || c == sprintf("%c", 39)) quote = c
+        }
+      }
+      return result
+    }
+    {
+      $0 = uncomment($0)
+      sub(/[[:space:]]+$/, "")
+    }
+    /^[[:space:]]*function[[:space:]]+Assert-LxcInjectionTarget[[:space:](]/ {
+      definitions++; in_guard = 1; body = ""; depth = 0
+    }
+    in_guard {
+      body = body " " $0
+      braces = $0
+      depth += gsub(/\{/, "", braces) - gsub(/\}/, "", braces)
+      if (depth == 0) {
+        # Deliberately accept only this small, direct body. Extra statements,
+        # early returns or nested conditions require a fresh behavioral review.
+        gsub(/[[:space:]]+/, " ", body)
+        if (body ~ /^ function Assert-LxcInjectionTarget\(\[int\]\$Id\) \{ if \(Test-LxcTemplate \$Id\) \{ throw "raw-image injection is disabled for LXC templates" \} \}$/) refusal = NR
+        in_guard = 0
+      }
+      next
+    }
+    /^foreach \(\$id in \$LxcId\) \{ Assert-LxcInjectionTarget \$id \}$/ { calls++; preflight = NR }
+    /^if \(\$WhatIf\)/ && !preview { preview = NR }
+    /^Invoke-Pve "install / && !staging { staging = NR }
+    END {
+      exit !(definitions == 1 && !in_guard && !block && refusal && calls == 1 &&
+        preflight && preview && staging && refusal < preflight &&
+        preflight < preview && preview < staging)
+    }
+  ' "$1"
+}
+check_lxc_template_preflight "$inject"; rc=$?
+assert "key injection refuses raw templates during preflight before staging" '[ "$rc" -eq 0 ]'
+
+# Mutate copies of the actual utility: the batch call stays intact when its callee
+# is disabled. Negative fixtures must fail the same check used above; the final
+# positive control keeps the active guard with multiline formatting and comments.
+for mutation in comment-return noop-return return-only early-return wrong-condition \
+  detached-refusal block-comment inline-block duplicate-callee missing-preflight \
+  late-preflight commented-active; do
+  fixture="$tmp/$mutation.ps1"
+  if ! awk -v mutation="$mutation" '
+    /^  if \(Test-LxcTemplate \$Id\) \{ throw / {
+      guards++
+      if (mutation == "comment-return") {
+        print "  # throw \"raw-image injection is disabled for LXC templates\""
+        print "  return"
+      } else if (mutation == "noop-return") {
+        print "  if (Test-LxcTemplate $Id) { return } # throw \"raw-image injection is disabled for LXC templates\""
+      } else if (mutation == "return-only") {
+        print "  return"
+      } else if (mutation == "early-return") {
+        print "  return"; print
+      } else if (mutation == "wrong-condition") {
+        sub(/Test-LxcTemplate \$Id/, "$false"); print
+      } else if (mutation == "detached-refusal") {
+        print "  if (Test-LxcTemplate $Id) { return }"
+        print "  throw \"raw-image injection is disabled for LXC templates\""
+      } else if (mutation == "block-comment") {
+        print "  <#"; print; print "  #>"; print "  return"
+      } else if (mutation == "inline-block") {
+        print "  if (Test-LxcTemplate $Id) { <# throw \"raw-image injection is disabled for LXC templates\" #> return }"
+      } else if (mutation == "commented-active") {
+        print "  <# return; <# nested comment #> } #>"
+        print "  if (Test-LxcTemplate $Id) { # return"
+        print "    throw \"raw-image injection is disabled for LXC templates\" # }"
+        print "  }"
+      } else {
+        print
+      }
+      next
+    }
+    /^foreach \(\$id in \$LxcId\) \{ Assert-LxcInjectionTarget \$id \}$/ {
+      calls++
+      if (mutation == "missing-preflight") { print "# " $0; next }
+      if (mutation == "late-preflight") { call = $0; next }
+      if (mutation == "duplicate-callee") {
+        print "function Assert-LxcInjectionTarget([int]$Id) { return }"
+      }
+    }
+    { print }
+    /^Invoke-Pve "install / && mutation == "late-preflight" { print call }
+    END { if (guards != 1 || calls != 1) exit 2 }
+  ' "$inject" > "$fixture"; then
+    echo "SETUP FAILED: key injection mutation $mutation"; exit 2
+  fi
+  check_lxc_template_preflight "$fixture"; rc=$?
+  if [ "$mutation" = commented-active ]; then
+    assert "key injection fallback accepts an active multiline guard with comments" '[ "$rc" -eq 0 ]'
+  else
+    assert "key injection fallback rejects $mutation" '[ "$rc" -eq 1 ]'
+  fi
+done
+out=$(grep -nE 'Invoke-LxcRawTemplateInjection|qemu-nbd|pvesm path|mount "\$dev"' "$inject"); rc=$?
+assert "key injection has no raw-image writer" '[ "$rc" -eq 1 ]'
 # Legacy-guard: the real tree checked into this repo must pass, and a
 # synthetic unguarded entry point in a scratch tree must fail.
 top=$(cd "$here/.." && pwd)
