@@ -264,6 +264,9 @@ func selectedEnvironment(harness string, source []string, includeRunState bool) 
 // All names are exact: LC_ is not a safe namespace for arbitrary variables.
 // Keep Git names explicit: GIT_CONFIG_PARAMETERS and GIT_CONFIG_VALUE_* can
 // carry credentials even though their names do not look like secrets.
+// Preserve the ordinary helper contract, including repository settings. Agent
+// repository operations must use repositoryGit instead: these settings are not
+// safe when crossing from a live worktree into a collection repository.
 func helperEnvironment(source []string) []string {
 	wanted := map[string]bool{
 		"PATH": true, "HOME": true, "LANG": true, "LANGUAGE": true,
@@ -456,8 +459,43 @@ func external(binary string, env []string, args ...string) (string, error) {
 	return externalWithEnvironment(binary, helperEnvironment(env), args...)
 }
 
-// Only the selected-harness transport may bypass the helper environment filter.
-// It must supply an explicit environment; nil must never imply inheritance.
+// Repository Git keeps ordinary process/locale settings, but accepts no ambient
+// Git controls, including config, discovery, object stores, refs and templates.
+// Fixed config sources also prevent HOME/XDG_CONFIG_HOME from importing global
+// repository settings. Local repository metadata remains a trusted input.
+func repositoryGitEnvironment(source []string) []string {
+	env := helperEnvironment(source)
+	selected := make([]string, 0, len(env)+5)
+	for _, item := range env {
+		if !strings.HasPrefix(item, "GIT_") {
+			selected = append(selected, item)
+		}
+	}
+	return append(selected,
+		"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull,
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+}
+
+// An explicit git-dir prevents parent discovery, even when the requested
+// worktree has no .git entry. Git resolves a linked worktree's .git file itself.
+// Empty worktree denotes a bare scratch repository, never the caller's cwd.
+func repositoryGit(gitDir, worktree string, args ...string) (string, error) {
+	if !filepath.IsAbs(gitDir) || (worktree != "" && !filepath.IsAbs(worktree)) {
+		return "", errors.New("absolute Git repository paths required")
+	}
+	prefix := []string{"--git-dir=" + gitDir}
+	if worktree != "" {
+		prefix = append(prefix, "--work-tree="+worktree, "-C", worktree)
+	}
+	return externalWithEnvironment("git", repositoryGitEnvironment(os.Environ()), append(prefix, args...)...)
+}
+
+func worktreeGit(worktree string, args ...string) (string, error) {
+	return repositoryGit(filepath.Join(worktree, ".git"), worktree, args...)
+}
+
+// Repository Git and the selected-harness transport construct their own filters.
+// Callers must supply an explicit environment; nil must never imply inheritance.
 func externalWithEnvironment(binary string, env []string, args ...string) (string, error) {
 	if env == nil {
 		return "", errors.New("explicit subprocess environment required")
@@ -499,11 +537,11 @@ func (s *Store) Start(c Command) (record, error) {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		branch, err := external("git", nil, "-C", work, "symbolic-ref", "HEAD")
+		branch, err := worktreeGit(work, "symbolic-ref", "HEAD")
 		if err != nil || !branchPattern.MatchString(strings.TrimSpace(branch)) {
 			return errors.New("worktree requires a branch")
 		}
-		base, err := external("git", nil, "-C", work, "rev-parse", "HEAD")
+		base, err := worktreeGit(work, "rev-parse", "HEAD")
 		if err != nil || !commitPattern.MatchString(strings.TrimSpace(base)) {
 			return errors.New("invalid worktree base")
 		}
@@ -657,16 +695,16 @@ func recordedBranchTip(r record) (string, error) {
 	if !branchPattern.MatchString(r.Branch) || !commitPattern.MatchString(r.Base) {
 		return "", errors.New("invalid recorded branch identity")
 	}
-	branch, err := external("git", nil, "-C", r.Worktree, "symbolic-ref", "--quiet", "--no-recurse", "HEAD")
+	branch, err := worktreeGit(r.Worktree, "symbolic-ref", "--quiet", "--no-recurse", "HEAD")
 	if err != nil || strings.TrimSpace(branch) != r.Branch {
 		return "", errors.New("worktree HEAD does not name recorded branch")
 	}
-	tip, err := external("git", nil, "-C", r.Worktree, "rev-parse", "--verify", r.Branch+"^{commit}")
+	tip, err := worktreeGit(r.Worktree, "rev-parse", "--verify", r.Branch+"^{commit}")
 	tip = strings.TrimSpace(tip)
 	if err != nil || !commitPattern.MatchString(tip) {
 		return "", errors.New("recorded branch tip unresolved")
 	}
-	if _, err := external("git", nil, "-C", r.Worktree, "merge-base", "--is-ancestor", r.Base, tip); err != nil {
+	if _, err := worktreeGit(r.Worktree, "merge-base", "--is-ancestor", r.Base, tip); err != nil {
 		return "", errors.New("result does not descend from recorded base")
 	}
 	return tip, nil
@@ -687,27 +725,28 @@ func (s *Store) resultBundle(r record, bundle string) error {
 		return e
 	}
 	defer os.RemoveAll(scratch)
-	if _, e = external("git", nil, "init", "--bare", "--quiet", scratch); e != nil {
+	// Do not import host templates (configuration, refs or hooks) into scratch.
+	if _, e = repositoryGit(scratch, "", "init", "--bare", "--quiet", "--template=", scratch); e != nil {
 		return e
 	}
-	objects, e := external("git", nil, "-C", r.Worktree, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	objects, e := worktreeGit(r.Worktree, "rev-parse", "--path-format=absolute", "--git-path", "objects")
 	if e != nil {
 		return e
 	}
 	if e = os.WriteFile(filepath.Join(scratch, "objects", "info", "alternates"), []byte(strings.TrimSpace(objects)+"\n"), 0600); e != nil {
 		return e
 	}
-	if _, e = external("git", nil, "-C", scratch, "update-ref", r.Branch, r.ResultCommit); e != nil {
+	if _, e = repositoryGit(scratch, "", "update-ref", r.Branch, r.ResultCommit); e != nil {
 		return e
 	}
-	if _, e = external("git", nil, "-C", scratch, "merge-base", "--is-ancestor", r.Base, r.ResultCommit); e != nil {
+	if _, e = repositoryGit(scratch, "", "merge-base", "--is-ancestor", r.Base, r.ResultCommit); e != nil {
 		return errors.New("result does not descend from recorded base")
 	}
-	args := []string{"-C", scratch, "bundle", "create", bundle, r.Branch}
+	args := []string{"bundle", "create", bundle, r.Branch}
 	if r.ResultCommit != r.Base {
 		args = append(args, "^"+r.Base)
 	}
-	_, e = external("git", nil, args...)
+	_, e = repositoryGit(scratch, "", args...)
 	return e
 }
 
