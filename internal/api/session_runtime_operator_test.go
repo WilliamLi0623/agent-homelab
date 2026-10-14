@@ -37,13 +37,31 @@ type operatorFakeRuntime struct {
 	blockClone     bool
 	blockObserve   bool
 	blockAvailable bool
-	calls          []string
+	// releaseAvailable unblocks a blocking TargetAvailable probe with a
+	// synthetic deadline, and releaseObserve does the same for a blocking
+	// ObserveMutationTask. When nil, the probe blocks until its context
+	// ends. A set channel lets a test drive the timeout interleaving
+	// explicitly after observing the entered signal below, instead of
+	// racing a wall-clock operator timeout against setup work.
+	releaseAvailable chan struct{}
+	releaseObserve   chan struct{}
+	calls            []string
 	// cloneEntered is closed the first time Clone starts blocking with a
 	// still-live context. Unlike calls, which also records a call made with an
 	// already-expired context, it proves the side effect boundary was reached
 	// before the deadline.
 	cloneEntered       chan struct{}
 	cloneEnteredClosed bool
+	// availableEntered is closed the first time TargetAvailable starts
+	// blocking with a still-live context, proving the pre-reservation probe
+	// was reached before the injected deadline.
+	availableEntered       chan struct{}
+	availableEnteredClosed bool
+	// observeTaskEntered is closed the first time ObserveMutationTask starts
+	// blocking with a still-live context, proving the reconcile observation
+	// was in flight before the injected deadline.
+	observeTaskEntered       chan struct{}
+	observeTaskEnteredClosed bool
 	// taskSeq issues ledger-unique task instances: the settlement ledger
 	// refuses any UPID that already settled.
 	taskSeq uint
@@ -125,15 +143,125 @@ func (r *operatorFakeRuntime) hasEntered() bool {
 	}
 }
 
+// availableBlockingEnter returns the channel closed once TargetAvailable
+// starts blocking with a live context.
+func (r *operatorFakeRuntime) availableBlockingEnter() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.availableEntered == nil {
+		r.availableEntered = make(chan struct{})
+	}
+	return r.availableEntered
+}
+
+// signalAvailableEntered closes the available-entered channel only if ctx is
+// still live, so a deadline that already fired never counts as entry.
+func (r *operatorFakeRuntime) signalAvailableEntered(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.availableEntered == nil {
+		r.availableEntered = make(chan struct{})
+	}
+	if ctx.Err() == nil && !r.availableEnteredClosed {
+		r.availableEnteredClosed = true
+		close(r.availableEntered)
+	}
+}
+
+// awaitAvailableEntered waits for the pre-reservation probe to be in flight
+// with a live context, using the timeout only as a deadlock watchdog.
+func (r *operatorFakeRuntime) awaitAvailableEntered(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.availableBlockingEnter():
+	case <-time.After(30 * time.Second):
+		t.Fatal("TargetAvailable probe never started with a live context")
+	}
+}
+
+// observeTaskBlockingEnter returns the channel closed once ObserveMutationTask
+// starts blocking with a live context.
+func (r *operatorFakeRuntime) observeTaskBlockingEnter() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.observeTaskEntered == nil {
+		r.observeTaskEntered = make(chan struct{})
+	}
+	return r.observeTaskEntered
+}
+
+// signalObserveTaskEntered closes the observe-entered channel only if ctx is
+// still live, so a deadline that already fired never counts as entry.
+func (r *operatorFakeRuntime) signalObserveTaskEntered(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.observeTaskEntered == nil {
+		r.observeTaskEntered = make(chan struct{})
+	}
+	if ctx.Err() == nil && !r.observeTaskEnteredClosed {
+		r.observeTaskEnteredClosed = true
+		close(r.observeTaskEntered)
+	}
+}
+
+// awaitObserveTaskEntered waits for the reconcile observation to be in flight
+// with a live context, using the timeout only as a deadlock watchdog.
+func (r *operatorFakeRuntime) awaitObserveTaskEntered(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.observeTaskBlockingEnter():
+	case <-time.After(30 * time.Second):
+		t.Fatal("ObserveMutationTask never started with a live context")
+	}
+}
+
+// releaseBlockingProbe closes the given release channel exactly once.
+func releaseBlockingProbe(t *testing.T, release chan struct{}) {
+	t.Helper()
+	select {
+	case <-release:
+	default:
+		close(release)
+	}
+}
+
 func (r *operatorFakeRuntime) TargetAvailable(ctx context.Context, vmid int) (bool, error) {
 	if err := r.record(ctx, "available"); err != nil {
 		return false, err
 	}
 	if r.blockAvailable {
+		r.signalAvailableEntered(ctx)
+		// Wait for either the operation context to end or the test to
+		// inject the synthetic deadline explicitly after observing entry.
+		if release := r.releasedAvailable(); release != nil {
+			select {
+			case <-ctx.Done():
+			case <-release:
+				ctxErr := ctx.Err()
+				deadlineCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				defer cancel()
+				if ctxErr != nil {
+					return false, ctxErr
+				}
+				return false, deadlineCtx.Err()
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			return false, context.DeadlineExceeded
+		}
 		<-ctx.Done()
 		return false, ctx.Err()
 	}
 	return r.guestState(vmid) == sessionruntime.RuntimeMissing, nil
+}
+
+// releasedAvailable returns the test's release channel for a blocking
+// TargetAvailable probe, or nil when the probe blocks on the context.
+func (r *operatorFakeRuntime) releasedAvailable() chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.releaseAvailable
 }
 func (r *operatorFakeRuntime) Clone(ctx context.Context, request sessionruntime.RuntimeRequest) (string, error) {
 	if err := r.record(ctx, "clone"); err != nil {
@@ -313,6 +441,26 @@ func (r *operatorFakeRuntime) SubmitMutation(ctx context.Context, request sessio
 
 func (r *operatorFakeRuntime) ObserveMutationTask(ctx context.Context, upid string) (sessionruntime.MutationTaskObservation, error) {
 	if r.blockObserve {
+		r.signalObserveTaskEntered(ctx)
+		// Wait for either the operation context to end or the test to
+		// inject the synthetic deadline explicitly after observing entry.
+		if release := r.releasedObserve(); release != nil {
+			select {
+			case <-ctx.Done():
+			case <-release:
+				ctxErr := ctx.Err()
+				deadlineCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				defer cancel()
+				if ctxErr != nil {
+					return sessionruntime.MutationTaskObservation{}, ctxErr
+				}
+				return sessionruntime.MutationTaskObservation{}, deadlineCtx.Err()
+			}
+			if err := ctx.Err(); err != nil {
+				return sessionruntime.MutationTaskObservation{}, err
+			}
+			return sessionruntime.MutationTaskObservation{}, context.DeadlineExceeded
+		}
 		<-ctx.Done()
 		return sessionruntime.MutationTaskObservation{}, ctx.Err()
 	}
@@ -321,6 +469,14 @@ func (r *operatorFakeRuntime) ObserveMutationTask(ctx context.Context, upid stri
 		return sessionruntime.MutationTaskObservation{}, sessionruntime.ErrOutcomeUnknown
 	}
 	return sessionruntime.MutationTaskObservation{UPID: upid, Node: "pve-node", TaskType: parts[5], TaskID: parts[6], TaskPrincipal: parts[7], Status: "stopped", ExitStatus: "OK", Complete: true}, nil
+}
+
+// releasedObserve returns the test's release channel for a blocking
+// ObserveMutationTask probe, or nil when the probe blocks on the context.
+func (r *operatorFakeRuntime) releasedObserve() chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.releaseObserve
 }
 
 func newSessionOperatorServer(t *testing.T, runtime *operatorFakeRuntime) (*Server, *store.Store) {
@@ -740,12 +896,38 @@ func TestEnableSessionRuntimeOperatorTwiceIsRejected(t *testing.T) {
 	}
 }
 
+// TestSessionRuntimeOperatorReadOnlyTimeoutsAreRetryableNotUnknown proves a
+// deadline that interrupts a read-only phase is retryable, not unknown. The
+// deadline is never a wall-clock race: each probe blocks until the test
+// observes it in flight with a live context, sets a generous operator
+// timeout, and then injects the deadline explicitly, so the timeout can only
+// fire at the intended phase regardless of CPU load.
 func TestSessionRuntimeOperatorReadOnlyTimeoutsAreRetryableNotUnknown(t *testing.T) {
 	t.Run("create preflight before reservation", func(t *testing.T) {
-		runtime := &operatorFakeRuntime{blockAvailable: true}
+		runtime := &operatorFakeRuntime{blockAvailable: true, releaseAvailable: make(chan struct{})}
 		server, database := newSessionOperatorServer(t, runtime)
-		server.sessionOperatorTimeout = 50 * time.Millisecond
-		recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+		done := make(chan struct {
+			recorder *httptest.ResponseRecorder
+			body     map[string]any
+		}, 1)
+		go func() {
+			recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes", testSessionOperatorToken, createRuntimeBody())
+			done <- struct {
+				recorder *httptest.ResponseRecorder
+				body     map[string]any
+			}{recorder, body}
+		}()
+		runtime.awaitAvailableEntered(t)
+		server.sessionOperatorTimeout = time.Hour
+		releaseBlockingProbe(t, runtime.releaseAvailable)
+		var recorder *httptest.ResponseRecorder
+		var body map[string]any
+		select {
+		case result := <-done:
+			recorder, body = result.recorder, result.body
+		case <-time.After(30 * time.Second):
+			t.Fatal("preflight create never returned after the injected deadline")
+		}
 		if recorder.Code != http.StatusServiceUnavailable || body["error"] != "retryable" || body["runtime"] != nil {
 			t.Fatalf("preflight timeout = %d %v, want 503 retryable with no runtime", recorder.Code, body)
 		}
@@ -760,6 +942,7 @@ func TestSessionRuntimeOperatorReadOnlyTimeoutsAreRetryableNotUnknown(t *testing
 			t.Fatalf("setup ambiguous create = %d, want 202", recorder.Code)
 		}
 		runtime.blockObserve = true
+		runtime.releaseObserve = make(chan struct{})
 		tuple, err := database.ReadBindingTuple(context.Background(), "binding-a")
 		if err != nil {
 			t.Fatal(err)
@@ -767,8 +950,28 @@ func TestSessionRuntimeOperatorReadOnlyTimeoutsAreRetryableNotUnknown(t *testing
 		if _, err := database.RecordBindingTaskUPID(context.Background(), tuple.ID, tuple.OpID, "UPID:pve-node:001:002:003:vzclone:4000:root@pam:", time.Now().UTC()); err != nil {
 			t.Fatal(err)
 		}
-		server.sessionOperatorTimeout = 50 * time.Millisecond
-		recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes/session-a/epoch-a/reconcile", testSessionOperatorToken, nil)
+		done := make(chan struct {
+			recorder *httptest.ResponseRecorder
+			body     map[string]any
+		}, 1)
+		go func() {
+			recorder, body := operatorRequest(t, server, context.Background(), http.MethodPost, "/internal/v1/session-runtimes/session-a/epoch-a/reconcile", testSessionOperatorToken, nil)
+			done <- struct {
+				recorder *httptest.ResponseRecorder
+				body     map[string]any
+			}{recorder, body}
+		}()
+		runtime.awaitObserveTaskEntered(t)
+		server.sessionOperatorTimeout = time.Hour
+		releaseBlockingProbe(t, runtime.releaseObserve)
+		var recorder *httptest.ResponseRecorder
+		var body map[string]any
+		select {
+		case result := <-done:
+			recorder, body = result.recorder, result.body
+		case <-time.After(30 * time.Second):
+			t.Fatal("reconcile never returned after the injected deadline")
+		}
 		if recorder.Code != http.StatusServiceUnavailable || body["error"] != "retryable" {
 			t.Fatalf("reconcile observation timeout = %d %v, want 503 retryable", recorder.Code, body)
 		}
