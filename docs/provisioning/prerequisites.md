@@ -135,9 +135,15 @@ completeness and dependency closure before supplying trusted records.
 
 File references are relative to the explicit artifact directory. Absolute paths,
 traversal, empty/hidden components and conventional credential names are refused.
-The directory and nested components cannot be symlinks. Only regular files with
-one hard link are hashed, using descriptor-relative opens with no symlink
-following; special files are refused before reading. Reads are streamed and
+The artifact directory may be absolute or relative to the current working
+directory; `.` components and trailing slashes are accepted. Its original spelling
+is checked before normalization: `..` components (including leading `../`), an
+empty path, interior empty components, multiple leading slashes, backslashes and
+ASCII control characters are invalid, producing exit 2 and an `/artifact_directory`
+diagnostic. Thus neither `redirect/..` nor `nonexistent/..` can select another
+directory by normalization. The directory and nested components cannot be
+symlinks. Only regular files with one hard link are hashed, using descriptor-relative
+opens with no symlink following; special files are refused before reading. Reads are streamed and
 changes observed during hashing block verification. Do not change artifacts
 during a run: this is an observation, not an atomic deployment snapshot. Manifests
 are explicit regular-file inputs bounded to 1 MiB; no directories are scanned.

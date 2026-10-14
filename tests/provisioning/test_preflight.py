@@ -6,8 +6,10 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -237,6 +239,71 @@ class PreflightTests(unittest.TestCase):
                 manifest = copy.deepcopy(self.manifest)
                 manifest["artifacts"][0]["file"] = kind
                 self.category("artifact_file_type", self.check(manifest, root))
+
+    def check_artifact_directory(self, path, cwd, status, exit_code):
+        previous = os.getcwd()
+        try:
+            os.chdir(cwd)
+            result = self.check(artifact_dir=path)
+        finally:
+            os.chdir(previous)
+        cli = subprocess.run(
+            [sys.executable, str(ROOT / "tools/provisioning/preflight.py"),
+             "--offline", "--manifest", str(FIXTURES / "site-a.json"),
+             "--artifact-dir", os.fspath(path)],
+            cwd=cwd, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result["status"], status, result)
+        self.assertEqual(cli.returncode, exit_code, cli.stdout + cli.stderr)
+        self.assertEqual(cli.stderr, "")
+        self.assertEqual(json.loads(cli.stdout), result)
+        if status == "invalid":
+            self.assertEqual(result["diagnostics"], [
+                {"location": "/artifact_directory", "category": "artifact_directory"}])
+            self.assertEqual(result["plan"], [])
+
+    def test_artifact_directory_rejects_parent_traversal_before_normalization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            supplied, actual = Path(tmp) / "supplied", Path(tmp) / "actual"
+            shutil.copytree(self.artifact_dir, supplied)
+            shutil.copytree(FIXTURES / "artifacts-b", actual)
+            (actual / "child").mkdir()
+            (supplied / "child").mkdir()
+            (supplied / "redirect").symlink_to(actual / "child", target_is_directory=True)
+            self.category("digest_mismatch", self.check(artifact_dir=actual), "blocked")
+            # Kernel traversal reaches B, whereas lexical normalization selects A.
+            with open(str(supplied) + "/redirect/../hermes-environment.txt", "rb") as stream:
+                self.assertEqual(stream.read(), (actual / "hermes-environment.txt").read_bytes())
+            for relative in ("redirect/..", "nonexistent/..", "child/..", "../supplied"):
+                for path in (relative, str(supplied) + "/" + relative):
+                    with self.subTest(path=path):
+                        self.check_artifact_directory(path, supplied, "invalid", 2)
+
+    def test_artifact_directory_rejects_empty_and_odd_components(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(self.artifact_dir, root / "supplied")
+            for name in ("odd\\name", "odd\nname", "odd\x7fname"):
+                shutil.copytree(self.artifact_dir, root / name)
+            for path in ("", "supplied//.", ".//supplied", "/" + str(root / "supplied"),
+                         "odd\\name", "odd\nname", "odd\x7fname"):
+                with self.subTest(path=path):
+                    self.check_artifact_directory(path, root, "invalid", 2)
+
+    def test_artifact_directory_preserves_relative_dot_and_trailing_slashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Ordinary names, including spaces and hidden directories, remain usable.
+            supplied = root / ".supplied artifacts"
+            shutil.copytree(self.artifact_dir, supplied)
+            for path in (supplied, supplied.name, "./" + supplied.name,
+                         supplied.name + "/", supplied.name + "///",
+                         "./" + supplied.name + "/./", str(supplied) + "/"):
+                with self.subTest(path=path):
+                    self.check_artifact_directory(path, root, "ready", 0)
+            for path in (".", "./"):
+                with self.subTest(path=path):
+                    self.check_artifact_directory(path, supplied, "ready", 0)
 
     def test_no_network_execution_credentials_or_writes(self):
         # Limit reads to the schema and explicitly declared fixture files. No

@@ -102,7 +102,7 @@ def _site_policy(site, artifact_dir, diagnostics):
     # Lexical declarations only. Never stat/open private state or inspect inventory.
     if (not _absolute(state["directory"]) or len(directory.parts) < 4
             or _overlap(directory, PurePosixPath(REPO))
-            or _overlap(directory, PurePosixPath(os.path.abspath(artifact_dir)))):
+            or _overlap(directory, PurePosixPath(artifact_dir))):
         _diagnostic(diagnostics, "/site/private_state/directory", "private_state_path")
     for key in ("state_path", "audit_path"):
         if (not _absolute(state[key]) or PurePosixPath(state[key]).parent != directory
@@ -132,11 +132,28 @@ def _upstream(reference):
         return False
 
 
+def _artifact_directory_path(path):
+    """Validate the original spelling before making it lexically absolute."""
+    path = os.fspath(path)
+    parts = path.split("/")
+    if parts[0] == "":
+        parts = parts[1:]
+    while parts and parts[-1] == "":
+        parts.pop()
+    # Allow an absolute root, dot components and trailing slashes. Never erase
+    # a component via '..' before the no-symlink walk can inspect it.
+    if (not path or path.startswith("//") or "\\" in path
+            or any(ord(c) < 32 or ord(c) == 127 for c in path)
+            or any(part in ("", "..") for part in parts)):
+        raise ValueError("invalid artifact directory")
+    return os.path.abspath(path)
+
+
 def _directory(path):
-    """Open each component without following symlinks (Linux contract)."""
+    """Open a validated absolute path without following symlinks (Linux contract)."""
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in Path(os.path.abspath(path)).parts[1:]:
+        for part in Path(path).parts[1:]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
@@ -204,6 +221,11 @@ def evaluate(manifest, artifact_dir):
         return _result("invalid", [{"location": "/verifier", "category": "unsupported_verifier"}])
     _validate(manifest, SCHEMA, "", diagnostics)
     if diagnostics:
+        return _result("invalid", diagnostics)
+    try:
+        artifact_dir = _artifact_directory_path(artifact_dir)
+    except (OSError, ValueError):
+        _diagnostic(diagnostics, "/artifact_directory", "artifact_directory")
         return _result("invalid", diagnostics)
     _site_policy(manifest["site"], artifact_dir, diagnostics)
     artifacts = manifest["artifacts"]
