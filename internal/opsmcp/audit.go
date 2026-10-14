@@ -76,7 +76,12 @@ func ScrubForTest(text string) bool {
 // secrets cannot be recognised. Tail replies are untrusted and bounded;
 // raw logs remain on the worker.
 func credentialName(name string) bool {
-	name = strings.NewReplacer("-", "", "_", "", "'", "", "\"", "").Replace(strings.ToLower(name))
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || strings.ContainsRune("-_\"'", r) {
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, name)
 	for _, marker := range []string{"token", "secret", "password", "passwd", "apikey", "authorization", "bearer", "credential", "privatekey", "cookie", "session", "accesskey"} {
 		if strings.Contains(name, marker) {
 			return true
@@ -88,6 +93,7 @@ func credentialName(name string) bool {
 var assignment = regexp.MustCompile(`(?i)(["']?([a-z0-9_-]+)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)`)
 var header = regexp.MustCompile(`(?im)(["']?(?:authorization|cookie|set-cookie)["']?\s*[:=]\s*)[^\r\n]+`)
 var bearer = regexp.MustCompile(`(?i)(\b(?:bearer|basic)\s+)[^\s,;]+`)
+var authScheme = regexp.MustCompile(`(?i)\b(bearer|basic)\s+`)
 var privateBegin = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
 var privateEnd = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 
@@ -103,25 +109,50 @@ func redactAssignments(text string) string {
 	})
 }
 
-func redactJSON(value any) any {
+// The boolean records labelled material anywhere in the decoded value. Embedded
+// JSON strings are suppressed as a whole when they carry such material.
+func redactJSON(value any, depth int) (any, bool) {
+	found := false
 	switch v := value.(type) {
 	case map[string]any:
 		for key, child := range v {
 			if credentialName(key) {
 				v[key] = "[redacted]"
+				found = true
 			} else {
-				v[key] = redactJSON(child)
+				clean, sensitive := redactJSON(child, depth)
+				v[key] = clean
+				found = found || sensitive
 			}
 		}
 	case []any:
 		for i, child := range v {
-			v[i] = redactJSON(child)
+			clean, sensitive := redactJSON(child, depth)
+			v[i] = clean
+			found = found || sensitive
 		}
 	case string:
-		// Strings can themselves contain labelled credentials or private-key blocks.
-		return redactFallback(v)
+		clean, sensitive := redactEmbedded(v, depth)
+		return clean, sensitive
 	}
-	return value
+	return value, found
+}
+
+const embeddedDepthLimit = 3
+
+func redactEmbedded(text string, depth int) (string, bool) {
+	// At the recursion bound, fail closed for further structured/quoted content.
+	if depth >= embeddedDepthLimit {
+		if strings.ContainsAny(text, "{[\"'") || credentialName(text) {
+			return "[redacted]", true
+		}
+		return redactPEM(redactAssignments(text)), false
+	}
+	clean, sensitive := redactRegions(text, depth+1)
+	if sensitive {
+		return "[redacted]", true
+	}
+	return clean, false
 }
 
 // PEM suppression spans records and suppresses truncated blocks to end of stream.
@@ -147,7 +178,7 @@ func redactPEM(text string) string {
 
 // Sensitive fallback values retain their scope across physical lines. A malformed
 // or unfinished quoted/container value is suppressed through end of stream.
-var sensitivePrefix = regexp.MustCompile(`(?i)["']?([a-z0-9_-]+)["']?\s*[:=]\s*`)
+var sensitivePrefix = regexp.MustCompile(`(?i)(?:"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)'|((?:\\.|[a-z0-9_-])+))\s*[:=]\s*`)
 
 func scopedValueEnd(text string, start int) int {
 	if start == len(text) {
@@ -190,66 +221,126 @@ func scopedValueEnd(text string, start int) int {
 	return len(text)
 }
 
-func redactFallback(text string) string {
-	var out strings.Builder
-	cursor := 0
+// Scan every offset, consuming decoded spans atomically. A malformed outer
+// value never hides a sensitive prefix: its scope is suppressed before scanning
+// any nested spans. Other log text remains eligible for later JSON decoding.
+func redactRegions(text string, depth int) (string, bool) {
+	var out, plain strings.Builder
+	flush := func() {
+		out.WriteString(redactAssignments(plain.String()))
+		plain.Reset()
+	}
+	prefixes := make(map[int][]int)
 	for _, match := range sensitivePrefix.FindAllStringSubmatchIndex(text, -1) {
-		if match[0] < cursor || !credentialName(text[match[2]:match[3]]) {
-			continue
+		prefixes[match[0]] = match
+	}
+	// Treat quoted/container scheme payloads with the same scoped suppression as
+	// assignments, before decoded spans can split them from their scheme label.
+	for _, match := range authScheme.FindAllStringSubmatchIndex(text, -1) {
+		if _, exists := prefixes[match[0]]; !exists {
+			prefixes[match[0]] = match
 		}
-		start, end := match[1], match[1]
-		if start < len(text) {
-			switch text[start] {
-			case '{', '[', '"', '\'':
-				end = scopedValueEnd(text, start)
-			default:
-				// A bare value has no reliable nested structure: suppress its full
-				// assignment region through a separator, never just its first word.
-				for end < len(text) && !strings.ContainsRune(",;\r\n}", rune(text[end])) {
-					end++
+	}
+	found := false
+	for i := 0; i < len(text); {
+		if text[i] == '{' || text[i] == '[' {
+			decoder := json.NewDecoder(strings.NewReader(text[i:]))
+			decoder.UseNumber()
+			var value any
+			if decoder.Decode(&value) == nil {
+				flush()
+				clean, sensitive := redactJSON(value, depth)
+				found = found || sensitive
+				encoded, err := json.Marshal(clean)
+				if err != nil {
+					out.WriteString("[redacted]")
+				} else {
+					out.Write(encoded)
 				}
+				i += int(decoder.InputOffset())
+				continue
 			}
 		}
-		out.WriteString(text[cursor:start])
-		out.WriteString("[redacted]")
-		cursor = end
+		if match := prefixes[i]; match != nil {
+			key := ""
+			for group := 2; group < len(match); group += 2 {
+				if match[group] >= 0 {
+					key = text[match[group]:match[group+1]]
+					break
+				}
+			}
+			normal, _, _ := secretStream(key)
+			if credentialName(normal) || strings.EqualFold(normal, "basic") {
+				start := match[1]
+				end := start
+				if start < len(text) {
+					switch text[start] {
+					case '{', '[', '"', '\'':
+						end = scopedValueEnd(text, start)
+					default:
+						for end < len(text) && !strings.ContainsRune(",;\r\n}", rune(text[end])) {
+							end++
+						}
+					}
+				}
+				flush()
+				out.WriteString("[redacted]")
+				found = true
+				i = end
+				continue
+			}
+		}
+		if text[i] == '"' || text[i] == '\'' {
+			end := scopedValueEnd(text, i)
+			region := text[i:end]
+			var value string
+			err := json.Unmarshal([]byte(region), &value)
+			if err != nil {
+				// Go-style quoted logs additionally support hex escapes and single quotes.
+				value, err = unquoteLogString(region)
+			}
+			if err == nil {
+				flush()
+				clean, sensitive := redactEmbedded(value, depth)
+				found = found || sensitive
+				if clean == value {
+					out.WriteString(region)
+				} else {
+					encoded, _ := json.Marshal(clean)
+					out.Write(encoded)
+				}
+				i = end
+				continue
+			}
+		}
+		plain.WriteByte(text[i])
+		i++
 	}
-	out.WriteString(text[cursor:])
-	return redactPEM(redactAssignments(out.String()))
+	flush()
+	return redactPEM(out.String()), found
+}
+
+func unquoteLogString(region string) (string, error) {
+	if len(region) < 2 || region[0] != region[len(region)-1] {
+		return "", strconv.ErrSyntax
+	}
+	quote := region[0]
+	remaining := region[1 : len(region)-1]
+	var out strings.Builder
+	for len(remaining) > 0 {
+		r, _, tail, err := strconv.UnquoteChar(remaining, quote)
+		if err != nil {
+			return "", err
+		}
+		out.WriteRune(r)
+		remaining = tail
+	}
+	return out.String(), nil
 }
 
 func redactCredentials(text string) string {
-	// Decode complete values from the whole stream, including concatenated JSON.
-	// On the first unclassifiable region, conservatively scrub all remaining text
-	// with the scoped fallback; decoder errors never expose raw trailing records.
-	decoder := json.NewDecoder(strings.NewReader(text))
-	decoder.UseNumber()
-	var out strings.Builder
-	offset := 0
-	for {
-		var value any
-		err := decoder.Decode(&value)
-		if err == io.EOF {
-			out.WriteString(text[offset:])
-			break
-		}
-		if err != nil {
-			out.WriteString(redactFallback(text[offset:]))
-			break
-		}
-		next := int(decoder.InputOffset())
-		region := text[offset:next]
-		leading := len(region) - len(strings.TrimLeftFunc(region, unicode.IsSpace))
-		out.WriteString(region[:leading])
-		encoded, err := json.Marshal(redactJSON(value))
-		if err != nil {
-			out.WriteString("[redacted]")
-		} else {
-			out.Write(encoded)
-		}
-		offset = next
-	}
-	return out.String()
+	clean, _ := redactRegions(text, 0)
+	return clean
 }
 
 // Normalise a stream for known-secret matching, retaining byte positions so
