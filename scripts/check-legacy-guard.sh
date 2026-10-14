@@ -1,94 +1,67 @@
 #!/usr/bin/env bash
-# Fails if any legacy bootstrap entry point that can mutate infrastructure
-# lacks the retirement guard as its first executable line.
-#
-# Every script under deploy/bootstrap/ is treated as a legacy entry point
-# EXCEPT the allowlist below. The guard is one shared line dot-sourcing
-# Assert-LegacyRetired.ps1 (which throws unconditionally), so no switch,
-# parameter default or retained state file can bypass it. A leading
-# [CmdletBinding()] attribute and param() block are tolerated because
-# PowerShell requires param() first; the guard must be the first statement
-# after them and before anything else (including Common.ps1).
-#
-# Allowlisted (unguarded by design):
-#   Common.ps1 ................ read-only function library; dot-sourcing it
-#                               only defines functions and local paths.
-#   Assert-LegacyRetired.ps1 .. the guard itself (must throw, not source).
-#   v3/*.ps1 .................. V3 migration manifest; prints the phase plan
-#                               with -ShowPlan and otherwise throws. It never
-#                               touches guests, state or the network.
-# Regression tests: scripts/test-check-scripts.sh.
+# Require an identical inline throw before any legacy bootstrap code, including
+# Common.ps1 and the retained compatibility helper. Never execute PowerShell.
+# Only the audited, inert v3/Invoke-V3Migration.ps1 manifest is exempt.
 set -u
+export LC_ALL=C
 root="${LEGACY_GUARD_ROOT:-$(git rev-parse --show-toplevel)}" || exit 2
 cd "$root" || exit 2
+guard='throw "Legacy V2 bootstrap is retired and frozen and refuses to run."'
 guardfile="deploy/bootstrap/Assert-LegacyRetired.ps1"
 fail=0
 checked=0
 
-# Print the first executable line of a .ps1 file: skip blank lines, full-line
-# comments, a leading attribute-only line ([CmdletBinding()]) and a leading
-# param(...) block, which PowerShell requires before any other statement.
-first_code_line() {
-  awk '
-    { line=$0; sub(/\r$/, "", line) }
-    line ~ /^[ \t]*($|#)/ { next }
-    inparam {
-      o=gsub(/\(/, "(", line); c=gsub(/\)/, ")", line); depth += o - c
-      if (depth <= 0) inparam=0
-      next
+is_guarded() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  # This is deliberately a narrow source format, not a PowerShell parser.
+  # Accept one initial UTF-8 BOM, CRLF, blanks and full-line # comments only.
+  # Reject block comments, strings, attributes and param blocks before the throw.
+  # #requires can import modules before execution even below the throw: reject
+  # such directive lines throughout the file rather than treating them as comments.
+  awk -v guard="$guard" '
+    {
+      line=$0
+      if (NR == 1) sub(/^\357\273\277/, "", line)
+      sub(/\r$/, "", line)
+      # A bare CR could end a PowerShell comment within this awk record.
+      if (line ~ /\r/) bad=1
+      if (tolower(line) ~ /^[ \t]*#[ \t]*requires([^a-z0-9_]|$)/) bad=1
+      if (seen || line ~ /^[ \t]*($|#)/) next
+      seen=1
+      if (line != guard) bad=1
     }
-    line ~ /^[ \t]*\[[A-Za-z0-9_.]+\([^)]*\)\][ \t]*$/ { next }
-    line ~ /^[ \t]*param[ \t]*\(/ {
-      o=gsub(/\(/, "(", line); c=gsub(/\)/, ")", line); depth=o-c
-      if (depth > 0) inparam=1
-      next
-    }
-    { print line; exit }
+    END { exit (!seen || bad) }
   ' "$1"
 }
 
-is_guarded() { # path: first executable line dot-sources the shared guard
-  printf '%s\n' "$(first_code_line "$1")" | grep -qE '^[[:space:]]*\.[[:space:]]+.*Assert-LegacyRetired\.ps1'
-}
-
-while IFS= read -r f; do
+# Capture git failures and use NUL delimiters so unusual filenames cannot hide
+# an entry point. Include new untracked scripts as well as missing tracked files.
+files=$(mktemp) || { echo "SETUP FAILED: mktemp"; exit 2; }
+trap 'rm -f "$files"' EXIT
+if ! git ls-files -z --cached --others --exclude-standard -- deploy/bootstrap/ > "$files"; then
+  echo "FAIL: cannot enumerate legacy bootstrap files"
+  exit 2
+fi
+while IFS= read -r -d '' f; do
   case "$f" in
-    deploy/bootstrap/Common.ps1|deploy/bootstrap/Assert-LegacyRetired.ps1|deploy/bootstrap/v3/*) continue ;;
+    *.[pP][sS]1) ;;
+    *) continue ;;
   esac
+  if [ "$f" = deploy/bootstrap/v3/Invoke-V3Migration.ps1 ] && [ -f "$f" ] && [ ! -L "$f" ]; then
+    continue
+  fi
   checked=$((checked + 1))
   if ! is_guarded "$f"; then
-    echo "FAIL: legacy bootstrap entry point without retirement guard: $f"
+    echo "FAIL: legacy bootstrap entry point without exact first inline retirement guard: $f"
     fail=1
   fi
-done < <(git -C "$root" ls-files 'deploy/bootstrap/' | grep '\.ps1$')
+done < "$files"
 [ "$checked" -gt 0 ] || { echo "FAIL: no legacy bootstrap entry points found"; fail=1; }
 
-# The shared guard itself must exist and throw unconditionally at column zero.
-if [ ! -f "$guardfile" ]; then
-  echo "FAIL: missing shared guard: $guardfile"; fail=1
-elif ! grep -qE '^throw ' "$guardfile"; then
-  echo "FAIL: shared guard does not throw unconditionally: $guardfile"; fail=1
-fi
-
-# Synthetic controls for the matcher: unguarded scripts must be reported,
-# guarded scripts (plain and param-block shapes) must be accepted.
-tmp=$(mktemp -d) || { echo "SETUP FAILED: mktemp"; exit 2; }
-trap 'rm -rf "$tmp"' EXIT
-printf '. "$PSScriptRoot\\..\\Common.ps1"\n' > "$tmp/unguarded.ps1"
-printf '. "$PSScriptRoot\\..\\Assert-LegacyRetired.ps1"\n' > "$tmp/guarded.ps1"
-printf '[CmdletBinding()]\nparam(\n  [int]$FromStage=0\n)\n. "$PSScriptRoot\\Assert-LegacyRetired.ps1"\n' > "$tmp/param-guarded.ps1"
-printf '[CmdletBinding()]\nparam(\n  [int]$FromStage=0\n)\n$ErrorActionPreference="Stop"\n' > "$tmp/param-unguarded.ps1"
-if is_guarded "$tmp/unguarded.ps1"; then
-  echo "FAIL: guard matcher accepts an unguarded synthetic script"; fail=1
-fi
-if ! is_guarded "$tmp/guarded.ps1"; then
-  echo "FAIL: guard matcher rejects a guarded synthetic script"; fail=1
-fi
-if ! is_guarded "$tmp/param-guarded.ps1"; then
-  echo "FAIL: guard matcher rejects a guarded synthetic param-block script"; fail=1
-fi
-if is_guarded "$tmp/param-unguarded.ps1"; then
-  echo "FAIL: guard matcher accepts an unguarded synthetic param-block script"; fail=1
+# Retain and validate the compatibility entry even if removed from the index.
+if ! is_guarded "$guardfile"; then
+  echo "FAIL: missing or ineffective retirement compatibility entry: $guardfile"
+  fail=1
 fi
 
 [ "$fail" -eq 0 ] && echo "legacy guard: OK ($checked entry points)"

@@ -1,10 +1,13 @@
+throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+
+# Uninvoked script block preserves the original parameter declarations and body.
+{
 [CmdletBinding()]
 param(
   [int]$FromStage=0,
   [int]$ToStage=19,
   [switch]$AllowDestruction
 )
-. "$PSScriptRoot\Assert-LegacyRetired.ps1"
 $ErrorActionPreference="Stop"
 $root=Split-Path -Parent $MyInvocation.MyCommand.Path
 $freezePath=Join-Path $root "v3-plan-freeze.json"
@@ -31,4 +34,5 @@ foreach($s in $stages){
   if($s.N -lt $FromStage -or $s.N -gt $ToStage){continue}
   if($s.N -eq 20 -and !$AllowDestruction){throw "Stage $($s.N) requires -AllowDestruction"}
   & (Join-Path $stageDir $s.F)
+}
 }

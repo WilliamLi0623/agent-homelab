@@ -1,3 +1,4 @@
+throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 

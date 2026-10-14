@@ -1,4 +1,4 @@
-. "$PSScriptRoot\..\Assert-LegacyRetired.ps1"
+throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
 . "$PSScriptRoot\..\Common.ps1"
 $stage="19-readiness-gate"
 Write-StageLog $stage "start"
