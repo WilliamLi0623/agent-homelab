@@ -8,7 +8,9 @@
 #
 # Fixture policy: only private IP literals in *_test.go may be exempted, on the
 # same line as: // hygiene:allow-synthetic: <reason of at least 8 characters>
+# This must be a real Go line comment, outside string/rune/block-comment data.
 # The reason must explain the synthetic fixture. It exempts no other category.
+# BOM-marked UTF-16/32 is rejected; convert it to UTF-8 before scanning.
 # Documentation email placeholders use example.invalid/com/org/net; noreply uses
 # the exact GitHub/Anthropic forms below. URL placeholders also include reserved
 # .example/.invalid/.test names, localhost, pve-node, host and example. Public
@@ -83,7 +85,9 @@ credential_patterns = {
     "credential-shaped token": rx(r"\bghp_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}|\bsk-[A-Za-z0-9_-]{20,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abp]-[A-Za-z0-9-]{10,}"),
     "Proxmox API token": rx(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9._-]+![A-Za-z0-9._-]+=([^\s\"'`,;\x00]+)"),
 }
-auth = rx(r'"(?:access_token|refresh_token|id_token)"\s*:\s*("(?:\\.|[^"\\])*")', re.I)
+json_member = rx(r'("(?:\\.|[^"\\])*")\s*:\s*')
+auth_keys = {"access_token", "refresh_token", "id_token"}
+json_decoder = json.JSONDecoder()
 email = rx(r"[A-Za-z0-9._%+\[\]-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 allowed_email = rx(r"(?:[A-Za-z0-9._%+-]+@example\.(?:invalid|com|org|net)|(?:[0-9]+\+)?[A-Za-z0-9._-]+(?:\[bot\])?@users\.noreply\.github\.com|noreply@(?:github|anthropic)\.com)", re.I)
 ipv4 = rx(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9]|\.[0-9])")
@@ -91,8 +95,13 @@ private_networks = tuple(ipaddress.ip_network(n) for n in (
     "10" + ".0.0.0/8", "172" + ".16.0.0/12", "192" + ".168.0.0/16", "100" + ".64.0.0/10"))
 ula = rx(r"\b[fF][cCdD][0-9a-fA-F]{2}:[0-9a-fA-F]{0,4}:")
 marker = rx(r"//\s*hygiene:allow-synthetic:\s*(\S[^\r\n]{6,}\S)\s*$")
+# Go's lexical quoting rules suffice here; no Go toolchain or valid AST needed.
+# Consume unterminated literals/comments through EOF rather than trusting data.
+go_quoted_or_comment = rx(r'''//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)|'(?:\\.|[^'\\])*(?:'|\Z)|`[^`]*(?:`|\Z)''', re.S)
 # Exact, code-defined public-key destinations are not private identity locations.
 public_key_paths = {"/root/.ssh", "/root/.ssh/authorized_keys", "/root/.ssh/known_hosts", "~/.ssh/authorized_keys"}
+# Source-defined public certificates, never private identities or their backups.
+public_certificate_paths = {"/etc/ssl/certs/ssl-cert-snakeoil.pem", "/etc/pve/pve-root-ca.pem"}
 # These exact installer templates contain only injected public keys/backups.
 # A variable appearing in an arbitrary private path does not exempt that path.
 public_key_templates = {"/root/" + suffix for suffix in (
@@ -101,8 +110,12 @@ public_key_templates = {"/root/" + suffix for suffix in (
     ".ssh/authorized_keys.missing-pre-codex-key-__STAMP__",
     "codex-ssh-key-backups-$stamp", "codex-homelab-key-$stamp.pub",
 )}
-home_path = rx(r"(?:/(?:home|Users)/[^/\s`\"']+|/root|~)/[^\s`\"',;)\x00]+")
-sensitive_path = rx(r"(?:^|/)(?:\.ssh|\.codex-accounts)(?:/|$)|ssh[-_]|[-_]ssh(?:[-_.]|$)|key|secret|token|id_(?:rsa|dsa|ecdsa|ed25519)|\.(?:pem|p12|pfx)$", re.I)
+home_path = rx(r"(?:/(?:home|Users|var/lib|var/home|srv|export/home)/[^/\s`\"']+|/root|~)/[^\s`\"',;)\x00]+")
+sensitive_path = rx(r"(?:^|/)(?:\.ssh|\.codex-accounts)(?:/|$)|ssh[-_]|[-_]ssh(?:[-_.]|$)|key|secret|token|id_(?:rsa|dsa|ecdsa|ed25519)|\.(?:pem|p12|pfx)(?:[.~_-].*)?$", re.I)
+# SSH identity components identify private home material even under custom roots.
+absolute_path = rx(r"(?<![\w:/~])/(?:[^\s`\"',;)\x00]+)")
+key_identity_path = rx(r"(?:^|/)(?:\.ssh(?:/|$)|id_(?:rsa|dsa|ecdsa|ed25519)(?:[.~_-]|$))|\.(?:pem|p12|pfx)(?:[.~_-].*)?$", re.I)
+external_backup = rx(r"\bExternal backup:\s*`(/[^`]+)`", re.I)
 windows_home = rx(r'[A-Za-z]:\\{1,2}Users\\{1,2}([^\\<"`\' ]+)')
 windows_path = rx(r'''[A-Za-z]:\\{1,2}Users\\{1,2}[^\s`"']+''')
 url = rx(r"\b(?:https?|wss?|ssh|ftp)://([^\s<>\"'`\\]+)", re.I)
@@ -120,7 +133,15 @@ public_hosts = {
 dns = rx(r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+(?:com|net|org|io|ai|dev|cloud|app|internal|local|lan|corp|home)\b(?![A-Za-z0-9.-])", re.I)
 # Literal config settings; Go Host fields often contain runtime expressions.
 host_setting = rx(r'''(?:^|[{,])\s*["']?(?:hostname|host|provider_host)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._-]*)(?=["']|\s*(?:$|[,}#]))''', re.I)
-tunnel = rx(r'''(?:^|[\s{,])["']?(?:tunnel_id|tunnel-id|tunnel)["']?\s*:\s*("[^"\n]*"|'[^'\n]*'|[^#\n,}]*)(?=\s*(?:[,}#]|$))''', re.I)
+tunnel_keys = {"tunnel_id", "tunnel-id", "tunnel"}
+
+
+def private_address(host):
+    try:
+        addr = ipaddress.ip_address(host.rstrip("."))
+        return any(addr in n for n in private_networks) or addr in ipaddress.ip_network("fc" + "00::/7")
+    except ValueError:
+        return False
 
 
 def allowed_host(host):
@@ -131,27 +152,144 @@ def allowed_host(host):
         return True
     try:
         addr = ipaddress.ip_address(host)
-        # Private addresses are checked separately, with the Go fixture policy.
-        return addr.is_loopback or addr.is_unspecified or any(addr in n for n in private_networks) or addr in ipaddress.ip_network("192.0.2.0/24")
+        return addr.is_loopback or addr.is_unspecified or addr in ipaddress.ip_network("192.0.2.0/24")
     except ValueError:
         return False
+
+
+# Tunnel examples deliberately accept only simple YAML mappings/sequences and
+# flow collections (including JSON). Unsupported YAML is rejected, never skipped:
+# explicit/multiline keys, tags, anchors/aliases/merges and block scalars need
+# rewriting as simple examples. A small grammar keeps Python's stdlib sufficient.
+yaml_string = r'''"(?:\\.|[^"\\])*"|'(?:''|[^'])*' '''.strip()
+yaml_comment = rx(yaml_string + r"|(?<!\S)#[^\n]*")
+yaml_entry = rx(r"(" + yaml_string + r"|[A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)")
+flow_token = rx(yaml_string + r"|[{}\[\]:,]|[^\s{}\[\]:,\"']+")
+plain_scalar = rx(r"[A-Za-z0-9_<>./$-]+")
+
+
+def yaml_scalar(token):
+    if token.startswith('"'):
+        return json.loads(token)
+    if token.startswith("'"):
+        return token[1:-1].replace("''", "'")
+    if not plain_scalar.fullmatch(token):
+        raise ValueError()
+    return token
+
+
+def check_tunnel_example(path, lines):
+    def check(key, value, number):
+        if key.lower() in tunnel_keys and value != "<tunnel-id>":
+            report(path, number, "tunnel example requires <tunnel-id>")
+
+    def flow(source, number):
+        tokens = []
+        end = 0
+        for match in flow_token.finditer(source):
+            if source[end:match.start()].strip():
+                raise ValueError()
+            tokens.append(match[0])
+            end = match.end()
+        if source[end:].strip():
+            raise ValueError()
+        pos = 0
+
+        def value():
+            nonlocal pos
+            if pos >= len(tokens):
+                raise ValueError()
+            token = tokens[pos]
+            pos += 1
+            if token not in ("{", "["):
+                return yaml_scalar(token)
+            close = "}" if token == "{" else "]"
+            if pos < len(tokens) and tokens[pos] == close:
+                pos += 1
+                return None
+            while pos < len(tokens):
+                if token == "{":
+                    key = yaml_scalar(tokens[pos])
+                    pos += 1
+                    if pos >= len(tokens) or tokens[pos] != ":":
+                        raise ValueError()
+                    pos += 1
+                    check(key, value(), number)  # Inspect every duplicate key.
+                else:
+                    value()
+                if pos < len(tokens) and tokens[pos] == close:
+                    pos += 1
+                    return None
+                if pos >= len(tokens) or tokens[pos] != ",":
+                    raise ValueError()
+                pos += 1
+            raise ValueError()
+
+        parsed = value()
+        if pos != len(tokens):
+            raise ValueError()
+        return parsed
+
+    cleaned = [(n, yaml_comment.sub(lambda m: "" if m[0].startswith("#") else m[0], line).strip())
+               for n, line in lines]
+    source = "\n".join(line for _, line in cleaned).strip()
+    if source.startswith(("{", "[")):
+        try:
+            flow(source, lines[0][0])
+        except (ValueError, RecursionError):
+            report(path, lines[0][0], "unsupported tunnel example syntax")
+        return
+    for number, line in cleaned:
+        if not line or line in ("---", "..."):
+            continue
+        try:
+            if line.startswith("- "):
+                line = line[2:].lstrip()
+            entry = yaml_entry.fullmatch(line)
+            if not entry:
+                raise ValueError()
+            key = yaml_scalar(entry[1])
+            check(key, flow(entry[2], number) if entry[2] else None, number)
+        except (ValueError, RecursionError):
+            report(path, number, "unsupported tunnel example syntax")
 
 
 for path, lines in files.items():
     narrow = bool(re.search(r"(?:^|/)(?:go\.sum|[^/]*lock(?:\.json|\.yaml)?|[^/]*checksums?(?:\.[^/]*)?|(?:SHA\d+|MD5)SUMS)$", path, re.I))
     # Reconstruct text to catch multiline auth JSON, preserving original lines.
     text = "\n".join(line for _, line in lines)
-    # Scan literal and source-escaped JSON separately. Decode value escapes
-    # before comparing placeholders; a token beginning with \" is not empty.
+    if text.startswith(("\udcff\udcfe", "\udcfe\udcff", "\x00\x00\udcfe\udcff")):
+        report(path, lines[0][0], "unsupported UTF-16/32 encoding; use UTF-8")
+    # Decode both JSON member names and values, including embedded examples and
+    # duplicate keys. Source-escaped JSON gets a second, bounded textual scan.
     for auth_text in (text, text.replace('\\"', '"')):
-        for match in auth.finditer(auth_text):
+        for match in json_member.finditer(auth_text):
             try:
-                value = json.loads(match[1])
+                key = json.loads(match[1])
             except ValueError:
-                value = match[1]  # Malformed credentials must not pass as empty.
-            if not placeholder(value):
+                continue  # Non-JSON source string, not a decoded member name.
+            if key.lower() not in auth_keys:
+                continue
+            try:
+                value, _ = json_decoder.raw_decode(auth_text, match.end())
+            except ValueError:
+                if not auth_text[match.end():].startswith('"'):
+                    continue  # A source expression is not a JSON literal.
+                value = None  # Malformed/non-string credentials fail closed.
+            if not isinstance(value, str) or not placeholder(value):
                 number = lines[auth_text.count("\n", 0, match.start())][0]
                 report(path, number, "OAuth/auth JSON value")
+    fixture_lines = set()
+    if path.endswith("_test.go"):
+        number, end = 1, 0
+        for match in go_quoted_or_comment.finditer(text):
+            number += text.count("\n", end, match.start())
+            if match[0].startswith("//") and marker.fullmatch(match[0]):
+                fixture_lines.add(number)
+            number += match[0].count("\n")
+            end = match.end()
+    if path.startswith("deploy/tunnel-client/"):
+        check_tunnel_example(path, lines)
     for number, line in lines:
         for category, pattern in credential_patterns.items():
             for match in pattern.finditer(line):
@@ -159,7 +297,7 @@ for path, lines in files.items():
                     report(path, number, category)
         if narrow:
             continue
-        fixture = path.endswith("_test.go") and marker.search(line)
+        fixture = number in fixture_lines
         if not fixture:
             for match in ipv4.finditer(line):
                 try:
@@ -169,9 +307,12 @@ for path, lines in files.items():
                     pass
             if ula.search(line):
                 report(path, number, "IPv6 unique local address")
-        for match in home_path.finditer(line):
+        for match in external_backup.finditer(line):
+            if not match[1].startswith(("/home/<user>/", "/Users/<user>/")):
+                report(path, number, "sensitive backup location")
+        for match in list(home_path.finditer(line)) + [m for m in absolute_path.finditer(line) if key_identity_path.search(m[0])]:
             value = match[0]
-            if value.startswith(("/home/<user>/", "/Users/<user>/")) or value in public_key_paths or (path == "deploy/proxmox/Inject-AuthorizedKey.ps1" and value in public_key_templates):
+            if value.startswith(("/home/<user>/", "/Users/<user>/")) or value in public_key_paths or value in public_certificate_paths or (path == "deploy/proxmox/Inject-AuthorizedKey.ps1" and value in public_key_templates):
                 continue
             if sensitive_path.search(value):
                 report(path, number, "private home key or credential path")
@@ -195,12 +336,15 @@ for path, lines in files.items():
             if re.fullmatch(r"[A-Z][A-Z0-9]*_[A-Z0-9_]+(?::[0-9]+)?", authority):
                 continue
             try:
-                host = urlsplit(match[0]).hostname
+                host = urlsplit(unquote(match[0])).hostname
                 if host:
-                    host = unquote(host)
+                    host = host.rstrip(".")
             except ValueError:
                 host = None
-            if host and "%" not in host and not allowed_host(host):
+            if host and private_address(host):
+                if not fixture:
+                    report(path, number, "private URL address")
+            elif host and "%" not in host and not allowed_host(host):
                 report(path, number, "non-example URL authority")
         for match in dns.finditer(url.sub("", email.sub("", line))):
             if not allowed_host(match[0]):
@@ -210,11 +354,7 @@ for path, lines in files.items():
             value = match[1]
             if not allowed_host(value) and not re.fullmatch(r"[A-Z][A-Z0-9]*_[A-Z0-9_]+", value):
                 report(path, number, "non-example hostname setting")
-        if path.startswith("deploy/tunnel-client/"):
-            for match in tunnel.finditer(line):
-                if match[1].strip() not in {"<tunnel-id>", "\"<tunnel-id>\"", "'<tunnel-id>'"}:
-                    report(path, number, "tunnel example requires <tunnel-id>")
-        elif re.search(r"[Tt]unnel[^|]{0,80}[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", line):
+        if not path.startswith("deploy/tunnel-client/") and re.search(r"[Tt]unnel[^|]{0,80}[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", line):
             report(path, number, "tunnel identifier")
 
 for path, number, category in sorted(findings):

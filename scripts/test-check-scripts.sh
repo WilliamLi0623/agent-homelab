@@ -57,12 +57,15 @@ assert "hygiene passes on a clean tree" '[ "$rc" -eq 0 ]'
 
 # Each bypass is tested alone, in both the working tree and index. Synthetic
 # values are assembled here; failures must print locations, never their contents.
-fixture() { # name, path, expected status, contents
-  local name=$1 path=$2 expected=$3 contents=$4 mode out rc
+fixture() { # name, path, expected status, contents, optional encoding and line
+  local name=$1 path=$2 expected=$3 contents=$4 encoding=${5:-utf-8} location=${6:-1} mode out rc
   mkdir -p "$(dirname "$path")"
   printf '%s\n' "$contents" > "$path"
   # Include bytes on both sides of NULs, not just a file classified as binary.
   if [[ "$path" = *.bin ]]; then printf '\0%s\0\n' "$contents" > "$path"; fi
+  if [ "$encoding" != utf-8 ]; then
+    setup python3 -c 'import codecs, pathlib, sys; p = pathlib.Path(sys.argv[1]); encoding = sys.argv[2]; bom = {"utf-16-le": codecs.BOM_UTF16_LE, "utf-16-be": codecs.BOM_UTF16_BE}[encoding]; p.write_bytes(bom + p.read_text().encode(encoding))' "$path" "$encoding"
+  fi
   setup git add -- "$path"
   for mode in tree index; do
     if [ "$mode" = index ]; then
@@ -72,7 +75,7 @@ fixture() { # name, path, expected status, contents
     fi
     assert "$name ($mode)" '[ "$rc" -eq "$expected" ]'
     if [ "$expected" -ne 0 ]; then
-      assert "$name reports location ($mode)" 'printf "%s" "$out" | grep -qF "$path:1"'
+      assert "$name reports location ($mode)" 'printf "%s" "$out" | grep -qF "$path:$location"'
       assert "$name hides content ($mode)" '! printf "%s" "$out" | grep -qF -- "$contents"'
     fi
   done
@@ -122,7 +125,10 @@ fixture 'synthetic marker needs reason' leak_test.go 1 "$ip // hygiene:allow-syn
 fixture 'synthetic IP with reason' leak_test.go 0 "$ip // hygiene:allow-synthetic: private-address validation fixture"
 fixture 'synthetic CGNAT with reason' leak_test.go 0 "$cgnat // hygiene:allow-synthetic: rejected address fixture"
 fixture 'marker does not exempt production' leak.go 1 "$ip // hygiene:allow-synthetic: fixture"
-fixture 'marker does not exempt credentials' leak_test.go 1 "$secret // hygiene:allow-synthetic: fixture"
+fixture 'marker does not exempt credentials' leak_test.go 1 "$secret // hygiene:allow-synthetic: credential-rejection fixture"
+for value in "$email" "$sshpath" "$provider"; do
+  fixture 'marker does not exempt non-IP data' leak_test.go 1 "$value // hygiene:allow-synthetic: rejection fixture"
+done
 fixture 'marker does not exempt another line' leak_test.go 1 "$ip
 // hygiene:allow-synthetic: fixture"
 for path in ui/package-lock.json go.sum versions.lock nested/deps.lock nested/checksums.txt; do
@@ -150,6 +156,94 @@ fixture 'documentation emails' clean.md 0 'test@example.invalid noreply@github.c
 fixture 'public upstream and clone URL' clean.md 0 'https://api.openai.com git@github.com:owner/repo.git'
 fixture 'auth placeholders' auth.json 0 '{"access_token":"<access-token>","refresh_token":"${REFRESH_TOKEN}","id_token":""}'
 fixture 'checksums and upstream package URL' ui/package-lock.json 0 '{"resolved":"https://registry.npmjs.org/example/-/example-10.'"2.3.4"'.tgz","integrity":"sha512-synthetic-checksum"}'
+
+# HYGIENE-GAPS-FIX: each reviewed bypass has an isolated red/green fixture.
+fixture 'H1 external sensitive backup directory' leak.md 1 'External back'"up: "'`/'"data/fixture-tls-archive"'` root/0700, archive root/0600'
+fixture 'H1 backup configuration reference' clean.md 0 'External backup: `P28_TLS_BACKUP_DIR` root/0700, archive root/0600'
+fixture 'H1 backup documentation path' clean.md 0 'External back'"up: "'`/home/<user>/backups` root/0700'
+for key in 'access\u005ftoken' 'refr\u0065sh_token' '\u0069d_token'; do
+  escaped_auth='{"tokens":{"'"$key"'":"synthetic-auth-value"}}'
+  fixture 'H2 escaped auth member' auth.json 1 "$escaped_auth"
+  fixture 'H2 escaped auth member in lockfile' ui/package-lock.json 1 "$escaped_auth"
+  fixture 'H2 escaped auth member in embedded JSON' leak.md 1 "Example: $escaped_auth"
+  fixture 'H2 escaped auth placeholder' auth.json 0 '{"'"$key"'":"<token>"}'
+done
+fixture 'H2 split-line escaped auth member' auth.json 1 '{"tokens":{
+"refresh\u005f'"token"'":
+"synthetic-auth-value"}}' utf-8 2
+fixture 'non-string auth number' auth.json 1 '{"access_'"token"'":12345}'
+fixture 'non-string auth boolean' auth.json 1 '{"refresh_'"token"'":false}'
+fixture 'non-string auth null' auth.json 1 '{"id_'"token"'":null}'
+fixture 'non-string auth object' auth.json 1 '{"id_'"token"'":{}}'
+fixture 'non-string auth array' auth.json 1 '{"id_'"token"'":[]}'
+for root in /home/fixture /root /Users/fixture /var/lib/fixture /srv/fixture /export/home/fixture; do
+  for suffix in .bak .old '~' .orig .save .20261014 .20261014T120000Z; do
+    for extension in pem p12 pfx; do
+      fixture 'H3 retained private key backup' leak.md 1 "$root/archive/client.$extension$suffix"
+    done
+  done
+  fixture 'H3 alternate home SSH identity' leak.md 1 "$root/archive/"".ssh/id_ed25519"
+done
+fixture 'H3 Windows retained private key' leak.md 1 'C:\'"Users\\fixture\\archive\\client.pem.bak"
+fixture 'H3 arbitrary root SSH identity' leak.md 1 '/custom/fixture/archive/'".ssh/id_ed25519"
+fixture 'H3 arbitrary root PEM backup' leak.md 1 '/custom/fixture/archive/'"client.pem.bak"
+fixture 'H3 private key placeholder backup' clean.md 0 '/home/<user>/archive/client.pem.bak'
+fixture 'H3 public-key destination' clean.md 0 '/root/.ssh/authorized_keys'
+fixture 'H3 public-key backup is not private key' clean.md 0 '/home/<user>/archive/client.pub.bak'
+fixture 'H4 JSON escaped tunnel key' deploy/tunnel-client/test.json 1 '{"control_plane":{"tunnel\u005fid":"synthetic-tunnel"}}'
+fixture 'H4 JSON duplicate tunnel key' deploy/tunnel-client/test.json 1 '{"tunnel_id":"synthetic-tunnel","tunnel_id":"<tunnel-id>"}'
+fixture 'H4 YAML escaped quoted key' deploy/tunnel-client/test.yaml 1 '"tunnel\u005fid": synthetic-tunnel'
+fixture 'H4 YAML explicit key' deploy/tunnel-client/test.yaml 1 '? tunnel_id
+: synthetic-tunnel'
+fixture 'H4 YAML explicit quoted key' deploy/tunnel-client/test.yaml 1 '? "tunnel_id"
+: synthetic-tunnel'
+fixture 'H4 YAML multiline quoted key' deploy/tunnel-client/test.yaml 1 '"tunnel_id
+": synthetic-tunnel'
+fixture 'H4 YAML flow explicit key' deploy/tunnel-client/test.yaml 1 '{? tunnel_id: synthetic-tunnel}'
+fixture 'H4 YAML flow single quoted key' deploy/tunnel-client/test.yaml 1 "{'tunnel_id': synthetic-tunnel}"
+fixture 'H4 YAML multiline flow key' deploy/tunnel-client/test.yaml 1 '{tunnel_id
+: synthetic-tunnel}'
+fixture 'H4 YAML multiline value' deploy/tunnel-client/test.yaml 1 'tunnel_id:
+  synthetic-tunnel'
+fixture 'H4 YAML folded value' deploy/tunnel-client/test.yaml 1 'tunnel_id: >-
+  synthetic-tunnel'
+fixture 'H4 YAML anchor on key' deploy/tunnel-client/test.yaml 1 '&field tunnel_id: synthetic-tunnel'
+fixture 'H4 YAML alias key' deploy/tunnel-client/test.yaml 1 'field: &field tunnel_id
+*field: synthetic-tunnel'
+fixture 'H4 YAML anchor value' deploy/tunnel-client/test.yaml 1 'tunnel_id: &value synthetic-tunnel'
+fixture 'H4 YAML merge mapping' deploy/tunnel-client/test.yaml 1 'defaults: &defaults {tunnel_id: synthetic-tunnel}
+control_plane:
+  <<: *defaults'
+fixture 'H4 JSON escaped placeholder' deploy/tunnel-client/test.json 0 '{"control_plane":{"tunnel\u005fid":"<tunnel-id>"}}'
+fixture 'H4 simple quoted YAML placeholder' deploy/tunnel-client/test.yaml 0 "'tunnel_id': '<tunnel-id>'"
+fixture 'H4 simple flow YAML placeholder' deploy/tunnel-client/test.yaml 0 '{tunnel_id: <tunnel-id>}'
+fixture 'H4 nested flow placeholder' deploy/tunnel-client/test.yaml 0 '{control_plane: {tunnel_id: <tunnel-id>}}'
+fixture 'H4 YAML escaped placeholder' deploy/tunnel-client/test.yaml 0 '"tunnel\u005fid": "<tunnel-id>"'
+fixture 'H4 hash inside plain value is not comment' deploy/tunnel-client/test.yaml 1 'tunnel_id: <tunnel-id>#synthetic-suffix'
+encoded_ip=$(python3 -c 'import sys; print("".join("%%%02x" % ord(c) for c in sys.argv[1]))' "$ip")
+encoded_cgnat=$(python3 -c 'import sys; print("".join("%%%02x" % ord(c) for c in sys.argv[1]))' "$cgnat")
+encoded_ula=$(python3 -c 'import sys; print("".join("%%%02x" % ord(c) for c in sys.argv[1]))' "$ula")
+for authority in "$encoded_ip" "$encoded_cgnat" "[$encoded_ula]"; do
+  fixture 'H5 encoded private URL' leak.md 1 "https:""//$authority/"
+  fixture 'H5 unmarked encoded private URL in test' leak_test.go 1 "https:""//$authority/"
+  fixture 'H5 marked encoded IP fixture' leak_test.go 0 "\"https:""//$authority/\" // hygiene:allow-synthetic: private-address validation fixture"
+done
+fixture 'H5 encoded documentation address' clean.md 0 'https://%31%39%32%2e%30%2e%32%2e%31/'
+fixture 'marker inside raw Go string' leak_test.go 1 "\`$ip // hygiene:allow-synthetic: private-address validation fixture
+\`"
+fixture 'marker inside multiline raw Go string' leak_test.go 1 "\`example
+$ip // hygiene:allow-synthetic: private-address validation fixture
+\`" utf-8 2
+fixture 'marker inside quoted Go string' leak_test.go 1 "\"$ip // hygiene:allow-synthetic: private-address validation fixture\""
+fixture 'marker inside block comment' leak_test.go 1 "/* $ip // hygiene:allow-synthetic: private-address validation fixture
+*/"
+fixture 'real marker following raw string' leak_test.go 0 "\`$ip\` // hygiene:allow-synthetic: private-address validation fixture"
+fixture 'real marker following quoted URL' leak_test.go 0 "\"https:""//$ip/\" // hygiene:allow-synthetic: private-address validation fixture"
+for encoding in utf-16-le utf-16-be; do
+  fixture 'UTF-16 credential rejected' encoded.txt 1 "$secret" "$encoding"
+  fixture 'UTF-16 auth rejected' encoded.json 1 "$auth" "$encoding"
+  fixture 'UTF-16 lockfile rejected' ui/package-lock.json 1 "$auth" "$encoding"
+done
 
 # --cached scans the staged snapshot, not the working copy.
 printf 'host %s\n' "$ip" > staged.md

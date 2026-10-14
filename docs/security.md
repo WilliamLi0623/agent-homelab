@@ -27,6 +27,19 @@ that complements manual review and gitleaks; success does not prove comprehensiv
 enforcement or absence of secrets. File modes, template and image contents were
 not verified by this pass.
 
+The checker decodes JSON member names and auth values, checks normalized URL
+addresses, and scans key backups as well as ordinary key paths. Its bare-hostname
+check remains a suffix heuristic: arbitrary names outside URLs and recognized
+host settings still need manual review. BOM-marked UTF-16/32 files are rejected;
+convert text to UTF-8. Tunnel examples accept simple YAML mappings/sequences and
+flow collections (including JSON), with every tunnel value equal to `<tunnel-id>`.
+Unsupported YAML syntax, including explicit or multiline keys, anchors, aliases,
+merge keys, tags and block scalars, is rejected rather than left unchecked.
+Only same-line private IP fixtures in Go test files may use
+`// hygiene:allow-synthetic: <reason of at least 8 characters>` in an actual Go
+line comment; strings and block comments do not activate it, and it exempts no
+credential, path, email or hostname category.
+
 Every task has a clean worktree and attempt-specific `CODEX_HOME`. Windows is
 limited to `C:\WebCodexWorkspace`; it is administration and recovery, not
 heavy execution. (Policy statement, not checked against code.)
