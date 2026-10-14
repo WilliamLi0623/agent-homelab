@@ -13,10 +13,13 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# These jobs run on a self-hosted runner. Pull requests from forks must never run here.
+# The repository is private; if it becomes public, switch pull_request jobs back to
+# hosted runners or require approval for outside contributors.
 jobs:
   go:
     name: Go build, vet and test
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       GOFLAGS: -mod=readonly
@@ -41,7 +44,7 @@ jobs:
     # Owner requested deferral on 2026-10-08. Restore before V3 final acceptance.
     if: ${{ false }}
     name: Go race detector packages (${{ matrix.scope }})
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     # Store and runtime race suites can run serially on a small runner. Their
     # combined duration exceeds this job limit; each keeps its own bounded job.
     timeout-minutes: 30
@@ -80,7 +83,7 @@ jobs:
     needs: race-packages
     # Deferred with race-packages; skipped is not evidence of a passing race run.
     if: ${{ false }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 2
     steps:
       - name: Require every race suite to succeed
@@ -90,7 +93,7 @@ jobs:
 
   ui:
     name: UI test and build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     defaults:
       run:
@@ -110,7 +113,7 @@ jobs:
 
   secrets:
     name: Secret scan and public hygiene
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
