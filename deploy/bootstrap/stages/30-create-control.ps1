@@ -1,3 +1,5 @@
+throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 . "$PSScriptRoot\..\Common.ps1"
 $stage="30-create-control"
 Write-StageLog $stage "start"
@@ -18,3 +20,5 @@ try {
 } finally {
   Remove-RemotePublicKeyFile $cfg $remotePub
 }
+
+#>

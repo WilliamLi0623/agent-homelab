@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Regression tests for repository hygiene, commit identity and CI runner policy.
+# Regression tests for repository hygiene, commit identity, legacy guards and
+# CI runner policy.
 # Runs the scripts against a throwaway repository with synthetic values that are
 # assembled at run time, so this file itself stays clean. The throwaway repository
 # disables signing and hooks so global configuration cannot change the result.
@@ -30,7 +31,7 @@ setup git config user.email test@example.invalid
 setup git config core.autocrlf false
 setup git config commit.gpgsign false
 mkdir scripts
-setup cp "$here/check-public-hygiene.sh" "$here/check-commit-identity.sh" scripts/
+setup cp "$here/check-public-hygiene.sh" "$here/check-commit-identity.sh" "$here/check-legacy-guard.sh" scripts/
 
 # Synthetic sensitive values (built so no regex matches this source file).
 ip="10.$((1 + 1)).3.4"
@@ -122,6 +123,194 @@ assert "identity fails when the address extractor errors" '[ "$rc" -ne 0 ]'
 
 out=$(bash scripts/check-commit-identity.sh no-such-ref..HEAD 2>&1); rc=$?
 assert "identity fails on an unknown range" '[ "$rc" -ne 0 ]'
+
+# Legacy-guard: the real tree checked into this repo must pass, and a
+# synthetic unguarded entry point in a scratch tree must fail.
+top=$(cd "$here/.." && pwd)
+out=$(LEGACY_GUARD_ROOT="$top" bash scripts/check-legacy-guard.sh 2>&1); rc=$?
+assert "legacy guard passes on the repository tree" '[ "$rc" -eq 0 ]'
+assert "legacy guard reports the checked entry points" 'printf "%s" "$out" | grep -q "legacy guard: OK"'
+guardrepo="$tmp/guardrepo"
+setup "$real_git" init -q "$guardrepo"
+mkdir -p "$guardrepo/deploy/bootstrap/stages" "$guardrepo/scripts"
+setup cp "$here/check-legacy-guard.sh" "$guardrepo/scripts/"
+printf 'throw "Legacy V2 bootstrap is retired and frozen and refuses to run."\n' > "$guardrepo/deploy/bootstrap/Assert-LegacyRetired.ps1"
+printf '. "$PSScriptRoot\\..\\Common.ps1"\n' > "$guardrepo/deploy/bootstrap/stages/20-destroy.ps1"
+(cd "$guardrepo" && setup git add -A && setup git -c commit.gpgsign=false -c core.hooksPath="$tmp/nohooks" -c user.name=test -c user.email=test@example.invalid commit -q -m "synthetic unguarded stage")
+out=$(LEGACY_GUARD_ROOT="$guardrepo" bash "$guardrepo/scripts/check-legacy-guard.sh" 2>&1); rc=$?
+assert "legacy guard fails on a synthetic unguarded stage" '[ "$rc" -ne 0 ]'
+assert "legacy guard names the synthetic stage" 'printf "%s" "$out" | grep -q "20-destroy.ps1"'
+
+# All fixtures below are source text only; never run a bootstrap script.
+guard='throw "Legacy V2 bootstrap is retired and frozen and refuses to run."'
+stage="$guardrepo/deploy/bootstrap/stages/20-destroy.ps1"
+helper="$guardrepo/deploy/bootstrap/Assert-LegacyRetired.ps1"
+guard_check() { # name, expected exit (zero/nonzero), expected diagnostic path
+  out=$(LEGACY_GUARD_ROOT="$guardrepo" bash "$guardrepo/scripts/check-legacy-guard.sh" 2>&1); rc=$?
+  if [ "$2" = zero ]; then
+    assert "$1" '[ "$rc" -eq 0 ]'
+  else
+    # Require the named file to fail: an unrelated bad file cannot mask a bypass.
+    bad_path="$3"
+    assert "$1" '[ "$rc" -ne 0 ] && printf "%s" "$out" | grep -qF "$bad_path"'
+  fi
+}
+stage_rejected() { guard_check "$1" nonzero 'deploy/bootstrap/stages/20-destroy.ps1'; }
+printf '%s\n' "$guard" > "$stage"
+guard_check "legacy guard accepts an inline literal throw" zero
+printf '\357\273\277# ordinary comment\r\n\r\n%s\r\n' "$guard" > "$stage"
+guard_check "legacy guard accepts a leading BOM, comments and CRLF" zero
+
+printf '# %s\nWrite-Output "synthetic body"\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects a throw hidden in a line comment"
+printf '# comment\rWrite-Output "synthetic body"\n%s\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects a bare CR hiding code after a comment"
+printf '<#\n%s\n#>\nWrite-Output "synthetic body"\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects a throw hidden in a block comment"
+printf '\044text = @\047\n%s\n\047@\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects a throw hidden in a here-string"
+printf "'%s'\n" "$guard" > "$stage"
+stage_rejected "legacy guard rejects a quoted throw"
+printf '. "$PSScriptRoot\\..\\Common.ps1" # Assert-LegacyRetired.ps1\n' > "$stage"
+stage_rejected "legacy guard rejects a guard filename in a comment"
+printf '. "$PSScriptRoot\\missing\\Assert-LegacyRetired.ps1"\n' > "$stage"
+stage_rejected "legacy guard rejects a nonexistent helper lookup"
+printf '. "$PSScriptRoot\\..\\Assert-LegacyRetired.ps1"\n' > "$stage"
+stage_rejected "legacy guard rejects even an existing helper lookup"
+printf 'Write-Output "synthetic body"\n%s\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects a throw after other code"
+printf 'param()\n%s\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects a param block before the throw"
+printf 'param($Value = (Write-Output "synthetic default"))\n. "$PSScriptRoot\\..\\Assert-LegacyRetired.ps1"\n' > "$stage"
+stage_rejected "legacy guard rejects executable parameter defaults"
+printf 'param(); Write-Output "synthetic body"\n. "$PSScriptRoot\\..\\Assert-LegacyRetired.ps1"\n' > "$stage"
+stage_rejected "legacy guard rejects statements on the param line"
+printf '[CmdletBinding()]\nparam()\n. "$PSScriptRoot\\..\\Assert-LegacyRetired.ps1"\n' > "$stage"
+stage_rejected "legacy guard rejects attributes before the throw"
+printf 'return\n%s\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects a return before the throw"
+printf 'if ($false) {\n%s\n}\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects a conditional throw"
+printf 'try {\n%s\n} catch {}\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects a caught throw"
+printf '%s # trailing text\n' "$guard" > "$stage"
+stage_rejected "legacy guard requires the exact literal statement"
+printf '#ReQuIrEs -Modules SyntheticModule\n%s\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects pre-execution module requirements"
+printf '%s\n#requires -Modules SyntheticModule\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects requirements even below the throw"
+printf '%s `\n+ (Write-Output "synthetic operand")\n' "$guard" > "$stage"
+stage_rejected "legacy guard rejects a continued throw expression"
+
+# A later trap applies to the whole script scope, including the first throw.
+# Keep both independent review probes verbatim as source-only negative controls.
+printf '%s\n' "$guard" 'trap { continue }' 'Write-Output "synthetic body reached"' > "$stage"
+stage_rejected "legacy guard rejects the review trap-continue bypass"
+printf '%s\n' "$guard" 'trap { New-Item -ItemType Directory "synthetic-output"; continue }' > "$stage"
+stage_rejected "legacy guard rejects the review trap-side-effect bypass"
+
+# The archival format permits comments only after the guard, not a denylist of
+# commands. These cases must each fail even though the first line is exact.
+for later in \
+  'TrAp [System.Exception] { continue }' \
+  'exit 0' \
+  'return' \
+  '$ErrorActionPreference = "SilentlyContinue"' \
+  'Set-Variable ErrorActionPreference Ignore' \
+  'Set-StrictMode -Off' \
+  'Remove-Item Function:\throw' \
+  'Remove-Item Function:\Assert-LegacyRetired' \
+  'function throw { return }' \
+  'function Assert-LegacyRetired { return }' \
+  'Set-Alias throw Write-Output' \
+  'Write-Output "synthetic body reached"' \
+  '. "synthetic-helper.ps1"' \
+  '& { Write-Output "synthetic body reached" }' \
+  '{ Write-Output "synthetic body reached" }.Invoke()' \
+  '{ exit 0 }' \
+  'using module SyntheticModule'; do
+  printf '%s\n%s\n' "$guard" "$later" > "$stage"
+  stage_rejected "legacy guard rejects executable archive content: $later"
+done
+
+printf '%s\n' "$guard" '<#' 'trap { continue }' 'exit 0' 'return' \
+  '$ErrorActionPreference = "Ignore"' '#>' '# ordinary final comment' > "$stage"
+guard_check "legacy guard accepts inert archival block comments" zero
+printf '\357\273\277# ordinary comment\r\n%s\r\n<#\r\nreturn\r\n#>\r\n' "$guard" > "$stage"
+guard_check "legacy guard accepts a BOM and CRLF with archival comments" zero
+
+printf '%s\n' "$guard" '<#' 'archived source' '#> trap { continue }' > "$stage"
+stage_rejected "legacy guard rejects code on the archive closing line"
+printf '%s\n' "$guard" '<#' 'archived source' '#>' 'trap { continue }' > "$stage"
+stage_rejected "legacy guard rejects code after the archive"
+printf '%s\n' "$guard" '<# trap { continue } #>' > "$stage"
+stage_rejected "legacy guard requires a standalone archive opening delimiter"
+printf '%s\n' "$guard" '<#' 'archived source' > "$stage"
+stage_rejected "legacy guard rejects an unterminated archive"
+printf '%s\n' "$guard" '<#' '<# nested comment #>' '#>' > "$stage"
+stage_rejected "legacy guard rejects nested archive delimiters"
+printf '%s\n' "$guard" '<#' '"#>"' 'trap { continue }' '#>' > "$stage"
+stage_rejected "legacy guard rejects a quoted archive closing delimiter"
+printf '%s\n' "$guard" '<#' '#requires -Modules SyntheticModule' '#>' > "$stage"
+stage_rejected "legacy guard still rejects requirements inside an archive"
+printf '%s\n<#\n' "$guard" > "$stage"
+printf '\000#>\n' >> "$stage"
+stage_rejected "legacy guard rejects NUL in an archive"
+printf '%s\n<#\n' "$guard" > "$stage"
+printf '\357\273\277#>\n' >> "$stage"
+stage_rejected "legacy guard rejects a misplaced BOM in an archive"
+
+rm "$stage"
+stage_rejected "legacy guard rejects a missing tracked entry point"
+printf '%s\n' "$guard" > "$stage"
+
+for prefix in 'return' 'if ($false) {' 'Write-Output "synthetic mutation"'; do
+  printf '%s\n%s\n' "$prefix" "$guard" > "$helper"
+  [ "$prefix" != 'if ($false) {' ] || printf '}\n' >> "$helper"
+  guard_check "legacy guard rejects an ineffective helper: $prefix" nonzero 'deploy/bootstrap/Assert-LegacyRetired.ps1'
+done
+rm "$helper"
+guard_check "legacy guard detects a missing tracked helper" nonzero 'deploy/bootstrap/Assert-LegacyRetired.ps1'
+printf '%s\n' "$guard" > "$helper"
+
+common="$guardrepo/deploy/bootstrap/Common.ps1"
+printf 'New-Item -ItemType Directory "synthetic-output"\n' > "$common"
+setup git -C "$guardrepo" add deploy/bootstrap/Common.ps1
+guard_check "legacy guard rejects unguarded Common.ps1" nonzero 'deploy/bootstrap/Common.ps1'
+printf '%s\n' "$guard" > "$common"
+
+mkdir -p "$guardrepo/deploy/bootstrap/v3"
+manifest="$guardrepo/deploy/bootstrap/v3/Invoke-V3Migration.ps1"
+setup cp "$top/deploy/bootstrap/v3/Invoke-V3Migration.ps1" "$manifest"
+setup git -C "$guardrepo" add deploy/bootstrap/v3/Invoke-V3Migration.ps1
+guard_check "legacy guard allows the audited read-only V3 manifest" zero
+extra="$guardrepo/deploy/bootstrap/v3/Synthetic-Mutation.ps1"
+printf 'New-Item -ItemType Directory "synthetic-output"\n' > "$extra"
+setup git -C "$guardrepo" add deploy/bootstrap/v3/Synthetic-Mutation.ps1
+guard_check "legacy guard rejects new unguarded V3 entry points" nonzero 'deploy/bootstrap/v3/Synthetic-Mutation.ps1'
+printf '%s\n' "$guard" > "$extra"
+guard_check "legacy guard accepts all guarded synthetic entry points" zero
+
+untracked="$guardrepo/deploy/bootstrap/Synthetic-New.PS1"
+printf 'Write-Output "synthetic body"\n' > "$untracked"
+guard_check "legacy guard checks untracked scripts and uppercase extensions" nonzero 'deploy/bootstrap/Synthetic-New.PS1'
+printf '%s\n' "$guard" > "$untracked"
+rm "$stage"
+setup ln -s ../Assert-LegacyRetired.ps1 "$stage"
+stage_rejected "legacy guard rejects a symlink instead of an inline script"
+rm "$stage"
+printf '%s\n' "$guard" > "$stage"
+
+mkdir "$tmp/bin-list"
+cat > "$tmp/bin-list/git" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = ls-files ] && exit 2
+exec "$real_git" "\$@"
+EOF
+chmod +x "$tmp/bin-list/git"
+out=$(PATH="$tmp/bin-list:$PATH" LEGACY_GUARD_ROOT="$guardrepo" bash "$guardrepo/scripts/check-legacy-guard.sh" 2>&1); rc=$?
+assert "legacy guard fails when file enumeration fails" '[ "$rc" -ne 0 ]'
+assert "legacy guard does not report OK after enumeration failure" '! printf "%s" "$out" | grep -q "legacy guard: OK"'
 
 # Runner policy: check the real workflow and independent synthetic workflows.
 policy="$here/check-ci-runner-policy.sh"

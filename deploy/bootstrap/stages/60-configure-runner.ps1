@@ -1,3 +1,5 @@
+throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 . "$PSScriptRoot\..\Common.ps1"
 $stage="60-configure-runner"
 Write-StageLog $stage "start"
@@ -30,3 +32,5 @@ foreach($f in @("node-v20.19.2-linux-x64.tar.xz","webcodex-runner-0.4.1","webcod
 if($LASTEXITCODE -ne 0){throw "runner offline tool installation failed"}
 Set-Stage "runner_configured" "success"
 Write-StageLog $stage "success"
+
+#>
