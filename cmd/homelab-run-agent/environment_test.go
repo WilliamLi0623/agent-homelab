@@ -137,11 +137,11 @@ func TestP3GCredentialsDoNotReachGit(t *testing.T) {
 			if err := s.Worker(c.RunID, harness, c.Worktree); err != nil {
 				t.Fatal(err)
 			}
-			checkGit("completion", 1)
+			checkGit("completion", 3)
 			if _, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err != nil {
 				t.Fatal(err)
 			}
-			checkGit("collect", 5)
+			checkGit("collect", 8)
 
 			selected := map[string][]string{
 				"codex":       {"OPENAI_API_KEY", "CODEX_API_KEY"},

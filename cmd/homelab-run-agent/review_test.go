@@ -86,8 +86,9 @@ func TestReviewInjectedCredentialNotInLog(t *testing.T) {
 	bin := t.TempDir()
 	os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\nprintf '%s\\n' \"$OPENAI_API_KEY\"\nprintf '%s\\n' '"+base64.StdEncoding.EncodeToString([]byte(secret))+"'\n"), 0700)
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	os.MkdirAll(s.runDir(c.RunID), 0700)
-	s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "running"})
+	if _, err := s.Start(c); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +195,14 @@ func TestReviewCollectPinsBranchAndIncludesMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, string(out))
 	}
+	if result, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err == nil || result != "" {
+		t.Fatal("collection accepted a different symbolic HEAD")
+	}
+	// Collection must not repair the live HEAD to make an old result match.
+	if got := branchGit(t, c.Worktree, "symbolic-ref", "HEAD"); got != "refs/heads/other" {
+		t.Fatal("collection changed the live HEAD")
+	}
+	branchGit(t, c.Worktree, "symbolic-ref", "HEAD", r.Branch)
 	result, err := s.Execute(Command{Action: "collect", RunID: c.RunID})
 	if err != nil {
 		t.Fatal(err)
@@ -319,8 +328,7 @@ func TestReviewOutputPipeDoesNotHangAfterParentExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	os.MkdirAll(s.runDir(c.RunID), 0700)
-	if err := s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "running"}); err != nil {
+	if _, err := s.Start(c); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -452,8 +460,7 @@ func TestReviewTruncationCannotExposeCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	os.MkdirAll(s.runDir(c.RunID), 0700)
-	if err := s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "running"}); err != nil {
+	if _, err := s.Start(c); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err != nil {
@@ -526,6 +533,17 @@ func TestFreshCollectNeverReturnsAnotherRunsTip(t *testing.T) {
 		t.Fatal("completed lease not released", err)
 	}
 	git("update-ref", "refs/heads/run", later)
+	for i := 0; i < 2; i++ {
+		if result, err := s.Execute(Command{Action: "collect", RunID: "one"}); err == nil || result != "" {
+			t.Fatal("collection accepted another run's branch tip")
+		}
+		if git("rev-parse", "refs/heads/run") != later {
+			t.Fatal("collection changed another run's branch tip")
+		}
+	}
+	// Restore only the temporary fixture to verify the immutable bundle still
+	// excludes later objects once the recorded branch/result identity matches.
+	git("update-ref", "refs/heads/run", own)
 	for i := 0; i < 2; i++ {
 		result, err := s.Execute(Command{Action: "collect", RunID: "one"})
 		if err != nil {

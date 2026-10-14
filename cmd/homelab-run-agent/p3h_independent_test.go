@@ -118,21 +118,21 @@ func TestP3HIndependentLifecycleEnvironments(t *testing.T) {
 			if e = s.Worker(c.RunID, h, c.Worktree); e != nil {
 				t.Fatal(e)
 			}
-			check("completion", 3)
+			check("completion", 5)
 			for _, verb := range []string{"status", "reconcile", "tail"} {
 				if _, e = s.Execute(Command{Action: verb, RunID: c.RunID}); e != nil {
 					t.Fatal(verb, e)
 				}
-				check(verb, 3)
+				check(verb, 5)
 			}
 			if _, e = s.Execute(Command{Action: "collect", RunID: c.RunID}); e != nil {
 				t.Fatal(e)
 			}
-			check("collect", 8)
+			check("collect", 13)
 			if _, e = s.Execute(Command{Action: "cancel", RunID: c.RunID}); e != nil {
 				t.Fatal(e)
 			}
-			check("cancel-finished", 8)
+			check("cancel-finished", 13)
 			// Cancel a live supervised harness, confirming status/cancel introduce no helpers.
 			c.RunID = "live"
 			scripts[filepath.Join(bin, s.binaries[h])] = p3hRecorder(log, "harness", "import time\ntime.sleep(30)\n")
@@ -166,7 +166,7 @@ func TestP3HIndependentLifecycleEnvironments(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("cancel did not quiesce")
 			}
-			check("cancel-live", 10)
+			check("cancel-live", 15)
 		})
 	}
 }

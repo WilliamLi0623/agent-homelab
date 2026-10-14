@@ -651,9 +651,37 @@ func (s *Store) Execute(c Command) (string, error) {
 	return "", errors.New("unsupported command")
 }
 
-// Use an isolated ref store so the bundle's named head is immutable even when
-// another run owns and advances the original branch. Never change worktree refs.
+// Resolve only the recorded branch after checking HEAD's exact symbolic target.
+// A shared ancestor alone does not establish which branch produced a result.
+func recordedBranchTip(r record) (string, error) {
+	if !branchPattern.MatchString(r.Branch) || !commitPattern.MatchString(r.Base) {
+		return "", errors.New("invalid recorded branch identity")
+	}
+	branch, err := external("git", nil, "-C", r.Worktree, "symbolic-ref", "--quiet", "--no-recurse", "HEAD")
+	if err != nil || strings.TrimSpace(branch) != r.Branch {
+		return "", errors.New("worktree HEAD does not name recorded branch")
+	}
+	tip, err := external("git", nil, "-C", r.Worktree, "rev-parse", "--verify", r.Branch+"^{commit}")
+	tip = strings.TrimSpace(tip)
+	if err != nil || !commitPattern.MatchString(tip) {
+		return "", errors.New("recorded branch tip unresolved")
+	}
+	if _, err := external("git", nil, "-C", r.Worktree, "merge-base", "--is-ancestor", r.Base, tip); err != nil {
+		return "", errors.New("result does not descend from recorded base")
+	}
+	return tip, nil
+}
+
+// Recheck provenance before creating any artifact. The isolated ref store pins
+// the verified immutable result without changing the live worktree's refs.
 func (s *Store) resultBundle(r record, bundle string) error {
+	tip, e := recordedBranchTip(r)
+	if e != nil {
+		return e
+	}
+	if tip != r.ResultCommit {
+		return errors.New("recorded branch no longer matches completed result")
+	}
 	scratch, e := os.MkdirTemp(s.runDir(r.ID), "collect-")
 	if e != nil {
 		return e
@@ -1051,18 +1079,19 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 			code = ee.ExitCode()
 		}
 	}
-	// Record completion and HEAD in one transaction before releasing the lease.
+	// Verify the recorded branch after quiescence, then persist its tip in the
+	// completion transaction before releasing the lease. Errors leave it uncertain.
 	r, e = s.update(id, func(r *record) error {
 		r.ExitCode = &code
 		if r.CancelRequested {
 			r.State = "cancelled"
 			r.Quiescent = true
 		} else {
-			head, err := external("git", nil, "-C", canonical, "rev-parse", "--verify", "HEAD^{commit}")
-			if err != nil || !commitPattern.MatchString(strings.TrimSpace(head)) {
-				return errors.New("completed result identity unresolved")
+			tip, err := recordedBranchTip(*r)
+			if err != nil {
+				return err
 			}
-			r.ResultCommit = strings.TrimSpace(head)
+			r.ResultCommit = tip
 			r.State = "finished"
 			r.Quiescent = true
 		}

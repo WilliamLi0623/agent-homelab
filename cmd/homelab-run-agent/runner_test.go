@@ -84,7 +84,8 @@ func TestWorkerCountsOutputAndExit(t *testing.T) {
 	if err := os.Mkdir(store.runDir("run"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.write(record{ID: "run", Worktree: work, Harness: "codex", State: "running"}); err != nil {
+	base := branchGit(t, work, "rev-parse", "HEAD")
+	if err := store.write(record{ID: "run", Worktree: work, Harness: "codex", State: "running", Branch: "refs/heads/run", Base: base}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Worker("run", "codex", work); err == nil {
