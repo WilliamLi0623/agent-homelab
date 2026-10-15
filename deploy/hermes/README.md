@@ -14,6 +14,14 @@ The root [versions.lock](../../versions.lock) is legacy V3/Controller inventory,
 not an authoritative D38 lock. An offline preflight pass does not establish
 installation or deployment readiness.
 
+WP-10 specifies [coordinated no-Controller recovery](../../docs/runbooks/noncontroller-recovery.md)
+and tests synthetic snapshot identity, lost-reply reconciliation and refusal of
+incomplete evidence. C-10 remains partial: coordinated live snapshots, cross-system
+journal binding, full runner reconciliation/artifact custody, exit-75 requeue
+fencing and authorized disposable restore/upgrade/rollback/resume are OPEN. The
+production start fence stays closed; an offline contract pass is no activation
+or recovery-readiness claim.
+
 Subject: Hermes Agent v0.21.6 (upstream `908e4a4b`, install stamp
 `818c13be`). Provenance: `P1b hermes-noncontroller-capability-2026-10-13.md`
 as CORRECTED on branch `agent/p1b-v2-20261013` @ `942b75c` (the original @
