@@ -26,6 +26,11 @@ import (
 const guestLoginTimeout = 15 * time.Minute
 
 func main() {
+	if os.Getenv("HOMELAB_LEGACY_EXECUTABLE_UNFREEZE") != "owner-break-glass-retained-line" {
+		fmt.Fprintln(os.Stderr, "controller is retired and frozen; refusing to run. See docs/migration/frozen-audit-disposition-2026-10-14.md.")
+		os.Exit(1)
+	}
+
 	listenAddress := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	databasePath := flag.String("database", "controller.sqlite", "SQLite database path")
 	flag.Parse()
