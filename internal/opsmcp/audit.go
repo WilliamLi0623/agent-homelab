@@ -58,17 +58,6 @@ func (a *AuditLogger) Write(profile, tool, card, result string, vmid int, runID 
 	return err
 }
 
-// ScrubForTest reports whether text carries secret-looking material.
-func ScrubForTest(text string) bool {
-	lowered := strings.ToLower(text)
-	for _, marker := range []string{"bearer ", "token=", "secret", "credential", "objective", "prompt="} {
-		if strings.Contains(lowered, marker) {
-			return true
-		}
-	}
-	return false
-}
-
 // credentialName classifies configuration variable names only. It is not a
 // worker-output redactor.
 func credentialName(name string) bool {

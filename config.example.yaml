@@ -1,3 +1,5 @@
+# Legacy Controller example retained for reference; not consumed by live ops.
+# This file cannot configure D38, the no-Controller architecture.
 controller:
   listen: 127.0.0.1:8080
 mcp_gateway:

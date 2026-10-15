@@ -1,3 +1,5 @@
+throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 . "$PSScriptRoot\..\Common.ps1"
 $stage="50-configure-control"
 Write-StageLog $stage "start"
@@ -51,3 +53,4 @@ $active=(Invoke-Proxmox "pct exec 210 -- systemctl is-active webcodex.service") 
 if($active.Trim() -ne "active"){throw "WebCodex server failed to become active"}
 Set-Stage "control_configured" "success"
 Write-StageLog $stage "success"
+#>

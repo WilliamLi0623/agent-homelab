@@ -1,3 +1,5 @@
+throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 [CmdletBinding()]
 param(
   [switch]$Apply,
@@ -39,3 +41,4 @@ try {
 } finally {
   Remove-Item -LiteralPath $artifact -Force -ErrorAction SilentlyContinue
 }
+#>
