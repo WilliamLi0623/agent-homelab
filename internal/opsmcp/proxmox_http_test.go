@@ -11,7 +11,7 @@ import (
 )
 
 func TestProxmoxExactTaskReceiptAndNullWriteReply(t *testing.T) {
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut {
 			io.WriteString(w, `{"data":null}`)
 			return
@@ -19,7 +19,7 @@ func TestProxmoxExactTaskReceiptAndNullWriteReply(t *testing.T) {
 		io.WriteString(w, `{"data":{"status":"stopped","exitstatus":"OK"}}`)
 	}))
 	defer api.Close()
-	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: api.URL, Node: "pve-node", Pool: PoolCodexWorkers})
+	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: api.URL, Client: api.Client(), Node: "pve-node", Pool: PoolCodexWorkers})
 	done, err := p.ObserveVM101(context.Background(), "UPID:pve-node:001:002:003:qmsnapshot:101:<user>:", "snapshot_vm101")
 	if err != nil || !done {
 		t.Fatal("valid PVE task not observed", done, err)
@@ -39,7 +39,7 @@ func TestProxmoxWorkerLifecycleWithLocalAPI(t *testing.T) {
 	tags := false
 	submissions := 0
 	metadata := `{"CardID":"c1","Profile":"standard","Key":"c1:create"}`
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			if r.Header.Get("Idempotency-Key") == "" {
 				t.Error("mutation key not forwarded")
@@ -84,7 +84,7 @@ func TestProxmoxWorkerLifecycleWithLocalAPI(t *testing.T) {
 		}
 	}))
 	defer api.Close()
-	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: api.URL, Node: "pve-node", Pool: PoolCodexWorkers})
+	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: api.URL, Client: api.Client(), Node: "pve-node", Pool: PoolCodexWorkers})
 	s := NewServer(p, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
 	req := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:create"}

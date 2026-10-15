@@ -17,7 +17,7 @@ import (
 
 func TestFix2DisconnectNeverReplays(t *testing.T) {
 	var posts atomic.Int32
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			io.WriteString(w, `{"data":[]}`)
 			return
@@ -35,7 +35,7 @@ func TestFix2DisconnectNeverReplays(t *testing.T) {
 		io.WriteString(w, `{"data":"UPID:pve-node:001:002:003:qmsnapshot:101:<user>:"}`)
 	}))
 	defer api.Close()
-	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: api.URL, Node: "pve-node", Pool: PoolCodexWorkers})
+	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: api.URL, Client: api.Client(), Node: "pve-node", Pool: PoolCodexWorkers})
 	if _, e := p.ListWorkers(context.Background()); e != nil {
 		t.Fatal(e)
 	}
@@ -148,7 +148,7 @@ func TestFix2BodylessMutationsNeverReplay(t *testing.T) {
 	for _, method := range []string{http.MethodDelete, http.MethodPut, http.MethodPost} {
 		t.Run(method, func(t *testing.T) {
 			var attempts atomic.Int32
-			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
 					io.WriteString(w, `{"data":[]}`)
 					return
@@ -166,7 +166,7 @@ func TestFix2BodylessMutationsNeverReplay(t *testing.T) {
 				io.WriteString(w, `{"data":null}`)
 			}))
 			defer api.Close()
-			p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: api.URL, Node: "pve-node", Pool: PoolCodexWorkers})
+			p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: api.URL, Client: api.Client(), Node: "pve-node", Pool: PoolCodexWorkers})
 			if _, e := p.ListWorkers(context.Background()); e != nil {
 				t.Fatal(e)
 			}

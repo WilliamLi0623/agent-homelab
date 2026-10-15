@@ -36,7 +36,7 @@ func TestTokenNeverAppearsInLogsOrReplies(t *testing.T) {
 
 func TestRedirectOnMutatingCallRefusedUnknownKept(t *testing.T) {
 	var arrivals int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		arrivals++
 		if r.URL.Path == "/api2/json/mutation" {
 			http.Redirect(w, r, "/redirected", http.StatusFound)

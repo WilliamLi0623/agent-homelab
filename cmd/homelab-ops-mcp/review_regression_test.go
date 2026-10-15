@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -22,6 +23,21 @@ func configureEnv(t *testing.T, base string) {
 		t.Setenv("HOMELAB_OPS_MCP_"+k, v)
 	}
 }
+
+// Trust the fixture certificate, including in the exit-code subprocess.
+// No production TLS option or plaintext exception is needed for these tests.
+func trustProxmoxTestTLS(t *testing.T, api *httptest.Server) {
+	t.Helper()
+	certPath := filepath.Join(t.TempDir(), "pve-test-ca.pem")
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw})
+	if err := os.WriteFile(certPath, cert, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", certPath)
+	previous := http.DefaultTransport
+	http.DefaultTransport = api.Client().Transport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+}
 func TestReviewConfiguredLoopSkipsNotifications(t *testing.T) {
 	configureEnv(t, "https://example.invalid")
 	var out bytes.Buffer
@@ -38,7 +54,7 @@ func TestReviewConfiguredBackendAndProcessExit78(t *testing.T) {
 		return
 	}
 	submits := 0
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "inert-test-token" {
 			t.Error("configured token missing")
 		}
@@ -51,6 +67,7 @@ func TestReviewConfiguredBackendAndProcessExit78(t *testing.T) {
 		w.WriteHeader(http.StatusTemporaryRedirect)
 	}))
 	defer api.Close()
+	trustProxmoxTestTLS(t, api)
 	configureEnv(t, api.URL)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestReviewConfiguredBackendAndProcessExit78$")
 	cmd.Env = append(os.Environ(), "P2_EXIT_HELPER=1")
@@ -88,8 +105,9 @@ func TestReviewWriteErrorsSurface(t *testing.T) {
 	}
 }
 func TestReviewConfiguredListBackend(t *testing.T) {
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"data":[]}`) }))
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"data":[]}`) }))
 	defer api.Close()
+	trustProxmoxTestTLS(t, api)
 	configureEnv(t, api.URL)
 	var out bytes.Buffer
 	if err := run(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_workers","arguments":{}}}`+"\n"), &out); err != nil {

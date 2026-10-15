@@ -233,7 +233,9 @@ func LoadConfig(env map[string]string) (Config, error) {
 		return Config{}, ErrInvalidArguments
 	}
 	parsed, err := url.Parse(cfg.PVEBaseURL)
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || !identifier.MatchString(cfg.PVENode) || cfg.Limits.MaxLarge > cfg.Limits.MaxWorkers || cfg.Limits.VM101MaxRuns > 1 || !filepath.IsAbs(cfg.SSHBinary) {
+	// Match tools/provisioning/preflight.py's schema policy:
+	// site.network.pve_transport is HTTPS, with no loopback exception.
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || !identifier.MatchString(cfg.PVENode) || cfg.Limits.MaxLarge > cfg.Limits.MaxWorkers || cfg.Limits.VM101MaxRuns > 1 || !filepath.IsAbs(cfg.SSHBinary) {
 		return Config{}, ErrInvalidArguments
 	}
 	return cfg, nil
