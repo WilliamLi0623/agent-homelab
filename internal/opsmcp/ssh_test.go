@@ -33,37 +33,38 @@ func TestForcedSSHUsesPinnedP3RecordAndBoundedRead(t *testing.T) {
 	if _, err = s.StartRun(context.Background(), req); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(err)
 	}
-	// Reading a previously pinned run remains supported; no new start is allowed.
+	// The old private-record fixture is not the public P3 contract. It must
+	// neither settle an operation nor authorize collection after restart.
 	if err = s.pin(req); err != nil {
 		t.Fatal(err)
 	}
-	first, err := s.GetRun(context.Background(), runIdentity(req))
-	if err != nil || first.RunID != runIdentity(req) {
-		t.Fatal(first, err)
-	}
-	restarted, _ := NewSSHExecutor(cfg)
-	if _, err = restarted.FindRun(context.Background(), req); err != nil {
+	id := runIdentity(req)
+	if _, err := s.GetRun(context.Background(), id); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
-	if _, err = restarted.GetRun(context.Background(), first.RunID); err != nil {
+	restarted, _ := NewSSHExecutor(cfg)
+	if _, err = restarted.FindRun(context.Background(), req); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal(err)
+	}
+	if _, err = restarted.GetRun(context.Background(), id); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
 	platform["ID"] = "wrong"
 	write(platform)
-	if _, err = s.GetRun(context.Background(), first.RunID); !errors.Is(err, ErrOutcomeUncertain) {
+	if _, err = s.GetRun(context.Background(), id); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal("foreign record accepted", err)
 	}
-	platform["ID"] = first.RunID
+	platform["ID"] = id
 	platform["State"] = "finished"
 	platform["exit_code"] = 0
 	write(platform)
-	if c, err := s.CollectRun(context.Background(), first.RunID, "c1:collect"); err != nil || c.Status != RunStatusDone {
+	if c, err := s.CollectRun(context.Background(), id, "c1:collect"); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(c, err)
 	}
-	if err = os.WriteFile(cfg.SSHBinary, []byte("#!/bin/sh\nhead -c 70000 /dev/zero\n"), 0700); err != nil {
+	if err = os.WriteFile(cfg.SSHBinary, []byte("#!/bin/sh\nhead -c 600000 /dev/zero\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.TailRun(context.Background(), first.RunID, 1000000); !errors.Is(err, ErrOutcomeUncertain) {
+	if _, err = s.TailRun(context.Background(), id, 1000000); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal("unbounded reply accepted", err)
 	}
 	if strings.Contains(remoteQuote("a';touch x;#"), "'a';touch") {

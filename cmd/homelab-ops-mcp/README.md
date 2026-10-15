@@ -1,8 +1,53 @@
 # homelab-ops-mcp
 
+## P3 integration and the start fence
+
+`cmd/homelab-run-agent` is present in this tree. The production SSH adapter keeps
+`ErrUnsupportedRunContract` before a start intent or transport submission. No
+start, cancel or collect command can pass its transport allowlist. Valid native
+status observations also cannot become authoritative `RunRecord` results: both
+`GetRun` and `FindRun` refuse settlement. This matters because server reconciliation
+and collection can release a journal reservation after accepting a terminal run.
+A SHA, exit code or worker-local bundle path does not authorize cleanup.
+
+`ForcedSSH.ObserveRun` and `ObserveEvents` provide read-only library observations
+for already pinned requests. They parse the actual P3 public JSON/NDJSON schemas,
+check the run ID, status harness and an exact requested base SHA when supplied,
+and reject missing fields, duplicate/unknown keys, nulls, invalid strings/counts,
+cross-run records and extra framing. Status is capped at 4096 bytes and native
+events at 512 KiB with 4096-byte individual records. Native sequence numbers are
+preserved. These methods are not new MCP tools and do not settle the shared ops
+journal, establish full request binding or grant artifact custody.
+
+The SSH subprocess has only `PATH` and `LANG`. It ignores ambient SSH config,
+requires strict host-key verification, and disables forwarding, local commands,
+proxies and connection sharing. Deployment host entries must therefore work
+without user SSH config aliases or proxy directives. Commands are bounded by
+the caller deadline and a 30-second maximum, plus a one-second pipe-drain bound;
+transport errors expose no raw stderr. None of this proves installed sshd
+forced-command enforcement or live authentication.
+
+The remaining contract gaps are explicit:
+
+| Required semantic | P3 source contract and remaining gate |
+| --- | --- |
+| Run/card/worktree/harness/base/objective binding | Start accepts only run ID, worktree and harness. It observes the worktree's current HEAD and uses a fixed generic prompt. Card, requested base and objective are not accepted; public status omits worktree/card/objective. A locally hashed request ID cannot prove those fields were honored. |
+| Version negotiation | Public requests/replies have no contract version. The private record's `Version` is an optimistic write counter. New version fields are rejected, not treated as supported. |
+| Native events in MCP | P3 supplies `sequence`, `time`, `kind`, `bytes` and `lines`. MCP `StatusEvent` requires an `attempt` that P3 does not supply. `TailRun` refuses this mismatch instead of inventing an attempt or reporting silently empty telemetry. Native library observations remain available. |
+| Lost reply and restart | A hermetic test-only submission persists shared ops intent before one real P3 start, drops its reply, and restarts both sides. Reconciliation reads the real record and retains UNKNOWN/reservation, including missing/corrupt/cross-run/terminal cases; exactly one fake tmux launch occurs. Successful authoritative settlement is still blocked by the binding gaps. No production bypass is enabled. |
+| Results and cleanup | The real runner can create a Git bundle after process exit. A local test imports its actual objects into another repository after moving the source worktree. That test-only filesystem copy is not a supported SSH transfer. Collect returns only a relative path/hash/size, has no download verb or independent custody receipt, and rebuilding a bundle still requires the unchanged source branch. Worker completion releases the runner lease before collection. End-to-end retained custody and cleanup authorization remain unproven. |
+| Quiescence, cancellation and limits | Native tests observe a completed real worker after its detached, environment-cleared descendant is reaped. Cancel-before-worker remains uncertain. The client refuses terminal observations without quiescence/zero live-process evidence and bounds blocked transports and reply sizes. Production cancellation remains fenced; per-request execution budgets are not in the runner request. Existing deployment admission limits remain in the shared journal. |
+| Credentials and diagnostics | SSH receives no ambient provider secrets. P3 helper environments and public output have native tests; P3 intentionally passes selected provider credentials to its selected harness. This is not a claim that the entire worker environment is credential-free or that accounts are isolated. Harness text is discarded by P3 and only counters/status are exposed. |
+
+The comparison is against this tree's `runner.go`, `output.go` and
+`supervisor_linux.go`, exercised through the actual built runner with synthetic
+SSH/tmux/harness fixtures. Runner source is unchanged. No live SSH/PVE, installed
+artifact identity, token ACL, authentication, account isolation, deployment,
+budget enforcement or successful end-to-end execution acceptance is claimed.
+
 ## Run tail replies
 
-Successful `tail_run` replies contain only `run_id`, `events`, `event_count`
+For a compatible executor, successful `tail_run` replies contain only `run_id`, `events`, `event_count`
 and `truncated`. `events` contains structured status records from a closed
 schema, with these fields:
 
@@ -19,9 +64,11 @@ schema, with these fields:
 
 Unknown fields are discarded. Records with duplicate keys, missing required
 fields, malformed known fields, trailing content or more than 4096 bytes are
-discarded. Legacy agents that return only raw log lines yield an empty event
-list. Raw worker logs are never returned to the caller and stay on the worker;
-the reply does not depend on redacting credentials from a raw text stream.
+discarded. Raw worker logs are never returned to the caller; the reply does not
+depend on redacting credentials from a raw text stream. The production P3 adapter
+uses the native schema/fence above; these generic MCP projection rules do not
+establish compatibility with P3. P3 discards raw harness text instead of retaining
+a raw worker log.
 
 `lines` defaults to 50, must be positive and is capped at 200. The reply retains
 the last requested number of accepted events; `event_count` is their count.
