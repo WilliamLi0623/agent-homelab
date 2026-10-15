@@ -106,6 +106,8 @@ func p3Exit(code *int) bool { return code == nil || (*code >= -1 && *code <= 255
 
 func decodeP3Run(b []byte, r StartRunRequest) (P3RunObservation, error) {
 	var p P3RunObservation
+	// An absent commit is allowed, but every present value must be a hash.
+	var resultCommit *string
 	required := map[string]any{
 		"run_id": &p.RunID, "state": &p.State, "created": &p.Created,
 		"harness": &p.Harness, "base": &p.Base, "quiescent": &p.Quiescent,
@@ -113,15 +115,18 @@ func decodeP3Run(b []byte, r StartRunRequest) (P3RunObservation, error) {
 		"bytes": &p.Bytes, "lines": &p.Lines, "truncated": &p.Truncated,
 		"outcome_uncertain": &p.OutcomeUncertain,
 	}
-	optional := map[string]any{"exit_code": &p.ExitCode, "result_commit": &p.ResultCommit}
+	optional := map[string]any{"exit_code": &p.ExitCode, "result_commit": &resultCommit}
 	if decodeP3Object(b, required, optional) != nil || p.RunID != runIdentity(r) ||
 		p.Harness != string(r.Harness) || !validHarness(Harness(p.Harness), []string{"codex", "claude-code", "opencode"}) ||
 		!p3State(p.State) || !p3Time(p.Created) || !p3Commit.MatchString(p.Base) ||
 		(p3Commit.MatchString(r.BaseRef) && p.Base != r.BaseRef) ||
-		(p.ResultCommit != "" && !p3Commit.MatchString(p.ResultCommit)) ||
+		(resultCommit != nil && !p3Commit.MatchString(*resultCommit)) ||
 		!p3Exit(p.ExitCode) || p.LiveProcesses < 0 || p.Lines > p.Bytes ||
 		(p.State == "outcome_uncertain" && !p.OutcomeUncertain) {
 		return P3RunObservation{}, ErrOutcomeUncertain
+	}
+	if resultCommit != nil {
+		p.ResultCommit = *resultCommit
 	}
 	// Quiescence is required even for a terminal observation. A stale live count
 	// in a cancel reply cannot prove it; read status/reconcile, never retry cancel.
