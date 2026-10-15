@@ -11,8 +11,10 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -224,6 +226,158 @@ func TestBridgeBoundarySanitizesUpstreamFailuresAndLogs(t *testing.T) {
 		if !stream && w.Code != 502 {
 			t.Fatalf("nonstream failure status=%d", w.Code)
 		}
+	}
+}
+
+func TestBridgeCredentialsNeverReachLogsOrResponses(t *testing.T) {
+	// Distinct synthetic credentials use characters absent from ordinary bridge
+	// output, so even a one-character substring can be checked without matching
+	// normal JSON, header names, timestamps or request IDs. They need no JSON escaping.
+	const localSecret = "~~~+++~~~+++"
+	const providerSecret = "^^^|||^^^|||"
+	const wrongSecret = "@@@!!!@@@!!!"
+	const privateDetail = localSecret + " " + providerSecret
+	assertNoCredentials := func(t *testing.T, surface, output string) {
+		t.Helper()
+		for name, secret := range map[string]string{"local": localSecret, "provider": providerSecret, "wrong": wrongSecret} {
+			// Every nonempty substring contains at least one of these characters.
+			if strings.ContainsAny(output, secret) {
+				t.Errorf("%s contains a %s credential fragment", surface, name)
+			}
+		}
+	}
+
+	// Keep these subtests serial: log.SetOutput changes the process-wide logger.
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			type testCase struct {
+				name           string
+				change         func(*http.Request)
+				upstreamStatus int
+				upstreamBody   string
+				transportError error
+				readError      bool
+				wantStatus     int
+				wantClass      string
+				wantCalls      int
+			}
+			cases := []testCase{
+				{name: "success", wantStatus: 200, wantCalls: 1},
+				{name: "unauthenticated", change: func(r *http.Request) { r.Header.Del("Authorization") }, wantStatus: 401, wantClass: "unauthorized"},
+				{name: "wrong credential", change: func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+wrongSecret) }, wantStatus: 401, wantClass: "unauthorized"},
+				{name: "provider credential as caller", change: func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+providerSecret) }, wantStatus: 401, wantClass: "unauthorized"},
+				{name: "malformed scheme", change: func(r *http.Request) { r.Header.Set("Authorization", "Basic "+localSecret) }, wantStatus: 401, wantClass: "unauthorized"},
+				{name: "malformed separator", change: func(r *http.Request) { r.Header.Set("Authorization", "Bearer\t"+localSecret) }, wantStatus: 401, wantClass: "unauthorized"},
+				{name: "duplicate authorization", change: func(r *http.Request) { r.Header.Add("Authorization", "Bearer "+providerSecret) }, wantStatus: 401, wantClass: "unauthorized"},
+				{name: "foreign origin", change: func(r *http.Request) { r.Header.Set("Origin", "https://other.example.invalid") }, wantStatus: 403, wantClass: "forbidden_origin"},
+				{name: "unexpected host", change: func(r *http.Request) { r.Host = "other.example.invalid" }, wantStatus: 403, wantClass: "forbidden_host"},
+				{name: "wrong media type", change: func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") }, wantStatus: 415, wantClass: "unsupported_media_type"},
+				{name: "invalid request", change: func(r *http.Request) {
+					r.Body = io.NopCloser(strings.NewReader(fmt.Sprintf(`{"input":"hello",%q:true}`, privateDetail)))
+				}, wantStatus: 400, wantClass: "invalid_request"},
+				{name: "transport error", transportError: errors.New(privateDetail), wantStatus: 502, wantClass: "upstream_network", wantCalls: 1},
+				{name: "transport timeout", transportError: fmt.Errorf("%s: %w", privateDetail, context.DeadlineExceeded), wantStatus: 504, wantClass: "upstream_timeout", wantCalls: 1},
+				{name: "transport cancellation", transportError: fmt.Errorf("%s: %w", privateDetail, context.Canceled), wantStatus: 499, wantClass: "upstream_client_cancelled", wantCalls: 1},
+			}
+			for _, status := range []int{301, 302, 303, 307, 308} {
+				cases = append(cases, testCase{name: fmt.Sprintf("redirect %d", status), upstreamStatus: status, upstreamBody: privateDetail, wantStatus: 502, wantClass: "upstream_redirect_refused", wantCalls: 1})
+			}
+			for _, failure := range []struct {
+				status int
+				class  string
+			}{{400, "invalid_request"}, {401, "authentication"}, {403, "authentication"}, {429, "rate_limit"}, {500, "provider_failure"}, {502, "provider_failure"}, {503, "provider_failure"}, {504, "provider_failure"}} {
+				cases = append(cases, testCase{name: fmt.Sprintf("provider %d", failure.status), upstreamStatus: failure.status, upstreamBody: privateDetail, wantStatus: failure.status, wantClass: "upstream_" + failure.class, wantCalls: 1})
+			}
+			if stream {
+				cases = append(cases,
+					testCase{name: "body read error", readError: true, wantStatus: 200, wantClass: "stream_interrupted", wantCalls: 1},
+					testCase{name: "malformed body", upstreamBody: "data: " + privateDetail + "\n\n", wantStatus: 200, wantClass: "malformed_sse", wantCalls: 1})
+			} else {
+				cases = append(cases,
+					testCase{name: "body read error", readError: true, wantStatus: 502, wantClass: "upstream_read", wantCalls: 1},
+					testCase{name: "malformed body", upstreamBody: privateDetail, wantStatus: 502, wantClass: "malformed_upstream", wantCalls: 1})
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					var logs bytes.Buffer
+					previous := log.Writer()
+					log.SetOutput(&logs)
+					t.Cleanup(func() { log.SetOutput(previous) })
+					calls, redirects := 0, 0
+					client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { redirects++; return nil }}
+					client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						calls++
+						if r.Header.Get("Authorization") != "Bearer "+providerSecret {
+							t.Error("upstream did not receive only the configured provider credential")
+						}
+						if calls > 1 {
+							t.Error("upstream request was retried or redirected")
+							return nil, errors.New("unexpected additional request")
+						}
+						if tc.transportError != nil {
+							return nil, tc.transportError
+						}
+						status := tc.upstreamStatus
+						if status == 0 {
+							status = http.StatusOK
+						}
+						body := tc.upstreamBody
+						if body == "" {
+							body = `{"choices":[{"message":{"content":"ok"}}]}`
+							if stream {
+								body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+							}
+						}
+						reader := io.Reader(strings.NewReader(body))
+						if tc.readError {
+							reader = iotest.ErrReader(errors.New(privateDetail))
+						}
+						headers := http.Header{"X-Provider-Diagnostic": []string{privateDetail}}
+						if status >= 300 && status < 400 {
+							headers.Set("Location", "/redirected?detail="+url.QueryEscape(privateDetail))
+						}
+						return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(reader)}, nil
+					})
+					b, err := NewBridge(BridgeConfig{AllowedHost: testAllowedHost, ClientSecret: localSecret, APIKey: providerSecret, UpstreamURL: "https://example.invalid/v1", Client: client})
+					if err != nil {
+						t.Fatal("synthetic bridge configuration was rejected")
+					}
+					r := authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{"input":"hello","stream":%t}`, stream)))
+					r.Header.Set("Authorization", "Bearer "+localSecret)
+					if tc.change != nil {
+						tc.change(r)
+					}
+					w := httptest.NewRecorder()
+					b.ServeHTTP(w, r)
+					response := w.Result()
+					defer response.Body.Close()
+					body, err := io.ReadAll(response.Body)
+					if err != nil {
+						t.Fatal("could not read recorded response")
+					}
+					assertNoCredentials(t, "process log", logs.String())
+					assertNoCredentials(t, "response body", string(body))
+					// Include committed headers, trailers and any late header mutations.
+					for _, headers := range []http.Header{response.Header, response.Trailer, w.Header()} {
+						for name, values := range headers {
+							assertNoCredentials(t, "response header name", name)
+							for _, value := range values {
+								assertNoCredentials(t, "response header value", value)
+							}
+						}
+					}
+					if response.StatusCode != tc.wantStatus || calls != tc.wantCalls || redirects != 0 {
+						t.Errorf("status=%d want=%d calls=%d want=%d redirects=%d", response.StatusCode, tc.wantStatus, calls, tc.wantCalls, redirects)
+					}
+					if tc.wantClass != "" && !strings.Contains(string(body), `"type":"`+tc.wantClass+`"`) {
+						t.Error("response missing expected error class")
+					}
+					if completed := strings.Contains(string(body), `"status":"completed"`); completed != (tc.wantClass == "") {
+						t.Error("response completion did not match the exercised path")
+					}
+				})
+			}
+		})
 	}
 }
 
