@@ -335,10 +335,24 @@ fixture 'R2 placeholder component cannot hide concrete Windows root' leak_test.g
 for root in 'C:\Users\<user>' 'c:/uSeRs/<user>' '/Users/<user>' '/uSeRs/<user>'; do
   fixture 'R2 documentation home placeholders' clean.md 0 "$root/archive/client.pem.bak"
 done
-for value in /root/.ssh /root/.ssh/authorized_keys '~/.ssh/authorized_keys' /etc/ssl/certs/ssl-cert-snakeoil.pem /etc/pve/pve-root-ca.pem; do
+for value in /root/.ssh /root/.ssh/authorized_keys /root/.ssh/known_hosts '~/.ssh/authorized_keys' \
+  /etc/ssl/certs/ssl-cert-snakeoil.pem /etc/pve/pve-root-ca.pem; do
   fixture 'R2 exact public destination exception' clean.md 0 "$value"
   fixture 'R2 public destination exception is exact' leak.md 1 "$value.bak"
 done
+
+# R7-A: preserve the three older exact exceptions beside the site allowlist.
+# Each fixture occupies its own physical line and runs in both scan modes.
+for leaf in known_hosts authorized_keys.pre-codex-key-__STAMP__ \
+  authorized_keys.missing-pre-codex-key-__STAMP__; do
+  value='/root/'".ssh/$leaf"
+  fixture "R7-A exact destination $leaf" deploy/proxmox/Inject-AuthorizedKey.ps1 0 "$value"
+  fixture "R7-A one-character destination variant $leaf" deploy/proxmox/Inject-AuthorizedKey.ps1 1 "${value}x" utf-8 1 "${value}x" 'private home key or credential path'
+  if [ "$leaf" != known_hosts ]; then
+    fixture "R7-A installer template stays file-scoped $leaf" leak.md 1 "$value" utf-8 1 "$value" 'private home key or credential path'
+  fi
+done
+
 fixture 'R2 ordinary Windows path remains clean' clean.md 0 'C:/Windows/System32/example.txt'
 fixture 'R2 ordinary UNC path remains clean' clean.md 0 '//fixture-server/share/example.txt'
 guest_key='/etc/ssl/private/'"ssl-cert-snakeoil.key"

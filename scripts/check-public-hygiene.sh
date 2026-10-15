@@ -150,7 +150,7 @@ marker = rx(r"//\s*hygiene:allow-synthetic:\s*(\S[^\r\n]{6,}\S)\s*$")
 # Consume unterminated literals/comments through EOF rather than trusting data.
 go_quoted_or_comment = rx(r'''//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)|'(?:\\.|[^'\\])*(?:'|\Z)|`[^`]*(?:`|\Z)''', re.S)
 # Exact, code-defined public-key destinations, not a filename classification.
-public_key_paths = {"/root/.ssh", "/root/.ssh/authorized_keys", "~/.ssh/authorized_keys"}
+public_key_paths = {"/root/.ssh", "/root/.ssh/authorized_keys", "/root/.ssh/known_hosts", "~/.ssh/authorized_keys"}
 # Source-defined public certificates, never private identities or their backups.
 public_certificate_paths = {"/etc/ssl/certs/ssl-cert-snakeoil.pem", "/etc/pve/pve-root-ca.pem"}
 # Standard OS guest artifact referenced by the fixed archive/removal protocol,
@@ -160,6 +160,8 @@ guest_artifact_paths = {"/etc/ssl/private/ssl-cert-snakeoil.key"}
 # A variable appearing in an arbitrary private path does not exempt that path.
 public_key_templates = {"/root/" + suffix for suffix in (
     ".ssh/.codex-homelab-key-$Stamp",
+    ".ssh/authorized_keys.pre-codex-key-__STAMP__",
+    ".ssh/authorized_keys.missing-pre-codex-key-__STAMP__",
     "codex-ssh-key-backups-$stamp", "codex-homelab-key-$stamp.pub",
 )}
 home_path = rx(r"(?:/(?:home|(?i:Users)|var/lib|var/home|srv|export/home)/[^/\s`\"']+|/root|~)/[^\s`\"',;)\x00]+")
