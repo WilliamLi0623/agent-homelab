@@ -1,3 +1,5 @@
+throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
 . "$PSScriptRoot\..\Common.ps1"
 $stage="70-connect-webcodex"
 Write-StageLog $stage "start"
@@ -69,3 +71,5 @@ if($LASTEXITCODE -ne 0){throw "runner unit copy failed"}
 if($LASTEXITCODE -ne 0){throw "runner service install failed"}
 Set-Stage "webcodex_connected" "success"
 Write-StageLog $stage "success"
+
+#>

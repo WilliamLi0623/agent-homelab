@@ -1,3 +1,8 @@
+throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
+
+# Uninvoked script block preserves the original parameter declarations and body.
+{
 [CmdletBinding()]
 param(
   [int]$FromStage=0,
@@ -31,3 +36,6 @@ foreach($s in $stages){
   if($s.N -eq 20 -and !$AllowDestruction){throw "Stage $($s.N) requires -AllowDestruction"}
   & (Join-Path $stageDir $s.F)
 }
+}
+
+#>

@@ -1,3 +1,8 @@
+throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
+<#
+
+# Uninvoked script block preserves the original parameter declarations and body.
+{
 [CmdletBinding()]
 param(
   [string]$RuntimeRoot = $PSScriptRoot
@@ -37,3 +42,6 @@ $temporaryMarker = "$markerPath.tmp.$PID"
 [IO.File]::WriteAllText($temporaryMarker, ($marker | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
 Move-Item -LiteralPath $temporaryMarker -Destination $markerPath -Force
 Write-StageLog "v3-migration" "V2 bootstrap frozen; V3 migration state persisted"
+}
+
+#>
