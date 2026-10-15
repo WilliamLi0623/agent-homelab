@@ -1,0 +1,341 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "D38 offline prerequisite manifest revision 1",
+  "description": "Closed data contract; preflight.py also enforces dependencies, private paths, ranges and local digests. No deployment authority.",
+  "type": "object",
+  "properties": {
+    "manifest_revision": {
+      "type": "integer",
+      "const": 1
+    },
+    "site": {
+      "type": "object",
+      "properties": {
+        "os": {
+          "const": "ubuntu-24.04"
+        },
+        "architecture": {
+          "const": "amd64"
+        },
+        "storage": {
+          "const": "local-directory"
+        },
+        "network": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "bridge"
+            },
+            "egress": {
+              "const": "restricted"
+            },
+            "pve_transport": {
+              "const": "https"
+            },
+            "ssh": {
+              "const": "forced-command"
+            }
+          },
+          "required": [
+            "mode",
+            "egress",
+            "pve_transport",
+            "ssh"
+          ],
+          "additionalProperties": false
+        },
+        "worker_vmids": {
+          "type": "object",
+          "properties": {
+            "first": {
+              "type": "integer"
+            },
+            "last": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "first",
+            "last"
+          ],
+          "additionalProperties": false
+        },
+        "template_vmids": {
+          "const": [
+            3900,
+            3901
+          ]
+        },
+        "ops_inputs": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "HOMELAB_OPS_MCP_PVE_BASE_URL",
+              "HOMELAB_OPS_MCP_PVE_NODE",
+              "HOMELAB_OPS_MCP_SSH_HOSTS",
+              "HOMELAB_OPS_MCP_MAX_WORKERS",
+              "HOMELAB_OPS_MCP_MAX_LARGE",
+              "HOMELAB_OPS_MCP_VM101_MAX_RUNS",
+              "HOMELAB_OPS_MCP_STATE_PATH",
+              "HOMELAB_OPS_MCP_AUDIT_PATH",
+              "HOMELAB_OPS_MCP_VM101_HOST",
+              "HOMELAB_OPS_MCP_SSH_BINARY",
+              "HOMELAB_OPS_MCP_PVE_TOKEN"
+            ]
+          },
+          "uniqueItems": true,
+          "maxItems": 11
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "max_workers": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_large": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "vm101_max_runs": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "max_workers",
+            "max_large",
+            "vm101_max_runs"
+          ],
+          "additionalProperties": false
+        },
+        "private_state": {
+          "type": "object",
+          "properties": {
+            "directory": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "directory_mode": {
+              "const": "0700"
+            },
+            "file_mode": {
+              "const": "0600"
+            },
+            "owner": {
+              "const": "service-account"
+            },
+            "state_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "audit_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          },
+          "required": [
+            "directory",
+            "directory_mode",
+            "file_mode",
+            "owner",
+            "state_path",
+            "audit_path"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "os",
+        "architecture",
+        "storage",
+        "network",
+        "worker_vmids",
+        "template_vmids",
+        "ops_inputs",
+        "limits",
+        "private_state"
+      ],
+      "additionalProperties": false
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/artifact"
+      },
+      "maxItems": 128
+    }
+  },
+  "required": [
+    "manifest_revision",
+    "site",
+    "artifacts"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "local_file": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "file",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "artifact": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^[a-z][a-z0-9-]{0,63}$"
+        },
+        "consumer": {
+          "enum": [
+            "hermes-environment",
+            "hermes-launcher",
+            "homelab-ops-mcp",
+            "homelab-run-agent",
+            "worker-template-standard",
+            "worker-template-large",
+            "dependency"
+          ]
+        },
+        "status": {
+          "enum": [
+            "resolved",
+            "unresolved"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9][A-Za-z0-9.+-]*)?$"
+        },
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        },
+        "os": {
+          "const": "ubuntu-24.04"
+        },
+        "architecture": {
+          "const": "amd64"
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "build_recipe": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "file": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "sha256": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          },
+          "required": [
+            "file",
+            "sha256"
+          ],
+          "additionalProperties": false
+        },
+        "provenance": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "upstream": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "notice": {
+              "$ref": "#/$defs/local_file"
+            }
+          },
+          "required": [
+            "upstream",
+            "notice"
+          ],
+          "additionalProperties": false
+        },
+        "requires": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "pattern": "^[a-z][a-z0-9-]{0,63}$"
+          },
+          "maxItems": 128,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "id",
+        "consumer",
+        "status",
+        "version",
+        "revision",
+        "os",
+        "architecture",
+        "file",
+        "sha256",
+        "build_recipe",
+        "provenance",
+        "requires"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

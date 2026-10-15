@@ -1,0 +1,136 @@
+{
+  "manifest_revision": 1,
+  "site": {
+    "os": "ubuntu-24.04",
+    "architecture": "amd64",
+    "storage": "local-directory",
+    "network": {
+      "mode": "bridge",
+      "egress": "restricted",
+      "pve_transport": "https",
+      "ssh": "forced-command"
+    },
+    "worker_vmids": {
+      "first": 3000,
+      "last": 3099
+    },
+    "template_vmids": [
+      3900,
+      3901
+    ],
+    "ops_inputs": [
+      "HOMELAB_OPS_MCP_PVE_BASE_URL",
+      "HOMELAB_OPS_MCP_PVE_NODE",
+      "HOMELAB_OPS_MCP_SSH_HOSTS",
+      "HOMELAB_OPS_MCP_MAX_WORKERS",
+      "HOMELAB_OPS_MCP_MAX_LARGE",
+      "HOMELAB_OPS_MCP_VM101_MAX_RUNS",
+      "HOMELAB_OPS_MCP_STATE_PATH",
+      "HOMELAB_OPS_MCP_AUDIT_PATH",
+      "HOMELAB_OPS_MCP_VM101_HOST",
+      "HOMELAB_OPS_MCP_SSH_BINARY",
+      "HOMELAB_OPS_MCP_PVE_TOKEN"
+    ],
+    "limits": {
+      "max_workers": 2,
+      "max_large": 1,
+      "vm101_max_runs": 1
+    },
+    "private_state": {
+      "directory": "/var/lib/example.invalid/ops",
+      "directory_mode": "0700",
+      "file_mode": "0600",
+      "owner": "service-account",
+      "state_path": "/var/lib/example.invalid/ops/state.json",
+      "audit_path": "/var/lib/example.invalid/ops/audit.jsonl"
+    }
+  },
+  "artifacts": [
+    {
+      "id": "hermes-environment",
+      "consumer": "hermes-environment",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "hermes-launcher",
+      "consumer": "hermes-launcher",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": [
+        "hermes-environment"
+      ]
+    },
+    {
+      "id": "homelab-ops-mcp",
+      "consumer": "homelab-ops-mcp",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "homelab-run-agent",
+      "consumer": "homelab-run-agent",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "worker-template-standard",
+      "consumer": "worker-template-standard",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "worker-template-large",
+      "consumer": "worker-template-large",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    }
+  ]
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,8 +38,9 @@ func TestFix2CompiledExecutableWithholdsHarnessCredentials(t *testing.T) {
 	cmd := exec.Command(binary)
 	cmd.Stdin = strings.NewReader(input)
 	out, e := cmd.CombinedOutput()
-	if e != nil {
-		t.Fatalf("tail: %v %s", e, out)
+	var exit *exec.ExitError
+	if !errors.As(e, &exit) || exit.ExitCode() != opsmcp.ExitOutcomeUncertain {
+		t.Fatalf("incompatible tail must fail closed: %v %s", e, out)
 	}
 	audit, e := os.ReadFile(os.Getenv("HOMELAB_OPS_MCP_AUDIT_PATH"))
 	if e != nil {
@@ -47,8 +49,8 @@ func TestFix2CompiledExecutableWithholdsHarnessCredentials(t *testing.T) {
 	if bytes.Contains(out, []byte(inert)) || bytes.Contains(audit, []byte(inert)) {
 		t.Fatalf("credential exposed: %s", out)
 	}
-	if !bytes.Contains(out, []byte("events")) || bytes.Contains(out, []byte(`"isError":true`)) {
-		t.Fatalf("not a structured success: %s", out)
+	if bytes.Contains(out, []byte("events")) || !bytes.Contains(out, []byte(`"isError":true`)) || !bytes.Contains(out, []byte("outcome_uncertain")) {
+		t.Fatalf("not a protected contract error: %s", out)
 	}
 	if bytes.Count(audit, []byte("\n")) != 1 || !bytes.Contains(audit, []byte(id)) {
 		t.Fatalf("audit: %s", audit)

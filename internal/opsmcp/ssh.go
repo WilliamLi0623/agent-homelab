@@ -16,9 +16,9 @@ import (
 	"time"
 )
 
-// ForcedSSH uses only the six P3 commands. A deterministic run ID binds the
-// complete request (including the operation key) before the first submission.
-// P3 owns worktree validation, harness invocation and isolation.
+// ForcedSSH observes the P3 public contract. Mutations stay fenced until P3 can
+// attest the complete request and retained artifacts. A deterministic run ID
+// identifies a local request; it does not prove the runner enforced its fields.
 type ForcedSSH struct{ config Config }
 
 func NewSSHExecutor(c Config) (*ForcedSSH, error) {
@@ -41,13 +41,20 @@ func (s *ForcedSSH) requestFor(id string) (StartRunRequest, error) {
 	}
 	f, err := openJournal(s.recordPath(id))
 	if err != nil {
-		return StartRunRequest{}, ErrNotFound
+		if errors.Is(err, os.ErrNotExist) {
+			return StartRunRequest{}, ErrNotFound
+		}
+		return StartRunRequest{}, ErrOutcomeUncertain
 	}
 	defer f.Close()
 	b, err := io.ReadAll(io.LimitReader(f, 65537))
 	var r StartRunRequest
 	if err != nil || len(b) > 65536 || json.Unmarshal(b, &r) != nil || runIdentity(r) != id || !contains(s.config.SSHHosts, r.Host) {
 		return r, ErrOutcomeUncertain
+	}
+	canonical, _ := json.Marshal(r)
+	if !bytes.Equal(bytes.TrimSpace(b), canonical) || r.Repo == "" || r.BaseRef == "" || r.ObjectiveFile == "" || checkIdempotencyKey(r.CardID, r.IdempotencyKey, "start") != nil {
+		return StartRunRequest{}, ErrOutcomeUncertain
 	}
 	return r, nil
 }
@@ -103,62 +110,54 @@ var sshHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]{0,253}$`)
 
 func remoteQuote(v string) string { return "'" + strings.ReplaceAll(v, "'", "'\\''") + "'" }
 func (s *ForcedSSH) command(ctx context.Context, r StartRunRequest, action string) ([]byte, error) {
+	switch action {
+	case "status", "tail", "reconcile":
+	case "start", "cancel", "collect":
+		return nil, ErrUnsupportedRunContract
+	default:
+		return nil, ErrInvalidArguments
+	}
 	if !contains(s.config.SSHHosts, r.Host) || !sshHost.MatchString(r.Host) {
 		return nil, ErrInvalidArguments
 	}
 	words := []string{action, "--run-id", runIdentity(r)}
-	if action == "start" {
-		if strings.ContainsAny(r.Repo, "\r\n\x00") {
-			return nil, ErrInvalidArguments
-		}
-		words = append(words, "--worktree", r.Repo, "--harness", string(r.Harness))
-	}
 	for i := range words {
 		words[i] = remoteQuote(words[i])
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, s.config.SSHBinary, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", r.Host, strings.Join(words, " "))
-	out := &boundedCapture{max: 65536}
+	// Ignore ambient SSH configuration (including Match exec), multiplexed
+	// sessions, proxies and all forwarding. Host-key verification stays mandatory.
+	cmd := exec.CommandContext(ctx, s.config.SSHBinary,
+		"-F", os.DevNull, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+		"-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+		"-o", "PermitLocalCommand=no", "-o", "ProxyCommand=none", "-o", "ProxyJump=none",
+		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
+		"--", r.Host, strings.Join(words, " "))
+	limit := 4096
+	if action == "tail" {
+		limit = p3MaxReply
+	}
+	out := &boundedCapture{max: limit}
 	cmd.Stdout = out
 	cmd.Stderr = io.Discard
 	// No inherited provider credentials are sent to an arbitrary subprocess.
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C"}
+	// A descendant retaining stdout must not outlive the request indefinitely.
+	cmd.WaitDelay = time.Second
 	if err := cmd.Run(); err != nil {
 		return nil, ErrOutcomeUncertain
 	}
 	return out.buffer.Bytes(), nil
 }
 func decodePlatformRun(b []byte, r StartRunRequest) (RunRecord, error) {
-	var p struct {
-		ID, Worktree, Harness, State string
-		ExitCode                     *int `json:"exit_code"`
+	if _, err := decodeP3Run(b, r); err != nil {
+		return RunRecord{}, err
 	}
-	if json.Unmarshal(b, &p) != nil || p.ID != runIdentity(r) || p.Worktree != r.Repo || p.Harness != string(r.Harness) {
-		return RunRecord{}, ErrOutcomeUncertain
-	}
-	var status RunStatus
-	switch p.State {
-	case "running", "starting":
-		status = RunStatusRunning
-	case "finished":
-		if p.ExitCode == nil {
-			return RunRecord{}, ErrOutcomeUncertain
-		}
-		if *p.ExitCode == 0 {
-			status = RunStatusDone
-		} else {
-			status = RunStatusFailed
-		}
-	case "failed":
-		status = RunStatusFailed
-	case "cancelled":
-		status = RunStatusCanceled
-	default:
-		return RunRecord{}, ErrOutcomeUncertain
-	}
-	rec := RunRecord{RunID: p.ID, Status: status, CardID: r.CardID, Host: r.Host, Harness: r.Harness}
-	return rec, validateRun(rec, p.ID, &r)
+	// Neither copying local identity fields nor observing a terminal SHA proves
+	// the missing platform binding and artifact custody. In particular, server
+	// collection/reconciliation would release a slot on an accepted terminal run.
+	return RunRecord{}, ErrUnsupportedRunContract
 }
 
 // ValidateStart fails before intent or SSH: the pinned P3 contract has no
@@ -189,27 +188,12 @@ func (s *ForcedSSH) TailRun(ctx context.Context, id string, n int) ([]string, er
 	if n < 1 {
 		return nil, ErrInvalidArguments
 	}
-	if n > 200 {
-		n = 200
-	}
-	r, err := s.requestFor(id)
-	if err != nil {
+	if _, err := s.ObserveEvents(ctx, id); err != nil {
 		return nil, err
 	}
-	b, err := s.command(ctx, r, "tail")
-	if err != nil {
-		return nil, err
-	}
-	// The run-agent tail contract is now NDJSON status telemetry only. Older
-	// agents returning raw logs yield no events; raw bytes never cross this API.
-	records := []string{}
-	for _, line := range strings.Split(string(b), "\n") {
-		if event, ok := decodeStatusEvent(line, id); ok {
-			encoded, _ := json.Marshal(event)
-			records = append(records, string(encoded))
-		}
-	}
-	return records, nil
+	// P3 supplies sequence, not the attempt required by MCP StatusEvent. Keep
+	// native observations separate instead of silently dropping every event.
+	return nil, ErrUnsupportedRunContract
 }
 func (s *ForcedSSH) CancelRun(ctx context.Context, id, key string) error {
 	r, err := s.requestFor(id)
@@ -219,27 +203,20 @@ func (s *ForcedSSH) CancelRun(ctx context.Context, id, key string) error {
 	if checkIdempotencyKey(r.CardID, key, "cancel") != nil {
 		return ErrInvalidArguments
 	}
-	b, err := s.command(ctx, r, "cancel")
-	if err != nil {
-		return err
-	}
-	rec, err := decodePlatformRun(b, r)
-	if err != nil || rec.Status != RunStatusCanceled {
-		return ErrOutcomeUncertain
-	}
-	return nil
+	return ErrUnsupportedRunContract
 }
 
-// CollectRun is a read-only completion view, never the P3 bundle export.
+// CollectRun cannot authorize cleanup: P3 has no artifact transfer/retention
+// receipt. A worker-local bundle path or terminal SHA is insufficient.
 func (s *ForcedSSH) CollectRun(ctx context.Context, id, key string) (CollectResult, error) {
-	r, err := s.GetRun(ctx, id)
+	r, err := s.requestFor(id)
 	if err != nil {
 		return CollectResult{}, err
 	}
-	if !terminal(r.Status) {
-		return CollectResult{}, ErrOutcomeUncertain
+	if checkIdempotencyKey(r.CardID, key, "collect") != nil {
+		return CollectResult{}, ErrInvalidArguments
 	}
-	return CollectResult{RunID: id, Status: r.Status}, nil
+	return CollectResult{}, ErrUnsupportedRunContract
 }
 
 var _ SSHExecutor = (*ForcedSSH)(nil)
