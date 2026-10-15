@@ -108,8 +108,11 @@ marker = rx(r"//\s*hygiene:allow-synthetic:\s*(\S[^\r\n]{6,}\S)\s*$")
 # Go's lexical quoting rules suffice here; no Go toolchain or valid AST needed.
 # Consume unterminated literals/comments through EOF rather than trusting data.
 go_quoted_or_comment = rx(r'''//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)|'(?:\\.|[^'\\])*(?:'|\Z)|`[^`]*(?:`|\Z)''', re.S)
-# Exact, code-defined public-key destinations are not private identity locations.
-public_key_paths = {"/root/.ssh", "/root/.ssh/authorized_keys", "/root/.ssh/known_hosts", "~/.ssh/authorized_keys"}
+# Exact, code-defined public-key directory, not a private identity location.
+public_key_paths = {"/root/.ssh"}
+# Public SSH leaf names, with at most one documented backup suffix. Full-match
+# after separator normalization; neither a substring nor a directory exemption.
+public_ssh_filename = r"(?:authorized_keys2?|known_hosts)(?:~|\.(?:bak|old|orig|save|[0-9]{8}(?:T[0-9]{6}Z)?|(?:pre|missing)-[A-Za-z0-9_$-]+))?"
 # Source-defined public certificates, never private identities or their backups.
 public_certificate_paths = {"/etc/ssl/certs/ssl-cert-snakeoil.pem", "/etc/pve/pve-root-ca.pem"}
 # Standard OS guest artifact referenced by the fixed archive/removal protocol,
@@ -119,8 +122,6 @@ guest_artifact_paths = {"/etc/ssl/private/ssl-cert-snakeoil.key"}
 # A variable appearing in an arbitrary private path does not exempt that path.
 public_key_templates = {"/root/" + suffix for suffix in (
     ".ssh/.codex-homelab-key-$Stamp",
-    ".ssh/authorized_keys.pre-codex-key-__STAMP__",
-    ".ssh/authorized_keys.missing-pre-codex-key-__STAMP__",
     "codex-ssh-key-backups-$stamp", "codex-homelab-key-$stamp.pub",
 )}
 home_path = rx(r"(?:/(?:home|(?i:Users)|var/lib|var/home|srv|export/home)/[^/\s`\"']+|/root|~)/[^\s`\"',;)\x00]+")
@@ -380,6 +381,17 @@ def key_path_candidates(line):
             yield value[:leaf.end()], bool(windows_path.match(value))
 
 
+def public_ssh_path(value, windows):
+    parent, separator, leaf = value.rpartition("/")
+    flags = re.I if windows else 0
+    if not separator or not re.fullmatch(public_ssh_filename, leaf, flags):
+        return False
+    # A public leaf explains .ssh, but cannot excuse private-key or credential
+    # components elsewhere in the path. Keep every other sensitive-path check.
+    parent = re.sub(r"(?:^|/)\.ssh(?=/|$)", "/", parent, flags=flags)
+    return not sensitive_path.search(parent)
+
+
 # Tunnel examples deliberately accept only simple YAML mappings/sequences and
 # flow collections (including JSON). Unsupported YAML is rejected, never skipped:
 # explicit/multiline keys, tags, anchors/aliases/merges and block scalars need
@@ -518,6 +530,9 @@ for path, lines in files.items():
         for value, windows in key_path_candidates(line):
             if windows:
                 value = re.sub(r"[\\/]+", "/", value)
+            if public_ssh_path(value, windows):
+                continue
+            if windows:
                 if not windows_placeholder.match(value) and sensitive_path.search(value):
                     report(path, number, "private home key or credential path")
                 continue

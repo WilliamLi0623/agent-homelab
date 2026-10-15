@@ -335,8 +335,7 @@ fixture 'R2 placeholder component cannot hide concrete Windows root' leak_test.g
 for root in 'C:\Users\<user>' 'c:/uSeRs/<user>' '/Users/<user>' '/uSeRs/<user>'; do
   fixture 'R2 documentation home placeholders' clean.md 0 "$root/archive/client.pem.bak"
 done
-for value in /root/.ssh /root/.ssh/authorized_keys /root/.ssh/known_hosts '~/.ssh/authorized_keys' \
-  /etc/ssl/certs/ssl-cert-snakeoil.pem /etc/pve/pve-root-ca.pem; do
+for value in /root/.ssh /etc/ssl/certs/ssl-cert-snakeoil.pem /etc/pve/pve-root-ca.pem; do
   fixture 'R2 exact public destination exception' clean.md 0 "$value"
   fixture 'R2 public destination exception is exact' leak.md 1 "$value.bak"
 done
@@ -452,6 +451,116 @@ fixture 'R3-B quoted adjacent public paths stay separate' clean.md 0 '"/root/.ss
 value='/custom/fixture/space directory/'"client.pem"
 fixture 'R3-B preceding placeholder cannot exempt second path' leak.md 1 "/home/<user>/space directory/client.pem $value" utf-8 1 "$value" 'private home key or credential path'
 fixture 'R3-B preceding public file cannot exempt second path' leak.md 1 "/etc/pve/pve-root-ca.pem $value" utf-8 1 "$value" 'private home key or credential path'
+
+# Public SSH files are classified by their final component, never by a word
+# elsewhere in the line. Batch the root/suffix/quotation matrix, checking every
+# physical line in both modes so one rejected path cannot mask another bypass.
+python3 - <<'PY'
+import json
+import pathlib
+import re
+import subprocess
+
+filename = 'public_key_paths_test.go'
+failures = 0
+
+
+def check_paths(name, lines, expected, category='private home key or credential path'):
+    global failures
+    pathlib.Path(filename).write_text('\n'.join(lines) + '\n')
+    subprocess.run(['git', 'add', '--', filename], check=True)
+    for mode in ('tree', 'index'):
+        command = ['bash', 'scripts/check-public-hygiene.sh']
+        if mode == 'index':
+            command.append('--cached')
+        result = subprocess.run(command, capture_output=True, text=True)
+        wanted = {f'FAIL: {category}\n  {filename}:{n}' for n in range(1, len(lines) + 1)}
+        diagnostics = re.findall(r'FAIL: [^\n]+\n  [^\n]+', result.stdout)
+        found = set(diagnostics)
+        valid = (result.returncode == expected and not result.stderr)
+        if expected:
+            # Exact diagnostic text also proves no synthetic value is printed.
+            valid = valid and found == wanted and result.stdout == '\n'.join(diagnostics) + '\n'
+        else:
+            valid = valid and result.stdout == 'public hygiene: OK\n'
+        print(f'{"ok  " if valid else "FAIL"} public SSH {name} ({mode}, {len(lines)} lines)')
+        failures += not valid
+    subprocess.run(['git', 'rm', '-q', '--cached', '--', filename], check=True)
+    pathlib.Path(filename).unlink()
+
+
+def spellings(value):
+    return [value, "'" + value + "'", '"' + value + '"', '`' + value + '`',
+            json.dumps(value), 'var path = ' + json.dumps(value), 'var path = `' + value + '`']
+
+
+# All eight merged WP-5 shapes, with both separators and plain/quoted forms.
+guest = 'guest/home/' + '.ssh/' + 'authorized_keys'
+target = '/root/' + '.ssh/' + 'authorized_keys'
+wp5 = [
+    'backup=' + target + '.pre-codex-key-$stamp',
+    'missing=' + target + '.missing-pre-codex-key-$stamp',
+    'chown() { [ "$#" -eq 2 ] && [ "$2" = "$WP5_CASE/' + guest + '" ]; }',
+    'chmod() { [ "$#" -eq 2 ] && [ "$1" = 600 ] && [ "$2" = "$WP5_CASE/' + guest + '" ]; }',
+    '[ "$#" -eq 3 ] && [ "$1" = -c ] && [ "$2" = "%a" ] && [ "$3" = "$WP5_CASE/' + guest + '" ] || return 95',
+    "Set-Content -LiteralPath (Join-Path $root '" + guest + "') -Value 'existing-synthetic-key'",
+    "Assert ((Get-Content -LiteralPath (Join-Path $Case.Root '" + guest + "') -Raw).Trim() -eq 'existing-synthetic-key')",
+    "$keys = @(Get-Content -LiteralPath (Join-Path $case.Root '" + guest + "'))",
+]
+check_paths('WP-5 expressions', [line for value in wp5 for line in (value, value.replace('/', '\\'))], 0)
+check_paths('WP-5 path spellings', [line for value in (guest, '$WP5_CASE/' + guest,
+            target + '.pre-codex-key-$stamp', target + '.missing-pre-codex-key-$stamp')
+            for path in (value, value.replace('/', '\\')) for line in spellings(path)], 0)
+
+roots = [
+    '/home/fixture', '/root', '~', '/Users/fixture', '/uSeRs/fixture',
+    '/var/lib/fixture', '/var/home/fixture', '/srv/fixture', '/export/home/fixture', '/custom/fixture',
+    'C:\\' + 'uSeRs\\test', 'c:\\' + 'users\\test', 'C:/' + 'USERS/test', 'c:\\' + 'UsErS/test',
+    'C:\\\\' + 'uSeRs\\\\test', r'C:\Windows\ServiceProfiles\LocalService',
+    'd:/WINDOWS/system32/config/systemprofile', r'E:\custom\fixture',
+    r'\\fixture-server\share\fixture', '//fixture-server/share/fixture', r'\\fixture-server/share\fixture',
+    r'\\?\C:\custom\fixture', r'\\?\UNC\fixture-server\share\fixture',
+    '/Users/fixture/Library/Application Support', '/custom/fixture/archive folder',
+    'C:\\' + 'Users\\test\\App Data', r'C:\Windows\ServiceProfiles\LocalService\App Data',
+    r'\\fixture-server\shared folder', 'D:/custom/fixture/archive folder',
+]
+suffixes = ['', '.bak', '.old', '~', '.orig', '.save', '.20261014', '.20261014T120000Z']
+public_names = ['authorized_keys', 'authorized_keys2', 'known_hosts']
+public_suffixes = suffixes + ['.pre-codex-key-$stamp', '.missing-pre-codex-key-$stamp',
+                             '.pre-codex-key-__STAMP__', '.missing-pre-codex-key-__STAMP__']
+ssh_directory = '/' + '.ssh/'
+check_paths('public leaf matrix', [line for root in roots for leaf in public_names
+            for suffix in public_suffixes for line in spellings(root + ssh_directory + leaf + suffix)], 0)
+
+private_names = ['id_rsa', 'id_ed25519', 'client.pem', 'signing.key']
+check_paths('private backup matrix', [line for root in roots for leaf in private_names
+            for suffix in suffixes for line in spellings(root + ssh_directory + leaf + suffix)], 1)
+decoys = ['authorized_keys/id_rsa', 'authorized_keys2/id_ed25519.old', 'known_hosts/client.pem',
+          'authorized_keys.pre-copy/id_rsa.bak', 'id_rsa.authorized_keys?', 'id_ed25519.authorized_keys2',
+          'id_rsa.known_hosts', 'authorized_keys.pem', 'authorized_keys2.key', 'known_hosts.p12',
+          'authorized_keys-extra', 'authorized_keys.pre-', 'authorized_keys.missing-',
+          'authorized_keys.pre-copy.pem', 'known_hosts.old.key',
+          'id_rsa/authorized_keys', 'client.pem/known_hosts', '.codex-accounts/authorized_keys',
+          'secret-material/known_hosts', 'token-store/authorized_keys2']
+check_paths('public-name decoys', [line for root in roots for leaf in decoys
+            for line in spellings(root + ssh_directory + leaf)], 1)
+check_paths('Unix case remains exact', [target.upper(), target.replace('authorized_keys', 'AUTHORIZED_KEYS')], 1)
+check_paths('Windows public case', [r'E:\custom\.SSH\AUTHORIZED_KEYS.OLD',
+                                  r'\\fixture-server\share\.SSH\KNOWN_HOSTS'], 0)
+for suffix in ('', '.bak'):
+    public = target + suffix
+    private = '/root/' + '.ssh/' + 'id_rsa.old'
+    check_paths('adjacent private paths', [public + ' ' + private, private + ' ' + public,
+                '"' + public + ' ' + private + '"', '"' + private + ' ' + public + '"'], 1)
+    for material, category in [('-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'private key block'),
+                               ('ghp_' + '7' * 36, 'credential-shaped token'),
+                               ('{"access_' + 'token":"synthetic-auth-value"}', 'OAuth/auth JSON value')]:
+        check_paths('adjacent credentials', [public + ' ' + material, material + ' ' + public], 1, category)
+
+raise SystemExit(bool(failures))
+PY
+rc=$?
+assert 'public SSH path component regressions' '[ "$rc" -eq 0 ]'
 
 # --cached scans the staged snapshot, not the working copy.
 printf 'host %s\n' "$ip" > staged.md

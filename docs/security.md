@@ -55,9 +55,18 @@ Key-path checks cover backups, absolute Unix key-file paths, and Windows drive a
 UNC paths, including service profiles and custom roots. Windows separators and case
 are normalized; macOS home-root casing is recognized. Single-, double- and
 backtick-quoted paths retain spaces and escaped quotes; unquoted paths are also
-checked for sensitive leaf names after spaces. Exact public-key/certificate
-exceptions remain, as does the standard OS guest TLS filename used by the fixed
-archive protocol in `internal/sessionruntime/bootstrap_archive_console.go`; its
+checked for sensitive leaf names after spaces. The final component `authorized_keys`,
+`authorized_keys2` or `known_hosts` is public, optionally followed by one suffix:
+`~`, `.bak`, `.old`, `.orig`, `.save`, `.YYYYMMDD`, `.YYYYMMDDTHHMMSSZ`, or
+`.pre-`/`.missing-` plus one or more ASCII letters, digits, underscores, hyphens or
+dollar signs. Matching uses the whole component (case-sensitive on Unix,
+case-insensitive after Windows separator normalization). Only `.ssh` parent
+components are ignored for these public files; other sensitive parent components
+still fail. A public name used as a directory or embedded in a private filename
+grants no exemption, and other paths or credentials on the same line remain checked.
+Existing exact public-key/certificate exceptions remain, as does the standard OS
+guest TLS filename used by the fixed archive protocol in
+`internal/sessionruntime/bootstrap_archive_console.go`; its
 backups and alternate locations are rejected. These are text classifications, not
 filesystem lookups or proof of native filesystem behavior.
 
