@@ -59,8 +59,18 @@ checked for sensitive leaf names after spaces. The final component `authorized_k
 `authorized_keys2` or `known_hosts` is public, optionally followed by one suffix:
 `~`, `.bak`, `.old`, `.orig`, `.save`, `.YYYYMMDD`, `.YYYYMMDDTHHMMSSZ`, or
 `.pre-`/`.missing-` plus one or more ASCII letters, digits, underscores, hyphens or
-dollar signs. Matching uses the whole component (case-sensitive on Unix,
-case-insensitive after Windows separator normalization). Only `.ssh` parent
+dollar signs. The names and suffixes use ASCII matching in every mode
+(case-sensitive on Unix, ASCII case-insensitive after Windows separator
+normalization). Before granting this exemption, the checker determines the complete
+word: adjacent single-quoted, double-quoted and unquoted segments are joined,
+including empty quotes, shell backslash escapes and backslash-newline continuations.
+Adjoining filename text on either side of a public-name fragment remains part of
+the final component. Unclosed quotation, a dangling escape or an unevaluated
+parameter/command substitution cannot grant an exemption. Simple `$name` text is
+retained literally for the documented backup suffixes; no expansion is performed.
+Windows backslashes remain separators, including doubled source separators;
+Markdown backticks and Go raw literals delimit separate literal spans. Other source
+syntax is not evaluated and may fail closed. Only `.ssh` parent
 components are ignored for these public files; other sensitive parent components
 still fail. A public name used as a directory or embedded in a private filename
 grants no exemption, and other paths or credentials on the same line remain checked.

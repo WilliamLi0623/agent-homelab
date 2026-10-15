@@ -474,7 +474,12 @@ def check_paths(name, lines, expected, category='private home key or credential 
         if mode == 'index':
             command.append('--cached')
         result = subprocess.run(command, capture_output=True, text=True)
-        wanted = {f'FAIL: {category}\n  {filename}:{n}' for n in range(1, len(lines) + 1)}
+        starts = []
+        number = 1
+        for line in lines:
+            starts.append(number)
+            number += line.count('\n') + 1
+        wanted = {f'FAIL: {category}\n  {filename}:{n}' for n in starts}
         diagnostics = re.findall(r'FAIL: [^\n]+\n  [^\n]+', result.stdout)
         found = set(diagnostics)
         valid = (result.returncode == expected and not result.stderr)
@@ -545,8 +550,92 @@ decoys = ['authorized_keys/id_rsa', 'authorized_keys2/id_ed25519.old', 'known_ho
 check_paths('public-name decoys', [line for root in roots for leaf in decoys
             for line in spellings(root + ssh_directory + leaf)], 1)
 check_paths('Unix case remains exact', [target.upper(), target.replace('authorized_keys', 'AUTHORIZED_KEYS')], 1)
-check_paths('Windows public case', [r'E:\custom\.SSH\AUTHORIZED_KEYS.OLD',
-                                  r'\\fixture-server\share\.SSH\KNOWN_HOSTS'], 0)
+check_paths('Windows public case', [r'E:\custom' + r'\.SSH\AUTHORIZED_KEYS.OLD',
+                                  r'\\fixture-server\share' + r'\.SSH\KNOWN_HOSTS'], 0)
+
+# R5-A: each expression is one shell word, not a public quoted fragment. Pair
+# every spelling with its complete literal; check Bash's lexical result without
+# reading files or expanding any variables. Windows paths use forward slashes
+# here, and quoted backslashes below, so the expressions also have Bash semantics.
+word_pairs = []
+public_words = []
+filename = 'shell_words.sh'
+for root in ('/root', '/home/fixture', '/Users/fixture', '/custom/fixture',
+             'E:/custom/fixture', '//fixture-server/share/fixture'):
+    directory = root + ssh_directory
+    for leaf in public_names:
+        public = directory + leaf
+        for tail in ('.pem', '_id_ed25519', '.old.key'):
+            literal = public + tail
+            for word in ("'" + public + "'" + tail,
+                         '"' + public + '"' + tail,
+                         public + "''" + tail, public + '""' + tail,
+                         "'" + public + "''" + tail + "'",
+                         '"' + public + '"' + "'" + tail + "'",
+                         "'" + public + "'\\" + tail,
+                         "'" + public + "'\\\n" + tail,
+                         '"' + public + '\\\n' + tail + '"'):
+                word_pairs.append((word, literal))
+        for prefix, tail in (('PRIVATE_', ''), ('id_rsa_', '.pem')):
+            literal = directory + prefix + leaf + tail
+            word_pairs.extend([
+                ("'" + directory + prefix + "'" + leaf + tail, literal),
+                ('"' + directory + prefix + '"' + "'" + leaf + "'" + tail, literal),
+                (directory + "'" + prefix + "'" + leaf + "''" + tail, literal),
+            ])
+        # Split inside the public name, with both harmless and private endings.
+        for join in ("''", '""', "'" + leaf[:4] + "'", '"' + leaf[:4] + '"'):
+            head = public if join in ("''", '""') else directory
+            rest = '' if join in ("''", '""') else leaf[4:]
+            public_words.append(head + join + rest)
+            word_pairs.append((head + join + rest + '.pem', public + '.pem'))
+        public_words.extend(["'" + directory + leaf[:4] + "''" + leaf[4:] + "'",
+                             '"' + directory + leaf[:4] + '""' + leaf[4:] + '"',
+                             directory + leaf[:4] + '\\\n' + leaf[4:],
+                             '"' + public + '"' + "'.bak'"])
+for root in (r'E:\custom\fixture', r'\\fixture-server\share\fixture'):
+    for leaf in public_names:
+        public = root + '\\' + '.ssh' + '\\' + leaf
+        for tail in ('.pem', '_id_ed25519'):
+            word_pairs.append(("'" + public + "'" + tail, public + tail))
+        public_words.append("'" + public[:-4] + "''" + public[-4:] + "'")
+
+# The root can itself cross a quote boundary, leaving no complete raw path.
+for public in (target, 'E:/custom/fixture' + ssh_directory + 'known_hosts'):
+    for cut in (1, 2, 3):
+        word = "'" + public[:cut] + "'" + public[cut:]
+        public_words.append(word)
+        word_pairs.append((word + '.pem', public + '.pem'))
+for char in ('\u00a0', '\u2003', '\v', '\f', '\r'):
+    # These are filename characters, not shell word separators.
+    word_pairs.append(("'" + target + "'" + char + '.pem', target + char + '.pem'))
+
+script = '\n'.join("printf '%s\\0' " + word for word, _ in word_pairs)
+resolved = subprocess.run(['bash', '--noprofile', '--norc', '-c', script],
+                          capture_output=True, check=True)
+assert not resolved.stderr
+assert resolved.stdout.decode().split('\0')[:-1] == [literal for _, literal in word_pairs]
+check_paths('R5-A concatenated private words', [word for word, _ in word_pairs], 1)
+check_paths('R5-A equivalent complete literals', ["'" + literal + "'" for _, literal in word_pairs], 1)
+check_paths('R5-A complete public words', public_words, 0)
+check_paths('R5-A undetermined words fail closed',
+            ["'" + target, '"' + target, target + '\\',
+             "'" + target + "'${SUFFIX}", "'" + target + "'$(suffix)",
+             "'" + target + "'.pre-$(suffix)", "'" + target + "'*.pem",
+             "'" + target + "'.bak{.pem,}", "'" + target + "'.bak[ab]",
+             "'" + target + "'$''", "'" + target + "'`suffix`"], 1)
+
+# R5-B: Unicode case folding must never widen the documented ASCII grammar.
+check_paths('R5-B non-ASCII backup suffixes',
+            [root + ssh_directory + leaf + suffix + char
+             for root in ('/root', 'E:/custom/fixture', r'E:\custom\fixture')
+             for leaf in public_names for suffix in ('.pre-copy-', '.missing-copy-')
+             for char in ('\u0130', '\u0131', '\u017f', '\u212a')], 1)
+check_paths('R5-B non-ASCII public names',
+            ['E:/custom/fixture' + ssh_directory + leaf
+             for leaf in ('author\u0130zed_keys', 'author\u0131zed_keys', 'authorized_key\u017f',
+                          'authorized_\u212aeys', 'known_ho\u017fts', '\u212anown_hosts')], 1)
+filename = 'public_key_paths_test.go'
 for suffix in ('', '.bak'):
     public = target + suffix
     private = '/root/' + '.ssh/' + 'id_rsa.old'
