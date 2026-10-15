@@ -1,0 +1,17 @@
+# Synthetic offline fixtures
+
+All files here are documentation/test data. The text payloads are not runnable
+artifacts, templates, credential files or actual upstream notices/recipes. Full
+revision strings and version `1.0.0` are synthetic; digests are computed from these
+exact text bytes. No fixture supplies a real Hermes dependency environment.
+
+- `site-a.json` / `artifacts-a`: workers 3000–3099, limit 2, large limit 1.
+- `site-b.json` / `artifacts-b`: workers 3200–3299, limit 4, large limit 2.
+- `missing.json` / `artifacts-a`: declared environment file is absent.
+- `mismatched.json` / `artifacts-a`: declared environment digest is deliberately wrong.
+- `unresolved.json` / `artifacts-a`: environment and launcher are unresolved,
+  and the runner entry is absent.
+
+The first two yield exit 0; the last three yield exit 3. Other negative cases are
+derived in memory by `test_preflight.py`, including private-state paths that are
+never opened. Temporary filesystem probes use only synthetic bytes.
