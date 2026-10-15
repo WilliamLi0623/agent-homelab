@@ -55,25 +55,20 @@ Key-path checks cover backups, absolute Unix key-file paths, and Windows drive a
 UNC paths, including service profiles and custom roots. Windows separators and case
 are normalized; macOS home-root casing is recognized. Single-, double- and
 backtick-quoted paths retain spaces and escaped quotes; unquoted paths are also
-checked for sensitive leaf names after spaces. The final component `authorized_keys`,
-`authorized_keys2` or `known_hosts` is public, optionally followed by one suffix:
-`~`, `.bak`, `.old`, `.orig`, `.save`, `.YYYYMMDD`, `.YYYYMMDDTHHMMSSZ`, or
-`.pre-`/`.missing-` plus one or more ASCII letters, digits, underscores, hyphens or
-dollar signs. The names and suffixes use ASCII matching in every mode
-(case-sensitive on Unix, ASCII case-insensitive after Windows separator
-normalization). Before granting this exemption, the checker determines the complete
-word: adjacent single-quoted, double-quoted and unquoted segments are joined,
-including empty quotes, shell backslash escapes and backslash-newline continuations.
-Adjoining filename text on either side of a public-name fragment remains part of
-the final component. Unclosed quotation, a dangling escape or an unevaluated
-parameter/command substitution cannot grant an exemption. Simple `$name` text is
-retained literally for the documented backup suffixes; no expansion is performed.
-Windows backslashes remain separators, including doubled source separators;
-Markdown backticks and Go raw literals delimit separate literal spans. Other source
-syntax is not evaluated and may fail closed. Only `.ssh` parent
-components are ignored for these public files; other sensitive parent components
-still fail. A public name used as a directory or embedded in a private filename
-grants no exemption, and other paths or credentials on the same line remain checked.
+checked for sensitive leaf names after spaces. The checker has no lexical notion
+of a "public key file": `authorized_keys`-style paths and `known_hosts` paths are
+checked like other credential paths, without evaluating shell words or expressions.
+Eight known synthetic public-key sites in `deploy/proxmox/Inject-AuthorizedKey.ps1`
+and `tests/proxmox/Test-InjectAuthorizedKey.ps1` are suppressed by an exact
+repository-relative path plus stripped physical-line allowlist inside the checker.
+Only leading and trailing whitespace is ignored. Each entry must occur exactly
+once in its file in the scanned snapshot; duplicated lines exempt neither occurrence.
+Other files, modified lines and neighboring lines receive no site exception.
+The suppression covers only the private-home-key/credential-path category; every
+other category on the same line remains checked. The allowlist has a hard cap of
+eight entries and is reviewed with the checker. Adding a site requires editing
+that allowlist and its tests; the test suite fails for stale or dangling entries.
+Working-tree and `--cached` scans apply the same rule to their respective snapshots.
 Existing exact public-key/certificate exceptions remain, as does the standard OS
 guest TLS filename used by the fixed archive protocol in
 `internal/sessionruntime/bootstrap_archive_console.go`; its

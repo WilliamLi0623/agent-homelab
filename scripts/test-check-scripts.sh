@@ -335,7 +335,7 @@ fixture 'R2 placeholder component cannot hide concrete Windows root' leak_test.g
 for root in 'C:\Users\<user>' 'c:/uSeRs/<user>' '/Users/<user>' '/uSeRs/<user>'; do
   fixture 'R2 documentation home placeholders' clean.md 0 "$root/archive/client.pem.bak"
 done
-for value in /root/.ssh /etc/ssl/certs/ssl-cert-snakeoil.pem /etc/pve/pve-root-ca.pem; do
+for value in /root/.ssh /root/.ssh/authorized_keys '~/.ssh/authorized_keys' /etc/ssl/certs/ssl-cert-snakeoil.pem /etc/pve/pve-root-ca.pem; do
   fixture 'R2 exact public destination exception' clean.md 0 "$value"
   fixture 'R2 public destination exception is exact' leak.md 1 "$value.bak"
 done
@@ -452,204 +452,202 @@ value='/custom/fixture/space directory/'"client.pem"
 fixture 'R3-B preceding placeholder cannot exempt second path' leak.md 1 "/home/<user>/space directory/client.pem $value" utf-8 1 "$value" 'private home key or credential path'
 fixture 'R3-B preceding public file cannot exempt second path' leak.md 1 "/etc/pve/pve-root-ca.pem $value" utf-8 1 "$value" 'private home key or credential path'
 
-# Public SSH files are classified by their final component, never by a word
-# elsewhere in the line. Batch the root/suffix/quotation matrix, checking every
-# physical line in both modes so one rejected path cannot mask another bypass.
-python3 - <<'PY'
-import json
+# Exact public-key sites: independent literal fixtures, never filename lexing.
+# Both scan modes must compare the requested snapshot, including uniqueness.
+python3 - "$here/.." <<'PY'
+import ast
 import pathlib
-import re
 import subprocess
+import sys
 
-filename = 'public_key_paths_test.go'
+source_root = pathlib.Path(sys.argv[1]).resolve()
+checker = pathlib.Path('scripts/check-public-hygiene.sh')
+category = 'private home key or credential path'
 failures = 0
-
-
-def check_paths(name, lines, expected, category='private home key or credential path'):
-    global failures
-    pathlib.Path(filename).write_text('\n'.join(lines) + '\n')
-    subprocess.run(['git', 'add', '--', filename], check=True)
-    for mode in ('tree', 'index'):
-        command = ['bash', 'scripts/check-public-hygiene.sh']
-        if mode == 'index':
-            command.append('--cached')
-        result = subprocess.run(command, capture_output=True, text=True)
-        starts = []
-        number = 1
-        for line in lines:
-            starts.append(number)
-            number += line.count('\n') + 1
-        wanted = {f'FAIL: {category}\n  {filename}:{n}' for n in starts}
-        diagnostics = re.findall(r'FAIL: [^\n]+\n  [^\n]+', result.stdout)
-        found = set(diagnostics)
-        valid = (result.returncode == expected and not result.stderr)
-        if expected:
-            # Exact diagnostic text also proves no synthetic value is printed.
-            valid = valid and found == wanted and result.stdout == '\n'.join(diagnostics) + '\n'
-        else:
-            valid = valid and result.stdout == 'public hygiene: OK\n'
-        print(f'{"ok  " if valid else "FAIL"} public SSH {name} ({mode}, {len(lines)} lines)')
-        failures += not valid
-    subprocess.run(['git', 'rm', '-q', '--cached', '--', filename], check=True)
-    pathlib.Path(filename).unlink()
-
-
-def spellings(value):
-    return [value, "'" + value + "'", '"' + value + '"', '`' + value + '`',
-            json.dumps(value), 'var path = ' + json.dumps(value), 'var path = `' + value + '`']
-
-
-# All eight merged WP-5 shapes, with both separators and plain/quoted forms.
+installer = 'deploy/proxmox/Inject-AuthorizedKey.ps1'
+tests = 'tests/proxmox/Test-InjectAuthorizedKey.ps1'
 guest = 'guest/home/' + '.ssh/' + 'authorized_keys'
 target = '/root/' + '.ssh/' + 'authorized_keys'
-wp5 = [
-    'backup=' + target + '.pre-codex-key-$stamp',
-    'missing=' + target + '.missing-pre-codex-key-$stamp',
-    'chown() { [ "$#" -eq 2 ] && [ "$2" = "$WP5_CASE/' + guest + '" ]; }',
-    'chmod() { [ "$#" -eq 2 ] && [ "$1" = 600 ] && [ "$2" = "$WP5_CASE/' + guest + '" ]; }',
-    '[ "$#" -eq 3 ] && [ "$1" = -c ] && [ "$2" = "%a" ] && [ "$3" = "$WP5_CASE/' + guest + '" ] || return 95',
-    "Set-Content -LiteralPath (Join-Path $root '" + guest + "') -Value 'existing-synthetic-key'",
-    "Assert ((Get-Content -LiteralPath (Join-Path $Case.Root '" + guest + "') -Raw).Trim() -eq 'existing-synthetic-key')",
-    "$keys = @(Get-Content -LiteralPath (Join-Path $case.Root '" + guest + "'))",
+sites = [
+    (installer, 'backup=' + target + '.pre-codex-key-$stamp'),
+    (installer, 'missing=' + target + '.missing-pre-codex-key-$stamp'),
+    (tests, 'chown() { [ "$#" -eq 2 ] && [ "$2" = "$WP5_CASE/' + guest + '" ]; }'),
+    (tests, 'chmod() { [ "$#" -eq 2 ] && [ "$1" = 600 ] && [ "$2" = "$WP5_CASE/' + guest + '" ]; }'),
+    (tests, '''[ "$#" -eq 3 ] && [ "$1" = -c ] && [ "$2" = '%a' ] && [ "$3" = "$WP5_CASE/''' + guest + '" ] || return 95'),
+    (tests, "Set-Content -LiteralPath (Join-Path $root '" + guest + "') -Value 'existing-synthetic-key'"),
+    (tests, "Assert ((Get-Content -LiteralPath (Join-Path $Case.Root '" + guest + "') -Raw).Trim() -eq 'existing-synthetic-key') 'guest key unchanged on refusal'"),
+    (tests, "$keys = @(Get-Content -LiteralPath (Join-Path $case.Root '" + guest + "'))"),
 ]
-check_paths('WP-5 expressions', [line for value in wp5 for line in (value, value.replace('/', '\\'))], 0)
-check_paths('WP-5 path spellings', [line for value in (guest, '$WP5_CASE/' + guest,
-            target + '.pre-codex-key-$stamp', target + '.missing-pre-codex-key-$stamp')
-            for path in (value, value.replace('/', '\\')) for line in spellings(path)], 0)
 
-roots = [
-    '/home/fixture', '/root', '~', '/Users/fixture', '/uSeRs/fixture',
-    '/var/lib/fixture', '/var/home/fixture', '/srv/fixture', '/export/home/fixture', '/custom/fixture',
-    'C:\\' + 'uSeRs\\test', 'c:\\' + 'users\\test', 'C:/' + 'USERS/test', 'c:\\' + 'UsErS/test',
-    'C:\\\\' + 'uSeRs\\\\test', r'C:\Windows\ServiceProfiles\LocalService',
-    'd:/WINDOWS/system32/config/systemprofile', r'E:\custom\fixture',
-    r'\\fixture-server\share\fixture', '//fixture-server/share/fixture', r'\\fixture-server/share\fixture',
-    r'\\?\C:\custom\fixture', r'\\?\UNC\fixture-server\share\fixture',
-    '/Users/fixture/Library/Application Support', '/custom/fixture/archive folder',
-    'C:\\' + 'Users\\test\\App Data', r'C:\Windows\ServiceProfiles\LocalService\App Data',
-    r'\\fixture-server\shared folder', 'D:/custom/fixture/archive folder',
-]
-suffixes = ['', '.bak', '.old', '~', '.orig', '.save', '.20261014', '.20261014T120000Z']
-public_names = ['authorized_keys', 'authorized_keys2', 'known_hosts']
-public_suffixes = suffixes + ['.pre-codex-key-$stamp', '.missing-pre-codex-key-$stamp',
-                             '.pre-codex-key-__STAMP__', '.missing-pre-codex-key-__STAMP__']
-ssh_directory = '/' + '.ssh/'
-check_paths('public leaf matrix', [line for root in roots for leaf in public_names
-            for suffix in public_suffixes for line in spellings(root + ssh_directory + leaf + suffix)], 0)
 
-private_names = ['id_rsa', 'id_ed25519', 'client.pem', 'signing.key']
-check_paths('private backup matrix', [line for root in roots for leaf in private_names
-            for suffix in suffixes for line in spellings(root + ssh_directory + leaf + suffix)], 1)
-decoys = ['authorized_keys/id_rsa', 'authorized_keys2/id_ed25519.old', 'known_hosts/client.pem',
-          'authorized_keys.pre-copy/id_rsa.bak', 'id_rsa.authorized_keys?', 'id_ed25519.authorized_keys2',
-          'id_rsa.known_hosts', 'authorized_keys.pem', 'authorized_keys2.key', 'known_hosts.p12',
-          'authorized_keys-extra', 'authorized_keys.pre-', 'authorized_keys.missing-',
-          'authorized_keys.pre-copy.pem', 'known_hosts.old.key',
-          'id_rsa/authorized_keys', 'client.pem/known_hosts', '.codex-accounts/authorized_keys',
-          'secret-material/known_hosts', 'token-store/authorized_keys2']
-check_paths('public-name decoys', [line for root in roots for leaf in decoys
-            for line in spellings(root + ssh_directory + leaf)], 1)
-check_paths('Unix case remains exact', [target.upper(), target.replace('authorized_keys', 'AUTHORIZED_KEYS')], 1)
-check_paths('Windows public case', [r'E:\custom' + r'\.SSH\AUTHORIZED_KEYS.OLD',
-                                  r'\\fixture-server\share' + r'\.SSH\KNOWN_HOSTS'], 0)
+def verify(name, condition):
+    global failures
+    print(f'{"ok  " if condition else "FAIL"} exact sites {name}')
+    failures += not condition
 
-# R5-A: each expression is one shell word, not a public quoted fragment. Pair
-# every spelling with its complete literal; check Bash's lexical result without
-# reading files or expanding any variables. Windows paths use forward slashes
-# here, and quoted backslashes below, so the expressions also have Bash semantics.
-word_pairs = []
-public_words = []
-filename = 'shell_words.sh'
-for root in ('/root', '/home/fixture', '/Users/fixture', '/custom/fixture',
-             'E:/custom/fixture', '//fixture-server/share/fixture'):
-    directory = root + ssh_directory
-    for leaf in public_names:
-        public = directory + leaf
-        for tail in ('.pem', '_id_ed25519', '.old.key'):
-            literal = public + tail
-            for word in ("'" + public + "'" + tail,
-                         '"' + public + '"' + tail,
-                         public + "''" + tail, public + '""' + tail,
-                         "'" + public + "''" + tail + "'",
-                         '"' + public + '"' + "'" + tail + "'",
-                         "'" + public + "'\\" + tail,
-                         "'" + public + "'\\\n" + tail,
-                         '"' + public + '\\\n' + tail + '"'):
-                word_pairs.append((word, literal))
-        for prefix, tail in (('PRIVATE_', ''), ('id_rsa_', '.pem')):
-            literal = directory + prefix + leaf + tail
-            word_pairs.extend([
-                ("'" + directory + prefix + "'" + leaf + tail, literal),
-                ('"' + directory + prefix + '"' + "'" + leaf + "'" + tail, literal),
-                (directory + "'" + prefix + "'" + leaf + "''" + tail, literal),
-            ])
-        # Split inside the public name, with both harmless and private endings.
-        for join in ("''", '""', "'" + leaf[:4] + "'", '"' + leaf[:4] + '"'):
-            head = public if join in ("''", '""') else directory
-            rest = '' if join in ("''", '""') else leaf[4:]
-            public_words.append(head + join + rest)
-            word_pairs.append((head + join + rest + '.pem', public + '.pem'))
-        public_words.extend(["'" + directory + leaf[:4] + "''" + leaf[4:] + "'",
-                             '"' + directory + leaf[:4] + '""' + leaf[4:] + '"',
-                             directory + leaf[:4] + '\\\n' + leaf[4:],
-                             '"' + public + '"' + "'.bak'"])
-for root in (r'E:\custom\fixture', r'\\fixture-server\share\fixture'):
-    for leaf in public_names:
-        public = root + '\\' + '.ssh' + '\\' + leaf
-        for tail in ('.pem', '_id_ed25519'):
-            word_pairs.append(("'" + public + "'" + tail, public + tail))
-        public_words.append("'" + public[:-4] + "''" + public[-4:] + "'")
 
-# The root can itself cross a quote boundary, leaving no complete raw path.
-for public in (target, 'E:/custom/fixture' + ssh_directory + 'known_hosts'):
-    for cut in (1, 2, 3):
-        word = "'" + public[:cut] + "'" + public[cut:]
-        public_words.append(word)
-        word_pairs.append((word + '.pem', public + '.pem'))
-for char in ('\u00a0', '\u2003', '\v', '\f', '\r'):
-    # These are filename characters, not shell word separators.
-    word_pairs.append(("'" + target + "'" + char + '.pem', target + char + '.pem'))
+def valid_sites(entries, limit, contents):
+    return (limit == 8 and len(entries) == 8 and len(set(entries)) == len(entries)
+            and set(entries) == set(sites)
+            and all(line == line.strip() and
+                    sum(candidate.strip() == line for candidate in contents.get(path, [])) == 1
+                    for path, line in entries))
 
-script = '\n'.join("printf '%s\\0' " + word for word, _ in word_pairs)
-resolved = subprocess.run(['bash', '--noprofile', '--norc', '-c', script],
-                          capture_output=True, check=True)
-assert not resolved.stderr
-assert resolved.stdout.decode().split('\0')[:-1] == [literal for _, literal in word_pairs]
-check_paths('R5-A concatenated private words', [word for word, _ in word_pairs], 1)
-check_paths('R5-A equivalent complete literals', ["'" + literal + "'" for _, literal in word_pairs], 1)
-check_paths('R5-A complete public words', public_words, 0)
-check_paths('R5-A undetermined words fail closed',
-            ["'" + target, '"' + target, target + '\\',
-             "'" + target + "'${SUFFIX}", "'" + target + "'$(suffix)",
-             "'" + target + "'.pre-$(suffix)", "'" + target + "'*.pem",
-             "'" + target + "'.bak{.pem,}", "'" + target + "'.bak[ab]",
-             "'" + target + "'$''", "'" + target + "'`suffix`"], 1)
 
-# R5-B: Unicode case folding must never widen the documented ASCII grammar.
-check_paths('R5-B non-ASCII backup suffixes',
-            [root + ssh_directory + leaf + suffix + char
-             for root in ('/root', 'E:/custom/fixture', r'E:\custom\fixture')
-             for leaf in public_names for suffix in ('.pre-copy-', '.missing-copy-')
-             for char in ('\u0130', '\u0131', '\u017f', '\u212a')], 1)
-check_paths('R5-B non-ASCII public names',
-            ['E:/custom/fixture' + ssh_directory + leaf
-             for leaf in ('author\u0130zed_keys', 'author\u0131zed_keys', 'authorized_key\u017f',
-                          'authorized_\u212aeys', 'known_ho\u017fts', '\u212anown_hosts')], 1)
-filename = 'public_key_paths_test.go'
-for suffix in ('', '.bak'):
-    public = target + suffix
-    private = '/root/' + '.ssh/' + 'id_rsa.old'
-    check_paths('adjacent private paths', [public + ' ' + private, private + ' ' + public,
-                '"' + public + ' ' + private + '"', '"' + private + ' ' + public + '"'], 1)
-    for material, category in [('-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'private key block'),
-                               ('ghp_' + '7' * 36, 'credential-shaped token'),
-                               ('{"access_' + 'token":"synthetic-auth-value"}', 'OAuth/auth JSON value')]:
-        check_paths('adjacent credentials', [public + ' ' + material, material + ' ' + public], 1, category)
+# Read only literal data from the checker; never execute it to obtain expected
+# sites. Any stale, missing, duplicate or over-cap entry fails the full suite.
+source = checker.read_text().split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+constants = {node.targets[0].id: ast.literal_eval(node.value)
+             for node in ast.parse(source).body
+             if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+             and node.targets[0].id in ('public_key_file_sites', 'public_key_file_site_limit')}
+entries = constants.get('public_key_file_sites', ())
+limit = constants.get('public_key_file_site_limit', 0)
+real_files = {path: (source_root / path).read_text().split('\n') for path, _ in sites}
+verify('allowlist has eight unique live entries and a hard cap', valid_sites(entries, limit, real_files))
+# Exercise the same liveness check on damaged copies, without touching sources.
+for path, line in sites:
+    stale = {name: [text for text in lines if text.strip() != line]
+             for name, lines in real_files.items()}
+    verify('liveness rejects a stale entry', not valid_sites(sites, 8, stale))
+    duplicate = {**real_files, path: real_files[path] + ['  ' + line + '\t']}
+    verify('liveness rejects a duplicated site', not valid_sites(sites, 8, duplicate))
+verify('liveness rejects missing files', not valid_sites(sites, 8, {}))
+verify('liveness rejects an extra entry', not valid_sites(sites + [sites[0]], 8, real_files))
+verify('liveness rejects a raised cap', not valid_sites(sites, 9, real_files))
+
+
+def grouped(pairs):
+    contents = {}
+    for path, line in pairs:
+        contents.setdefault(path, []).append(line)
+    return contents
+
+
+def write(contents, stage=True):
+    for name, lines in contents.items():
+        path = pathlib.Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('\n'.join(lines) + '\n')
+    if stage:
+        subprocess.run(['git', 'add', '--', *contents], check=True)
+
+
+def clear(contents):
+    subprocess.run(['git', 'rm', '-q', '-f', '--cached', '--', *contents], check=True)
+    for path in contents:
+        pathlib.Path(path).unlink()
+
+
+def scan(name, mode, expected):
+    command = ['bash', str(checker)] + (['--cached'] if mode == 'index' else [])
+    result = subprocess.run(command, capture_output=True, text=True)
+    # Compare every category/location, not just the aggregate exit code. Also
+    # proves diagnostics contain no fixture values or unrelated findings.
+    wanted = ''.join(f'FAIL: {kind}\n  {path}:{number}\n'
+                     for path, number, kind in sorted(expected)) if expected else 'public hygiene: OK\n'
+    verify(f'{name} ({mode})', result.returncode == bool(expected)
+           and result.stdout == wanted and not result.stderr)
+
+
+def findings(contents, kind=category):
+    return {(path, n, kind) for path, lines in contents.items()
+            for n, line in enumerate(lines, 1) if line.strip()}
+
+
+def check(name, contents, expected):
+    write(contents)
+    for mode in ('tree', 'index'):
+        scan(name, mode, expected)
+    clear(contents)
+
+
+exact = grouped(sites)
+check('eight exact copies', exact, set())
+shifted = {path: ['', '', *[' \t' + line + ' \t\r' for line in lines]]
+           for path, lines in exact.items()}
+check('whitespace and line-number drift', shifted, set())
+for other in ('elsewhere.ps1', 'nested/' + tests, tests.lower()):
+    contents = {other: [line for _, line in sites]}
+    check('same text in another path', contents, findings(contents))
+# Wrong approved path, extra content, case change, and an edit outside the path
+# itself cannot retain an exception for a formerly matching line.
+for mutate in (lambda line: line + 'x', lambda line: 'x' + line,
+               lambda line: line.replace('authorized_keys', 'authorized_keyS'),
+               lambda line: line[:-1] + 'X'):
+    contents = grouped((path, mutate(line)) for path, line in sites)
+    check('one added or changed character', contents, findings(contents))
+swapped = grouped((tests if path == installer else installer, line) for path, line in sites)
+check('text in the other approved file', swapped, findings(swapped))
+private = '/home/fixture/' + '.ssh/' + 'id_ed25519'
+for mutate in (lambda line: line + ' ' + private,
+               lambda line: line.replace('authorized_keys', 'id_ed25519')):
+    contents = grouped((path, mutate(line)) for path, line in sites)
+    check('appended or substituted private path', contents, findings(contents))
+for material, kind in [('-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'private key block'),
+                       ('ghp_' + '7' * 36, 'credential-shaped token'),
+                       ('{"access_' + 'token":"synthetic-value"}', 'OAuth/auth JSON value')]:
+    contents = grouped((path, line + ' ' + material) for path, line in sites)
+    check('adjacent credential categories', contents, findings(contents) | findings(contents, kind))
+
+# Inject a synthetic independent rule into the scratch checker only: the exact
+# approved bytes still match, so this catches category-wide early returns.
+# Anchor to the fixture statements so the tracked checker data cannot match its
+# own synthetic rule. No scanner policy is changed in the source repository.
+original = checker.read_text()
+checker.write_text(original.replace('credential_patterns = {',
+                   'credential_patterns = {\n'
+                   '    "synthetic independent category": rx(r"^(?:backup=|missing=|chown|chmod|Set-Content|Assert|[][$]).*authorized_keys"),', 1))
+try:
+    check('other category on unchanged approved lines', exact,
+          findings(exact, 'synthetic independent category'))
+finally:
+    checker.write_text(original)
+
+duplicated = {path: lines + [''] + ['\t' + line + ' ' for line in lines]
+              for path, lines in exact.items()}
+check('duplicate rejects both occurrences', duplicated, findings(duplicated))
+neighbor = {path: lines + [private] for path, lines in exact.items()}
+check('neighboring line remains checked', neighbor,
+      {(path, len(lines), category) for path, lines in neighbor.items()})
+# Uniqueness and matching must consult only the requested Git snapshot.
+for staged, working, staged_findings, working_findings in (
+        (duplicated, exact, findings(duplicated), set()),
+        (exact, duplicated, set(), findings(duplicated))):
+    write(staged)
+    write(working, stage=False)
+    scan('snapshot-specific occurrence count', 'tree', working_findings)
+    scan('snapshot-specific occurrence count', 'index', staged_findings)
+    clear(staged)
+changed = grouped((path, line + 'x') for path, line in sites)
+for staged, working, staged_findings, working_findings in (
+        (changed, exact, findings(changed), set()),
+        (exact, changed, set(), findings(changed))):
+    write(staged)
+    write(working, stage=False)
+    scan('snapshot-specific exact content', 'tree', working_findings)
+    scan('snapshot-specific exact content', 'index', staged_findings)
+    clear(staged)
+
+# No shell-word or public-basename exemption remains. Reproduce both reviews
+# outside the older exact root destinations, using only inert synthetic text.
+lines = []
+for leaf in ('authorized_keys', 'authorized_keys2', 'known_hosts'):
+    public = '/home/fixture/' + '.ssh/' + leaf
+    lines.extend([public, "'" + public + "'.pem", public + "''_id_ed25519",
+                  "$(printf '%s' " + public + ').pem',
+                  "value=$(printf '%s' \"$(printf '%s' " + public + ')\").pem',
+                  "<<<$(printf '%s' " + public + ').pem',
+                  "`printf '%s' " + public + '`.pem',
+                  public + '.pem', public + '.pre-copy-\u0130'])
+for name in ('expressions.sh', 'expressions.md', 'expressions.go'):
+    contents = {name: lines}
+    check('former lexical exemptions rejected', contents, findings(contents))
 
 raise SystemExit(bool(failures))
 PY
 rc=$?
-assert 'public SSH path component regressions' '[ "$rc" -eq 0 ]'
+assert 'exact public-key site regressions' '[ "$rc" -eq 0 ]'
 
 # --cached scans the staged snapshot, not the working copy.
 printf 'host %s\n' "$ip" > staged.md

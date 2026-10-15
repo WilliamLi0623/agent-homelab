@@ -31,7 +31,7 @@ import json
 import re
 import subprocess
 import sys
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from urllib.parse import unquote, urlsplit
 
 
@@ -69,10 +69,51 @@ try:
 except (OSError, ValueError):
     error()
 
+# Exact synthetic public-key sites reviewed with this checker. Hard cap: eight
+# entries; adding a site requires editing/reviewing this data and its tests.
+# Compare only (repository-relative path, stripped physical line), never shell
+# words, substrings, patterns or fixed line numbers. Split literals keep the
+# allowlist's source from itself looking like a concrete credential path.
+public_key_file_site_limit = 8
+public_key_file_sites = (
+    ('deploy/proxmox/Inject-AuthorizedKey.ps1',
+     'backup=/root/' '.ssh/authorized_keys.pre-codex-key-$stamp'),
+    ('deploy/proxmox/Inject-AuthorizedKey.ps1',
+     'missing=/root/' '.ssh/authorized_keys.missing-pre-codex-key-$stamp'),
+    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+     'chown() { [ "$#" -eq 2 ] && [ "$2" = "$WP5_CASE/guest/home/' '.ssh/authorized_keys" ]; }'),
+    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+     'chmod() { [ "$#" -eq 2 ] && [ "$1" = 600 ] && [ "$2" = "$WP5_CASE/guest/home/' '.ssh/authorized_keys" ]; }'),
+    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+     '''[ "$#" -eq 3 ] && [ "$1" = -c ] && [ "$2" = '%a' ] && [ "$3" = "$WP5_CASE/guest/home/'''
+     '.ssh/authorized_keys" ] || return 95'),
+    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+     "Set-Content -LiteralPath (Join-Path $root 'guest/home/" ".ssh/authorized_keys') -Value 'existing-synthetic-key'"),
+    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+     "Assert ((Get-Content -LiteralPath (Join-Path $Case.Root 'guest/home/"
+     ".ssh/authorized_keys') -Raw).Trim() -eq 'existing-synthetic-key') 'guest key unchanged on refusal'"),
+    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+     "$keys = @(Get-Content -LiteralPath (Join-Path $case.Root 'guest/home/" ".ssh/authorized_keys'))"),
+)
+if (len(public_key_file_sites) > public_key_file_site_limit
+        or len(set(public_key_file_sites)) != len(public_key_file_sites)):
+    error()
+
+# Require exactly one occurrence in the selected snapshot. Duplicate text in the
+# same file exempts neither occurrence. Missing/stale sites grant no exception;
+# the regression suite additionally requires every entry to remain live.
+public_key_file_locations = set()
+for path, expected in public_key_file_sites:
+    matches = [number for number, line in files.get(path, []) if line.strip() == expected]
+    if len(matches) == 1:
+        public_key_file_locations.add((path, matches[0]))
+
 findings = set()
 
 
 def report(path, number, category):
+    if category == "private home key or credential path" and (path, number) in public_key_file_locations:
+        return
     findings.add((path, number, category))
 
 
@@ -108,12 +149,8 @@ marker = rx(r"//\s*hygiene:allow-synthetic:\s*(\S[^\r\n]{6,}\S)\s*$")
 # Go's lexical quoting rules suffice here; no Go toolchain or valid AST needed.
 # Consume unterminated literals/comments through EOF rather than trusting data.
 go_quoted_or_comment = rx(r'''//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)|'(?:\\.|[^'\\])*(?:'|\Z)|`[^`]*(?:`|\Z)''', re.S)
-# Exact, code-defined public-key directory, not a private identity location.
-public_key_paths = {"/root/.ssh"}
-# Public SSH leaf names, with at most one documented backup suffix. Full-match
-# after separator normalization; neither a substring nor a directory exemption.
-public_ssh_filename = r"(?:authorized_keys2?|known_hosts)(?:~|\.(?:bak|old|orig|save|[0-9]{8}(?:T[0-9]{6}Z)?|(?:pre|missing)-[A-Za-z0-9_$-]+))?"
-public_ssh_name = rx(r"authorized_keys2?|known_hosts", re.I | re.ASCII)
+# Exact, code-defined public-key destinations, not a filename classification.
+public_key_paths = {"/root/.ssh", "/root/.ssh/authorized_keys", "~/.ssh/authorized_keys"}
 # Source-defined public certificates, never private identities or their backups.
 public_certificate_paths = {"/etc/ssl/certs/ssl-cert-snakeoil.pem", "/etc/pve/pve-root-ca.pem"}
 # Standard OS guest artifact referenced by the fixed archive/removal protocol,
@@ -353,14 +390,14 @@ def allowed_host(host):
         return False
 
 
-def raw_key_path_candidates(line):
-    """Return path spellings and their source spans, including partial words."""
+def key_path_candidates(line):
+    """Inspect raw and quoted path spellings without evaluating source words."""
     windows_matches = list(windows_path.finditer(line))
     for match in windows_matches:
-        yield match[0], True, match.start(), match.end()
+        yield match[0], True
     for match in list(home_path.finditer(line)) + list(absolute_path.finditer(line)):
         if not any(w.start() <= match.start() < w.end() for w in windows_matches):
-            yield match[0], False, match.start(), match.end()
+            yield match[0], False
 
     for match in quoted_path.finditer(line):
         value = re.sub(r'''\\(["'`])''', r'\1', match[0][1:-1]).strip()
@@ -369,7 +406,7 @@ def raw_key_path_candidates(line):
             for i, root in enumerate(roots):
                 end = roots[i + 1].start() if i + 1 < len(roots) else len(value)
                 candidate = value[root.start():end].rstrip()
-                yield candidate, bool(windows_path.match(candidate)), match.start() + 1 + root.start(), match.start() + 1 + end
+                yield candidate, bool(windows_path.match(candidate))
 
     roots = list(path_root.finditer(line))
     for i, root in enumerate(roots):
@@ -379,148 +416,7 @@ def raw_key_path_candidates(line):
         # Each root ends before the next one: neither a documentation path nor
         # a public file can lend its exception to a later concrete key path.
         for leaf in private_leaf.finditer(value):
-            yield value[:leaf.end()], bool(windows_path.match(value)), root.start(), root.start() + leaf.end()
-
-
-def path_words(source, raw_literals):
-    """Join literal shell segments without evaluating expansions.
-
-    Keep source offsets and word boundaries so a regex fragment cannot authorize
-    an exemption. Backticks remain documentation/Go raw delimiters. Windows
-    backslashes remain path separators, including source-doubled separators.
-    """
-    chars, origins, words = [], [], []
-    pos = 0
-
-    def append(char, origin):
-        chars.append(char)
-        origins.append(origin)
-
-    while pos < len(source):
-        if source[pos] == '`' and raw_literals:
-            start, cooked_start = pos, len(chars)
-            end = source.find('`', pos + 1)
-            stop = len(source) if end < 0 else end
-            for offset in range(pos + 1, stop):
-                append(source[offset], offset)
-            pos = stop if end < 0 else stop + 1
-            words.append((start, pos, cooked_start, len(chars), end >= 0))
-            continue
-        if source[pos] in ' \t\n;|&()\x00':
-            append(source[pos], pos)
-            pos += 1
-            continue
-        start, cooked_start = pos, len(chars)
-        quote, complete, windows = '', True, False
-        while pos < len(source):
-            char = source[pos]
-            if char == '`' and raw_literals and not quote:
-                break
-            if not quote and char in ' \t\n;|&()\x00':
-                break
-            if char in '\"\'`' and (not quote or quote == char):
-                if char == '`':
-                    complete = False  # Shell command substitution is unknown.
-                quote = '' if quote else char
-                pos += 1
-                continue
-            if char == '$' and pos + 1 < len(source) and source[pos + 1] in '({\"\'':
-                complete = False  # No parameter, command or ANSI-C evaluation.
-            if char == '`' and quote == '\"':
-                complete = False
-            if char == '\\' and quote not in ("'", '`'):
-                if pos + 1 == len(source):
-                    complete = False
-                elif source[pos + 1] == '\n':
-                    pos += 2
-                    continue
-                else:
-                    windows = windows or bool(windows_path.search(source[start:pos + 2]))
-                    following = source[pos + 1]
-                    if (not windows and not quote) or (following in '\"$`' or (following == '\\' and not windows)):
-                        append(following, pos)
-                        pos += 2
-                        continue
-            append(char, pos)
-            pos += 1
-        words.append((start, pos, cooked_start, len(chars), complete and not quote))
-    return ''.join(chars), origins, words
-
-
-def key_path_candidates(source, raw_literals=False):
-    """Exempt only a complete public path, never an extracted quote fragment."""
-    if '/' not in source and '\\' not in source:
-        return
-    cooked, origins, words = path_words(source, raw_literals)
-    word_starts = [word[0] for word in words]
-
-    def resolved(start, end):
-        first = bisect_right(word_starts, start) - 1
-        last = bisect_right(word_starts, end - 1) - 1
-        if first < 0 or last < first:
-            return '', False
-        word = words[last]
-        if end > word[1] or not all(w[4] for w in words[first:last + 1]):
-            return '', False
-        begin = bisect_left(origins, start)
-        stop = word[3]
-        # Existing prose/quoted lists can contain separate absolute paths. A
-        # later root is a boundary only after whitespace, never inside a word.
-        for root in path_root.finditer(cooked, begin + 1, stop):
-            if cooked[root.start() - 1] in ' \t\n':
-                stop = root.start()
-                while stop > begin and cooked[stop - 1] in ' \t\n':
-                    stop -= 1
-                break
-        return cooked[begin:stop], True
-
-    for value, windows, start, end in raw_key_path_candidates(source):
-        whole, complete = resolved(start, end)
-        normalized = re.sub(r"[\\/]+", "/", whole) if windows else whole
-        if complete and public_ssh_path(normalized, windows):
-            yield whole, windows, True, start
-        else:
-            yield value, windows, False, start
-            if public_ssh_name.search(whole):
-                yield whole, windows, False, start
-
-    # Joining can also reveal a root split across quotes. Limit this additional
-    # inspection to public-name words: other source expressions keep their
-    # existing checks. Inspect individual words so punctuation outside a raw
-    # documentation/code literal cannot become part of that literal's filename.
-    for start, end, begin, stop, complete in words:
-        word = cooked[begin:stop]
-        if not public_ssh_name.search(word) or word == source[start:end]:
-            continue
-        for value, windows, offset, limit in raw_key_path_candidates(word):
-            whole, determined = resolved(origins[begin + offset], origins[begin + limit - 1] + 1)
-            yield whole or value, windows, complete and determined, start
-
-
-def path_logical_lines(lines):
-    """Keep continued words together; the lexer decides whether '\\' escapes LF."""
-    pending = []
-    for number, line in lines:
-        line = line.removesuffix('\r')  # CRLF source transport, not a word break.
-        if not pending:
-            first = number
-        pending.append(line)
-        if not line.endswith('\\'):
-            yield first, '\n'.join(pending)
-            pending = []
-    if pending:
-        yield first, '\n'.join(pending)
-
-
-def public_ssh_path(value, windows):
-    parent, separator, leaf = value.rpartition("/")
-    flags = re.ASCII | (re.I if windows else 0)
-    if not separator or not re.fullmatch(public_ssh_filename, leaf, flags):
-        return False
-    # A public leaf explains .ssh, but cannot excuse private-key or credential
-    # components elsewhere in the path. Keep every other sensitive-path check.
-    parent = re.sub(r"(?:^|/)\.ssh(?=/|$)", "/", parent, flags=flags)
-    return not sensitive_path.search(parent)
+            yield value[:leaf.end()], bool(windows_path.match(value))
 
 
 # Tunnel examples deliberately accept only simple YAML mappings/sequences and
@@ -638,21 +534,6 @@ for path, lines in files.items():
             end = match.end()
     if path.startswith("deploy/tunnel-client/"):
         check_tunnel_example(path, lines)
-    for first, line in (() if narrow else path_logical_lines(lines)):
-        for value, windows, complete, offset in key_path_candidates(line, path.endswith(('.md', '.go'))):
-            number = first + line.count('\n', 0, offset)
-            if windows:
-                value = re.sub(r"[\\/]+", "/", value)
-            if complete and public_ssh_path(value, windows):
-                continue
-            if windows:
-                if not windows_placeholder.match(value) and sensitive_path.search(value):
-                    report(path, number, "private home key or credential path")
-                continue
-            if home_placeholder.match(value) or value in public_key_paths or value in public_certificate_paths or value in guest_artifact_paths or (path == "deploy/proxmox/Inject-AuthorizedKey.ps1" and value in public_key_templates):
-                continue
-            if (home_path.match(value) or key_identity_path.search(value)) and sensitive_path.search(value):
-                report(path, number, "private home key or credential path")
     for number, line in lines:
         for category, pattern in credential_patterns.items():
             for match in pattern.finditer(line):
@@ -660,6 +541,16 @@ for path, lines in files.items():
                     report(path, number, category)
         if narrow:
             continue
+        for value, windows in key_path_candidates(line):
+            if windows:
+                value = re.sub(r"[\\/]+", "/", value)
+                if not windows_placeholder.match(value) and sensitive_path.search(value):
+                    report(path, number, "private home key or credential path")
+                continue
+            if home_placeholder.match(value) or value in public_key_paths or value in public_certificate_paths or value in guest_artifact_paths or (path == "deploy/proxmox/Inject-AuthorizedKey.ps1" and value in public_key_templates):
+                continue
+            if (home_path.match(value) or key_identity_path.search(value)) and sensitive_path.search(value):
+                report(path, number, "private home key or credential path")
         fixture = number in fixture_lines
         if not fixture:
             for match in ipv4.finditer(line):
