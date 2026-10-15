@@ -1,35 +1,73 @@
 # Codex Homelab
 
-An experimental control plane for isolated, headless coding tasks on dynamic Proxmox LXCs.
+An experimental homelab for isolated, headless coding tasks. The selected
+**no-Controller architecture** puts planning and scheduling in **Hermes Kanban**
+and its planner, scheduler and runner profiles. Worker operations go through the
+`homelab-ops-mcp` MCP server; the forced-command `homelab-run-agent` is the intended
+worker execution boundary. The legacy Controller/K3s execution line is frozen
+and abandoned as the path for new setups; its code and resources are preserved.
 
-Codex Homelab V3 accepts a task through the Controller REST API, the MCP gateway or the Web UI/BFF (the `codexctl` CLI is retired); the Controller resolves the model route; a dedicated LXC joins K3s; Codex produces a local commit; and the Controller records validation and the local ref and releases the worker. Branch push and PR creation (`internal/publication`) are not wired into any shipped binary: no `cmd/` or other package imports it.
+This repository is a **work in progress and not yet a turnkey reproducible install**.
+The replication plan is being designed. Source code, templates and datasets do
+not establish live deployment acceptance.
 
-## Status
+## Implementation and deployment status
 
-Canonical current status, tasks, blockers and decisions: [docs/CURRENT_STATE.md](docs/CURRENT_STATE.md).
+This matrix describes the checked-in tree. Canonical decisions, tasks and gates
+are recorded in [current state](docs/CURRENT_STATE.md).
 
-V3 migration is in progress. The former V2 bootstrap refuses to run when the V3 runtime freeze marker exists
-(`deploy/bootstrap/rebuild.ps1`); this pass did not verify that deployment marker. Do not treat this repository as a production orchestration system until compatibility, failure-injection, and security gates pass.
+| Status | Component or evidence | What is established |
+| --- | --- | --- |
+| Implemented in this repository | [Ops MCP server](cmd/homelab-ops-mcp/main.go) and [ops package](internal/opsmcp/) | Local stdio MCP transport, worker lifecycle and run tools, reconciliation, audit and platform adapters are present with source tests. This is source evidence, not proof of deployed enforcement or end-to-end execution. |
+| Implemented in this repository | [Hermes template files](deploy/hermes/README.md) | Planner, scheduler, runner and VM101 runner profile templates, Kanban configuration and MCP wiring examples are checked in. These are template artifacts, not an installed Hermes service. |
+| Implemented in this repository | [Scheduler evaluation datasets](docs/evals/noncontroller-scheduler/README.md) | Routing, planner decomposition, planner anomaly and injection JSONL datasets and a documented scoring method are present. Datasets do not establish evaluation acceptance. |
+| In review or not merged yet | Forced-command run agent and evaluation scorer | These are separate implementation lanes and are absent from this tree. Their readiness must not be inferred from the MCP client or the dataset documentation. |
+| Template or not deployed | Hermes profiles and the complete no-Controller execution path | The checked-in configuration remains templates. Live setup, credential and account isolation, platform enforcement, reconciliation and end-to-end acceptance gates remain open. No deployment acceptance is claimed here. |
 
-## Inspect the migration plan
+## Responsibility boundaries
 
-From a clone of this repository, print the checked-in V3 phase manifest:
+The selected design is described in [architecture](docs/architecture.md):
 
-```powershell
-pwsh -NoProfile -File .\deploy\bootstrap\v3\Invoke-V3Migration.ps1 -ShowPlan
-```
+- **Hermes Kanban and its profiles** decompose and prioritize tasks, choose the
+  harness and worker profile, and decide when to create, reuse or release an instance.
+- **Ops MCP and the forced-command run agent** provide worker lifecycle and run
+  operations. Hermes reaches execution through these tools rather than calling
+  Proxmox or K3s directly.
+- **The platform boundary** is intended to enforce the restricted Proxmox pool
+  and token, tag checks, SSH forced commands, per-run isolation and configured
+  limits independently of agent prompts. This requires live acceptance evidence.
 
-The command is read-only. It prints `PLAN_VERSION=v3-final` followed by P0 through P30.
+An `UNKNOWN` outcome requires reading the platform's own record and reconciling
+it before any further action; it is never permission to repeat a mutation.
+See the [Hermes template guide](deploy/hermes/README.md) for its open live probe
+and deployment gates. Configuration examples must use documentation placeholders;
+real deployment values and credentials belong in private runtime configuration.
 
-## Execution model
+The ops server's `tail_run` exposes bounded structured status events, not raw
+worker logs. Returned content remains untrusted; filtering does not establish
+that arbitrary worker output is safe to disclose.
 
-- **Normal tasks:** `dedicated-lxc` is the only execution class the shipped Controller uses: intake always sets it (`internal/domain/task.go:40-48`), REST intake rejects an `execution_class` field and MCP `submit_task` has no such argument, and the dispatch path has no class selector (`internal/api/server.go:84-91`, `internal/mcp/server.go:401-407`, `internal/orchestrator/broker.go:33-43,57-81`). One active task receives one disposable LXC in VMID range 3000–3899; privileged worker templates are reserved in 3900–3902.
-- **Special tasks (design intent, not implemented):** `shared-lxc` and `vm-special` exist only as enum values (`internal/domain/task.go:8-10`); no code selects or routes to them. The intended policy is that VM101 serves only incompatible, dangerous or recovery work and that normal tasks never route there. The Controller does not route to VM101.
-- **Models:** the Controller resolves one fixed route per routing mode and role (`internal/modelrouter/routes.go:121-143`): in `normal` mode OpenAI `gpt-6-luna` over Responses at `high` effort for both roles; in `quota_fallback` mode GLM-5.3 Flash over Chat Completions at `max` effort for the worker role and Muse Spark over Responses at `xhigh` for the orchestrator role. The router performs no health-based selection or failover, and the mode changes only through the protected routing-state endpoint, which is also the sink of an automatic switch: running `cmd/codex-routing-agent` with the routing token enables automatic same-account provider switching: it posts `quota_fallback` on a quota signal and `normal` again when ordinary usage is allowed. Policy (`AGENTS.md`, D5) keeps that disabled in production until its gates pass, so the agent must not be deployed there; whether it runs anywhere is not verified here. Historical evidence (2026-09-23): one Controller-dispatched GLM-5.3 Flash task completed on the updated worker image. That does not establish the OpenAI or Muse worker paths, automatic switching, or the failure-injection matrix; see [operations](docs/operations.md).
-- **Secrets (policy):** runtime model credentials must not be committed or embedded in an LXC template. The Controller carries only Kubernetes Secret references for model routes, never credential values (`cmd/controller/config.go:207-233`); that no template or Proxmox mount holds a credential is a deployment fact this pass did not verify (see [security](docs/security.md)).
-- **Authentication:** ordinary Controller `/v1` routes carry no request authentication (finding B17); only recovery, Session-operator and routing-state routes have bearer tokens. Network placement is the protection today. See [security](docs/security.md).
+## Frozen archival material
 
-Read [architecture](docs/architecture.md) for responsibility boundaries, [deployment](docs/deployment.md) for staged gates and process configuration, [operations](docs/operations.md) for task workflows and the protected recovery runbook, [recovery](docs/recovery.md) for reconciliation rules, [security](docs/security.md) for isolation rules, and `docs/integrations/` for the [MCP gateway and Hermes](docs/integrations/hermes.md), [ChatGPT MCP app](docs/integrations/chatgpt-mcp-app.md) and [self-hosted UI](docs/integrations/self-hosted-ui.md) clients.
+The legacy Controller documents, services and bootstrap scripts are **frozen
+archival material, not the supported installation**, and **must not be used for
+new setups**. They are retained for historical inspection and recovery of the
+preserved environment. The Controller accepts no new tasks.
+
+This includes the [Controller source](cmd/controller/), the old
+[MCP gateway](cmd/mcp-gateway/), [task UI BFF](cmd/task-ui-bff/) and
+[routing agent](cmd/codex-routing-agent/), the [legacy service units](deploy/systemd/)
+and [bootstrap scripts](deploy/bootstrap/), including the V2 rebuild and V3
+migration entry points. They do not install the selected no-Controller design.
+
+The [security guide](docs/security.md), [deployment guide](docs/deployment.md),
+[operations guide](docs/operations.md), [recovery guide](docs/recovery.md),
+[legacy Hermes/MCP integration](docs/integrations/hermes.md),
+[ChatGPT MCP app integration](docs/integrations/chatgpt-mcp-app.md) and
+[self-hosted UI integration](docs/integrations/self-hosted-ui.md) describe the
+legacy path. The architecture document also retains a labelled legacy snapshot
+below its current design overview. Treat those historical instructions as archival,
+not as a quick-start or evidence that current gates have passed.
 
 ## License
 

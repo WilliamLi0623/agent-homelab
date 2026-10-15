@@ -1,0 +1,319 @@
+package opsmcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+// operation is a write-ahead record, never a license to retry. UNKNOWN includes
+// the crash window between persisting intent and observing a definitive result.
+type operation struct {
+	Kind     string
+	Card     string
+	Key      string
+	Params   json.RawMessage
+	Unknown  bool
+	VMID     int
+	Profile  Profile
+	RunID    string
+	Start    *StartRunRequest
+	Receipt  string
+	Released bool
+	Wire     []wireSubmission
+}
+
+// wireSubmission records intent for each distinct HTTP mutation before transport.
+type wireSubmission struct{ Method, Path string }
+type wireJournalContext struct{}
+type auditFenceContext struct{}
+type auditTargetContext struct{}
+
+func auditTarget(ctx context.Context, o *operation) {
+	if set, ok := ctx.Value(auditTargetContext{}).(func(*operation)); ok {
+		set(o)
+	}
+}
+
+func (s *Server) settle(ctx context.Context, o *operation, v any) error {
+	o.Unknown = true
+	s.operations[o.Key] = o
+	if s.save() != nil {
+		return ErrOutcomeUncertain
+	}
+	if audit, ok := ctx.Value(auditFenceContext{}).(func(any) error); ok {
+		if audit(v) != nil {
+			return ErrOutcomeUncertain
+		}
+	}
+	o.Unknown = false
+	if s.save() != nil {
+		o.Unknown = true
+		return ErrOutcomeUncertain
+	}
+	return nil
+}
+
+type journal struct {
+	Version    int
+	Operations map[string]*operation
+}
+
+func (s *Server) lock() (func(), error) {
+	s.operationMu.Lock()
+	if s.config.StatePath == "" {
+		s.operationMu.Unlock()
+		return nil, ErrInvalidArguments
+	}
+	f, err := openLocked(s.config.StatePath + ".lock")
+	if err != nil {
+		s.operationMu.Unlock()
+		return nil, ErrOutcomeUncertain
+	}
+	unlock := func() { _ = f.Close(); s.operationMu.Unlock() }
+	if err = s.load(); err != nil {
+		unlock()
+		return nil, ErrOutcomeUncertain
+	}
+	return unlock, nil
+}
+func (s *Server) load() error {
+	f, err := openJournal(s.config.StatePath)
+	if errors.Is(err, os.ErrNotExist) {
+		s.operations = map[string]*operation{}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 4<<20+1))
+	if err != nil || len(data) > 4<<20 {
+		return ErrOutcomeUncertain
+	}
+	var j journal
+	if err = json.Unmarshal(data, &j); err != nil || j.Version != 1 || j.Operations == nil {
+		return ErrOutcomeUncertain
+	}
+	for key, o := range j.Operations {
+		if o == nil || key != o.Key || !identifier.MatchString(o.Card) || len(o.Params) == 0 || !json.Valid(o.Params) {
+			return ErrOutcomeUncertain
+		}
+	}
+	s.operations = j.Operations
+	return nil
+}
+func (s *Server) save() error {
+	data, err := json.Marshal(journal{1, s.operations})
+	if err != nil || len(data) > 4<<20 {
+		return ErrOutcomeUncertain
+	}
+	dir := filepath.Dir(s.config.StatePath)
+	f, err := os.CreateTemp(dir, ".ops-intent-")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = os.Rename(name, s.config.StatePath); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+func (s *Server) submit(o *operation) error {
+	o.Unknown = true
+	s.operations[o.Key] = o
+	if err := s.save(); err != nil {
+		return ErrOutcomeUncertain
+	}
+	return nil
+}
+func (s *Server) mutate(ctx context.Context, kind, card, key, step string, params any, call func(context.Context, *operation) (any, error)) (any, error) {
+	if err := checkIdempotencyKey(card, key, step); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(params)
+	if err != nil || s.hasToken(string(data)) {
+		return nil, ErrInvalidArguments
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if old, ok := s.operations[key]; ok {
+		auditTarget(ctx, old)
+		if old.Kind != kind || old.Card != card || string(old.Params) != string(data) {
+			return nil, ErrIdempotencyConflict
+		}
+		if old.Unknown {
+			return nil, ErrOutcomeUncertain
+		}
+		v, err := s.observe(ctx, old)
+		if err != nil {
+			old.Unknown = true
+			_ = s.save()
+			return nil, ErrOutcomeUncertain
+		}
+		if err = s.settle(ctx, old, v); err != nil {
+			return nil, err
+		}
+		s.setLastReply(v)
+		return v, nil
+	}
+	o := &operation{Kind: kind, Card: card, Key: key, Params: data}
+	auditTarget(ctx, o)
+	wireCtx := context.WithValue(ctx, wireJournalContext{}, func(method, path string) error {
+		if s.operations[key] != o || !o.Unknown {
+			return ErrOutcomeUncertain
+		}
+		o.Wire = append(o.Wire, wireSubmission{method, path})
+		return s.save()
+	})
+	v, err := call(wireCtx, o)
+	if err != nil {
+		if _, submitted := s.operations[key]; submitted {
+			o.Unknown = true
+			_ = s.save()
+			return nil, ErrOutcomeUncertain
+		}
+		return nil, err
+	}
+	if err = s.settle(ctx, o, v); err != nil {
+		return nil, err
+	}
+	s.setLastReply(v)
+	return v, nil
+}
+
+// validatePinnedRun is called while the journal lock is held. A terminal
+// status for a changed host/harness/card cannot release the original slot.
+func (s *Server) validatePinnedRun(r RunRecord) error {
+	for _, o := range s.operations {
+		if o.Kind == "start_run" && o.Start != nil && (o.RunID == r.RunID || runIdentity(*o.Start) == r.RunID) {
+			return validateRun(r, r.RunID, o.Start)
+		}
+	}
+	return ErrOutcomeUncertain
+}
+func (s *Server) releaseRun(id string) {
+	for _, o := range s.operations {
+		if o.Kind == "start_run" && o.RunID == id {
+			o.Released = true
+		}
+	}
+}
+func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
+	switch o.Kind {
+	case "create_worker":
+		var req CreateWorkerRequest
+		if json.Unmarshal(o.Params, &req) != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		// Reconciliation searches by card when no response identity was returned.
+		g, found, err := s.proxmox.FindByCard(ctx, o.Card)
+		if err != nil || !found {
+			return nil, ErrOutcomeUncertain
+		}
+		if err = validateGuest(g, 0, o.Card, req.Profile); err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		if o.VMID != 0 && g.VMID != o.VMID {
+			return nil, ErrOutcomeUncertain
+		}
+		o.VMID = g.VMID
+		return workerView(g), nil
+	case "destroy_worker":
+		_, err := s.proxmox.GetGuest(ctx, o.VMID)
+		if !errors.Is(err, ErrNotFound) {
+			return nil, ErrOutcomeUncertain
+		}
+		for _, prior := range s.operations {
+			if prior.Kind == "create_worker" && prior.VMID == o.VMID {
+				prior.Released = true
+			}
+		}
+		return map[string]any{"vmid": o.VMID, "destroyed": true}, nil
+	case "snapshot_vm101", "rollback_vm101":
+		if o.Receipt == "" {
+			return nil, ErrOutcomeUncertain
+		}
+		done, err := s.proxmox.ObserveVM101(ctx, o.Receipt, o.Kind)
+		if err != nil || !done {
+			return nil, ErrOutcomeUncertain
+		}
+		return map[string]any{"settled": true, "vmid": 101}, nil
+	case "start_run":
+		if o.Start == nil {
+			return nil, ErrOutcomeUncertain
+		}
+		var r RunRecord
+		var err error
+		if o.RunID == "" {
+			r, err = s.ssh.FindRun(ctx, *o.Start)
+		} else {
+			r, err = s.ssh.GetRun(ctx, o.RunID)
+		}
+		if err != nil || validateRun(r, o.RunID, o.Start) != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		o.RunID = r.RunID
+		if terminal(r.Status) {
+			o.Released = true
+		}
+		return r, nil
+	case "cancel_run":
+		r, err := s.ssh.GetRun(ctx, o.RunID)
+		if err != nil || validateRun(r, o.RunID, nil) != nil || r.CardID != o.Card || s.validatePinnedRun(r) != nil || !terminal(r.Status) {
+			return nil, ErrOutcomeUncertain
+		}
+		if o.Kind == "cancel_run" && r.Status != RunStatusCanceled {
+			return nil, ErrOutcomeUncertain
+		}
+		s.releaseRun(r.RunID)
+		return map[string]any{"run_id": r.RunID, "canceled": true}, nil
+	}
+	return nil, ErrOutcomeUncertain
+}
+
+func (s *Server) reconcile(ctx context.Context, card, key string) (any, error) {
+	if !identifier.MatchString(card) {
+		return nil, ErrInvalidArguments
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	o, ok := s.operations[key]
+	if !ok || o.Card != card {
+		return nil, ErrNotFound
+	}
+	auditTarget(ctx, o)
+	v, err := s.observe(ctx, o)
+	if err != nil {
+		return nil, ErrOutcomeUncertain
+	}
+	if err = s.settle(ctx, o, v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}

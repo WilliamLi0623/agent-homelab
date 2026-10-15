@@ -1,0 +1,107 @@
+# =============================================================================
+# Hermes profile config template: scheduler
+# Scheme: no-Controller (Kanban schedule on guest 231, P6 live setup).
+# Status: TEMPLATE ONLY — nothing here is live. Documentation values only:
+# 192.0.2.0/24, example.invalid, pve-node, <pve-ssh-alias>, <user>.
+# No credentials, no real hosts, no secret values anywhere in this file.
+# =============================================================================
+# Provenance: P1b hermes-noncontroller-capability-2026-10-13.md
+# (agent/p1b-v2-20261013 @ 942b75c (corrected revision; original 233a67e superseded)) + WP1
+# hermes-kanban-capability-2026-10-12.md (agent/wp1-hermes-kanban-20261012 @
+# 9f4620e) + P1c-v2 hermes-escalation-probe-2026-10-13.md (APPROVED; @
+# 904da96). Subject Hermes Agent v0.21.6 (upstream 908e4a4b, install stamp
+# 818c13be). Keys verified read-only against that pinned checkout.
+# PROVEN keys used below: model.provider / model.default (cli-config.yaml.
+# example:75-77 accepts BOTH "default" and "model"), mcp_servers.<name>.
+# {command,args,env,cwd,connect_timeout,timeout,tools.include,tools.exclude},
+# agent.disabled_toolsets (global suppression, subtracted LAST at tool
+# granularity — model_tools.py:331-336, issue 17309). Names verified:
+# terminal/browser/code_execution/delegation (toolsets.py; CLI default
+# composite hermes-cli — platforms.py:15). FORBIDDEN toolsets disabled HERE,
+# not merely omitted from MCP globs (review P1-1).
+# Live model calls NOT_PROBED (no key in P1b).
+# OPEN (confirm live during P6 setup; never assert as capability):
+# - exact GLM model catalog string;
+# - GLM credential via a SHORT-LIVED-helper custom provider entry
+#   (providers.<name>.key_cmd, cli-config.yaml.example:223-255,
+#   runtime_provider_custom.py:159-161,567-573) — the commented shape below
+#   is a key_cmd STRING (review P3: not an argv list); validate before use.
+#   Contract: print ONLY the token on stdout (bare or JSON access_token).
+# Checked/sufficient pinned version: v0.21.6 (true minimum NOT_PROBED/
+# unknown; upgrading is an owner gate). Profile secret lookup is
+# source-proven only; deployment isolation NOT_PROBED.
+
+model:
+  provider: "zai" # PROVEN provider value for the GLM backend (P1b Q1).
+  default: "glm-5.3-flash" # OWNER-SPECIFIED (medium reasoning per board D14
+    # routing); live call NOT_PROBED. Exact catalog string: confirm live (OPEN).
+  # base_url omitted unless the deployment uses an explicit custom endpoint.
+  # Credential follows the existing key_cmd pattern (repo H1, owner design):
+  # the key is minted per request from the existing helper — no second copy,
+  # no value in config.yaml or .env. The sketch below is COMMENTED OUT so this
+  # template loads on v0.21.6 as-is; the operator rewrites it live as a
+  # providers.<name>.key_cmd STRING (not a model-level argv list) after
+  # confirming the shape (OPEN):
+  # providers:
+  #   glm-gateway:
+  #     base_url: "https://gateway.example.invalid/v1"  # doc value
+  #     api_mode: chat_completions
+  #     key_cmd: "existing-helper print-token"  # token NAME/command only
+
+# Built-in tool boundary (owner design; enforced HERE, not by MCP globs):
+agent:
+  disabled_toolsets: ["terminal", "browser", "code_execution", "delegation",
+    "cronjob", "file", "computer_use", "skills"]
+  # Scheduler inspects (quota, instances, board state) and routes; it never
+  # executes mutations. cronjob_manage is a SEPARATE script executor
+  # (cronjob_tools.py:1110-1121; cron/scheduler_script.py:400-430,486 —
+  # outside MCP); file/computer_use/skills are further local
+  # script/file-execution paths (toolsets.py). Subtracted LAST at tool
+  # granularity (model_tools.py:331-336) so hermes-cli cannot re-enable them.
+
+# Explicit platform allowlist (authoritative — tools_config.py:637-640;
+# verified: platform_toolsets.cli=[kanban] selects precisely the Kanban built-ins (with the parsed configs the resolver returns {kanban, homelab-ops-mcp} — the MCP server-name merge is intentional)).
+# CLI platform key "cli" (platforms.py:15). MCP entry merged separately
+# (tools_config.py:698-710).
+platform_toolsets:
+  cli: ["kanban"]
+
+toolsets: ["kanban"] # profile-wide opt-in, fallback only (a saved
+  # platform_toolsets list is authoritative — tools_config.py:637-640).
+  # Scheduler is NOT in dispatch_profiles (it routes, it is not spawned);
+  # this opt-in covers orchestrator-side board reads only.
+  # DEPLOYMENT ACCEPTANCE (NOT_PROBED live): rerun tool-name resolution +
+  # availability checks on the guest after wiring; extend disabled_toolsets
+  # if the resolver exposes any further execution-capable built-in.
+  # What disabled_toolsets does NOT close (mandatory ACCEPTANCE GATES —
+  # verify on the live guest BEFORE serving): the gateway's OWN cron
+  # scheduler over profile homes (gateway/run.py:5623-5670;
+  # cron/scheduler.py:1517-1544; scheduler_script.py:486) and config-owned
+  # shell hooks (main.py:2998-3003; shell_hooks.py:141-176 ignores
+  # disabled_toolsets, :339 Popen; workers pass --accept-hooks —
+  # kanban_db_dispatch.py:2752-2754). Gate: `hermes cron list` shows NO
+  # script/no_agent jobs for this profile (pass = empty), its home has NO
+  # hooks: block (pass = hooks: {} or absent), cron scheduler disabled or
+  # empty stores for it. Re-run after every config change.
+
+mcp_servers:
+  homelab-ops-mcp:
+    command: "/usr/local/bin/homelab-ops-mcp" # placeholder; confirm live (OPEN)
+    args: ["stdio"] # operator-defined; confirm against the probe server (OPEN)
+    cwd: "/home/<user>" # documentation value; set live to the Hermes home
+    connect_timeout: 60 # PROVEN default, seconds.
+    timeout: 300 # PROVEN accepted per-server key (mcp_tool_common.py:44-57).
+    env: {} # ${VAR} / ${env:VAR} refs resolve from THIS profile's secret
+      # scope (PROVEN). Names only here — never values.
+    tools:
+      # Scheduler reads only; it never creates/destroys instances or starts
+      # runs. Ops-side kanban_* in this filter does NOT enable Hermes Kanban
+      # orchestration (review P1-1: only the profile toolsets opt-in does).
+      # Least-authority list required before use (P2 surface names below).
+      include:
+        - "list_workers"
+        - "get_worker"
+        - "get_run"
+        - "tail_run"
+        - "collect_run"
+      exclude: []

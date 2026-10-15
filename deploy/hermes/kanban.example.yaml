@@ -1,0 +1,134 @@
+# =============================================================================
+# Kanban dispatcher config template (no-Controller scheme, P6 live setup).
+# Status: TEMPLATE ONLY — nothing here is live. Documentation values only.
+# Copy BOTH the kanban: mapping AND the auxiliary: mapping into the live
+# config on guest 231 during P6 setup, in every relevant served/launch
+# home (review P2-1: copying kanban: alone omits the decomposer route, so
+# manual CLI/dashboard decomposition from a GLM home would inherit GLM).
+# Validate both mappings live after install (assert command in README).
+# dispatch_in_gateway MUST be true on exactly one host (231, owner design):
+# one dispatcher per profile per board DB — two dispatchers on one kanban.db
+# race for claims (PROVEN caveat). The CLI `dispatch` verb is DEPRECATED in
+# favour of the gateway-embedded dispatcher (PROVEN).
+# =============================================================================
+# Provenance: WP1 hermes-kanban-capability-2026-10-12.md + P1b
+# hermes-noncontroller-capability-2026-10-13.md (Hermes Agent v0.21.6).
+# All keys below are PROVEN accepted config keys; the VALUES are the owner's
+# P6 design. Anything marked OPEN needs a live probe before use.
+
+kanban:
+  # --- dispatcher placement (owner design) ---
+  dispatch_in_gateway: true # PROVEN key (default true). True ONLY on 231.
+  dispatch_interval_seconds: 60 # PROVEN default; tick loop period.
+  dispatch_profiles: ["planner", "runner", "vm101-runner"] # PROVEN semantics:
+    # None = any profile; a set = fail-closed allowlist. List OWNER-SPECIFIED.
+    # NOTE: scheduler is deliberately absent — it routes, it is not spawned.
+
+  # --- automatic decomposition (owner design: GLM never plans) ---
+  # kanban.auto_decompose defaults TRUE (config_defaults.py:1941): every
+  # tick auto-runs the decomposer on Triage tasks (up to
+  # auto_decompose_per_tick: 3) BEFORE dispatch fans out
+  # (kanban_watchers.py:304-307), via the auxiliary LLM
+  # auxiliary.kanban_decomposer (aux inherits the main model by default —
+  # "auto" = main agent's model, config_defaults.py:755; decompose call
+  # kanban_decompose.py:303-326), independent of dispatch_profiles
+  # (kanban_watchers_dispatcher.py:247-290). The scheme says GLM never
+  # plans, so this template sets auto_decompose: false — and ALSO pins the
+  # auxiliary explicitly, because MANUAL decomposition still calls the SAME
+  # path: the CLI (hermes_cli/kanban.py:1316) and the dashboard
+  # (plugins/kanban/dashboard/plugin_api.py:1603-1606) both call
+  # decompose_task, which calls auxiliary.kanban_decomposer
+  # (kanban_decompose.py:317-326, via kanban_specify.py:146-168), inheriting
+  # the ACTIVE home's main model by default (config_defaults.py:755,794) —
+  # a manual call from a GLM home would still plan with GLM. Chosen value:
+  # planner-model route below (decomposition runs as the planner model,
+  # never GLM); exact catalog string: confirm live (OPEN). Deployment
+  # routing for CLI/dashboard manual calls is NOT_PROBED — validate live
+  # that manual decomposition from any served home uses this entry.
+  # dispatch_profiles/SOUL routing alone does NOT constrain it (review P2).
+  # The auxiliary.kanban_decomposer route is pinned in the SEPARATE
+  # top-level auxiliary: mapping AFTER the complete kanban: block below
+  # (auxiliary: is top-level per cli-config.yaml.example:899 — it MUST NOT
+  # interrupt the kanban: mapping, or the settings after it silently become
+  # auxiliary.* and the caps below are lost).
+  auto_decompose: false
+  auto_decompose_per_tick: 3 # PROVEN default; cap only matters if re-enabled.
+
+  # --- review lane (owner design: Shape B escalation, 2026-10-13) ---
+  # kanban.review_dispatch enables dispatcher spawn of review cards
+  # (default true — config_defaults.py:1899; PROVEN live: review card with
+  # no open run claimed review -> running with a NEW reviewer run via
+  # claim_review_task — probe B2 @ 904da96). Set explicitly true here so
+  # the Shape B return path never depends on the default. Reservation
+  # note: the review-lane reservation (ready_budget holdback when spawnable
+  # review rows exist — kanban_db_dispatch.py:2380-2394) can hold a ready
+  # card back one slot under backlog: size max_spawn so the reservation
+  # cannot starve the planner lane. The exact multi-tick starvation
+  # boundary is NOT_PROBED (needs a live backlog).
+  review_dispatch: true
+
+  # --- orphan / stale handling ---
+  reconcile_orphans: true # PROVEN default true.
+  dispatch_stale_timeout_seconds: 14400 # PROVEN default; 0 = off.
+
+  # --- breaker: never-retry recipe for mutating cards (PROVEN, Q3 live) ---
+  # Cards that create/delete instances or start runs are created with
+  # --max-retries 0 (per-task override wins) and this failure_limit: 1, so
+  # exit 0/1/78 blocks the card on the FIRST attempt:
+  #   hermes kanban create --max-retries 0 --idempotency-key <card_id>:create ...
+  # Exit-code fate (PROVEN live on scratch kanban.db):
+  # - 0 while still running (no terminal board call) -> protocol_violation +
+  #   gave_up -> blocked, STICKY (needs `hermes kanban unblock`).
+  # - 1 (ordinary failure) -> crashed + gave_up -> blocked, COUNTER-HELD
+  #   but NOT released by raising failure_limit or by assigning a fresh
+  #   profile: with max_retries=0 the per-task override still beats the
+  #   dispatcher limit (failures >= 0 stays true even after the counter is
+  #   reset — kanban_db.py:2097-2107; probe-verified). Explicit unblock (or
+  #   a task-policy change) is required (review P2-2).
+  # - 75 (EX_TEMPFAIL, quota wall) -> rate_limited -> back to ready, failure
+  #   counter untouched. ALWAYS requeues past --max-retries 0 — NO disable
+  #   switch exists (ABSENT as a named toggle). Mutations MUST be idempotent.
+  #   Spaced by HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS (default 300 s).
+  # - 78 (EX_CONFIG, revoked credential / gone model / broken TLS) ->
+  #   crashed + gave_up (terminal_provider: true) -> blocked, STICKY.
+  failure_limit: 1 # PROVEN key (default 2); owner value for mutating lanes.
+
+  # --- concurrency ---
+  max_in_progress: null # PROVEN: null = derived (MemTotal/512MiB, clamp 2-8).
+  max_in_progress_per_profile: 1 # PROVEN single int: no profile runs more
+    # than N workers; excess spawns defer as skipped_per_profile_capped to the
+    # next tick. CAVEAT (PROVEN): one int caps EVERY profile, so 1 also caps
+    # planner/runner spawns not just vm101-runner. A per-profile-only mapping
+    # is NOT_PROBED — OPEN: confirm live whether the checkout accepts a
+    # mapping, else keep 1 and accept the global cap. Values <= 0 / non-int
+    # DISABLE the cap (PROVEN) — 0 does NOT mean "run none". The cap gates
+    # SPAWN only: a wedged worker still occupies its slot until reclaim
+    # (TTL / crash sweep / heartbeat backstop). Count is per board DB.
+
+  # --- per-task budgets (set at card creation; values operator-chosen) ---
+  # CLI: --max-runtime 30m|2h|1d|<seconds> (PROVEN); killer enforce_max_runtime
+  # (PROVEN). max_runtime_seconds per resource profile (owner design) — exact
+  # budgets are a P6 live-setup decision, not set here (OPEN).
+  # Claim TTL: HERMES_KANBAN_CLAIM_TTL_SECONDS, default 900 s (PROVEN);
+  # wedged-worker backstop 3600 s (PROVEN). Heartbeat via kanban_heartbeat
+  # extends claim_expires (PROVEN worker tool).
+
+  # --- task hooks (PROVEN registry; claimed fires in dispatcher, ---
+  # --- completed/blocked fire in worker) ---
+  # kanban_task_claimed / kanban_task_completed / kanban_task_blocked.
+  # Wire only if P6 needs them; no hooks are defined by this template.
+
+# =============================================================================
+# SEPARATE top-level mapping (NOT under kanban:). auxiliary: lives at top
+# level per cli-config.yaml.example:899. Placing it mid-file closes the
+# kanban: mapping early and silently drops every dispatcher setting after
+# it — keep it AFTER the complete kanban: block. Install BOTH mappings.
+# =============================================================================
+auxiliary:
+  kanban_decomposer: # explicit planner-model route (chosen value; MANUAL
+    # calls use this too — kanban_decompose.py:317-326). Exact model string:
+    # confirm live (OPEN); deployment routing NOT_PROBED — validate live
+    # that CLI/dashboard manual calls from any served home use this entry.
+    provider: "anthropic" # planner model (P1b Q1); must NEVER be the GLM home.
+    model: "claude-sonnet-5-5" # OWNER-SPECIFIED planner default; Opus 5.5
+      # for complex graphs. Exact catalog string: confirm live (OPEN).

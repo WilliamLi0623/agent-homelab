@@ -1,0 +1,105 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func configureEnv(t *testing.T, base string) {
+	t.Helper()
+	for k, v := range map[string]string{
+		"PVE_BASE_URL": base, "PVE_NODE": "pve-node", "SSH_HOSTS": "pve-node", "MAX_WORKERS": "2", "MAX_LARGE": "1", "VM101_MAX_RUNS": "1", "VM101_HOST": "pve-node", "STATE_PATH": filepath.Join(t.TempDir(), "state.json"), "AUDIT_PATH": filepath.Join(t.TempDir(), "audit.ndjson"), "SSH_BINARY": "/usr/bin/ssh", "PVE_TOKEN": "inert-test-token",
+	} {
+		t.Setenv("HOMELAB_OPS_MCP_"+k, v)
+	}
+}
+func TestReviewConfiguredLoopSkipsNotifications(t *testing.T) {
+	configureEnv(t, "https://example.invalid")
+	var out bytes.Buffer
+	if err := run(strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`+"\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != 0 {
+		t.Fatal("notification received response")
+	}
+}
+func TestReviewConfiguredBackendAndProcessExit78(t *testing.T) {
+	if os.Getenv("P2_EXIT_HELPER") == "1" {
+		main()
+		return
+	}
+	submits := 0
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "inert-test-token" {
+			t.Error("configured token missing")
+		}
+		if r.Method == http.MethodGet {
+			io.WriteString(w, `{"data":[]}`)
+			return
+		}
+		submits++
+		w.Header().Set("Location", "https://example.invalid/refused")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer api.Close()
+	configureEnv(t, api.URL)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestReviewConfiguredBackendAndProcessExit78$")
+	cmd.Env = append(os.Environ(), "P2_EXIT_HELPER=1")
+	cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_worker","arguments":{"profile":"standard","card_id":"c1","idempotency_key":"c1:create"}}}` + "\n")
+	output, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 78 {
+		t.Fatalf("exit = %v, output = %s", err, output)
+	}
+	if !bytes.Contains(output, []byte("outcome_uncertain")) || bytes.Contains(output, []byte("inert-test-token")) {
+		t.Fatalf("bad reply %s", output)
+	}
+	if submits != 1 {
+		t.Fatalf("submissions = %d", submits)
+	}
+	// Restart with the same journal and call: no HTTP submission, still exit 78.
+	cmd = exec.Command(os.Args[0], "-test.run=^TestReviewConfiguredBackendAndProcessExit78$")
+	cmd.Env = append(os.Environ(), "P2_EXIT_HELPER=1")
+	cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_worker","arguments":{"profile":"standard","card_id":"c1","idempotency_key":"c1:create"}}}` + "\n")
+	if err = cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 78 {
+		t.Fatalf("restart exit %v", err)
+	}
+	if submits != 1 {
+		t.Fatal("replayed after restart")
+	}
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func TestReviewWriteErrorsSurface(t *testing.T) {
+	configureEnv(t, "https://example.invalid")
+	if err := run(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), failWriter{}); err == nil {
+		t.Fatal("writer error discarded")
+	}
+}
+func TestReviewConfiguredListBackend(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"data":[]}`) }))
+	defer api.Close()
+	configureEnv(t, api.URL)
+	var out bytes.Buffer
+	if err := run(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_workers","arguments":{}}}`+"\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	var response rpcResponse
+	if err := json.Unmarshal(out.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(response.Result, []byte(`"isError":true`)) {
+		t.Fatalf("backend unavailable: %s", out.String())
+	}
+}

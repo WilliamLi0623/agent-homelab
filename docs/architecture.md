@@ -1,4 +1,24 @@
-# V3 architecture
+# Architecture
+
+## No-Controller scheduler decision (D38; design target)
+
+The 2026-10-12/13 decision moves scheduling to Hermes Kanban and its profiles. This
+table records responsibilities in the selected design; it is not evidence that the
+components, credentials or deployment are implemented or active.
+
+| Responsibility | Owner | Boundary |
+| --- | --- | --- |
+| Schedule | Hermes Kanban with Hermes planner, scheduler/runner and `vm101-runner` profiles | Decompose and prioritize cards, choose harness and worker profile, and decide when to create, reuse or release an instance. GLM 5.3 Flash handles routine scheduling; planning and exception handling use the Claude planner profile. |
+| Execute | `homelab-ops-mcp` tools and forced-command `homelab-run-agent` | The MCP tools provide the worker operations; the forced-command runner starts, cancels and collects runs. Worker instances use VMIDs 3000-3899; VM101 remains a special runner. |
+| Enforce | Platform boundary | The codex-workers Proxmox pool and restricted token, tag checks, SSH forced commands, per-run isolation and deployment-configured limits constrain actions independently of agent prompts. Hermes does not call Proxmox or K3s directly. |
+
+The legacy Controller in LXC210 accepts no new tasks and is preserved, not destroyed.
+An unknown outcome is settled by reading the platform's own record (Proxmox tags or
+run-agent records); it is never permission to repeat a mutation. See [current state](CURRENT_STATE.md)
+for D38 scope. WP1 capability evidence is on `agent/wp1-hermes-kanban-20261012` at
+`9f4620e0c712ece884d47e34c9ea513cf917da2e` (`docs/migration/hermes-kanban-capability-2026-10-12.md`).
+
+## Legacy V3 architecture and code snapshot
 
 The controller decides **what** logical task happens. The model router decides **which** model handles an attempt. The execution broker is meant to decide **which execution class** applies (design intent: today every task is `dedicated-lxc` and the broker has no class selector). Capacity Manager creates and removes dynamic LXCs; K3s places Pods; Kueue later controls admission and quota. These responsibilities must remain separate.
 
