@@ -22,7 +22,7 @@ func TestBootstrapNetworkEnableFormRejectsUnverifiedSnapshots(t *testing.T) {
 		{"invalid digest", `"not-a-digest"`, `"name=eth0,ip=dhcp,link_down=1"`},
 		{"unfenced", `"0123456789012345678901234567890123456789"`, `"name=eth0,ip=dhcp,link_down=0"`},
 		{"duplicate", `"0123456789012345678901234567890123456789"`, `"name=eth0,ip=dhcp,link_down=1,link_down=1"`},
-		{"static", `"0123456789012345678901234567890123456789"`, `"name=eth0,ip=10.0.0.1/24,link_down=1"`},
+		{"static", `"0123456789012345678901234567890123456789"`, `"name=eth0,ip=10.0.0.1/24,link_down=1"`}, // hygiene:allow-synthetic: reject static guest address
 		{"no NIC", `"0123456789012345678901234567890123456789"`, ``},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

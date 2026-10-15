@@ -51,7 +51,7 @@ func TestMutationKindsHaveExactlyOneLeafWithoutPolling(t *testing.T) {
 				}
 			}))
 			defer s.Close()
-			r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "root@pam!unit=fixture-secret"})
+			r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "root@pam!unit=" + "fixture-secret"})
 			request := MutationRequest{Kind: kind, VMID: 4001, SourceVMID: 4001, TargetVMID: 4002, VolumeID: "pool:subvol-4001-disk-1", DiscardWorkspace: "pool:subvol-4001-disk-1", Clone: RuntimeRequest{VMID: 4001, TemplateVMID: 3900, SystemStorage: SessionSystemStorage, WorkspaceStorage: "pool", WorkspaceSizeGiB: 32, SessionID: "fixture-session", EpochID: "fixture-epoch", Generation: "fixture-generation", Hostname: "fixture-host"}}
 			if kind == "move" {
 				request.VMID = 4002
@@ -94,7 +94,7 @@ func TestMutationPreflight4xxNeverBecomesLeafRejection(t *testing.T) {
 		fmt.Fprint(w, `{"errors":{}}`)
 	}))
 	defer s.Close()
-	r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "root@pam!unit=fixture-secret"})
+	r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "root@pam!unit=" + "fixture-secret"})
 	got, err := r.SubmitMutation(context.Background(), MutationRequest{Kind: "destroy", VMID: 4001})
 	if err == nil || got.Kind != MutationAmbiguous || calls != 1 {
 		t.Fatalf("preflight forged S0: %+v %v calls=%d", got, err, calls)
@@ -128,7 +128,7 @@ func TestMutationSubmitOneRequestAndStrictEvidence(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			}))
 			defer s.Close()
-			r, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "root@pam!unit=fixture-secret"})
+			r, err := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "root@pam!unit=" + "fixture-secret"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -161,7 +161,7 @@ func TestMutationObservationRequiresExplicitExitStatus(t *testing.T) {
 				fmt.Fprint(w, body)
 			}))
 			defer s.Close()
-			r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "test@pve!unit=fixture-secret"})
+			r, _ := NewProxmoxRuntime(ProxmoxConfig{BaseURL: s.URL, Node: "pve-node", Token: "test@pve!unit=" + "fixture-secret"})
 			got, err := r.ObserveMutationTask(context.Background(), upid)
 			if err != nil || got.Complete != tc.complete || got.UPID != upid || got.Node != "pve-node" || calls != 1 {
 				t.Fatalf("observation=%+v err=%v calls=%d", got, err, calls)

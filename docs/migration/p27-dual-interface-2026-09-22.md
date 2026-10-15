@@ -348,7 +348,7 @@ codex-mcp-tunnel.service: active/enabled
 healthz: HTTP 200 on 127.0.0.1:8091
 readyz: HTTP 200 on 127.0.0.1:8091
 MCP initialize: protocol 2025-06-18, server codex-controller v3
-tunnel: tunnel_6ab230aeb7c88191b5d2cd83ff57783f
+tunnel: <tunnel-id>
 ```
 
 The existing installed ChatGPT App `Codex Homelab Controller LXC210 v2` was

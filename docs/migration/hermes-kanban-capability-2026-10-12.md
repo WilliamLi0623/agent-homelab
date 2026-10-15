@@ -9,9 +9,9 @@ call was made, and the real Hermes home was never touched.
 
 Probe environment and hard constraints observed:
 
-- Every probe ran with `HERMES_HOME=/home/dev/scratch/wp1-hermes-kanban-20261012`
+- Every probe ran with `HERMES_HOME=/home/<user>/scratch/wp1-hermes-kanban-20261012`
   (mode `0700`, freshly created, left in place). The real home
-  (`/home/dev/.hermes`: `kanban.db` absent there; live `state.db` present) was
+  (`/home/<user>/.hermes`: `kanban.db` absent there; live `state.db` present) was
   only listed, never opened for write.
 - The installed `hermes` launcher currently refuses to boot for ANY command
   (including `hermes kanban --help`): `hermes_bootstrap.py` →
@@ -145,7 +145,7 @@ surface, documented in `website/docs/user-guide/features/kanban.md:871-896`
   and `sqlite_util.py:31-75`).
 - Live probe (stdlib `sqlite3` only, no Hermes imports, no model, no
   network): on a fresh scratch DB
-  (`/home/dev/scratch/wp1-hermes-kanban-20261012/probe-kanban.db`,
+  (`/home/<user>/scratch/wp1-hermes-kanban-20261012/probe-kanban.db`,
   `PRAGMA journal_mode=WAL`, file removed after the run) two threads
   rendezvoused on a barrier and issued the identical CAS
   (`BEGIN IMMEDIATE; UPDATE … WHERE id='probe-card-1' AND status='ready' AND
@@ -188,6 +188,6 @@ deliberately NOT made here:
 - The `hermes kanban *` CLI family could not be executed (boot fault above);
   no `pm repair`, no gateway, no provider key, no network.
 - Scratch probe script was transient (stdlib only, under `/tmp`, since
-  removed); scratch dir `/home/dev/scratch/wp1-hermes-kanban-20261012`
+  removed); scratch dir `/home/<user>/scratch/wp1-hermes-kanban-20261012`
   (mode `0700`) left in place per the task; probe DB files removed after the
   passing run. Real-home files were never written.

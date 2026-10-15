@@ -185,7 +185,7 @@ func sessionCreateBody(t *testing.T, prompt string) string {
 }
 
 func TestSessionHTTPRejectsWildcardAndNonLoopbackListeners(t *testing.T) {
-	for _, address := range []string{"0.0.0.0:8765", "[::]:8765", "100.64.1.5:8765", "localhost:8765", "127.0.0.1:0"} {
+	for _, address := range []string{"0.0.0.0:8765", "[::]:8765", "100.64.1.5:8765", "localhost:8765", "127.0.0.1:0"} { // hygiene:allow-synthetic: reject non-loopback Session UI listener
 		t.Run(address, func(t *testing.T) {
 			_, err := NewSessionHTTPHandler(SessionHTTPConfig{ListenAddress: address, Origin: "http://127.0.0.1:8765", Token: strings.Repeat("x", 32)}, &testRouteCoordinator{}, &testSessionBackend{})
 			if err == nil {

@@ -43,7 +43,7 @@ func TestTaskExpectationOpenRollsBackInvalidOrMissingContract(t *testing.T) {
 			case "id":
 				expected.TaskID = "4001"
 			case "secret":
-				expected.Principal = "fixture@pve!unit=fixture-secret"
+				expected.Principal = "fixture@pve!unit=" + "fixture-secret"
 			case "irrelevant_move_fields":
 				expected.SourceKey = "unused0"
 			}

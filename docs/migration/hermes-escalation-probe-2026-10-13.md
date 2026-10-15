@@ -17,12 +17,12 @@ owning lane, not this path.)
 
 Probe environment (scratch only, per task scope):
 
-- Fix-round homes (correction): `HERMES_HOME=/home/dev/scratch/p1c-v2-fix-20261013`,
-  `/home/dev/scratch/p1c-v2-cap-20261013`, `/home/dev/scratch/p1c-v2-gate-20261013`,
-  `/home/dev/scratch/p1c-v2-rev-20261013`, `/home/dev/scratch/p1c-v2-arel-20261013`
+- Fix-round homes (correction): `HERMES_HOME=/home/<user>/scratch/p1c-v2-fix-20261013`,
+  `/home/<user>/scratch/p1c-v2-cap-20261013`, `/home/<user>/scratch/p1c-v2-gate-20261013`,
+  `/home/<user>/scratch/p1c-v2-rev-20261013`, `/home/<user>/scratch/p1c-v2-arel-20261013`
   (each mode `0700`, `planner` + `runner` profile dirs), each with its own
   `HERMES_KANBAN_DB=<home>/kanban.db` (WAL). Original round:
-  `HERMES_HOME=/home/dev/scratch/p1c-v2-20261013`. The real Hermes home was never
+  `HERMES_HOME=/home/<user>/scratch/p1c-v2-20261013`. The real Hermes home was never
   opened for write; no guest, Proxmox, model, provider key, network, CLI boot, or
   install mutation was involved.
 - The `hermes` launcher does not boot here (same fault as P1b: no committed
@@ -444,10 +444,10 @@ that installed checkout via the dependency-venv interpreter:
 
 ```sh
 VPY=.../installs/fbd349722a12ab71/environments/796bec1979364ccfad50cbba3f449547/venv/bin/python
-HERMES_HOME=/home/dev/scratch/<probe-home-0700> \
+HERMES_HOME=/home/<user>/scratch/<probe-home-0700> \
 PYTHONPATH=<installed-hermes-agent> \
 PYTHONDONTWRITEBYTECODE=1 \
-HERMES_KANBAN_DB=/home/dev/scratch/<probe-home-0700>/kanban.db \
+HERMES_KANBAN_DB=/home/<user>/scratch/<probe-home-0700>/kanban.db \
 "$VPY" <probe-script>.py
 ```
 

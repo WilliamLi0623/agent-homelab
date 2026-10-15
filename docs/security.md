@@ -34,8 +34,68 @@ scoped Kubernetes Secret when a CC Hub ModelProfile needs it. The policy is that
 keys, OpenAI authentication, GitHub tokens, Proxmox credentials, and private SSH
 keys stay out of Git, worker templates, images, logs, and task worktrees. These
 are deployment and policy statements, not checked here:
-`bash scripts/check-public-hygiene.sh` enforces the Git part only, and the file
-mode, template and image contents were not verified by this pass.
+`bash scripts/check-public-hygiene.sh` is a partial guard for tracked Git content
+that complements manual review and gitleaks; success does not prove comprehensive
+enforcement or absence of secrets. File modes, template and image contents were
+not verified by this pass.
+
+The checker decodes JSON member names and auth values, including JSON serialized
+inside strings and Go interpreted source strings. Each enclosing string is decoded
+once before inspecting its members, so literal backslashes are not treated as extra
+member-name escapes. Go comments, raw literals and interpreted literals are separate
+lexical regions; comment and raw-string contents remain subject to auth checks.
+JSON/YAML quoting and comments cannot lend a stray quote to a later literal, and
+malformed interpreted quotation recovers at physical newlines or invalid token
+boundaries. Auth inspection allows eight enclosing string layers, at most
+1,048,576 characters per encoded string and 8,388,608 decoded characters per file;
+exceeding these limits is rejected with a source-line diagnostic. It does not evaluate source
+expressions or discover arbitrary base64/other encoded secrets.
+
+Key-path checks cover backups, absolute Unix key-file paths, and Windows drive and
+UNC paths, including service profiles and custom roots. Windows separators and case
+are normalized; macOS home-root casing is recognized. Single-, double- and
+backtick-quoted paths retain spaces and escaped quotes; unquoted paths are also
+checked for sensitive leaf names after spaces. The checker has no lexical notion
+of a "public key file": `authorized_keys`-style paths and `known_hosts` paths are
+checked like other credential paths, without evaluating shell words or expressions.
+An allowlist inside the checker suppresses exact triples of finding category,
+repository-relative path and stripped physical-line content. Its ten entries use
+three categories: `private home key or credential path` for the eight known
+synthetic public-key sites in `deploy/proxmox/Inject-AuthorizedKey.ps1` and
+`tests/proxmox/Test-InjectAuthorizedKey.ps1`; `non-example URL authority` for the
+JSON Schema dialect identifier in `artifacts/manifest.schema.json`; and
+`non-example hostname` for one Go selector expression in
+`internal/responsesbridge/handler_test.go`. This is exact text matching, with no
+lexical understanding of public-key filenames, schema identifiers or Go selectors.
+Only leading and trailing whitespace is ignored. Each entry must occur exactly
+once in its file in the scanned snapshot; duplicated lines exempt neither occurrence.
+Other files, modified lines and neighboring lines receive no site exception.
+Only the entry's category is suppressed; every other category on the same line
+remains checked. The allowlist has a hard cap of sixteen entries and is reviewed
+with the checker. Adding a site requires editing that allowlist and its tests;
+the test suite rejects stale, duplicate or dangling entries. Working-tree and
+`--cached` scans apply the same rule to their respective snapshots. The suite
+checks the eight existing source sites and uses synthetic main-branch files for
+the two incoming sites only on the pinned pre-merge snapshot. After integration,
+all ten entries must be live in the actual source snapshots.
+Existing exact public-key/certificate exceptions remain, as does the standard OS
+guest TLS filename used by the fixed archive protocol in
+`internal/sessionruntime/bootstrap_archive_console.go`; its
+backups and alternate locations are rejected. These are text classifications, not
+filesystem lookups or proof of native filesystem behavior.
+
+URL authorities receive one percent-decoding pass. Repeated percent encoding, bare
+encoded addresses and HTML entities are not generally normalized. The bare-hostname
+check remains a suffix heuristic: arbitrary names outside URLs and recognized host
+settings still need manual review. BOM-marked UTF-16/32 files are rejected; convert
+text to UTF-8. Tunnel examples accept simple YAML mappings/sequences and
+flow collections (including JSON), with every tunnel value equal to `<tunnel-id>`.
+Unsupported YAML syntax, including explicit or multiline keys, anchors, aliases,
+merge keys, tags and block scalars, is rejected rather than left unchecked.
+Only same-line private IP fixtures in Go test files may use
+`// hygiene:allow-synthetic: <reason of at least 8 characters>` in an actual Go
+line comment; strings and block comments do not activate it, and it exempts no
+credential, path, email or hostname category.
 
 Every task has a clean worktree and attempt-specific `CODEX_HOME`. Windows is
 limited to `C:\WebCodexWorkspace`; it is administration and recovery, not
