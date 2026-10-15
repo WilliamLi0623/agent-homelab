@@ -407,9 +407,16 @@ All cells below are **OPEN**. Offline passes do not close them.
 ## Offline verification and evidence limits
 
 The Python wording guard inventories all prose, including table cells, so additions
-and edits require an explicit inventory review; whitespace reflow is allowed.
-Negative mutations cover removal, weakening and inversion of the inventoried
-statements. This is a source-text guard, not proof of live authorization or safety.
+and edits require an explicit inventory review. Ordinary ASCII prose reflow and
+LF/CRLF/CR line endings are allowed after block classification. Required statements
+must remain operative prose in their inventoried section; indented code (including
+list-relative code), extra fences, comments, quotations and raw HTML cannot satisfy
+them. Only the inventoried schema, receipt template and command example may be
+fenced code. Nested lists, broken tables and unsupported Markdown need review;
+non-ASCII lookalikes and hidden control characters are rejected, not normalized.
+Negative mutations cover removal, weakening, inversion, structural hiding and
+encoding substitutions. This bounded Markdown/source-text guard is not a general
+renderer or proof of live authorization or safety.
 
 Run from the repository root on Linux (Go tests need `go`, `git` and local process
 execution; they replace SSH/tmux and never contact a guest):

@@ -4,10 +4,12 @@ Only the runbook is read. Blob inventories and filesystem metadata are synthetic
 no path from a manifest is opened. Native record compatibility is tested in Go.
 """
 import copy
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import textwrap
 import unittest
 
 RUNBOOK = Path(__file__).resolve().parents[2] / "docs/runbooks/noncontroller-recovery.md"
@@ -649,10 +651,19 @@ RUNBOOK_STATEMENTS = {
     ),
     '## Offline verification and evidence limits': (
         'The Python wording guard inventories all prose, including table cells, so additions '
-        'and edits require an explicit inventory review; whitespace reflow is allowed.',
-        'Negative mutations cover removal, weakening and inversion of the inventoried '
-        'statements.',
-        'This is a source-text guard, not proof of live authorization or safety.',
+        'and edits require an explicit inventory review.',
+        'Ordinary ASCII prose reflow and LF/CRLF/CR line endings are allowed after block '
+        'classification.',
+        'Required statements must remain operative prose in their inventoried section; '
+        'indented code (including list-relative code), extra fences, comments, quotations '
+        'and raw HTML cannot satisfy them.',
+        'Only the inventoried schema, receipt template and command example may be fenced code.',
+        'Nested lists, broken tables and unsupported Markdown need review; non-ASCII lookalikes '
+        'and hidden control characters are rejected, not normalized.',
+        'Negative mutations cover removal, weakening, inversion, structural hiding and '
+        'encoding substitutions.',
+        'This bounded Markdown/source-text guard is not a general renderer or proof of live '
+        'authorization or safety.',
         'Run from the repository root on Linux (Go tests need `go`, `git` and local process '
         'execution; they replace SSH/tmux and never contact a guest):',
         '```sh python3 -m unittest discover -s tests/contracts go test ./internal/opsmcp -run '
@@ -678,38 +689,298 @@ RUNBOOK_STATEMENTS = {
 
 
 def normalize_wording(text):
-    """Ignore wrapping and bold emphasis, but preserve every word and qualifier."""
-    return " ".join(text.replace("**", "").split())
+    """Fold ASCII prose spacing only, AFTER checking Markdown block context."""
+    return re.sub(r"[ \t\n]+", " ", text.replace("**", "")).strip(" \t\n")
+
+
+@dataclass(frozen=True)
+class MarkdownBlock:
+    kind: str
+    text: str
+    line: int
+
+
+def runbook_blocks(text):
+    """Parse the bounded runbook dialect, not arbitrary CommonMark/HTML.
+
+    Accept paragraphs, ATX headings, flat lists, pipe tables and closed fences.
+    Keep non-operative containers as explicit blocks, never discard their text.
+    Unsupported/ambiguous structure requires inventory review instead of guessing
+    its rendering. In particular nested lists and raw HTML are not in this dialect.
+    List content indentation is tracked across blank lines: four MORE columns
+    start code. Tabs use Markdown's four-column stops before classification.
+    """
+    if any(ord(c) > 126 or (ord(c) < 32 and c not in "\t\r\n") for c in text):
+        raise ValueError("runbook requires ASCII; lookalikes and controls are not prose")
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4).split("\n")
+    blocks, pending = [], []
+    pending_kind, pending_line = "paragraph", 1
+    list_indent = 0
+    after_blank = True
+
+    def flush():
+        if pending:
+            blocks.append(MarkdownBlock(pending_kind, "\n".join(pending), pending_line))
+            pending.clear()
+
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        if not raw.strip(" "):
+            flush()
+            after_blank = True
+            i += 1
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        content = raw[indent:]
+        if list_indent and indent < list_indent and after_blank:
+            list_indent = 0
+        relative_indent = indent - list_indent if indent >= list_indent else indent
+        kind = None
+        if relative_indent >= 4:
+            kind = "indented_code"
+        elif content.startswith(">"):
+            kind = "blockquote"
+        elif "<!--" in raw:
+            kind = "html_comment"
+        elif re.search(r"[<>]", re.sub(r"`[^`\n]+`", "", raw)):
+            kind = "html"
+        elif re.fullmatch(r"(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,}", content):
+            kind = "unsupported"
+        if kind:
+            flush()
+            blocks.append(MarkdownBlock(kind, raw, i + 1))
+            i += 1
+            continue
+
+        fence = re.fullmatch(r"(`{3,}|~{3,})([^`]*)", content)
+        if fence:
+            flush()
+            start = i
+            marker = fence[1]
+            i += 1
+            closing = re.compile(r" {0,3}" + re.escape(marker[0]) + "{" + str(len(marker)) + r",} *")
+            while i < len(lines) and not closing.fullmatch(lines[i]):
+                i += 1
+            if i == len(lines):
+                raise ValueError("unclosed fenced block")
+            kind = "fenced_code" if indent == 0 and not list_indent else "unsupported"
+            blocks.append(MarkdownBlock(kind, "\n".join(lines[start:i + 1]), start + 1))
+            i += 1
+            after_blank = False
+            continue
+        if content.startswith(("```", "~~~")):
+            raise ValueError("unsupported fence syntax")
+
+        if re.match(r"#{1,6}(?: |$)", content):
+            flush()
+            # Section headings must be at the document root, not inside a list.
+            blocks.append(MarkdownBlock("heading" if indent == 0 else "unsupported", content, i + 1))
+            list_indent = 0
+        elif content.startswith("|"):
+            flush()
+            # A row is operative only in an actual contiguous, rectangular table.
+            # No escaped pipes/multiline cells are part of this bounded dialect.
+            separator = r"\|(?: *:?-{3,}:? *\|)+"
+            if indent or i + 1 >= len(lines) or not re.fullmatch(separator, lines[i + 1]):
+                raise ValueError("table needs an adjacent header and separator")
+            columns = len(raw.split("|"))
+            if not raw.endswith("|") or len(lines[i + 1].split("|")) != columns:
+                raise ValueError("invalid table header")
+            while i < len(lines) and lines[i].startswith("|"):
+                row = lines[i]
+                if not row.endswith("|") or len(row.split("|")) != columns:
+                    raise ValueError("nonrectangular table")
+                # Do not let table consumption bypass inline-container checks.
+                if re.search(r"[<>]", re.sub(r"`[^`\n]+`", "", row)):
+                    raise ValueError("HTML/quote syntax in a table")
+                blocks.append(MarkdownBlock("table_row", row, i + 1))
+                i += 1
+            list_indent = 0
+            after_blank = False
+            continue
+        else:
+            item = re.match(r"(?:[0-9]{1,9}[.)]|[-+*])( +)(.*)", content)
+            if item:
+                flush()
+                if indent:
+                    kind = "nested_list" if list_indent else "unsupported"
+                    blocks.append(MarkdownBlock(kind, raw, i + 1))
+                    i += 1
+                    continue
+                if len(item[1]) > 4:
+                    blocks.append(MarkdownBlock("indented_code", raw, i + 1))
+                    i += 1
+                    continue
+                list_indent = indent + item.start(2)
+                pending_kind, pending_line = "list_item", i + 1
+            elif not pending:
+                pending_kind, pending_line = "paragraph", i + 1
+            pending.append(raw)
+        after_blank = False
+        i += 1
+    flush()
+    return blocks
 
 
 class RecoveryRunbookContract(unittest.TestCase):
+    def test_block_parser_keeps_container_context(self):
+        cases = (
+            ("# Heading\n\nWords\nwrap here.\n", ["heading", "paragraph"]),
+            ("1. Words\n   continue here.\n2. Next\n", ["list_item", "list_item"]),
+            ("1. Words\n\n   Still prose.\n", ["list_item", "paragraph"]),
+            ("1. Words\n\n       Code\n", ["list_item", "indented_code"]),
+            ("1. Words\n\n   \tCode\n", ["list_item", "paragraph"]),
+            ("1. Words\n\n\t\tCode\n", ["list_item", "indented_code"]),
+            ("1. Words\n\n    2. Nested\n", ["list_item", "nested_list"]),
+            ("1.     Code\n", ["indented_code"]),
+            ("\tCode\n", ["indented_code"]),
+            ("<!-- quoted -->\n", ["html_comment"]),
+            ("> Quoted\n", ["blockquote"]),
+            ("<div hidden>Words</div>\n", ["html"]),
+            ("Words <!-- hidden --> here.\n", ["html_comment"]),
+            ("Words `<user>` here.\n", ["paragraph"]),
+            ("````text\n```\n# Hidden\n````\n", ["fenced_code"]),
+            ("~~~text\n# Hidden\n~~~~\n", ["fenced_code"]),
+            ("| Cell | Status |\n| --- | --- |\n| RC-1 | OPEN |\n",
+             ["table_row", "table_row", "table_row"]),
+            ("    | RC-1 | OPEN |\n", ["indented_code"]),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual([b.kind for b in runbook_blocks(text)], expected)
+        for malformed in ("```\nunclosed", "| orphan | row |\n",
+                          "| A | B |\n| --- | --- |\n| missing |\n"):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                runbook_blocks(malformed)
+
+    def test_structure_changes_require_inventory_review(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        for before, after in (
+            ("2. Quiesce", "1. Quiesce"),
+            ("2. Quiesce", "   2. Quiesce"),
+            ("1. Obtain", "   1. Obtain"),
+            ("1. Obtain", "1.     Obtain"),
+            ("| Cell | Status | Owner / acceptance still required |\n",
+             "| Cell | Status | Owner / acceptance still required |\n\n"),
+            ("## Stop, preserve, verify", "    ## Stop, preserve, verify"),
+            ("## Stop, preserve, verify", "> ## Stop, preserve, verify"),
+            ("## Restore and read back before any scheduling",
+             "    ## Restore and read back before any scheduling"),
+            ("**Activation remains blocked.**", "<span hidden>**Activation remains blocked.**</span>"),
+            ("| OPEN |", "| <span hidden>OPEN</span> |"),
+        ):
+            with self.subTest(before=before, after=after), self.assertRaises(AssertionError):
+                self.assert_runbook_safety(text.replace(before, after, 1))
+        exact = "A valid manifest never authorizes resume."
+        moved = text.replace(exact, "", 1).replace("## Stop, preserve, verify\n",
+                                                     "## Stop, preserve, verify\n\n" + exact + "\n")
+        with self.assertRaises(AssertionError):
+            self.assert_runbook_safety(moved)
+
+    def test_line_endings_and_list_prose_reflow(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        for ending in ("\n", "\r\n", "\r"):
+            with self.subTest(ending=repr(ending)):
+                self.assert_runbook_safety(text.replace("\n", ending))
+        before = text[text.index("2. Quiesce"):text.index("\n3. Preserve")]
+        after = textwrap.fill(" ".join(before.split()), width=53, subsequent_indent="   ",
+                              break_on_hyphens=False, break_long_words=False)
+        self.assert_runbook_safety(text.replace(before, after))
+        self.assert_runbook_safety(text.replace("All cells below are **OPEN**. Offline",
+                                               "All cells below are **OPEN**.\n\nOffline"))
+
+    def test_structural_hiding_of_required_blocks(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        # Select raw source blocks independently of the wording inventory/parser.
+        blocks = [
+            text.split("\n\n", 2)[1],
+            text[text.index("1. Obtain"):text.index("\n2. Quiesce")],
+            text[text.index("2. Quiesce"):text.index("\n3. Preserve")],
+            text[text.index("Restore is a"):text.index("\n\nBefore enabling")],
+            next(line for line in text.splitlines() if line.startswith("| RC-2 ")),
+            next(line for line in text.splitlines() if line.startswith("| Destroy |")),
+        ]
+        wrappers = {
+            "indented": lambda s: "\n\n" + textwrap.indent(s, "    ") + "\n\n",
+            "list-relative code": lambda s: "\n\n" + textwrap.indent(s, "        ") + "\n\n",
+            "tab indentation": lambda s: "\n\n" + textwrap.indent(s, "\t\t") + "\n\n",
+            "backtick fence": lambda s: "\n\n```text\n" + s + "\n```\n\n",
+            "tilde fence": lambda s: "\n\n~~~~\n" + s + "\n~~~~\n\n",
+            "comment": lambda s: "\n\n<!--\n" + s + "\n-->\n\n",
+            "quote": lambda s: "\n\n" + textwrap.indent(s, "> ") + "\n\n",
+            "HTML": lambda s: "\n\n<details hidden>\n" + s + "\n</details>\n\n",
+        }
+        for index, block in enumerate(blocks):
+            self.assertEqual(text.count(block), 1)
+            for label, wrap in wrappers.items():
+                with self.subTest(block=index, mutation=label), self.assertRaises(AssertionError):
+                    self.assert_runbook_safety(text.replace(block, wrap(block), 1))
+
+    def test_encoding_cannot_disguise_required_words(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        for separator in ("\u00a0", "\u2003", "\u2028", "\u200b", "\x0b", "\x0c",
+                          "&#32;", "&nbsp;", "\u202e"):
+            with self.subTest(separator=repr(separator)), self.assertRaises(AssertionError):
+                self.assert_runbook_safety(text.replace("Activation remains", "Activation" + separator + "remains"))
+        for before, after in (("RC-2", "R\u0421-2"), ("RC-2", "RC-\uff12"),
+                              ("UNKNOWN", "UNKN\u039fWN"), ("OPEN", "\u039fPEN")):
+            with self.subTest(before=before, after=after), self.assertRaises(AssertionError):
+                self.assert_runbook_safety(text.replace(before, after, 1))
+
+    def test_hidden_exact_copy_cannot_vouch_for_weakened_prose(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        exact = "A valid manifest never authorizes resume."
+        for hidden in ("<!-- " + exact + " -->", "\n\n    " + exact + "\n\n",
+                       "\n\n```\n" + exact + "\n```\n\n"):
+            for visible in ("A valid manifest authorizes resume.", exact):
+                with self.subTest(hidden=hidden, visible=visible), self.assertRaises(AssertionError):
+                    self.assert_runbook_safety(text.replace(exact, hidden + "\n\n" + visible))
+
     def assert_runbook_safety(self, text):
         # Compare complete sections, not substring membership. Thus a new sentence,
         # duplicate, qualifier or contradiction requires explicit inventory review.
-        parts = re.split(r"(?m)^(#{1,2} [^\n]+)\n", text)
-        self.assertFalse(parts[0].strip(), "unclassified preamble")
-        self.assertEqual(parts[1::2], list(RUNBOOK_STATEMENTS), "section inventory")
-        for heading, body in zip(parts[1::2], parts[2::2]):
-            if heading == "## Manifest schema (offline contract revision 1)":
-                pattern = r"(?ms)^```json recovery-manifest-schema\n(.*?)^```\n"
-                schemas = re.findall(pattern, body)
-                self.assertEqual(len(schemas), 1, "exactly one separately checked schema")
+        try:
+            blocks = runbook_blocks(text)
+        except ValueError as exc:
+            self.fail(str(exc))
+        sections = {}
+        heading = None
+        for block in blocks:
+            if block.kind == "heading":
+                heading = block.text
+                self.assertIn(heading, RUNBOOK_STATEMENTS, "section inventory")
+                self.assertNotIn(heading, sections, "duplicate heading")
+                sections[heading] = []
+                continue
+            self.assertIsNotNone(heading, "unclassified preamble")
+            self.assertIn(block.kind, {"paragraph", "list_item", "table_row", "fenced_code"},
+                          f"non-operative/unsupported {block.kind} at line {block.line}")
+            wording = normalize_wording(block.text)
+            if block.kind == "fenced_code" and block.text.startswith("```json recovery-manifest-schema\n"):
+                self.assertEqual(heading, "## Manifest schema (offline contract revision 1)")
                 # A new prose permission hidden in a schema description must also
                 # require review. Canonical JSON permits whitespace/key reordering.
                 try:
-                    schema = strict_json(schemas[0])
+                    schema = strict_json("\n".join(block.text.split("\n")[1:-1]))
                 except ValueError:
                     self.fail("invalid schema in runbook")
                 canonical = json.dumps(schema, sort_keys=True, separators=(",", ":")).encode()
                 self.assertEqual(hashlib.sha256(canonical).hexdigest(), SCHEMA_SHA256,
                                  "schema content changed; review alongside wording inventory")
-                body = re.sub(pattern, SCHEMA_PLACEHOLDER + "\n", body)
+                wording = SCHEMA_PLACEHOLDER
+            elif block.kind == "fenced_code":
+                # Only the two inventoried examples are code. No safety statement
+                # may be satisfied by words in a sample, even alongside weak prose.
+                examples = [s for s in RUNBOOK_STATEMENTS[heading] if s.startswith("```")]
+                self.assertIn(wording, examples, "uninventoried code example")
+            sections[heading].append(wording)
+        self.assertEqual(list(sections), list(RUNBOOK_STATEMENTS), "section inventory")
+        for heading, body in sections.items():
             expected = " ".join(RUNBOOK_STATEMENTS[heading])
-            self.assertEqual(normalize_wording(body), expected, heading)
+            self.assertEqual(" ".join(body), expected, heading)
 
-        marker = "## Open live cells and assigned owners\n"
-        self.assertEqual(text.count(marker), 1)
-        section = text.split(marker, 1)[1].split("\n## ", 1)[0]
+        section = "\n".join(sections["## Open live cells and assigned owners"])
         self.assertIn("All cells below are OPEN. Offline passes do not close them.",
                       normalize_wording(section))
         owners = {
