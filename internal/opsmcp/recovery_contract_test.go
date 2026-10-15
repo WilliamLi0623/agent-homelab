@@ -1,0 +1,459 @@
+package opsmcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// All adapters are local fakes. Losing a reply happens AFTER the synthetic
+// platform effect. Count submissions separately from platform idempotency.
+type recoveryPlatform struct {
+	*fakeProxmox
+	lost  string
+	reads []string
+}
+
+func (p *recoveryPlatform) CreateGuest(ctx context.Context, r CreateWorkerRequest, id int) (ProxmoxGuest, error) {
+	g, err := p.fakeProxmox.CreateGuest(ctx, r, id)
+	if err == nil && p.lost == "create" {
+		return ProxmoxGuest{}, ErrOutcomeUncertain
+	}
+	return g, err
+}
+func (p *recoveryPlatform) DestroyGuest(ctx context.Context, id int, key string) error {
+	err := p.fakeProxmox.DestroyGuest(ctx, id, key)
+	if err == nil && p.lost == "destroy" {
+		return ErrOutcomeUncertain
+	}
+	return err
+}
+func (p *recoveryPlatform) FindByCard(ctx context.Context, card string) (ProxmoxGuest, bool, error) {
+	p.reads = append(p.reads, "card:"+card)
+	return p.fakeProxmox.FindByCard(ctx, card)
+}
+func (p *recoveryPlatform) GetGuest(ctx context.Context, id int) (ProxmoxGuest, error) {
+	p.reads = append(p.reads, "vmid")
+	if id != DynamicVMIDMin {
+		return ProxmoxGuest{}, ErrOutcomeUncertain
+	}
+	return p.fakeProxmox.GetGuest(ctx, id)
+}
+
+type recoveryRuns struct {
+	*fakeSSH
+	lost  string
+	reads []string
+}
+
+func (r *recoveryRuns) StartRun(ctx context.Context, req StartRunRequest) (RunRecord, error) {
+	v, err := r.fakeSSH.StartRun(ctx, req)
+	if err == nil && r.lost == "start" {
+		return RunRecord{}, ErrOutcomeUncertain
+	}
+	return v, err
+}
+func (r *recoveryRuns) CancelRun(ctx context.Context, id, key string) error {
+	err := r.fakeSSH.CancelRun(ctx, id, key)
+	if err == nil && r.lost == "cancel" {
+		return ErrOutcomeUncertain
+	}
+	return err
+}
+func (r *recoveryRuns) GetRun(ctx context.Context, id string) (RunRecord, error) {
+	r.reads = append(r.reads, id)
+	return r.fakeSSH.GetRun(ctx, id)
+}
+func (r *recoveryRuns) FindRun(ctx context.Context, req StartRunRequest) (RunRecord, error) {
+	return r.GetRun(ctx, runIdentity(req))
+}
+
+func recoveryRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+func recoveryWrite(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+func recoveryJournal(t *testing.T, path string) journal {
+	t.Helper()
+	var j journal
+	if err := json.Unmarshal(recoveryRead(t, path), &j); err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+func TestRecoveryContractLostReplies(t *testing.T) {
+	// This proves the journal protocol with a full-contract fake SSHExecutor.
+	// It does NOT say P3 supplies that contract: the native test below proves
+	// production start/cancel/collect/release must remain fenced.
+	for _, step := range []string{"create", "start", "cancel", "destroy"} {
+		t.Run(step, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig(t)
+			cfg.SSHHosts = []string{"example.invalid"}
+			p := &recoveryPlatform{fakeProxmox: newFakeProxmox(), lost: step}
+			r := &recoveryRuns{fakeSSH: newFakeSSH(), lost: step}
+			s := NewServer(p, r, cfg, NullAudit())
+			req := StartRunRequest{Host: "example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:start"}
+			create := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:create"}
+			if step == "cancel" {
+				if _, err := s.StartRun(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step == "destroy" {
+				if _, err := s.CreateWorker(ctx, create); err != nil {
+					t.Fatal(err)
+				}
+			}
+			invoke := func(server *Server) error {
+				switch step {
+				case "create":
+					_, err := server.CreateWorker(ctx, create)
+					return err
+				case "start":
+					_, err := server.StartRun(ctx, req)
+					return err
+				case "cancel":
+					return server.CancelRun(ctx, runIdentity(req), "c1", "c1:cancel")
+				default:
+					return server.DestroyWorker(ctx, DestroyWorkerParams{VMID: DynamicVMIDMin, CardID: "c1", IdempotencyKey: "c1:destroy"})
+				}
+			}
+			if err := invoke(s); !errors.Is(err, ErrOutcomeUncertain) {
+				t.Fatal(err)
+			}
+			key := "c1:" + step
+			if !recoveryJournal(t, cfg.StatePath).Operations[key].Unknown {
+				t.Fatal("lost reply cleared intent")
+			}
+			// Quiescent synthetic snapshot: no issuer runs while copying; fake
+			// platform state remains frozen. Restore only to a fresh temp root.
+			copyCfg := cfg
+			copyCfg.StatePath = filepath.Join(t.TempDir(), "operations.json")
+			recoveryWrite(t, copyCfg.StatePath, recoveryRead(t, cfg.StatePath))
+			s = NewServer(p, r, copyCfg, NullAudit())
+			creates, starts, destroys, cancels := p.createCalls, r.startCalls, len(p.destroyCalls), len(r.cancelCalls)
+			// A simulated exit-75 requeue / concurrent independent stdio client
+			// must use the SAME durable key. Cross-server flock serializes them.
+			var wg sync.WaitGroup
+			for i := 0; i < 2; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if err := invoke(NewServer(p, r, copyCfg, NullAudit())); !errors.Is(err, ErrOutcomeUncertain) {
+						t.Error(err)
+					}
+				}()
+			}
+			wg.Wait()
+			p.reads = nil
+			r.reads = nil
+			if _, err := s.reconcile(ctx, "c1", key); err != nil {
+				t.Fatal(err)
+			}
+			if recoveryJournal(t, copyCfg.StatePath).Operations[key].Unknown {
+				t.Fatal("exact read-back did not settle")
+			}
+			if step == "create" && (len(p.reads) != 1 || p.reads[0] != "card:c1") {
+				t.Fatal("wrong create read identity")
+			}
+			if step == "destroy" && (len(p.reads) != 1 || p.reads[0] != "vmid") {
+				t.Fatal("wrong destroy read identity")
+			}
+			if (step == "start" || step == "cancel") && (len(r.reads) != 1 || r.reads[0] != runIdentity(req)) {
+				t.Fatal("wrong run read identity")
+			}
+			if p.createCalls != creates || r.startCalls != starts || len(p.destroyCalls) != destroys || len(r.cancelCalls) != cancels {
+				t.Fatal("recovery repeated mutation")
+			}
+		})
+	}
+}
+
+func TestRecoveryContractWorkerDisagreement(t *testing.T) {
+	for _, variant := range []string{"missing", "denied", "wrong-vmid", "wrong-card", "wrong-profile", "wrong-tags", "unknown-status", "wrong-key"} {
+		t.Run(variant, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig(t)
+			p := &recoveryPlatform{fakeProxmox: newFakeProxmox(), lost: "create"}
+			s := NewServer(p, newFakeSSH(), cfg, NullAudit())
+			req := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:create"}
+			if _, err := s.CreateWorker(ctx, req); !errors.Is(err, ErrOutcomeUncertain) {
+				t.Fatal(err)
+			}
+			g := p.guests[DynamicVMIDMin]
+			switch variant {
+			case "missing":
+				delete(p.guests, DynamicVMIDMin)
+			case "denied":
+				// Read failure is injected by recoveryDenied below.
+			case "wrong-vmid":
+				g.VMID++
+			case "wrong-card":
+				g.CardID = "c2"
+			case "wrong-profile":
+				g.Profile = ProfileLarge
+			case "wrong-tags":
+				g.Tags = []string{TagWorker}
+			case "unknown-status":
+				g.Status = WorkerStatusUnknown
+			case "wrong-key":
+				g.IdempotencyKey = "c2:create"
+			}
+			if variant != "missing" {
+				p.guests[DynamicVMIDMin] = g
+			}
+			// FindByCard fake has no error injection: use explicit denied adapter.
+			var api ProxmoxAPI = p
+			if variant == "denied" {
+				api = recoveryDenied{p}
+			}
+			s = NewServer(api, newFakeSSH(), cfg, NullAudit())
+			if _, err := s.reconcile(ctx, "c1", "c1:create"); !errors.Is(err, ErrOutcomeUncertain) {
+				t.Fatal(err)
+			}
+			if !recoveryJournal(t, cfg.StatePath).Operations["c1:create"].Unknown || p.createCalls != 1 {
+				t.Fatal("disagreement replayed or cleared UNKNOWN")
+			}
+		})
+	}
+}
+
+type recoveryDenied struct{ *recoveryPlatform }
+
+func (p recoveryDenied) FindByCard(context.Context, string) (ProxmoxGuest, bool, error) {
+	return ProxmoxGuest{}, false, ErrOutcomeUncertain
+}
+
+func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
+	f := newP3Fixture(t)
+	ctx := context.Background()
+	server := NewServer(newFakeProxmox(), lostP3Reply{f.client, f}, f.client.config, NullAudit())
+	if _, err := server.StartRun(ctx, f.req); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal(err)
+	}
+	// Model every issuer stopped before taking a coordinated snapshot of the
+	// actual journal, lock, pin and native worker files. A new stdio client
+	// invalidates that maintenance condition even though flock still works.
+	issuers := map[string]bool{"gateway": false, "dispatcher": false, "planner": false, "scheduler": false, "runner": false, "stdio-client": false}
+	snapshot := func() map[string][]byte {
+		for _, active := range issuers {
+			if active {
+				return nil
+			}
+		}
+		files := map[string][]byte{
+			"ops/journal":                           recoveryRead(t, f.client.config.StatePath),
+			"ops/journal.lock":                      recoveryRead(t, f.client.config.StatePath+".lock"),
+			"ops/journal.run-" + runIdentity(f.req): recoveryRead(t, f.client.recordPath(runIdentity(f.req))),
+		}
+		if err := filepath.WalkDir(f.root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return errors.New("non-regular synthetic file")
+			}
+			rel, err := filepath.Rel(f.root, path)
+			if err != nil {
+				return err
+			}
+			files[filepath.Join("worker", rel)] = recoveryRead(t, path)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Kanban is an opaque fake adapter, not an invented native DB format.
+		files["kanban/opaque"] = []byte("synthetic frozen Kanban adapter")
+		return files
+	}
+	issuers["stdio-client"] = true
+	if snapshot() != nil {
+		t.Fatal("snapshot allowed concurrent stdio issuer")
+	}
+	issuers["stdio-client"] = false
+	files := snapshot()
+	if files == nil {
+		t.Fatal("quiescent snapshot refused")
+	}
+	// Restore into a different temporary state root, preserving the originals.
+	// Worktree/base objects remain at their unchanged synthetic source location;
+	// no claim of portable live process identity is made.
+	destination := t.TempDir()
+	for name, data := range files {
+		path := filepath.Join(destination, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		recoveryWrite(t, path, data)
+	}
+	originalFixture := f
+	cfg := f.client.config
+	cfg.StatePath = filepath.Join(destination, "ops", "journal")
+	cfg.SSHBinary = filepath.Join(destination, "fake-ssh")
+	client, err := NewSSHExecutor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f = &p3Fixture{t: t, client: client, req: f.req, binary: f.binary, root: filepath.Join(destination, "worker"), launches: f.launches}
+	body := "#!/bin/sh\nfor command do :; done\nexport SSH_ORIGINAL_COMMAND=\"$command\"\n" +
+		"export HOMELAB_RUN_AGENT_STATE=" + remoteQuote(f.root) + "\n" +
+		"export HOMELAB_RUN_AGENT_ROOTS=" + remoteQuote(f.req.Repo) + "\nexec " + remoteQuote(f.binary) + "\n"
+	if err := os.WriteFile(cfg.SSHBinary, []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for name, data := range files {
+			var path string
+			switch {
+			case strings.HasPrefix(name, "worker/"):
+				path = filepath.Join(originalFixture.root, strings.TrimPrefix(name, "worker/"))
+			case strings.HasPrefix(name, "ops/journal"):
+				path = originalFixture.client.config.StatePath + strings.TrimPrefix(name, "ops/journal")
+			default:
+				continue
+			}
+			if string(recoveryRead(t, path)) != string(data) {
+				t.Error("original synthetic evidence changed")
+			}
+		}
+	}()
+	original := recoveryRead(t, f.recordPath())
+	// Actual private runner record generated by the current binary; never print
+	// its Token/process details. Version is a write counter, NOT a schema version.
+	var native map[string]json.RawMessage
+	if json.Unmarshal(original, &native) != nil || native["Version"] == nil || native["ID"] == nil {
+		t.Fatal("native private format changed")
+	}
+	for _, variant := range []string{"unchanged", "missing-receipt", "corrupt", "new-wire-version", "cross-run", "changed-pin", "missing-pin", "cancel-reply-lost"} {
+		t.Run(variant, func(t *testing.T) {
+			pin := f.client.recordPath(runIdentity(f.req))
+			pinned := recoveryRead(t, pin)
+			defer recoveryWrite(t, f.recordPath(), original)
+			defer recoveryWrite(t, pin, pinned)
+			client, err := NewSSHExecutor(f.client.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := NewServer(newFakeProxmox(), client, client.config, NullAudit())
+			switch variant {
+			case "missing-receipt":
+				if err := os.Remove(f.recordPath()); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt":
+				recoveryWrite(t, f.recordPath(), []byte("{"))
+			case "cross-run":
+				recoveryWrite(t, f.recordPath(), []byte(strings.Replace(string(original), `"Harness":"codex"`, `"Harness":"opencode"`, 1)))
+			case "changed-pin":
+				recoveryWrite(t, pin, []byte(strings.Replace(string(pinned), "objective.md", "other.md", 1)))
+			case "missing-pin":
+				if err := os.Remove(pin); err != nil {
+					t.Fatal(err)
+				}
+			case "new-wire-version":
+				// Native P3 is unversioned; reject any advertised version rather
+				// than treating the durable write counter as compatibility proof.
+				status, err := client.ObserveRun(ctx, runIdentity(f.req))
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, _ := json.Marshal(status)
+				b = append([]byte(`{"contract_version":2,`), b[1:]...)
+				if _, err := decodeP3Run(b, f.req); !errors.Is(err, ErrOutcomeUncertain) {
+					t.Fatal("new wire version accepted")
+				}
+			case "cancel-reply-lost":
+				// Test-only synthetic cut after an already-submitted cancel. The
+				// production adapter cannot submit cancel. Native terminal proof
+				// still lacks the full binding; keep both reservations UNKNOWN.
+				var rec map[string]any
+				if json.Unmarshal(original, &rec) != nil {
+					t.Fatal("record")
+				}
+				rec["State"], rec["Quiescent"], rec["CancelRequested"], rec["LiveProcesses"] = "cancelled", true, true, 0
+				rec["WorkerStarted"] = true
+				b, _ := json.Marshal(rec)
+				recoveryWrite(t, f.recordPath(), b)
+				j := recoveryJournal(t, client.config.StatePath)
+				j.Operations["c1:cancel"] = &operation{Kind: "cancel_run", Card: "c1", Key: "c1:cancel", RunID: runIdentity(f.req), Params: json.RawMessage(`{"run_id":"` + runIdentity(f.req) + `"}`), Unknown: true}
+				b, _ = json.Marshal(j)
+				recoveryWrite(t, client.config.StatePath, b)
+			}
+			if _, err := s.reconcile(ctx, "c1", "c1:start"); !errors.Is(err, ErrOutcomeUncertain) {
+				t.Fatal("native evidence settled start", err)
+			}
+			if variant == "cancel-reply-lost" {
+				if _, err := s.reconcile(ctx, "c1", "c1:cancel"); !errors.Is(err, ErrOutcomeUncertain) {
+					t.Fatal("native evidence settled cancel", err)
+				}
+			}
+			j := recoveryJournal(t, client.config.StatePath)
+			for _, o := range j.Operations {
+				if !o.Unknown || o.Released {
+					t.Fatal("unproven evidence cleared reservation")
+				}
+			}
+			if _, err := s.StartRun(ctx, f.req); !errors.Is(err, ErrUnsupportedRunContract) {
+				t.Fatal("production start fence opened", err)
+			}
+			if _, err := s.CollectRun(ctx, runIdentity(f.req), "c1", "c1:collect"); err == nil {
+				t.Fatal("unproven collection authorized release")
+			}
+		})
+	}
+	if string(recoveryRead(t, f.launches+".submissions")) != "submit\n" || string(recoveryRead(t, f.launches)) != "start\n" {
+		t.Fatal("native transport or harness replayed")
+	}
+}
+
+func TestRecoveryContractJournalRestoreLimits(t *testing.T) {
+	for _, variant := range []string{"missing", "newer-format", "corrupt", "newer-same-format"} {
+		t.Run(variant, func(t *testing.T) {
+			cfg := testConfig(t)
+			p := newFakeProxmox()
+			s := NewServer(p, newFakeSSH(), cfg, NullAudit())
+			switch variant {
+			case "newer-format":
+				recoveryWrite(t, cfg.StatePath, []byte(`{"Version":2,"Operations":{}}`))
+			case "corrupt":
+				recoveryWrite(t, cfg.StatePath, []byte(`{`))
+			case "newer-same-format":
+				recoveryWrite(t, cfg.StatePath, []byte(`{"Version":1,"Operations":{}}`))
+			}
+			_, err := s.reconcile(context.Background(), "c1", "c1:create")
+			if variant == "missing" || variant == "newer-same-format" {
+				// Known production gap: there is no Kanban/snapshot generation
+				// binding, and a missing journal bootstraps empty state. The
+				// external manifest gate MUST block before starting the server.
+				if !errors.Is(err, ErrNotFound) {
+					t.Fatal("update documented restore limitation", err)
+				}
+			} else if !errors.Is(err, ErrOutcomeUncertain) {
+				t.Fatal(err)
+			}
+			if p.createCalls != 0 || len(p.destroyCalls) != 0 {
+				t.Fatal("restore probe mutated platform")
+			}
+		})
+	}
+}
