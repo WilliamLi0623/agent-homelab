@@ -1,5 +1,27 @@
 # Current reviewer policy — Muse primary / Codex B Sol High
 
+This page records deployment-specific routing, not a prerequisite for a public
+source build. See [CONTRIBUTING.md](../../CONTRIBUTING.md) for generic roles and
+exact-SHA non-author review, and [bootstrap.md](bootstrap.md) for local checks
+without model credentials or inherited personal profiles. These clarifications
+do not change the current routing, signer, no-bypass rules or owner authority.
+
+All launchers/helpers named here are **DEPLOYMENT-LOCAL** dependencies:
+
+| Name | Availability |
+| --- | --- |
+| `homelab-codex-batch` (including its placeholder path below) | Fixed reviewer entry; implementation/installer not supplied here. |
+| `codex-a`, `codex-b` | Account launchers; implementation/installer not supplied here. |
+| `homelab-review` | Interactive session helper; implementation/installer not supplied here. |
+
+These are not installable public commands. The installed Codex CLI and tmux are
+external tools, not supplied by this repository; the deployment's default-account
+selection and wrapper configuration are also **DEPLOYMENT-LOCAL**. Do not copy
+private homes, credentials or host configuration, invent wrapper source, or alter
+accounts, sudo, hooks or permissions to reproduce this setup. Source checks do
+not need these dependencies. A required authenticated review remains pending
+when its authorized tooling or independently enrolled credentials are unavailable.
+
 Owner instruction, 2026-10-08: use OpenCode Muse Spark 1.3 Contributor with max
 effort as the temporary primary coder. The independent reviewer is only codex-b,
 GPT-6.1-Sol with high reasoning effort. Run `homelab-codex-batch` with no arguments.
@@ -12,11 +34,17 @@ reassessed. Never resume a thread under another account or provider.
 
 The previous Claude-primary and A-to-B fallback guide below is retained for
 historical context and possible future restoration. It does not select the current
-primary or reviewer. The public fixed entry now runs the B-only policy.
+primary or reviewer. The **DEPLOYMENT-LOCAL** fixed entry now runs the B-only policy.
 
 ---
 
-# Development Codex reviewer accounts
+# Historical deployment reference — inactive A-first policy
+
+Everything below describes the earlier deployment setup and its historical
+verification claims. Login, interactive and fallback examples are not public
+enrollment instructions and do not authorize A-first routing today. Account
+owners enroll their own independent credentials only when separately authorized;
+configured profiles alone prove neither independent identities nor isolation.
 
 Owner decision, 2026-10-08: Claude Code is the primary implementation harness.
 Codex is an independent reviewer. The two account profiles are `codex-a` and
@@ -50,8 +78,8 @@ Two configured directories are not proof that two distinct accounts are logged
 in; the owner must complete both logins and verify the account choice in the
 browser. Do not publish account emails, tokens or device codes in review records.
 
-Dev profile homes are `/home/<user>/.codex-accounts/codex-a` and
-`/home/<user>/.codex-accounts/codex-b`, each mode 0700. This separates credentials and
+Dev profile homes are `<home>/.codex-accounts/codex-a` and
+`<home>/.codex-accounts/codex-b`, each mode 0700. This separates credentials and
 sessions but is not a security boundary between processes running as `<user>`. The previous
 Unix accounts and their configurations are retained as inactive rollback assets.
 All four CLIs were installed by root using official installer scripts.
@@ -64,7 +92,7 @@ account credentials are not implicitly selected by the dev launchers.
 From the primary dev shell, use the already-authorized fixed entry:
 
 ```sh
-/usr/local/bin/homelab-codex-batch
+"<deployment-bin>/homelab-codex-batch"
 ```
 
 The entry accepts no arguments. It starts a fresh review with `codex-a`. If that
