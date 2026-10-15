@@ -285,6 +285,11 @@ func isCCHResponsesEndpoint(baseURL, cchHosts string) bool {
 }
 
 func main() {
+	if os.Getenv("HOMELAB_LEGACY_EXECUTABLE_UNFREEZE") != "owner-break-glass-retained-line" {
+		fmt.Fprintln(os.Stderr, "agentd is retired and frozen; refusing to run. See docs/migration/frozen-audit-disposition-2026-10-14.md.")
+		os.Exit(1)
+	}
+
 	codex := flag.String("codex", "codex", "Codex executable")
 	listen := flag.String("listen", "", "HTTP listen address")
 	flag.Parse()

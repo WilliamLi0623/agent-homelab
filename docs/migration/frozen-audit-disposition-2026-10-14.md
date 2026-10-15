@@ -9,9 +9,9 @@ Inputs: the supplied `TRIAGE-PLAN.md` findings table and WP-2 contract,
 `audit-rvA.md`, and `audit-rvB.md`. The triage attributes its source anchors to
 `b131a2c7c403e18e747c280b62028a9494f30648`; the audits describe the earlier
 `b434817` export. Those historical probes were not rerun as fresh evidence.
-The present copy is supplied as baseline `7d2c35f`, imported without history
-at local `e08f2750d946347b71537c68f5ffa066229565df`. Upstream ancestry and
-historical signatures are not verified here. Anchor numbers below are retained
+The original WP-2 delivery used supplied baseline `7d2c35f`, imported without
+history at local `e08f2750d946347b71537c68f5ffa066229565df`. Upstream ancestry and
+historical signatures were not verified there. Anchor numbers below are retained
 from the triage table, before retirement guards shifted bootstrap source lines;
 each entry states the category rather than copying deployment values.
 
@@ -25,7 +25,7 @@ Duplicate IDs retain their own entries for traceability.
 | ID | Category and triage source anchors | Disposition, reason and reuse prohibition |
 | --- | --- | --- |
 | A02 | credential-bearing redirects: `internal/capacity/proxmox.go:68`, `internal/capacity/proxmox.go:111`, `internal/capacity/proxmox.go:116`, `internal/muse/client.go:46`, `internal/mcp/controller_client.go:138`, `cmd/task-ui-bff/main.go:187`, `internal/codexrouting/http_sink.go:62`, `internal/sessionruntime/proxmox.go:789`, `internal/sessionruntime/proxmox.go:814`, `internal/publication/github.go:96`. | **retained, not repaired** — old Controller line frozen/abandoned. Credential-bearing legacy clients follow redirects; Session GETs remain distinct from the already guarded mutation path. Reuse of these clients for authenticated or mutation transport is prohibited. The live Responses bridge portion belongs to WP-4. |
-| A03 | unauthenticated worker control/results: `cmd/agentd/main.go:412`, `cmd/agentd/main.go:424`, `cmd/agentd/main.go:446`, `internal/executor/k3s/kubernetes_runtime.go:319`. | **retained, not repaired** — old Controller line frozen/abandoned. The old agentd exposes control/results without caller authentication or attempt identity, including the K3s-created listener. Reuse or installation as the D38 forced-command runner is prohibited; this change only fences its legacy installer. |
+| A03 | unauthenticated worker control/results: `cmd/agentd/main.go:412`, `cmd/agentd/main.go:424`, `cmd/agentd/main.go:446`, `internal/executor/k3s/kubernetes_runtime.go:319`. | **retained, not repaired** — old Controller line frozen/abandoned. The old agentd exposes control/results without caller authentication or attempt identity, including the K3s-created listener. Reuse or installation as the D38 forced-command runner is prohibited; the installer refuses unconditionally and the executable now refuses by default under N02 below. |
 | A04 | terminal lacks OS isolation: `internal/muse/terminal.go:62`, `internal/muse/terminal.go:83`, `internal/muse/terminal.go:90`, `internal/muse/runner.go:96`. | **retained, not repaired** — old Controller line frozen/abandoned. The Muse terminal's working directory, environment filtering and command blacklist are not OS confinement. Reuse as isolated task execution is prohibited. |
 | A05 | validation inherits/logs credentials: `internal/git/commit.go:21`, `internal/git/commit.go:24`, `internal/git/commit.go:64`, `internal/git/commit.go:66`, `internal/git/commit.go:79`, `cmd/agentd/main.go:335`, `cmd/agentd/main.go:355`. | **retained, not repaired** — old Controller line frozen/abandoned. Validation/Git inherit the parent environment; combined output and validation arguments reach returned errors and initial/JSONL worker stderr. Reuse as runner validation or safe diagnostics is prohibited. |
 | A08 | sanitation omits process quiescence: `internal/sessionruntime/bootstrap_image_sanitize_command.go:68`, `internal/sessionruntime/bootstrap_image_sanitize_command.go:76`, `internal/sessionruntime/bootstrap_image_sanitize_command.go:86`, `internal/sessionruntime/bootstrap_production_driver.go:84`, `internal/sessionruntime/bootstrap.go:371`. | **retained, not repaired** — old Controller line frozen/abandoned. Absent credential files do not establish process or service quiescence. Reuse of Session sanitation as evidence permitting network release is prohibited. |
@@ -85,8 +85,53 @@ The active ops command uses its separate ops package and journal; the ops, bridg
 and scorer command dependency inventory contains none of the retained defect
 packages above. Hermes templates name the ops executable, not the old worker or
 Session bootstrap. This is source/dependency evidence only: installed artifacts,
-service state and external consumers were not inventoried or changed. No Go code,
-old tests, migrations, board or CI are modified.
+service state and external consumers were not inventoried or changed. The original
+WP-2 disposition changed no Go code. The N02 follow-up below adds only Go entry-point
+guards and their tests; internal packages, existing tests, migrations, board and CI
+remain unchanged.
+
+## Legacy Go executable guard (N02)
+
+The N02 finding in `audit-main-REVIEW.md` showed that direct invocation of the
+retained Controller and agentd could still reach their old intake/mutation graph.
+Both `cmd/controller/main.go` and `cmd/agentd/main.go` now check retirement as the
+first action in `main()`. Unless the exact opt-in below is present, they print a
+fixed refusal pointing to this record on stderr and exit 1, before parsing flags,
+loading runtime configuration, opening SQLite/its lifetime lock, preparing a
+workspace, starting a Codex process or opening a listener. Even `-help` refuses
+without the opt-in. Missing, empty, boolean, differently cased and whitespace-padded
+values do not opt in; no trimming or case folding is applied.
+
+**Owner break-glass for the retained line only:** the exact environment assignment
+is `HOMELAB_LEGACY_EXECUTABLE_UNFREEZE=owner-break-glass-retained-line`. This restores
+the prior startup path for the selected process, including its unresolved defects.
+Use requires the owner's explicit authorization for that retained-line recovery;
+it is not a supported setup step or approval to restart the frozen service. Do not
+persist it in service units, images, CI or quick starts. Removing the variable
+restores refusal on the next invocation; it does not stop a running process. The
+PowerShell guards above remain unconditional and have no such opt-in.
+
+This is an accidental-start safeguard in these two source entry points, not an
+authorization or isolation boundary. Older binaries, an already-running service,
+a binary rebuilt with modified source, or a different caller of the retained
+internal helpers can bypass it. No deployment, installed binary inventory or
+process quiescence is established, and none of the retained defects is repaired.
+The four D38 commands and their internal packages are unchanged.
+
+The compatibility inventory found CI building/testing all Go packages, the inert
+worker installer retaining an agentd build command, and frozen K3s job templates
+invoking agentd. No Makefile exists. Existing tests call handler/configuration
+helpers directly; those remain available for archival tests. Historical build/run
+instructions in the legacy guides do not opt in or authorize startup.
+
+The new `TestLegacyExecutableRetirement` tests in both command packages build and
+execute the command in a temporary directory with a synthetic, explicit environment.
+They check exit 1, the fixed stderr refusal, empty stdout and no store/lock/config
+or workspace creation for missing and incorrect opt-ins, including `-help` and
+invalid flags. The exact opt-in is exercised only with `-help`, which never starts
+the legacy runtime. These tests failed against the unguarded entry points before
+the fix. Mutation checks and exact command results are recorded in the delivery
+handoff; they are local source evidence, not installed enforcement.
 
 ## Verification limits
 

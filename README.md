@@ -53,10 +53,13 @@ that arbitrary worker output is safe to disclose.
 The legacy Controller documents, services and bootstrap scripts are **frozen
 archival material, not the supported installation**, and **must not be used for
 new setups**. They are retained for historical inspection and recovery of the
-preserved environment. “The Controller accepts no new tasks” is an operational
-prohibition, not a restriction enforced by the checked-in `cmd/controller` or
-`cmd/agentd` executables. See the [frozen audit disposition](docs/migration/frozen-audit-disposition-2026-10-14.md)
-for retained defects and reuse prohibitions.
+preserved environment. The checked-in `cmd/controller` and `cmd/agentd` now refuse
+startup by default, before flags, configuration, stores or listeners. The
+[frozen audit disposition](docs/migration/frozen-audit-disposition-2026-10-14.md#legacy-go-executable-guard-n02)
+documents the owner's explicit break-glass opt-in, retained defects and reuse
+prohibitions. This source guard does not stop already-running or older binaries;
+a binary rebuilt with modified source can bypass it. No deployed retirement is
+claimed.
 
 This includes the [Controller source](cmd/controller/), the old
 [MCP gateway](cmd/mcp-gateway/), [task UI BFF](cmd/task-ui-bff/) and
