@@ -170,7 +170,11 @@ public_key_templates = {"/root/" + suffix for suffix in (
 )}
 home_path = rx(r"(?:/(?:home|(?i:Users)|var/lib|var/home|srv|export/home)/[^/\s`\"']+|/root|~)/[^\s`\"',;)\x00]+")
 home_placeholder = rx(r"(?:/home|/(?i:Users))/<user>/")
-sensitive_path = rx(r"(?:^|/)(?:\.ssh|\.codex-accounts)(?:[/.~_-]|$)|ssh[-_]|[-_]ssh(?:[-_.]|$)|key|secret|token|id_(?:rsa|dsa|ecdsa|ed25519)|\.(?:pem|p12|pfx)(?:[.~_-].*)?$", re.I)
+# Credential/profile files remain sensitive regardless of their tool directory.
+# Match complete leaf names (and retained backups), not arbitrary "auth" prose
+# or ordinary source/config files. This adds no content or lexical exemptions.
+credential_profile_file = r"\.?(?:auth|credentials?|profiles?)\.(?:json5?|toml|ya?ml|ini|conf)"
+sensitive_path = rx(r"(?:^|/)" + credential_profile_file + r"(?:[.~_-][^/]*)?(?:/|$)|(?:^|/)(?:\.ssh|\.codex-accounts)(?:[/.~_-]|$)|ssh[-_]|[-_]ssh(?:[-_.]|$)|key|secret|token|id_(?:rsa|dsa|ecdsa|ed25519)|\.(?:pem|p12|pfx)(?:[.~_-].*)?$", re.I)
 # SSH identity components identify private home material even under custom roots.
 absolute_path = rx(r"(?<![\w:./~])/(?:[^\s`\"',;)\x00]+)")
 key_identity_path = rx(r"(?:^|/)(?:\.ssh(?:[/.~_-]|$)|id_(?:rsa|dsa|ecdsa|ed25519)(?:[.~_-]|$))|\.(?:key|pem|p12|pfx)(?:[.~_-].*)?$", re.I)
@@ -188,7 +192,7 @@ path_end = rx(r'''[\r\n`"',;)\x00]''')
 # Unquoted whitespace is ambiguous. Look for a sensitive leaf after each root,
 # rather than truncating at the first space or classifying trailing prose as a
 # credential directory. Keep each root independent of preceding placeholders.
-private_leaf = rx(r'''[/\\](?:\.ssh|\.codex-accounts|id_(?:rsa|dsa|ecdsa|ed25519)|[^/\\\r\n`"',;)\x00]*\.(?:key|pem|p12|pfx))(?:[.~_-][^\s/\\`"',;)\x00]*)?(?:[/\\][^\s`"',;)\x00]+)?(?=$|[\s/\\`"',;)\x00])''', re.I)
+private_leaf = rx(r'''[/\\](?:\.ssh|\.codex-accounts|''' + credential_profile_file + r'''|id_(?:rsa|dsa|ecdsa|ed25519)|[^/\\\r\n`"',;)\x00]*\.(?:key|pem|p12|pfx))(?:[.~_-][^\s/\\`"',;)\x00]*)?(?:[/\\][^\s`"',;)\x00]+)?(?=$|[\s/\\`"',;)\x00])''', re.I)
 url = rx(r"\b(?:https?|wss?|ssh|ftp)://([^\s<>\"'`\\]+)", re.I)
 public_hosts = {
     "github.com", "api.github.com", "docs.github.com", "raw.githubusercontent.com",

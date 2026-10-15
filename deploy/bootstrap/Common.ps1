@@ -11,21 +11,21 @@ $script:SnapshotDir= Join-Path $script:BootstrapRoot "snapshot"
 New-Item -ItemType Directory -Force -Path $script:LogsDir,$script:SnapshotDir | Out-Null
 
 $script:Allowlist = @(
-  @{Id=101; Type="vm";  Name="codex-runner-01"},
-  @{Id=102; Type="vm";  Name="build-01"},
-  @{Id=104; Type="vm";  Name="codex-worker-template"},
-  @{Id=105; Type="vm";  Name="codex-worker-template-agent"},
-  @{Id=106; Type="vm";  Name="codex-worker-template-bootstrap"},
-  @{Id=107; Type="vm";  Name="codex-worker-template-explicit"},
-  @{Id=108; Type="vm";  Name="codex-worker-template-ubuntu"},
-  @{Id=109; Type="vm";  Name="codex-worker-template-ubuntu-static"},
-  @{Id=9701;Type="vm";  Name="pilot-9701"},
-  @{Id=103; Type="lxc"; Name="codex-controller"},
-  @{Id=210; Type="lxc"; Name="codex-control"}
+  @{Id=101; Type="vm";  Name="guest-101.example.invalid"},
+  @{Id=102; Type="vm";  Name="guest-102.example.invalid"},
+  @{Id=104; Type="vm";  Name="guest-104.example.invalid"},
+  @{Id=105; Type="vm";  Name="guest-105.example.invalid"},
+  @{Id=106; Type="vm";  Name="guest-106.example.invalid"},
+  @{Id=107; Type="vm";  Name="guest-107.example.invalid"},
+  @{Id=108; Type="vm";  Name="guest-108.example.invalid"},
+  @{Id=109; Type="vm";  Name="guest-109.example.invalid"},
+  @{Id=9701;Type="vm";  Name="guest-9701.example.invalid"},
+  @{Id=103; Type="lxc"; Name="guest-103.example.invalid"},
+  @{Id=210; Type="lxc"; Name="guest-210.example.invalid"}
 )
 $script:Denylist = @(
-  @{Id=100; Type="lxc"; Name="tailscale-alt"},
-  @{Id=200; Type="lxc"; Name="grafana-monitor"}
+  @{Id=100; Type="lxc"; Name="guest-100.example.invalid"},
+  @{Id=200; Type="lxc"; Name="guest-200.example.invalid"}
 )
 
 function Get-SimpleConfig {
