@@ -58,17 +58,26 @@ backtick-quoted paths retain spaces and escaped quotes; unquoted paths are also
 checked for sensitive leaf names after spaces. The checker has no lexical notion
 of a "public key file": `authorized_keys`-style paths and `known_hosts` paths are
 checked like other credential paths, without evaluating shell words or expressions.
-Eight known synthetic public-key sites in `deploy/proxmox/Inject-AuthorizedKey.ps1`
-and `tests/proxmox/Test-InjectAuthorizedKey.ps1` are suppressed by an exact
-repository-relative path plus stripped physical-line allowlist inside the checker.
+An allowlist inside the checker suppresses exact triples of finding category,
+repository-relative path and stripped physical-line content. Its ten entries use
+three categories: `private home key or credential path` for the eight known
+synthetic public-key sites in `deploy/proxmox/Inject-AuthorizedKey.ps1` and
+`tests/proxmox/Test-InjectAuthorizedKey.ps1`; `non-example URL authority` for the
+JSON Schema dialect identifier in `artifacts/manifest.schema.json`; and
+`non-example hostname` for one Go selector expression in
+`internal/responsesbridge/handler_test.go`. This is exact text matching, with no
+lexical understanding of public-key filenames, schema identifiers or Go selectors.
 Only leading and trailing whitespace is ignored. Each entry must occur exactly
 once in its file in the scanned snapshot; duplicated lines exempt neither occurrence.
 Other files, modified lines and neighboring lines receive no site exception.
-The suppression covers only the private-home-key/credential-path category; every
-other category on the same line remains checked. The allowlist has a hard cap of
-eight entries and is reviewed with the checker. Adding a site requires editing
-that allowlist and its tests; the test suite fails for stale or dangling entries.
-Working-tree and `--cached` scans apply the same rule to their respective snapshots.
+Only the entry's category is suppressed; every other category on the same line
+remains checked. The allowlist has a hard cap of sixteen entries and is reviewed
+with the checker. Adding a site requires editing that allowlist and its tests;
+the test suite rejects stale, duplicate or dangling entries. Working-tree and
+`--cached` scans apply the same rule to their respective snapshots. The suite
+checks the eight existing source sites and uses synthetic main-branch files for
+the two incoming sites only on the pinned pre-merge snapshot. After integration,
+all ten entries must be live in the actual source snapshots.
 Existing exact public-key/certificate exceptions remain, as does the standard OS
 guest TLS filename used by the fixed archive protocol in
 `internal/sessionruntime/bootstrap_archive_console.go`; its

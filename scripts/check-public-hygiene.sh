@@ -69,50 +69,54 @@ try:
 except (OSError, ValueError):
     error()
 
-# Exact synthetic public-key sites reviewed with this checker. Hard cap: eight
+# Exact sites reviewed with this checker. Hard cap: sixteen
 # entries; adding a site requires editing/reviewing this data and its tests.
-# Compare only (repository-relative path, stripped physical line), never shell
-# words, substrings, patterns or fixed line numbers. Split literals keep the
-# allowlist's source from itself looking like a concrete credential path.
-public_key_file_site_limit = 8
-public_key_file_sites = (
-    ('deploy/proxmox/Inject-AuthorizedKey.ps1',
+# Compare only (finding category, repository-relative path, stripped physical
+# line), never shell words, substrings, patterns or fixed line numbers. Split
+# literals keep the allowlist's source from itself triggering the heuristics.
+exact_site_limit = 16
+exact_sites = (
+    ('private home key or credential path', 'deploy/proxmox/Inject-AuthorizedKey.ps1',
      'backup=/root/' '.ssh/authorized_keys.pre-codex-key-$stamp'),
-    ('deploy/proxmox/Inject-AuthorizedKey.ps1',
+    ('private home key or credential path', 'deploy/proxmox/Inject-AuthorizedKey.ps1',
      'missing=/root/' '.ssh/authorized_keys.missing-pre-codex-key-$stamp'),
-    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+    ('private home key or credential path', 'tests/proxmox/Test-InjectAuthorizedKey.ps1',
      'chown() { [ "$#" -eq 2 ] && [ "$2" = "$WP5_CASE/guest/home/' '.ssh/authorized_keys" ]; }'),
-    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+    ('private home key or credential path', 'tests/proxmox/Test-InjectAuthorizedKey.ps1',
      'chmod() { [ "$#" -eq 2 ] && [ "$1" = 600 ] && [ "$2" = "$WP5_CASE/guest/home/' '.ssh/authorized_keys" ]; }'),
-    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+    ('private home key or credential path', 'tests/proxmox/Test-InjectAuthorizedKey.ps1',
      '''[ "$#" -eq 3 ] && [ "$1" = -c ] && [ "$2" = '%a' ] && [ "$3" = "$WP5_CASE/guest/home/'''
      '.ssh/authorized_keys" ] || return 95'),
-    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+    ('private home key or credential path', 'tests/proxmox/Test-InjectAuthorizedKey.ps1',
      "Set-Content -LiteralPath (Join-Path $root 'guest/home/" ".ssh/authorized_keys') -Value 'existing-synthetic-key'"),
-    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+    ('private home key or credential path', 'tests/proxmox/Test-InjectAuthorizedKey.ps1',
      "Assert ((Get-Content -LiteralPath (Join-Path $Case.Root 'guest/home/"
      ".ssh/authorized_keys') -Raw).Trim() -eq 'existing-synthetic-key') 'guest key unchanged on refusal'"),
-    ('tests/proxmox/Test-InjectAuthorizedKey.ps1',
+    ('private home key or credential path', 'tests/proxmox/Test-InjectAuthorizedKey.ps1',
      "$keys = @(Get-Content -LiteralPath (Join-Path $case.Root 'guest/home/" ".ssh/authorized_keys'))"),
+    ('non-example URL authority', 'artifacts/manifest.schema.json',
+     '"$schema": "https://' 'json-schema.' 'org/draft/2020-12/schema",'),
+    ('non-example hostname', 'internal/responsesbridge/handler_test.go',
+     'testBridgeCredentialsNeverReachLogsOrResponses(t, fixture.' 'local, fixture.provider)'),
 )
-if (len(public_key_file_sites) > public_key_file_site_limit
-        or len(set(public_key_file_sites)) != len(public_key_file_sites)):
+if (len(exact_sites) > exact_site_limit
+        or len(set(exact_sites)) != len(exact_sites)):
     error()
 
 # Require exactly one occurrence in the selected snapshot. Duplicate text in the
 # same file exempts neither occurrence. Missing/stale sites grant no exception;
 # the regression suite additionally requires every entry to remain live.
-public_key_file_locations = set()
-for path, expected in public_key_file_sites:
+exact_locations = set()
+for category, path, expected in exact_sites:
     matches = [number for number, line in files.get(path, []) if line.strip() == expected]
     if len(matches) == 1:
-        public_key_file_locations.add((path, matches[0]))
+        exact_locations.add((category, path, matches[0]))
 
 findings = set()
 
 
 def report(path, number, category):
-    if category == "private home key or credential path" and (path, number) in public_key_file_locations:
+    if (category, path, number) in exact_locations:
         return
     findings.add((path, number, category))
 

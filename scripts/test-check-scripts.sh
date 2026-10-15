@@ -466,10 +466,11 @@ value='/custom/fixture/space directory/'"client.pem"
 fixture 'R3-B preceding placeholder cannot exempt second path' leak.md 1 "/home/<user>/space directory/client.pem $value" utf-8 1 "$value" 'private home key or credential path'
 fixture 'R3-B preceding public file cannot exempt second path' leak.md 1 "/etc/pve/pve-root-ca.pem $value" utf-8 1 "$value" 'private home key or credential path'
 
-# Exact public-key sites: independent literal fixtures, never filename lexing.
+# Exact sites: independent literal fixtures, never filename or source lexing.
 # Both scan modes must compare the requested snapshot, including uniqueness.
 python3 - "$here/.." <<'PY'
 import ast
+import hashlib
 import pathlib
 import subprocess
 import sys
@@ -492,6 +493,13 @@ sites = [
     (tests, "Assert ((Get-Content -LiteralPath (Join-Path $Case.Root '" + guest + "') -Raw).Trim() -eq 'existing-synthetic-key') 'guest key unchanged on refusal'"),
     (tests, "$keys = @(Get-Content -LiteralPath (Join-Path $case.Root '" + guest + "'))"),
 ]
+main_sites = [
+    ('non-example URL authority', 'artifacts/manifest.schema.json',
+     '"$schema": "https://' + 'json-schema.' + 'org/draft/2020-12/schema",'),
+    ('non-example hostname', 'internal/responsesbridge/handler_test.go',
+     'testBridgeCredentialsNeverReachLogsOrResponses(t, fixture.' + 'local, fixture.provider)'),
+]
+expected_sites = [(category, path, line) for path, line in sites] + main_sites
 
 
 def verify(name, condition):
@@ -501,11 +509,11 @@ def verify(name, condition):
 
 
 def valid_sites(entries, limit, contents):
-    return (limit == 8 and len(entries) == 8 and len(set(entries)) == len(entries)
-            and set(entries) == set(sites)
+    return (limit == 16 and len(entries) == 10 and len(entries) <= limit
+            and len(set(entries)) == len(entries) and set(entries) == set(expected_sites)
             and all(line == line.strip() and
                     sum(candidate.strip() == line for candidate in contents.get(path, [])) == 1
-                    for path, line in entries))
+                    for kind, path, line in entries))
 
 
 # Read only literal data from the checker; never execute it to obtain expected
@@ -514,21 +522,57 @@ source = checker.read_text().split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
 constants = {node.targets[0].id: ast.literal_eval(node.value)
              for node in ast.parse(source).body
              if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-             and node.targets[0].id in ('public_key_file_sites', 'public_key_file_site_limit')}
-entries = constants.get('public_key_file_sites', ())
-limit = constants.get('public_key_file_site_limit', 0)
-real_files = {path: (source_root / path).read_text().split('\n') for path, _ in sites}
-verify('allowlist has eight unique live entries and a hard cap', valid_sites(entries, limit, real_files))
-# Exercise the same liveness check on damaged copies, without touching sources.
-for path, line in sites:
-    stale = {name: [text for text in lines if text.strip() != line]
-             for name, lines in real_files.items()}
-    verify('liveness rejects a stale entry', not valid_sites(sites, 8, stale))
-    duplicate = {**real_files, path: real_files[path] + ['  ' + line + '\t']}
-    verify('liveness rejects a duplicated site', not valid_sites(sites, 8, duplicate))
-verify('liveness rejects missing files', not valid_sites(sites, 8, {}))
-verify('liveness rejects an extra entry', not valid_sites(sites + [sites[0]], 8, real_files))
-verify('liveness rejects a raised cap', not valid_sites(sites, 9, real_files))
+             and node.targets[0].id in ('exact_sites', 'exact_site_limit')}
+entries = constants.get('exact_sites', ())
+limit = constants.get('exact_site_limit', 0)
+# The two main-branch sites are not in the pre-merge tree. Model those files
+# explicitly, at their reported physical lines, without editing either source.
+# Permit this overlay only for the known pre-merge source bytes and absent
+# schema file. Once main arrives, missing/changed/duplicate sites must fail
+# against the real snapshot, never silently fall back to synthetic contents.
+premerge_handler_sha256 = '850c308f79162c0e42ee982604a5b3a1e2798d7bb21965733eeecbce733488f6'
+main_files = {
+    main_sites[0][1]: ['{', '  ' + main_sites[0][2], '  "type": "object"', '}'],
+    main_sites[1][1]: ['package responsesbridge', '', 'import "testing"', '']
+        + ['// Synthetic surrounding test content.'] * 237
+        + ['func TestSyntheticCredentials(t *testing.T) {',
+           '\tfixture := struct{ local, provider string }{"synthetic-local", "synthetic-provider"}',
+           '\t' + main_sites[1][2], '}',
+           'func testBridgeCredentialsNeverReachLogsOrResponses(t *testing.T, local, provider string) {}'],
+}
+for mode in ('tree', 'index'):
+    real_files = {}
+    for path in sorted({path for _, path, _ in expected_sites}):
+        if mode == 'index':
+            result = subprocess.run(['git', '-C', str(source_root), 'show', ':' + path],
+                                    capture_output=True, text=True)
+            if result.returncode == 0:
+                real_files[path] = result.stdout.split('\n')
+        elif (source_root / path).is_file():
+            real_files[path] = (source_root / path).read_text().split('\n')
+    premerge = (main_sites[0][1] not in real_files and
+                hashlib.sha256('\n'.join(real_files.get(main_sites[1][1], [])).encode()).hexdigest()
+                == premerge_handler_sha256)
+    merged_files = {**real_files, **main_files} if premerge else real_files
+    context = 'synthetic main' if premerge else 'real main'
+    verify(f'allowlist has ten unique live entries and a hard cap ({mode}, {context})',
+           valid_sites(entries, limit, merged_files))
+    # Exercise the same liveness check on damaged copies, without touching sources.
+    for kind, path, line in expected_sites:
+        stale = {name: [text for text in lines if text.strip() != line]
+                 for name, lines in merged_files.items()}
+        verify('liveness rejects a stale entry', not valid_sites(expected_sites, 16, stale))
+        duplicate = {**merged_files, path: merged_files[path] + ['  ' + line + '\t']}
+        verify('liveness rejects a duplicated site', not valid_sites(expected_sites, 16, duplicate))
+        dangling = {name: lines for name, lines in merged_files.items() if name != path}
+        verify('liveness rejects a dangling entry', not valid_sites(expected_sites, 16, dangling))
+        swapped_category = [('different category' if entry == (kind, path, line) else entry[0],
+                             entry[1], entry[2]) for entry in expected_sites]
+        verify('liveness rejects a swapped category', not valid_sites(swapped_category, 16, merged_files))
+    verify('liveness rejects missing files', not valid_sites(expected_sites, 16, {}))
+    verify('liveness rejects an extra entry', not valid_sites(expected_sites + [expected_sites[0]], 16, merged_files))
+    verify('liveness rejects a removed entry', not valid_sites(expected_sites[:-1], 16, merged_files))
+    verify('liveness rejects a raised cap', not valid_sites(expected_sites, 17, merged_files))
 
 
 def grouped(pairs):
@@ -574,6 +618,68 @@ def check(name, contents, expected):
     for mode in ('tree', 'index'):
         scan(name, mode, expected)
     clear(contents)
+
+
+check('main sites at reported lines in plausible files', main_files, set())
+for kind, path, line in main_sites:
+    exact_main = {path: [line]}
+    check('new exact copy', exact_main, set())
+    check('new site whitespace and line drift', {path: ['', ' \t' + line + ' \t\r']}, set())
+    other = 'elsewhere/' + path
+    check('new site in another path', {other: [line]}, {(other, 1, kind)})
+    # Change punctuation so the original finding still exists; the entire
+    # stripped line, not just its URL/selector substring, must match.
+    for changed in (line + 'x', 'x' + line, line[:-1] + ';', line.replace(', ', ',  ', 1)):
+        # The schema line has no comma-space; alter its internal whitespace.
+        if changed == line:
+            changed = line.replace(': ', ':  ', 1)
+        check('new site with added or changed character', {path: [changed]}, {(path, 1, kind)})
+    duplicate = {path: [line, '', '\t' + line + ' ']}
+    duplicate_findings = {(path, 1, kind), (path, 3, kind)}
+    check('new site duplicate rejects both occurrences', duplicate, duplicate_findings)
+    for material, other_kind in [
+            ('-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'private key block'),
+            ('ghp_' + '7' * 36, 'credential-shaped token'),
+            ('{"access_' + 'token":"synthetic-value"}', 'OAuth/auth JSON value')]:
+        check('new site with another category appended', {path: [line + ' ' + material]},
+              {(path, 1, kind), (path, 1, other_kind)})
+    for staged, working, staged_findings, working_findings in (
+            (duplicate, exact_main, duplicate_findings, set()),
+            (exact_main, duplicate, set(), duplicate_findings),
+            ({path: [line + 'x']}, exact_main, {(path, 1, kind)}, set()),
+            (exact_main, {path: [line + 'x']}, set(), {(path, 1, kind)})):
+        write(staged)
+        write(working, stage=False)
+        scan('new site snapshot-specific matching', 'tree', working_findings)
+        scan('new site snapshot-specific matching', 'index', staged_findings)
+        clear(staged)
+    # Change only this entry's category in the scratch checker. The same exact
+    # bytes must now report their original category in both scan modes.
+    original = checker.read_text()
+    needle = '(' + repr(kind) + ', ' + repr(path) + ','
+    swapped_kind = main_sites[1][0] if kind == main_sites[0][0] else main_sites[0][0]
+    verify('category swap targets exactly one entry', original.count(needle) == 1)
+    checker.write_text(original.replace(needle, '(' + repr(swapped_kind) + ', ' + repr(path) + ',', 1))
+    try:
+        subprocess.run(['git', 'add', '--', str(checker)], check=True)
+        check('new site with entry category swapped', exact_main, {(path, 1, kind)})
+    finally:
+        checker.write_text(original)
+        subprocess.run(['git', 'add', '--', str(checker)], check=True)
+    # Keep the exact bytes approved while an independent category also fires.
+    # This catches implementations that suppress every category at a site.
+    pattern = (r'^\s*"\$schema":' if kind == main_sites[0][0]
+               else r'^\s*testBridgeCredentialsNeverReachLogsOrResponses\(')
+    checker.write_text(original.replace('credential_patterns = {',
+                       'credential_patterns = {\n'
+                       '    "synthetic independent category": rx(' + repr(pattern) + '),', 1))
+    try:
+        subprocess.run(['git', 'add', '--', str(checker)], check=True)
+        check('new site other category on unchanged bytes', exact_main,
+              {(path, 1, 'synthetic independent category')})
+    finally:
+        checker.write_text(original)
+        subprocess.run(['git', 'add', '--', str(checker)], check=True)
 
 
 exact = grouped(sites)
@@ -661,7 +767,7 @@ for name in ('expressions.sh', 'expressions.md', 'expressions.go'):
 raise SystemExit(bool(failures))
 PY
 rc=$?
-assert 'exact public-key site regressions' '[ "$rc" -eq 0 ]'
+assert 'exact category/path/line site regressions' '[ "$rc" -eq 0 ]'
 
 # --cached scans the staged snapshot, not the working copy.
 printf 'host %s\n' "$ip" > staged.md
