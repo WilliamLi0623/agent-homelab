@@ -76,8 +76,10 @@ Restore is a **separately authorized operation**, only into an owner-designated
 disposable environment with isolated identities, network and disabled issuers. Do
 not point a cloned journal/Kanban at production, run bootstrap automatically or
 attach original live workers. Preserve the original snapshot unchanged. Any path
-relocation must be explicit in the private mapping; never rewrite a pinned request
-or private worker record to make its identity fit the destination. Absolute
+relocation needs separate exact owner authorization and an explicit private mapping
+bound to the original manifest digest and both source and destination roots;
+never rewrite a pinned request or private worker record to make its identity fit
+the destination. Absolute
 worktree/lease/process identities are not portable process state. A disposable
 environment that cannot reproduce the binding remains blocked.
 
@@ -95,7 +97,7 @@ Reads named `status`/`reconcile` on the runner may update private counters/proce
 observations; record this in the operator receipt and retain pre-read bytes. Run
 records cannot safely be recreated from terminal output. Do not release capacity
 or reclaim a VMID on observation-only evidence. Templates, VM101, LXC210 and
-persistent Sessions 4000+ are not disposable recovery targets.
+persistent Sessions 4000-4999 are not disposable recovery targets.
 
 Hermes **exit 75** requeues even with **max-retries=0**, leaving the failure counter
 unchanged. A requeued card is not a new operation or permission to retry. Keep
@@ -120,9 +122,19 @@ For the single-run fixture each listed role is required at least once. Real
 conditional/absent files, multi-run/guest mappings and platform read-back receipts
 need an owner-reviewed expansion before operational use. An absent conditional
 file needs a privately verified absence receipt, never a fabricated empty file.
-Identity and version fields must match independent retained evidence; file digests
-and inventory must match the original receipt even if a replacement set is
-internally self-consistent. The schema has no resume field or credential values.
+The full proposed inventory, including `private_root`, must match independently
+retained original receipt evidence even if a replacement set is internally
+self-consistent. The offline fixture compares every field with the retained
+original manifest. Its optional, separate `authorized_relocation` input models an
+operator-verified owner receipt containing `manifest_sha256`, `source_root`,
+`target_root` and a nonempty `authorization_reference`. The digest binds the whole
+original inventory (fixture encoding: Python sorted-key compact JSON, UTF-8);
+both roots must match exactly. Only that root may differ, and destination custody
+checks still apply. Missing/mismatched authorization is refused; a manifest cannot
+supply its own approval. Neither receipt nor original snapshot is rewritten.
+This input only models already verified evidence: a reference string alone proves
+no live authorization, portability or restore capability. The schema has no resume
+field or credential values.
 
 ```json recovery-manifest-schema
 {
@@ -382,15 +394,15 @@ operator verifies its content against the exact target and SHA.
 
 All cells below are **OPEN**. Offline passes do not close them.
 
-| Cell | Owner / acceptance still required |
-| --- | --- |
-| RC-1 coordinated snapshot and issuer exclusion | P6 runtime/Hermes owner: enumerate every writer/client, drain in-flight submissions, prove gateway/review/orphan/cron/hooks/plugins and independent stdio clients stay stopped; obtain native Kanban/worker consistency and recover private credentials separately. |
-| RC-2 missing/newer journal binding | P2 ops owner with Hermes owner: production `load` accepts a missing journal as empty, and has no cross-system snapshot generation binding. It cannot distinguish a restored Kanban from a missing/newer same-format journal. The proposed external manifest gate is not installed or enforced. Keep service startup/resume blocked; no storage redesign is included here. |
-| RC-3 full runner reconciliation | P3 runner and P2 integration owners (WP-6): native unversioned P3 cannot attest the full card/base/objective/worktree binding required by `RunRecord`; production start/cancel/collect remain fenced. Fake full-contract reconciliation is not live support. Missing/corrupt/cross-run worker evidence must stay UNKNOWN. |
-| RC-4 artifact custody and destroy evidence | P3/P2 owners: independent immutable artifact transfer/base retention and keyed custody receipt are absent; native collect metadata alone is insufficient. P2 destroy reconciliation accepts typed absence but does not verify a durable original destroy UPID completion/custody receipt. Keep destroy/reclaim and capacity release gated pending owner-approved proof. |
-| RC-5 version compatibility and upgrade/rollback | Artifact/provisioning and P2/P3/Hermes owners: exact binary/dependency pins, native-format validation, compatibility across upgrades and a fully authorized disposable restore/rollback. WP-7 preflight and these schema tests establish no native restore capability. |
-| RC-6 requeue, restart and resume | Hermes/P6 operator: exit-75 requeue preserving durable step identity, single issuer enforcement including a new stdio client, no fresh-key/replacement-card bypass, exact-target authenticated read-back, explicit owner resume gate and restart isolation. File flock only serializes shared-journal operations; it is not a maintenance fence. |
-| RC-7 independent operational acceptance | Dispatcher assigns an independent exact-SHA reviewer; owner/runtime verifier exercises only the separately authorized disposable target with sanitized SHA/digest receipts. No backup/restore, guest access, live stop, deployment or second-site acceptance has occurred in WP-10. |
+| Cell | Status | Owner / acceptance still required |
+| --- | --- | --- |
+| RC-1 coordinated snapshot and issuer exclusion | OPEN | P6 runtime/Hermes owner: enumerate every writer/client, drain in-flight submissions, prove gateway/review/orphan/cron/hooks/plugins and independent stdio clients stay stopped; obtain native Kanban/worker consistency and recover private credentials separately. |
+| RC-2 missing/newer journal binding | OPEN | P2 ops owner with Hermes owner: production `load` accepts a missing journal as empty, and has no cross-system snapshot generation binding. It cannot distinguish a restored Kanban from a missing/newer same-format journal. The proposed external manifest gate is not installed or enforced. Keep service startup/resume blocked; no storage redesign is included here. |
+| RC-3 full runner reconciliation | OPEN | P3 runner and P2 integration owners (WP-6): native unversioned P3 cannot attest the full card/base/objective/worktree binding required by `RunRecord`; production start/cancel/collect remain fenced. Fake full-contract reconciliation is not live support. Missing/corrupt/cross-run worker evidence must stay UNKNOWN. |
+| RC-4 artifact custody and destroy evidence | OPEN | P3/P2 owners: independent immutable artifact transfer/base retention and keyed custody receipt are absent; native collect metadata alone is insufficient. P2 destroy reconciliation accepts typed absence but does not verify a durable original destroy UPID completion/custody receipt. Keep destroy/reclaim and capacity release gated pending owner-approved proof. |
+| RC-5 version compatibility and upgrade/rollback | OPEN | Artifact/provisioning and P2/P3/Hermes owners: exact binary/dependency pins, native-format validation, compatibility across upgrades and a fully authorized disposable restore/rollback. WP-7 preflight and these schema tests establish no native restore capability. |
+| RC-6 requeue, restart and resume | OPEN | Hermes/P6 operator: exit-75 requeue preserving durable step identity, single issuer enforcement including a new stdio client, no fresh-key/replacement-card bypass, exact-target authenticated read-back, explicit owner resume gate and restart isolation. File flock only serializes shared-journal operations; it is not a maintenance fence. |
+| RC-7 independent operational acceptance | OPEN | Dispatcher / owner/runtime verifier: dispatcher assigns an independent exact-SHA reviewer; owner/runtime verifier exercises only the separately authorized disposable target with sanitized SHA/digest receipts. No backup/restore, guest access, live stop, deployment or second-site acceptance has occurred in WP-10. |
 
 ## Offline verification and evidence limits
 
