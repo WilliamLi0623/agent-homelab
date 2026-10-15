@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -230,19 +232,69 @@ func TestBridgeBoundarySanitizesUpstreamFailuresAndLogs(t *testing.T) {
 }
 
 func TestBridgeCredentialsNeverReachLogsOrResponses(t *testing.T) {
-	// Distinct synthetic credentials use characters absent from ordinary bridge
-	// output, so even a one-character substring can be checked without matching
-	// normal JSON, header names, timestamps or request IDs. They need no JSON escaping.
-	const localSecret = "~~~+++~~~+++"
-	const providerSecret = "^^^|||^^^|||"
+	for _, fixture := range []struct{ name, local, provider string }{
+		// Punctuation absent from normal output detects every literal nonempty
+		// substring, including single characters and fragments split across records.
+		{"punctuation", "~~~+++~~~+++", "^^^|||^^^|||"},
+		// Mixed case, padding and distinct standard/URL-safe base64 alphabets make
+		// the encoded checks meaningful; long forms avoid matching ordinary output.
+		{"mixed_case", "~~~+++SyNtHeTiC-LoCaL7", "^^^|||???SyNtHeTiC-PrOvIdEr9"},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			testBridgeCredentialsNeverReachLogsOrResponses(t, fixture.local, fixture.provider)
+		})
+	}
+}
+
+func credentialOutputForms(secret string) map[string]string {
+	forms := map[string]string{
+		"literal":        secret,
+		"lowercase":      strings.ToLower(secret),
+		"uppercase":      strings.ToUpper(secret),
+		"base64":         base64.StdEncoding.EncodeToString([]byte(secret)),
+		"base64_raw":     base64.RawStdEncoding.EncodeToString([]byte(secret)),
+		"base64_url":     base64.URLEncoding.EncodeToString([]byte(secret)),
+		"base64_url_raw": base64.RawURLEncoding.EncodeToString([]byte(secret)),
+		"hex_lower":      hex.EncodeToString([]byte(secret)),
+		"hex_upper":      strings.ToUpper(hex.EncodeToString([]byte(secret))),
+	}
+	for name, escaped := range map[string]string{"url_query": url.QueryEscape(secret), "url_path": url.PathEscape(secret)} {
+		forms[name+"_upper_hex"] = escaped
+		// Lower only the percent-escape digits, preserving mixed-case literal text.
+		lower := []byte(escaped)
+		for i := 0; i+2 < len(lower); i++ {
+			if lower[i] == '%' {
+				copy(lower[i+1:i+3], strings.ToLower(string(lower[i+1:i+3])))
+				i += 2
+			}
+		}
+		forms[name+"_lower_hex"] = string(lower)
+	}
+	return forms
+}
+
+func testBridgeCredentialsNeverReachLogsOrResponses(t *testing.T, localSecret, providerSecret string) {
+	t.Helper()
 	const wrongSecret = "@@@!!!@@@!!!"
-	const privateDetail = localSecret + " " + providerSecret
+	privateDetail := localSecret + " " + providerSecret
+	forms := make(map[string]map[string]string)
+	for name, secret := range map[string]string{"local": localSecret, "provider": providerSecret, "wrong": wrongSecret} {
+		forms[name] = credentialOutputForms(secret)
+		// Encoding the whole header shifts base64 groups relative to the token.
+		forms[name+" authorization"] = credentialOutputForms("Bearer " + secret)
+	}
 	assertNoCredentials := func(t *testing.T, surface, output string) {
 		t.Helper()
-		for name, secret := range map[string]string{"local": localSecret, "provider": providerSecret, "wrong": wrongSecret} {
-			// Every nonempty substring contains at least one of these characters.
-			if strings.ContainsAny(output, secret) {
+		for name, fragments := range map[string]string{"local": "~+", "provider": "^|?", "wrong": "@!"} {
+			if strings.ContainsAny(output, fragments) {
 				t.Errorf("%s contains a %s credential fragment", surface, name)
+			}
+		}
+		for name, representations := range forms {
+			for encoding, value := range representations {
+				if strings.Contains(output, value) {
+					t.Errorf("%s contains a %s credential in %s form", surface, name, encoding)
+				}
 			}
 		}
 	}
@@ -303,9 +355,24 @@ func TestBridgeCredentialsNeverReachLogsOrResponses(t *testing.T) {
 					previous := log.Writer()
 					log.SetOutput(&logs)
 					t.Cleanup(func() { log.SetOutput(previous) })
+					// Prove the standard logger reaches this buffer before each case.
+					// Remove the canary so it cannot satisfy the application-log check.
+					const canary = "bridge credential capture benign canary"
+					log.Print(canary)
+					if !strings.Contains(logs.String(), canary) {
+						t.Fatal("process log capture did not receive the benign canary")
+					}
+					logs.Reset()
+					assertLogWriter := func() {
+						t.Helper()
+						if log.Writer() != &logs {
+							t.Error("process log writer was replaced during the case")
+						}
+					}
 					calls, redirects := 0, 0
 					client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { redirects++; return nil }}
 					client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						assertLogWriter()
 						calls++
 						if r.Header.Get("Authorization") != "Bearer "+providerSecret {
 							t.Error("upstream did not receive only the configured provider credential")
@@ -348,7 +415,16 @@ func TestBridgeCredentialsNeverReachLogsOrResponses(t *testing.T) {
 						tc.change(r)
 					}
 					w := httptest.NewRecorder()
+					assertLogWriter()
 					b.ServeHTTP(w, r)
+					assertLogWriter()
+					// Upstream failures log in either mode; accepted streaming responses
+					// also log completion or parser/read failure. Early rejections and
+					// successful HTTP nonstream responses legitimately produce no log.
+					wantLog := tc.wantCalls > 0 && (stream || tc.transportError != nil || tc.upstreamStatus >= 300)
+					if wantLog && logs.Len() == 0 {
+						t.Error("expected application log record was not captured")
+					}
 					response := w.Result()
 					defer response.Body.Close()
 					body, err := io.ReadAll(response.Body)
