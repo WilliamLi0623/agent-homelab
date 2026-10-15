@@ -1,5 +1,92 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-10-15, no-Controller audit closure
+
+Base main: `8465c8f`, as supplied by the BOARD2-CHECKPOINT task contract. The
+local copy imports that baseline without history at
+`a5810790d374ea90efa17acb4c9c5fde98375ae6`. The merge ledger, audit verdict,
+WP-10 branch status and coordination record below are supplied task evidence;
+the original first-parent history, CI/review receipts, other worktrees and live
+host state are **not verified here**. Source inspection establishes only the
+stated source boundaries. This checkpoint does not establish readiness or
+publication approval. Every older section is retained as historical evidence.
+
+### Reported merged PRs
+
+The task records these merge commits in first-parent order on source `main`.
+Topics use the supplied titles; older entries without a verifiable topic in
+this tree retain only the PR number and merge commit.
+
+- #43 `326ebed`
+- #47 `2051a68`
+- #44 `f103425`
+- #48 `b434817`
+- #49 `36c68ca`
+- #50 `6574f1b` — offline eval scorer
+- #52 `5274a9d` — ops-MCP tails docs
+- #51 `b131a2c` — public entry docs
+- #53 `88e055e` — CI fork guard fail-closed
+- #54 `67ddec6` — legacy bootstrap retired with refusal guard
+- #57 `1628f8b` — key-injection fence WP-5
+- #59 `7d2c35f` — flaky session operator timeout test
+- #60 `e33a8b3` — worker installer retired and frozen audit disposition WP-2
+- #42 `fe5e2d2` — homelab-run-agent forced-command run agent P3
+- #56 `f4f58ad` — offline prerequisite contract and artifact verifier WP-7
+- #58 `6b8cff9` — responses-bridge authentication and redirect refusal WP-4
+- #61 `4a21bac` — ops-MCP observation of P3 records behind the start fence WP-6
+- #55 `a7798bc` — hygiene checker hardened with exact allowlist
+- #62 `15bd58c` — portable contributor docs WP-8
+- #63 `0f72e42` — ops-MCP requires HTTPS before sending Proxmox credentials (N01)
+- #64 `d96cc94` — audit redactions A10/A11/C-11/N03/A15 and legacy claims
+- #65 `8465c8f` — fail-closed refusal for frozen cmd/controller and cmd/agentd with owner break-glass (N02)
+
+### Open items and owner gates
+
+- **OPEN — A01/C-01:** same-repository PR code still runs on the self-hosted
+  runner in [CI source](../.github/workflows/ci.yml). The owner's decision between
+  hosted and self-hosted CI is outstanding and blocks WP-1/WP-9. The fork guard
+  does not close this item; current hosted execution is not verified here.
+- **OPEN — B18/C-09 and C-07/C-08/C-10:** work remains limited to source-level
+  changes. The [frozen audit disposition](migration/frozen-audit-disposition-2026-10-14.md)
+  retains legacy known-defect skips, and the [offline prerequisite contract](provisioning/prerequisites.md)
+  explicitly leaves C-07 partial. Behavioural and operational acceptance for
+  these items is not verified; this checkpoint closes none of them.
+- **OPEN — PowerShell behavioural acceptance:** legacy guards and Proxmox tests
+  have never been executed in this sandbox because `pwsh` is unavailable.
+  Static checks are not behavioural acceptance; those results remain unverified.
+- **OPEN — WP-10:** the task reports the recovery contract in progress on
+  `agent/recovery-contract-20261015`, commit `b3e37ff`, not merged. That branch,
+  commit and its current review state are not verified in this imported copy.
+- **OPEN — publishable ancestry and metadata:** scans have not been done for
+  this checkpoint. Original history and commit identity/signature verification
+  against the real base are unavailable here; a tree hygiene pass cannot close
+  this gate or authorize publication.
+- **OPEN — run-start contract:** `ErrUnsupportedRunContract` remains active in
+  `ForcedSSH.ValidateStart` in `internal/opsmcp/ssh.go`, so the production ops MCP
+  cannot start runs. The [P3 observation contract](../cmd/homelab-ops-mcp/README.md)
+  describes the remaining binding and artifact-custody gaps; source observations
+  do not establish live execution, authoritative settlement or cleanup approval.
+- **OPEN — whole-main audit:** the supplied task records codex-b's verdict
+  against `a7798bc` as **NOT_READY**, with the above items outstanding. The audit
+  report is not included in this sandbox's inputs, so its probes and verdict
+  are not independently verified here. Later merge entries do not establish
+  a new whole-main approval.
+
+**Owner decisions outstanding:** hosted versus self-hosted CI; any publication,
+repository visibility change or release tag; and the optional CT240 resource
+increase. Publication, visibility changes and release tags remain owner gates
+and are **NOT authorized by this record**. No deployment or live mutation is
+authorized by this checkpoint.
+
+### Multi-agent coordination record
+
+The supplied task records CT240 as the primary implementation/review host,
+with `gpt-6-astra` for implementation and `gpt-6.1-sol` for independent non-author
+review. Claude is the main planner/orchestrator and board carrier as recorded.
+Host availability and active sessions are not verified here. The existing
+agent-board table is retained unchanged; its merge-authority note below records
+the supplied 2026-10-14 coordination update without altering older rows.
+
 ## Current checkpoint: 2026-10-13, no-Controller scheduler direction (D38)
 
 The owner selected the no-Controller scheme on 2026-10-12/13 and delegated gate O1 to
@@ -687,6 +774,12 @@ Dispatch prompts: [agent-dispatch-2026-10-05.md](migration/agent-dispatch-2026-1
 ### 7.4 Agent board
 
 Only the orchestrator edits this table; agents report their result and the orchestrator verifies it before updating the row.
+
+Coordination note (2026-10-15, supplied BOARD2-CHECKPOINT task record): merges
+since 2026-10-14 were performed by the orchestrator under the owner's standing
+merge authority of 2026-10-14, after CI green plus an independent non-author
+APPROVE on the exact head. The CI/review receipts are not verified here; this
+note grants no publication, visibility-change or release-tag authority.
 
 | Agent | Task | State | Worktree / branch | Last deliverable |
 | --- | --- | --- | --- | --- |
