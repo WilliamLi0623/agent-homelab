@@ -406,6 +406,11 @@ All cells below are **OPEN**. Offline passes do not close them.
 
 ## Offline verification and evidence limits
 
+The Python wording guard inventories all prose, including table cells, so additions
+and edits require an explicit inventory review; whitespace reflow is allowed.
+Negative mutations cover removal, weakening and inversion of the inventoried
+statements. This is a source-text guard, not proof of live authorization or safety.
+
 Run from the repository root on Linux (Go tests need `go`, `git` and local process
 execution; they replace SSH/tmux and never contact a guest):
 

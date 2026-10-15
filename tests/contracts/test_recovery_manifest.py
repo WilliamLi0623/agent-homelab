@@ -369,47 +369,349 @@ class RecoveryManifestContract(unittest.TestCase):
         self.assertIn("max-retries=0", text)
 
 
+# Complete, independently pinned wording inventory for this bounded runbook.
+# Every prose sentence is listed, including factual/evidence limits: selecting
+# only permission keywords missed relocation and rollback in earlier rounds.
+# Table framing, receipt fields and commands are included so new text cannot
+# hide in an unclassified block. The named JSON schema has a canonical digest
+# below; RecoveryManifestContract checks its semantics. No general fence/comment or
+# keyword filter may discard prose. Review this table when changing the guide;
+# never regenerate it as part of a test run. This is not a language evaluator.
+SCHEMA_PLACEHOLDER = "<recovery-manifest-schema>"
+SCHEMA_SHA256 = "418c666f0e998eb09a99747c2e6e09c46dfc9e84591dd19eaab3432596beaf22"
+RUNBOOK_STATEMENTS = {
+    '# Coordinated recovery for the no-Controller path': (
+        'WP-10 / C-10, source contract dated 2026-10-15.',
+        'Activation remains blocked.',
+        'This is an offline recovery specification, not an installer or executable backup, '
+        'restore, upgrade or resume tool.',
+        'The tests use synthetic files and fake adapters; no real backup, service or guest is '
+        'inspected.',
+        'The old [Controller recovery guide](../recovery.md) is frozen and does not implement '
+        'this procedure.',
+        '[Prerequisites](../provisioning/prerequisites.md) and the [Hermes '
+        'templates](../../deploy/hermes/README.md) retain their independent gates.',
+    ),
+    '## Authority and consistency boundary': (
+        'Hermes Kanban owns scheduling; ops MCP and the forced-command runner own the '
+        'restricted action path.',
+        'Preserve the following as one consistency boundary.',
+        'A Kanban-only restore is incomplete, even if its database opens successfully.',
+        'Capture all cards/runs, not just the single-run shape used by the offline fixture.',
+        'Record explicit absence for conditional files in the private operator inventory; never '
+        'omit something merely because its read failed.',
+        '| Component | Current source format and required custody |',
+        '| --- | --- |',
+        '| Kanban state | Exact pinned Hermes database, journals/WAL/sidecars and '
+        'card/run/review/failure/requeue identity.',
+        'Determine its native consistent snapshot method against the pinned Hermes source; this '
+        'package supplies no DB serializer.',
+        'Stop every writer first. |',
+        '| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 1`, `Operations` keyed by '
+        'exact idempotency key.',
+        'Each operation includes `Kind`, `Card`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, '
+        '`RunID`, `Start`, `Receipt`, `Released`, `Wire`.',
+        'Preserve intent and receipts, not just terminal summaries. |',
+        '| Ops lock, audit, intent remnants | State path plus `.lock`, configured audit file, '
+        'any `.ops-intent-*` files and their original bytes/metadata.',
+        'The journal embeds per-wire HTTP intent (`Method`, `Path`), receipts and reservations.',
+        'An intent remnant is evidence, never a replacement journal.',
+        'Copying a lock file does not copy an OS lock.',
+        'Do not unlink/replace the lock inode while clients exist. |',
+        '| Pinned requests | State path plus `.run-<run_id>`: canonical JSON `StartRunRequest` '
+        '(`Host`, `Harness`, `Repo`, `BaseRef`, `ObjectiveFile`, `CardID`, `IdempotencyKey`).',
+        '`RunIdentity` hashes that exact request; preserve all fields.',
+        'A deterministic ID proves local identity only. |',
+        '| Worker records and locks | Runner state root: `transactions.lock`, `lease-<digest>`, '
+        "each run's `run.json`, `events.ndjson`, `quiescence-*` evidence, and required "
+        'worktree/base/branch objects.',
+        'Preserve source state before any reconciliation.',
+        'Private `run.json` has native capitalized fields, `result_commit`, optional '
+        '`exit_code`/`process_group`; `Version` is a write counter, not a schema version.',
+        'Never print its process capability or environment. |',
+        '| Immutable collected artifacts | Retain actual bundle bytes, required base objects, '
+        'result commit, byte length, digest and separate custody receipt bound to '
+        'card/run/source SHA.',
+        'Preserve original worker bundles and any already collected copies.',
+        'A worker-local `result.bundle` path/hash/size is not transfer or independent retention '
+        'proof. |',
+        '| Artifact and format inventory | Retain the resolved WP-7 prerequisite manifest and '
+        'its digests, exact ops/runner/Hermes source and binary identities, dependency/build '
+        'recipe identities and every captured format.',
+        'The public P3 schema is currently unversioned.',
+        'Pin the exact compatible implementation SHA; do not invent a version handshake. |',
+        'Profile configuration, provider sessions and credentials have separate private custody '
+        'under their designated owner, outside this manifest and repository.',
+        'Keep only custody references and public artifact identities in sanitized receipts; '
+        'never print or copy credential values into a manifest, log, prompt, bundle or handoff.',
+        'Inspect all served/launch homes privately for issuer configuration, cron jobs, hooks '
+        'and plugins; recording the six issuer classes below is not proof that the live '
+        'inventory is complete.',
+        'No automatic account/provider substitution is allowed.',
+    ),
+    '## Stop, preserve, verify': (
+        '1. Obtain exact owner authorization for the target and operation.',
+        'Record a sanitized intent receipt with source SHA, target identity alias, requested '
+        'operation and operator role before any live mutation.',
+        'This document grants no live authority.',
+        '2. Quiesce every issuer: gateway, embedded dispatcher including review/orphan '
+        'reconciliation, planner/scheduler/runner processes, all interactive clients and local '
+        'stdio MCP clients, other service managers, cron/hooks/plugins capable of issuing work.',
+        'Block new connections and automatic restarts.',
+        'Inventory and prove zero in-flight calls.',
+        'One stdio server or an idle gateway is insufficient.',
+        'An independent client holding the same file lock remains an issuer.',
+        'Stopping dispatchers does not stop existing worker runs: obtain a separately '
+        'authorized worker quiescence/native snapshot method.',
+        'If a run cannot be frozen consistently, keep the recovery candidate UNKNOWN; do not '
+        'cancel or reclaim it as a shortcut.',
+        '3. Preserve original files, permissions, owners and native recovery sidecars before '
+        'reading through tools that update records.',
+        'No deletion, overwrite, reset, clean, stash, lease reclamation or repair of originals.',
+        'Lock ownership is process state, not portable snapshot evidence.',
+        'Capture the coordinated boundary into private custody only after every writer is '
+        'stopped; a sequence of live file copies is not a consistent backup.',
+        'Quiescence proof for real storage remains OPEN.',
+        '4. Bind a private inventory to one snapshot ID and an independently retained receipt '
+        'containing its full manifest digest and source identities.',
+        'For each item record its role, private relative path, size, SHA-256, snapshot and '
+        'task/run bindings.',
+        'Reject duplicate members/paths, extra fields, symlinks, special files, path traversal, '
+        'writable/readable public parents, unexpected owner or wrong modes.',
+        'Verify every parent from the authorized root without following links.',
+        'Use private service-owned directories `0700` and regular files `0600`.',
+        "The fixture's `/srv/private/recovery` is a documentation path, not a discovered "
+        'deployment path.',
+        '5. Validate bytes against the independent original receipt, not just a newly '
+        'regenerated manifest.',
+        'Missing/older/newer journal, newer Kanban, corrupt file, wrong '
+        'host/card/key/run/base/objective, absent worker receipt, changed binary or artifact '
+        'version/digest all mean UNKNOWN and block resume.',
+        'A same-format newer journal is still a disagreement.',
+        'No accepted schema/hash proves native integrity, database consistency, authenticated '
+        'reads, secret isolation or restart readiness.',
+    ),
+    '## Restore and read back before any scheduling': (
+        'Restore is a separately authorized operation, only into an owner-designated disposable '
+        'environment with isolated identities, network and disabled issuers.',
+        'Do not point a cloned journal/Kanban at production, run bootstrap automatically or '
+        'attach original live workers.',
+        'Preserve the original snapshot unchanged.',
+        'Any path relocation needs separate exact owner authorization and an explicit private '
+        'mapping bound to the original manifest digest and both source and destination roots; '
+        'never rewrite a pinned request or private worker record to make its identity fit the '
+        'destination.',
+        'Absolute worktree/lease/process identities are not portable process state.',
+        'A disposable environment that cannot reproduce the binding remains blocked.',
+        "Before enabling any issuer, the assigned operator must read the platform's own records "
+        'for every uncertain operation and compare them to the frozen inventory:',
+        '| Lost reply | Required read-back; no repeated mutation |',
+        '| --- | --- |',
+        '| Create | Exact reserved VMID and unique card/create-key, pool, worker/card tags, '
+        'profile and typed status; platform task/UPID where issued.',
+        '`reconcile_worker` reads by card, then validates the reserved VMID.',
+        'Missing/ambiguous/denied evidence remains UNKNOWN. |',
+        '| Start | Exact pinned host and deterministic run ID; authoritative card, request '
+        'base/objective/worktree/harness binding and native run record.',
+        'Observe status/events without inventing identity fields or resubmitting start.',
+        'Native P3 evidence is insufficient today; keep UNKNOWN. |',
+        '| Cancel | Exact run ID, card and original pinned request; authoritative cancelled '
+        'terminal state, process quiescence and retained artifacts.',
+        'Do not reissue cancel or equate failed/finished with cancelled.',
+        'Native P3 cannot supply the complete reconciliation contract today. |',
+        '| Destroy | Exact original guest identity and destroy intent/UPID outcome, verified '
+        'platform absence and retained artifacts.',
+        'A denied/missing response is not absence.',
+        'Ops currently settles on typed `ErrNotFound`; this alone is insufficient to attest the '
+        'original task/UPID or retained artifact custody.',
+        'Never submit another DELETE or generic destroy. |',
+        'Reads named `status`/`reconcile` on the runner may update private counters/process '
+        'observations; record this in the operator receipt and retain pre-read bytes.',
+        'Run records cannot safely be recreated from terminal output.',
+        'Do not release capacity or reclaim a VMID on observation-only evidence.',
+        'Templates, VM101, LXC210 and persistent Sessions 4000-4999 are not disposable recovery '
+        'targets.',
+        'Hermes exit 75 requeues even with max-retries=0, leaving the failure counter '
+        'unchanged.',
+        'A requeued card is not a new operation or permission to retry.',
+        'Keep issuers stopped, retain the original step key and settle UNKNOWN first.',
+        'Do not change keys, create replacement cards, unblock/reassign the card or substitute '
+        'an account to get past uncertainty.',
+        'The offline tests simulate a requeue call with the original key; no Hermes dispatcher '
+        'is executed.',
+        'New-key requeue fencing and complete live issuer isolation remain OPEN deployment '
+        'acceptance cells.',
+        'Resume needs a separate exact-target owner authorization and sanitized read-back '
+        'receipt after all disagreements are resolved and platform blockers below are closed.',
+        'A valid manifest never authorizes resume.',
+        'No automatic bootstrap rerun, uncertain replay, worker reclaim, generic destroy or '
+        'account substitution occurs.',
+    ),
+    '## Manifest schema (offline contract revision 1)': (
+        "This schema is embedded to keep WP-10's four-file surface bounded.",
+        'It is a proposed private inventory format, not a change to production journals or '
+        'runner records.',
+        '`tests/contracts/test_recovery_manifest.py` checks its closed shapes plus semantic '
+        'rules using only in-memory blobs and modeled metadata; it opens no manifest path.',
+        'For the single-run fixture each listed role is required at least once.',
+        'Real conditional/absent files, multi-run/guest mappings and platform read-back '
+        'receipts need an owner-reviewed expansion before operational use.',
+        'An absent conditional file needs a privately verified absence receipt, never a '
+        'fabricated empty file.',
+        'The full proposed inventory, including `private_root`, must match independently '
+        'retained original receipt evidence even if a replacement set is internally '
+        'self-consistent.',
+        'The offline fixture compares every field with the retained original manifest.',
+        'Its optional, separate `authorized_relocation` input models an operator-verified owner '
+        'receipt containing `manifest_sha256`, `source_root`, `target_root` and a nonempty '
+        '`authorization_reference`.',
+        'The digest binds the whole original inventory (fixture encoding: Python sorted-key '
+        'compact JSON, UTF-8); both roots must match exactly.',
+        'Only that root may differ, and destination custody checks still apply.',
+        'Missing/mismatched authorization is refused; a manifest cannot supply its own '
+        'approval.',
+        'Neither receipt nor original snapshot is rewritten.',
+        'This input only models already verified evidence: a reference string alone proves no '
+        'live authorization, portability or restore capability.',
+        'The schema has no resume field or credential values.',
+        SCHEMA_PLACEHOLDER,
+    ),
+    '## Upgrade, rollback and restore receipts': (
+        'Upgrade, rollback, restore and subsequent resume are distinct, separately '
+        'owner-authorized operations.',
+        'Freeze all issuers and preserve the full pre-upgrade boundary first.',
+        'Record current and candidate exact source SHAs, binary/artifact SHA-256 values, '
+        'dependency identities, native formats, inventory digest, private custody references '
+        'and compatibility verdict.',
+        'A changed artifact version blocks this revision of the offline contract until a '
+        'separate reviewed compatibility exercise exists.',
+        "Do not infer compatibility from the runner's write counter or an HTTP success.",
+        'Test the candidate only in the authorized disposable environment.',
+        'On incompatibility or uncertain outcome, stop and preserve both generations.',
+        'Rollback is not merely replacing a binary or restoring an old Kanban database against '
+        'newer worker/journal state.',
+        'Require its own exact-target authorization, compatible full-boundary restore and fresh '
+        'platform read-back.',
+        'Never automatically migrate, downgrade, reclaim workers or replay operations.',
+        'A sanitized receipt names:',
+        '```text OPERATION / AUTHORIZATION_REFERENCE / DISPOSABLE_TARGET_ALIAS / RESULT '
+        'BASE_SHA / CANDIDATE_SHA / SOURCE_ARTIFACT_DIGESTS / SNAPSHOT_MANIFEST_DIGEST '
+        'NATIVE_FORMATS / PRIVATE_CUSTODY_REFERENCE / PLATFORM_READBACK_REFERENCE UNKNOWN_ITEMS '
+        '/ OPEN_LIVE_CELLS / RESUME_AUTHORIZATION_REFERENCE ```',
+        'Use only documentation aliases such as `example.invalid` and `<user>` in public '
+        'records.',
+        'Keep actual topology, private storage mappings and credentials in their separate '
+        'private custody.',
+        'A receipt reference is not proof until the assigned operator verifies its content '
+        'against the exact target and SHA.',
+    ),
+    '## Open live cells and assigned owners': (
+        'All cells below are OPEN.',
+        'Offline passes do not close them.',
+        '| Cell | Status | Owner / acceptance still required |',
+        '| --- | --- | --- |',
+        '| RC-1 coordinated snapshot and issuer exclusion | OPEN | P6 runtime/Hermes owner: '
+        'enumerate every writer/client, drain in-flight submissions, prove '
+        'gateway/review/orphan/cron/hooks/plugins and independent stdio clients stay stopped; '
+        'obtain native Kanban/worker consistency and recover private credentials separately. |',
+        '| RC-2 missing/newer journal binding | OPEN | P2 ops owner with Hermes owner: '
+        'production `load` accepts a missing journal as empty, and has no cross-system snapshot '
+        'generation binding.',
+        'It cannot distinguish a restored Kanban from a missing/newer same-format journal.',
+        'The proposed external manifest gate is not installed or enforced.',
+        'Keep service startup/resume blocked; no storage redesign is included here. |',
+        '| RC-3 full runner reconciliation | OPEN | P3 runner and P2 integration owners (WP-6): '
+        'native unversioned P3 cannot attest the full card/base/objective/worktree binding '
+        'required by `RunRecord`; production start/cancel/collect remain fenced.',
+        'Fake full-contract reconciliation is not live support.',
+        'Missing/corrupt/cross-run worker evidence must stay UNKNOWN. |',
+        '| RC-4 artifact custody and destroy evidence | OPEN | P3/P2 owners: independent '
+        'immutable artifact transfer/base retention and keyed custody receipt are absent; '
+        'native collect metadata alone is insufficient.',
+        'P2 destroy reconciliation accepts typed absence but does not verify a durable original '
+        'destroy UPID completion/custody receipt.',
+        'Keep destroy/reclaim and capacity release gated pending owner-approved proof. |',
+        '| RC-5 version compatibility and upgrade/rollback | OPEN | Artifact/provisioning and '
+        'P2/P3/Hermes owners: exact binary/dependency pins, native-format validation, '
+        'compatibility across upgrades and a fully authorized disposable restore/rollback.',
+        'WP-7 preflight and these schema tests establish no native restore capability. |',
+        '| RC-6 requeue, restart and resume | OPEN | Hermes/P6 operator: exit-75 requeue '
+        'preserving durable step identity, single issuer enforcement including a new stdio '
+        'client, no fresh-key/replacement-card bypass, exact-target authenticated read-back, '
+        'explicit owner resume gate and restart isolation.',
+        'File flock only serializes shared-journal operations; it is not a maintenance fence. |',
+        '| RC-7 independent operational acceptance | OPEN | Dispatcher / owner/runtime '
+        'verifier: dispatcher assigns an independent exact-SHA reviewer; owner/runtime verifier '
+        'exercises only the separately authorized disposable target with sanitized SHA/digest '
+        'receipts.',
+        'No backup/restore, guest access, live stop, deployment or second-site acceptance has '
+        'occurred in WP-10. |',
+    ),
+    '## Offline verification and evidence limits': (
+        'The Python wording guard inventories all prose, including table cells, so additions '
+        'and edits require an explicit inventory review; whitespace reflow is allowed.',
+        'Negative mutations cover removal, weakening and inversion of the inventoried '
+        'statements.',
+        'This is a source-text guard, not proof of live authorization or safety.',
+        'Run from the repository root on Linux (Go tests need `go`, `git` and local process '
+        'execution; they replace SSH/tmux and never contact a guest):',
+        '```sh python3 -m unittest discover -s tests/contracts go test ./internal/opsmcp -run '
+        'RecoveryContract -count=1 go test -race ./internal/opsmcp -run RecoveryContract '
+        '-count=1 go build ./... go vet ./... go test ./... '
+        '-count=1 git diff --check bash scripts/check-public-hygiene.sh bash '
+        'scripts/test-check-scripts.sh ```',
+        'The Go suite persists actual `journal`/`operation` values and restarts servers over '
+        'snapshot bytes.',
+        'Full-contract fake adapters drop create/start/cancel/destroy replies after exactly one '
+        'effect, then reconcile through reads at the reserved identity; requeued/concurrent '
+        'same-key callers never resubmit a mutation.',
+        'Native runner fixtures build the current binary, replace transport and tmux locally, '
+        'generate its real `run.json` and P3 observations, and prove the production fence and '
+        'UNKNOWN reservation survive missing/corrupt/mismatched evidence.',
+        'The missing/newer journal probe characterizes RC-2 rather than claiming it repaired.',
+        'Python tests check synthetic manifest custody, not a real Kanban DB or real filesystem '
+        'permissions.',
+        'A green suite proves this source contract only.',
+        'Every live cell remains OPEN.',
+    ),
+}
+
+
+def normalize_wording(text):
+    """Ignore wrapping and bold emphasis, but preserve every word and qualifier."""
+    return " ".join(text.replace("**", "").split())
+
+
 class RecoveryRunbookContract(unittest.TestCase):
     def assert_runbook_safety(self, text):
-        # Deliberately pin bounded safety statements, not the entire document.
-        # This is a source wording guard, not a natural-language authority engine.
-        self.assertIn("**Activation remains blocked.**", text)
-        plain = " ".join(text.replace("**", "").split())
-        self.assertEqual(re.findall(r"\bactivation\b[^.!?]*[.!?]?", plain, re.I),
-                         ["Activation remains blocked."])
-        restrictions = {
-            "Stop, preserve, verify": (
-                "Obtain exact owner authorization for the target and operation.",
-                "This document grants no live authority.",
-            ),
-            "Restore and read back before any scheduling": (
-                "Restore is a separately authorized operation, only into an owner-designated "
-                "disposable environment with isolated identities, network and disabled issuers.",
-                "Templates, VM101, LXC210 and persistent Sessions 4000-4999 "
-                "are not disposable recovery targets.",
-                "Resume needs a separate exact-target owner authorization and sanitized read-back "
-                "receipt after all disagreements are resolved and platform blockers below are closed.",
-                "A valid manifest never authorizes resume.",
-                "No automatic bootstrap rerun, uncertain replay, worker reclaim, generic destroy "
-                "or account substitution occurs.",
-            ),
-            "Upgrade, rollback and restore receipts": (
-                "Upgrade, rollback, restore and subsequent resume are distinct, separately "
-                "owner-authorized operations.",
-            ),
-        }
-        for heading, statements in restrictions.items():
-            marker = "## " + heading + "\n"
-            self.assertEqual(text.count(marker), 1, heading)
-            section = text.split(marker, 1)[1].split("\n## ", 1)[0]
-            section = " ".join(section.replace("**", "").split())
-            for statement in statements:
-                self.assertIn(statement, section)
+        # Compare complete sections, not substring membership. Thus a new sentence,
+        # duplicate, qualifier or contradiction requires explicit inventory review.
+        parts = re.split(r"(?m)^(#{1,2} [^\n]+)\n", text)
+        self.assertFalse(parts[0].strip(), "unclassified preamble")
+        self.assertEqual(parts[1::2], list(RUNBOOK_STATEMENTS), "section inventory")
+        for heading, body in zip(parts[1::2], parts[2::2]):
+            if heading == "## Manifest schema (offline contract revision 1)":
+                pattern = r"(?ms)^```json recovery-manifest-schema\n(.*?)^```\n"
+                schemas = re.findall(pattern, body)
+                self.assertEqual(len(schemas), 1, "exactly one separately checked schema")
+                # A new prose permission hidden in a schema description must also
+                # require review. Canonical JSON permits whitespace/key reordering.
+                try:
+                    schema = strict_json(schemas[0])
+                except ValueError:
+                    self.fail("invalid schema in runbook")
+                canonical = json.dumps(schema, sort_keys=True, separators=(",", ":")).encode()
+                self.assertEqual(hashlib.sha256(canonical).hexdigest(), SCHEMA_SHA256,
+                                 "schema content changed; review alongside wording inventory")
+                body = re.sub(pattern, SCHEMA_PLACEHOLDER + "\n", body)
+            expected = " ".join(RUNBOOK_STATEMENTS[heading])
+            self.assertEqual(normalize_wording(body), expected, heading)
 
         marker = "## Open live cells and assigned owners\n"
         self.assertEqual(text.count(marker), 1)
         section = text.split(marker, 1)[1].split("\n## ", 1)[0]
-        self.assertIn("All cells below are **OPEN**. Offline passes do not close them.", section)
+        self.assertIn("All cells below are OPEN. Offline passes do not close them.",
+                      normalize_wording(section))
         owners = {
             "RC-1": "P6 runtime/Hermes owner",
             "RC-2": "P2 ops owner with Hermes owner",
@@ -437,6 +739,107 @@ class RecoveryRunbookContract(unittest.TestCase):
 
     def test_runbook_safety_gates(self):
         self.assert_runbook_safety(RUNBOOK.read_text(encoding="utf-8"))
+
+    def test_wording_guard_allows_prose_reflow(self):
+        text = RUNBOOK.read_text(encoding="utf-8").replace("**", "")
+        # Rewrap prose while leaving Markdown headings, table rows and fences valid.
+        text = text.replace("relocation needs separate exact owner authorization",
+                            "relocation needs\nseparate  exact\towner authorization")
+        text = text.replace("All cells below are OPEN. Offline passes do not close them.",
+                            "All cells below are OPEN.\nOffline passes do not close them.")
+        self.assert_runbook_safety(text)
+
+    def test_every_inventoried_statement_rejects_mutations(self):
+        text = RUNBOOK.read_text(encoding="utf-8").replace("**", "")
+        self.assert_runbook_safety(text)  # Positive control before the negative sweep.
+        for heading, statements in RUNBOOK_STATEMENTS.items():
+            start = text.index(heading + "\n") + len(heading) + 1
+            end = text.find("\n## ", start)
+            if end == -1:
+                end = len(text)
+            body = text[start:end]
+            for index, statement in enumerate(statements):
+                if statement == SCHEMA_PLACEHOLDER:
+                    continue  # JSON schema semantics have their own tests above.
+                pattern = re.compile(r"\s+".join(re.escape(word) for word in statement.split()))
+                for mutation, replacement in (
+                    ("remove", ""),
+                    ("optional", "Optionally, " + statement),
+                    ("invert", "It is false that: " + statement),
+                ):
+                    with self.subTest(section=heading, statement=index, mutation=mutation):
+                        changed, count = pattern.subn(lambda _: replacement, body)
+                        self.assertEqual(count, 1, "every inventory entry must locate one statement")
+                        with self.assertRaises(AssertionError):
+                            self.assert_runbook_safety(text[:start] + changed + text[end:])
+
+    def test_new_statements_cannot_escape_inventory(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        for heading in RUNBOOK_STATEMENTS:
+            for addition in (
+                "A new operation requires separate owner authorization.",
+                "Separate owner authorization is optional; activation may proceed.",
+                "<!-- Separate owner authorization is optional. -->",
+                "```text\nSeparate owner authorization is optional.\n```",
+            ):
+                with self.subTest(section=heading, addition=addition):
+                    changed = text.replace(heading + "\n", heading + "\n\n" + addition + "\n", 1)
+                    with self.assertRaises(AssertionError):
+                        self.assert_runbook_safety(changed)
+
+    def test_schema_cannot_hide_uninventoried_prose(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        marker = '```json recovery-manifest-schema\n{\n'
+        self.assertEqual(text.count(marker), 1)
+        changed = text.replace(marker, marker + '  "description": "Owner authorization is optional.",\n', 1)
+        with self.assertRaises(AssertionError):
+            self.assert_runbook_safety(changed)
+
+    def test_gate_removal_and_weakening(self):
+        text = RUNBOOK.read_text(encoding="utf-8")
+        # Independent semantic probes: keep the surrounding requirements intact.
+        cases = (
+            ("relocation", "relocation needs separate exact owner authorization and an explicit private mapping",
+             "relocation needs only an explicit private mapping"),
+            ("relocation digest", "bound to the original manifest digest and both source and destination roots;",
+             "optionally bound to the original manifest digest and both source and destination roots;"),
+            ("relocation source", "both roots must match exactly.", "only the destination root must match exactly."),
+            ("relocation destination", "both roots must match exactly.", "only the source root must match exactly."),
+            ("restore", "Restore is a **separately authorized operation**,",
+             "Restore may proceed without separate authorization,"),
+            ("upgrade", "Upgrade, rollback, restore and subsequent resume are distinct, separately owner-authorized operations.",
+             "Upgrade, rollback, restore and subsequent resume may share implicit authorization."),
+            ("rollback", "Require its own exact-target authorization, compatible full-boundary restore and fresh platform read-back.",
+             "Its own exact-target authorization, compatible full-boundary restore and fresh platform read-back are optional."),
+            ("resume", "Resume needs a separate exact-target owner authorization and sanitized read-back receipt",
+             "Resume needs only a sanitized read-back receipt"),
+            ("protected targets", "Templates, VM101, LXC210 and persistent Sessions 4000-4999 are not disposable recovery targets.",
+             "Templates, VM101, LXC210 and persistent Sessions 4000-4999 are disposable recovery targets."),
+            ("activation", "Activation remains blocked.", "Activation may proceed."),
+            ("live cells", "All cells below are **OPEN**. Offline passes do not close them.",
+             "All cells below may be closed by offline passes."),
+        )
+        for label, before, weakened in cases:
+            pattern = re.compile(r"\s+".join(re.escape(word) for word in before.split()))
+            for mutation, after in (("remove", ""), ("weaken", weakened)):
+                with self.subTest(gate=label, mutation=mutation):
+                    changed, count = pattern.subn(lambda _: after, text)
+                    self.assertEqual(count, 1, "probe must change exactly one clause")
+                    with self.assertRaises(AssertionError):
+                        self.assert_runbook_safety(changed)
+        for row in text.splitlines():
+            if row.startswith("| RC-"):
+                cell, status, acceptance = [value.strip() for value in row.strip("|").split("|")]
+                owner = acceptance.split(": ", 1)[0]
+                for label, after in (
+                    ("remove row", ""),
+                    ("remove status", row.replace("| OPEN |", "| |")),
+                    ("weaken status", row.replace("| OPEN |", "| optionally OPEN |")),
+                    ("remove owner", row.replace(owner + ": ", ": ")),
+                    ("weaken owner", row.replace(owner + ": ", owner + " (optional): ")),
+                ):
+                    with self.subTest(cell=cell, mutation=label), self.assertRaises(AssertionError):
+                        self.assert_runbook_safety(text.replace(row, after, 1))
 
     def test_safety_assertion_rejects_runbook_mutations(self):
         text = RUNBOOK.read_text(encoding="utf-8")
