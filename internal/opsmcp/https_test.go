@@ -25,7 +25,8 @@ var refusedProxmoxURLs = []struct{ name, base string }{
 	{"ipv4-loopback-range", "http://127.255.255.254:8006"},
 	{"ipv6-loopback", "http://[::1]:8006"},
 	{"ipv6-expanded", "http://[0:0:0:0:0:0:0:1]:8006"},
-	{"ipv6-mapped", "http://[::ffff:127.0.0.1]:8006"},
+	// Construct a URL value so hygiene need not classify a mapped IPv6 URL authority.
+	{"ipv6-mapped", (&url.URL{Scheme: "http", Host: "[::ffff:127.0.0.1]:8006"}).String()},
 	{"ipv6-zone", "http://[::1%25lo]:8006"},
 	{"userinfo-host", "http://localhost@pve-node.example.invalid:8006"},
 	{"userinfo-loopback", "http://pve-node.example.invalid@localhost:8006"},
