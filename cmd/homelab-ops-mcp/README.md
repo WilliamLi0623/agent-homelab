@@ -1,5 +1,17 @@
 # homelab-ops-mcp
 
+## Proxmox transport
+
+`HOMELAB_OPS_MCP_PVE_BASE_URL` must use HTTPS with a hostname and no userinfo,
+query or fragment. HTTP is refused even for localhost and literal loopback
+addresses. This matches `site.network.pve_transport: "https"` in the
+[offline preflight schema](../../artifacts/manifest.schema.json), enforced by
+[`tools/provisioning/preflight.py`](../../tools/provisioning/preflight.py).
+The HTTP boundary independently checks the request URL before attaching the
+deployment token, including when called without `LoadConfig`. All redirects
+are refused; mutating redirect responses retain UNKNOWN and must be reconciled.
+Tests use synthetic tokens and fake transports or trusted test TLS servers.
+
 ## P3 integration and the start fence
 
 `cmd/homelab-run-agent` is present in this tree. The production SSH adapter keeps

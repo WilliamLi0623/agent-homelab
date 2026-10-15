@@ -36,7 +36,9 @@ type ProxmoxHTTP struct {
 	client  *http.Client
 }
 
-// NewProxmoxHTTP builds the boundary with redirect refusal on the client.
+// NewProxmoxHTTP builds an HTTPS-only boundary with redirect refusal on the client.
+// Each request validates its URL before attaching credentials, even when the
+// caller bypasses LoadConfig. Plaintext loopback endpoints are also refused.
 func NewProxmoxHTTP(config ProxmoxHTTPConfig) *ProxmoxHTTP {
 	client := config.Client
 	if client == nil {
@@ -66,7 +68,12 @@ func (p *ProxmoxHTTP) do(ctx context.Context, method, path string, form url.Valu
 	}
 	request, err := http.NewRequestWithContext(ctx, method, p.endpoint(path), body)
 	if err != nil {
-		return nil, err
+		return nil, ErrInvalidArguments
+	}
+	// Enforce the preflight HTTPS policy at the credential boundary as well as
+	// in LoadConfig. Do not resolve names or permit plaintext loopback aliases.
+	if request.URL.Scheme != "https" || request.URL.Hostname() == "" || request.URL.User != nil {
+		return nil, ErrInvalidArguments
 	}
 	if p.token != "" {
 		request.Header.Set("Authorization", p.token)

@@ -172,8 +172,13 @@ the manifest. Unknown names and omissions are invalid.
 `site.limits` declares the three integer limits for consistency checks; it does
 not configure the server. The owner must map them and the declared state/audit
 paths to these environment names in private deployment configuration. `LoadConfig`
-currently accepts HTTP as well as HTTPS; this new offline contract intentionally
-supports only HTTPS. It does not change the active server's behavior.
+and the Proxmox HTTP client both require HTTPS, matching the
+`site.network.pve_transport` constant in the
+[manifest schema](../../artifacts/manifest.schema.json) enforced by
+[`preflight.py`'s `_validate`](../../tools/provisioning/preflight.py).
+There is no HTTP exception for localhost, `127.0.0.0/8` or `::1`. The client checks
+the request URL before attaching the deployment token, even when constructed
+without `LoadConfig`, and refuses all redirects, including HTTPS-to-HTTP downgrades.
 
 `site.private_state` requires a service-account-owned directory with mode `0700`
 and state/audit files with mode `0600`. Paths must be canonical absolute POSIX
