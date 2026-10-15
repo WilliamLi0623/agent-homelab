@@ -3,34 +3,46 @@ package responsesbridge
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"mime"
+	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 type BridgeConfig struct {
-	UpstreamURL      string
-	APIKey           string
-	UserAgent        string
-	Model            string
-	Client           *http.Client
-	UpstreamTimeout  time.Duration
-	MaxRequestBytes  int64
-	MaxActiveStreams int
+	AllowedHost       string
+	ClientSecret      string
+	AllowLoopbackHTTP bool
+	UpstreamURL       string
+	APIKey            string
+	UserAgent         string
+	Model             string
+	Client            *http.Client
+	UpstreamTimeout   time.Duration
+	MaxRequestBytes   int64
+	MaxActiveStreams  int
 }
 
 type Bridge struct {
-	config    BridgeConfig
-	upstream  Upstream
-	semaphore chan struct{}
+	config           BridgeConfig
+	clientSecretHash [sha256.Size]byte
+	upstream         Upstream
+	semaphore        chan struct{}
 }
 
-func NewBridge(config BridgeConfig) *Bridge {
+func NewBridge(config BridgeConfig) (*Bridge, error) {
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
 	if config.Model == "" {
 		config.Model = DefaultModel
 	}
@@ -40,10 +52,60 @@ func NewBridge(config BridgeConfig) *Bridge {
 	if config.MaxActiveStreams <= 0 {
 		config.MaxActiveStreams = 16
 	}
-	return &Bridge{config: config, upstream: HTTPUpstream{URL: config.UpstreamURL, APIKey: config.APIKey, UserAgent: config.UserAgent, Client: config.Client, Timeout: config.UpstreamTimeout}, semaphore: make(chan struct{}, config.MaxActiveStreams)}
+	secretHash := sha256.Sum256([]byte(config.ClientSecret))
+	config.ClientSecret = ""
+	return &Bridge{config: config, clientSecretHash: secretHash, upstream: HTTPUpstream{URL: config.UpstreamURL, APIKey: config.APIKey, UserAgent: config.UserAgent, Client: config.Client, Timeout: config.UpstreamTimeout, AllowLoopbackHTTP: config.AllowLoopbackHTTP}, semaphore: make(chan struct{}, config.MaxActiveStreams)}, nil
+}
+
+// Validate fails closed before a listener is opened. Errors contain no values
+// from configuration, which may include credentials or deployment addresses.
+func (c BridgeConfig) Validate() error {
+	if err := ValidateListenAddress(c.AllowedHost); err != nil {
+		return err
+	}
+	if c.ClientSecret == "" || len(c.ClientSecret) > 4096 || c.ClientSecret == c.APIKey {
+		return fmt.Errorf("a separate local-client secret is required")
+	}
+	for _, char := range c.ClientSecret {
+		if char <= 0x20 || char >= 0x7f {
+			return fmt.Errorf("local-client secret must contain only visible ASCII without spaces")
+		}
+	}
+	return ValidateUpstreamURL(c.UpstreamURL, c.AllowLoopbackHTTP)
+}
+
+// ValidateListenAddress requires a literal loopback address and a fixed port so
+// the HTTP Host can be pinned to exactly the configured listener authority.
+func ValidateListenAddress(address string) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || (host != "127.0.0.1" && host != "::1") {
+		return fmt.Errorf("listen address must use literal loopback and a numeric port")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+		return fmt.Errorf("listen port must be an integer from 1 to 65535")
+	}
+	return nil
 }
 
 func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	requestID := nextID("req")
+	if r.Host != b.config.AllowedHost {
+		writeLocalError(w, http.StatusForbidden, "forbidden_host", nil, requestID)
+		return
+	}
+	// This is a CLI endpoint, with no browser/CORS access (including same-origin
+	// and opaque/null origins). Missing Origin never replaces authentication.
+	if _, present := r.Header["Origin"]; present {
+		writeLocalError(w, http.StatusForbidden, "forbidden_origin", nil, requestID)
+		return
+	}
+	authorization := r.Header.Values("Authorization")
+	if len(authorization) != 1 || !b.authorized(authorization[0]) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeLocalError(w, http.StatusUnauthorized, "unauthorized", nil, requestID)
+		return
+	}
 	if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"status":"ok"}`)
@@ -58,7 +120,12 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	requestID := nextID("req")
+	mediaTypes := r.Header.Values("Content-Type")
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if len(mediaTypes) != 1 || err != nil || mediaType != "application/json" {
+		writeLocalError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", nil, requestID)
+		return
+	}
 	request, err := readRequest(r, b.config.MaxRequestBytes)
 	if err != nil {
 		writeLocalError(w, http.StatusBadRequest, "invalid_request", err, requestID)
@@ -96,6 +163,15 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b.nonStreamResponse(w, resp, requestID, toolNames)
+}
+
+func (b *Bridge) authorized(value string) bool {
+	scheme, secret, ok := strings.Cut(value, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return false
+	}
+	provided := sha256.Sum256([]byte(secret))
+	return subtle.ConstantTimeCompare(provided[:], b.clientSecretHash[:]) == 1
 }
 
 func readRequest(r *http.Request, limit int64) (ResponsesRequest, error) {
@@ -257,14 +333,14 @@ func (b *Bridge) streamResponse(w http.ResponseWriter, ctx context.Context, upst
 			flush(w)
 		case update := <-updates:
 			if update.err != nil {
-				log.Printf("bridge request_id=%s response_id=%s provider=cc_hub model=%s upstream_status=%d stream_started=true stream_completed=false text_bytes=%d tool_call_count=%d error_class=%s error_detail=%q latency_ms=%d", requestID, responseID, model, upstream.StatusCode, len(fullText), len(toolCalls), streamErrorClass(update.err), streamErrorDiagnostic(update.err), time.Since(started).Milliseconds())
+				log.Printf("bridge request_id=%s response_id=%s provider=cc_hub model=%s upstream_status=%d stream_started=true stream_completed=false text_bytes=%d tool_call_count=%d error_class=%s latency_ms=%d", requestID, responseID, model, upstream.StatusCode, len(fullText), len(toolCalls), streamErrorClass(update.err), time.Since(started).Milliseconds())
 				_ = writeEvent(w, "error", map[string]any{"type": "error", "error": map[string]any{"type": streamErrorClass(update.err), "message": "Responses bridge upstream stream failed", "request_id": requestID, "response_id": responseID}})
 				flush(w)
 				return
 			}
 			completed, err := processDelta(update.delta)
 			if err != nil {
-				log.Printf("bridge request_id=%s response_id=%s provider=cc_hub model=%s upstream_status=%d stream_started=true stream_completed=false text_bytes=%d tool_call_count=%d error_class=%s error_detail=%q latency_ms=%d", requestID, responseID, model, upstream.StatusCode, len(fullText), len(toolCalls), streamErrorClass(err), streamErrorDiagnostic(err), time.Since(started).Milliseconds())
+				log.Printf("bridge request_id=%s response_id=%s provider=cc_hub model=%s upstream_status=%d stream_started=true stream_completed=false text_bytes=%d tool_call_count=%d error_class=%s latency_ms=%d", requestID, responseID, model, upstream.StatusCode, len(fullText), len(toolCalls), streamErrorClass(err), time.Since(started).Milliseconds())
 				_ = writeEvent(w, "error", map[string]any{"type": "error", "error": map[string]any{"type": streamErrorClass(err), "message": "Responses bridge stream translation failed", "request_id": requestID, "response_id": responseID}})
 				flush(w)
 				return
@@ -357,8 +433,10 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func writeLocalError(w http.ResponseWriter, status int, class string, err error, requestID string) {
-	writeJSON(w, status, map[string]any{"error": map[string]any{"type": class, "message": err.Error(), "request_id": requestID}})
+func writeLocalError(w http.ResponseWriter, status int, class string, _ error, requestID string) {
+	// Parser, transport and provider errors may include caller or upstream data.
+	// Return only a bounded message and the local failure category.
+	writeJSON(w, status, map[string]any{"error": map[string]any{"type": class, "message": "Responses bridge request failed", "request_id": requestID}})
 }
 
 func errorClass(err error) string {

@@ -28,7 +28,7 @@ func TestP18UpstreamServerErrorsAndForbiddenAreClassifiedWithoutRetry(t *testing
 			calls.Add(1)
 			w.WriteHeader(want.status)
 		}))
-		_, err := (HTTPUpstream{URL: server.URL}).Do(context.Background(), ChatRequest{Model: DefaultModel})
+		_, err := (HTTPUpstream{AllowLoopbackHTTP: true, URL: server.URL}).Do(context.Background(), ChatRequest{Model: DefaultModel})
 		server.Close()
 		failure, ok := err.(*UpstreamError)
 		if !ok || failure.Status != want.status || failure.Class != want.class {
@@ -55,7 +55,7 @@ func TestP18SlowUpstreamTimesOutAsGatewayTimeoutWithoutRetry(t *testing.T) {
 	defer server.Close()
 	defer close(release)
 	started := time.Now()
-	_, err := (HTTPUpstream{URL: server.URL, Timeout: 100 * time.Millisecond}).Do(context.Background(), ChatRequest{Model: DefaultModel})
+	_, err := (HTTPUpstream{AllowLoopbackHTTP: true, URL: server.URL, Timeout: 100 * time.Millisecond}).Do(context.Background(), ChatRequest{Model: DefaultModel})
 	failure, ok := err.(*UpstreamError)
 	if !ok || failure.Status != http.StatusGatewayTimeout || failure.Class != "timeout" {
 		t.Fatalf("timeout error = %#v, want 504 timeout", err)
@@ -74,9 +74,9 @@ func TestP18UnreachableUpstreamIsBadGatewayAndNeverCompletes(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	url := server.URL
 	server.Close()
-	bridge := NewBridge(BridgeConfig{UpstreamURL: url, Model: DefaultModel})
+	bridge := newTestBridge(t, BridgeConfig{UpstreamURL: url, Model: DefaultModel})
 	res := httptest.NewRecorder()
-	bridge.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`)))
+	bridge.ServeHTTP(res, authorizedRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"glm-5.3-flash","stream":true,"input":"hello"}`)))
 	if res.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, body = %s; want 502", res.Code, res.Body.String())
 	}
