@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pr-review-gate"
+version = "0.1.0"
+description = "Deterministic GitHub approval gate around PR-Agent reviews"
+requires-python = ">=3.12"
+dependencies = [
+  "pr-agent[github] @ git+https://github.com/The-PR-Agent/pr-agent.git@330f0813b5fe0d1f54b794077c2d02aa85a1fb63",
+  "PyGithub>=2.10,<3",
+  "google-auth>=2,<3",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+
+[project.scripts]
+pr-review-gate = "pr_review_gate.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
