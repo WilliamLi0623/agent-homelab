@@ -142,7 +142,7 @@ worked; Proxmox reported VMID 3006 running. Read-only `pct exec` checks inside
 the container confirmed `/usr/local/bin/codex` is CLI `0.155.0`.
 
 The current `codex login status` invocation reported an unauthenticated state
-and exited with status 1. `/root/.codex/auth.json` was absent, and the
+and exited with status 1. The configured credential file was absent, and the
 `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`,
 `OPENAI_IDENTITY_TOKEN_FILE`, and `CODEX_HOME` environment variable names
 were absent from that `pct exec` environment. No auth/config file contents were

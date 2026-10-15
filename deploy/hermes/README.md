@@ -174,10 +174,12 @@ Provenance: approved probe `hermes-escalation-probe-2026-10-13.md` @
     owner decision on actor placement.
 11. Platform guard enforcement (VMID fencing, idempotency, uncertain
     settlement, limits, audit) is a MANDATORY P2/deployment acceptance
-    dependency: the homelab-ops-mcp implementation lane is reviewed
-    separately, its review verdict is CHANGES_REQUESTED, and NO
-    implementation SHA is approved — none is named here as implemented
-    fact. In particular a destroy_worker ID guard alone does not prove
+    dependency. **Historical, unverified lane-review checkpoint:** the
+    homelab-ops-mcp lane was recorded as CHANGES_REQUESTED, with no approved
+    implementation SHA. That checkpoint does not establish the current review
+    verdict or deployed enforcement; see the
+    [current source and integration limits](../../cmd/homelab-ops-mcp/README.md).
+    In particular a destroy_worker ID guard alone does not prove
     every other tool can never touch LXC210 (review P2-3).
 
 ## Live probe plan (P6, in order — owner/operator runs these, not this task)

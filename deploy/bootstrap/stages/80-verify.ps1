@@ -4,8 +4,8 @@ throw "Legacy V2 bootstrap is retired and frozen and refuses to run."
 $stage="80-verify"
 Write-StageLog $stage "start"
 try {
-  [void](Assert-Guest @{Id=210;Type="lxc";Name="codex-control"})
-  [void](Assert-Guest @{Id=101;Type="vm";Name="codex-runner-01"})
+  [void](Assert-Guest @{Id=210;Type="lxc";Name="guest-210.example.invalid"})
+  [void](Assert-Guest @{Id=101;Type="vm";Name="guest-101.example.invalid"})
   foreach($g in $script:Denylist){[void](Assert-Guest $g)}
   $server=((Invoke-Proxmox "pct exec 210 -- systemctl is-active webcodex.service") -join "").Trim()
   if($server -ne "active"){throw "WebCodex server not active"}

@@ -53,7 +53,10 @@ that arbitrary worker output is safe to disclose.
 The legacy Controller documents, services and bootstrap scripts are **frozen
 archival material, not the supported installation**, and **must not be used for
 new setups**. They are retained for historical inspection and recovery of the
-preserved environment. The Controller accepts no new tasks.
+preserved environment. “The Controller accepts no new tasks” is an operational
+prohibition, not a restriction enforced by the checked-in `cmd/controller` or
+`cmd/agentd` executables. See the [frozen audit disposition](docs/migration/frozen-audit-disposition-2026-10-14.md)
+for retained defects and reuse prohibitions.
 
 This includes the [Controller source](cmd/controller/), the old
 [MCP gateway](cmd/mcp-gateway/), [task UI BFF](cmd/task-ui-bff/) and

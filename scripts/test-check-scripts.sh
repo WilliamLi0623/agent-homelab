@@ -103,6 +103,63 @@ fixture 'nested root SSH key' leak.md 1 "/root/backup/"".ssh/id_ed25519"
 fixture 'nested macOS private key' leak.md 1 "/Users/fixture/backup/""client.pem"
 fixture 'tilde private key' leak.md 1 "~/backup/""id_rsa"
 fixture 'Windows nested key with fixture username' leak_test.go 1 'D:\'"Users\\test\\backup\\"".ssh\id_ed25519"
+
+# HYG9: credential/profile files under concrete homes are private locations,
+# including arbitrary tool directory names, backups and paths containing spaces.
+profile_category='private home key or credential path'
+for root in /root /home/fixture /Users/fixture /var/lib/fixture /var/home/fixture \
+  /srv/fixture /export/home/fixture '~'; do
+  for leaf in auth.json .credentials.json credentials.toml profile.yaml profiles.json; do
+    value="$root/.synthetic-tool/profiles/primary/$leaf"
+    fixture 'HYG9 credential-profile file' leak.md 1 "$value" utf-8 1 "$value" "$profile_category"
+  done
+done
+for leaf in auth.json.bak auth.json.old 'auth.json~' auth.json.20261015 \
+  .auth.json credential.json auth.json5 credentials.yml profile.ini profiles.conf AUTH.JSON; do
+  value='/home/fixture/.synthetic-tool/'"$leaf"
+  fixture 'HYG9 credential-profile spelling or backup' leak.md 1 "$value" utf-8 1 "$value" "$profile_category"
+done
+for root in '/home/fixture/space directory' '/Users/fixture/Library/Application Support' \
+  'C:/'"Users/test/App Data" 'C:\'"Users\\test\\App Data" 'C:\\'"Users\\\\test\\\\App Data"; do
+  value="$root/.synthetic-tool/"'auth.json'
+  for quote in '"' "'" '`' ''; do
+    fixture 'HYG9 spaced credential-profile file' leak_test.go 1 "$quote$value$quote" utf-8 1 "$value" "$profile_category"
+  done
+done
+# HYG9FIX R1: spaces in the home name must also survive final classification.
+# fixture checks both snapshots, location/category reporting and redacted output.
+for root in '/home/fixture name' '/Users/fixture name'; do
+  for leaf in auth.json auth.json.bak; do
+    value="$root/.synthetic-tool/$leaf"
+    for quote in '' '"' "'" '`'; do
+      fixture "HYG9FIX spaced home $root $leaf quote=$quote" leak.md 1 "$quote$value$quote" utf-8 1 "$value" "$profile_category"
+    done
+  done
+  for leaf in auth.go profile.png .profile config.toml oauth.json auth.jsonschema; do
+    value="$root/.synthetic-tool/$leaf"
+    for quote in '' '"' "'" '`'; do
+      fixture 'HYG9FIX spaced home ordinary file' clean.md 0 "$quote$value$quote"
+    done
+  done
+done
+value='/home/fixture/.synthetic-tool/'"auth.json"
+fixture 'HYG9 credential-profile with NULs' leak.bin 1 "$value" utf-8 1 "$value" "$profile_category"
+fixture 'HYG9 credential-profile retains physical line' leak.md 1 "Historical location:
+\`$value\`" utf-8 2 "$value" "$profile_category"
+fixture 'HYG9 marker cannot exempt credential-profile' leak_test.go 1 "$value // hygiene:allow-synthetic: credential-path rejection fixture" utf-8 1 "$value" "$profile_category"
+fixture 'HYG9 placeholder cannot exempt adjacent profile' leak.md 1 "/home/<user>/.synthetic-tool/auth.json $value" utf-8 1 "$value" "$profile_category"
+fixture 'HYG9 public destination cannot exempt adjacent profile' leak.md 1 '/root/'".ssh/authorized_keys $value" utf-8 1 "$value" "$profile_category"
+fixture 'HYG9 shell assignment cannot exempt credential-profile' leak.sh 1 "profile=$value" utf-8 1 "$value" "$profile_category"
+fixture 'HYG9 source literal cannot exempt credential-profile' leak.go 1 "var profile = \"$value\"" utf-8 1 "$value" "$profile_category"
+for value in '/home/<user>/.synthetic-tool/auth.json' '/Users/<user>/Library/Application Support/auth.json' \
+  'C:/Users/<user>/App Data/.synthetic-tool/auth.json' '${TOOL_PROFILE_HOME}/auth.json' \
+  '$TOOL_AUTH_FILE' 'env:TOOL_AUTH_FILE' '<credential-file>' \
+  '/home/fixture/project/auth.go' '/home/fixture/project/profile.png' \
+  '/home/fixture/.profile' '/home/fixture/.synthetic-tool/config.toml' \
+  '/home/fixture/project/oauth.json' '/home/fixture/project/auth.jsonschema'; do
+  fixture 'HYG9 documentation or ordinary file' clean.md 0 "$value"
+done
+
 fixture 'private provider' leak.md 1 "$provider"
 fixture 'example path does not exempt provider' leak.md 1 "$provider/example.invalid"
 fixture 'encoded provider authority' leak.md 1 "https:""//%61pi.synthetic-provider.""internal/v1"

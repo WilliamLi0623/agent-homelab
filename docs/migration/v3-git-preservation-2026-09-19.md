@@ -19,4 +19,3 @@ changes as commits on the V3 branch.
 No source changes, private credentials, bootstrap runtime state, logs, or
 recovery assets are added to Git. Existing ignore rules continue to exclude
 those secret-bearing or machine-local paths.
-
