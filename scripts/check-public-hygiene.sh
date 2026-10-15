@@ -168,7 +168,9 @@ public_key_templates = {"/root/" + suffix for suffix in (
     ".ssh/authorized_keys.missing-pre-codex-key-__STAMP__",
     "codex-ssh-key-backups-$stamp", "codex-homelab-key-$stamp.pub",
 )}
-home_path = rx(r"(?:/(?:home|(?i:Users)|var/lib|var/home|srv|export/home)/[^/\s`\"']+|/root|~)/[^\s`\"',;)\x00]+")
+# Home names may contain spaces. Preserve them so the final Unix classifier
+# recognizes complete candidates from both quoted and bare path extraction.
+home_path = rx(r"(?:/(?:home|(?i:Users)|var/lib|var/home|srv|export/home)/(?:[^/\s`\"']| )+|/root|~)/[^\s`\"',;)\x00]+")
 home_placeholder = rx(r"(?:/home|/(?i:Users))/<user>/")
 # Credential/profile files remain sensitive regardless of their tool directory.
 # Match complete leaf names (and retained backups), not arbitrary "auth" prose

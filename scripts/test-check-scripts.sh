@@ -126,6 +126,22 @@ for root in '/home/fixture/space directory' '/Users/fixture/Library/Application 
     fixture 'HYG9 spaced credential-profile file' leak_test.go 1 "$quote$value$quote" utf-8 1 "$value" "$profile_category"
   done
 done
+# HYG9FIX R1: spaces in the home name must also survive final classification.
+# fixture checks both snapshots, location/category reporting and redacted output.
+for root in '/home/fixture name' '/Users/fixture name'; do
+  for leaf in auth.json auth.json.bak; do
+    value="$root/.synthetic-tool/$leaf"
+    for quote in '' '"' "'" '`'; do
+      fixture "HYG9FIX spaced home $root $leaf quote=$quote" leak.md 1 "$quote$value$quote" utf-8 1 "$value" "$profile_category"
+    done
+  done
+  for leaf in auth.go profile.png .profile config.toml oauth.json auth.jsonschema; do
+    value="$root/.synthetic-tool/$leaf"
+    for quote in '' '"' "'" '`'; do
+      fixture 'HYG9FIX spaced home ordinary file' clean.md 0 "$quote$value$quote"
+    done
+  done
+done
 value='/home/fixture/.synthetic-tool/'"auth.json"
 fixture 'HYG9 credential-profile with NULs' leak.bin 1 "$value" utf-8 1 "$value" "$profile_category"
 fixture 'HYG9 credential-profile retains physical line' leak.md 1 "Historical location:
