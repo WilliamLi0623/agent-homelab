@@ -1281,6 +1281,12 @@ if [ "$rc" -ne 0 ]; then
   printf '%s\n' "$out"
 fi
 
+# Broader permanent sweep: dependency pairs, environments at every level,
+# execution suppression, hosted result restrictions and YAML shell semantics.
+out=$(python3 "$here/../tests/ci/mutation_sweep.py" 2>&1); rc=$?
+assert "CI policy broader mutation sweep" '[ "$rc" -eq 0 ]'
+printf '%s\n' "$out"
+
 workflow="$tmp/workflow.yml"
 : > "$workflow"
 out=$(bash "$policy" "$workflow" 2>&1); rc=$?

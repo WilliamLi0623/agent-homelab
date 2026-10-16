@@ -1,6 +1,8 @@
 # Self-hosted CI runner prerequisites
 
-The owner selected self-hosted CI on 2026-10-16 (WP1S, audit A01/C-01).
+The owner selected self-hosted CI on 2026-10-16 (WP1S, audit A01/C-01),
+then authorized one **status-only GitHub-hosted aggregate** in WP1SFIX. All
+other jobs retain the self-hosted runner selectors.
 The workflow's worker gates and offline policy tests are source controls only.
 **Runner isolation, repository settings and actual GitHub execution are NOT
 verified by this change. A01/C-01 operational closure remains open.**
@@ -23,7 +25,8 @@ Pushes are limited to `main` by the trigger and job condition. Allowlisted manua
 runs can select a revision; review that revision before dispatching it.
 
 Every code checkout uses `persist-credentials: false`. Workflow/job permissions
-are limited to `contents: read`. No explicit secrets or token expressions are
+are limited to `contents: read` for workers; the hosted aggregate sets
+`contents: none` (all other permissions also become none). No explicit secrets or token expressions are
 admitted. Checkout still needs its short-lived read token; these settings do not
 make the runner credential-free or remove its ambient filesystem/network access.
 Build/test/package-install commands retain their existing behavior, including
@@ -39,6 +42,47 @@ unscanned exception. Adding such a path requires explicit policy review and test
 All workflow YAML files are inventoried; a second workflow is refused. The shell
 regression harness invokes the same Python tests rather than a weaker fork-only
 policy. Unsupported YAML syntax is rejected, not interpreted optimistically.
+
+## Execution contract and shell entry
+
+The checker pins every job's dependency set, timeout, step order, scripts, action
+inputs and environment mappings (keys **and values**). Active worker guards
+contain `always()` plus the full trust predicate; dependency failure/skip cannot
+silently add GitHub's implicit `success()` condition. Go, UI, secrets and
+race-packages have no dependencies; race depends only on race-packages. Race
+scope and its literal-false deferral remain unchanged and owned by WP-9.
+
+No workflow environment is allowed. Job environments allow only the reviewed
+`GOFLAGS` value on Go/race-packages. Step environments allow only the existing
+race result/package and scanner/identity inputs at their exact steps. Every
+other key is refused, including `SHELLOPTS`, `BASHOPTS`, `BASH_ENV`, `ENV`, `PS4`,
+`PROMPT_COMMAND`, `IFS`, `PATH`, `LD_PRELOAD` and `LD_LIBRARY_PATH`; case variants
+and quoted keys do not bypass the policy. Only UI's `working-directory: ui`
+default is allowed. Shell overrides, skipped steps, changed tests, continued
+errors, changed timeouts and unreviewed strategies fail closed.
+
+The policy is the **first validation step, immediately after the mandatory
+pinned checkout**, with no step-level `if`, environment or working-directory
+override. It precedes setup actions and all other run steps. Checkout must come
+first to load the submitted checker instead of executing a stale workspace.
+This ordering is not an external admission gate for parallel workers.
+
+All run steps pin `/bin/bash --noprofile --norc -p -e -o pipefail {0}`. The
+executable checker wrapper uses `#!/bin/bash -p`; explicit callers handling an
+untrusted environment must also use `/bin/bash -p scripts/check-ci-runner-policy.sh`.
+Bash `-p` ignores inherited startup files/options and exported functions; it does
+not grant operating-system rights. The checker then refuses exported shell
+startup variables and loader overrides, without printing their values. Python
+uses `-I -S` to exclude ambient Python paths, user/site startup and environment
+configuration. Native tests supply `SHELLOPTS=noexec` and a synthetic `BASH_ENV`
+that would exit successfully, and require refusal without running that file.
+
+An explicit **unprotected** `bash script` invocation can skip the entire body
+before any in-script defense runs. A hostile parent shell, modified interpreter,
+ambient executable search path or compromised runner is outside this source
+checker boundary. Writes to `GITHUB_ENV`/`GITHUB_PATH` by repository code or
+third-party actions are out of scope; pinning workflow scripts does not inspect
+arbitrary build/test code. External isolation and admission remain necessary.
 
 ## Owner checklist: not performed or verified here
 
@@ -67,6 +111,11 @@ policy. Unsupported YAML syntax is rejected, not interpreted optimistically.
   checker before either runs: repository-local tests cannot serve as an external
   pre-scheduling security boundary. Apply an owner-controlled workflow admission
   control, or keep PR execution disabled until isolated-runner acceptance exists.
+- [ ] Add **CI required result** to branch protection / required checks and verify
+  the expected check source. Preserve existing check names. Exercise rejected
+  actors, missing/skipped/failed/cancelled workers and cancellation of the entire
+  workflow; a cancelled or absent aggregate must block merging. Required-check
+  enforcement is an owner setting, not established by adding YAML.
 - [ ] Configure and verify `CI_TRUSTED_ACTORS`, including an empty-value negative
   and removal/revocation behavior. Keep runner registration credentials outside
   the repository and outside the job environment.
@@ -94,18 +143,34 @@ does not require an unregistered label. The checker also admits the intended
    remove a label still selected by an active workflow. For recovery, retain the
    old labels until the new route is proven; do not silently weaken admission.
 
-## Aggregate decision still required
+## Owner-approved hosted status exception
 
-WP1S simultaneously requires an always-running aggregate that fails rejected PRs
-and forbids every self-hosted job from running for those PRs, while excluding
-GitHub-hosted CI. These requirements cannot all hold for the same job. The owner
-must select a status-only hosted exception or explicitly authorize a separately
-isolated self-hosted status-runner exception. No exception is inferred here.
+`CI required result` always runs (`if: always()`) and depends on **every other
+job**. The checker computes that set from the workflow and requires exact
+coverage, with no duplicate dependencies. Unknown jobs also fail the job inventory
+check. The aggregate uses only a literal hosted label from the policy allowlist
+(`ubuntu-24.04` or `ubuntu-latest`), no matrix, group, self-hosted or custom label.
+Actual runner registration and shadow labels still require the owner read-back
+above; source validation cannot prove which registered machine GitHub selects.
 
-Until that decision is made, the existing required-check names and race deferral
-are preserved. Rejected workers still skip, so this is **not complete fail-closed
-required-check enforcement**. The current race result script requires literal
-`success`, but the deferred race aggregate does not execute; its skip is not a
-passing race result. B18/C-09, race scope and frozen Go tests remain WP-9 work.
-The final aggregate, its negative-result tests and end-to-end A01/C-01 acceptance
-must remain open rather than claiming that worker gates alone close them.
+It has no checkout, actions, secrets, environment or action inputs, no token
+permissions, a two-minute timeout, and exactly one pinned inline shell script.
+That script compares only GitHub's bounded `needs.<job>.result` values, without
+outputs or arbitrary PR text. **The hosted job runs no repository code.** It
+requires literal `success` for Go, UI and secrets; `failure`, `cancelled`,
+`skipped`, empty and unknown results fail with exit 1.
+
+The only explicit skip allowances are `race-packages` and `race`. Both must
+still have their exact literal-false guards, and both must report exactly
+`skipped`; even `success` is inconsistent with that deferral and is refused.
+This is an acknowledged deferral, not passing race evidence. WP-9 owns removing
+these allowances together with re-enabling race and updating the pinned policy,
+result script and tests. B18/C-09 and frozen Go test acceptance remain open.
+
+The **hosted workflow text itself remains PR-controlled**. A PR that edits its
+workflow/checker can bypass source policy; this aggregate is not a security
+boundary against that PR. Runner-group restrictions, outside-collaborator
+approval, disabled fork workflows, branch protection with the new required
+check, and external admission/isolation are all unverified owner checklist items.
+A01/C-01 is not closed end to end. No repository setting or live runner was
+changed or verified by this source patch.

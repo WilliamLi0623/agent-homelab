@@ -1,8 +1,15 @@
 # V3 security model
 
 Current CI policy and the unverified owner prerequisites are documented in
-[Self-hosted CI runner prerequisites](ci-runner-hardening.md). The aggregate
-architecture decision remains open; worker gates alone do not close A01/C-01.
+[Self-hosted CI runner prerequisites](ci-runner-hardening.md). On 2026-10-16
+the owner approved a status-only GitHub-hosted aggregate, **CI required result**;
+all other jobs remain self-hosted. Its pinned inline script runs no repository
+code and fails unless all active workers succeed, with explicit skipped-only
+allowances for the two literally disabled race jobs (WP-9). The owner must add
+the new check to branch protection. Workflow text remains PR-controlled, so
+this is not an external security boundary. Runner-group restrictions, outside-
+collaborator approval, disabled fork workflows, runner isolation and required-
+check enforcement remain unverified owner steps. A01/C-01 remains open end to end.
 
 > **Frozen legacy guide:** The remainder of this document describes the preserved
 > Controller/K3s security model. Those documents, services and bootstrap scripts

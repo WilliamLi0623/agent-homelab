@@ -160,6 +160,129 @@ class WorkflowPolicyTests(unittest.TestCase):
         with self.assertRaises(POLICY.PolicyError):
             POLICY.check(workflow)
 
+
+    def test_all_eight_review_survivors(self):
+        import copy
+        mutations = {}
+        for job in ('go', 'ui', 'secrets'):
+            def dependency(w, job=job):
+                w['jobs'][job]['needs'] = 'race'
+            def noexec(w, job=job):
+                w['jobs'][job].setdefault('env', {})['SHELLOPTS'] = 'noexec'
+            mutations['needs_skipped_' + job] = dependency
+            mutations['noexec_job_' + job] = noexec
+        for key, value in (('SHELLOPTS', 'noexec'), ('BASH_ENV', './synthetic-skip.sh')):
+            def environment(w, key=key, value=value):
+                step = next(s for s in w['jobs']['secrets']['steps']
+                            if 'check-ci-runner-policy.sh' in s.get('run', ''))
+                step.setdefault('env', {})[key] = value
+            mutations['policy_step_' + ('shellopts' if key == 'SHELLOPTS' else 'bash_env')] = environment
+        self.assertEqual(len(mutations), 8)
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                w = copy.deepcopy(self.workflow)
+                mutate(w)
+                self.reject(w)
+
+    def test_required_aggregate_contract_and_native_results(self):
+        import copy
+        import itertools
+        import os
+        import re
+        import subprocess
+        jobs = self.workflow['jobs']
+        self.assertIn('required', jobs)
+        aggregate = jobs['required']
+        self.assertEqual(set(aggregate['needs']), set(jobs) - {'required'})
+        self.assertEqual(aggregate['if'], 'always()')
+        self.assertEqual(aggregate['permissions'], {'contents': 'none'})
+        self.assertIn(aggregate['runs-on'], ('ubuntu-latest', 'ubuntu-24.04'))
+        self.assertEqual(len(aggregate['steps']), 1)
+        script = aggregate['steps'][0]['run']
+        expected = {'go': 'success', 'ui': 'success', 'secrets': 'success',
+                    'race': 'skipped', 'race-packages': 'skipped'}
+        def execute(results):
+            command = re.sub(r"\$\{\{ needs\.([a-z-]+)\.result \}\}",
+                             lambda m: results.get(m[1], ''), script)
+            self.assertNotIn('${{', command)
+            return subprocess.run(['/bin/bash', '--noprofile', '--norc', '-p', '-e',
+                                   '-o', 'pipefail', '-c', command],
+                                  env={'PATH': os.defpath}, capture_output=True).returncode
+        self.assertEqual(execute(expected), 0)
+        for job in expected:
+            for result in ('success', 'skipped', 'failure', 'cancelled', '', 'unknown'):
+                results = dict(expected, **{job: result})
+                with self.subTest(job=job, result=result):
+                    self.assertEqual(execute(results) == 0, result == expected[job])
+            results = dict(expected)
+            del results[job]
+            self.assertNotEqual(execute(results), 0)
+        for pair in itertools.combinations(expected, 2):
+            self.assertNotEqual(execute(dict(expected, **{j: 'failure' for j in pair})), 0)
+        for name in ('race', 'race-packages'):
+            w = copy.deepcopy(self.workflow)
+            w['jobs'][name]['if'] = w['jobs'][name]['if'].replace('false &&', 'true &&')
+            self.reject(w)
+
+    def test_every_worker_has_pinned_dag_and_status_condition(self):
+        import copy
+        expected = {'go': [], 'ui': [], 'secrets': [], 'race-packages': [],
+                    'race': 'race-packages'}
+        for job, needs in expected.items():
+            fields = self.workflow['jobs'][job]
+            self.assertEqual(fields.get('needs', []), needs)
+            self.assertIn('always()', fields['if'])
+            for dependency_result in ('failure', 'cancelled', 'skipped', ''):
+                with self.subTest(job=job, dependency_result=dependency_result):
+                    self.assertEqual(evaluate(fields['if'], event_context(**{
+                        'needs.race.result': dependency_result})), job not in ('race', 'race-packages'))
+            for dependency in self.workflow['jobs']:
+                if dependency == needs:
+                    continue
+                w = copy.deepcopy(self.workflow)
+                w['jobs'][job]['needs'] = dependency
+                with self.subTest(job=job, dependency=dependency):
+                    self.reject(w)
+
+    def test_policy_first_validation_unconditional_and_shell_pinned(self):
+        import copy
+        steps = self.workflow['jobs']['secrets']['steps']
+        self.assertTrue(steps[0]['uses'].startswith('actions/checkout@'))
+        self.assertIn('check-ci-runner-policy.sh', steps[1].get('run', ''))
+        self.assertNotIn('if', steps[1])
+        self.assertIn(' -p ', steps[1]['shell'])
+        for condition in ('always()', 'false', 'true'):
+            w = copy.deepcopy(self.workflow)
+            w['jobs']['secrets']['steps'][1]['if'] = condition
+            self.reject(w)
+
+    def test_native_wrapper_refuses_inherited_shell_environment(self):
+        import os
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'unsafe.yml'
+            target.write_text(self.source.replace('    if: >-', '    unsafe-if: >-', 1))
+            startup = Path(tmp) / 'synthetic-startup.sh'
+            marker = Path(tmp) / 'startup-ran'
+            startup.write_text('touch "' + str(marker) + '"\nexit 0\n')
+            wrapper = ROOT / 'scripts/check-ci-runner-policy.sh'
+            for invocation in ([str(wrapper)], ['/bin/bash', '-p', str(wrapper)]):
+                for values in ({}, {'SHELLOPTS': 'noexec'}, {'BASH_ENV': str(startup)},
+                               {'SHELLOPTS': 'noexec', 'BASH_ENV': str(startup)}):
+                    with self.subTest(invocation=invocation, environment=list(values)):
+                        process = subprocess.run(invocation + [str(target)],
+                            env={'PATH': os.defpath, **values}, capture_output=True, text=True)
+                        self.assertNotEqual(process.returncode, 0)
+                        self.assertIn('FAIL:', process.stderr)
+                        self.assertFalse(marker.exists())
+                        if values:
+                            self.assertIn('unsafe inherited environment', process.stderr)
+                            safe = subprocess.run(invocation + [str(ROOT / '.github/workflows/ci.yml')],
+                                env={'PATH': os.defpath, **values}, capture_output=True, text=True)
+                            self.assertNotEqual(safe.returncode, 0)
+                            self.assertIn('unsafe inherited environment', safe.stderr)
+
     def test_actual_workflow_and_on_key(self):
         self.assertIn('on', self.workflow)
         self.assertNotIn(True, self.workflow)
@@ -264,7 +387,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             ('token context', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ github.token }}'})),
             ('parenthesized context dump', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ toJSON((github)) }}'})),
             ('inherited shell', lambda w: w['jobs']['go'].update(defaults={'run': {'shell': 'python'}})),
-            ('removed policy', lambda w: w['jobs']['secrets'].update(steps=[step for step in w['jobs']['secrets']['steps'] if step.get('run') != 'bash scripts/check-ci-runner-policy.sh'])),
+            ('removed policy', lambda w: w['jobs']['secrets'].update(steps=[step for step in w['jobs']['secrets']['steps'] if 'check-ci-runner-policy.sh' not in step.get('run', '')])),
             ('context dump', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ toJSON(github) }}'})),
             ('environment secrets', lambda w: w['jobs']['go'].update(environment='synthetic')),
             ('reusable local', lambda w: w['jobs']['go'].update(uses='./.github/workflows/worker.yml')),
@@ -305,7 +428,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             workflow = copy.deepcopy(self.workflow)
             go = workflow['jobs']['go']
             go['runs-on'] = '${{ matrix.runner }}'
-            go['strategy'] = {'matrix': rows}
+            go['strategy'] = {'fail-fast': 'false', 'matrix': rows}
             POLICY.check(workflow)
             for bad in ('ubuntu-latest', ['self-hosted', 'unreviewed'], '${{ inputs.runner }}'):
                 if 'include' in rows:

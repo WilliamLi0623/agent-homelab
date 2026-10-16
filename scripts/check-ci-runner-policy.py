@@ -9,6 +9,7 @@ duplicate keys and multiline plain/quoted scalars are rejected, even if guarded.
 Read the whole document so unsupported syntax cannot hide a job or trigger.
 """
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -19,9 +20,10 @@ class PolicyError(ValueError):
 
 
 class Scalar(str):
-    def __new__(cls, value, plain=False):
+    def __new__(cls, value, plain=False, style=None):
         result = super().__new__(cls, value)
         result.plain = plain
+        result.style = style
         return result
 
 
@@ -114,7 +116,7 @@ class BlockYAML:
                 else:
                     content.append("")
                 self.pos += 1
-            return Scalar("\n".join(content))
+            return Scalar("\n".join(content), style=text[0])
         return self.scalar(text)
 
     def mapping(self, indent, first=None):
@@ -171,16 +173,11 @@ github.event.pull_request.base.repo.full_name == github.repository &&
 github.event.pull_request.author_association == 'OWNER') ||
 (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
 github.event_name == 'workflow_dispatch')"""
-DEFERRED_GUARD = "false && (" + TRUST_GUARD + ")"
-ACTIONS = {
-    "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
-    "actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff",
-    "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
-}
+ACTIVE_GUARD = "always() && (" + TRUST_GUARD + ")"
+DEFERRED_GUARD = "false && (" + ACTIVE_GUARD + ")"
 ROOT_KEYS = {"name", "on", "permissions", "concurrency", "jobs"}
 JOB_KEYS = {"name", "needs", "if", "runs-on", "permissions", "env", "defaults",
             "steps", "timeout-minutes", "strategy"}
-STEP_KEYS = {"name", "uses", "with", "run", "shell", "env", "if"}
 JOB_NAMES = {
     "go": "Go build, vet and test",
     "ui": "UI test and build",
@@ -190,6 +187,166 @@ JOB_NAMES = {
 }
 WORKERS = set(JOB_NAMES)
 RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"])
+
+
+# These are reviewed execution contracts, independent of the workflow at runtime.
+# Pin required commands, order, action inputs and environment VALUES as well as
+# keys: deleting a test or changing its scope must not leave a green policy check.
+SHELL = '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+         'with': {'persist-credentials': 'false'}},
+        {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
+         'with': {'go-version': '1.24.11', 'cache': 'true'}},
+        {'name': 'Install OpenSSH test dependency',
+         'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+         'run': 'sudo apt-get update && sudo apt-get install --yes openssh-client'},
+        {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go build ./...'},
+        {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go vet ./...'},
+        {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+         'run': 'go test ./... -count=1'}],
+ 'race-packages': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+                    'with': {'persist-credentials': 'false'}},
+                   {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
+                    'with': {'go-version': '1.24.11', 'cache': 'true'}},
+                   {'name': 'Install OpenSSH test dependency',
+                    'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+                    'run': 'sudo apt-get update && sudo apt-get install --yes openssh-client'},
+                   {'name': 'Run bounded race suite',
+                    'env': {'RACE_PACKAGES': '${{ matrix.packages }}'},
+                    'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+                    'run': 'read -r -a packages <<< "$RACE_PACKAGES"\n'
+                           'go test -race "${packages[@]}" -count=1 -timeout=25m'}],
+ 'race': [{'name': 'Require every race suite to succeed',
+           'env': {'RACE_RESULT': '${{ needs.race-packages.result }}'},
+           'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+           'run': 'test "$RACE_RESULT" = success'}],
+ 'ui': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+         'with': {'persist-credentials': 'false'}},
+        {'uses': 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020',
+         'with': {'node-version': '22',
+                  'cache': 'npm',
+                  'cache-dependency-path': 'ui/package-lock.json'}},
+        {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+         'run': 'npm ci --no-audit --no-fund'},
+        {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'npm test -- --run'},
+        {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'npm run build'}],
+ 'secrets': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+              'with': {'ref': '${{ github.event.pull_request.head.sha || github.sha }}',
+                       'fetch-depth': '0',
+                       'persist-credentials': 'false'}},
+             {'name': 'Check self-hosted runner trust policy',
+              'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+              'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'},
+             {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
+              'with': {'go-version': '1.24.11', 'cache': 'false'}},
+             {'name': 'Install pinned secret scanner',
+              'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+              'run': 'go install github.com/zricethezav/gitleaks/v8@v8.30.1'},
+             {'name': 'Scan submitted commit range',
+              'env': {'EVENT_NAME': '${{ github.event_name }}',
+                      'PUSH_BEFORE': '${{ github.event.before }}',
+                      'BASE_REF': '${{ github.base_ref }}'},
+              'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+              'run': 'case "$EVENT_NAME" in\n'
+                     '  pull_request)\n'
+                     '    git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}"\n'
+                     '    range="origin/$BASE_REF..HEAD"\n'
+                     '    ;;\n'
+                     '  push)\n'
+                     '    if [[ "$PUSH_BEFORE" == 0000000000000000000000000000000000000000 ]]; '
+                     'then\n'
+                     "      # A first push has no predecessor: scan the branch's entire history.\n"
+                     '      range=HEAD\n'
+                     '    else\n'
+                     '      git rev-parse --verify "$PUSH_BEFORE^{commit}"\n'
+                     '      range="$PUSH_BEFORE..HEAD"\n'
+                     '    fi\n'
+                     '    ;;\n'
+                     '  workflow_dispatch)\n'
+                     '    # Manual runs audit all history reachable from the selected revision.\n'
+                     '    range=HEAD\n'
+                     '    ;;\n'
+                     '  *) exit 1 ;;\n'
+                     'esac\n'
+                     'gitleaks git --redact --no-banner --log-opts="$range" '
+                     '--gitleaks-ignore-path=.github/workflows/.gitleaksignore .'},
+             {'name': 'Check repository public hygiene',
+              'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+              'run': 'bash scripts/check-public-hygiene.sh'},
+             {'name': 'Check pull request commit identity',
+              'if': "github.event_name == 'pull_request'",
+              'env': {'BASE_REF': '${{ github.base_ref }}'},
+              'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+              'run': 'bash scripts/check-commit-identity.sh "origin/$BASE_REF..HEAD"'}]}
+TIMEOUTS = {"go": "20", "ui": "15", "secrets": "15", "race-packages": "30", "race": "2"}
+JOB_ENVS = {"go": {"GOFLAGS": "-mod=readonly"}, "race-packages": {"GOFLAGS": "-mod=readonly"}}
+NEEDS = {"go": [], "ui": [], "secrets": [], "race-packages": [], "race": ["race-packages"]}
+RACE_STRATEGY = {'fail-fast': 'false',
+ 'matrix': {'include': [{'packages': './internal/store/', 'scope': 'store'},
+                        {'packages': './internal/sessionruntime/ ./internal/sessionadmission/ '
+                                     './internal/sessionaccount/ ./internal/sessionthread/',
+                         'scope': 'session services'}]}}
+# WP-9 must change both the literal-false guard and this result contract when
+# enabling race. No other skipped job can be accepted, and these must be skipped.
+DEFERRED_JOBS = frozenset({"race", "race-packages"})
+HOSTED_LABELS = frozenset({"ubuntu-latest", "ubuntu-24.04"})
+REQUIRED_SCRIPT = """if [ '${{ needs.go.result }}' = success ] &&
+   [ '${{ needs.ui.result }}' = success ] &&
+   [ '${{ needs.secrets.result }}' = success ] &&
+   [ '${{ needs.race-packages.result }}' = skipped ] &&
+   [ '${{ needs.race.result }}' = skipped ]; then
+  exit 0
+fi
+printf '%s\\n' 'Required CI work did not succeed (only the pinned race deferrals may skip).' >&2
+exit 1"""
+REQUIRED_STEP = {"name": "Require all reviewed job results", "shell": SHELL, "run": REQUIRED_SCRIPT}
+UNSAFE_ENV = frozenset({"SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "PS4",
+                        "PROMPT_COMMAND", "IFS", "LD_PRELOAD", "LD_LIBRARY_PATH"})
+
+
+def needs_list(value):
+    if isinstance(value, str):
+        return [value]
+    require(isinstance(value, list) and all(isinstance(v, str) for v in value),
+            "needs must be a literal job list")
+    require(len(value) == len(set(value)), "duplicate needs")
+    return value
+
+
+def normalized_steps(steps):
+    require(isinstance(steps, list) and steps, "missing required steps")
+    result = []
+    for step in steps:
+        require(isinstance(step, dict), "step must be a mapping")
+        normalized = dict(step)
+        if "run" in step:
+            require(isinstance(step["run"], str), "run must be a literal script")
+            # The subset reader preserves block newlines; folded run blocks have
+            # different shell semantics (e.g. a comment swallowing validation).
+            require(getattr(step["run"], "style", None) != ">", "folded run scripts are unsupported")
+            normalized["run"] = step["run"].strip()
+        result.append(normalized)
+    return result
+
+
+def check_required(fields, jobs):
+    require(isinstance(fields, dict), "required job must be a mapping")
+    require(set(fields) == {"name", "if", "needs", "runs-on", "permissions", "timeout-minutes", "steps"},
+            "hosted result job must have only the status contract fields")
+    require(fields["name"] == "CI required result", "required check name must remain stable")
+    require(expression(fields["if"]) == expression("always()"), "required result must always run")
+    require(isinstance(fields["runs-on"], str) and fields["runs-on"] in HOSTED_LABELS,
+            "status-only job requires a literal allowlisted GitHub-hosted label")
+    require(fields["permissions"] == {"contents": "none"}, "status-only job must have no permissions")
+    require(fields["timeout-minutes"] == "2", "status-only job timeout must be two minutes")
+    # Compute from the actual inventory, never just check a fixed subset.
+    require(set(needs_list(fields["needs"])) == set(jobs) - {"required"},
+            "required result needs must equal ALL other jobs")
+    require(normalized_steps(fields["steps"]) == [REQUIRED_STEP],
+            "status-only job must have exactly the pinned inline result script")
+    for job in DEFERRED_JOBS:
+        require(job in jobs and guarded(jobs[job].get("if"), deferred=True),
+                "skipped allowance requires the exact literal-false race deferral")
 
 
 def require(condition, message):
@@ -212,7 +369,7 @@ def expression(value):
 
 
 def guarded(value, deferred=False):
-    return expression(value) == expression(DEFERRED_GUARD if deferred else TRUST_GUARD)
+    return expression(value) == expression(DEFERRED_GUARD if deferred else ACTIVE_GUARD)
 
 
 def strings(value):
@@ -270,73 +427,32 @@ def runner_choices(fields):
 
 
 def check_steps(job, fields):
-    steps = fields.get("steps")
-    require(isinstance(steps, list) and steps, "job {}: missing steps".format(job))
-    checkouts = 0
-    if job != "race":
-        require(isinstance(steps[0], dict) and steps[0].get("uses") ==
-                "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
-                "checkout must be first: never validate or execute a stale workspace")
-    if job == "race":
-        require(fields.get("needs") == "race-packages" and steps == [{
-            "name": "Require every race suite to succeed",
-            "env": {"RACE_RESULT": "${{ needs.race-packages.result }}"},
-            "run": 'test "$RACE_RESULT" = success',
-        }], "race result must require literal success, never skipped/cancelled/missing")
-    if "defaults" in fields:
-        require(job == "ui" and fields["defaults"] == {"run": {"working-directory": "ui"}},
-                "unreviewed inherited shell or working directory")
-    if job == "secrets":
-        require(sum(step.get("run") == "bash scripts/check-ci-runner-policy.sh"
-                    for step in steps if isinstance(step, dict)) == 1,
-                "secret scan job must invoke the shared CI policy checker exactly once")
-    for step in steps:
-        require(isinstance(step, dict) and set(step) <= STEP_KEYS, "unsupported step fields")
-        require(("run" in step) != ("uses" in step), "step needs exactly one run or uses")
-        if "if" in step:
-            require(job == "secrets" and step.get("name") == "Check pull request commit identity" and
-                    expression(step["if"]) == expression("github.event_name == 'pull_request'") and
-                    step.get("run") == 'bash scripts/check-commit-identity.sh "origin/$BASE_REF..HEAD"',
-                    "unreviewed step condition could skip a required check")
-        if "run" in step:
-            require(isinstance(step["run"], str) and "${{" not in step["run"],
-                    "run must be literal shell; pass event data via env")
-            require("with" not in step, "run cannot have action inputs")
-            require(step.get("shell", "bash") == "bash", "unreviewed shell")
-            continue
-        action = step["uses"]
-        require(isinstance(action, str) and action in ACTIONS,
-                "uses must be an exact allowlisted action SHA; reusable/local/container actions are refused")
-        require("if" not in step and "shell" not in step, "actions cannot be conditionally skipped")
-        inputs = step.get("with", {})
-        require(isinstance(inputs, dict), "action inputs must be a mapping")
-        if action.startswith("actions/checkout@"):
-            checkouts += 1
-            require(set(inputs) <= {"persist-credentials", "ref", "fetch-depth"} and
-                    inputs.get("persist-credentials") == "false", "checkout must disable persisted credentials")
-            if "ref" in inputs:
-                require(job == "secrets" and inputs["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}",
-                        "unreviewed checkout ref")
-            if "fetch-depth" in inputs:
-                require(job == "secrets" and inputs["fetch-depth"] == "0", "unreviewed checkout depth")
-        elif action.startswith("actions/setup-go@"):
-            require(set(inputs) <= {"go-version", "cache"}, "unreviewed setup-go inputs")
-        else:
-            require(set(inputs) <= {"node-version", "cache", "cache-dependency-path"}, "unreviewed setup-node inputs")
-    require(checkouts == (0 if job == "race" else 1), "each code job requires exactly one reviewed checkout")
+    # Equality also rejects unknown step keys, conditional checks, shell changes,
+    # extra environment, action substitutions and setup before policy validation.
+    require(normalized_steps(fields.get("steps")) == REVIEWED_STEPS[job],
+            "job {}: steps must match the reviewed execution/environment contract".format(job))
+    expected_defaults = {"run": {"working-directory": "ui"}} if job == "ui" else None
+    require(fields.get("defaults") == expected_defaults,
+            "unreviewed inherited shell or working directory")
+
 
 
 def check(workflow):
     require(isinstance(workflow, dict) and not set(workflow) - ROOT_KEYS, "unsupported workflow mapping")
     require(workflow.get("permissions") == {"contents": "read"}, "workflow needs only contents: read")
+    require(workflow.get("name") == "CI", "workflow name must remain CI")
+    require(workflow.get("concurrency") == {
+        "group": "ci-${{ github.workflow }}-${{ github.ref }}", "cancel-in-progress": "true"},
+        "unreviewed cancellation grouping")
     events = workflow.get("on")
     require(events == {"push": {"branches": ["main"]}, "pull_request": None, "workflow_dispatch": None},
             "triggers must be main push, pull_request and workflow_dispatch only; no filters or chaining")
     approved_expressions = [expression(value) for value in (
-        TRUST_GUARD, DEFERRED_GUARD, "github.workflow", "github.ref",
+        ACTIVE_GUARD, DEFERRED_GUARD, "always()", "github.workflow", "github.ref",
         "github.event_name", "github.event.before", "github.base_ref",
         "github.event.pull_request.head.sha || github.sha", "matrix.scope",
         "matrix.packages", "matrix.runner", "needs.race-packages.result",
+        "needs.go.result", "needs.ui.result", "needs.secrets.result", "needs.race.result",
     )]
     for text in strings(workflow):
         # Reject unreviewed expressions instead of trying to blacklist secret
@@ -345,14 +461,35 @@ def check(workflow):
             require(expression(value) in approved_expressions, "unreviewed Actions expression or credential context")
         require("${{" not in re.sub(r"\$\{\{.*?\}\}", "", text, flags=re.S), "unterminated Actions expression")
     jobs = workflow.get("jobs")
-    require(isinstance(jobs, dict) and set(jobs) == WORKERS,
+    require(isinstance(jobs, dict) and set(jobs) == WORKERS | {"required"},
             "job inventory changed: every job needs explicit policy coverage")
+    check_required(jobs["required"], jobs)
     for job, fields in jobs.items():
+        if job == "required":
+            continue
         require(isinstance(fields, dict) and not set(fields) - JOB_KEYS, "unsupported job mapping or fields")
         require(fields.get("permissions", {"contents": "read"}) == {"contents": "read"}, "job permissions must be contents: read")
         require(guarded(fields.get("if"), deferred=job in {"race", "race-packages"}),
                 "job {}: missing exact trusted actor, rerun actor, same-repo OWNER and event guards".format(job))
         require(fields.get("name") == JOB_NAMES[job], "job name changed: preserve existing check names")
+        require(set(needs_list(fields.get("needs", []))) == set(NEEDS[job]),
+                "job {}: unexpected dependency graph".format(job))
+        require(fields.get("timeout-minutes") == TIMEOUTS[job], "unreviewed job timeout")
+        require(fields.get("env", {}) == JOB_ENVS.get(job, {}), "unreviewed job environment")
+        strategy = fields.get("strategy")
+        if job == "race-packages":
+            require(strategy == RACE_STRATEGY, "race scope and fail-fast contract changed (WP-9)")
+        elif strategy is not None:
+            require(isinstance(strategy, dict), "strategy must be a mapping")
+            require(job == "go" and fields.get("runs-on") == "${{ matrix.runner }}",
+                    "unexpected job strategy")
+            require(strategy.get("fail-fast") == "false", "explicit fail-fast false required")
+            matrix = strategy.get("matrix", {})
+            require(isinstance(matrix, dict), "matrix must be a mapping")
+            require(set(matrix) == {"runner"} or (set(matrix) == {"include"} and
+                    isinstance(matrix["include"], list) and
+                    all(isinstance(row, dict) and set(row) == {"runner"} for row in matrix["include"])),
+                    "only a runner-only matrix may vary worker execution")
         runner_choices(fields)
         check_steps(job, fields)
 
@@ -372,6 +509,10 @@ def check_path(path):
 
 def main():
     try:
+        # The executable wrapper and CI shell use Bash -p so inherited noexec
+        # and BASH_ENV cannot suppress this check before Python starts. Do not
+        # print values: even a rejected environment may contain sensitive data.
+        require(not (UNSAFE_ENV & set(os.environ)), "unsafe inherited environment")
         require(len(sys.argv) == 2, "expected one workflow path")
         check_path(sys.argv[1])
     except (OSError, UnicodeError, PolicyError, RecursionError) as error:
