@@ -9,6 +9,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -69,6 +70,45 @@ def cases(base):
         return name, yaml(workflow)
 
     jobs = base['jobs']
+    # Reject coverage claims for unexecuted packages in every display surface,
+    # including the matrix value interpolated into the package check name.
+    retired_names = (
+        'Go race detector (store and session runtime)',
+        'Go race detector (StOrE   AnD  SeSsIoN runtime)',
+        'Go race detector (STOREANDSESSION runtime)',
+        'Supported packages plus store and session runtime race coverage',
+    )
+    name_locations = [(job, ['jobs', job], 'name') for job in jobs]
+    for job, fields in jobs.items():
+        name_locations.extend((f'{job}/step/{i}', ['jobs', job, 'steps', i], 'name')
+                              for i in range(len(fields['steps'])))
+    name_locations.append(('matrix',
+                           ['jobs', 'race-packages', 'strategy', 'matrix', 'include', 0],
+                           'scope'))
+    for location, path, key in name_locations:
+        for index, name in enumerate(retired_names):
+            yield changed(f'race/retired-name/{location}/{index}', path, key, name)
+    # Drop every guard and each admission clause in every worker, including all
+    # new WP-9 jobs. These pass through check_path on temporary YAML bytes.
+    clauses = (
+        'always()',
+        "contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor))",
+        "contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor))",
+        "github.event_name == 'pull_request'",
+        'github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name',
+        'github.event.pull_request.base.repo.full_name == github.repository',
+        "github.event.pull_request.author_association == 'OWNER'",
+        "github.event_name == 'push'", "github.ref == 'refs/heads/main'",
+        "github.event_name == 'workflow_dispatch'",
+    )
+    for job, fields in jobs.items():
+        yield changed('guard/missing/' + job, ['jobs', job], 'if', remove=True)
+        if job == 'required':
+            continue
+        for index, clause in enumerate(clauses):
+            assert clause in fields['if']
+            yield changed('guard/clause/{}/{}'.format(job, index), ['jobs', job],
+                          'if', fields['if'].replace(clause, 'true'))
     # Every ordered pair, including self/cycles and the new aggregate.
     for job, fields in jobs.items():
         for other in jobs:
@@ -147,11 +187,17 @@ def cases(base):
                        ('permissions', {'contents': 'read'}), ('name', 'Go build, vet and test')):
         yield changed('aggregate/' + key, required, key, value)
     for job in ('race', 'race-packages'):
-        yield changed('race/enabled/' + job, ['jobs', job], 'if', jobs[job]['if'].replace('false &&', 'true &&'))
-    yield changed('race/changed-package-scope', ['jobs', 'race-packages', 'strategy', 'matrix', 'include', 0],
-                  'packages', './cmd/agentd')
+        yield changed('race/disabled/' + job, ['jobs', job], 'if', jobs[job]['if'].replace('always()', 'false'))
+    race_steps = jobs['race-packages']['steps']
+    for package in ('./internal/opsmcp', './cmd/homelab-ops-mcp', './internal/responsesbridge',
+                    './cmd/responses-bridge', './internal/evalscore', './cmd/homelab-eval-score'):
+        yield changed('race/missing-package/' + package, ['jobs', 'race-packages', 'steps', len(race_steps) - 1],
+                      'run', race_steps[-1]['run'].replace(package + ' ', ''))
     yield changed('race/dropped-matrix-row', ['jobs', 'race-packages', 'strategy', 'matrix'],
-                  'include', jobs['race-packages']['strategy']['matrix']['include'][:1])
+                  'include', [])
+    for mask in ('022', '077'):
+        yield changed('umask/missing/' + mask, ['jobs', 'umask', 'strategy', 'matrix'],
+                      'umask', [m for m in ('022', '077') if m != mask])
     yield changed('new-job-not-in-needs', ['jobs'], 'unexpected', copy.deepcopy(jobs['go']))
     yield changed('missing-required', ['jobs'], 'required', remove=True)
     yield changed('policy/conditional-true', ['jobs', 'secrets', 'steps', 1], 'if', 'true')
@@ -168,16 +214,19 @@ def run():
     POLICY.check(base)
     POLICY.check(parse(yaml(base)))
     results = []
-    for name, text in cases(base):
-        if parseable_equal(text, base):
-            raise AssertionError('ineffective mutation: ' + name)
-        try:
-            POLICY.check(parse(text))
-        except POLICY.PolicyError:
-            rejected = True
-        else:
-            rejected = False
-        results.append({'case': name, 'rejected': rejected})
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'workflow.yml'
+        for name, text in cases(base):
+            if parseable_equal(text, base):
+                raise AssertionError('ineffective mutation: ' + name)
+            path.write_text(text)
+            try:
+                POLICY.check_path(path)
+            except POLICY.PolicyError:
+                rejected = True
+            else:
+                rejected = False
+            results.append({'case': name, 'rejected': rejected})
     return results
 
 

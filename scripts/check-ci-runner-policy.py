@@ -174,16 +174,21 @@ github.event.pull_request.author_association == 'OWNER') ||
 (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
 github.event_name == 'workflow_dispatch')"""
 ACTIVE_GUARD = "always() && (" + TRUST_GUARD + ")"
-DEFERRED_GUARD = "false && (" + ACTIVE_GUARD + ")"
 ROOT_KEYS = {"name", "on", "permissions", "concurrency", "jobs"}
 JOB_KEYS = {"name", "needs", "if", "runs-on", "permissions", "env", "defaults",
             "steps", "timeout-minutes", "strategy"}
+# Names, matrix labels and steps are exact contracts tied to the executed scope.
+# No case/spacing variant of the retired Store/Session claim is allowed: adding
+# that scope requires a supported-platform decision and a new reviewed contract.
 JOB_NAMES = {
     "go": "Go build, vet and test",
     "ui": "UI test and build",
     "secrets": "Secret scan and public hygiene",
     "race-packages": "Go race detector packages (${{ matrix.scope }})",
-    "race": "Go race detector (store and session runtime)",
+    "race": "Go race detector (ops, bridge and scorer packages)",
+    'profiles': 'Hermes profile structure',
+    'python-contracts': 'Python and offline provisioning contracts',
+    'umask': 'Supported Go packages (umask ${{ matrix.umask }})',
 }
 WORKERS = set(JOB_NAMES)
 RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"])
@@ -205,18 +210,18 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
          'run': 'go test ./... -count=1'}],
  'race-packages': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
-                    'with': {'persist-credentials': 'false'}},
-                   {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
-                    'with': {'go-version': '1.24.11', 'cache': 'true'}},
-                   {'name': 'Install OpenSSH test dependency',
-                    'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-                    'run': 'sudo apt-get update && sudo apt-get install --yes openssh-client'},
-                   {'name': 'Run bounded race suite',
-                    'env': {'RACE_PACKAGES': '${{ matrix.packages }}'},
-                    'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-                    'run': 'read -r -a packages <<< "$RACE_PACKAGES"\n'
-                           'go test -race "${packages[@]}" -count=1 -timeout=25m'}],
- 'race': [{'name': 'Require every race suite to succeed',
+  'with': {'persist-credentials': 'false'}},
+ {'name': 'Check self-hosted runner trust policy',
+  'run': '/bin/bash -p scripts/check-ci-runner-policy.sh',
+  'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+ {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
+  'with': {'cache': 'true', 'go-version': '1.24.11'}},
+ {'name': 'Run bounded ops, bridge and scorer race suite',
+  'run': 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
+         './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
+         '-timeout=10m',
+  'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}],
+ 'race': [{'name': 'Require supported ops, bridge and scorer race suites to succeed',
            'env': {'RACE_RESULT': '${{ needs.race-packages.result }}'},
            'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
            'run': 'test "$RACE_RESULT" = success'}],
@@ -278,26 +283,89 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
               'env': {'BASE_REF': '${{ github.base_ref }}'},
               'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
               'run': 'bash scripts/check-commit-identity.sh "origin/$BASE_REF..HEAD"'}]}
-TIMEOUTS = {"go": "20", "ui": "15", "secrets": "15", "race-packages": "30", "race": "2"}
-JOB_ENVS = {"go": {"GOFLAGS": "-mod=readonly"}, "race-packages": {"GOFLAGS": "-mod=readonly"}}
-NEEDS = {"go": [], "ui": [], "secrets": [], "race-packages": [], "race": ["race-packages"]}
+REVIEWED_STEPS.update({'profiles': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+               'with': {'persist-credentials': 'false'}},
+              {'name': 'Check self-hosted runner trust policy',
+               'run': '/bin/bash -p scripts/check-ci-runner-policy.sh',
+               'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+              {'name': 'Install pinned test parser',
+               'run': 'python3 -m venv "$RUNNER_TEMP/wp9-python"\n'
+                      '"$RUNNER_TEMP/wp9-python/bin/python" -m pip install '
+                      '--disable-pip-version-check -r tests/requirements.txt',
+               'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+              {'name': 'Validate Hermes template structure and synthetic artifacts',
+               'run': '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py',
+               'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}],
+ 'python-contracts': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+                       'with': {'persist-credentials': 'false'}},
+                      {'name': 'Check self-hosted runner trust policy',
+                       'run': '/bin/bash -p scripts/check-ci-runner-policy.sh',
+                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+                      {'name': 'Install pinned test parser',
+                       'run': 'python3 -m venv "$RUNNER_TEMP/wp9-python"\n'
+                              '"$RUNNER_TEMP/wp9-python/bin/python" -m pip install '
+                              '--disable-pip-version-check -r tests/requirements.txt',
+                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+                      {'name': 'Test ci contracts',
+                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s '
+                              'tests/ci',
+                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+                      {'name': 'Test profiles contracts',
+                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s '
+                              'tests/profiles',
+                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+                      {'name': 'Test provisioning contracts',
+                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s '
+                              'tests/provisioning',
+                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+                      {'name': 'Test recovery contracts',
+                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s '
+                              'tests/contracts',
+                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+                      {'name': 'Offline synthetic site a',
+                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" '
+                              'tools/provisioning/preflight.py --offline --manifest '
+                              'tests/provisioning/fixtures/site-a.json --artifact-dir '
+                              'tests/provisioning/fixtures/artifacts-a',
+                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+                      {'name': 'Offline synthetic site b',
+                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" '
+                              'tools/provisioning/preflight.py --offline --manifest '
+                              'tests/provisioning/fixtures/site-b.json --artifact-dir '
+                              'tests/provisioning/fixtures/artifacts-b',
+                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}],
+ 'umask': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+            'with': {'persist-credentials': 'false'}},
+           {'name': 'Check self-hosted runner trust policy',
+            'run': '/bin/bash -p scripts/check-ci-runner-policy.sh',
+            'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
+           {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
+            'with': {'cache': 'true', 'go-version': '1.24.11'}},
+           {'name': 'Test supported packages under selected umask',
+            'run': "umask '${{ matrix.umask }}'\n"
+                   'go test ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
+                   './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
+                   '-timeout=10m',
+            'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}]})
+TIMEOUTS = {"go": "20", "ui": "15", "secrets": "15", "race-packages": "15", "race": "2",
+            "profiles": "10", "python-contracts": "10", "umask": "15"}
+JOB_ENVS = {job: {"GOFLAGS": "-mod=readonly"} for job in ("go", "race-packages", "umask")}
+NEEDS = {job: ["race-packages"] if job == "race" else [] for job in WORKERS}
 RACE_STRATEGY = {'fail-fast': 'false',
- 'matrix': {'include': [{'packages': './internal/store/', 'scope': 'store'},
-                        {'packages': './internal/sessionruntime/ ./internal/sessionadmission/ '
-                                     './internal/sessionaccount/ ./internal/sessionthread/',
-                         'scope': 'session services'}]}}
-# WP-9 must change both the literal-false guard and this result contract when
-# enabling race. No other skipped job can be accepted, and these must be skipped.
-DEFERRED_JOBS = frozenset({"race", "race-packages"})
+                 'matrix': {'include': [{'scope': 'supported ops, bridge and scorer'}]}}
+UMASK_STRATEGY = {'fail-fast': 'false', 'matrix': {'umask': ['022', '077']}}
 HOSTED_LABELS = frozenset({"ubuntu-latest", "ubuntu-24.04"})
 REQUIRED_SCRIPT = """if [ '${{ needs.go.result }}' = success ] &&
    [ '${{ needs.ui.result }}' = success ] &&
    [ '${{ needs.secrets.result }}' = success ] &&
-   [ '${{ needs.race-packages.result }}' = skipped ] &&
-   [ '${{ needs.race.result }}' = skipped ]; then
+   [ '${{ needs.race-packages.result }}' = success ] &&
+   [ '${{ needs.race.result }}' = success ] &&
+   [ '${{ needs.profiles.result }}' = success ] &&
+   [ '${{ needs.python-contracts.result }}' = success ] &&
+   [ '${{ needs.umask.result }}' = success ]; then
   exit 0
 fi
-printf '%s\\n' 'Required CI work did not succeed (only the pinned race deferrals may skip).' >&2
+printf '%s\\n' 'Required CI work did not succeed; every worker must report success.' >&2
 exit 1"""
 REQUIRED_STEP = {"name": "Require all reviewed job results", "shell": SHELL, "run": REQUIRED_SCRIPT}
 UNSAFE_ENV = frozenset({"SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "PS4",
@@ -344,9 +412,6 @@ def check_required(fields, jobs):
             "required result needs must equal ALL other jobs")
     require(normalized_steps(fields["steps"]) == [REQUIRED_STEP],
             "status-only job must have exactly the pinned inline result script")
-    for job in DEFERRED_JOBS:
-        require(job in jobs and guarded(jobs[job].get("if"), deferred=True),
-                "skipped allowance requires the exact literal-false race deferral")
 
 
 def require(condition, message):
@@ -368,8 +433,8 @@ def expression(value):
     return tokens
 
 
-def guarded(value, deferred=False):
-    return expression(value) == expression(DEFERRED_GUARD if deferred else ACTIVE_GUARD)
+def guarded(value):
+    return expression(value) == expression(ACTIVE_GUARD)
 
 
 def strings(value):
@@ -448,11 +513,12 @@ def check(workflow):
     require(events == {"push": {"branches": ["main"]}, "pull_request": None, "workflow_dispatch": None},
             "triggers must be main push, pull_request and workflow_dispatch only; no filters or chaining")
     approved_expressions = [expression(value) for value in (
-        ACTIVE_GUARD, DEFERRED_GUARD, "always()", "github.workflow", "github.ref",
+        ACTIVE_GUARD, "always()", "github.workflow", "github.ref",
         "github.event_name", "github.event.before", "github.base_ref",
         "github.event.pull_request.head.sha || github.sha", "matrix.scope",
-        "matrix.packages", "matrix.runner", "needs.race-packages.result",
+        "matrix.umask", "matrix.runner", "needs.race-packages.result",
         "needs.go.result", "needs.ui.result", "needs.secrets.result", "needs.race.result",
+        "needs.profiles.result", "needs.python-contracts.result", "needs.umask.result",
     )]
     for text in strings(workflow):
         # Reject unreviewed expressions instead of trying to blacklist secret
@@ -469,16 +535,18 @@ def check(workflow):
             continue
         require(isinstance(fields, dict) and not set(fields) - JOB_KEYS, "unsupported job mapping or fields")
         require(fields.get("permissions", {"contents": "read"}) == {"contents": "read"}, "job permissions must be contents: read")
-        require(guarded(fields.get("if"), deferred=job in {"race", "race-packages"}),
+        require(guarded(fields.get("if")),
                 "job {}: missing exact trusted actor, rerun actor, same-repo OWNER and event guards".format(job))
-        require(fields.get("name") == JOB_NAMES[job], "job name changed: preserve existing check names")
+        require(fields.get("name") == JOB_NAMES[job], "job name must match the reviewed execution scope")
         require(set(needs_list(fields.get("needs", []))) == set(NEEDS[job]),
                 "job {}: unexpected dependency graph".format(job))
         require(fields.get("timeout-minutes") == TIMEOUTS[job], "unreviewed job timeout")
         require(fields.get("env", {}) == JOB_ENVS.get(job, {}), "unreviewed job environment")
         strategy = fields.get("strategy")
         if job == "race-packages":
-            require(strategy == RACE_STRATEGY, "race scope and fail-fast contract changed (WP-9)")
+            require(strategy == RACE_STRATEGY, "supported race scope and fail-fast contract changed")
+        elif job == "umask":
+            require(strategy == UMASK_STRATEGY, "both reviewed umasks are required")
         elif strategy is not None:
             require(isinstance(strategy, dict), "strategy must be a mapping")
             require(job == "go" and fields.get("runs-on") == "${{ matrix.runner }}",
@@ -494,7 +562,15 @@ def check(workflow):
         check_steps(job, fields)
 
 
+def check_requirements(path):
+    # A dependency addition/version change needs the same policy review as a job.
+    lines = [line.strip() for line in Path(path).read_text().splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    require(lines == ["PyYAML==6.0.3"], "test dependencies must match the exact reviewed parser pin")
+
+
 def check_path(path):
+    check_requirements(Path(__file__).resolve().parents[1] / "tests/requirements.txt")
     path = Path(path)
     require(not path.is_symlink(), "workflow symlinks are unsupported")
     reader = BlockYAML(path.read_bytes().decode("utf-8"))

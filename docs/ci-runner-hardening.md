@@ -48,13 +48,14 @@ policy. Unsupported YAML syntax is rejected, not interpreted optimistically.
 The checker pins every job's dependency set, timeout, step order, scripts, action
 inputs and environment mappings (keys **and values**). Active worker guards
 contain `always()` plus the full trust predicate; dependency failure/skip cannot
-silently add GitHub's implicit `success()` condition. Go, UI, secrets and
-race-packages have no dependencies; race depends only on race-packages. Race
-scope and its literal-false deferral remain unchanged and owned by WP-9.
+silently add GitHub's implicit `success()` condition. Go, UI, secrets,
+race-packages, profiles, python-contracts and umask have no dependencies; race
+depends only on race-packages. WP-9 enables both race jobs for the supported
+ops/bridge/scorer scope below; no skipped job is accepted.
 
 No workflow environment is allowed. Job environments allow only the reviewed
-`GOFLAGS` value on Go/race-packages. Step environments allow only the existing
-race result/package and scanner/identity inputs at their exact steps. Every
+`GOFLAGS` value on Go/race-packages/umask. Step environments allow only the
+race result and scanner/identity inputs at their exact steps. Every
 other key is refused, including `SHELLOPTS`, `BASHOPTS`, `BASH_ENV`, `ENV`, `PS4`,
 `PROMPT_COMMAND`, `IFS`, `PATH`, `LD_PRELOAD` and `LD_LIBRARY_PATH`; case variants
 and quoted keys do not bypass the policy. Only UI's `working-directory: ui`
@@ -112,7 +113,9 @@ arbitrary build/test code. External isolation and admission remain necessary.
   pre-scheduling security boundary. Apply an owner-controlled workflow admission
   control, or keep PR execution disabled until isolated-runner acceptance exists.
 - [ ] Add **CI required result** to branch protection / required checks and verify
-  the expected check source. Preserve existing check names. Exercise rejected
+  the expected check source. If any entries name the retired Store/Session race
+  check, replace them with **CI required result**. This is an **UNVERIFIED owner
+  step**; no repository setting is changed by this patch. Exercise rejected
   actors, missing/skipped/failed/cancelled workers and cancellation of the entire
   workflow; a cancelled or absent aggregate must block merging. Required-check
   enforcement is an owner setting, not established by adding YAML.
@@ -157,15 +160,9 @@ It has no checkout, actions, secrets, environment or action inputs, no token
 permissions, a two-minute timeout, and exactly one pinned inline shell script.
 That script compares only GitHub's bounded `needs.<job>.result` values, without
 outputs or arbitrary PR text. **The hosted job runs no repository code.** It
-requires literal `success` for Go, UI and secrets; `failure`, `cancelled`,
-`skipped`, empty and unknown results fail with exit 1.
-
-The only explicit skip allowances are `race-packages` and `race`. Both must
-still have their exact literal-false guards, and both must report exactly
-`skipped`; even `success` is inconsistent with that deferral and is refused.
-This is an acknowledged deferral, not passing race evidence. WP-9 owns removing
-these allowances together with re-enabling race and updating the pinned policy,
-result script and tests. B18/C-09 and frozen Go test acceptance remain open.
+requires literal `success` for every worker, including race-packages, race,
+profiles, python-contracts and umask; `failure`, `cancelled`, `skipped`, empty
+and unknown results fail with exit 1. There are no skip allowances.
 
 The **hosted workflow text itself remains PR-controlled**. A PR that edits its
 workflow/checker can bypass source policy; this aggregate is not a security
@@ -174,3 +171,57 @@ approval, disabled fork workflows, branch protection with the new required
 check, and external admission/isolation are all unverified owner checklist items.
 A01/C-01 is not closed end to end. No repository setting or live runner was
 changed or verified by this source patch.
+
+## Supported source gates (WP-9, B18/C-09)
+
+The required Linux race command is explicitly bounded and names all six
+packages; a missing package is an error. The same list runs without the race
+detector under each of umask `022` and `077` (matrix fail-fast is disabled):
+
+```sh
+go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=10m
+```
+
+The summary check is **Go race detector (ops, bridge and scorer packages)**
+and aggregates only the six packages above. The `race` and `race-packages` job
+IDs and the complete `CI required result` dependency list stay unchanged.
+The policy pins the truthful summary name, all other job/step names and the
+matrix label alongside the exact executed command. It rejects the retired
+scope in any check name, including case/spacing variants.
+
+The historical `Go race detector (store and session runtime)` check name was
+retired because the WP-9 race command never covered those packages. The old
+Store/Session race scope remains deferred and unsupported; re-enabling it is
+future work requiring a supported-platform decision. No successful check
+represents that scope. The frozen P18 known-defect skips are untouched. Full
+`go build ./...`, `go vet ./...` and `go test ./... -count=1` remain compatibility
+gates. Runner integration/race expansion requires its separate acceptance.
+
+`profiles` checks all six Hermes YAML templates against closed structural
+contracts: required nesting, exact MCP lists, built-in exclusions and no
+hooks/script-cron/plugin additions. It reuses the shipped offline preflight
+to verify both synthetic sites' artifact, recipe and notice hashes. The
+`python-contracts` job runs tests/ci, tests/profiles, tests/provisioning and
+tests/contracts plus explicit offline preflights for both sites. Python jobs
+use a job-local venv and `tests/requirements.txt` (`PyYAML==6.0.3`); the stdlib
+CI policy checks that exact pin before installation. The runner image must
+provide Python 3 with venv/pip support. Mutation tests use temporary copies
+and the actual validators; `python3 tests/ci/mutation_sweep.py` additionally
+removes every job guard, trust clause and aggregate dependency.
+
+These are **schema/structure and synthetic artifact checks, NOT proof of an
+installed Hermes resolver or installation readiness**. The new source gates
+address B18/C-09's checked-in coverage gap; actual authorized CI execution
+remains unverified. No pinned ShellCheck/shfmt tool is supplied offline, so
+no new shell lint gate is claimed or invented.
+
+Operator-only acceptance remains open:
+
+- [ ] Authorized exact-commit CI run, required-check enforcement and the runner
+  isolation/admission checklist above.
+- [ ] Real Hermes launcher/dependency environment, installed tool resolver and
+  every served home's hook, script/no_agent cron and plugin inventory.
+- [ ] Clean disposable installation and repeated-install convergence with real
+  pinned artifacts; synthetic two-site fixtures do not establish this.
+- [ ] Authorized PVE/forced-command enforcement, isolation and lifecycle
+  acceptance. No live service or guest is contacted by these offline gates.
