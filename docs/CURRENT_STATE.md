@@ -2,10 +2,10 @@
 
 ## Checkpoint: 2026-10-15, no-Controller audit closure
 
-Updated 2026-10-16 by BOARD3-UPDATE. Base main: `6197c8e`, as supplied by the
+Updated 2026-10-16 by BOARD4-UPDATE. Base main: `f65ff5d`, as supplied by the
 task contract; the local copy imports that baseline without history at
-`dfc04f0b2f62b98291ed93f2179089420e451629`. The merge ledger, audit verdict,
-review history, owner decisions and coordination record below are supplied task evidence;
+`08a8f4e97ac949327842e8d5ef1332d3336a9ec9`. The merge ledger, audit verdict,
+review history, CI outcomes, owner decisions and coordination record below are supplied task evidence;
 the original first-parent history, CI/review receipts, other worktrees and live
 host state are **not verified here**. Source inspection establishes only the
 stated source boundaries. This checkpoint does not establish readiness or
@@ -41,24 +41,69 @@ this tree retain only the PR number and merge commit.
 - #65 `8465c8f` — fail-closed refusal for frozen cmd/controller and cmd/agentd with owner break-glass (N02)
 - #66 `9a8ea37`
 - #68 `6197c8e` — WP-10 recovery contract, coverage-only hardening after four independent reviews
+- #69 `64b95a2` — BOARD3 checkpoint update
+- #70 `879cd4c` — WP-1S trusted-actor CI policy and status-only aggregate
+- #71 `f65ff5d` — WP-9 supported race, umask, profile and offline contract gates
+
+### Merged source gates and reported CI outcomes
+
+- **MERGED — WP-1S (PR #70):** the checked-in [CI workflow](../.github/workflows/ci.yml)
+  gates workers with the repository variable `CI_TRUSTED_ACTORS`, with a policy
+  checker and mutation tests. The owner selected **SELF-HOSTED** workers and
+  approved the sole GitHub-hosted exception, **CI required result**: a status-only
+  aggregate with no checkout, actions, secrets or repository code. The task
+  reports that the first real GitHub run, with the variable unset, skipped the
+  four workers and failed the aggregate closed. After the owner set the variable
+  on 2026-10-16 (value not recorded), workers ran on the self-hosted runner and
+  the aggregate passed. These are supplied run outcomes, not fresh probes here.
+- **MERGED — WP-9 (PR #71, audit B18/C-09 source coverage):** the task reports
+  one **CHANGES_REQUESTED** round for A1, a check name that over-claimed
+  Store/Session race coverage, followed by **APPROVE** of exact merged head
+  `5bed2db`. The source now names the check **Go race detector (ops, bridge and
+  scorer packages)**. It runs the race detector for six supported packages:
+  `internal/opsmcp`, `cmd/homelab-ops-mcp`, `internal/responsesbridge`,
+  `cmd/responses-bridge`, `internal/evalscore` and `cmd/homelab-eval-score`.
+  The same six packages run Go tests under umask `022` and `077`. Gates also
+  validate Hermes template structure, run offline two-site preflight tests and
+  Python contract jobs. **CI required result** now requires success from all
+  eight workers: `go`, `ui`, `secrets`, `race-packages`, `race`, `profiles`,
+  `python-contracts` and `umask`. Hermes validation is **structure only, NOT
+  installed-resolver acceptance**. The old Store/Session race scope stays
+  **deferred/unsupported**; frozen legacy tests are untouched. Review receipts
+  and real CI execution are not independently verified in this imported copy.
+- **Reported runner prerequisite change (2026-10-16):** the runner guest lacked
+  `python3-venv`, causing the two Python jobs to fail once. The task records the
+  owner's approval to install the distro package `python3-venv` on that guest;
+  the failed jobs were re-run and passed, with no other runner change. This is
+  supplied operational evidence, not a locally verified installation or proof
+  of runner isolation. This documentation update performs no runner mutation.
 
 ### Open items and owner gates
 
-- **OPEN — A01/C-01 / WP-1S:** the owner decided on 2026-10-16 that CI stays
-  on the owner's **SELF-HOSTED** runner, not GitHub-hosted. The selected source
-  remediation is a checked-in trusted-actor gate plus policy tests. The task
-  reports WP-1S **IN PROGRESS, NOT MERGED** on
-  `agent/ci-selfhosted-policy-20261016`; that branch is unavailable here.
-  Current [CI source](../.github/workflows/ci.yml) still permits same-repository
-  PR code under the fork guard alone, which does not close this item.
-  Runner-side hardening remains an **OWNER/infra checklist, NOT verified**;
-  neither the decision nor policy tests establish live runner isolation.
-- **OPEN — B18/C-09 and C-07/C-08/C-10:** work remains limited to source-level
-  changes. The [frozen audit disposition](migration/frozen-audit-disposition-2026-10-14.md)
+- **OPEN — A01/C-01 end-to-end acceptance:** WP-1S is merged, but the owner
+  steps remain **OPEN and unverified**. Add **CI required result** as a required
+  status check in branch protection, replacing any old per-job check names,
+  and obtain authorized real-run evidence that it enforces merging as a
+  **REQUIRED** check, including absent, skipped, failed and cancelled outcomes.
+  The reported aggregate passes above do not prove required-check enforcement.
+  The [runner/repository hardening checklist](ci-runner-hardening.md) remains
+  unverified: ephemeral or reset runners, an isolated unprivileged guest,
+  a runner group limited to this repository, fork workflow restrictions and
+  outside-collaborator settings. Source policy and the venv installation do not
+  establish these controls. **A01/C-01 is NOT closed end to end** until the
+  owner steps are verified.
+- **OPEN — dependency residual:** the pinned `PyYAML==6.0.3` install has no
+  hashes. The task records this as an accepted **class-B residual** inside the
+  trusted-actor gate; `--require-hashes` is a possible follow-up, not an
+  implemented control or evidence of runner hardening.
+- **OPEN — B18/C-09 operational acceptance and C-07/C-08/C-10:** WP-9's
+  supported source gates are merged; installed Hermes resolver/launcher
+  acceptance and PVE/live acceptance remain **OPEN and unverified**. The
+  [frozen audit disposition](migration/frozen-audit-disposition-2026-10-14.md)
   retains legacy known-defect skips, and the [offline prerequisite contract](provisioning/prerequisites.md)
   explicitly leaves C-07 partial. Behavioural and operational acceptance for
-  these items is not verified; this checkpoint closes none of them.
-  WP-9 (B18/C-09 race jobs and profile gates) depends on WP-1S.
+  these items is not established by structure validation, synthetic two-site
+  fixtures or the reported CI runs; this checkpoint does not close those gates.
 - **OPEN — PowerShell behavioural acceptance:** legacy guards and Proxmox tests
   have never been executed in this sandbox because `pwsh` is unavailable.
   Static checks are not behavioural acceptance; those results remain unverified.
@@ -70,7 +115,7 @@ this tree retain only the PR number and merge commit.
   performed in WP-10. These are source-contract limits, not verified live
   evidence. The merge and four review receipts are not independently verified
   in this imported copy.
-- **OPEN — publishable ancestry and metadata:** scans have not been done for
+- **OPEN — publishable ancestry and metadata:** original-history scans have not been done for
   this checkpoint. Original history and commit identity/signature verification
   against the real base are unavailable here; a tree hygiene pass cannot close
   this gate or authorize publication.
