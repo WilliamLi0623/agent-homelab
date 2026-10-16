@@ -1,0 +1,201 @@
+"""Independent mutation generation against the actual workflow; stdlib only.
+
+Run after unit tests: python3 tests/ci/mutation_sweep.py [report.json]
+Every case here must be rejected. The positive control is checked separately.
+Mutated YAML is parsed again; no workflow commands/actions are executed.
+"""
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location('policy', ROOT / 'scripts/check-ci-runner-policy.py')
+POLICY = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(POLICY)
+
+
+def parse(text):
+    reader = POLICY.BlockYAML(text)
+    value = reader.block()
+    if reader.peek() is not None:
+        raise POLICY.PolicyError('trailing YAML')
+    return value
+
+
+def yaml(value, indent=0):
+    """Emit the supported subset, quoting strings and preserving script lines."""
+    lines = []
+    if isinstance(value, dict):
+        items = [(str(key) + ':', item) for key, item in value.items()]
+    elif isinstance(value, list):
+        if not value:
+            return ' ' * indent + '[]\n'
+        items = [('-', item) for item in value]
+    else:
+        raise AssertionError('expected container')
+    for key, item in items:
+        prefix = ' ' * indent + key
+        if isinstance(item, (dict, list)) and item:
+            lines.append(prefix + '\n' + yaml(item, indent + 2))
+        elif item == []:
+            lines.append(prefix + ' []\n')
+        elif item is None or item == {}:
+            lines.append(prefix + '\n')
+        elif '\n' in str(item):
+            lines.append(prefix + ' |\n' + ''.join(' ' * (indent + 2) + line + '\n'
+                                                   for line in str(item).splitlines()))
+        else:
+            lines.append(prefix + " '" + str(item).replace("'", "''") + "'\n")
+    # Sequence dictionaries use a dash line; our strict reader requires '- key:'.
+    text = ''.join(lines)
+    if isinstance(value, list):
+        text = text.replace(' ' * indent + '-\n' + ' ' * (indent + 2), ' ' * indent + '- ')
+    return text
+
+
+def cases(base):
+    def changed(name, path, key, value=None, remove=False):
+        workflow = copy.deepcopy(base)
+        target = workflow
+        for segment in path:
+            target = target[segment]
+        if remove:
+            del target[key]
+        else:
+            target[key] = value
+        return name, yaml(workflow)
+
+    jobs = base['jobs']
+    # Every ordered pair, including self/cycles and the new aggregate.
+    for job, fields in jobs.items():
+        for other in jobs:
+            if fields.get('needs') == other:
+                continue
+            yield changed('needs/{}/{}'.format(job, other), ['jobs', job], 'needs', other)
+        for limit in ('0', '-1', '999999', '${{ 0 }}'):
+            yield changed('timeout/{}/{}'.format(job, limit), ['jobs', job], 'timeout-minutes', limit)
+        for key, value in (
+            ('continue-on-error', 'true'), ('container', 'synthetic'),
+            ('services', {'synthetic': {'image': 'synthetic'}}),
+            ('defaults', {'run': {'shell': 'bash -n {0}'}}),
+            ('defaults', {'run': {'working-directory': '/tmp'}}),
+            ('strategy', {'fail-fast': 'true', 'matrix': {'scope': ['synthetic']}}),
+            ('strategy', {'fail-fast': 'false', 'matrix': {'scope': []}}),
+            ('if', "always() && needs.go.result == 'skipped'"),
+            ('if', "needs.race.result == 'success'"),
+        ):
+            yield changed('job/{}/{}/{}'.format(job, key, value), ['jobs', job], key, value)
+        # Missing/renamed required steps and false-green command replacements.
+        for index, step in enumerate(fields['steps']):
+            path = ['jobs', job, 'steps', index]
+            for key, value in (('if', 'false'), ('if', 'always()'), ('continue-on-error', 'true'),
+                               ('timeout-minutes', '0'), ('timeout-minutes', '999999'),
+                               ('working-directory', '/tmp'), ('shell', 'bash -n {0}')):
+                yield changed('step/{}/{}/{}/{}'.format(job, index, key, value), path, key, value)
+            for key in ('run', 'uses'):
+                if key not in step:
+                    continue
+                values = ('true', 'exit 0', step[key] + '\ntrue') if key == 'run' else (
+                    '${{ github.workflow }}', './synthetic', 'actions/checkout@${{ github.sha }}')
+                for value in values:
+                    yield changed('command/{}/{}/{}/{}'.format(job, index, key, value), path, key, value)
+            remaining = copy.deepcopy(fields['steps'])
+            del remaining[index]
+            yield changed('delete-step/{}/{}'.format(job, index), ['jobs', job], 'steps', remaining)
+        for index in range(len(fields['steps']) - 1):
+            reordered = copy.deepcopy(fields['steps'])
+            reordered[index], reordered[index + 1] = reordered[index + 1], reordered[index]
+            yield changed('reorder-step/{}/{}'.format(job, index), ['jobs', job], 'steps', reordered)
+
+    # Default-deny at every level; keys include additional interpreter/build
+    # overrides beyond the report's startup variables. Quoted keys fail parsing.
+    keys = ('SHELLOPTS', 'BASHOPTS', 'BASH_ENV', 'ENV', 'PS4', 'PROMPT_COMMAND',
+            'IFS', 'PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'PYTHONPATH',
+            'PYTHONINSPECT', 'PYTHONSTARTUP', 'NODE_OPTIONS', 'GOFLAGS',
+            'GITHUB_ENV', 'GITHUB_PATH', 'SYNTHETIC')
+    locations = [('workflow', [])]
+    for job, fields in jobs.items():
+        locations.append((job, ['jobs', job]))
+        locations.extend(('{}/{}'.format(job, i), ['jobs', job, 'steps', i])
+                         for i in range(len(fields['steps'])))
+    for location, path in locations:
+        target = base
+        for segment in path:
+            target = target[segment]
+        for key in keys:
+            for spelling in (key, key.lower(), key.title(), "'" + key + "'", '"' + key + '"'):
+                env = dict(target.get('env', {}))
+                env[spelling] = 'noexec' if key == 'SHELLOPTS' else 'synthetic'
+                yield changed('env/{}/{}'.format(location, spelling), path, 'env', env)
+
+    for key, value in (('defaults', {'run': {'shell': 'bash -n {0}'}}),
+                       ('concurrency', {'group': 'synthetic', 'cancel-in-progress': 'true'})):
+        yield changed('workflow/' + key, [], key, value)
+    for runner in ('self-hosted', 'homelab-selfhosted', ['ubuntu-24.04'],
+                   ['self-hosted', 'ubuntu-24.04'], '${{ matrix.runner }}',
+                   {'group': 'synthetic', 'labels': 'ubuntu-24.04'}, 'Ubuntu-24.04'):
+        yield changed('aggregate/runner/' + str(runner), ['jobs', 'required'], 'runs-on', runner)
+    required = ['jobs', 'required']
+    needs = jobs['required']['needs']
+    for job in needs:
+        yield changed('aggregate/missing/' + job, required, 'needs', [j for j in needs if j != job])
+    yield changed('aggregate/duplicate-needs', required, 'needs', needs + [needs[0]])
+    for key, value in (('env', {'SYNTHETIC': 'value'}), ('with', {'synthetic': 'value'}),
+                       ('permissions', {'contents': 'read'}), ('name', 'Go build, vet and test')):
+        yield changed('aggregate/' + key, required, key, value)
+    for job in ('race', 'race-packages'):
+        yield changed('race/enabled/' + job, ['jobs', job], 'if', jobs[job]['if'].replace('false &&', 'true &&'))
+    yield changed('race/changed-package-scope', ['jobs', 'race-packages', 'strategy', 'matrix', 'include', 0],
+                  'packages', './cmd/agentd')
+    yield changed('race/dropped-matrix-row', ['jobs', 'race-packages', 'strategy', 'matrix'],
+                  'include', jobs['race-packages']['strategy']['matrix']['include'][:1])
+    yield changed('new-job-not-in-needs', ['jobs'], 'unexpected', copy.deepcopy(jobs['go']))
+    yield changed('missing-required', ['jobs'], 'required', remove=True)
+    yield changed('policy/conditional-true', ['jobs', 'secrets', 'steps', 1], 'if', 'true')
+    yield changed('policy/unprotected-parent-bash', ['jobs', 'secrets', 'steps', 1],
+                  'run', 'bash scripts/check-ci-runner-policy.sh')
+    text = yaml(base)
+    # YAML folded scripts have different semantics from literal shell blocks.
+    yield 'yaml/folded-scripts', text.replace('run: |', 'run: >')
+
+
+def run():
+    source = (ROOT / '.github/workflows/ci.yml').read_text()
+    base = parse(source)
+    POLICY.check(base)
+    POLICY.check(parse(yaml(base)))
+    results = []
+    for name, text in cases(base):
+        if parseable_equal(text, base):
+            raise AssertionError('ineffective mutation: ' + name)
+        try:
+            POLICY.check(parse(text))
+        except POLICY.PolicyError:
+            rejected = True
+        else:
+            rejected = False
+        results.append({'case': name, 'rejected': rejected})
+    return results
+
+
+def parseable_equal(text, base):
+    try:
+        candidate = parse(text)
+    except POLICY.PolicyError:
+        return False
+    # Scalar style matters even when parsed strings compare equal.
+    return candidate == base and 'run: >' not in text
+
+
+if __name__ == '__main__':
+    results = run()
+    survivors = [r['case'] for r in results if not r['rejected']]
+    report = {'total': len(results), 'rejected': len(results) - len(survivors),
+              'survivors': survivors, 'cases': results}
+    if len(sys.argv) == 2:
+        Path(sys.argv[1]).write_text(json.dumps(report, indent=2) + '\n')
+    print(json.dumps({k: v for k, v in report.items() if k != 'cases'}))
+    sys.exit(bool(survivors))

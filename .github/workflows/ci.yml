@@ -13,12 +13,20 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Job-level conditions skip fork pull requests on every self-hosted job.
-# Pushes, manual runs and same-repository pull requests retain existing behavior.
-# Making the repository public requires moving pull_request checks to hosted runners.
+# Each worker requires an allowlisted actor and rerun actor. PRs additionally
+# require the same repository and OWNER association. Empty allowlist denies all.
+# Owner runner isolation/settings remain prerequisites: docs/ci-runner-hardening.md.
 jobs:
   go:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+      ((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch')) }}
     name: Go build, vet and test
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
@@ -36,14 +44,28 @@ jobs:
           go-version: '1.24.11'
           cache: true
       - name: Install OpenSSH test dependency
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: sudo apt-get update && sudo apt-get install --yes openssh-client
-      - run: go build ./...
-      - run: go vet ./...
-      - run: go test ./... -count=1
+      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: go build ./...
+      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: go vet ./...
+      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: go test ./... -count=1
 
   race-packages:
     # Owner requested deferral on 2026-10-08. Restore before V3 final acceptance.
-    if: ${{ false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: >-
+      ${{ false && (always() && (
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+      ((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch')
+      )) }}
     name: Go race detector packages (${{ matrix.scope }})
     runs-on: [self-hosted, Linux, X64]
     # Store and runtime race suites can run serially on a small runner. Their
@@ -68,11 +90,13 @@ jobs:
           go-version: '1.24.11'
           cache: true
       - name: Install OpenSSH test dependency
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: sudo apt-get update && sudo apt-get install --yes openssh-client
       # Keep Go's test deadline below the job limit; schema-17 race tests exceed its default 10m.
       - name: Run bounded race suite
         env:
           RACE_PACKAGES: ${{ matrix.packages }}
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
           read -r -a packages <<< "$RACE_PACKAGES"
           go test -race "${packages[@]}" -count=1 -timeout=25m
@@ -83,17 +107,36 @@ jobs:
     name: Go race detector (store and session runtime)
     needs: race-packages
     # Deferred with race-packages; skipped is not evidence of a passing race run.
-    if: ${{ false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: >-
+      ${{ false && (always() && (
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+      ((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch')
+      )) }}
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 2
     steps:
       - name: Require every race suite to succeed
         env:
           RACE_RESULT: ${{ needs.race-packages.result }}
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: test "$RACE_RESULT" = success
 
   ui:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+      ((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch')) }}
     name: UI test and build
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
@@ -109,12 +152,23 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - run: npm ci --no-audit --no-fund
-      - run: npm test -- --run
-      - run: npm run build
+      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: npm ci --no-audit --no-fund
+      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: npm test -- --run
+      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: npm run build
 
   secrets:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+      ((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch')) }}
     name: Secret scan and public hygiene
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
@@ -126,18 +180,23 @@ jobs:
           # Fetch all branch refs, including origin/<base_ref>, and complete history.
           fetch-depth: 0
           persist-credentials: false
+      - name: Check self-hosted runner trust policy
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           # Match the deliberately selected Go toolchain in the build job above.
           go-version: '1.24.11'
           cache: false
       - name: Install pinned secret scanner
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
       - name: Scan submitted commit range
         env:
           EVENT_NAME: ${{ github.event_name }}
           PUSH_BEFORE: ${{ github.event.before }}
           BASE_REF: ${{ github.base_ref }}
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
           case "$EVENT_NAME" in
             pull_request)
@@ -161,11 +220,35 @@ jobs:
           esac
           gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.github/workflows/.gitleaksignore .
       - name: Check repository public hygiene
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: bash scripts/check-public-hygiene.sh
-      - name: Check self-hosted runner fork policy
-        run: bash scripts/check-ci-runner-policy.sh
       - name: Check pull request commit identity
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: bash scripts/check-commit-identity.sh "origin/$BASE_REF..HEAD"
+
+  # Owner-approved hosted exception: status comparison only, no repository code.
+  # Add this new name to required checks; all existing names remain unchanged.
+  required:
+    name: CI required result
+    if: always()
+    needs: [go, ui, secrets, race-packages, race]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: none
+    timeout-minutes: 2
+    steps:
+      - name: Require all reviewed job results
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: |
+          if [ '${{ needs.go.result }}' = success ] &&
+             [ '${{ needs.ui.result }}' = success ] &&
+             [ '${{ needs.secrets.result }}' = success ] &&
+             [ '${{ needs.race-packages.result }}' = skipped ] &&
+             [ '${{ needs.race.result }}' = skipped ]; then
+            exit 0
+          fi
+          printf '%s\n' 'Required CI work did not succeed (only the pinned race deferrals may skip).' >&2
+          exit 1
