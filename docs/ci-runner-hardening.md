@@ -113,7 +113,9 @@ arbitrary build/test code. External isolation and admission remain necessary.
   pre-scheduling security boundary. Apply an owner-controlled workflow admission
   control, or keep PR execution disabled until isolated-runner acceptance exists.
 - [ ] Add **CI required result** to branch protection / required checks and verify
-  the expected check source. Preserve existing check names. Exercise rejected
+  the expected check source. If any entries name the retired Store/Session race
+  check, replace them with **CI required result**. This is an **UNVERIFIED owner
+  step**; no repository setting is changed by this patch. Exercise rejected
   actors, missing/skipped/failed/cancelled workers and cancellation of the entire
   workflow; a cancelled or absent aggregate must block merging. Required-check
   enforcement is an owner setting, not established by adding YAML.
@@ -180,11 +182,18 @@ detector under each of umask `022` and `077` (matrix fail-fast is disabled):
 go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=10m
 ```
 
-The existing race job IDs and check-name templates are preserved, including
-the historical `Go race detector (store and session runtime)` label. That
-label now aggregates **only the supported scope above**. The old disabled
-Store/Session race suites remain deferred and unsupported; this change does
-not claim they passed. The frozen P18 known-defect skips are untouched. Full
+The summary check is **Go race detector (ops, bridge and scorer packages)**
+and aggregates only the six packages above. The `race` and `race-packages` job
+IDs and the complete `CI required result` dependency list stay unchanged.
+The policy pins the truthful summary name, all other job/step names and the
+matrix label alongside the exact executed command. It rejects the retired
+scope in any check name, including case/spacing variants.
+
+The historical `Go race detector (store and session runtime)` check name was
+retired because the WP-9 race command never covered those packages. The old
+Store/Session race scope remains deferred and unsupported; re-enabling it is
+future work requiring a supported-platform decision. No successful check
+represents that scope. The frozen P18 known-defect skips are untouched. Full
 `go build ./...`, `go vet ./...` and `go test ./... -count=1` remain compatibility
 gates. Runner integration/race expansion requires its separate acceptance.
 

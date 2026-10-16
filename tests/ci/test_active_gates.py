@@ -19,6 +19,16 @@ class ActiveGates(unittest.TestCase):
     def setUp(self):
         self.workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
 
+    def test_race_summary_names_its_executed_scope(self):
+        jobs = self.workflow['jobs']
+        self.assertEqual(jobs['race']['name'],
+                         'Go race detector (ops, bridge and scorer packages)')
+        self.assertEqual(jobs['race']['needs'], 'race-packages')
+        self.assertEqual(jobs['race-packages']['strategy']['matrix']['include'],
+                         [{'scope': 'supported ops, bridge and scorer'}])
+        self.assertIn(RACE, [s.get('run', '').strip()
+                             for s in jobs['race-packages']['steps']])
+
     def test_exact_active_package_inventory_exists(self):
         # Do not glob packages into a command: an absent package must fail.
         for package in PACKAGES:

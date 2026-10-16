@@ -70,6 +70,24 @@ def cases(base):
         return name, yaml(workflow)
 
     jobs = base['jobs']
+    # Reject coverage claims for unexecuted packages in every display surface,
+    # including the matrix value interpolated into the package check name.
+    retired_names = (
+        'Go race detector (store and session runtime)',
+        'Go race detector (StOrE   AnD  SeSsIoN runtime)',
+        'Go race detector (STOREANDSESSION runtime)',
+        'Supported packages plus store and session runtime race coverage',
+    )
+    name_locations = [(job, ['jobs', job], 'name') for job in jobs]
+    for job, fields in jobs.items():
+        name_locations.extend((f'{job}/step/{i}', ['jobs', job, 'steps', i], 'name')
+                              for i in range(len(fields['steps'])))
+    name_locations.append(('matrix',
+                           ['jobs', 'race-packages', 'strategy', 'matrix', 'include', 0],
+                           'scope'))
+    for location, path, key in name_locations:
+        for index, name in enumerate(retired_names):
+            yield changed(f'race/retired-name/{location}/{index}', path, key, name)
     # Drop every guard and each admission clause in every worker, including all
     # new WP-9 jobs. These pass through check_path on temporary YAML bytes.
     clauses = (

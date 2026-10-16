@@ -177,12 +177,15 @@ ACTIVE_GUARD = "always() && (" + TRUST_GUARD + ")"
 ROOT_KEYS = {"name", "on", "permissions", "concurrency", "jobs"}
 JOB_KEYS = {"name", "needs", "if", "runs-on", "permissions", "env", "defaults",
             "steps", "timeout-minutes", "strategy"}
+# Names, matrix labels and steps are exact contracts tied to the executed scope.
+# No case/spacing variant of the retired Store/Session claim is allowed: adding
+# that scope requires a supported-platform decision and a new reviewed contract.
 JOB_NAMES = {
     "go": "Go build, vet and test",
     "ui": "UI test and build",
     "secrets": "Secret scan and public hygiene",
     "race-packages": "Go race detector packages (${{ matrix.scope }})",
-    "race": "Go race detector (store and session runtime)",
+    "race": "Go race detector (ops, bridge and scorer packages)",
     'profiles': 'Hermes profile structure',
     'python-contracts': 'Python and offline provisioning contracts',
     'umask': 'Supported Go packages (umask ${{ matrix.umask }})',
@@ -213,12 +216,12 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
   'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
  {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
   'with': {'cache': 'true', 'go-version': '1.24.11'}},
- {'name': 'Run bounded supported race suite',
+ {'name': 'Run bounded ops, bridge and scorer race suite',
   'run': 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
          './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
          '-timeout=10m',
   'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}],
- 'race': [{'name': 'Require every race suite to succeed',
+ 'race': [{'name': 'Require supported ops, bridge and scorer race suites to succeed',
            'env': {'RACE_RESULT': '${{ needs.race-packages.result }}'},
            'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
            'run': 'test "$RACE_RESULT" = success'}],
@@ -534,7 +537,7 @@ def check(workflow):
         require(fields.get("permissions", {"contents": "read"}) == {"contents": "read"}, "job permissions must be contents: read")
         require(guarded(fields.get("if")),
                 "job {}: missing exact trusted actor, rerun actor, same-repo OWNER and event guards".format(job))
-        require(fields.get("name") == JOB_NAMES[job], "job name changed: preserve existing check names")
+        require(fields.get("name") == JOB_NAMES[job], "job name must match the reviewed execution scope")
         require(set(needs_list(fields.get("needs", []))) == set(NEEDS[job]),
                 "job {}: unexpected dependency graph".format(job))
         require(fields.get("timeout-minutes") == TIMEOUTS[job], "unreviewed job timeout")

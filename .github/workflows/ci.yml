@@ -54,7 +54,8 @@ jobs:
         run: go test ./... -count=1
 
   # WP-9 replaces disabled legacy race scope with supported-package coverage.
-  # Historical check names are retained; they do not establish legacy acceptance.
+  # Retire the old Store/Session check name: it never covered those packages here.
+  # That scope stays deferred/unsupported; enabling it needs a supported-platform decision.
   race-packages:
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
@@ -79,7 +80,7 @@ jobs:
         with:
           go-version: '1.24.11'
           cache: true
-      - name: 'Run bounded supported race suite'
+      - name: 'Run bounded ops, bridge and scorer race suite'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=10m'
     env:
@@ -90,7 +91,7 @@ jobs:
         include:
           - scope: 'supported ops, bridge and scorer'
   race:
-    name: 'Go race detector (store and session runtime)'
+    name: 'Go race detector (ops, bridge and scorer packages)'
     needs: 'race-packages'
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
@@ -104,7 +105,7 @@ jobs:
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 2
     steps:
-      - name: 'Require every race suite to succeed'
+      - name: 'Require supported ops, bridge and scorer race suites to succeed'
         env:
           RACE_RESULT: '${{ needs.race-packages.result }}'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'

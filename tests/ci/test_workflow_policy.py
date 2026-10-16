@@ -288,6 +288,43 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn(True, self.workflow)
         POLICY.check_path(ROOT / '.github/workflows/ci.yml')
 
+    def test_retired_race_scope_names_are_rejected(self):
+        import copy
+        import tempfile
+        from mutation_sweep import yaml
+        # No executed race command covers the retired scope. Names must not
+        # claim it at any job, step or expanded matrix check, even with changed
+        # case/spacing. Exercise the actual checker on serialized workflow bytes.
+        names = (
+            'Go race detector (store and session runtime)',
+            'Go race detector (StOrE   AnD  SeSsIoN runtime)',
+            'Go race detector (STOREANDSESSION runtime)',
+            'Supported packages plus store and session runtime race coverage',
+        )
+        fixture = parse((ROOT / 'tests/ci/fixtures/safe.yml').read_text())
+        for origin, source in (('real', self.workflow), ('fixture', fixture)):
+            POLICY.check(source)
+            locations = [(job, ['jobs', job], 'name') for job in source['jobs']]
+            for job, fields in source['jobs'].items():
+                locations.extend((f'{job}/step/{i}', ['jobs', job, 'steps', i], 'name')
+                                 for i in range(len(fields['steps'])))
+            locations.append(('matrix check',
+                              ['jobs', 'race-packages', 'strategy', 'matrix', 'include', 0],
+                              'scope'))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'workflow.yml'
+                for location, segments, key in locations:
+                    for name in names:
+                        with self.subTest(origin=origin, location=location, name=name):
+                            candidate = copy.deepcopy(source)
+                            target = candidate
+                            for segment in segments:
+                                target = target[segment]
+                            target[key] = name
+                            path.write_text(yaml(candidate))
+                            with self.assertRaises(POLICY.PolicyError):
+                                POLICY.check_path(path)
+
     def test_event_authorization(self):
         cases = [
             (True, {}),
