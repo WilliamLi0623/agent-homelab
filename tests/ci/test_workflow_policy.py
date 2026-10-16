@@ -199,8 +199,8 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn(aggregate['runs-on'], ('ubuntu-latest', 'ubuntu-24.04'))
         self.assertEqual(len(aggregate['steps']), 1)
         script = aggregate['steps'][0]['run']
-        expected = {'go': 'success', 'ui': 'success', 'secrets': 'success',
-                    'race': 'skipped', 'race-packages': 'skipped'}
+        expected = dict.fromkeys(('go', 'ui', 'secrets', 'race', 'race-packages',
+                                  'profiles', 'python-contracts', 'umask'), 'success')
         def execute(results):
             command = re.sub(r"\$\{\{ needs\.([a-z-]+)\.result \}\}",
                              lambda m: results.get(m[1], ''), script)
@@ -221,13 +221,13 @@ class WorkflowPolicyTests(unittest.TestCase):
             self.assertNotEqual(execute(dict(expected, **{j: 'failure' for j in pair})), 0)
         for name in ('race', 'race-packages'):
             w = copy.deepcopy(self.workflow)
-            w['jobs'][name]['if'] = w['jobs'][name]['if'].replace('false &&', 'true &&')
+            w['jobs'][name]['if'] = w['jobs'][name]['if'].replace('always()', 'false')
             self.reject(w)
 
     def test_every_worker_has_pinned_dag_and_status_condition(self):
         import copy
         expected = {'go': [], 'ui': [], 'secrets': [], 'race-packages': [],
-                    'race': 'race-packages'}
+                    'race': 'race-packages', 'profiles': [], 'python-contracts': [], 'umask': []}
         for job, needs in expected.items():
             fields = self.workflow['jobs'][job]
             self.assertEqual(fields.get('needs', []), needs)
@@ -235,7 +235,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             for dependency_result in ('failure', 'cancelled', 'skipped', ''):
                 with self.subTest(job=job, dependency_result=dependency_result):
                     self.assertEqual(evaluate(fields['if'], event_context(**{
-                        'needs.race.result': dependency_result})), job not in ('race', 'race-packages'))
+                        'needs.race.result': dependency_result})), True)
             for dependency in self.workflow['jobs']:
                 if dependency == needs:
                     continue
@@ -325,7 +325,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             for expected, overrides in cases:
                 with self.subTest(job=job, context=overrides):
                     actual = evaluate(fields['if'], event_context(**overrides))
-                    self.assertEqual(actual, expected and job not in {'race', 'race-packages'})
+                    self.assertEqual(actual, expected)
 
     def test_drop_each_real_job_guard_in_temp_file(self):
         import re
@@ -437,7 +437,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                     rows['runner'][-1] = bad
                 self.reject(workflow)
 
-    def test_deferred_race_result_script(self):
+    def test_active_race_result_script(self):
         import os
         import subprocess
         step = self.workflow['jobs']['race']['steps'][0]
