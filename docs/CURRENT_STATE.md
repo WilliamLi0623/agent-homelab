@@ -2,10 +2,10 @@
 
 ## Checkpoint: 2026-10-15, no-Controller audit closure
 
-Base main: `8465c8f`, as supplied by the BOARD2-CHECKPOINT task contract. The
-local copy imports that baseline without history at
-`a5810790d374ea90efa17acb4c9c5fde98375ae6`. The merge ledger, audit verdict,
-WP-10 branch status and coordination record below are supplied task evidence;
+Updated 2026-10-16 by BOARD3-UPDATE. Base main: `6197c8e`, as supplied by the
+task contract; the local copy imports that baseline without history at
+`dfc04f0b2f62b98291ed93f2179089420e451629`. The merge ledger, audit verdict,
+review history, owner decisions and coordination record below are supplied task evidence;
 the original first-parent history, CI/review receipts, other worktrees and live
 host state are **not verified here**. Source inspection establishes only the
 stated source boundaries. This checkpoint does not establish readiness or
@@ -39,24 +39,37 @@ this tree retain only the PR number and merge commit.
 - #63 `0f72e42` — ops-MCP requires HTTPS before sending Proxmox credentials (N01)
 - #64 `d96cc94` — audit redactions A10/A11/C-11/N03/A15 and legacy claims
 - #65 `8465c8f` — fail-closed refusal for frozen cmd/controller and cmd/agentd with owner break-glass (N02)
+- #66 `9a8ea37`
+- #68 `6197c8e` — WP-10 recovery contract, coverage-only hardening after four independent reviews
 
 ### Open items and owner gates
 
-- **OPEN — A01/C-01:** same-repository PR code still runs on the self-hosted
-  runner in [CI source](../.github/workflows/ci.yml). The owner's decision between
-  hosted and self-hosted CI is outstanding and blocks WP-1/WP-9. The fork guard
-  does not close this item; current hosted execution is not verified here.
+- **OPEN — A01/C-01 / WP-1S:** the owner decided on 2026-10-16 that CI stays
+  on the owner's **SELF-HOSTED** runner, not GitHub-hosted. The selected source
+  remediation is a checked-in trusted-actor gate plus policy tests. The task
+  reports WP-1S **IN PROGRESS, NOT MERGED** on
+  `agent/ci-selfhosted-policy-20261016`; that branch is unavailable here.
+  Current [CI source](../.github/workflows/ci.yml) still permits same-repository
+  PR code under the fork guard alone, which does not close this item.
+  Runner-side hardening remains an **OWNER/infra checklist, NOT verified**;
+  neither the decision nor policy tests establish live runner isolation.
 - **OPEN — B18/C-09 and C-07/C-08/C-10:** work remains limited to source-level
   changes. The [frozen audit disposition](migration/frozen-audit-disposition-2026-10-14.md)
   retains legacy known-defect skips, and the [offline prerequisite contract](provisioning/prerequisites.md)
   explicitly leaves C-07 partial. Behavioural and operational acceptance for
   these items is not verified; this checkpoint closes none of them.
+  WP-9 (B18/C-09 race jobs and profile gates) depends on WP-1S.
 - **OPEN — PowerShell behavioural acceptance:** legacy guards and Proxmox tests
   have never been executed in this sandbox because `pwsh` is unavailable.
   Static checks are not behavioural acceptance; those results remain unverified.
-- **OPEN — WP-10:** the task reports the recovery contract in progress on
-  `agent/recovery-contract-20261015`, commit `b3e37ff`, not merged. That branch,
-  commit and its current review state are not verified in this imported copy.
+- **MERGED — WP-10 source contract; operational acceptance OPEN:** the task
+  reports PR #68 merged as `6197c8e` after four independent reviews. This is
+  coverage-only hardening. The checked-in [recovery contract](runbooks/noncontroller-recovery.md)
+  keeps **all RC-1..RC-7 cells OPEN** and **activation blocked**; no backup,
+  restore, guest access, live stop, deployment or second-site acceptance was
+  performed in WP-10. These are source-contract limits, not verified live
+  evidence. The merge and four review receipts are not independently verified
+  in this imported copy.
 - **OPEN — publishable ancestry and metadata:** scans have not been done for
   this checkpoint. Original history and commit identity/signature verification
   against the real base are unavailable here; a tree hygiene pass cannot close
@@ -72,9 +85,14 @@ this tree retain only the PR number and merge commit.
   are not independently verified here. Later merge entries do not establish
   a new whole-main approval.
 
-**Owner decisions outstanding:** hosted versus self-hosted CI; any publication,
-repository visibility change or release tag; and the optional CT240 resource
-increase. Publication, visibility changes and release tags remain owner gates
+**Recorded owner cleanup approval (2026-10-16):** the supplied task records
+approval to clean finished CT240 job scratch directories and the Go build cache,
+with no evidence reports removed. Cleanup execution and host state are not
+verified here; this documentation update performs no cleanup.
+
+**Owner decisions outstanding:** any publication, repository visibility change
+or release tag; and the optional CT240 resource increase.
+Publication, visibility changes and release tags remain owner gates
 and are **NOT authorized by this record**. No deployment or live mutation is
 authorized by this checkpoint.
 
