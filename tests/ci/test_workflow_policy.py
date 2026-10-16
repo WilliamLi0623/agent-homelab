@@ -1,0 +1,402 @@
+"""Offline regression and mutation tests for the shared CI policy checker."""
+import importlib.util
+from pathlib import Path
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.dont_write_bytecode = True
+SPEC = importlib.util.spec_from_file_location("ci_policy", ROOT / "scripts/check-ci-runner-policy.py")
+POLICY = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(POLICY)
+
+
+def parse(text):
+    reader = POLICY.BlockYAML(text)
+    result = reader.block()
+    if reader.peek() is not None:
+        raise POLICY.PolicyError("trailing YAML")
+    return result
+
+
+class PolicyRegressionTests(unittest.TestCase):
+    def test_fork_guard_alone_is_not_trust(self):
+        text = """on: pull_request
+permissions:
+  contents: read
+jobs:
+  go:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - run: echo synthetic
+"""
+        with self.assertRaises(POLICY.PolicyError):
+            POLICY.check(parse(text))
+
+    def test_baseline_security_mutations_are_rejected(self):
+        baseline = (ROOT / ".github/workflows/ci.yml").read_text()
+        mutations = {
+            "missing permissions": baseline.replace("permissions:\n  contents: read\n", ""),
+            "write permission": baseline.replace("contents: read", "contents: write"),
+            "persist credentials": baseline.replace("persist-credentials: false", "persist-credentials: true"),
+            "unpinned action": baseline.replace("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "actions/checkout@v4"),
+            "unknown action": baseline.replace("actions/checkout@", "synthetic/unchecked@"),
+            "secret context": baseline.replace("GOFLAGS: -mod=readonly", "GOFLAGS: ${{ secrets.SYNTHETIC }}"),
+            "new job": baseline + "\n  surprise:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo synthetic\n",
+        }
+        for name, text in mutations.items():
+            with self.subTest(name=name), self.assertRaises(POLICY.PolicyError):
+                POLICY.check(parse(text))
+
+
+# Independent small expression interpreter for behavioral tests of the ACTUAL
+# job expressions. Never eval() workflow text or derive expected results from the
+# policy guard constant. Only the expression subset used here is implemented.
+def evaluate(text, context):
+    import re
+    text = text.strip()
+    if text.startswith('${{'):
+        text = text[3:-2].strip()
+    pattern = re.compile(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|[(),])")
+    tokens = []
+    while text:
+        match = pattern.match(text)
+        if match is None:
+            raise AssertionError('unsupported test expression')
+        tokens.append(match[1])
+        text = text[match.end():].lstrip()
+    position = 0
+
+    def atom():
+        nonlocal position
+        token = tokens[position]
+        position += 1
+        if token == '(':
+            result = logical_or()
+            assert tokens[position] == ')'
+            position += 1
+            return result
+        if token.startswith("'"):
+            return token[1:-1].replace("''", "'")
+        if token in ('true', 'false'):
+            return token == 'true'
+        if position < len(tokens) and tokens[position] == '(':
+            position += 1
+            args = []
+            if tokens[position] != ')':
+                args.append(logical_or())
+                while tokens[position] == ',':
+                    position += 1
+                    args.append(logical_or())
+            assert tokens[position] == ')'
+            position += 1
+            if token == 'contains':
+                return str(args[1]).lower() in str(args[0]).lower()
+            if token == 'format':
+                return args[0].format(*args[1:])
+            if token == 'always':
+                return True
+            raise AssertionError('unknown function')
+        return context.get(token, '')
+
+    def equality():
+        nonlocal position
+        result = atom()
+        while position < len(tokens) and tokens[position] == '==':
+            position += 1
+            other = atom()
+            result = str(result).lower() == str(other).lower()
+        return result
+
+    def logical_and():
+        nonlocal position
+        result = equality()
+        while position < len(tokens) and tokens[position] == '&&':
+            position += 1
+            other = equality()
+            result = bool(result) and bool(other)
+        return result
+
+    def logical_or():
+        nonlocal position
+        result = logical_and()
+        while position < len(tokens) and tokens[position] == '||':
+            position += 1
+            other = logical_and()
+            result = bool(result) or bool(other)
+        return result
+
+    result = logical_or()
+    assert position == len(tokens)
+    return bool(result)
+
+
+def event_context(**overrides):
+    context = {
+        'vars.CI_TRUSTED_ACTORS': 'synthetic-owner,synthetic-second',
+        'github.actor': 'synthetic-owner',
+        'github.triggering_actor': 'synthetic-owner',
+        'github.event_name': 'pull_request',
+        'github.repository': 'synthetic/project',
+        'github.event.pull_request.head.repo.full_name': 'synthetic/project',
+        'github.event.pull_request.base.repo.full_name': 'synthetic/project',
+        'github.event.pull_request.author_association': 'OWNER',
+        'github.ref': 'refs/pull/1/merge',
+    }
+    context.update(overrides)
+    return context
+
+
+class WorkflowPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = (ROOT / '.github/workflows/ci.yml').read_text()
+
+    def setUp(self):
+        self.workflow = parse(self.source)
+
+    def reject(self, workflow):
+        with self.assertRaises(POLICY.PolicyError):
+            POLICY.check(workflow)
+
+    def test_actual_workflow_and_on_key(self):
+        self.assertIn('on', self.workflow)
+        self.assertNotIn(True, self.workflow)
+        POLICY.check_path(ROOT / '.github/workflows/ci.yml')
+
+    def test_event_authorization(self):
+        cases = [
+            (True, {}),
+            (True, {'github.actor': 'synthetic-second'}),
+            (True, {'github.actor': 'SYNTHETIC-OWNER'}),
+            (False, {'vars.CI_TRUSTED_ACTORS': ''}),
+            (False, {'vars.CI_TRUSTED_ACTORS': 'synthetic-owner-other'}),
+            (False, {'vars.CI_TRUSTED_ACTORS': 'prefix-synthetic-owner'}),
+            (False, {'vars.CI_TRUSTED_ACTORS': ' synthetic-owner '}),
+            (False, {'github.actor': 'untrusted'}),
+            (False, {'github.triggering_actor': 'untrusted'}),
+            (False, {'github.event.pull_request.author_association': 'MEMBER'}),
+            (False, {'github.event.pull_request.author_association': 'COLLABORATOR'}),
+            (False, {'github.event.pull_request.author_association': 'CONTRIBUTOR'}),
+            (False, {'github.event.pull_request.author_association': ''}),
+            (False, {'github.event.pull_request.head.repo.full_name': 'fork/project'}),
+            (False, {'github.event.pull_request.base.repo.full_name': 'other/project'}),
+            (False, {'github.repository': 'other/project'}),
+        ]
+        for event in ('push', 'workflow_dispatch'):
+            cases.extend([
+                (True, {'github.event_name': event, 'github.ref': 'refs/heads/main'}),
+                (event == 'workflow_dispatch', {'github.event_name': event, 'github.ref': 'refs/heads/main-lookalike'}),
+                (event == 'workflow_dispatch', {'github.event_name': event, 'github.ref': 'refs/tags/main'}),
+                (False, {'github.event_name': event, 'github.ref': 'refs/heads/main', 'github.actor': 'untrusted'}),
+            ])
+        for event in ('pull_request_target', 'workflow_run', 'workflow_call', 'schedule', ''):
+            cases.append((False, {'github.event_name': event, 'github.ref': 'refs/heads/main'}))
+        # Branch names never grant authority to a fork, even on a trusted actor rerun.
+        for ref in ('refs/heads/main', 'main', 'refs/pull/1/merge'):
+            cases.append((False, {'github.ref': ref, 'github.event.pull_request.head.repo.full_name': 'fork/project'}))
+        for job, fields in self.workflow['jobs'].items():
+            if job not in POLICY.WORKERS:
+                continue
+            for expected, overrides in cases:
+                with self.subTest(job=job, context=overrides):
+                    actual = evaluate(fields['if'], event_context(**overrides))
+                    self.assertEqual(actual, expected and job not in {'race', 'race-packages'})
+
+    def test_drop_each_real_job_guard_in_temp_file(self):
+        import re
+        import tempfile
+        for job in self.workflow['jobs']:
+            text, count = re.subn(r'(^  ' + re.escape(job) + r':\n)(.*?)(?=^  [a-z][a-z-]*:|\Z)',
+                lambda m: m[1] + re.sub(r'^    if:.*\n(?:^      .*\n)*', '', m[2], count=1, flags=re.M),
+                self.source, count=1, flags=re.M | re.S)
+            self.assertEqual(count, 1)
+            self.assertNotIn('if', parse(text)['jobs'][job])
+            with self.subTest(job=job), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'workflow.yml'
+                path.write_text(text)
+                with self.assertRaises(POLICY.PolicyError):
+                    POLICY.check_path(path)
+
+    def test_each_trust_clause_is_required(self):
+        import copy
+        clauses = [
+            "contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor))",
+            "contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor))",
+            "github.event_name == 'pull_request'",
+            'github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name',
+            'github.event.pull_request.base.repo.full_name == github.repository',
+            "github.event.pull_request.author_association == 'OWNER'",
+            "github.ref == 'refs/heads/main'",
+        ]
+        for job in POLICY.WORKERS:
+            for clause in clauses:
+                workflow = copy.deepcopy(self.workflow)
+                guard = workflow['jobs'][job]['if']
+                self.assertIn(clause, guard)
+                workflow['jobs'][job]['if'] = guard.replace(clause, 'true')
+                with self.subTest(job=job, clause=clause):
+                    self.reject(workflow)
+
+    def test_mutations_of_safe_workflow(self):
+        import copy
+        mutations = [
+            ('aggregate missing dependency', lambda w: w['jobs']['race'].pop('needs')),
+            ('aggregate admits skip', lambda w: w['jobs']['race']['steps'][0].update(run='test "$RACE_RESULT" != failure')),
+            ('aggregate forced success', lambda w: w['jobs']['race']['steps'][0].update(env={'RACE_RESULT': 'success'})),
+            ('shell before checkout', lambda w: w['jobs']['secrets']['steps'].insert(0, w['jobs']['secrets']['steps'].pop())),
+            ('missing permissions', lambda w: w.pop('permissions')),
+            ('write permissions', lambda w: w['permissions'].update(contents='write')),
+            ('extra permission', lambda w: w['permissions'].update({'actions': 'write'})),
+            ('missing trigger', lambda w: w.pop('on')),
+            ('target trigger', lambda w: w['on'].update(pull_request_target=None)),
+            ('chaining', lambda w: w['on'].update(workflow_run=None)),
+            ('workflow_call', lambda w: w['on'].update(workflow_call=None)),
+            ('path skip', lambda w: w['on'].update(pull_request={'paths': ['docs/**']})),
+            ('new job', lambda w: w['jobs'].update(extra=copy.deepcopy(w['jobs']['go']))),
+            ('missing job', lambda w: w['jobs'].pop('ui')),
+            ('job write permission', lambda w: w['jobs']['go'].update(permissions={'contents': 'write'})),
+            ('job secret', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ secrets.SYNTHETIC }}'})),
+            ('bracket secret', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': "${{ secrets['SYNTHETIC'] }}"})),
+            ('quoted closing marker', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': "${{ format('}}', secrets.SYNTHETIC) }}"})),
+            ('spaced token', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ github . token }}'})),
+            ('token context', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ github.token }}'})),
+            ('parenthesized context dump', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ toJSON((github)) }}'})),
+            ('inherited shell', lambda w: w['jobs']['go'].update(defaults={'run': {'shell': 'python'}})),
+            ('removed policy', lambda w: w['jobs']['secrets'].update(steps=[step for step in w['jobs']['secrets']['steps'] if step.get('run') != 'bash scripts/check-ci-runner-policy.sh'])),
+            ('context dump', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ toJSON(github) }}'})),
+            ('environment secrets', lambda w: w['jobs']['go'].update(environment='synthetic')),
+            ('reusable local', lambda w: w['jobs']['go'].update(uses='./.github/workflows/worker.yml')),
+            ('reusable remote', lambda w: w['jobs']['go'].update(uses='synthetic/action/.github/workflows/ci.yml@' + 'a' * 40)),
+            ('container', lambda w: w['jobs']['go'].update(container='synthetic')),
+            ('services', lambda w: w['jobs']['go'].update(services={'db': {'image': 'synthetic'}})),
+            ('job continue', lambda w: w['jobs']['go'].update({'continue-on-error': 'true'})),
+            ('step continue', lambda w: w['jobs']['go']['steps'][0].update({'continue-on-error': 'true'})),
+            ('step skip', lambda w: w['jobs']['go']['steps'][-1].update({'if': 'false'})),
+            ('script injection', lambda w: w['jobs']['go']['steps'][-1].update(run='echo ${{ github.head_ref }}')),
+            ('unpinned', lambda w: w['jobs']['go']['steps'][0].update(uses='actions/checkout@v4')),
+            ('wrong sha', lambda w: w['jobs']['go']['steps'][0].update(uses='actions/checkout@' + 'a' * 40)),
+            ('nonallowlisted', lambda w: w['jobs']['go']['steps'][0].update(uses='synthetic/action@' + 'a' * 40)),
+            ('composite local', lambda w: w['jobs']['go']['steps'][0].update(uses='./.github/actions/nested')),
+            ('local traversal', lambda w: w['jobs']['go']['steps'][0].update(uses='./../action')),
+            ('docker action', lambda w: w['jobs']['go']['steps'][0].update(uses='docker://synthetic')),
+            ('credentials', lambda w: w['jobs']['go']['steps'][0]['with'].update({'persist-credentials': 'true'})),
+            ('missing credentials flag', lambda w: w['jobs']['go']['steps'][0]['with'].pop('persist-credentials')),
+            ('checkout token', lambda w: w['jobs']['go']['steps'][0]['with'].update(token='synthetic')),
+            ('checkout repository', lambda w: w['jobs']['go']['steps'][0]['with'].update(repository='synthetic/other')),
+            ('checkout ref', lambda w: w['jobs']['go']['steps'][0]['with'].update(ref='refs/heads/main')),
+        ]
+        fixture = parse((ROOT / 'tests/ci/fixtures/safe.yml').read_text())
+        POLICY.check(fixture)
+        for origin, source in (('real', self.workflow), ('fixture', fixture)):
+            for name, mutate in mutations:
+                with self.subTest(origin=origin, name=name):
+                    workflow = copy.deepcopy(source)
+                    mutate(workflow)
+                    self.reject(workflow)
+
+    def test_runner_matrix_enumeration(self):
+        import copy
+        for rows in [
+            {'runner': [['self-hosted', 'Linux', 'X64'], ['self-hosted', 'homelab-selfhosted']]},
+            {'include': [{'runner': ['self-hosted', 'Linux', 'X64']}, {'runner': ['self-hosted', 'homelab-selfhosted']}]},
+        ]:
+            workflow = copy.deepcopy(self.workflow)
+            go = workflow['jobs']['go']
+            go['runs-on'] = '${{ matrix.runner }}'
+            go['strategy'] = {'matrix': rows}
+            POLICY.check(workflow)
+            for bad in ('ubuntu-latest', ['self-hosted', 'unreviewed'], '${{ inputs.runner }}'):
+                if 'include' in rows:
+                    rows['include'][-1]['runner'] = bad
+                else:
+                    rows['runner'][-1] = bad
+                self.reject(workflow)
+
+    def test_deferred_race_result_script(self):
+        import os
+        import subprocess
+        step = self.workflow['jobs']['race']['steps'][0]
+        for result in ('success', 'failure', 'cancelled', 'skipped', '', 'unknown'):
+            with self.subTest(result=result):
+                process = subprocess.run(['bash', '-e', '-c', step['run']],
+                    env={'PATH': os.defpath, 'RACE_RESULT': result}, capture_output=True)
+                self.assertEqual(process.returncode == 0, result == 'success')
+
+    def test_yaml_matrix_and_each_routing_branch(self):
+        import tempfile
+        replacement = """    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - [self-hosted, Linux, X64]
+          - [self-hosted, homelab-selfhosted]"""
+        text = self.source.replace('    runs-on: [self-hosted, Linux, X64]', replacement, 1)
+        POLICY.check(parse(text))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'workflow.yml'
+            for runner in ('ubuntu-latest', 'self-hosted', '${{ inputs.runner }}'):
+                path.write_text(text.replace('- [self-hosted, homelab-selfhosted]', '- ' + runner, 1))
+                with self.subTest(runner=runner), self.assertRaises(POLICY.PolicyError):
+                    POLICY.check_path(path)
+
+    def test_unknown_routing_fails_closed(self):
+        import copy
+        for runner in ('ubuntu-latest', 'self-hosted', ['ubuntu-latest'], ['self-hosted'],
+                       '${{ inputs.runner }}', '${{ matrix.unknown }}',
+                       {'group': 'synthetic', 'labels': 'ubuntu-latest'}, [], None):
+            workflow = copy.deepcopy(self.workflow)
+            workflow['jobs']['go']['runs-on'] = runner
+            with self.subTest(runner=runner):
+                self.reject(workflow)
+
+    def test_parser_ambiguous_yaml_and_hidden_jobs(self):
+        documents = [
+            'on: push\non: workflow_run', 'jobs:\n  go:\n    if: false\n    if: true',
+            'jobs: {go: {runs-on: self-hosted}}', 'jobs: &jobs\n  go: self-hosted',
+            'jobs: *jobs', 'jobs:\n  <<: *jobs', '"on": pull_request_target',
+            'on: !!str pull_request', 'on: ["pull_request_\\u0074arget"]',
+            'jobs:\n  "go":\n    runs-on: self-hosted',
+            'jobs:\n  go:\n    "runs-on": self-hosted',
+            'jobs:\n  go:\n    runs-on: ["self-\\u0068osted"]',
+            'on: push\n---\non: workflow_run',
+            'on: push\n# decoy\u0085on: workflow_run',
+            'jobs:\n  go:\n    steps:\n      - run: |\n          echo synthetic\u2028    uses: ./action',
+            'jobs:\n  go:\n    runs-on: ubuntu-latest\n      self-hosted',
+        ]
+        for text in documents:
+            with self.subTest(text=text), self.assertRaises(POLICY.PolicyError):
+                parse(text)
+
+    def test_parser_blocks_quotes_and_crlf(self):
+        self.assertEqual(parse(self.source), parse(self.source.replace('\n', '\r\n')))
+        result = parse("on: push\nsteps:\n  - run: |\n      jobs:\n        unsafe:\n          uses: ./decoy\n")
+        self.assertEqual(set(result), {'on', 'steps'})
+        guard = self.workflow['jobs']['go']['if']
+        # Wrapping a folded guard in a quoted scalar keeps expression semantics.
+        self.assertEqual(evaluate(guard, event_context()), True)
+        self.assertFalse(evaluate(guard.replace("'pull_request'", "'pull_ request'"), event_context()))
+
+    def test_unreviewed_workflow_and_symlink(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            workflows = Path(tmp) / '.github/workflows'
+            workflows.mkdir(parents=True)
+            path = workflows / 'ci.yml'
+            path.write_text(self.source)
+            POLICY.check_path(path)
+            other = workflows / 'bypass.yaml'
+            other.write_text('on: pull_request_target\n')
+            with self.assertRaises(POLICY.PolicyError):
+                POLICY.check_path(path)
+            other.unlink()
+            path.unlink()
+            path.symlink_to(ROOT / '.github/workflows/ci.yml')
+            with self.assertRaises(POLICY.PolicyError):
+                POLICY.check_path(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

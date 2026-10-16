@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Require an exact fork guard for any potentially self-hosted job in ci.yml.
+# Require explicit trusted-actor routing and action/credential policy in ci.yml.
 # Unsupported YAML or routing fails closed; see the parser for the accepted subset.
 # Usage: bash scripts/check-ci-runner-policy.sh [workflow.yml]
 set -eu

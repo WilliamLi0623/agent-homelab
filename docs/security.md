@@ -1,5 +1,9 @@
 # V3 security model
 
+Current CI policy and the unverified owner prerequisites are documented in
+[Self-hosted CI runner prerequisites](ci-runner-hardening.md). The aggregate
+architecture decision remains open; worker gates alone do not close A01/C-01.
+
 > **Frozen legacy guide:** The remainder of this document describes the preserved
 > Controller/K3s security model. Those documents, services and bootstrap scripts
 > are frozen archival material, **not the supported installation**, and **must not

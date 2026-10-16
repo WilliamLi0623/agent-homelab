@@ -161,88 +161,219 @@ class BlockYAML:
         return result
 
 
-# Exact labels only: new labels require deliberate policy review. An arbitrary
-# custom runner name, expression or runner group is self-hosted-capable.
-HOSTED = {
-    "ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04",
-    "windows-latest", "windows-2022", "windows-2025",
-    "macos-latest", "macos-14", "macos-15",
+# Expressions are compared as tokens, preserving whitespace inside quoted strings.
+# This is an allowlist of reviewed syntax, not an Actions expression interpreter.
+TRUST_GUARD = """contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+((github.event_name == 'pull_request' &&
+github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+github.event.pull_request.base.repo.full_name == github.repository &&
+github.event.pull_request.author_association == 'OWNER') ||
+(github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+github.event_name == 'workflow_dispatch')"""
+DEFERRED_GUARD = "false && (" + TRUST_GUARD + ")"
+ACTIONS = {
+    "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+    "actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff",
+    "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
 }
-EVENTS = {"push", "pull_request", "workflow_dispatch", "workflow_call"}
-ROOT_KEYS = {"name", "run-name", "on", "permissions", "env", "defaults", "concurrency", "jobs"}
-JOB_KEYS = {
-    "name", "needs", "if", "runs-on", "permissions", "environment", "concurrency",
-    "outputs", "env", "defaults", "steps", "timeout-minutes", "continue-on-error",
-    "strategy", "container", "services", "uses", "with", "secrets",
+ROOT_KEYS = {"name", "on", "permissions", "concurrency", "jobs"}
+JOB_KEYS = {"name", "needs", "if", "runs-on", "permissions", "env", "defaults",
+            "steps", "timeout-minutes", "strategy"}
+STEP_KEYS = {"name", "uses", "with", "run", "shell", "env", "if"}
+JOB_NAMES = {
+    "go": "Go build, vet and test",
+    "ui": "UI test and build",
+    "secrets": "Secret scan and public hygiene",
+    "race-packages": "Go race detector packages (${{ matrix.scope }})",
+    "race": "Go race detector (store and session runtime)",
 }
-GUARD = (
-    r"github\.event_name\s*!=\s*'pull_request'\s*\|\|\s*"
-    r"github\.event\.pull_request\.head\.repo\.full_name\s*==\s*github\.repository"
-)
+WORKERS = set(JOB_NAMES)
+RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"])
 
 
-def guarded(value):
-    if not isinstance(value, Scalar):
-        return False
+def require(condition, message):
+    if not condition:
+        raise PolicyError(message)
+
+
+def expression(value):
+    require(isinstance(value, str), "if must be an explicit expression")
     value = value.strip()
     if value.startswith("${{") and value.endswith("}}"):
         value = value[3:-2].strip()
-    return re.fullmatch(r"(?:" + GUARD + r"|(?:false\s*&&\s*)?\(\s*" + GUARD + r"\s*\))", value) is not None
+    tokens = []
+    while value:
+        match = re.match(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|[(),])", value)
+        require(match is not None, "unsupported expression syntax")
+        tokens.append(match[1])
+        value = value[match.end():].lstrip()
+    return tokens
 
 
-def hosted(runner):
-    grouped = False
-    if isinstance(runner, dict):
-        if "labels" not in runner or set(runner) - {"labels", "group"}:
-            raise PolicyError("runs-on mapping requires labels and optional group only")
-        grouped = "group" in runner
-        if grouped and (not isinstance(runner["group"], Scalar) or not runner["group"]):
-            raise PolicyError("runs-on group must be a nonempty scalar")
-        runner = runner["labels"]
-    labels = runner if isinstance(runner, list) else [runner]
-    if not labels or any(not isinstance(label, Scalar) or not label for label in labels):
-        raise PolicyError("runs-on requires a nonempty scalar or list of labels")
-    return not grouped and all(label.plain and label in HOSTED for label in labels)
+def guarded(value, deferred=False):
+    return expression(value) == expression(DEFERRED_GUARD if deferred else TRUST_GUARD)
+
+
+def strings(value):
+    if isinstance(value, dict):
+        for child in value.values():
+            yield from strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from strings(child)
+    elif isinstance(value, str):
+        yield value
+
+
+def runner_choices(fields):
+    """Enumerate finite axes OR include-only matrices; reject unresolved routing.
+
+    Exclude/mixed-include/dynamic matrices are intentionally unsupported. Looking
+    at just one matrix choice or classifying hosted-looking labels is unsafe.
+    """
+    from itertools import product
+    strategy = fields.get("strategy")
+    rows = [{}]
+    if strategy is not None:
+        require(isinstance(strategy, dict) and set(strategy) <= {"fail-fast", "matrix"},
+                "unsupported strategy")
+        require(strategy.get("fail-fast", "false") == "false", "matrix fail-fast must be false")
+        matrix = strategy.get("matrix")
+        require(isinstance(matrix, dict) and matrix, "matrix must be static and nonempty")
+        if "include" in matrix:
+            require(set(matrix) == {"include"}, "mixed matrix include/axes are unsupported")
+            rows = matrix["include"]
+            require(isinstance(rows, list) and rows and all(isinstance(row, dict) and row for row in rows),
+                    "include must enumerate nonempty matrix rows")
+        else:
+            require("exclude" not in matrix, "matrix exclude is unsupported")
+            count = 1
+            for values in matrix.values():
+                require(isinstance(values, list) and values, "matrix axes must be nonempty lists")
+                count *= len(values)
+                require(count <= 256, "matrix exceeds enumeration bound")
+            rows = [dict(zip(matrix, values)) for values in product(*matrix.values())]
+        require(len(rows) <= 256, "matrix exceeds enumeration bound")
+        require(not any("${{" in text for text in strings(rows)), "dynamic matrix is unsupported")
+    choices = []
+    for row in rows:
+        runner = fields.get("runs-on")
+        if isinstance(runner, str) and "${{" in runner:
+            match = re.fullmatch(r"\$\{\{ *matrix\.([A-Za-z_][A-Za-z0-9_-]*) *\}\}", runner)
+            require(match is not None and match[1] in row, "unresolved runner expression")
+            runner = row[match[1]]
+        require(isinstance(runner, list) and runner in RUNNERS,
+                "runner must use approved explicit self-hosted labels (including every matrix row)")
+        choices.append(runner)
+    return choices
+
+
+def check_steps(job, fields):
+    steps = fields.get("steps")
+    require(isinstance(steps, list) and steps, "job {}: missing steps".format(job))
+    checkouts = 0
+    if job != "race":
+        require(isinstance(steps[0], dict) and steps[0].get("uses") ==
+                "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                "checkout must be first: never validate or execute a stale workspace")
+    if job == "race":
+        require(fields.get("needs") == "race-packages" and steps == [{
+            "name": "Require every race suite to succeed",
+            "env": {"RACE_RESULT": "${{ needs.race-packages.result }}"},
+            "run": 'test "$RACE_RESULT" = success',
+        }], "race result must require literal success, never skipped/cancelled/missing")
+    if "defaults" in fields:
+        require(job == "ui" and fields["defaults"] == {"run": {"working-directory": "ui"}},
+                "unreviewed inherited shell or working directory")
+    if job == "secrets":
+        require(sum(step.get("run") == "bash scripts/check-ci-runner-policy.sh"
+                    for step in steps if isinstance(step, dict)) == 1,
+                "secret scan job must invoke the shared CI policy checker exactly once")
+    for step in steps:
+        require(isinstance(step, dict) and set(step) <= STEP_KEYS, "unsupported step fields")
+        require(("run" in step) != ("uses" in step), "step needs exactly one run or uses")
+        if "if" in step:
+            require(job == "secrets" and step.get("name") == "Check pull request commit identity" and
+                    expression(step["if"]) == expression("github.event_name == 'pull_request'") and
+                    step.get("run") == 'bash scripts/check-commit-identity.sh "origin/$BASE_REF..HEAD"',
+                    "unreviewed step condition could skip a required check")
+        if "run" in step:
+            require(isinstance(step["run"], str) and "${{" not in step["run"],
+                    "run must be literal shell; pass event data via env")
+            require("with" not in step, "run cannot have action inputs")
+            require(step.get("shell", "bash") == "bash", "unreviewed shell")
+            continue
+        action = step["uses"]
+        require(isinstance(action, str) and action in ACTIONS,
+                "uses must be an exact allowlisted action SHA; reusable/local/container actions are refused")
+        require("if" not in step and "shell" not in step, "actions cannot be conditionally skipped")
+        inputs = step.get("with", {})
+        require(isinstance(inputs, dict), "action inputs must be a mapping")
+        if action.startswith("actions/checkout@"):
+            checkouts += 1
+            require(set(inputs) <= {"persist-credentials", "ref", "fetch-depth"} and
+                    inputs.get("persist-credentials") == "false", "checkout must disable persisted credentials")
+            if "ref" in inputs:
+                require(job == "secrets" and inputs["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}",
+                        "unreviewed checkout ref")
+            if "fetch-depth" in inputs:
+                require(job == "secrets" and inputs["fetch-depth"] == "0", "unreviewed checkout depth")
+        elif action.startswith("actions/setup-go@"):
+            require(set(inputs) <= {"go-version", "cache"}, "unreviewed setup-go inputs")
+        else:
+            require(set(inputs) <= {"node-version", "cache", "cache-dependency-path"}, "unreviewed setup-node inputs")
+    require(checkouts == (0 if job == "race" else 1), "each code job requires exactly one reviewed checkout")
 
 
 def check(workflow):
-    if not isinstance(workflow, dict) or set(workflow) - ROOT_KEYS:
-        raise PolicyError("unsupported workflow mapping or top-level key")
-    if "on" in workflow:
-        events = workflow["on"]
-        if isinstance(events, dict):
-            events = list(events)
-        elif isinstance(events, Scalar):
-            events = [events]
-        if not isinstance(events, list) or not events or any(
-            not isinstance(event, str) or event not in EVENTS for event in events
-        ):
-            raise PolicyError("unsupported trigger; only push, pull_request, workflow_dispatch and workflow_call are allowlisted (never pull_request_target or workflow_run)")
+    require(isinstance(workflow, dict) and not set(workflow) - ROOT_KEYS, "unsupported workflow mapping")
+    require(workflow.get("permissions") == {"contents": "read"}, "workflow needs only contents: read")
+    events = workflow.get("on")
+    require(events == {"push": {"branches": ["main"]}, "pull_request": None, "workflow_dispatch": None},
+            "triggers must be main push, pull_request and workflow_dispatch only; no filters or chaining")
+    approved_expressions = [expression(value) for value in (
+        TRUST_GUARD, DEFERRED_GUARD, "github.workflow", "github.ref",
+        "github.event_name", "github.event.before", "github.base_ref",
+        "github.event.pull_request.head.sha || github.sha", "matrix.scope",
+        "matrix.packages", "matrix.runner", "needs.race-packages.result",
+    )]
+    for text in strings(workflow):
+        # Reject unreviewed expressions instead of trying to blacklist secret
+        # spellings, context dumps, parentheses and alternate property syntax.
+        for value in re.findall(r"\$\{\{(.*?)\}\}", text, flags=re.S):
+            require(expression(value) in approved_expressions, "unreviewed Actions expression or credential context")
+        require("${{" not in re.sub(r"\$\{\{.*?\}\}", "", text, flags=re.S), "unterminated Actions expression")
     jobs = workflow.get("jobs")
-    if not isinstance(jobs, dict) or not jobs:
-        raise PolicyError("no block-mapped CI jobs found")
+    require(isinstance(jobs, dict) and set(jobs) == WORKERS,
+            "job inventory changed: every job needs explicit policy coverage")
     for job, fields in jobs.items():
-        if not isinstance(fields, dict) or set(fields) - JOB_KEYS:
-            raise PolicyError("job {}: unsupported job mapping or field".format(job))
-        if ("runs-on" in fields) == ("uses" in fields):
-            raise PolicyError("job {}: require exactly one of runs-on or reusable uses".format(job))
-        if "uses" in fields:
-            if not isinstance(fields["uses"], Scalar) or not fields["uses"]:
-                raise PolicyError("job {}: reusable uses must be a nonempty scalar".format(job))
-            needs_guard = True
-        else:
-            needs_guard = not hosted(fields["runs-on"])
-        if needs_guard and not guarded(fields.get("if")):
-            raise PolicyError("job {}: self-hosted-capable routing needs the explicit fork guard".format(job))
+        require(isinstance(fields, dict) and not set(fields) - JOB_KEYS, "unsupported job mapping or fields")
+        require(fields.get("permissions", {"contents": "read"}) == {"contents": "read"}, "job permissions must be contents: read")
+        require(guarded(fields.get("if"), deferred=job in {"race", "race-packages"}),
+                "job {}: missing exact trusted actor, rerun actor, same-repo OWNER and event guards".format(job))
+        require(fields.get("name") == JOB_NAMES[job], "job name changed: preserve existing check names")
+        runner_choices(fields)
+        check_steps(job, fields)
+
+
+def check_path(path):
+    path = Path(path)
+    require(not path.is_symlink(), "workflow symlinks are unsupported")
+    reader = BlockYAML(path.read_bytes().decode("utf-8"))
+    workflow = reader.block()
+    require(reader.peek() is None, "unsupported trailing YAML document")
+    check(workflow)
+    # A second workflow could reach the runner without passing this checker.
+    if path.name == "ci.yml" and path.parent.name == "workflows":
+        files = {p.name for p in path.parent.iterdir() if p.suffix.lower() in {".yml", ".yaml"}}
+        require(files == {"ci.yml"}, "unreviewed workflow file: inventory must contain only ci.yml")
 
 
 def main():
     try:
-        reader = BlockYAML(Path(sys.argv[1]).read_bytes().decode("utf-8"))
-        workflow = reader.block()
-        if reader.peek() is not None:
-            raise PolicyError("unsupported trailing YAML document")
-        check(workflow)
+        require(len(sys.argv) == 2, "expected one workflow path")
+        check_path(sys.argv[1])
     except (OSError, UnicodeError, PolicyError, RecursionError) as error:
         print("FAIL: CI runner policy: {}".format(error), file=sys.stderr)
         return 1
