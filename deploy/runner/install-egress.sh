@@ -29,6 +29,7 @@ fi
 # Refuse active jobs during installation; operator stops the runner beforehand.
 state=$(systemctl show -p ActiveState --value -- "$RUNNER_SERVICE")
 [[ $state == inactive ]] || die 'runner service must be inactive before install'
+systemctl is-active --quiet homelab-runner-witness.service || die 'install and start witness before egress/runner'
 for dir in /etc/homelab-runner /usr/local/lib/homelab-runner /etc/systemd/system /etc/systemd/system/"$RUNNER_SERVICE".d; do
     [[ ! -e $dir && ! -L $dir ]] || trusted_path "$dir"
     trusted_path "$(dirname -- "$dir")"
@@ -51,7 +52,7 @@ install -o root -g root -m 0644 -- "$HERE/homelab-runner-egress.service" /etc/sy
 for file in verify-egress.sh verify-egress.py render-egress.py; do
     install -o root -g root -m 0755 -- "$HERE/$file" "/usr/local/lib/homelab-runner/$file"
 done
-printf '[Unit]\nRequires=homelab-runner-egress.service\nAfter=homelab-runner-egress.service\n' > /etc/systemd/system/"$RUNNER_SERVICE".d/20-egress.conf
+printf '[Unit]\nRequires=homelab-runner-egress.service homelab-runner-witness.service\nAfter=homelab-runner-egress.service homelab-runner-witness.service\n' > /etc/systemd/system/"$RUNNER_SERVICE".d/20-egress.conf
 chmod 0644 /etc/systemd/system/"$RUNNER_SERVICE".d/20-egress.conf
 systemctl daemon-reload
 systemctl enable homelab-runner-egress.service

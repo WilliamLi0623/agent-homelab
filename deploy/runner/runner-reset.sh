@@ -5,7 +5,7 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/common.sh"
 require_root
 mode=${1:---dry-run}
-[[ $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live]'
+[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live ) ) || ( $# == 2 && $mode == --clear-pending && $2 == --confirm-reconciled ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live] | --clear-pending --confirm-reconciled'
 CONFIG=/etc/homelab-runner/reset.conf
 trusted_path "$CONFIG"
 [[ -f $CONFIG ]] || die 'config must be a regular file'
@@ -29,7 +29,7 @@ service_name "$GUEST_SERVICE" || die 'invalid guest service'
 [[ $RUNNER_DIR =~ ^/[a-zA-Z0-9_/-]+$ && $RUNNER_DIR != / && $RUNNER_DIR != */ ]] || die 'invalid runner install directory'
 [[ $IDLE_SECONDS =~ ^[1-9][0-9]{0,3}$ ]] && (( IDLE_SECONDS <= 3600 )) || die 'invalid idle interval'
 [[ $LOCKFILE =~ ^/var/lib/homelab-runner-reset/[a-zA-Z0-9_-]+\.lock$ ]] || die 'lock must be in the root-owned reset state directory'
-[[ -z $EXPECT_HOSTNAME || $EXPECT_HOSTNAME =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || die 'invalid expected hostname'
+[[ $EXPECT_HOSTNAME =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || die 'invalid expected hostname'
 # Do not use the commonly world-writable /run/lock directory.
 trusted_path "$(dirname -- "$LOCKFILE")"
 [[ ! -e $LOCKFILE && ! -L $LOCKFILE ]] || trusted_path "$LOCKFILE"
@@ -40,15 +40,18 @@ flock -n 9 || die 'another reset is running'
 STATE_DIR=/var/lib/homelab-runner-reset
 trusted_path "$STATE_DIR"
 PENDING=$STATE_DIR/pending
-[[ ! -e $PENDING && ! -L $PENDING ]] || die 'pending reset: reconcile authoritative PVE state before another run'
 log() {
     local entry
     entry="$(date -u +%FT%TZ) runner-reset vmid=$VMID $1"
+    printf '%s\n' "$entry" >&2
     logger -t homelab-runner-reset -- "$entry"
-    printf '%s\n' "$entry"
 }
 intent() {
-    printf 'vmid=%s\nsnapshot=%s\nstep=%s\n' "$VMID" "$SNAPSHOT" "$1" > "$PENDING"
+    local record
+    record=$(mktemp "$STATE_DIR/.pending.XXXXXX")
+    printf 'vmid=%s\nsnapshot=%s\nhostname=%s\nstep=%s\n' "$VMID" "$SNAPSHOT" "$EXPECT_HOSTNAME" "$1" > "$record"
+    sync -f "$record"
+    mv -T -- "$record" "$PENDING"
     sync -f "$PENDING"
     sync -f "$STATE_DIR"
     log "intent=$1"
@@ -56,16 +59,53 @@ intent() {
 refuse() { log "REFUSE: $1"; exit 1; }
 trap 'log "failure; inspect pending latch and platform state before retry"' ERR
 
+pending_status() {
+    log 'pending reset: automatic work is stopped because a prior live step has no confirmed completion'
+    if [[ -f $PENDING && ! -L $PENDING ]]; then
+        trusted_path "$PENDING"
+        # Never print arbitrary latch contents.
+        local key value
+        while IFS='=' read -r key value; do
+            if [[ $key == step ]]; then
+                case "$value" in
+                    stop-runner|shutdown|rollback|start) log "unconfirmed step=$value" ;;
+                    *) log 'unconfirmed step=unrecognized; inspect the protected record locally' ;;
+                esac
+            fi
+        done < "$PENDING"
+    fi
+    log 'RECOVERY: disable timer; read the PVE shutdown task log and confirm its terminal result; run pct status for the configured VMID; stop manually only after an operator decision; reconcile all other pending operations and preserve evidence'
+    log 'RECOVERY: after reconciliation run runner-reset.sh --clear-pending --confirm-reconciled; this revalidates VMID, snapshot and hostname and clears only the latch; then observe with --status/--dry-run'
+}
+# No PVE call, including status/config, is allowed on an automatic retry.
+if [[ -e $PENDING || -L $PENDING ]]; then
+    pending_status
+    [[ $mode == --clear-pending ]] || exit 1
+fi
+
+validate_config() {
+    local text=$1 label=$2 line key value
+    local -A fields=()
+    while IFS= read -r line; do
+        [[ -z $line || $line == \#* ]] && continue
+        [[ $line =~ ^([a-zA-Z][a-zA-Z0-9_]*):[[:blank:]]*(.*)$ ]] || refuse "$label malformed config line"
+        key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
+        case "$key" in rootfs|unprivileged|hostname|template)
+            [[ ! -v fields[$key] ]] || refuse "$label duplicate identity field"
+            fields[$key]=$value ;;
+        esac
+    done <<< "$text"
+    [[ -n ${fields[rootfs]:-} ]] || refuse "$label rootfs missing"
+    [[ ${fields[unprivileged]:-} == 1 ]] || refuse "$label must be unprivileged"
+    [[ ${fields[template]:-0} == 0 ]] || refuse "$label must not be a template"
+    [[ ${fields[hostname]:-} == "$EXPECT_HOSTNAME" ]] || refuse "$label hostname mismatch"
+}
 validate_target() {
-    local config snapshot_config hostname snapshot_hostname
+    local config snapshot_config
     config=$(timeout 30 pct config "$VMID" 2>/dev/null) || refuse 'not a readable LXC container'
-    [[ $config == *'rootfs: '* && $config == *'unprivileged: 1'* ]] || refuse 'expected unprivileged LXC rootfs'
-    hostname=$(awk '$1 == "hostname:" {print $2}' <<< "$config")
-    [[ -n $hostname && ( -z $EXPECT_HOSTNAME || $hostname == "$EXPECT_HOSTNAME" ) ]] || refuse 'hostname mismatch'
+    validate_config "$config" current
     snapshot_config=$(timeout 30 pct config "$VMID" --snapshot "$SNAPSHOT" 2>/dev/null) || refuse 'snapshot does not exist'
-    [[ $snapshot_config == *'rootfs: '* && $snapshot_config == *'unprivileged: 1'* ]] || refuse 'snapshot is not an unprivileged LXC'
-    snapshot_hostname=$(awk '$1 == "hostname:" {print $2}' <<< "$snapshot_config")
-    [[ $snapshot_hostname == "$hostname" ]] || refuse 'snapshot hostname mismatch'
+    validate_config "$snapshot_config" snapshot
 }
 guest_state() {
     local state
@@ -89,21 +129,31 @@ fi' 2>/dev/null) || refuse 'Worker probe unknown'
 }
 dirty_state() {
     local result
-    # Only directory entries and a root-owned timestamp marker; no credentials.
-    # Guest-side errors are not a clean observation. Never follow symlinks.
-    result=$(timeout 30 pct exec "$VMID" -- /bin/bash -p -s -- "$RUNNER_DIR/_diag" <<'GUEST'
-set -euo pipefail
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
-diag=$1
-marker=/var/lib/homelab-runner/snapshot-marker
-[[ -d $diag && ! -L $diag && -f $marker && ! -L $marker ]]
-[[ $(stat -c '%u:%a' -- "$marker") == 0:644 ]]
-[[ ! -L /var/lib/homelab-runner && $(stat -c '%u:%a' /var/lib/homelab-runner) == 0:755 ]]
-find "$diag" -maxdepth 1 -type f -name 'Worker_*.log' -newer "$marker" -printf 'dirty\n' -quit
-GUEST
-    ) || refuse 'dirty observation unknown'
-    case "$result" in '') printf clean ;; dirty) printf dirty ;; *) refuse 'invalid dirty observation' ;; esac
+    # Root-only witness interface: no runner paths, logs or credentials are read.
+    result=$(timeout 30 pct exec "$VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-counter "$SNAPSHOT" 2>/dev/null) || result=unavailable
+    case "$result" in
+        0) printf clean ;;
+        baseline-mismatch) refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline' ;;
+        *)
+            if [[ ! $result =~ ^[1-9][0-9]*$ ]]; then
+                log 'WARNING: witness unavailable (service, counter, permissions or baseline); treating guest as DIRTY'
+            fi
+            printf dirty ;;
+    esac
 }
+
+if [[ $mode == --clear-pending ]]; then
+    [[ -f $PENDING && ! -L $PENDING ]] || refuse 'no regular pending record to clear'
+    trusted_path "$PENDING"
+    expected=$(printf 'vmid=%s\nsnapshot=%s\nhostname=%s' "$VMID" "$SNAPSHOT" "$EXPECT_HOSTNAME")
+    [[ $(head -n 3 -- "$PENDING") == "$expected" ]] || refuse 'pending identity does not match config'
+    validate_target
+    state=$(guest_state)
+    log "operator confirmed reconciliation; clearing latch only; guest=$state"
+    rm -- "$PENDING"
+    sync -f "$STATE_DIR"
+    exit 0
+fi
 
 validate_target
 [[ $(guest_state) == running ]] || refuse 'container must already be running'
@@ -125,19 +175,8 @@ service_state=$(timeout 30 pct exec "$VMID" -- systemctl show -p ActiveState --v
 [[ $service_state == inactive ]] || refuse 'runner did not become inactive'
 worker_absent || refuse 'Worker appeared after stopping runner; operator must reconcile'
 intent shutdown
-started=$SECONDS
-shutdown_rc=0
-timeout 75 pct shutdown "$VMID" --timeout 60 >/dev/null 2>&1 || shutdown_rc=$?
-elapsed=$((SECONDS - started))
-state=$(guest_state)
-if [[ $state == running ]]; then
-    # An early error is not a shutdown timeout. Never stop on that error.
-    (( shutdown_rc != 0 && elapsed >= 60 )) || refuse 'shutdown did not reach a known timeout'
-    intent stop-after-timeout
-    timeout 60 pct stop "$VMID" >/dev/null 2>&1 || refuse 'stop outcome unknown'
-    [[ $(guest_state) == stopped ]] || refuse 'stop not confirmed'
-fi
-[[ $(guest_state) == stopped ]] || refuse 'shutdown not confirmed'
+timeout 75 pct shutdown "$VMID" --timeout 60 --forceStop 0 >/dev/null 2>&1 || refuse 'shutdown failed or outcome unknown; pending shutdown retained; inspect the PVE task log, never retry automatically'
+[[ $(guest_state) == stopped ]] || refuse 'shutdown returned success but guest is not stopped; pending shutdown retained'
 intent rollback
 timeout 180 pct rollback "$VMID" "$SNAPSHOT" >/dev/null 2>&1 || refuse 'rollback outcome unknown'
 [[ $(guest_state) == stopped ]] || refuse 'post-rollback state unexpected'
@@ -150,6 +189,7 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 2
 done
 [[ $ready == yes ]] || refuse 'runner service not active after start'
+[[ $(dirty_state) == clean ]] || refuse 'restored witness is not zero/available: baseline mismatch or early job; reconcile before clearing pending'
 log 'reset complete; runner service active (GitHub online state not established)'
 rm -- "$PENDING"
 sync -f "$STATE_DIR"

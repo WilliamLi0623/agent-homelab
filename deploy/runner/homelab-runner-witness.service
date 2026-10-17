@@ -1,0 +1,19 @@
+[Unit]
+Description=Root-owned runner job witness
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/local/lib/homelab-runner/job-witness.sh
+Restart=always
+RestartSec=1s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/homelab-runner-witness
+
+[Install]
+WantedBy=multi-user.target

@@ -32,7 +32,7 @@ EXPECTED_HOSTNAME='<expected-hostname>'
 ```
 
 Before any step, read `pct config "$RUNNER_VMID"` and `pct status
-"$RUNNER_VMID"`; confirm hostname, `unprivileged: 1`, rootfs, and absence of
+"$RUNNER_VMID"`; confirm hostname, `unprivileged: 1`, rootfs, no `template: 1` in either current or snapshot config, and absence of
 extra mounts or container sockets. Retain an owner-controlled configuration
 record and old volume identity. Confirm `pct config --snapshot`, rollback,
 move-volume options and shutdown semantics on the installed PVE version.
@@ -80,7 +80,7 @@ rolled back; they are not the durable reset evidence.
 
    Review `sudo -l -U "$RUNNER_USER"` as guest root and group/socket/file
    permissions for other ways to gain root. The runner must not write its
-   unit, system directories, nft files, configuration, or snapshot marker.
+   unit, system directories, nft files, configuration, or witness state.
    Root-owned nftables is ineffective if the job can regain root.
 
 3. **Clean workspace and caches while the runner is stopped.** Inventory and
@@ -90,16 +90,41 @@ rolled back; they are not the durable reset evidence.
    read/copy its registration credentials. Check with a directory listing and
    process inventory that no job data or `Worker_*.log` remains. This includes
    caches outside the workspace; snapshot reset will otherwise preserve them.
-   Create the marker after cleanup (guest root):
+   Install the witness **before starting the runner**. Stage the reviewed
+   bundle in the guest under a root-owned directory with non-writable parents.
+   In the following guest-root commands, `BUNDLE` is that staging directory;
+   set `RUNNER_SERVICE` and `CLEAN_SNAPSHOT` to the same privately recorded
+   values used on the host. Check all existing destinations are root-owned
+   regular files/directories, never symlinks, before installation.
 
    ```sh
-   pct exec "$RUNNER_VMID" -- install -d -o root -g root -m 0755 /var/lib/homelab-runner
-   pct exec "$RUNNER_VMID" -- touch /var/lib/homelab-runner/snapshot-marker
-   pct exec "$RUNNER_VMID" -- chown root:root /var/lib/homelab-runner/snapshot-marker
-   pct exec "$RUNNER_VMID" -- chmod 0644 /var/lib/homelab-runner/snapshot-marker
-   pct exec "$RUNNER_VMID" -- find "$RUNNER_DIR/_diag" -maxdepth 1 -type f -name 'Worker_*.log' -print
-   # Required result: no Worker logs. Inspect marker ownership and parent mode too.
+   install -d -o root -g root -m 0755 /usr/local/lib/homelab-runner
+   install -o root -g root -m 0755 "$BUNDLE/common.sh" "$BUNDLE/job-witness.sh" /usr/local/lib/homelab-runner/
+   install -o root -g root -m 0644 "$BUNDLE/homelab-runner-witness.service" /etc/systemd/system/
+   install -d -o root -g root -m 0700 /var/lib/homelab-runner-witness
+   install -d -o root -g root -m 0755 "/etc/systemd/system/$RUNNER_SERVICE.d"
+   printf '[Unit]\nRequires=homelab-runner-witness.service\nAfter=homelab-runner-witness.service\n' > "/etc/systemd/system/$RUNNER_SERVICE.d/10-witness.conf"
+   chmod 0644 "/etc/systemd/system/$RUNNER_SERVICE.d/10-witness.conf"
+   systemctl daemon-reload
+   systemctl stop "$RUNNER_SERVICE" homelab-runner-witness.service
+   /usr/local/lib/homelab-runner/job-witness.sh --set-clean-baseline "$CLEAN_SNAPSHOT" "$RUNNER_SERVICE" --confirm-runner-stopped
+   systemctl enable --now homelab-runner-witness.service
+   systemctl is-active homelab-runner-witness.service
+   /usr/local/lib/homelab-runner/job-witness.sh --read-counter "$CLEAN_SNAPSHOT"
+   systemctl cat "$RUNNER_SERVICE"
+   # Required: counter 0, witness active, Requires/After on witness.
    ```
+
+   `--set-clean-baseline` requires both services inactive and no exact
+   `Runner.Worker` process. It writes `jobs-seen` as `0` plus a protected
+   `clean-baseline` record naming the intended snapshot and zero baseline.
+   Both files are root:root 0600 in a root:root 0700 directory. Each write
+   fsyncs a temporary file, atomically renames it, then fsyncs the directory.
+   The observer never initializes a missing counter to zero. Its daemon
+   holds an exclusive lock; only stopped, confirmed preparation can clear
+   the count. Read back ownership/modes and verify the runner user cannot
+   read or modify this directory. Keep the runner stopped and admission
+   paused until image preparation is complete.
 
 4. **Move rootfs to snapshot-capable ZFS, retaining the old volume.** With
    exact owner confirmation and durable intent, shut down gracefully and read
@@ -117,9 +142,12 @@ rolled back; they are not the durable reset evidence.
    Worker absence before the next step. If the move has an uncertain outcome,
    stop here and reconcile; never blindly reissue move-volume.
 
-5. **Create the initial clean snapshot.** Read back the root-owned marker and
-   empty Worker log directory again. With the service enabled for boot but
-   currently stopped, shut down the container and read back stopped. Record
+5. **Create the initial clean snapshot.** Stop the runner and witness again,
+   check Worker absence, and repeat `--set-clean-baseline` above for
+   `$CLEAN_SNAPSHOT`. Restart only the witness and read back counter `0`.
+   This reset must occur immediately before capturing the clean disk; any
+   intervening Worker requires cleanup and fresh baseline preparation. With the service enabled for boot
+   but currently stopped, shut down the container and read back stopped. Record
    intent, run `pct snapshot "$RUNNER_VMID" "$CLEAN_SNAPSHOT"`, and read it
    back using `pct config "$RUNNER_VMID" --snapshot "$CLEAN_SNAPSHOT"` and
    the PVE task record. Start the guest once, verify its state, then stop the
@@ -182,7 +210,9 @@ rolled back; they are not the durable reset evidence.
    IPv6 private targets use `[address]:port`. The probe also denies metadata
    TCP/80, tests public TCP/443, and queries every configured resolver over
    both UDP and TCP. Exit 0 requires every check to pass; exit 1 is failure,
-   and timeout exit 124 is incomplete evidence. The root operator must correlate
+   and timeout exit 124 is incomplete evidence. **PASS labels are connectivity
+   observations only.** A reachable private target BEFORE filtering and
+   corresponding drop counters AFTER filtering remain mandatory manual controls. The root operator must correlate
    private/metadata failures with nft drop counters; a refused connection alone
    does not prove the firewall caused it. Also test unlisted public TCP ports,
    non-resolver DNS, IPv6 ULA/link-local, required link-local neighbor discovery
@@ -191,10 +221,15 @@ rolled back; they are not the durable reset evidence.
    the established/related rule deliberately preserves existing connections.
 
    **Do not point the reset timer at the pre-egress snapshot.** With admission
-   still paused, repeat cleanup/empty-log and marker checks, shut down once,
-   and create the distinct `$FILTERED_SNAPSHOT`. Read its config and task
+   still paused, repeat cleanup, stop runner and witness, and run the guest
+   command `job-witness.sh --set-clean-baseline "$FILTERED_SNAPSHOT"
+   "$RUNNER_SERVICE" --confirm-runner-stopped` using the installed absolute
+   script path. Start only the witness and confirm `--read-counter
+   "$FILTERED_SNAPSHOT"` returns `0`; shut down once and create the distinct
+   `$FILTERED_SNAPSHOT`. Read its config and task
    result back. This snapshot must contain the installed filter, vars and
-   enabled unit, the runner drop-in, no sudo, empty job data and the marker.
+   enabled units, both runner dependencies, no sudo, empty job data and the
+   zero witness counter bound to this snapshot name.
    Start, verify boot-time firewall and enabled runner service, and run the
    non-root probes again. Keep both snapshots and the old volume. This extra
    snapshot is necessary because rollback would erase a later installation.
@@ -217,11 +252,14 @@ rolled back; they are not the durable reset evidence.
    ```
 
    This is strict `key=value` data, **not shell syntax**: no quoting, expansion
-   or spaces around `=`. EXPECT_HOSTNAME can be omitted; use it in production.
+   or spaces around `=`. EXPECT_HOSTNAME is required; both current and snapshot
+   configs must match it exactly. Templates and privileged/rootfs-less configs
+   are refused before any guest mutation. Duplicate identity keys are refused.
    The VMID is required, with no deployment default. Snapshot names are
    letters followed by letters/digits/underscore/hyphen, at most 40 characters;
    `current` is refused. RUNNER_DIR must be an absolute path of letters,
-   digits, slash, underscore and hyphen, with no trailing slash. IDLE_SECONDS
+   digits, slash, underscore and hyphen, with no trailing slash. It is retained
+   for config compatibility and is never used for dirty detection. IDLE_SECONDS
    is 1..3600. LOCKFILE must be directly in the protected host state directory.
    No runner credential file is read, transported or logged by the resetter.
 
@@ -255,11 +293,16 @@ rolled back; they are not the durable reset evidence.
    enable the timer. Read back its next trigger and journal results. The script
    validates current LXC identity and snapshot before observing, and again
    immediately before mutation. It stops the runner gracefully, confirms it
-   inactive and Worker absent, requests shutdown with a 60-second timeout,
-   and uses force-stop only after a non-success lasting at least 60 seconds
-   plus a positive running-state read-back. An early shutdown error never
-   permits force-stop. It rolls back once, starts once, then waits for the
-   guest service active. Service active does **not** prove GitHub online.
+   inactive and Worker absent, then submits exactly one
+   `pct shutdown "$RUNNER_VMID" --timeout 60 --forceStop 0`. **There is no
+   automatic force-stop.** Any nonzero result (including outer CLI timeout),
+   or success while still running, retains the pending latch and exits
+   nonzero without stop, rollback or start. Elapsed time cannot settle a PVE
+   task. Only confirmed stopped success allows one rollback and one start.
+   After service readiness it also requires the restored witness counter to
+   be available and zero; a nonzero value could mean a bad baseline or an
+   early job, so it retains the latch for operator reconciliation. Service
+   active does **not** prove GitHub online.
 
 8. **Acceptance on the exact installed commit.** Record artifact hashes and
    the real runner identity/labels. Admit a synthetic first job which creates
@@ -282,11 +325,26 @@ the listener gracefully and re-checking Worker absence minimizes the window
 but cannot make the remote assignment atomic with host shutdown.
 
 This periodic observer is **not a guarantee of a reset before every job**.
-Back-to-back jobs can start before the timer/idle window; jobs can remove or
-backdate their writable Worker logs, and short processes can fall between
-samples. Dirty detection requires a newer `Worker_*.log` and a trusted marker;
-missing directories, marker failures and probe errors refuse action, but
-absence of logs is not proof against hostile job code. Snapshot restoration
+Back-to-back jobs can start before the timer/idle window. The root witness
+polls `/proc/*/comm` once per second, matching exactly `Runner.Worker`, and
+increments a durable counter once for each new PID observed during its
+process lifetime. A restart may count a still-running PID again (safe dirty
+bias); no wall-clock value determines cleanliness. Clock rollback, backdated
+logs, rotation and deleted logs cannot clear this counter. Job code cannot
+hide the Worker process or touch this root-owned counter without root; that
+assumption must be verified by the no-sudo/root-isolation acceptance checks.
+Polling can miss a Worker living less than one second (a real CI job cannot
+under the task's workload assumption: checkout alone takes seconds). This is
+a sampling limit, not proof of atomic job admission.
+
+A missing, unreadable, malformed or incorrectly owned counter, missing
+baseline record or inactive witness is logged loudly as unavailable and
+counted **DIRTY**, never clean. An explicit snapshot/baseline-name or recorded
+zero-baseline mismatch refuses reset before mutation. Snapshot disk contents
+cannot be read while stopped through this interface: the operator must prove
+zero before taking the snapshot. The post-start zero check is an additional
+fail-stopped check, not proof against an incorrectly captured baseline.
+Snapshot restoration
 does not undo network effects or prove registration credentials were never
 exposed. Egress permits public HTTPS/HTTP, including possible public relays;
 it is not a domain allowlist or exfiltration barrier. Public-address services
@@ -295,15 +353,42 @@ DHCP, NTP and other new outbound protocols are denied. Supply compatible
 static addressing/time configuration and verify boot networking, including
 IPv6 ND, before live acceptance. Strict per-job isolation remains unproven.
 
-The root-owned host file `/var/lib/homelab-runner-reset/pending` is synced
-before every live step and retained on failure. A failed or interrupted run
-leaves future timer invocations blocked. Disable the timer, preserve the
-pending file and journal, inspect PVE task completion, snapshot identity,
-guest status and service/Worker state. Obtain a specific recovery decision;
-do not replay an unknown rollback/start/stop. Once the outcome is established
-and any needed owner-approved recovery is read back, archive the exact
-pending record outside that path. Only then can observation resume. Do not
-manually delete the lock file while a process might still hold its inode.
+The root-owned host file `/var/lib/homelab-runner-reset/pending` is atomically
+replaced and synced before every live step and retained on failure. All later
+timer/live/dry-run/status invocations refuse **before any PVE call** while it
+exists. `--status` logs why work is stopped, the unconfirmed step and the
+recovery steps to stderr and the host journal. There is no automatic retry.
+
+For recovery, record intent and disable the timer; let any running reset
+process settle and preserve the exact pending file and journal in an
+operator-controlled evidence location. **Read the PVE task log for the
+original shutdown task** and establish its terminal outcome; an outer CLI
+timeout or `running` status is not a terminal task result. Confirm the exact
+guest with `pct status "$RUNNER_VMID"`. If the operator decides a manual
+stop is necessary after resolving that task, record that specific decision,
+submit `pct stop "$RUNNER_VMID"` once and read back its task and stopped
+state. Never replay an unknown rollback/start/stop. Reconcile snapshot,
+service/Worker and all pending operations before proceeding.
+
+After authoritative reconciliation and any owner-approved recovery, use this
+**explicit** host command (do not remove the pending file by hand):
+
+```sh
+/usr/local/lib/homelab-runner/runner-reset.sh --clear-pending --confirm-reconciled
+/usr/local/lib/homelab-runner/runner-reset.sh --status
+/usr/local/lib/homelab-runner/runner-reset.sh --dry-run
+```
+
+Latch-clear holds the same flock, requires the confirmation flag, compares
+recorded VMID/snapshot/hostname to the protected config, revalidates **both**
+PVE configs and reads the guest state before clearing only the latch. It does
+not stop, roll back or start anything and cannot prove the operator actually
+read the task log; the flag attests to that manual reconciliation. A changed
+config/latch identity is refused, not silently adopted. If the guest remains
+stopped, observation refuses until a separately authorized manual start is
+settled. Read back the journal and absence of the pending file before
+re-enabling dry-run observation. Do not delete the lock file while any process
+might hold its inode.
 
 Rollback procedures also require intent and read-back:
 
@@ -330,8 +415,9 @@ Rollback procedures also require intent and read-back:
 ## Offline evidence scope
 
 `python3 -m unittest discover -s tests/ci -p test_runner_hardening.py` runs
-shell syntax checks, safety-contract mutations, independently checked network
-constants and fake-PVE behavior. Existing CI already discovers this file;
+shell syntax checks, scratch-script guard mutations against behavioral
+fixtures, witness process/counter checks and a rendered-rule packet/order
+oracle. Static drop deletion checks are retained as supplementary evidence. Existing CI already discovers this file;
 no workflow change is needed. The source nft template uses named standard
 network constants rendered to ordinary CIDRs because the publication guard
 forbids literal private addresses, even in policy source. The rendered rules
@@ -339,6 +425,7 @@ are self-contained and inspectable with `install-egress.sh --print`.
 
 Fake commands do not validate installed PVE/nft versions, kernel capabilities,
 real systemd ordering, privileges, packet filtering, snapshot consistency or
-GitHub acceptance. `nft -c -f` must be executed successfully on the intended
-guest before applying. The delivery handoff records sandbox commands and
+GitHub acceptance. **Kernel/network-namespace packet tests are still required in an authorized
+environment**, including IPv6 ND, mapped/translation paths and conntrack.
+`nft -c -f` must be executed successfully on the intended guest before applying. The delivery handoff records sandbox commands and
 limitations. No source test or dry-run closes A01/C-01.
