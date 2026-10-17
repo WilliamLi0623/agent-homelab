@@ -37,8 +37,7 @@ extra mounts or container sockets. Retain an owner-controlled configuration
 record and old volume identity. Confirm `pct config --snapshot`, rollback,
 move-volume options and shutdown semantics on the installed PVE version.
 This source has not been tested against that installation. The guest needs
-Bash, systemd, nftables at `/usr/sbin/nft`, Python 3, coreutils/findutils and
-procps (`pgrep`). The host needs Bash, pct, flock, timeout, logger and sync.
+Bash, systemd, nftables at `/usr/sbin/nft`, Python 3, coreutils/findutils (including `readlink -e`). The host needs Bash, pct, flock, timeout, logger and sync.
 Package installation, if needed, is a separately recorded operator action.
 
 A journal entry example (fixed event labels; no credentials):
@@ -99,8 +98,14 @@ rolled back; they are not the durable reset evidence.
 
    ```sh
    install -d -o root -g root -m 0755 /usr/local/lib/homelab-runner
-   install -o root -g root -m 0755 "$BUNDLE/common.sh" "$BUNDLE/job-witness.sh" /usr/local/lib/homelab-runner/
+   install -o root -g root -m 0755 "$BUNDLE/common.sh" "$BUNDLE/job-witness.sh" "$BUNDLE/worker_identity.py" /usr/local/lib/homelab-runner/
    install -o root -g root -m 0644 "$BUNDLE/homelab-runner-witness.service" /etc/systemd/system/
+   install -d -o root -g root -m 0755 /etc/homelab-runner
+   # RUNNER_DIR is the same privately configured absolute install path as on the host.
+   (umask 077; printf 'RUNNER_DIR=%s\n' "$RUNNER_DIR" > /etc/homelab-runner/identity.conf)
+   chown root:root /etc/homelab-runner/identity.conf
+   chmod 0600 /etc/homelab-runner/identity.conf
+   python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --report
    install -d -o root -g root -m 0700 /var/lib/homelab-runner-witness
    install -d -o root -g root -m 0755 "/etc/systemd/system/$RUNNER_SERVICE.d"
    printf '[Unit]\nBindsTo=homelab-runner-witness.service\nAfter=homelab-runner-witness.service\n' > "/etc/systemd/system/$RUNNER_SERVICE.d/10-witness.conf"
@@ -116,7 +121,7 @@ rolled back; they are not the durable reset evidence.
    ```
 
    `--set-clean-baseline` requires both services inactive and no exact
-   `Runner.Worker` process. It writes `jobs-seen` as `0` plus a protected
+   authenticated Worker process (definition and limits below). It writes `jobs-seen` as `0` plus a protected
    `clean-baseline` record naming the intended snapshot and zero baseline.
    All state files are root:root 0600 in a root:root 0700 directory. Each write
    fsyncs a temporary file, atomically renames it, then fsyncs the directory.
@@ -297,6 +302,7 @@ rolled back; they are not the durable reset evidence.
    GUEST_SERVICE=<runner-service>.service
    RUNNER_DIR=<absolute-runner-install-directory>
    IDLE_SECONDS=30
+   DIRTY_BUSY_TICKS=60
    LOCKFILE=/var/lib/homelab-runner-reset/reset.lock
    EXPECT_HOSTNAME=<expected-hostname>
    ```
@@ -309,8 +315,18 @@ rolled back; they are not the durable reset evidence.
    letters followed by letters/digits/underscore/hyphen, at most 40 characters;
    `current` is refused. RUNNER_DIR must be an absolute path of letters,
    digits, slash, underscore and hyphen, with no trailing slash. It is retained
-   for config compatibility and is never used for dirty detection. IDLE_SECONDS
-   is 1..3600. LOCKFILE must be directly in the protected host state directory.
+   as the expected guest installation identity. It must match the guest's
+   root:root 0600 `/etc/homelab-runner/identity.conf`, whose entire content is
+   one `RUNNER_DIR=<absolute-path>` line with a final newline. Unknown/duplicate
+   keys, symlinked config ancestry, writable/non-root config ancestry, invalid
+   paths and missing/non-executable binaries fail closed. Under that directory,
+   `bin/Runner.Worker` and `bin/Runner.Listener` must be canonical paths without
+   symlinks in any component; `readlink -e` validates both. The immediate parent
+   executable must be `bin/Runner.Listener`, not a shell running `runsvc.sh` or
+   a same-named executable elsewhere. Verify this actual lineage on the target
+   before rollout; an installation with different parentage needs review.
+   IDLE_SECONDS is 1..3600. DIRTY_BUSY_TICKS is optional, defaults to 60, and
+   accepts decimal integers 1..9999 with no leading zero. LOCKFILE must be directly in the protected host state directory.
    No runner credential file is read, transported or logged by the resetter.
 
    ```sh
@@ -326,7 +342,8 @@ rolled back; they are not the durable reset evidence.
    before enabling live mode. A timer fires one minute after completion of
    the previous observation; flock also excludes manual overlapping runs.
    Status/dry-run perform read-only guest probes, and may create the host
-   lock file, but never stop a service/guest or roll back. Default invocation
+   lock file and update root-only dirty/busy escalation records, but never stop
+   a service/guest or roll back. Default invocation
    is also dry-run. The idle interval is sampled at one-second intervals.
 
    After exact live-mode approval, disable the timer, wait for any active
@@ -375,19 +392,35 @@ the listener gracefully and re-checking Worker absence minimizes the window
 but cannot make the remote assignment atomic with host shutdown.
 
 This periodic observer is **not a guarantee of a reset before every job**.
-Back-to-back jobs can start before the timer/idle window. The root witness
-polls `/proc/*/comm` every half second, matching exactly `Runner.Worker`, and
-increments a durable counter once for each new PID observed during its
-process lifetime. A restart may count a still-running PID again (safe dirty
-bias); no wall-clock value determines cleanliness. Clock rollback, backdated
-logs, rotation and deleted logs cannot clear this counter. The process-visibility
-assumption is **unprivileged job code without ptrace access to the Worker**.
-The reviewed Linux probe found that the kernel refuses a cross-process write
-to another thread group's `/proc/<pid>/comm` with EINVAL; a same-thread-group
-write can succeed. This does not claim immunity to code injection into the
-Worker itself. Read back the target kernel's Yama/ptrace policy and validate
-process isolation live; sudo removal alone does not establish it. If the Yama
-control is absent or the policy permits injection, stop for an isolation review.
+Back-to-back jobs can start before the timer/idle window. Both the root
+witness (every half second) and resetter use the same `worker_identity.py`
+scanner. A Worker must have the configured canonical `/proc/PID/exe` and its
+immediate parent must have the configured Listener executable. PID starttime
+and parentage are re-read to reject an identity change during a matched scan.
+Process names are not authority: job-owned Python/sleep processes can call
+`prctl(PR_SET_NAME)` on themselves, but a `Runner.Worker` comm alone, a copied
+executable elsewhere, or a matching executable with the wrong parent does not
+count. Read/permission errors are unknown, not absent; detected replacement of
+a running configured binary is unknown. Proc sampling is not an atomic process
+snapshot and does not provide binary attestation or per-job isolation.
+
+The witness increments a durable counter once for each new authenticated PID
+observed during its process lifetime. Restart may double-count (safe dirty
+bias); no wall-clock value determines cleanliness. Logs, clock rollback,
+rotation and deleted logs cannot clear this counter. This assumes the expected
+Listener lineage and unprivileged job code without ptrace/injection access to
+the Worker or Listener. Read back Yama/ptrace policy and process isolation on
+the target; sudo removal alone does not establish them.
+
+**Writable runner installation remains an explicit limit.** The egress installer
+runs the identity helper's `--report` before any installation, printing numeric
+owner/group/mode for the install directory, `bin`, and both executables, plus
+an unconditional warning. Review job-user access through ancestors, groups and
+ACLs as well. These permissions are reported, not changed or refused: upstream
+runner self-update can require job-user write access. If job code can overwrite
+or replace these binaries/directories, it can forge executable identity; that
+attack is **out of scope** here. Path checks are not a claim of protected binary
+contents. Preserve the report and this residual risk in live acceptance.
 The root-only directory/files protect against direct unprivileged state writes;
 verify that boundary on the target as well. Polling can miss a Worker living less than one second (a real CI job cannot
 under the task's workload assumption: checkout alone takes seconds). This is
@@ -429,6 +462,39 @@ on a local network require additional operator policy. Input is unchanged;
 DHCP, NTP and other new outbound protocols are denied. Supply compatible
 static addressing/time configuration and verify boot networking, including
 IPv6 ND, before live acceptance. Strict per-job isolation remains unproven.
+
+Persistent dirty/busy observations cannot silently defer forever. Each completed
+observation (live, status or dry-run) with dirty witness state and an authenticated
+busy Worker increments host `/var/lib/homelab-runner-reset/dirty-busy` under the
+existing flock. Its first value, 1, records the first tick of the streak; it
+stores VMID/snapshot/hostname and a tick count, not a wall-clock deadline. Files
+are mode 0600, atomically replaced, file-synced before rename and directory-synced
+afterward in the root-owned 0700 host state directory. Records survive host and
+guest restarts; unreadable/garbage/wrong-permission or identity-mismatched
+retained records fail closed. An absent record starts a new streak; only root
+can remove it. A known clean or idle observation clears an un-escalated
+streak; failed/unknown probes preserve it and already exit nonzero. The default
+60-tick bound is conservative (roughly an hour at the one-minute timer cadence,
+plus probe time); manual observations count too, so it is not a duration guarantee.
+
+At the configured limit the resetter writes the same protected `stuck` record,
+logs **STUCK**, and exits nonzero. Every later invocation refuses before any PVE
+call while this marker exists, including when the guest has since become idle.
+Read `systemctl show homelab-runner-reset.service -p Result -p ExecMainStatus`
+and its journal; a failed oneshot/status read-back is the alert, not an external
+notification service. It never claims clean, stops a possibly active Worker,
+rolls back, or automatically closes admission in response to this escalation.
+**Closing admission under persistent contamination is an owner decision.**
+
+For a stuck escalation, disable the timer, preserve both records and journal,
+identify the live Worker/Listener and reconcile the contamination with the owner.
+Do not kill the Worker just to clear the signal. After an explicit owner decision
+and authoritative read-back, the root operator may archive and remove only the
+`stuck` and `dirty-busy` records, sync the state directory, then run status/dry-run
+and inspect the result before resuming. Clearing these records neither cleans
+the guest nor grants admission or a live reset. A `pending` mutation latch, if
+present, remains a separate reconciliation gate and must follow the procedure
+below; never remove it as part of stuck recovery.
 
 The root-owned host file `/var/lib/homelab-runner-reset/pending` is atomically
 replaced and synced before every live step and retained on failure. All later
@@ -507,15 +573,26 @@ transport/status/probe/baseline refusals to the observation-error cases; lock,
 pending/recovery, idle/dry-run, service-stop, shutdown/rollback/start, readiness
 and restored-zero guards to their corresponding behavior methods. Trusted-path
 calls map to `test_trusted_path_calls`, common ownership/mode/symlink guards to
-`test_common_path_guards`, and the embedded pgrep guard to its protocol test.
+`test_common_path_guards`, and the embedded identity-probe exit-status guard to its protocol test.
 Each guard must map to a callable test; unmapped refusal guards fail the harness.
-All 62 adopted mutants remain. Four stdlib multiprocessing workers run only the
+All 62 adopted guard cases remain (the name probe is now the identity probe); additional config/state guards are covered too. Four stdlib multiprocessing workers run only the
 mapped method per mutant, with reusable immutable command fixtures and private
 mutable copies. Grouped adversarial cases select the refusal message of the
 mutated guard, and stop at the first failed assertion. Results are reported in source order. Each mutant must parse as
 Bash and cause an assertion failure; harness errors do not count as detection.
 The full unmutated behavior suite still runs once. No workflows/timeouts changed;
 the handoff records measured before/after runtimes, not target-runner CI timing.
+The obsolete elapsed-time text substitution no longer changed the script, so
+each distinct shutdown outcome runs once, with an added real shortened CLI
+timeout and outstanding-task/latch control; no behavioral mutant is removed.
+
+`test_runner_identity.py` also compiles a small native fixture with `cc`: a
+configured Listener executable starts a configured Worker, and a job-owned
+Python process sets its own comm with prctl. Tests execute the real guest probe
+against `/proc` while all PVE/service mutations stay inert. Scratch config
+ownership checks substitute the test UID and omit host ancestry checks; these
+fixtures do not prove root/job-user isolation. Malformed config, binary aliases,
+wrong parents, copied executables and tick-bound escalation have negative controls.
 
 Fake commands do not validate installed PVE/nft versions, kernel capabilities,
 real systemd ordering, privileges, packet filtering, snapshot consistency or

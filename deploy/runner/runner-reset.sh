@@ -15,7 +15,7 @@ while IFS= read -r line || [[ -n $line ]]; do
     [[ -z $line || $line == \#* ]] && continue
     [[ $line == *=* ]] || die 'config must contain key=value lines'
     key=${line%%=*}; value=${line#*=}
-    case "$key" in VMID|SNAPSHOT|GUEST_SERVICE|RUNNER_DIR|IDLE_SECONDS|LOCKFILE|EXPECT_HOSTNAME) ;; *) die 'unknown config key' ;; esac
+    case "$key" in VMID|SNAPSHOT|GUEST_SERVICE|RUNNER_DIR|IDLE_SECONDS|LOCKFILE|EXPECT_HOSTNAME|DIRTY_BUSY_TICKS) ;; *) die 'unknown config key' ;; esac
     [[ ! -v settings[$key] && -n $value ]] || die 'duplicate or empty config key'
     settings[$key]=$value
 done < "$CONFIG"
@@ -23,6 +23,8 @@ VMID=${settings[VMID]:-}; SNAPSHOT=${settings[SNAPSHOT]:-}
 GUEST_SERVICE=${settings[GUEST_SERVICE]:-}; RUNNER_DIR=${settings[RUNNER_DIR]:-}
 IDLE_SECONDS=${settings[IDLE_SECONDS]:-}; LOCKFILE=${settings[LOCKFILE]:-}
 EXPECT_HOSTNAME=${settings[EXPECT_HOSTNAME]:-}
+DIRTY_BUSY_TICKS=${settings[DIRTY_BUSY_TICKS]:-60}
+[[ $DIRTY_BUSY_TICKS =~ ^[1-9][0-9]{0,3}$ ]] || die 'invalid dirty busy tick limit'
 [[ $VMID =~ ^[1-9][0-9]{2,8}$ ]] || die 'invalid VMID'
 [[ $SNAPSHOT =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,39}$ && $SNAPSHOT != current ]] || die 'invalid snapshot name'
 service_name "$GUEST_SERVICE" || die 'invalid guest service'
@@ -83,6 +85,54 @@ if [[ -e $PENDING || -L $PENDING ]]; then
     [[ $mode == --clear-pending ]] || exit 1
 fi
 
+# Host-only ticks survive reboot; neither date nor guest state can age them out.
+# Validate retained records even when the current observation would be clean.
+BUSY=$STATE_DIR/dirty-busy
+STUCK=$STATE_DIR/stuck
+busy_ticks=0
+busy_identity=$(printf 'vmid=%s\nsnapshot=%s\nhostname=%s' "$VMID" "$SNAPSHOT" "$EXPECT_HOSTNAME")
+check_busy_record() {
+    local file=$1 content ticks
+    trusted_path "$file"
+    if [[ ! -f $file || $(stat -c '%a' -- "$file") != 600 ]]; then
+        refuse 'dirty-busy record must be root-only regular state'
+    fi
+    content=$(cat -- "$file")
+    ticks=${content##*$'\n'}
+    if [[ $content != "$busy_identity"$'\n'"$ticks" || ! $ticks =~ ^[1-9][0-9]{0,3}$ ]]; then
+        refuse 'dirty-busy record invalid or identity changed; reconcile'
+    fi
+    busy_ticks=$ticks
+}
+write_busy_record() {
+    local file=$1 record
+    record=$(mktemp "$STATE_DIR/.busy.XXXXXX")
+    printf '%s\n%s\n' "$busy_identity" "$busy_ticks" > "$record"
+    sync -f "$record"
+    mv -T -- "$record" "$file"
+    sync -f "$STATE_DIR"
+}
+if [[ -e $BUSY || -L $BUSY ]]; then check_busy_record "$BUSY"; fi
+if [[ -e $STUCK || -L $STUCK ]]; then
+    check_busy_record "$STUCK"
+    refuse 'STUCK: dirty/busy limit reached; preserve evidence, disable timer and ask owner about closing admission; no automatic stop or reset'
+fi
+busy_observation() {
+    if [[ $dirty == dirty && $idle == no ]]; then
+        # Saturate if a previously configured larger limit has since decreased.
+        if (( busy_ticks < DIRTY_BUSY_TICKS )); then busy_ticks=$((busy_ticks + 1)); fi
+        write_busy_record "$BUSY"
+        log "WARNING: dirty/busy deferral ticks=$busy_ticks limit=$DIRTY_BUSY_TICKS; admission unchanged"
+        if (( busy_ticks >= DIRTY_BUSY_TICKS )); then
+            write_busy_record "$STUCK"
+            refuse 'STUCK: dirty/busy limit reached; preserve evidence, disable timer and ask owner about closing admission; no automatic stop or reset'
+        fi
+    elif [[ -e $BUSY ]]; then
+        rm -- "$BUSY"
+        sync -f "$STATE_DIR"
+    fi
+}
+
 validate_config() {
     local text=$1 label=$2 line key value
     local -A fields=()
@@ -114,17 +164,17 @@ guest_state() {
 }
 worker_absent() {
     local result
-    # pct itself can fail with exit 1: never confuse that with pgrep's no-match.
+    # pct itself can fail with exit 1: never confuse it with authenticated absence.
     result=$(timeout 30 pct exec "$VMID" -- /bin/bash -p -c '
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if pgrep -x Runner.Worker >/dev/null; then
+if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1"; then
     printf busy
 else
     rc=$?
-    [[ $rc == 1 ]] || exit 2
+    [[ $rc == 10 ]] || exit 2
     printf absent
-fi' 2>/dev/null) || refuse 'Worker probe unknown'
+fi' _ "$RUNNER_DIR" 2>/dev/null) || refuse 'Worker probe unknown'
     case "$result" in busy) return 1 ;; absent) return 0 ;; *) refuse 'Worker probe unknown' ;; esac
 }
 dirty_state() {
@@ -167,6 +217,7 @@ for ((sample=0; sample<=IDLE_SECONDS; sample++)); do
     (( sample == IDLE_SECONDS )) || sleep 1
 done
 log "mode=$mode dirty=$dirty idle=$idle interval=$IDLE_SECONDS"
+busy_observation
 [[ $dirty == dirty && $idle == yes ]] || exit 0
 [[ $mode == --live ]] || { log 'would stop runner, recheck Worker, shutdown, rollback, start, verify'; exit 0; }
 

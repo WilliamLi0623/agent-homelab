@@ -7,8 +7,10 @@ require_root
 STATE_DIR=/var/lib/homelab-runner-witness
 trusted_path "$(dirname -- "$STATE_DIR")"
 [[ ! -e $STATE_DIR && ! -L $STATE_DIR ]] || trusted_path "$STATE_DIR"
+trusted_path /usr/local/lib/homelab-runner/worker_identity.py
 exec python3 -I -S - "$STATE_DIR" "$@" <<'PYTHON'
 import fcntl
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -93,17 +95,13 @@ def write(name, value):
             os.unlink(temporary)
 
 
+identity_spec = importlib.util.spec_from_file_location('worker_identity', '/usr/local/lib/homelab-runner/worker_identity.py')
+identity_module = importlib.util.module_from_spec(identity_spec)
+identity_spec.loader.exec_module(identity_module)
+
+
 def workers():
-    found = set()
-    for entry in proc.iterdir():
-        if not entry.name.isdecimal():
-            continue
-        try:
-            if (entry / 'comm').read_bytes() == b'Runner.Worker\n':
-                found.add(entry.name)
-        except (FileNotFoundError, ProcessLookupError):
-            continue  # The process exited between enumeration and read.
-    return found
+    return identity_module.workers(proc=proc)
 
 
 def service_state(service):
@@ -251,6 +249,6 @@ try:
                 if time.monotonic_ns() - last_scan > MAX_SCAN_NS:
                     count = record_gap(count, generation)
                 remove('observer-active')
-except (OSError, ValueError, subprocess.SubprocessError):
+except (OSError, ValueError, IndexError, subprocess.SubprocessError):
     fail('unavailable; preserve state and inspect service journal')
 PYTHON

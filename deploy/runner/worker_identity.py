@@ -1,0 +1,118 @@
+#!/usr/bin/python3
+"""Guest-root Worker identity, shared by witness and reset probe.
+
+Configuration is protected; runner binaries may remain job-writable for upstream
+self-update. This is executable path/parent identity, NOT binary attestation.
+"""
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+CONFIG = Path('/etc/homelab-runner/identity.conf')
+PROC = Path('/proc')
+
+
+def protected_config(path):
+    for item in (path, *path.parents):
+        info = item.lstat()
+        if (stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or
+                info.st_mode & 0o022):
+            raise ValueError('identity config must have protected root-owned ancestry')
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError('identity config must be a root-only regular file')
+
+
+def canonical_binary(path):
+    # readlink -e requires every component to exist. Reject aliases rather than
+    # trusting a symlink chosen by the job user (including a parent symlink).
+    resolved = subprocess.check_output(['/usr/bin/readlink', '-e', '--', str(path)],
+                                       text=True, timeout=5).strip()
+    if resolved != str(path) or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError('runner executable must be a canonical executable regular file')
+    return resolved
+
+
+def identity(expected=None):
+    protected_config(CONFIG)
+    data = CONFIG.read_text()
+    match = re.fullmatch(r'RUNNER_DIR=(/[a-zA-Z0-9_./-]+)\n', data)
+    if not match:
+        raise ValueError('invalid identity config')
+    directory = match[1]
+    if directory == '/' or directory.endswith('/') or any(p in ('', '.', '..') for p in directory[1:].split('/')):
+        raise ValueError('invalid runner directory')
+    if expected is not None and directory != expected:
+        raise ValueError('host/guest runner directory mismatch')
+    root = Path(directory)
+    return (canonical_binary(root / 'bin/Runner.Worker'),
+            canonical_binary(root / 'bin/Runner.Listener'))
+
+
+def incarnation(entry):
+    # comm may contain spaces and closing parentheses. Fields after the final
+    # ')' start at state; PPID and starttime distinguish reparenting/PID reuse.
+    fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+    return fields[1], fields[19]
+
+
+def workers(expected=None, proc=None):
+    worker, listener = identity(expected)
+    proc = PROC if proc is None else proc
+    found = set()
+    for entry in proc.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            before = incarnation(entry)
+            # /proc/PID/exe is a kernel link, not a comm supplied by job code.
+            executable = os.readlink(entry / 'exe')
+            if executable == worker + ' (deleted)':
+                raise ValueError('running Worker executable was replaced; reconcile')
+            if executable != worker:
+                continue
+            if str((entry / 'exe').resolve(strict=True)) != worker:
+                raise ValueError('Worker executable resolution changed')
+            parent = proc / before[0]
+            parent_before = incarnation(parent)
+            parent_exe = os.readlink(parent / 'exe')
+            if parent_exe == listener + ' (deleted)':
+                raise ValueError('running Listener executable was replaced; reconcile')
+            if parent_exe != listener:
+                continue
+            if str((parent / 'exe').resolve(strict=True)) != listener:
+                raise ValueError('Listener executable resolution changed')
+            if before != incarnation(entry) or parent_before != incarnation(parent):
+                raise ValueError('process identity changed during scan')
+            found.add(entry.name)
+        except (FileNotFoundError, ProcessLookupError):
+            # Exited/zombie processes and kernel threads have no executable.
+            # Permission and other errors propagate as UNKNOWN, never absent.
+            continue
+    return found
+
+
+def report():
+    worker, listener = identity()
+    print('WARNING: executable path/parent identity is not binary integrity; runner self-update remains enabled', file=sys.stderr)
+    for path in (Path(worker).parent.parent, Path(worker).parent, Path(worker), Path(listener)):
+        info = path.stat()
+        print(f'RUNNER INSTALL: {path} uid={info.st_uid} gid={info.st_gid} mode={stat.S_IMODE(info.st_mode):04o}', file=sys.stderr)
+    print('WARNING: audit job-user access including ancestors, groups and ACLs; writable binaries/directories allow identity forgery and are OUT OF SCOPE', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    try:
+        if sys.argv[1:] == ['--report']:
+            report()
+        elif len(sys.argv) == 3 and sys.argv[1] == '--probe':
+            # Reserve 10 for absence; Python startup/unhandled errors exit 1.
+            sys.exit(0 if workers(sys.argv[2]) else 10)
+        else:
+            raise ValueError('usage: --report | --probe RUNNER_DIR')
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        print('REFUSE: Worker identity unavailable; inspect protected config and executables', file=sys.stderr)
+        sys.exit(2)

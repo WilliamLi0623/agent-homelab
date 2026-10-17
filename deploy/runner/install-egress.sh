@@ -10,9 +10,11 @@ vars=/etc/homelab-runner/egress-vars.nft
 trusted_path "$vars"
 [[ -f $vars ]] || die 'vars must be a regular file'
 trusted_path "$HERE"
-for file in common.sh egress.nft render-egress.py verify-egress.sh verify-egress.py homelab-runner-egress.service; do
+for file in common.sh egress.nft render-egress.py verify-egress.sh verify-egress.py homelab-runner-egress.service worker_identity.py; do
     trusted_path "$HERE/$file"
 done
+# Validate protected guest identity and report install ownership/modes loudly.
+python3 -I -S "$HERE/worker_identity.py" --report
 candidate=$(mktemp)
 trap 'rm -f -- "$candidate"' EXIT
 python3 -I -S "$HERE/render-egress.py" "$HERE/egress.nft" "$vars" > "$candidate"
