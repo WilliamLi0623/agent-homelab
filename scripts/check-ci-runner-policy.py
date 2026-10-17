@@ -202,9 +202,64 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
          'with': {'persist-credentials': 'false'}},
         {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
          'with': {'go-version': '1.24.11', 'cache': 'true'}},
-        {'name': 'Install OpenSSH test dependency',
+        {'name': 'Check OpenSSH test dependencies',
          'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-         'run': 'sudo apt-get update && sudo apt-get install --yes openssh-client'},
+         'run': 'case "${GITHUB_WORKSPACE:-}" in\n'
+                "  *$'\\n'*|*$'\\r'*)\n"
+                "    printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE contains a newline or carriage return.\\n' >&2\n"
+                '    exit 1\n'
+                '    ;;\n'
+                '  /*) ;;\n'
+                '  *)\n'
+                "    printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must name an absolute directory.\\n' >&2\n"
+                '    exit 1\n'
+                '    ;;\n'
+                'esac\n'
+                '# Suppress the output delimiter; the sentinel preserves path bytes in Bash.\n'
+                '# Append it only on resolver success so printf cannot mask a readlink failure.\n'
+                'if ! workspace=$(/usr/bin/readlink -e -n -- "$GITHUB_WORKSPACE" && printf x); then\n'
+                "  printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE could not be resolved.\\n' >&2\n"
+                '  exit 1\n'
+                'fi\n'
+                'workspace=${workspace%x}\n'
+                'case "$workspace" in\n'
+                "  *$'\\n'*|*$'\\r'*)\n"
+                "    printf 'Cannot check OpenSSH dependencies: resolved GITHUB_WORKSPACE contains a newline or carriage return.\\n' >&2\n"
+                '    exit 1\n'
+                '    ;;\n'
+                'esac\n'
+                'if [ ! -d "$workspace" ]; then\n'
+                "  printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must resolve to an existing directory.\\n' >&2\n"
+                '  exit 1\n'
+                'fi\n'
+                'for tool in ssh ssh-keygen; do\n'
+                '  if ! resolved=$(/usr/bin/readlink -e -n -- "/usr/bin/$tool" && printf x); then\n'
+                '    printf \'Missing test dependency: /usr/bin/%s could not be resolved; runner image must provide openssh-client.\\n\' "$tool" >&2\n'
+                '    exit 1\n'
+                '  fi\n'
+                '  resolved=${resolved%x}\n'
+                '  case "$resolved" in\n'
+                "    *$'\\n'*|*$'\\r'*)\n"
+                '      printf \'Invalid test dependency: /usr/bin/%s resolves to a path containing a newline or carriage return; runner image must provide openssh-client.\\n\' "$tool" >&2\n'
+                '      exit 1\n'
+                '      ;;\n'
+                '  esac\n'
+                '  if [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then\n'
+                '    printf \'Missing or non-executable test dependency: /usr/bin/%s must resolve to an executable regular file; runner image must provide openssh-client.\\n\' "$tool" >&2\n'
+                '    exit 1\n'
+                '  fi\n'
+                '  case "$resolved" in\n'
+                '    "$workspace"|"${workspace%/}/"*)\n'
+                '      printf \'Invalid test dependency: /usr/bin/%s resolves inside GITHUB_WORKSPACE; runner image must provide openssh-client outside the workspace.\\n\' "$tool" >&2\n'
+                '      exit 1\n'
+                '      ;;\n'
+                '    /*) ;;\n'
+                '    *)\n'
+                '      printf \'Invalid test dependency: /usr/bin/%s must resolve to an absolute path.\\n\' "$tool" >&2\n'
+                '      exit 1\n'
+                '      ;;\n'
+                '  esac\n'
+                'done'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go build ./...'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go vet ./...'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
@@ -448,6 +503,29 @@ def strings(value):
         yield value
 
 
+def check_run_scripts(value):
+    """Reject privilege/system-package tokens even before contract comparison.
+
+    This is deliberately conservative, including comments and quoted arguments.
+    Join continuations and strip quote/escape characters to expose shell word
+    concatenation. This is not a shell interpreter: exact script pins below
+    remain mandatory for indirect expansion, encoding and every other change.
+    No rejected script or matched value is printed.
+    """
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key == "run" and isinstance(child, str):
+                joined = re.sub(r"\\\r?\n", "", child)
+                unquoted = joined.translate(str.maketrans("", "", "'\"\\"))
+                for script in (child, unquoted):
+                    require(not re.search(r"\b(?:sudo|su|apt(?:-get)?|dpkg)\b", script, re.I),
+                            "run scripts forbid privilege escalation or system package installation")
+            check_run_scripts(child)
+    elif isinstance(value, list):
+        for child in value:
+            check_run_scripts(child)
+
+
 def runner_choices(fields):
     """Enumerate finite axes OR include-only matrices; reject unresolved routing.
 
@@ -503,6 +581,7 @@ def check_steps(job, fields):
 
 
 def check(workflow):
+    check_run_scripts(workflow)
     require(isinstance(workflow, dict) and not set(workflow) - ROOT_KEYS, "unsupported workflow mapping")
     require(workflow.get("permissions") == {"contents": "read"}, "workflow needs only contents: read")
     require(workflow.get("name") == "CI", "workflow name must remain CI")

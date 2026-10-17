@@ -85,6 +85,25 @@ checker boundary. Writes to `GITHUB_ENV`/`GITHUB_PATH` by repository code or
 third-party actions are out of scope; pinning workflow scripts does not inspect
 arbitrary build/test code. External isolation and admission remain necessary.
 
+The Go job checks only `/usr/bin/ssh` and `/usr/bin/ssh-keygen`, ignoring inherited
+`PATH` entirely, without running either tool or installing packages. The runner
+image must provide `/usr/bin/readlink` (GNU coreutils) for canonical resolution.
+`GITHUB_WORKSPACE` must name an absolute, existing directory; both it and the tool
+paths are resolved through symlinks. Each tool must resolve to an executable
+regular file at an absolute path outside the resolved workspace. Missing,
+non-executable, directory and workspace-linked tools fail with a runner-image
+prerequisite message. This assumes trusted system binaries on the runner image;
+it does not attest their package provenance or protect a compromised runner.
+The check is defence in depth against a tampered system tool location; `/usr/bin`
+integrity is the runner image's responsibility.
+The policy pins this step's name and script, and rejects whole-word
+`sudo`, `su`, `apt`, `apt-get` and `dpkg` tokens in every run script, including
+case variants, quoted fragments, escapes, line continuations, wrappers, absolute
+paths, comments and arguments. Exact script contracts also reject indirect or
+encoded commands; the token check is not a general shell interpreter. Additional
+workflow files remain forbidden. This is a source control, not proof of runner
+privilege restrictions.
+
 ## Owner checklist: not performed or verified here
 
 - [ ] Use an ephemeral/just-in-time runner per job, or prove a clean snapshot
@@ -96,11 +115,14 @@ arbitrary build/test code. External isolation and admission remain necessary.
   other-guest mounts, container socket or reusable developer profile. Enforce
   egress restrictions externally; allow only required public dependency/Actions
   endpoints. Verify denied private-network and metadata-service reachability.
-- [ ] Resolve the inherited `sudo apt-get` OpenSSH dependency steps when preparing
-  the runner image. They are preserved in this bounded change and do not prove an
-  unprivileged execution environment. Provision OpenSSH in the clean image and
-  have the CI owner review replacing installation with a presence check before
-  claiming unprivileged acceptance; do not grant arbitrary passwordless sudo.
+- [ ] Verify the OpenSSH prerequisite and remove runner privilege: the workflow
+  no longer uses sudo (**source control only**). The runner image must provide
+  `openssh-client` at `/usr/bin/ssh` and `/usr/bin/ssh-keygen`, resolving to
+  executable regular files outside the workspace, plus `/usr/bin/readlink` for
+  resolution. Inherited `PATH` is not used for this prerequisite check. **Only after
+  this change is merged, the OWNER must remove passwordless sudo from the runner
+  account and verify the restriction.** That owner action remains **UNVERIFIED**;
+  this patch neither changes the account nor establishes an unprivileged runner.
 - [ ] Restrict the runner group to this repository. Confirm actual group access,
   runner identity and labels in an authorized run; YAML is not evidence of these
   settings. Do not register self-hosted runners with GitHub-hosted label names.
