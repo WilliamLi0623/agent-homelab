@@ -82,16 +82,24 @@ def workers(expected=None, proc=None):
             if parent_exe == listener + ' (deleted)':
                 raise ValueError('running Listener executable was replaced; reconcile')
             if parent_exe != listener:
-                continue
+                # A matching Worker is still potentially active even without
+                # authenticated lineage (including reparenting after exit).
+                raise ValueError('Worker lineage unavailable; reconcile')
             if str((parent / 'exe').resolve(strict=True)) != listener:
                 raise ValueError('Listener executable resolution changed')
             if before != incarnation(entry) or parent_before != incarnation(parent):
                 raise ValueError('process identity changed during scan')
             found.add(entry.name)
         except (FileNotFoundError, ProcessLookupError):
-            # Exited/zombie processes and kernel threads have no executable.
-            # Permission and other errors propagate as UNKNOWN, never absent.
-            continue
+            # ENOENT may belong to the PARENT or executable, not the Worker.
+            # Only a fresh check that the process entry itself vanished proves
+            # exit. A retained entry with incomplete records is uncertainty.
+            # Do not use exists(): it can suppress permission/other errors.
+            try:
+                entry.stat()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            raise ValueError('process still present after incomplete scan; reconcile')
     return found
 
 

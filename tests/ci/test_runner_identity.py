@@ -4,8 +4,10 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -84,8 +86,93 @@ class WorkerIdentity(unittest.TestCase):
         self.assertTrue((parent / 'exe').exists())
         self.assertTrue((child / 'exe').exists())
 
-    def test_wrong_parent_does_not_veto_reset(self):
+    def test_wrong_parent_is_unknown(self):
         self.worker_pair(wrong_parent=True)
+        self.assert_unknown_callers()
+
+    def assert_unknown_callers(self):
+        # Both entry points execute the same helper against this private tree.
+        with self.assertRaises((OSError, ValueError)):
+            self.helper().workers()
+        result, calls = self.case.run_case('identity-fixture')
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Worker probe unknown', result.stderr)
+        self.assertEqual(self.case.mutations(calls), [])
+        witness = hardening.WitnessBehavior()
+        witness.setUp()
+        self.addCleanup(witness.doCleanups)
+        body = witness.script.read_text().replace(str(witness.proc), str(self.proc))
+        body = body.replace(str(witness.base / 'worker_identity.py'), str(self.base / 'worker_identity.py'))
+        witness.script.write_text(body)
+        daemon = witness.start_daemon()
+        try:
+            _, stderr = daemon.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.fail('uncertain scan kept advertising witness readiness')
+        self.assertNotEqual(daemon.returncode, 0, stderr)
+        self.assertEqual(witness.notifications(), [])
+        self.assertTrue((witness.state / 'observer-active').exists())
+        self.assertFalse((witness.state / 'scan-progress').exists())
+        witness.assert_dirty()
+        baseline = witness.run_witness('--set-clean-baseline', 'clean-synthetic',
+                                      'runner-test.service', '--confirm-runner-stopped',
+                                      WITNESS_SERVICE_STATE='inactive')
+        self.assertNotEqual(baseline.returncode, 0)
+        self.assertTrue((witness.state / 'observer-active').exists())
+
+    def test_listener_exit_reparents_worker_to_init_is_unknown(self):
+        parent, child = self.worker_pair()
+        self.assertEqual(self.helper().workers(), {child.name})
+        shutil.rmtree(parent)
+        self.process('1', self.binary, parent='0', comm='init')
+        record = child / 'stat'
+        record.write_text(record.read_text().replace(' S 201 ', ' S 1 '))
+        self.assert_unknown_callers()
+
+    def test_parent_disappears_mid_scan_is_unknown(self):
+        parent, child = self.worker_pair()
+        helper = self.base / 'worker_identity.py'
+        # Inject ENOENT only when looking up lineage, after reading the Worker.
+        # Stable across subprocesses; no race timing or ambient /proc required.
+        body = helper.read_text().replace('parent_before = incarnation(parent)',
+            "raise FileNotFoundError('synthetic parent exit')\n            parent_before = incarnation(parent)")
+        helper.write_text(body)
+        self.assert_unknown_callers()
+
+    def test_missing_parent_is_unknown(self):
+        parent, child = self.worker_pair()
+        shutil.rmtree(parent)
+        self.assert_unknown_callers()
+
+    def test_witness_retains_dirty_state_after_authenticated_worker_loses_parent(self):
+        witness = hardening.WitnessBehavior()
+        witness.setUp()
+        self.addCleanup(witness.doCleanups)
+        witness.worker(202)
+        daemon = witness.start_ready()
+        witness.wait_count(1)
+        child = witness.proc / '202'
+        record = child / 'stat'
+        record.write_text(record.read_text().replace(' S 99 ', ' S 1 '))
+        shutil.rmtree(witness.proc / '99')
+        try:
+            _, stderr = daemon.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.fail('witness accepted lost lineage after an authenticated scan')
+        self.assertNotEqual(daemon.returncode, 0, stderr)
+        self.assertTrue((child / 'exe').exists())
+        self.assertTrue((witness.state / 'observer-active').exists())
+        witness.assert_dirty()
+        restarted = witness.start_daemon()
+        try:
+            restarted.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.fail('restart accepted orphaned Worker')
+        self.assertNotEqual(restarted.returncode, 0)
+        self.assertEqual(witness.assert_dirty().stdout, 'observation-gap\n')
+
+    def test_wrong_parent_and_different_executable_does_not_veto_reset(self):
+        self.worker_pair(wrong_parent=True, copied_worker=True)
         result, calls = self.case.run_case('identity-fixture')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.case.mutations(calls))
@@ -244,17 +331,26 @@ class WorkerIdentity(unittest.TestCase):
 
     def test_exited_entries_do_not_hide_a_live_worker(self):
         _, child = self.worker_pair()
-        # Preserve the existing exited/zombie/kernel-thread behavior. Missing
-        # entries are skipped; malformed or unreadable entries are UNKNOWN.
+        # Enumerate a vanished entry, then recheck that its directory is gone.
         vanished = self.process('301', self.binary)
-        (vanished / 'stat').unlink()
-        zombie = self.process('302', self.binary)
-        (zombie / 'exe').unlink()
-        self.assertEqual(self.helper().workers(proc=self.proc), {child.name})
+        entries = list(self.proc.iterdir())
+        shutil.rmtree(vanished)
+        with mock.patch.object(Path, 'iterdir', return_value=iter(entries)):
+            self.assertEqual(self.helper().workers(proc=self.proc), {child.name})
         result, calls = self.case.run_case('identity-fixture')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('idle=no', result.stderr)
         self.assertEqual(self.case.mutations(calls), [])
+
+    def test_missing_worker_record_without_proven_exit_is_unknown(self):
+        _, child = self.worker_pair()
+        (child / 'stat').unlink()
+        self.assert_unknown_callers()
+
+    def test_missing_exe_without_proven_exit_is_unknown(self):
+        _, child = self.worker_pair()
+        (child / 'exe').unlink()
+        self.assert_unknown_callers()
 
     def test_production_defaults_ignore_environment_and_cli_overrides(self):
         source = hardening.DEPLOY / 'worker_identity.py'
@@ -288,3 +384,35 @@ class WorkerIdentity(unittest.TestCase):
         self.assertIn("workers(sys.argv[2])", source.read_text())
         self.assertIn("proc = Path('/proc')", witness)
         self.assertIn('exec python3 -I -S - "$STATE_DIR" "$@"', witness)
+
+
+class ConfigTrust(unittest.TestCase):
+    def test_original_config_trust_metadata(self):
+        # Execute ORIGINAL code, with an OS metadata seam rather than replacing
+        # the owner predicate or omitting ancestors as integration fixtures do.
+        module = types.ModuleType('original_identity')
+        exec(compile(hardening.source_text('worker_identity.py'),
+                     'worker_identity.py', 'exec'), module.__dict__)
+        path = Path('/synthetic/identity.conf')
+        baseline = {item: os.stat_result((stat.S_IFREG | 0o600 if item == path
+                                         else stat.S_IFDIR | 0o755,
+                                         0, 0, 1, 0, 0, 0, 0, 0, 0))
+                    for item in (path, *path.parents)}
+        def check(records):
+            with mock.patch.object(Path, 'lstat', lambda item: records[item]), \
+                    mock.patch.object(Path, 'stat', lambda item: records[item]):
+                module.protected_config(path)
+        check(baseline)
+        for item in baseline:
+            for damage in ('foreign-owner', 'group-write', 'world-write', 'symlink'):
+                records = baseline.copy()
+                values = list(records[item])
+                if damage == 'foreign-owner':
+                    values[4] = 65534
+                elif damage == 'symlink':
+                    values[0] = stat.S_IFLNK | 0o700
+                else:
+                    values[0] |= 0o020 if damage == 'group-write' else 0o002
+                records[item] = os.stat_result(values)
+                with self.subTest(path=item, damage=damage), self.assertRaises(ValueError):
+                    check(records)

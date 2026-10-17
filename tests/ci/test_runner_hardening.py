@@ -41,7 +41,7 @@ def identity_fixture(base):
     config.write_text(f'RUNNER_DIR={install}\n')
     config.chmod(0o600)
     helper = base / 'worker_identity.py'
-    body = (DEPLOY / 'worker_identity.py').read_text()
+    body = source_text('worker_identity.py')
     body = body.replace("CONFIG = Path('/etc/homelab-runner/identity.conf')", f'CONFIG = Path({str(config)!r})')
     body = body.replace('info.st_uid != 0', 'info.st_uid != os.getuid()')
     body = body.replace('for item in (path, *path.parents):', 'for item in (path,):')
@@ -398,6 +398,7 @@ class ResetBehavior(unittest.TestCase):
         result, calls = self.run_case('busy')
         self.assertEqual(result.returncode, 0, result.stderr)
         record = self.state / 'dirty-busy'
+        self.assertTrue(record.exists(), 'busy streak was not persisted')
         self.assertTrue(record.read_text().endswith('\n1\n'))
         self.assertEqual(record.stat().st_mode & 0o777, 0o600)
         # Status and dry-run are also ticks. A known clean/idle observation
@@ -411,6 +412,7 @@ class ResetBehavior(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('STUCK', result.stderr)
         self.assertEqual(self.mutations(calls), [])
+        self.assertTrue((self.state / 'stuck').exists(), 'stuck marker was not persisted')
         self.assertEqual((self.state / 'stuck').stat().st_mode & 0o777, 0o600)
         before = len(calls)
         result, calls = self.run_case('clean', mode='--status')
@@ -427,6 +429,49 @@ class ResetBehavior(unittest.TestCase):
         result, calls = self.run_case('clean')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, [])
+
+    def test_dirty_busy_unknown_preserves_streak_and_lower_limit_saturates(self):
+        record = self.state / 'dirty-busy'
+        result, _ = self.run_case('busy')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = record.read_text()
+        result, calls = self.run_case('probe-error')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(record.exists(), 'unknown probe erased the streak')
+        self.assertEqual(record.read_text(), saved)
+        self.assertEqual(self.mutations(calls), [])
+        (self.base / 'reset.conf').write_text(self.config + 'DIRTY_BUSY_TICKS=1\n')
+        result, calls = self.run_case('busy')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('STUCK', result.stderr)
+        self.assertEqual(record.read_text(), saved)
+        self.assertEqual((self.state / 'stuck').read_text(), saved)
+        self.assertEqual(self.mutations(calls), [])
+
+    def test_dirty_busy_threshold_validation(self):
+        for value in ('0', '00', '01', '-1', '+1', '10000', '1+1', 'x', '1 ', '$(false)'):
+            with self.subTest(value=value):
+                (self.base / 'reset.conf').write_text(self.config + f'DIRTY_BUSY_TICKS={value}\n')
+                result, calls = self.run_case('busy')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
+        for value in ('1', '9999', None):
+            with self.subTest(value=value):
+                (self.base / 'reset.conf').write_text(self.config +
+                    (f'DIRTY_BUSY_TICKS={value}\n' if value else ''))
+                # Seed one tick below the bound; no thousands of subprocesses.
+                limit = int(value or '60')
+                record = self.state / 'dirty-busy'
+                if limit > 1:
+                    record.write_text(f'vmid=900001\nsnapshot=clean-synthetic\nhostname=example.invalid\n{limit - 1}\n')
+                    record.chmod(0o600)
+                result, calls = self.run_case('busy')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('STUCK', result.stderr)
+                self.assertTrue((self.state / 'stuck').exists())
+                self.assertEqual(self.mutations(calls), [])
+                record.unlink()
+                (self.state / 'stuck').unlink()
 
     def test_dirty_busy_damaged_record_refuses(self):
         for damage in ('garbage', 'identity', 'mode', 'symlink'):
@@ -1396,6 +1441,62 @@ def mutation_worker_init(stubs, sources):
     SOURCE_CACHE.update(sources)
 
 
+def run_reset_control(method):
+    outcome = unittest.TestResult()
+    ResetBehavior(method).run(outcome)
+    if outcome.testsRun != 1:
+        raise RuntimeError('reset control did not execute exactly one test')
+    return ([detail for _, detail in outcome.failures],
+            [detail for _, detail in outcome.errors],
+            [reason for _, reason in outcome.skipped])
+
+
+class ResetControlSuite(unittest.TestSuite):
+    """Parallel private fixtures; replay every result under its original name."""
+    def run(self, result, debug=False):
+        if debug:
+            return super().run(result, debug=True)
+        cases = list(self)
+        fixture = ResetBehavior()
+        fixture.setUp()
+        try:
+            sources = {name: source_text(name) for name in ('runner-reset.sh', 'common.sh')}
+            with multiprocessing.get_context('spawn').Pool(
+                    processes=4, initializer=mutation_worker_init,
+                    initargs=(str(fixture.bin), sources)) as pool:
+                outcomes = pool.map_async(run_reset_control,
+                    [case._testMethodName for case in cases], chunksize=1).get(timeout=150)
+        finally:
+            fixture.doCleanups()
+        if len(outcomes) != len(cases):
+            raise RuntimeError('reset control pool lost results')
+        for case, (failures, errors, skips) in zip(cases, outcomes):
+            if result.shouldStop:
+                break
+            result.startTest(case)
+            for detail in failures:
+                result.addFailure(case, (AssertionError, AssertionError(detail), None))
+            for detail in errors:
+                result.addError(case, (RuntimeError, RuntimeError(detail), None))
+            for reason in skips:
+                result.addSkip(case, reason)
+            if not (failures or errors or skips):
+                result.addSuccess(case)
+            result.stopTest(case)
+        return result
+
+
+def load_tests(loader, tests, pattern):
+    # Only ResetBehavior controls are parallelized. Mutants keep their own pool;
+    # daemon/watchdog tests remain serial. unittest -k filtering is preserved.
+    groups = []
+    for group in tests:
+        cases = list(group)
+        groups.append(ResetControlSuite(cases) if cases and
+                      all(isinstance(case, ResetBehavior) for case in cases) else group)
+    return unittest.TestSuite(groups)
+
+
 def run_guard_mutant(target):
     name, index, replacement, behavior = target
     lines = source_text(name).splitlines()
@@ -1496,7 +1597,7 @@ class GuardMutations(unittest.TestCase):
             self.assertEqual(len(matches), 1)
             targets.append(('runner-reset.sh', matches[0], replacement, test))
         print(f"Executing {len(targets)} scratch guard mutants against behavioral tests", flush=True)
-        self.assertGreaterEqual(len(targets), 62)  # Never drop the adopted mutants.
+        self.assertGreaterEqual(len(targets), 64)  # Never drop the adopted mutants.
         self.assertEqual(len({(name, index) for name, index, _, _ in targets}), len(targets))
         for _, _, _, behavior in targets:
             self.assertTrue(callable(getattr(ResetBehavior, behavior, None)), 'unmapped behavior: ' + behavior)

@@ -399,8 +399,15 @@ immediate parent must have the configured Listener executable. PID starttime
 and parentage are re-read to reject an identity change during a matched scan.
 Process names are not authority: job-owned Python/sleep processes can call
 `prctl(PR_SET_NAME)` on themselves, but a `Runner.Worker` comm alone, a copied
-executable elsewhere, or a matching executable with the wrong parent does not
-count. Read/permission errors are unknown, not absent; detected replacement of
+executable elsewhere does not count. A matching Worker executable with a wrong,
+missing or disappearing parent is **UNKNOWN**, never proof of absence. This
+includes a previously authenticated Worker reparented to PID 1 after Listener
+exit. The resetter refuses without shutdown, rollback or service stop; witness
+failure retains its uncertainty marker and cannot prepare a clean baseline.
+An ENOENT is discarded only after rechecking that the process entry itself is
+gone. A remaining entry with missing stat/exe records is conservatively unknown
+(including zombies/kernel threads with incomplete records); this may require
+operator reconciliation. Read/permission errors are unknown, not absent; detected replacement of
 a running configured binary is unknown. Proc sampling is not an atomic process
 snapshot and does not provide binary attestation or per-job isolation.
 
@@ -411,6 +418,20 @@ rotation and deleted logs cannot clear this counter. This assumes the expected
 Listener lineage and unprivileged job code without ptrace/injection access to
 the Worker or Listener. Read back Yama/ptrace policy and process isolation on
 the target; sudo removal alone does not establish them.
+
+**Process provenance remains a separate residual (A4, OPEN).** Even when both
+configured executable files are unchanged and protected from writes, unprivileged
+job code can manufacture a matching Listener/Worker pair by executing those
+files itself, for example with `LD_PRELOAD` or exec. Path/parent checks cannot
+distinguish that pair from the runner service's processes. A forged busy signal
+defers cleanup until the configured tick bound produces a loud **STUCK** marker
+and nonzero exit; cleanup then waits for the owner while admission stays open.
+A job executing only the real Worker outside a Listener instead causes repeated
+UNKNOWN refusals, with no automatic stop/reset; UNKNOWN preserves any existing
+streak and is not counted as an authenticated busy tick. Both cases can block
+cleanup. Root-observed runner service MainPID ancestry is the follow-up design
+and requires an owner decision. This round does not implement that boundary or
+claim A4 closure; this residual is independent of writable-install risk below.
 
 **Writable runner installation remains an explicit limit.** The egress installer
 runs the identity helper's `--report` before any installation, printing numeric
@@ -586,13 +607,24 @@ The obsolete elapsed-time text substitution no longer changed the script, so
 each distinct shutdown outcome runs once, with an added real shortened CLI
 timeout and outstanding-task/latch control; no behavioral mutant is removed.
 
-`test_runner_identity.py` also compiles a small native fixture with `cc`: a
-configured Listener executable starts a configured Worker, and a job-owned
-Python process sets its own comm with prctl. Tests execute the real guest probe
-against `/proc` while all PVE/service mutations stay inert. Scratch config
-ownership checks substitute the test UID and omit host ancestry checks; these
-fixtures do not prove root/job-user isolation. Malformed config, binary aliases,
-wrong parents, copied executables and tick-bound escalation have negative controls.
+`test_runner_identity.py` uses hermetic temporary process trees (exe links,
+stat/comm/status records), never ambient `/proc` or privileged processes. Both
+callers exercise orphaned Workers, disappearing parents and wrong-parent
+executables; different-executable lookalikes still permit absence. Integration
+fixtures substitute the test UID and omit host config ancestry checks, while
+separate tests execute the **original** config-trust function with injected OS
+metadata for foreign owners, writable ancestors and symlink ancestry. These
+fixtures do not prove real root/job-user isolation.
+
+`test_runner_identity_mutations.py` adds executable Python identity/config and
+shell streak/threshold/STUCK mutants to the existing 64 shell mappings. Four
+processes execute private behavioral fixtures; each mutant must parse and cause
+an assertion failure, with errors/timeouts rejected as harness failures. This
+includes deleting the original root-owner predicate, losing lineage, treating
+EACCES or an unproven exit as absence, and discarding durable busy/stuck state.
+Independent reset control tests also use four processes with private fixtures;
+their individual names, failures, errors and skips are replayed to unittest.
+Missing results or pool timeouts fail the suite. Witness timing tests remain serial.
 
 Fake commands do not validate installed PVE/nft versions, kernel capabilities,
 real systemd ordering, privileges, packet filtering, snapshot consistency or
