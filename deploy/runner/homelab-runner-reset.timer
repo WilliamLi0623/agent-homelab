@@ -1,0 +1,11 @@
+[Unit]
+Description=Check runner reset eligibility every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=1s
+Unit=homelab-runner-reset.service
+
+[Install]
+WantedBy=timers.target

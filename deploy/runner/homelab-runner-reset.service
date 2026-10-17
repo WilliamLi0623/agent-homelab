@@ -1,0 +1,13 @@
+[Unit]
+Description=Observe runner reset eligibility (live mode requires owner override)
+After=pve-cluster.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/local/lib/homelab-runner/runner-reset.sh --dry-run
+TimeoutStartSec=2h
+StandardOutput=journal
+StandardError=journal
