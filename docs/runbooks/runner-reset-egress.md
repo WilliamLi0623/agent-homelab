@@ -404,10 +404,18 @@ missing or disappearing parent is **UNKNOWN**, never proof of absence. This
 includes a previously authenticated Worker reparented to PID 1 after Listener
 exit. The resetter refuses without shutdown, rollback or service stop; witness
 failure retains its uncertainty marker and cannot prepare a clean baseline.
-An ENOENT is discarded only after rechecking that the process entry itself is
-gone. A remaining entry with missing stat/exe records is conservatively unknown
-(including zombies/kernel threads with incomplete records); this may require
-operator reconciliation. Read/permission errors are unknown, not absent; detected replacement of
+An ENOENT is discarded after rechecking that the process entry itself is gone,
+or, for a missing executable link, proving the retained group terminal. That
+proof requires a leader in state `Z` or `X`, every task in state `Z`/`X` in two
+matching task-list/stat reads, and unchanged leader parentage/starttime across
+the scan. Fully exited, unreaped groups are then skipped as authoritatively
+exited, so they do not block idle reset, witness readiness or baseline preparation.
+A zombie leader with any live thread remains **UNKNOWN**, as do missing,
+malformed, denied or changing records and nonterminal entries without an
+executable link. Kernel threads receive no special exemption. These hermetic
+fixtures do not prove real-kernel zombie-group semantics, PID-namespace visibility
+or LXC behavior; those remain target-environment verification gates.
+Read/permission errors are unknown, not absent; detected replacement of
 a running configured binary is unknown. Proc sampling is not an atomic process
 snapshot and does not provide binary attestation or per-job isolation.
 

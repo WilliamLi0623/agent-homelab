@@ -28,6 +28,22 @@ IDENTITY_MUTANTS = [
     ('absence-requires-no-candidate', '                entry.stat()',
      "                raise FileNotFoundError('mutated exit proof')",
      'WorkerIdentity', 'test_parent_disappears_mid_scan_is_unknown'),
+    ('terminal-disabled', 'if terminal_group(entry, before):', 'if False:',
+     'WorkerIdentity', 'test_terminal_unrelated_zombie_allows_idle_reset_and_ready'),
+    ('terminal-ignore-threads', "if any(record[0] not in ('Z', 'X') for record in records.values()):",
+     'if False:', 'WorkerIdentity', 'test_terminal_zombie_leader_with_live_thread_is_unknown'),
+    ('terminal-skip-second-read', 'second = snapshot()', 'second = first',
+     'WorkerIdentity', 'test_terminal_second_thread_read_must_be_terminal'),
+    ('terminal-ignore-task-changes', 'first != second or ', '',
+     'WorkerIdentity', 'test_terminal_unstable_task_listing_is_unknown'),
+    ('terminal-ignore-thread-incarnation', 'first != second or ', '',
+     'WorkerIdentity', 'test_terminal_changed_thread_starttime_is_unknown'),
+    ('terminal-ignore-initial-incarnation', 'if leader[1:] != before:', 'if False:',
+     'WorkerIdentity', 'test_terminal_changed_leader_starttime_is_unknown'),
+    ('terminal-ignore-final-incarnation', ' or terminal_record(entry) != leader', '',
+     'WorkerIdentity', 'test_terminal_leader_rechecked_after_task_reads'),
+    ('terminal-ignore-leader-task', 'if records.get(entry.name) != leader:', 'if False:',
+     'WorkerIdentity', 'test_terminal_task_leader_must_match_process_leader'),
 ]
 
 STATE_MUTANTS = [

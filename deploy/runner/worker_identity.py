@@ -59,6 +59,48 @@ def incarnation(entry):
     return fields[1], fields[19]
 
 
+def terminal_record(entry):
+    # Validate the fields used as exit evidence, including the PID/TID. As with
+    # incarnation(), comm can contain spaces and closing parentheses.
+    prefix, separator, tail = (entry / 'stat').read_text().rpartition(')')
+    fields = tail.split()
+    if (not separator or not prefix.startswith(entry.name + ' (') or
+            len(fields) < 20 or len(fields[0]) != 1 or
+            not re.fullmatch(r'[0-9]+', fields[1]) or
+            not re.fullmatch(r'[0-9]+', fields[19])):
+        raise ValueError('invalid terminal process record')
+    return fields[0], fields[1], fields[19]
+
+
+def terminal_group(entry, before):
+    # A missing exe alone is not exit proof: the main thread can be a zombie
+    # while another thread still runs. Require the entire group to be terminal
+    # in two complete task reads, bracketed by the same leader incarnation.
+    leader = terminal_record(entry)
+    if leader[1:] != before:
+        raise ValueError('terminal process identity changed during scan')
+    if leader[0] not in ('Z', 'X'):
+        return False
+
+    def snapshot():
+        tasks = list((entry / 'task').iterdir())
+        if (not tasks or any(not re.fullmatch(r'[1-9][0-9]*', task.name)
+                             for task in tasks)):
+            raise ValueError('invalid terminal task listing')
+        records = {task.name: terminal_record(task) for task in tasks}
+        if records.get(entry.name) != leader:
+            raise ValueError('terminal task leader missing or changed')
+        if any(record[0] not in ('Z', 'X') for record in records.values()):
+            raise ValueError('process group still has a possibly live thread')
+        return records
+
+    first = snapshot()
+    second = snapshot()
+    if first != second or terminal_record(entry) != leader:
+        raise ValueError('terminal process group changed during scan')
+    return True
+
+
 def workers(expected=None, proc=None):
     worker, listener = identity(expected)
     proc = PROC if proc is None else proc
@@ -69,7 +111,12 @@ def workers(expected=None, proc=None):
         try:
             before = incarnation(entry)
             # /proc/PID/exe is a kernel link, not a comm supplied by job code.
-            executable = os.readlink(entry / 'exe')
+            try:
+                executable = os.readlink(entry / 'exe')
+            except (FileNotFoundError, ProcessLookupError):
+                if terminal_group(entry, before):
+                    continue
+                raise
             if executable == worker + ' (deleted)':
                 raise ValueError('running Worker executable was replaced; reconcile')
             if executable != worker:

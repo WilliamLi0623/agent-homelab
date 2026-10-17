@@ -209,6 +209,244 @@ class WorkerIdentity(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def terminal_group(self, entry, state='Z', thread_state=None):
+        record = entry / 'stat'
+        record.write_text(record.read_text().replace(' S ', f' {state} ', 1))
+        (entry / 'exe').unlink()
+        leader = entry / 'task' / entry.name
+        leader.mkdir(parents=True)
+        (leader / 'stat').write_text(record.read_text())
+        if thread_state is not None:
+            thread = leader.parent / '303'
+            thread.mkdir()
+            (thread / 'stat').write_text(
+                '303 (thread) ' + thread_state + ' 201 ' + '0 ' * 17 + '101\n')
+
+    def shared_witness(self):
+        witness = hardening.WitnessBehavior()
+        witness.setUp()
+        self.addCleanup(witness.doCleanups)
+        body = witness.script.read_text().replace(str(witness.proc), str(self.proc))
+        body = body.replace(str(witness.base / 'worker_identity.py'),
+                            str(self.base / 'worker_identity.py'))
+        witness.script.write_text(body)
+        return witness
+
+    def assert_terminal_callers(self):
+        with self.subTest(caller='scanner'):
+            try:
+                found = self.helper().workers()
+            except (OSError, ValueError, IndexError) as error:
+                self.fail(f'terminal group prevented absence: {error}')
+            self.assertEqual(found, set())
+        with self.subTest(caller='reset'):
+            result, calls = self.case.run_case('identity-fixture')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([a[0] for a in self.case.mutations(calls)],
+                             ['exec', 'shutdown', 'rollback', 'start'])
+        witness = self.shared_witness()
+        with self.subTest(caller='baseline'):
+            baseline = witness.run_witness('--set-clean-baseline', 'clean-synthetic',
+                                          'runner-test.service', '--confirm-runner-stopped',
+                                          WITNESS_SERVICE_STATE='inactive')
+            self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        with self.subTest(caller='observer'):
+            daemon = witness.start_ready()
+            self.assertIsNone(daemon.poll())
+            self.assertEqual((witness.state / 'jobs-seen').read_text(), '0\n')
+            self.assertIn('READY=1', witness.notifications())
+
+    def test_terminal_unrelated_zombie_allows_idle_reset_and_ready(self):
+        self.process('201', self.install / 'bin/Runner.Listener')
+        child = self.process('302', self.binary, parent='201')
+        self.terminal_group(child)
+        self.assert_terminal_callers()
+
+    def test_terminal_worker_zombie_retained_by_listener_allows_idle(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child, thread_state='Z')
+        self.assert_terminal_callers()
+
+    def test_terminal_dead_group_allows_idle(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child, state='X', thread_state='X')
+        self.assert_terminal_callers()
+
+    def test_terminal_zombie_arriving_does_not_interrupt_observer(self):
+        self.process('201', self.install / 'bin/Runner.Listener')
+        witness = self.shared_witness()
+        daemon = witness.start_ready()
+        # Assemble off-tree so the fixture itself cannot expose partial writes.
+        original_proc = self.proc
+        self.proc = self.base / 'staging'
+        self.proc.mkdir()
+        child = self.process('302', self.binary, parent='201')
+        self.terminal_group(child)
+        self.proc = original_proc
+        before = witness.notifications().count('WATCHDOG=1')
+        child.rename(self.proc / child.name)
+        witness.await_condition(
+            lambda: witness.notifications().count('WATCHDOG=1') >= before + 3,
+            'terminal child stopped observer progress')
+        self.assertIsNone(daemon.poll())
+        self.assertEqual((witness.state / 'generation').read_text(), '1\n')
+        self.assertFalse((witness.state / 'gap').exists())
+        self.assertEqual(witness.run_witness('--read-counter', 'clean-synthetic').stdout, '0\n')
+
+    def test_terminal_zombie_leader_with_live_thread_is_unknown(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child, thread_state='S')
+        self.assert_unknown_callers()
+
+    def test_terminal_tasks_with_nonterminal_leader_are_unknown(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child)
+        record = child / 'stat'
+        record.write_text(record.read_text().replace(' Z ', ' S '))
+        self.assert_unknown_callers()
+
+    def test_terminal_task_leader_must_match_process_leader(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child, thread_state='Z')
+        leader = child / 'task' / child.name
+        record = leader / 'stat'
+        record.write_text(record.read_text().replace('100', '101'))
+        self.assert_unknown_callers()
+        shutil.rmtree(leader)
+        self.assert_unknown_callers()
+
+    def test_vanished_sibling_and_terminal_group_do_not_hide_live_worker(self):
+        _, child = self.worker_pair()
+        terminal = self.process('302', self.binary, parent='201')
+        self.terminal_group(terminal)
+        helper = self.base / 'worker_identity.py'
+        code = '''
+_fixture_iterdir = Path.iterdir
+def _with_vanished_sibling(path):
+    entries = list(_fixture_iterdir(path))
+    if path == PROC:
+        entries.insert(0, PROC / '404')
+    return iter(entries)
+Path = type('FixturePath', (type(Path()),), {'iterdir': _with_vanished_sibling})
+PROC = Path(PROC)
+'''
+        body = helper.read_text().replace('def workers(', code + '\n\ndef workers(', 1)
+        helper.write_text(body.replace('proc = PROC if proc is None else proc',
+                                       'proc = PROC if proc is None else Path(proc)'))
+        self.assertEqual(self.helper().workers(), {child.name})
+        result, calls = self.case.run_case('identity-fixture')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('idle=no', result.stderr)
+        self.assertEqual(self.case.mutations(calls), [])
+        witness = self.shared_witness()
+        daemon = witness.start_ready()
+        witness.wait_count(1)
+        self.assertIsNone(daemon.poll())
+        witness.assert_dirty()
+
+    def inject_terminal_fault(self, fault):
+        # OS boundary faults apply in the helper AND both caller subprocesses.
+        # They are deterministic across scans, with no host /proc or timing race.
+        helper = self.base / 'worker_identity.py'
+        code = '''
+_fixture_iterdir = Path.iterdir
+_fixture_read_text = Path.read_text
+_fixture_reads = {}
+def _fault_iterdir(path):
+    entries = list(_fixture_iterdir(path))
+    if path.name == 'task':
+        if FAULT == 'task-denied':
+            raise PermissionError('synthetic task denial')
+        if FAULT == 'listing':
+            count = _fixture_reads.get(path, 0) + 1
+            _fixture_reads[path] = count
+            if count % 2 == 0:
+                entries = [item for item in entries if item.name != '303']
+    return iter(entries)
+def _fault_read_text(path, *args, **kwargs):
+    value = _fixture_read_text(path, *args, **kwargs)
+    if path.name == 'stat' and path.parent.name == '202':
+        if FAULT == 'stat-denied' and path.parent.parent.name == 'task':
+            raise PermissionError('synthetic stat denial')
+        if FAULT in ('starttime', 'late-starttime') and path.parent.parent.name != 'task':
+            count = _fixture_reads.get(path, 0) + 1
+            _fixture_reads[path] = count
+            if (FAULT == 'starttime' and count == 1) or (FAULT == 'late-starttime' and count >= 3):
+                value = value.rstrip().rsplit(' ', 1)[0] + f' {100 + count}\\n'
+    if path.name == 'stat' and path.parent.name == '303':
+        count = _fixture_reads.get(path, 0) + 1
+        _fixture_reads[path] = count
+        if FAULT == 'thread-starttime':
+            value = value.rstrip().rsplit(' ', 1)[0] + f' {101 + count}\\n'
+        if FAULT == 'thread-live-second' and count % 2 == 0:
+            value = value.replace(' Z ', ' S ')
+    return value
+Path = type('FixturePath', (type(Path()),),
+            {'iterdir': _fault_iterdir, 'read_text': _fault_read_text})
+PROC = Path(PROC)
+'''.replace('FAULT', repr(fault))
+        body = helper.read_text().replace('def workers(', code + '\n\ndef workers(', 1)
+        helper.write_text(body.replace('proc = PROC if proc is None else proc',
+                                       'proc = PROC if proc is None else Path(proc)'))
+
+    def test_terminal_unstable_task_listing_is_unknown(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child, thread_state='Z')
+        self.inject_terminal_fault('listing')
+        self.assert_unknown_callers()
+
+    def test_terminal_changed_leader_starttime_is_unknown(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child)
+        self.inject_terminal_fault('starttime')
+        self.assert_unknown_callers()
+
+    def test_terminal_changed_thread_starttime_is_unknown(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child, thread_state='Z')
+        self.inject_terminal_fault('thread-starttime')
+        self.assert_unknown_callers()
+
+    def test_terminal_leader_rechecked_after_task_reads(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child)
+        self.inject_terminal_fault('late-starttime')
+        self.assert_unknown_callers()
+
+    def test_terminal_second_thread_read_must_be_terminal(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child, thread_state='Z')
+        self.inject_terminal_fault('thread-live-second')
+        self.assert_unknown_callers()
+
+    def test_terminal_incomplete_or_denied_evidence_is_unknown(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child, thread_state='Z')
+        helper = self.base / 'worker_identity.py'
+        original = helper.read_text()
+        for fault in ('task-denied', 'stat-denied'):
+            helper.write_text(original)
+            with self.subTest(fault=fault):
+                self.inject_terminal_fault(fault)
+                self.assert_unknown_callers()
+        helper.write_text(original)
+        task = child / 'task'
+        thread_stat = task / '303' / 'stat'
+        original_stat = thread_stat.read_text()
+        for bad in ('', 'garbage', '303 (thread) Z',
+                    original_stat.replace('101', 'invalid'),
+                    original_stat.replace('303 (', '999 (')):
+            with self.subTest(stat=bad):
+                thread_stat.write_text(bad)
+                self.assert_unknown_callers()
+        thread_stat.unlink()
+        self.assert_unknown_callers()
+        shutil.rmtree(task / child.name)
+        shutil.rmtree(task / '303')
+        self.assert_unknown_callers()  # Empty task list is not proof.
+        task.rmdir()
+        self.assert_unknown_callers()  # Missing task directory is not proof.
+
     def test_identity_fixture_never_enumerates_host_proc(self):
         module = self.helper()
         original = Path.iterdir
