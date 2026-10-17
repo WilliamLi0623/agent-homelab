@@ -20,6 +20,32 @@ def parse(text):
 
 
 class PolicyRegressionTests(unittest.TestCase):
+    def test_openssh_script_mutations_are_effective_and_rejected(self):
+        import copy
+        from mutation_sweep import openssh_script_mutations, yaml
+        workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
+        script = workflow['jobs']['go']['steps'][2]['run']
+        for name, changed in openssh_script_mutations(script):
+            with self.subTest(mutation=name):
+                self.assertNotEqual(script.strip(), changed.strip())
+                candidate = copy.deepcopy(workflow)
+                candidate['jobs']['go']['steps'][2]['run'] = changed
+                with self.assertRaises(POLICY.PolicyError):
+                    POLICY.check(parse(yaml(candidate)))
+
+    def test_path_based_openssh_check_is_rejected(self):
+        workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
+        workflow['jobs']['go']['steps'][2]['run'] = (
+            'for tool in ssh ssh-keygen; do\n'
+            '  if ! command -v "$tool" >/dev/null 2>&1; then\n'
+            "    printf 'Missing required test dependency: %s is not in PATH; "
+            'runner image must provide openssh-client.\\n\' "$tool" >&2\n'
+            '    exit 1\n'
+            '  fi\n'
+            'done')
+        with self.assertRaisesRegex(POLICY.PolicyError, 'contract'):
+            POLICY.check(workflow)
+
     def test_old_openssh_installation_is_rejected(self):
         from mutation_sweep import OLD_OPENSSH_SCRIPT
         workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())

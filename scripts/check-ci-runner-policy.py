@@ -204,12 +204,35 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
          'with': {'go-version': '1.24.11', 'cache': 'true'}},
         {'name': 'Check OpenSSH test dependencies',
          'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-         'run': 'for tool in ssh ssh-keygen; do\n'
-                '  if ! command -v "$tool" >/dev/null 2>&1; then\n'
-                "    printf 'Missing required test dependency: %s is not in PATH; "
+         'run': 'case "${GITHUB_WORKSPACE:-}" in\n'
+                '  /*) ;;\n'
+                '  *)\n'
+                "    printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must name an absolute directory.\\n' >&2\n"
+                '    exit 1\n'
+                '    ;;\n'
+                'esac\n'
+                'if ! workspace=$(/usr/bin/readlink -e -- "$GITHUB_WORKSPACE") || [ ! -d "$workspace" ]; then\n'
+                "  printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must resolve to an existing directory.\\n' >&2\n"
+                '  exit 1\n'
+                'fi\n'
+                'for tool in ssh ssh-keygen; do\n'
+                '  if ! resolved=$(/usr/bin/readlink -e -- "/usr/bin/$tool") || [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then\n'
+                "    printf 'Missing or non-executable test dependency: /usr/bin/%s must resolve to an executable regular file; "
                 'runner image must provide openssh-client.\\n\' "$tool" >&2\n'
                 '    exit 1\n'
                 '  fi\n'
+                '  case "$resolved" in\n'
+                '    "$workspace"|"${workspace%/}/"*)\n'
+                "      printf 'Invalid test dependency: /usr/bin/%s resolves inside GITHUB_WORKSPACE; "
+                'runner image must provide openssh-client outside the workspace.\\n\' "$tool" >&2\n'
+                '      exit 1\n'
+                '      ;;\n'
+                '    /*) ;;\n'
+                '    *)\n'
+                '      printf \'Invalid test dependency: /usr/bin/%s must resolve to an absolute path.\\n\' "$tool" >&2\n'
+                '      exit 1\n'
+                '      ;;\n'
+                '  esac\n'
                 'done'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go build ./...'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go vet ./...'},

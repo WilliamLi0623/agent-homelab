@@ -87,6 +87,52 @@ def yaml(value, indent=0):
     return text
 
 
+def openssh_script_mutations(script):
+    # Semantic removals/weakenings complement single-character changes. These
+    # are policy inputs only; never execute a mutated prerequisite script.
+    changes = (
+        ('tool-path/lookup', '/usr/bin/$tool', '$tool'),
+        ('tool-path/relative', '/usr/bin/$tool', './bin/$tool'),
+        ('tool-path/alternate', '/usr/bin/$tool', '/bin/$tool'),
+        ('tool-path/workspace', '/usr/bin/$tool', '$GITHUB_WORKSPACE/bin/$tool'),
+        ('resolver/lookup', '/usr/bin/readlink', 'readlink'),
+        ('resolver/alternate', '/usr/bin/readlink', '/bin/readlink'),
+        ('resolver/workspace', '/usr/bin/readlink', '$GITHUB_WORKSPACE/bin/readlink'),
+        ('resolver/missing-allowed', 'readlink -e --', 'readlink -m --'),
+        ('file/not-regular', '[ ! -f "$resolved" ]', '[ ! -e "$resolved" ]'),
+        ('file/directory', '[ ! -f "$resolved" ]', '[ ! -d "$resolved" ]'),
+        ('file/remove', ' || [ ! -f "$resolved" ]', ''),
+        ('executable/readable', '[ ! -x "$resolved" ]', '[ ! -r "$resolved" ]'),
+        ('executable/remove', ' || [ ! -x "$resolved" ]', ''),
+        ('conditions/conjunction', ' || ', ' && '),
+        ('workspace/unresolved', 'workspace=$(/usr/bin/readlink -e -- "$GITHUB_WORKSPACE")',
+         'workspace="$GITHUB_WORKSPACE"'),
+        ('workspace/remove-directory-test', ' || [ ! -d "$workspace" ]', ''),
+        ('workspace/other-variable', '${GITHUB_WORKSPACE:-}', '${PWD:-}'),
+        ('workspace/no-descendants', '"$workspace"|"${workspace%/}/"*', '"$workspace"'),
+        ('workspace/no-root', '"$workspace"|"${workspace%/}/"*', '"${workspace%/}/"*'),
+        ('workspace/unquoted', '"$workspace"|"${workspace%/}/"*', '$workspace|${workspace%/}/*'),
+        ('workspace/no-root-slash-handling', '${workspace%/}/', '${workspace}/'),
+        ('workspace/bypass', '"$workspace"|"${workspace%/}/"*', '"/synthetic-excluded"'),
+        ('absolute/allow-relative', '/*) ;;', '*) ;;'),
+        ('loop/no-ssh', 'for tool in ssh ssh-keygen;', 'for tool in ssh-keygen;'),
+        ('loop/no-keygen', 'for tool in ssh ssh-keygen;', 'for tool in ssh;'),
+        ('loop/empty', 'for tool in ssh ssh-keygen;', 'for tool in;'),
+        ('loop/ambient', 'for tool in ssh ssh-keygen;', 'for tool in $SYNTHETIC_TOOLS;'),
+        ('failure/success', 'exit 1', 'exit 0'),
+        ('failure/continue', 'exit 1', 'true'),
+    )
+    for name, before, after in changes:
+        assert before in script, 'missing OpenSSH mutation anchor: ' + name
+        yield name, script.replace(before, after)
+    # Every non-whitespace position: path literals, operators, quoting, tests,
+    # workspace exclusion, both tool names and diagnostics stay exactly pinned.
+    # Outer whitespace is intentionally normalized by the existing policy.
+    for index, char in enumerate(script):
+        if not char.isspace():
+            yield 'character/' + str(index), script[:index] + ('Y' if char == 'X' else 'X') + script[index + 1:]
+
+
 def cases(base):
     def changed(name, path, key, value=None, remove=False):
         workflow = copy.deepcopy(base)
@@ -100,6 +146,8 @@ def cases(base):
         return name, yaml(workflow)
 
     jobs = base['jobs']
+    for name, script in openssh_script_mutations(jobs['go']['steps'][2]['run']):
+        yield changed('openssh/' + name, ['jobs', 'go', 'steps', 2], 'run', script)
     for job, fields in jobs.items():
         for index, step in enumerate(fields['steps']):
             if 'run' not in step:

@@ -85,9 +85,16 @@ checker boundary. Writes to `GITHUB_ENV`/`GITHUB_PATH` by repository code or
 third-party actions are out of scope; pinning workflow scripts does not inspect
 arbitrary build/test code. External isolation and admission remain necessary.
 
-The Go job checks for `ssh` and `ssh-keygen` in `PATH`, without running either
-tool or installing packages. A missing tool fails with a runner-image prerequisite
-message. The policy pins this step's name and script, and rejects whole-word
+The Go job checks only `/usr/bin/ssh` and `/usr/bin/ssh-keygen`, ignoring inherited
+`PATH` entirely, without running either tool or installing packages. The runner
+image must provide `/usr/bin/readlink` (GNU coreutils) for canonical resolution.
+`GITHUB_WORKSPACE` must name an absolute, existing directory; both it and the tool
+paths are resolved through symlinks. Each tool must resolve to an executable
+regular file at an absolute path outside the resolved workspace. Missing,
+non-executable, directory and workspace-linked tools fail with a runner-image
+prerequisite message. This assumes trusted system binaries on the runner image;
+it does not attest their package provenance or protect a compromised runner.
+The policy pins this step's name and script, and rejects whole-word
 `sudo`, `su`, `apt`, `apt-get` and `dpkg` tokens in every run script, including
 case variants, quoted fragments, escapes, line continuations, wrappers, absolute
 paths, comments and arguments. Exact script contracts also reject indirect or
@@ -108,7 +115,9 @@ privilege restrictions.
   endpoints. Verify denied private-network and metadata-service reachability.
 - [ ] Verify the OpenSSH prerequisite and remove runner privilege: the workflow
   no longer uses sudo (**source control only**). The runner image must provide
-  `openssh-client`, including both `ssh` and `ssh-keygen` in `PATH`. **Only after
+  `openssh-client` at `/usr/bin/ssh` and `/usr/bin/ssh-keygen`, resolving to
+  executable regular files outside the workspace, plus `/usr/bin/readlink` for
+  resolution. Inherited `PATH` is not used for this prerequisite check. **Only after
   this change is merged, the OWNER must remove passwordless sudo from the runner
   account and verify the restriction.** That owner action remains **UNVERIFIED**;
   this patch neither changes the account nor establishes an unprivileged runner.

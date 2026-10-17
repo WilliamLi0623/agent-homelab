@@ -1,6 +1,7 @@
 """WP-9 acceptance: explicit supported scope and required offline gates."""
 import copy
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -20,32 +21,135 @@ class ActiveGates(unittest.TestCase):
     def setUp(self):
         self.workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
 
-    def test_openssh_presence_check_with_isolated_path(self):
+    def run_openssh_check(self, root, trusted, workspace, path):
         step = self.workflow['jobs']['go']['steps'][2]
         self.assertEqual(step['name'], 'Check OpenSSH test dependencies')
         self.assertEqual(step['shell'], '/bin/bash --noprofile --norc -p -e -o pipefail {0}')
         self.assertEqual(self.workflow['jobs']['go']['timeout-minutes'], '20')
-        # Only synthetic executables are visible. They fail if invoked: this
-        # must check presence, never execute a tool, install or access a network.
-        for available in ((), ('ssh',), ('ssh-keygen',), ('ssh', 'ssh-keygen')):
-            with self.subTest(available=available), tempfile.TemporaryDirectory() as tmp:
-                marker = Path(tmp) / 'executed'
-                for tool in available:
-                    executable = Path(tmp) / tool
-                    executable.write_text('#!/bin/bash\nprintf invoked > "' + str(marker) + '"\nexit 99\n')
-                    executable.chmod(0o755)
-                process = subprocess.run(
-                    ['/bin/bash', '--noprofile', '--norc', '-p', '-e', '-o', 'pipefail', '-c', step['run']],
-                    env={'PATH': tmp}, capture_output=True, text=True, timeout=5)
-                missing = [tool for tool in ('ssh', 'ssh-keygen') if tool not in available]
-                self.assertEqual(process.returncode, 1 if missing else 0)
-                if missing:
-                    self.assertIn(missing[0], process.stderr)
-                    self.assertIn('PATH', process.stderr)
-                    self.assertIn('runner image must provide openssh-client', process.stderr)
-                else:
-                    self.assertEqual(process.stderr, '')
-                self.assertFalse(marker.exists())
+        # Render only the fixed tool directory; the absolute system resolver
+        # stays unchanged. Use the exact fresh shell entry, with a script file.
+        script = root / 'presence.sh'
+        script.write_text(step['run'].replace('/usr/bin/$tool', str(trusted) + '/$tool'))
+        env = {'PATH': path}
+        if workspace is not None:
+            env['GITHUB_WORKSPACE'] = str(workspace)
+        process = subprocess.run(
+            shlex.split(step['shell'])[:-1] + [str(script)],
+            cwd=root / 'checkout [synthetic]', env=env,
+            capture_output=True, text=True, timeout=5)
+        self.assertFalse((root / 'executed').exists(), 'must not execute any synthetic tool')
+        self.assertEqual(process.stdout, '')
+        return process
+
+    def synthetic_tool(self, root, target):
+        target.write_text('#!/bin/bash\nprintf invoked > ' +
+                          shlex.quote(str(root / 'executed')) + '\nexit 99\n')
+        target.chmod(0o755)
+
+    def openssh_layout(self, root):
+        workspace = root / 'checkout [synthetic]'
+        trusted = root / 'trusted bin'
+        empty = root / 'empty'
+        for directory in (workspace, workspace / 'bin', trusted, empty):
+            directory.mkdir()
+        # Poison both current-directory and bin lookups, including resolver
+        # names: an unqualified helper must not be trusted either.
+        for directory in (workspace, workspace / 'bin'):
+            for tool in ('ssh', 'ssh-keygen', 'readlink', 'realpath'):
+                self.synthetic_tool(root, directory / tool)
+        paths = ('', '.', ':' + str(empty), str(empty) + ':',
+                 str(empty) + '::' + str(empty), 'bin', './bin',
+                 'bin:' + str(empty), './bin:' + str(empty),
+                 str(workspace / 'bin'), str(workspace / 'bin') + ':' + str(empty),
+                 str(workspace / 'bin') + ':' + str(trusted), str(empty), str(trusted))
+        return workspace, trusted, paths
+
+    def test_openssh_ignores_hostile_path_and_requires_executable_regular_files(self):
+        states = ('executable', 'missing', 'nonexecutable', 'directory', 'workspace-link')
+        # Test either tool independently and both together, with checkout,
+        # empty and trusted-only PATHs. Only two valid trusted tools may pass.
+        for states_pair in ((a, b) for a in states for b in states):
+            with self.subTest(states=states_pair), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workspace, trusted, paths = self.openssh_layout(root)
+                invalid = []
+                for tool, state in zip(('ssh', 'ssh-keygen'), states_pair):
+                    target = trusted / tool
+                    if state in ('executable', 'nonexecutable'):
+                        self.synthetic_tool(root, target)
+                        if state == 'nonexecutable':
+                            target.chmod(0o644)
+                    elif state == 'directory':
+                        target.mkdir()
+                    elif state == 'workspace-link':
+                        target.symlink_to(workspace / 'bin' / tool)
+                    if state != 'executable':
+                        invalid.append(tool)
+                for path in paths:
+                    with self.subTest(path=path):
+                        process = self.run_openssh_check(root, trusted, workspace, path)
+                        self.assertEqual(process.returncode, 1 if invalid else 0, process.stderr)
+                        if invalid:
+                            self.assertIn(invalid[0], process.stderr)
+                            self.assertIn('runner image must provide openssh-client', process.stderr)
+                        else:
+                            self.assertEqual(process.stderr, '')
+
+    def test_openssh_resolves_tool_and_workspace_symlinks(self):
+        for kind in ('outside-link', 'relative-outside-link', 'workspace-link',
+                     'relative-workspace-link', 'chain-to-workspace', 'directory-link',
+                     'broken-link', 'trusted-directory-in-workspace'):
+            for tool in ('ssh', 'ssh-keygen'):
+                with self.subTest(kind=kind, tool=tool), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    workspace, trusted, _ = self.openssh_layout(root)
+                    # Resolve the workspace too; lexical comparisons of its
+                    # symlink spelling would miss the checkout target.
+                    alias = root / 'workspace-alias'
+                    alias.symlink_to(workspace, target_is_directory=True)
+                    outside = root / (workspace.name + '-outside')
+                    outside.mkdir()
+                    self.synthetic_tool(root, outside / tool)
+                    if kind == 'trusted-directory-in-workspace':
+                        trusted = root / 'trusted-alias'
+                        trusted.symlink_to(workspace / 'bin', target_is_directory=True)
+                    else:
+                        other = 'ssh-keygen' if tool == 'ssh' else 'ssh'
+                        self.synthetic_tool(root, trusted / other)
+                        destinations = {
+                            'outside-link': outside / tool,
+                            'relative-outside-link': Path('..') / outside.name / tool,
+                            'workspace-link': workspace / 'bin' / tool,
+                            'relative-workspace-link': Path('..') / workspace.name / 'bin' / tool,
+                            'chain-to-workspace': alias / 'bin' / tool,
+                            'directory-link': outside,
+                            'broken-link': root / 'missing',
+                        }
+                        (trusted / tool).symlink_to(destinations[kind])
+                    process = self.run_openssh_check(root, trusted, alias, str(trusted))
+                    allowed = kind in ('outside-link', 'relative-outside-link')
+                    self.assertEqual(process.returncode, 0 if allowed else 1, process.stderr)
+                    if not allowed:
+                        self.assertIn(tool if kind != 'trusted-directory-in-workspace' else 'ssh',
+                                      process.stderr)
+                        self.assertIn('runner image must provide openssh-client', process.stderr)
+
+    def test_openssh_workspace_must_resolve_to_an_absolute_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace, trusted, _ = self.openssh_layout(root)
+            for tool in ('ssh', 'ssh-keygen'):
+                self.synthetic_tool(root, trusted / tool)
+            for value in (None, '', '.', 'bin', root / 'absent', trusted / 'ssh', '/'):
+                with self.subTest(workspace=value):
+                    process = self.run_openssh_check(root, trusted, value, str(trusted))
+                    self.assertEqual(process.returncode, 1, process.stderr)
+                    self.assertIn('GITHUB_WORKSPACE', process.stderr)
+            # Trailing slash and dot components must not weaken containment.
+            process = self.run_openssh_check(root, workspace / 'bin',
+                                            str(workspace) + '/./', '')
+            self.assertEqual(process.returncode, 1, process.stderr)
+            self.assertIn('GITHUB_WORKSPACE', process.stderr)
 
     def test_openssh_step_name_and_script_are_pinned(self):
         step = self.workflow['jobs']['go']['steps'][2]
