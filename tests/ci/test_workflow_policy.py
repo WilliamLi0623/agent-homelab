@@ -20,6 +20,64 @@ def parse(text):
 
 
 class PolicyRegressionTests(unittest.TestCase):
+    def test_old_openssh_installation_is_rejected(self):
+        from mutation_sweep import OLD_OPENSSH_SCRIPT
+        workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
+        workflow['jobs']['go']['steps'][2] = {
+            'name': 'Install OpenSSH test dependency',
+            'shell': POLICY.SHELL, 'run': OLD_OPENSSH_SCRIPT}
+        with self.assertRaisesRegex(POLICY.PolicyError, 'privilege escalation or system package'):
+            POLICY.check(workflow)
+
+    def test_privileged_scripts_in_every_job_are_rejected(self):
+        import copy
+        import tempfile
+        from mutation_sweep import PRIVILEGED_SCRIPTS, INDIRECT_PRIVILEGED_SCRIPTS, yaml
+        for source in (ROOT / '.github/workflows/ci.yml', ROOT / 'tests/ci/fixtures/safe.yml'):
+            baseline = parse(source.read_text())
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'workflow.yml'
+                for job, fields in baseline['jobs'].items():
+                    for index, step in enumerate(fields['steps']):
+                        if 'run' not in step:
+                            continue
+                        for script in PRIVILEGED_SCRIPTS + INDIRECT_PRIVILEGED_SCRIPTS:
+                            with self.subTest(source=source.name, job=job, step=index, script=script):
+                                candidate = copy.deepcopy(baseline)
+                                candidate['jobs'][job]['steps'][index]['run'] = script
+                                path.write_text(yaml(candidate))
+                                diagnostic = ('privilege escalation or system package'
+                                              if script in PRIVILEGED_SCRIPTS else
+                                              'privilege escalation or system package|contract|pinned')
+                                with self.assertRaisesRegex(POLICY.PolicyError, diagnostic):
+                                    POLICY.check_path(path)
+
+    def test_privileged_scripts_in_other_workflows_are_rejected(self):
+        import tempfile
+        from mutation_sweep import PRIVILEGED_SCRIPTS, yaml
+        baseline = (ROOT / '.github/workflows/ci.yml').read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / '.github/workflows'
+            directory.mkdir(parents=True)
+            main = directory / 'ci.yml'
+            main.write_text(baseline)
+            for suffix in ('.yml', '.yaml'):
+                other = directory / ('other' + suffix)
+                for script in PRIVILEGED_SCRIPTS:
+                    with self.subTest(suffix=suffix, script=script):
+                        other.write_text(yaml({'jobs': {'other': {'steps': [{'run': script}]}}}))
+                        with self.assertRaisesRegex(POLICY.PolicyError, 'unreviewed workflow'):
+                            POLICY.check_path(main)
+                        with self.assertRaisesRegex(POLICY.PolicyError, 'privilege escalation or system package'):
+                            POLICY.check_path(other)
+                other.unlink()
+
+    def test_command_rule_uses_whole_words(self):
+        # Exercise the token rule separately from exact script pinning, which
+        # still refuses these unreviewed commands in an actual workflow.
+        POLICY.check_run_scripts({'jobs': {'synthetic': {'steps': [{
+            'run': 'echo sudokus sudoers pseudo_sudo aptitude dpkg_query suit'}]}}})
+
     def test_fork_guard_alone_is_not_trust(self):
         text = """on: pull_request
 permissions:

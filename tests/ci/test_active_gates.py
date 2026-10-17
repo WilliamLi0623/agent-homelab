@@ -1,6 +1,7 @@
 """WP-9 acceptance: explicit supported scope and required offline gates."""
 import copy
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -18,6 +19,43 @@ ORDINARY = 'go test ' + ' '.join(PACKAGES) + ' -count=1 -timeout=10m'
 class ActiveGates(unittest.TestCase):
     def setUp(self):
         self.workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
+
+    def test_openssh_presence_check_with_isolated_path(self):
+        step = self.workflow['jobs']['go']['steps'][2]
+        self.assertEqual(step['name'], 'Check OpenSSH test dependencies')
+        self.assertEqual(step['shell'], '/bin/bash --noprofile --norc -p -e -o pipefail {0}')
+        self.assertEqual(self.workflow['jobs']['go']['timeout-minutes'], '20')
+        # Only synthetic executables are visible. They fail if invoked: this
+        # must check presence, never execute a tool, install or access a network.
+        for available in ((), ('ssh',), ('ssh-keygen',), ('ssh', 'ssh-keygen')):
+            with self.subTest(available=available), tempfile.TemporaryDirectory() as tmp:
+                marker = Path(tmp) / 'executed'
+                for tool in available:
+                    executable = Path(tmp) / tool
+                    executable.write_text('#!/bin/bash\nprintf invoked > "' + str(marker) + '"\nexit 99\n')
+                    executable.chmod(0o755)
+                process = subprocess.run(
+                    ['/bin/bash', '--noprofile', '--norc', '-p', '-e', '-o', 'pipefail', '-c', step['run']],
+                    env={'PATH': tmp}, capture_output=True, text=True, timeout=5)
+                missing = [tool for tool in ('ssh', 'ssh-keygen') if tool not in available]
+                self.assertEqual(process.returncode, 1 if missing else 0)
+                if missing:
+                    self.assertIn(missing[0], process.stderr)
+                    self.assertIn('PATH', process.stderr)
+                    self.assertIn('runner image must provide openssh-client', process.stderr)
+                else:
+                    self.assertEqual(process.stderr, '')
+                self.assertFalse(marker.exists())
+
+    def test_openssh_step_name_and_script_are_pinned(self):
+        step = self.workflow['jobs']['go']['steps'][2]
+        for key, value in (('name', 'Install OpenSSH test dependency'),
+                           ('run', 'true'), ('run', step['run'].replace('ssh-keygen', 'ssh'))):
+            with self.subTest(key=key, value=value):
+                candidate = copy.deepcopy(self.workflow)
+                candidate['jobs']['go']['steps'][2][key] = value
+                with self.assertRaises(POLICY.PolicyError):
+                    POLICY.check(candidate)
 
     def test_race_summary_names_its_executed_scope(self):
         jobs = self.workflow['jobs']

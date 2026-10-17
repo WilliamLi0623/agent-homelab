@@ -202,9 +202,15 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
          'with': {'persist-credentials': 'false'}},
         {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
          'with': {'go-version': '1.24.11', 'cache': 'true'}},
-        {'name': 'Install OpenSSH test dependency',
+        {'name': 'Check OpenSSH test dependencies',
          'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-         'run': 'sudo apt-get update && sudo apt-get install --yes openssh-client'},
+         'run': 'for tool in ssh ssh-keygen; do\n'
+                '  if ! command -v "$tool" >/dev/null 2>&1; then\n'
+                "    printf 'Missing required test dependency: %s is not in PATH; "
+                'runner image must provide openssh-client.\\n\' "$tool" >&2\n'
+                '    exit 1\n'
+                '  fi\n'
+                'done'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go build ./...'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go vet ./...'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
@@ -448,6 +454,29 @@ def strings(value):
         yield value
 
 
+def check_run_scripts(value):
+    """Reject privilege/system-package tokens even before contract comparison.
+
+    This is deliberately conservative, including comments and quoted arguments.
+    Join continuations and strip quote/escape characters to expose shell word
+    concatenation. This is not a shell interpreter: exact script pins below
+    remain mandatory for indirect expansion, encoding and every other change.
+    No rejected script or matched value is printed.
+    """
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key == "run" and isinstance(child, str):
+                joined = re.sub(r"\\\r?\n", "", child)
+                unquoted = joined.translate(str.maketrans("", "", "'\"\\"))
+                for script in (child, unquoted):
+                    require(not re.search(r"\b(?:sudo|su|apt(?:-get)?|dpkg)\b", script, re.I),
+                            "run scripts forbid privilege escalation or system package installation")
+            check_run_scripts(child)
+    elif isinstance(value, list):
+        for child in value:
+            check_run_scripts(child)
+
+
 def runner_choices(fields):
     """Enumerate finite axes OR include-only matrices; reject unresolved routing.
 
@@ -503,6 +532,7 @@ def check_steps(job, fields):
 
 
 def check(workflow):
+    check_run_scripts(workflow)
     require(isinstance(workflow, dict) and not set(workflow) - ROOT_KEYS, "unsupported workflow mapping")
     require(workflow.get("permissions") == {"contents": "read"}, "workflow needs only contents: read")
     require(workflow.get("name") == "CI", "workflow name must remain CI")

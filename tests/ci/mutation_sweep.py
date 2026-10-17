@@ -18,6 +18,36 @@ POLICY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(POLICY)
 
 
+# Never execute these scripts: they are synthetic inputs to the policy checker.
+OLD_OPENSSH_SCRIPT = 'sudo apt-get update && sudo apt-get install --yes openssh-client'
+PRIVILEGED_SCRIPTS = (
+    OLD_OPENSSH_SCRIPT, 'sudo true', 'SUDO true', 'SuDo true',
+    'env sudo true', 'env -i PATH=/usr/bin sudo true', 'command sudo true',
+    r'\sudo true', '/usr/bin/sudo true', '"/usr/bin/sudo" true',
+    "'sudo' true", '"sudo" true', 's\'u\'d"o" true',
+    's""u\'\'do true', r's\u\d\o true',
+    'su -c true', '/bin/su -c true', 's"u" -c true', 'env su -c true',
+    'apt-get update', 'apt install openssh-client', 'dpkg -i synthetic.deb',
+    'APT-GET update', 'a"pt"-get update', "'apt' update", 'd"pkg" -i synthetic.deb',
+    'command /usr/bin/apt-get update', 'env /usr/bin/dpkg -i synthetic.deb',
+    'tool=sudo; "$tool" true', 'env SYNTHETIC=sudo sh -c \'"$SYNTHETIC" true\'',
+    'bash -c "sudo true"', 'eval \'su"do" true\'', 'echo $(sudo true)',
+    'echo `sudo true`', 'true;sudo true', 'false || sudo true',
+    'true # sudo is forbidden even in comments', 'printf "%s\\n" sudo',
+) + tuple('sudo'[:i] + separator + 'sudo'[i:] + ' true'
+          for i in range(1, 4) for separator in ('\\\n', "''", '""', '\\'))
+
+# Shell expansion/encoding is not interpreted by the token rule. Exact script
+# contracts must also reject these, including those without a forbidden word.
+INDIRECT_PRIVILEGED_SCRIPTS = (
+    r"$'\x73\x75\x64\x6f' true", r"$'\163\165\144\157' true",
+    r"$'\u0073\u0075\u0064\u006f' true", "s$'u'do true",
+    'a=su; b=do; "$a$b" true', 's${SYNTHETIC:-}udo true',
+    '$(printf "%s%s" su do) true', 'eval "$(printf "%s%s" su do) true"',
+    '${SYNTHETIC_COMMAND} true',
+)
+
+
 def parse(text):
     reader = POLICY.BlockYAML(text)
     value = reader.block()
@@ -70,6 +100,20 @@ def cases(base):
         return name, yaml(workflow)
 
     jobs = base['jobs']
+    for job, fields in jobs.items():
+        for index, step in enumerate(fields['steps']):
+            if 'run' not in step:
+                continue
+            path = ['jobs', job, 'steps', index]
+            for variant, script in enumerate(PRIVILEGED_SCRIPTS + INDIRECT_PRIVILEGED_SCRIPTS):
+                yield changed(f'no-sudo/{job}/{index}/{variant}', path, 'run', script)
+        restored = copy.deepcopy(fields['steps'])
+        restored.append({'name': 'Install OpenSSH test dependency',
+                         'shell': POLICY.SHELL, 'run': OLD_OPENSSH_SCRIPT})
+        yield changed('no-sudo/old-step/' + job, ['jobs', job], 'steps', restored)
+    yield changed('no-sudo/restore-old-go-step', ['jobs', 'go', 'steps'], 2,
+                  {'name': 'Install OpenSSH test dependency',
+                   'shell': POLICY.SHELL, 'run': OLD_OPENSSH_SCRIPT})
     # Reject coverage claims for unexecuted packages in every display surface,
     # including the matrix value interpolated into the package check name.
     retired_names = (
