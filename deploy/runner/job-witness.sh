@@ -12,6 +12,8 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -21,6 +23,10 @@ import time
 state = Path(sys.argv[1])
 args = sys.argv[2:]
 proc = Path('/proc')
+# Poll twice per second; a scan interval exceeding one second is uncertainty,
+# even if shorter than systemd's watchdog window. Only monotonic time is used.
+MAX_SCAN_NS = 1_000_000_000
+stopping = False
 
 
 def fail(message):
@@ -44,11 +50,31 @@ def read(name):
     return value
 
 
-def counter():
-    value = read('jobs-seen')
+def number(name):
+    value = read(name)
     if not re.fullmatch(r'(0|[1-9][0-9]{0,19})\n', value):
-        fail('counter invalid')
+        fail(name + ' invalid')
     return int(value)
+
+
+def counter():
+    return number('jobs-seen')
+
+
+def sync_directory():
+    directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def remove(name):
+    path = state / name
+    if path.exists() or path.is_symlink():
+        protected(path, 0o600)
+        path.unlink()
+        sync_directory()
 
 
 def write(name, value):
@@ -61,11 +87,7 @@ def write(name, value):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, state / name)
-        directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory()
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -89,6 +111,48 @@ def service_state(service):
                                    text=True, timeout=10).strip()
 
 
+def notify(message):
+    address = os.environ.get('NOTIFY_SOCKET', '')
+    if not address or address[0] not in ('/', '@'):
+        fail('NOTIFY_SOCKET required')
+    if address.startswith('@'):
+        address = '\0' + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as connection:
+        connection.connect(address)
+        connection.sendall(message.encode('ascii'))
+
+
+def next_number(value):
+    if value >= 10**20 - 1:
+        fail('counter or generation exhausted')
+    return value + 1
+
+
+def record_gap(count, generation):
+    # Gap FIRST: a crash between these writes can never leave a false zero.
+    write('gap', str(generation) + '\n')
+    count = next_number(count)
+    write('jobs-seen', str(count) + '\n')
+    print('WARNING: witness observation gap; DIRTY until clean-baseline preparation', file=sys.stderr, flush=True)
+    return count
+
+
+def gap_present():
+    path = state / 'gap'
+    if path.exists() or path.is_symlink():
+        if number('gap') == 0:
+            fail('gap generation invalid')
+        return True
+    return False
+
+
+def stop_requested(signum, frame):
+    # Do not interrupt a durable update or clear the marker inside a scan.
+    # An error/blocked scan still leaves the marker for restart reconciliation.
+    global stopping
+    stopping = True
+
+
 try:
     baseline_mode = len(args) == 4 and args[0] == '--set-clean-baseline' and args[3] == '--confirm-runner-stopped'
     read_mode = len(args) == 2 and args[0] == '--read-counter'
@@ -109,10 +173,24 @@ try:
             fail('service not active')
         count = counter()
         baseline = read('clean-baseline')
+        if not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_-]{0,39}\n0\n', baseline):
+            fail('baseline invalid')
         if baseline != args[1] + '\n0\n':
             print('baseline-mismatch')
         else:
-            print(count)
+            generation = number('generation')
+            if gap_present():
+                print('observation-gap')
+            elif generation == 0 or number('observer-active') != generation:
+                fail('active marker missing or generation invalid')
+            else:
+                progress = read('scan-progress').splitlines()
+                if len(progress) != 2 or progress[0] != str(generation) or not re.fullmatch(r'[1-9][0-9]{0,19}', progress[1]):
+                    fail('scan progress invalid')
+                age = time.monotonic_ns() - int(progress[1])
+                if age < 0 or age > MAX_SCAN_NS:
+                    fail('scan stalled; treating guest as DIRTY')
+                print(count)
     else:
         lockpath = state / 'lock'
         if lockpath.exists() or lockpath.is_symlink():
@@ -120,7 +198,13 @@ try:
         with os.fdopen(os.open(lockpath, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if baseline_mode:
-                # The marker is written last: partial preparation is not a valid baseline.
+                # Invalidate the old baseline first. A crash during preparation
+                # must not leave a valid baseline with partially cleared state.
+                remove('clean-baseline')
+                remove('gap')
+                remove('observer-active')
+                remove('scan-progress')
+                write('generation', '0\n')
                 write('jobs-seen', '0\n')
                 write('clean-baseline', args[1] + '\n0\n')
                 print('Clean baseline set; snapshot before admitting any job')
@@ -129,15 +213,44 @@ try:
                 baseline = read('clean-baseline')
                 if not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_-]{0,39}\n0\n', baseline):
                     fail('baseline invalid')
+                generation = next_number(number('generation'))
+                gap_present()  # Validate retained uncertainty; never clear it.
+                marker = state / 'observer-active'
+                if marker.exists() or marker.is_symlink():
+                    # Presence means unclean even if its contents were damaged.
+                    protected(marker, 0o600)
+                    count = record_gap(count, generation)
+                write('generation', str(generation) + '\n')
+                write('observer-active', str(generation) + '\n')
+                signal.signal(signal.SIGTERM, stop_requested)
+                signal.signal(signal.SIGINT, stop_requested)
                 seen = set()
-                while True:
-                    for pid in sorted(workers() - seen):
-                        if count >= 10**20 - 1:
-                            fail('counter exhausted')
-                        count += 1
+                last_scan = time.monotonic_ns()
+                ready = False
+                while not stopping:
+                    # The start of the previous scan bounds coverage: a slow
+                    # scan must not advertise recent progress just by finishing.
+                    scan_start = time.monotonic_ns()
+                    found = workers()
+                    if time.monotonic_ns() - last_scan > MAX_SCAN_NS:
+                        count = record_gap(count, generation)
+                    if number('observer-active') != generation:
+                        fail('active marker changed')
+                    for pid in sorted(found - seen):
+                        count = next_number(count)
                         write('jobs-seen', str(count) + '\n')
                         seen.add(pid)
-                    time.sleep(1)  # Interval only; wall-clock timestamps are never consulted.
+                    write('scan-progress', str(generation) + '\n' + str(scan_start) + '\n')
+                    last_scan = scan_start
+                    if not ready:
+                        notify('READY=1')
+                        ready = True
+                    notify('WATCHDOG=1')  # Only after a completed scan and durable writes.
+                    time.sleep(.5)
+                # Reached ONLY on graceful SIGTERM/SIGINT, never on error/exit.
+                if time.monotonic_ns() - last_scan > MAX_SCAN_NS:
+                    count = record_gap(count, generation)
+                remove('observer-active')
 except (OSError, ValueError, subprocess.SubprocessError):
     fail('unavailable; preserve state and inspect service journal')
 PYTHON

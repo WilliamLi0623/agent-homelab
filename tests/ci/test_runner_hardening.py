@@ -5,16 +5,31 @@ These checks never contact PVE, load a firewall, or claim live acceptance.
 """
 import importlib.util
 import ipaddress
+import multiprocessing
 import os
 from pathlib import Path
 import re
+import signal
+import shutil
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
 import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy/runner"
+# Process-local immutable templates are shared by behavior cases and mutants.
+# Every case still gets private mutable state, config, scripts and command logs.
+FIXTURE_STUBS = None
+SOURCE_CACHE = {}
+
+
+def source_text(name):
+    if name not in SOURCE_CACHE:
+        SOURCE_CACHE[name] = (DEPLOY / name).read_text()
+    return SOURCE_CACHE[name]
 
 
 def load_renderer():
@@ -141,7 +156,7 @@ class RunnerArtifacts(unittest.TestCase):
         self.assertIn("RemainAfterExit=yes", unit)
         self.assertNotIn("ExecStop=", unit)  # stopping unit alone never opens egress
         install = (DEPLOY / "install-egress.sh").read_text()
-        self.assertIn("Requires=homelab-runner-egress.service", install)
+        self.assertIn("BindsTo=homelab-runner-egress.service", install)
         self.assertIn("After=homelab-runner-egress.service", install)
         self.assertIn("runner-reset.sh --dry-run", (DEPLOY / "homelab-runner-reset.service").read_text())
         self.assertIn("OnUnitInactiveSec=1min", (DEPLOY / "homelab-runner-reset.timer").read_text())
@@ -157,7 +172,7 @@ class RunnerArtifacts(unittest.TestCase):
     def test_scripts_refuse_non_root_before_external_actions(self):
         if os.geteuid() == 0:
             self.skipTest("non-root refusal probe requires non-root test process")
-        for name in ("install-egress.sh", "runner-reset.sh"):
+        for name in ("install-egress.sh", "runner-reset.sh", "job-witness.sh"):
             result = subprocess.run(["bash", str(DEPLOY / name)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
             self.assertIn("root required", result.stderr)
@@ -244,8 +259,9 @@ elif command == 'exec':
         print('busy' if scenario == 'busy' or (scenario == 'late-worker' and count > 2) else 'absent')
         sys.exit(0)
     if sub[0].endswith('/job-witness.sh'):
-        if scenario in ('dirty-error', 'witness-missing', 'witness-unreadable', 'witness-inactive'): sys.exit(2)
+        if scenario in ('dirty-error', 'witness-missing', 'witness-unreadable', 'witness-inactive', 'witness-marker-missing', 'witness-stalled') and not (base / 'restored').exists(): sys.exit(2)
         if scenario == 'witness-garbage': print('garbage')
+        elif scenario == 'witness-gap' and not (base / 'restored').exists(): print('observation-gap')
         elif scenario == 'baseline-mismatch': print('baseline-mismatch')
         elif scenario == 'restored-dirty' or not (base / 'restored').exists() and scenario != 'clean': print('1')
         else: print('0')
@@ -277,19 +293,26 @@ else: sys.exit(99)
 
 class ResetBehavior(unittest.TestCase):
     sources = {}
+    guard_statement = ""  # Mutants select relevant subcases; control runs all.
+
+    def relevant(self, message):
+        return not self.guard_statement or message in self.guard_statement
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.bin = self.base / "bin"
-        self.bin.mkdir()
+        if FIXTURE_STUBS is None:
+            self.bin.mkdir()
+        else:
+            shutil.copytree(FIXTURE_STUBS, self.bin)
         self.state = self.base / "state-dir"
         self.state.mkdir()
-        common = self.sources.get("common.sh", (DEPLOY / "common.sh").read_text()).replace("(( EUID == 0 ))", "true")
+        common = self.sources.get("common.sh", source_text("common.sh")).replace("(( EUID == 0 ))", "true")
         common = common.replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin", f"PATH={self.bin}:/usr/sbin:/usr/bin:/sbin:/bin")
         (self.base / "common.sh").write_text(common)
-        script = self.sources.get("runner-reset.sh", (DEPLOY / "runner-reset.sh").read_text())
+        script = self.sources.get("runner-reset.sh", source_text("runner-reset.sh"))
         script = script.replace("/etc/homelab-runner/reset.conf", str(self.base / "reset.conf"))
         script = script.replace("/var/lib/homelab-runner-reset", str(self.state))
         (self.base / "runner-reset.sh").write_text(script)
@@ -303,8 +326,9 @@ class ResetBehavior(unittest.TestCase):
                  "sync": "#!/bin/bash\nexit 0\n"}
         for name, body in stubs.items():
             path = self.bin / name
-            path.write_text(body)
-            path.chmod(0o755)
+            if not path.exists():
+                path.write_text(body)
+                path.chmod(0o755)
 
     def run_case(self, scenario="", mode="--live", confirmation=None):
         env = dict(os.environ, RUNNER_CASE=str(self.base), RUNNER_SCENARIO=scenario)
@@ -348,14 +372,16 @@ class ResetBehavior(unittest.TestCase):
             self.assertEqual(self.mutations(calls), [])
 
     def test_precondition_and_observation_errors_never_mutate(self):
+        expected = {"missing-snapshot": "snapshot does not exist", "not-lxc": "not a readable LXC container", "status-error": "container state unknown",
+                    "status-garbage": "container state unknown", "probe-error": "Worker probe unknown",
+                    "probe-garbage": "Worker probe unknown", "baseline-mismatch": "witness baseline mismatch"}
         for scenario in ("missing-snapshot", "not-lxc", "wrong-host", "status-error", "status-garbage", "probe-error", "probe-garbage", "baseline-mismatch"):
+            if not self.relevant(expected.get(scenario, 'hostname mismatch')):
+                continue
             self.fresh()
             result, calls = self.run_case(scenario)
             self.assertNotEqual(result.returncode, 0, scenario)
             self.assertEqual(self.mutations(calls), [], scenario)
-            expected = {"missing-snapshot": "snapshot does not exist", "not-lxc": "not a readable LXC container", "status-error": "container state unknown",
-                        "status-garbage": "container state unknown", "probe-error": "Worker probe unknown",
-                        "probe-garbage": "Worker probe unknown", "baseline-mismatch": "witness baseline mismatch"}
             if scenario in expected:
                 self.assertIn(expected[scenario], result.stderr)
 
@@ -456,6 +482,8 @@ class ResetBehavior(unittest.TestCase):
         ]
         for side in ("current", "snapshot"):
             for bad, message in variants:
+                if self.guard_statement and not self.guard_statement.startswith('validate_config ') and not self.relevant(message):
+                    continue
                 with self.subTest(side=side, message=message):
                     self.fresh()
                     fixture = self.base / (side + "-config")
@@ -467,13 +495,22 @@ class ResetBehavior(unittest.TestCase):
                     fixture.unlink()
 
     def test_witness_unavailable_is_dirty_and_loud(self):
-        for scenario in ("witness-missing", "witness-unreadable", "witness-inactive", "witness-garbage"):
+        for scenario in ("witness-missing", "witness-unreadable", "witness-inactive", "witness-garbage",
+                         "witness-marker-missing", "witness-stalled", "witness-gap"):
             self.fresh()
             result, calls = self.run_case(scenario, "--status")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("witness unavailable", result.stderr)
             self.assertIn("dirty=dirty", result.stderr)
             self.assertEqual(self.mutations(calls), [])
+
+    def test_observer_uncertainty_resets_when_idle(self):
+        for scenario in ("witness-marker-missing", "witness-stalled", "witness-gap", "witness-inactive"):
+            self.fresh()
+            result, calls = self.run_case(scenario)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("DIRTY", result.stderr)
+            self.assertEqual([a[0] for a in self.mutations(calls)], ["exec", "shutdown", "rollback", "start"])
 
     def test_restored_counter_must_be_zero(self):
         result, calls = self.run_case("restored-dirty")
@@ -551,6 +588,8 @@ class ResetBehavior(unittest.TestCase):
                                   ("service-error", "service state unknown"),
                                   ("rollback-error", "rollback outcome unknown"),
                                   ("start-error", "start outcome unknown")):
+            if not self.relevant(message):
+                continue
             self.fresh()
             result, calls = self.run_case(scenario)
             self.assertNotEqual(result.returncode, 0)
@@ -583,6 +622,8 @@ class ResetBehavior(unittest.TestCase):
             ("EXPECT_HOSTNAME=example.invalid", "EXPECT_HOSTNAME=bad!", "invalid expected hostname")):
             cases.append((self.config.replace(old, new), message))
         for content, message in cases:
+            if not self.relevant(message):
+                continue
             self.fresh()
             (self.base / "reset.conf").write_text(content)
             result, calls = self.run_case()
@@ -611,6 +652,8 @@ class ResetBehavior(unittest.TestCase):
         link.symlink_to(config)
         tests.append((str(link), "0 600", "symlink"))
         for path, metadata, message in tests:
+            if not self.relevant(message):
+                continue
             (self.bin / "stat").write_text(f"#!/bin/bash\nprintf '{metadata}\\n'\n")
             result = subprocess.run(['bash', '-c', 'source "$1"; trusted_path "$2"',
                                      'probe', str(self.base / 'common.sh'), path],
@@ -666,6 +709,8 @@ class ResetBehavior(unittest.TestCase):
             ('shutdown-error', 'shutdown failed', ['exec', 'shutdown']),
             ('rollback-running', 'post-rollback', ['exec', 'shutdown', 'rollback']),
             ('start-stopped', 'start not confirmed', ['exec', 'shutdown', 'rollback', 'start'])):
+            if not self.relevant(message):
+                continue
             self.fresh()
             result, calls = self.run_case(scenario)
             self.assertNotEqual(result.returncode, 0)
@@ -742,7 +787,8 @@ if name == 'install':
         self.assertTrue(installed.is_file())
         self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
         dropin = self.base / "etc/systemd/system/runner-test.service.d/20-egress.conf"
-        self.assertIn("Requires=homelab-runner-egress.service", dropin.read_text())
+        self.assertIn("BindsTo=homelab-runner-egress.service homelab-runner-witness.service", dropin.read_text())
+        self.assertIn("After=homelab-runner-egress.service homelab-runner-witness.service", dropin.read_text())
         self.assertIn("systemctl is-active --quiet homelab-runner-egress.service", calls)
         self.assertEqual(calls[-1], "nft list table inet homelab_runner_egress")
 
@@ -899,9 +945,217 @@ class WitnessBehavior(unittest.TestCase):
         body = body.replace("state = Path(sys.argv[1])", "time.time = lambda: sys.exit('wall clock consulted')\nstate = Path(sys.argv[1])")
         self.script = self.base / "witness.py"
         self.script.write_text(body)
+        self.native_body = body
         self.put("jobs-seen", "0\n")
         self.put("clean-baseline", "clean-synthetic\n0\n")
+        self.put("generation", "0\n")
         self.env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin")
+        # Socket API fixture: execute the production notify function, recording
+        # datagrams without requiring sandbox socket permission or live systemd.
+        # The fake address is supplied through the real NOTIFY_SOCKET interface.
+        self.env["NOTIFY_SOCKET"] = "@synthetic-witness"
+        notification_fixture = '''
+import socket
+class NotifySocket:
+    def __init__(self, family, kind):
+        assert family == socket.AF_UNIX and kind == socket.SOCK_DGRAM
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def connect(self, address):
+        assert address == '\\0synthetic-witness'
+    def sendall(self, payload):
+        assert payload in (b'READY=1', b'WATCHDOG=1')
+        with (state.parent / 'notifications').open('a') as log:
+            log.write(payload.decode() + '\\n')
+socket.socket = NotifySocket
+'''
+        self.script.write_text(self.script.read_text().replace(
+            "try:\n    baseline_mode", notification_fixture + "\ntry:\n    baseline_mode"))
+
+    def notifications(self):
+        path = self.base / "notifications"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def await_condition(self, condition, message):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if condition():
+                return
+            time.sleep(.02)
+        self.fail(message)
+
+    def start_daemon(self):
+        daemon = subprocess.Popen(["python3", "-I", "-S", str(self.script), str(self.state)],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        def cleanup():
+            if daemon.poll() is None:
+                daemon.kill()
+            daemon.communicate(timeout=5)
+        self.addCleanup(cleanup)
+        return daemon
+
+    def start_ready(self):
+        before = self.notifications().count("READY=1")
+        daemon = self.start_daemon()
+        self.await_condition(lambda: self.notifications().count("READY=1") > before,
+                             "observer never reported READY")
+        return daemon
+
+    def assert_dirty(self):
+        result = self.run_witness("--read-counter", "clean-synthetic")
+        self.assertFalse(result.returncode == 0 and result.stdout == "0\n", result)
+        return result
+
+    def remove_worker(self, pid):
+        (self.proc / str(pid) / "comm").unlink()
+        (self.proc / str(pid)).rmdir()
+
+    def test_outage_worker_and_recovery_before_timer_tick_stay_dirty(self):
+        # Deliberately do not read while down: a minute timer misses this outage.
+        daemon = self.start_ready()
+        daemon.kill()
+        daemon.communicate(timeout=5)
+        self.worker(301)
+        time.sleep(1.2)
+        self.remove_worker(301)
+        self.start_ready()
+        self.assert_dirty()
+        self.assertEqual((self.state / "jobs-seen").read_text(), "1\n")
+        self.assertEqual((self.state / "gap").read_text(), "2\n")
+        self.assertEqual((self.state / "observer-active").read_text(), "2\n")
+        for path in self.state.iterdir():
+            self.assertEqual((path.stat().st_uid, path.stat().st_gid), (os.getuid(), os.getgid()))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_ready_waits_for_validated_state_lock_marker_and_initial_scan(self):
+        # Delay the initial scan itself; READY cannot precede its completion.
+        body = self.script.read_text().replace("def workers():", """def workers():
+    while not (state.parent / 'release-scan').exists():
+        time.sleep(.02)""")
+        self.script.write_text(body)
+        self.worker(302)
+        self.start_daemon()
+        time.sleep(.2)
+        self.assertEqual(self.notifications(), [])
+        self.assert_dirty()
+        (self.base / "release-scan").touch()
+        self.await_condition(lambda: "READY=1" in self.notifications(), "READY missing after initial scan")
+        self.assertEqual((self.state / "jobs-seen").read_text(), "1\n")
+        self.assertTrue((self.state / "observer-active").exists())
+        # A competing daemon must fail on the lock, without another READY.
+        other = self.run_witness()
+        self.assertNotEqual(other.returncode, 0)
+        self.assertEqual(self.notifications().count("READY=1"), 1)
+
+    def test_stalled_active_observer_sends_no_watchdog_and_recovers_dirty(self):
+        daemon = self.start_ready()
+        self.assertEqual(self.run_witness("--read-counter", "clean-synthetic").stdout, "0\n")
+        daemon.send_signal(signal.SIGSTOP)
+        os.waitpid(daemon.pid, os.WUNTRACED)
+        before = self.notifications()
+        self.worker(303)
+        time.sleep(1.2)
+        self.remove_worker(303)
+        self.assertEqual(self.notifications(), before)
+        self.assert_dirty()  # systemctl fixture still reports active
+        daemon.send_signal(signal.SIGCONT)
+        self.await_condition(lambda: (self.state / "gap").exists(), "resumed stall lost uncertainty")
+        self.assert_dirty()
+        # Emulate the manager's watchdog kill/restart as well; no live systemd.
+        daemon.kill()
+        daemon.communicate(timeout=5)
+        self.start_ready()
+        self.assert_dirty()
+
+    def test_graceful_term_and_int_are_not_gaps_but_kill_is(self):
+        for stop_signal in (signal.SIGTERM, signal.SIGINT):
+            daemon = self.start_ready()
+            daemon.send_signal(stop_signal)
+            _, error = daemon.communicate(timeout=5)
+            self.assertEqual(daemon.returncode, 0, error)
+            self.assertFalse((self.state / "observer-active").exists())
+            self.assertFalse((self.state / "gap").exists())
+        daemon = self.start_ready()
+        daemon.kill()
+        daemon.communicate(timeout=5)
+        self.assertTrue((self.state / "observer-active").exists())
+        self.start_ready()
+        self.assert_dirty()
+
+    def test_gap_marker_generation_and_directory_validation(self):
+        daemon = self.start_ready()
+        daemon.send_signal(signal.SIGSTOP)
+        os.waitpid(daemon.pid, os.WUNTRACED)
+        for name, value in (("gap", "1\n"), ("gap", "garbage\n"),
+                            ("observer-active", "garbage\n"), ("generation", "garbage\n")):
+            with self.subTest(name=name, value=value):
+                saved = (self.state / name).read_bytes() if (self.state / name).exists() else None
+                self.put(name, value)
+                self.assert_dirty()
+                if saved is None:
+                    (self.state / name).unlink()
+                else:
+                    self.put(name, saved.decode())
+        for name in ('jobs-seen', 'clean-baseline', 'generation', 'observer-active', 'scan-progress'):
+            path = self.state / name
+            path.chmod(0o644)
+            self.assertIn('ownership/type/mode invalid', self.assert_dirty().stderr)
+            path.chmod(0o600)
+        daemon.kill()
+        daemon.communicate(timeout=5)
+        (self.state / "observer-active").unlink()
+        self.assert_dirty()
+        for mode in (0o755, 0o770, 0o777):
+            self.state.chmod(mode)
+            self.assert_dirty()
+        self.state.chmod(0o700)
+        # UID/GID substitution is only for the fixture. A foreign expected owner
+        # must fail; direct job-user access is excluded by exact 0700/0600 bits.
+        self.script.write_text(self.script.read_text().replace(
+            "(os.getuid(), os.getgid())", "(os.getuid() + 1, os.getgid())"))
+        self.assert_dirty()
+
+    def test_failed_initialization_and_garbage_baseline_never_ready(self):
+        self.put('clean-baseline', 'garbage\n')
+        self.assertNotEqual(self.run_witness().returncode, 0)
+        self.assertIn('baseline invalid', self.assert_dirty().stderr)
+        self.assertEqual(self.notifications(), [])
+        self.assertFalse((self.state / 'observer-active').exists())
+
+    def test_notify_datagrams_on_unix_socket_when_permitted(self):
+        try:
+            receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            self.addCleanup(receiver.close)
+            address = str(self.base / 'notify')
+            receiver.bind(address)
+        except PermissionError:
+            self.skipTest('sandbox denies AF_UNIX; socket API fixture covers the notification protocol')
+        receiver.settimeout(5)
+        self.env['NOTIFY_SOCKET'] = address
+        self.script.write_text(self.native_body)  # No socket substitution here.
+        self.worker(304)
+        self.start_daemon()
+        self.assertEqual(receiver.recv(256), b'READY=1')
+        self.assertEqual((self.state / 'jobs-seen').read_text(), '1\n')
+        self.assertEqual(receiver.recv(256), b'WATCHDOG=1')
+
+    def test_baseline_clears_sticky_gap_and_marker_only_when_confirmed(self):
+        self.put("jobs-seen", "5\n")
+        self.put("gap", "1\n")
+        self.put("observer-active", "1\n")
+        args = ("--set-clean-baseline", "clean-synthetic", "runner-test.service")
+        for confirmed, service in ((False, "inactive"), (True, "active")):
+            result = self.run_witness(*args, *(["--confirm-runner-stopped"] if confirmed else []),
+                                      WITNESS_SERVICE_STATE=service)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((self.state / "gap").exists())
+            self.assertTrue((self.state / "observer-active").exists())
+        result = self.run_witness(*args, "--confirm-runner-stopped", WITNESS_SERVICE_STATE="inactive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.state / "gap").exists())
+        self.assertFalse((self.state / "observer-active").exists())
+        self.start_ready()
+        self.assertEqual(self.run_witness("--read-counter", "clean-synthetic").stdout, "0\n")
 
     def put(self, name, value):
         path = self.state / name
@@ -1009,14 +1263,33 @@ os.fsync, os.replace = trace_fsync, trace_replace
                                   "--confirm-runner-stopped", WITNESS_SERVICE_STATE="inactive")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.base / 'durability-trace').read_text().splitlines(),
-                         ['file', 'rename', 'directory', 'file', 'rename', 'directory'])
+                         ['directory'] + ['file', 'rename', 'directory'] * 3)
+
+    def test_gap_survives_interrupted_startup_before_counter_and_marker(self):
+        daemon = self.start_ready()
+        daemon.kill()
+        daemon.communicate(timeout=5)
+        original = self.script.read_text()
+        # Crash after the durable gap write but before counter increment. On
+        # retry both sticky uncertainty and the old marker must still exist.
+        self.script.write_text(original.replace("count = next_number(count)",
+                                                "sys.exit('synthetic startup interruption')", 1))
+        result = self.run_witness()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.state / 'gap').read_text(), '2\n')
+        self.assertEqual((self.state / 'jobs-seen').read_text(), '0\n')
+        self.assertEqual((self.state / 'observer-active').read_text(), '1\n')
+        self.assert_dirty()
+        self.script.write_text(original)
+        self.start_ready()
+        self.assert_dirty()
 
     def test_service_runs_root_and_runner_requires_it(self):
         unit = (DEPLOY / "homelab-runner-witness.service").read_text()
-        for directive in ("User=root", "Group=root", "Type=simple", "Restart=always"):
+        for directive in ("User=root", "Group=root", "Type=notify", "NotifyAccess=main", "WatchdogSec=10", "Restart=always"):
             self.assertIn(directive, unit)
         install = (DEPLOY / "install-egress.sh").read_text()
-        for directive in ("Requires=homelab-runner-egress.service homelab-runner-witness.service",
+        for directive in ("BindsTo=homelab-runner-egress.service homelab-runner-witness.service",
                           "After=homelab-runner-egress.service homelab-runner-witness.service"):
             self.assertIn(directive, install)
         reset = (DEPLOY / "runner-reset.sh").read_text()
@@ -1024,14 +1297,38 @@ os.fsync, os.replace = trace_fsync, trace_replace
         self.assertNotIn("-newer", reset)
 
 
+def mutation_worker_init(stubs, sources):
+    global FIXTURE_STUBS
+    FIXTURE_STUBS = Path(stubs)
+    SOURCE_CACHE.update(sources)
+
+
+def run_guard_mutant(target):
+    name, index, replacement, behavior = target
+    lines = source_text(name).splitlines()
+    statement = lines[index].strip()
+    lines[index] = replacement
+    mutant = '\n'.join(lines) + '\n'
+    syntax = subprocess.run(['bash', '-n'], input=mutant, capture_output=True, text=True)
+    case = ResetBehavior(behavior)
+    case.guard_statement = statement
+    case.sources = {name: mutant}
+    outcome = unittest.TestResult()
+    outcome.failfast = True  # One assertion kills a mutant; controls keep every case.
+    case.run(outcome)
+    return syntax.returncode, len(outcome.failures), [detail for _, detail in outcome.errors]
+
+
 class GuardMutations(unittest.TestCase):
     def test_target_guards_against_behavioral_fixtures(self):
         # Each mutant executes the real shell in a NEW scratch fixture. A
         # nonzero shell exit alone is not a kill: the behavioral test must fail.
         # Keep source-contract deletion tests separate from this execution gate.
-        source = (DEPLOY / "runner-reset.sh").read_text()
-        common = (DEPLOY / "common.sh").read_text()
+        source = source_text("runner-reset.sh")
+        common = source_text("common.sh")
         targets = []
+        # Executable mapping, documented in runner-reset-egress.md. Each guard
+        # runs only its relevant behavior method, never full-suite discovery.
         for index, line in enumerate(source.splitlines()):
             stripped = line.strip()
             test = None
@@ -1085,6 +1382,10 @@ class GuardMutations(unittest.TestCase):
             if test:
                 # Deletion as a no-op keeps function/branch bodies valid shell.
                 targets.append(('runner-reset.sh', index, '' if stripped.startswith('baseline-mismatch)') else ': # removed guard', test))
+            elif ('|| die ' in stripped or '|| refuse ' in stripped or stripped.startswith('trusted_path ')) and not stripped.startswith('#'):
+                # Multiline Worker transport guard is mapped explicitly below.
+                self.assertEqual(stripped, "fi' 2>/dev/null) || refuse 'Worker probe unknown'",
+                                 'unmapped guard: ' + stripped)
         for index, line in enumerate(common.splitlines()):
             if any(message in line for message in ('unsafe path', 'symlink in trusted path',
                                                   'path must be root-owned', 'path must not be group/other writable')):
@@ -1100,18 +1401,26 @@ class GuardMutations(unittest.TestCase):
             self.assertEqual(len(matches), 1)
             targets.append(('runner-reset.sh', matches[0], replacement, test))
         print(f"Executing {len(targets)} scratch guard mutants against behavioral tests", flush=True)
-        self.assertGreaterEqual(len(targets), 35)
-        for name, index, replacement, test in targets:
-            with self.subTest(file=name, line=index + 1, behavior=test):
-                original = source if name == 'runner-reset.sh' else common
-                lines = original.splitlines()
-                lines[index] = replacement
-                case = ResetBehavior(test)
-                case.sources = {name: '\n'.join(lines) + '\n'}
-                outcome = unittest.TestResult()
-                case.run(outcome)
-                self.assertTrue(outcome.failures or outcome.errors,
-                                f"surviving guard {name}:{index + 1}: {original.splitlines()[index]}")
+        self.assertGreaterEqual(len(targets), 62)  # Never drop the adopted mutants.
+        self.assertEqual(len({(name, index) for name, index, _, _ in targets}), len(targets))
+        for _, _, _, behavior in targets:
+            self.assertTrue(callable(getattr(ResetBehavior, behavior, None)), 'unmapped behavior: ' + behavior)
+        # Build command fixtures once; private copies keep failures independent.
+        fixture = ResetBehavior()
+        fixture.setUp()
+        try:
+            with multiprocessing.get_context('spawn').Pool(
+                    processes=4, initializer=mutation_worker_init,
+                    initargs=(str(fixture.bin), {'runner-reset.sh': source, 'common.sh': common})) as pool:
+                outcomes = pool.map_async(run_guard_mutant, targets, chunksize=1).get(timeout=150)
+        finally:
+            fixture.doCleanups()
+        # map preserves source order, so reports are deterministic across workers.
+        for (name, index, _, behavior), (syntax, failures, errors) in zip(targets, outcomes):
+            with self.subTest(file=name, line=index + 1, behavior=behavior):
+                self.assertEqual(syntax, 0, 'invalid mutant syntax is not a behavioral kill')
+                self.assertEqual(errors, [], 'harness errors are not behavioral kills')
+                self.assertGreater(failures, 0, f'surviving guard {name}:{index + 1}')
 
 
 if __name__ == "__main__":

@@ -3,7 +3,9 @@ Description=Root-owned runner job witness
 After=local-fs.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=10
 User=root
 Group=root
 UMask=0077

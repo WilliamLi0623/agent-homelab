@@ -103,7 +103,7 @@ rolled back; they are not the durable reset evidence.
    install -o root -g root -m 0644 "$BUNDLE/homelab-runner-witness.service" /etc/systemd/system/
    install -d -o root -g root -m 0700 /var/lib/homelab-runner-witness
    install -d -o root -g root -m 0755 "/etc/systemd/system/$RUNNER_SERVICE.d"
-   printf '[Unit]\nRequires=homelab-runner-witness.service\nAfter=homelab-runner-witness.service\n' > "/etc/systemd/system/$RUNNER_SERVICE.d/10-witness.conf"
+   printf '[Unit]\nBindsTo=homelab-runner-witness.service\nAfter=homelab-runner-witness.service\n' > "/etc/systemd/system/$RUNNER_SERVICE.d/10-witness.conf"
    chmod 0644 "/etc/systemd/system/$RUNNER_SERVICE.d/10-witness.conf"
    systemctl daemon-reload
    systemctl stop "$RUNNER_SERVICE" homelab-runner-witness.service
@@ -112,17 +112,19 @@ rolled back; they are not the durable reset evidence.
    systemctl is-active homelab-runner-witness.service
    /usr/local/lib/homelab-runner/job-witness.sh --read-counter "$CLEAN_SNAPSHOT"
    systemctl cat "$RUNNER_SERVICE"
-   # Required: counter 0, witness active, Requires/After on witness.
+   # Required: counter 0, witness active, BindsTo/After on witness.
    ```
 
    `--set-clean-baseline` requires both services inactive and no exact
    `Runner.Worker` process. It writes `jobs-seen` as `0` plus a protected
    `clean-baseline` record naming the intended snapshot and zero baseline.
-   Both files are root:root 0600 in a root:root 0700 directory. Each write
+   All state files are root:root 0600 in a root:root 0700 directory. Each write
    fsyncs a temporary file, atomically renames it, then fsyncs the directory.
    The observer never initializes a missing counter to zero. Its daemon
    holds an exclusive lock; only stopped, confirmed preparation can clear
-   the count. Read back ownership/modes and verify the runner user cannot
+   the count and sticky `gap`. Preparation invalidates the old baseline first,
+   clears `gap`, `observer-active` and scan progress, resets `generation` and
+   writes the valid baseline last. Read back ownership/modes and verify the runner user cannot
    read or modify this directory. Keep the runner stopped and admission
    paused until image preparation is complete.
 
@@ -189,8 +191,8 @@ rolled back; they are not the durable reset evidence.
    ```
 
    The installer requires the runner service inactive, validates with
-   `nft -c -f`, installs root:root files, and adds `Requires`/`After` to the
-   runner. The egress unit runs **before network-pre.target**, rather than
+   `nft -c -f`, installs root:root files, and adds `BindsTo`/`After` on **both**
+   egress and witness units to the runner. The egress unit runs **before network-pre.target**, rather than
    after it; the explicit runner dependency blocks runner startup on a failed
    firewall load. Existing input rules are untouched. Audit other firewall
    managers: no later global flush/reload may remove this table.
@@ -234,7 +236,55 @@ rolled back; they are not the durable reset evidence.
    non-root probes again. Keep both snapshots and the old volume. This extra
    snapshot is necessary because rollback would erase a later installation.
 
-7. **Observe resets, then enable live resets.** Install the reviewed reset
+7. **Prove observer failure behavior before enabling even the dry-run timer.**
+   Keep admission paused. On this snapshot-restorable guest, read back the
+   effective units (guest-root commands; use the privately set service name):
+
+   ```sh
+   systemctl show "$RUNNER_SERVICE" -p BindsTo -p After -p ActiveState -p SubState
+   systemctl show homelab-runner-witness.service -p Type -p NotifyAccess -p WatchdogUSec -p WatchdogTimestampMonotonic -p MainPID -p ActiveState -p SubState -p NRestarts -p Result
+   systemctl show homelab-runner-egress.service -p Type -p RemainAfterExit -p ActiveState -p Before
+   cat /proc/sys/kernel/yama/ptrace_scope
+   stat -c '%U:%G %a %n' /var/lib/homelab-runner-witness /var/lib/homelab-runner-witness/*
+   ```
+
+   Require witness `Type=notify`, `NotifyAccess=main`, watchdog 10 seconds,
+   active/running and a progressing watchdog timestamp; require both names in
+   the runner's `BindsTo` and `After`. READY is sent only after state validation,
+   exclusive lock, durable active marker and an initial proc scan. The runner
+   must remain inadmissible while witness initialization is delayed. The
+   watchdog is sent only by the progressing scan loop, never a separate thread.
+   `BindsTo` with `After` stops the runner when a dependency loses active state;
+   a restarted witness does not itself authorize restarting runner admission.
+   The oneshot egress service cannot detect an out-of-band nft table removal;
+   retain the firewall-manager audit and packet controls above.
+
+   Record intent and the exact witness MainPID, then submit once:
+
+   ```sh
+   systemctl kill --kill-whom=main --signal=SIGKILL homelab-runner-witness.service
+   systemctl show "$RUNNER_SERVICE" -p ActiveState -p SubState
+   systemctl show homelab-runner-witness.service -p MainPID -p ActiveState -p NRestarts -p Result
+   /usr/local/lib/homelab-runner/job-witness.sh --read-counter "$FILTERED_SNAPSHOT"
+   journalctl -u homelab-runner-witness.service -u "$RUNNER_SERVICE"
+   ```
+
+   Required read-back: runner stops, witness restarts under a new PID/generation,
+   and the next read stays **DIRTY** (`observation-gap`, or unavailable while
+   recovering), including after it becomes healthy and before any timer tick.
+   Record `jobs-seen`, `generation`, `gap` and marker ownership/modes. Also test
+   SIGSTOP on the exact witness PID: it must cease watchdog updates, become
+   unavailable to clean reads, and be killed/restarted by the manager's watchdog.
+   Read back watchdog failure/restart and stopped runner; do not infer this from
+   unit text alone. A shorter stall followed by SIGCONT must also stay dirty.
+   These failure injections are live operator gates, not actions performed here.
+   Reconcile the failure evidence, restore the verified clean snapshot once,
+   and read back zero, no gap, correct baseline, filter, no-sudo and dependency
+   properties before enabling the timer. Do not simply delete `gap` or the
+   marker. If restoring is unavailable, stop and use approved cleanup plus the
+   confirmed baseline preparation and a fresh verified snapshot.
+
+   **Observe resets, then enable live resets.** Install the reviewed reset
    script and `common.sh` on the **PVE host**, root:root 0755, under
    `/usr/local/lib/homelab-runner/`; install the reset service/timer root:root
    0644 under `/etc/systemd/system/`. Create the root-owned host state directory
@@ -326,19 +376,46 @@ but cannot make the remote assignment atomic with host shutdown.
 
 This periodic observer is **not a guarantee of a reset before every job**.
 Back-to-back jobs can start before the timer/idle window. The root witness
-polls `/proc/*/comm` once per second, matching exactly `Runner.Worker`, and
+polls `/proc/*/comm` every half second, matching exactly `Runner.Worker`, and
 increments a durable counter once for each new PID observed during its
 process lifetime. A restart may count a still-running PID again (safe dirty
 bias); no wall-clock value determines cleanliness. Clock rollback, backdated
-logs, rotation and deleted logs cannot clear this counter. Job code cannot
-hide the Worker process or touch this root-owned counter without root; that
-assumption must be verified by the no-sudo/root-isolation acceptance checks.
-Polling can miss a Worker living less than one second (a real CI job cannot
+logs, rotation and deleted logs cannot clear this counter. The process-visibility
+assumption is **unprivileged job code without ptrace access to the Worker**.
+The reviewed Linux probe found that the kernel refuses a cross-process write
+to another thread group's `/proc/<pid>/comm` with EINVAL; a same-thread-group
+write can succeed. This does not claim immunity to code injection into the
+Worker itself. Read back the target kernel's Yama/ptrace policy and validate
+process isolation live; sudo removal alone does not establish it. If the Yama
+control is absent or the policy permits injection, stop for an isolation review.
+The root-only directory/files protect against direct unprivileged state writes;
+verify that boundary on the target as well. Polling can miss a Worker living less than one second (a real CI job cannot
 under the task's workload assumption: checkout alone takes seconds). This is
 a sampling limit, not proof of atomic job admission.
 
+Each validated daemon start advances the root-only `generation` and durably
+writes `observer-active`. Only graceful SIGTERM/SIGINT completion removes that
+marker (or explicit stopped baseline preparation). An existing marker on start
+means an unclean predecessor: write `gap` with the new generation and increment
+`jobs-seen` **before** publishing a new marker. Gap is written first so an
+interrupted counter update still cannot become clean. Graceful restarts without
+a gap preserve zero; kill, failure and watchdog restarts retain uncertainty.
+Neither a healthy restart nor a graceful stop clears an existing gap.
+
+The 10-second watchdog alone cannot detect a shorter stall that recovers in time.
+As a conservative addition, the observer records `scan-progress` with generation
+and monotonic scan-start time. A gap exceeding one second between scans (including
+slow scans) is durably dirty; clean reads reject stale/missing/invalid progress.
+Polling twice per second leaves scheduling margin. Slow I/O or scheduling can
+produce extra resets, intentionally. Progress is written only after scan/counter
+updates; there is no wall-clock freshness decision. A stall that recovers before
+the next timer read still records a sticky gap. On graceful shutdown the same
+interval check runs before marker removal. These source protocols do not prove
+the target systemd dependency or watchdog behavior; the live probes above do.
+
 A missing, unreadable, malformed or incorrectly owned counter, missing
-baseline record or inactive witness is logged loudly as unavailable and
+baseline record, missing active marker, malformed generation/progress, gap record
+or inactive/stalled witness is logged loudly as unavailable and
 counted **DIRTY**, never clean. An explicit snapshot/baseline-name or recorded
 zero-baseline mismatch refuses reset before mutation. Snapshot disk contents
 cannot be read while stopped through this interface: the operator must prove
@@ -422,6 +499,23 @@ no workflow change is needed. The source nft template uses named standard
 network constants rendered to ordinary CIDRs because the publication guard
 forbids literal private addresses, even in policy source. The rendered rules
 are self-contained and inspectable with `install-egress.sh --print`.
+
+The guard mutation mapping is executable in `GuardMutations`: configuration
+syntax/value guards map to `test_config_guard_cases`; current/snapshot identity
+guards and their validation calls to `test_current_and_snapshot_preconditions`;
+transport/status/probe/baseline refusals to the observation-error cases; lock,
+pending/recovery, idle/dry-run, service-stop, shutdown/rollback/start, readiness
+and restored-zero guards to their corresponding behavior methods. Trusted-path
+calls map to `test_trusted_path_calls`, common ownership/mode/symlink guards to
+`test_common_path_guards`, and the embedded pgrep guard to its protocol test.
+Each guard must map to a callable test; unmapped refusal guards fail the harness.
+All 62 adopted mutants remain. Four stdlib multiprocessing workers run only the
+mapped method per mutant, with reusable immutable command fixtures and private
+mutable copies. Grouped adversarial cases select the refusal message of the
+mutated guard, and stop at the first failed assertion. Results are reported in source order. Each mutant must parse as
+Bash and cause an assertion failure; harness errors do not count as detection.
+The full unmutated behavior suite still runs once. No workflows/timeouts changed;
+the handoff records measured before/after runtimes, not target-runner CI timing.
 
 Fake commands do not validate installed PVE/nft versions, kernel capabilities,
 real systemd ordering, privileges, packet filtering, snapshot consistency or

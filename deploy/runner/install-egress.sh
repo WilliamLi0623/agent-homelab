@@ -52,7 +52,7 @@ install -o root -g root -m 0644 -- "$HERE/homelab-runner-egress.service" /etc/sy
 for file in verify-egress.sh verify-egress.py render-egress.py; do
     install -o root -g root -m 0755 -- "$HERE/$file" "/usr/local/lib/homelab-runner/$file"
 done
-printf '[Unit]\nRequires=homelab-runner-egress.service homelab-runner-witness.service\nAfter=homelab-runner-egress.service homelab-runner-witness.service\n' > /etc/systemd/system/"$RUNNER_SERVICE".d/20-egress.conf
+printf '[Unit]\nBindsTo=homelab-runner-egress.service homelab-runner-witness.service\nAfter=homelab-runner-egress.service homelab-runner-witness.service\n' > /etc/systemd/system/"$RUNNER_SERVICE".d/20-egress.conf
 chmod 0644 /etc/systemd/system/"$RUNNER_SERVICE".d/20-egress.conf
 systemctl daemon-reload
 systemctl enable homelab-runner-egress.service

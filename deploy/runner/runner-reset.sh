@@ -134,9 +134,12 @@ dirty_state() {
     case "$result" in
         0) printf clean ;;
         baseline-mismatch) refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline' ;;
+        observation-gap)
+            log 'WARNING: witness unavailable (recorded observation gap); treating guest as DIRTY'
+            printf dirty ;;
         *)
             if [[ ! $result =~ ^[1-9][0-9]*$ ]]; then
-                log 'WARNING: witness unavailable (service, counter, permissions or baseline); treating guest as DIRTY'
+                log 'WARNING: witness unavailable (inactive/stalled service, missing marker, counter, generation, permissions or baseline); treating guest as DIRTY'
             fi
             printf dirty ;;
     esac
