@@ -1,0 +1,46 @@
+# Source template. render-egress.py replaces these two exact includes with
+# validated data. Never load the raw, operator-supplied vars file as nft code.
+include "/etc/homelab-runner/egress-defines.nft"
+
+# add + flush + rebuild is one atomic nft transaction, including on first boot.
+# Only this table is replaced. No input hook and no global ruleset flush.
+add table inet homelab_runner_egress
+flush table inet homelab_runner_egress
+table inet homelab_runner_egress {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        oifname "lo" counter accept
+        ct state established,related counter accept
+        include "/etc/homelab-runner/egress-dns.nft"
+        # DNS exceptions above are confined to the configured resolvers.
+        meta l4proto { tcp, udp } th dport 53 counter drop
+        # ND is confined to link-local destinations and hop limit 255.
+        ip6 daddr { fe80::/10, ff02::/16 } ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } counter accept
+        ip daddr $UNSPECIFIED4 counter drop
+        ip daddr $RFC1918_10 counter drop
+        ip daddr $CGNAT counter drop
+        ip daddr $LOOPBACK4 counter drop
+        ip daddr $LINK_LOCAL4 counter drop
+        ip daddr $RFC1918_172 counter drop
+        ip daddr $PROTOCOL4 counter drop
+        ip daddr $DOCUMENTATION4_A counter drop
+        ip daddr $RELAY4 counter drop
+        ip daddr $RFC1918_192 counter drop
+        ip daddr $BENCHMARK4 counter drop
+        ip daddr $DOCUMENTATION4_B counter drop
+        ip daddr $DOCUMENTATION4_C counter drop
+        ip daddr $MULTICAST4 counter drop
+        ip daddr $RESERVED4 counter drop
+        ip6 daddr $ULA6 counter drop
+        ip6 daddr fe80::/10 counter drop
+        ip6 daddr ff00::/8 counter drop
+        # Refuse non-global, mapped and translation prefixes by construction.
+        ip6 daddr != 2000::/3 counter drop
+        ip6 daddr 2001::/23 counter drop
+        ip6 daddr 2001:db8::/32 counter drop
+        ip6 daddr 2002::/16 counter drop
+        ip6 daddr 3fff::/20 counter drop
+        tcp dport $ALLOWED_PUBLIC_TCP counter accept
+        counter drop
+    }
+}

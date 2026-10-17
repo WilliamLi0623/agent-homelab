@@ -1,0 +1,18 @@
+[Unit]
+Description=Runner guest output filtering
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/sbin/nft -c -f /etc/homelab-runner/egress-applied.nft
+ExecStart=/usr/sbin/nft -f /etc/homelab-runner/egress-applied.nft
+RemainAfterExit=yes
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target
