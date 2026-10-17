@@ -1,5 +1,6 @@
 """WP-9 acceptance: explicit supported scope and required offline gates."""
 import copy
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -21,7 +22,7 @@ class ActiveGates(unittest.TestCase):
     def setUp(self):
         self.workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
 
-    def run_openssh_check(self, root, trusted, workspace, path):
+    def run_openssh_check(self, root, trusted, workspace, path, resolver=None):
         step = self.workflow['jobs']['go']['steps'][2]
         self.assertEqual(step['name'], 'Check OpenSSH test dependencies')
         self.assertEqual(step['shell'], '/bin/bash --noprofile --norc -p -e -o pipefail {0}')
@@ -29,7 +30,12 @@ class ActiveGates(unittest.TestCase):
         # Render only the fixed tool directory; the absolute system resolver
         # stays unchanged. Use the exact fresh shell entry, with a script file.
         script = root / 'presence.sh'
-        script.write_text(step['run'].replace('/usr/bin/$tool', str(trusted) + '/$tool'))
+        body = step['run'].replace('/usr/bin/$tool', str(trusted) + '/$tool')
+        if resolver is not None:
+            # Explicit resolver-failure variant; ordinary runtime cases keep
+            # the real absolute resolver and exercise actual filesystem paths.
+            body = body.replace('/usr/bin/readlink', shlex.quote(str(resolver)))
+        script.write_text(body)
         env = {'PATH': path}
         if workspace is not None:
             env['GITHUB_WORKSPACE'] = str(workspace)
@@ -150,6 +156,126 @@ class ActiveGates(unittest.TestCase):
                                             str(workspace) + '/./', '')
             self.assertEqual(process.returncode, 1, process.stderr)
             self.assertIn('GITHUB_WORKSPACE', process.stderr)
+
+    def test_openssh_r1_newline_workspace_cannot_hide_checkout_tools(self):
+        # All six observed R1 survivors: each tool, each raw/aliased workspace.
+        for kind in ('single-newline', 'double-newline', 'alias'):
+            for tool in ('ssh', 'ssh-keygen'):
+                with self.subTest(kind=kind, tool=tool), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _, trusted, _ = self.openssh_layout(root)
+                    (root / 'ws').mkdir()  # Stripped sibling must exist.
+                    real = root / ('ws\n\n' if kind == 'double-newline' else 'ws\n')
+                    real.mkdir()
+                    workspace = real
+                    if kind == 'alias':
+                        workspace = root / 'alias'
+                        workspace.symlink_to(real, target_is_directory=True)
+                    self.synthetic_tool(root, real / tool)
+                    (trusted / tool).symlink_to(real / tool)
+                    other = 'ssh-keygen' if tool == 'ssh' else 'ssh'
+                    self.synthetic_tool(root, trusted / other)
+                    process = self.run_openssh_check(root, trusted, workspace, '')
+                    self.assertNotEqual(process.returncode, 0, process.stderr)
+                    self.assertIn('GITHUB_WORKSPACE', process.stderr)
+                    self.assertIn('newline or carriage return', process.stderr)
+
+    def test_openssh_r2_newline_tool_cannot_borrow_sibling_file_checks(self):
+        # All eight observed R2 survivors. Never open/execute the FIFO targets.
+        for kind in ('nonexecutable', 'directory', 'fifo-0644', 'fifo-0755'):
+            for tool in ('ssh', 'ssh-keygen'):
+                with self.subTest(kind=kind, tool=tool), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    workspace, trusted, _ = self.openssh_layout(root)
+                    external = root / 'external'
+                    external.mkdir()
+                    self.synthetic_tool(root, external / tool)
+                    target = external / (tool + '\n')
+                    if kind == 'nonexecutable':
+                        self.synthetic_tool(root, target)
+                        target.chmod(0o644)
+                    elif kind == 'directory':
+                        target.mkdir()
+                    else:
+                        os.mkfifo(target)
+                        target.chmod(0o644 if kind == 'fifo-0644' else 0o755)
+                    (trusted / tool).symlink_to(target)
+                    other = 'ssh-keygen' if tool == 'ssh' else 'ssh'
+                    self.synthetic_tool(root, trusted / other)
+                    process = self.run_openssh_check(root, trusted, workspace, '')
+                    self.assertNotEqual(process.returncode, 0, process.stderr)
+                    self.assertIn(tool, process.stderr)
+                    self.assertIn('newline or carriage return', process.stderr)
+
+    def test_openssh_normal_external_prefix_sibling_and_trailing_slash_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, trusted, _ = self.openssh_layout(root)
+            workspace = root / 'ws'
+            workspace.mkdir()
+            sibling = root / 'ws2'
+            sibling.mkdir()
+            for tool in ('ssh', 'ssh-keygen'):
+                self.synthetic_tool(root, sibling / tool)
+                (trusted / tool).symlink_to(sibling / tool)
+            for value in (str(workspace), str(workspace) + '/'):
+                with self.subTest(workspace=value):
+                    process = self.run_openssh_check(root, trusted, value, '')
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    self.assertEqual(process.stderr, '')
+
+    def test_openssh_refuses_line_breaks_at_each_path_boundary(self):
+        for suffix in ('\n', '\n\n', '\ninside', '\r', '\rinside', '\r\n'):
+            for boundary in ('raw-workspace', 'resolved-workspace', 'ssh', 'ssh-keygen'):
+                with self.subTest(suffix=suffix, boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    workspace, trusted, _ = self.openssh_layout(root)
+                    for tool in ('ssh', 'ssh-keygen'):
+                        self.synthetic_tool(root, trusted / tool)
+                    if boundary == 'raw-workspace':
+                        # Only the raw spelling is invalid; the target is normal.
+                        alias = root / ('alias' + suffix)
+                        alias.symlink_to(workspace, target_is_directory=True)
+                        workspace = alias
+                    elif boundary == 'resolved-workspace':
+                        (root / 'ws').mkdir()
+                        real = root / ('ws' + suffix)
+                        real.mkdir()
+                        workspace = root / 'alias'
+                        workspace.symlink_to(real, target_is_directory=True)
+                    else:
+                        external = root / 'external'
+                        external.mkdir()
+                        self.synthetic_tool(root, external / boundary)
+                        target = external / (boundary + suffix)
+                        self.synthetic_tool(root, target)
+                        (trusted / boundary).unlink()
+                        (trusted / boundary).symlink_to(target)
+                    process = self.run_openssh_check(root, trusted, workspace, '')
+                    self.assertNotEqual(process.returncode, 0, process.stderr)
+                    self.assertIn('newline or carriage return', process.stderr)
+                    self.assertIn('GITHUB_WORKSPACE' if boundary.endswith('workspace') else boundary,
+                                  process.stderr)
+
+    def test_openssh_resolver_failure_with_valid_output_is_not_masked(self):
+        for boundary in ('workspace', 'ssh', 'ssh-keygen'):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workspace, trusted, _ = self.openssh_layout(root)
+                for tool in ('ssh', 'ssh-keygen'):
+                    self.synthetic_tool(root, trusted / tool)
+                target = workspace if boundary == 'workspace' else trusted / boundary
+                resolver = root / 'failing-resolver'
+                resolver.write_text(
+                    '#!/bin/bash\nfor last; do :; done\n'
+                    'if [ "$last" = ' + shlex.quote(str(target)) + ' ]; then\n'
+                    '  printf %s ' + shlex.quote(str(target)) + '\n'
+                    '  exit 37\nfi\nexec /usr/bin/readlink "$@"\n')
+                resolver.chmod(0o755)
+                process = self.run_openssh_check(root, trusted, workspace, '', resolver=resolver)
+                self.assertNotEqual(process.returncode, 0, process.stderr)
+                self.assertIn('GITHUB_WORKSPACE' if boundary == 'workspace' else boundary,
+                              process.stderr)
 
     def test_openssh_step_name_and_script_are_pinned(self):
         step = self.workflow['jobs']['go']['steps'][2]

@@ -47,18 +47,46 @@ jobs:
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
           case "${GITHUB_WORKSPACE:-}" in
+            *$'\n'*|*$'\r'*)
+              printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE contains a newline or carriage return.\n' >&2
+              exit 1
+              ;;
             /*) ;;
             *)
               printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must name an absolute directory.\n' >&2
               exit 1
               ;;
           esac
-          if ! workspace=$(/usr/bin/readlink -e -- "$GITHUB_WORKSPACE") || [ ! -d "$workspace" ]; then
+          # Suppress the output delimiter; the sentinel preserves path bytes in Bash.
+          # Append it only on resolver success so printf cannot mask a readlink failure.
+          if ! workspace=$(/usr/bin/readlink -e -n -- "$GITHUB_WORKSPACE" && printf x); then
+            printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE could not be resolved.\n' >&2
+            exit 1
+          fi
+          workspace=${workspace%x}
+          case "$workspace" in
+            *$'\n'*|*$'\r'*)
+              printf 'Cannot check OpenSSH dependencies: resolved GITHUB_WORKSPACE contains a newline or carriage return.\n' >&2
+              exit 1
+              ;;
+          esac
+          if [ ! -d "$workspace" ]; then
             printf 'Cannot check OpenSSH dependencies: GITHUB_WORKSPACE must resolve to an existing directory.\n' >&2
             exit 1
           fi
           for tool in ssh ssh-keygen; do
-            if ! resolved=$(/usr/bin/readlink -e -- "/usr/bin/$tool") || [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then
+            if ! resolved=$(/usr/bin/readlink -e -n -- "/usr/bin/$tool" && printf x); then
+              printf 'Missing test dependency: /usr/bin/%s could not be resolved; runner image must provide openssh-client.\n' "$tool" >&2
+              exit 1
+            fi
+            resolved=${resolved%x}
+            case "$resolved" in
+              *$'\n'*|*$'\r'*)
+                printf 'Invalid test dependency: /usr/bin/%s resolves to a path containing a newline or carriage return; runner image must provide openssh-client.\n' "$tool" >&2
+                exit 1
+                ;;
+            esac
+            if [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then
               printf 'Missing or non-executable test dependency: /usr/bin/%s must resolve to an executable regular file; runner image must provide openssh-client.\n' "$tool" >&2
               exit 1
             fi

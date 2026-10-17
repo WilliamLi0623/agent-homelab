@@ -94,6 +94,8 @@ regular file at an absolute path outside the resolved workspace. Missing,
 non-executable, directory and workspace-linked tools fail with a runner-image
 prerequisite message. This assumes trusted system binaries on the runner image;
 it does not attest their package provenance or protect a compromised runner.
+The check is defence in depth against a tampered system tool location; `/usr/bin`
+integrity is the runner image's responsibility.
 The policy pins this step's name and script, and rejects whole-word
 `sudo`, `su`, `apt`, `apt-get` and `dpkg` tokens in every run script, including
 case variants, quoted fragments, escapes, line continuations, wrappers, absolute

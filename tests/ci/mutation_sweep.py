@@ -98,16 +98,16 @@ def openssh_script_mutations(script):
         ('resolver/lookup', '/usr/bin/readlink', 'readlink'),
         ('resolver/alternate', '/usr/bin/readlink', '/bin/readlink'),
         ('resolver/workspace', '/usr/bin/readlink', '$GITHUB_WORKSPACE/bin/readlink'),
-        ('resolver/missing-allowed', 'readlink -e --', 'readlink -m --'),
+        ('resolver/missing-allowed', 'readlink -e -n --', 'readlink -m -n --'),
         ('file/not-regular', '[ ! -f "$resolved" ]', '[ ! -e "$resolved" ]'),
         ('file/directory', '[ ! -f "$resolved" ]', '[ ! -d "$resolved" ]'),
-        ('file/remove', ' || [ ! -f "$resolved" ]', ''),
+        ('file/remove', '[ ! -f "$resolved" ]', 'false'),
         ('executable/readable', '[ ! -x "$resolved" ]', '[ ! -r "$resolved" ]'),
         ('executable/remove', ' || [ ! -x "$resolved" ]', ''),
         ('conditions/conjunction', ' || ', ' && '),
-        ('workspace/unresolved', 'workspace=$(/usr/bin/readlink -e -- "$GITHUB_WORKSPACE")',
-         'workspace="$GITHUB_WORKSPACE"'),
-        ('workspace/remove-directory-test', ' || [ ! -d "$workspace" ]', ''),
+        ('workspace/unresolved', 'workspace=$(/usr/bin/readlink -e -n -- "$GITHUB_WORKSPACE" && printf x)',
+         'workspace="${GITHUB_WORKSPACE}x"'),
+        ('workspace/remove-directory-test', '[ ! -d "$workspace" ]', 'false'),
         ('workspace/other-variable', '${GITHUB_WORKSPACE:-}', '${PWD:-}'),
         ('workspace/no-descendants', '"$workspace"|"${workspace%/}/"*', '"$workspace"'),
         ('workspace/no-root', '"$workspace"|"${workspace%/}/"*', '"${workspace%/}/"*'),
@@ -125,6 +125,41 @@ def openssh_script_mutations(script):
     for name, before, after in changes:
         assert before in script, 'missing OpenSSH mutation anchor: ' + name
         yield name, script.replace(before, after)
+    # Mutate each capture independently: delimiter suppression, sentinel
+    # append/removal, resolver status and the failure test are all pinned.
+    for variable, path in (('workspace', '$GITHUB_WORKSPACE'), ('resolved', '/usr/bin/$tool')):
+        capture = f'{variable}=$(/usr/bin/readlink -e -n -- "{path}" && printf x)'
+        strip = f'{variable}=${{{variable}%x}}'
+        for name, before, after in (
+            ('delimiter', capture, capture.replace(' -n', '')),
+            ('sentinel-append', capture, capture.replace(' && printf x', '')),
+            ('sentinel-change', capture, capture.replace('printf x', 'printf y')),
+            ('sentinel-strip', strip, ':'),
+            ('sentinel-strip-wrong', strip, strip.replace('%x', '%y')),
+            ('resolver-status', capture, capture.replace(' && ', '; ')),
+            ('failure-test', 'if ! ' + capture, 'if ' + capture),
+        ):
+            assert before in script, 'missing capture mutation anchor: ' + name
+            yield f'capture/{variable}/{name}', script.replace(before, after, 1)
+    # Isolate all three refusal boundaries, including raw aliases that resolve
+    # normally and normal aliases whose resolved workspace contains a line break.
+    pattern = r"*$'\n'*|*$'\r'*"
+    for boundary, expression, indent in (
+        ('raw-workspace', '${GITHUB_WORKSPACE:-}', ''),
+        ('resolved-workspace', '$workspace', ''),
+        ('resolved-tool', '$resolved', '  '),
+    ):
+        start = script.index(f'{indent}case "{expression}" in\n')
+        end = script.index(';;', start) + 2
+        block = script[start:end]
+        assert pattern in block, 'missing line-break refusal: ' + boundary
+        for name, changed in (
+            ('newline', block.replace(pattern, r"*$'\r'*")),
+            ('carriage-return', block.replace(pattern, r"*$'\n'*")),
+            ('branch', block.split('\n', 1)[0]),
+            ('failure', block.replace('exit 1', ':')),
+        ):
+            yield f'line-break/{boundary}/{name}', script[:start] + changed + script[end:]
     # Every non-whitespace position: path literals, operators, quoting, tests,
     # workspace exclusion, both tool names and diagnostics stay exactly pinned.
     # Outer whitespace is intentionally normalized by the existing policy.

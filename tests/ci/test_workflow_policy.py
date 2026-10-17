@@ -25,13 +25,30 @@ class PolicyRegressionTests(unittest.TestCase):
         from mutation_sweep import openssh_script_mutations, yaml
         workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
         script = workflow['jobs']['go']['steps'][2]['run']
+        seen = set()
         for name, changed in openssh_script_mutations(script):
+            self.assertNotIn(name, seen)
+            seen.add(name)
             with self.subTest(mutation=name):
                 self.assertNotEqual(script.strip(), changed.strip())
                 candidate = copy.deepcopy(workflow)
                 candidate['jobs']['go']['steps'][2]['run'] = changed
                 with self.assertRaises(POLICY.PolicyError):
                     POLICY.check(parse(yaml(candidate)))
+        # Prevent accidental loss of the R1/R2 mutation families even when the
+        # baseline script and its exact contract are updated together.
+        required = {
+            f'capture/{variable}/{change}'
+            for variable in ('workspace', 'resolved')
+            for change in ('delimiter', 'sentinel-append', 'sentinel-change',
+                           'sentinel-strip', 'sentinel-strip-wrong',
+                           'resolver-status', 'failure-test')
+        } | {
+            f'line-break/{boundary}/{change}'
+            for boundary in ('raw-workspace', 'resolved-workspace', 'resolved-tool')
+            for change in ('newline', 'carriage-return', 'branch', 'failure')
+        } | {'file/remove', 'executable/remove', 'workspace/remove-directory-test'}
+        self.assertTrue(required <= seen, required - seen)
 
     def test_path_based_openssh_check_is_rejected(self):
         workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
