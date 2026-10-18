@@ -11,6 +11,11 @@ import test_runner_identity as identity
 # Each entry alters one safety decision and names a behavioral oracle. No source
 # substring assertion or syntax/runtime error is accepted as a mutant kill.
 IDENTITY_MUTANTS = [
+    ('per-scan-process', 'resolved = os.path.realpath(path, strict=True)',
+     "resolved = __import__('subprocess').check_output(['/usr/bin/readlink', '-e', '--', str(path)], text=True, timeout=5).strip()",
+     'WorkerIdentity', 'test_scan_does_not_spawn_and_validates_identity_once'),
+    ('identity-exception-type', "f'{type(error).__name__}: {error}'", "f'{error}'",
+     'WorkerIdentity', 'test_cli_reports_exception_type_and_message'),
     ('root-owner', 'info.st_uid != 0 or', '', 'ConfigTrust', 'test_original_config_trust_metadata'),
     ('ancestry', 'for item in (path, *path.parents):', 'for item in (path,):',
      'ConfigTrust', 'test_original_config_trust_metadata'),
@@ -28,22 +33,52 @@ IDENTITY_MUTANTS = [
     ('absence-requires-no-candidate', '                entry.stat()',
      "                raise FileNotFoundError('mutated exit proof')",
      'WorkerIdentity', 'test_parent_disappears_mid_scan_is_unknown'),
-    ('terminal-disabled', 'if terminal_group(entry, before):', 'if False:',
+    ('terminal-disabled', 'return None, None, None',
+     "raise FileNotFoundError('mutated terminal proof')",
      'WorkerIdentity', 'test_terminal_unrelated_zombie_allows_idle_reset_and_ready'),
-    ('terminal-ignore-threads', "if any(record[0] not in ('Z', 'X') for record in records.values()):",
-     'if False:', 'WorkerIdentity', 'test_terminal_zombie_leader_with_live_thread_is_unknown'),
+    ('live-thread-ignore', '    if live:\n', '    if live:\n        return None, None, None\n',
+     'WorkerIdentity', 'test_live_thread_worker_with_listener_is_found'),
+    ('live-thread-always-raise', '    if live:\n',
+     "    if live:\n        raise ValueError('mutated live group refusal')\n",
+     'WorkerIdentity', 'test_live_thread_unrelated_executable_is_absent'),
+    ('live-thread-leader-exe', "executable = os.readlink(thread / 'exe')",
+     "executable = os.readlink(entry / 'exe')",
+     'WorkerIdentity', 'test_live_thread_worker_with_listener_is_found'),
+    ('live-thread-permission-absence', '            except (FileNotFoundError, ProcessLookupError):\n                # Another live thread',
+     '            except PermissionError:\n                return None, None, None\n            except (FileNotFoundError, ProcessLookupError):\n                # Another live thread',
+     'WorkerIdentity', 'test_live_thread_exe_errors_propagate'),
     ('terminal-skip-second-read', 'second = snapshot()', 'second = first',
      'WorkerIdentity', 'test_terminal_second_thread_read_must_be_terminal'),
     ('terminal-ignore-task-changes', 'first != second or ', '',
      'WorkerIdentity', 'test_terminal_unstable_task_listing_is_unknown'),
-    ('terminal-ignore-thread-incarnation', 'first != second or ', '',
-     'WorkerIdentity', 'test_terminal_changed_thread_starttime_is_unknown'),
+    ('live-thread-ignore-incarnation', 'if tid in seen_tasks and seen_tasks[tid] != record[1:]:', 'if False:',
+     'WorkerIdentity', 'test_live_thread_reuse_is_unknown'),
+    ('live-thread-forget-retry-incarnation', '    first = snapshot()',
+     '    seen_tasks.clear()\n    first = snapshot()',
+     'WorkerIdentity', 'test_live_thread_retry_rejects_reused_tid'),
+    ('live-thread-ignore-final-incarnation', 'if thread is not None and terminal_record(thread)[1:] != thread_before:',
+     'if False:', 'WorkerIdentity', 'test_live_thread_worker_resolution_and_late_reuse_are_unknown'),
     ('terminal-ignore-initial-incarnation', 'if leader[1:] != before:', 'if False:',
      'WorkerIdentity', 'test_terminal_changed_leader_starttime_is_unknown'),
     ('terminal-ignore-final-incarnation', ' or terminal_record(entry) != leader', '',
      'WorkerIdentity', 'test_terminal_leader_rechecked_after_task_reads'),
     ('terminal-ignore-leader-task', 'if records.get(entry.name) != leader:', 'if False:',
      'WorkerIdentity', 'test_terminal_task_leader_must_match_process_leader'),
+]
+
+WITNESS_MUTANTS = [
+    ('unbounded-scan-retry', 'attempt >= 3 or ', '',
+     'test_scan_retry_bound_refuses_before_fourth_attempt'),
+    ('retry-budget', ' or time.monotonic_ns() - scan_start >= MAX_SCAN_NS', '',
+     'test_scan_retry_stops_at_one_second_budget'),
+    ('witness-exception-type', "f'{type(error).__name__}: {error}'", "f'{error}'",
+     'test_scan_transients_retry_before_ready_and_watchdog'),
+    ('witness-outer-exception-type',
+     "    print(f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)\n    fail('unavailable;",
+     "    print(f'{error}', file=sys.stderr, flush=True)\n    fail('unavailable;",
+     'test_scan_progress_write_error_is_diagnosed_without_watchdog'),
+    ('raised-gap-budget', 'MAX_SCAN_NS = 1_000_000_000', 'MAX_SCAN_NS = 2_000_000_000',
+     'test_loop_period_over_one_second_records_gap'),
 ]
 
 STATE_MUTANTS = [
@@ -78,8 +113,8 @@ STATE_MUTANTS = [
 def run_safety_mutant(target):
     name, source, needle, replacement, suite, method = target
     original = hardening.source_text(source)
-    # The stuck refusal intentionally has two sites, both covered by this mutant.
-    expected = 2 if name == 'stuck-nonzero' else 1
+    # Both the stuck refusal and witness diagnostics have two mutation sites.
+    expected = 2 if name in ('stuck-nonzero', 'witness-exception-type') else 1
     if original.count(needle) != expected:
         return name, 'mutation anchor count changed', 0, []
     mutant = original.replace(needle, replacement)
@@ -89,7 +124,9 @@ def run_safety_mutant(target):
         syntax = subprocess.run(['bash', '-n'], input=mutant, text=True, capture_output=True)
         if syntax.returncode:
             return name, syntax.stderr, 0, []
-    case_type = getattr(identity, suite) if suite != 'ResetBehavior' else hardening.ResetBehavior
+    case_type = getattr(hardening if suite in ('ResetBehavior', 'WitnessBehavior') else identity, suite)
+    if source == 'job-witness.sh':
+        compile(mutant.split("<<'PYTHON'\n", 1)[1].rsplit('\nPYTHON', 1)[0], source, 'exec')
     case = case_type(method)
     outcome = unittest.TestResult()
     outcome.failfast = True
@@ -104,11 +141,13 @@ class SafetyMutations(unittest.TestCase):
                    for name, needle, replacement, suite, method in IDENTITY_MUTANTS]
         targets += [(name, 'runner-reset.sh', needle, replacement, 'ResetBehavior', method)
                     for name, needle, replacement, method in STATE_MUTANTS]
+        targets += [(name, 'job-witness.sh', needle, replacement, 'WitnessBehavior', method)
+                    for name, needle, replacement, method in WITNESS_MUTANTS]
         fixture = hardening.ResetBehavior()
         fixture.setUp()
         try:
             sources = {name: hardening.source_text(name) for name in
-                       ('worker_identity.py', 'runner-reset.sh', 'common.sh')}
+                       ('worker_identity.py', 'job-witness.sh', 'runner-reset.sh', 'common.sh')}
             with multiprocessing.get_context('spawn').Pool(
                     processes=4, initializer=hardening.mutation_worker_init,
                     initargs=(str(fixture.bin), sources)) as pool:

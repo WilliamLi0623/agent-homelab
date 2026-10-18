@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import subprocess
 import sys
 import time
 
@@ -28,11 +27,10 @@ def protected_config(path):
 
 
 def canonical_binary(path):
-    # readlink -e requires every component to exist. Reject aliases rather than
-    # trusting a symlink chosen by the job user (including a parent symlink).
-    resolved = subprocess.check_output(['/usr/bin/readlink', '-e', '--', str(path)],
-                                       text=True, timeout=5).strip()
-    if resolved != str(path) or not path.is_file() or not os.access(path, os.X_OK):
+    # Require every component to exist, without fork/exec in the scan path.
+    # Reject aliases, including a job-controlled symlink in a parent directory.
+    resolved = os.path.realpath(path, strict=True)
+    if resolved != str(path) or not stat.S_ISREG(os.stat(path).st_mode) or not os.access(path, os.X_OK):
         raise ValueError('runner executable must be a canonical executable regular file')
     return resolved
 
@@ -73,15 +71,17 @@ def terminal_record(entry):
     return fields[0], fields[1], fields[19]
 
 
-def terminal_group(entry, before):
+def terminal_group(entry, before, seen_tasks):
+    """Return (executable, live task, task identity), or all None if exited."""
     # A missing exe alone is not exit proof: the main thread can be a zombie
     # while another thread still runs. Require the entire group to be terminal
-    # in two complete task reads, bracketed by the same leader incarnation.
+    # in two complete task reads, or authenticate a live thread's executable.
+    # Both paths are bracketed by the same leader and task incarnations.
     leader = terminal_record(entry)
     if leader[1:] != before:
         raise ValueError('terminal process identity changed during scan')
     if leader[0] not in ('Z', 'X'):
-        return False
+        raise FileNotFoundError('nonterminal process executable unavailable')
 
     def snapshot():
         tasks = list((entry / 'task').iterdir())
@@ -91,15 +91,34 @@ def terminal_group(entry, before):
         records = {task.name: terminal_record(task) for task in tasks}
         if records.get(entry.name) != leader:
             raise ValueError('terminal task leader missing or changed')
-        if any(record[0] not in ('Z', 'X') for record in records.values()):
-            raise ValueError('process group still has a possibly live thread')
+        for tid, record in records.items():
+            if tid in seen_tasks and seen_tasks[tid] != record[1:]:
+                raise ValueError('thread identity changed during scan')
+            seen_tasks[tid] = record[1:]
         return records
 
     first = snapshot()
+    live = [tid for tid, record in first.items() if record[0] not in ('Z', 'X')]
+    if live:
+        for tid in live:
+            thread = entry / 'task' / tid
+            try:
+                executable = os.readlink(thread / 'exe')
+            except (FileNotFoundError, ProcessLookupError):
+                # Another live thread may still expose the shared mm. If none
+                # does, workers() re-snapshots within the shared exit budget.
+                continue
+            after = snapshot()
+            if terminal_record(entry) != leader:
+                raise ValueError('terminal process identity changed during scan')
+            if first.keys() != after.keys() or after[tid][0] in ('Z', 'X'):
+                raise FileNotFoundError('live task listing changed during scan')
+            return executable, thread, first[tid][1:]
+        raise FileNotFoundError('live thread executable unavailable')
     second = snapshot()
     if first != second or terminal_record(entry) != leader:
         raise ValueError('terminal process group changed during scan')
-    return True
+    return None, None, None
 
 
 def workers(expected=None, proc=None):
@@ -114,22 +133,30 @@ def workers(expected=None, proc=None):
             before = incarnation(entry)
             # /proc/PID/exe is a kernel link, not a comm supplied by job code.
             retried = False
+            seen_tasks = {}
+            thread = thread_before = None
             while True:
                 try:
-                    executable = os.readlink(entry / 'exe')
+                    executable_link = entry / 'exe'
+                    try:
+                        executable = os.readlink(executable_link)
+                    except (FileNotFoundError, ProcessLookupError):
+                        if exit_deadline is None:
+                            exit_deadline = time.monotonic() + 0.5
+                        executable, thread, thread_before = terminal_group(entry, before, seen_tasks)
+                        if thread is not None:
+                            executable_link = thread / 'exe'
                     if retried and before != incarnation(entry):
                         raise ValueError('process identity changed during scan')
                     break
                 except (FileNotFoundError, ProcessLookupError):
-                    if terminal_group(entry, before):
-                        executable = None
-                        break
+                    # A vanished process needs no further thread retries. Let
+                    # the outer absence check confirm it without another wait.
+                    os.stat(entry)
                     # Mid-exit processes can lose exe before becoming Z/X.
                     # Recheck read-only evidence, keeping the original identity
                     # and one budget for the whole scan, not one per process.
                     now = time.monotonic()
-                    if exit_deadline is None:
-                        exit_deadline = now + 0.5
                     remaining = exit_deadline - now
                     if remaining <= 0:
                         raise
@@ -141,7 +168,7 @@ def workers(expected=None, proc=None):
                 raise ValueError('running Worker executable was replaced; reconcile')
             if executable != worker:
                 continue
-            if str((entry / 'exe').resolve(strict=True)) != worker:
+            if str(executable_link.resolve(strict=True)) != worker:
                 raise ValueError('Worker executable resolution changed')
             parent = proc / before[0]
             parent_before = incarnation(parent)
@@ -156,6 +183,8 @@ def workers(expected=None, proc=None):
                 raise ValueError('Listener executable resolution changed')
             if before != incarnation(entry) or parent_before != incarnation(parent):
                 raise ValueError('process identity changed during scan')
+            if thread is not None and terminal_record(thread)[1:] != thread_before:
+                raise ValueError('thread identity changed during authentication')
             found.add(entry.name)
         except (FileNotFoundError, ProcessLookupError):
             # ENOENT may belong to the PARENT or executable, not the Worker.
@@ -188,6 +217,7 @@ if __name__ == '__main__':
             sys.exit(0 if workers(sys.argv[2]) else 10)
         else:
             raise ValueError('usage: --report | --probe RUNNER_DIR')
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+    except (OSError, ValueError, IndexError) as error:
+        print(f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
         print('REFUSE: Worker identity unavailable; inspect protected config and executables', file=sys.stderr)
         sys.exit(2)

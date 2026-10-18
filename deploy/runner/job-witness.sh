@@ -104,6 +104,22 @@ def workers():
     return identity_module.workers(proc=proc)
 
 
+def scan_workers(scan_start):
+    # Discard a failed observation entirely, including its partial PID set.
+    # Each attempt revalidates config and enumerates proc afresh. Do not start
+    # another attempt after the existing gap budget; I/O or scheduling within
+    # an attempt can still overrun it, which last_scan accounts for below.
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return workers()
+        except (OSError, ValueError) as error:
+            print(f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
+            if attempt >= 3 or time.monotonic_ns() - scan_start >= MAX_SCAN_NS:
+                raise
+
+
 def service_state(service):
     return subprocess.check_output(['systemctl', 'show', '-p', 'ActiveState', '--value', '--', service],
                                    text=True, timeout=10).strip()
@@ -229,7 +245,7 @@ try:
                     # The start of the previous scan bounds coverage: a slow
                     # scan must not advertise recent progress just by finishing.
                     scan_start = time.monotonic_ns()
-                    found = workers()
+                    found = scan_workers(scan_start)
                     if time.monotonic_ns() - last_scan > MAX_SCAN_NS:
                         count = record_gap(count, generation)
                     if number('observer-active') != generation:
@@ -249,6 +265,7 @@ try:
                 if time.monotonic_ns() - last_scan > MAX_SCAN_NS:
                     count = record_gap(count, generation)
                 remove('observer-active')
-except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
+    print(f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
     fail('unavailable; preserve state and inspect service journal')
 PYTHON

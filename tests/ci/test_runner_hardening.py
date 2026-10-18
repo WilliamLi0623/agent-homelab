@@ -1097,7 +1097,7 @@ class WitnessBehavior(unittest.TestCase):
         stub.chmod(0o755)
         # Execute the shipped Python body with scratch /proc/state, UID/GID and
         # systemctl only. No privileged ownership or live service is exercised.
-        body = (DEPLOY / "job-witness.sh").read_text().split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
+        body = source_text("job-witness.sh").split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
         helper, self.install = identity_fixture(self.base)
         body = body.replace("/usr/local/lib/homelab-runner/worker_identity.py", str(helper))
         body = body.replace("(0, 0)", "(os.getuid(), os.getgid())")
@@ -1169,6 +1169,124 @@ socket.socket = NotifySocket
 
     def remove_worker(self, pid):
         shutil.rmtree(self.proc / str(pid))
+
+    def scan_fixture(self, fault='', sleeps=1):
+        # Deterministic monotonic time: exercise the real daemon loop, writes
+        # and notify ordering without adding sleeps to the contract suite.
+        fixture = """
+_fixture_ns = 10_000_000_000
+_fixture_sleeps = 0
+_fixture_attempts = 0
+_real_workers = workers
+time.monotonic_ns = lambda: _fixture_ns
+def _fixture_sleep(seconds):
+    global _fixture_ns, _fixture_sleeps, stopping
+    _fixture_ns += int(seconds * 1_000_000_000)
+    _fixture_sleeps += 1
+    if _fixture_sleeps >= SLEEPS:
+        stopping = True
+time.sleep = _fixture_sleep
+def workers():
+    global _fixture_attempts, _fixture_ns
+    _fixture_attempts += 1
+    with (state.parent / 'attempts').open('a') as log:
+        log.write(str(_fixture_attempts) + '\\n')
+FAULT
+    return _real_workers()
+""".replace('SLEEPS', str(sleeps)).replace('FAULT', fault)
+        self.script.write_text(self.script.read_text().replace(
+            'try:\n    baseline_mode', fixture + '\ntry:\n    baseline_mode'))
+
+    def attempts(self):
+        return (self.base / 'attempts').read_text().splitlines()
+
+    def assert_scan_refused(self, result):
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn('REFUSE: witness', result.stderr)
+        self.assertTrue((self.state / 'observer-active').exists())
+        self.assertFalse((self.state / 'scan-progress').exists())
+        self.assertEqual(self.notifications(), [])
+        self.assertEqual((self.state / 'jobs-seen').read_text(), '0\n')
+        self.assert_dirty()
+
+    def test_scan_transients_retry_before_ready_and_watchdog(self):
+        self.worker(301)
+        self.scan_fixture("""    if _fixture_attempts <= 2:
+        assert not (state.parent / 'notifications').exists()
+        assert not (state / 'scan-progress').exists()
+        _fixture_ns += 200_000_000
+        error = ValueError if _fixture_attempts == 1 else OSError
+        raise error('synthetic transient')""")
+        result = self.run_witness()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.attempts(), ['1', '2', '3'])
+        self.assertIn('ValueError: synthetic transient', result.stderr)
+        self.assertIn('OSError: synthetic transient', result.stderr)
+        self.assertEqual(self.notifications(), ['READY=1', 'WATCHDOG=1'])
+        self.assertEqual((self.state / 'jobs-seen').read_text(), '1\n')
+        self.assertFalse((self.state / 'gap').exists())
+        # The scan start stays conservative across retries.
+        self.assertEqual((self.state / 'scan-progress').read_text(), '1\n10000000000\n')
+
+    def test_scan_retry_bound_refuses_before_fourth_attempt(self):
+        # A fourth attempt would succeed: unbounded retry must fail this test
+        # by assertion, not by a timeout or a harness exception.
+        self.scan_fixture("""    if _fixture_attempts <= 3:
+        raise OSError('synthetic persistent failure')""")
+        result = self.run_witness()
+        self.assert_scan_refused(result)
+        self.assertEqual(self.attempts(), ['1', '2', '3'])
+        self.assertGreaterEqual(result.stderr.count('OSError: synthetic persistent failure'), 3)
+
+    def test_scan_retry_stops_at_one_second_budget(self):
+        self.scan_fixture("""    if _fixture_attempts == 1:
+        _fixture_ns += 1_000_000_000
+        raise ValueError('synthetic exhausted budget')""")
+        result = self.run_witness()
+        self.assert_scan_refused(result)
+        self.assertEqual(self.attempts(), ['1'])
+
+    def test_scan_system_exit_is_never_retried(self):
+        self.scan_fixture("    fail('synthetic refusal')")
+        result = self.run_witness()
+        self.assert_scan_refused(result)
+        self.assertEqual(self.attempts(), ['1'])
+
+    def test_scan_late_recovery_records_gap_before_notify(self):
+        self.scan_fixture("""    _fixture_ns += 600_000_000
+    if _fixture_attempts == 1:
+        raise OSError('synthetic slow transient')""")
+        result = self.run_witness()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.attempts(), ['1', '2'])
+        self.assertTrue((self.state / 'gap').is_file(), 'observation gap was not recorded')
+        self.assertEqual((self.state / 'gap').read_text(), '1\n')
+        self.assertGreater(int((self.state / 'jobs-seen').read_text()), 0)
+        self.assertEqual(self.notifications(), ['READY=1', 'WATCHDOG=1'])
+        self.assertEqual(self.assert_dirty().stdout, 'observation-gap\n')
+
+    def test_loop_period_over_one_second_records_gap(self):
+        self.scan_fixture(sleeps=2)
+        self.script.write_text(self.script.read_text().replace(
+            '_fixture_ns += int(seconds * 1_000_000_000)',
+            '_fixture_ns += 1_100_000_000'))
+        result = self.run_witness()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.attempts(), ['1', '2'])
+        self.assertTrue((self.state / 'gap').is_file(), 'observation gap was not recorded')
+        self.assertEqual((self.state / 'gap').read_text(), '1\n')
+        self.assertEqual(self.assert_dirty().stdout, 'observation-gap\n')
+
+    def test_scan_progress_write_error_is_diagnosed_without_watchdog(self):
+        self.scan_fixture()
+        self.script.write_text(self.script.read_text().replace(
+            'def write(name, value):', """def write(name, value):
+    if name == 'scan-progress':
+        raise OSError('synthetic durable write failure')"""))
+        result = self.run_witness()
+        self.assert_scan_refused(result)
+        self.assertIn('OSError: synthetic durable write failure', result.stderr)
+        self.assertEqual(self.attempts(), ['1'])
 
     def test_outage_worker_and_recovery_before_timer_tick_stay_dirty(self):
         # Deliberately do not read while down: a minute timer misses this outage.
