@@ -590,6 +590,107 @@ PROC = Path(PROC)
         (child / 'exe').unlink()
         self.assert_unknown_callers()
 
+    def retry_clock(self, module, on_sleep=lambda: None):
+        # Deterministic exit transitions and a monotonic sleep budget, without
+        # racing fixture writes against a real process or slowing the suite.
+        elapsed = [0.0]
+        def sleep(delay):
+            self.assertGreater(delay, 0)
+            self.assertLessEqual(delay, 0.05)
+            elapsed[0] += delay
+            on_sleep()
+        clock = types.SimpleNamespace(monotonic=lambda: elapsed[0],
+                                      sleep=mock.Mock(side_effect=sleep))
+        patch = mock.patch.object(module, 'time', clock, create=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return elapsed, clock
+
+    def test_mid_exit_process_rechecks_until_terminal_or_vanished(self):
+        module = self.helper()
+        for outcome in ('Z', 'X', 'vanished'):
+            for missing in (FileNotFoundError, ProcessLookupError):
+                with self.subTest(outcome=outcome, missing=missing):
+                    child = self.process('302', self.binary)
+                    (child / 'exe').unlink()
+                    def finish_exit():
+                        if outcome == 'vanished':
+                            shutil.rmtree(child)
+                        else:
+                            (child / 'exe').symlink_to(self.binary)
+                            self.terminal_group(child, state=outcome)
+                    elapsed, clock = self.retry_clock(module, finish_exit)
+                    try:
+                        with mock.patch.object(module.os, 'readlink', side_effect=missing):
+                            self.assertEqual(module.workers(), set())
+                        self.assertEqual(clock.sleep.call_count, 1)
+                        self.assertLess(elapsed[0], 0.5)
+                    except (OSError, ValueError) as error:
+                        self.fail(f'transient mid-exit process stopped scan: {error}')
+                    finally:
+                        if child.is_dir():
+                            shutil.rmtree(child)
+
+    def test_mid_exit_persistent_process_still_fails_closed_with_bounded_wait(self):
+        child = self.process('302', self.binary)
+        (child / 'exe').unlink()
+        module = self.helper()
+        elapsed, clock = self.retry_clock(module)
+        with self.assertRaisesRegex(ValueError, 'process still present'):
+            module.workers()
+        self.assertGreater(clock.sleep.call_count, 0)
+        self.assertGreaterEqual(elapsed[0], 0.45)
+        self.assertLessEqual(elapsed[0], 0.5)
+
+    def test_mid_exit_retry_budget_is_shared_across_scan(self):
+        first = self.process('301', self.binary)
+        second = self.process('302', self.binary)
+        for child in (first, second):
+            (child / 'exe').unlink()
+        module = self.helper()
+        def first_exits():
+            if elapsed[0] >= 0.3 and first.is_dir():
+                shutil.rmtree(first)
+        elapsed, _ = self.retry_clock(module, first_exits)
+        # Retain an enumerated path after disappearance, as /proc can do.
+        with mock.patch.object(Path, 'iterdir', return_value=iter((first, second))):
+            with self.assertRaisesRegex(ValueError, 'process still present'):
+                module.workers()
+        self.assertFalse(first.is_dir())
+        self.assertGreaterEqual(elapsed[0], 0.45)
+        self.assertLessEqual(elapsed[0], 0.5)
+
+    def test_mid_exit_reappearing_exe_is_scanned_not_discarded(self):
+        _, child = self.worker_pair()
+        executable = (child / 'exe').readlink()
+        (child / 'exe').unlink()
+        module = self.helper()
+        _, clock = self.retry_clock(module, lambda: (child / 'exe').symlink_to(executable))
+        try:
+            self.assertEqual(module.workers(), {child.name})
+        except (OSError, ValueError) as error:
+            self.fail(f'reappearing executable stopped scan: {error}')
+        self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_mid_exit_changed_incarnation_is_unknown(self):
+        child = self.process('302', self.binary)
+        (child / 'exe').unlink()
+        module = self.helper()
+        def reuse_pid():
+            record = child / 'stat'
+            record.write_text(record.read_text().replace('100', '101'))
+            (child / 'exe').symlink_to(self.binary)
+        self.retry_clock(module, reuse_pid)
+        with self.assertRaises(ValueError):
+            module.workers()
+
+    def test_normal_scan_never_waits_for_exit(self):
+        _, child = self.worker_pair()
+        module = self.helper()
+        _, clock = self.retry_clock(module)
+        self.assertEqual(module.workers(), {child.name})
+        clock.sleep.assert_not_called()
+
     def test_production_defaults_ignore_environment_and_cli_overrides(self):
         source = hardening.DEPLOY / 'worker_identity.py'
         env = dict(os.environ, PROC=str(self.proc), PROC_ROOT=str(self.proc),

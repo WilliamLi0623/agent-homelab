@@ -248,21 +248,57 @@ rolled back; they are not the durable reset evidence.
    ```sh
    systemctl show "$RUNNER_SERVICE" -p BindsTo -p After -p ActiveState -p SubState
    systemctl show homelab-runner-witness.service -p Type -p NotifyAccess -p WatchdogUSec -p WatchdogTimestampMonotonic -p MainPID -p ActiveState -p SubState -p NRestarts -p Result
+   systemctl show homelab-runner-witness.service -p ProtectHome
    systemctl show homelab-runner-egress.service -p Type -p RemainAfterExit -p ActiveState -p Before
    cat /proc/sys/kernel/yama/ptrace_scope
    stat -c '%U:%G %a %n' /var/lib/homelab-runner-witness /var/lib/homelab-runner-witness/*
+   cat /var/lib/homelab-runner-witness/scan-progress
    ```
 
-   Require witness `Type=notify`, `NotifyAccess=main`, watchdog 10 seconds,
+   Require witness `ProtectHome=read-only`, `Type=notify`, `NotifyAccess=main`, watchdog 10 seconds,
    active/running and a progressing watchdog timestamp; require both names in
    the runner's `BindsTo` and `After`. READY is sent only after state validation,
    exclusive lock, durable active marker and an initial proc scan. The runner
    must remain inadmissible while witness initialization is delayed. The
    watchdog is sent only by the progressing scan loop, never a separate thread.
+   On the real guest, observe READY and the first durable `scan-progress`
+   write, then confirm progress continues. Before enabling even the dry-run
+   timer, run an authorized stress workload with short-lived processes under
+   real CI load; record scan intervals, witness restarts, readiness and gap
+   state. Normal scans must remain well below the one-second gap limit.
+   Static unit tests and synthetic process fixtures do not establish this.
    `BindsTo` with `After` stops the runner when a dependency loses active state;
    a restarted witness does not itself authorize restarting runner admission.
    The oneshot egress service cannot detect an out-of-band nft table removal;
    retain the firewall-manager audit and packet controls above.
+
+   **Live-found defects (supplied operational evidence, not reproduced here).**
+   The first live witness start failed before its first successful scan:
+   `ProtectHome=yes` hid the runner installation under `/home`, so identity
+   validation's `readlink -e` failed and the unit crash-looped. The source fix
+   is `ProtectHome=read-only`; all other sandbox directives remain, with only
+   `/var/lib/homelab-runner-witness` writable through `ReadWritePaths`.
+   A live guest drop-in at
+   `/etc/systemd/system/homelab-runner-witness.service.d/10-protecthome.conf`
+   was used before the fix merged:
+
+   ```ini
+   [Service]
+   ProtectHome=read-only
+   ```
+
+   It is redundant after installing the fixed unit; inspect the effective
+   setting above. The egress service does not set `ProtectHome` and loads
+   rules from `/etc`. The reset service/timer run on the **PVE host**, not in
+   the guest, and do not set `ProtectHome`; their identity probe runs in the
+   guest through `pct exec`. No corresponding unit change is needed.
+   A second live failure under CI load exposed nonterminal processes losing
+   `/proc/PID/exe` briefly while exiting. The scanner now retries those reads
+   with small sleeps within a shared 0.5-second budget per scan; disappearance
+   or the existing full terminal-group proof permits skipping, while a
+   persistent exe-less process remains **UNKNOWN**. These fixes still require
+   the real-guest READY/progress and stress checks above. They do not close
+   A01/C-01 or any other live acceptance gate.
 
    Record intent and the exact witness MainPID, then submit once:
 
@@ -411,8 +447,12 @@ matching task-list/stat reads, and unchanged leader parentage/starttime across
 the scan. Fully exited, unreaped groups are then skipped as authoritatively
 exited, so they do not block idle reset, witness readiness or baseline preparation.
 A zombie leader with any live thread remains **UNKNOWN**, as do missing,
-malformed, denied or changing records and nonterminal entries without an
-executable link. Kernel threads receive no special exemption. These hermetic
+malformed, denied or changing records and nonterminal entries still without an
+executable link after the bounded exit recheck. No sleep is added to a normal
+scan; retries share at most 0.5 seconds of waiting across all entries, rather
+than accumulating a new budget per process. Filesystem I/O and scheduling can
+still exceed that budget and trigger the existing gap control. Kernel threads
+receive no special exemption. These hermetic
 fixtures do not prove real-kernel zombie-group semantics, PID-namespace visibility
 or LXC behavior; those remain target-environment verification gates.
 Read/permission errors are unknown, not absent; detected replacement of
