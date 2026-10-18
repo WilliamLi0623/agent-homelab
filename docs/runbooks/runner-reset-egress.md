@@ -331,6 +331,26 @@ rolled back; they are not the durable reset evidence.
    Preserve that evidence and investigate any persistent refusal or gap;
    passing source fixtures does not close **A01/C-01, which stays OPEN**.
 
+   **Fourth live finding: zombie leader with live threads.** Supplied PR #77
+   guest evidence during the Go race detector job reports four consecutive
+   `ValueError: process group still has a possibly live thread` lines, followed
+   by `REFUSE: witness unavailable`. The condition persisted across whole-scan
+   retries: a terminal leader can lose `/proc/PID/exe` while other threads still
+   have a live executable. The process kind was not captured; a Go test binary
+   with an exited main thread is an unproven hypothesis.
+
+   For a `Z`/`X` leader with live threads, the scanner now reads
+   `/proc/PID/task/TID/exe`, bracketed by leader and thread incarnation checks
+   and task snapshots. Vanishing threads trigger a fresh snapshot within the
+   existing shared 0.5-second exit budget. An unrelated executable is skipped;
+   a Worker uses the same Listener lineage and executable-resolution checks.
+   Deleted binaries, changed identities and unreadable evidence still refuse;
+   permission and other I/O errors propagate. Fully terminal groups still need
+   two matching snapshots. Normal scans add no process reads or subprocesses.
+   Production is unchanged by this source fix until it is redeployed and
+   re-stress-tested on the real guest using the journal/progress checks above.
+   **A01/C-01 stays OPEN.**
+
    Record intent and the exact witness MainPID, then submit once:
 
    ```sh
@@ -477,9 +497,13 @@ proof requires a leader in state `Z` or `X`, every task in state `Z`/`X` in two
 matching task-list/stat reads, and unchanged leader parentage/starttime across
 the scan. Fully exited, unreaped groups are then skipped as authoritatively
 exited, so they do not block idle reset, witness readiness or baseline preparation.
-A zombie leader with any live thread remains **UNKNOWN**, as do missing,
-malformed, denied or changing records and nonterminal entries still without an
-executable link after the bounded exit recheck. No sleep is added to a normal
+A zombie leader with live threads is classified using a live thread's executable,
+with leader and thread incarnation checks around the read. Unrelated executables
+are skipped; Workers still require authenticated Listener lineage and unchanged
+executable resolution. Thread disappearance retries from a fresh task snapshot.
+Missing executable evidence for the full budget, malformed or denied records,
+changed identities and nonterminal entries still without an executable link
+remain **UNKNOWN**. No sleep is added to a normal
 scan; retries share at most 0.5 seconds of waiting across all entries, rather
 than accumulating a new budget per process. Filesystem I/O and scheduling can
 still exceed that budget and trigger the existing gap control. Kernel threads

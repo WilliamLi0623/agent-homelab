@@ -299,6 +299,205 @@ class WorkerIdentity(unittest.TestCase):
         self.terminal_group(child, thread_state='S')
         self.assert_unknown_callers()
 
+    def live_thread_group(self, executable=None, state='Z'):
+        parent, child = self.worker_pair()
+        self.terminal_group(child, state=state, thread_state='S')
+        thread = child / 'task' / '303'
+        (thread / 'exe').symlink_to(executable or self.install / 'bin/Runner.Worker')
+        return parent, child, thread
+
+    def assert_scan(self, module, expected):
+        try:
+            found = module.workers()
+        except (OSError, ValueError) as error:
+            self.fail(f'live thread executable was not authenticated: {error}')
+        self.assertEqual(found, expected)
+
+    def test_live_thread_unrelated_executable_is_absent(self):
+        self.live_thread_group(self.binary)
+        self.assert_scan(self.helper(), set())
+
+    def test_live_thread_worker_with_listener_is_found(self):
+        _, child, _ = self.live_thread_group(state='X')
+        with mock.patch.object(subprocess, 'Popen', side_effect=OSError('synthetic fork failure')), \
+                mock.patch.object(os, 'fork', side_effect=OSError('synthetic fork failure')):
+            self.assert_scan(self.helper(), {child.name})
+
+    def test_live_thread_lineage_and_deleted_binaries_are_unknown(self):
+        parent, _, thread = self.live_thread_group()
+        for link, target in ((parent / 'exe', self.binary),
+                             (parent / 'exe', str(self.install / 'bin/Runner.Listener') + ' (deleted)'),
+                             (thread / 'exe', str(self.install / 'bin/Runner.Worker') + ' (deleted)')):
+            original = link.readlink()
+            link.unlink()
+            link.symlink_to(target)
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.helper().workers()
+            link.unlink()
+            link.symlink_to(original)
+
+    def test_live_thread_missing_exe_uses_bounded_budget(self):
+        _, _, thread = self.live_thread_group()
+        (thread / 'exe').unlink()
+        module = self.helper()
+        elapsed, clock = self.retry_clock(module)
+        with self.assertRaises(ValueError):
+            module.workers()
+        self.assertGreater(clock.sleep.call_count, 0)
+        self.assertAlmostEqual(elapsed[0], 0.5)
+
+    def test_live_thread_disappearing_before_read_resnapshots(self):
+        _, child, thread = self.live_thread_group()
+        module = self.helper()
+        elapsed, clock = self.retry_clock(module)
+        original = os.readlink
+        replacement = thread.parent / '304'
+        def disappearing(path, *args, **kwargs):
+            if Path(path) == thread / 'exe':
+                thread.rename(replacement)
+                record = replacement / 'stat'
+                record.write_text(record.read_text().replace('303 (', '304 ('))
+                raise FileNotFoundError('synthetic thread exit')
+            return original(path, *args, **kwargs)
+        with mock.patch.object(os, 'readlink', disappearing):
+            self.assert_scan(module, {child.name})
+        self.assertGreater(clock.sleep.call_count, 0)
+        self.assertLess(elapsed[0], 0.5)
+
+    def test_live_thread_reuse_is_unknown(self):
+        # An unrelated executable must also be bracketed before allowing absence.
+        _, child, thread = self.live_thread_group(self.binary)
+        original = os.readlink
+        for target in (thread, child):
+            record = target / 'stat'
+            saved = record.read_text()
+            def reused(path, *args, **kwargs):
+                value = original(path, *args, **kwargs)
+                if Path(path) == thread / 'exe':
+                    record.write_text(saved.rstrip().rsplit(' ', 1)[0] + ' 999\n')
+                return value
+            with self.subTest(target=target.name), mock.patch.object(os, 'readlink', reused):
+                with self.assertRaises(ValueError):
+                    self.helper().workers()
+            record.write_text(saved)
+
+    def test_live_thread_listing_changes_after_exe_read_are_retried(self):
+        _, child, thread = self.live_thread_group()
+        module = self.helper()
+        elapsed, clock = self.retry_clock(module)
+        original = os.readlink
+        added = thread.parent / '304'
+        def changed(path, *args, **kwargs):
+            value = original(path, *args, **kwargs)
+            if Path(path) == thread / 'exe' and not added.exists():
+                shutil.copytree(thread, added, symlinks=True)
+                record = added / 'stat'
+                record.write_text(record.read_text().replace('303 (', '304 ('))
+            return value
+        with mock.patch.object(os, 'readlink', changed):
+            self.assert_scan(module, {child.name})
+        self.assertEqual(clock.sleep.call_count, 1)
+        self.assertLess(elapsed[0], 0.5)
+
+    def test_live_thread_worker_resolution_and_late_reuse_are_unknown(self):
+        _, _, thread = self.live_thread_group()
+        original = Path.resolve
+        for fault in ('resolution', 'reuse'):
+            record = thread / 'stat'
+            saved = record.read_text()
+            def changed(path, *args, **kwargs):
+                value = original(path, *args, **kwargs)
+                if path == thread / 'exe':
+                    if fault == 'resolution':
+                        return self.binary
+                    record.write_text(saved.rstrip().rsplit(' ', 1)[0] + ' 999\n')
+                return value
+            with self.subTest(fault=fault), mock.patch.object(Path, 'resolve', changed):
+                with self.assertRaises(ValueError):
+                    self.helper().workers()
+            record.write_text(saved)
+
+    def test_live_thread_retry_rejects_reused_tid(self):
+        _, _, thread = self.live_thread_group(self.binary)
+        (thread / 'exe').unlink()
+        record = thread / 'stat'
+        saved = record.read_text()
+        module = self.helper()
+        def reuse():
+            record.write_text(saved.rstrip().rsplit(' ', 1)[0] + ' 999\n')
+            (thread / 'exe').symlink_to(self.binary)
+        _, clock = self.retry_clock(module, reuse)
+        with self.assertRaises(ValueError):
+            module.workers()
+        self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_live_thread_reads_another_available_exe(self):
+        _, child, thread = self.live_thread_group()
+        other = thread.parent / '304'
+        shutil.copytree(thread, other, symlinks=True)
+        record = other / 'stat'
+        record.write_text(record.read_text().replace('303 (', '304 ('))
+        module = self.helper()
+        _, clock = self.retry_clock(module)
+        original = os.readlink
+        reads = []
+        def first_missing(path, *args, **kwargs):
+            if Path(path) in (thread / 'exe', other / 'exe'):
+                reads.append(path)
+                if len(reads) == 1:
+                    raise ProcessLookupError('synthetic thread exit')
+            return original(path, *args, **kwargs)
+        with mock.patch.object(os, 'readlink', first_missing):
+            self.assert_scan(module, {child.name})
+        self.assertGreaterEqual(len(reads), 2)
+        clock.sleep.assert_not_called()
+
+    def test_live_thread_retry_budget_is_shared_with_mid_exit(self):
+        _, child, thread = self.live_thread_group()
+        (thread / 'exe').unlink()
+        first = self.process('301', self.binary)
+        (first / 'exe').unlink()
+        module = self.helper()
+        def first_exits():
+            if elapsed[0] >= 0.3 and first.is_dir():
+                shutil.rmtree(first)
+        elapsed, _ = self.retry_clock(module, first_exits)
+        original = Path.iterdir
+        def ordered(path):
+            if path == self.proc:
+                return iter((first, child))
+            return original(path)
+        with mock.patch.object(Path, 'iterdir', ordered):
+            with self.assertRaises(ValueError):
+                module.workers()
+        self.assertFalse(first.is_dir())
+        self.assertAlmostEqual(elapsed[0], 0.5)
+
+    def test_live_thread_exe_errors_propagate(self):
+        _, _, thread = self.live_thread_group()
+        original = os.readlink
+        for code in (errno.EACCES, errno.EPERM, errno.EIO):
+            error = OSError(code, 'synthetic thread exe failure')
+            def denied(path, *args, **kwargs):
+                if Path(path) == thread / 'exe':
+                    raise error
+                return original(path, *args, **kwargs)
+            with self.subTest(errno=code), mock.patch.object(os, 'readlink', denied):
+                with self.assertRaises(type(error)) as raised:
+                    self.helper().workers()
+                self.assertEqual(raised.exception.errno, code)
+
+    def test_live_thread_unrelated_keeps_witness_loop_running(self):
+        self.live_thread_group(self.binary)
+        witness = self.shared_witness()
+        witness.scan_fixture(sleeps=3)
+        result = witness.run_witness()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(witness.attempts(), ['1', '2', '3'])
+        self.assertEqual(witness.notifications(), ['READY=1'] + ['WATCHDOG=1'] * 3)
+        self.assertEqual((witness.state / 'jobs-seen').read_text(), '0\n')
+        self.assertFalse((witness.state / 'gap').exists())
+
     def test_terminal_tasks_with_nonterminal_leader_are_unknown(self):
         _, child = self.worker_pair()
         self.terminal_group(child)
@@ -557,13 +756,18 @@ def workers(expected=None, proc=None):
         module = self.helper()
         with mock.patch.object(subprocess, 'Popen', side_effect=OSError('synthetic fork failure')), \
                 mock.patch.object(os, 'fork', side_effect=OSError('synthetic fork failure')), \
-                mock.patch.object(module, 'identity', wraps=module.identity) as identity:
+                mock.patch.object(module, 'identity', wraps=module.identity) as identity, \
+                mock.patch.object(module, 'terminal_group') as terminal, \
+                mock.patch.object(module, 'time') as clock:
             try:
                 found = module.workers()
             except OSError as error:
                 self.fail(f'scan depended on process creation: {error}')
             self.assertEqual(found, {child.name})
             identity.assert_called_once_with(None)
+            terminal.assert_not_called()
+            clock.monotonic.assert_not_called()
+            clock.sleep.assert_not_called()
 
     def test_binary_must_exist_be_regular_and_executable(self):
         module = self.helper()
