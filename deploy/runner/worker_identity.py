@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 
 CONFIG = Path('/etc/homelab-runner/identity.conf')
 PROC = Path('/proc')
@@ -105,18 +106,37 @@ def workers(expected=None, proc=None):
     worker, listener = identity(expected)
     proc = PROC if proc is None else proc
     found = set()
+    exit_deadline = None
     for entry in proc.iterdir():
         if not entry.name.isdecimal():
             continue
         try:
             before = incarnation(entry)
             # /proc/PID/exe is a kernel link, not a comm supplied by job code.
-            try:
-                executable = os.readlink(entry / 'exe')
-            except (FileNotFoundError, ProcessLookupError):
-                if terminal_group(entry, before):
-                    continue
-                raise
+            retried = False
+            while True:
+                try:
+                    executable = os.readlink(entry / 'exe')
+                    if retried and before != incarnation(entry):
+                        raise ValueError('process identity changed during scan')
+                    break
+                except (FileNotFoundError, ProcessLookupError):
+                    if terminal_group(entry, before):
+                        executable = None
+                        break
+                    # Mid-exit processes can lose exe before becoming Z/X.
+                    # Recheck read-only evidence, keeping the original identity
+                    # and one budget for the whole scan, not one per process.
+                    now = time.monotonic()
+                    if exit_deadline is None:
+                        exit_deadline = now + 0.5
+                    remaining = exit_deadline - now
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(0.01, remaining))
+                    retried = True
+            if executable is None:
+                continue
             if executable == worker + ' (deleted)':
                 raise ValueError('running Worker executable was replaced; reconcile')
             if executable != worker:

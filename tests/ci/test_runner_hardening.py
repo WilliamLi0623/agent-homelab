@@ -134,6 +134,34 @@ def contract(files):
 
 class RunnerArtifacts(unittest.TestCase):
     sources = {}
+    def test_units_do_not_hide_runner_home(self):
+        # First live start failed readlink -e for RUNNER_DIR under /home:
+        # ProtectHome=yes (and tmpfs) hides the install from the witness.
+        for name in ('homelab-runner-witness.service', 'homelab-runner-egress.service',
+                     'homelab-runner-reset.service'):
+            with self.subTest(unit=name):
+                values = re.findall(r'^\s*ProtectHome\s*=\s*(.*?)\s*$',
+                                    source_text(name), re.MULTILINE)
+                self.assertTrue(all(value == 'read-only' for value in values), values)
+        unit = source_text('homelab-runner-witness.service').splitlines()
+        for directive in ('ProtectHome=read-only', 'ProtectSystem=strict',
+                          'NoNewPrivileges=yes', 'Type=notify', 'NotifyAccess=main',
+                          'WatchdogSec=10', 'ReadWritePaths=/var/lib/homelab-runner-witness'):
+            self.assertIn(directive, unit)
+
+    def test_home_hiding_unit_mutations_are_rejected(self):
+        name = 'homelab-runner-witness.service'
+        original = source_text(name)
+        self.assertEqual(original.count('ProtectHome=read-only'), 1)
+        for value in ('yes', 'tmpfs', 'no'):
+            with self.subTest(value=value), unittest.mock.patch.dict(
+                    SOURCE_CACHE, {name: original.replace('ProtectHome=read-only',
+                                                         'ProtectHome=' + value)}):
+                outcome = unittest.TestResult()
+                RunnerArtifacts('test_units_do_not_hide_runner_home').run(outcome)
+                self.assertEqual(outcome.errors, [])
+                self.assertTrue(outcome.failures, 'home-hiding mutant survived')
+
     def test_required_artifacts_and_shell_syntax(self):
         for name in ("egress.nft", "install-egress.sh", "verify-egress.sh",
                      "runner-reset.sh", "job-witness.sh", "homelab-runner-witness.service", "common.sh", "render-egress.py",

@@ -14,7 +14,7 @@ Restart=always
 RestartSec=1s
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=read-only
 ReadWritePaths=/var/lib/homelab-runner-witness
 
 [Install]
