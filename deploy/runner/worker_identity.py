@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import subprocess
 import sys
 import time
 
@@ -28,11 +27,10 @@ def protected_config(path):
 
 
 def canonical_binary(path):
-    # readlink -e requires every component to exist. Reject aliases rather than
-    # trusting a symlink chosen by the job user (including a parent symlink).
-    resolved = subprocess.check_output(['/usr/bin/readlink', '-e', '--', str(path)],
-                                       text=True, timeout=5).strip()
-    if resolved != str(path) or not path.is_file() or not os.access(path, os.X_OK):
+    # Require every component to exist, without fork/exec in the scan path.
+    # Reject aliases, including a job-controlled symlink in a parent directory.
+    resolved = os.path.realpath(path, strict=True)
+    if resolved != str(path) or not stat.S_ISREG(os.stat(path).st_mode) or not os.access(path, os.X_OK):
         raise ValueError('runner executable must be a canonical executable regular file')
     return resolved
 
@@ -188,6 +186,7 @@ if __name__ == '__main__':
             sys.exit(0 if workers(sys.argv[2]) else 10)
         else:
             raise ValueError('usage: --report | --probe RUNNER_DIR')
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+    except (OSError, ValueError, IndexError) as error:
+        print(f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
         print('REFUSE: Worker identity unavailable; inspect protected config and executables', file=sys.stderr)
         sys.exit(2)

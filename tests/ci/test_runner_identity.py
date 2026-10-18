@@ -110,6 +110,7 @@ class WorkerIdentity(unittest.TestCase):
         except subprocess.TimeoutExpired:
             self.fail('uncertain scan kept advertising witness readiness')
         self.assertNotEqual(daemon.returncode, 0, stderr)
+        self.assertIn('REFUSE: witness', stderr)
         self.assertEqual(witness.notifications(), [])
         self.assertTrue((witness.state / 'observer-active').exists())
         self.assertFalse((witness.state / 'scan-progress').exists())
@@ -368,10 +369,11 @@ def _fault_read_text(path, *args, **kwargs):
     if path.name == 'stat' and path.parent.name == '202':
         if FAULT == 'stat-denied' and path.parent.parent.name == 'task':
             raise PermissionError('synthetic stat denial')
-        if FAULT in ('starttime', 'late-starttime') and path.parent.parent.name != 'task':
+        if FAULT in ('starttime', 'starttime-once', 'late-starttime') and path.parent.parent.name != 'task':
             count = _fixture_reads.get(path, 0) + 1
             _fixture_reads[path] = count
-            if (FAULT == 'starttime' and count == 1) or (FAULT == 'late-starttime' and count >= 3):
+            if ((FAULT in ('starttime', 'starttime-once') and count == 1) or
+                    (FAULT == 'late-starttime' and count >= 3)):
                 value = value.rstrip().rsplit(' ', 1)[0] + f' {100 + count}\\n'
     if path.name == 'stat' and path.parent.name == '303':
         count = _fixture_reads.get(path, 0) + 1
@@ -386,6 +388,11 @@ Path = type('FixturePath', (type(Path()),),
 PROC = Path(PROC)
 '''.replace('FAULT', repr(fault))
         body = helper.read_text().replace('def workers(', code + '\n\ndef workers(', 1)
+        if fault == 'starttime':
+            # Isolate the initial identity check on EVERY fresh scan, without
+            # also changing the final read (which has a separate mutant).
+            body = body.replace('    worker, listener = identity(expected)',
+                                '    _fixture_reads.clear()\n    worker, listener = identity(expected)')
         helper.write_text(body.replace('proc = PROC if proc is None else proc',
                                        'proc = PROC if proc is None else Path(proc)'))
 
@@ -400,6 +407,19 @@ PROC = Path(PROC)
         self.terminal_group(child)
         self.inject_terminal_fault('starttime')
         self.assert_unknown_callers()
+
+    def test_terminal_transient_leader_change_allows_complete_rescan(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child)
+        self.inject_terminal_fault('starttime-once')
+        witness = self.shared_witness()
+        witness.scan_fixture()
+        result = witness.run_witness()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('ValueError: terminal process identity changed during scan', result.stderr)
+        self.assertEqual(witness.attempts(), ['1', '2'])
+        self.assertEqual((witness.state / 'jobs-seen').read_text(), '0\n')
+        self.assertEqual(witness.notifications(), ['READY=1', 'WATCHDOG=1'])
 
     def test_terminal_changed_thread_starttime_is_unknown(self):
         _, child = self.worker_pair()
@@ -494,6 +514,87 @@ PROC = Path(PROC)
         with self.assertRaises(ValueError):
             module.identity()
 
+    def test_witness_retry_discards_partial_scan_and_revalidates_config(self):
+        self.worker_pair()
+        self.process('203', self.install / 'bin/Runner.Worker', parent='201')
+        helper = self.base / 'worker_identity.py'
+        # The first iterator yields an authenticated Worker then fails. The
+        # next scan sees a different Worker. Partial found sets cannot leak,
+        # and protected configuration must be revalidated on each attempt.
+        injection = """
+_original_workers, _original_identity = workers, identity
+_scan_number = 0
+def identity(expected=None):
+    with (CONFIG.parent / 'identity-reads').open('a') as log:
+        log.write('read\\n')
+    return _original_identity(expected)
+def workers(expected=None, proc=None):
+    global _scan_number
+    _scan_number += 1
+    class Scan:
+        def __truediv__(self, name): return PROC / name
+        def iterdir(self):
+            yield PROC / '201'
+            yield PROC / ('202' if _scan_number == 1 else '203')
+            if _scan_number == 1:
+                raise OSError('synthetic partial scan')
+    return _original_workers(expected, proc=Scan())
+"""
+        helper.write_text(helper.read_text().replace(
+            "if __name__ == '__main__':", injection + "\nif __name__ == '__main__':"))
+        witness = self.shared_witness()
+        witness.scan_fixture()
+        result = witness.run_witness()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('OSError: synthetic partial scan', result.stderr)
+        self.assertEqual(witness.attempts(), ['1', '2'])
+        self.assertEqual((self.base / 'identity-reads').read_text().splitlines(), ['read', 'read'])
+        self.assertEqual((witness.state / 'jobs-seen').read_text(), '1\n')
+        self.assertEqual(witness.notifications(), ['READY=1', 'WATCHDOG=1'])
+
+    def test_scan_does_not_spawn_and_validates_identity_once(self):
+        _, child = self.worker_pair()
+        module = self.helper()
+        with mock.patch.object(subprocess, 'Popen', side_effect=OSError('synthetic fork failure')), \
+                mock.patch.object(os, 'fork', side_effect=OSError('synthetic fork failure')), \
+                mock.patch.object(module, 'identity', wraps=module.identity) as identity:
+            try:
+                found = module.workers()
+            except OSError as error:
+                self.fail(f'scan depended on process creation: {error}')
+            self.assertEqual(found, {child.name})
+            identity.assert_called_once_with(None)
+
+    def test_binary_must_exist_be_regular_and_executable(self):
+        module = self.helper()
+        worker = self.install / 'bin/Runner.Worker'
+        worker.chmod(0o600)
+        with self.assertRaises((OSError, ValueError)):
+            module.identity()
+        worker.unlink()
+        with self.assertRaises((OSError, ValueError, subprocess.SubprocessError)):
+            module.identity()
+        worker.mkdir(mode=0o755)
+        with self.assertRaises(ValueError):
+            module.identity()
+        worker.rmdir()
+        os.mkfifo(worker, 0o700)
+        with self.assertRaises(ValueError):
+            module.identity()
+
+    def test_cli_reports_exception_type_and_message(self):
+        helper = self.base / 'worker_identity.py'
+        helper.write_text(helper.read_text().replace(
+            '    protected_config(CONFIG)',
+            "    raise OSError('synthetic identity failure')"))
+        result = subprocess.run([sys.executable, '-I', '-S', str(helper),
+                                 '--probe', str(self.install)],
+                                capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('OSError: synthetic identity failure', result.stderr)
+        self.assertIn('REFUSE: Worker identity unavailable', result.stderr)
+        self.assertEqual(result.stdout, '')
+
     def test_shared_scanner_ignores_comm_and_rejects_changed_incarnation(self):
         module = self.helper()
         fake = self.lookalike()
@@ -519,6 +620,7 @@ PROC = Path(PROC)
         result, calls = self.case.run_case('identity-fixture')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.case.mutations(calls), [])
+        self.assert_unknown_callers()
 
     def test_unreadable_candidate_exe_is_unknown_not_absent(self):
         parent, child = self.worker_pair()
@@ -564,6 +666,7 @@ PROC = Path(PROC)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('Worker probe unknown', result.stderr)
                 self.assertEqual(self.case.mutations(calls), [])
+                self.assert_unknown_callers()
             link.unlink()
             link.symlink_to(original)
 

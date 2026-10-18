@@ -300,6 +300,37 @@ rolled back; they are not the durable reset evidence.
    the real-guest READY/progress and stress checks above. They do not close
    A01/C-01 or any other live acceptance gate.
 
+   **Third live finding: witness exits during heavy CI.** With the PR #76
+   witness installed, supplied evidence reports exits 27–66 seconds after
+   Secret scan, Go build/test or race jobs started, at least four times in ten
+   starts. Light UI, Hermes and Python jobs usually survived. The generic
+   `REFUSE: witness unavailable` hid the exception; runner `BindsTo` stopped
+   the job with the witness. A separate root scanner at four scans per second
+   found no exception or slow scan, and under `strace -f` the witness survived
+   more than 15 minutes of heavy jobs. **The cause was not directly observed.**
+   Two `readlink -e` subprocesses per scan were a plausible load-sensitive
+   failure source, not a proven diagnosis.
+
+   The source now resolves and validates both executable paths in Python,
+   with no scan-time fork/exec. Witness and identity CLI errors report only
+   the exception type and message to stderr, without environment or file
+   contents. The witness retries an entire failed scan on `OSError` or
+   `ValueError`, at most three attempts, and starts no further retry once
+   the original one-second scan budget is exhausted. Each attempt revalidates
+   configuration and discards partial results; persistent uncertainty still
+   refuses and retains the active marker. `SystemExit` is not retried.
+   A slow attempt can exceed the budget through I/O or scheduling: the original
+   scan-start/last-scan gap checks remain, with READY/WATCHDOG only after a
+   complete scan and durable writes. Writes and notifications are not retried.
+
+   Nothing in this third-finding change is deployed or proven fixed in
+   production. Before enabling the reset timer, repeat the authorized
+   real-guest stress run above through heavy job starts and read back the
+   witness journal (including every failed-attempt type/message), restart
+   counts, scan intervals, durable progress/gap state and runner state.
+   Preserve that evidence and investigate any persistent refusal or gap;
+   passing source fixtures does not close **A01/C-01, which stays OPEN**.
+
    Record intent and the exact witness MainPID, then submit once:
 
    ```sh
@@ -670,6 +701,9 @@ processes execute private behavioral fixtures; each mutant must parse and cause
 an assertion failure, with errors/timeouts rejected as harness failures. This
 includes deleting the original root-owner predicate, losing lineage, treating
 EACCES or an unproven exit as absence, and discarding durable busy/stuck state.
+The new witness mutants also reject scan-time subprocesses, unbounded retries,
+a relaxed one-second budget and missing exception types. Deterministic monotonic
+fixtures exercise transient recovery, partial-result discard and durable gaps.
 Independent reset control tests also use four processes with private fixtures;
 their individual names, failures, errors and skips are replayed to unittest.
 Missing results or pool timeouts fail the suite. Witness timing tests remain serial.
