@@ -62,7 +62,7 @@ and quoted keys do not bypass the policy. Only UI's `working-directory: ui`
 default is allowed. Shell overrides, skipped steps, changed tests, continued
 errors, changed timeouts and unreviewed strategies fail closed.
 
-The policy is the **first validation step, immediately after the mandatory
+In jobs that invoke it, the policy is the **first validation step, immediately after the mandatory
 pinned checkout**, with no step-level `if`, environment or working-directory
 override. It precedes setup actions and all other run steps. Checkout must come
 first to load the submitted checker instead of executing a stale workspace.
