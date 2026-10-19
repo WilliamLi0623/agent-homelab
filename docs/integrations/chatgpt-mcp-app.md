@@ -1,5 +1,10 @@
 # ChatGPT MCP app integration
 
+> **Status: frozen Controller integration.** Superseded by the
+> [D38 architecture](../architecture.md) and [Hermes templates](../../deploy/hermes/README.md).
+> This retained tunnel/gateway guide is not a supported entry point for new setups;
+> no live retirement or replacement acceptance is established here.
+
 This integration provides a ChatGPT-facing view over the existing Controller;
 it does not restore WebCodex and does not move scheduling into ChatGPT.
 

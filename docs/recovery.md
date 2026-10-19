@@ -1,5 +1,10 @@
 # V3 recovery
 
+> **Status: frozen legacy recovery guide.** Superseded by the
+> [no-Controller recovery contract](runbooks/noncontroller-recovery.md), whose
+> activation and RC-1 through RC-7 acceptance remain open. Preserve this body as
+> historical evidence; it is not the current backup/restore procedure.
+
 Rule (design intent): persist intent before every infrastructure mutation; a
 timeout or interrupted process must produce `UNKNOWN`, never an automatic replay.
 The release path does not yet meet this: a failed step is checkpointed `UNKNOWN`

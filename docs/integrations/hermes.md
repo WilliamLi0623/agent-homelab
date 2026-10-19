@@ -21,10 +21,15 @@ The profile responsibilities are:
 Guest 231 still has no terminal, code-execution, browser or coding-CLI toolsets, no
 Proxmox root access and no generic shell key. Documentation examples use `192.0.2.0/24`,
 `example.invalid`, `pve-node` and `<pve-ssh-alias>`; real deployment values belong in
-configuration. The WP1 capability record is on `agent/wp1-hermes-kanban-20261012` at
-`9f4620e0c712ece884d47e34c9ea513cf917da2e`
-(`docs/migration/hermes-kanban-capability-2026-10-12.md`); it is evidence about pinned
-Hermes source and its limits, not deployment evidence.
+configuration. The [template guide](../../deploy/hermes/README.md) contains the
+profile/MCP configuration, Shape B same-card escalation contract and pinned
+capability evidence. Its resolver, launcher, hook/cron/plugin and isolation gates
+remain separate live acceptance requirements. The
+[ops integration contract](../../cmd/homelab-ops-mcp/README.md#p3-integration-and-the-start-fence)
+keeps production run starts and authoritative settlement fenced. Neither the
+[offline preflight](../provisioning/prerequisites.md) nor profile structure tests
+establish an installed Hermes service. See [current state](../CURRENT_STATE.md)
+for the open run-start and operational gates.
 
 ## Superseded Hermes-to-Controller integration notes
 

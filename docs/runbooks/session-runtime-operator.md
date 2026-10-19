@@ -1,5 +1,10 @@
 # Session runtime operator routes (P28 Task 4)
 
+> **Status: frozen Controller/Session runbook.** See the
+> [D38 architecture](../architecture.md) and [current state](../CURRENT_STATE.md).
+> This historical procedure is not the current worker path and grants no live
+> mutation authority. Persistent Sessions remain protected.
+
 Operator-only Controller routes that drive the Controller-owned persistent Session-LXC lifecycle. These routes are not the browser Session API (Task 7) and must never be exposed to a browser or the task UI BFF.
 
 ## Enablement

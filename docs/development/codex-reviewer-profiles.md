@@ -1,5 +1,12 @@
 # Current reviewer policy — Muse primary / Codex B Sol High
 
+> **Status: historical October 8 routing snapshot.** Superseded by the
+> [October 19 board checkpoint](../CURRENT_STATE.md#multi-agent-coordination-record),
+> which reports recovered quotas, `gpt-6-astra` implementation and independent
+> `gpt-6.1-sol` review in separate sessions. The task assignment selects the writer;
+> the retained launcher descriptions do not prove updated configuration or authorize
+> identity fallback. Helpers remain deployment-local; no new review is claimed here.
+
 This page records deployment-specific routing, not a prerequisite for a public
 source build. See [CONTRIBUTING.md](../../CONTRIBUTING.md) for generic roles and
 exact-SHA non-author review, and [bootstrap.md](bootstrap.md) for local checks

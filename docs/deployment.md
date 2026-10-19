@@ -1,5 +1,11 @@
 # V3 deployment gates
 
+> **Status: frozen legacy deployment guide.** Superseded by the
+> [D38 architecture](architecture.md), [Hermes templates](../deploy/hermes/README.md)
+> and [offline prerequisites](provisioning/prerequisites.md). Do not use this body
+> for new setups. Controller and agentd refuse startup by default; only the owner
+> may authorize the [documented break-glass](migration/frozen-audit-disposition-2026-10-14.md#legacy-go-executable-guard-n02).
+
 V3 is staged so that dynamic capacity is proven before it becomes the default. The Windows bootstrap remains an independent recovery path, but its V2 entrypoint is frozen. The numbered list is the staged gate plan, not a record that each stage passed; acceptance status is in `docs/CURRENT_STATE.md`.
 
 1. Freeze V2, inventory live state, preserve Git, and publish the V3 source.

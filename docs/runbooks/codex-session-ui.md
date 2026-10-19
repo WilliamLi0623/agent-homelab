@@ -1,5 +1,10 @@
 # Local Codex Session UI
 
+> **Status: frozen experimental Session UI runbook.** See the
+> [D38 architecture](../architecture.md) and [current state](../CURRENT_STATE.md).
+> The readiness statements below belong to the historical host checkpoint;
+> they are not fresh probes or current deployment acceptance.
+
 This is a separate, local-only App Server client at `http://127.0.0.1:8765/codex.html`.
 It does not change native Codex Desktop, global `config.toml`, the Controller task UI,
 or the P25/P26 worker path. Stopping the process is the rollback; it writes no

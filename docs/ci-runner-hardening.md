@@ -4,8 +4,32 @@ The owner selected self-hosted CI on 2026-10-16 (WP1S, audit A01/C-01),
 then authorized one **status-only GitHub-hosted aggregate** in WP1SFIX. All
 other jobs retain the self-hosted runner selectors.
 The workflow's worker gates and offline policy tests are source controls only.
-**Runner isolation, repository settings and actual GitHub execution are NOT
-verified by this change. A01/C-01 operational closure remains open.**
+**A01/C-01 end-to-end acceptance remains OPEN.** Reported live results below
+do not independently verify runner isolation or required-check enforcement.
+
+## Reported operational status
+
+The [latest board checkpoint](CURRENT_STATE.md) records owner-reported settings:
+`CI required result` required on main with GitHub Actions as the source, fork
+workflows disabled, and successful trusted-actor CI after configuring
+`CI_TRUSTED_ACTORS`. It also records owner-performed runner sudo removal,
+in-guest nftables egress, clean snapshots and an enabled root-owned witness with
+runner `BindsTo` dependencies. Witness fault injection on October 19 produced the
+reported stop/DIRTY outcomes. These are attributed reports, not fresh probes here.
+
+The October 19 DOCREFRESH task additionally reports owner-enabled **live host
+reset**; this supersedes the board's older **dry-run only** statement. The
+[reset/egress runbook](runbooks/runner-reset-egress.md) defines the acceptance
+procedure, but **step 8 has not been executed**. Live enablement is not reset
+acceptance. The earlier host-side dirty reading remains unexplained despite
+later clean reads. A4 (forged busy signal), runner-owned binaries/self-update
+and short-stall admission while DIRTY remain documented residuals.
+
+The source service still defaults to `--dry-run`; an owner-installed live
+override is deployment state. Required-check absent/skipped/failed/cancelled
+enforcement, runner isolation and end-to-end hardening remain unverified. The
+checklist below retains these acceptance obligations without marking reported
+work as independently verified. No publication or production readiness is claimed.
 
 ## Worker admission
 
@@ -104,7 +128,7 @@ encoded commands; the token check is not a general shell interpreter. Additional
 workflow files remain forbidden. This is a source control, not proof of runner
 privilege restrictions.
 
-## Owner checklist: not performed or verified here
+## Owner checklist: end-to-end verification remains open
 
 - [ ] Use an ephemeral/just-in-time runner per job, or prove a clean snapshot
   reset before each job, including after failure, cancellation and lost contact.
@@ -119,10 +143,10 @@ privilege restrictions.
   no longer uses sudo (**source control only**). The runner image must provide
   `openssh-client` at `/usr/bin/ssh` and `/usr/bin/ssh-keygen`, resolving to
   executable regular files outside the workspace, plus `/usr/bin/readlink` for
-  resolution. Inherited `PATH` is not used for this prerequisite check. **Only after
-  this change is merged, the OWNER must remove passwordless sudo from the runner
-  account and verify the restriction.** That owner action remains **UNVERIFIED**;
-  this patch neither changes the account nor establishes an unprivileged runner.
+  resolution. Inherited `PATH` is not used for this prerequisite check. The board
+  reports that the owner removed runner sudo and verified denial after restoring
+  the clean snapshot. Retain exact-candidate evidence of that restriction;
+  this document does not independently verify the guest or establish isolation.
 - [ ] Restrict the runner group to this repository. Confirm actual group access,
   runner identity and labels in an authorized run; YAML is not evidence of these
   settings. Do not register self-hosted runners with GitHub-hosted label names.
@@ -136,8 +160,8 @@ privilege restrictions.
   control, or keep PR execution disabled until isolated-runner acceptance exists.
 - [ ] Add **CI required result** to branch protection / required checks and verify
   the expected check source. If any entries name the retired Store/Session race
-  check, replace them with **CI required result**. This is an **UNVERIFIED owner
-  step**; no repository setting is changed by this patch. Exercise rejected
+  check, replace them with **CI required result**. The board reports the required
+  check and source setting, but enforcement remains **UNVERIFIED**. Exercise rejected
   actors, missing/skipped/failed/cancelled workers and cancellation of the entire
   workflow; a cancelled or absent aggregate must block merging. Required-check
   enforcement is an owner setting, not established by adding YAML.
@@ -190,9 +214,9 @@ The **hosted workflow text itself remains PR-controlled**. A PR that edits its
 workflow/checker can bypass source policy; this aggregate is not a security
 boundary against that PR. Runner-group restrictions, outside-collaborator
 approval, disabled fork workflows, branch protection with the new required
-check, and external admission/isolation are all unverified owner checklist items.
-A01/C-01 is not closed end to end. No repository setting or live runner was
-changed or verified by this source patch.
+check, and external admission/isolation still need end-to-end evidence despite
+the reported settings above. A01/C-01 is not closed end to end. This documentation
+refresh changes no repository setting or live runner and performs no live probe.
 
 ## Supported source gates (WP-9, B18/C-09)
 
@@ -233,9 +257,10 @@ removes every job guard, trust clause and aggregate dependency.
 
 These are **schema/structure and synthetic artifact checks, NOT proof of an
 installed Hermes resolver or installation readiness**. The new source gates
-address B18/C-09's checked-in coverage gap; actual authorized CI execution
-remains unverified. No pinned ShellCheck/shfmt tool is supplied offline, so
-no new shell lint gate is claimed or invented.
+address B18/C-09's checked-in coverage gap. The board reports green CI for the
+merged gates, without establishing installed Hermes or PVE/live acceptance.
+Those run receipts are not independently verified here. No pinned ShellCheck/shfmt
+tool is supplied offline, so no new shell lint gate is claimed or invented.
 
 Operator-only acceptance remains open:
 
