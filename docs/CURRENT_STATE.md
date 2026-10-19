@@ -184,10 +184,9 @@ CI for each of PRs #75–#78.
   with no gap. After a later restore of the same clean snapshot, ten
   consecutive host-side witness reads returned `0` and every dry-run since
   (about one every three minutes) reported `dirty=clean`, so the dirty
-  readings were not reproduced. The cause stays unexplained (suspected
-  transient state during or just after the restore) and the timer logs must
-  be watched before live mode is considered. **Reset operation is not
-  established.**
+  readings were not reproduced. The cause stays unexplained and the timer
+  logs must be watched before live mode is considered. **Reset operation is
+  not established.**
 - **Reviewed residuals:** A4 remains deferred under the owner's "not now"
   decision. The runner user still owns its install directory and binaries;
   self-update remains enabled. A short stall leaves the runner admitting jobs
