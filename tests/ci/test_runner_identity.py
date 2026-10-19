@@ -713,18 +713,19 @@ PROC = Path(PROC)
         with self.assertRaises(ValueError):
             module.identity()
 
-    def test_witness_retry_discards_partial_scan_and_revalidates_config(self):
-        self.worker_pair()
-        self.process('203', self.install / 'bin/Runner.Worker', parent='201')
-        helper = self.base / 'worker_identity.py'
-        # The first iterator yields an authenticated Worker then fails. The
-        # next scan sees a different Worker. Partial found sets cannot leak,
-        # and protected configuration must be revalidated on each attempt.
+    def proc_iteration_witness(self, error, persistent=False):
+        witness = self.shared_witness()
+        # Keep each error variant's helper and read log private. Only the proc
+        # iterator fails: the real scanner must authenticate the yielded Worker
+        # before requesting the next entry, outside its per-entry handlers.
+        helper = witness.base / 'worker_identity.py'
+        witness.script.write_text(witness.script.read_text().replace(
+            str(self.base / 'worker_identity.py'), str(helper)))
         injection = """
 _original_workers, _original_identity = workers, identity
 _scan_number = 0
 def identity(expected=None):
-    with (CONFIG.parent / 'identity-reads').open('a') as log:
+    with (Path(__file__).parent / 'identity-reads').open('a') as log:
         log.write('read\\n')
     return _original_identity(expected)
 def workers(expected=None, proc=None):
@@ -735,21 +736,64 @@ def workers(expected=None, proc=None):
         def iterdir(self):
             yield PROC / '201'
             yield PROC / ('202' if _scan_number == 1 else '203')
-            if _scan_number == 1:
-                raise OSError('synthetic partial scan')
+            if PERSISTENT or _scan_number == 1:
+                raise SCAN_ERROR
     return _original_workers(expected, proc=Scan())
-"""
-        helper.write_text(helper.read_text().replace(
+""".replace('PERSISTENT', repr(persistent)).replace('SCAN_ERROR', repr(error))
+        helper.write_text((self.base / 'worker_identity.py').read_text().replace(
             "if __name__ == '__main__':", injection + "\nif __name__ == '__main__':"))
-        witness = self.shared_witness()
-        witness.scan_fixture()
-        result = witness.run_witness()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('OSError: synthetic partial scan', result.stderr)
-        self.assertEqual(witness.attempts(), ['1', '2'])
-        self.assertEqual((self.base / 'identity-reads').read_text().splitlines(), ['read', 'read'])
-        self.assertEqual((witness.state / 'jobs-seen').read_text(), '1\n')
-        self.assertEqual(witness.notifications(), ['READY=1', 'WATCHDOG=1'])
+        witness.scan_fixture("""    assert not (state.parent / 'notifications').exists()
+    assert not (state / 'scan-progress').exists()
+    assert (state / 'jobs-seen').read_text() == '0\\n'
+    _fixture_ns += 200_000_000""")
+        return witness
+
+    def test_witness_retry_discards_partial_scan_and_revalidates_config(self):
+        self.worker_pair()
+        self.process('203', self.install / 'bin/Runner.Worker', parent='201')
+        # The next scan sees a different Worker. Neither a false zero nor the
+        # union of the partial and complete PID sets may be recorded.
+        for code in (errno.ENOENT, errno.EIO):
+            error = OSError(code, 'synthetic proc iteration failure')
+            with self.subTest(error=type(error).__name__):
+                witness = self.proc_iteration_witness(error)
+                result = witness.run_witness()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'{type(error).__name__}: {error}', result.stderr)
+                self.assertEqual(witness.attempts(), ['1', '2'])
+                self.assertEqual((witness.base / 'identity-reads').read_text().splitlines(),
+                                 ['read', 'read'])
+                self.assertEqual((witness.state / 'jobs-seen').read_text(), '1\n')
+                self.assertEqual(witness.notifications(), ['READY=1', 'WATCHDOG=1'])
+                self.assertFalse((witness.state / 'gap').exists())
+                self.assertEqual((witness.state / 'scan-progress').read_text(),
+                                 '1\n10000000000\n')
+
+    def test_witness_persistent_proc_iteration_failure_refuses_without_disclosure(self):
+        self.worker_pair()
+        self.process('203', self.install / 'bin/Runner.Worker', parent='201')
+        environment_content = 'synthetic-private-environment-canary'
+        file_content = 'synthetic-private-proc-file-canary'
+        (self.proc / '202' / 'environ').write_text(file_content)
+        for code in (errno.ENOENT, errno.EIO):
+            error = OSError(code, 'synthetic proc iteration failure')
+            with self.subTest(error=type(error).__name__):
+                witness = self.proc_iteration_witness(error, persistent=True)
+                witness.env['WITNESS_SYNTHETIC_SECRET'] = environment_content
+                result = witness.run_witness()
+                witness.assert_scan_refused(result)
+                self.assertEqual(witness.attempts(), ['1', '2', '3'])
+                self.assertEqual((witness.base / 'identity-reads').read_text().splitlines(),
+                                 ['read'] * 3)
+                self.assertEqual((witness.state / 'observer-active').read_text(), '1\n')
+                # Three failed attempts and the final refusal diagnose only
+                # the exception, never process environment or file contents.
+                self.assertEqual(result.stderr.splitlines(),
+                                 [f'{type(error).__name__}: {error}'] * 4 +
+                                 ['REFUSE: witness unavailable; preserve state and inspect service journal'])
+                self.assertEqual(result.stdout, '')
+                for content in (environment_content, file_content):
+                    self.assertNotIn(content, result.stdout + result.stderr)
 
     def test_scan_does_not_spawn_and_validates_identity_once(self):
         _, child = self.worker_pair()
