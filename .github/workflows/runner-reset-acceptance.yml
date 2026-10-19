@@ -1,0 +1,121 @@
+name: Runner reset acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Acceptance phase (hold admission until reset before second)
+        required: true
+        type: choice
+        options: [first, second, failed-first, cancel-first]
+      markers:
+        description: For second only, copy the exact comma list from the first job summary
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+# Runbook step 8: the operator holds admission and reads back a successful host
+# reset before dispatching second. This workflow neither resets nor cleans up.
+# Preserve CI's exact actor/rerun-actor gate and further restrict event and ref.
+jobs:
+  acceptance:
+    if: >-
+      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+      ((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch')) &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 15
+    steps:
+      # No checkout or cleanup: either would hide evidence of workspace reuse.
+      # RUNNER_TOOL_CACHE is the runner-provided installation cache consumed by
+      # the pinned setup-go/setup-node actions in ci.yml. Require it to exist;
+      # do not invent a cache path or download/restore tools for this probe.
+      - name: Write or verify synthetic reset markers
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        env:
+          RESET_PHASE: ${{ inputs.phase }}
+          RESET_MARKERS: ${{ inputs.markers }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import re
+          import sys
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+          def present(directory, name):
+              try:
+                  os.stat(name, dir_fd=directory, follow_symlinks=False)
+                  return True
+              except FileNotFoundError:
+                  return False
+
+          try:
+              phase = os.environ['RESET_PHASE']
+              markers = os.environ['RESET_MARKERS']
+              require(phase in ('first', 'second', 'failed-first', 'cancel-first'), 'invalid phase')
+              if phase == 'second':
+                  match = re.fullmatch(r'workspace/(\.runner-reset-[1-9][0-9]*-[1-9][0-9]*),tool-cache/\1', markers)
+                  require(match is not None, 'markers must be the exact pair from the first job summary')
+                  name = match[1]
+              else:
+                  require(not markers, 'markers must be empty for a first phase')
+                  run_id = os.environ['GITHUB_RUN_ID']
+                  attempt = os.environ['GITHUB_RUN_ATTEMPT']
+                  require(re.fullmatch(r'[1-9][0-9]*', run_id) is not None, 'invalid run id')
+                  require(re.fullmatch(r'[1-9][0-9]*', attempt) is not None, 'invalid run attempt')
+                  name = '.runner-reset-' + run_id + '-' + attempt
+                  markers = 'workspace/' + name + ',tool-cache/' + name
+
+              roots = [os.environ['GITHUB_WORKSPACE'], os.environ['RUNNER_TOOL_CACHE']]
+              for root in roots:
+                  require(os.path.isabs(root) and root != '/' and
+                          os.path.realpath(root) == root and os.path.isdir(root),
+                          'workspace and tool cache must be existing canonical absolute directories')
+              require(os.path.commonpath(roots) not in roots, 'workspace and tool cache must be separate')
+              workspace, cache = [os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) for root in roots]
+              for directory in (workspace, cache):
+                  require(not present(directory, name), 'reset marker still present; reset acceptance failed')
+              require(not os.listdir(workspace), 'workspace contains leftover entries; reset acceptance failed')
+
+              if phase == 'second':
+                  print('PASS: both markers absent and workspace empty. Host reset evidence is still required.')
+              else:
+                  for directory in (workspace, cache):
+                      fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                   0o600, dir_fd=directory)
+                      with os.fdopen(fd, 'w') as marker:
+                          marker.write('synthetic reset marker\n')
+                          marker.flush()
+                          os.fsync(marker.fileno())
+                      os.fsync(directory)
+                  for relative in markers.split(','):
+                      print(relative)
+                  with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                      summary.write('Synthetic reset markers (non-secret), phase `' + phase + '`:\n\n')
+                      summary.write('`' + markers + '`\n\n')
+                      summary.write('Hold admission until the host journals a successful reset and the operator completes runbook step 8 read-backs. Then dispatch second with this exact markers value.\n')
+              os.close(workspace)
+              os.close(cache)
+          except (OSError, KeyError, ValueError) as error:
+              # Never expose absolute runner paths or user-controlled input.
+              message = str(error) if isinstance(error, ValueError) else type(error).__name__
+              print('FAIL: ' + message, file=sys.stderr)
+              sys.exit(1)
+          PY
+          case "$RESET_PHASE" in
+            failed-first) exit 1 ;;
+            cancel-first) sleep 600 ;;
+          esac
