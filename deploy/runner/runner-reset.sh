@@ -26,6 +26,8 @@ EXPECT_HOSTNAME=${settings[EXPECT_HOSTNAME]:-}
 DIRTY_BUSY_TICKS=${settings[DIRTY_BUSY_TICKS]:-60}
 [[ $DIRTY_BUSY_TICKS =~ ^[1-9][0-9]{0,3}$ ]] || die 'invalid dirty busy tick limit'
 [[ $VMID =~ ^[1-9][0-9]{2,8}$ ]] || die 'invalid VMID'
+# Exclude protected guests before any PVE call, including latch reconciliation.
+(( VMID != 101 && VMID != 210 && (VMID < 3900 || VMID > 4999) )) || die 'protected VMID: reset forbidden'
 [[ $SNAPSHOT =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,39}$ && $SNAPSHOT != current ]] || die 'invalid snapshot name'
 service_name "$GUEST_SERVICE" || die 'invalid guest service'
 [[ $RUNNER_DIR =~ ^/[a-zA-Z0-9_/-]+$ && $RUNNER_DIR != / && $RUNNER_DIR != */ ]] || die 'invalid runner install directory'
@@ -140,6 +142,7 @@ validate_config() {
         [[ -z $line || $line == \#* ]] && continue
         [[ $line =~ ^([a-zA-Z][a-zA-Z0-9_]*):[[:blank:]]*(.*)$ ]] || refuse "$label malformed config line"
         key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
+        [[ ! $key =~ ^mp[0-9]+$ ]] || refuse "$label added mount points forbidden"
         case "$key" in rootfs|unprivileged|hostname|template)
             [[ ! -v fields[$key] ]] || refuse "$label duplicate identity field"
             fields[$key]=$value ;;

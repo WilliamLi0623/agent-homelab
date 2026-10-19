@@ -408,6 +408,54 @@ class ResetBehavior(unittest.TestCase):
         self.assertIn(["shutdown", "900001", "--timeout", "60", "--forceStop", "0"], calls)
         self.assertFalse((self.state / "pending").exists())
 
+    def configure_vmid(self, vmid, forbid_calls=False):
+        (self.base / 'reset.conf').write_text(self.config.replace('900001', str(vmid)))
+        pct = FAKE_PCT.replace("assert args[1] == '900001', args",
+                               f"assert args[1] == '{vmid}', args")
+        if forbid_calls:
+            pct = pct.replace('command = args[0]',
+                              "raise AssertionError('protected target reached pct')")
+        (self.bin / 'pct').write_text(pct)
+        # Even an unexpected direct systemctl call must be recorded and fail.
+        (self.bin / 'systemctl').write_text('''#!/bin/sh
+printf '["systemctl"]\\n' >> "$RUNNER_CASE/calls"
+exit 99
+''')
+        (self.bin / 'systemctl').chmod(0o755)
+        good = 'rootfs: synthetic:volume\nunprivileged: 1\nhostname: example.invalid\n'
+        for side in ('current', 'snapshot'):
+            (self.base / (side + '-config')).write_text(good)
+
+    def test_protected_vmids_refuse_before_external_calls(self):
+        for vmid in (101, 210, 3900, 3902, 3990, 3999, 4000, 4500, 4999):
+            for mode in (None, '--dry-run', '--status', '--live', '--clear-pending'):
+                with self.subTest(vmid=vmid, mode=mode):
+                    self.fresh()
+                    self.configure_vmid(vmid, forbid_calls=True)
+                    pending = self.state / 'pending'
+                    confirmation = None
+                    if mode == '--clear-pending':
+                        pending.write_text(f'vmid={vmid}\nsnapshot=clean-synthetic\n'
+                                           'hostname=example.invalid\nstep=shutdown\n')
+                        confirmation = '--confirm-reconciled'
+                    result, calls = self.run_case(mode=mode, confirmation=confirmation)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(calls, [], 'protected target reached an external command')
+                    self.assertIn('REFUSE: protected VMID', result.stderr)
+                    self.assertEqual(pending.exists(), mode == '--clear-pending')
+
+    def test_unprotected_vmid_neighbours_keep_working(self):
+        for vmid in (3899, 5000, 100, 102, 209, 211):
+            with self.subTest(vmid=vmid):
+                self.fresh()
+                self.configure_vmid(vmid)
+                result, calls = self.run_case()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([a[0] for a in self.mutations(calls)],
+                                 ['exec', 'shutdown', 'rollback', 'start'])
+                self.assertTrue(all(a[1] == str(vmid) for a in calls))
+                self.assertFalse((self.state / 'pending').exists())
+
     def test_dry_run_and_status_never_mutate(self):
         for mode in (None, "--dry-run", "--status"):
             result, calls = self.run_case(mode=mode)
@@ -650,6 +698,45 @@ class ResetBehavior(unittest.TestCase):
                     self.assertEqual(self.mutations(calls), [])
                     self.assertIn(message, result.stderr)
                     fixture.unlink()
+
+    def test_added_mounts_refused_in_current_and_snapshot(self):
+        good = 'rootfs: synthetic:volume\nunprivileged: 1\nhostname: example.invalid\n'
+        for side in ('current', 'snapshot'):
+            for key in ('mp0', 'mp1', 'mp17', 'mp999'):
+                for mode in ('--live', '--clear-pending'):
+                    with self.subTest(side=side, key=key, mode=mode):
+                        self.fresh()
+                        fixture = self.base / (side + '-config')
+                        fixture.write_text(good + f'{key}: /synthetic/data,mp=/data\n')
+                        confirmation = None
+                        if mode == '--clear-pending':
+                            (self.state / 'pending').write_text(
+                                'vmid=900001\nsnapshot=clean-synthetic\n'
+                                'hostname=example.invalid\nstep=shutdown\n')
+                            confirmation = '--confirm-reconciled'
+                        result, calls = self.run_case(mode=mode, confirmation=confirmation)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f'{side} added mount points forbidden', result.stderr)
+                        self.assertEqual(self.mutations(calls), [])
+                        self.assertEqual((self.state / 'pending').exists(), mode == '--clear-pending')
+                        fixture.unlink()
+
+    def test_added_mount_drift_refused_before_first_mutation(self):
+        for side in ('current', 'snapshot'):
+            with self.subTest(side=side):
+                self.fresh()
+                # The second config read for this side introduces a mount.
+                pct = FAKE_PCT.replace("if command == 'config':", f'''if command == 'config':
+    if ('snapshot' if '--snapshot' in args else 'current') == {side!r}:
+        seen = base / 'target-seen'
+        if seen.exists(): print('mp0: /synthetic/data,mp=/data')
+        seen.touch()''')
+                (self.bin / 'pct').write_text(pct)
+                result, calls = self.run_case()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'{side} added mount points forbidden', result.stderr)
+                self.assertEqual(self.mutations(calls), [])
+                self.assertFalse((self.state / 'pending').exists())
 
     def test_witness_unavailable_is_dirty_and_loud(self):
         for scenario in ("witness-missing", "witness-unreadable", "witness-inactive", "witness-garbage",
@@ -1345,6 +1432,130 @@ FAULT
         self.start_ready()
         self.assert_dirty()
 
+    def stalled_read_barrier(self):
+        daemon = self.start_ready()
+        clean = self.run_witness('--read-counter', 'clean-synthetic')
+        self.assertEqual((clean.returncode, clean.stdout), (0, '0\n'), clean.stderr)
+        daemon.send_signal(signal.SIGSTOP)
+        os.waitpid(daemon.pid, os.WUNTRACED)
+        time.sleep(1.2)
+        self.assertIn('scan stalled', self.assert_dirty().stderr)
+        self.assertFalse((self.state / 'gap').exists())
+        self.assertEqual((self.state / 'jobs-seen').read_text(), '0\n')
+        # Only schedule the reader: no fake clock or invented daemon writes.
+        # Pause AFTER gap_present has captured its first absent observation.
+        barrier = '''
+if args[:1] == ['--read-counter']:
+    _original_gap_present = gap_present
+    _paused = False
+    def gap_present():
+        global _paused
+        value = _original_gap_present()
+        if not _paused:
+            _paused = True
+            (state.parent / 'reader-paused').touch()
+            deadline = time.monotonic() + 5
+            while not (state.parent / 'release-reader').exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('reader barrier timed out')
+                time.sleep(.01)
+        return value
+'''
+        self.script.write_text(self.script.read_text().replace(
+            'try:\n    baseline_mode', barrier + '\ntry:\n    baseline_mode'))
+        return daemon
+
+    def release_after_stall_recovery(self, daemon):
+        self.await_condition(lambda: (self.base / 'reader-paused').exists(),
+                             'reader did not reach scheduling barrier')
+        old_progress = (self.state / 'scan-progress').read_text()
+        daemon.send_signal(signal.SIGCONT)
+        self.await_condition(lambda: (self.state / 'gap').exists() and
+                             int((self.state / 'jobs-seen').read_text()) > 0 and
+                             (self.state / 'scan-progress').read_text() != old_progress,
+                             'daemon did not commit gap, counter and fresh progress')
+        self.assertIsNone(daemon.poll())
+        (self.base / 'release-reader').touch()
+
+    def track_reader(self, command, env):
+        reader = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+        def cleanup():
+            if reader.poll() is None:
+                reader.kill()
+            reader.communicate(timeout=5)
+        self.addCleanup(cleanup)
+        return reader
+
+    def test_read_counter_stall_recovery_is_coherent(self):
+        daemon = self.stalled_read_barrier()
+        reader = self.track_reader(['python3', '-I', '-S', str(self.script),
+                                   str(self.state), '--read-counter', 'clean-synthetic'], self.env)
+        self.release_after_stall_recovery(daemon)
+        output, error = reader.communicate(timeout=5)
+        self.assertNotEqual(reader.returncode, 0, (output, error))
+        self.assertEqual(output, '')
+        self.assertIn('REFUSE: witness observation changed', error)
+        gap = self.run_witness('--read-counter', 'clean-synthetic')
+        self.assertEqual((gap.returncode, gap.stdout), (0, 'observation-gap\n'), gap.stderr)
+        mismatch = self.run_witness('--read-counter', 'wrong-snapshot')
+        self.assertEqual((mismatch.returncode, mismatch.stdout), (0, 'baseline-mismatch\n'))
+
+    def test_restored_witness_race_keeps_pending(self):
+        daemon = self.stalled_read_barrier()
+        reset = ResetBehavior()
+        reset.setUp()
+        self.addCleanup(reset.doCleanups)
+        pct = reset.bin / 'pct'
+        pct.write_text(pct.read_text().replace(
+            "    if sub[0].endswith('/job-witness.sh'):", f'''
+    if sub[0].endswith('/job-witness.sh') and (base / 'restored').exists():
+        import subprocess
+        sys.exit(subprocess.run(['python3', '-I', '-S', {str(self.script)!r},
+                                {str(self.state)!r}, *sub[1:]],
+                               env=dict(os.environ, PATH={self.env['PATH']!r})).returncode)
+    if sub[0].endswith('/job-witness.sh'):'''))
+        reader = self.track_reader(['bash', str(reset.base / 'runner-reset.sh'), '--live'],
+                                   dict(os.environ, RUNNER_CASE=str(reset.base)))
+        self.release_after_stall_recovery(daemon)
+        output, error = reader.communicate(timeout=5)
+        self.assertNotEqual(reader.returncode, 0, (output, error))
+        self.assertIn('restored witness is not zero/available', error)
+        self.assertNotIn('reset complete', output + error)
+        self.assertTrue((reset.state / 'pending').read_text().endswith('step=start\n'))
+        before = (reset.base / 'calls').read_text()
+        retry, _ = reset.run_case()
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual((reset.base / 'calls').read_text(), before)
+
+    def test_read_counter_revalidates_each_observation_field(self):
+        original = self.script.read_text()
+        for field, value in (('gap', '1\n'), ('jobs-seen', '1\n'),
+                             ('generation', '2\n'), ('observer-active', '2\n'),
+                             ('clean-baseline', 'other-snapshot\n0\n')):
+            with self.subTest(field=field):
+                (self.state / 'gap').unlink(missing_ok=True)
+                self.put('jobs-seen', '0\n')
+                self.put('generation', '1\n')
+                self.put('observer-active', '1\n')
+                self.put('clean-baseline', 'clean-synthetic\n0\n')
+                self.put('scan-progress', f'1\n{time.monotonic_ns()}\n')
+                # Change exactly one field after progress has been captured.
+                injection = f'''
+_original_read = read
+def read(name):
+    value = _original_read(name)
+    if name == 'scan-progress':
+        write({field!r}, {value!r})
+    return value
+'''
+                self.script.write_text(original.replace(
+                    'try:\n    baseline_mode', injection + '\ntry:\n    baseline_mode'))
+                result = self.run_witness('--read-counter', 'clean-synthetic')
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('REFUSE: witness', result.stderr)
+
     def test_graceful_term_and_int_are_not_gaps_but_kill_is(self):
         for stop_signal in (signal.SIGTERM, signal.SIGINT):
             daemon = self.start_ready()
@@ -1674,6 +1885,10 @@ class GuardMutations(unittest.TestCase):
             test = None
             if stripped == '[[ $rc == 10 ]] || exit 2':
                 test = 'test_guest_worker_probe_protocol'
+            elif 'protected VMID' in stripped:
+                test = 'test_protected_vmids_refuse_before_external_calls'
+            elif 'added mount points forbidden' in stripped:
+                test = 'test_added_mounts_refused_in_current_and_snapshot'
             elif stripped.startswith('[[ ') and '|| die ' in stripped:
                 test = 'test_config_guard_cases'
             elif stripped.startswith('service_name "$GUEST_SERVICE"'):
@@ -1743,7 +1958,7 @@ class GuardMutations(unittest.TestCase):
             self.assertEqual(len(matches), 1)
             targets.append(('runner-reset.sh', matches[0], replacement, test))
         print(f"Executing {len(targets)} scratch guard mutants against behavioral tests", flush=True)
-        self.assertGreaterEqual(len(targets), 64)  # Never drop the adopted mutants.
+        self.assertGreaterEqual(len(targets), 66)  # Keep adopted and reset audit guards.
         self.assertEqual(len({(name, index) for name, index, _, _ in targets}), len(targets))
         for _, _, _, behavior in targets:
             self.assertTrue(callable(getattr(ResetBehavior, behavior, None)), 'unmapped behavior: ' + behavior)
@@ -1763,6 +1978,7 @@ class GuardMutations(unittest.TestCase):
                 self.assertEqual(syntax, 0, 'invalid mutant syntax is not a behavioral kill')
                 self.assertEqual(errors, [], 'harness errors are not behavioral kills')
                 self.assertGreater(failures, 0, f'surviving guard {name}:{index + 1}')
+        print(f'Guard mutants: {len(targets)} killed, 0 survivors', flush=True)
 
 
 if __name__ == "__main__":

@@ -66,7 +66,26 @@ IDENTITY_MUTANTS = [
      'WorkerIdentity', 'test_terminal_task_leader_must_match_process_leader'),
 ]
 
+WITNESS_RECHECK = """                if (gap_present() or counter() != count or
+                        number('generation') != generation or
+                        number('observer-active') != generation or
+                        read('clean-baseline') != baseline):"""
+
 WITNESS_MUTANTS = [
+    ('incoherent-reader', WITNESS_RECHECK, '                if False:',
+     'WitnessBehavior', 'test_read_counter_stall_recovery_is_coherent'),
+    ('incoherent-restored-reader', WITNESS_RECHECK, '                if False:',
+     'WitnessBehavior', 'test_restored_witness_race_keeps_pending'),
+    ('reader-gap-recheck', 'gap_present() or counter() != count or', 'counter() != count or',
+     'WitnessBehavior', 'test_read_counter_revalidates_each_observation_field'),
+    ('reader-counter-recheck', 'counter() != count or', '',
+     'WitnessBehavior', 'test_read_counter_revalidates_each_observation_field'),
+    ('reader-generation-recheck', "number('generation') != generation or", '',
+     'WitnessBehavior', 'test_read_counter_revalidates_each_observation_field'),
+    ('reader-marker-recheck', "number('observer-active') != generation or", '',
+     'WitnessBehavior', 'test_read_counter_revalidates_each_observation_field'),
+    ('reader-baseline-recheck', "read('clean-baseline') != baseline", 'False',
+     'WitnessBehavior', 'test_read_counter_revalidates_each_observation_field'),
     ('proc-iteration-no-retry', 'found = scan_workers(scan_start)', 'found = workers()',
      'WorkerIdentity', 'test_witness_retry_discards_partial_scan_and_revalidates_config'),
     ('proc-iteration-false-absence',
@@ -171,3 +190,4 @@ class SafetyMutations(unittest.TestCase):
                 self.assertEqual(syntax, '', 'invalid mutation is not a behavioral kill')
                 self.assertEqual(errors, [], 'harness errors are not behavioral kills')
                 self.assertGreater(failures, 0, 'surviving safety mutant')
+        print(f'Identity/streak/witness mutants: {len(targets)} killed, 0 survivors', flush=True)
