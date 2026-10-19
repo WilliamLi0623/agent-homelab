@@ -31,10 +31,22 @@ FILTERED_SNAPSHOT='<filtered-clean-snapshot>'
 EXPECTED_HOSTNAME='<expected-hostname>'
 ```
 
+The dedicated runner VMID must be outside protected IDs 101 and 210 and the
+ranges 3900–3999 (templates/key source) and 4000–4999 (persistent Sessions).
+The resetter refuses these targets before any PVE call in every mode,
+including pending-latch reconciliation/clear (`--clear-pending
+--confirm-reconciled`). Check the configured ID before any manual PVE call too.
+
 Before any step, read `pct config "$RUNNER_VMID"` and `pct status
 "$RUNNER_VMID"`; confirm hostname, `unprivileged: 1`, rootfs, no `template: 1` in either current or snapshot config, and absence of
 extra mounts or container sockets. Retain an owner-controlled configuration
-record and old volume identity. Confirm `pct config --snapshot`, rollback,
+record and old volume identity. The resetter rejects added mount-point keys
+(`mp0`, `mp1`, …) in both current and snapshot configs before mutation,
+including on revalidation immediately before the first mutation. It requires
+a nonempty rootfs but does **not** pin or compare the rootfs volume identity
+across current/snapshot configs or successive observations. That storage
+identity residual depends on this manual configuration/storage audit.
+Confirm `pct config --snapshot`, rollback,
 move-volume options and shutdown semantics on the installed PVE version.
 This source has not been tested against that installation. The guest needs
 Bash, systemd, nftables at `/usr/sbin/nft`, Python 3, coreutils/findutils (including `readlink -e`). The host needs Bash, pct, flock, timeout, logger and sync.
@@ -332,7 +344,7 @@ rolled back; they are not the durable reset evidence.
    and no `REFUSE`. These are supplied operational observations, not fresh
    verification here or proof of a production fix. **A01/C-01 stays OPEN**:
    fault-injection acceptance and the host-side reset (dry-run only) remain
-   pending owner-run steps. Before enabling the reset timer, preserve the
+   pending owner-run steps at that checkpoint. Before enabling the reset timer, preserve the
    real-guest journal (including every failed-attempt type/message), restart
    counts, scan intervals, durable progress/gap state and runner state; repeat
    authorized stress checks as needed and investigate any refusal or gap.
@@ -402,9 +414,13 @@ rolled back; they are not the durable reset evidence.
 
    This is strict `key=value` data, **not shell syntax**: no quoting, expansion
    or spaces around `=`. EXPECT_HOSTNAME is required; both current and snapshot
-   configs must match it exactly. Templates and privileged/rootfs-less configs
-   are refused before any guest mutation. Duplicate identity keys are refused.
-   The VMID is required, with no deployment default. Snapshot names are
+   configs must match it exactly. Templates, privileged/rootfs-less configs
+   and added mount-point keys (`mp0`, `mp1`, …) in either config are refused
+   before any guest mutation. Duplicate identity keys are refused. Rootfs
+   volume identity remains subject to the manual audit above, not a script
+   comparison. The VMID is required, with no deployment default, and must be
+   outside the protected IDs/ranges above in every mode, including latch-clear.
+   Snapshot names are
    letters followed by letters/digits/underscore/hyphen, at most 40 characters;
    `current` is refused. RUNNER_DIR must be an absolute path of letters,
    digits, slash, underscore and hyphen, with no trailing slash. It is retained
@@ -462,9 +478,13 @@ rolled back; they are not the durable reset evidence.
    nonzero without stop, rollback or start. Elapsed time cannot settle a PVE
    task. Only confirmed stopped success allows one rollback and one start.
    After service readiness it also requires the restored witness counter to
-   be available and zero; a nonzero value could mean a bad baseline or an
-   early job, so it retains the latch for operator reconciliation. Service
-   active does **not** prove GitHub online.
+   be available and zero. After the freshness check, `--read-counter`
+   revalidates gap absence, counter, generation, active marker and baseline;
+   any change refuses the read without retry and is treated as **DIRTY**.
+   A changed/unavailable read or nonzero value retains the latch for operator
+   reconciliation; a nonzero value could mean a bad baseline or an early job.
+   This sampled check does not establish instantaneous witness or runner
+   service liveness at return, atomic job admission or GitHub online state.
 
    ### Operating the live reset
 
@@ -473,9 +493,11 @@ rolled back; they are not the durable reset evidence.
    live reset recorded stop-runner intent, graceful shutdown without a force
    stop, rollback to the filtered snapshot, and start, followed by
    `reset complete; runner service active (GitHub online state not established)`.
-   The next observation read `dirty=clean`. The completion message confirms
-   local runner service readiness and a zero, available restored witness;
-   it does **not** establish that GitHub sees the runner online.
+   The next observation read `dirty=clean`. The completion message reports
+   sampled local runner service readiness and a zero, available restored
+   witness. The fixed witness read uses the revalidation described above;
+   these historical observations do not establish that this fix was installed,
+   instantaneous service liveness at return or that GitHub sees the runner online.
 
    The resetter logs `intent=stop-runner`, `intent=shutdown`, `intent=rollback`
    and `intent=start` before those mutations. Each completed observation logs
@@ -488,8 +510,10 @@ rolled back; they are not the durable reset evidence.
 
    `journalctl --since` interprets unqualified absolute times in the host's
    **local time zone**, not UTC; the resetter's embedded timestamps are UTC.
-   Each run holds the host lock through `IDLE_SECONDS` plus probe time
-   (observed about 30–90 seconds). A manual `--status` or `--dry-run` during
+   In the observed idle-observation case, the run holds the host lock through
+   `IDLE_SECONDS` plus probe time (observed about 30–90 seconds). Busy
+   observations can end the idle loop early; early refusals and live mutations
+   have different lock durations. A manual `--status` or `--dry-run` during
    that window prints `REFUSE: another reset is running` and exits 1. That
    overlap refusal is expected, not a fault; wait for the active run to finish.
    The timer runs one minute after completion of the previous run.
@@ -626,12 +650,24 @@ the target systemd dependency or watchdog behavior; the live probes above do.
 
 A missing, unreadable, malformed or incorrectly owned counter, missing
 baseline record, missing active marker, malformed generation/progress, gap record
-or inactive/stalled witness is logged loudly as unavailable and
-counted **DIRTY**, never clean. An explicit snapshot/baseline-name or recorded
+or inactive/stalled witness is treated as **DIRTY** when observed by the read
+protocol, with unavailability logged loudly. After validating scan progress
+and its monotonic freshness, `--read-counter` revalidates gap absence, counter,
+generation, active marker and the full baseline. Any change refuses the read
+without retry and the resetter treats it as **DIRTY**. This prevents the
+reviewed stale-zero/fresh-progress splice during stall recovery under the
+trusted single-writer and stopped-baseline-preparation protocol. Service
+activity is sampled before the state reads and is not reread at return;
+these checks do not establish instantaneous service liveness or atomic job
+admission. A stop or job arriving after a valid observation remains a sampling
+limit. An explicit snapshot/baseline-name or recorded
 zero-baseline mismatch refuses reset before mutation. Snapshot disk contents
 cannot be read while stopped through this interface: the operator must prove
-zero before taking the snapshot. The post-start zero check is an additional
-fail-stopped check, not proof against an incorrectly captured baseline.
+zero before taking the snapshot. The post-start zero check uses the same
+revalidation: a changed, unavailable or nonzero read refuses completion and
+retains the pending latch. It neither proves a correctly captured baseline nor
+closes admission; after a successful start, the guest and runner can remain
+active while the latch blocks further automatic resets.
 Snapshot restoration
 does not undo network effects or prove registration credentials were never
 exposed. Egress permits public HTTPS/HTTP, including possible public relays;
@@ -700,7 +736,8 @@ After authoritative reconciliation and any owner-approved recovery, use this
 /usr/local/lib/homelab-runner/runner-reset.sh --dry-run
 ```
 
-Latch-clear holds the same flock, requires the confirmation flag, compares
+Latch-clear first refuses protected VMIDs before any PVE call. It holds the
+same flock, requires the confirmation flag, compares
 recorded VMID/snapshot/hostname to the protected config, revalidates **both**
 PVE configs and reads the guest state before clearing only the latch. It does
 not stop, roll back or start anything and cannot prove the operator actually
