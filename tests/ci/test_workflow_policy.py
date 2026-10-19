@@ -121,6 +121,17 @@ class PolicyRegressionTests(unittest.TestCase):
         POLICY.check_run_scripts({'jobs': {'synthetic': {'steps': [{
             'run': 'echo sudokus sudoers pseudo_sudo aptitude dpkg_query suit'}]}}})
 
+    def test_all_forbidden_spellings_before_contract_comparison(self):
+        # These are policy inputs only. Never execute the synthetic commands.
+        for command in ('sudo', 'apt', 'apt-get', 'dpkg', 'snap', 'doas', 'su', 'pkexec'):
+            for spelling in (command, command.upper(), '/usr/bin/' + command,
+                             command[:1] + "''" + command[1:],
+                             command[:1] + '\\\n' + command[1:],
+                             '\\'.join(command)):
+                with self.subTest(spelling=spelling), self.assertRaisesRegex(
+                        POLICY.PolicyError, 'privilege escalation or system package'):
+                    POLICY.check_run_scripts({'run': spelling + ' -c true'})
+
     def test_fork_guard_alone_is_not_trust(self):
         text = """on: pull_request
 permissions:
@@ -647,6 +658,9 @@ class WorkflowPolicyTests(unittest.TestCase):
             workflows.mkdir(parents=True)
             path = workflows / 'ci.yml'
             path.write_text(self.source)
+            # A valid inventory now includes the separately guarded manual job.
+            (workflows / 'runner-reset-acceptance.yml').write_text(
+                (ROOT / '.github/workflows/runner-reset-acceptance.yml').read_text())
             POLICY.check_path(path)
             other = workflows / 'bypass.yaml'
             other.write_text('on: pull_request_target\n')
@@ -714,18 +728,54 @@ class ResetAcceptanceTests(unittest.TestCase):
         mutations = [
             ('pull_request', lambda w: w['on'].update(pull_request=None)),
             ('push', lambda w: w['on'].update(push=None)),
+            ('schedule', lambda w: w['on'].update(schedule=[{'cron': '* * * * *'}])),
+            ('pull_request_target', lambda w: w['on'].update(pull_request_target=None)),
+            ('workflow_run', lambda w: w['on'].update(workflow_run=None)),
+            ('workflow_call', lambda w: w['on'].update(workflow_call=None)),
+            ('issue_comment', lambda w: w['on'].update(issue_comment=None)),
+            ('missing dispatch', lambda w: w.pop('on')),
+            ('renamed workflow', lambda w: w.update(name='Synthetic replacement')),
             ('unguarded', lambda w: w['jobs']['acceptance'].pop('if')),
+            ('CI guard only', lambda w: w['jobs']['acceptance'].update(
+                {'if': parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['go']['if']})),
+            ('drop dispatch restriction', lambda w: w['jobs']['acceptance'].update(
+                {'if': w['jobs']['acceptance']['if'].replace(
+                    "&&\ngithub.event_name == 'workflow_dispatch' &&", '&&')})),
+            ('drop default branch', lambda w: w['jobs']['acceptance'].update(
+                {'if': w['jobs']['acceptance']['if'].replace(
+                    "&&\ngithub.ref == format('refs/heads/{0}', github.event.repository.default_branch)", '')})),
             ('untrusted checkout', lambda w: w['jobs']['acceptance']['steps'].insert(0, {
                 'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
                 'with': {'persist-credentials': 'false', 'ref': '${{ github.event.pull_request.head.sha }}'}})),
             ('permissions', lambda w: w['permissions'].update(contents='write')),
+            ('extra permission', lambda w: w['permissions'].update(actions='write')),
+            ('missing permissions', lambda w: w.pop('permissions')),
+            ('job permissions', lambda w: w['jobs']['acceptance'].update(permissions={'contents': 'write'})),
+            ('second job', lambda w: w['jobs'].update(second=copy.deepcopy(w['jobs']['acceptance']))),
+            ('renamed job', lambda w: w['jobs'].update(other=w['jobs'].pop('acceptance'))),
+            ('reusable workflow', lambda w: w['jobs']['acceptance'].update(uses='./synthetic.yml')),
+            ('environment', lambda w: w['jobs']['acceptance'].update(environment='synthetic')),
+            ('container', lambda w: w['jobs']['acceptance'].update(container='synthetic')),
+            ('matrix', lambda w: w['jobs']['acceptance'].update(strategy={'matrix': {'extra': ['one', 'two']}})),
             ('runner', lambda w: w['jobs']['acceptance'].update({'runs-on': 'ubuntu-latest'})),
             ('timeout', lambda w: w['jobs']['acceptance'].update({'timeout-minutes': '60'})),
             ('secret', lambda w: w['jobs']['acceptance']['steps'][0]['env'].update(
                 EXTRA='${{ secrets.SYNTHETIC }}')),
             ('skip', lambda w: w['jobs']['acceptance']['steps'][0].update({'if': 'false'})),
             ('ignore failure', lambda w: w['jobs']['acceptance'].update({'continue-on-error': 'true'})),
+            ('unreviewed input', lambda w: w['on']['workflow_dispatch']['inputs'].update(extra={'type': 'string'})),
+            ('phase default', lambda w: w['on']['workflow_dispatch']['inputs']['phase'].update(default='second')),
+            ('inherited environment', lambda w: w.update(env={'BASH_ENV': 'synthetic.sh'})),
         ]
+        for action in ('actions/checkout@v4', 'synthetic/action@' + 'a' * 40,
+                       './synthetic-action', 'docker://synthetic'):
+            mutations.append(('action ' + action, lambda w, action=action:
+                w['jobs']['acceptance']['steps'].append({'uses': action})))
+        for reference in ('secrets.SYNTHETIC', "secrets['SYNTHETIC']", 'github.token',
+                          'github.head_ref', 'github.event.pull_request.head.sha',
+                          'github.event.pull_request.head.repo.full_name', 'toJSON(github)'):
+            mutations.append(('reference ' + reference, lambda w, reference=reference:
+                w['jobs']['acceptance']['steps'][0]['env'].update(RESET_PHASE='${{ ' + reference + ' }}')))
         for clause in (
             "contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor))",
             "contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor))",
@@ -754,6 +804,8 @@ class ResetAcceptanceTests(unittest.TestCase):
                     candidate = copy.deepcopy(self.workflow)
                     mutate(candidate)
                     self.assertNotEqual(candidate, self.workflow)
+                    with self.assertRaises(POLICY.PolicyError):
+                        POLICY.check(candidate)
                     target.write_text(yaml(candidate))
                     for path in (target, main):
                         with self.assertRaises(POLICY.PolicyError):
@@ -762,6 +814,147 @@ class ResetAcceptanceTests(unittest.TestCase):
             target.symlink_to(self.path)
             with self.assertRaises(POLICY.PolicyError):
                 POLICY.check_path(main)
+
+    def test_manual_runner_and_timeout_bounds(self):
+        import copy
+        POLICY.check(self.workflow)
+        for labels in (['self-hosted', 'Linux', 'X64'], ['self-hosted', 'homelab-selfhosted']):
+            candidate = copy.deepcopy(self.workflow)
+            candidate['jobs']['acceptance']['runs-on'] = labels
+            POLICY.check(candidate)
+        for timeout in ('1', '10', '15'):
+            candidate = copy.deepcopy(self.workflow)
+            candidate['jobs']['acceptance']['timeout-minutes'] = timeout
+            POLICY.check(candidate)
+        for runner in ('ubuntu-latest', 'ubuntu-24.04', ['ubuntu-latest'],
+                       ['self-hosted'], ['self-hosted', 'unreviewed'],
+                       '${{ inputs.runner }}', {'group': 'synthetic'}):
+            candidate = copy.deepcopy(self.workflow)
+            candidate['jobs']['acceptance']['runs-on'] = runner
+            with self.subTest(runner=runner), self.assertRaises(POLICY.PolicyError):
+                POLICY.check(candidate)
+        for timeout in ('0', '-1', '16', '1.5', '15.0', 'true', '${{ inputs.timeout }}', None, [], {}):
+            candidate = copy.deepcopy(self.workflow)
+            candidate['jobs']['acceptance']['timeout-minutes'] = timeout
+            with self.subTest(timeout=timeout), self.assertRaises(POLICY.PolicyError):
+                POLICY.check(candidate)
+
+    def test_manual_on_key_is_not_a_yaml_boolean(self):
+        import copy
+        self.assertIn('on', self.workflow)
+        self.assertNotIn(True, self.workflow)
+        POLICY.check(self.workflow)
+        for key in ('true', True):
+            candidate = copy.deepcopy(self.workflow)
+            candidate[key] = candidate.pop('on')
+            with self.subTest(key=key), self.assertRaises(POLICY.PolicyError):
+                POLICY.check(candidate)
+
+    def test_cli_inventory_and_fixture_selection(self):
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        from mutation_sweep import yaml
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('scripts/check-ci-runner-policy.sh', 'scripts/check-ci-runner-policy.py',
+                         'tests/requirements.txt', '.github/workflows/ci.yml',
+                         '.github/workflows/runner-reset-acceptance.yml'):
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, target)
+            wrapper = root / 'scripts/check-ci-runner-policy.sh'
+            workflows = root / '.github/workflows'
+            main, manual = workflows / 'ci.yml', workflows / self.path.name
+
+            def cli(*args, accepted):
+                result = subprocess.run(['bash', str(wrapper), *map(str, args)],
+                    cwd=root, env={'PATH': os.defpath}, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                self.assertEqual('CI runner policy: OK' in result.stdout, accepted)
+
+            cli(accepted=True)
+            cli(main, accepted=True)
+            cli(manual, accepted=True)
+            fixture = root / 'fixture.yml'
+            fixture.write_text(main.read_text())
+            cli(fixture, accepted=True)  # Existing arbitrary CI fixture names work.
+            fixture.write_text(manual.read_text())
+            cli(fixture, accepted=False)  # Manual contract selected by exact filename.
+            fixture = root / self.path.name
+            fixture.write_text(manual.read_text())
+            cli(fixture, accepted=True)
+            fixture.write_text(main.read_text())
+            cli(fixture, accepted=False)
+
+            original = manual.read_text()
+            for text in (original.replace('workflow_dispatch:', 'push:', 1),
+                         original.replace('contents: read', 'contents: write'),
+                         original.replace('    if: >-', '    dropped-if: >-', 1),
+                         original.replace('[self-hosted, Linux, X64]', 'ubuntu-latest'),
+                         original.replace('python3 -I -', 'sudo python3 -I -')):
+                with self.subTest(mutation=text[:40]):
+                    manual.write_text(text)
+                    cli(accepted=False)
+            manual.write_text(original)
+            metadata = workflows / '.gitleaksignore'
+            metadata.write_text('# Synthetic scanner metadata, never a workflow.\n')
+            cli(accepted=True)
+            metadata.unlink()
+            for kind in ('link', 'directory', 'fifo'):
+                if kind == 'link':
+                    metadata.symlink_to(main)
+                elif kind == 'directory':
+                    metadata.mkdir()
+                else:
+                    os.mkfifo(metadata)
+                with self.subTest(metadata=kind):
+                    cli(accepted=False)
+                if kind == 'directory':
+                    metadata.rmdir()
+                else:
+                    metadata.unlink()
+            for name in ('third.yml', 'third.yaml', 'third.YML', 'ci.yaml', 'notes.txt', '.hidden'):
+                extra = workflows / name
+                extra.write_text('synthetic')
+                with self.subTest(extra=name):
+                    cli(accepted=False)
+                extra.unlink()
+            for path in (main, manual):
+                content = path.read_text()
+                path.unlink()
+                cli(accepted=False)
+                path.mkdir()
+                cli(accepted=False)
+                path.rmdir()
+                os.mkfifo(path)
+                cli(accepted=False)  # Must reject before opening/blocking on FIFO.
+                path.unlink()
+                path.symlink_to(ROOT / '.github/workflows' / path.name)
+                cli(accepted=False)
+                path.unlink()
+                path.symlink_to(root / 'absent')
+                cli(accepted=False)
+                path.unlink()
+                path.write_text(content)
+                renamed = path.with_suffix('.yaml')
+                path.rename(renamed)
+                cli(accepted=False)
+                renamed.rename(path)
+            # Filename/name swaps cannot select the wrong workflow contract.
+            content = main.read_text()
+            main.write_text(original)
+            manual.write_text(content)
+            cli(accepted=False)
+            main.write_text(content)
+            manual.write_text(original)
+            candidate = parse(content)
+            candidate['jobs']['go'].pop('if')
+            main.write_text(yaml(candidate))
+            cli(manual, accepted=False)  # Either entry validates its sibling.
+            main.write_text(content)
+            cli(accepted=True)
 
     def execute(self, workspace, cache, summary, phase='first', markers='', background=False, **overrides):
         import os

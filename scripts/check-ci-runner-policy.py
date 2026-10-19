@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed reader for the block YAML subset used by ci.yml.
+"""Fail-closed reader for the two reviewed workflows' block YAML subset.
 
 No third-party YAML package is guaranteed on the self-hosted CI runner. This is
 intentionally NOT a general YAML parser: two-space block mappings/sequences,
@@ -9,8 +9,10 @@ duplicate keys and multiline plain/quoted scalars are rejected, even if guarded.
 Read the whole document so unsupported syntax cannot hide a job or trigger.
 """
 
+import hashlib
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -174,6 +176,27 @@ github.event.pull_request.author_association == 'OWNER') ||
 (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
 github.event_name == 'workflow_dispatch')"""
 ACTIVE_GUARD = "always() && (" + TRUST_GUARD + ")"
+MANUAL_NAME = "Runner reset acceptance"
+MANUAL_FILE = "runner-reset-acceptance.yml"
+WORKFLOW_NAMES = {"ci.yml": "CI", MANUAL_FILE: MANUAL_NAME}
+MANUAL_GUARD = (ACTIVE_GUARD + " && github.event_name == 'workflow_dispatch' && "
+                "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
+MANUAL_INPUTS = {
+    "phase": {
+        "description": "Acceptance phase (hold admission until reset before second)",
+        "required": "true", "type": "choice",
+        "options": ["first", "second", "failed-first", "cancel-first"],
+    },
+    "markers": {
+        "description": "For second only, copy the exact comma list from the first job summary",
+        "required": "false", "type": "string", "default": "",
+    },
+}
+# Pin the normalized literal script independently of the file being checked.
+# Blacklisting spellings alone cannot reject indirect shell expansion or a
+# replacement probe that hides reset failures. Script changes require review
+# and an explicit update to this digest; never derive it from workflow input.
+MANUAL_SCRIPT_SHA256 = "9aa439c19df61183c4cecbaf6cfadc12aec76435788e570a136f77181447109e"
 ROOT_KEYS = {"name", "on", "permissions", "concurrency", "jobs"}
 JOB_KEYS = {"name", "needs", "if", "runs-on", "permissions", "env", "defaults",
             "steps", "timeout-minutes", "strategy"}
@@ -518,7 +541,7 @@ def check_run_scripts(value):
                 joined = re.sub(r"\\\r?\n", "", child)
                 unquoted = joined.translate(str.maketrans("", "", "'\"\\"))
                 for script in (child, unquoted):
-                    require(not re.search(r"\b(?:sudo|su|apt(?:-get)?|dpkg)\b", script, re.I),
+                    require(not re.search(r"\b(?:sudo|su|apt(?:-get)?|dpkg|snap|doas|pkexec)\b", script, re.I),
                             "run scripts forbid privilege escalation or system package installation")
             check_run_scripts(child)
     elif isinstance(value, list):
@@ -580,7 +603,7 @@ def check_steps(job, fields):
 
 
 
-def check(workflow):
+def check_ci(workflow):
     check_run_scripts(workflow)
     require(isinstance(workflow, dict) and not set(workflow) - ROOT_KEYS, "unsupported workflow mapping")
     require(workflow.get("permissions") == {"contents": "read"}, "workflow needs only contents: read")
@@ -641,6 +664,53 @@ def check(workflow):
         check_steps(job, fields)
 
 
+def check_manual(workflow):
+    check_run_scripts(workflow)
+    require(isinstance(workflow, dict) and set(workflow) == {"name", "on", "permissions", "jobs"},
+            "manual workflow must have only the reviewed root fields")
+    require(workflow["name"] == MANUAL_NAME, "manual workflow name must remain fixed")
+    require(workflow["on"] == {"workflow_dispatch": {"inputs": MANUAL_INPUTS}},
+            "manual workflow requires workflow_dispatch only, with the reviewed inputs")
+    require(workflow["permissions"] == {"contents": "read"},
+            "manual workflow needs only contents: read")
+    jobs = workflow["jobs"]
+    require(isinstance(jobs, dict) and set(jobs) == {"acceptance"},
+            "manual workflow must contain only the acceptance job")
+    fields = jobs["acceptance"]
+    require(isinstance(fields, dict) and
+            set(fields) == {"if", "runs-on", "timeout-minutes", "steps"},
+            "manual job must have only the reviewed execution fields")
+    # Preserve CI's guard verbatim as tokens, including its same-repository PR
+    # comparison. The appended clauses deny every non-manual/non-default ref.
+    # No other field may use PR-head, head_ref, secret or credential contexts:
+    # all remaining values are exact literals/contracts, including the script.
+    require(expression(fields["if"]) == expression(MANUAL_GUARD),
+            "manual job requires the exact trust, dispatch and default-branch guards")
+    # The hosted status-job exception belongs to CI only. No hosted runner,
+    # dynamic label or matrix is permitted for this manual probe.
+    runner_choices(fields)
+    timeout = fields["timeout-minutes"]
+    require(isinstance(timeout, str) and re.fullmatch(r"(?:[1-9]|1[0-5])", timeout),
+            "manual timeout must be a literal integer from 1 to 15 minutes")
+    steps = normalized_steps(fields["steps"])
+    require(len(steps) == 1 and set(steps[0]) == {"name", "shell", "env", "run"},
+            "manual workflow requires exactly one inline step; actions are forbidden")
+    step = steps[0]
+    require(step["name"] == "Write or verify synthetic reset markers" and
+            step["shell"] == SHELL and
+            step["env"] == {"RESET_PHASE": "${{ inputs.phase }}", "RESET_MARKERS": "${{ inputs.markers }}"},
+            "manual step must match the reviewed name, shell and input environment contract")
+    require(hashlib.sha256(step["run"].encode("utf-8")).hexdigest() == MANUAL_SCRIPT_SHA256,
+            "manual script must match the reviewed reset-marker contract")
+
+
+def check(workflow):
+    if isinstance(workflow, dict) and workflow.get("name") == MANUAL_NAME:
+        check_manual(workflow)
+    else:
+        check_ci(workflow)
+
+
 def check_requirements(path):
     # A dependency addition/version change needs the same policy review as a job.
     lines = [line.strip() for line in Path(path).read_text().splitlines()
@@ -648,18 +718,40 @@ def check_requirements(path):
     require(lines == ["PyYAML==6.0.3"], "test dependencies must match the exact reviewed parser pin")
 
 
-def check_path(path):
-    check_requirements(Path(__file__).resolve().parents[1] / "tests/requirements.txt")
-    path = Path(path)
-    require(not path.is_symlink(), "workflow symlinks are unsupported")
+def check_file(path):
+    # lstat rejects links, directories and FIFOs before read_bytes can follow or
+    # block on them. Do not filter the inventory by suffix or regular-file type.
+    require(stat.S_ISREG(path.lstat().st_mode), "workflow must be a regular file, not a symlink")
     reader = BlockYAML(path.read_bytes().decode("utf-8"))
     workflow = reader.block()
     require(reader.peek() is None, "unsupported trailing YAML document")
+    check_run_scripts(workflow)
+    expected_name = WORKFLOW_NAMES.get(path.name, "CI")
+    require(isinstance(workflow, dict) and workflow.get("name") == expected_name,
+            "workflow filename must select its own reviewed contract")
     check(workflow)
-    # A second workflow could reach the runner without passing this checker.
-    if path.name == "ci.yml" and path.parent.name == "workflows":
-        files = {p.name for p in path.parent.iterdir() if p.suffix.lower() in {".yml", ".yaml"}}
-        require(files == {"ci.yml"}, "unreviewed workflow file: inventory must contain only ci.yml")
+
+
+def check_path(path):
+    check_requirements(Path(__file__).resolve().parents[1] / "tests/requirements.txt")
+    path = Path(path)
+    check_file(path)
+    if path.parent.name == "workflows":
+        require(not path.parent.is_symlink(), "workflow directory symlinks are unsupported")
+        require(not (path.parent.parent.name == ".github" and path.parent.parent.is_symlink()),
+                "workflow parent symlinks are unsupported")
+        files = {p.name: p for p in path.parent.iterdir()}
+        # CI's unchanged scanner uses this existing metadata file. It is the
+        # sole non-workflow exception, must be regular if present, and does not
+        # permit arbitrary dotfiles, extensions or subdirectories.
+        require(set(WORKFLOW_NAMES) <= set(files) <= set(WORKFLOW_NAMES) | {".gitleaksignore"},
+                "unreviewed workflow file: inventory requires exactly ci.yml and " + MANUAL_FILE)
+        require(all(stat.S_ISREG(p.lstat().st_mode) for p in files.values()),
+                "workflow inventory entries must be regular files, not symlinks")
+        # Both entry paths check both contracts. The no-argument shell wrapper
+        # selects ci.yml and therefore cannot miss a mutated manual workflow.
+        for name in WORKFLOW_NAMES:
+            check_file(files[name])
 
 
 def main():
