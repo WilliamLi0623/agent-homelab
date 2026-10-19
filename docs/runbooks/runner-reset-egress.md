@@ -414,7 +414,9 @@ rolled back; they are not the durable reset evidence.
    keys, symlinked config ancestry, writable/non-root config ancestry, invalid
    paths and missing/non-executable binaries fail closed. Under that directory,
    `bin/Runner.Worker` and `bin/Runner.Listener` must be canonical paths without
-   symlinks in any component; `readlink -e` validates both. The immediate parent
+   symlinks in any component; Python validates both with
+   `os.path.realpath(strict=True)`, regular-file and executable-access checks,
+   without a subprocess. The immediate parent
    executable must be `bin/Runner.Listener`, not a shell running `runsvc.sh` or
    a same-named executable elsewhere. Verify this actual lineage on the target
    before rollout; an installation with different parentage needs review.
@@ -463,6 +465,52 @@ rolled back; they are not the durable reset evidence.
    be available and zero; a nonzero value could mean a bad baseline or an
    early job, so it retains the latch for operator reconciliation. Service
    active does **not** prove GitHub online.
+
+   ### Operating the live reset
+
+   **Supplied observations from 2026-10-18/19, not fresh probes here.** On
+   2026-10-19 the owner enabled live mode through `20-live.conf`. The first
+   live reset recorded stop-runner intent, graceful shutdown without a force
+   stop, rollback to the filtered snapshot, and start, followed by
+   `reset complete; runner service active (GitHub online state not established)`.
+   The next observation read `dirty=clean`. The completion message confirms
+   local runner service readiness and a zero, available restored witness;
+   it does **not** establish that GitHub sees the runner online.
+
+   The resetter logs `intent=stop-runner`, `intent=shutdown`, `intent=rollback`
+   and `intent=start` before those mutations. Each completed observation logs
+   a `mode`/`dirty`/`idle` line. Read the host journal with a relative window:
+
+   ```sh
+   journalctl -u homelab-runner-reset.service --since "-15min"
+   journalctl -t homelab-runner-reset --since "-15min"
+   ```
+
+   `journalctl --since` interprets unqualified absolute times in the host's
+   **local time zone**, not UTC; the resetter's embedded timestamps are UTC.
+   Each run holds the host lock through `IDLE_SECONDS` plus probe time
+   (observed about 30–90 seconds). A manual `--status` or `--dry-run` during
+   that window prints `REFUSE: another reset is running` and exits 1. That
+   overlap refusal is expected, not a fault; wait for the active run to finish.
+   The timer runs one minute after completion of the previous run.
+
+   In the observed short-stall test, SIGSTOP for 3 seconds followed by SIGCONT
+   left the witness running and marked the guest **DIRTY**, while the runner
+   stayed active. It keeps admitting jobs until the host reset runs. SIGKILL
+   or a watchdog kill restarted the witness, stopped the runner through
+   `BindsTo`, and recorded an observation gap. A recovered short stall does
+   not close admission by itself.
+
+   **Disabling live mode requires exact owner approval.** Record intent,
+   disable the timer, wait for the active run to finish, remove the
+   `20-live.conf` drop-in, reload systemd, read back the effective dry-run
+   ExecStart, then enable the timer and inspect its next trigger and journal.
+   Do not delete the pending latch by hand: reconcile the platform outcome
+   first, then use `--clear-pending --confirm-reconciled` as documented below.
+
+   **A01/C-01 remains OPEN.** Step 8's synthetic first/second/failed/cancelled
+   job acceptance has not been executed at this commit. These observations
+   do not establish step 8 acceptance or end-to-end readiness.
 
 8. **Acceptance on the exact installed commit.** Record artifact hashes and
    the real runner identity/labels. Admit a synthetic first job which creates
