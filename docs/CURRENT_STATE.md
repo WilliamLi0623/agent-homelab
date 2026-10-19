@@ -2,16 +2,18 @@
 
 ## Checkpoint: 2026-10-15, no-Controller audit closure
 
-Updated 2026-10-17 by BOARD5-UPDATE, continuing the checkpoint amended by PRs
-#69 and #72. Source base main: `98f01bf`, as supplied by the task contract;
+Updated 2026-10-19 by BOARD6-UPDATE, continuing the checkpoint amended by PRs
+#69, #72 and #75. Source base main: `30e6b90`, as supplied by `TASK.md`;
 the local copy imports that baseline without history at
-`6562f5508068b0ee6feefb596588dce9ad7f08a1`. The merge ledger, audit verdicts,
-review history, CI outcomes, owner decisions and coordination record below are supplied task evidence
-(`TASK.md`, `audit2-main-REVIEW.md`, `rv45rrx-REVIEW.md` and `RUNNER-PROBE.md`);
-the original first-parent history, CI/review receipts, other worktrees and live
-host state are **not verified here**. Source inspection establishes only the
-stated source boundaries. This checkpoint does not establish readiness or
-publication approval. Every older section is retained as historical evidence.
+`5af8cf4378d3166d433f0b7e4a860a7bc7640ebb`. New merge, review, CI and live
+results below are supplied task evidence, reported as verified by the
+orchestrator against Git, GitHub and read-only probes. Only `TASK.md` is
+available in this update's inputs; earlier audit, review and probe attributions
+are retained from the previous board. The original first-parent history,
+CI/review receipts, other worktrees and live host state are **not independently
+verified here**. This checkpoint claims no production fix, deployment acceptance
+or release readiness and grants no publication approval. Every older section
+is retained as historical evidence.
 
 ### Reported merged PRs
 
@@ -48,6 +50,19 @@ this tree retain only the PR number and merge commit.
 - #71 `f65ff5d` — WP-9 supported race, umask, profile and offline contract gates
 - #73 `5e676a9` — CI OpenSSH prerequisite without sudo
 - #74 `98f01bf` — runner snapshot reset, job witness and egress source bundle
+- #75 `955c1ae` — board update recording runner hardening merges
+- #76 `bf808cf` — witness sandbox exposes the runner install directory with
+  `ProtectHome=read-only`; bounded shared retry for mid-exit processes
+- #77 `0af320f` — witness survives real CI load: whole-scan retry, no per-scan
+  subprocess, canonical path check in Python, live-thread executable lookup
+  for a zombie thread-group leader with live threads, and exception type/message
+  printed before refusal
+- #78 `30e6b90` — regression tests for `/proc` iteration errors and the
+  zombie-leader case, mutation-harness coverage and runbook wording that states
+  the observed evidence
+
+The task reports independent non-author **APPROVE** of the same head and green
+CI for each of PRs #75–#78.
 
 ### Merged source gates and reported CI outcomes
 
@@ -86,8 +101,8 @@ this tree retain only the PR number and merge commit.
   package installation. The policy checker rejects `sudo`, `apt`, `dpkg`,
   `snap`, `doas`, `su -c` and `pkexec` spellings. The task records three
   independent review rounds, the last **APPROVE**, and confirmation that the
-  step passes on the real runner without sudo. **Runner sudo itself has NOT
-  been removed.**
+  step passes on the real runner without sudo. Runner sudo had not yet been
+  removed at that checkpoint; its later removal is recorded below.
 - **MERGED — runner reset/egress source bundle (PR #74):** host-side snapshot
   reset uses graceful shutdown, no automatic force-stop, a pending latch and
   no replay of UNKNOWN outcomes. The root-owned job witness has durable
@@ -104,47 +119,84 @@ this tree retain only the PR number and merge commit.
   The supplied final review is **APPROVE** of exact imported candidate
   `dc1fe43066e88da8504f45b2c0d308649f9cb0cd` (source label `6ecbc73`), accepting
   the documented A4 residual below. The task reports main CI green on
-  `98f01bf`. **None of the bundle is deployed or verified live; A01/C-01
+  `98f01bf`. At that checkpoint none of the bundle had been deployed or
+  verified live. Later owner-run evidence is recorded below; **A01/C-01
   stays OPEN.**
 
-### Reported runner state and blocked live hardening
+### Reported runner hardening and live acceptance results
 
 - **Owner-reported GitHub settings (2026-10-16/17):** the ruleset on main
   requires **CI required result**, with source **GitHub Actions**; fork pull
   request workflows are disabled; one self-hosted runner is registered for
   the repository. These settings are **unverified by the orchestrator beyond
   CI behaviour**; they do not prove required-check enforcement or isolation.
-- **Supplied read-only runner probe (2026-10-17):** the guest is an
+- **Historical read-only runner probe (2026-10-17, before hardening):** the guest was an
   unprivileged LXC container with one root disk on directory storage, no
   snapshots or bind mounts, and a single interface on the main bridge. It
-  has no container runtime/socket or tailnet client. The runner is a
-  long-lived systemd service; workspace, tool caches and shell history persist
-  between jobs. Its job account has unrestricted passwordless sudo, contrary
-  to the hardening checklist. OpenSSH is already installed. No guest firewall
-  rules or PVE firewall rule file for the guest were found; egress is
+  had no container runtime/socket or tailnet client. The runner was a
+  long-lived systemd service; workspace, tool caches and shell history persisted
+  between jobs. Its job account had unrestricted passwordless sudo, contrary
+  to the hardening checklist. OpenSSH was already installed. No guest firewall
+  rules or PVE firewall rule file for the guest were found; egress was
   unrestricted. Container unprivileged mode does not remove job-account sudo.
 - **A4 residual — owner decision 2026-10-17: "not now":** unprivileged job
   code can run the unchanged Listener/Worker executables and forge a busy
   signal. The bound turns this into a loud stuck status with admission open;
   it does not authenticate service ancestry. Follow-up design: root-observed
   runner service lineage. A4 remains documented and deferred, not repaired.
-- **Live hardening NOT started:** the first mutation was blocked by the
-  orchestrator's permission layer and awaits the owner's decision. The ordered
-  steps are: pause admission; remove runner sudo; clean caches after the owner
-  confirms the deletion list; install the witness; move rootfs to
-  snapshot-capable ZFS while keeping the old volume; take a clean snapshot;
-  install egress and verify positive and negative controls; take a filtered
-  snapshot; run the `kill -9` witness test before enabling the reset timer;
-  dry-run, then live reset. This is pending work, not an execution record.
-- **Infrastructure finding:** the ZFS pool intended for snapshots is
-  **DEGRADED**: one mirror member is offline with read/write errors, its
-  partner is online, and no known data errors are reported. Owner action
-  (replace or clear) is needed; no storage repair is performed by this update.
+- **Owner-performed live hardening:** the owner executed the confirmed steps
+  on the hypervisor host, with exact commands prepared by the orchestrator.
+  The runner user lost sudo; caches were cleaned; rootfs moved to ZFS with the
+  old volume retained. The in-guest nftables egress filter was installed and
+  verified. Snapshots are `runner-clean-1` and `runner-filtered-1` through
+  `runner-filtered-4`; the latest contains the fixed witness v4. The root-owned
+  witness is installed and enabled; the runner has `BindsTo` dependencies on
+  the witness and egress, and is enabled. Runner restarts stay disabled when
+  the witness dies.
+- **Four defects found only live, fixed in source:** the sandbox hid the
+  install directory; exit races lost the executable link; `/proc` getdents
+  returned `ENOENT` outside the per-entry handlers, with two readlink
+  subprocesses per scan; a zombie thread-group leader with live threads raised
+  `ValueError`. The fixes and observed evidence are recorded in the
+  [runner reset/egress runbook](runbooks/runner-reset-egress.md). In the real-CI
+  stress test of witness v4, main CI on `0af320f` was green, witness
+  `NRestarts=0`, with no refusal. One earlier failure was caused only by the
+  owner's redeploy interrupting jobs.
+- **Fault-injection acceptance (2026-10-19):** the owner ran the script and
+  the orchestrator reviewed the read-backs; all outcomes were as expected.
+  `SIGKILL` of the witness stopped the runner; the witness restarted with a
+  new process and read observation-gap (**DIRTY**). `SIGSTOP` was killed by
+  the watchdog (result `watchdog`); the witness restarted **DIRTY** and the
+  runner stopped. A 3 s stall followed by `SIGCONT` left the witness running
+  and **DIRTY**, with the runner still active: a short stall only marks the
+  guest dirty and relies on the host-side reset. Restoring the clean snapshot
+  read counter 0, runner sudo denied and the egress table present. **Final
+  guest state after the tests: clean snapshot restored.**
+- **Host-side reset — DRY-RUN only:** script and timer are installed on the
+  hypervisor host with `ExecStart --dry-run` and root-owned file modes
+  `0755`/`0600`/`0700`. The timer runs every minute and holds a lock for about
+  30 s per run; overlapping manual `--status` calls report
+  `another reset is running`. **LIVE MODE IS NOT ENABLED.** Enabling the
+  `--live` drop-in requires the owner's exact approval, followed by runbook
+  step 8 acceptance. **OPEN:** dry-run and `--status` reported dirty
+  (witness unavailable) shortly after the final restore, although in-guest
+  read-backs and the witness journal showed a clean guest with no gap. The
+  cause is unexplained and must be reproduced on a freshly restored guest
+  before live mode is considered. **Reset operation is not established.**
+- **Reviewed residuals:** A4 remains deferred under the owner's "not now"
+  decision. The runner user still owns its install directory and binaries;
+  self-update remains enabled. A short stall leaves the runner admitting jobs
+  while **DIRTY** until the host reset runs. These residuals remain open.
+- **Infrastructure:** the owner detached the faulty mirror member. The ZFS
+  pool used for the runner is now a single disk, with **no redundancy** until
+  the owner attaches a replacement.
 
 ### Open items and owner gates
 
-- **OPEN — A01/C-01 end-to-end acceptance:** WP-1S is merged, but the owner
-  steps remain **OPEN and unverified**. Read back the owner-reported ruleset
+- **OPEN — A01/C-01 end-to-end acceptance:** WP-1S is merged, but
+  end-to-end acceptance remains **OPEN** despite the reported hardening and
+  fault-injection results above. No production fix, deployment acceptance or
+  release readiness is claimed. Read back the owner-reported ruleset
   and check source, and obtain authorized real-run evidence that
   **CI required result** enforces merging as a
   **REQUIRED** check, including absent, skipped, failed and cancelled outcomes.
@@ -191,7 +243,8 @@ this tree retain only the PR number and merge commit.
   `c0f6a8f1f77268e749e3e3b3042f41823e3df02a` returns **NOT_READY**, with no
   new P0/P1 beyond the still-open original A01/C-01 boundary. It follows the
   earlier reported **NOT_READY** verdict on `a7798bc`. Audit2's report was
-  read here; its probes were not rerun, and later merges do not establish
+  read during the earlier board update; neither it nor its probes was supplied
+  for this update, and later merges do not establish
   whole-main approval. **N04 (P3)** identifies ambiguous checker-placement
   wording in [the CI guide](ci-runner-hardening.md); this update scopes the
   ordering statement to jobs that invoke the checker. **N05 (P2)** records
@@ -208,17 +261,21 @@ verified here; this documentation update performs no cleanup.
 
 **Owner decisions outstanding:** any publication, repository visibility change
 or release tag; optional PyYAML hash pinning and CT240 resource increase;
-PR #67 (AI review gate), which needs owner credentials; the blocked live
-hardening steps and degraded ZFS pool action above.
+PR #67 (AI review gate), which needs the owner's GitHub App credentials;
+reproduction of the unexplained host-side dirty report before considering live
+reset, exact approval for live mode and subsequent runbook step 8 acceptance;
+and a replacement disk to restore ZFS redundancy.
 Publication, visibility changes and release tags remain owner gates
 and are **NOT authorized by this record**. No deployment or live mutation is
 authorized by this checkpoint.
 
 ### Multi-agent coordination record
 
-The supplied task records CT240 as the primary implementation/review host,
-with `gpt-6-astra` for implementation and `gpt-6.1-sol` for independent non-author
-review. Claude is the main planner/orchestrator and board carrier as recorded.
+On 2026-10-19 the owner reported that codex-a, codex-b and CT240 quotas had
+recovered. Implementation and review run on CT240, with `gpt-6-astra` for
+implementation and `gpt-6.1-sol` for independent non-author review, never in
+the same session; codex-a/codex-b follow the policy table. Claude is the main
+planner/orchestrator and board carrier as recorded.
 Host availability and active sessions are not verified here. The existing
 agent-board table is retained unchanged; its merge-authority note below records
 the supplied 2026-10-14 coordination update without altering older rows.
