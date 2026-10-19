@@ -67,18 +67,28 @@ IDENTITY_MUTANTS = [
 ]
 
 WITNESS_MUTANTS = [
+    ('proc-iteration-no-retry', 'found = scan_workers(scan_start)', 'found = workers()',
+     'WorkerIdentity', 'test_witness_retry_discards_partial_scan_and_revalidates_config'),
+    ('proc-iteration-false-absence',
+     '            if attempt >= 3 or time.monotonic_ns() - scan_start >= MAX_SCAN_NS:\n                raise',
+     '            if attempt >= 3 or time.monotonic_ns() - scan_start >= MAX_SCAN_NS:\n                return set()',
+     'WorkerIdentity', 'test_witness_persistent_proc_iteration_failure_refuses_without_disclosure'),
+    ('proc-iteration-environment-disclosure',
+     "    fail('unavailable; preserve state and inspect service journal')",
+     "    print(os.environ.get('WITNESS_SYNTHETIC_SECRET', ''), file=sys.stderr)\n    fail('unavailable; preserve state and inspect service journal')",
+     'WorkerIdentity', 'test_witness_persistent_proc_iteration_failure_refuses_without_disclosure'),
     ('unbounded-scan-retry', 'attempt >= 3 or ', '',
-     'test_scan_retry_bound_refuses_before_fourth_attempt'),
+     'WitnessBehavior', 'test_scan_retry_bound_refuses_before_fourth_attempt'),
     ('retry-budget', ' or time.monotonic_ns() - scan_start >= MAX_SCAN_NS', '',
-     'test_scan_retry_stops_at_one_second_budget'),
+     'WitnessBehavior', 'test_scan_retry_stops_at_one_second_budget'),
     ('witness-exception-type', "f'{type(error).__name__}: {error}'", "f'{error}'",
-     'test_scan_transients_retry_before_ready_and_watchdog'),
+     'WitnessBehavior', 'test_scan_transients_retry_before_ready_and_watchdog'),
     ('witness-outer-exception-type',
      "    print(f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)\n    fail('unavailable;",
      "    print(f'{error}', file=sys.stderr, flush=True)\n    fail('unavailable;",
-     'test_scan_progress_write_error_is_diagnosed_without_watchdog'),
+     'WitnessBehavior', 'test_scan_progress_write_error_is_diagnosed_without_watchdog'),
     ('raised-gap-budget', 'MAX_SCAN_NS = 1_000_000_000', 'MAX_SCAN_NS = 2_000_000_000',
-     'test_loop_period_over_one_second_records_gap'),
+     'WitnessBehavior', 'test_loop_period_over_one_second_records_gap'),
 ]
 
 STATE_MUTANTS = [
@@ -141,8 +151,8 @@ class SafetyMutations(unittest.TestCase):
                    for name, needle, replacement, suite, method in IDENTITY_MUTANTS]
         targets += [(name, 'runner-reset.sh', needle, replacement, 'ResetBehavior', method)
                     for name, needle, replacement, method in STATE_MUTANTS]
-        targets += [(name, 'job-witness.sh', needle, replacement, 'WitnessBehavior', method)
-                    for name, needle, replacement, method in WITNESS_MUTANTS]
+        targets += [(name, 'job-witness.sh', needle, replacement, suite, method)
+                    for name, needle, replacement, suite, method in WITNESS_MUTANTS]
         fixture = hardening.ResetBehavior()
         fixture.setUp()
         try:

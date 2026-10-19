@@ -306,10 +306,13 @@ rolled back; they are not the durable reset evidence.
    starts. Light UI, Hermes and Python jobs usually survived. The generic
    `REFUSE: witness unavailable` hid the exception; runner `BindsTo` stopped
    the job with the witness. A separate root scanner at four scans per second
-   found no exception or slow scan, and under `strace -f` the witness survived
-   more than 15 minutes of heavy jobs. **The cause was not directly observed.**
-   Two `readlink -e` subprocesses per scan were a plausible load-sensitive
-   failure source, not a proven diagnosis.
+   initially found no exception or slow scan, and under `strace -f` the witness
+   initially survived more than 15 minutes of heavy jobs. Later `strace`
+   captured `getdents64` on `/proc` returning `ENOENT`: `proc.iterdir()` raised
+   `FileNotFoundError` outside the per-entry handlers, aborting the whole scan.
+   After the PR #76/#77 diagnostics, the journal also showed a `ValueError`
+   for a zombie thread-group leader that still had live threads (the fourth
+   finding below).
 
    The source now resolves and validates both executable paths in Python,
    with no scan-time fork/exec. Witness and identity CLI errors report only
@@ -323,13 +326,16 @@ rolled back; they are not the durable reset evidence.
    scan-start/last-scan gap checks remain, with READY/WATCHDOG only after a
    complete scan and durable writes. Writes and notifications are not retried.
 
-   Nothing in this third-finding change is deployed or proven fixed in
-   production. Before enabling the reset timer, repeat the authorized
-   real-guest stress run above through heavy job starts and read back the
-   witness journal (including every failed-attempt type/message), restart
-   counts, scan intervals, durable progress/gap state and runner state.
-   Preserve that evidence and investigate any persistent refusal or gap;
-   passing source fixtures does not close **A01/C-01, which stays OPEN**.
+   Both observed cases are fixed in source (`15ea6d1`, `3e8cd8c`). Supplied
+   follow-up evidence records witness v4 installed on the runner guest and
+   a real main CI run at `0af320f` completed with the witness at `NRestarts=0`
+   and no `REFUSE`. These are supplied operational observations, not fresh
+   verification here or proof of a production fix. **A01/C-01 stays OPEN**:
+   fault-injection acceptance and the host-side reset (dry-run only) remain
+   pending owner-run steps. Before enabling the reset timer, preserve the
+   real-guest journal (including every failed-attempt type/message), restart
+   counts, scan intervals, durable progress/gap state and runner state; repeat
+   authorized stress checks as needed and investigate any refusal or gap.
 
    **Fourth live finding: zombie leader with live threads.** Supplied PR #77
    guest evidence during the Go race detector job reports four consecutive
@@ -347,8 +353,8 @@ rolled back; they are not the durable reset evidence.
    Deleted binaries, changed identities and unreadable evidence still refuse;
    permission and other I/O errors propagate. Fully terminal groups still need
    two matching snapshots. Normal scans add no process reads or subprocesses.
-   Production is unchanged by this source fix until it is redeployed and
-   re-stress-tested on the real guest using the journal/progress checks above.
+   The v4 installation and CI result above do not establish fault-injection
+   acceptance or a production fix; the remaining owner-run checks still apply.
    **A01/C-01 stays OPEN.**
 
    Record intent and the exact witness MainPID, then submit once:
