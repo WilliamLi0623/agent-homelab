@@ -1,25 +1,28 @@
 # Current state (canonical)
 
-## Checkpoint: 2026-10-15, no-Controller audit closure
+## Checkpoint: 2026-10-19, merged reset fixes and live-reset status
 
-Updated 2026-10-19 by BOARD6-UPDATE, continuing the checkpoint amended by PRs
-#69, #72 and #75. Source base main: `30e6b90`, as supplied by `TASK.md`;
-the local copy imports that baseline without history at
-`5af8cf4378d3166d433f0b7e4a860a7bc7640ebb`. New merge, review, CI and live
-results below are supplied task evidence, reported as verified by the
-orchestrator against Git, GitHub and read-only probes. Only `TASK.md` is
-available in this update's inputs; earlier audit, review and probe attributions
-are retained from the previous board. The original first-parent history,
-CI/review receipts, other worktrees and live host state are **not independently
-verified here**. This checkpoint claims no production fix, deployment acceptance
-or release readiness and grants no publication approval. Every older section
-is retained as historical evidence.
+Updated by BOARD7-UPDATE at base `a3805a13255b6ae3d57d713c44348bb78980e825`
+on `agent/board7-20261019`. Inputs are `BOARD7-TASK.md` and the independent
+previous-board review `rvboard7-REVIEW.md`; this update addresses B1–B3 and
+the applicable non-blocking corrections. The prior BOARD6 provenance was
+source main `30e6b90`, imported without history at
+`5af8cf4378d3166d433f0b7e4a860a7bc7640ebb`; those are historical references,
+not this update's base. The local first-parent merge IDs for #79–#85 match
+the supplied ledger. Review/CI receipts and live results below are supplied
+by the orchestrator, reported as verified against Git, GitHub and read-only
+probes; they are **not independently reverified here**. Earlier audit, review
+and probe attributions are retained from the previous board. This checkpoint
+claims no production fix, deployment acceptance or release readiness and
+grants no publication approval. Every older checkpoint is retained as
+historical evidence.
 
 ### Reported merged PRs
 
 The task records these merge commits in first-parent order on source `main`.
-Topics use the supplied titles; older entries without a verifiable topic in
-this tree retain only the PR number and merge commit.
+This ledger is not exhaustive: the earlier provenance mentions #72 without
+a supplied merge SHA. Topics use supplied descriptions; older entries without
+a verifiable topic in this tree retain only the PR number and merge commit.
 
 - #43 `326ebed`
 - #47 `2051a68`
@@ -60,9 +63,23 @@ this tree retain only the PR number and merge commit.
 - #78 `30e6b90` — regression tests for `/proc` iteration errors and the
   zombie-leader case, mutation-harness coverage and runbook wording that states
   the observed evidence
+- #79 `7250776` — board update
+- #80 `8338ce0` — manual reset-acceptance workflow (`workflow_dispatch`, trust
+  gate and markers), policy checker and tests
+- #81 `75e2a9f` — runbook operator notes
+- #82 `d6e3893` — reset-path P1 fixes: host resetter refuses protected guest
+  identifiers and any added mount point; witness counter read revalidates gap,
+  counter, generation, observer marker and baseline, treating a changing
+  observation as **DIRTY**
+- #83 `d72af29` — README and documentation refresh
+- #84 `f6a7c93` — acceptance-boundary tests
+- #85 `a3805a1` — runbook aligned with the #82 fixes
 
-The task reports independent non-author **APPROVE** of the same head and green
-CI for each of PRs #75–#78.
+The prior task reports independent non-author **APPROVE** of the same head and
+green CI for each of PRs #75–#78. BOARD7's supplied evidence separately reports
+independent non-author **APPROVE** of the same head and green CI for each of
+PRs #79–#85. These review and CI outcomes are attributed reports, not fresh
+receipt verification here.
 
 ### Merged source gates and reported CI outcomes
 
@@ -148,8 +165,9 @@ CI for each of PRs #75–#78.
   on the hypervisor host, with exact commands prepared by the orchestrator.
   The runner user lost sudo; caches were cleaned; rootfs moved to ZFS with the
   old volume retained. The in-guest nftables egress filter was installed and
-  verified. Snapshots are `runner-clean-1` and `runner-filtered-1` through
-  `runner-filtered-4`; the latest contains the fixed witness v4. The root-owned
+  verified. The clean and filtered snapshots culminated in a snapshot
+  containing witness v4; this is historical evidence, distinct from the
+  pending #82 redeploy and new `<runner-snapshot-latest>`. The root-owned
   witness is installed and enabled; the runner has `BindsTo` dependencies on
   the witness and egress, and is enabled. Runner restarts stay disabled when
   the witness dies.
@@ -170,26 +188,47 @@ CI for each of PRs #75–#78.
   runner stopped. A 3 s stall followed by `SIGCONT` left the witness running
   and **DIRTY**, with the runner still active: a short stall only marks the
   guest dirty and relies on the host-side reset. Restoring the clean snapshot
-  read counter 0, runner sudo denied and the egress table present. **Final
-  guest state after the tests: clean snapshot restored.**
-- **Host-side reset — DRY-RUN only:** script and timer are installed on the
-  hypervisor host with `ExecStart --dry-run` and root-owned file modes
-  `0755`/`0600`/`0700`. The timer runs every minute and holds a lock for about
-  30 s per run; overlapping manual `--status` calls report
-  `another reset is running`. **LIVE MODE IS NOT ENABLED.** Enabling the
-  `--live` drop-in requires the owner's exact approval, followed by runbook
-  step 8 acceptance. **OPEN:** dry-run and `--status` reported dirty
-  (witness unavailable) in the minutes after the final acceptance restore,
-  although in-guest read-backs and the witness journal showed a clean guest
-  with no gap. After a later restore of the same clean snapshot, ten
-  consecutive host-side witness reads returned `0` and every dry-run since
-  (about one every three minutes) reported `dirty=clean`, so the dirty
-  readings were not reproduced. The cause stays unexplained and the timer
-  logs must be watched before live mode is considered. **Reset operation is
-  not established.**
+  read counter 0, runner sudo denied and the egress table present. **At the
+  end of those fault tests, before subsequent live-reset operation, the clean
+  snapshot was restored.** These completed fault observations are distinct
+  from runbook step 8, which has not been executed. The runbook's earlier
+  pending-fault/dry-run wording describes its historical checkpoint; it does
+  not reopen these results or describe the current live service.
+- **Host-side reset — LIVE, owner-reported:** the owner approved enabling
+  live reset on 2026-10-19 at **07:10Z**; the exact approval phrase is retained
+  by the owner. The shipped service defaults to `--dry-run`; the effective
+  owner-configured service now has `ExecStart --live`. The first real reset
+  ran at about **07:14Z** and was reported verified OK: the guest was restored
+  to the clean snapshot, the runner started and the witness was clean. This
+  establishes that observed local reset only; GitHub-online status, per-job
+  cleanliness, step 8 and A01/C-01 acceptance are not established.
+  The timer uses `OnBootSec=1min` and `OnUnitInactiveSec=1min`: after the boot
+  trigger, it waits one minute after the previous run completes, rather than
+  running once per wall-clock minute. The lock covers idle sampling and
+  probes/reset; an overlapping `--status` refusal is expected lock behaviour,
+  not evidence of a reset failure.
+- **Historical unexplained dirty read:** earlier dry-run/`--status` reads
+  reported dirty while in-guest read-backs showed clean. Later reads and
+  dry-runs were clean, and the earlier dirty reading was not reproduced.
+  Its cause remains unexplained and is a monitoring/investigation item;
+  live mode has since been enabled.
+- **MERGED, NOT DEPLOYED — #82 fixes:** neither the live resetter nor the
+  guest snapshot contains the #82 fixes. The owner-run redeploy script for
+  the bundle from main `d6e3893` and new `<runner-snapshot-latest>` aborted
+  safely once because a CI job was running in `<runner-guest>`: nothing
+  changed and the timer was re-enabled. **Rerun when the runner is idle.**
+  Merged source and the aligned runbook do not establish deployed protection.
+- **OPEN — runbook step 8 acceptance:** it has **NOT been executed**. The
+  manual workflow exists from #80, with boundary tests from #84. Run it only
+  after redeployment, on main, with the guest clean and no PR CI running.
+  One self-hosted runner serializes PR CI (reported about 25 minutes per PR);
+  PR pushes starve acceptance windows. Workflow presence and source tests
+  do not prove successful first/second/failed/cancelled-job or lost-contact
+  acceptance, required-check enforcement or per-job cleanup.
 - **Reviewed residuals:** A4 remains deferred under the owner's "not now"
   decision. The runner user still owns its install directory and binaries;
-  self-update remains enabled. A short stall leaves the runner admitting jobs
+  self-update remains enabled. Rootfs volume identity is not pinned and
+  requires manual audit. A short stall leaves the runner admitting jobs
   while **DIRTY** until the host reset runs. These residuals remain open.
 - **Infrastructure:** the owner detached the faulty mirror member. The ZFS
   pool used for the runner is now a single disk, with **no redundancy** until
@@ -211,6 +250,20 @@ CI for each of PRs #75–#78.
   outside-collaborator settings. Source policy and the venv installation do not
   establish these controls. **A01/C-01 is NOT closed end to end** until the
   owner steps are verified.
+- **PROPOSAL ONLY — admission while dirty:** PR #86 proposes options in
+  `docs/design/runner-admission-while-dirty.md` to stop the runner admitting
+  jobs while the guest is dirty. The supplied evidence reports independent
+  **APPROVE** of the proposal text only. The owner decides; no option is
+  adopted, implemented or deployed by this checkpoint.
+- **Public-hygiene sweep — supplied independent read-only review:** no
+  credentials, keys or emails were found and no P0/P1 was reported. P2 policy
+  decisions remain with the **owner**: the owner's public GitHub login in the
+  Go module path, docs and one test; real guest numeric identifiers and
+  snapshot labels in README, AGENTS.md, Hermes examples and the board; and
+  historical session/thread identifiers in older docs. This is a reported
+  sweep outcome, not proof of arbitrary-secret absence. Sanitizing AGENTS.md,
+  rewriting history and visibility changes remain owner gates; this update
+  changes only the newest board checkpoint and preserves older sections.
 - **OPEN — dependency residual:** the pinned `PyYAML==6.0.3` install has no
   hashes. The task records this as an accepted **class-B residual** inside the
   trusted-actor gate; `--require-hashes` is a possible follow-up, not an
@@ -259,30 +312,44 @@ CI for each of PRs #75–#78.
   or an environment dismissal, and no broad legacy race pass is claimed.
 
 **Recorded owner cleanup approval (2026-10-16):** the supplied task records
-approval to clean finished CT240 job scratch directories and the Go build cache,
-with no evidence reports removed. Cleanup execution and host state are not
-verified here; this documentation update performs no cleanup.
+approval to clean finished implementation/review guest job scratch directories
+and the Go build cache, with no evidence reports removed. Cleanup execution
+and host state are not verified here; this documentation update performs no cleanup.
 
-**Owner decisions outstanding:** any publication, repository visibility change
-or release tag; optional PyYAML hash pinning and CT240 resource increase;
-PR #67 (AI review gate), which needs the owner's GitHub App credentials;
-reproduction of the unexplained host-side dirty report before considering live
-reset, exact approval for live mode and subsequent runbook step 8 acceptance;
-and a replacement disk to restore ZFS redundancy.
-Publication, visibility changes and release tags remain owner gates
-and are **NOT authorized by this record**. No deployment or live mutation is
+**Owner items outstanding:** any publication, repository visibility change
+or release tag; optional PyYAML hash pinning; PR #67 (AI review gate), which
+needs the owner's GitHub App credentials; the public-hygiene P2 decisions
+above; selection of an admission-while-dirty option; the idle-window redeploy
+rerun and subsequent runbook step 8 acceptance; investigation/monitoring of
+the historical unexplained dirty read; and a replacement disk to restore ZFS
+redundancy. Approval to enable live reset is recorded as completed above.
+Publication, visibility changes and release tags remain owner gates and are
+**NOT authorized by this record**. No deployment or live mutation is
 authorized by this checkpoint.
 
 ### Multi-agent coordination record
 
-On 2026-10-19 the owner reported that codex-a, codex-b and CT240 quotas had
-recovered. Implementation and review run on CT240, with `gpt-6-astra` for
-implementation and `gpt-6.1-sol` for independent non-author review, never in
-the same session; codex-a/codex-b follow the policy table. Claude is the main
-planner/orchestrator and board carrier as recorded.
-Host availability and active sessions are not verified here. The existing
-agent-board table is retained unchanged; its merge-authority note below records
-the supplied 2026-10-14 coordination update without altering older rows.
+On 2026-10-19 the owner reported that codex-a, codex-b and the
+implementation/review guest quotas had recovered and **ordered them to be
+used**. This records that order; it does not independently verify quota,
+host availability, active sessions or launcher configuration. Task assignments
+select the writer. The current implementation/reviewer policy in
+[AGENTS.md](../AGENTS.md#current-implementation-and-reviewer-policy) remains
+the routing authority, including account, model, effort and failure rules;
+this checkpoint defines no replacement policy or account fallback. Independent
+review must be non-author and in a separate session.
+
+**Documentation reconciliation remains open:** the
+[reviewer-profile guide](development/codex-reviewer-profiles.md) calls its
+October 8 routing historical and points to this checkpoint, while AGENTS.md
+retains the current implementation/reviewer policy. The previous board's
+model-specific restatement is superseded by the authority reference above.
+The owner/orchestrator must reconcile the conflicting guidance; quota
+recovery alone does not authorize restoring an older fallback or demonstrate
+updated helper configuration. Claude remains the main planner/orchestrator
+and board carrier as recorded. The existing agent-board table is retained
+unchanged; its merge-authority note records the supplied 2026-10-14
+coordination update without altering older rows.
 
 ## Current checkpoint: 2026-10-13, no-Controller scheduler direction (D38)
 
