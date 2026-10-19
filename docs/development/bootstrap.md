@@ -68,8 +68,11 @@ offline settings do not verify its provenance. Do not edit `go.mod` or `go.sum`
 to work around a missing cache or unavailable network. An offline UI run likewise
 needs the locked npm dependencies already cached. Prefer adequately sized local
 storage for caches and temp files; do not delete retained files to make room.
-Session SSH fixtures reject symlinks and group/other-writable ancestors in their
-temporary paths. A private leaf below a writable parent still fails those checks;
+On Linux, Session SSH fixtures reject symlinks, owners other than the current user
+or root, and group/other-writable ancestors, except permitted sticky directories. The
+`codexsession` path check permits writable ancestors only at `/tmp` and `/var/tmp`
+when sticky; `sessionruntime` permits other sticky ancestors with trusted ownership
+too. A private leaf below an ordinary non-sticky writable parent still fails;
 choose protected ancestry as well as sufficient disk space. Keep temp paths short
 enough for the CI contract tests' Unix sockets.
 
