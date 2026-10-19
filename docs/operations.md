@@ -1,5 +1,11 @@
 # V3 operations
 
+> **Status: frozen legacy operations guide.** Superseded by the
+> [D38 architecture](architecture.md), [ops MCP contract](../cmd/homelab-ops-mcp/README.md)
+> and [current state](CURRENT_STATE.md). The Controller accepts no new tasks;
+> its executable and agentd refuse startup by default. The retained commands
+> below do not authorize reactivation or describe the current worker path.
+
 The controller is the authoritative task interface. Operators use the REST API,
 the MCP gateway or the Web UI/BFF; they do not SSH into normal workers. The
 dedicated `codexctl` client is retired (removed in S3; `cmd/` no longer holds

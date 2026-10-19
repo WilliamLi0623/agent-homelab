@@ -23,7 +23,54 @@ are recorded in [current state](docs/CURRENT_STATE.md).
 | Implemented in this repository | [Scheduler evaluation datasets](docs/evals/noncontroller-scheduler/README.md) | Routing, planner decomposition, planner anomaly and injection JSONL datasets and a documented scoring method are present. Datasets do not establish evaluation acceptance. |
 | Implemented in this repository; integration fenced | [Forced-command run agent](cmd/homelab-run-agent/) | P3 source and native runner tests are present. Ops can parse bounded native observations, but starts and authoritative run settlement remain refused: complete request binding, protocol versioning and independent artifact custody are missing. See the [ops contract gaps](cmd/homelab-ops-mcp/README.md). Installed enforcement and runtime readiness remain unverified. |
 | Implemented in this repository | [Scheduler evaluation scorer](cmd/homelab-eval-score/) | Scorer source is present alongside the datasets. Source presence does not establish evaluation acceptance, installation or runtime readiness. |
+| Implemented in this repository | [Offline provisioning preflight](docs/provisioning/prerequisites.md) | Verifies explicit manifests and supplied artifact, recipe and notice bytes without downloading or installing. A `ready` result establishes offline consistency, not provenance authenticity or install readiness; C-07 remains partial. |
+| Source contract; activation blocked | [Coordinated recovery](docs/runbooks/noncontroller-recovery.md) | The no-Controller backup/restore boundary and synthetic checks are documented. All RC-1 through RC-7 acceptance cells remain open. |
+| Source controls plus reported owner hardening | [Self-hosted CI](docs/ci-runner-hardening.md) and [runner reset/egress](docs/runbooks/runner-reset-egress.md) | Trusted-actor gates, a hosted status aggregate, supported race/umask/profile checks, witness, egress and host reset are present. Reported live hardening does not establish runner isolation or A01/C-01 closure. |
 | Template or not deployed | Hermes profiles and the complete no-Controller execution path | The checked-in configuration remains templates. Live setup, credential and account isolation, platform enforcement, reconciliation and end-to-end acceptance gates remain open. No deployment acceptance is claimed here. |
+
+The [board's latest checkpoint](docs/CURRENT_STATE.md) records owner-performed
+runner hardening and witness fault injection, with A01/C-01 still **OPEN**.
+The October 19 DOCREFRESH task additionally reports that the owner enabled live
+host reset, superseding the board's dry-run-only statement; runbook step 8
+acceptance has **not** been executed. This is supplied status, not a fresh live
+probe. Required-check enforcement, runner isolation, publication readiness and
+whole-main approval remain unestablished.
+
+## Build and source checks
+
+Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[source bootstrap guide](docs/development/bootstrap.md). No model login or
+private infrastructure is needed for the synthetic source checks. From the
+repository root, run the merge gate required by [AGENTS.md](AGENTS.md):
+
+```sh
+go build ./...
+go vet ./...
+go test ./... -count=1
+git diff --check
+bash scripts/check-public-hygiene.sh
+```
+
+UI changes also require `npm --prefix ui ci --no-audit --no-fund`,
+`npm --prefix ui test -- --run` and `npm --prefix ui run build`.
+Changes under `scripts/` also require `bash scripts/test-check-scripts.sh`.
+The bootstrap guide lists tool prerequisites and cache/temp settings; Linux-only
+behavior needs a Linux run. Source checks do not prove deployment acceptance.
+
+## Source map
+
+| Area | Entry points |
+| --- | --- |
+| Worker operations and native execution | `cmd/homelab-ops-mcp`, `internal/opsmcp`, `cmd/homelab-run-agent` |
+| Hermes profiles and deployment gates | [Template guide](deploy/hermes/README.md) and [current architecture](docs/architecture.md) |
+| Offline evaluation | `cmd/homelab-eval-score`, `internal/evalscore`, [datasets and scorer contract](docs/evals/noncontroller-scheduler/SCORING.md) |
+| Authenticated standalone Responses bridge | `cmd/responses-bridge`, `internal/responsesbridge`, [caller and upstream contract](cmd/responses-bridge/README.md) |
+| Provisioning and recovery contracts | `tools/provisioning`, `tests/contracts`, [prerequisites](docs/provisioning/prerequisites.md), [recovery](docs/runbooks/noncontroller-recovery.md) |
+| CI policy and runner hardening | `.github/workflows/ci.yml`, `scripts/check-ci-runner-policy.sh`, `deploy/runner`, `tests/ci` |
+
+For independent review, immutable artifacts and installation evidence, use the
+[release checklist](docs/release-checklist.md). No release or production use is
+established by this overview.
 
 ## Responsibility boundaries
 
@@ -44,9 +91,10 @@ See the [Hermes template guide](deploy/hermes/README.md) for its open live probe
 and deployment gates. Configuration examples must use documentation placeholders;
 real deployment values and credentials belong in private runtime configuration.
 
-The ops server's `tail_run` exposes bounded structured status events, not raw
-worker logs. Returned content remains untrusted; filtering does not establish
-that arbitrary worker output is safe to disclose.
+For a compatible executor, the ops server's `tail_run` exposes bounded structured
+status events, not raw worker logs. Native P3 events remain incompatible and are
+refused. Returned content remains untrusted; filtering does not establish that
+arbitrary worker output is safe to disclose.
 
 ## Frozen archival material
 
@@ -63,18 +111,19 @@ claimed.
 
 This includes the [Controller source](cmd/controller/), the old
 [MCP gateway](cmd/mcp-gateway/), [task UI BFF](cmd/task-ui-bff/) and
-[routing agent](cmd/codex-routing-agent/), the [legacy service units](deploy/systemd/)
+[routing agent](cmd/codex-routing-agent/), the [Session UI](cmd/codex-session-ui/)
+and [Session artifact installer](cmd/codex-artifact-install/), the [legacy service units](deploy/systemd/)
 and [bootstrap scripts](deploy/bootstrap/), including the V2 rebuild and V3
 migration entry points. They do not install the selected no-Controller design.
 
 The [security guide](docs/security.md), [deployment guide](docs/deployment.md),
 [operations guide](docs/operations.md), [recovery guide](docs/recovery.md),
-[legacy Hermes/MCP integration](docs/integrations/hermes.md),
+[Hermes integration's legacy section](docs/integrations/hermes.md#superseded-hermes-to-controller-integration-notes),
 [ChatGPT MCP app integration](docs/integrations/chatgpt-mcp-app.md) and
 [self-hosted UI integration](docs/integrations/self-hosted-ui.md) describe the
-legacy path. The architecture document also retains a labelled legacy snapshot
-below its current design overview. Treat those historical instructions as archival,
-not as a quick-start or evidence that current gates have passed.
+legacy path. The Hermes and architecture documents also retain current D38
+overviews above their labelled legacy snapshots. Treat those historical
+instructions as archival, not as a quick-start or evidence that current gates have passed.
 
 ## License
 

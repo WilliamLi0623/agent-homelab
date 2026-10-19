@@ -1,10 +1,13 @@
 # Architecture
 
-## No-Controller scheduler decision (D38; design target)
+## No-Controller scheduler direction (D38)
 
 The 2026-10-12/13 decision moves scheduling to Hermes Kanban and its profiles. This
-table records responsibilities in the selected design; it is not evidence that the
-components, credentials or deployment are implemented or active.
+table records responsibilities in the selected design. Ops MCP, the native run
+agent and offline scorer have source implementations; Hermes configuration is
+still templates. Their presence does not establish installed enforcement or
+end-to-end execution. See the [source overview](../README.md) and
+[current state](CURRENT_STATE.md) for component status and acceptance gates.
 
 | Responsibility | Owner | Boundary |
 | --- | --- | --- |
@@ -15,10 +18,32 @@ components, credentials or deployment are implemented or active.
 The legacy Controller in LXC210 accepts no new tasks and is preserved, not destroyed.
 An unknown outcome is settled by reading the platform's own record (Proxmox tags or
 run-agent records); it is never permission to repeat a mutation. See [current state](CURRENT_STATE.md)
-for D38 scope. WP1 capability evidence is on `agent/wp1-hermes-kanban-20261012` at
-`9f4620e0c712ece884d47e34c9ea513cf917da2e` (`docs/migration/hermes-kanban-capability-2026-10-12.md`).
+for D38 scope. The [Hermes template guide](../deploy/hermes/README.md) names the
+pinned capability evidence, profile restrictions and outstanding live probes.
+
+The production ops SSH adapter refuses run starts with
+`ErrUnsupportedRunContract` before transport submission. Native status/event
+observations cannot settle the journal or authorize worker cleanup; full request
+binding, version negotiation and independent artifact custody remain gaps in the
+[P3 integration contract](../cmd/homelab-ops-mcp/README.md#p3-integration-and-the-start-fence).
+The generic `tail_run` schema is not compatible with native P3 events.
+
+The [offline preflight](provisioning/prerequisites.md) checks explicit artifact
+manifests and bytes, and the [offline scorer](evals/noncontroller-scheduler/SCORING.md)
+grades structured submitted results. Neither schedules work or proves live actions.
+The [recovery contract](runbooks/noncontroller-recovery.md) keeps activation blocked
+and all RC-1 through RC-7 acceptance cells open.
+
+CI uses [trusted-actor worker gates](ci-runner-hardening.md), a status-only hosted
+aggregate and [runner witness/egress/reset controls](runbooks/runner-reset-egress.md).
+Source policy and reported hardening do not close A01/C-01 or prove runner isolation.
 
 ## Legacy V3 architecture and code snapshot
+
+> **Status: frozen historical snapshot.** Superseded by the D38 overview above.
+> Controller and agentd refuse startup by default; the owner's explicit break-glass
+> is described in the [frozen disposition](migration/frozen-audit-disposition-2026-10-14.md#legacy-go-executable-guard-n02).
+> The retained body below describes the old line, not a supported setup.
 
 The controller decides **what** logical task happens. The model router decides **which** model handles an attempt. The execution broker is meant to decide **which execution class** applies (design intent: today every task is `dedicated-lxc` and the broker has no class selector). Capacity Manager creates and removes dynamic LXCs; K3s places Pods; Kueue later controls admission and quota. These responsibilities must remain separate.
 

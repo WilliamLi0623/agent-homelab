@@ -1,5 +1,11 @@
 # V3 security model
 
+> **Status: frozen legacy security snapshot.** Superseded for current work by
+> [SECURITY.md](../SECURITY.md), [AGENTS.md](../AGENTS.md), the
+> [D38 architecture](architecture.md) and [CI hardening gates](ci-runner-hardening.md).
+> The body below describes the preserved Controller/Session line; it does not
+> establish security acceptance of the no-Controller path.
+
 Current CI policy and the unverified owner prerequisites are documented in
 [Self-hosted CI runner prerequisites](ci-runner-hardening.md). On 2026-10-16
 the owner approved a status-only GitHub-hosted aggregate, **CI required result**;

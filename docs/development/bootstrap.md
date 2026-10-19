@@ -18,6 +18,7 @@ These are standard external tools, not commands supplied by this repository:
 | Git (`git`) | Checkout, diffs and synthetic repository tests. |
 | Bash (`bash`) and standard Unix utilities | Repository shell checks and local process fixtures. |
 | Python 3 (`python3`) | Required by the public hygiene checker and its regression suite. |
+| Python venv/pip and `tests/requirements.txt` | The profile and Python contract CI jobs use a job-local venv with `PyYAML==6.0.3`. The pin has no hashes; the board retains that dependency residual. |
 | OpenSSH client (`ssh-keygen`) | Local synthetic key fixtures in `internal/sessionruntime`; no real key or guest connection. |
 | Node.js (`node`) and npm (`npm`), for UI changes | The checked-in CI selects Node.js 22; use the committed [UI lockfile](../../ui/package-lock.json). |
 
@@ -67,6 +68,13 @@ offline settings do not verify its provenance. Do not edit `go.mod` or `go.sum`
 to work around a missing cache or unavailable network. An offline UI run likewise
 needs the locked npm dependencies already cached. Prefer adequately sized local
 storage for caches and temp files; do not delete retained files to make room.
+On Linux, Session SSH fixtures reject symlinks, owners other than the current user
+or root, and group/other-writable ancestors, except permitted sticky directories. The
+`codexsession` path check permits writable ancestors only at `/tmp` and `/var/tmp`
+when sticky; `sessionruntime` permits other sticky ancestors with trusted ownership
+too. A private leaf below an ordinary non-sticky writable parent still fails;
+choose protected ancestry as well as sufficient disk space. Keep temp paths short
+enough for the CI contract tests' Unix sockets.
 
 ## Required merge gate
 
@@ -94,6 +102,32 @@ For changes under `scripts/`, also run:
 ```sh
 bash scripts/test-check-scripts.sh
 ```
+
+## CI source contracts
+
+The [CI guide](../ci-runner-hardening.md) describes trusted-actor admission,
+all eight required workers and the status-only hosted **CI required result**.
+Its race/umask scope is six ops, bridge and scorer packages; Store/Session race
+coverage remains deferred. Python jobs exercise CI, profile, provisioning and
+recovery contracts. To reproduce those Python checks in a disposable local venv
+outside the repository:
+
+```sh
+python3 -m venv "<test-venv>"
+"<test-venv>/bin/python" -m pip install --disable-pip-version-check -r tests/requirements.txt
+"<test-venv>/bin/python" -m unittest discover -s tests/ci
+"<test-venv>/bin/python" -m unittest discover -s tests/profiles
+"<test-venv>/bin/python" -m unittest discover -s tests/provisioning
+"<test-venv>/bin/python" -m unittest discover -s tests/contracts
+"<test-venv>/bin/python" tests/profiles/validate_templates.py
+```
+
+Profile validation includes both synthetic sites' offline preflights. It checks
+structure and declared fixture bytes, not installed Hermes resolution or live
+enforcement. Use a real Git checkout for the shell regression suite. Following
+these commands does not establish actual CI outcomes or required-check enforcement.
+
+## Proposed snapshot hygiene
 
 The [hygiene checker](../../scripts/check-public-hygiene.sh) scans tracked content,
 so a pass before adding new files does not cover them. Stage only the intended
