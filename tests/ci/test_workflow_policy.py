@@ -659,5 +659,261 @@ class WorkflowPolicyTests(unittest.TestCase):
                 POLICY.check_path(path)
 
 
+class ResetAcceptanceTests(unittest.TestCase):
+    """Exercise the shipped policy and inline script with synthetic directories."""
+
+    def setUp(self):
+        import json
+        self.path = ROOT / '.github/workflows/runner-reset-acceptance.yml'
+        self.workflow = parse(self.path.read_text())
+        self.fixture = json.loads((ROOT / 'tests/ci/fixtures/reset-acceptance.json').read_text())
+
+    def test_policy_accepts_only_reviewed_manual_workflow(self):
+        POLICY.check(self.workflow)
+        POLICY.check_path(self.path)
+        POLICY.check_path(ROOT / '.github/workflows/ci.yml')
+
+    def test_workflow_shape_and_preserved_guard(self):
+        self.assertEqual(set(self.workflow['on']), {'workflow_dispatch'})
+        job = self.workflow['jobs']['acceptance']
+        self.assertEqual(job['runs-on'], ['self-hosted', 'Linux', 'X64'])
+        self.assertEqual(job['timeout-minutes'], '15')
+        self.assertTrue(all('uses' not in step for step in job['steps']))
+        # Keep exactly the existing trust condition, with additional manual/ref
+        # restrictions; never silently relax CI's actor or rerun-actor checks.
+        original = parse((ROOT / '.github/workflows/ci.yml').read_text())
+        guard = POLICY.expression(original['jobs']['go']['if'])
+        self.assertEqual(POLICY.expression(job['if'])[:len(guard)], guard)
+
+    def test_manual_authorization(self):
+        guard = self.workflow['jobs']['acceptance']['if']
+        base = event_context(**{'github.event_name': 'workflow_dispatch',
+                                'github.ref': 'refs/heads/main',
+                                'github.event.repository.default_branch': 'main'})
+        cases = [(True, {}),
+                 (True, {'github.actor': 'synthetic-second'}),
+                 (True, {'github.event.repository.default_branch': 'trunk',
+                         'github.ref': 'refs/heads/trunk'}),
+                 (False, {'vars.CI_TRUSTED_ACTORS': ''}),
+                 (False, {'vars.CI_TRUSTED_ACTORS': 'synthetic-owner-other'}),
+                 (False, {'github.actor': 'untrusted'}),
+                 (False, {'github.triggering_actor': 'untrusted'}),
+                 (False, {'github.event.repository.default_branch': ''})]
+        cases.extend((False, {'github.event_name': event}) for event in
+                     ('pull_request', 'push', 'pull_request_target', 'workflow_call', 'schedule', ''))
+        cases.extend((False, {'github.ref': ref}) for ref in
+                     ('refs/heads/topic', 'refs/heads/main-other', 'refs/tags/main', 'refs/pull/1/head'))
+        for expected, overrides in cases:
+            with self.subTest(overrides=overrides):
+                self.assertEqual(evaluate(guard, dict(base, **overrides)), expected)
+
+    def test_security_mutations_rejected_directly_and_in_inventory(self):
+        import copy
+        import tempfile
+        from mutation_sweep import PRIVILEGED_SCRIPTS, INDIRECT_PRIVILEGED_SCRIPTS, yaml
+        mutations = [
+            ('pull_request', lambda w: w['on'].update(pull_request=None)),
+            ('push', lambda w: w['on'].update(push=None)),
+            ('unguarded', lambda w: w['jobs']['acceptance'].pop('if')),
+            ('untrusted checkout', lambda w: w['jobs']['acceptance']['steps'].insert(0, {
+                'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+                'with': {'persist-credentials': 'false', 'ref': '${{ github.event.pull_request.head.sha }}'}})),
+            ('permissions', lambda w: w['permissions'].update(contents='write')),
+            ('runner', lambda w: w['jobs']['acceptance'].update({'runs-on': 'ubuntu-latest'})),
+            ('timeout', lambda w: w['jobs']['acceptance'].update({'timeout-minutes': '60'})),
+            ('secret', lambda w: w['jobs']['acceptance']['steps'][0]['env'].update(
+                EXTRA='${{ secrets.SYNTHETIC }}')),
+            ('skip', lambda w: w['jobs']['acceptance']['steps'][0].update({'if': 'false'})),
+            ('ignore failure', lambda w: w['jobs']['acceptance'].update({'continue-on-error': 'true'})),
+        ]
+        for clause in (
+            "contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor))",
+            "contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor))",
+            "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+        ):
+            def remove_clause(w, clause=clause):
+                job = w['jobs']['acceptance']
+                self.assertIn(clause, job['if'])
+                job['if'] = job['if'].replace(clause, 'true')
+            mutations.append((clause, remove_clause))
+        for script in PRIVILEGED_SCRIPTS + INDIRECT_PRIVILEGED_SCRIPTS + (
+                'snap install synthetic', 'doas true', 'pkexec true', 'exit 0'):
+            def replace_script(w, script=script):
+                w['jobs']['acceptance']['steps'][0]['run'] = script
+            mutations.append(('script: ' + script, replace_script))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / 'workflows'
+            directory.mkdir()
+            main = directory / 'ci.yml'
+            main.write_text((ROOT / '.github/workflows/ci.yml').read_text())
+            target = directory / self.path.name
+            target.write_text(self.path.read_text())
+            POLICY.check_path(main)
+            for name, mutate in mutations:
+                with self.subTest(mutation=name):
+                    candidate = copy.deepcopy(self.workflow)
+                    mutate(candidate)
+                    self.assertNotEqual(candidate, self.workflow)
+                    target.write_text(yaml(candidate))
+                    for path in (target, main):
+                        with self.assertRaises(POLICY.PolicyError):
+                            POLICY.check_path(path)
+            target.unlink()
+            target.symlink_to(self.path)
+            with self.assertRaises(POLICY.PolicyError):
+                POLICY.check_path(main)
+
+    def execute(self, workspace, cache, summary, phase='first', markers='', background=False, **overrides):
+        import os
+        import subprocess
+        script = self.workflow['jobs']['acceptance']['steps'][0]['run']
+        self.assertNotIn('${{', script)  # Inputs must be data, never shell source.
+        env = {'PATH': os.defpath, 'GITHUB_WORKSPACE': str(workspace),
+               'RUNNER_TOOL_CACHE': str(cache), 'GITHUB_STEP_SUMMARY': str(summary),
+               'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2',
+               'RESET_PHASE': phase, 'RESET_MARKERS': markers, **overrides}
+        command = ['/bin/bash', '--noprofile', '--norc', '-p', '-e', '-o', 'pipefail', '-c', script]
+        if background:
+            return subprocess.Popen(command, env=env, cwd=workspace, start_new_session=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return subprocess.run(command, env=env,
+                              cwd=workspace, capture_output=True, text=True, timeout=5)
+
+    def test_markers_survive_success_and_failure_until_reset(self):
+        import tempfile
+        for phase, code in (('first', 0), ('failed-first', 1)):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+                workspace.mkdir()
+                cache.mkdir()
+                (cache / 'installed-tool').write_text('synthetic cache content')
+                result = self.execute(workspace, cache, summary, phase=phase)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(self.fixture['markers'], summary.read_text())
+                self.assertNotIn(str(root), result.stdout + result.stderr + summary.read_text())
+                for directory in (workspace, cache):
+                    self.assertEqual((directory / '.runner-reset-123-2').read_text(), 'synthetic reset marker\n')
+                # Both retained markers, then a cache-only remnant, must fail.
+                result = self.execute(workspace, cache, summary, 'second', self.fixture['markers'])
+                self.assertNotEqual(result.returncode, 0)
+                (workspace / '.runner-reset-123-2').unlink()
+                result = self.execute(workspace, cache, summary, 'second', self.fixture['markers'])
+                self.assertNotEqual(result.returncode, 0)
+                (cache / '.runner-reset-123-2').unlink()
+                result = self.execute(workspace, cache, summary, 'second', self.fixture['markers'])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((cache / 'installed-tool').read_text(), 'synthetic cache content')
+
+    def test_second_rejects_leftovers_and_dangling_links(self):
+        import tempfile
+        for kind in ('file', 'hidden directory', 'dangling workspace link', 'dangling cache marker'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workspace, cache = root / 'workspace', root / 'cache'
+                workspace.mkdir()
+                cache.mkdir()
+                target = workspace / '.leftover'
+                if kind == 'file':
+                    target.write_text('synthetic')
+                elif kind == 'hidden directory':
+                    target.mkdir()
+                elif kind == 'dangling workspace link':
+                    target.symlink_to(root / 'absent')
+                else:
+                    (cache / '.runner-reset-123-2').symlink_to(root / 'absent')
+                result = self.execute(workspace, cache, root / 'summary', 'second', self.fixture['markers'])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('FAIL:', result.stderr)
+
+    def test_bad_inputs_fail_without_writes(self):
+        import tempfile
+        cases = [('second', marker, {}) for marker in self.fixture['invalid_markers']]
+        cases += [('unknown', '', {}), ('first', self.fixture['markers'], {}),
+                  ('first', '', {'GITHUB_RUN_ID': '../escape'}),
+                  ('first', '', {'GITHUB_RUN_ATTEMPT': '0'})]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+            workspace.mkdir()
+            cache.mkdir()
+            for phase, markers, overrides in cases:
+                with self.subTest(phase=phase, markers=markers, overrides=overrides):
+                    result = self.execute(workspace, cache, summary, phase, markers, **overrides)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(list(workspace.iterdir()), [])
+                    self.assertEqual(list(cache.iterdir()), [])
+                    self.assertFalse(summary.exists())
+
+    def test_cancellation_leaves_both_markers(self):
+        import os
+        import signal
+        import subprocess
+        import tempfile
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+            workspace.mkdir()
+            cache.mkdir()
+            process = self.execute(workspace, cache, summary, 'cancel-first', background=True)
+            try:
+                deadline = time.monotonic() + 5
+                while not summary.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(summary.exists(), 'cancel-first did not publish its markers')
+                # Exercise the actual wait, without waiting ten minutes or
+                # claiming that a local signal proves GitHub cancellation.
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    process.communicate(timeout=0.1)
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                process.communicate(timeout=5)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertIn(self.fixture['markers'], summary.read_text())
+            for directory in (workspace, cache):
+                self.assertTrue((directory / '.runner-reset-123-2').is_file())
+            result = self.execute(workspace, cache, summary, 'second', self.fixture['markers'])
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_unavailable_or_unsafe_cache_is_not_created_or_followed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+            workspace.mkdir()
+            cache.mkdir()
+            alias = root / 'alias'
+            alias.symlink_to(cache, target_is_directory=True)
+            nested = workspace / 'nested'
+            nested.mkdir()
+            for candidate in (root / 'absent', alias, workspace, nested, root, Path('/'), Path('relative')):
+                with self.subTest(cache=candidate):
+                    result = self.execute(workspace, candidate, summary)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('FAIL:', result.stderr)
+                    self.assertNotIn(str(root), result.stderr)
+                    self.assertEqual(list(cache.iterdir()), [])
+                    self.assertEqual(list(nested.iterdir()), [])
+                    self.assertFalse(summary.exists())
+            self.assertFalse((root / 'absent').exists())
+
+    def test_cache_collision_is_not_overwritten(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+            workspace.mkdir()
+            cache.mkdir()
+            marker = cache / '.runner-reset-123-2'
+            marker.write_text('existing synthetic evidence')
+            result = self.execute(workspace, cache, summary)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(marker.read_text(), 'existing synthetic evidence')
+            self.assertEqual(list(workspace.iterdir()), [])
+            self.assertFalse(summary.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

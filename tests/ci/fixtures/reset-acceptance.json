@@ -1,0 +1,17 @@
+{
+  "markers": "workspace/.runner-reset-123-2,tool-cache/.runner-reset-123-2",
+  "invalid_markers": [
+    "",
+    "workspace/.runner-reset-123-2",
+    "workspace/.runner-reset-123-2,tool-cache/.runner-reset-456-2",
+    "workspace/.runner-reset-123-2,tool-cache/.runner-reset-123-3",
+    "workspace/.runner-reset-123-2,workspace/.runner-reset-123-2",
+    "workspace/../outside,tool-cache/.runner-reset-123-2",
+    "/workspace/.runner-reset-123-2,tool-cache/.runner-reset-123-2",
+    "workspace/.runner-reset-123-2,tool-cache/.runner-reset-123-2,extra",
+    "workspace/.runner-reset-123-2, tool-cache/.runner-reset-123-2",
+    "workspace/.runner-reset-123-2,tool-cache/.runner-reset-123-2\n",
+    "workspace/$(touch injected),tool-cache/.runner-reset-123-2",
+    "workspace/.runner-reset-0-2,tool-cache/.runner-reset-0-2"
+  ]
+}
