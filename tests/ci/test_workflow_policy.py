@@ -972,6 +972,122 @@ class ResetAcceptanceTests(unittest.TestCase):
         return subprocess.run(command, env=env,
                               cwd=workspace, capture_output=True, text=True, timeout=5)
 
+    def test_green_second_is_absence_only_without_any_first_run(self):
+        """A green second job alone is not proof of reset or a prior first run."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+            workspace.mkdir()
+            cache.mkdir()
+            result = self.execute(workspace, cache, summary, 'second', self.fixture['markers'])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Host reset evidence is still required.', result.stdout)
+            self.assertEqual(list(workspace.iterdir()), [])
+            self.assertEqual(list(cache.iterdir()), [])
+            self.assertFalse(summary.exists())
+
+    def test_green_second_is_absence_only_with_different_pair_and_original_cache_marker(self):
+        """A different valid pair passes after partial removal, without a reset."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+            workspace.mkdir()
+            cache.mkdir()
+            first = self.execute(workspace, cache, summary)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertIn(self.fixture['markers'], summary.read_text())
+            name = '.runner-reset-123-2'
+            for directory in (workspace, cache):
+                self.assertEqual((directory / name).read_text(), 'synthetic reset marker\n')
+            original_summary = summary.read_text()
+            (workspace / name).unlink()
+            # The correct pair still catches the original cache marker.
+            retained = self.execute(workspace, cache, summary, 'second', self.fixture['markers'])
+            self.assertEqual(retained.returncode, 1, retained.stderr)
+            different_pair = 'workspace/.runner-reset-456-3,tool-cache/.runner-reset-456-3'
+            result = self.execute(workspace, cache, summary, 'second', different_pair)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Host reset evidence is still required.', result.stdout)
+            self.assertEqual(list(workspace.iterdir()), [])
+            self.assertEqual(list(cache.iterdir()), [cache / name])
+            self.assertEqual((cache / name).read_text(), 'synthetic reset marker\n')
+            self.assertEqual(summary.read_text(), original_summary)
+
+    def test_second_absence_only_rejects_either_supplied_marker(self):
+        """Either supplied marker alone fails the absence check, without cleanup."""
+        import tempfile
+        for location in ('workspace', 'cache'):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+                workspace.mkdir()
+                cache.mkdir()
+                marker = root / location / '.runner-reset-123-2'
+                marker.write_text('retained synthetic marker\n')
+                result = self.execute(workspace, cache, summary, 'second', self.fixture['markers'])
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('reset marker still present', result.stderr)
+                self.assertEqual(marker.read_text(), 'retained synthetic marker\n')
+                self.assertFalse(summary.exists())
+
+    def test_second_absence_only_rejects_workspace_leftover_entries(self):
+        """Absent supplied markers do not excuse unrelated workspace entries."""
+        import tempfile
+        for kind in ('file', 'directory'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+                workspace.mkdir()
+                cache.mkdir()
+                leftover = workspace / '.unrelated-leftover'
+                if kind == 'file':
+                    leftover.write_text('synthetic workspace content')
+                else:
+                    leftover.mkdir()
+                result = self.execute(workspace, cache, summary, 'second', self.fixture['markers'])
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('workspace contains leftover entries', result.stderr)
+                self.assertTrue(leftover.exists())
+                self.assertEqual(list(cache.iterdir()), [])
+                self.assertFalse(summary.exists())
+
+    def test_second_absence_only_rejects_malformed_marker_pairs(self):
+        """Even empty roots require a well-formed pair with equal marker names."""
+        import tempfile
+        for markers in self.fixture['invalid_markers']:
+            with self.subTest(markers=markers), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+                workspace.mkdir()
+                cache.mkdir()
+                result = self.execute(workspace, cache, summary, 'second', markers)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('markers must be the exact pair', result.stderr)
+                self.assertEqual(list(workspace.iterdir()), [])
+                self.assertEqual(list(cache.iterdir()), [])
+                self.assertFalse(summary.exists())
+
+    def test_first_rejects_either_existing_marker_before_absence_only_second(self):
+        """First refuses an existing marker in either root and preserves it."""
+        import tempfile
+        for location in ('workspace', 'cache'):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+                workspace.mkdir()
+                cache.mkdir()
+                marker = root / location / '.runner-reset-123-2'
+                marker.write_text('existing synthetic evidence')
+                result = self.execute(workspace, cache, summary)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('reset marker still present', result.stderr)
+                self.assertEqual(marker.read_text(), 'existing synthetic evidence')
+                other = cache if location == 'workspace' else workspace
+                self.assertEqual(list(other.iterdir()), [])
+                self.assertFalse(summary.exists())
+
     def test_markers_survive_success_and_failure_until_reset(self):
         import tempfile
         for phase, code in (('first', 0), ('failed-first', 1)):
