@@ -204,6 +204,15 @@ try:
                 age = time.monotonic_ns() - int(progress[1])
                 if age < 0 or age > MAX_SCAN_NS:
                     fail('scan stalled; treating guest as DIRTY')
+                # The daemon commits gap FIRST, then counter, then progress.
+                # Fresh progress cannot validate cached clean state unless the
+                # surrounding observation still agrees. Refuse a changed read;
+                # do not retry or contend with the daemon's lifetime lock.
+                if (gap_present() or counter() != count or
+                        number('generation') != generation or
+                        number('observer-active') != generation or
+                        read('clean-baseline') != baseline):
+                    fail('observation changed; treating guest as DIRTY')
                 print(count)
     else:
         lockpath = state / 'lock'
