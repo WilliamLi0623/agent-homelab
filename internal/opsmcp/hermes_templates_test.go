@@ -198,7 +198,7 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 		}
 		// A synthetic, already-pinned read request is visible across all profiles.
 		// It is not a start bypass or authority to settle a run.
-		r := StartRunRequest{Host: "worker.example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "w8", IdempotencyKey: "w8:attempt:1:start"}
+		r := StartRunRequest{WorkerID: 3000, ObjectiveSHA256: strings.Repeat("b", 64), Host: "worker.example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "w8", IdempotencyKey: "w8:attempt:1:start"}
 		if profile == "shared" {
 			if err := ssh.pin(r); err != nil {
 				t.Fatal(err)
