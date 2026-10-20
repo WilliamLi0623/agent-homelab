@@ -2,8 +2,17 @@
 
 ## Proxmox transport
 
-`HOMELAB_OPS_MCP_PVE_BASE_URL` must use HTTPS with a hostname and no userinfo,
-query or fragment. HTTP is refused even for localhost and literal loopback
+The supported Hermes configuration uses an **origin-only**
+`HOMELAB_OPS_MCP_PVE_BASE_URL`, e.g. `https://pve-node.example.invalid:8006`.
+Do not append `/api2/json`: the HTTP adapter appends it when building each
+request. The offline Hermes contract rejects path prefixes (the lower-level
+loader does not). See the [complete input and shared-state contract](../../deploy/hermes/README.md#checked-ops-configuration-w8-offline-only)
+for the required environment names, private path checks and value-free
+prelaunch validation. All profiles must resolve the same journal/audit paths;
+separate stdio processes do not imply separate logical services.
+
+The loader requires HTTPS with a hostname and no userinfo, query or fragment.
+HTTP is refused even for localhost and literal loopback
 addresses. This matches `site.network.pve_transport: "https"` in the
 [offline preflight schema](../../artifacts/manifest.schema.json), enforced by
 [`tools/provisioning/preflight.py`](../../tools/provisioning/preflight.py).
@@ -38,6 +47,16 @@ without user SSH config aliases or proxy directives. Commands are bounded by
 the caller deadline and a 30-second maximum, plus a one-second pipe-drain bound;
 transport errors expose no raw stderr. None of this proves installed sshd
 forced-command enforcement or live authentication.
+
+Trust/authentication material must be enrolled separately for the actual Unix
+account in locations OpenSSH uses without ambient configuration or an agent.
+There is no key-file/known-hosts-path environment input in this loader; direct
+worker destinations must work with the fixed transport arguments. Repository
+source acquisition is also separate: `start_run.repo` denotes a prepared
+worker-side worktree, not a repository URL or the MCP process's local cwd.
+The [Hermes preparation notes](../../deploy/hermes/README.md#direct-ssh-enrollment-and-prepared-worker-paths)
+describe these still-open operator/W4 gates. VM101 remains disabled in the
+templates; no production start or settlement fence changes in this wiring slice.
 
 The remaining contract gaps are explicit:
 

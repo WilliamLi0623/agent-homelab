@@ -49,9 +49,9 @@ owner escalation decision (Shape B, 2026-10-13) on top of that approval.
 | `profiles/scheduler/SOUL.example.md` | Scheduler SOUL: routing table, Shape B escalation, unconditional protected targets. |
 | `profiles/runner/config.example.yaml` | `runner` profile `config.yaml`: same model surface as scheduler, one process per card, exact P2 tool names (no `rollback_vm101`) + `idempotency_key` rule. Built-ins disabled + explicit platform allowlist. |
 | `profiles/runner/SOUL.example.md` | Runner SOUL: work-the-card loop, Shape B escalation (`kanban_request_review`), unconditional protected targets. |
-| `profiles/vm101-runner/config.example.yaml` | `vm101-runner` profile `config.yaml`: same as runner + `snapshot_vm101`/`rollback_vm101` (rollback needs explicit confirmation); VM101-class work only, concurrency 1, snapshot first. Built-ins disabled + explicit platform allowlist. |
+| `profiles/vm101-runner/config.example.yaml` | Dormant VM101 profile: `tools.include: []`, ops VM101 run limit zero, absent from dispatcher allowlist. The historical snapshot-first procedure is retained for a separately approved future lane. |
 | `profiles/vm101-runner/SOUL.example.md` | vm101-runner SOUL: STANDALONE (Hermes loads one SOUL.md per profile — no import mechanism; shared sections kept in sync by hand). Snapshot-first, concurrency-1, Shape B escalation, unconditional protected targets. |
-| `kanban.example.yaml` | `kanban:` mapping documents `auto_decompose: false`, `review_dispatch: true` (Shape B lane), `dispatch_in_gateway: true` (only on 231), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner, vm101-runner]`, `failure_limit: 1` with per-card `--max-retries 0` for mutating cards, `max_in_progress_per_profile: 1` (caveats in-file); plus the top-level `auxiliary.kanban_decomposer` planner-model route. Install BOTH mappings in every served/launch home. |
+| `kanban.example.yaml` | `kanban:` mapping documents `auto_decompose: false`, `review_dispatch: true` (Shape B lane), `dispatch_in_gateway: true` (only on 231), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner]` (VM101 disabled), `failure_limit: 1` with per-card `--max-retries 0` for mutating cards, `max_in_progress_per_profile: 1` (caveats in-file); plus the top-level `auxiliary.kanban_decomposer` planner-model route. Install BOTH mappings in every served/launch home. |
 | `mcp.example.yaml` | Shared entry shape for the ONE local stdio server `homelab-ops-mcp`; per-profile allowlists live in the profile configs. Accepted timeout key `timeout`. Mid-call stdio loss = outcome_uncertain, do NOT retry, settle via reconcile_* only. Default `include: []` (registers nothing) until P6 wires the probed tool list. |
 
 Each profile declares its OWN `homelab-ops-mcp` entry (`mcp_servers` is read
@@ -99,6 +99,99 @@ fires a script). Exception: the approved GLM credential helper
 (`providers.<name>.key_cmd` STRING printing ONLY the token) is credential
 minting, not task execution — it stays. Re-run this inventory after every
 config change.
+
+## Checked ops configuration (W8, offline only)
+
+The shared entry and all four profile entries now declare the complete input
+contract of `internal/opsmcp.LoadConfig`. `PROXMOX_API_URL` and
+`PROXMOX_SSH_TARGET` are not consumed by this server. There is no Proxmox SSH
+connection: Proxmox uses the HTTPS API; SSH targets the worker run agent.
+The ten private bindings below must resolve in **every** profile's effective
+secret scope. The eleventh loader input, `HOMELAB_OPS_MCP_VM101_MAX_RUNS`, is
+the literal string `"0"` in every template and is not an operator binding.
+Missing values are not defaults, and provider credentials are not ops inputs.
+
+| Input | Required meaning / documentation example |
+| --- | --- |
+| `HOMELAB_OPS_MCP_PVE_BASE_URL` | HTTPS **origin only**, e.g. `https://pve-node.example.invalid:8006`. No `/api2/json`, other path, userinfo, query or fragment. The HTTP adapter appends `/api2/json` exactly once. A trailing `/` is accepted. |
+| `HOMELAB_OPS_MCP_PVE_NODE` | API node identifier, e.g. `pve-node`. |
+| `HOMELAB_OPS_MCP_PVE_TOKEN` | Complete restricted-token Authorization header value supplied privately; never print it, put it in argv, source or rendered logs. This is not a Hermes provider token or a separate MCP bearer token. |
+| `HOMELAB_OPS_MCP_SSH_HOSTS` | Comma-separated direct destinations with no whitespace, e.g. `worker.example.invalid,vm101.example.invalid`; optional explicit SSH login user. Not SSH config aliases. |
+| `HOMELAB_OPS_MCP_VM101_HOST` | Required loader identity included in SSH_HOSTS even while the VM101 lane is disabled. This requirement grants no access or enrollment authority. |
+| `HOMELAB_OPS_MCP_SSH_BINARY` | Absolute trusted executable path, e.g. `/usr/bin/ssh`; no shell command or extra arguments. |
+| `HOMELAB_OPS_MCP_MAX_WORKERS` | Explicit nonnegative integer limit chosen by the operator; zero refuses new workers. |
+| `HOMELAB_OPS_MCP_MAX_LARGE` | Explicit nonnegative integer no greater than MAX_WORKERS. |
+| `HOMELAB_OPS_MCP_STATE_PATH` | Canonical absolute path ending in `journal.json`, e.g. `/srv/private/ops/journal.json`. |
+| `HOMELAB_OPS_MCP_AUDIT_PATH` | Canonical absolute path ending in `audit.ndjson` in the **same directory**, e.g. `/srv/private/ops/audit.ndjson`. |
+
+Each active profile may spawn a separate stdio process. They represent one
+logical ops service and must use identical ops settings, including the token,
+limits and **exact same journal and audit paths**. Keep `journal.json.lock`
+and `journal.json.run-*` beside the journal; do not make per-profile copies or
+fresh roots on reconnect/restart. The operator must verify the same underlying
+files/lock inode and mount namespace under the same dedicated Unix account,
+with private directory/file modes (0700/0600), safe ancestry and no symlinks.
+The offline path comparison cannot verify those filesystem facts. Missing
+journal handling and coordinated restore/admission remain W7/open recovery
+gates; matching paths alone does not make recovery safe. No daemon is added.
+
+Before any owner-authorized launch, check the complete binding bundle using
+the pinned parser in `tests/requirements.txt`, from the repository root:
+
+```sh
+python3 tests/profiles/validate_templates.py --check-ops-inputs < "$OPS_INPUT_BUNDLE"
+```
+
+`OPS_INPUT_BUNDLE` is a private operator-owned JSON input file, outside the
+repository. Its only top-level keys are `shared`, `planner`, `scheduler`,
+`runner` and `vm101-runner`; each maps the ten variable names in the table to
+resolved string values. `shared` is the canonical deployment binding, and
+the other four maps must represent each profile's effective ops scope and
+match it exactly. Include the dormant profile to detect drift before any
+future activation. Do not include provider variables, the fixed VM101 limit,
+or unused legacy names. No ambient environment fallback occurs in this check.
+Missing/blank/unresolved/unused inputs, duplicate JSON keys, malformed values,
+non-origin URLs and differing profile paths/settings refuse the **whole**
+bundle before any launch. Output is a result only, with no values or raw
+parser diagnostics. Protect the file and stdin; do not record its contents.
+
+This is an offline prelaunch check, not an installed launcher or automatic
+runtime admission control. The operator must stop on refusal and verify that
+the actual Hermes resolver supplies those same values before serving. A bare
+`LoadConfig` rejects missing required keys but ignores unrelated environment
+variables and cannot compare other processes' paths. Native tests feed the
+checked synthetic template output to that actual loader and fake HTTP/SSH;
+the CI structure gate also compares names against the loader's source. Neither
+proves live secret resolution, filesystem enrollment, authentication or readiness.
+The standard-library `tests/profiles/ops_config.py` CLI is a private test bridge
+that returns rendered values on stdout; use the value-free check above for
+operator diagnostics. Do not log or install test-bridge output.
+
+## Direct SSH enrollment and prepared worker paths
+
+The ops SSH transport uses `-F /dev/null`, `BatchMode=yes` and
+`StrictHostKeyChecking=yes`; it disables proxies, connection sharing, local
+commands and forwarding. It supplies only PATH and LANG to the subprocess,
+so an ambient SSH agent or HOME override is not a credential mechanism.
+`<pve-ssh-alias>`/Host aliases, custom ports and IdentityFile/ProxyJump settings
+in ambient SSH config will not work. Use a directly reachable host (optionally
+`<user>@worker.example.invalid`) on the transport's supported default port.
+The designated operator must independently enroll and verify that host's key
+and the dedicated account's authentication material in the default locations
+OpenSSH actually uses for that Unix account. No configurable key-file or
+known-hosts-path input exists in LoadConfig. Do not improvise one or relax
+strict checking; compatibility and installed forced-command confinement need
+separate authorized evidence. Never put a hypervisor credential on a worker.
+
+A card's repository source (URL/bundle plus immutable revision) is preparation
+input, not `start_run.repo`. The latter must identify an **already prepared
+worker-side worktree**, e.g. `/work/example`, with its branch/base and objective
+delivered and checked by the future preparation contract (W4). The MCP entry's
+local `cwd: /home/<user>` is neither that worker path nor a clone instruction.
+This change implements no checkout, host-to-allocation binding, key enrollment
+or objective delivery. Production run/start/settlement fences remain closed.
+VM101 remains disabled: zero ops run limit, empty VM101 tool list and no
+VM101 dispatcher entry. A valid configuration is not authorization to run it.
 
 ## Escalation — Shape B (owner decision 2026-10-13)
 
@@ -225,9 +318,12 @@ Provenance: approved probe `hermes-escalation-probe-2026-10-13.md` @
   message. `timeout` (not `tool_timeout`) verified as the accepted
   per-server key against pinned source (`mcp_tool_common.py:44-57`).
 - `bash scripts/check-public-hygiene.sh` clean (working tree and `--cached`).
-- `git diff --check` clean. No Go/UI/scripts changes, so no further gates.
-  (README scope note: template validation only — not runtime acceptance or
-  a merge-gate waiver.)
+- W8 source checks: `python3 tests/profiles/validate_templates.py`,
+  `python3 -m unittest discover -s tests/profiles -p 'test_*.py'` and
+  `go test ./internal/opsmcp -run '^TestHermes' -count=1`. Go template tests
+  require Python 3 (standard library only); the full YAML gate uses pinned
+  PyYAML. These are source/fake checks, not installed-resolver acceptance
+  or a merge-gate waiver.
 - Structural assert (run from the repo root after any edit to
   `kanban.example.yaml` — `safe_load` success alone does NOT prove nesting;
   `auxiliary:` is top-level per `cli-config.yaml.example:899` and must not
@@ -242,7 +338,7 @@ assert (k['dispatch_in_gateway'], k['dispatch_profiles'], k['auto_decompose'],
         k['review_dispatch'], k['reconcile_orphans'],
         k['dispatch_stale_timeout_seconds'], k['failure_limit'],
         k['max_in_progress'], k['max_in_progress_per_profile']) == (
-    True, ['planner', 'runner', 'vm101-runner'], False, True, True, 14400,
+    True, ['planner', 'runner'], False, True, True, 14400,
     1, None, 1)
 assert (cfg['auxiliary']['kanban_decomposer']['provider'],
         cfg['auxiliary']['kanban_decomposer']['model']) == (

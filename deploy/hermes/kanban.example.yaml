@@ -20,8 +20,8 @@ kanban:
   # --- dispatcher placement (owner design) ---
   dispatch_in_gateway: true # PROVEN key (default true). True ONLY on 231.
   dispatch_interval_seconds: 60 # PROVEN default; tick loop period.
-  dispatch_profiles: ["planner", "runner", "vm101-runner"] # PROVEN semantics:
-    # None = any profile; a set = fail-closed allowlist. List OWNER-SPECIFIED.
+  dispatch_profiles: ["planner", "runner"] # PROVEN semantics:
+    # None = any profile; a set = fail-closed allowlist. VM101 is disabled.
     # NOTE: scheduler is deliberately absent — it routes, it is not spawned.
 
   # --- automatic decomposition (owner design: GLM never plans) ---
