@@ -20,7 +20,7 @@ never omit something merely because its read failed.
 | Component | Current source format and required custody |
 | --- | --- |
 | Kanban state | Exact pinned Hermes database, journals/WAL/sidecars and card/run/review/failure/requeue identity. Determine its native consistent snapshot method against the pinned Hermes source; this package supplies no DB serializer. Stop every writer first. |
-| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 2`, `Operations` keyed by exact idempotency key. Each operation includes `Kind`, `Card`, `Attempt`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, `RunID`, `Start`, `Receipt`, `Released`, `Wire`. Optional `Terminal`, `Custody` and `Worker` preserve authoritative terminal state, an identity-bound independent custody receipt and the completed create reply. Preserve intent and receipts, not just terminal summaries. |
+| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 2`, `Operations` keyed by exact idempotency key. Each operation includes `Kind`, `Card`, `Attempt`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, `RunID`, `Start`, `Receipt`, `Released`, `Wire`. Optional `Terminal`, `Custody` and `Worker` preserve authoritative terminal state, an identity-bound independent custody receipt and the completed create reply. Optional `Completed` stores an immutable historical completion receipt with `RequestDigest` and `Result`. `RequestDigest` binds the result to the exact `Kind`, `Card`, `Key` and `Params`; it is a SHA-256 digest, not a signature. Preserve intent and receipts, not just terminal summaries. |
 | Ops lock, audit, intent remnants | State path plus `.lock`, configured audit file, any `.ops-intent-*` files and their original bytes/metadata. The journal embeds per-wire HTTP intent (`Method`, `Path`), receipts and reservations. An intent remnant is evidence, never a replacement journal. Copying a lock file does not copy an OS lock. Do not unlink/replace the lock inode while clients exist. |
 | Pinned requests | State path plus `.run-<run_id>`: canonical JSON `StartRunRequest` (`Host`, `Harness`, `Repo`, `BaseRef`, `ObjectiveFile`, `CardID`, `IdempotencyKey`). `RunIdentity` hashes that exact request; preserve all fields. A deterministic ID proves local identity only. |
 | Worker records and locks | Runner state root: `transactions.lock`, `lease-<digest>`, each run's `run.json`, `events.ndjson`, `quiescence-*` evidence, and required worktree/base/branch objects. Preserve source state before any reconciliation. Private `run.json` has native capitalized fields, `result_commit`, optional `exit_code`/`process_group`; `Version` is a write counter, **not a schema version**. Never print its process capability or environment. |
@@ -36,11 +36,29 @@ The server persists terminal confirmation and the trusted adapter's custody rece
 of a worker with a recorded run. Later admissions use that saved settlement without
 contacting the destroyed worker. Missing evidence stays unsettled; a receipt cannot
 be synthesized from a worker-local path or from `Released`. Version 2 records
-without these optional fields grant no settlement and are not silently upgraded
-to settled records. Completed create replies are historical receipts: repeats and
-readbacks use the saved `Worker` reply, even after destruction or VMID reassignment;
-use `get_worker` for current inventory. UNKNOWN creates still require platform
-readback and keep the global admission fence.
+without `Terminal` and `Custody` grant no settlement and are not silently upgraded
+to settled records.
+
+Completion receipts cover all five worker/run operation kinds: `create_worker`,
+`start_run`, `cancel_run`, `collect_run` and `destroy_worker`. Same-key repeats
+with the original request and keyed `reconcile_worker`/`reconcile_run` readbacks
+return the saved `Completed.Result` without consulting current worker or run
+state, including after worker destruction or VMID reassignment. Use `get_worker`
+and `get_run` for current observations, subject to their existing production
+fences. A historical completion reply is not current status or proof of
+terminal/custody settlement; it cannot by itself authorize another attempt,
+destroy or capacity release.
+
+Legacy completed v2 creates may still return their saved `Worker`, and legacy
+starts with persisted terminal confirmation AND custody may return their saved
+`Terminal`. Legacy completed `cancel_run`, `collect_run` and `destroy_worker`
+records without completion receipts intentionally refuse readback with
+`ErrOutcomeUncertain`, without reopening `Unknown` or resubmitting the operation.
+Current observations cannot reconstruct missing historical receipts; readback
+audit failures also leave completed history unchanged. UNKNOWN operations still
+require authoritative platform reconciliation and keep the global admission
+fence; never replay a submitted mutation.
+
 Production custody is unavailable, so production reports not-settled and admits no
 second attempt; the existing start and native settlement fences remain intact.
 Journal v2 refuses legacy keys and older/newer journal versions without migration.
