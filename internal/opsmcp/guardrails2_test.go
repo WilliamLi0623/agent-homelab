@@ -126,7 +126,7 @@ func TestToolAnnotations(t *testing.T) {
 	for _, tool := range tools {
 		byName[tool.Name] = tool
 	}
-	for _, name := range []string{"list_workers", "get_worker", "get_run", "tail_run", "reconcile_worker", "reconcile_run"} {
+	for _, name := range []string{"list_workers", "get_worker", "get_run", "tail_run", "reconcile_run"} {
 		tool, ok := byName[name]
 		if !ok {
 			t.Fatalf("missing tool %q", name)
@@ -134,6 +134,9 @@ func TestToolAnnotations(t *testing.T) {
 		if !tool.Annotations.ReadOnlyHint {
 			t.Fatalf("%s readOnlyHint = false, want true", name)
 		}
+	}
+	if byName["reconcile_worker"].Annotations.ReadOnlyHint {
+		t.Fatal("worker reconciliation may issue a never-submitted lifecycle step")
 	}
 	for _, name := range []string{"destroy_worker", "cancel_run", "rollback_vm101"} {
 		tool, ok := byName[name]
@@ -235,7 +238,7 @@ func TestH3RepeatedKeyReturnsPersistedReceipt(t *testing.T) {
 		t.Fatalf("CreateWorker first = %v", err)
 	}
 	// The platform record advances, but a completed create is historical.
-	fake.guests[first.VMID] = ProxmoxGuest{VMID: first.VMID, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-1"}, Status: WorkerStatusRunning, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create", Profile: ProfileStandard}
+	fake.guests[first.VMID] = ProxmoxGuest{VMID: first.VMID, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-1"}, Status: WorkerStatusStopped, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create", Profile: ProfileStandard}
 	second, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	if err != nil {
 		t.Fatalf("CreateWorker repeat = %v", err)
@@ -244,7 +247,7 @@ func TestH3RepeatedKeyReturnsPersistedReceipt(t *testing.T) {
 		t.Fatalf("repeat = %+v, want original receipt %+v", second, first)
 	}
 	current, err := srv.GetWorker(ctx, first.VMID)
-	if err != nil || current.Status != WorkerStatusRunning {
+	if err != nil || current.Status != WorkerStatusStopped {
 		t.Fatalf("current inventory = %+v, err %v", current, err)
 	}
 }
@@ -258,9 +261,15 @@ func TestH4UncertainCreateReconcileFindsTaggedInstance(t *testing.T) {
 	if !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatalf("uncertain CreateWorker = %v, want ErrOutcomeUncertain", err)
 	}
-	// The clone actually landed; reconcile settles by reading the tag.
+	// A tagged clone is not usable until it is observed running.
 	fake.createErr = nil
 	fake.guests[3000] = ProxmoxGuest{VMID: 3000, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-7"}, Status: WorkerStatusCreating, CardID: "card-7", IdempotencyKey: "card-7:attempt:1:create", Profile: ProfileStandard}
+	if _, err := srv.ReconcileCreate(ctx, "card-7", 1); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatalf("creating worker settled: %v", err)
+	}
+	g := fake.guests[3000]
+	g.Status = WorkerStatusRunning
+	fake.guests[3000] = g
 	settled, err := srv.ReconcileCreate(ctx, "card-7", 1)
 	if err != nil {
 		t.Fatalf("ReconcileCreate = %v", err)

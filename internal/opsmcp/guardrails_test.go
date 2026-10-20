@@ -64,7 +64,7 @@ func (f *fakeProxmox) CreateGuest(_ context.Context, req CreateWorkerRequest, vm
 	if f.createErr != nil {
 		return ProxmoxGuest{}, f.createErr
 	}
-	g := ProxmoxGuest{VMID: vmid, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-" + req.CardID}, Status: WorkerStatusCreating, CardID: req.CardID, IdempotencyKey: req.IdempotencyKey, Profile: req.Profile}
+	g := ProxmoxGuest{VMID: vmid, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-" + req.CardID}, Status: WorkerStatusRunning, CardID: req.CardID, IdempotencyKey: req.IdempotencyKey, Profile: req.Profile}
 	f.guests[vmid] = g
 	return g, nil
 }

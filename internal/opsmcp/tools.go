@@ -53,9 +53,9 @@ func ToolTable() []ToolDefinition {
 			[]string{"vmid", "card_id", "idempotency_key"},
 			map[string]any{"vmid": map[string]any{"type": "integer"}, "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: destructive},
-		{Name: "reconcile_worker", Description: "Settle an uncertain instance operation by reading the platform record.", InputSchema: objectSchema(
+		{Name: "reconcile_worker", Description: "Read original worker receipts; after confirmed readback, finish never-submitted create steps. Never replay a submitted mutation.", InputSchema: objectSchema(
 			[]string{"card_id", "idempotency_key"}, map[string]any{"card_id": stringSchema(), "idempotency_key": stepKeySchema()},
-		), Annotations: readOnly},
+		), Annotations: write},
 		{Name: "snapshot_vm101", Description: "Snapshot VM101.", InputSchema: objectSchema(
 			[]string{"card_id", "idempotency_key", "label"},
 			map[string]any{"card_id": stringSchema(), "idempotency_key": stepKeySchema(), "label": stringSchema()},
