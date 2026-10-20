@@ -14,11 +14,12 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 )
 
-// ForcedSSH observes the P3 public contract. Mutations stay fenced until P3 can
-// attest the complete request and retained artifacts. A deterministic run ID
-// identifies a local request; it does not prove the runner enforced its fields.
+// ForcedSSH observes the versioned native contract. Production mutations and
+// settlement stay fenced pending custody and cancellation acceptance.
 type ForcedSSH struct{ config Config }
 
 func NewSSHExecutor(c Config) (*ForcedSSH, error) {
@@ -56,9 +57,15 @@ func (s *ForcedSSH) requestFor(id string) (StartRunRequest, error) {
 	if !bytes.Equal(bytes.TrimSpace(b), canonical) || r.Repo == "" || r.BaseRef == "" || r.ObjectiveFile == "" || checkIdempotencyKey(r.CardID, r.IdempotencyKey, "start") != nil {
 		return StartRunRequest{}, ErrOutcomeUncertain
 	}
+	if nativeRequest(r).Validate() != nil {
+		return StartRunRequest{}, ErrOutcomeUncertain
+	}
 	return r, nil
 }
 func (s *ForcedSSH) pin(r StartRunRequest) error {
+	if nativeRequest(r).Validate() != nil {
+		return ErrInvalidArguments
+	}
 	b, err := json.Marshal(r)
 	if err != nil || len(b) > 65536 {
 		return ErrInvalidArguments
@@ -120,7 +127,7 @@ func (s *ForcedSSH) command(ctx context.Context, r StartRunRequest, action strin
 	if !contains(s.config.SSHHosts, r.Host) || !sshHost.MatchString(r.Host) {
 		return nil, ErrInvalidArguments
 	}
-	words := []string{action, "--run-id", runIdentity(r)}
+	words := []string{action, "--protocol-version", "1", "--run-id", runIdentity(r)}
 	for i := range words {
 		words[i] = remoteQuote(words[i])
 	}
@@ -154,14 +161,14 @@ func decodePlatformRun(b []byte, r StartRunRequest) (RunRecord, error) {
 	if _, err := decodeP3Run(b, r); err != nil {
 		return RunRecord{}, err
 	}
-	// Neither copying local identity fields nor observing a terminal SHA proves
-	// the missing platform binding and artifact custody. In particular, server
+	// Even a fully bound observation and terminal SHA do not prove
+	// independent artifact custody. In particular, server
 	// collection/reconciliation would release a slot on an accepted terminal run.
 	return RunRecord{}, ErrUnsupportedRunContract
 }
 
-// ValidateStart fails before intent or SSH: the pinned P3 contract has no
-// base/objective arguments or authoritative evidence for these semantics.
+// ValidateStart fails before intent or SSH until independent custody and
+// cancellation contracts are accepted. Wire compatibility alone cannot open it.
 func (s *ForcedSSH) ValidateStart(StartRunRequest) error { return ErrUnsupportedRunContract }
 
 // Settled remains false even for terminal metadata: independent durable custody
@@ -199,12 +206,45 @@ func (s *ForcedSSH) TailRun(ctx context.Context, id string, n int) ([]string, er
 	if n < 1 {
 		return nil, ErrInvalidArguments
 	}
-	if _, err := s.ObserveEvents(ctx, id); err != nil {
+	events, err := s.ObserveEvents(ctx, id)
+	if err != nil {
 		return nil, err
 	}
-	// P3 supplies sequence, not the attempt required by MCP StatusEvent. Keep
-	// native observations separate instead of silently dropping every event.
-	return nil, ErrUnsupportedRunContract
+	if n > 200 {
+		n = 200
+	}
+	dropped := false
+	if len(events) > n {
+		events = events[len(events)-n:]
+		dropped = true
+	}
+	out := make([]string, len(events))
+	total := 0
+	for i, e := range events {
+		p := projectP3Event(e)
+		b, err := json.Marshal(p)
+		if err != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		out[i] = string(b)
+		total += len(b)
+	}
+	// Leave room for the window marker while preserving native truncation/counters.
+	for total > 65000 && len(out) > 0 {
+		total -= len(out[0])
+		out = out[1:]
+		dropped = true
+	}
+	if dropped && len(out) > 0 {
+		var p StatusEvent
+		if json.Unmarshal([]byte(out[0]), &p) != nil {
+			return nil, ErrOutcomeUncertain
+		}
+		p.WindowTruncated = true
+		b, _ := json.Marshal(p)
+		out[0] = string(b)
+	}
+	return out, nil
 }
 func (s *ForcedSSH) CancelRun(ctx context.Context, id, key string) error {
 	r, err := s.requestFor(id)
@@ -235,3 +275,9 @@ func (s *ForcedSSH) CollectRun(ctx context.Context, id, key string) (CollectResu
 var _ SSHExecutor = (*ForcedSSH)(nil)
 
 func runIdentity(r StartRunRequest) string { return RunIdentity(r) }
+
+// The attempt is parsed from W5's canonical key, never inferred from sequence.
+func nativeRequest(r StartRunRequest) runcontract.Request {
+	attempt, _ := parseStepKey(r.CardID, r.IdempotencyKey, "start")
+	return runcontract.Request{ProtocolVersion: runcontract.Version, RunID: runIdentity(r), CardID: r.CardID, Attempt: int64(attempt), Host: r.Host, WorkerID: r.WorkerID, Worktree: r.Repo, Base: r.BaseRef, ObjectiveFile: r.ObjectiveFile, ObjectiveSHA256: r.ObjectiveSHA256, Harness: string(r.Harness)}
+}

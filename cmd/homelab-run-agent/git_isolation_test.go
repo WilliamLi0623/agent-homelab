@@ -148,7 +148,7 @@ func TestCollectionRepositorySelection(t *testing.T) {
 						t.Fatal(err)
 					}
 					injectRepositorySelection(t, name, c.Worktree)
-					out, collectErr := s.Execute(Command{Action: "collect", RunID: c.RunID})
+					out, collectErr := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID})
 					before.check(t, c.Worktree)
 					recordAfter, err := os.ReadFile(s.recordPath(c.RunID))
 					if err != nil || !bytes.Equal(recordBefore, recordAfter) {
@@ -202,7 +202,7 @@ func TestLiveRepositorySelection(t *testing.T) {
 			if err != nil || r.State != "finished" || r.ResultCommit != base {
 				t.Fatal("completion recorded a foreign result", err)
 			}
-			if _, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err != nil {
+			if _, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err != nil {
 				t.Fatal("collection did not select the explicit live repository", err)
 			}
 			before.check(t, c.Worktree)
@@ -214,6 +214,7 @@ func TestLiveRepositorySelection(t *testing.T) {
 func TestStartDoesNotDiscoverParentRepository(t *testing.T) {
 	s, c := startFixture(t, "exit 0\n")
 	c.Worktree = filepath.Join(c.Worktree, "ordinary-directory")
+	c.Request.Worktree = c.Worktree
 	if err := os.Mkdir(c.Worktree, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -230,6 +231,7 @@ func TestCollectionLinkedWorktree(t *testing.T) {
 	linked := filepath.Join(filepath.Dir(c.Worktree), "linked")
 	branchGit(t, c.Worktree, "worktree", "add", "--quiet", "-b", "linked", linked)
 	c.Worktree = linked
+	c.Request.Worktree = linked
 	if _, err := s.Start(c); err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +243,7 @@ func TestCollectionLinkedWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err != nil {
+	if _, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err != nil {
 		t.Fatal(err)
 	}
 	if got := branchGit(t, linked, "bundle", "list-heads", filepath.Join(s.runDir(c.RunID), "result.bundle")); got != r.ResultCommit+" refs/heads/linked" {
@@ -281,11 +283,11 @@ func TestRepositoryGitLaunchBoundary(t *testing.T) {
 	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err != nil {
 		t.Fatal("completion launch boundary", err)
 	}
-	if _, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err != nil {
+	if _, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err != nil {
 		t.Fatal("collection launch boundary", err)
 	}
 	calls, err := os.ReadFile(marker)
-	if err != nil || strings.Count(string(calls), "git\n") != 13 {
-		t.Fatal("expected all 13 start/completion/collection Git launches", err)
+	if err != nil || strings.Count(string(calls), "git\n") != 14 {
+		t.Fatal("expected all 14 start/completion/collection Git launches", err)
 	}
 }

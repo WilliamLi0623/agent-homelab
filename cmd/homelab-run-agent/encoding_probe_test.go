@@ -255,7 +255,7 @@ func probeCaptureAt(t *testing.T, secret, wire string, chunk int, work string) (
 		t.Fatal(err)
 	}
 	code := 0
-	if err := s.write(record{ID: "probe", Harness: "codex", Worktree: work, State: "finished", Branch: "refs/heads/run", Base: strings.TrimSpace(string(head)), ResultCommit: strings.TrimSpace(string(head)), ExitCode: &code}); err != nil {
+	if err := s.write(boundRecord(record{ID: "probe", Harness: "codex", Worktree: work, State: "finished", Quiescent: true, Branch: "refs/heads/run", Base: strings.TrimSpace(string(head)), ResultCommit: strings.TrimSpace(string(head)), ExitCode: &code})); err != nil {
 		t.Fatal(err)
 	}
 	w := &lineSink{s: s, id: "probe"}
@@ -282,19 +282,19 @@ func probeCaptureAt(t *testing.T, secret, wire string, chunk int, work string) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	tail, err := s.Execute(Command{Action: "tail", RunID: "probe"})
+	tail, err := s.Execute(Command{ProtocolVersion: 1, Action: "tail", RunID: "probe"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("OPENAI_API_KEY", "")
-	tailAbsent, err := s.Execute(Command{Action: "tail", RunID: "probe"})
+	tailAbsent, err := s.Execute(Command{ProtocolVersion: 1, Action: "tail", RunID: "probe"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if tail != tailAbsent {
 		t.Fatal("tail depends on credential environment")
 	}
-	collect, err := s.Execute(Command{Action: "collect", RunID: "probe"})
+	collect, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: "probe"})
 	if err != nil {
 		t.Fatal(err)
 	}

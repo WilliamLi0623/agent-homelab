@@ -176,17 +176,13 @@ func TestRunTimeoutUncertainExit78OnlyReconcileSettles(t *testing.T) {
 	}
 }
 
-func TestVM101OneRunAtATime(t *testing.T) {
-	fake := newFakeProxmox()
-	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
-	ctx := context.Background()
-	_, err := srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
-	if err != nil {
-		t.Fatalf("first vm101 StartRun = %v", err)
-	}
-	_, err = srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:attempt:1:start"})
-	if !errors.Is(err, ErrAttemptUnsettled) {
-		t.Fatalf("second vm101 StartRun = %v, want ErrAttemptUnsettled", err)
+func TestVM101RunStartsRefused(t *testing.T) {
+	srv := NewServer(newFakeProxmox(), newFakeSSH(), testConfig(t), NullAudit())
+	for _, card := range []string{"c1", "c2"} {
+		_, err := srv.StartRun(context.Background(), StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: card, IdempotencyKey: card + ":attempt:1:start"})
+		if !errors.Is(err, ErrUnsupportedRunContract) {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -300,16 +296,16 @@ func TestFinishedMetadataDoesNotAuthorizeAnotherAttempt(t *testing.T) {
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
 	ctx := context.Background()
-	first, err := srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
+	first, err := srv.StartRun(ctx, StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
 	if err != nil {
-		t.Fatalf("first vm101 StartRun = %v", err)
+		t.Fatalf("first standard worker StartRun = %v", err)
 	}
-	ssh.runs[first.RunID] = RunRecord{RunID: first.RunID, Status: RunStatusDone, CardID: "c1", Host: "vm101", Harness: HarnessCodex}
+	ssh.runs[first.RunID] = RunRecord{RunID: first.RunID, Status: RunStatusDone, CardID: "c1", Host: "worker-1", Harness: HarnessCodex}
 	if _, err := srv.CollectRun(ctx, first.RunID, "c1", "c1:attempt:1:collect"); err != nil {
 		t.Fatalf("CollectRun = %v", err)
 	}
-	if _, err := srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:attempt:1:start"}); !errors.Is(err, ErrAttemptUnsettled) {
-		t.Fatalf("second vm101 StartRun after metadata collect = %v, want unsettled", err)
+	if _, err := srv.StartRun(ctx, StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:attempt:1:start"}); !errors.Is(err, ErrAttemptUnsettled) {
+		t.Fatalf("second standard worker StartRun after metadata collect = %v, want unsettled", err)
 	}
 }
 

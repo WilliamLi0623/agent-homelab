@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +21,7 @@ func TestFix6ExecutableClosedEvents(t *testing.T) {
 	}
 	fake := filepath.Join(t.TempDir(), "ssh")
 	t.Setenv("HOMELAB_OPS_MCP_SSH_BINARY", fake)
-	req := opsmcp.StartRunRequest{Host: "pve-node", Harness: opsmcp.HarnessCodex, Repo: "/work/example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := opsmcp.StartRunRequest{WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: opsmcp.HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	id := opsmcp.RunIdentity(req)
 	pin, _ := json.Marshal(req)
 	if e := os.WriteFile(os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")+".run-"+id, pin, 0600); e != nil {
@@ -46,14 +47,43 @@ func TestFix6ExecutableClosedEvents(t *testing.T) {
 		{"worker-truncation", strings.Replace(event, `"truncated":false`, `"truncated":true`, 1), false},
 		{"suffix", logs + "\n" + event + "\n" + event + "\n" + event, false},
 	}
-	// Native P3 has no attempt identity: valid native telemetry must produce
-	// an explicit unsupported-contract error, not fabricated MCP events.
+	// Unversioned native P3 has no request/attempt proof and remains refused.
 	tests = append(tests, struct {
 		name, text      string
 		supportedNative bool
 	}{
-		"native-p3", `{"sequence":1,"time":"2026-10-15T00:00:00Z","kind":"started","run_id":"` + id + `","state":"starting","bytes":0,"lines":0,"truncated":false,"outcome_uncertain":false}`, true,
+		"native-p3", `{"sequence":1,"time":"2026-10-15T00:00:00Z","kind":"started","run_id":"` + id + `","state":"starting","bytes":0,"lines":0,"truncated":false,"outcome_uncertain":false}`, false,
 	})
+	t.Run("bound-v1", func(t *testing.T) {
+		request := runcontract.Request{ProtocolVersion: 1, RunID: id, CardID: req.CardID, Attempt: 1, Host: req.Host, WorkerID: req.WorkerID, Worktree: req.Repo, Base: req.BaseRef, ObjectiveFile: req.ObjectiveFile, ObjectiveSHA256: req.ObjectiveSHA256, Harness: string(req.Harness)}
+		native := opsmcp.P3EventObservation{ProtocolVersion: 1, RequestHash: request.Hash(), Attempt: 1, Sequence: 1, Time: "2026-10-20T00:00:00Z", Kind: "started", RunID: id, State: "starting"}
+		b, _ := json.Marshal(native)
+		if err := os.WriteFile(fake, []byte("#!/bin/sh\ncat <<'LOG'\n"+string(b)+"\nLOG\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(binary)
+		cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tail_run","arguments":{"run_id":"` + id + `","lines":2}}}` + "\n")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reply struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+		}
+		if json.Unmarshal(out, &reply) != nil || reply.Result.IsError || len(reply.Result.Content) != 1 {
+			t.Fatal("v1 projection failed")
+		}
+		var tail opsmcp.TailResult
+		if json.Unmarshal([]byte(reply.Result.Content[0].Text), &tail) != nil || tail.EventCount != 1 || len(tail.Events) != 1 || tail.Events[0].Sequence != 1 || tail.Events[0].Attempt != 1 || tail.Events[0].RequestHash != request.Hash() || tail.Events[0].NativeKind != "started" {
+			t.Fatal("lost native identity")
+		}
+	})
+
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if e := os.WriteFile(fake, []byte("#!/bin/sh\ncat <<'LOG'\n"+tc.text+"\nLOG\n"), 0700); e != nil {

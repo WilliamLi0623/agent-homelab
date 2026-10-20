@@ -23,7 +23,7 @@ func p3Client(t *testing.T, body string) (*ForcedSSH, StartRunRequest) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := StartRunRequest{Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	r := StartRunRequest{WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	if err := s.pin(r); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestP3NativeTailCannotInventAttempt(t *testing.T) {
 	if err := os.WriteFile(s.config.SSHBinary, []byte("#!/bin/sh\nprintf '%s' "+remoteQuote(b)), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.TailRun(context.Background(), runIdentity(r), 50); !errors.Is(err, ErrUnsupportedRunContract) {
+	if _, err := s.TailRun(context.Background(), runIdentity(r), 50); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal("native telemetry silently lost or fabricated an attempt", err)
 	}
 }

@@ -49,7 +49,7 @@ func TestReviewRejectsWrongWorkerIdentity(t *testing.T) {
 func TestReviewNonterminalCollectRetainsSlot(t *testing.T) {
 	f := newFakeSSH()
 	s := NewServer(newFakeProxmox(), f, testConfig(t), NullAudit())
-	r := StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	r := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	first, err := s.StartRun(context.Background(), r)
 	if err != nil {
 		t.Fatal(err)
@@ -130,9 +130,9 @@ func TestReviewCollectIsReadOnly(t *testing.T) {
 	}
 }
 
-func TestReviewRestartFencesUnknownStartAndVM101(t *testing.T) {
+func TestReviewRestartFencesUnknownStart(t *testing.T) {
 	cfg := testConfig(t)
-	cfg.VM101Host = "worker-1"
+
 	ssh := newFakeSSH()
 	ssh.startErr = io.EOF
 	req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
@@ -279,7 +279,7 @@ func TestReviewCancelTerminalReadbackStillRequiresCustody(t *testing.T) {
 	f := &uncertainCancel{fakeSSH: newFakeSSH()}
 	cfg := testConfig(t)
 	s := NewServer(newFakeProxmox(), f, cfg, NullAudit())
-	req := StartRunRequest{Host: cfg.VM101Host, Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	first, err := s.StartRun(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -322,13 +322,13 @@ func TestReviewGuestOperationKeyIsProven(t *testing.T) {
 func TestReviewCollectCannotReleaseChangedHost(t *testing.T) {
 	f := newFakeSSH()
 	s := NewServer(newFakeProxmox(), f, testConfig(t), NullAudit())
-	req := StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	r, err := s.StartRun(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.Status = RunStatusDone
-	r.Host = "worker-1"
+	r.Host = "vm101"
 	f.runs[r.RunID] = r
 	if _, err = s.CollectRun(context.Background(), r.RunID, "c1", "c1:attempt:1:collect"); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal("changed platform host released exclusion", err)

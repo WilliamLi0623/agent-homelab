@@ -3,6 +3,9 @@ package opsmcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -59,11 +62,14 @@ func newP3Fixture(t *testing.T) *p3Fixture {
 	}
 	client, req := p3Client(t, "exit 1\n")
 	req.Repo, req.BaseRef = work, git("rev-parse", "HEAD")
+	digest := sha256.Sum256([]byte("Synthetic objective\n"))
+	req.ObjectiveSHA256 = hex.EncodeToString(digest[:])
 	f.client, f.req = client, req
 	if err := client.pin(req); err != nil {
 		t.Fatal(err)
 	}
 	body := "#!/bin/sh\nfor command do :; done\nexport SSH_ORIGINAL_COMMAND=\"$command\"\n" +
+		"export HOMELAB_RUN_AGENT_HOST=pve-node\nexport HOMELAB_RUN_AGENT_WORKER_ID=3000\n" +
 		"export HOMELAB_RUN_AGENT_STATE=" + remoteQuote(f.root) + "\n" +
 		"export HOMELAB_RUN_AGENT_ROOTS=" + remoteQuote(work) + "\n" +
 		"export HOMELAB_RUN_AGENT_TMUX=" + remoteQuote(tmux) + "\n" +
@@ -83,7 +89,8 @@ func (f *p3Fixture) invoke(command string) ([]byte, error) {
 
 func (f *p3Fixture) start() {
 	f.t.Helper()
-	_, err := f.invoke("start --run-id " + runIdentity(f.req) + " --worktree " + remoteQuote(f.req.Repo) + " --harness codex")
+	b, _ := json.Marshal(nativeRequest(f.req))
+	_, err := f.invoke("start --protocol-version 1 --request " + base64.RawURLEncoding.EncodeToString(b))
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -110,7 +117,7 @@ func TestP3RealContractExchange(t *testing.T) {
 	if _, err := f.client.FindRun(ctx, f.req); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(err)
 	}
-	if _, err := f.client.TailRun(ctx, id, 50); !errors.Is(err, ErrUnsupportedRunContract) {
+	if lines, err := f.client.TailRun(ctx, id, 50); err != nil || len(lines) != 1 {
 		t.Fatal(err)
 	}
 
@@ -128,7 +135,7 @@ func TestP3RealContractExchange(t *testing.T) {
 	})
 
 	t.Run("cancel-before-worker-is-uncertain", func(t *testing.T) {
-		b, err := f.invoke("cancel --run-id " + id)
+		b, err := f.invoke("cancel --protocol-version 1 --run-id " + id)
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) || exit.ExitCode() != 3 {
 			t.Fatalf("cancel before worker: %v", err)
@@ -168,7 +175,7 @@ func TestP3RealContractExchange(t *testing.T) {
 		}
 		// Real runner collect gives path/hash/size, never artifact bytes or a
 		// custody receipt. Existing runner tests separately prove bundle objects.
-		b, err = f.invoke("collect --run-id " + id)
+		b, err = f.invoke("collect --protocol-version 1 --run-id " + id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,7 +193,7 @@ func TestP3RealContractExchange(t *testing.T) {
 		if err := os.Rename(filepath.Join(f.req.Repo, ".git"), filepath.Join(f.req.Repo, "retained-git")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.invoke("collect --run-id " + id); err == nil {
+		if _, err := f.invoke("collect --protocol-version 1 --run-id " + id); err == nil {
 			t.Fatal("collection unexpectedly independent of source worktree")
 		}
 	})
@@ -328,7 +335,7 @@ func TestP3WorkerExitQuiescenceAndBundle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	worker := exec.CommandContext(ctx, f.binary, "__worker", runIdentity(f.req), "codex", f.req.Repo)
-	worker.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "LANG=C", "HOMELAB_RUN_AGENT_STATE=" + f.root, "HOMELAB_RUN_AGENT_ROOTS=" + f.req.Repo}
+	worker.Env = []string{"HOMELAB_RUN_AGENT_HOST=pve-node", "HOMELAB_RUN_AGENT_WORKER_ID=3000", "PATH=" + dir + ":/usr/bin:/bin", "LANG=C", "HOMELAB_RUN_AGENT_STATE=" + f.root, "HOMELAB_RUN_AGENT_ROOTS=" + f.req.Repo}
 	if b, err := worker.CombinedOutput(); err != nil {
 		t.Fatalf("synthetic worker failed: %v (%d diagnostic bytes)", err, len(b))
 	}
@@ -355,7 +362,7 @@ func TestP3WorkerExitQuiescenceAndBundle(t *testing.T) {
 	if len(events) < 2 || bytes.Contains(b, []byte("synthetic-private-value")) {
 		t.Fatal("unsafe native worker telemetry")
 	}
-	if _, err := f.invoke("collect --run-id " + runIdentity(f.req)); err != nil {
+	if _, err := f.invoke("collect --protocol-version 1 --run-id " + runIdentity(f.req)); err != nil {
 		t.Fatal(err)
 	}
 	bundle, err := os.ReadFile(filepath.Join(f.root, runIdentity(f.req), "result.bundle"))
@@ -382,7 +389,7 @@ func TestP3WorkerExitQuiescenceAndBundle(t *testing.T) {
 
 func TestP3EventSchemaBoundsAndDiagnostics(t *testing.T) {
 	s, r := p3Client(t, "exit 1\n")
-	e := P3EventObservation{Sequence: 1, Time: "2026-10-15T00:00:00Z", Kind: "started", RunID: runIdentity(r), State: "starting"}
+	e := P3EventObservation{ProtocolVersion: 1, RequestHash: nativeRequest(r).Hash(), Attempt: 1, Sequence: 1, Time: "2026-10-15T00:00:00Z", Kind: "started", RunID: runIdentity(r), State: "starting"}
 	line, _ := json.Marshal(e)
 	valid := append(append([]byte{}, line...), '\n')
 	if _, err := decodeP3Events(valid, runIdentity(r)); err != nil {
@@ -414,7 +421,7 @@ func TestP3EventSchemaBoundsAndDiagnostics(t *testing.T) {
 
 func TestP3StatusSchemaAndBinding(t *testing.T) {
 	_, r := p3Client(t, "exit 1\n")
-	valid := map[string]any{"run_id": runIdentity(r), "state": "finished", "created": "2026-10-15T00:00:00Z", "harness": "codex", "base": r.BaseRef, "result_commit": strings.Repeat("b", 40), "exit_code": 0, "quiescent": true, "live_processes": 0, "cancel_requested": false, "bytes": 10, "lines": 1, "truncated": false, "outcome_uncertain": false}
+	valid := map[string]any{"protocol_version": 1, "request_hash": nativeRequest(r).Hash(), "attempt": 1, "run_id": runIdentity(r), "state": "finished", "created": "2026-10-15T00:00:00Z", "harness": "codex", "base": r.BaseRef, "result_commit": strings.Repeat("b", 40), "exit_code": 0, "quiescent": true, "live_processes": 0, "cancel_requested": false, "bytes": 10, "lines": 1, "truncated": false, "outcome_uncertain": false}
 	b, _ := json.Marshal(valid)
 	if _, err := decodeP3Run(b, r); err != nil {
 		t.Fatal(err)

@@ -42,7 +42,7 @@ const (
 )
 
 var (
-	ErrUnsupportedRunContract = errors.New("unsupported_run_contract: P3 cannot deliver and verify base_ref and objective_file")
+	ErrUnsupportedRunContract = errors.New("unsupported_run_contract: production start and settlement await custody and cancellation acceptance")
 	ErrVMIDRefused            = errors.New("vmid is refused: outside the dynamic worker range")
 	ErrPoolMismatch           = errors.New("guest is not in pool codex-workers")
 	ErrTagMismatch            = errors.New("guest lacks the required codex-worker/card tags")
@@ -289,13 +289,15 @@ type RunRecord struct {
 
 // StartRunRequest carries start_run arguments.
 type StartRunRequest struct {
-	Host           string
-	Harness        Harness
-	Repo           string
-	BaseRef        string
-	ObjectiveFile  string
-	CardID         string
-	IdempotencyKey string
+	WorkerID        int
+	ObjectiveSHA256 string
+	Host            string
+	Harness         Harness
+	Repo            string
+	BaseRef         string
+	ObjectiveFile   string
+	CardID          string
+	IdempotencyKey  string
 }
 
 // CollectResult is the bounded collect reply.
@@ -584,6 +586,9 @@ func (s *Server) RollbackVM101(ctx context.Context, r RollbackParams) error {
 	return err
 }
 func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, error) {
+	if r.Host == s.config.VM101Host || r.WorkerID == 101 {
+		return RunRecord{}, ErrUnsupportedRunContract
+	}
 	if !contains(s.config.SSHHosts, r.Host) || !validHarness(r.Harness, s.config.AllowedHarnesses) || r.Repo == "" || r.BaseRef == "" || r.ObjectiveFile == "" {
 		return RunRecord{}, ErrInvalidArguments
 	}
@@ -668,7 +673,7 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) (TailResult,
 		}
 		if event, ok := decodeStatusEvent(record, id); ok {
 			result.Events = append(result.Events, event)
-			result.Truncated = result.Truncated || event.Truncated
+			result.Truncated = result.Truncated || event.Truncated || event.WindowTruncated
 		}
 	}
 	if len(result.Events) > lines {
@@ -970,7 +975,15 @@ func (s *Server) callTool(ctx context.Context, name string, arguments json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		rec, err := s.StartRun(ctx, StartRunRequest{Host: host, Harness: Harness(harness), Repo: repo, BaseRef: baseRef, ObjectiveFile: objectiveFile, CardID: cardID, IdempotencyKey: key})
+		workerID, err := callInt(args, "worker_id")
+		if err != nil {
+			return nil, err
+		}
+		objectiveSHA256, err := callString(args, "objective_sha256", true)
+		if err != nil {
+			return nil, err
+		}
+		rec, err := s.StartRun(ctx, StartRunRequest{WorkerID: workerID, ObjectiveSHA256: objectiveSHA256, Host: host, Harness: Harness(harness), Repo: repo, BaseRef: baseRef, ObjectiveFile: objectiveFile, CardID: cardID, IdempotencyKey: key})
 		if err != nil {
 			return nil, err
 		}

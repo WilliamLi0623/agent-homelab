@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,6 +25,11 @@ var (
 // field can hold harness text. Counts are cumulative raw bytes and logical
 // lines (LF-terminated lines, including empty lines, plus a nonempty EOF line).
 type event struct {
+	ProtocolVersion  int    `json:"protocol_version"`
+	RequestHash      string `json:"request_hash"`
+	Attempt          int64  `json:"attempt"`
+	Quiescent        bool   `json:"quiescent"`
+	LiveProcesses    int    `json:"live_processes"`
 	Sequence         uint64 `json:"sequence"`
 	Time             string `json:"time"`
 	Kind             string `json:"kind"`
@@ -37,6 +43,9 @@ type event struct {
 }
 
 type runStatus struct {
+	ProtocolVersion  int    `json:"protocol_version"`
+	RequestHash      string `json:"request_hash"`
+	Attempt          int64  `json:"attempt"`
 	ID               string `json:"run_id"`
 	State            string `json:"state"`
 	Created          string `json:"created"`
@@ -66,7 +75,10 @@ type collection struct {
 }
 
 func projectStatus(r record) runStatus {
-	return runStatus{ID: r.ID, State: r.State, Created: r.Created.UTC().Format(time.RFC3339Nano), Harness: r.Harness,
+	if terminal(r.State) && (!r.Quiescent || r.LiveProcesses != 0) {
+		r.State = "outcome_uncertain"
+	}
+	return runStatus{ProtocolVersion: r.Request.ProtocolVersion, RequestHash: r.RequestHash, Attempt: r.Request.Attempt, ID: r.ID, State: r.State, Created: r.Created.UTC().Format(time.RFC3339Nano), Harness: r.Harness,
 		Base: r.Base, ResultCommit: r.ResultCommit, ExitCode: r.ExitCode, Quiescent: r.Quiescent,
 		LiveProcesses: r.LiveProcesses, CancelRequested: r.CancelRequested, Bytes: r.OutputBytes,
 		Lines: r.OutputLines, Truncated: r.OutputTruncated, OutcomeUncertain: r.State == "outcome_uncertain"}
@@ -75,6 +87,9 @@ func projectStatus(r record) runStatus {
 func statusReply(r record, err error) (string, error) {
 	if err != nil && !errors.Is(err, ErrOutcomeUncertain) {
 		return "", err
+	}
+	if validateBoundRecord(r) != nil {
+		return "", errors.New("invalid bound record")
 	}
 	status := projectStatus(r)
 	status.OutcomeUncertain = status.OutcomeUncertain || errors.Is(err, ErrOutcomeUncertain)
@@ -96,7 +111,7 @@ func allowedPublicString(key, value string) bool {
 		return commitPattern.MatchString(value)
 	case "path":
 		return artifactPattern.MatchString(value)
-	case "sha256":
+	case "sha256", "request_hash":
 		return hashPattern.MatchString(value)
 	case "time", "created":
 		t, err := time.Parse(time.RFC3339Nano, value)
@@ -180,6 +195,10 @@ func diagnostic(code string) string {
 // alternate key spellings or malformed data. Only our canonical serialization
 // is accepted from disk; raw file bytes are never returned to the caller.
 func (s *Store) readEvents(id string) ([]event, error) {
+	r, err := s.read(id)
+	if err != nil || validateBoundRecord(r) != nil {
+		return nil, errors.New("invalid event binding")
+	}
 	b, err := readBounded(filepath.Join(s.runDir(id), "events.ndjson"), maxTotal)
 	if err != nil {
 		return nil, err
@@ -195,12 +214,18 @@ func (s *Store) readEvents(id string) ([]event, error) {
 		var ev event
 		decoder := json.NewDecoder(bytes.NewReader(line))
 		decoder.DisallowUnknownFields()
-		if decoder.Decode(&ev) != nil || ev.RunID != id || ev.Sequence != uint64(len(events)+1) {
+		if decoder.Decode(&ev) != nil || len(line) > 4096 || ev.ProtocolVersion != r.Request.ProtocolVersion || ev.RequestHash != r.RequestHash || ev.Attempt != r.Request.Attempt || ev.RunID != id || ev.Sequence != uint64(len(events)+1) || ev.Bytes > math.MaxInt64 || ev.Lines > ev.Bytes || ev.LiveProcesses < 0 || (terminal(ev.State) && (!ev.Quiescent || ev.LiveProcesses != 0 || ev.OutcomeUncertain)) {
 			return nil, errors.New("invalid event log")
 		}
 		canonical, e := marshalPublic(ev)
 		if e != nil || !bytes.Equal(canonical, line) {
 			return nil, errors.New("invalid event log")
+		}
+		if len(events) > 0 {
+			prev := events[len(events)-1]
+			if ev.Bytes < prev.Bytes || ev.Lines < prev.Lines || (prev.Truncated && !ev.Truncated) {
+				return nil, errors.New("invalid event counters")
+			}
 		}
 		events = append(events, ev)
 	}
@@ -226,9 +251,10 @@ func (s *Store) appendUnlocked(id, kind string, detail bool) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	ev := event{Sequence: uint64(bytes.Count(prior, []byte{'\n'}) + 1), Time: time.Now().UTC().Format(time.RFC3339Nano),
-		Kind: kind, RunID: id, State: r.State, ExitCode: r.ExitCode, Bytes: r.OutputBytes, Lines: r.OutputLines,
-		Truncated: r.OutputTruncated, OutcomeUncertain: r.State == "outcome_uncertain"}
+	status := projectStatus(r)
+	ev := event{ProtocolVersion: r.Request.ProtocolVersion, RequestHash: r.RequestHash, Attempt: r.Request.Attempt, Quiescent: r.Quiescent, LiveProcesses: r.LiveProcesses, Sequence: uint64(bytes.Count(prior, []byte{'\n'}) + 1), Time: time.Now().UTC().Format(time.RFC3339Nano),
+		Kind: kind, RunID: id, State: status.State, ExitCode: r.ExitCode, Bytes: r.OutputBytes, Lines: r.OutputLines,
+		Truncated: r.OutputTruncated, OutcomeUncertain: status.OutcomeUncertain}
 	b, err := marshalPublic(ev)
 	if err != nil {
 		return err
@@ -254,6 +280,9 @@ func (s *Store) countOutput(id string, n, lines uint64, truncated, final bool) e
 		r, err := s.read(id)
 		if err != nil {
 			return err
+		}
+		if r.OutputBytes > math.MaxInt64 || r.OutputLines > math.MaxInt64 || n > math.MaxInt64-r.OutputBytes || lines > math.MaxInt64-r.OutputLines {
+			return errors.New("output counters exceed limit")
 		}
 		r.OutputBytes += n
 		r.OutputLines += lines

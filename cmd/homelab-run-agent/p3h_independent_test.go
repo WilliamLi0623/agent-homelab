@@ -52,6 +52,7 @@ func TestP3HIndependentLifecycleEnvironments(t *testing.T) {
 		t.Run(h, func(t *testing.T) {
 			s, c := startFixture(t, "exit 0\n")
 			c.Harness = h
+			c.Request.Harness = h
 			realGit, err := exec.LookPath("git")
 			if err != nil {
 				t.Fatal(err)
@@ -111,30 +112,31 @@ func TestP3HIndependentLifecycleEnvironments(t *testing.T) {
 				}
 			}
 			check("start", 2)
-			if _, e = s.Execute(Command{Action: "status", RunID: c.RunID}); e != nil {
+			if _, e = s.Execute(Command{ProtocolVersion: 1, Action: "status", RunID: c.RunID}); e != nil {
 				t.Fatal(e)
 			}
 			check("status-started", 2)
 			if e = s.Worker(c.RunID, h, c.Worktree); e != nil {
 				t.Fatal(e)
 			}
-			check("completion", 5)
+			check("completion", 6)
 			for _, verb := range []string{"status", "reconcile", "tail"} {
-				if _, e = s.Execute(Command{Action: verb, RunID: c.RunID}); e != nil {
+				if _, e = s.Execute(Command{ProtocolVersion: 1, Action: verb, RunID: c.RunID}); e != nil {
 					t.Fatal(verb, e)
 				}
-				check(verb, 5)
+				check(verb, 6)
 			}
-			if _, e = s.Execute(Command{Action: "collect", RunID: c.RunID}); e != nil {
+			if _, e = s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); e != nil {
 				t.Fatal(e)
 			}
-			check("collect", 13)
-			if _, e = s.Execute(Command{Action: "cancel", RunID: c.RunID}); e != nil {
+			check("collect", 14)
+			if _, e = s.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: c.RunID}); e != nil {
 				t.Fatal(e)
 			}
-			check("cancel-finished", 13)
+			check("cancel-finished", 14)
 			// Cancel a live supervised harness, confirming status/cancel introduce no helpers.
 			c.RunID = "live"
+			c.Request.RunID = c.RunID
 			scripts[filepath.Join(bin, s.binaries[h])] = p3hRecorder(log, "harness", "import time\ntime.sleep(30)\n")
 			if e = os.WriteFile(filepath.Join(bin, s.binaries[h]), []byte(scripts[filepath.Join(bin, s.binaries[h])]), 0700); e != nil {
 				t.Fatal(e)
@@ -155,10 +157,10 @@ func TestP3HIndependentLifecycleEnvironments(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			if _, e = s.Execute(Command{Action: "status", RunID: c.RunID}); e != nil {
+			if _, e = s.Execute(Command{ProtocolVersion: 1, Action: "status", RunID: c.RunID}); e != nil {
 				t.Fatal(e)
 			}
-			if _, e = s.Execute(Command{Action: "cancel", RunID: c.RunID}); e != nil {
+			if _, e = s.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: c.RunID}); e != nil {
 				t.Fatal(e)
 			}
 			select {
@@ -166,7 +168,7 @@ func TestP3HIndependentLifecycleEnvironments(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("cancel did not quiesce")
 			}
-			check("cancel-live", 15)
+			check("cancel-live", 17)
 		})
 	}
 }
@@ -201,10 +203,11 @@ func TestP3HUncertainNeverReplayIndependent(t *testing.T) {
 	if e != nil || r.State != "outcome_uncertain" {
 		t.Fatal("uncertain duplicate rejected or changed")
 	}
-	if _, e = s.Execute(Command{Action: "reconcile", RunID: c.RunID}); e != nil {
+	if _, e = s.Execute(Command{ProtocolVersion: 1, Action: "reconcile", RunID: c.RunID}); e != nil {
 		t.Fatal(e)
 	}
 	c.RunID = "other"
+	c.Request.RunID = c.RunID
 	if _, e = s.Start(c); e == nil {
 		t.Fatal("uncertain lease released")
 	}
@@ -236,12 +239,12 @@ func TestP3HCollectIgnoresAmbientRepositorySelection(t *testing.T) {
 		t.Fatal(e)
 	}
 	code := 0
-	if e := s.write(record{ID: c.RunID, Harness: c.Harness, Worktree: c.Worktree, Branch: "refs/heads/run", Base: base, ResultCommit: own, State: "finished", ExitCode: &code, Quiescent: true, Created: time.Now().UTC()}); e != nil {
+	if e := s.write(boundRecord(record{ID: c.RunID, Harness: c.Harness, Worktree: c.Worktree, Branch: "refs/heads/run", Base: base, ResultCommit: own, State: "finished", ExitCode: &code, Quiescent: true, Created: time.Now().UTC()})); e != nil {
 		t.Fatal(e)
 	}
 	t.Setenv("GIT_DIR", filepath.Join(c.Worktree, ".git"))
 	t.Setenv("GIT_WORK_TREE", c.Worktree)
-	_, collectErr := s.Execute(Command{Action: "collect", RunID: c.RunID})
+	_, collectErr := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID})
 	if got := git("rev-parse", "refs/heads/run"); got != later {
 		t.Error("collect changed the live worktree branch to the earlier run commit")
 	}
@@ -252,7 +255,7 @@ func TestP3HCollectIgnoresAmbientRepositorySelection(t *testing.T) {
 		t.Log("collect rejected GIT_DIR/GIT_WORK_TREE; no branch or bare-setting mutation observed")
 	}
 	t.Setenv("GIT_WORK_TREE", "")
-	if _, e := s.Execute(Command{Action: "collect", RunID: c.RunID}); e != nil {
+	if _, e := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); e != nil {
 		t.Log("collect also rejects GIT_DIR with empty GIT_WORK_TREE")
 	}
 	if got := git("rev-parse", "refs/heads/run"); got != later {

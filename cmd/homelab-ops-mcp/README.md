@@ -23,13 +23,20 @@ and collection can release a journal reservation after accepting a terminal run.
 A SHA, exit code or worker-local bundle path does not authorize cleanup.
 
 `ForcedSSH.ObserveRun` and `ObserveEvents` provide read-only library observations
-for already pinned requests. They parse the actual P3 public JSON/NDJSON schemas,
-check the run ID, status harness and an exact requested base SHA when supplied,
-and reject missing fields, duplicate/unknown keys, nulls, invalid strings/counts,
-cross-run records and extra framing. Status is capped at 4096 bytes and native
-events at 512 KiB with 4096-byte individual records. Native sequence numbers are
-preserved. These methods are not new MCP tools and do not settle the shared ops
-journal, establish full request binding or grant artifact custody.
+for already pinned v1 requests. They require the supported protocol version,
+full request hash, recorded attempt, exact run/harness/base and closed native
+schemas. Missing fields, duplicate/unknown keys, nulls, invalid strings/counts,
+cross-request records and extra framing are refused. Status is capped at 4096
+bytes and native events at 512 KiB with 4096-byte individual records. Native
+sequence and counter provenance are preserved. `TailRun` projects these verified
+events into MCP; no observation settles the ops journal or grants custody.
+
+The [native contract](../homelab-run-agent/README.md) specifies request encoding,
+canonical hashing, exact-base/objective checks and deployment host/worker pins.
+`start_run` adds required `worker_id` and `objective_sha256` fields; the full
+request hash also binds the attempt parsed from the canonical W5 key. The
+production adapter still refuses before intent/SSH. VM101 starts are explicitly
+refused even with a fake executor; snapshot/rollback tools grant no start bypass.
 
 The SSH subprocess has only `PATH` and `LANG`. It ignores ambient SSH config,
 requires strict host-key verification, and disables forwarding, local commands,
@@ -43,17 +50,17 @@ The remaining contract gaps are explicit:
 
 | Required semantic | P3 source contract and remaining gate |
 | --- | --- |
-| Run/card/worktree/harness/base/objective binding | Start accepts only run ID, worktree and harness. It observes the worktree's current HEAD and uses a fixed generic prompt. Card, requested base and objective are not accepted; public status omits worktree/card/objective. A locally hashed request ID cannot prove those fields were honored. |
-| Version negotiation | Public requests/replies have no contract version. The private record's `Version` is an optimistic write counter. New version fields are rejected, not treated as supported. |
-| Native events in MCP | P3 supplies `sequence`, `time`, `kind`, `bytes` and `lines`. MCP `StatusEvent` requires an `attempt` that P3 does not supply. `TailRun` refuses this mismatch instead of inventing an attempt or reporting silently empty telemetry. Native library observations remain available. |
-| Lost reply and restart | A hermetic test-only submission persists shared ops intent before one real P3 start, drops its reply, and restarts both sides. Reconciliation reads the real record and retains UNKNOWN/reservation, including missing/corrupt/cross-run/terminal cases; exactly one fake tmux launch occurs. Successful authoritative settlement is still blocked by the binding gaps. No production bypass is enabled. |
+| Run/card/attempt/host/worker/worktree/harness/base/objective binding | Native v1 persists the complete immutable request and hash, verifies the configured worker/host, exact HEAD and objective bytes before launch, and supplies those bytes as the prompt. Installed preparation and authenticated platform enrollment remain open. |
+| Version compatibility | Every command and observation requires protocol v1. Old/incompatible peers refuse without launch. The private record `Version` remains a distinct optimistic write counter; no automatic migration is provided. |
+| Native events in MCP | Verified native attempt/hash/version and sequence are preserved. Kind/state map to MCP enums while `native_kind` and `native_state` retain the source values. Counter overflow, cross-request streams and terminal events without quiescence are refused. |
+| Lost reply and restart | A hermetic test-only submission persists shared ops intent before one real P3 start, drops its reply, and restarts both sides. Reconciliation reads the real record and retains UNKNOWN/reservation, including missing/corrupt/cross-run/terminal cases; exactly one fake tmux launch occurs. Successful authoritative settlement is still blocked by the custody/cancellation gates. No production bypass is enabled. |
 | Results and cleanup | The real runner can create a Git bundle after process exit. A local test imports its actual objects into another repository after moving the source worktree. That test-only filesystem copy is not a supported SSH transfer. Collect returns only a relative path/hash/size, has no download verb or independent custody receipt, and rebuilding a bundle still requires the unchanged source branch. Worker completion releases the runner lease before collection. End-to-end retained custody and cleanup authorization remain unproven. |
 | Quiescence, cancellation and limits | Native tests observe a completed real worker after its detached, environment-cleared descendant is reaped. Cancel-before-worker remains uncertain. The client refuses terminal observations without quiescence/zero live-process evidence and bounds blocked transports and reply sizes. Production cancellation remains fenced; per-request execution budgets are not in the runner request. Existing deployment admission limits remain in the shared journal. |
 | Credentials and diagnostics | SSH receives no ambient provider secrets. P3 helper environments and public output have native tests; P3 intentionally passes selected provider credentials to its selected harness. This is not a claim that the entire worker environment is credential-free or that accounts are isolated. Harness text is discarded by P3 and only counters/status are exposed. |
 
 The comparison is against this tree's `runner.go`, `output.go` and
 `supervisor_linux.go`, exercised through the actual built runner with synthetic
-SSH/tmux/harness fixtures. Runner source is unchanged. No live SSH/PVE, installed
+SSH/tmux/harness fixtures. Source/native fixtures do not establish deployment acceptance. No live SSH/PVE, installed
 artifact identity, token ACL, authentication, account isolation, deployment,
 budget enforcement or successful end-to-end execution acceptance is claimed.
 
@@ -70,22 +77,26 @@ schema, with these fields:
 | `attempt` | A positive integer |
 | `state` | `running`, `done`, `failed`, `canceled`, `unknown` |
 | `exit_status` | Optional integer from -1 through 255 |
-| `byte_count`, `line_count` | Non-negative integers describing the raw log on the worker |
+| `byte_count`, `line_count` | Non-negative cumulative raw-output counts; harness text is discarded |
 | `timestamp` | A valid UTC timestamp in `YYYY-MM-DDTHH:MM:SS[.fraction]Z` form, with 1–9 fractional digits when present |
-| `outcome_uncertain`, `truncated` | Booleans |
+| `outcome_uncertain`, `truncated` | Native uncertainty and raw-output truncation booleans |
+| `protocol_version`, `request_hash`, `sequence` | Verified native version, full request SHA-256 and original sequence |
+| `native_kind`, `native_state` | Original native enum values, preserved alongside MCP type/state |
+| `quiescent`, `live_processes` | Native process evidence; terminal state requires quiescence and zero live processes |
+| `window_truncated` | Optional boolean marking events omitted by reply count/byte limits; independent of source truncation |
 
 Unknown fields are discarded. Records with duplicate keys, missing required
 fields, malformed known fields, trailing content or more than 4096 bytes are
 discarded. Raw worker logs are never returned to the caller; the reply does not
-depend on redacting credentials from a raw text stream. The production P3 adapter
-uses the native schema/fence above; these generic MCP projection rules do not
-establish compatibility with P3. P3 discards raw harness text instead of retaining
+depend on redacting credentials from a raw text stream. The production adapter strictly validates the native schema before this
+projection; malformed native records fail the entire request. P3 discards raw harness text instead of retaining
 a raw worker log.
 
 `lines` defaults to 50, must be positive and is capped at 200. The reply retains
 the last requested number of accepted events; `event_count` is their count.
 `truncated` is true if any accepted event reports truncation or accepted events
-were dropped to meet that limit. Records totaling more than 65536 bytes cause
+were dropped to meet the count or byte limit. The native adapter also bounds
+the projected window below 65536 bytes and preserves the original sequences. Records totaling more than 65536 bytes cause
 an outcome-uncertain error. These observations never settle a journal operation.
 
 The contract is implemented in `internal/opsmcp/status_events.go` and
@@ -111,5 +122,5 @@ settlement fences above remain intact.
 V1 explicitly refuses `reuse_worker` / `switch_harness` tools and reuse/switching
 options. A new attempt may choose a different harness only after settlement, on a
 fresh worker. Earlier attempt workers must be destroyed before creating the next
-one for that card. Previously pinned hosts cannot be reused; exact host-generation
-and VMID binding await W4. No idle timeout grants reuse or cleanup authority.
+one for that card. Previously pinned hosts cannot be reused; the native request now binds the configured host/VMID, while authenticated
+host-generation/enrollment proof still awaits W4. No idle timeout grants reuse or cleanup authority.

@@ -5,17 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"regexp"
 	"time"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 )
 
-// P3 currently has an unversioned public schema (cmd/homelab-run-agent/output.go).
-// These observations deliberately do not implement RunRecord: the runner cannot
-// attest the card, worktree, requested base/objective or independent artifact
-// custody. Never use an observation to settle an operation or release a worker.
+// Versioned native observations attest the request hash, not independent result
+// custody. Never use them to settle an operation or release a worker.
 const p3MaxReply = 512 << 10
 
 type P3RunObservation struct {
+	ProtocolVersion  int    `json:"protocol_version"`
+	RequestHash      string `json:"request_hash"`
+	Attempt          int64  `json:"attempt"`
 	RunID            string `json:"run_id"`
 	State            string `json:"state"`
 	Created          string `json:"created"`
@@ -35,6 +39,11 @@ type P3RunObservation struct {
 // P3EventObservation preserves the runner's sequence; it is not an attempt ID.
 // No harness output, free-form diagnostic or locally invented identity is added.
 type P3EventObservation struct {
+	Quiescent        bool   `json:"quiescent"`
+	LiveProcesses    int    `json:"live_processes"`
+	ProtocolVersion  int    `json:"protocol_version"`
+	RequestHash      string `json:"request_hash"`
+	Attempt          int64  `json:"attempt"`
 	Sequence         uint64 `json:"sequence"`
 	Time             string `json:"time"`
 	Kind             string `json:"kind"`
@@ -47,11 +56,13 @@ type P3EventObservation struct {
 	OutcomeUncertain bool   `json:"outcome_uncertain"`
 }
 
+var p3Digest = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 var p3Commit = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 // Exact keys, a single object, no duplicates/nulls/unknown fields. In particular,
 // Version on the private disk record is a write counter, not a wire version.
-// New version/schema fields are refused until their semantics are reviewed.
+// Only the explicitly supported protocol version is accepted.
 func decodeP3Object(b []byte, required, optional map[string]any) error {
 	if len(b) > 4096 {
 		return ErrOutcomeUncertain
@@ -109,6 +120,7 @@ func decodeP3Run(b []byte, r StartRunRequest) (P3RunObservation, error) {
 	// An absent commit is allowed, but every present value must be a hash.
 	var resultCommit *string
 	required := map[string]any{
+		"protocol_version": &p.ProtocolVersion, "request_hash": &p.RequestHash, "attempt": &p.Attempt,
 		"run_id": &p.RunID, "state": &p.State, "created": &p.Created,
 		"harness": &p.Harness, "base": &p.Base, "quiescent": &p.Quiescent,
 		"live_processes": &p.LiveProcesses, "cancel_requested": &p.CancelRequested,
@@ -116,12 +128,13 @@ func decodeP3Run(b []byte, r StartRunRequest) (P3RunObservation, error) {
 		"outcome_uncertain": &p.OutcomeUncertain,
 	}
 	optional := map[string]any{"exit_code": &p.ExitCode, "result_commit": &resultCommit}
-	if decodeP3Object(b, required, optional) != nil || p.RunID != runIdentity(r) ||
+	request := nativeRequest(r)
+	if request.Validate() != nil || decodeP3Object(b, required, optional) != nil || p.ProtocolVersion != runcontract.Version || p.RequestHash != request.Hash() || p.Attempt != request.Attempt || p.RunID != runIdentity(r) ||
 		p.Harness != string(r.Harness) || !validHarness(Harness(p.Harness), []string{"codex", "claude-code", "opencode"}) ||
 		!p3State(p.State) || !p3Time(p.Created) || !p3Commit.MatchString(p.Base) ||
-		(p3Commit.MatchString(r.BaseRef) && p.Base != r.BaseRef) ||
+		(p.Base != r.BaseRef) ||
 		(resultCommit != nil && !p3Commit.MatchString(*resultCommit)) ||
-		!p3Exit(p.ExitCode) || p.LiveProcesses < 0 || p.Lines > p.Bytes ||
+		!p3Exit(p.ExitCode) || p.LiveProcesses < 0 || p.Lines > p.Bytes || p.Bytes > math.MaxInt64 ||
 		(p.State == "outcome_uncertain" && !p.OutcomeUncertain) {
 		return P3RunObservation{}, ErrOutcomeUncertain
 	}
@@ -143,7 +156,7 @@ func decodeP3Run(b []byte, r StartRunRequest) (P3RunObservation, error) {
 func decodeP3Events(b []byte, id string) ([]P3EventObservation, error) {
 	events := []P3EventObservation{}
 	if len(b) == 0 {
-		return events, nil
+		return nil, ErrOutcomeUncertain // No version or identity evidence.
 	}
 	if len(b) > p3MaxReply || b[len(b)-1] != '\n' {
 		return nil, ErrOutcomeUncertain
@@ -151,14 +164,21 @@ func decodeP3Events(b []byte, id string) ([]P3EventObservation, error) {
 	for _, line := range bytes.Split(b[:len(b)-1], []byte{'\n'}) {
 		var e P3EventObservation
 		required := map[string]any{
+			"protocol_version": &e.ProtocolVersion, "request_hash": &e.RequestHash, "attempt": &e.Attempt, "quiescent": &e.Quiescent, "live_processes": &e.LiveProcesses,
 			"sequence": &e.Sequence, "time": &e.Time, "kind": &e.Kind,
 			"run_id": &e.RunID, "state": &e.State, "bytes": &e.Bytes, "lines": &e.Lines,
 			"truncated": &e.Truncated, "outcome_uncertain": &e.OutcomeUncertain,
 		}
 		if decodeP3Object(line, required, map[string]any{"exit_code": &e.ExitCode}) != nil ||
-			e.RunID != id || e.Sequence != uint64(len(events)+1) || !p3Time(e.Time) ||
+			e.ProtocolVersion != runcontract.Version || !p3Digest.MatchString(e.RequestHash) || e.Attempt < 1 || e.Attempt > 2147483647 || e.LiveProcesses < 0 || e.Bytes > math.MaxInt64 || e.RunID != id || e.Sequence != uint64(len(events)+1) || !p3Time(e.Time) ||
 			!p3State(e.State) || !p3Exit(e.ExitCode) || e.Lines > e.Bytes ||
 			(e.State == "outcome_uncertain" && !e.OutcomeUncertain) {
+			return nil, ErrOutcomeUncertain
+		}
+		if (e.State == "finished" || e.State == "failed" || e.State == "cancelled") && (!e.Quiescent || e.LiveProcesses != 0 || e.OutcomeUncertain) {
+			return nil, ErrOutcomeUncertain
+		}
+		if e.State == "finished" && e.ExitCode == nil {
 			return nil, ErrOutcomeUncertain
 		}
 		switch e.Kind {
@@ -166,7 +186,7 @@ func decodeP3Events(b []byte, id string) ([]P3EventObservation, error) {
 		default:
 			return nil, ErrOutcomeUncertain
 		}
-		if len(events) > 0 && (e.Bytes < events[len(events)-1].Bytes || e.Lines < events[len(events)-1].Lines) {
+		if len(events) > 0 && (e.Bytes < events[len(events)-1].Bytes || e.Lines < events[len(events)-1].Lines || (events[len(events)-1].Truncated && !e.Truncated) || e.RequestHash != events[len(events)-1].RequestHash || e.Attempt != events[len(events)-1].Attempt) {
 			return nil, ErrOutcomeUncertain
 		}
 		events = append(events, e)
@@ -175,7 +195,7 @@ func decodeP3Events(b []byte, id string) ([]P3EventObservation, error) {
 }
 
 // ObserveRun reads native P3 telemetry for an already pinned request. It never
-// supplies the complete binding required by SSHExecutor.GetRun and the journal.
+// supplies the custody evidence required by SSHExecutor.GetRun and the journal.
 func (s *ForcedSSH) ObserveRun(ctx context.Context, id string) (P3RunObservation, error) {
 	r, err := s.requestFor(id)
 	if err != nil {
@@ -188,8 +208,8 @@ func (s *ForcedSSH) ObserveRun(ctx context.Context, id string) (P3RunObservation
 	return decodeP3Run(b, r)
 }
 
-// ObserveEvents reads bounded native telemetry without inventing an attempt or
-// converting it into the different MCP StatusEvent schema. No journal is changed.
+// ObserveEvents verifies every event against the full pinned request. No journal
+// is changed and sequence/counter provenance is preserved.
 func (s *ForcedSSH) ObserveEvents(ctx context.Context, id string) ([]P3EventObservation, error) {
 	r, err := s.requestFor(id)
 	if err != nil {
@@ -199,5 +219,39 @@ func (s *ForcedSSH) ObserveEvents(ctx context.Context, id string) ([]P3EventObse
 	if err != nil {
 		return nil, err
 	}
-	return decodeP3Events(b, id)
+	events, err := decodeP3Events(b, id)
+	request := nativeRequest(r)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range events {
+		if e.RequestHash != request.Hash() || e.Attempt != request.Attempt {
+			return nil, ErrOutcomeUncertain
+		}
+	}
+	return events, nil
+}
+
+func projectP3Event(e P3EventObservation) StatusEvent {
+	p := StatusEvent{ProtocolVersion: e.ProtocolVersion, RequestHash: e.RequestHash, Sequence: e.Sequence, NativeKind: e.Kind, NativeState: e.State, Quiescent: e.Quiescent, LiveProcesses: e.LiveProcesses, Type: StatusEventStatus, RunID: e.RunID, Attempt: e.Attempt, State: RunStatusUnknown, ExitStatus: e.ExitCode, ByteCount: int64(e.Bytes), LineCount: int64(e.Lines), Timestamp: e.Time, OutcomeUncertain: e.OutcomeUncertain, Truncated: e.Truncated}
+	switch e.Kind {
+	case "harness_output":
+		p.Type = StatusEventProgress
+	case "exit":
+		p.Type = StatusEventExit
+	}
+	switch e.State {
+	case "running":
+		p.State = RunStatusRunning
+	case "finished":
+		p.State = RunStatusDone
+		if e.ExitCode != nil && *e.ExitCode != 0 {
+			p.State = RunStatusFailed
+		}
+	case "failed":
+		p.State = RunStatusFailed
+	case "cancelled":
+		p.State = RunStatusCanceled
+	}
+	return p
 }

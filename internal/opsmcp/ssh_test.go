@@ -15,7 +15,7 @@ func TestForcedSSHUsesPinnedP3RecordAndBoundedRead(t *testing.T) {
 	cfg.SSHHosts = []string{"pve-node"}
 	cfg.VM101Host = "pve-node"
 	cfg.SSHBinary = filepath.Join(t.TempDir(), "fake-ssh")
-	req := StartRunRequest{Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := StartRunRequest{WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	platform := map[string]any{"ID": runIdentity(req), "Worktree": req.Repo, "Harness": string(req.Harness), "State": "running"}
 	write := func(v map[string]any) {
 		t.Helper()

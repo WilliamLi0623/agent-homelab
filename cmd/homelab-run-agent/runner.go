@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 )
 
 const (
@@ -28,50 +32,62 @@ const (
 var ErrOutcomeUncertain = errors.New("launch outcome uncertain")
 var errWorkerCancelled = errors.New("worker cancelled before launch")
 
-type Command struct{ Action, RunID, Worktree, Harness string }
+type Command struct {
+	Action, RunID, Worktree, Harness string
+	ProtocolVersion                  int
+	Request                          runcontract.Request
+}
 
 func ParseCommand(raw string) (Command, error) {
+	if len(raw) > 8192 {
+		return Command{}, runcontract.ErrInvalid
+	}
 	words, err := split(raw)
 	if err != nil || len(words) == 0 {
-		return Command{}, errors.New("malformed command")
+		return Command{}, runcontract.ErrInvalid
 	}
 	c := Command{Action: words[0]}
 	switch c.Action {
 	case "start", "status", "tail", "cancel", "collect", "reconcile":
 	default:
-		return c, errors.New("unsupported command")
+		return c, runcontract.ErrInvalid
 	}
 	seen := map[string]bool{}
-	for i := 1; i < len(words); i++ {
-		k := words[i]
-		if k != "--run-id" && !(c.Action == "start" && (k == "--worktree" || k == "--harness")) {
-			return c, errors.New("unsupported flag")
+	for i := 1; i < len(words); i += 2 {
+		if i+1 >= len(words) || seen[words[i]] {
+			return c, runcontract.ErrInvalid
 		}
-		if seen[k] || i+1 >= len(words) || strings.HasPrefix(words[i+1], "--") {
-			return c, errors.New("malformed flag")
-		}
-		seen[k] = true
-		i++
-		switch k {
+		seen[words[i]] = true
+		switch words[i] {
+		case "--protocol-version":
+			if words[i+1] != "1" {
+				return c, runcontract.ErrInvalid
+			}
+			c.ProtocolVersion = runcontract.Version
 		case "--run-id":
-			c.RunID = words[i]
-		case "--worktree":
-			c.Worktree = words[i]
-		case "--harness":
-			c.Harness = words[i]
+			if c.Action == "start" {
+				return c, runcontract.ErrInvalid
+			}
+			c.RunID = words[i+1]
+		case "--request":
+			if c.Action != "start" {
+				return c, runcontract.ErrInvalid
+			}
+			b, e := base64.RawURLEncoding.Strict().DecodeString(words[i+1])
+			if e != nil {
+				return c, runcontract.ErrInvalid
+			}
+			c.Request, e = runcontract.Decode(b)
+			if e != nil {
+				return c, e
+			}
+			c.RunID, c.Worktree, c.Harness = c.Request.RunID, c.Request.Worktree, c.Request.Harness
+		default:
+			return c, runcontract.ErrInvalid
 		}
 	}
-	if c.RunID == "" || !runIDPattern.MatchString(c.RunID) {
-		return c, errors.New("invalid run id")
-	}
-	if c.Action == "start" && (c.Worktree == "" || c.Harness == "") {
-		return c, errors.New("start requires worktree and harness")
-	}
-	if c.Action != "start" && (c.Worktree != "" || c.Harness != "") {
-		return c, errors.New("unexpected start options")
-	}
-	if c.Harness != "" && c.Harness != "codex" && c.Harness != "claude-code" && c.Harness != "opencode" {
-		return c, errors.New("unsupported harness")
+	if c.ProtocolVersion != runcontract.Version || !runIDPattern.MatchString(c.RunID) || (c.Action == "start" && c.Request.Validate() != nil) {
+		return c, runcontract.ErrInvalid
 	}
 	return c, nil
 }
@@ -178,6 +194,8 @@ func ValidateWorktree(path string, roots []string) (string, error) {
 }
 
 type record struct {
+	Request                               runcontract.Request `json:"request"`
+	RequestHash                           string              `json:"request_hash"`
 	OutputBytes, OutputLines              uint64
 	OutputTruncated                       bool
 	Quiescent                             bool
@@ -193,6 +211,8 @@ type record struct {
 	ProcessGroup                          int  `json:"process_group,omitempty"`
 }
 type Store struct {
+	host     string
+	workerID int
 	root     string
 	roots    []string
 	tmux     string
@@ -207,7 +227,8 @@ func NewStore(root string, roots []string, tmux string, _ string) *Store {
 	if absolute, err := filepath.Abs(root); err == nil {
 		root = absolute
 	}
-	return &Store{root: root, roots: roots, tmux: tmux, binaries: map[string]string{"codex": "codex", "claude-code": "claude", "opencode": "opencode"}}
+	workerID, _ := strconv.Atoi(os.Getenv("HOMELAB_RUN_AGENT_WORKER_ID"))
+	return &Store{host: os.Getenv("HOMELAB_RUN_AGENT_HOST"), workerID: workerID, root: root, roots: roots, tmux: tmux, binaries: map[string]string{"codex": "codex", "claude-code": "claude", "opencode": "opencode"}}
 }
 func (s *Store) runDir(id string) string { return filepath.Join(s.root, id) }
 func (s *Store) runEnvironment(id, worktree string, extra []string) (map[string]string, error) {
@@ -377,6 +398,9 @@ func atomicFile(path string, b []byte) error {
 func (s *Store) writeUnlocked(r record) error {
 	old, e := s.read(r.ID)
 	if e == nil {
+		if old.Request != r.Request || old.RequestHash != r.RequestHash {
+			return errors.New("run request is immutable")
+		}
 		if old.ResultCommit != "" && r.ResultCommit != old.ResultCommit {
 			return errors.New("result identity is immutable")
 		}
@@ -512,6 +536,9 @@ func externalWithEnvironment(binary string, env []string, args ...string) (strin
 	return w.b.String(), e
 }
 func (s *Store) Start(c Command) (record, error) {
+	if c.ProtocolVersion != runcontract.Version || c.Request.Validate() != nil || c.RunID != c.Request.RunID || c.Worktree != c.Request.Worktree || c.Harness != c.Request.Harness || s.host != c.Request.Host || s.workerID != c.Request.WorkerID {
+		return record{}, runcontract.ErrInvalid
+	}
 	if !runIDPattern.MatchString(c.RunID) {
 		return record{}, errors.New("invalid run id")
 	}
@@ -523,7 +550,7 @@ func (s *Store) Start(c Command) (record, error) {
 	existing := false
 	e = s.locked(func() error {
 		if old, err := s.read(c.RunID); err == nil {
-			if old.Worktree != work || old.Harness != c.Harness {
+			if old.Request != c.Request || old.RequestHash != c.Request.Hash() || old.Worktree != work || old.Harness != c.Harness {
 				return errors.New("run identity conflict")
 			}
 			r = old
@@ -545,11 +572,17 @@ func (s *Store) Start(c Command) (record, error) {
 		if err != nil || !commitPattern.MatchString(strings.TrimSpace(base)) {
 			return errors.New("invalid worktree base")
 		}
+		if work != c.Request.Worktree || strings.TrimSpace(base) != c.Request.Base {
+			return errors.New("worktree base mismatch")
+		}
+		if _, err = s.objective(c.Request); err != nil {
+			return err
+		}
 		token := make([]byte, 32)
 		if _, err = rand.Read(token); err != nil {
 			return err
 		}
-		r = record{ID: c.RunID, Worktree: work, Harness: c.Harness, Session: "hra-" + c.RunID, State: "starting", Created: time.Now().UTC(), Branch: strings.TrimSpace(branch), Base: strings.TrimSpace(base), Token: hex.EncodeToString(token)}
+		r = record{Request: c.Request, RequestHash: c.Request.Hash(), ID: c.RunID, Worktree: work, Harness: c.Harness, Session: "hra-" + c.RunID, State: "starting", Created: time.Now().UTC(), Branch: strings.TrimSpace(branch), Base: strings.TrimSpace(base), Token: hex.EncodeToString(token)}
 		if err = os.MkdirAll(s.runDir(c.RunID), 0700); err != nil {
 			return err
 		}
@@ -607,8 +640,20 @@ func (s *Store) reconcile(id string) (record, error) {
 	})
 }
 func (s *Store) Execute(c Command) (string, error) {
+	if c.ProtocolVersion != runcontract.Version {
+		return "", runcontract.ErrInvalid
+	}
 	if !runIDPattern.MatchString(c.RunID) {
 		return "", errors.New("invalid run id")
+	}
+	if c.Action != "start" {
+		r, err := s.read(c.RunID)
+		if err != nil {
+			return "", err
+		}
+		if validateBoundRecord(r) != nil {
+			return "", runcontract.ErrInvalid
+		}
 	}
 	switch c.Action {
 	case "start":
@@ -644,7 +689,12 @@ func (s *Store) Execute(c Command) (string, error) {
 		if e = quiesce(r); e != nil {
 			return "", e
 		}
-		r, e = s.update(c.RunID, func(r *record) error { r.State = "cancelled"; r.Quiescent = true; return nil })
+		r, e = s.update(c.RunID, func(r *record) error {
+			r.State = "cancelled"
+			r.Quiescent = true
+			r.LiveProcesses = 0
+			return nil
+		})
 		if e != nil {
 			return "", e
 		}
@@ -657,7 +707,7 @@ func (s *Store) Execute(c Command) (string, error) {
 		if e != nil {
 			return "", e
 		}
-		if r.State != "finished" || r.ExitCode == nil || r.ResultCommit == "" {
+		if r.State != "finished" || r.ExitCode == nil || r.ResultCommit == "" || !r.Quiescent || r.LiveProcesses != 0 || validateBoundRecord(r) != nil {
 			return "", errors.New("no completed result")
 		}
 		if _, e = ValidateWorktree(r.Worktree, s.roots); e != nil {
@@ -933,6 +983,13 @@ func processGroupExists(group int) bool {
 }
 
 func (s *Store) Worker(id, harness, worktree string) (result error) {
+	initial, err := s.read(id)
+	if err != nil {
+		return err
+	}
+	if validateBoundRecord(initial) != nil || initial.Request.Host != s.host || initial.Request.WorkerID != s.workerID || initial.Harness != harness || initial.Worktree != worktree {
+		return runcontract.ErrInvalid
+	}
 	spawned := false
 	defer func() {
 		if result != nil {
@@ -949,6 +1006,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 					} else {
 						r.State = "failed"
 						r.Quiescent = true
+						r.LiveProcesses = 0
 					}
 				}
 				return nil
@@ -975,6 +1033,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 		if r.CancelRequested && !r.WorkerStarted && !terminal(r.State) {
 			r.State = "cancelled"
 			r.Quiescent = true
+			r.LiveProcesses = 0
 			if e = s.writeUnlocked(r); e != nil {
 				return e
 			}
@@ -1000,8 +1059,11 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 	if e != nil {
 		return e
 	}
-	prompt := "Inspect the current worktree and complete the task described by its instructions. Make the needed changes, run relevant checks, and report the result."
-	args := map[string][]string{"codex": {"exec", "--json", prompt}, "claude-code": {"-p", "--output-format", "stream-json", "--verbose", prompt}, "opencode": {"run", "--format", "json", prompt}}[harness]
+	prompt, e := s.objective(initial.Request)
+	if e != nil {
+		return e
+	}
+	args := map[string][]string{"codex": {"exec", "--json", "--", prompt}, "claude-code": {"-p", "--output-format", "stream-json", "--verbose", "--", prompt}, "opencode": {"run", "--format", "json", "--", prompt}}[harness]
 	if _, e := exec.LookPath(binary); e != nil {
 		return e
 	}
@@ -1028,12 +1090,21 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 		if checked, err := ValidateWorktree(worktree, s.roots); err != nil || checked != canonical {
 			return errors.New("worktree changed before launch")
 		}
+		if validateBoundRecord(r) != nil || r.Request != initial.Request {
+			return runcontract.ErrInvalid
+		}
+		head, err := worktreeGit(canonical, "rev-parse", "HEAD")
+		checkedPrompt, objectiveErr := s.objective(r.Request)
+		if err != nil || strings.TrimSpace(head) != r.Base || objectiveErr != nil || checkedPrompt != prompt {
+			return errors.New("execution input changed before launch")
+		}
 		if r.Harness != harness || r.Worktree != canonical {
 			return errors.New("worker identity conflict")
 		}
 		if r.CancelRequested && !r.WorkerStarted && !terminal(r.State) {
 			r.State = "cancelled"
 			r.Quiescent = true
+			r.LiveProcesses = 0
 			if e = s.writeUnlocked(r); e != nil {
 				return e
 			}
@@ -1057,6 +1128,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 		if e = cmd.Start(); e != nil {
 			r.State = "failed"
 			r.Quiescent = true
+			r.LiveProcesses = 0
 			if we := s.writeUnlocked(r); we != nil {
 				return we
 			}
@@ -1125,6 +1197,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 		if r.CancelRequested {
 			r.State = "cancelled"
 			r.Quiescent = true
+			r.LiveProcesses = 0
 		} else {
 			tip, err := recordedBranchTip(*r)
 			if err != nil {
@@ -1133,6 +1206,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 			r.ResultCommit = tip
 			r.State = "finished"
 			r.Quiescent = true
+			r.LiveProcesses = 0
 		}
 		return nil
 	})
@@ -1146,4 +1220,38 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 		return e
 	}
 	return wait
+}
+
+func validateBoundRecord(r record) error {
+	if r.Request.Validate() != nil || r.RequestHash != r.Request.Hash() || r.ID != r.Request.RunID || r.Worktree != r.Request.Worktree || r.Harness != r.Request.Harness || r.Base != r.Request.Base {
+		return runcontract.ErrInvalid
+	}
+	return nil
+}
+
+// The objective is a bounded regular file inside the exact canonical worktree.
+// Its bytes become the harness prompt; text is never copied to public telemetry.
+func (s *Store) objective(r runcontract.Request) (string, error) {
+	canonical, err := ValidateWorktree(r.Worktree, s.roots)
+	if err != nil || canonical != r.Worktree {
+		return "", runcontract.ErrInvalid
+	}
+	p := filepath.Join(canonical, r.ObjectiveFile)
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil || resolved != p {
+		return "", runcontract.ErrInvalid
+	}
+	st, err := os.Stat(p)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", runcontract.ErrInvalid
+	}
+	b, err := readBounded(p, runcontract.MaxObjective)
+	if err != nil || len(bytes.TrimSpace(b)) == 0 || !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
+		return "", runcontract.ErrInvalid
+	}
+	h := sha256.Sum256(b)
+	if hex.EncodeToString(h[:]) != r.ObjectiveSHA256 {
+		return "", runcontract.ErrInvalid
+	}
+	return string(b), nil
 }
