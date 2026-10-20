@@ -3,6 +3,7 @@ package opsmcp
 import (
 	"context"
 	"errors"
+	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -141,6 +142,15 @@ func (f *fakeSSH) CancelRun(_ context.Context, runID, key string) error {
 	return nil
 }
 
+func (f *fakeSSH) ObserveCancellation(_ context.Context, req StartRunRequest) (CancellationObservation, error) {
+	rec, ok := f.runs[runIdentity(req)]
+	if !ok || rec.Status != RunStatusCanceled {
+		return CancellationObservation{}, ErrOutcomeUncertain
+	}
+	native := nativeRequest(req)
+	return CancellationObservation{RunID: rec.RunID, RequestHash: native.Hash(), Receipt: native.CancellationReceipt(), Quiescent: true}, nil
+}
+
 func (f *fakeSSH) CollectRun(_ context.Context, runID, key string) (CollectResult, error) {
 	if _, ok := f.runs[runID]; !ok {
 		return CollectResult{}, ErrNotFound
@@ -148,8 +158,12 @@ func (f *fakeSSH) CollectRun(_ context.Context, runID, key string) (CollectResul
 	return CollectResult{RunID: runID, Status: RunStatusDone}, nil
 }
 
+func testBudget() runcontract.Budget {
+	return runcontract.Budget{RuntimeSeconds: 60, FileSizeBytes: 1048576}
+}
+
 func testConfig(t *testing.T) Config {
-	return Config{
+	return Config{RunBudget: testBudget(),
 		StatePath:         filepath.Join(t.TempDir(), "operations.json"),
 		VM101Host:         "vm101",
 		PVEBaseURL:        "https://pve-node.example.invalid:8006",

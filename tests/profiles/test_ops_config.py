@@ -32,6 +32,7 @@ def bindings():
         'STATE_PATH': '/srv/private/ops/journal.json',
         'AUDIT_PATH': '/srv/private/ops/audit.ndjson',
         'MAX_WORKERS': '2', 'MAX_LARGE': '1',
+        'RUN_RUNTIME_SECONDS': '60', 'RUN_FILE_SIZE_BYTES': '1048576',
     }
     return {p: {'HOMELAB_OPS_MCP_' + k: v for k, v in values.items()}
             for p in ops.PROFILES}
@@ -44,6 +45,20 @@ class OpsConfigurationTests(unittest.TestCase):
                        inputs if inputs is not None else bindings())
         self.assertEqual(str(caught.exception), 'invalid ops configuration')
         self.assertNotIn(SECRET, str(caught.exception))
+
+    def test_run_budgets_refuse_out_of_range_and_profile_drift(self):
+        for field, values in {
+            'RUN_RUNTIME_SECONDS': ('0', '-1', '86401'),
+            'RUN_FILE_SIZE_BYTES': ('0', '-1', '1048575', '1073741825'),
+        }.items():
+            for value in values:
+                data = bindings()
+                for profile in ops.PROFILES:
+                    data[profile]['HOMELAB_OPS_MCP_' + field] = value
+                self.reject(inputs=data)
+        data = bindings()
+        data['runner']['HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS'] = '61'
+        self.reject(inputs=data)
 
     def test_actual_templates_render_one_complete_disabled_service(self):
         rendered = ops.render(templates(), bindings())

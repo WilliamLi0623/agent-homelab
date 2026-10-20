@@ -50,7 +50,7 @@ func TestReviewRejectsWrongWorkerIdentity(t *testing.T) {
 func TestReviewNonterminalCollectRetainsSlot(t *testing.T) {
 	f := newFakeSSH()
 	s := NewServer(newFakeProxmox(), f, testConfig(t), NullAudit())
-	r := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	r := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	first, err := s.StartRun(context.Background(), r)
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestReviewRequiredLimitsAndHostAllowlist(t *testing.T) {
 		t.Error("missing limits accepted")
 	}
 	s := NewServer(newFakeProxmox(), newFakeSSH(), testConfig(t), NullAudit())
-	_, err = s.StartRun(context.Background(), StartRunRequest{Host: "outside", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
+	_, err = s.StartRun(context.Background(), StartRunRequest{Budget: testBudget(), Host: "outside", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
 	if err == nil {
 		t.Fatal("outside host accepted")
 	}
@@ -136,7 +136,7 @@ func TestReviewRestartFencesUnknownStart(t *testing.T) {
 
 	ssh := newFakeSSH()
 	ssh.startErr = io.EOF
-	req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	s := NewServer(newFakeProxmox(), ssh, cfg, NullAudit())
 	_, err := s.StartRun(context.Background(), req)
 	if !errors.Is(err, ErrOutcomeUncertain) {
@@ -183,7 +183,7 @@ func TestReviewConcurrentLimitsAcrossServers(t *testing.T) {
 }
 func TestReviewWrongAndUnknownRunIdentity(t *testing.T) {
 	for _, status := range []RunStatus{RunStatusRunning, RunStatusUnknown, RunStatus("bogus")} {
-		req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+		req := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 		rec := RunRecord{RunID: "wrong", CardID: req.CardID, Host: req.Host, Harness: req.Harness, Status: status}
 		if validateRun(rec, "", &req) == nil {
 			t.Fatal("wrong platform run accepted")
@@ -281,7 +281,7 @@ func TestReviewCancelTerminalReadbackStillRequiresCustody(t *testing.T) {
 	f := &uncertainCancel{fakeSSH: newFakeSSH()}
 	cfg := testConfig(t)
 	s := NewServer(newFakeProxmox(), f, cfg, NullAudit())
-	req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	first, err := s.StartRun(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +324,7 @@ func TestReviewGuestOperationKeyIsProven(t *testing.T) {
 func TestReviewCollectCannotReleaseChangedHost(t *testing.T) {
 	f := newFakeSSH()
 	s := NewServer(newFakeProxmox(), f, testConfig(t), NullAudit())
-	req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	r, err := s.StartRun(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)

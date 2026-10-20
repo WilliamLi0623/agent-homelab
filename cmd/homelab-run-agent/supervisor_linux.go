@@ -6,8 +6,11 @@ import (
 	"golang.org/x/sys/unix"
 	"os"
 	"os/exec"
+	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 )
 
 // The private supervisor is a subreaper so setsid/double-fork descendants remain
@@ -18,18 +21,60 @@ func init() {
 	if len(os.Args) < 3 || os.Args[1] != "__supervisor" {
 		return
 	}
+	os.Exit(supervise())
+}
+
+func supervise() int {
+	if len(os.Args) < 5 {
+		return 125
+	}
+	deadlineNS, err := strconv.ParseInt(os.Args[3], 10, 64)
+	fileBytes, fileErr := strconv.ParseInt(os.Args[4], 10, 64)
+	deadline := time.Unix(0, deadlineNS)
+	remaining := time.Until(deadline)
+	if err != nil || fileErr != nil || remaining <= 0 ||
+		remaining > time.Duration(runcontract.MaxRuntimeSeconds)*time.Second ||
+		(runcontract.Budget{RuntimeSeconds: 1, FileSizeBytes: fileBytes}).Validate() != nil {
+		return 125
+	}
 	allowed := map[string]string{"codex": "codex", "claude": "claude-code", "opencode": "opencode"}
 	harness, ok := allowed[os.Args[2]]
 	if !ok {
-		os.Exit(2)
+		return 125
 	}
 	_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, 36, 1, 0, 0, 0, 0) // PR_SET_CHILD_SUBREAPER
 	if errno != 0 {
-		os.Exit(125)
+		return 125
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[2], os.Args[3:]...)
+	admission := os.NewFile(3, "admission")
+	if admission == nil {
+		return 125
+	}
+	defer admission.Close()
+	ready := make(chan bool, 1)
+	go func() {
+		var b [1]byte
+		n, e := admission.Read(b[:])
+		ready <- e == nil && n == 1 && b[0] == 1
+	}()
+	select {
+	case ok := <-ready:
+		if !ok {
+			return 125
+		}
+	case <-ctx.Done():
+		return 125
+	}
+	_ = admission.Close()
+	// A hard inherited file limit cannot be raised by an unprivileged harness.
+	// This does not claim cgroup, aggregate disk, CPU or memory confinement.
+	limit := syscall.Rlimit{Cur: uint64(fileBytes), Max: uint64(fileBytes)}
+	if syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit) != nil {
+		return 125
+	}
+	cmd := exec.CommandContext(ctx, os.Args[2], os.Args[5:]...)
 	cmd.Env = selectedEnvironment(harness, os.Environ(), true)
 	cmd.Stdin = nil
 	cmd.Stdout = os.Stdout
@@ -46,7 +91,7 @@ func init() {
 		os.Exit(125)
 	}
 	r := record{ProcessGroup: self.PID, ProcessStart: self.Start}
-	deadline := time.Now().Add(3 * time.Second)
+	cleanupDeadline := time.Now().Add(3 * time.Second)
 	for {
 		ps, err := ownedProcesses(r)
 		if err != nil {
@@ -73,7 +118,7 @@ func init() {
 		if !remaining {
 			break
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(cleanupDeadline) {
 			os.Exit(125)
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -85,7 +130,7 @@ func init() {
 	if code < 0 {
 		code = 128
 	}
-	os.Exit(code)
+	return code
 }
 
 // A pidfd closes the race between checking start ticks and signalling a PID.

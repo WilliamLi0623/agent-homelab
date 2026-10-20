@@ -4,7 +4,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 )
 
 func TestSelectedEnvironmentNeverNil(t *testing.T) {
@@ -39,8 +41,18 @@ func TestRV3P3DirectPrivateSupervisorEnvironment(t *testing.T) {
 				t.Fatal(err)
 			}
 			proof := filepath.Join(bin, "proof")
-			cmd := exec.Command(os.Args[0], "__supervisor", tc.binary)
+			admitRead, admitWrite, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer admitRead.Close()
+			defer admitWrite.Close()
+			if _, err := admitWrite.Write([]byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(os.Args[0], "__supervisor", tc.binary, strconv.FormatInt(time.Now().Add(time.Minute).UnixNano(), 10), "1048576")
 			cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "LANG=C", "HOMELAB_RUN_PROOF=" + proof}
+			cmd.ExtraFiles = []*os.File{admitRead}
 			wanted := map[string]bool{"PATH": true, "LANG": true, "HOMELAB_RUN_PROOF": true}
 			for _, name := range []string{
 				"TERM", "HOMELAB_RUN_AGENT_STATE", "HOMELAB_RUN_AGENT_ROOTS", "HOMELAB_RUN_AGENT_TMUX",

@@ -235,6 +235,7 @@ type record struct {
 	Branch, Base, Token, ProcessStart     string
 	ResultCommit                          string `json:"result_commit,omitempty"`
 	WorkerStarted, CancelRequested        bool
+	CancelReceipt                         string
 	ExitCode                              *int `json:"exit_code,omitempty"`
 	ProcessGroup                          int  `json:"process_group,omitempty"`
 }
@@ -246,6 +247,35 @@ type Store struct {
 	tmux     string
 	binaries map[string]string
 	mu       sync.Mutex
+	now      func() time.Time
+	// Test barriers run inside the spawn transaction; never deployment inputs.
+	beforeSpawn func()
+	afterSpawn  func()
+}
+
+func (s *Store) timeNow() time.Time {
+	if s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func runDeadline(r record) time.Time {
+	return r.Created.Add(time.Duration(r.Request.RuntimeSeconds) * time.Second)
+}
+
+func requestCancellation(r *record) {
+	r.CancelRequested = true
+	r.CancelReceipt = r.Request.CancellationReceipt()
+	if !terminal(r.State) {
+		r.State = "outcome_uncertain"
+	}
+}
+
+func (s *Store) expireBudget(r *record) {
+	if !terminal(r.State) && !s.timeNow().Before(runDeadline(*r)) {
+		requestCancellation(r)
+	}
 }
 
 func NewStore(root string, roots []string, tmux string, _ string) *Store {
@@ -435,6 +465,10 @@ func (s *Store) writeUnlocked(r record) error {
 		if old.Request != r.Request || old.RequestHash != r.RequestHash {
 			return errors.New("run request is immutable")
 		}
+		if old.Created != r.Created || (old.CancelRequested && !r.CancelRequested) ||
+			(old.CancelReceipt != "" && old.CancelReceipt != r.CancelReceipt) {
+			return errors.New("run deadline and cancellation are immutable")
+		}
 		if old.ResultCommit != "" && r.ResultCommit != old.ResultCommit {
 			return errors.New("result identity is immutable")
 		}
@@ -606,7 +640,7 @@ func (s *Store) Start(c Command) (record, error) {
 		if _, err = rand.Read(token); err != nil {
 			return err
 		}
-		r = record{Request: c.Request, RequestHash: c.Request.Hash(), ID: c.RunID, Worktree: work, Harness: c.Harness, Session: "hra-" + c.RunID, State: "starting", Created: time.Now().UTC(), Branch: strings.TrimSpace(branch), Base: strings.TrimSpace(base), Token: hex.EncodeToString(token)}
+		r = record{Request: c.Request, RequestHash: c.Request.Hash(), ID: c.RunID, Worktree: work, Harness: c.Harness, Session: "hra-" + c.RunID, State: "starting", Created: s.timeNow(), Branch: strings.TrimSpace(branch), Base: strings.TrimSpace(base), Token: hex.EncodeToString(token)}
 		if err = os.MkdirAll(s.runDir(c.RunID), 0700); err != nil {
 			return err
 		}
@@ -648,15 +682,18 @@ func (s *Store) Start(c Command) (record, error) {
 }
 func (s *Store) reconcile(id string) (record, error) {
 	return s.update(id, func(r *record) error {
+		s.expireBudget(r)
 		owned, e := ownedProcesses(*r)
 		if e != nil {
 			return e
 		}
 		r.LiveProcesses = len(owned)
 		if !terminal(r.State) {
-			if len(owned) > 0 && r.WorkerStarted && !r.CancelRequested {
+			leader, _, state, err := processInfo(r.ProcessGroup)
+			bound := err == nil && state != 'Z' && r.ProcessStart != "" && leader.Start == r.ProcessStart
+			if len(owned) > 0 && bound && r.WorkerStarted && !r.CancelRequested {
 				r.State = "running"
-			} else if len(owned) == 0 {
+			} else {
 				r.State = "outcome_uncertain"
 			}
 		}
@@ -702,7 +739,7 @@ func (s *Store) Execute(c Command) (string, error) {
 		}
 		return out.String(), nil
 	case "cancel":
-		r, e := s.update(c.RunID, func(r *record) error { r.CancelRequested = true; return nil })
+		r, e := s.update(c.RunID, func(r *record) error { requestCancellation(r); return nil })
 		if e != nil {
 			return "", e
 		}
@@ -711,7 +748,7 @@ func (s *Store) Execute(c Command) (string, error) {
 			return statusReply(r, ErrOutcomeUncertain)
 		}
 		if e = quiesce(r); e != nil {
-			return "", e
+			return statusReply(r, ErrOutcomeUncertain)
 		}
 		r, e = s.update(c.RunID, func(r *record) error {
 			r.State = "cancelled"
@@ -921,6 +958,7 @@ func quiesce(r record) error {
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	seen := map[int]processIdentity{}
+	controlled := r.Quiescent
 	for {
 		ps, e := ownedProcesses(r)
 		if e != nil {
@@ -947,6 +985,18 @@ func quiesce(r record) error {
 			}
 		}
 		if stable {
+			// Loss of the subreaper before we stopped its descendants can hide
+			// reparented, environment-free children. Absence is not proof.
+			if r.WorkerStarted && !controlled {
+				current, _, state, err := processInfo(r.ProcessGroup)
+				if err != nil || state == 'Z' || current.Start != r.ProcessStart {
+					proof, err := readBounded(r.ProofPath, 256)
+					if err != nil || string(proof) != r.ProcessStart || r.ProcessStart == "" {
+						return ErrOutcomeUncertain
+					}
+				}
+			}
+			controlled = true
 			for pid, p := range seen {
 				if pid == r.ProcessGroup {
 					continue
@@ -1044,6 +1094,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 		if r.Harness != harness || r.Worktree != worktree {
 			return errors.New("worker identity conflict")
 		}
+		s.expireBudget(&r)
 		if r.CancelRequested && !r.WorkerStarted && !terminal(r.State) {
 			r.State = "cancelled"
 			r.Quiescent = true
@@ -1085,7 +1136,9 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 	if e != nil {
 		return e
 	}
-	supervisorArgs := append([]string{"__supervisor", binary}, args...)
+	supervisorArgs := append([]string{"__supervisor", binary,
+		strconv.FormatInt(runDeadline(initial).UnixNano(), 10),
+		strconv.FormatInt(initial.Request.FileSizeBytes, 10)}, args...)
 	cmd := exec.Command(exe, supervisorArgs...)
 	cmd.Env = make([]string, 0, len(env)+2)
 	cmd.Dir = canonical
@@ -1094,6 +1147,14 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 	sink := &lineSink{s: s, id: id}
 	cmd.Stdout = sink
 	cmd.Stderr = sink
+	// The supervisor may not invoke the harness until its identity is durable.
+	admissionRead, admissionWrite, e := os.Pipe()
+	if e != nil {
+		return e
+	}
+	defer admissionRead.Close()
+	defer admissionWrite.Close()
+	cmd.ExtraFiles = []*os.File{admissionRead}
 	var r record
 	e = s.locked(func() error {
 		var e error
@@ -1115,6 +1176,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 		if r.Harness != harness || r.Worktree != canonical {
 			return errors.New("worker identity conflict")
 		}
+		s.expireBudget(&r)
 		if r.CancelRequested && !r.WorkerStarted && !terminal(r.State) {
 			r.State = "cancelled"
 			r.Quiescent = true
@@ -1139,6 +1201,17 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 		}
 		r.ProofPath = filepath.Join(s.runDir(id), "quiescence-"+r.Token)
 		cmd.Env = append(cmd.Env, "HOMELAB_RUN_TOKEN="+r.Token, "HOMELAB_RUN_PROOF="+r.ProofPath)
+		// Durable admission intent closes the crash-before-handle window.
+		// A later worker cannot replay even if no PID was ever published.
+		r.WorkerStarted = true
+		r.State = "outcome_uncertain"
+		if e = s.writeUnlocked(r); e != nil {
+			return e
+		}
+		r.Version++
+		if s.beforeSpawn != nil {
+			s.beforeSpawn()
+		}
 		if e = cmd.Start(); e != nil {
 			r.State = "failed"
 			r.Quiescent = true
@@ -1149,6 +1222,9 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 			return e
 		}
 		spawned = true
+		if s.afterSpawn != nil {
+			s.afterSpawn()
+		}
 		p, _, _, e := processInfo(cmd.Process.Pid)
 		if e != nil {
 			return e
@@ -1161,6 +1237,11 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 			return e
 		}
 		r.Version++
+		if _, e = admissionWrite.Write([]byte{1}); e != nil {
+			return e
+		}
+		_ = admissionWrite.Close()
+		_ = admissionRead.Close()
 		return nil
 	})
 	if errors.Is(e, errWorkerCancelled) {
@@ -1181,11 +1262,21 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 	var wait error
 	select {
 	case wait = <-waited:
-	case <-time.After(24 * time.Hour):
+	case <-time.After(runDeadline(r).Sub(s.timeNow())):
+		r, e = s.update(id, func(r *record) error { requestCancellation(r); return nil })
+		if e != nil {
+			return e
+		}
 		if e = quiesce(r); e != nil {
 			return e
 		}
 		wait = <-waited
+		// The scan above proved quiescence before killing the supervisor.
+		r.Quiescent = true
+	}
+	// Another cancel caller may already have proved quiescence.
+	if latest, err := s.read(id); err == nil && latest.Quiescent {
+		r.Quiescent = true
 	}
 	if e = quiesce(r); e != nil {
 		return e
@@ -1207,6 +1298,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 	// Verify the recorded branch after quiescence, then persist its tip in the
 	// completion transaction before releasing the lease. Errors leave it uncertain.
 	r, e = s.update(id, func(r *record) error {
+		s.expireBudget(r)
 		r.ExitCode = &code
 		if r.CancelRequested {
 			r.State = "cancelled"
@@ -1238,6 +1330,10 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 
 func validateBoundRecord(r record) error {
 	if r.Request.Validate() != nil || r.RequestHash != r.Request.Hash() || r.ID != r.Request.RunID || r.Worktree != r.Request.Worktree || r.Harness != r.Request.Harness || r.Base != r.Request.Base {
+		return runcontract.ErrInvalid
+	}
+	if (r.CancelRequested && r.CancelReceipt != r.Request.CancellationReceipt()) ||
+		(!r.CancelRequested && r.CancelReceipt != "") {
 		return runcontract.ErrInvalid
 	}
 	return nil

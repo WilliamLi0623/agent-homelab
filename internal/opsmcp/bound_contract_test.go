@@ -15,7 +15,7 @@ func TestW1VM101StartDisabled(t *testing.T) {
 	ssh := newFakeSSH()
 	cfg := testConfig(t)
 	s := NewServer(newFakeProxmox(), ssh, cfg, NullAudit())
-	r := StartRunRequest{Host: cfg.VM101Host, Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	r := StartRunRequest{Budget: testBudget(), Host: cfg.VM101Host, Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	if _, err := s.StartRun(context.Background(), r); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal("VM101 must remain disabled", err)
 	}

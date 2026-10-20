@@ -111,14 +111,22 @@ The remaining contract gaps are explicit:
 | Native events in MCP | Verified native attempt/hash/version and sequence are preserved. Kind/state map to MCP enums while `native_kind` and `native_state` retain the source values. Counter overflow, cross-request streams and terminal events without quiescence are refused. |
 | Lost reply and restart | A hermetic test-only submission persists shared ops intent before one real P3 start, drops its reply, and restarts both sides. Reconciliation reads the real record and retains UNKNOWN/reservation, including missing/corrupt/cross-run/terminal cases; exactly one fake tmux launch occurs. Successful authoritative settlement is still blocked by the custody/cancellation gates. No production bypass is enabled. |
 | Results and cleanup | Native collect seals a bounded self-contained bundle, including base objects, after validating the recorded branch. Repeated collection uses verified sealed bytes, independent of later source changes/loss. A bounded digest-pinned binary verb supports fake transfer. Native worktree leases remain held. The W2 filesystem fake verifies custody and journals a keyed receipt before ops release; production transfer, storage/trust selection and end-to-end cleanup acceptance remain gated. |
-| Quiescence, cancellation and limits | Native tests observe a completed real worker after its detached, environment-cleared descendant is reaped. Cancel-before-worker remains uncertain. The client refuses terminal observations without quiescence/zero live-process evidence and bounds blocked transports and reply sizes. Production cancellation remains fenced; per-request execution budgets are not in the runner request. Existing deployment admission limits remain in the shared journal. |
+| Quiescence, cancellation and limits | W3 binds deployment-owned wall and hard per-file write budgets into the request. Native cancellation has durable intent/readback; late workers cannot launch, and loss of supervisor proof retains UNKNOWN. Fake ops cancellation requires the bound receipt plus quiescence, with one submission across lost reply/restart. Native leases remain held. Production cancellation and settlement remain fenced; installed guest resource enforcement is unverified. |
 | Credentials and diagnostics | SSH receives no ambient provider secrets. P3 helper environments and public output have native tests; P3 intentionally passes selected provider credentials to its selected harness. This is not a claim that the entire worker environment is credential-free or that accounts are isolated. Harness text is discarded by P3 and only counters/status are exposed. |
 
 The comparison is against this tree's `runner.go`, `output.go` and
 `supervisor_linux.go`, exercised through the actual built runner with synthetic
 SSH/tmux/harness fixtures. Source/native fixtures do not establish deployment acceptance. No live SSH/PVE, installed
 artifact identity, token ACL, authentication, account isolation, deployment,
-budget enforcement or successful end-to-end execution acceptance is claimed.
+live budget enforcement or successful end-to-end execution acceptance is claimed.
+
+W3 requires `HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS` (1–86400) and
+`HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES` (1048576–1073741824). Tool callers cannot
+select these values. Ops pins the deployment values before intent; changing a
+budget on retry conflicts with the existing run. Restart uses the recorded
+request and original creation deadline, never a fresh allowance. Pre-W3
+requests without budgets are refused. See the [native contract](../homelab-run-agent/README.md)
+for admission barriers, cancellation receipts and the per-file limit's scope.
 
 ## Run tail replies
 

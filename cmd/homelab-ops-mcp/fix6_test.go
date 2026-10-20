@@ -21,7 +21,7 @@ func TestFix6ExecutableClosedEvents(t *testing.T) {
 	}
 	fake := filepath.Join(t.TempDir(), "ssh")
 	t.Setenv("HOMELAB_OPS_MCP_SSH_BINARY", fake)
-	req := opsmcp.StartRunRequest{WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: opsmcp.HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := opsmcp.StartRunRequest{Budget: runcontract.Budget{RuntimeSeconds: 60, FileSizeBytes: 1048576}, WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: opsmcp.HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	id := opsmcp.RunIdentity(req)
 	pin, _ := json.Marshal(req)
 	if e := os.WriteFile(os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")+".run-"+id, pin, 0600); e != nil {
@@ -55,7 +55,7 @@ func TestFix6ExecutableClosedEvents(t *testing.T) {
 		"native-p3", `{"sequence":1,"time":"2026-10-15T00:00:00Z","kind":"started","run_id":"` + id + `","state":"starting","bytes":0,"lines":0,"truncated":false,"outcome_uncertain":false}`, false,
 	})
 	t.Run("bound-v1", func(t *testing.T) {
-		request := runcontract.Request{ProtocolVersion: 1, RunID: id, CardID: req.CardID, Attempt: 1, Host: req.Host, WorkerID: req.WorkerID, Worktree: req.Repo, Base: req.BaseRef, ObjectiveFile: req.ObjectiveFile, ObjectiveSHA256: req.ObjectiveSHA256, Harness: string(req.Harness)}
+		request := runcontract.Request{Budget: req.Budget, ProtocolVersion: 1, RunID: id, CardID: req.CardID, Attempt: 1, Host: req.Host, WorkerID: req.WorkerID, Worktree: req.Repo, Base: req.BaseRef, ObjectiveFile: req.ObjectiveFile, ObjectiveSHA256: req.ObjectiveSHA256, Harness: string(req.Harness)}
 		native := opsmcp.P3EventObservation{ProtocolVersion: 1, RequestHash: request.Hash(), Attempt: 1, Sequence: 1, Time: "2026-10-20T00:00:00Z", Kind: "started", RunID: id, State: "starting"}
 		b, _ := json.Marshal(native)
 		if err := os.WriteFile(fake, []byte("#!/bin/sh\ncat <<'LOG'\n"+string(b)+"\nLOG\n"), 0700); err != nil {

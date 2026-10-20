@@ -23,6 +23,8 @@ once, with no nulls, unknown fields or trailing value:
 | `objective_file` | Canonical relative regular-file path inside that worktree; no symlink components |
 | `objective_sha256` | SHA-256 of the exact objective bytes |
 | `harness` | `codex`, `claude-code` or `opencode` |
+| `runtime_seconds` | Deployment-owned wall budget, integer 1–86400 |
+| `file_size_bytes` | Deployment-owned hard per-file write limit, integer 1048576–1073741824 |
 
 `internal/runcontract.Request` defines the canonical field order and JSON
 serialization for the full SHA-256 `request_hash`. Public status and every
@@ -56,11 +58,38 @@ require quiescence and zero live processes; missing proof projects uncertainty
 and cannot authorize collection. Native bundle creation still establishes no
 independent durable custody or cleanup permission.
 
-Compatibility is exact v1 client ↔ v1 runner only. New-to-old requests are
-refused by the old parser's unknown flags; old-to-new requests are refused for
-missing version/binding. Test-only real-binary fixtures exercise this exchange
+Compatibility requires this exact v1 schema on both sides. Pre-W3 requests
+without budgets and new requests sent to pre-W3 peers are refused; there is no
+default budget or record upgrade. Test-only real-binary fixtures exercise this exchange
 without opening the production mutation fence. No installed-peer negotiation,
 upgrade, rollback, PVE access, live SSH or production activation is claimed.
+
+## Cancellation and budgets (W3, source only)
+
+Ops selects both budgets from deployment configuration, pins them in its journal
+and includes them in the native request hash. The durable creation timestamp
+starts the wall budget, including time awaiting worker admission. Restart never
+renews it. The supervisor receives the absolute deadline and hard `RLIMIT_FSIZE`
+before invoking the harness. That inherited hard limit bounds individual regular
+files, not total disk usage, memory, CPU, process count or guest resources.
+Kernel/cgroup policy and production budget selection remain owner gates.
+
+Cancellation durably records `cancel_requested` and a deterministic
+`cancel_receipt` bound to the request. The receipt proves intent only. Before
+worker acknowledgement the run remains UNKNOWN; a late worker acknowledges
+without executing the harness. A worker writes admission intent before spawning
+and releases the supervisor's private admission pipe only after recording its
+PID/start-time identity. Crash or lost reply never authorizes another launch.
+The supervisor has its own deadline even if the worker is lost.
+
+After spawn, terminal cancellation requires descendant quiescence using the
+process group, pidfds and subreaper ancestry. If the supervisor disappears before
+proof, an empty process scan cannot establish termination of detached children;
+status remains UNKNOWN. Inherited output descriptors have bounded waits. Ops
+fake transports reconcile the original cancellation key and quiescence receipt
+after reply loss, with one submission. Production ForcedSSH cancellation and
+settlement remain unsupported. Every native lease stays held under W2, including
+cancelled and expired runs; cancellation alone never establishes SETTLED.
 
 
 ## Retained bundle export (W2)

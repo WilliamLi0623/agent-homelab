@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,7 +28,7 @@ func TestFix2CompiledExecutableWithholdsHarnessCredentials(t *testing.T) {
 		t.Fatal(e)
 	}
 	t.Setenv("HOMELAB_OPS_MCP_SSH_BINARY", fake)
-	req := opsmcp.StartRunRequest{WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: opsmcp.HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := opsmcp.StartRunRequest{Budget: runcontract.Budget{RuntimeSeconds: 60, FileSizeBytes: 1048576}, WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: opsmcp.HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	id := opsmcp.RunIdentity(req)
 	b, _ := json.Marshal(req)
 	if e := os.WriteFile(os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")+".run-"+id, b, 0600); e != nil {

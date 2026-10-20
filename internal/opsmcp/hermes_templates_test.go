@@ -67,16 +67,18 @@ func hermesTemplateEnvs(t *testing.T) map[string]map[string]string {
 
 func hermesBindings(dir, ssh string) map[string]string {
 	return map[string]string{
-		"HOMELAB_OPS_MCP_PVE_BASE_URL": "https://pve-node.example.invalid:8006",
-		"HOMELAB_OPS_MCP_PVE_NODE":     "pve-node",
-		"HOMELAB_OPS_MCP_PVE_TOKEN":    "synthetic-w8-secret",
-		"HOMELAB_OPS_MCP_SSH_HOSTS":    "worker.example.invalid,vm101.example.invalid",
-		"HOMELAB_OPS_MCP_VM101_HOST":   "vm101.example.invalid",
-		"HOMELAB_OPS_MCP_MAX_WORKERS":  "2",
-		"HOMELAB_OPS_MCP_MAX_LARGE":    "1",
-		"HOMELAB_OPS_MCP_STATE_PATH":   filepath.Join(dir, "journal.json"),
-		"HOMELAB_OPS_MCP_AUDIT_PATH":   filepath.Join(dir, "audit.ndjson"),
-		"HOMELAB_OPS_MCP_SSH_BINARY":   ssh,
+		"HOMELAB_OPS_MCP_PVE_BASE_URL":        "https://pve-node.example.invalid:8006",
+		"HOMELAB_OPS_MCP_PVE_NODE":            "pve-node",
+		"HOMELAB_OPS_MCP_PVE_TOKEN":           "synthetic-w8-secret",
+		"HOMELAB_OPS_MCP_SSH_HOSTS":           "worker.example.invalid,vm101.example.invalid",
+		"HOMELAB_OPS_MCP_VM101_HOST":          "vm101.example.invalid",
+		"HOMELAB_OPS_MCP_MAX_WORKERS":         "2",
+		"HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS": "60",
+		"HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES": "1048576",
+		"HOMELAB_OPS_MCP_MAX_LARGE":           "1",
+		"HOMELAB_OPS_MCP_STATE_PATH":          filepath.Join(dir, "journal.json"),
+		"HOMELAB_OPS_MCP_AUDIT_PATH":          filepath.Join(dir, "audit.ndjson"),
+		"HOMELAB_OPS_MCP_SSH_BINARY":          ssh,
 	}
 }
 
@@ -198,7 +200,7 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 		}
 		// A synthetic, already-pinned read request is visible across all profiles.
 		// It is not a start bypass or authority to settle a run.
-		r := StartRunRequest{WorkerID: 3000, ObjectiveSHA256: strings.Repeat("b", 64), Host: "worker.example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "w8", IdempotencyKey: "w8:attempt:1:start"}
+		r := StartRunRequest{Budget: testBudget(), WorkerID: 3000, ObjectiveSHA256: strings.Repeat("b", 64), Host: "worker.example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "w8", IdempotencyKey: "w8:attempt:1:start"}
 		if profile == "shared" {
 			if err := ssh.pin(r); err != nil {
 				t.Fatal(err)

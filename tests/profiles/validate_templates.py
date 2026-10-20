@@ -127,6 +127,13 @@ def validate_bundle(template_dir, fixtures_dir):
     if {p.relative_to(template_dir).as_posix() for p in paths} != set(expected):
         raise TemplateError('Hermes YAML inventory must contain exactly the six reviewed templates')
     try:
+        budget_text = (template_dir / 'kanban.example.yaml').read_text(encoding='utf-8')
+        budget_lines = re.findall(r'^  # run_budget_contract: (.+)$', budget_text, re.MULTILINE)
+        expected_budget = {'claim_ttl_seconds': 900, 'heartbeat_seconds': 60,
+                           'readback_grace_seconds': 300}
+        if (len(budget_lines) != 1 or
+                json.loads(budget_lines[0], object_pairs_hook=ops_config.unique_object) != expected_budget):
+            raise TemplateError('Kanban claim/heartbeat budget contract changed')
         validate_ops_consumer((ROOT / 'internal/opsmcp/server.go').read_text(encoding='utf-8'))
         for name, contract in expected.items():
             path = template_dir / name

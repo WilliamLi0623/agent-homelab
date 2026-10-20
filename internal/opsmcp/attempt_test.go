@@ -334,7 +334,7 @@ func (f *attemptSSH) FindRun(ctx context.Context, req StartRunRequest) (RunRecor
 	return f.GetRun(ctx, runIdentity(req))
 }
 func attemptRequest(card string, n int, host string) StartRunRequest {
-	return StartRunRequest{Host: host, Harness: HarnessCodex, Repo: "/work/example", WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), BaseRef: strings.Repeat("b", 40), ObjectiveFile: "objective.md", CardID: card, IdempotencyKey: fmt.Sprintf("%s:attempt:%d:start", card, n)}
+	return StartRunRequest{Budget: testBudget(), Host: host, Harness: HarnessCodex, Repo: "/work/example", WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), BaseRef: strings.Repeat("b", 40), ObjectiveFile: "objective.md", CardID: card, IdempotencyKey: fmt.Sprintf("%s:attempt:%d:start", card, n)}
 }
 func attemptFixture(t *testing.T) (*Server, *attemptSSH, *fakeProxmox, Config) {
 	t.Helper()

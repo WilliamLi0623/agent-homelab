@@ -27,6 +27,7 @@ var commit = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 var digest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type Request struct {
+	Budget
 	ProtocolVersion int    `json:"protocol_version"`
 	RunID           string `json:"run_id"`
 	CardID          string `json:"card_id"`
@@ -44,6 +45,9 @@ func safePath(s string) bool {
 	return len(s) > 0 && len(s) <= 1024 && utf8.ValidString(s) && strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 }) < 0 && !strings.Contains(s, "\\") && path.Clean(s) == s
 }
 func (r Request) Validate() error {
+	if r.Budget.Validate() != nil {
+		return ErrInvalid
+	}
 	if r.ProtocolVersion != Version || !runID.MatchString(r.RunID) || !identifier.MatchString(r.CardID) || r.Attempt < 1 || r.Attempt > 2147483647 || !host.MatchString(r.Host) || r.WorkerID < 3000 || r.WorkerID > 3899 || !safePath(r.Worktree) || !path.IsAbs(r.Worktree) || !safePath(r.ObjectiveFile) || path.IsAbs(r.ObjectiveFile) || r.ObjectiveFile == ".." || strings.HasPrefix(r.ObjectiveFile, "../") || !commit.MatchString(r.Base) || !digest.MatchString(r.ObjectiveSHA256) {
 		return ErrInvalid
 	}
@@ -68,7 +72,7 @@ func (r Request) Hash() string {
 // data. Key ordering is irrelevant; Hash always uses the typed canonical order.
 func Decode(b []byte) (Request, error) {
 	var r Request
-	fields := map[string]any{"protocol_version": &r.ProtocolVersion, "run_id": &r.RunID, "card_id": &r.CardID, "attempt": &r.Attempt, "host": &r.Host, "worker_id": &r.WorkerID, "worktree": &r.Worktree, "base": &r.Base, "objective_file": &r.ObjectiveFile, "objective_sha256": &r.ObjectiveSHA256, "harness": &r.Harness}
+	fields := map[string]any{"runtime_seconds": &r.RuntimeSeconds, "file_size_bytes": &r.FileSizeBytes, "protocol_version": &r.ProtocolVersion, "run_id": &r.RunID, "card_id": &r.CardID, "attempt": &r.Attempt, "host": &r.Host, "worker_id": &r.WorkerID, "worktree": &r.Worktree, "base": &r.Base, "objective_file": &r.ObjectiveFile, "objective_sha256": &r.ObjectiveSHA256, "harness": &r.Harness}
 	if len(b) > MaxRequest {
 		return r, ErrInvalid
 	}

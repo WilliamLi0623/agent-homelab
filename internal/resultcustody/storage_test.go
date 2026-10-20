@@ -9,7 +9,7 @@ import (
 )
 
 func TestW2ReceiptIdentityDomain(t *testing.T) {
-	request := runcontract.Request{ProtocolVersion: 1, RunID: "r1", CardID: "c1", Attempt: 1,
+	request := runcontract.Request{Budget: runcontract.Budget{RuntimeSeconds: 60, FileSizeBytes: 1048576}, ProtocolVersion: 1, RunID: "r1", CardID: "c1", Attempt: 1,
 		Host: "example.invalid", WorkerID: 3000, Worktree: "/work/example", Base: strings.Repeat("a", 40),
 		ObjectiveFile: "objective.md", ObjectiveSHA256: strings.Repeat("b", 64), Harness: "codex"}
 	for _, tc := range []struct {

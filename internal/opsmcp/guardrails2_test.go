@@ -75,7 +75,7 @@ func TestMalformedReplyNeverSettles(t *testing.T) {
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
 	ctx := context.Background()
-	rec, err := srv.StartRun(ctx, StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
+	rec, err := srv.StartRun(ctx, StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
 	if err != nil {
 		t.Fatalf("StartRun = %v", err)
 	}
@@ -167,7 +167,7 @@ func TestRunTimeoutUncertainExit78OnlyReconcileSettles(t *testing.T) {
 	ssh := newFakeSSH()
 	ssh.startErr = context.DeadlineExceeded
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
-	_, err := srv.StartRun(context.Background(), StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c9", IdempotencyKey: "c9:attempt:1:start"})
+	_, err := srv.StartRun(context.Background(), StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c9", IdempotencyKey: "c9:attempt:1:start"})
 	if !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatalf("timeout StartRun = %v, want ErrOutcomeUncertain", err)
 	}
@@ -182,7 +182,7 @@ func TestRunTimeoutUncertainExit78OnlyReconcileSettles(t *testing.T) {
 func TestVM101RunStartsRefused(t *testing.T) {
 	srv := NewServer(newFakeProxmox(), newFakeSSH(), testConfig(t), NullAudit())
 	for _, card := range []string{"c1", "c2"} {
-		_, err := srv.StartRun(context.Background(), StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: card, IdempotencyKey: card + ":attempt:1:start"})
+		_, err := srv.StartRun(context.Background(), StartRunRequest{Budget: testBudget(), Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: card, IdempotencyKey: card + ":attempt:1:start"})
 		if !errors.Is(err, ErrUnsupportedRunContract) {
 			t.Fatal(err)
 		}
@@ -191,17 +191,19 @@ func TestVM101RunStartsRefused(t *testing.T) {
 
 func TestConfigFromEnvOnly(t *testing.T) {
 	cfg, err := LoadConfig(map[string]string{
-		"HOMELAB_OPS_MCP_PVE_BASE_URL":   "https://pve-node.example.invalid:8006",
-		"HOMELAB_OPS_MCP_PVE_NODE":       "pve-node",
-		"HOMELAB_OPS_MCP_SSH_HOSTS":      "<pve-ssh-alias>",
-		"HOMELAB_OPS_MCP_MAX_WORKERS":    "8",
-		"HOMELAB_OPS_MCP_MAX_LARGE":      "2",
-		"HOMELAB_OPS_MCP_VM101_MAX_RUNS": "1",
-		"HOMELAB_OPS_MCP_VM101_HOST":     "<pve-ssh-alias>",
-		"HOMELAB_OPS_MCP_STATE_PATH":     "/tmp/operations.json",
-		"HOMELAB_OPS_MCP_AUDIT_PATH":     "/tmp/audit.ndjson",
-		"HOMELAB_OPS_MCP_SSH_BINARY":     "/usr/bin/ssh",
-		"HOMELAB_OPS_MCP_PVE_TOKEN":      "inert-test-token",
+		"HOMELAB_OPS_MCP_PVE_BASE_URL":        "https://pve-node.example.invalid:8006",
+		"HOMELAB_OPS_MCP_PVE_NODE":            "pve-node",
+		"HOMELAB_OPS_MCP_SSH_HOSTS":           "<pve-ssh-alias>",
+		"HOMELAB_OPS_MCP_MAX_WORKERS":         "8",
+		"HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS": "60",
+		"HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES": "1048576",
+		"HOMELAB_OPS_MCP_MAX_LARGE":           "2",
+		"HOMELAB_OPS_MCP_VM101_MAX_RUNS":      "1",
+		"HOMELAB_OPS_MCP_VM101_HOST":          "<pve-ssh-alias>",
+		"HOMELAB_OPS_MCP_STATE_PATH":          "/tmp/operations.json",
+		"HOMELAB_OPS_MCP_AUDIT_PATH":          "/tmp/audit.ndjson",
+		"HOMELAB_OPS_MCP_SSH_BINARY":          "/usr/bin/ssh",
+		"HOMELAB_OPS_MCP_PVE_TOKEN":           "inert-test-token",
 	})
 	if err != nil {
 		t.Fatalf("LoadConfig = %v", err)
@@ -283,7 +285,7 @@ func TestStartRunIdempotentRepeatReadsBack(t *testing.T) {
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
 	ctx := context.Background()
-	req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	first, err := srv.StartRun(ctx, req)
 	if err != nil {
 		t.Fatalf("StartRun first = %v", err)
@@ -305,7 +307,7 @@ func TestFinishedMetadataDoesNotAuthorizeAnotherAttempt(t *testing.T) {
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
 	ctx := context.Background()
-	first, err := srv.StartRun(ctx, StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
+	first, err := srv.StartRun(ctx, StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
 	if err != nil {
 		t.Fatalf("first standard worker StartRun = %v", err)
 	}
@@ -313,7 +315,7 @@ func TestFinishedMetadataDoesNotAuthorizeAnotherAttempt(t *testing.T) {
 	if _, err := srv.CollectRun(ctx, first.RunID, "c1", "c1:attempt:1:collect"); err == nil {
 		t.Fatal("metadata-only collection accepted")
 	}
-	if _, err := srv.StartRun(ctx, StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:attempt:1:start"}); !errors.Is(err, ErrAttemptUnsettled) {
+	if _, err := srv.StartRun(ctx, StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:attempt:1:start"}); !errors.Is(err, ErrAttemptUnsettled) {
 		t.Fatalf("second standard worker StartRun after metadata collect = %v, want unsettled", err)
 	}
 }

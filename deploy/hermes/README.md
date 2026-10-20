@@ -128,6 +128,8 @@ Missing values are not defaults, and provider credentials are not ops inputs.
 | `HOMELAB_OPS_MCP_VM101_HOST` | Required loader identity included in SSH_HOSTS even while the VM101 lane is disabled. This requirement grants no access or enrollment authority. |
 | `HOMELAB_OPS_MCP_SSH_BINARY` | Absolute trusted executable path, e.g. `/usr/bin/ssh`; no shell command or extra arguments. |
 | `HOMELAB_OPS_MCP_MAX_WORKERS` | Explicit nonnegative integer limit chosen by the operator; zero refuses new workers. |
+| `HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS` | Required deployment-owned run wall budget, 1–86400 seconds; no default. |
+| `HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES` | Required inherited hard per-file write limit, 1048576–1073741824 bytes; no default. |
 | `HOMELAB_OPS_MCP_MAX_LARGE` | Explicit nonnegative integer no greater than MAX_WORKERS. |
 | `HOMELAB_OPS_MCP_STATE_PATH` | Canonical absolute path ending in `journal.json`, e.g. `/srv/private/ops/journal.json`. |
 | `HOMELAB_OPS_MCP_AUDIT_PATH` | Canonical absolute path ending in `audit.ndjson` in the **same directory**, e.g. `/srv/private/ops/audit.ndjson`. |
@@ -261,8 +263,11 @@ Provenance: approved probe `hermes-escalation-probe-2026-10-13.md` @
    rollback-confirmation) parameter spellings on mutating tools (surface
    design; confirm against the probe server). Tool NAMES use the P2-assigned
    surface (`P2-TASK.md:8-10`).
-5. `max_runtime_seconds` budgets per resource profile (P6 decision, not set
-   here).
+5. Actual run budgets remain a P6 decision. W3 requires the two deployment
+   inputs above; the Kanban card runtime is the selected run wall budget plus
+   300 seconds for readback. Renew the 900-second claim at most every 60 seconds.
+   The template validator checks the documented timing contract, not installed
+   heartbeat scheduling. Expiry never authorizes replay or releases custody.
 6. Per-profile-only concurrency mapping (NOT_PROBED — the PROVEN key is one
    int for all profiles; this template sets `1` and documents the caveat).
 7. Shape B failure coupling (accepted trade-off): failures preserved

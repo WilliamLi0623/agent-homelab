@@ -34,7 +34,11 @@ class TemplateTests(unittest.TestCase):
         original = path.read_text()
         document = yaml.safe_load(original)
         mutate(document)
-        path.write_text(yaml.safe_dump(document))
+        # Preserve the separately validated budget comment so structural
+        # mutations still exercise their own schema refusal.
+        budget = ''.join(line + '\n' for line in original.splitlines()
+                         if line.startswith('  # run_budget_contract: '))
+        path.write_text(budget + yaml.safe_dump(document))
         try:
             with self.assertRaises(TemplateError):
                 self.validate()
@@ -43,6 +47,18 @@ class TemplateTests(unittest.TestCase):
 
     def test_all_six_actual_templates_and_both_artifact_sets(self):
         self.assertEqual(self.validate(), 6)
+
+    def test_claim_heartbeat_contract_cannot_drift(self):
+        path = self.templates / 'kanban.example.yaml'
+        original = path.read_text()
+        for changed in (original.replace('"heartbeat_seconds":60', '"heartbeat_seconds":900'),
+                        original.replace('"readback_grace_seconds":300', '"readback_grace_seconds":0'),
+                        original.replace('run_budget_contract:', 'unreviewed_budget:'),
+                        original.replace('{"claim_ttl_seconds":900', '{malformed')):
+            path.write_text(changed)
+            with self.assertRaises(TemplateError):
+                self.validate()
+        path.write_text(original)
 
     def test_planner_and_scheduler_reject_worker_continuation(self):
         for profile in ('planner', 'scheduler'):

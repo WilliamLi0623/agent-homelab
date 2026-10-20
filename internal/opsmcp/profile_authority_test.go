@@ -150,7 +150,7 @@ func TestW4ProfileSuccessfulReadsDoNotWriteBackends(t *testing.T) {
 				if _, err := s.CreateWorker(ctx, lxcRequest()); err != nil {
 					t.Fatal(err)
 				}
-				run, err := s.StartRun(ctx, StartRunRequest{
+				run, err := s.StartRun(ctx, StartRunRequest{Budget: testBudget(),
 					Host: "worker-1", Harness: HarnessCodex, Repo: "/work/repo", BaseRef: "main",
 					ObjectiveFile: "/work/objective.txt", CardID: "c1", IdempotencyKey: "c1:attempt:1:start",
 				})

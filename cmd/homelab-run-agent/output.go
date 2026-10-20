@@ -56,6 +56,7 @@ type runStatus struct {
 	Quiescent        bool   `json:"quiescent"`
 	LiveProcesses    int    `json:"live_processes"`
 	CancelRequested  bool   `json:"cancel_requested"`
+	CancelReceipt    string `json:"cancel_receipt,omitempty"`
 	Bytes            uint64 `json:"bytes"`
 	Lines            uint64 `json:"lines"`
 	Truncated        bool   `json:"truncated"`
@@ -80,7 +81,7 @@ func projectStatus(r record) runStatus {
 	}
 	return runStatus{ProtocolVersion: r.Request.ProtocolVersion, RequestHash: r.RequestHash, Attempt: r.Request.Attempt, ID: r.ID, State: r.State, Created: r.Created.UTC().Format(time.RFC3339Nano), Harness: r.Harness,
 		Base: r.Base, ResultCommit: r.ResultCommit, ExitCode: r.ExitCode, Quiescent: r.Quiescent,
-		LiveProcesses: r.LiveProcesses, CancelRequested: r.CancelRequested, Bytes: r.OutputBytes,
+		LiveProcesses: r.LiveProcesses, CancelRequested: r.CancelRequested, CancelReceipt: r.CancelReceipt, Bytes: r.OutputBytes,
 		Lines: r.OutputLines, Truncated: r.OutputTruncated, OutcomeUncertain: r.State == "outcome_uncertain"}
 }
 
@@ -111,7 +112,7 @@ func allowedPublicString(key, value string) bool {
 		return commitPattern.MatchString(value)
 	case "path":
 		return artifactPattern.MatchString(value)
-	case "sha256", "request_hash":
+	case "sha256", "request_hash", "cancel_receipt":
 		return hashPattern.MatchString(value)
 	case "time", "created":
 		t, err := time.Parse(time.RFC3339Nano, value)
