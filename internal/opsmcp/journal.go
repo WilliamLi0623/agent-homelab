@@ -144,7 +144,10 @@ func (s *Server) load() error {
 		if o.Terminal != nil && (o.Kind != "start_run" || o.Start == nil || o.RunID == "" || validateRun(*o.Terminal, o.RunID, o.Start) != nil || !terminal(o.Terminal.Status)) {
 			return ErrOutcomeUncertain
 		}
-		if o.Custody != nil && (o.Terminal == nil || o.Custody.RunID != o.RunID || !identifier.MatchString(o.Custody.Reference) || s.hasToken(o.Custody.Reference)) {
+		if o.Custody != nil && (o.Terminal == nil || !validCustody(*o.Custody, *o.Start, *o.Terminal) || s.hasToken(o.Custody.Reference)) {
+			return ErrOutcomeUncertain
+		}
+		if o.Kind == "start_run" && o.Released && !persistedSettlement(o) {
 			return ErrOutcomeUncertain
 		}
 		if o.Worker != nil {
@@ -249,6 +252,9 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 			return nil, ErrOutcomeUncertain
 		}
 		if v, ok := s.completedReply(old); ok {
+			if old.Kind == "collect_run" && !s.verifiedSettlement(ctx, s.operations[stepKey(old.Card, old.Attempt, "start")]) {
+				return nil, ErrOutcomeUncertain
+			}
 			return s.replyCompleted(ctx, v)
 		}
 		// A legacy completed record without evidence cannot be reconstructed
@@ -296,9 +302,9 @@ func (s *Server) validatePinnedRun(r RunRecord) error {
 	}
 	return ErrOutcomeUncertain
 }
-func (s *Server) releaseRun(id string) {
+func (s *Server) releaseRun(ctx context.Context, id string) {
 	for _, o := range s.operations {
-		if o.Kind == "start_run" && o.RunID == id {
+		if o.Kind == "start_run" && o.RunID == id && s.verifiedSettlement(ctx, o) {
 			o.Released = true
 		}
 	}
@@ -335,7 +341,16 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		o.VMID = g.VMID
 		return workerView(g), nil
 	case "destroy_worker":
-		_, err := s.proxmox.GetGuest(ctx, o.VMID)
+		observer, ok := s.proxmox.(destroyObserver)
+		start := s.operations[stepKey(o.Card, o.Attempt, "start")]
+		if !ok || o.Receipt == "" || !s.verifiedSettlement(ctx, start) {
+			return nil, ErrOutcomeUncertain
+		}
+		done, err := observer.ObserveDestroy(ctx, o.VMID, o.Receipt)
+		if err != nil || !done {
+			return nil, ErrOutcomeUncertain
+		}
+		_, err = s.proxmox.GetGuest(ctx, o.VMID)
 		if !errors.Is(err, ErrNotFound) {
 			return nil, ErrOutcomeUncertain
 		}
@@ -370,21 +385,27 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		}
 		o.RunID = r.RunID
 		if terminal(r.Status) {
-			o.Released = true
 			if err := s.recordTerminal(ctx, o, r); err != nil {
 				return nil, err
 			}
 		}
 		return r, nil
 	case "cancel_run", "collect_run":
-		r, err := s.ssh.GetRun(ctx, o.RunID)
+		var r RunRecord
+		var err error
+		startOp := s.operations[stepKey(o.Card, o.Attempt, "start")]
+		if o.Kind == "collect_run" && startOp != nil && startOp.Terminal != nil {
+			r = *startOp.Terminal
+		} else {
+			r, err = s.ssh.GetRun(ctx, o.RunID)
+		}
 		if err != nil || validateRun(r, o.RunID, nil) != nil || r.CardID != o.Card || s.validateRunStep(r, o.Card, o.Key, operationStep(o.Kind)) != nil || !terminal(r.Status) {
 			return nil, ErrOutcomeUncertain
 		}
 		if o.Kind == "cancel_run" && r.Status != RunStatusCanceled {
 			return nil, ErrOutcomeUncertain
 		}
-		s.releaseRun(r.RunID)
+		s.releaseRun(ctx, r.RunID)
 		start := s.operations[stepKey(o.Card, o.Attempt, "start")]
 		if !start.Unknown {
 			if err := s.recordTerminal(ctx, start, r); err != nil {
@@ -392,7 +413,7 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 			}
 		}
 		if o.Kind == "collect_run" {
-			return CollectResult{RunID: r.RunID, Status: r.Status}, nil
+			return s.observeCollection(ctx, o, r)
 		}
 		return map[string]any{"run_id": r.RunID, "canceled": true}, nil
 	}
@@ -414,6 +435,9 @@ func (s *Server) reconcile(ctx context.Context, card, key string) (any, error) {
 	}
 	auditTarget(ctx, o)
 	if v, ok := s.completedReply(o); ok {
+		if o.Kind == "collect_run" && !s.verifiedSettlement(ctx, s.operations[stepKey(o.Card, o.Attempt, "start")]) {
+			return nil, ErrOutcomeUncertain
+		}
 		return s.replyCompleted(ctx, v)
 	}
 	if !o.Unknown {

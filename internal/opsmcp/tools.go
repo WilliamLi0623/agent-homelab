@@ -78,7 +78,7 @@ func ToolTable() []ToolDefinition {
 			[]string{"run_id", "card_id", "idempotency_key"},
 			map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: destructive},
-		{Name: "collect_run", Description: "Read a finished run’s completion metadata (no bundle export).", InputSchema: objectSchema(
+		{Name: "collect_run", Description: "Read and verify existing independent result custody (no transfer).", InputSchema: objectSchema(
 			[]string{"run_id", "card_id", "idempotency_key"}, map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: readOnly},
 		{Name: "reconcile_run", Description: "Settle an uncertain run by reading the run record.", InputSchema: objectSchema(

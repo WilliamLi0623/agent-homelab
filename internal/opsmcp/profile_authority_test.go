@@ -137,7 +137,7 @@ func TestW4RunnerProfileContinuesOriginalCreate(t *testing.T) {
 }
 
 func TestW4ProfileSuccessfulReadsDoNotWriteBackends(t *testing.T) {
-	// Also exercise successful reads, especially collect_run: a missing run
+	// Exercise successful reads and custody refusal for collect_run: a missing run
 	// alone would not detect accidental use of the SSH export method.
 	for _, profile := range []string{"planner", "scheduler"} {
 		for _, name := range profileIncludedTools(t, profile) {
@@ -179,7 +179,12 @@ func TestW4ProfileSuccessfulReadsDoNotWriteBackends(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := s.CallTool(ctx, name, raw); err != nil {
+				_, err = s.CallTool(ctx, name, raw)
+				if name == "collect_run" {
+					if err == nil {
+						t.Fatal("metadata-only collect accepted")
+					}
+				} else if err != nil {
 					t.Fatalf("expected successful read: %v", err)
 				}
 				if !reflect.DeepEqual(f.writes, []string{"clone", "config", "boot"}) ||

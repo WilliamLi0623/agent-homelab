@@ -47,6 +47,7 @@ func (p *recoveryPlatform) GetGuest(ctx context.Context, id int) (ProxmoxGuest, 
 }
 
 type recoveryRuns struct {
+	custody bool
 	*fakeSSH
 	lost  string
 	reads []string
@@ -109,7 +110,7 @@ func TestRecoveryContractLostReplies(t *testing.T) {
 			p := &recoveryPlatform{fakeProxmox: newFakeProxmox(), lost: step}
 			r := &recoveryRuns{fakeSSH: newFakeSSH(), lost: step}
 			s := NewServer(p, r, cfg, NullAudit())
-			req := StartRunRequest{Host: "example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+			req := StartRunRequest{WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 			create := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
 			if step == "cancel" {
 				if _, err := s.StartRun(ctx, req); err != nil {
@@ -120,6 +121,10 @@ func TestRecoveryContractLostReplies(t *testing.T) {
 				if _, err := s.CreateWorker(ctx, create); err != nil {
 					t.Fatal(err)
 				}
+				rec := attemptStart(t, s, req)
+				rec.Status = RunStatusDone
+				r.runs[rec.RunID] = rec
+				r.custody = true
 			}
 			invoke := func(server *Server) error {
 				switch step {
@@ -475,4 +480,20 @@ func TestRecoveryContractJournalRestoreLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (r *recoveryRuns) Settled(_ context.Context, req StartRunRequest, rec RunRecord) (bool, error) {
+	return r.custody && terminal(rec.Status), nil
+}
+func (r *recoveryRuns) CustodyReceipt(_ context.Context, req StartRunRequest, rec RunRecord) (CustodyReceipt, error) {
+	if !r.custody {
+		return CustodyReceipt{}, ErrNotFound
+	}
+	return syntheticCustody(req, rec), nil
+}
+func (r *recoveryRuns) VerifyCustody(_ context.Context, req StartRunRequest, rec RunRecord, c CustodyReceipt) error {
+	if !r.custody || c != syntheticCustody(req, rec) {
+		return ErrOutcomeUncertain
+	}
+	return nil
 }

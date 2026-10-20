@@ -285,11 +285,12 @@ type RollbackParams struct {
 
 // RunRecord is the platform record for one run.
 type RunRecord struct {
-	RunID   string
-	Status  RunStatus
-	CardID  string
-	Host    string
-	Harness Harness
+	ResultCommit string
+	RunID        string
+	Status       RunStatus
+	CardID       string
+	Host         string
+	Harness      Harness
 }
 
 // StartRunRequest carries start_run arguments.
@@ -542,6 +543,11 @@ func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error
 		return err
 	}
 	_, err := s.mutate(ctx, "destroy_worker", r.CardID, r.IdempotencyKey, "destroy", r, func(ctx context.Context, o *operation) (any, error) {
+		for _, prior := range s.operations {
+			if prior.Unknown && (prior.Card == r.CardID && prior.Attempt == o.Attempt || prior.VMID == r.VMID || prior.Start != nil && prior.Start.WorkerID == r.VMID) {
+				return nil, ErrOutcomeUncertain
+			}
+		}
 		g, err := s.proxmox.GetGuest(ctx, r.VMID)
 		if err != nil {
 			return nil, err
@@ -562,17 +568,27 @@ func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error
 			}
 		}
 		for _, prior := range s.operations {
-			if prior.Kind == "start_run" && prior.Start != nil && g.Binding.Host != "" && prior.Start.Host == g.Binding.Host && !s.attemptSettled(ctx, prior) {
+			if prior.Kind == "start_run" && prior.Start != nil && (prior.Start.WorkerID == r.VMID || (g.Binding.Host != "" && prior.Start.Host == g.Binding.Host)) && !s.attemptSettled(ctx, prior) {
 				return nil, ErrAttemptUnsettled
 			}
 		}
-		if start := s.operations[stepKey(r.CardID, o.Attempt, "start")]; start != nil && !s.attemptSettled(ctx, start) {
+		if start := s.operations[stepKey(r.CardID, o.Attempt, "start")]; start == nil || start.Start == nil || start.Start.WorkerID != r.VMID || !s.attemptSettled(ctx, start) {
 			return nil, ErrAttemptUnsettled
 		}
 		o.VMID = r.VMID
 		if err = s.submit(o); err != nil {
 			return nil, err
 		}
+		if _, ok := s.proxmox.(destroyObserver); !ok {
+			return nil, ErrOutcomeUncertain
+		}
+		ctx = context.WithValue(ctx, destroyReceiptContext{}, func(receipt string) error {
+			if o.Receipt != "" || receipt == "" || len(receipt) > 512 || s.hasToken(receipt) {
+				return ErrOutcomeUncertain
+			}
+			o.Receipt = receipt
+			return s.save()
+		})
 		if err = s.proxmox.DestroyGuest(ctx, r.VMID, r.IdempotencyKey); err != nil {
 			return nil, ErrOutcomeUncertain
 		}
@@ -675,8 +691,7 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 			return nil, ErrOutcomeUncertain
 		}
 		o.RunID = rec.RunID
-		o.Released = terminal(rec.Status)
-		if o.Released {
+		if terminal(rec.Status) {
 			if err := s.recordTerminal(ctx, o, rec); err != nil {
 				return nil, err
 			}
@@ -755,9 +770,22 @@ func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
 	return err
 }
 
-// CollectRun reads bounded completion metadata. It does not export a bundle:
-// P3's export command has no read-only keyed receipt and cannot be reconciled.
+// CollectRun reads existing independent custody. Its public MCP read-only
+// contract never starts a transfer or releases on completion metadata alone.
 func (s *Server) CollectRun(ctx context.Context, id, card, key string) (CollectResult, error) {
+	return s.collectRun(ctx, id, card, key, false)
+}
+
+// TransferRun is a source/fake-only composition entry, absent from the tool
+// table and production wiring. It submits one bounded transfer under the same
+// collect key. UNKNOWN permits only readback, never another transfer.
+func (s *Server) TransferRun(ctx context.Context, id, card, key string) (CollectResult, error) {
+	if _, ok := s.ssh.(*FakeCustodyTransport); !ok {
+		return CollectResult{}, ErrUnsupportedRunContract
+	}
+	return s.collectRun(ctx, id, card, key, true)
+}
+func (s *Server) collectRun(ctx context.Context, id, card, key string, transfer bool) (CollectResult, error) {
 	v, err := s.mutate(ctx, "collect_run", card, key, "collect", map[string]string{"run_id": id}, func(ctx context.Context, o *operation) (any, error) {
 		r, err := s.GetRun(ctx, id)
 		if err != nil {
@@ -766,24 +794,39 @@ func (s *Server) CollectRun(ctx context.Context, id, card, key string) (CollectR
 		if r.CardID != card || s.validateRunStep(r, card, key, "collect") != nil || !terminal(r.Status) {
 			return nil, ErrOutcomeUncertain
 		}
+		start := s.operations[stepKey(card, o.Attempt, "start")]
+		if start.Unknown {
+			return nil, ErrOutcomeUncertain
+		}
 		o.RunID = id
-		// This journals a metadata read, never an SSH collect/export mutation.
+		if err := s.recordTerminal(ctx, start, r); err != nil {
+			return nil, err
+		}
+		if !transfer && !s.verifiedSettlement(ctx, start) {
+			return nil, ErrAttemptUnsettled
+		}
 		if err := s.submit(o); err != nil {
 			return nil, err
 		}
-		s.releaseRun(r.RunID)
-		start := s.operations[stepKey(card, o.Attempt, "start")]
-		if !start.Unknown {
-			if err := s.recordTerminal(ctx, start, r); err != nil {
-				return nil, err
+		if collector, ok := s.ssh.(custodyCollector); ok && transfer {
+			if _, err := collector.CollectCustody(ctx, *start.Start, r); err != nil {
+				return nil, ErrOutcomeUncertain
 			}
 		}
-		return CollectResult{RunID: r.RunID, Status: r.Status}, nil
+		return s.observeCollection(ctx, o, r)
 	})
 	if err != nil {
 		return CollectResult{}, err
 	}
 	return v.(CollectResult), nil
+}
+func (s *Server) observeCollection(ctx context.Context, o *operation, r RunRecord) (CollectResult, error) {
+	start := s.operations[stepKey(o.Card, o.Attempt, "start")]
+	if start == nil || start.Unknown || s.recordTerminal(ctx, start, r) != nil || !s.verifiedSettlement(ctx, start) {
+		return CollectResult{}, ErrOutcomeUncertain
+	}
+	s.releaseRun(ctx, r.RunID)
+	return CollectResult{RunID: r.RunID, Status: r.Status}, nil
 }
 func (s *Server) ReconcileWorker(ctx context.Context, id int, card string) (WorkerView, error) {
 	if err := validateVMID(id); err != nil {

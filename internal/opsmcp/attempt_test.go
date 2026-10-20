@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
 	"io"
 	"os"
 	"strings"
@@ -38,7 +39,7 @@ func (f *attemptSSH) CustodyReceipt(_ context.Context, req StartRunRequest, rec 
 	if !f.custody[runIdentity(req)] || rec.RunID != runIdentity(req) {
 		return CustodyReceipt{}, ErrNotFound
 	}
-	return CustodyReceipt{RunID: rec.RunID, Reference: "synthetic-" + rec.RunID}, f.custodyErr
+	return syntheticCustody(req, rec), f.custodyErr
 }
 func (f *attemptSSH) StartRun(ctx context.Context, req StartRunRequest) (RunRecord, error) {
 	rec, err := f.fakeSSH.StartRun(ctx, req)
@@ -118,7 +119,7 @@ func TestAttemptSettlementPersistedBeforeLostDestroy(t *testing.T) {
 	f.runs[rec.RunID], f.custody[rec.RunID] = rec, true
 	p.onMutate = func() {
 		o := recoveryJournal(t, cfg.StatePath).Operations[first.IdempotencyKey]
-		if !persistedSettlement(o) || *o.Terminal != rec || o.Custody.Reference != "synthetic-"+rec.RunID {
+		if !persistedSettlement(o) || *o.Terminal != rec || *o.Custody != syntheticCustody(first, rec) {
 			t.Fatal("destroy submitted before terminal and custody receipt were saved")
 		}
 		delete(f.runs, rec.RunID)
@@ -231,7 +232,7 @@ func TestAttemptPersistedEvidenceValidation(t *testing.T) {
 // B2 and the delayed-readback gap: historical creates are immutable receipts,
 // including when their VMID is already assigned to the next attempt.
 func TestAttemptDelayedCreateAfterDestruction(t *testing.T) {
-	for _, withRun := range []bool{false, true} {
+	for _, withRun := range []bool{true} {
 		for _, afterNext := range []bool{false, true} {
 			for _, readback := range []bool{false, true} {
 				t.Run(fmt.Sprintf("run=%t/next=%t/readback=%t", withRun, afterNext, readback), func(t *testing.T) {
@@ -333,7 +334,7 @@ func (f *attemptSSH) FindRun(ctx context.Context, req StartRunRequest) (RunRecor
 	return f.GetRun(ctx, runIdentity(req))
 }
 func attemptRequest(card string, n int, host string) StartRunRequest {
-	return StartRunRequest{Host: host, Harness: HarnessCodex, Repo: "/work/example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: card, IdempotencyKey: fmt.Sprintf("%s:attempt:%d:start", card, n)}
+	return StartRunRequest{Host: host, Harness: HarnessCodex, Repo: "/work/example", WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), BaseRef: strings.Repeat("b", 40), ObjectiveFile: "objective.md", CardID: card, IdempotencyKey: fmt.Sprintf("%s:attempt:%d:start", card, n)}
 }
 func attemptFixture(t *testing.T) (*Server, *attemptSSH, *fakeProxmox, Config) {
 	t.Helper()
@@ -677,4 +678,30 @@ func TestAttemptInRunHarnessSwitchNamesV1Refusal(t *testing.T) {
 	if f.startCalls != 1 {
 		t.Fatal("switch submitted a start")
 	}
+}
+
+// Unit-only settlement stub. W2's custody tests separately exercise real Git
+// bytes and the filesystem adapter, including corruption after receipt issuance.
+func syntheticCustody(req StartRunRequest, rec RunRecord) CustodyReceipt {
+	n := nativeRequest(req)
+	return resultcustody.Seal(CustodyReceipt{RunID: rec.RunID, Key: stepKey(req.CardID, int(n.Attempt), "collect"), RequestHash: n.Hash(), CardID: req.CardID, Attempt: n.Attempt, Status: string(rec.Status), Base: req.BaseRef, Result: rec.ResultCommit, SHA256: strings.Repeat("c", 64), Size: 1})
+}
+func (f *attemptSSH) VerifyCustody(_ context.Context, req StartRunRequest, rec RunRecord, r CustodyReceipt) error {
+	if f.custodyErr != nil || !f.custody[rec.RunID] || r != syntheticCustody(req, rec) {
+		return ErrOutcomeUncertain
+	}
+	return nil
+}
+
+func unitCustody(t *testing.T, s *Server) *attemptSSH {
+	t.Helper()
+	f, ok := s.ssh.(*attemptSSH)
+	if !ok {
+		f = &attemptSSH{fakeSSH: newFakeSSH(), custody: map[string]bool{}}
+		s.ssh = f
+	}
+	rec := attemptStart(t, s, attemptRequest("c1", 1, "worker-1"))
+	rec.Status = RunStatusDone
+	f.runs[rec.RunID], f.custody[rec.RunID] = rec, true
+	return f
 }

@@ -23,18 +23,10 @@ type AttemptSettler interface {
 	CustodyReceipt(context.Context, StartRunRequest, RunRecord) (CustodyReceipt, error)
 }
 
-// CustodyReceipt is a trusted adapter's reference to independently retained
-// results for the complete pinned request. It contains no credentials or paths.
-// The reference alone is not evidence; it is accepted only with Settled=true.
-type CustodyReceipt struct {
-	RunID     string
-	Reference string
-}
-
 func persistedSettlement(o *operation) bool {
 	return o != nil && o.Kind == "start_run" && !o.Unknown && o.Start != nil && o.RunID != "" &&
 		o.Terminal != nil && validateRun(*o.Terminal, o.RunID, o.Start) == nil && terminal(o.Terminal.Status) &&
-		o.Custody != nil && o.Custody.RunID == o.RunID && identifier.MatchString(o.Custody.Reference)
+		o.Custody != nil && validCustody(*o.Custody, *o.Start, *o.Terminal)
 }
 
 // recordTerminal runs under the journal lock. Save authoritative terminal state
@@ -67,7 +59,8 @@ func (s *Server) recordTerminal(ctx context.Context, o *operation, rec RunRecord
 		return nil
 	}
 	receipt, err := checker.CustodyReceipt(ctx, *o.Start, rec)
-	if err != nil || receipt.RunID != o.RunID || !identifier.MatchString(receipt.Reference) || s.hasToken(receipt.Reference) {
+	verifier, verified := s.ssh.(custodyVerifier)
+	if err != nil || !validCustody(receipt, *o.Start, rec) || s.hasToken(receipt.Reference) || !verified || verifier.VerifyCustody(ctx, *o.Start, rec, receipt) != nil {
 		return ErrOutcomeUncertain
 	}
 	o.Custody = &receipt
@@ -120,13 +113,14 @@ func operationStep(kind string) string {
 // attemptSettled is separate from operation reconciliation and Released. Neither
 // clearing UNKNOWN nor reading completion metadata proves durable result custody.
 // Call under the journal lock. Persist evidence while the worker exists; once
-// settled, admission needs only the journal, even after the worker disappears.
+// settled, admission reads the journal and independent custody, never the
+// removed worker. Every release decision revalidates the retained bytes.
 func (s *Server) attemptSettled(ctx context.Context, o *operation) bool {
 	if o == nil || o.Unknown || o.Start == nil || o.RunID == "" {
 		return false
 	}
 	if persistedSettlement(o) {
-		return true
+		return s.verifiedSettlement(ctx, o)
 	}
 	if create := s.operations[stepKey(o.Card, o.Attempt, "create")]; create != nil && create.Released {
 		// Legacy/partial evidence after destruction stays unresolved. Never
@@ -143,7 +137,7 @@ func (s *Server) attemptSettled(ctx context.Context, o *operation) bool {
 			return false
 		}
 	}
-	return s.recordTerminal(ctx, o, rec) == nil && persistedSettlement(o)
+	return s.recordTerminal(ctx, o, rec) == nil && s.verifiedSettlement(ctx, o)
 }
 
 // admitAttempt runs only for a NEW create/start key, under the shared journal

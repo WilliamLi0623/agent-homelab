@@ -31,6 +31,7 @@ func TestReviewDestroyPinsParameters(t *testing.T) {
 		f.guests[id] = ProxmoxGuest{VMID: id, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-c1"}, CardID: "c1", IdempotencyKey: "c1:attempt:1:create", Profile: ProfileStandard, Status: WorkerStatusStopped}
 	}
 	s := NewServer(f, newFakeSSH(), testConfig(t), NullAudit())
+	unitCustody(t, s)
 	if err := s.DestroyWorker(context.Background(), DestroyWorkerParams{3000, "c1", "c1:attempt:1:destroy"}); err != nil {
 		t.Fatal(err)
 	}
@@ -253,6 +254,7 @@ func TestReviewDestroyReconcileNoResubmission(t *testing.T) {
 	f.destroyErr = io.EOF
 	cfg := testConfig(t)
 	s := NewServer(f, newFakeSSH(), cfg, NullAudit())
+	custody := unitCustody(t, s)
 	r := DestroyWorkerParams{3000, "c1", "c1:attempt:1:destroy"}
 	for i := 0; i < 2; i++ {
 		if err := s.DestroyWorker(context.Background(), r); !errors.Is(err, ErrOutcomeUncertain) {
@@ -260,8 +262,8 @@ func TestReviewDestroyReconcileNoResubmission(t *testing.T) {
 		}
 	}
 	delete(f.guests, 3000)
-	s = NewServer(f, newFakeSSH(), cfg, NullAudit())
-	if _, err := s.CallTool(context.Background(), "reconcile_worker", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:destroy"}`)); err != nil {
+	s = NewServer(f, custody, cfg, NullAudit())
+	if _, err := s.CallTool(context.Background(), "reconcile_worker", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:destroy"}`)); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
 	if len(f.destroyCalls) != 1 {

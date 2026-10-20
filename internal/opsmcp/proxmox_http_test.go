@@ -46,6 +46,7 @@ func TestProxmoxWorkerLifecycleWithLocalAPI(t *testing.T) {
 	if _, err = s.CreateWorker(ctx, lxcRequest()); err != nil || len(f.writes) != 3 {
 		t.Fatal("creation replayed", f.writes, err)
 	}
+	unitCustody(t, s)
 	for i := 0; i < 2; i++ {
 		if err = s.DestroyWorker(ctx, DestroyWorkerParams{3000, "c1", "c1:attempt:1:destroy"}); err != nil {
 			t.Fatal(err)

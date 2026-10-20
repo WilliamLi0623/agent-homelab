@@ -366,8 +366,15 @@ func (p *ProxmoxHTTP) DestroyGuest(ctx context.Context, id int, key string) erro
 	if validateVMID(id) != nil || key == "" {
 		return ErrInvalidArguments
 	}
+	save, ok := ctx.Value(destroyReceiptContext{}).(func(string) error)
+	if !ok {
+		return ErrOutcomeUncertain
+	}
 	var receipt string
 	if err := p.request(ctx, http.MethodDelete, p.guestPath(id), nil, &receipt); err != nil {
+		return ErrOutcomeUncertain
+	}
+	if save(receipt) != nil {
 		return ErrOutcomeUncertain
 	}
 	done, err := p.taskDone(ctx, receipt, id, "vzdestroy")
@@ -409,3 +416,13 @@ func (p *ProxmoxHTTP) ObserveVM101(ctx context.Context, receipt, kind string) (b
 var _ ProxmoxAPI = (*ProxmoxHTTP)(nil)
 
 type operationKeyContext struct{}
+
+// A typed absence alone never establishes the outcome of our original DELETE.
+type destroyReceiptContext struct{}
+type destroyObserver interface {
+	ObserveDestroy(context.Context, int, string) (bool, error)
+}
+
+func (p *ProxmoxHTTP) ObserveDestroy(ctx context.Context, id int, receipt string) (bool, error) {
+	return p.taskDone(ctx, receipt, id, "vzdestroy")
+}

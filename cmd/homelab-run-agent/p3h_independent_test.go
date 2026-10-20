@@ -51,6 +51,7 @@ func TestP3HIndependentLifecycleEnvironments(t *testing.T) {
 	for _, h := range []string{"codex", "claude-code", "opencode"} {
 		t.Run(h, func(t *testing.T) {
 			s, c := startFixture(t, "exit 0\n")
+			_, fresh := startFixture(t, "exit 0\n")
 			c.Harness = h
 			c.Request.Harness = h
 			realGit, err := exec.LookPath("git")
@@ -129,12 +130,16 @@ func TestP3HIndependentLifecycleEnvironments(t *testing.T) {
 			if _, e = s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); e != nil {
 				t.Fatal(e)
 			}
-			check("collect", 14)
+			check("collect", 21)
 			if _, e = s.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: c.RunID}); e != nil {
 				t.Fatal(e)
 			}
-			check("cancel-finished", 14)
+			check("cancel-finished", 21)
 			// Cancel a live supervised harness, confirming status/cancel introduce no helpers.
+			s.roots = append(s.roots, fresh.Worktree)
+			c.Worktree = fresh.Worktree
+			c.Request = fresh.Request
+			c.Request.Harness = h
 			c.RunID = "live"
 			c.Request.RunID = c.RunID
 			scripts[filepath.Join(bin, s.binaries[h])] = p3hRecorder(log, "harness", "import time\ntime.sleep(30)\n")
@@ -168,7 +173,7 @@ func TestP3HIndependentLifecycleEnvironments(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("cancel did not quiesce")
 			}
-			check("cancel-live", 17)
+			check("cancel-live", 24)
 		})
 	}
 }

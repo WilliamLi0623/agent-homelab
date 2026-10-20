@@ -159,8 +159,8 @@ func TestBranchIdentityNormalCompletionAndCollection(t *testing.T) {
 			if r.ResultCommit != branchGit(t, c.Worktree, "rev-parse", r.Branch) {
 				t.Fatal("result differs from recorded branch tip")
 			}
-			if _, err := os.Stat(s.leasePath(c.Worktree)); !os.IsNotExist(err) {
-				t.Fatal("normal completion retained its lease", err)
+			if _, err := os.Stat(s.leasePath(c.Worktree)); err != nil {
+				t.Fatal("normal completion lost its lease", err)
 			}
 			for i := 0; i < 2; i++ {
 				out, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID})
@@ -253,7 +253,7 @@ func TestBranchIdentityCollectionRejectsUnrelatedRecordedBase(t *testing.T) {
 	}
 }
 
-func TestBranchIdentityCollectionDoesNotReuseStaleBundle(t *testing.T) {
+func TestBranchIdentityCollectionRetainsSealedBundle(t *testing.T) {
 	s, c := startFixture(t, "exit 0\n")
 	if _, err := s.Start(c); err != nil {
 		t.Fatal(err)
@@ -266,7 +266,7 @@ func TestBranchIdentityCollectionDoesNotReuseStaleBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	branchGit(t, c.Worktree, "checkout", "-q", "--detach", "HEAD")
-	if out, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err == nil || out != "" {
-		t.Fatal("existing bundle bypassed branch verification")
+	if out, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err != nil || out == "" {
+		t.Fatal("sealed bundle depended on later branch state")
 	}
 }

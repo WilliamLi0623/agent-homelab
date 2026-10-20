@@ -380,8 +380,8 @@ func TestReviewCancelBeforeWorkerCannotLaunch(t *testing.T) {
 	}
 	c.RunID = "replacement"
 	c.Request.RunID = c.RunID
-	if _, err = s.Start(c); err != nil {
-		t.Fatal("quiescent lease not released", err)
+	if _, err = s.Start(c); err == nil {
+		t.Fatal("quiescence without custody released lease")
 	}
 }
 func TestReviewDuplicateParametersConflict(t *testing.T) {
@@ -542,8 +542,8 @@ func TestFreshCollectNeverReturnsAnotherRunsTip(t *testing.T) {
 	}
 	c.RunID = "two"
 	c = boundCommand(t, c)
-	if _, err := s.Start(c); err != nil {
-		t.Fatal("completed lease not released", err)
+	if _, err := s.Start(c); err == nil {
+		t.Fatal("completion without custody released lease")
 	}
 	git("update-ref", "refs/heads/run", later)
 	for i := 0; i < 2; i++ {

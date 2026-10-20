@@ -287,7 +287,7 @@ func TestRepositoryGitLaunchBoundary(t *testing.T) {
 		t.Fatal("collection launch boundary", err)
 	}
 	calls, err := os.ReadFile(marker)
-	if err != nil || strings.Count(string(calls), "git\n") != 14 {
-		t.Fatal("expected all 14 start/completion/collection Git launches", err)
+	if err != nil || strings.Count(string(calls), "git\n") != 21 {
+		t.Fatal("expected all 21 start/completion/collection/verification Git launches", err)
 	}
 }

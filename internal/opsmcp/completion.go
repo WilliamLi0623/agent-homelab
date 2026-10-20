@@ -68,7 +68,7 @@ func completionReply(o *operation, operations map[string]*operation) (any, error
 		}
 		if o.Kind == "collect_run" {
 			var v CollectResult
-			if !decodeCompletion(c.Result, &v) || v.RunID != o.RunID || !terminal(v.Status) ||
+			if !persistedSettlement(start) || !decodeCompletion(c.Result, &v) || v.RunID != o.RunID || !terminal(v.Status) ||
 				(start.Terminal != nil && start.Terminal.Status != v.Status) {
 				return nil, ErrOutcomeUncertain
 			}
@@ -82,7 +82,7 @@ func completionReply(o *operation, operations map[string]*operation) (any, error
 		return v, nil
 	case "destroy_worker":
 		var req DestroyWorkerParams
-		if json.Unmarshal(o.Params, &req) != nil || req.CardID != o.Card || req.IdempotencyKey != o.Key || req.VMID != o.VMID || validateVMID(o.VMID) != nil {
+		if o.Receipt == "" || !persistedSettlement(operations[stepKey(o.Card, o.Attempt, "start")]) || json.Unmarshal(o.Params, &req) != nil || req.CardID != o.Card || req.IdempotencyKey != o.Key || req.VMID != o.VMID || validateVMID(o.VMID) != nil {
 			return nil, ErrOutcomeUncertain
 		}
 		v := map[string]any{"vmid": o.VMID, "destroyed": true}

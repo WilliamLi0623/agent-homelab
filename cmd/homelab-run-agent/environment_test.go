@@ -124,6 +124,11 @@ func TestP3GCredentialsDoNotReachGit(t *testing.T) {
 						}
 					}
 					for name := range ordinary {
+						// The seven independent-custody Git checks use a fixed
+						// minimal environment, with no inherited locale/temp settings.
+						if stage == "collect" && i >= 8 && name != "PATH" && name != "HOME" && name != "LANG" && !strings.HasPrefix(name, "GIT_") {
+							continue
+						}
 						if !names[name] {
 							t.Errorf("%s Git call %d missing %s", stage, i+1, name)
 						}
@@ -142,7 +147,7 @@ func TestP3GCredentialsDoNotReachGit(t *testing.T) {
 			if _, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err != nil {
 				t.Fatal(err)
 			}
-			checkGit("collect", 8)
+			checkGit("collect", 15)
 
 			selected := map[string][]string{
 				"codex":       {"OPENAI_API_KEY", "CODEX_API_KEY"},
