@@ -77,7 +77,7 @@ These are deliberately narrow target assumptions, not detected host facts:
   adoption or discovery. The active ops code fixes standard/large templates at
   3900/3901. Template range 3900–3902, key-source 3990 and persistent Sessions
   4000–4999 are reserved and cannot become worker ranges. VM101, LXC210 and
-  guest 231 are protected existing guests. No frozen or persistent guest is
+  guest `<hermes-guest>` are protected existing guests. No frozen or persistent guest is
   adopted, modified, deleted or converted by this contract.
 - The `codex-workers` pool, `codex-worker`/card tags and the ops/forced-command
   runner boundary remain authoritative at runtime. Hermes Kanban owns scheduling.

@@ -1,3 +1,3 @@
 # Proxmox
 
-V0.1 creates only LXC210 codex-control and VM101 codex-runner-01.
+V0.1 creates only `<control-guest>` codex-control and `<runner-guest>` codex-runner-01.

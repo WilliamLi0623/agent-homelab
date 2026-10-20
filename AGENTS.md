@@ -139,7 +139,7 @@ carry over.
   state, never permission to replay a mutation; an operation of unknown outcome is
   settled only by reading back the platform's own record (Proxmox tags, run-agent run
   records), never by repeating it.
-- H-D3: guest 231 additionally runs the Kanban dispatcher and one local stdio MCP
+- H-D3: guest `<hermes-guest>` additionally runs the Kanban dispatcher and one local stdio MCP
   server. It still has no terminal, code-execution, browser or coding-CLI toolsets, no
   Proxmox root access and no generic shell key.
 - Keep durable task, attempt and Session-generation identity idempotent. `UNKNOWN` is a

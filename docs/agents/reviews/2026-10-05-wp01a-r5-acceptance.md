@@ -25,8 +25,8 @@ Bernoulli (independent agent 01a105f6-2b76-7f51-8949-e9be38f7ee65) checked the e
 
 Production expectations at lines 831–846 cover both recorded rows:
 
-- `p28-accept-1`: binding4002 READY, Session PROVISIONING, epoch STARTING, no intent/thread, workspace pool:subvol-4002-disk-0. Session becomes READY with one projection event. Epoch remains STARTING/awaiting_thread_start; no login/thread/PVE operation.
-- `p28-accept-2`: absent4003, bindingDELETED, Session PROVISIONING, epochSTARTING, no intent/thread/workspace. Epoch becomes FAILED/runtime_deleted; Session becomes DELETED. Two events; binding/history unchanged; no PVE operation.
+- `p28-accept-1`: binding`<session-acceptance-guest-a>` READY, Session PROVISIONING, epoch STARTING, no intent/thread, workspace pool:subvol-`<session-acceptance-guest-a>`-disk-0. Session becomes READY with one projection event. Epoch remains STARTING/awaiting_thread_start; no login/thread/PVE operation.
+- `p28-accept-2`: absent`<session-acceptance-guest-b>`, bindingDELETED, Session PROVISIONING, epochSTARTING, no intent/thread/workspace. Epoch becomes FAILED/runtime_deleted; Session becomes DELETED. Two events; binding/history unchanged; no PVE operation.
 - Exactly three state changes and three deterministic events on the production-copy first pass; zero writes/events on the second. Unexpected task/pending/intent/workspace/runtime facts abort apply.
 
 This is confirmation of design coverage against recorded observations, not a fresh runtime query or executed recovery/dry-run.

@@ -20,6 +20,6 @@ Plan context: [Local quota-routed Codex Session UI](2026-09-28-local-codex-sessi
 
 ## Still open
 
-- This updates the pinned artifact used by a future enabled bootstrap. Production bootstrap remains disabled/unconfigured; the 0.160.0 package has not been staged into LXC210's production cache, installed into templates, or rolled out to guests.
+- This updates the pinned artifact used by a future enabled bootstrap. Production bootstrap remains disabled/unconfigured; the 0.160.0 package has not been staged into `<control-guest>`'s production cache, installed into templates, or rolled out to guests.
 - P28's persistent per-runtime App Server lifecycle and Controller/API integration are still unfinished. This checkpoint does not imply P28, production P25/P26 isolation, or quota fallback is complete.
 - The user's requested GitHub push remains pending the full outgoing-history, changed-blob, and secret audit; this checkpoint is not authorization to include unrelated dirty files or untracked build/cache artifacts.

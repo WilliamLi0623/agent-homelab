@@ -17,7 +17,7 @@ Both interfaces use the same Controller state and execution path:
 ```text
 ChatGPT MCP App or self-hosted Web UI
               -> MCP/API gateway
-              -> LXC210 Controller
+              -> <control-guest> Controller
               -> model router and execution broker
               -> Proxmox -> K3s -> dynamic LXC -> Codex
               -> validation -> commit/publication -> cleanup
@@ -25,7 +25,7 @@ ChatGPT MCP App or self-hosted Web UI
 
 ## Current evidence and constraints
 
-- LXC210 `codex-control` is the authoritative task API, MCP surface, SQLite
+- `<control-guest>` `codex-control` is the authoritative task API, MCP surface, SQLite
   store, router, broker, and capacity-manager boundary.
 - The existing `internal/mcp` package is transport-neutral and already exposes
   task lifecycle tools, but it is not yet a remote MCP HTTP service.
@@ -35,7 +35,7 @@ ChatGPT MCP App or self-hosted Web UI
   executor seam; the durable Controller must own delivery and reconciliation.
 - Observable task events may expose bounded command/result summaries, but never
   hidden reasoning, credentials, or unrestricted tool output.
-- VM101 and the old LXC210 WebCodex/cloudflared chain remain diagnostic/recovery
+- `<runner-guest>` and the old `<control-guest>` WebCodex/cloudflared chain remain diagnostic/recovery
   boundaries only. No old runner is restored.
 - Controller, Proxmox, K3s, worker images, provider keys, and task isolation
   remain authoritative and are not duplicated in either UI.

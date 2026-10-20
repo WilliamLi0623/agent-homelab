@@ -131,7 +131,7 @@ Controller event persistence, or full P25 task/isolation acceptance.
 
 ## 2026-09-23 Codex CLI integration probes
 
-Codex CLI `0.155.0` was run in the existing Linux LXC3006 with an ephemeral
+Codex CLI `0.155.0` was run in the existing Linux `<diagnostic-worker>` with an ephemeral
 `CODEX_HOME`, temporary provider overrides, Muse `xhigh`, and the required
 coding-agent User-Agent. The CC Hub key was read from the existing PVE key file
 and piped into the LXC process; it was not placed in arguments, config, logs,

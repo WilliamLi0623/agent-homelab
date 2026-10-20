@@ -1,23 +1,23 @@
-# P26 reasoning routing and LXC3010 cleanup — 2026-09-22
+# P26 reasoning routing and `<worker-h>` cleanup — 2026-09-22
 
-## LXC3010
+## `<worker-h>`
 
-The explicitly authorized cleanup targeted only VMID `3010` and its matching
+The explicitly authorized cleanup targeted only VMID `<worker-h>` and its matching
 P26 recovery probe:
 
 - task: `task-f3a2c20046befdb972f8ac3d8840efb4`
 - attempt: `attempt-12e83bbbb68bb282bbbf8edd95a191d7`
 - Kubernetes Job: `task-f3a2c20046befdb972f8ac3d8840efb4-d62be78c5d1fd5d8`
-- Kubernetes Node: `codex-lxc-3010-sha256-806fd7c48de5bd46101f7c65afa2e4ea2f8d7df40`
+- Kubernetes Node: `codex-lxc-<worker-h>-sha256-806fd7c48de5bd46101f7c65afa2e4ea2f8d7df40`
 
 The Pod was pending with `ImagePullBackOff`, so no worker side effect or
 commit was observed. The exact Job and Pod were deleted, the Node was cordoned
-and removed after stopping its still-connected k3s agent, and VMID 3010 was
+and removed after stopping its still-connected k3s agent, and VMID `<worker-h>` was
 stopped and destroyed with purge. Verification showed no LXC config, rootfs,
 matching Job, matching Pod, or matching Node remained.
 
 The Controller SQLite file was backed up before the narrow ledger cleanup:
-`/var/lib/codex-controller/controller.sqlite.pre-p26-3010-cleanup.bak`.
+`/var/lib/codex-controller/controller.sqlite.pre-p26-<worker-h>-cleanup.bak`.
 The attempt and execution handle are `CANCELLED`; the claim row remains as a
 historical capacity ledger entry and no false release-completed record was
 created. Pending execution-spec enumeration now excludes terminal attempts so
@@ -60,7 +60,7 @@ was backed up before editing. The global OpenAI configuration remains on
 
 - targeted Muse, K3s runtime, agentd, Controller, and store tests passed;
 - full `go test ./... -count=1` passed after the release-race changes;
-- updated Linux Controller binary was installed in LXC210 and `/v1/ready`
+- updated Linux Controller binary was installed in `<control-guest>` and `/v1/ready`
   returned HTTP 200;
 - live CC Hub probes at the end of this update returned HTTP 503 `error code:
   1010` for both plain and reasoning-bearing Muse/GLM requests, so upstream

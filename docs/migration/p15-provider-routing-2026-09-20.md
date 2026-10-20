@@ -106,7 +106,7 @@ commit contract. No unverified endpoint was added to production routing.
 
 ## 2026-09-21 observation and Kueue integration
 
-- Kueue v0.19.5 is installed in K3s control LXC 220. The controller configures
+- Kueue v0.19.5 is installed in K3s control LXC `<k3s-control-guest>`. The controller configures
   `LocalQueue/default` in namespace `codex`, and Jobs carry
   `kueue.x-k8s.io/queue-name=default` plus CPU/memory requests.
 - The observation loop now consumes a complete worker `/v1/result` while the
@@ -156,7 +156,7 @@ Remote Linux verification on 2026-09-23:
 - The active Controller was read-only inspected and remains configured for
   `glm-5.3-flash`, `chat-completions`, and `max`, with worker image
   `localhost/codex-worker:agentd-glm-chat-p27-repo-normalize-0296fb99` and
-  template VMID 3900. This running image has not yet been rebuilt or rolled
+  template VMID `<base-template>`. This running image has not yet been rebuilt or rolled
   into the persistent worker template; therefore this evidence proves the
   current-source adapter and direct GLM tool loop, not a post-change
   Controller-dispatched task. The Controller and templates were not modified.
