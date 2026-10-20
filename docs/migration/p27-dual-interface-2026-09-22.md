@@ -120,7 +120,7 @@ The first post-fix worker reached agentd after a per-node image import and
 reported the next real defect:
 
 ```text
-fatal: repository 'WilliamLi0623/codex-homelab' does not exist
+fatal: repository '<owner>/codex-homelab' does not exist
 ```
 
 The repository exists and the `codex-homelab-v3` branch is present on GitHub.

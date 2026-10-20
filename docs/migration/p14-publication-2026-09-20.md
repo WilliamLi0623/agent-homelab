@@ -25,11 +25,11 @@
 ## 2026-09-21 live publication E2E
 
 - Disposable private repository:
-  `WilliamLi0623/codex-homelab-p14-e2e-20260921`.
+  `<owner>/codex-homelab-p14-e2e-20260921`.
 - Branch push succeeded for `codex/p14-publication-20260921` at commit
   `c269ea66a368d675f764e30f5fc2fdf3cf9d385c`.
 - Real PR create succeeded as
-  [PR #1](https://github.com/WilliamLi0623/codex-homelab-p14-e2e-20260921/pull/1).
+  [PR #1](https://github.com/<owner>/codex-homelab-p14-e2e-20260921/pull/1).
 - The live `p14live` test then performed a canceled push attempt, classified it
   as `UNKNOWN`, reconciled by observing/creating the open PR, and ran a second
   reconciliation that reused PR #1 without another push or PR creation.
