@@ -21,6 +21,40 @@ deployment token, including when called without `LoadConfig`. All redirects
 are refused; mutating redirect responses retain UNKNOWN and must be reconciled.
 Tests use synthetic tokens and fake transports or trusted test TLS servers.
 
+## LXC lifecycle contract (W4a, source and fakes)
+
+Worker inventory, configuration, clone, boot and destroy use LXC endpoints.
+Standard and large clones use templates 3900 and 3901; allocation remains
+3000–3899. VM101's separate snapshot/rollback endpoints are unchanged.
+Creation persists an immutable VMID/template/card/attempt/profile and
+node/host/SSH-fingerprint binding before any write. `ProxmoxHTTPConfig.WorkerHosts`
+supplies trusted deployment bindings; none are inferred from tags, DNS or a
+tool argument. The command's environment wiring and actual key enrollment are
+still pending: without a binding, production creation refuses before submission.
+
+Clone, configuration and boot each have durable intent, original reply and
+readback records. Clone and boot require their exact node/type/source-or-target
+UPID to finish successfully. Configuration requires the synchronous null
+acknowledgement and exact metadata/tag readback; unexpected asynchronous replies
+remain UNKNOWN. A create reply is usable only after the bound guest is observed
+RUNNING. Repeated completed calls return the historical immutable reply;
+`get_worker` reads current status.
+
+`reconcile_worker` reads original receipts and may then issue a later step
+whose intent has never been recorded, under the same create operation. Its MCP
+annotation therefore declares a write. A submitted step is never repeated.
+Lost config acknowledgements can settle by exact readback; missing clone/boot
+UPIDs remain UNKNOWN, even if a matching guest exists. No task search, new
+key/card or inventory adoption substitutes for the missing receipt.
+`reconcile_run` accepts only run-step keys and cannot advance worker creation.
+
+Destroy retains the terminal-plus-custody interlock and also checks the bound
+host for active runs. Original destroy-UPID custody, host generation/enrollment,
+checkout preparation, maintenance/recovery admission and live PVE compatibility
+remain later work. Existing journal-v2 records without lifecycle receipts are
+not upgraded from inventory; historical non-RUNNING create results are refused.
+The production start and settlement fences remain unchanged.
+
 ## P3 integration and the start fence
 
 `cmd/homelab-run-agent` is present in this tree. The production SSH adapter keeps
@@ -130,5 +164,6 @@ settlement fences above remain intact.
 V1 explicitly refuses `reuse_worker` / `switch_harness` tools and reuse/switching
 options. A new attempt may choose a different harness only after settlement, on a
 fresh worker. Earlier attempt workers must be destroyed before creating the next
-one for that card. Previously pinned hosts cannot be reused; exact host-generation
-and VMID binding await W4. No idle timeout grants reuse or cleanup authority.
+one for that card. Previously pinned hosts cannot be reused; W4a carries the exact
+VMID/host/fingerprint binding, while host generation and enrollment remain pending.
+No idle timeout grants reuse or cleanup authority.

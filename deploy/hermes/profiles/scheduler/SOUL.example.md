@@ -117,8 +117,10 @@ failure (PARTIAL, source-read). Exit 75 always requeues regardless.
   The journal is version 2; legacy card:step keys/journals are refused, not migrated.
   New create/start admission is conservatively blocked journal-wide by UNKNOWN
   or an unsettled run, even if the caller changes card, host, worker or key.
-- On outcome_uncertain call ONLY reconcile_*, never resend; the result
-  exits 78 and is settled only by the reconcile_* tools.
+- On outcome_uncertain never resend; the result exits 78. Worker reconciliation
+  may submit config/boot writes and belongs to the authorized runner profile.
+  Preserve the original card, attempt and key and use the same-card escalation
+  path above for instructions; the scheduler's ops tools read backend state only.
 - Never change harness or identity inside a run.
 
 <!-- OPEN (confirm live during P6 setup; never assert as capability):

@@ -18,22 +18,24 @@ import (
 // from deployment configuration (env var name in Config.TokenEnvVar), never
 // from source.
 type ProxmoxHTTPConfig struct {
-	BaseURL string
-	Node    string
-	Pool    string
-	Token   string
-	Client  *http.Client
+	BaseURL     string
+	Node        string
+	Pool        string
+	Token       string
+	Client      *http.Client
+	WorkerHosts map[int]WorkerHost
 }
 
 // ProxmoxHTTP is the production Proxmox boundary. Tests use fakes; this type
 // exists so the redirect-refusal and reply-framing policy is shared and
 // reviewed in one place.
 type ProxmoxHTTP struct {
-	baseURL string
-	node    string
-	pool    string
-	token   string
-	client  *http.Client
+	baseURL     string
+	node        string
+	pool        string
+	token       string
+	client      *http.Client
+	workerHosts map[int]WorkerHost
 }
 
 // NewProxmoxHTTP builds an HTTPS-only boundary with redirect refusal on the client.
@@ -48,12 +50,17 @@ func NewProxmoxHTTP(config ProxmoxHTTPConfig) *ProxmoxHTTP {
 	// UNKNOWN (H4) instead of resubmitting credentials or bodies elsewhere.
 	refusing := *client
 	refusing.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	hosts := make(map[int]WorkerHost, len(config.WorkerHosts))
+	for id, host := range config.WorkerHosts {
+		hosts[id] = host
+	}
 	return &ProxmoxHTTP{
-		baseURL: strings.TrimRight(config.BaseURL, "/"),
-		node:    config.Node,
-		pool:    config.Pool,
-		token:   config.Token,
-		client:  &refusing,
+		baseURL:     strings.TrimRight(config.BaseURL, "/"),
+		node:        config.Node,
+		pool:        config.Pool,
+		token:       config.Token,
+		client:      &refusing,
+		workerHosts: hosts,
 	}
 }
 
@@ -150,12 +157,21 @@ func (p *ProxmoxHTTP) MutateForTest(ctx context.Context, method, path string, fo
 // recordMetadata is carried by the platform description and binds the card,
 // profile and operation key. Tags alone cannot prove parameter equivalence.
 type recordMetadata struct {
-	CardID  string
-	Profile Profile
-	Key     string
+	CardID   string
+	Profile  Profile
+	Key      string
+	VMID     int
+	Template int
+	Binding  WorkerBinding
 }
 
 func (p *ProxmoxHTTP) request(ctx context.Context, method, path string, form url.Values, out any) error {
+	return p.requestResult(ctx, method, path, form, out, false)
+}
+
+// allowNull is used only to retain the exact synchronous config acknowledgement.
+// Reads and async task submissions still refuse null/missing evidence.
+func (p *ProxmoxHTTP) requestResult(ctx context.Context, method, path string, form url.Values, out any, allowNull bool) error {
 	response, err := p.do(ctx, method, path, form)
 	if err != nil {
 		return err
@@ -174,7 +190,7 @@ func (p *ProxmoxHTTP) request(ctx context.Context, method, path string, form url
 	var envelope struct {
 		Data json.RawMessage `json:"data"`
 	}
-	if json.Unmarshal(payload, &envelope) != nil || len(envelope.Data) == 0 || (out != nil && string(envelope.Data) == "null") {
+	if json.Unmarshal(payload, &envelope) != nil || len(envelope.Data) == 0 || (out != nil && !allowNull && string(envelope.Data) == "null") {
 		return ErrOutcomeUncertain
 	}
 	if out != nil && json.Unmarshal(envelope.Data, out) != nil {
@@ -183,7 +199,10 @@ func (p *ProxmoxHTTP) request(ctx context.Context, method, path string, form url
 	return nil
 }
 func (p *ProxmoxHTTP) guestPath(id int) string {
-	return "/nodes/" + url.PathEscape(p.node) + "/qemu/" + strconv.Itoa(id)
+	return "/nodes/" + url.PathEscape(p.node) + "/lxc/" + strconv.Itoa(id)
+}
+func (p *ProxmoxHTTP) vm101Path() string {
+	return "/nodes/" + url.PathEscape(p.node) + "/qemu/101"
 }
 func (p *ProxmoxHTTP) ListWorkers(ctx context.Context) ([]ProxmoxGuest, error) {
 	var records []struct {
@@ -196,13 +215,18 @@ func (p *ProxmoxHTTP) ListWorkers(ctx context.Context) ([]ProxmoxGuest, error) {
 		return nil, err
 	}
 	out := []ProxmoxGuest{}
+	seen := map[int]bool{}
 	for _, r := range records {
+		if r.VMID <= 0 || seen[r.VMID] {
+			return nil, ErrOutcomeUncertain
+		}
+		seen[r.VMID] = true
 		if r.VMID < DynamicVMIDMin || r.VMID > DynamicVMIDMax {
 			continue
 		}
 		// Reserve every dynamic ID, even when another pool/type owns it. Refuse
 		// admission on an unproven census instead of allocating over that guest.
-		if r.Node != p.node || r.Type != "qemu" || r.Pool != PoolCodexWorkers {
+		if r.Node != p.node || r.Type != "lxc" || r.Pool != PoolCodexWorkers {
 			return nil, ErrOutcomeUncertain
 		}
 		g, err := p.GetGuest(ctx, r.VMID)
@@ -214,6 +238,9 @@ func (p *ProxmoxHTTP) ListWorkers(ctx context.Context) ([]ProxmoxGuest, error) {
 	return out, nil
 }
 func (p *ProxmoxHTTP) GetGuest(ctx context.Context, id int) (ProxmoxGuest, error) {
+	return p.readGuest(ctx, id, true)
+}
+func (p *ProxmoxHTTP) readGuest(ctx context.Context, id int, requireTags bool) (ProxmoxGuest, error) {
 	if err := validateVMID(id); err != nil {
 		return ProxmoxGuest{}, err
 	}
@@ -243,7 +270,10 @@ func (p *ProxmoxHTTP) GetGuest(ctx context.Context, id int) (ProxmoxGuest, error
 	}
 	inPool := false
 	for _, member := range pool.Members {
-		if member.VMID == id && member.Node == p.node && member.Type == "qemu" {
+		if member.VMID == id {
+			if inPool || member.Node != p.node || member.Type != "lxc" {
+				return ProxmoxGuest{}, ErrOutcomeUncertain
+			}
 			inPool = true
 		}
 	}
@@ -254,9 +284,18 @@ func (p *ProxmoxHTTP) GetGuest(ctx context.Context, id int) (ProxmoxGuest, error
 	if json.Unmarshal([]byte(conf.Description), &metadata) != nil {
 		return ProxmoxGuest{}, ErrOutcomeUncertain
 	}
-	g := ProxmoxGuest{VMID: state.VMID, Pool: p.pool, Tags: strings.Split(conf.Tags, ";"), Status: state.Status, CardID: metadata.CardID, Profile: metadata.Profile, IdempotencyKey: metadata.Key}
-	if err := validateGuest(g, id, "", ""); err != nil {
-		return ProxmoxGuest{}, err
+	c := &workerCreation{Request: CreateWorkerRequest{CardID: metadata.CardID, Profile: metadata.Profile, IdempotencyKey: metadata.Key},
+		VMID: metadata.VMID, Template: metadata.Template, Binding: metadata.Binding}
+	if validateCreation(c) != nil || metadata.VMID != id || metadata.Binding.Node != p.node || p.pool != PoolCodexWorkers ||
+		p.workerHosts[id] != (WorkerHost{metadata.Binding.Host, metadata.Binding.HostKey}) ||
+		(state.Status != WorkerStatusRunning && state.Status != WorkerStatusStopped) {
+		return ProxmoxGuest{}, ErrOutcomeUncertain
+	}
+	g := ProxmoxGuest{VMID: state.VMID, Pool: p.pool, Tags: strings.Split(conf.Tags, ";"), Status: state.Status, CardID: metadata.CardID, Profile: metadata.Profile, IdempotencyKey: metadata.Key, Binding: metadata.Binding}
+	if requireTags {
+		if err := validateGuest(g, id, "", ""); err != nil {
+			return ProxmoxGuest{}, err
+		}
 	}
 	return g, nil
 }
@@ -283,8 +322,7 @@ func (p *ProxmoxHTTP) FindByCard(ctx context.Context, card string) (ProxmoxGuest
 	return ProxmoxGuest{}, false, nil
 }
 func (p *ProxmoxHTTP) taskDone(ctx context.Context, receipt string, id int, kind string) (bool, error) {
-	parts := strings.Split(receipt, ":")
-	if len(parts) != 9 || parts[0] != "UPID" || parts[1] != p.node || parts[5] != kind || parts[6] != strconv.Itoa(id) {
+	if !validTaskReceipt(receipt, p.node, id, kind) {
 		return false, ErrOutcomeUncertain
 	}
 	var result struct {
@@ -294,51 +332,34 @@ func (p *ProxmoxHTTP) taskDone(ctx context.Context, receipt string, id int, kind
 	if err := p.request(ctx, http.MethodGet, "/nodes/"+url.PathEscape(p.node)+"/tasks/"+url.PathEscape(receipt)+"/status", nil, &result); err != nil {
 		return false, err
 	}
-	return result.Status == "stopped" && result.ExitStatus == "OK", nil
+	if result.Status == "running" && result.ExitStatus == "" {
+		return false, nil
+	}
+	if result.Status != "stopped" || result.ExitStatus != "OK" {
+		return false, ErrOutcomeUncertain
+	}
+	return true, nil
 }
 
-// waitTask only polls the receipt. It never repeats the clone submission.
-func (p *ProxmoxHTTP) waitTask(ctx context.Context, receipt string, id int, kind string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		done, err := p.taskDone(ctx, receipt, id, kind)
-		if err != nil || done {
-			return done, err
+func validTaskReceipt(receipt, node string, id int, kind string) bool {
+	parts := strings.Split(receipt, ":")
+	if len(parts) != 9 || parts[0] != "UPID" || parts[1] != node || parts[5] != kind || parts[6] != strconv.Itoa(id) || parts[7] == "" || parts[8] != "" {
+		return false
+	}
+	for _, field := range parts[2:5] {
+		if len(field) == 0 || len(field) > 16 {
+			return false
 		}
-		select {
-		case <-ctx.Done():
-			return false, ErrOutcomeUncertain
-		case <-ticker.C:
+		if _, err := strconv.ParseUint(field, 16, 64); err != nil {
+			return false
 		}
 	}
+	return true
 }
 func (p *ProxmoxHTTP) CreateGuest(ctx context.Context, r CreateWorkerRequest, id int) (ProxmoxGuest, error) {
-	ctx = context.WithValue(ctx, operationKeyContext{}, r.IdempotencyKey)
-	if validateVMID(id) != nil || checkIdempotencyKey(r.CardID, r.IdempotencyKey, "create") != nil {
-		return ProxmoxGuest{}, ErrInvalidArguments
-	}
-	template := 3900
-	if r.Profile == ProfileLarge {
-		template = 3901
-	}
-	metadata, _ := json.Marshal(recordMetadata{r.CardID, r.Profile, r.IdempotencyKey})
-	form := url.Values{"newid": {strconv.Itoa(id)}, "full": {"1"}, "pool": {p.pool}, "name": {"worker-" + r.CardID}, "description": {string(metadata)}}
-	var receipt string
-	if err := p.request(ctx, http.MethodPost, p.guestPath(template)+"/clone", form, &receipt); err != nil {
-		return ProxmoxGuest{}, ErrOutcomeUncertain
-	}
-	done, err := p.waitTask(ctx, receipt, template, "qmclone")
-	if err != nil || !done {
-		return ProxmoxGuest{}, ErrOutcomeUncertain
-	}
-	// Only a proven clone completion permits the distinct metadata operation.
-	if err = p.request(ctx, http.MethodPut, p.guestPath(id)+"/config", url.Values{"tags": {TagWorker + ";" + CardTagPrefix + r.CardID}, "description": {string(metadata)}}, nil); err != nil {
-		return ProxmoxGuest{}, ErrOutcomeUncertain
-	}
-	return p.GetGuest(ctx, id)
+	// The old monolithic entry cannot provide durable per-step evidence.
+	// Server uses workerLifecycle under its locked journal instead.
+	return ProxmoxGuest{}, ErrOutcomeUncertain
 }
 func (p *ProxmoxHTTP) DestroyGuest(ctx context.Context, id int, key string) error {
 	ctx = context.WithValue(ctx, operationKeyContext{}, key)
@@ -349,7 +370,7 @@ func (p *ProxmoxHTTP) DestroyGuest(ctx context.Context, id int, key string) erro
 	if err := p.request(ctx, http.MethodDelete, p.guestPath(id), nil, &receipt); err != nil {
 		return ErrOutcomeUncertain
 	}
-	done, err := p.taskDone(ctx, receipt, id, "qmdestroy")
+	done, err := p.taskDone(ctx, receipt, id, "vzdestroy")
 	if err != nil || !done {
 		return ErrOutcomeUncertain
 	}
@@ -362,7 +383,7 @@ func snapshotName(label, key string) string {
 func (p *ProxmoxHTTP) SnapshotVM101(ctx context.Context, label, key string) (string, error) {
 	ctx = context.WithValue(ctx, operationKeyContext{}, key)
 	var receipt string
-	err := p.request(ctx, http.MethodPost, p.guestPath(101)+"/snapshot", url.Values{"snapname": {snapshotName(label, key)}, "description": {key}}, &receipt)
+	err := p.request(ctx, http.MethodPost, p.vm101Path()+"/snapshot", url.Values{"snapname": {snapshotName(label, key)}, "description": {key}}, &receipt)
 	return receipt, err
 }
 func (p *ProxmoxHTTP) RollbackVM101(ctx context.Context, label, confirm, key string) (string, error) {
@@ -373,7 +394,7 @@ func (p *ProxmoxHTTP) RollbackVM101(ctx context.Context, label, confirm, key str
 		return "", ErrInvalidArguments
 	}
 	var receipt string
-	err := p.request(ctx, http.MethodPost, p.guestPath(101)+"/snapshot/"+url.PathEscape(label)+"/rollback", nil, &receipt)
+	err := p.request(ctx, http.MethodPost, p.vm101Path()+"/snapshot/"+url.PathEscape(label)+"/rollback", nil, &receipt)
 	return receipt, err
 }
 func (p *ProxmoxHTTP) ObserveVM101(ctx context.Context, receipt, kind string) (bool, error) {

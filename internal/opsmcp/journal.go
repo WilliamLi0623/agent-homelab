@@ -29,6 +29,7 @@ type operation struct {
 	Custody   *CustodyReceipt
 	Worker    *WorkerView
 	Completed *completionReceipt
+	Creation  *workerCreation
 }
 
 // wireSubmission records intent for each distinct HTTP mutation before transport.
@@ -152,7 +153,22 @@ func (s *Server) load() error {
 			if o.Kind != "create_worker" || json.Unmarshal(o.Params, &req) != nil || req.CardID != o.Card || req.IdempotencyKey != key || req.Profile != o.Profile || w.Profile != o.Profile || w.CardID != o.Card || w.VMID != o.VMID || validateVMID(w.VMID) != nil || (w.Profile != ProfileStandard && w.Profile != ProfileLarge) {
 				return ErrOutcomeUncertain
 			}
-			if _, err := ParseWorkerStatus(string(w.Status)); err != nil || w.Status == WorkerStatusUnknown {
+			if w.Status != WorkerStatusRunning {
+				return ErrOutcomeUncertain
+			}
+			if (w.Kind != "" || w.Node != "" || w.Host != "" || w.HostKey != "") && o.Creation == nil {
+				return ErrOutcomeUncertain
+			}
+		}
+		if o.Creation != nil {
+			var req CreateWorkerRequest
+			if o.Kind != "create_worker" || json.Unmarshal(o.Params, &req) != nil || o.Creation.Request != req ||
+				req.CardID != o.Card || req.IdempotencyKey != o.Key || o.Creation.VMID != o.VMID ||
+				o.Creation.Request.Profile != o.Profile || validateCreation(o.Creation) != nil {
+				return ErrOutcomeUncertain
+			}
+			if o.Worker != nil && (!o.Creation.Boot.Observed || o.Worker.Host != o.Creation.Binding.Host ||
+				o.Worker.HostKey != o.Creation.Binding.HostKey || o.Worker.Kind != o.Creation.Binding.Kind || o.Worker.Node != o.Creation.Binding.Node) {
 				return ErrOutcomeUncertain
 			}
 		}
@@ -293,6 +309,14 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		if o.Released {
 			return nil, ErrOutcomeUncertain
 		}
+		if o.Creation != nil {
+			return s.advanceCreation(ctx, o)
+		}
+		if _, staged := s.proxmox.(workerLifecycle); staged {
+			// Old records without per-step receipts cannot be upgraded from
+			// present-day inventory.
+			return nil, ErrOutcomeUncertain
+		}
 		var req CreateWorkerRequest
 		if json.Unmarshal(o.Params, &req) != nil {
 			return nil, ErrOutcomeUncertain
@@ -305,7 +329,7 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		if err = validateGuest(g, 0, o.Card, req.Profile); err != nil {
 			return nil, ErrOutcomeUncertain
 		}
-		if g.IdempotencyKey != o.Key || (o.VMID != 0 && g.VMID != o.VMID) {
+		if g.IdempotencyKey != o.Key || (o.VMID != 0 && g.VMID != o.VMID) || g.Status != WorkerStatusRunning {
 			return nil, ErrOutcomeUncertain
 		}
 		o.VMID = g.VMID

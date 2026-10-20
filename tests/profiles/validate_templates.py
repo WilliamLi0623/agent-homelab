@@ -44,7 +44,9 @@ RECONCILE_TOOLS = ['reconcile_worker', 'reconcile_run']
 RUN_TOOLS = ['create_worker', 'list_workers', 'get_worker', 'destroy_worker',
              'start_run', 'get_run', 'tail_run', 'cancel_run', 'collect_run'] + RECONCILE_TOOLS
 PROFILE_TOOLS = {
-    'planner': READ_TOOLS + RECONCILE_TOOLS,
+    # Worker reconciliation can submit config/boot; only runners may call it.
+    # collect_run reads completion metadata, without a backend export.
+    'planner': READ_TOOLS + ['reconcile_run'],
     'scheduler': READ_TOOLS,
     'runner': RUN_TOOLS,
     'vm101-runner': [],  # Dormant lane: no VM101 tools until separately approved.

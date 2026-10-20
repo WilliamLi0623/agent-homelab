@@ -49,7 +49,7 @@ func completionReply(o *operation, operations map[string]*operation) (any, error
 			(v.Profile != ProfileStandard && v.Profile != ProfileLarge) {
 			return nil, ErrOutcomeUncertain
 		}
-		if _, err := ParseWorkerStatus(string(v.Status)); err != nil || v.Status == WorkerStatusUnknown {
+		if v.Status != WorkerStatusRunning {
 			return nil, ErrOutcomeUncertain
 		}
 		return v, nil

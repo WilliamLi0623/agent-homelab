@@ -44,6 +44,17 @@ class TemplateTests(unittest.TestCase):
     def test_all_six_actual_templates_and_both_artifact_sets(self):
         self.assertEqual(self.validate(), 6)
 
+    def test_planner_and_scheduler_reject_worker_continuation(self):
+        for profile in ('planner', 'scheduler'):
+            filename = 'profiles/' + profile + '/config.example.yaml'
+            with self.subTest(profile=profile):
+                document = yaml.safe_load((self.templates / filename).read_text())
+                tools = document['mcp_servers']['homelab-ops-mcp']['tools']['include']
+                self.assertNotIn('reconcile_worker', tools)
+                self.reject_mutation(filename, lambda d:
+                    d['mcp_servers']['homelab-ops-mcp']['tools']['include'].append(
+                        'reconcile_worker'))
+
     def test_every_required_top_level_mapping_cannot_be_misnested(self):
         for filename in FILES:
             document = yaml.safe_load((self.templates / filename).read_text())
