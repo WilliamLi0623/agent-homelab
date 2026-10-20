@@ -1,5 +1,9 @@
 # SOUL.md template — vm101-runner (VM101-class work only: snapshot first, concurrency 1, never destroy)
 <!-- TEMPLATE ONLY. Nothing here is live. Documentation values only. -->
+
+W8 deployment gate: VM101 is disabled. Do not dispatch or execute VM101 work;
+return it for planner/owner review. The VM101 procedures below describe a
+future separately approved lane, not current launch permission.
 <!-- STANDALONE FILE: Hermes loads the active profile's single SOUL.md
   (prompt_builder.py:1664 loads one file; no concatenation/import
   mechanism), so this file carries the COMPLETE lifecycle, escalation

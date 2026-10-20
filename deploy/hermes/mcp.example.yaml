@@ -39,12 +39,19 @@ mcp_servers:
     connect_timeout: 60 # PROVEN default, seconds.
     timeout: 300 # PROVEN accepted per-server key (mcp_tool_common.py:44-57).
     env:
-      # String values may use ${VAR} / ${env:VAR} (PROVEN). Put the MCP token
-      # (if any) in the ACTIVE profile's 0600 .env and reference it BY NAME
-      # only — never a value in this file. Example shape (names only):
-      # HOMELAB_OPS_MCP_TOKEN: "${HOMELAB_OPS_MCP_TOKEN}"
-      PROXMOX_API_URL: "https://pve-node.example.invalid:8006/api2/json" # doc value
-      PROXMOX_SSH_TARGET: "<pve-ssh-alias>" # deployment config; name only
+      # Same complete ops configuration in every profile; see README.
+      # Private values are resolved by name; VM101 stays disabled.
+      HOMELAB_OPS_MCP_PVE_BASE_URL: "${HOMELAB_OPS_MCP_PVE_BASE_URL}"
+      HOMELAB_OPS_MCP_PVE_NODE: "${HOMELAB_OPS_MCP_PVE_NODE}"
+      HOMELAB_OPS_MCP_PVE_TOKEN: "${HOMELAB_OPS_MCP_PVE_TOKEN}"
+      HOMELAB_OPS_MCP_SSH_HOSTS: "${HOMELAB_OPS_MCP_SSH_HOSTS}"
+      HOMELAB_OPS_MCP_VM101_HOST: "${HOMELAB_OPS_MCP_VM101_HOST}"
+      HOMELAB_OPS_MCP_SSH_BINARY: "${HOMELAB_OPS_MCP_SSH_BINARY}"
+      HOMELAB_OPS_MCP_STATE_PATH: "${HOMELAB_OPS_MCP_STATE_PATH}"
+      HOMELAB_OPS_MCP_AUDIT_PATH: "${HOMELAB_OPS_MCP_AUDIT_PATH}"
+      HOMELAB_OPS_MCP_MAX_WORKERS: "${HOMELAB_OPS_MCP_MAX_WORKERS}"
+      HOMELAB_OPS_MCP_MAX_LARGE: "${HOMELAB_OPS_MCP_MAX_LARGE}"
+      HOMELAB_OPS_MCP_VM101_MAX_RUNS: "0"
     tools:
       # One allowlist per profile (see profiles/*/config.example.yaml).
       # Shape reminder: include wins over exclude; include: [] = nothing.

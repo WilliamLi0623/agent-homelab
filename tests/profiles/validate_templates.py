@@ -7,9 +7,11 @@ reviewing this contract. The fixture preflight verifies synthetic bytes only.
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 
 import yaml
+import ops_config
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('preflight', ROOT / 'tools/provisioning/preflight.py')
@@ -45,17 +47,16 @@ PROFILE_TOOLS = {
     'planner': READ_TOOLS + RECONCILE_TOOLS,
     'scheduler': READ_TOOLS,
     'runner': RUN_TOOLS,
-    'vm101-runner': ['snapshot_vm101', 'rollback_vm101'] + RUN_TOOLS,
+    'vm101-runner': [],  # Dormant lane: no VM101 tools until separately approved.
 }
 DISABLED = ['terminal', 'browser', 'code_execution', 'delegation',
             'cronjob', 'file', 'computer_use', 'skills']
 
 
-def server(tools, shared=False):
+def server(tools):
     return {'command': '/usr/local/bin/homelab-ops-mcp', 'args': ['stdio'],
             'cwd': '/home/<user>', 'connect_timeout': 60, 'timeout': 300,
-            'env': {'PROXMOX_API_URL': 'https://pve-node.example.invalid:8006/api2/json',
-                    'PROXMOX_SSH_TARGET': '<pve-ssh-alias>'} if shared else {},
+            'env': dict(ops_config.ENVIRONMENT),
             'tools': {'include': tools, 'exclude': []}}
 
 
@@ -68,14 +69,14 @@ def contracts():
     result = {
         'kanban.example.yaml': {
             'kanban': {'dispatch_in_gateway': True, 'dispatch_interval_seconds': 60,
-                       'dispatch_profiles': ['planner', 'runner', 'vm101-runner'],
+                       'dispatch_profiles': ['planner', 'runner'],
                        'auto_decompose': False, 'auto_decompose_per_tick': 3,
                        'review_dispatch': True, 'reconcile_orphans': True,
                        'dispatch_stale_timeout_seconds': 14400, 'failure_limit': 1,
                        'max_in_progress': None, 'max_in_progress_per_profile': 1},
             'auxiliary': {'kanban_decomposer': {
                 'provider': 'anthropic', 'model': 'claude-sonnet-5-5'}}},
-        'mcp.example.yaml': {'mcp_servers': {'homelab-ops-mcp': server([], shared=True)}},
+        'mcp.example.yaml': {'mcp_servers': {'homelab-ops-mcp': server([])}},
     }
     for profile, tools in PROFILE_TOOLS.items():
         result['profiles/' + profile + '/config.example.yaml'] = {
@@ -88,6 +89,33 @@ def contracts():
     return result
 
 
+def validate_ops_consumer(source):
+    """Pin names to the actual loader, including its indirect token/limit keys.
+
+    This intentionally narrow source check fails closed if the loader's shape
+    changes. Native Go tests separately exercise its semantics and transports.
+    """
+    try:
+        loader = source.split('func LoadConfig(env map[string]string) (Config, error) {', 1)[1]
+        loader = loader.split('\n}\n', 1)[0]
+    except IndexError:
+        raise TemplateError('ops loader shape changed; review the template contract') from None
+    names = set(re.findall(r'"(HOMELAB_OPS_MCP_[A-Z0-9_]+)"', loader))
+    if names != set(ops_config.ENVIRONMENT):
+        raise TemplateError('ops loader input names differ from the template contract')
+
+
+def template_environments(template_dir):
+    result = {}
+    for profile in ops_config.PROFILES:
+        name = 'mcp.example.yaml' if profile == 'shared' else (
+            'profiles/' + profile + '/config.example.yaml')
+        document = yaml.load((Path(template_dir) / name).read_text(encoding='utf-8'),
+                             Loader=UniqueLoader)
+        result[profile] = document['mcp_servers']['homelab-ops-mcp']['env']
+    return result
+
+
 def validate_bundle(template_dir, fixtures_dir):
     if yaml.__version__ != '6.0.3':
         raise TemplateError('install the exact tests/requirements.txt parser pin')
@@ -97,6 +125,7 @@ def validate_bundle(template_dir, fixtures_dir):
     if {p.relative_to(template_dir).as_posix() for p in paths} != set(expected):
         raise TemplateError('Hermes YAML inventory must contain exactly the six reviewed templates')
     try:
+        validate_ops_consumer((ROOT / 'internal/opsmcp/server.go').read_text(encoding='utf-8'))
         for name, contract in expected.items():
             path = template_dir / name
             if path.is_symlink():
@@ -122,10 +151,19 @@ def validate_bundle(template_dir, fixtures_dir):
 
 def main():
     try:
+        if sys.argv[1:] not in ([], ['--check-ops-inputs']):
+            raise TemplateError('unsupported validation arguments')
         validate_bundle(ROOT / 'deploy/hermes', ROOT / 'tests/provisioning/fixtures')
-    except TemplateError as error:
+        if sys.argv[1:]:
+            # No environment fallback and no launch/output of resolved values.
+            ops_config.render(template_environments(ROOT / 'deploy/hermes'),
+                              ops_config.read_json(sys.stdin))
+    except (TemplateError, ops_config.ConfigError) as error:
         print('FAIL: ' + str(error), file=sys.stderr)
         return 1
+    if sys.argv[1:]:
+        print('Ops inputs: OK (offline only; no launch or installed resolver)')
+        return 0
     print('Six Hermes templates and two synthetic artifact sets: OK (structure only; no installed resolver)')
     return 0
 
