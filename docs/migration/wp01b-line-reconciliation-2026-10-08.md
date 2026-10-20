@@ -52,7 +52,7 @@ these earlier blockers or constitute whole-WP-01B acceptance.
 
 ## Immutable evidence and CI scope
 
-- f2d37b9: [run 37715937553](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37715937553)
+- f2d37b9: [run 37715937553](https://github.com/<owner>/codex-homelab/actions/runs/37715937553)
   completed SUCCESS, all six jobs. Linux build/vet/full tests, UI, hygiene,
   both race partitions and the original-name aggregate passed. Race packages:
   Store 1157.971s, runtime 380.560s, admission 3.026s, account 1.054s,
@@ -62,11 +62,11 @@ these earlier blockers or constitute whole-WP-01B acceptance.
   negative controls and fixed. Exact 0c2a605..813d108 and
   813d108..f2d37b9 supplements APPROVE. Reviewers did not execute tests.
   See PR #16 and its committed review/CI records.
-- 247af73: [run 37716166010](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37716166010)
+- 247af73: [run 37716166010](https://github.com/<owner>/codex-homelab/actions/runs/37716166010)
   completed FAILURE. Store exceeded the 25-minute package test timeout;
   runtime race passed 1054.385s. This is not a demonstrated race report and
   not a passing race gate. Its other three jobs passed.
-- Board-only 4a26b2e: [run 37717081383](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37717081383)
+- Board-only 4a26b2e: [run 37717081383](https://github.com/<owner>/codex-homelab/actions/runs/37717081383)
   passed four jobs. That tree changes only two documentation files relative
   to main; its CI does not validate either WP-01B implementation.
 
@@ -74,7 +74,7 @@ PR #16 is the standalone main-based implementation rollup. PRs #12-15 remain
 supporting slice evidence, and PR #9 remains the parallel historical line.
 Do not treat those dependent PRs as a required second integration route.
 The board update is documentation only. Rollup a607675 has its own exact-head
-[CI37719047029](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37719047029),
+[CI37719047029](https://github.com/<owner>/codex-homelab/actions/runs/37719047029),
 completed SUCCESS on all six jobs. Actual race results: Store1115.618s,
 runtime392.631s, admission3.029s, account1.055s, thread25.953s. Board7960946
 CI37719041779 passed four jobs. Neither result is a relabeling of predecessor CI.

@@ -36,7 +36,7 @@ Windows parent checks after repair, all exit 0:
 - commit identity d6f398b..f09b6d6: all 58 commits accepted, all signatures G.
 - schema-17 SQL diff e884926..f09b6d6: zero lines changed.
 
-Exact-head [CI37722850621](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37722850621)
+Exact-head [CI37722850621](https://github.com/<owner>/codex-homelab/actions/runs/37722850621)
 completed SUCCESS on the exact target, all six jobs: Linux build/vet/full tests,
 UI, hygiene, both race partitions and strict original-name aggregate. Actual
 race package results: Store 686.379s, runtime 571.017s, admission 3.034s,

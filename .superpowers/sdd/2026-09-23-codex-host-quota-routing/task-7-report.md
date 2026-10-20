@@ -32,16 +32,16 @@ Focused regression and existing MCP tests passed after implementation:
 
 ```text
 go test ./internal/mcp -run 'TestControllerForwardingCreatesFrozenRoutesForStartAndRetry|Test(StartAttemptCreatesInitialMCPAttempt|RetryCreatesANewAppendOnlyAttempt|DispatchTask)$' -count=1
-ok github.com/WilliamLi0623/codex-homelab/internal/mcp
+ok github.com/<owner>/codex-homelab/internal/mcp
 ```
 
 Required command passed:
 
 ```text
 go test ./internal/mcp ./cmd/mcp-gateway ./internal/api -count=1
-ok github.com/WilliamLi0623/codex-homelab/internal/mcp
-ok github.com/WilliamLi0623/codex-homelab/cmd/mcp-gateway
-ok github.com/WilliamLi0623/codex-homelab/internal/api
+ok github.com/<owner>/codex-homelab/internal/mcp
+ok github.com/<owner>/codex-homelab/cmd/mcp-gateway
+ok github.com/<owner>/codex-homelab/internal/api
 ```
 
 Both Go runs emitted the pre-existing command-host warning that the Go telemetry upload token could not be created under the user profile due to access denied. It did not affect test results; command-scoped caches were used and no project configuration was changed.

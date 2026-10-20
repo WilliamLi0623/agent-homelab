@@ -56,18 +56,18 @@ func TestPrepareNormalizesGitHubRepositoryShorthand(t *testing.T) {
 	workspace := filepath.Join(root, attemptID)
 	runner := &recordingRunner{}
 
-	if err := Prepare(context.Background(), "WilliamLi0623/codex-homelab", "codex-homelab-v3", workspace, attemptID, runner); err != nil {
+	if err := Prepare(context.Background(), "example-owner/codex-homelab", "codex-homelab-v3", workspace, attemptID, runner); err != nil {
 		t.Fatalf("Prepare() error = %v", err)
 	}
-	if got, want := runner.calls[0].args[5], "https://github.com/WilliamLi0623/codex-homelab.git"; got != want {
+	if got, want := runner.calls[0].args[5], "https://github.com/example-owner/codex-homelab.git"; got != want {
 		t.Fatalf("clone source = %q, want %q", got, want)
 	}
 }
 
 func TestPreparePreservesExplicitCloneSources(t *testing.T) {
 	for _, repository := range []string{
-		"https://github.com/WilliamLi0623/codex-homelab.git",
-		"git@github.com:WilliamLi0623/codex-homelab.git",
+		"https://github.com/example-owner/codex-homelab.git",
+		"git@github.com:example-owner/codex-homelab.git",
 		"/srv/git/codex-homelab.git",
 	} {
 		t.Run(repository, func(t *testing.T) {
