@@ -210,8 +210,9 @@ Neither the fake transport nor a synthetic receipt opens `ForcedSSH.ValidateStar
 `GetRun`, `FindRun`, `CollectRun` or production `Settled`. There is no frozen
 publisher invocation, live storage/SSH/PVE acceptance or release authorization.
 
-Native worktree leases intentionally remain held even after local collection.
-There is no production custody-acknowledgement/release verb in this slice. Failed
-or cancelled runs without a valid result remain held too; W3 owns cancellation
-semantics. Independent review of the entire chain is still required before
-production settlement or destructive cleanup can be enabled.
+Native worktree leases unconditionally remain held after success, pre-launch
+failure, cancellation and local collection. There is no production
+custody-acknowledgement/release verb in this slice; this source-only contract is
+not a completed production cleanup flow. W3 owns cancellation semantics.
+Independent review of the entire chain is still required before production
+settlement or destructive cleanup can be enabled.

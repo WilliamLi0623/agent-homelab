@@ -789,7 +789,13 @@ func (s *Store) resultBundle(r record, bundle string) error {
 	}
 	defer os.RemoveAll(scratch)
 	// Do not import host templates (configuration, refs or hooks) into scratch.
-	if _, e = repositoryGit(scratch, "", "init", "--bare", "--quiet", "--template=", scratch); e != nil {
+	// W1 accepts SHA-1 and SHA-256 commits. The isolated ref store must use
+	// the recorded base's format to resolve the source objects.
+	format := "sha1"
+	if len(r.Base) == 64 {
+		format = "sha256"
+	}
+	if _, e = repositoryGit(scratch, "", "init", "--bare", "--quiet", "--template=", "--object-format="+format, scratch); e != nil {
 		return e
 	}
 	objects, e := worktreeGit(r.Worktree, "rev-parse", "--path-format=absolute", "--git-path", "objects")

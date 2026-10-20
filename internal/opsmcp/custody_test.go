@@ -119,13 +119,18 @@ func custodyGit(t *testing.T, dir string, args ...string) string {
 }
 func custodyFixture(t *testing.T) (*Server, *FakeCustodyTransport, *fakeProxmox, Config, *custodySource, *countedCustody, string, StartRunRequest, RunRecord) {
 	t.Helper()
+	return custodyIdentityFixture(t, "c1", "sha1")
+}
+
+func custodyIdentityFixture(t *testing.T, card, format string) (*Server, *FakeCustodyTransport, *fakeProxmox, Config, *custodySource, *countedCustody, string, StartRunRequest, RunRecord) {
+	t.Helper()
 	ctx := context.Background()
 	cfg := testConfig(t)
 	p := newFakeProxmox()
 	runs := newFakeSSH()
 	source := t.TempDir()
 	storageRoot := t.TempDir()
-	custodyGit(t, source, "init", "--quiet", "--template=", "-b", "result")
+	custodyGit(t, source, "init", "--quiet", "--template=", "--object-format="+format, "-b", "result")
 	os.WriteFile(filepath.Join(source, "content"), []byte("synthetic base"), 0600)
 	custodyGit(t, source, "add", "content")
 	custodyGit(t, source, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "base")
@@ -141,11 +146,11 @@ func custodyFixture(t *testing.T) (*Server, *FakeCustodyTransport, *fakeProxmox,
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256(bytes)
-	req := attemptRequest("c1", 1, "worker-1")
+	req := attemptRequest(card, 1, "worker-1")
 	req.BaseRef = base
 	req.Repo = source
 	rec := RunRecord{ResultCommit: result, RunID: runIdentity(req), Status: RunStatusDone, CardID: req.CardID, Host: req.Host, Harness: req.Harness}
-	r := resultcustody.Seal(CustodyReceipt{Key: "c1:attempt:1:collect", RequestHash: nativeRequest(req).Hash(), CardID: req.CardID, Attempt: 1, RunID: rec.RunID, Status: "done", Base: base, Result: result, SHA256: hex.EncodeToString(digest[:]), Size: int64(len(bytes))})
+	r := resultcustody.Seal(CustodyReceipt{Key: stepKey(card, 1, "collect"), RequestHash: nativeRequest(req).Hash(), CardID: req.CardID, Attempt: 1, RunID: rec.RunID, Status: "done", Base: base, Result: result, SHA256: hex.EncodeToString(digest[:]), Size: int64(len(bytes))})
 	src := &custodySource{path: path, receipt: r}
 	fs, err := resultcustody.NewFilesystem(storageRoot)
 	if err != nil {
@@ -154,7 +159,7 @@ func custodyFixture(t *testing.T) (*Server, *FakeCustodyTransport, *fakeProxmox,
 	storage := &countedCustody{Storage: fs}
 	transport := &FakeCustodyTransport{SSHExecutor: runs, Source: src, Storage: storage}
 	s := NewServer(p, transport, cfg, NullAudit())
-	if _, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}); err != nil {
+	if _, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: card, IdempotencyKey: stepKey(card, 1, "create")}); err != nil {
 		t.Fatal(err)
 	}
 	attemptStart(t, s, req)

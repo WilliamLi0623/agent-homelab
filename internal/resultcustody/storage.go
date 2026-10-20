@@ -20,7 +20,10 @@ import (
 const MaxBundleSize int64 = 64 << 20
 
 var ErrCustody = errors.New("result custody unverified")
-var idPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+// Match W1's distinct card and run domains; a valid card can be longer than a run.
+var cardIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$`)
+var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 var hashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var commitPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
@@ -48,7 +51,7 @@ func (r Receipt) reference() string {
 }
 func Seal(r Receipt) Receipt { r.Reference = r.reference(); return r }
 func (r Receipt) Validate() error {
-	if !idPattern.MatchString(r.CardID) || !idPattern.MatchString(r.RunID) || r.Attempt < 1 || r.Attempt > 2147483647 ||
+	if !cardIDPattern.MatchString(r.CardID) || !runIDPattern.MatchString(r.RunID) || r.Attempt < 1 || r.Attempt > 2147483647 ||
 		r.Key != r.CardID+":attempt:"+strconv.FormatInt(r.Attempt, 10)+":collect" || !hashPattern.MatchString(r.RequestHash) ||
 		!commitPattern.MatchString(r.Base) || !commitPattern.MatchString(r.Result) || len(r.Base) != len(r.Result) ||
 		!hashPattern.MatchString(r.SHA256) || r.Size <= 0 || r.Size > MaxBundleSize || r.Reference != r.reference() ||
