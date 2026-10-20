@@ -64,7 +64,7 @@ refuse() { log "REFUSE: $1"; exit 1; }
 trap 'log "failure; inspect pending latch and platform state before retry"' ERR
 
 pending_status() {
-    log 'pending reset: automatic work is stopped because a prior live step has no confirmed completion'
+    log 'pending reset: UNKNOWN outcome; automatic work is stopped because a prior live step has no confirmed completion'
     if [[ -f $PENDING && ! -L $PENDING ]]; then
         trusted_path "$PENDING"
         # Never print arbitrary latch contents.
@@ -72,13 +72,14 @@ pending_status() {
         while IFS='=' read -r key value; do
             if [[ $key == step ]]; then
                 case "$value" in
-                    stop-runner|shutdown|rollback|start) log "unconfirmed step=$value" ;;
+                    stuck-stop-runner|stop-runner|shutdown|rollback|start) log "unconfirmed step=$value" ;;
                     *) log 'unconfirmed step=unrecognized; inspect the protected record locally' ;;
                 esac
             fi
         done < "$PENDING"
     fi
     log 'RECOVERY: disable timer; read the PVE shutdown task log and confirm its terminal result; run pct status for the configured VMID; stop manually only after an operator decision; reconcile all other pending operations and preserve evidence'
+    log 'RECOVERY: for stuck-stop-runner, reconcile the original service stop with guest systemd state/job records and Worker absence; never resubmit an uncertain stop; keep STUCK until owner recovery'
     log 'RECOVERY: after reconciliation run runner-reset.sh --clear-pending --confirm-reconciled; this revalidates VMID, snapshot and hostname and clears only the latch; then observe with --status/--dry-run'
 }
 # No PVE call, including status/config, is allowed on an automatic retry.
@@ -117,17 +118,30 @@ write_busy_record() {
 if [[ -e $BUSY || -L $BUSY ]]; then check_busy_record "$BUSY"; fi
 if [[ -e $STUCK || -L $STUCK ]]; then
     check_busy_record "$STUCK"
-    refuse 'STUCK: dirty/busy limit reached; preserve evidence, disable timer and ask owner about closing admission; no automatic stop or reset'
+    if [[ $mode != --clear-pending ]]; then
+        refuse 'STUCK: dirty/busy limit reached; owner reconciliation required; no automatic retry, reset or runner restart'
+    fi
 fi
 busy_observation() {
+    # Observers must not consume the transition that authorizes the one stop.
+    if [[ $mode != --live ]]; then return 0; fi
     if [[ $dirty == dirty && $idle == no ]]; then
         # Saturate if a previously configured larger limit has since decreased.
         if (( busy_ticks < DIRTY_BUSY_TICKS )); then busy_ticks=$((busy_ticks + 1)); fi
         write_busy_record "$BUSY"
-        log "WARNING: dirty/busy deferral ticks=$busy_ticks limit=$DIRTY_BUSY_TICKS; admission unchanged"
+        log "WARNING: dirty/busy deferral ticks=$busy_ticks limit=$DIRTY_BUSY_TICKS"
         if (( busy_ticks >= DIRTY_BUSY_TICKS )); then
             write_busy_record "$STUCK"
-            refuse 'STUCK: dirty/busy limit reached; preserve evidence, disable timer and ask owner about closing admission; no automatic stop or reset'
+            log 'STUCK: attempting one graceful managed runner stop; no guest reset'
+            # A crash here leaves STUCK closed to automatic work, even if the
+            # stop was not submitted. Only the owner can reconcile that case.
+            validate_target
+            intent stuck-stop-runner
+            stop_runner
+            log 'STUCK: managed runner inactive and Worker absent; keeping latch until owner recovery'
+            rm -- "$PENDING"
+            sync -f "$STATE_DIR"
+            refuse 'STUCK: dirty/busy limit reached; owner reconciliation required; no automatic retry, reset or runner restart'
         fi
     elif [[ -e $BUSY ]]; then
         rm -- "$BUSY"
@@ -197,6 +211,15 @@ dirty_state() {
             printf dirty ;;
     esac
 }
+stop_runner() {
+    local service_state
+    # One bounded submission. Timeout/lost reply remains UNKNOWN, even if the
+    # guest later finishes stopping; do not force-kill or retry it here.
+    timeout 90 pct exec "$VMID" -- systemctl stop -- "$GUEST_SERVICE" >/dev/null 2>&1 || refuse 'runner stop outcome unknown'
+    service_state=$(timeout 30 pct exec "$VMID" -- systemctl show -p ActiveState --value -- "$GUEST_SERVICE" 2>/dev/null) || refuse 'service state unknown'
+    [[ $service_state == inactive ]] || refuse 'runner did not become inactive'
+    worker_absent || refuse 'Worker appeared after stopping runner; operator must reconcile'
+}
 
 if [[ $mode == --clear-pending ]]; then
     [[ -f $PENDING && ! -L $PENDING ]] || refuse 'no regular pending record to clear'
@@ -227,10 +250,7 @@ busy_observation
 # Revalidate immediately before the first mutation, while still holding flock.
 validate_target
 intent stop-runner
-timeout 90 pct exec "$VMID" -- systemctl stop -- "$GUEST_SERVICE" >/dev/null 2>&1 || refuse 'runner stop outcome unknown'
-service_state=$(timeout 30 pct exec "$VMID" -- systemctl show -p ActiveState --value -- "$GUEST_SERVICE" 2>/dev/null) || refuse 'service state unknown'
-[[ $service_state == inactive ]] || refuse 'runner did not become inactive'
-worker_absent || refuse 'Worker appeared after stopping runner; operator must reconcile'
+stop_runner
 intent shutdown
 timeout 75 pct shutdown "$VMID" --timeout 60 --forceStop 0 >/dev/null 2>&1 || refuse 'shutdown failed or outcome unknown; pending shutdown retained; inspect the PVE task log, never retry automatically'
 [[ $(guest_state) == stopped ]] || refuse 'shutdown returned success but guest is not stopped; pending shutdown retained'

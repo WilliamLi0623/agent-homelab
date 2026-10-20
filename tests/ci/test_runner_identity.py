@@ -184,7 +184,7 @@ class WorkerIdentity(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.case.mutations(calls))
 
-    def test_busy_fixture_reaches_tick_bound_without_mutation(self):
+    def test_busy_fixture_reaches_tick_bound_stops_once_and_retains_unknown(self):
         parent, child = self.worker_pair()
         config = self.base / 'reset.conf'
         config.write_text(config.read_text() + 'DIRTY_BUSY_TICKS=2\n')
@@ -194,7 +194,9 @@ class WorkerIdentity(unittest.TestCase):
         second, calls = self.case.run_case('identity-fixture')
         self.assertNotEqual(second.returncode, 0)
         self.assertIn('STUCK', second.stderr)
-        self.assertEqual(self.case.mutations(calls), [])
+        self.case.assert_single_stuck_stop(calls)
+        self.assertIn('step=stuck-stop-runner', (self.case.state / 'pending').read_text())
+        self.assertNotIn('managed runner inactive and Worker absent', second.stderr)
         self.assertEqual((self.case.state / 'stuck').stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.case.state / 'dirty-busy').stat().st_mode & 0o777, 0o600)
         before = len(calls)

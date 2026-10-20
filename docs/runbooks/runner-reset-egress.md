@@ -1,6 +1,8 @@
 # Runner snapshot reset and guest egress
 
-This is a repository-only implementation of the owner's 2026-10-17 decisions.
+This is a repository-only implementation of the owner's 2026-10-17 decisions,
+with the 2026-10-20 STUCK-stop policy below. The latter is a source change only;
+its deployment and live acceptance remain separate owner-run steps.
 The PVE host rolls back one configured unprivileged LXC; root-owned nftables
 inside that guest restricts OUTPUT. No new credential is required. No live
 installation, storage move, snapshot, connectivity check, GitHub run or reset
@@ -452,9 +454,10 @@ rolled back; they are not the durable reset evidence.
    The shipped service is dry-run. Observe clean/dirty and busy/idle cases
    before enabling live mode. A timer fires one minute after completion of
    the previous observation; flock also excludes manual overlapping runs.
-   Status/dry-run perform read-only guest probes, and may create the host
-   lock file and update root-only dirty/busy escalation records, but never stop
-   a service/guest or roll back. Default invocation
+   Status/dry-run perform read-only guest probes and may create the host
+   lock file and write journal observations. They do not advance or clear the
+   dirty/busy counter, create a STUCK/pending latch, stop a service/guest or
+   roll back. Default invocation
    is also dry-run. The idle interval is sampled at one-second intervals.
 
    After exact live-mode approval, disable the timer, wait for any active
@@ -470,8 +473,8 @@ rolled back; they are not the durable reset evidence.
    Record intent, reload systemd, read back the effective ExecStart, then
    enable the timer. Read back its next trigger and journal results. The script
    validates current LXC identity and snapshot before observing, and again
-   immediately before mutation. It stops the runner gracefully, confirms it
-   inactive and Worker absent, then submits exactly one
+   immediately before mutation. For dirty/idle reset it stops the runner
+   gracefully, confirms it inactive and Worker absent, then submits exactly one
    `pct shutdown "$RUNNER_VMID" --timeout 60 --forceStop 0`. **There is no
    automatic force-stop.** Any nonzero result (including outer CLI timeout),
    or success while still running, retains the pending latch and exits
@@ -500,8 +503,10 @@ rolled back; they are not the durable reset evidence.
    instantaneous service liveness at return or that GitHub sees the runner online.
 
    The resetter logs `intent=stop-runner`, `intent=shutdown`, `intent=rollback`
-   and `intent=start` before those mutations. Each completed observation logs
-   a `mode`/`dirty`/`idle` line. Read the host journal with a relative window:
+   and `intent=start` before those mutations. A live dirty/busy escalation now
+   records `intent=stuck-stop-runner` before its sole service-stop submission;
+   that path never proceeds to shutdown, rollback or start. Each completed
+   observation logs a `mode`/`dirty`/`idle` line. Read the host journal with a relative window:
 
    ```sh
    journalctl -u homelab-runner-reset.service --since "-15min"
@@ -567,8 +572,10 @@ Process names are not authority: job-owned Python/sleep processes can call
 executable elsewhere does not count. A matching Worker executable with a wrong,
 missing or disappearing parent is **UNKNOWN**, never proof of absence. This
 includes a previously authenticated Worker reparented to PID 1 after Listener
-exit. The resetter refuses without shutdown, rollback or service stop; witness
-failure retains its uncertainty marker and cannot prepare a clean baseline.
+exit. During initial observation the resetter refuses without shutdown,
+rollback or service stop; if uncertainty occurs in the read-back after a STUCK stop, it
+retains both STUCK and pending instead. Witness failure retains its uncertainty
+marker and cannot prepare a clean baseline.
 An ENOENT is discarded after rechecking that the process entry itself is gone,
 or, for a missing executable link, proving the retained group terminal. That
 proof requires a leader in state `Z` or `X`, every task in state `Z`/`X` in two
@@ -606,7 +613,9 @@ job code can manufacture a matching Listener/Worker pair by executing those
 files itself, for example with `LD_PRELOAD` or exec. Path/parent checks cannot
 distinguish that pair from the runner service's processes. A forged busy signal
 defers cleanup until the configured tick bound produces a loud **STUCK** marker
-and nonzero exit; cleanup then waits for the owner while admission stays open.
+and one attempt to stop the managed runner service. Cleanup then waits for the
+owner. A surviving forged Worker keeps the stop outcome UNKNOWN even if the
+managed service is inactive; the resetter does not kill that process.
 A job executing only the real Worker outside a Listener instead causes repeated
 UNKNOWN refusals, with no automatic stop/reset; UNKNOWN preserves any existing
 streak and is not counted as an authenticated busy tick. Both cases can block
@@ -677,38 +686,108 @@ DHCP, NTP and other new outbound protocols are denied. Supply compatible
 static addressing/time configuration and verify boot networking, including
 IPv6 ND, before live acceptance. Strict per-job isolation remains unproven.
 
-Persistent dirty/busy observations cannot silently defer forever. Each completed
-observation (live, status or dry-run) with dirty witness state and an authenticated
+### STUCK: one managed service stop, then owner recovery
+
+The 2026-10-20 owner decision supersedes the former alert-only STUCK policy
+that left the managed runner admitting jobs during the 2026-10-19 incident.
+It is a narrow bounded-closure mitigation related to
+[option C](../design/runner-admission-while-dirty.md#c-host-side-stop-before-the-idle-window),
+triggered at the existing busy limit, not on every DIRTY observation. It does
+not implement that proposal's broader admission/generation protocol.
+
+Each completed **live** observation with dirty witness state and an authenticated
 busy Worker increments host `/var/lib/homelab-runner-reset/dirty-busy` under the
 existing flock. Its first value, 1, records the first tick of the streak; it
 stores VMID/snapshot/hostname and a tick count, not a wall-clock deadline. Files
 are mode 0600, atomically replaced, file-synced before rename and directory-synced
 afterward in the root-owned 0700 host state directory. Records survive host and
 guest restarts; unreadable/garbage/wrong-permission or identity-mismatched
-retained records fail closed. An absent record starts a new streak; only root
-can remove it. A known clean or idle observation clears an un-escalated
-streak; failed/unknown probes preserve it and already exit nonzero. The default
-60-tick bound is conservative (roughly an hour at the one-minute timer cadence,
-plus probe time); manual observations count too, so it is not a duration guarantee.
+retained records fail closed. A known clean or idle live observation clears an
+un-escalated streak; failed/unknown probes preserve it and exit nonzero. Status,
+dry-run and default invocation leave the counter and latches unchanged. The
+default remains **60 live ticks**, roughly an hour plus probe time at the
+completion-relative timer cadence; manual live runs count, so this is not a
+wall-clock guarantee. A dirty/idle live observation still follows the ordinary
+reset path instead of escalating to STUCK.
 
-At the configured limit the resetter writes the same protected `stuck` record,
-logs **STUCK**, and exits nonzero. Every later invocation refuses before any PVE
-call while this marker exists, including when the guest has since become idle.
+At the limit, the resetter durably writes `stuck`, logs **STUCK**, revalidates
+both current and snapshot identity, and durably writes the identity-bound
+`pending` record with `step=stuck-stop-runner`. The pending file and directory
+are synced and `intent=stuck-stop-runner` is journaled **before** exactly one
+`pct exec` submission of `systemctl stop --` for the configured runner unit.
+That submission has a 90-second host timeout. Only success followed by two
+bounded read-backs (30 seconds each), unit `ActiveState=inactive` and Worker
+absence, records `STUCK: managed runner inactive and Worker absent` and clears
+pending. **STUCK remains, and the invocation still exits nonzero as an alert.**
+It performs no guest shutdown, force-stop, rollback, start or runner restart.
+
+A failed/timed-out stop, unavailable/malformed service read-back, still-active
+unit, present Worker or unknown Worker probe leaves **UNKNOWN** and pending
+alongside STUCK. A timeout of the host command does not cancel the guest's
+systemd stop job. Inspect the original job and actual state; never submit a
+second stop to resolve uncertainty. Every later automatic/live/status/dry-run
+invocation refuses **before any PVE call**, even if the guest is now idle,
+clean, or still running. The explicit reconciled pending-clear command is the
+only exception and leaves STUCK intact. A pre-existing STUCK record from the
+old script also refuses without a new stop: upgrade is not permission to replay
+an action. A crash after writing STUCK but before writing intent may leave STUCK
+alone with no submission. **Latch presence or absence of pending is not proof
+of a stopped runner**; retain the confirmation journal and verify guest state.
+
 Read `systemctl show homelab-runner-reset.service -p Result -p ExecMainStatus`
-and its journal; a failed oneshot/status read-back is the alert, not an external
-notification service. It never claims clean, stops a possibly active Worker,
-rolls back, or automatically closes admission in response to this escalation.
-**Closing admission under persistent contamination is an owner decision.**
+and the host journal. The failed oneshot is the alert; there is no external
+notification service. No automatic recovery or admission reopening occurs.
 
-For a stuck escalation, disable the timer, preserve both records and journal,
-identify the live Worker/Listener and reconcile the contamination with the owner.
-Do not kill the Worker just to clear the signal. After an explicit owner decision
-and authoritative read-back, the root operator may archive and remove only the
-`stuck` and `dirty-busy` records, sync the state directory, then run status/dry-run
-and inspect the result before resuming. Clearing these records neither cleans
-the guest nor grants admission or a live reset. A `pending` mutation latch, if
-present, remains a separate reconciliation gate and must follow the procedure
-below; never remove it as part of stuck recovery.
+**Graceful-stop contract and limits.** Busy no longer vetoes this one service
+stop: it may interrupt a current or assigned job. The resetter submits the same
+graceful `systemctl stop` used by the idle-reset path and adds no force-kill,
+`pct stop`, or timeout escalation. Before deploying, the owner must inspect the
+effective runner unit's `ExecStop`, `KillSignal`, `KillMode`, `TimeoutStopUSec`,
+`SendSIGKILL` and restart/dependency policies. Require graceful shutdown with
+no force-killing stop hook or timeout escalation (`SendSIGKILL=no`); these
+installed-unit properties are prerequisites, not enforced or proven by this
+source patch. A stop that cannot finish within the host bound remains UNKNOWN;
+it does not grant permission to kill a Worker. Ordinary guest shutdown still
+uses `--forceStop 0` and requires confirmed stopped success before rollback.
+
+Stopping the managed service **does not defeat a job-created replacement
+Listener**, writable runner binaries or stolen/reused runner identity. The
+service and Worker read-backs are sampled local evidence, not proof that GitHub
+cannot assign another job or that an unmanaged Listener cannot appear. Host
+transport failure can leave admission open. STUCK is a host automation latch,
+not a guest boot/start veto: an external restart or reboot can reopen admission
+because the runner remains enabled. Keep those actions prohibited during
+recovery; a guest-enforced hold needs a separately reviewed change. A4 process
+provenance, strict per-job isolation and A01/C-01 remain OPEN.
+
+**Owner recovery procedure (no automatic clearing):**
+
+1. Disable the timer under the owner's exact authorization, let the current
+   reset process and any original stop job settle, and retain the host lock
+   discipline. Preserve `stuck`, `dirty-busy`, any `pending`, the protected
+   configuration and journal in an owner-controlled evidence directory outside
+   the guest. Do not delete the lock file or change identity to bypass a latch.
+2. Verify the exact VMID is unprotected and both current/snapshot configs,
+   hostname, rootfs/storage identity and mounts match the intended target.
+   Read guest state, the managed unit's state/job/result and Worker/Listener
+   processes. Resolve the original stop outcome from those records, including
+   a continuing stop job after host timeout. An active runner or surviving
+   Worker requires owner reconciliation; neither STUCK nor a failed command
+   proves admission closed. Do not blindly resubmit or force-kill.
+3. If pending exists, reconcile it fully and use `--clear-pending
+   --confirm-reconciled` below. This clears only pending, never STUCK, and does
+   not restart anything. Verify pending absence and preserve its evidence.
+4. With admission held closed, resolve contamination through the owner's
+   separately authorized recovery procedure. Verify the resulting guest,
+   witness/baseline, egress and no-sudo state; clearing STUCK does not clean a
+   guest. The timer remains disabled. Once the owner deliberately authorizes
+   reopening admission, journal intent, restart the managed runner once and
+   read back its result and intended registration. Reconcile any UNKNOWN
+   restart before taking another action.
+5. Only after that deliberate recovery, archive and remove the exact `stuck`
+   and `dirty-busy` records and sync the host state directory. Do not remove
+   pending by hand. Run status/dry-run and inspect the journal before an
+   owner-authorized timer resume. Unexpected state leaves the latch in place.
 
 The root-owned host file `/var/lib/homelab-runner-reset/pending` is atomically
 replaced and synced before every live step and retained on failure. All later
@@ -718,9 +797,12 @@ recovery steps to stderr and the host journal. There is no automatic retry.
 
 For recovery, record intent and disable the timer; let any running reset
 process settle and preserve the exact pending file and journal in an
-operator-controlled evidence location. **Read the PVE task log for the
-original shutdown task** and establish its terminal outcome; an outer CLI
-timeout or `running` status is not a terminal task result. Confirm the exact
+operator-controlled evidence location. For `stuck-stop-runner` or
+`stop-runner`, reconcile the original systemd stop job, service state and Worker
+absence as above; do not assume there was a guest shutdown. For a shutdown
+intent, **read the PVE task log for the original shutdown task** and establish
+its terminal outcome; an outer CLI timeout or `running` status is not a terminal
+task result. Confirm the exact
 guest with `pct status "$RUNNER_VMID"`. If the operator decides a manual
 stop is necessary after resolving that task, record that specific decision,
 submit `pct stop "$RUNNER_VMID"` once and read back its task and stopped
@@ -739,8 +821,10 @@ After authoritative reconciliation and any owner-approved recovery, use this
 Latch-clear first refuses protected VMIDs before any PVE call. It holds the
 same flock, requires the confirmation flag, compares
 recorded VMID/snapshot/hostname to the protected config, revalidates **both**
-PVE configs and reads the guest state before clearing only the latch. It does
-not stop, roll back or start anything and cannot prove the operator actually
+PVE configs and reads the guest state before clearing only pending. If STUCK
+exists, it is validated and retained; status/dry-run still refuse until the
+owner finishes STUCK recovery above. It does not stop, roll back or start
+anything and cannot prove the operator actually
 read the task log; the flag attests to that manual reconciliation. A changed
 config/latch identity is refused, not silently adopted. If the guest remains
 stopped, observation refuses until a separately authorized manual start is
@@ -816,6 +900,11 @@ processes execute private behavioral fixtures; each mutant must parse and cause
 an assertion failure, with errors/timeouts rejected as harness failures. This
 includes deleting the original root-owner predicate, losing lineage, treating
 EACCES or an unproven exit as absence, and discarding durable busy/stuck state.
+STUCK-stop fixtures record the pending contents at submission and the ordering
+of sync, journal, stop and read-back. They cover stop errors/timeouts, failed or
+active service read-back, surviving/unknown Workers, persistence failures,
+identity guards, non-mutating observers and owner-only recovery. Additional
+mutants remove the stop, intent, observer gate and sticky refusal.
 The new witness mutants also reject scan-time subprocesses, unbounded retries,
 a relaxed one-second budget and missing exception types. Deterministic monotonic
 fixtures exercise transient recovery, partial-result discard and durable gaps.
