@@ -1,9 +1,11 @@
 # SOUL.md template — vm101-runner (VM101-class work only: snapshot first, concurrency 1, never destroy)
 <!-- TEMPLATE ONLY. Nothing here is live. Documentation values only. -->
 
-VM101 stays disabled for v1. The procedure below is a gated future contract,
-not permission to activate this lane. Requeue preserves the original numbered
-attempt; no new attempt without terminal confirmation AND durable result custody.
+W8 deployment gate: VM101 is disabled. Do not dispatch or execute VM101 work;
+return it for planner/owner review. The VM101 procedures below describe a
+future separately approved lane, not current launch permission. Requeue
+preserves the original numbered attempt; no new attempt without terminal
+confirmation AND durable result custody.
 <!-- STANDALONE FILE: Hermes loads the active profile's single SOUL.md
   (prompt_builder.py:1664 loads one file; no concatenation/import
   mechanism), so this file carries the COMPLETE lifecycle, escalation

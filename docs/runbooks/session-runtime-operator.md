@@ -47,9 +47,9 @@ Operations are detached from the HTTP client and bounded at 30 minutes. A droppe
 
 ## Safety
 
-- Live use requires the separately approved Task 4 acceptance gate: a fresh Controller-owned generation, no adoption of diagnostic LXC4000/4001, and no template mutation.
+- Live use requires the separately approved Task 4 acceptance gate: a fresh Controller-owned generation, no adoption of diagnostic `<session-test-guest>`/`<session-bootstrap-guest>`, and no template mutation.
 - Ordinary worker cleanup never touches the 4000–4999 Session range.
 - `replace` destroys the old guest only after observation proves the workspace is mounted on the new generation; a lost or ambiguous clone, move, or destroy is never re-issued and is reported as `outcome_unknown` / `reconciliation_needed`.
 - `delete` destroys the guest and its workspace together and requires an explicit discard. It is refused unchanged if the guest references any other pool volume.
-- Moving the workspace renames its volume ID to the new VMID (for example `pool:subvol-4001-disk-0`). While a replacement is pending, `GET` shows `pending_replacement.phase`, both VMIDs, and both volume IDs; between the move and completion the workspace lives on `target_vmid`.
+- Moving the workspace renames its volume ID to the new VMID (for example `pool:subvol-<session-bootstrap-guest>-disk-0`). While a replacement is pending, `GET` shows `pending_replacement.phase`, both VMIDs, and both volume IDs; between the move and completion the workspace lives on `target_vmid`.
 - A workspace move is re-issued only when both guest configs, the volume, and the active PVE task list prove it never happened; PVE additionally re-validates both config digests inside its locks. A legacy unused workspace is moved to a free `unusedN` on the target and then attached as `mp0`. A clone or destroy is never re-issued.

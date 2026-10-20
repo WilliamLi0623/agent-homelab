@@ -134,8 +134,16 @@ STATE_MUTANTS = [
     ('unknown-preserves-streak', "|| refuse 'Worker probe unknown'",
      "|| { rm -f -- \"$BUSY\"; refuse 'Worker probe unknown'; }",
      'test_dirty_busy_unknown_preserves_streak_and_lower_limit_saturates'),
-    ('stuck-nonzero', "refuse 'STUCK: dirty/busy limit reached; preserve evidence, disable timer and ask owner about closing admission; no automatic stop or reset'",
+    ('stuck-nonzero', "refuse 'STUCK: dirty/busy limit reached; owner reconciliation required; no automatic retry, reset or runner restart'",
      "log 'STUCK: mutant accepted'", 'test_dirty_busy_records_and_bound'),
+    ('stuck-observers', 'if [[ $mode != --live ]]; then return 0; fi', ':',
+     'test_stuck_observers_do_not_change_counter_or_latches'),
+    ('stuck-intent', 'intent stuck-stop-runner', ':',
+     'test_stuck_stop_once_after_durable_intent_and_before_readback'),
+    ('stuck-stop', '            stop_runner', '            :',
+     'test_stuck_stop_once_after_durable_intent_and_before_readback'),
+    ('stuck-clear-only', 'if [[ $mode != --clear-pending ]]; then', 'if false; then',
+     'test_stuck_stop_once_after_durable_intent_and_before_readback'),
 ]
 
 

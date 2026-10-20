@@ -3,7 +3,7 @@
 Date: 2026-09-23
 Codex CLI: `0.156.1`
 
-The real Codex-to-bridge smoke tests below used the installed LXC3006 CLI
+The real Codex-to-bridge smoke tests below used the installed `<diagnostic-worker>` CLI
 `0.155.0`; the quota/App Server schema probe above used `0.156.1`.
 
 This document records sanitized evidence for the fixed role-routing implementation. It intentionally excludes account identifiers, reset-credit identifiers, access tokens, prompts, and provider credential values.
@@ -103,7 +103,7 @@ probe. No saved Codex configuration was changed.
 
 | Gate | Status | Boundary / evidence |
 | --- | --- | --- |
-| Quota schema and local live read | **Verified for local CLI 0.156.1** | LXC3006 CLI 0.155.0 does not expose `account/rateLimits/read`; remote quota transport remains pending on a supported CLI. |
+| Quota schema and local live read | **Verified for local CLI 0.156.1** | `<diagnostic-worker>` CLI 0.155.0 does not expose `account/rateLimits/read`; remote quota transport remains pending on a supported CLI. |
 | Provider-selection schema contract | **Verified** | `thread/resume` accepts `modelProvider` and `model`; this does not prove runtime switching or history continuity. |
 | Remote GLM and DeepSeek Chat tool-call/result continuation | **Verified** | Upstream Chat Completions continuation only. |
 | Bridge Responses text/SSE lifecycle and function-call continuation | **Verified** | Linux E2E ended in `response.completed`; direct bridge and Codex text/function probes passed. |
@@ -114,20 +114,20 @@ probe. No saved Codex configuration was changed.
 | Disposable coding task and independent test rerun | **Verified for this E2E** | The one-line parity fix passed an independent `python3 -m unittest -v` rerun and `git diff --check`. |
 | Same-thread cross-provider routing | **Not supported by the accepted policy** | Keep threads pinned. The observed Spark → OpenAI resume failed on provider-specific reasoning history; this is not a remaining success gate. |
 | Effective subagent provider/model/effort metadata | **Pending** | Runtime route metadata is not yet authoritative. |
-| Authoritative quota App Server live transport | **Partially verified** | Local CLI 0.156.1 and LXC3006 CLI 0.155.0 root `pct exec` context both returned a sanitized live quota result; the actual service user's `CODEX_HOME`/runtime remains unverified. |
+| Authoritative quota App Server live transport | **Partially verified** | Local CLI 0.156.1 and `<diagnostic-worker>` CLI 0.155.0 root `pct exec` context both returned a sanitized live quota result; the actual service user's `CODEX_HOME`/runtime remains unverified. |
 | Coordinator deployment/transition recovery | **Pending** | Not deployed or enabled. |
 | Production P25 isolation/failure matrices | **Pending** | Full production E2E remains open. |
 | Automatic fallback enablement | **Disabled** | Remains disabled until the pending gates above pass. |
 
 ### Remote same-thread probe attempt — 2026-09-24
 
-On LXC3006, Codex CLI `0.155.0` had the App Server create a disposable thread
+On `<diagnostic-worker>`, Codex CLI `0.155.0` had the App Server create a disposable thread
 with the requested `openai` / `gpt-6-luna` route. Its first harmless turn
 completed with status `failed`; a second minimal diagnostic classified the
 structured turn error as authentication-related. The raw error text was not
 emitted or persisted. No GLM resume was attempted, so this is **not** evidence
 of a provider-switch or continuity result. The probe process was stopped after the
-failure; two disposable test threads remain in LXC3006's root Codex history.
+failure; two disposable test threads remain in `<diagnostic-worker>`'s root Codex history.
 No credential was copied from the Windows host, and no remote config or
 service was changed. Automatic fallback remains disabled. The authentication-
 related error classification must be investigated before the same-thread
@@ -135,10 +135,10 @@ acceptance probe can continue.
 
 ### Read-only access and login-state follow-up — 2026-09-24
 
-The configured direct SSH alias for LXC3006 resolves to hostname `lxc3006`,
+The configured direct SSH alias for `<diagnostic-worker>` resolves to hostname `<diagnostic-worker>`,
 which did not resolve from the Windows host during this follow-up. The
 configured `<pve-ssh-alias>` alias resolved to the host's tailnet address (shown as documentation value `192.0.2.10`) and
-worked; Proxmox reported VMID 3006 running. Read-only `pct exec` checks inside
+worked; Proxmox reported VMID `<diagnostic-worker>` running. Read-only `pct exec` checks inside
 the container confirmed `/usr/local/bin/codex` is CLI `0.155.0`.
 
 The current `codex login status` invocation reported an unauthenticated state
@@ -160,7 +160,7 @@ disabled.
 ### Remote login recovery and same-thread history check — 2026-09-24
 
 The user completed Codex device authorization directly. A sanitized
-`codex login status` check inside LXC3006 now exits 0 and reports only
+`codex login status` check inside `<diagnostic-worker>` now exits 0 and reports only
 `authenticated`; no account details or credential contents were emitted.
 The installed CLI's App Server schema confirms `thread/resume` accepts
 `modelProvider` and `model` fields.
@@ -382,7 +382,7 @@ body for the caller to read later. A focused transport test first failed with
 `context canceled`; the fix now keeps the timeout alive until response-body
 `Close`, while still cancelling on transport errors and non-2xx responses.
 
-After rebuilding from this worktree and running on LXC3006 behind loopback
+After rebuilding from this worktree and running on `<diagnostic-worker>` behind loopback
 `127.0.0.1:17861`, direct Linux probes returned HTTP 200 for non-stream text
 (`BRIDGE_OK`) and SSE text (`STREAM_FIXED_OK`). The SSE emitted a stable
 response/message ID lifecycle and ended in `response.completed`. The bridge
@@ -414,7 +414,7 @@ rerun passing tests. Temporary test files and binaries were placed under
 LXC/PVE `/run` (tmpfs); no prior test servers were stopped or removed.
 
 As measured on 2026-09-24, the remote quota RPC appeared unsupported: the
-LXC3006 CLI `0.155.0` schema probe did not find `account/rateLimits/read`, and
+`<diagnostic-worker>` CLI `0.155.0` schema probe did not find `account/rateLimits/read`, and
 the attempted RPC returned JSON-RPC `-32600`. A fresh re-probe on 2026-09-27
 corrected that conclusion: the same `/usr/local/bin/codex` symlink still
 resolves to CLI `0.155.0`, the regenerated experimental schema contains the
@@ -424,8 +424,8 @@ The previous `-32600` cause has not been established; it must not be described
 as a version limitation. This does not yet prove that the production worker's
 service account or `CODEX_HOME` uses the same auth/config context, nor does it
 prove that a model turn works. The Windows `codex-worker` SSH alias still has
-an authentication failure; LXC3006 was reached through the verified PVE host.
-The `codex-agentd.service` queried inside LXC3006 is currently inactive, so
+an authentication failure; `<diagnostic-worker>` was reached through the verified PVE host.
+The `codex-agentd.service` queried inside `<diagnostic-worker>` is currently inactive, so
 this success is only a disposable root `pct exec` App Server read, not proof
 for an active worker service. No remote service, config, or credential file
 was changed.

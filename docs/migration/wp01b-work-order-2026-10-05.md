@@ -59,8 +59,8 @@ and `scripts/check-commit-identity.sh` before every commit and push; no credenti
 
 Fresh evidence (2026-10-06): Windows Go 1.27.0 build/vet/full tests pass at
 `c7f2c20df8d0368695964053160ed9ee9cc8c89c`; independent Review4 old-code
-negative control confirms the earlier regression tests. [PR #9](https://github.com/WilliamLi0623/codex-homelab/pull/9)
-triggered [CI run 37457965844](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37457965844):
+negative control confirms the earlier regression tests. [PR #9](https://github.com/<owner>/codex-homelab/pull/9)
+triggered [CI run 37457965844](https://github.com/<owner>/codex-homelab/actions/runs/37457965844):
 all jobs, including Linux race, passed on synthetic merge `fd323ec`. Round 5 still
 requests changes on the exact branch head; CI passing does not close the negative
 probe findings. PR merge and eventual T8 owner acceptance remain owner gates.
@@ -75,26 +75,26 @@ Pascal APPROVE.
 
 T4b slice 1 `79d1113` (E1/E2/E3/E3s) has Gemini exact-SHA APPROVE.
 CI race timeout fix cherry-picked and main merged at `e7aed48`.
-[CI run 37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047)
+[CI run 37473684047](https://github.com/<owner>/codex-homelab/actions/runs/37473684047)
 passed all 4 jobs.
 
 T4b slice 2 `d3edc28` (E4 observation/reconciliation, observation events, stray handling)
 implemented with meaningful runtime RED and GREEN evidence recorded. Exact-SHA APPROVE
 at `d3edc28` with independent tests, diff, hygiene, and identity checks.
-[CI run 37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161)
+[CI run 37602553161](https://github.com/<owner>/codex-homelab/actions/runs/37602553161)
 at HEAD `d3edc28` passed all 4 jobs (Go build/vet/test 1m43s, UI 13s, hygiene 1m4s, race detector 15m48s).
 
 T4b slice 3 `12f97f8` (E5r definite JSON-RPC error outcome) implemented with runtime RED and
 GREEN evidence recorded. Exact-SHA APPROVE at `12f97f8` with independent tests, diff, hygiene
-and identity checks. PR #9 [CI run 37605767529](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37605767529)
+and identity checks. PR #9 [CI run 37605767529](https://github.com/<owner>/codex-homelab/actions/runs/37605767529)
 at HEAD `12f97f8` passed all 4 jobs (Go build/vet/test 1m38s, UI 13s, hygiene 1m0s, race detector 16m10s).
-Board PR #10 [CI run 37604526980](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37604526980)
+Board PR #10 [CI run 37604526980](https://github.com/<owner>/codex-homelab/actions/runs/37604526980)
 passed all 4 jobs.
 
 T4b slice 4 `9a73fef` (E5 fenced zero-thread observation reconciliation) implemented with
 runtime RED and GREEN evidence recorded. Dependency-leaf package `internal/sessionadmission`
 defines unforgeable `SenderRevocationProof` capability token. Exact-SHA APPROVE at `9a73fef`
-with independent tests, diff, hygiene and identity checks. PR #9 [CI run 37608557486](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37608557486)
+with independent tests, diff, hygiene and identity checks. PR #9 [CI run 37608557486](https://github.com/<owner>/codex-homelab/actions/runs/37608557486)
 at HEAD `9a73fef` passed all 4 jobs (Go build/vet/test 1m43s, UI 12s, hygiene 1m1s, race detector 16m54s).
 
 T4b slice 5 `e884926` (E6 terminal binding failure reconciliation and startup conversion)
@@ -104,7 +104,7 @@ emits `epoch.state_changed`, and atomically projects Session to `ERROR` or `DELE
 `session.state_projected` in the same transaction. Compatible with `se_login_fence_pins` and sticky quarantine.
 Startup conversion delegates to E3 on restart with idempotent scan across all tip epochs.
 Exact-SHA APPROVE at `e884926` with independent tests, diff, hygiene and identity checks.
-PR #9 [CI run 37611087226](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37611087226)
+PR #9 [CI run 37611087226](https://github.com/<owner>/codex-homelab/actions/runs/37611087226)
 passed all 4 jobs (Go build/vet/test 1m48s, UI 17s, hygiene 1m1s, race detector 17m39s).
 All T4b slices are complete.
 

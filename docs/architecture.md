@@ -51,10 +51,10 @@ The controller decides **what** logical task happens. The model router decides *
 
 | Resource | Role | Normal coding work |
 | --- | --- | --- |
-| LXC210 `codex-control` | Controller API (`cmd/controller`), SQLite, model router, execution broker, capacity manager | forbidden |
+| `<control-guest>` `codex-control` | Controller API (`cmd/controller`), SQLite, model router, execution broker, capacity manager | forbidden |
 | MCP gateway, task UI BFF | separate processes (`cmd/mcp-gateway`, `cmd/task-ui-bff`); the gateway opens the Controller SQLite file directly, so it runs where that file is readable and writable (the unit's `ReadWritePaths` is `/var/lib/codex-controller`) | not applicable |
-| LXC220 `k3s-control` | privileged K3s server and control-plane services | forbidden by taint |
-| VM101 `codex-special-runner` | exceptional compatibility, recovery, and dangerous workloads | design intent: explicit `vm-special` only; not implemented, no code routes there |
+| `<k3s-control-guest>` `k3s-control` | privileged K3s server and control-plane services | forbidden by taint |
+| `<runner-guest>` `codex-special-runner` | exceptional compatibility, recovery, and dangerous workloads | design intent: explicit `vm-special` only; not implemented, no code routes there |
 | LXC3000–3899 | dedicated or shared K3s agent capacity | default path |
 
 The roles are the V3 design. Guest names, taints and live placement are deployment facts that source code cannot prove; this document does not claim they were re-checked, and the canonical live state is `docs/CURRENT_STATE.md`. What the code does enforce: dynamic VMIDs are allocated only inside 3000–3899 (`cmd/controller/config.go:17-18`), the template VMID must lie in 3900–3902 (`cmd/controller/config.go:19-20`), and the Controller never allocates the reserved IDs 3004, 3005, 3006, 3013, 3090 and 3900–3902 (`cmd/controller/main.go:80`).

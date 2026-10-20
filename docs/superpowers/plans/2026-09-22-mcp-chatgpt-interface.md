@@ -4,7 +4,7 @@
 
 **Goal:** Expose the Controller task surface as a private remote MCP service that can be used by a ChatGPT custom app without restoring WebCodex.
 
-**Architecture:** Wrap the existing transport-neutral `internal/mcp` server with a narrow MCP JSON-RPC HTTP transport. Run it privately and connect ChatGPT through Secure MCP Tunnel; keep Controller state and execution in LXC210.
+**Architecture:** Wrap the existing transport-neutral `internal/mcp` server with a narrow MCP JSON-RPC HTTP transport. Run it privately and connect ChatGPT through Secure MCP Tunnel; keep Controller state and execution in `<control-guest>`.
 
 **Tech Stack:** Go 1.22 `net/http`, existing `internal/mcp`, MCP JSON-RPC transport, systemd service, Secure MCP Tunnel.
 
