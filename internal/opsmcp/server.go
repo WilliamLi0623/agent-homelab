@@ -353,10 +353,8 @@ func contains(list []string, v string) bool {
 	return false
 }
 func checkIdempotencyKey(card, key, step string) error {
-	if !identifier.MatchString(card) || key != card+":"+step {
-		return ErrInvalidArguments
-	}
-	return nil
+	_, err := parseStepKey(card, key, step)
+	return err
 }
 func requireGuardedGuest(g ProxmoxGuest, card string) error {
 	if g.Pool != PoolCodexWorkers {
@@ -380,7 +378,7 @@ func validateGuest(g ProxmoxGuest, id int, card string, profile Profile) error {
 	if g.Profile != ProfileStandard && g.Profile != ProfileLarge {
 		return ErrOutcomeUncertain
 	}
-	if g.IdempotencyKey != g.CardID+":create" {
+	if checkIdempotencyKey(g.CardID, g.IdempotencyKey, "create") != nil {
 		return ErrOutcomeUncertain
 	}
 	if profile != "" && g.Profile != profile {
@@ -424,6 +422,9 @@ func (s *Server) CreateWorker(ctx context.Context, r CreateWorkerRequest) (Worke
 		if found {
 			if err = validateGuest(g, 0, r.CardID, r.Profile); err != nil {
 				return nil, err
+			}
+			if g.IdempotencyKey != r.IdempotencyKey {
+				return nil, ErrV1Unsupported
 			}
 			o.VMID = g.VMID
 			return workerView(g), nil
@@ -474,7 +475,7 @@ func (s *Server) CreateWorker(ctx context.Context, r CreateWorkerRequest) (Worke
 		if err != nil {
 			return nil, ErrOutcomeUncertain
 		}
-		if err = validateGuest(g, o.VMID, r.CardID, r.Profile); err != nil {
+		if err = validateGuest(g, o.VMID, r.CardID, r.Profile); err != nil || g.IdempotencyKey != r.IdempotencyKey {
 			return nil, ErrOutcomeUncertain
 		}
 		return workerView(g), nil
@@ -522,6 +523,9 @@ func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error
 		}
 		if err = validateGuest(g, r.VMID, r.CardID, ""); err != nil {
 			return nil, err
+		}
+		if g.IdempotencyKey != stepKey(r.CardID, o.Attempt, "create") {
+			return nil, ErrV1Unsupported
 		}
 		o.VMID = r.VMID
 		if err = s.submit(o); err != nil {
@@ -586,6 +590,9 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 		}
 	}
 	v, err := s.mutate(ctx, "start_run", r.CardID, r.IdempotencyKey, "start", r, func(ctx context.Context, o *operation) (any, error) {
+		if err := s.admitHost(r); err != nil {
+			return nil, err
+		}
 		o.Start = &r
 		if r.Host == s.config.VM101Host {
 			count := 0
@@ -669,7 +676,7 @@ func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
 		if err != nil {
 			return nil, err
 		}
-		if r.CardID != card || s.validatePinnedRun(r) != nil {
+		if r.CardID != card || s.validateRunStep(r, card, key, "cancel") != nil {
 			return nil, ErrInvalidArguments
 		}
 		o.RunID = id
@@ -699,7 +706,7 @@ func (s *Server) CollectRun(ctx context.Context, id, card, key string) (CollectR
 	if err != nil {
 		return CollectResult{}, err
 	}
-	if r.CardID != card || s.validatePinnedRun(r) != nil || !terminal(r.Status) {
+	if r.CardID != card || s.validateRunStep(r, card, key, "collect") != nil || !terminal(r.Status) {
 		return CollectResult{}, ErrOutcomeUncertain
 	}
 	s.releaseRun(r.RunID)
@@ -721,8 +728,8 @@ func (s *Server) ReconcileWorker(ctx context.Context, id int, card string) (Work
 	}
 	return workerView(g), nil
 }
-func (s *Server) ReconcileCreate(ctx context.Context, card string) (WorkerView, error) {
-	v, err := s.reconcile(ctx, card, card+":create")
+func (s *Server) ReconcileCreate(ctx context.Context, card string, attempt int) (WorkerView, error) {
+	v, err := s.reconcile(ctx, card, stepKey(card, attempt, "create"))
 	if err != nil {
 		return WorkerView{}, err
 	}
@@ -794,15 +801,41 @@ func (s *Server) callTool(ctx context.Context, name string, arguments json.RawMe
 	if len(bytesTrimSpaceJSON(arguments)) != 0 && string(bytesTrimSpaceJSON(arguments)) != "null" {
 		decoder := json.NewDecoder(strings.NewReader(string(arguments)))
 		decoder.UseNumber()
-		if err := decoder.Decode(&args); err != nil {
-			return nil, fmt.Errorf("%w: arguments must be one JSON object", ErrInvalidArguments)
+		token, err := decoder.Token()
+		if err != nil || token != json.Delim('{') {
+			return nil, ErrInvalidArguments
+		}
+		for decoder.More() {
+			token, err = decoder.Token()
+			key, ok := token.(string)
+			if err != nil || !ok {
+				return nil, ErrInvalidArguments
+			}
+			if _, duplicate := args[key]; duplicate {
+				return nil, ErrInvalidArguments
+			}
+			var value any
+			if decoder.Decode(&value) != nil {
+				return nil, ErrInvalidArguments
+			}
+			args[key] = value
+		}
+		if token, err = decoder.Token(); err != nil || token != json.Delim('}') {
+			return nil, ErrInvalidArguments
 		}
 		var extra struct{}
 		if err := decoder.Decode(&extra); err != io.EOF {
 			return nil, fmt.Errorf("%w: arguments must be one JSON object", ErrInvalidArguments)
 		}
 	}
+	for _, option := range []string{"reuse_worker", "switch_harness", "reuse", "switching"} {
+		if _, requested := args[option]; requested {
+			return nil, ErrV1Unsupported
+		}
+	}
 	switch name {
+	case "reuse_worker", "switch_harness":
+		return nil, ErrV1Unsupported
 	case "create_worker":
 		profile, err := callString(args, "profile", true)
 		if err != nil {
@@ -1020,7 +1053,7 @@ func (s *Server) hasToken(text string) bool {
 	return false
 }
 func safeError(err error) error {
-	for _, known := range []error{ErrUnsupportedRunContract, ErrOutcomeUncertain, ErrInvalidArguments, ErrVMIDRefused, ErrPoolMismatch, ErrTagMismatch, ErrNotFound, ErrIdempotencyConflict, ErrLimitExceeded, ErrUnknownUnresolved} {
+	for _, known := range []error{ErrV1Unsupported, ErrAttemptUnsettled, ErrUnsupportedRunContract, ErrOutcomeUncertain, ErrInvalidArguments, ErrVMIDRefused, ErrPoolMismatch, ErrTagMismatch, ErrNotFound, ErrIdempotencyConflict, ErrLimitExceeded, ErrUnknownUnresolved} {
 		if errors.Is(err, known) {
 			return known
 		}
@@ -1038,7 +1071,7 @@ func (s *Server) RefuseToolCall() error {
 
 // CallTool is the single audit/reply boundary, including rejected arguments.
 func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage) (value any, err error) {
-	known := false
+	known := name == "reuse_worker" || name == "switch_harness"
 	for _, tool := range ToolTable() {
 		if tool.Name == name {
 			known = true

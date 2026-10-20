@@ -255,3 +255,28 @@ print('kanban/auxiliary nesting OK')"
   configs) and `mcp_servers` (mcp template) exist at top level, e.g.
   `python3 -c "import yaml; [print(f, sorted(yaml.safe_load(open(f)))) for
   f in [...]]"`.
+
+## V1 attempt and worker lifecycle contract (W5)
+
+Ops journal v2 uses exactly `<card_id>:attempt:<N>:<step>` with a canonical
+positive N, starting at 1. These are ops keys, separate from Kanban board-tool
+idempotency. Exit 75 and dispatcher requeue preserve the original complete request,
+card, attempt and key. UNKNOWN is reconciled at that identity; a new card, host,
+worker or step key cannot authorize another submission.
+
+A subsequent attempt advances by one only after authoritative terminal confirmation
+AND independent durable result custody. `AttemptSettler` is trusted adapter evidence,
+not a tool argument. Production returns not-settled until the custody package lands;
+`ValidateStart` and native settlement remain fenced. New create/start admission is
+conservatively serialized across unsettled runs in the shared journal, because a
+replacement card has no independently proven lineage. Missing/restored journals and
+independent journal roots remain the separate recovery-admission gate.
+
+V1 refuses `reuse_worker` and `switch_harness` requests explicitly, including those
+options on start/create calls. Select a harness for a fresh settled attempt; never
+continue an old thread or perform automatic switching. Create a fresh worker per
+attempt, collect results into durable custody, then use separately authorized
+cleanup. Idle workers are not reused. A host already pinned to an earlier run is
+refused for another run; host-generation enrollment and VMID-to-host attestation
+remain W4 work. VM101 stays disabled. These source/fake contracts do not authorize
+live create/start/destroy operations or claim installed Hermes acceptance.

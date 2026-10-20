@@ -20,7 +20,7 @@ func TestFix6ExecutableClosedEvents(t *testing.T) {
 	}
 	fake := filepath.Join(t.TempDir(), "ssh")
 	t.Setenv("HOMELAB_OPS_MCP_SSH_BINARY", fake)
-	req := opsmcp.StartRunRequest{Host: "pve-node", Harness: opsmcp.HarnessCodex, Repo: "/work/example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:start"}
+	req := opsmcp.StartRunRequest{Host: "pve-node", Harness: opsmcp.HarnessCodex, Repo: "/work/example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	id := opsmcp.RunIdentity(req)
 	pin, _ := json.Marshal(req)
 	if e := os.WriteFile(os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")+".run-"+id, pin, 0600); e != nil {

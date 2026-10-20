@@ -27,7 +27,7 @@ func TestFix2CompiledExecutableWithholdsHarnessCredentials(t *testing.T) {
 		t.Fatal(e)
 	}
 	t.Setenv("HOMELAB_OPS_MCP_SSH_BINARY", fake)
-	req := opsmcp.StartRunRequest{Host: "pve-node", Harness: opsmcp.HarnessCodex, Repo: "/work/example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:start"}
+	req := opsmcp.StartRunRequest{Host: "pve-node", Harness: opsmcp.HarnessCodex, Repo: "/work/example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	id := opsmcp.RunIdentity(req)
 	b, _ := json.Marshal(req)
 	if e := os.WriteFile(os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")+".run-"+id, b, 0600); e != nil {

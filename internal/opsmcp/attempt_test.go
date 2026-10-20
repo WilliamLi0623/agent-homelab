@@ -1,0 +1,387 @@
+package opsmcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// Custody is synthetic and independently keyed by the exact immutable run ID.
+// No production custody backend exists yet.
+type attemptSSH struct {
+	*fakeSSH
+	custody    map[string]bool
+	custodyErr error
+	lost       bool
+	reply      *RunRecord
+}
+
+func (f *attemptSSH) Settled(_ context.Context, req StartRunRequest, rec RunRecord) (bool, error) {
+	return f.custody[runIdentity(req)] && rec.RunID == runIdentity(req), f.custodyErr
+}
+func (f *attemptSSH) StartRun(ctx context.Context, req StartRunRequest) (RunRecord, error) {
+	rec, err := f.fakeSSH.StartRun(ctx, req)
+	if f.lost {
+		return RunRecord{}, io.EOF
+	}
+	return rec, err
+}
+func (f *attemptSSH) GetRun(ctx context.Context, id string) (RunRecord, error) {
+	if f.reply != nil {
+		return *f.reply, nil
+	}
+	return f.fakeSSH.GetRun(ctx, id)
+}
+func (f *attemptSSH) FindRun(ctx context.Context, req StartRunRequest) (RunRecord, error) {
+	return f.GetRun(ctx, runIdentity(req))
+}
+func attemptRequest(card string, n int, host string) StartRunRequest {
+	return StartRunRequest{Host: host, Harness: HarnessCodex, Repo: "/work/example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: card, IdempotencyKey: fmt.Sprintf("%s:attempt:%d:start", card, n)}
+}
+func attemptFixture(t *testing.T) (*Server, *attemptSSH, *fakeProxmox, Config) {
+	t.Helper()
+	cfg := testConfig(t)
+	cfg.SSHHosts = []string{"worker-1", "worker-2", "worker-3"}
+	p := newFakeProxmox()
+	f := &attemptSSH{fakeSSH: newFakeSSH(), custody: map[string]bool{}}
+	return NewServer(p, f, cfg, NullAudit()), f, p, cfg
+}
+func attemptStart(t *testing.T, s *Server, r StartRunRequest) RunRecord {
+	t.Helper()
+	rec, err := s.StartRun(context.Background(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+func TestAttemptRequeueSameIdentityAcrossRestart(t *testing.T) {
+	s, f, p, cfg := attemptFixture(t)
+	req := attemptRequest("c1", 1, "worker-1")
+	f.lost = true
+	if _, err := s.StartRun(context.Background(), req); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal(err)
+	}
+	// Exit 75 requeues the same step; it neither increments attempt nor resubmits.
+	s = NewServer(p, f, cfg, NullAudit())
+	if _, err := s.StartRun(context.Background(), req); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal(err)
+	}
+	if _, err := s.reconcile(context.Background(), req.CardID, req.IdempotencyKey); err != nil {
+		t.Fatal(err)
+	}
+	got := attemptStart(t, s, req)
+	if got.RunID != runIdentity(req) || f.startCalls != 1 {
+		t.Fatal("requeue changed identity or repeated start")
+	}
+	var j map[string]any
+	if err := json.Unmarshal(recoveryRead(t, cfg.StatePath), &j); err != nil {
+		t.Fatal(err)
+	}
+	op := j["Operations"].(map[string]any)[req.IdempotencyKey].(map[string]any)
+	if j["Version"] != float64(2) || op["Attempt"] != float64(1) {
+		t.Fatal("attempt not durably versioned")
+	}
+}
+func TestAttemptCannotEscapeUnsettled(t *testing.T) {
+	for _, state := range []string{"unknown", "running", "terminal-without-custody", "custody-without-terminal", "custody-error"} {
+		t.Run(state, func(t *testing.T) {
+			s, f, p, cfg := attemptFixture(t)
+			original := attemptRequest("c1", 1, "worker-1")
+			f.lost = state == "unknown"
+			_, err := s.StartRun(context.Background(), original)
+			if err != nil && !errors.Is(err, ErrOutcomeUncertain) {
+				t.Fatal(err)
+			}
+			rec := f.runs[runIdentity(original)]
+			if state == "terminal-without-custody" || state == "custody-error" {
+				rec.Status = RunStatusFailed
+			}
+			f.runs[rec.RunID] = rec
+			if state == "custody-without-terminal" || state == "custody-error" {
+				f.custody[rec.RunID] = true
+			}
+			if state == "custody-error" {
+				f.custodyErr = io.EOF
+			}
+			s = NewServer(p, f, cfg, NullAudit())
+			variants := []StartRunRequest{
+				attemptRequest("c1", 2, "worker-1"), attemptRequest("c1", 2, "worker-2"),
+				attemptRequest("c2", 1, "worker-1"), attemptRequest("c2", 1, "worker-2"),
+			}
+			changed := original
+			changed.Host = "worker-2"
+			variants = append(variants, changed)
+			for _, req := range variants {
+				if _, err := s.StartRun(context.Background(), req); err == nil {
+					t.Fatalf("escaped with %+v", req)
+				}
+			}
+			for _, req := range []CreateWorkerRequest{
+				{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:2:create"},
+				{Profile: ProfileStandard, CardID: "c2", IdempotencyKey: "c2:attempt:1:create"},
+			} {
+				if _, err := s.CreateWorker(context.Background(), req); err == nil {
+					t.Fatal("escaped by creating replacement worker")
+				}
+			}
+			if f.startCalls != 1 || p.createCalls != 0 {
+				t.Fatal("refusal submitted a mutation")
+			}
+		})
+	}
+}
+func TestAttemptPostSettlementAndLateReplies(t *testing.T) {
+	ctx := context.Background()
+	s, f, p, cfg := attemptFixture(t)
+	first := attemptRequest("c1", 1, "worker-1")
+	old := attemptStart(t, s, first)
+	old.Status = RunStatusFailed
+	f.runs[old.RunID] = old
+	f.custody[old.RunID] = true
+	s = NewServer(p, f, cfg, NullAudit())
+	next := attemptRequest("c1", 2, "worker-2")
+	next.Harness = HarnessOpencode // Fresh post-settlement selection, no thread switch.
+	rec := attemptStart(t, s, next)
+	if rec.RunID == old.RunID || rec.RunID != RunIdentity(next) {
+		t.Fatal("new attempt has wrong identity")
+	}
+	if again := attemptStart(t, NewServer(p, f, cfg, NullAudit()), next); again.RunID != rec.RunID || f.startCalls != 2 {
+		t.Fatal("non-deterministic attempt")
+	}
+	// Old key paired with new run ID may neither cancel nor collect the new run.
+	if err := s.CancelRun(ctx, rec.RunID, "c1", "c1:attempt:1:cancel"); err == nil {
+		t.Fatal("old cancel targeted new run")
+	}
+	if _, err := s.CollectRun(ctx, rec.RunID, "c1", "c1:attempt:1:collect"); err == nil {
+		t.Fatal("old collect targeted new run")
+	}
+	// A stale platform reply for the old run is refused at the new key.
+	f.reply = &old
+	if _, err := s.reconcile(ctx, "c1", next.IdempotencyKey); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal("late reply settled new attempt", err)
+	}
+	f.reply = nil
+	if _, err := s.reconcile(ctx, "c1", first.IdempotencyKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CollectRun(ctx, old.RunID, "c1", "c1:attempt:1:collect"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartRun(ctx, attemptRequest("c1", 3, "worker-3")); err == nil {
+		t.Fatal("old terminal reply released new attempt")
+	}
+	if len(f.cancelCalls) != 0 || f.startCalls != 2 {
+		t.Fatal("late reply caused mutation")
+	}
+}
+func TestAttemptSequenceAndLegacyRefusal(t *testing.T) {
+	for _, key := range []string{"c1:start", "c1:attempt:0:start", "c1:attempt:01:start", "c1:attempt:+1:start", "c1:attempt:1:start:again", "c1:attempt:1:attempt:1:start", "c2:attempt:1:start", "c1:attempt:999999999999999999999:start", "c1:attempt:2:start"} {
+		t.Run(key, func(t *testing.T) {
+			s, f, _, _ := attemptFixture(t)
+			req := attemptRequest("c1", 1, "worker-1")
+			req.IdempotencyKey = key
+			if _, err := s.StartRun(context.Background(), req); err == nil || f.startCalls != 0 {
+				t.Fatal("invalid/legacy/skipped attempt accepted", err)
+			}
+		})
+	}
+	for _, version := range []int{0, 1, 3} {
+		t.Run(fmt.Sprint("journal-", version), func(t *testing.T) {
+			s, f, _, cfg := attemptFixture(t)
+			original := []byte(fmt.Sprintf(`{"Version":%d,"Operations":{}}`, version))
+			recoveryWrite(t, cfg.StatePath, original)
+			if _, err := s.StartRun(context.Background(), attemptRequest("c1", 1, "worker-1")); err == nil || f.startCalls != 0 {
+				t.Fatal("incompatible journal accepted")
+			}
+			if string(recoveryRead(t, cfg.StatePath)) != string(original) {
+				t.Fatal("silently migrated journal")
+			}
+		})
+	}
+}
+func TestAttemptWorkerOwnershipAndReuseRefusal(t *testing.T) {
+	ctx := context.Background()
+	s, f, p, cfg := attemptFixture(t)
+	create := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
+	worker, err := s.CreateWorker(ctx, create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := attemptRequest("c1", 1, "worker-1")
+	rec := attemptStart(t, s, first)
+	rec.Status = RunStatusDone
+	f.runs[rec.RunID] = rec
+	f.custody[rec.RunID] = true
+	// Idle/terminal alone is not permission to adopt a previous attempt's worker.
+	create.IdempotencyKey = "c1:attempt:2:create"
+	if _, err := s.CreateWorker(ctx, create); err == nil {
+		t.Fatal("reused undestroyed worker")
+	}
+	if _, err := s.StartRun(ctx, attemptRequest("c2", 1, "worker-1")); err == nil || !strings.Contains(err.Error(), "v1") {
+		t.Fatal("foreign-card worker reuse accepted", err)
+	}
+	if err := s.DestroyWorker(ctx, DestroyWorkerParams{VMID: worker.VMID, CardID: "c1", IdempotencyKey: "c1:attempt:1:destroy"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewServer(p, f, cfg, NullAudit()).CreateWorker(ctx, create); err != nil {
+		t.Fatal(err)
+	}
+	if p.createCalls != 2 {
+		t.Fatal("did not create a fresh worker per attempt")
+	}
+}
+func TestAttemptCompetingLeasesAcrossServers(t *testing.T) {
+	s, f, p, cfg := attemptFixture(t)
+	servers := []*Server{s, NewServer(p, f, cfg, NullAudit())}
+	var wg sync.WaitGroup
+	results := make(chan error, 2)
+	for i, srv := range servers {
+		wg.Add(1)
+		go func(i int, srv *Server) {
+			defer wg.Done()
+			_, err := srv.StartRun(context.Background(), attemptRequest(fmt.Sprintf("c%d", i), 1, "worker-1"))
+			results <- err
+		}(i, srv)
+	}
+	wg.Wait()
+	close(results)
+	accepted := 0
+	for err := range results {
+		if err == nil {
+			accepted++
+		}
+	}
+	if accepted != 1 || f.startCalls != 1 {
+		t.Fatal("competing leases admitted")
+	}
+}
+func TestAttemptExplicitUnsupportedOptions(t *testing.T) {
+	for _, name := range []string{"reuse_worker", "switch_harness"} {
+		s, f, p, _ := attemptFixture(t)
+		for _, tool := range []string{name, "start_run", "create_worker"} {
+			args := json.RawMessage(fmt.Sprintf(`{"%s":true}`, name))
+			if _, err := s.CallTool(context.Background(), tool, args); err == nil || !strings.Contains(err.Error(), "v1") {
+				t.Fatalf("%s/%s did not name v1 limit: %v", tool, name, err)
+			}
+		}
+		if p.createCalls != 0 || f.startCalls != 0 {
+			t.Fatal("unsupported option reached adapter")
+		}
+	}
+}
+func TestAttemptProductionCustodyUnavailable(t *testing.T) {
+	// Even a full terminal fake without the custody interface must fail closed.
+	s, f, p, cfg := attemptFixture(t)
+	rec := attemptStart(t, s, attemptRequest("c1", 1, "worker-1"))
+	rec.Status = RunStatusDone
+	f.runs[rec.RunID] = rec
+	s = NewServer(p, f.fakeSSH, cfg, NullAudit())
+	if _, err := s.StartRun(context.Background(), attemptRequest("c1", 2, "worker-2")); err == nil {
+		t.Fatal("terminal metadata substituted for custody")
+	}
+	cfg.SSHBinary = "/usr/bin/ssh"
+	production, err := NewSSHExecutor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checker, ok := any(production).(interface {
+		Settled(context.Context, StartRunRequest, RunRecord) (bool, error)
+	})
+	if !ok {
+		t.Fatal("production settlement predicate not wired")
+	}
+	if settled, err := checker.Settled(context.Background(), attemptRequest("c1", 1, "worker-1"), rec); settled || err != nil {
+		t.Fatal("production claimed custody")
+	}
+	// No pins or SSH command are created by the existing start fence.
+	cfg.StatePath = cfg.StatePath + "-production"
+	if _, err := NewServer(p, production, cfg, NullAudit()).StartRun(context.Background(), attemptRequest("c1", 1, "worker-1")); !errors.Is(err, ErrUnsupportedRunContract) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cfg.StatePath); !os.IsNotExist(err) {
+		t.Fatal("production fence wrote intent")
+	}
+}
+
+func TestAttemptToolKeyExactlyOnce(t *testing.T) {
+	s, f, _, _ := attemptFixture(t)
+	args := `{"host":"worker-1","harness":"codex","repo":"/work/example","base_ref":"main","objective_file":"objective.md","card_id":"c1","idempotency_key":"c1:attempt:1:start","idempotency_key":"c1:attempt:1:start"}`
+	if _, err := s.CallTool(context.Background(), "start_run", json.RawMessage(args)); err == nil || f.startCalls != 0 {
+		t.Fatal("duplicate step key accepted")
+	}
+}
+func TestAttemptJournalNumberMustMatchKey(t *testing.T) {
+	s, f, p, cfg := attemptFixture(t)
+	req := attemptRequest("c1", 1, "worker-1")
+	attemptStart(t, s, req)
+	var raw map[string]any
+	if err := json.Unmarshal(recoveryRead(t, cfg.StatePath), &raw); err != nil {
+		t.Fatal(err)
+	}
+	op := raw["Operations"].(map[string]any)[req.IdempotencyKey].(map[string]any)
+	op["Attempt"] = 2
+	corrupted, _ := json.Marshal(raw)
+	recoveryWrite(t, cfg.StatePath, corrupted)
+	if _, err := NewServer(p, f, cfg, NullAudit()).StartRun(context.Background(), req); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal("inconsistent journal admitted", err)
+	}
+	if f.startCalls != 1 || string(recoveryRead(t, cfg.StatePath)) != string(corrupted) {
+		t.Fatal("corrupt journal replayed or rewritten")
+	}
+}
+func TestAttemptUnknownCreateBlocksReplacement(t *testing.T) {
+	s, f, p, cfg := attemptFixture(t)
+	p.createErr = io.EOF
+	if _, err := s.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal(err)
+	}
+	s = NewServer(p, f, cfg, NullAudit())
+	if _, err := s.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "c2", IdempotencyKey: "c2:attempt:1:create"}); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal("new card bypassed unknown create", err)
+	}
+	if _, err := s.StartRun(context.Background(), attemptRequest("c2", 1, "worker-2")); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal("start bypassed unknown create", err)
+	}
+	if p.createCalls != 1 || f.startCalls != 0 {
+		t.Fatal("replacement effect")
+	}
+}
+
+type staleAttemptCreate struct{ *fakeProxmox }
+
+func (p staleAttemptCreate) CreateGuest(ctx context.Context, req CreateWorkerRequest, id int) (ProxmoxGuest, error) {
+	rec, err := p.fakeProxmox.CreateGuest(ctx, req, id)
+	// The response has the expected card/VMID but belongs to another attempt.
+	rec.IdempotencyKey = "c1:attempt:2:create"
+	return rec, err
+}
+func TestAttemptCreateRejectsWrongAttemptReply(t *testing.T) {
+	p := staleAttemptCreate{newFakeProxmox()}
+	cfg := testConfig(t)
+	s := NewServer(p, newFakeSSH(), cfg, NullAudit())
+	req := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
+	if _, err := s.CreateWorker(context.Background(), req); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal("wrong-attempt create reply accepted", err)
+	}
+	if !recoveryJournal(t, cfg.StatePath).Operations[req.IdempotencyKey].Unknown || p.createCalls != 1 {
+		t.Fatal("wrong reply cleared reservation")
+	}
+}
+func TestAttemptInRunHarnessSwitchNamesV1Refusal(t *testing.T) {
+	s, f, _, _ := attemptFixture(t)
+	req := attemptRequest("c1", 1, "worker-1")
+	attemptStart(t, s, req)
+	req.Harness = HarnessOpencode
+	if _, err := s.StartRun(context.Background(), req); err == nil || !strings.Contains(err.Error(), "v1") {
+		t.Fatal("switch did not name v1 limit", err)
+	}
+	if f.startCalls != 1 {
+		t.Fatal("switch submitted a start")
+	}
+}

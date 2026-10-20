@@ -20,12 +20,26 @@ never omit something merely because its read failed.
 | Component | Current source format and required custody |
 | --- | --- |
 | Kanban state | Exact pinned Hermes database, journals/WAL/sidecars and card/run/review/failure/requeue identity. Determine its native consistent snapshot method against the pinned Hermes source; this package supplies no DB serializer. Stop every writer first. |
-| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 1`, `Operations` keyed by exact idempotency key. Each operation includes `Kind`, `Card`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, `RunID`, `Start`, `Receipt`, `Released`, `Wire`. Preserve intent and receipts, not just terminal summaries. |
+| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 2`, `Operations` keyed by exact idempotency key. Each operation includes `Kind`, `Card`, `Attempt`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, `RunID`, `Start`, `Receipt`, `Released`, `Wire`. Preserve intent and receipts, not just terminal summaries. |
 | Ops lock, audit, intent remnants | State path plus `.lock`, configured audit file, any `.ops-intent-*` files and their original bytes/metadata. The journal embeds per-wire HTTP intent (`Method`, `Path`), receipts and reservations. An intent remnant is evidence, never a replacement journal. Copying a lock file does not copy an OS lock. Do not unlink/replace the lock inode while clients exist. |
 | Pinned requests | State path plus `.run-<run_id>`: canonical JSON `StartRunRequest` (`Host`, `Harness`, `Repo`, `BaseRef`, `ObjectiveFile`, `CardID`, `IdempotencyKey`). `RunIdentity` hashes that exact request; preserve all fields. A deterministic ID proves local identity only. |
 | Worker records and locks | Runner state root: `transactions.lock`, `lease-<digest>`, each run's `run.json`, `events.ndjson`, `quiescence-*` evidence, and required worktree/base/branch objects. Preserve source state before any reconciliation. Private `run.json` has native capitalized fields, `result_commit`, optional `exit_code`/`process_group`; `Version` is a write counter, **not a schema version**. Never print its process capability or environment. |
 | Immutable collected artifacts | Retain actual bundle bytes, required base objects, result commit, byte length, digest and separate custody receipt bound to card/run/source SHA. Preserve original worker bundles and any already collected copies. A worker-local `result.bundle` path/hash/size is not transfer or independent retention proof. |
 | Artifact and format inventory | Retain the resolved WP-7 prerequisite manifest and its digests, exact ops/runner/Hermes source and binary identities, dependency/build recipe identities and every captured format. The public P3 schema is currently unversioned. Pin the exact compatible implementation SHA; do not invent a version handshake. |
+
+W5 ops keys are exactly `card:attempt:N:step`, with a canonical positive N starting
+at 1 and incrementing by one only after the previous attempt is SETTLED.
+SETTLED requires authoritative terminal confirmation AND independent durable result
+custody; terminal metadata and `Released` alone are insufficient.
+Production custody is unavailable, so production reports not-settled and admits no
+second attempt; the existing start and native settlement fences remain intact.
+Journal v2 refuses legacy keys and older/newer journal versions without migration.
+New create/start calls are blocked journal-wide by any UNKNOWN operation or
+unsettled run, including replacement cards, keys, hosts and workers.
+V1 refuses idle worker reuse and in-run switching explicitly; create per attempt,
+collect into durable custody, then use separately authorized worker cleanup.
+A host already pinned to an earlier run cannot be reused; host-generation and
+VMID-to-host attestation remain separate W4 acceptance work.
 
 Profile configuration, provider sessions and credentials have **separate private
 custody** under their designated owner, outside this manifest and repository. Keep
@@ -101,7 +115,7 @@ persistent Sessions 4000-4999 are not disposable recovery targets.
 
 Hermes **exit 75** requeues even with **max-retries=0**, leaving the failure counter
 unchanged. A requeued card is not a new operation or permission to retry. Keep
-issuers stopped, retain the original step key and settle UNKNOWN first. Do not
+issuers stopped, retain the original numbered step key and settle UNKNOWN first. Do not
 change keys, create replacement cards, unblock/reassign the card or substitute an
 account to get past uncertainty. The offline tests simulate a requeue call with
 the original key; no Hermes dispatcher is executed. New-key requeue fencing and
@@ -168,7 +182,7 @@ field or credential values.
       "properties": {
         "journal": {
           "type": "integer",
-          "const": 1
+          "const": 2
         },
         "hermes_sha": {
           "type": "string",
@@ -208,7 +222,7 @@ field or credential values.
         },
         "idempotency_key": {
           "type": "string",
-          "pattern": "^(?:[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127})$"
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}:attempt:[1-9][0-9]{0,9}:(create|start|cancel|collect|destroy|snapshot|rollback)$"
         },
         "run_id": {
           "type": "string",

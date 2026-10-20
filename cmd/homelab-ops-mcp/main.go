@@ -221,6 +221,10 @@ func toolResult(id json.RawMessage, text string, isError bool) rpcResponse {
 // reconciles instead of retrying.
 func toolErrorText(err error) string {
 	switch {
+	case errors.Is(err, opsmcp.ErrV1Unsupported):
+		return opsmcp.ErrV1Unsupported.Error()
+	case errors.Is(err, opsmcp.ErrAttemptUnsettled):
+		return opsmcp.ErrAttemptUnsettled.Error()
 	case errors.Is(err, opsmcp.ErrInvalidArguments):
 		return "invalid tool arguments"
 	case errors.Is(err, opsmcp.ErrUnsupportedRunContract):

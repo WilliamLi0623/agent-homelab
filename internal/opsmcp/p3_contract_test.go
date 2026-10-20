@@ -137,7 +137,7 @@ func TestP3RealContractExchange(t *testing.T) {
 		if err != nil || !obs.CancelRequested || !obs.OutcomeUncertain || obs.Quiescent {
 			t.Fatal(obs, err)
 		}
-		if err := f.client.CancelRun(ctx, id, "c1:cancel"); !errors.Is(err, ErrUnsupportedRunContract) {
+		if err := f.client.CancelRun(ctx, id, "c1:attempt:1:cancel"); !errors.Is(err, ErrUnsupportedRunContract) {
 			t.Fatal(err)
 		}
 	})
@@ -163,7 +163,7 @@ func TestP3RealContractExchange(t *testing.T) {
 		if _, err := f.client.GetRun(ctx, id); !errors.Is(err, ErrUnsupportedRunContract) {
 			t.Fatal(err)
 		}
-		if _, err := f.client.CollectRun(ctx, id, "c1:collect"); !errors.Is(err, ErrUnsupportedRunContract) {
+		if _, err := f.client.CollectRun(ctx, id, "c1:attempt:1:collect"); !errors.Is(err, ErrUnsupportedRunContract) {
 			t.Fatal(err)
 		}
 		// Real runner collect gives path/hash/size, never artifact bytes or a
@@ -268,10 +268,10 @@ func TestP3LostReplyRestartKeepsFence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := server.CallTool(ctx, "reconcile_run", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:start"}`)); !errors.Is(err, ErrOutcomeUncertain) {
+			if _, err := server.CallTool(ctx, "reconcile_run", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:start"}`)); !errors.Is(err, ErrOutcomeUncertain) {
 				t.Fatal("unproven P3 binding settled", err)
 			}
-			if _, err := server.CollectRun(ctx, runIdentity(f.req), "c1", "c1:collect"); err == nil {
+			if _, err := server.CollectRun(ctx, runIdentity(f.req), "c1", "c1:attempt:1:collect"); err == nil {
 				t.Fatal("metadata authorized collection")
 			}
 			b, err := os.ReadFile(client.config.StatePath)
@@ -279,7 +279,7 @@ func TestP3LostReplyRestartKeepsFence(t *testing.T) {
 				t.Fatal(err)
 			}
 			var j journal
-			if json.Unmarshal(b, &j) != nil || !j.Operations["c1:start"].Unknown || j.Operations["c1:start"].Released {
+			if json.Unmarshal(b, &j) != nil || !j.Operations["c1:attempt:1:start"].Unknown || j.Operations["c1:attempt:1:start"].Released {
 				t.Fatal("unknown reservation lost")
 			}
 		})
@@ -375,7 +375,7 @@ func TestP3WorkerExitQuiescenceAndBundle(t *testing.T) {
 	if b := git("--git-dir="+destination, "show", obs.ResultCommit+":result.txt"); string(b) != "new result blob\n" {
 		t.Fatal("bundle did not retain result objects")
 	}
-	if _, err := f.client.CollectRun(context.Background(), runIdentity(f.req), "c1:collect"); !errors.Is(err, ErrUnsupportedRunContract) {
+	if _, err := f.client.CollectRun(context.Background(), runIdentity(f.req), "c1:attempt:1:collect"); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(err)
 	}
 }
@@ -449,7 +449,7 @@ func TestP3StatusSchemaAndBinding(t *testing.T) {
 			t.Fatal("noncanonical framing accepted")
 		}
 	}
-	for _, change := range []func(*StartRunRequest){func(r *StartRunRequest) { r.CardID = "c2" }, func(r *StartRunRequest) { r.Repo += "-other" }, func(r *StartRunRequest) { r.Harness = HarnessOpencode }, func(r *StartRunRequest) { r.BaseRef = "other" }, func(r *StartRunRequest) { r.ObjectiveFile = "other.md" }, func(r *StartRunRequest) { r.IdempotencyKey = "c1:start:2" }, func(r *StartRunRequest) { r.Host = "example.invalid" }} {
+	for _, change := range []func(*StartRunRequest){func(r *StartRunRequest) { r.CardID = "c2" }, func(r *StartRunRequest) { r.Repo += "-other" }, func(r *StartRunRequest) { r.Harness = HarnessOpencode }, func(r *StartRunRequest) { r.BaseRef = "other" }, func(r *StartRunRequest) { r.ObjectiveFile = "other.md" }, func(r *StartRunRequest) { r.IdempotencyKey = "c1:attempt:1:start:2" }, func(r *StartRunRequest) { r.Host = "example.invalid" }} {
 		changed := r
 		change(&changed)
 		if _, err := decodeP3Run(b, changed); err == nil {

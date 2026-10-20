@@ -90,3 +90,26 @@ an outcome-uncertain error. These observations never settle a journal operation.
 
 The contract is implemented in `internal/opsmcp/status_events.go` and
 `internal/opsmcp/server.go`.
+
+## Durable attempts (journal v2)
+
+Every ops step key is exactly `card:attempt:N:step` (N starts at 1, no leading
+zeroes); the journal stores N explicitly and validates it against the key.
+Legacy keys and journals are refused without migration. Cancel/collect keys must
+match the exact pinned run's attempt. Requeue and UNKNOWN retain the original key,
+request and deterministic run ID. Each later attempt gets a distinct ID by hashing
+its complete request including the numbered key.
+
+New create/start calls are blocked journal-wide while any operation is UNKNOWN or
+any run lacks authoritative terminal confirmation AND independent durable result
+custody. This conservative v1 policy prevents replacement-card/host bypass; it is
+not a scheduler or a maintenance gate. `AttemptSettler` supplies trusted custody
+evidence; production always returns false until custody exists. Terminal-only
+`Released` metadata never authorizes a second attempt. The start and native
+settlement fences above remain intact.
+
+V1 explicitly refuses `reuse_worker` / `switch_harness` tools and reuse/switching
+options. A new attempt may choose a different harness only after settlement, on a
+fresh worker. Earlier attempt workers must be destroyed before creating the next
+one for that card. Previously pinned hosts cannot be reused; exact host-generation
+and VMID binding await W4. No idle timeout grants reuse or cleanup authority.

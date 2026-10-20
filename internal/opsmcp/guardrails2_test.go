@@ -18,7 +18,7 @@ func TestTokenNeverAppearsInLogsOrReplies(t *testing.T) {
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NewAuditLogger(&auditBuf))
 	srv.SetTokenForTest("secret-token-xyz-123")
 	ctx := context.Background()
-	_, _ = srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:create"})
+	_, _ = srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	_, _ = srv.GetWorker(ctx, 3010)
 	_, _ = srv.ListWorkers(ctx)
 	out := auditBuf.String()
@@ -75,7 +75,7 @@ func TestMalformedReplyNeverSettles(t *testing.T) {
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
 	ctx := context.Background()
-	rec, err := srv.StartRun(ctx, StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:start"})
+	rec, err := srv.StartRun(ctx, StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
 	if err != nil {
 		t.Fatalf("StartRun = %v", err)
 	}
@@ -95,7 +95,7 @@ func TestAuditOneNDJSONLinePerToolCall(t *testing.T) {
 	var buf bytes.Buffer
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NewAuditLogger(&buf))
 	ctx := context.Background()
-	_, _ = srv.CallTool(ctx, "create_worker", json.RawMessage(`{"profile":"standard","card_id":"card-1","idempotency_key":"card-1:create"}`))
+	_, _ = srv.CallTool(ctx, "create_worker", json.RawMessage(`{"profile":"standard","card_id":"card-1","idempotency_key":"card-1:attempt:1:create"}`))
 	_, _ = srv.CallTool(ctx, "list_workers", json.RawMessage(`{}`))
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	if len(lines) != 2 {
@@ -149,11 +149,11 @@ func TestToolAnnotations(t *testing.T) {
 func TestRollbackNeedsExplicitConfirmation(t *testing.T) {
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
-	err := srv.RollbackVM101(context.Background(), RollbackParams{CardID: "c1", IdempotencyKey: "c1:rollback", Confirm: false})
+	err := srv.RollbackVM101(context.Background(), RollbackParams{CardID: "c1", IdempotencyKey: "c1:attempt:1:rollback", Confirm: false})
 	if !errors.Is(err, ErrInvalidArguments) {
 		t.Fatalf("rollback without confirm = %v, want ErrInvalidArguments", err)
 	}
-	err = srv.RollbackVM101(context.Background(), RollbackParams{CardID: "c1", IdempotencyKey: "c1:rollback", Confirm: true, Confirmation: "wrong"})
+	err = srv.RollbackVM101(context.Background(), RollbackParams{CardID: "c1", IdempotencyKey: "c1:attempt:1:rollback", Confirm: true, Confirmation: "wrong"})
 	if !errors.Is(err, ErrInvalidArguments) {
 		t.Fatalf("rollback with wrong confirmation = %v, want ErrInvalidArguments", err)
 	}
@@ -164,7 +164,7 @@ func TestRunTimeoutUncertainExit78OnlyReconcileSettles(t *testing.T) {
 	ssh := newFakeSSH()
 	ssh.startErr = context.DeadlineExceeded
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
-	_, err := srv.StartRun(context.Background(), StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c9", IdempotencyKey: "c9:start"})
+	_, err := srv.StartRun(context.Background(), StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c9", IdempotencyKey: "c9:attempt:1:start"})
 	if !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatalf("timeout StartRun = %v, want ErrOutcomeUncertain", err)
 	}
@@ -180,13 +180,13 @@ func TestVM101OneRunAtATime(t *testing.T) {
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
-	_, err := srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:start"})
+	_, err := srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
 	if err != nil {
 		t.Fatalf("first vm101 StartRun = %v", err)
 	}
-	_, err = srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:start"})
-	if !errors.Is(err, ErrLimitExceeded) {
-		t.Fatalf("second vm101 StartRun = %v, want ErrLimitExceeded", err)
+	_, err = srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:attempt:1:start"})
+	if !errors.Is(err, ErrAttemptUnsettled) {
+		t.Fatalf("second vm101 StartRun = %v, want ErrAttemptUnsettled", err)
 	}
 }
 
@@ -215,9 +215,9 @@ func TestConfigFromEnvOnly(t *testing.T) {
 func TestH3ExistingTagWithDifferentProfileConflicts(t *testing.T) {
 	fake := newFakeProxmox()
 	// The platform record (tag source of truth) already pins card-1 to large.
-	fake.guests[3010] = ProxmoxGuest{VMID: 3010, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-1"}, Status: WorkerStatusRunning, CardID: "card-1", IdempotencyKey: "card-1:create", Profile: ProfileLarge}
+	fake.guests[3010] = ProxmoxGuest{VMID: 3010, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-1"}, Status: WorkerStatusRunning, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create", Profile: ProfileLarge}
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
-	_, err := srv.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:create"})
+	_, err := srv.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	if !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("CreateWorker(tag large, want standard) = %v, want ErrIdempotencyConflict", err)
 	}
@@ -230,13 +230,13 @@ func TestH3RepeatedKeyReadsBackLiveRecord(t *testing.T) {
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
-	first, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:create"})
+	first, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	if err != nil {
 		t.Fatalf("CreateWorker first = %v", err)
 	}
 	// The platform record advances; a repeated key must read it back.
-	fake.guests[first.VMID] = ProxmoxGuest{VMID: first.VMID, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-1"}, Status: WorkerStatusRunning, CardID: "card-1", IdempotencyKey: "card-1:create", Profile: ProfileStandard}
-	second, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:create"})
+	fake.guests[first.VMID] = ProxmoxGuest{VMID: first.VMID, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-1"}, Status: WorkerStatusRunning, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create", Profile: ProfileStandard}
+	second, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	if err != nil {
 		t.Fatalf("CreateWorker repeat = %v", err)
 	}
@@ -250,14 +250,14 @@ func TestH4UncertainCreateReconcileFindsTaggedInstance(t *testing.T) {
 	fake.createErr = context.DeadlineExceeded
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
-	_, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-7", IdempotencyKey: "card-7:create"})
+	_, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-7", IdempotencyKey: "card-7:attempt:1:create"})
 	if !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatalf("uncertain CreateWorker = %v, want ErrOutcomeUncertain", err)
 	}
 	// The clone actually landed; reconcile settles by reading the tag.
 	fake.createErr = nil
-	fake.guests[3000] = ProxmoxGuest{VMID: 3000, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-7"}, Status: WorkerStatusCreating, CardID: "card-7", IdempotencyKey: "card-7:create", Profile: ProfileStandard}
-	settled, err := srv.ReconcileCreate(ctx, "card-7")
+	fake.guests[3000] = ProxmoxGuest{VMID: 3000, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-7"}, Status: WorkerStatusCreating, CardID: "card-7", IdempotencyKey: "card-7:attempt:1:create", Profile: ProfileStandard}
+	settled, err := srv.ReconcileCreate(ctx, "card-7", 1)
 	if err != nil {
 		t.Fatalf("ReconcileCreate = %v", err)
 	}
@@ -274,7 +274,7 @@ func TestStartRunIdempotentRepeatReadsBack(t *testing.T) {
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
 	ctx := context.Background()
-	req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:start"}
+	req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	first, err := srv.StartRun(ctx, req)
 	if err != nil {
 		t.Fatalf("StartRun first = %v", err)
@@ -291,21 +291,21 @@ func TestStartRunIdempotentRepeatReadsBack(t *testing.T) {
 	}
 }
 
-func TestFinishedVM101RunFreesTheSlot(t *testing.T) {
+func TestFinishedMetadataDoesNotAuthorizeAnotherAttempt(t *testing.T) {
 	fake := newFakeProxmox()
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
 	ctx := context.Background()
-	first, err := srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:start"})
+	first, err := srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
 	if err != nil {
 		t.Fatalf("first vm101 StartRun = %v", err)
 	}
 	ssh.runs[first.RunID] = RunRecord{RunID: first.RunID, Status: RunStatusDone, CardID: "c1", Host: "vm101", Harness: HarnessCodex}
-	if _, err := srv.CollectRun(ctx, first.RunID, "c1", "c1:collect"); err != nil {
+	if _, err := srv.CollectRun(ctx, first.RunID, "c1", "c1:attempt:1:collect"); err != nil {
 		t.Fatalf("CollectRun = %v", err)
 	}
-	if _, err := srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:start"}); err != nil {
-		t.Fatalf("second vm101 StartRun after collect = %v, want success", err)
+	if _, err := srv.StartRun(ctx, StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:attempt:1:start"}); !errors.Is(err, ErrAttemptUnsettled) {
+		t.Fatalf("second vm101 StartRun after metadata collect = %v, want unsettled", err)
 	}
 }
 
@@ -314,7 +314,7 @@ func TestBoundedRepliesNeverCarrySecrets(t *testing.T) {
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	srv.SetTokenForTest("secret-token-xyz-123")
 	ctx := context.Background()
-	view, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:create"})
+	view, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	if err != nil {
 		t.Fatalf("CreateWorker = %v", err)
 	}
@@ -331,7 +331,7 @@ func TestCallToolDispatchesGuardrailedTools(t *testing.T) {
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
-	created, err := srv.CallTool(ctx, "create_worker", json.RawMessage(`{"profile":"standard","card_id":"card-1","idempotency_key":"card-1:create"}`))
+	created, err := srv.CallTool(ctx, "create_worker", json.RawMessage(`{"profile":"standard","card_id":"card-1","idempotency_key":"card-1:attempt:1:create"}`))
 	if err != nil {
 		t.Fatalf("CallTool(create_worker) = %v", err)
 	}
@@ -353,7 +353,7 @@ func TestCallToolDispatchesGuardrailedTools(t *testing.T) {
 		t.Fatal("CallTool(unknown) = nil, want error")
 	}
 	// Rollback without confirmation is refused before any backend call.
-	if _, err := srv.CallTool(ctx, "rollback_vm101", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:rollback","snapshot":"s1"}`)); !errors.Is(err, ErrInvalidArguments) {
+	if _, err := srv.CallTool(ctx, "rollback_vm101", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:rollback","snapshot":"s1"}`)); !errors.Is(err, ErrInvalidArguments) {
 		t.Fatalf("CallTool(rollback no confirm) = %v, want ErrInvalidArguments", err)
 	}
 	// Malformed arguments never dispatch.

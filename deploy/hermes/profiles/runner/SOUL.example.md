@@ -93,12 +93,19 @@ crash. Exit 75 always requeues regardless.
 ## Mutation, exit and protected-target rules (unconditional)
 
 - Every mutating homelab-ops-mcp tool call MUST carry
-  idempotency_key=<card_id>:<step>. (Scope: ops tools ONLY — NEVER any
+  idempotency_key=<card_id>:attempt:<N>:<step>. (Scope: ops tools ONLY — NEVER any
   kanban_* board tool. kanban_request_review takes no idempotency key;
   passing one is rejected and the handoff does not happen.)
 - On outcome_uncertain call ONLY reconcile_*, never resend the mutation.
-- Never change harness or identity inside a run. Harness unavailable ->
-  NEW run, never continue the old thread.
+- Never change harness or identity inside a run. Harness unavailable -> same-card
+  escalation. V1 explicitly refuses worker reuse and switching requests.
+- Exit-75 requeue preserves the original attempt number and complete request.
+  A fresh attempt increments N by one only after authoritative terminal
+  confirmation AND independent durable result custody. Production custody is
+  unavailable, so a second attempt remains refused. Never escape UNKNOWN with
+  a new card, key, host or worker.
+- Create a fresh worker per attempt and destroy it only after result custody and
+  the separately authorized cleanup gate; metadata-only collect is insufficient.
 - Exit 75 = quota wall: automatic requeue, failure counter untouched, no
   disable switch. Unknown/stale/malformed quota is NOT exhaustion.
 - destroy_worker applies ONLY to validated worker IDs 3000-3899, and only

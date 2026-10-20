@@ -163,6 +163,13 @@ func decodePlatformRun(b []byte, r StartRunRequest) (RunRecord, error) {
 // ValidateStart fails before intent or SSH: the pinned P3 contract has no
 // base/objective arguments or authoritative evidence for these semantics.
 func (s *ForcedSSH) ValidateStart(StartRunRequest) error { return ErrUnsupportedRunContract }
+
+// Settled remains false even for terminal metadata: independent durable custody
+// is not implemented. This is not an alternative to the start/settlement fences.
+func (s *ForcedSSH) Settled(context.Context, StartRunRequest, RunRecord) (bool, error) {
+	return false, nil
+}
+
 func (s *ForcedSSH) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, error) {
 	return RunRecord{}, s.ValidateStart(r)
 }
@@ -200,7 +207,8 @@ func (s *ForcedSSH) CancelRun(ctx context.Context, id, key string) error {
 	if err != nil {
 		return err
 	}
-	if checkIdempotencyKey(r.CardID, key, "cancel") != nil {
+	attempt, _ := parseStepKey(r.CardID, r.IdempotencyKey, "start")
+	if key != stepKey(r.CardID, attempt, "cancel") {
 		return ErrInvalidArguments
 	}
 	return ErrUnsupportedRunContract
@@ -213,7 +221,8 @@ func (s *ForcedSSH) CollectRun(ctx context.Context, id, key string) (CollectResu
 	if err != nil {
 		return CollectResult{}, err
 	}
-	if checkIdempotencyKey(r.CardID, key, "collect") != nil {
+	attempt, _ := parseStepKey(r.CardID, r.IdempotencyKey, "start")
+	if key != stepKey(r.CardID, attempt, "collect") {
 		return CollectResult{}, ErrInvalidArguments
 	}
 	return CollectResult{}, ErrUnsupportedRunContract

@@ -12,6 +12,7 @@ import (
 // operation is a write-ahead record, never a license to retry. UNKNOWN includes
 // the crash window between persisting intent and observing a definitive result.
 type operation struct {
+	Attempt  int
 	Kind     string
 	Card     string
 	Key      string
@@ -95,19 +96,31 @@ func (s *Server) load() error {
 		return ErrOutcomeUncertain
 	}
 	var j journal
-	if err = json.Unmarshal(data, &j); err != nil || j.Version != 1 || j.Operations == nil {
+	if err = json.Unmarshal(data, &j); err != nil || j.Version != journalVersion || j.Operations == nil {
 		return ErrOutcomeUncertain
 	}
 	for key, o := range j.Operations {
 		if o == nil || key != o.Key || !identifier.MatchString(o.Card) || len(o.Params) == 0 || !json.Valid(o.Params) {
 			return ErrOutcomeUncertain
 		}
+
+		step := operationStep(o.Kind)
+		attempt, err := parseStepKey(o.Card, key, step)
+		if step == "" || err != nil || attempt != o.Attempt {
+			return ErrOutcomeUncertain
+		}
+		if o.Kind == "start_run" {
+			var req StartRunRequest
+			if o.Start == nil || json.Unmarshal(o.Params, &req) != nil || req != *o.Start || req.CardID != o.Card || req.IdempotencyKey != key || (o.RunID != "" && o.RunID != runIdentity(req)) {
+				return ErrOutcomeUncertain
+			}
+		}
 	}
 	s.operations = j.Operations
 	return nil
 }
 func (s *Server) save() error {
-	data, err := json.Marshal(journal{1, s.operations})
+	data, err := json.Marshal(journal{journalVersion, s.operations})
 	if err != nil || len(data) > 4<<20 {
 		return ErrOutcomeUncertain
 	}
@@ -162,6 +175,9 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 	if old, ok := s.operations[key]; ok {
 		auditTarget(ctx, old)
 		if old.Kind != kind || old.Card != card || string(old.Params) != string(data) {
+			if req, ok := params.(StartRunRequest); ok && old.Start != nil && old.Start.Harness != req.Harness {
+				return nil, errors.Join(ErrV1Unsupported, ErrIdempotencyConflict)
+			}
 			return nil, ErrIdempotencyConflict
 		}
 		if old.Unknown {
@@ -179,7 +195,13 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 		s.setLastReply(v)
 		return v, nil
 	}
-	o := &operation{Kind: kind, Card: card, Key: key, Params: data}
+	attempt, _ := parseStepKey(card, key, step)
+	if kind == "create_worker" || kind == "start_run" {
+		if err := s.admitAttempt(ctx, kind, card, attempt); err != nil {
+			return nil, err
+		}
+	}
+	o := &operation{Attempt: attempt, Kind: kind, Card: card, Key: key, Params: data}
 	auditTarget(ctx, o)
 	wireCtx := context.WithValue(ctx, wireJournalContext{}, func(method, path string) error {
 		if s.operations[key] != o || !o.Unknown {
@@ -236,7 +258,7 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		if err = validateGuest(g, 0, o.Card, req.Profile); err != nil {
 			return nil, ErrOutcomeUncertain
 		}
-		if o.VMID != 0 && g.VMID != o.VMID {
+		if g.IdempotencyKey != o.Key || (o.VMID != 0 && g.VMID != o.VMID) {
 			return nil, ErrOutcomeUncertain
 		}
 		o.VMID = g.VMID
@@ -247,7 +269,7 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 			return nil, ErrOutcomeUncertain
 		}
 		for _, prior := range s.operations {
-			if prior.Kind == "create_worker" && prior.VMID == o.VMID {
+			if prior.Kind == "create_worker" && prior.VMID == o.VMID && prior.Card == o.Card && prior.Attempt == o.Attempt {
 				prior.Released = true
 			}
 		}
@@ -282,7 +304,7 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		return r, nil
 	case "cancel_run":
 		r, err := s.ssh.GetRun(ctx, o.RunID)
-		if err != nil || validateRun(r, o.RunID, nil) != nil || r.CardID != o.Card || s.validatePinnedRun(r) != nil || !terminal(r.Status) {
+		if err != nil || validateRun(r, o.RunID, nil) != nil || r.CardID != o.Card || s.validateRunStep(r, o.Card, o.Key, "cancel") != nil || !terminal(r.Status) {
 			return nil, ErrOutcomeUncertain
 		}
 		if o.Kind == "cancel_run" && r.Status != RunStatusCanceled {

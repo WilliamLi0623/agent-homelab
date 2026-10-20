@@ -109,8 +109,8 @@ func TestRecoveryContractLostReplies(t *testing.T) {
 			p := &recoveryPlatform{fakeProxmox: newFakeProxmox(), lost: step}
 			r := &recoveryRuns{fakeSSH: newFakeSSH(), lost: step}
 			s := NewServer(p, r, cfg, NullAudit())
-			req := StartRunRequest{Host: "example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:start"}
-			create := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:create"}
+			req := StartRunRequest{Host: "example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+			create := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
 			if step == "cancel" {
 				if _, err := s.StartRun(ctx, req); err != nil {
 					t.Fatal(err)
@@ -130,15 +130,15 @@ func TestRecoveryContractLostReplies(t *testing.T) {
 					_, err := server.StartRun(ctx, req)
 					return err
 				case "cancel":
-					return server.CancelRun(ctx, runIdentity(req), "c1", "c1:cancel")
+					return server.CancelRun(ctx, runIdentity(req), "c1", "c1:attempt:1:cancel")
 				default:
-					return server.DestroyWorker(ctx, DestroyWorkerParams{VMID: DynamicVMIDMin, CardID: "c1", IdempotencyKey: "c1:destroy"})
+					return server.DestroyWorker(ctx, DestroyWorkerParams{VMID: DynamicVMIDMin, CardID: "c1", IdempotencyKey: "c1:attempt:1:destroy"})
 				}
 			}
 			if err := invoke(s); !errors.Is(err, ErrOutcomeUncertain) {
 				t.Fatal(err)
 			}
-			key := "c1:" + step
+			key := "c1:attempt:1:" + step
 			if !recoveryJournal(t, cfg.StatePath).Operations[key].Unknown {
 				t.Fatal("lost reply cleared intent")
 			}
@@ -193,7 +193,7 @@ func TestRecoveryContractWorkerDisagreement(t *testing.T) {
 			cfg := testConfig(t)
 			p := &recoveryPlatform{fakeProxmox: newFakeProxmox(), lost: "create"}
 			s := NewServer(p, newFakeSSH(), cfg, NullAudit())
-			req := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:create"}
+			req := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
 			if _, err := s.CreateWorker(ctx, req); !errors.Is(err, ErrOutcomeUncertain) {
 				t.Fatal(err)
 			}
@@ -214,7 +214,7 @@ func TestRecoveryContractWorkerDisagreement(t *testing.T) {
 			case "unknown-status":
 				g.Status = WorkerStatusUnknown
 			case "wrong-key":
-				g.IdempotencyKey = "c2:create"
+				g.IdempotencyKey = "c2:attempt:1:create"
 			}
 			if variant != "missing" {
 				p.guests[DynamicVMIDMin] = g
@@ -225,10 +225,10 @@ func TestRecoveryContractWorkerDisagreement(t *testing.T) {
 				api = recoveryDenied{p}
 			}
 			s = NewServer(api, newFakeSSH(), cfg, NullAudit())
-			if _, err := s.reconcile(ctx, "c1", "c1:create"); !errors.Is(err, ErrOutcomeUncertain) {
+			if _, err := s.reconcile(ctx, "c1", "c1:attempt:1:create"); !errors.Is(err, ErrOutcomeUncertain) {
 				t.Fatal(err)
 			}
-			if !recoveryJournal(t, cfg.StatePath).Operations["c1:create"].Unknown || p.createCalls != 1 {
+			if !recoveryJournal(t, cfg.StatePath).Operations["c1:attempt:1:create"].Unknown || p.createCalls != 1 {
 				t.Fatal("disagreement replayed or cleared UNKNOWN")
 			}
 		})
@@ -395,15 +395,15 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 				b, _ := json.Marshal(rec)
 				recoveryWrite(t, f.recordPath(), b)
 				j := recoveryJournal(t, client.config.StatePath)
-				j.Operations["c1:cancel"] = &operation{Kind: "cancel_run", Card: "c1", Key: "c1:cancel", RunID: runIdentity(f.req), Params: json.RawMessage(`{"run_id":"` + runIdentity(f.req) + `"}`), Unknown: true}
+				j.Operations["c1:attempt:1:cancel"] = &operation{Attempt: 1, Kind: "cancel_run", Card: "c1", Key: "c1:attempt:1:cancel", RunID: runIdentity(f.req), Params: json.RawMessage(`{"run_id":"` + runIdentity(f.req) + `"}`), Unknown: true}
 				b, _ = json.Marshal(j)
 				recoveryWrite(t, client.config.StatePath, b)
 			}
-			if _, err := s.reconcile(ctx, "c1", "c1:start"); !errors.Is(err, ErrOutcomeUncertain) {
+			if _, err := s.reconcile(ctx, "c1", "c1:attempt:1:start"); !errors.Is(err, ErrOutcomeUncertain) {
 				t.Fatal("native evidence settled start", err)
 			}
 			if variant == "cancel-reply-lost" {
-				if _, err := s.reconcile(ctx, "c1", "c1:cancel"); !errors.Is(err, ErrOutcomeUncertain) {
+				if _, err := s.reconcile(ctx, "c1", "c1:attempt:1:cancel"); !errors.Is(err, ErrOutcomeUncertain) {
 					t.Fatal("native evidence settled cancel", err)
 				}
 			}
@@ -416,7 +416,7 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 			if _, err := s.StartRun(ctx, f.req); !errors.Is(err, ErrUnsupportedRunContract) {
 				t.Fatal("production start fence opened", err)
 			}
-			if _, err := s.CollectRun(ctx, runIdentity(f.req), "c1", "c1:collect"); err == nil {
+			if _, err := s.CollectRun(ctx, runIdentity(f.req), "c1", "c1:attempt:1:collect"); err == nil {
 				t.Fatal("unproven collection authorized release")
 			}
 		})
@@ -434,13 +434,13 @@ func TestRecoveryContractJournalRestoreLimits(t *testing.T) {
 			s := NewServer(p, newFakeSSH(), cfg, NullAudit())
 			switch variant {
 			case "newer-format":
-				recoveryWrite(t, cfg.StatePath, []byte(`{"Version":2,"Operations":{}}`))
+				recoveryWrite(t, cfg.StatePath, []byte(`{"Version":3,"Operations":{}}`))
 			case "corrupt":
 				recoveryWrite(t, cfg.StatePath, []byte(`{`))
 			case "newer-same-format":
-				recoveryWrite(t, cfg.StatePath, []byte(`{"Version":1,"Operations":{}}`))
+				recoveryWrite(t, cfg.StatePath, []byte(`{"Version":2,"Operations":{}}`))
 			}
-			_, err := s.reconcile(context.Background(), "c1", "c1:create")
+			_, err := s.reconcile(context.Background(), "c1", "c1:attempt:1:create")
 			if variant == "missing" || variant == "newer-same-format" {
 				// Known production gap: there is no Kanban/snapshot generation
 				// binding, and a missing journal bootstraps empty state. The
