@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -69,13 +70,18 @@ func (f *fakeProxmox) CreateGuest(_ context.Context, req CreateWorkerRequest, vm
 	return g, nil
 }
 
-func (f *fakeProxmox) DestroyGuest(_ context.Context, vmid int, key string) error {
+func (f *fakeProxmox) DestroyGuest(ctx context.Context, vmid int, key string) error {
 	f.destroyCalls = append(f.destroyCalls, vmid)
 	if f.onMutate != nil {
 		f.onMutate()
 	}
 	if f.destroyErr != nil {
 		return f.destroyErr
+	}
+	if save, ok := ctx.Value(destroyReceiptContext{}).(func(string) error); ok {
+		if err := save("destroy-" + strconv.Itoa(vmid)); err != nil {
+			return err
+		}
 	}
 	delete(f.guests, vmid)
 	return nil
@@ -104,7 +110,7 @@ func (f *fakeSSH) StartRun(_ context.Context, req StartRunRequest) (RunRecord, e
 	if f.startErr != nil {
 		return RunRecord{}, f.startErr
 	}
-	rec := RunRecord{RunID: runIdentity(req), Status: RunStatusRunning, CardID: req.CardID, Host: req.Host, Harness: req.Harness}
+	rec := RunRecord{ResultCommit: req.BaseRef, RunID: runIdentity(req), Status: RunStatusRunning, CardID: req.CardID, Host: req.Host, Harness: req.Harness}
 	f.runs[rec.RunID] = rec
 	return rec, nil
 }
@@ -306,4 +312,8 @@ func (f *fakeSSH) FindRun(ctx context.Context, req StartRunRequest) (RunRecord, 
 		}
 	}
 	return RunRecord{}, ErrNotFound
+}
+
+func (f *fakeProxmox) ObserveDestroy(_ context.Context, id int, receipt string) (bool, error) {
+	return receipt == "destroy-"+strconv.Itoa(id), nil
 }

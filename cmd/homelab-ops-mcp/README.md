@@ -48,10 +48,13 @@ UPIDs remain UNKNOWN, even if a matching guest exists. No task search, new
 key/card or inventory adoption substitutes for the missing receipt.
 `reconcile_run` accepts only run-step keys and cannot advance worker creation.
 
-Destroy retains the terminal-plus-custody interlock and also checks the bound
-host for active runs. Original destroy-UPID custody, host generation/enrollment,
-checkout preparation, maintenance/recovery admission and live PVE compatibility
-remain later work. Existing journal-v2 records without lifecycle receipts are
+Destroy requires a matching worker/attempt, terminal evidence and independently
+verified custody, and checks worker ID and bound host for active or UNKNOWN runs.
+The original destroy UPID is saved before polling and retained across restart.
+Reconciliation requires that exact task to succeed plus typed guest absence; a
+missing/foreign UPID or a 404 alone cannot release the allocation. Host generation,
+enrollment, checkout preparation, maintenance/recovery admission and live PVE
+compatibility remain later work. Existing journal-v2 records without lifecycle receipts are
 not upgraded from inventory; historical non-RUNNING create results are refused.
 The production start and settlement fences remain unchanged.
 
@@ -61,8 +64,8 @@ The production start and settlement fences remain unchanged.
 `ErrUnsupportedRunContract` before a start intent or transport submission. No
 start, cancel or collect command can pass its transport allowlist. Valid native
 status observations also cannot become authoritative `RunRecord` results: both
-`GetRun` and `FindRun` refuse settlement. This matters because server reconciliation
-and collection can release a journal reservation after accepting a terminal run.
+`GetRun` and `FindRun` refuse settlement. Server reconciliation and collection require independent verified custody
+before releasing a journal reservation; terminal metadata is insufficient.
 A SHA, exit code or worker-local bundle path does not authorize cleanup.
 
 `ForcedSSH.ObserveRun` and `ObserveEvents` provide read-only library observations
@@ -107,7 +110,7 @@ The remaining contract gaps are explicit:
 | Version compatibility | Every command and observation requires protocol v1. Old/incompatible peers refuse without launch. The private record `Version` remains a distinct optimistic write counter; no automatic migration is provided. |
 | Native events in MCP | Verified native attempt/hash/version and sequence are preserved. Kind/state map to MCP enums while `native_kind` and `native_state` retain the source values. Counter overflow, cross-request streams and terminal events without quiescence are refused. |
 | Lost reply and restart | A hermetic test-only submission persists shared ops intent before one real P3 start, drops its reply, and restarts both sides. Reconciliation reads the real record and retains UNKNOWN/reservation, including missing/corrupt/cross-run/terminal cases; exactly one fake tmux launch occurs. Successful authoritative settlement is still blocked by the custody/cancellation gates. No production bypass is enabled. |
-| Results and cleanup | The real runner can create a Git bundle after process exit. A local test imports its actual objects into another repository after moving the source worktree. That test-only filesystem copy is not a supported SSH transfer. Collect returns only a relative path/hash/size, has no download verb or independent custody receipt, and rebuilding a bundle still requires the unchanged source branch. Worker completion releases the runner lease before collection. End-to-end retained custody and cleanup authorization remain unproven. |
+| Results and cleanup | Native collect seals a bounded self-contained bundle, including base objects, after validating the recorded branch. Repeated collection uses verified sealed bytes, independent of later source changes/loss. A bounded digest-pinned binary verb supports fake transfer. Native worktree leases remain held. The W2 filesystem fake verifies custody and journals a keyed receipt before ops release; production transfer, storage/trust selection and end-to-end cleanup acceptance remain gated. |
 | Quiescence, cancellation and limits | Native tests observe a completed real worker after its detached, environment-cleared descendant is reaped. Cancel-before-worker remains uncertain. The client refuses terminal observations without quiescence/zero live-process evidence and bounds blocked transports and reply sizes. Production cancellation remains fenced; per-request execution budgets are not in the runner request. Existing deployment admission limits remain in the shared journal. |
 | Credentials and diagnostics | SSH receives no ambient provider secrets. P3 helper environments and public output have native tests; P3 intentionally passes selected provider credentials to its selected harness. This is not a claim that the entire worker environment is credential-free or that accounts are isolated. Harness text is discarded by P3 and only counters/status are exposed. |
 
@@ -179,3 +182,36 @@ one for that card. Previously pinned hosts cannot be reused; the native request 
 binds the configured host and worker ID, and W4a carries the exact VMID/host/fingerprint
 binding, while authenticated host-generation/enrollment proof remains pending.
 No idle timeout grants reuse or cleanup authority.
+
+## W2 independent custody contract (source and fakes only)
+
+Finished, collected and authorized-to-release are separate evidence. `RunRecord`
+retains the authoritative result commit. `internal/resultcustody.Receipt` binds
+card, attempt, run, complete request hash, collection key, terminal status, exact
+base/result, SHA-256 and byte size. Its content-derived reference is not a signature.
+The ops journal saves terminal evidence before transfer, and the verified receipt
+before releasing a reservation. Admission and destruction recheck independent
+bytes even after the original worker disappears.
+
+`resultcustody.Storage` is the bounded adapter interface. `Filesystem` is a local
+fake in a separate temporary directory, not a production storage selection. It
+creates an exclusive durable intent per key, transfers at most 64 MiB, syncs bytes,
+verifies length/digest and imports into a fresh empty Git repository with no
+alternates. Base/result existence, ancestry and object integrity must pass before
+it syncs a receipt. Reads repeat verification. Lost replies reconcile by readback;
+interrupted/incomplete transfers remain UNKNOWN and held without replay. No
+automatic repair, new-key escape, deletion or production recovery is supplied.
+
+The library-only `Server.TransferRun` accepts `FakeCustodyTransport` and is absent
+from MCP tools, profile configuration and production constructors. It is the sole
+source-test transfer entry. Public `collect_run` keeps its read-only backend
+contract: it verifies already-retained bytes and refuses metadata-only completion.
+Neither the fake transport nor a synthetic receipt opens `ForcedSSH.ValidateStart`,
+`GetRun`, `FindRun`, `CollectRun` or production `Settled`. There is no frozen
+publisher invocation, live storage/SSH/PVE acceptance or release authorization.
+
+Native worktree leases intentionally remain held even after local collection.
+There is no production custody-acknowledgement/release verb in this slice. Failed
+or cancelled runs without a valid result remain held too; W3 owns cancellation
+semantics. Independent review of the entire chain is still required before
+production settlement or destructive cleanup can be enabled.

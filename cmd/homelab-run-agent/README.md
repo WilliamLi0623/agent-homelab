@@ -61,3 +61,31 @@ refused by the old parser's unknown flags; old-to-new requests are refused for
 missing version/binding. Test-only real-binary fixtures exercise this exchange
 without opening the production mutation fence. No installed-peer negotiation,
 upgrade, rollback, PVE access, live SSH or production activation is claimed.
+
+
+## Retained bundle export (W2)
+
+`collect` validates the finished, quiescent result against the recorded source
+branch on its first export. It writes a self-contained Git bundle, including all
+base objects, capped at 64 MiB, then verifies digest/size and importability in an
+empty repository. The immutable descriptor is stored beside the bundle. Later
+collection verifies those sealed bytes without depending on the source branch or
+worktree. Changed source identity before sealing, incomplete exports, missing or
+corrupted bytes and mismatched descriptors fail closed; exports are not rebuilt
+over uncertain artifacts.
+
+`bundle --protocol-version 1 --run-id <run-id> --offset 0 --size 1024 --sha256 <digest>`
+is a distinct binary channel for a previously sealed bundle. Offset and size are
+canonical decimal integers, size is 1–32768, and the window must lie within the
+bundle. It requires the exact digest and verifies the retained bundle before
+returning the requested bytes. There is no arbitrary path, shell or release
+argument. `collect`, status and events remain structured metadata, without bundle
+bytes or harness text. Bundle contents are result artifacts and must travel only
+to the separately authorized custody boundary; they are not diagnostic logs.
+
+Finished and locally exported do not establish independent custody. Native
+worktree leases stay held; no release/acknowledgement verb is enabled. The
+source-only filesystem custody fake and ops receipt checks are documented in the
+[ops contract](../homelab-ops-mcp/README.md#w2-independent-custody-contract-source-and-fakes-only).
+Production SSH start/collection/settlement remains fenced. Storage/trust choice,
+installed binary confinement and whole-chain independent review remain open.

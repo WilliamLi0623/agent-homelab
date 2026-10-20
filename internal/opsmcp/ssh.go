@@ -171,8 +171,8 @@ func decodePlatformRun(b []byte, r StartRunRequest) (RunRecord, error) {
 // cancellation contracts are accepted. Wire compatibility alone cannot open it.
 func (s *ForcedSSH) ValidateStart(StartRunRequest) error { return ErrUnsupportedRunContract }
 
-// Settled remains false even for terminal metadata: independent durable custody
-// is not implemented. This is not an alternative to the start/settlement fences.
+// Settled remains false even for terminal metadata. The source-only custody
+// fake is not a production storage/trust implementation or a fence bypass.
 func (s *ForcedSSH) Settled(context.Context, StartRunRequest, RunRecord) (bool, error) {
 	return false, nil
 }
@@ -258,8 +258,8 @@ func (s *ForcedSSH) CancelRun(ctx context.Context, id, key string) error {
 	return ErrUnsupportedRunContract
 }
 
-// CollectRun cannot authorize cleanup: P3 has no artifact transfer/retention
-// receipt. A worker-local bundle path or terminal SHA is insufficient.
+// CollectRun cannot authorize production cleanup: no production custody
+// transport is enabled. A worker-local bundle path or terminal SHA is insufficient.
 func (s *ForcedSSH) CollectRun(ctx context.Context, id, key string) (CollectResult, error) {
 	r, err := s.requestFor(id)
 	if err != nil {

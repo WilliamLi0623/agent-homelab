@@ -310,8 +310,8 @@ func TestFinishedMetadataDoesNotAuthorizeAnotherAttempt(t *testing.T) {
 		t.Fatalf("first standard worker StartRun = %v", err)
 	}
 	ssh.runs[first.RunID] = RunRecord{RunID: first.RunID, Status: RunStatusDone, CardID: "c1", Host: "worker-1", Harness: HarnessCodex}
-	if _, err := srv.CollectRun(ctx, first.RunID, "c1", "c1:attempt:1:collect"); err != nil {
-		t.Fatalf("CollectRun = %v", err)
+	if _, err := srv.CollectRun(ctx, first.RunID, "c1", "c1:attempt:1:collect"); err == nil {
+		t.Fatal("metadata-only collection accepted")
 	}
 	if _, err := srv.StartRun(ctx, StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:attempt:1:start"}); !errors.Is(err, ErrAttemptUnsettled) {
 		t.Fatalf("second standard worker StartRun after metadata collect = %v, want unsettled", err)

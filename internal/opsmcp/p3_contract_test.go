@@ -194,13 +194,13 @@ func TestP3RealContractExchange(t *testing.T) {
 		if json.Unmarshal(b, &collection) != nil || collection.Bundle.Path != id+"/result.bundle" || collection.Bundle.Size <= 0 || len(collection.Bundle.SHA256) != 64 {
 			t.Fatal("invalid native collection metadata")
 		}
-		// A new process still needs the unchanged source branch, even with a
-		// previously generated bundle present. No independent custody is proven.
+		// A sealed worker-local bundle survives source loss, but still proves
+		// no independent custody or cleanup authorization.
 		if err := os.Rename(filepath.Join(f.req.Repo, ".git"), filepath.Join(f.req.Repo, "retained-git")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.invoke("collect --protocol-version 1 --run-id " + id); err == nil {
-			t.Fatal("collection unexpectedly independent of source worktree")
+		if _, err := f.invoke("collect --protocol-version 1 --run-id " + id); err != nil {
+			t.Fatal("sealed collection depended on source worktree")
 		}
 	})
 }

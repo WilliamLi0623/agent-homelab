@@ -18,6 +18,7 @@ func TestReviewNewDelayedDestroy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unitCustody(t, s)
 	destroy := DestroyWorkerParams{worker.VMID, "c1", "c1:attempt:1:destroy"}
 	if err := s.DestroyWorker(ctx, destroy); err != nil {
 		t.Fatal(err)
@@ -278,7 +279,7 @@ func TestCompletionCollectKeyConflict(t *testing.T) {
 	s, f, p, cfg := attemptFixture(t)
 	rec := attemptStart(t, s, attemptRequest("c1", 1, "worker-1"))
 	rec.Status = RunStatusDone
-	f.runs[rec.RunID] = rec
+	f.runs[rec.RunID], f.custody[rec.RunID] = rec, true
 	key := "c1:attempt:1:collect"
 	if _, err := s.CollectRun(ctx, rec.RunID, "c1", key); err != nil {
 		t.Fatal(err)
@@ -302,6 +303,9 @@ func TestCompletionLegacyMissingReceiptRefusesWithoutReopening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rec := attemptStart(t, s, attemptRequest("c1", 1, "worker-1"))
+	rec.Status = RunStatusDone
+	f.runs[rec.RunID], f.custody[rec.RunID] = rec, true
 	key := "c1:attempt:1:destroy"
 	if err := s.DestroyWorker(ctx, DestroyWorkerParams{worker.VMID, "c1", key}); err != nil {
 		t.Fatal(err)
@@ -333,6 +337,7 @@ func TestUnresolvedDestroyStillBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unitCustody(t, s)
 	p.destroyErr = io.EOF // Never observed complete; the guest remains.
 	destroy := DestroyWorkerParams{worker.VMID, "c1", "c1:attempt:1:destroy"}
 	if err := s.DestroyWorker(ctx, destroy); !errors.Is(err, ErrOutcomeUncertain) {
@@ -353,7 +358,7 @@ func TestUnresolvedDestroyStillBlocks(t *testing.T) {
 			t.Fatal("unresolved destroy allowed a new start", err)
 		}
 	}
-	if len(p.destroyCalls) != 1 || p.createCalls != 1 || f.startCalls != 0 {
+	if len(p.destroyCalls) != 1 || p.createCalls != 1 || f.startCalls != 1 {
 		t.Fatal("UNKNOWN allowed a new submission")
 	}
 }

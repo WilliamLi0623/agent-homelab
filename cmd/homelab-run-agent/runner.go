@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
 	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 )
 
@@ -36,6 +37,9 @@ type Command struct {
 	Action, RunID, Worktree, Harness string
 	ProtocolVersion                  int
 	Request                          runcontract.Request
+	Offset                           int64
+	Size                             int
+	Digest                           string
 }
 
 func ParseCommand(raw string) (Command, error) {
@@ -48,7 +52,7 @@ func ParseCommand(raw string) (Command, error) {
 	}
 	c := Command{Action: words[0]}
 	switch c.Action {
-	case "start", "status", "tail", "cancel", "collect", "reconcile":
+	case "start", "status", "tail", "cancel", "collect", "reconcile", "bundle":
 	default:
 		return c, runcontract.ErrInvalid
 	}
@@ -69,6 +73,27 @@ func ParseCommand(raw string) (Command, error) {
 				return c, runcontract.ErrInvalid
 			}
 			c.RunID = words[i+1]
+		case "--offset", "--size":
+			if c.Action != "bundle" {
+				return c, runcontract.ErrInvalid
+			}
+			n, e := strconv.ParseInt(words[i+1], 10, 64)
+			if e != nil || n < 0 || strconv.FormatInt(n, 10) != words[i+1] {
+				return c, runcontract.ErrInvalid
+			}
+			if words[i] == "--offset" {
+				c.Offset = n
+			} else {
+				if n > maxLine {
+					return c, runcontract.ErrInvalid
+				}
+				c.Size = int(n)
+			}
+		case "--sha256":
+			if c.Action != "bundle" || !hashPattern.MatchString(words[i+1]) {
+				return c, runcontract.ErrInvalid
+			}
+			c.Digest = words[i+1]
 		case "--request":
 			if c.Action != "start" {
 				return c, runcontract.ErrInvalid
@@ -87,6 +112,9 @@ func ParseCommand(raw string) (Command, error) {
 		}
 	}
 	if c.ProtocolVersion != runcontract.Version || !runIDPattern.MatchString(c.RunID) || (c.Action == "start" && c.Request.Validate() != nil) {
+		return c, runcontract.ErrInvalid
+	}
+	if c.Action == "bundle" && (!seen["--offset"] || c.Size < 1 || c.Offset > resultcustody.MaxBundleSize || c.Digest == "") {
 		return c, runcontract.ErrInvalid
 	}
 	return c, nil
@@ -453,21 +481,11 @@ func (s *Store) leasePath(work string) string {
 	h := sha256.Sum256([]byte(work))
 	return filepath.Join(s.root, "lease-"+hex.EncodeToString(h[:]))
 }
-func (s *Store) release(r record) error {
-	return s.locked(func() error {
-		b, e := os.ReadFile(s.leasePath(r.Worktree))
-		if errors.Is(e, os.ErrNotExist) {
-			return nil
-		}
-		if e != nil {
-			return e
-		}
-		if string(b) != r.ID {
-			return nil
-		}
-		return os.Remove(s.leasePath(r.Worktree))
-	})
-}
+
+// Completion and local collection are not independent custody. The production
+// release protocol remains fenced; retain every native worktree lease, including
+// terminal failures/cancellation, until that protocol is independently accepted.
+func (s *Store) release(r record) error { return nil }
 
 type cappedOutput struct{ b bytes.Buffer }
 
@@ -716,20 +734,7 @@ func (s *Store) Execute(c Command) (string, error) {
 		if r.State != "finished" || r.ExitCode == nil || r.ResultCommit == "" || !r.Quiescent || r.LiveProcesses != 0 || validateBoundRecord(r) != nil {
 			return "", errors.New("no completed result")
 		}
-		if _, e = ValidateWorktree(r.Worktree, s.roots); e != nil {
-			return "", e
-		}
-		bundle := filepath.Join(s.runDir(c.RunID), "result.bundle")
-		if e = s.resultBundle(r, bundle); e != nil {
-			return "", errors.New("bundle creation failed")
-		}
-		f, e := os.Open(bundle)
-		if e != nil {
-			return "", e
-		}
-		h := sha256.New()
-		size, e := io.Copy(h, f)
-		f.Close()
+		receipt, e := s.collectBundle(r)
 		if e != nil {
 			return "", e
 		}
@@ -739,8 +744,10 @@ func (s *Store) Execute(c Command) (string, error) {
 		}
 		return publicJSON(collection{
 			Run: projectStatus(r), Events: events,
-			Bundle: artifact{Path: r.ID + "/result.bundle", SHA256: hex.EncodeToString(h.Sum(nil)), Size: size},
+			Bundle: artifact{Path: r.ID + "/result.bundle", SHA256: receipt.SHA256, Size: receipt.Size},
 		})
+	case "bundle":
+		return s.bundleChunk(c)
 	}
 	return "", errors.New("unsupported command")
 }
@@ -798,12 +805,7 @@ func (s *Store) resultBundle(r record, bundle string) error {
 	if _, e = repositoryGit(scratch, "", "merge-base", "--is-ancestor", r.Base, r.ResultCommit); e != nil {
 		return errors.New("result does not descend from recorded base")
 	}
-	args := []string{"bundle", "create", bundle, r.Branch}
-	if r.ResultCommit != r.Base {
-		args = append(args, "^"+r.Base)
-	}
-	_, e = repositoryGit(scratch, "", args...)
-	return e
+	return writeBoundedBundle(scratch, bundle, r.Branch)
 }
 
 // Linux process identities are bound to /proc start ticks; run tokens survive setsid and reparenting.
