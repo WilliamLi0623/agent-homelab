@@ -106,6 +106,8 @@ func operationStep(kind string) string {
 		return "start"
 	case "cancel_run":
 		return "cancel"
+	case "collect_run":
+		return "collect"
 	case "snapshot_vm101":
 		return "snapshot"
 	case "rollback_vm101":

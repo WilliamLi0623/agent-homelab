@@ -702,33 +702,32 @@ func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
 // CollectRun reads bounded completion metadata. It does not export a bundle:
 // P3's export command has no read-only keyed receipt and cannot be reconciled.
 func (s *Server) CollectRun(ctx context.Context, id, card, key string) (CollectResult, error) {
-	if err := checkIdempotencyKey(card, key, "collect"); err != nil {
-		return CollectResult{}, err
-	}
-	unlock, err := s.lock()
-	if err != nil {
-		return CollectResult{}, err
-	}
-	defer unlock()
-	r, err := s.GetRun(ctx, id)
-	if err != nil {
-		return CollectResult{}, err
-	}
-	if r.CardID != card || s.validateRunStep(r, card, key, "collect") != nil || !terminal(r.Status) {
-		return CollectResult{}, ErrOutcomeUncertain
-	}
-	s.releaseRun(r.RunID)
-	attempt, _ := parseStepKey(card, key, "collect")
-	start := s.operations[stepKey(card, attempt, "start")]
-	if !start.Unknown {
-		if err := s.recordTerminal(ctx, start, r); err != nil {
-			return CollectResult{}, err
+	v, err := s.mutate(ctx, "collect_run", card, key, "collect", map[string]string{"run_id": id}, func(ctx context.Context, o *operation) (any, error) {
+		r, err := s.GetRun(ctx, id)
+		if err != nil {
+			return nil, err
 		}
+		if r.CardID != card || s.validateRunStep(r, card, key, "collect") != nil || !terminal(r.Status) {
+			return nil, ErrOutcomeUncertain
+		}
+		o.RunID = id
+		// This journals a metadata read, never an SSH collect/export mutation.
+		if err := s.submit(o); err != nil {
+			return nil, err
+		}
+		s.releaseRun(r.RunID)
+		start := s.operations[stepKey(card, o.Attempt, "start")]
+		if !start.Unknown {
+			if err := s.recordTerminal(ctx, start, r); err != nil {
+				return nil, err
+			}
+		}
+		return CollectResult{RunID: r.RunID, Status: r.Status}, nil
+	})
+	if err != nil {
+		return CollectResult{}, err
 	}
-	if err = s.save(); err != nil {
-		return CollectResult{}, ErrOutcomeUncertain
-	}
-	return CollectResult{RunID: r.RunID, Status: r.Status}, nil
+	return v.(CollectResult), nil
 }
 func (s *Server) ReconcileWorker(ctx context.Context, id int, card string) (WorkerView, error) {
 	if err := validateVMID(id); err != nil {

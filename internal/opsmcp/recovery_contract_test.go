@@ -182,6 +182,25 @@ func TestRecoveryContractLostReplies(t *testing.T) {
 			if p.createCalls != creates || r.startCalls != starts || len(p.destroyCalls) != destroys || len(r.cancelCalls) != cancels {
 				t.Fatal("recovery repeated mutation")
 			}
+			// Completion first learned by reconciliation must be just as
+			// durable as a successful initial reply, including after cleanup.
+			before := recoveryRead(t, copyCfg.StatePath)
+			p.guests = map[int]ProxmoxGuest{}
+			r.runs = map[string]RunRecord{}
+			p.reads, r.reads = nil, nil
+			s = NewServer(p, r, copyCfg, NullAudit())
+			if err := invoke(s); err != nil {
+				t.Fatal("reconciled completion was reopened after cleanup", err)
+			}
+			if _, err := s.reconcile(ctx, "c1", key); err != nil {
+				t.Fatal("reconciled receipt was not retained", err)
+			}
+			if len(p.reads) != 0 || len(r.reads) != 0 || string(recoveryRead(t, copyCfg.StatePath)) != string(before) {
+				t.Fatal("completed recovery contacted platform or changed journal")
+			}
+			if p.createCalls != creates || r.startCalls != starts || len(p.destroyCalls) != destroys || len(r.cancelCalls) != cancels {
+				t.Fatal("completed recovery replayed mutation")
+			}
 		})
 	}
 }

@@ -65,6 +65,7 @@ func TestAttemptSettledDestroyedWorkerCanAdvance(t *testing.T) {
 	}
 	first := attemptRequest("c1", 1, "worker-1")
 	old := attemptStart(t, s, first)
+	startReply := old
 	old.Status = RunStatusDone
 	f.runs[old.RunID], f.custody[old.RunID] = old, true
 	if _, err := s.CollectRun(ctx, old.RunID, "c1", "c1:attempt:1:collect"); err != nil {
@@ -93,9 +94,9 @@ func TestAttemptSettledDestroyedWorkerCanAdvance(t *testing.T) {
 			t.Fatal("admission contacted the destroyed worker")
 		}
 	}
-	// Late start/readback also use the old receipt, without reopening UNKNOWN.
-	if got := attemptStart(t, s, first); got != old {
-		t.Fatal("late start lost its terminal receipt")
+	// The immutable start response is separate from terminal/custody evidence.
+	if got := attemptStart(t, s, first); got != startReply {
+		t.Fatal("late start lost its original completion receipt")
 	}
 	if _, err := s.reconcile(ctx, "c1", first.IdempotencyKey); err != nil {
 		t.Fatal(err)
@@ -451,10 +452,12 @@ func TestAttemptPostSettlementAndLateReplies(t *testing.T) {
 	if _, err := s.CollectRun(ctx, rec.RunID, "c1", "c1:attempt:1:collect"); err == nil {
 		t.Fatal("old collect targeted new run")
 	}
-	// A stale platform reply for the old run is refused at the new key.
+	// Completed start readbacks use their original receipt. Stale platform
+	// replies cannot replace it or release the current attempt.
 	f.reply = &old
-	if _, err := s.reconcile(ctx, "c1", next.IdempotencyKey); !errors.Is(err, ErrOutcomeUncertain) {
-		t.Fatal("late reply settled new attempt", err)
+	reads := len(f.reads)
+	if got, err := s.reconcile(ctx, "c1", next.IdempotencyKey); err != nil || got != rec || len(f.reads) != reads {
+		t.Fatal("late reply replaced the completed start receipt", err)
 	}
 	f.reply = nil
 	if _, err := s.reconcile(ctx, "c1", first.IdempotencyKey); err != nil {

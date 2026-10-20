@@ -230,8 +230,10 @@ func TestFix2UncertainMutationAuditCarriesPinnedTarget(t *testing.T) {
 func TestFix2ReconciliationAuditFailureKeepsFence(t *testing.T) {
 	cfg := testConfig(t)
 	p := newFakeProxmox()
-	s := NewServer(p, newFakeSSH(), cfg, NullAudit())
-	if _, e := s.CallTool(context.Background(), "snapshot_vm101", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:snapshot","label":"safe"}`)); e != nil {
+	// Start UNKNOWN: an audit failure while reading an already completed
+	// receipt must no longer reopen the historical operation.
+	s := NewServer(p, newFakeSSH(), cfg, NewAuditLogger(closedAudit{}))
+	if _, e := s.CallTool(context.Background(), "snapshot_vm101", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:snapshot","label":"safe"}`)); !errors.Is(e, ErrOutcomeUncertain) {
 		t.Fatal(e)
 	}
 	s = NewServer(p, newFakeSSH(), cfg, NewAuditLogger(closedAudit{}))
