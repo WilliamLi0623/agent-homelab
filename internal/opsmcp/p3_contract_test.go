@@ -19,13 +19,14 @@ import (
 )
 
 // Use the actual P3 binary as the forced-command peer. Only SSH and tmux are
-// replaced; no network, provider or harness is invoked. Every runner invocation
-// starts a new process and reads the same on-disk state.
+// replaced; no network, provider or installed harness is invoked. Every runner
+// invocation starts a new process and reads the same on-disk state.
 type p3Fixture struct {
 	t                      *testing.T
 	client                 *ForcedSSH
 	req                    StartRunRequest
 	binary, root, launches string
+	tmux                   string
 }
 
 func newP3Fixture(t *testing.T) *p3Fixture {
@@ -57,6 +58,7 @@ func newP3Fixture(t *testing.T) *p3Fixture {
 	git("add", "objective.md")
 	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
 	tmux := filepath.Join(dir, "fake-tmux")
+	f.tmux = tmux
 	if err := os.WriteFile(tmux, []byte("#!/bin/sh\nprintf 'start\\n' >> "+remoteQuote(f.launches)+"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +71,7 @@ func newP3Fixture(t *testing.T) *p3Fixture {
 		t.Fatal(err)
 	}
 	body := "#!/bin/sh\nfor command do :; done\nexport SSH_ORIGINAL_COMMAND=\"$command\"\n" +
+		"export PATH=" + remoteQuote(dir+":/usr/bin:/bin") + "\n" +
 		"export HOMELAB_RUN_AGENT_HOST=pve-node\nexport HOMELAB_RUN_AGENT_WORKER_ID=3000\n" +
 		"export HOMELAB_RUN_AGENT_STATE=" + remoteQuote(f.root) + "\n" +
 		"export HOMELAB_RUN_AGENT_ROOTS=" + remoteQuote(work) + "\n" +
@@ -82,8 +85,11 @@ func newP3Fixture(t *testing.T) *p3Fixture {
 
 // Test-only submission bypass: production command/ValidateStart remain fenced.
 func (f *p3Fixture) invoke(command string) ([]byte, error) {
-	cmd := exec.Command(f.client.config.SSHBinary, command)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, f.client.config.SSHBinary, command)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C"}
+	cmd.WaitDelay = time.Second
 	return cmd.Output()
 }
 
@@ -306,7 +312,6 @@ func TestP3LostReplyRestartKeepsFence(t *testing.T) {
 
 func TestP3WorkerExitQuiescenceAndBundle(t *testing.T) {
 	f := newP3Fixture(t)
-	f.start()
 	dir := t.TempDir()
 	pidPath := filepath.Join(dir, "descendant")
 	git := func(args ...string) []byte {
@@ -329,15 +334,23 @@ func TestP3WorkerExitQuiescenceAndBundle(t *testing.T) {
 		"git -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit -qm result || exit 1\n" +
 		"setsid env -i PATH=/usr/bin:/bin /bin/sh -c " + remoteQuote("echo $$ > "+remoteQuote(pidPath)+"; exec sleep 30") + " &\n" +
 		"while test ! -s " + remoteQuote(pidPath) + "; do sleep 0.01; done\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(body), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(f.binary), "codex"), []byte(body), 0700); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	worker := exec.CommandContext(ctx, f.binary, "__worker", runIdentity(f.req), "codex", f.req.Repo)
-	worker.Env = []string{"HOMELAB_RUN_AGENT_HOST=pve-node", "HOMELAB_RUN_AGENT_WORKER_ID=3000", "PATH=" + dir + ":/usr/bin:/bin", "LANG=C", "HOMELAB_RUN_AGENT_STATE=" + f.root, "HOMELAB_RUN_AGENT_ROOTS=" + f.req.Repo}
-	if b, err := worker.CombinedOutput(); err != nil {
-		t.Fatalf("synthetic worker failed: %v (%d diagnostic bytes)", err, len(b))
+	// Execute Start's exact tmux command/environment. Do not invoke __worker
+	// directly or supply pins here: deployment config must survive Start's hop.
+	tmux := "#!/bin/sh\nset -eu\n" +
+		"test \"$#\" -eq 9\ntest \"$3\" = new-session\ntest \"$7\" = -c\n" +
+		"printf 'start\\n' >> " + remoteQuote(f.launches) + "\n" +
+		"cd \"$8\"\nexec /bin/sh -c \"$9\"\n"
+	if err := os.WriteFile(f.tmux, []byte(tmux), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	// Repeating the bound request must observe the same result, never replay.
+	f.start()
+	if b, err := os.ReadFile(f.launches); err != nil || string(b) != "start\n" {
+		t.Fatal("expected one worker launch", err)
 	}
 	pidBytes, err := os.ReadFile(pidPath)
 	if err != nil {

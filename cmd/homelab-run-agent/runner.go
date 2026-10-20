@@ -251,7 +251,13 @@ func (s *Store) runEnvironment(id, worktree string, extra []string) (map[string]
 // create private directories and process-proof identity instead of importing
 // those fields from the caller's ambient environment.
 func selectedEnvironment(harness string, source []string, includeRunState bool) []string {
-	wanted := map[string]bool{"PATH": true, "LANG": true, "TERM": true, "HOMELAB_RUN_AGENT_STATE": true, "HOMELAB_RUN_AGENT_ROOTS": true, "HOMELAB_RUN_AGENT_TMUX": true}
+	wanted := map[string]bool{
+		"PATH": true, "LANG": true, "TERM": true,
+		"HOMELAB_RUN_AGENT_STATE": true, "HOMELAB_RUN_AGENT_ROOTS": true, "HOMELAB_RUN_AGENT_TMUX": true,
+		// The worker independently rechecks these deployment pins against the
+		// durable request. Carry only the exact names, never a caller namespace.
+		"HOMELAB_RUN_AGENT_HOST": true, "HOMELAB_RUN_AGENT_WORKER_ID": true,
+	}
 	switch harness {
 	case "codex":
 		wanted["OPENAI_API_KEY"] = true
