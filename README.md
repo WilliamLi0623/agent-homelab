@@ -18,23 +18,48 @@ are recorded in [current state](docs/CURRENT_STATE.md).
 
 | Status | Component or evidence | What is established |
 | --- | --- | --- |
-| Implemented in this repository | [Ops MCP server](cmd/homelab-ops-mcp/main.go) and [ops package](internal/opsmcp/) | Local stdio MCP transport, worker lifecycle and run tools, reconciliation, audit and platform adapters are present with source tests. This is source evidence, not proof of deployed enforcement or end-to-end execution. |
-| Implemented in this repository | [Hermes template files](deploy/hermes/README.md) | Planner, scheduler, runner and VM101 runner profile templates, Kanban configuration and MCP wiring examples are checked in. These are template artifacts, not an installed Hermes service. |
+| Implemented in this repository | [Ops MCP server](cmd/homelab-ops-mcp/main.go) and [ops package](internal/opsmcp/) | Local stdio MCP transport, worker lifecycle and run tools, journal v2 attempts and historical completion receipts, reconciliation, audit and platform adapters are present with source tests. Worker reconciliation can continue never-submitted config/boot steps after confirmed predecessor readback. This is source evidence, not proof of deployed enforcement or end-to-end execution. |
+| Implemented in this repository | [Hermes template files](deploy/hermes/README.md) | Planner, scheduler and runner templates share the checked ops input contract. The VM101 runner template is dormant: no tools, no dispatcher entry and a zero run limit. These are template artifacts, not an installed Hermes service. |
 | Implemented in this repository | [Scheduler evaluation datasets](docs/evals/noncontroller-scheduler/README.md) | Routing, planner decomposition, planner anomaly and injection JSONL datasets and a documented scoring method are present. Datasets do not establish evaluation acceptance. |
 | Implemented in this repository; integration fenced | [Forced-command run agent](cmd/homelab-run-agent/) | P3 source and native runner tests are present. Ops can parse bounded native observations, but starts and authoritative run settlement remain refused: complete request binding, protocol versioning and independent artifact custody are missing. See the [ops contract gaps](cmd/homelab-ops-mcp/README.md). Installed enforcement and runtime readiness remain unverified. |
 | Implemented in this repository | [Scheduler evaluation scorer](cmd/homelab-eval-score/) | Scorer source is present alongside the datasets. Source presence does not establish evaluation acceptance, installation or runtime readiness. |
 | Implemented in this repository | [Offline provisioning preflight](docs/provisioning/prerequisites.md) | Verifies explicit manifests and supplied artifact, recipe and notice bytes without downloading or installing. A `ready` result establishes offline consistency, not provenance authenticity or install readiness; C-07 remains partial. |
 | Source contract; activation blocked | [Coordinated recovery](docs/runbooks/noncontroller-recovery.md) | The no-Controller backup/restore boundary and synthetic checks are documented. All RC-1 through RC-7 acceptance cells remain open. |
-| Source controls plus reported owner hardening | [Self-hosted CI](docs/ci-runner-hardening.md) and [runner reset/egress](docs/runbooks/runner-reset-egress.md) | Trusted-actor gates, a hosted status aggregate, supported race/umask/profile checks, witness, egress and host reset are present. Reported live hardening does not establish runner isolation or A01/C-01 closure. |
+| Source controls plus reported live reset deployment and scoped acceptance | [Self-hosted CI](docs/ci-runner-hardening.md) and [runner reset/egress](docs/runbooks/runner-reset-egress.md) | Trusted-actor gates, a hosted status aggregate, supported race/umask/profile checks, witness, egress and host reset are present. The earlier live reset's four-run step 8 exercise was accepted on 2026-10-20 per the supplied task. The newer STUCK-stop policy is source-only pending deployment acceptance. A01/C-01 remains open. |
 | Template or not deployed | Hermes profiles and the complete no-Controller execution path | The checked-in configuration remains templates. Live setup, credential and account isolation, platform enforcement, reconciliation and end-to-end acceptance gates remain open. No deployment acceptance is claimed here. |
 
-The [board's latest checkpoint](docs/CURRENT_STATE.md) records owner-performed
-runner hardening and witness fault injection, with A01/C-01 still **OPEN**.
-The October 19 DOCREFRESH task additionally reports that the owner enabled live
-host reset, superseding the board's dry-run-only statement; runbook step 8
-acceptance has **not** been executed. This is supplied status, not a fresh live
-probe. Required-check enforcement, runner isolation, publication readiness and
-whole-main approval remain unestablished.
+The [board's October 19 checkpoint](docs/CURRENT_STATE.md) records live host
+reset, the #82 redeploy and four step 8 runs: successful first/second jobs,
+an intentionally failed job and a cancelled job whose Worker exited before
+reset. The supplied DOCSREF task records acceptance on **2026-10-20**.
+These are reported observations on one runner, not fresh live probes here or
+proof of required-check enforcement, strict per-job isolation or whole-main
+approval.
+
+In the current source, reaching the dirty/busy deferral limit durably latches
+**STUCK** and attempts one graceful stop of the managed runner. After confirmed
+stop, automation leaves it stopped and refuses further reset/restart work until
+owner recovery; an uncertain stop retains pending state and is never retried
+automatically. The latch alone does not prove the runner stopped and cannot
+prevent an external restart or reboot. See the
+[STUCK policy and recovery limits](docs/runbooks/runner-reset-egress.md#stuck-one-managed-service-stop-then-owner-recovery).
+Deployment of this newer policy remains unverified; broader admission while
+DIRTY and **A01/C-01 remain OPEN**.
+
+Current work and gates:
+
+- Complete worker preparation, host enrollment, full native run request binding,
+  protocol compatibility and independent artifact custody. Production start and
+  settlement remain fenced; historical completion receipts do not close them.
+- Verify installed Hermes input resolution, shared journal/lock identity,
+  credentials and account isolation against the [W8 template contract](deploy/hermes/README.md#checked-ops-configuration-w8-offline-only).
+  VM101 activation remains separately gated.
+- Obtain owner-authorized STUCK-stop deployment evidence and close the remaining
+  admission, required-check enforcement, lost-contact and isolation acceptance
+  gaps. The four-run reset exercise does not close those gates.
+- Complete coordinated recovery acceptance (RC-1 through RC-7). Publication,
+  visibility changes and release tags still require owner authorization and
+  applicable identity, signature, hygiene, review and acceptance checks.
 
 ## Build and source checks
 

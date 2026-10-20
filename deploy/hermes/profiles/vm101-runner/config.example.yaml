@@ -95,8 +95,11 @@ mcp_servers:
       HOMELAB_OPS_MCP_MAX_LARGE: "${HOMELAB_OPS_MCP_MAX_LARGE}"
       HOMELAB_OPS_MCP_VM101_MAX_RUNS: "0"
     tools:
-      # VM101 lane only: snapshot/rollback + instance/run lifecycle +
-      # settle-only reconcile. Exact P2 names (P2-TASK.md:8-10); rollback
+      # Dormant VM101 lane: no tools exposed below. Any future authorized
+      # lifecycle/reconciliation scope must account for reconcile_worker:
+      # worker continuation can write config/boot after confirmed predecessor
+      # readback; it never replays a submitted step. Exact P2 names
+      # (P2-TASK.md:8-10); rollback
       # needs its extra explicit confirmation argument (P2). Protection rule
       # (unconditional): NEVER destroy VM101, LXC210, templates 3900-3902/
       # 3990 or persistent Sessions 4000-4999; NEVER touch LXC210, templates
