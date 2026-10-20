@@ -40,7 +40,7 @@ func TestHostileHarnessStreams(t *testing.T) {
 			if err := os.Mkdir(s.runDir("hostile"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.write(record{ID: "hostile", Harness: "codex", State: "running"}); err != nil {
+			if err := s.write(boundRecord(record{ID: "hostile", Harness: "codex", State: "running"})); err != nil {
 				t.Fatal(err)
 			}
 			w := &lineSink{s: s, id: "hostile"}
@@ -76,7 +76,7 @@ func TestHostileHarnessStreams(t *testing.T) {
 				}
 				for key := range fields {
 					switch key {
-					case "sequence", "time", "kind", "run_id", "state", "exit_code", "bytes", "lines", "truncated", "outcome_uncertain":
+					case "protocol_version", "request_hash", "attempt", "quiescent", "live_processes", "sequence", "time", "kind", "run_id", "state", "exit_code", "bytes", "lines", "truncated", "outcome_uncertain":
 					default:
 						t.Errorf("unapproved event field %q", key)
 					}
@@ -139,7 +139,7 @@ func TestOutputCountsSurviveEventCap(t *testing.T) {
 	if err := os.Mkdir(s.runDir("cap"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.write(record{ID: "cap", State: "running", Worktree: work, Branch: "refs/heads/run", Base: strings.TrimSpace(string(head)), ResultCommit: strings.TrimSpace(string(head))}); err != nil {
+	if err := s.write(boundRecord(record{ID: "cap", State: "running", Worktree: work, Branch: "refs/heads/run", Base: strings.TrimSpace(string(head)), ResultCommit: strings.TrimSpace(string(head))})); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.append("cap", "started"); err != nil {
@@ -184,7 +184,13 @@ func TestOutputCountsSurviveEventCap(t *testing.T) {
 		t.Fatal(w.err)
 	}
 	code := 7
-	if _, err = s.update("cap", func(r *record) error { r.State = "finished"; r.ExitCode = &code; return nil }); err != nil {
+	if _, err = s.update("cap", func(r *record) error {
+		r.State = "finished"
+		r.Quiescent = true
+		r.Quiescent = true
+		r.ExitCode = &code
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.append("cap", "exit"); err != nil {
@@ -201,11 +207,11 @@ func TestOutputCountsSurviveEventCap(t *testing.T) {
 	if events[len(events)-2].Kind != "harness_output" || !events[len(events)-2].Truncated {
 		t.Fatal("final output summary missing")
 	}
-	tail, err := s.Execute(Command{Action: "tail", RunID: "cap"})
+	tail, err := s.Execute(Command{ProtocolVersion: 1, Action: "tail", RunID: "cap"})
 	if err != nil || len(tail) > maxTotal {
 		t.Fatal("tail cap", err)
 	}
-	out, err := s.Execute(Command{Action: "status", RunID: "cap"})
+	out, err := s.Execute(Command{ProtocolVersion: 1, Action: "status", RunID: "cap"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +219,7 @@ func TestOutputCountsSurviveEventCap(t *testing.T) {
 	if err = json.Unmarshal([]byte(out), &status); err != nil || status.Bytes != last.Bytes || status.Lines != last.Lines || !status.Truncated {
 		t.Fatal("durable counts disagree")
 	}
-	out, err = s.Execute(Command{Action: "collect", RunID: "cap"})
+	out, err = s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: "cap"})
 	if err != nil || len(out) > maxTotal {
 		t.Fatal("collect cap", err)
 	}
@@ -230,6 +236,7 @@ func TestAllVerbRepliesUsePublicProjection(t *testing.T) {
 	}
 	r, err := s.update(c.RunID, func(r *record) error {
 		r.State = "finished"
+		r.Quiescent = true
 		r.ResultCommit = r.Base
 		code := 0
 		r.ExitCode = &code
@@ -246,7 +253,7 @@ func TestAllVerbRepliesUsePublicProjection(t *testing.T) {
 	}
 	// Successful replies across all verbs must never serialize the private record.
 	for _, verb := range []string{"start", "status", "reconcile", "tail", "collect", "cancel"} {
-		command := Command{Action: verb, RunID: c.RunID}
+		command := Command{ProtocolVersion: 1, Action: verb, RunID: c.RunID}
 		if verb == "start" {
 			command = c
 		}
@@ -274,6 +281,7 @@ func TestWorkerDropsAllHarnessText(t *testing.T) {
 		t.Run(adapter.harness, func(t *testing.T) {
 			s, c := startFixture(t, "exit 0\n")
 			c.Harness = adapter.harness
+			c.Request.Harness = adapter.harness
 			for _, key := range credentials {
 				t.Setenv(key, secret)
 			}
@@ -317,7 +325,7 @@ sys.exit(7)
 			}
 			outputs := []string{string(b)}
 			for _, verb := range []string{"start", "status", "reconcile", "tail", "collect"} {
-				command := Command{Action: verb, RunID: c.RunID}
+				command := Command{ProtocolVersion: 1, Action: verb, RunID: c.RunID}
 				if verb == "start" {
 					command = c
 				}
@@ -361,7 +369,7 @@ func TestStructuredEventStringsRejectedBeforePersistence(t *testing.T) {
 	if err := os.Mkdir(s.runDir("probe"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.write(record{ID: "probe", State: "private-neighbour", Created: time.Now()}); err != nil {
+	if err := s.write(boundRecord(record{ID: "probe", State: "private-neighbour", Created: time.Now()})); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.append("probe", "harness_output"); err == nil {
@@ -384,7 +392,7 @@ func TestTailRejectsLegacyOrHostileStoredEvents(t *testing.T) {
 	if err := os.Mkdir(s.runDir("probe"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.write(record{ID: "probe", State: "finished", Worktree: work, Branch: "refs/heads/run", Base: strings.TrimSpace(string(head)), ResultCommit: strings.TrimSpace(string(head)), ExitCode: &code}); err != nil {
+	if err := s.write(boundRecord(record{ID: "probe", State: "finished", Quiescent: true, Worktree: work, Branch: "refs/heads/run", Base: strings.TrimSpace(string(head)), ResultCommit: strings.TrimSpace(string(head)), ExitCode: &code})); err != nil {
 		t.Fatal(err)
 	}
 	for _, wire := range []string{
@@ -397,7 +405,7 @@ func TestTailRejectsLegacyOrHostileStoredEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, verb := range []string{"tail", "collect"} {
-			out, err := s.Execute(Command{Action: verb, RunID: "probe"})
+			out, err := s.Execute(Command{ProtocolVersion: 1, Action: verb, RunID: "probe"})
 			if err == nil || out != "" {
 				t.Fatal(verb, "accepted unsafe stored event")
 			}

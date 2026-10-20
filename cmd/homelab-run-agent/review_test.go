@@ -58,7 +58,9 @@ func startFixture(t *testing.T, tmuxScript string) (*Store, Command) {
 	if err := os.WriteFile(tmux, []byte("#!/bin/sh\n"+tmuxScript), 0700); err != nil {
 		t.Fatal(err)
 	}
-	return NewStore(filepath.Join(root, "state"), []string{root}, tmux, ""), Command{Action: "start", RunID: "one", Harness: "codex", Worktree: work}
+	store := NewStore(filepath.Join(root, "state"), []string{root}, tmux, "")
+	store.host, store.workerID = "example.invalid", 3000
+	return store, boundCommand(t, Command{ProtocolVersion: 1, Action: "start", RunID: "one", Harness: "codex", Worktree: work})
 }
 func TestReviewWorktreeSingleWriter(t *testing.T) {
 	s, c := startFixture(t, "exit 0\n")
@@ -66,7 +68,9 @@ func TestReviewWorktreeSingleWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.RunID = "two"
+	c = boundCommand(t, c)
 	other := NewStore(s.root, s.roots, s.tmux, "")
+	other.host, other.workerID = s.host, s.workerID
 	if _, err := other.Start(c); err == nil {
 		t.Fatal("second run acquired same worktree")
 	}
@@ -92,7 +96,7 @@ func TestReviewInjectedCredentialNotInLog(t *testing.T) {
 	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err != nil {
 		t.Fatal(err)
 	}
-	b, err := s.Execute(Command{Action: "tail", RunID: c.RunID})
+	b, err := s.Execute(Command{ProtocolVersion: 1, Action: "tail", RunID: c.RunID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,14 +110,17 @@ func TestReviewLaunchFailureIsUncertain(t *testing.T) {
 	if err == nil || r.State != "outcome_uncertain" {
 		t.Fatalf("ambiguous launch state=%q err=%v", r.State, err)
 	}
-	if _, err := s.Start(Command{Action: "start", RunID: "two", Worktree: c.Worktree, Harness: c.Harness}); err == nil {
+	next := c
+	next.RunID = "two"
+	next.Request.RunID = next.RunID
+	if _, err := s.Start(next); err == nil {
 		t.Fatal("uncertain worktree lease released")
 	}
 }
 func TestReviewWorkerExecFailureSettles(t *testing.T) {
 	s, c := startFixture(t, "exit 0\n")
 	os.MkdirAll(s.runDir(c.RunID), 0700)
-	s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "running"})
+	s.write(boundRecord(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, Base: c.Request.Base, State: "running"}))
 	t.Setenv("PATH", t.TempDir())
 	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err == nil {
 		t.Fatal("missing binary succeeded")
@@ -127,7 +134,7 @@ func TestReviewIndependentWriters(t *testing.T) {
 	root := t.TempDir()
 	s := NewStore(root, []string{root}, "", "")
 	os.Mkdir(s.runDir("one"), 0700)
-	if err := s.write(record{ID: "one", State: "running"}); err != nil {
+	if err := s.write(boundRecord(record{ID: "one", State: "running"})); err != nil {
 		t.Fatal(err)
 	}
 	// Independent stores must not be able to erase a terminal record using a stale snapshot.
@@ -162,8 +169,8 @@ func TestReviewIndependentWriters(t *testing.T) {
 func TestReviewStatusDoesNotEchoUnprovenRunning(t *testing.T) {
 	s, c := startFixture(t, "exit 0\n")
 	os.MkdirAll(s.runDir(c.RunID), 0700)
-	s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "running"})
-	out, err := s.Execute(Command{Action: "reconcile", RunID: c.RunID})
+	s.write(boundRecord(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, Base: c.Request.Base, State: "running"}))
+	out, err := s.Execute(Command{ProtocolVersion: 1, Action: "reconcile", RunID: c.RunID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,6 +190,7 @@ func TestReviewCollectPinsBranchAndIncludesMetadata(t *testing.T) {
 	}
 	code := 7
 	r.State = "finished"
+	r.Quiescent = true
 	r.ResultCommit = r.Base
 	r.ExitCode = &code
 	if err := s.write(r); err != nil {
@@ -195,7 +203,7 @@ func TestReviewCollectPinsBranchAndIncludesMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, string(out))
 	}
-	if result, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err == nil || result != "" {
+	if result, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err == nil || result != "" {
 		t.Fatal("collection accepted a different symbolic HEAD")
 	}
 	// Collection must not repair the live HEAD to make an old result match.
@@ -203,7 +211,7 @@ func TestReviewCollectPinsBranchAndIncludesMetadata(t *testing.T) {
 		t.Fatal("collection changed the live HEAD")
 	}
 	branchGit(t, c.Worktree, "symbolic-ref", "HEAD", r.Branch)
-	result, err := s.Execute(Command{Action: "collect", RunID: c.RunID})
+	result, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +240,7 @@ func TestReviewCancelDoesNotLeaveDetachedDescendant(t *testing.T) {
 	os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0700)
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	os.MkdirAll(s.runDir(c.RunID), 0700)
-	s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "running"})
+	s.write(boundRecord(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, Base: c.Request.Base, State: "running"}))
 	done := make(chan error, 1)
 	go func() { done <- s.Worker(c.RunID, c.Harness, c.Worktree) }()
 	var pid int
@@ -252,7 +260,7 @@ func TestReviewCancelDoesNotLeaveDetachedDescendant(t *testing.T) {
 	if syscall.Kill(pid, 0) != nil {
 		t.Fatal("fixture child not alive")
 	}
-	_, err := s.Execute(Command{Action: "cancel", RunID: c.RunID})
+	_, err := s.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: c.RunID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,10 +295,10 @@ func TestReviewFinishedCancelStillKillsGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.MkdirAll(s.runDir(c.RunID), 0700)
-	if err = s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "finished", ProcessGroup: p.PID, ProcessStart: p.Start, WorkerStarted: true}); err != nil {
+	if err = s.write(boundRecord(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "finished", ProcessGroup: p.PID, ProcessStart: p.Start, WorkerStarted: true})); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.Execute(Command{Action: "cancel", RunID: c.RunID}); err != nil {
+	if _, err = s.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: c.RunID}); err != nil {
 		t.Fatal(err)
 	}
 	if processAliveForTest(p.PID) {
@@ -308,10 +316,10 @@ func TestReviewReusedPIDIsNeverSignalled(t *testing.T) {
 	defer cmd.Wait()
 	defer cmd.Process.Kill()
 	os.MkdirAll(s.runDir(c.RunID), 0700)
-	if err := s.write(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "finished", ProcessGroup: cmd.Process.Pid, ProcessStart: "wrong-start", WorkerStarted: true}); err != nil {
+	if err := s.write(boundRecord(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "finished", ProcessGroup: cmd.Process.Pid, ProcessStart: "wrong-start", WorkerStarted: true})); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Execute(Command{Action: "cancel", RunID: c.RunID}); err == nil {
+	if _, err := s.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: c.RunID}); err == nil {
 		t.Fatal("reused identity without quiescence proof settled")
 	}
 	if !processAliveForTest(cmd.Process.Pid) {
@@ -360,7 +368,7 @@ func TestReviewCancelBeforeWorkerCannotLaunch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.Execute(Command{Action: "cancel", RunID: c.RunID}); err == nil {
+	if _, err = s.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: c.RunID}); err == nil {
 		t.Fatal("unacknowledged launch settled")
 	}
 	if err = s.Worker(c.RunID, c.Harness, c.Worktree); err != nil {
@@ -371,6 +379,7 @@ func TestReviewCancelBeforeWorkerCannotLaunch(t *testing.T) {
 		t.Fatalf("cancelled worker acknowledgement: %+v %v", r, err)
 	}
 	c.RunID = "replacement"
+	c.Request.RunID = c.RunID
 	if _, err = s.Start(c); err != nil {
 		t.Fatal("quiescent lease not released", err)
 	}
@@ -381,6 +390,7 @@ func TestReviewDuplicateParametersConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Harness = "opencode"
+	c.Request.Harness = c.Harness
 	if _, err := s.Start(c); err == nil {
 		t.Fatal("run identity conflict accepted")
 	}
@@ -391,7 +401,8 @@ func TestReviewStoreProcessHelper(t *testing.T) {
 		return
 	}
 	s := NewStore(root, []string{os.Getenv("P3_TEST_ROOT")}, os.Getenv("P3_TEST_TMUX"), "")
-	_, err := s.Start(Command{Action: "start", RunID: os.Getenv("P3_TEST_ID"), Harness: "codex", Worktree: os.Getenv("P3_TEST_WORK")})
+	s.host, s.workerID = "example.invalid", 3000
+	_, err := s.Start(boundCommand(t, Command{ProtocolVersion: 1, Action: "start", RunID: os.Getenv("P3_TEST_ID"), Harness: "codex", Worktree: os.Getenv("P3_TEST_WORK")}))
 	if err != nil {
 		os.Exit(11)
 	}
@@ -442,10 +453,11 @@ func TestReviewUnexpectedSupervisorDeathRemainsUncertain(t *testing.T) {
 	}
 	cmd.Process.Kill()
 	cmd.Wait()
-	if _, err = s.Execute(Command{Action: "cancel", RunID: c.RunID}); err == nil {
+	if _, err = s.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: c.RunID}); err == nil {
 		t.Fatal("missing supervisor proof settled cancellation")
 	}
 	c.RunID = "replacement"
+	c.Request.RunID = c.RunID
 	if _, err = s.Start(c); err == nil {
 		t.Fatal("uncertain lease released")
 	}
@@ -529,12 +541,13 @@ func TestFreshCollectNeverReturnsAnotherRunsTip(t *testing.T) {
 		t.Fatal("completed identity could be overwritten")
 	}
 	c.RunID = "two"
+	c = boundCommand(t, c)
 	if _, err := s.Start(c); err != nil {
 		t.Fatal("completed lease not released", err)
 	}
 	git("update-ref", "refs/heads/run", later)
 	for i := 0; i < 2; i++ {
-		if result, err := s.Execute(Command{Action: "collect", RunID: "one"}); err == nil || result != "" {
+		if result, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: "one"}); err == nil || result != "" {
 			t.Fatal("collection accepted another run's branch tip")
 		}
 		if git("rev-parse", "refs/heads/run") != later {
@@ -545,7 +558,7 @@ func TestFreshCollectNeverReturnsAnotherRunsTip(t *testing.T) {
 	// excludes later objects once the recorded branch/result identity matches.
 	git("update-ref", "refs/heads/run", own)
 	for i := 0; i < 2; i++ {
-		result, err := s.Execute(Command{Action: "collect", RunID: "one"})
+		result, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: "one"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -624,10 +637,11 @@ func TestFreshCompletionWithoutHEADRetainsLease(t *testing.T) {
 		t.Fatal("missing identity did not remain uncertain")
 	}
 	c.RunID = "two"
+	c.Request.RunID = c.RunID
 	if _, err := s.Start(c); err == nil {
 		t.Fatal("unresolved result released lease")
 	}
-	if _, err := s.Execute(Command{Action: "collect", RunID: "one"}); err == nil {
+	if _, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: "one"}); err == nil {
 		t.Fatal("unresolved result collected")
 	}
 }
@@ -653,7 +667,7 @@ func TestJSONWrappedWorkerNeverPersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tail, err := s.Execute(Command{Action: "tail", RunID: c.RunID})
+	tail, err := s.Execute(Command{ProtocolVersion: 1, Action: "tail", RunID: c.RunID})
 	if err != nil {
 		t.Fatal(err)
 	}

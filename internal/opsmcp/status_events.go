@@ -20,6 +20,14 @@ const (
 // StatusEvent is the closed run-agent telemetry contract. It contains no
 // worker-controlled prose or output. These observations never settle a journal.
 type StatusEvent struct {
+	ProtocolVersion  int             `json:"protocol_version,omitempty"`
+	RequestHash      string          `json:"request_hash,omitempty"`
+	Sequence         uint64          `json:"sequence,omitempty"`
+	NativeKind       string          `json:"native_kind,omitempty"`
+	NativeState      string          `json:"native_state,omitempty"`
+	Quiescent        bool            `json:"quiescent"`
+	LiveProcesses    int             `json:"live_processes"`
+	WindowTruncated  bool            `json:"window_truncated,omitempty"`
 	Type             StatusEventType `json:"type"`
 	RunID            string          `json:"run_id"`
 	Attempt          int64           `json:"attempt"`
@@ -33,7 +41,7 @@ type StatusEvent struct {
 }
 
 // TailResult exposes status telemetry only. ByteCount/LineCount in each event
-// describe the raw log kept on the worker; EventCount describes this reply.
+// describe cumulative raw output (whose text is discarded by the native runner); EventCount describes this reply.
 type TailResult struct {
 	RunID      string        `json:"run_id"`
 	Events     []StatusEvent `json:"events"`
@@ -95,6 +103,32 @@ func decodeStatusEvent(line, id string) (StatusEvent, bool) {
 	}
 	if raw, ok := fields["exit_status"]; ok {
 		if string(raw) == "null" || json.Unmarshal(raw, &event.ExitStatus) != nil || event.ExitStatus == nil || *event.ExitStatus < -1 || *event.ExitStatus > 255 {
+			return StatusEvent{}, false
+		}
+	}
+	if _, native := fields["protocol_version"]; native {
+		for key, dest := range map[string]any{"protocol_version": &event.ProtocolVersion, "request_hash": &event.RequestHash, "sequence": &event.Sequence, "native_kind": &event.NativeKind, "native_state": &event.NativeState, "quiescent": &event.Quiescent, "live_processes": &event.LiveProcesses} {
+			raw, ok := fields[key]
+			if !ok || string(raw) == "null" || json.Unmarshal(raw, dest) != nil {
+				return StatusEvent{}, false
+			}
+		}
+		if raw, ok := fields["window_truncated"]; ok {
+			if string(raw) == "null" || json.Unmarshal(raw, &event.WindowTruncated) != nil {
+				return StatusEvent{}, false
+			}
+		}
+		if event.ProtocolVersion != 1 || event.Sequence == 0 || !p3Digest.MatchString(event.RequestHash) || !p3State(event.NativeState) || event.LiveProcesses < 0 {
+			return StatusEvent{}, false
+		}
+		nativeEvent := P3EventObservation{ProtocolVersion: event.ProtocolVersion, RequestHash: event.RequestHash, Sequence: event.Sequence, Kind: event.NativeKind, State: event.NativeState, RunID: event.RunID, Attempt: event.Attempt, Quiescent: event.Quiescent, LiveProcesses: event.LiveProcesses, ExitCode: event.ExitStatus, Bytes: uint64(event.ByteCount), Lines: uint64(event.LineCount), Time: event.Timestamp, OutcomeUncertain: event.OutcomeUncertain, Truncated: event.Truncated}
+		switch event.NativeKind {
+		case "started", "harness_output", "exit", "error":
+		default:
+			return StatusEvent{}, false
+		}
+		projected := projectP3Event(nativeEvent)
+		if event.State != projected.State || event.Type != projected.Type || (terminal(event.State) && (!event.Quiescent || event.LiveProcesses != 0 || event.OutcomeUncertain)) {
 			return StatusEvent{}, false
 		}
 	}

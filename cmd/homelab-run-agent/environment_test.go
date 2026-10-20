@@ -63,6 +63,7 @@ func TestP3GCredentialsDoNotReachGit(t *testing.T) {
 		t.Run(harness, func(t *testing.T) {
 			s, c := startFixture(t, "exit 0\n")
 			c.Harness = harness
+			c.Request.Harness = harness
 			realGit, err := exec.LookPath("git")
 			if err != nil {
 				t.Fatal(err)
@@ -137,8 +138,8 @@ func TestP3GCredentialsDoNotReachGit(t *testing.T) {
 			if err := s.Worker(c.RunID, harness, c.Worktree); err != nil {
 				t.Fatal(err)
 			}
-			checkGit("completion", 3)
-			if _, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err != nil {
+			checkGit("completion", 4)
+			if _, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err != nil {
 				t.Fatal(err)
 			}
 			checkGit("collect", 8)

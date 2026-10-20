@@ -9,7 +9,7 @@ import (
 
 func TestP3RunOptionalResultCommitPresence(t *testing.T) {
 	r := StartRunRequest{
-		Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example",
+		WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example",
 		BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md",
 		CardID: "c1", IdempotencyKey: "c1:attempt:1:start",
 	}
@@ -39,7 +39,7 @@ func TestP3RunOptionalResultCommitPresence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := map[string]any{
-				"run_id": runIdentity(r), "state": "running", "created": "2026-10-15T00:00:00Z",
+				"protocol_version": 1, "request_hash": nativeRequest(r).Hash(), "attempt": 1, "run_id": runIdentity(r), "state": "running", "created": "2026-10-15T00:00:00Z",
 				"harness": "codex", "base": r.BaseRef, "quiescent": false,
 				"live_processes": 1, "cancel_requested": false,
 				"bytes": 0, "lines": 0, "truncated": false, "outcome_uncertain": false,

@@ -208,8 +208,8 @@ func TestFix2UncertainMutationAuditCarriesPinnedTarget(t *testing.T) {
 		ssh := newFakeSSH()
 		ssh.startErr = io.EOF
 		var b bytes.Buffer
-		req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
-		args := json.RawMessage(`{"host":"worker-1","harness":"codex","repo":"example","base_ref":"main","objective_file":"objective.md","card_id":"c1","idempotency_key":"c1:attempt:1:start"}`)
+		req := StartRunRequest{WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+		args := json.RawMessage(`{"worker_id":3000,"objective_sha256":"` + strings.Repeat("a", 64) + `","host":"worker-1","harness":"codex","repo":"example","base_ref":"main","objective_file":"objective.md","card_id":"c1","idempotency_key":"c1:attempt:1:start"}`)
 		for i := 0; i < 2; i++ {
 			b.Reset()
 			s := NewServer(newFakeProxmox(), ssh, cfg, NewAuditLogger(&b))

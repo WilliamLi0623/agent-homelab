@@ -65,8 +65,8 @@ func ToolTable() []ToolDefinition {
 			map[string]any{"card_id": stringSchema(), "idempotency_key": stepKeySchema(), "snapshot": stringSchema(), "confirm": map[string]any{"type": "boolean"}, "confirmation": stringSchema()},
 		), Annotations: destructive},
 		{Name: "start_run", Description: "Start one immutable run per card attempt; subsequent attempts require terminal confirmation and durable custody. V1 refuses worker reuse and in-run switching; production start remains fenced.", InputSchema: objectSchema(
-			[]string{"host", "harness", "repo", "base_ref", "objective_file", "card_id", "idempotency_key"},
-			map[string]any{"host": stringSchema(), "harness": stringSchema(), "repo": stringSchema(), "base_ref": stringSchema(), "objective_file": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
+			[]string{"worker_id", "objective_sha256", "host", "harness", "repo", "base_ref", "objective_file", "card_id", "idempotency_key"},
+			map[string]any{"worker_id": map[string]any{"type": "integer", "minimum": 3000, "maximum": 3899}, "objective_sha256": map[string]any{"type": "string", "pattern": "^[0-9a-f]{64}$"}, "host": stringSchema(), "harness": stringSchema(), "repo": stringSchema(), "base_ref": stringSchema(), "objective_file": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: write},
 		{Name: "get_run", Description: "Get one run record.", InputSchema: objectSchema(
 			[]string{"run_id"}, map[string]any{"run_id": stringSchema()},

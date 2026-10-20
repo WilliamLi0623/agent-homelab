@@ -76,7 +76,7 @@ func TestFix6TailClosedSchema(t *testing.T) {
 			if len(out.Events) != tc.count || out.EventCount != tc.count || out.Truncated != tc.truncated {
 				t.Errorf("incorrect counts: %s", b)
 			}
-			eventFields := map[string]bool{"type": true, "run_id": true, "attempt": true, "state": true, "exit_status": true, "byte_count": true, "line_count": true, "timestamp": true, "outcome_uncertain": true, "truncated": true}
+			eventFields := map[string]bool{"quiescent": true, "live_processes": true, "type": true, "run_id": true, "attempt": true, "state": true, "exit_status": true, "byte_count": true, "line_count": true, "timestamp": true, "outcome_uncertain": true, "truncated": true}
 			for _, e := range out.Events {
 				for k := range e {
 					if !eventFields[k] {

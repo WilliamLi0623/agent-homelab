@@ -49,13 +49,13 @@ func requireUncertainBranchResult(t *testing.T, s *Store, c Command, workerErr e
 		t.Error("uncertain completion lost its lease", err)
 	}
 	for _, verb := range []string{"status", "reconcile"} {
-		out, err := s.Execute(Command{Action: verb, RunID: c.RunID})
+		out, err := s.Execute(Command{ProtocolVersion: 1, Action: verb, RunID: c.RunID})
 		var status runStatus
 		if err != nil || json.Unmarshal([]byte(out), &status) != nil || !status.OutcomeUncertain || status.ResultCommit != "" {
 			t.Errorf("%s published an invalid result", verb)
 		}
 	}
-	if out, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err == nil || out != "" {
+	if out, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err == nil || out != "" {
 		t.Error("uncertain completion published a collection")
 	}
 	if _, err := os.Stat(filepath.Join(s.runDir(c.RunID), "result.bundle")); !os.IsNotExist(err) {
@@ -71,6 +71,7 @@ func requireUncertainBranchResult(t *testing.T, s *Store, c Command, workerErr e
 		}
 	}
 	c.RunID = "two"
+	c.Request.RunID = c.RunID
 	if _, err := s.Start(c); err == nil {
 		t.Error("uncertain completion admitted another worktree writer")
 	}
@@ -130,6 +131,7 @@ func TestBranchIdentityCompletion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, c := startFixture(t, "exit 0\n")
 			body := tc.prepare(t, c.Worktree)
+			c = boundCommand(t, c)
 			if _, err := s.Start(c); err != nil {
 				t.Fatal(err)
 			}
@@ -161,7 +163,7 @@ func TestBranchIdentityNormalCompletionAndCollection(t *testing.T) {
 				t.Fatal("normal completion retained its lease", err)
 			}
 			for i := 0; i < 2; i++ {
-				out, err := s.Execute(Command{Action: "collect", RunID: c.RunID})
+				out, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID})
 				var payload collection
 				if err != nil || json.Unmarshal([]byte(out), &payload) != nil || payload.Run.ResultCommit != r.ResultCommit {
 					t.Fatal("normal result could not be collected", err)
@@ -207,7 +209,7 @@ func TestBranchIdentityCollectionRechecksImmutableResult(t *testing.T) {
 			}
 			before := branchGit(t, c.Worktree, "for-each-ref")
 			for i := 0; i < 2; i++ {
-				out, err := s.Execute(Command{Action: "collect", RunID: c.RunID})
+				out, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID})
 				if err == nil || out != "" {
 					t.Error("collection accepted changed branch/result identity")
 				}
@@ -246,7 +248,7 @@ func TestBranchIdentityCollectionRejectsUnrelatedRecordedBase(t *testing.T) {
 	if err := s.write(r); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err == nil || out != "" {
+	if out, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err == nil || out != "" {
 		t.Fatal("collection accepted a result unrelated to the recorded base")
 	}
 }
@@ -260,11 +262,11 @@ func TestBranchIdentityCollectionDoesNotReuseStaleBundle(t *testing.T) {
 	if err := s.Worker(c.RunID, c.Harness, c.Worktree); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err != nil {
+	if _, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err != nil {
 		t.Fatal(err)
 	}
 	branchGit(t, c.Worktree, "checkout", "-q", "--detach", "HEAD")
-	if out, err := s.Execute(Command{Action: "collect", RunID: c.RunID}); err == nil || out != "" {
+	if out, err := s.Execute(Command{ProtocolVersion: 1, Action: "collect", RunID: c.RunID}); err == nil || out != "" {
 		t.Fatal("existing bundle bypassed branch verification")
 	}
 }

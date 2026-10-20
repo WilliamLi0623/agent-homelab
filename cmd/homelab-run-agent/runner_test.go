@@ -9,11 +9,12 @@ import (
 )
 
 func TestParseOriginalCommandAllowlist(t *testing.T) {
-	for _, command := range []string{"start --run-id r1 --worktree /work/repo --harness codex", "status --run-id r1", "tail --run-id r1", "cancel --run-id r1", "collect --run-id r1", "reconcile --run-id r1"} {
-		if _, err := ParseCommand(command); err != nil {
-			t.Errorf("ParseCommand(%q): %v", command, err)
-		}
+	_, c := startFixture(t, "exit 0\n")
+	_ = wireCommand(t, boundWire(t, c))
+	for _, action := range []string{"status", "tail", "cancel", "collect", "reconcile"} {
+		mustVersionedRead(t, action, c.RunID)
 	}
+
 	for _, command := range []string{"", "start; id", "unknown --run-id x", "status --run-id x --binary /tmp/fake", "start --run-id x --worktree /work/repo --harness codex extra"} {
 		if _, err := ParseCommand(command); err == nil {
 			t.Errorf("ParseCommand(%q) unexpectedly succeeded", command)
@@ -85,9 +86,10 @@ func TestWorkerCountsOutputAndExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := branchGit(t, work, "rev-parse", "HEAD")
-	if err := store.write(record{ID: "run", Worktree: work, Harness: "codex", State: "running", Branch: "refs/heads/run", Base: base}); err != nil {
+	if err := store.write(boundRecord(record{ID: "run", Worktree: work, Harness: "codex", State: "running", Branch: "refs/heads/run", Base: base})); err != nil {
 		t.Fatal(err)
 	}
+	store.host, store.workerID = "example.invalid", 3000
 	if err := store.Worker("run", "codex", work); err == nil {
 		t.Fatal("nonzero fake exit was lost")
 	}
@@ -118,7 +120,8 @@ func TestDuplicateRunIDNeverStartsAnotherWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := NewStore(filepath.Join(root, "state"), []string{root}, tmux, "")
-	command := Command{Action: "start", RunID: "same", Worktree: work, Harness: "codex"}
+	store.host, store.workerID = "example.invalid", 3000
+	command := boundCommand(t, Command{ProtocolVersion: 1, Action: "start", RunID: "same", Worktree: work, Harness: "codex"})
 	if _, err := store.Start(command); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +156,9 @@ func TestCancelKillsAndVerifiesWorkerProcessGroup(t *testing.T) {
 	if err := os.MkdirAll(store.runDir("cancel"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.write(record{ID: "cancel", Worktree: work, Harness: "codex", Session: "hra-cancel", State: "running"}); err != nil {
+	gitFixture(t, work)
+	store.host, store.workerID = "example.invalid", 3000
+	if err := store.write(boundRecord(record{Base: branchGit(t, work, "rev-parse", "HEAD"), ID: "cancel", Worktree: work, Harness: "codex", Session: "hra-cancel", State: "running"})); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -170,7 +175,7 @@ func TestCancelKillsAndVerifiesWorkerProcessGroup(t *testing.T) {
 	if r.ProcessGroup == 0 {
 		t.Fatal("worker did not publish its process group")
 	}
-	if _, err := store.Execute(Command{Action: "cancel", RunID: "cancel"}); err != nil {
+	if _, err := store.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: "cancel"}); err != nil {
 		t.Fatal(err)
 	}
 	select {
