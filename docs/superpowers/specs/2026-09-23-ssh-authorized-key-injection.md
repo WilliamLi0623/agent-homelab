@@ -8,11 +8,11 @@ current and future Proxmox guests without copying or storing its private key.
 ## Scope
 
 Existing LXC guests receive the key in `/root/.ssh/authorized_keys`. The
-existing VM101 guest receives it for the currently verified `codex` account;
+existing `<runner-guest>` guest receives it for the currently verified `codex` account;
 future VM bootstrap continues to use the configured `webcodex` cloud-init
 user. The stopped LXC templates 3900–3902 used for future clones receive the
-same key, so dynamic `pct clone` workers inherit it. Legacy 3004/3005/3013/
-3090 remain privileged rollback resources and are reserved from allocation.
+same key, so dynamic `pct clone` workers inherit it. Legacy `<legacy-template-source>`/`<legacy-template-base>`/`<legacy-template-fixed>`/
+`<legacy-template-verified>` remain privileged rollback resources and are reserved from allocation.
 
 The bootstrap path for a newly created control LXC passes the key to
 `pct create --ssh-public-keys`. The VM bootstrap path continues to use
@@ -35,7 +35,7 @@ idempotent.
 ## Acceptance
 
 - All current LXC targets contain the canonical key exactly once.
-- VM101's current `codex` authorized-key file contains the canonical key
+- `<runner-guest>`'s current `codex` authorized-key file contains the canonical key
   exactly once; future bootstrap remains explicitly configured for `webcodex`.
 - Bootstrap source contains explicit LXC and VM key injection paths.
 - The active worker templates contain the key, and a disposable clone inherits

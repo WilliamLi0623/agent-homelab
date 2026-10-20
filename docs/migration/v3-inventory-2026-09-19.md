@@ -7,13 +7,13 @@ an observation, not an authorization to mutate any resource.
 
 | Type | ID | Name | State | V3 disposition |
 | --- | ---: | --- | --- | --- |
-| VM | 101 | `codex-runner-01` | running | Reconcile as the future special-runner candidate; normal work must not use it. |
-| LXC | 100 | `tailscale-alt` | running | Protected; do not modify. |
-| LXC | 110 | `gpt-oss-cpu-bench` | running | Protected; do not modify. |
-| LXC | 200 | `grafana-monitor` | running | Protected; do not modify. |
-| LXC | 210 | `codex-control` | running | Existing V2 control guest; rebuild only after V3 readiness gates. |
+| VM | `<runner-guest>` | `codex-runner-01` | running | Reconcile as the future special-runner candidate; normal work must not use it. |
+| LXC | `<network-guest>` | `tailscale-alt` | running | Protected; do not modify. |
+| LXC | `<benchmark-guest>` | `gpt-oss-cpu-bench` | running | Protected; do not modify. |
+| LXC | `<monitoring-guest>` | `grafana-monitor` | running | Protected; do not modify. |
+| LXC | `<control-guest>` | `codex-control` | running | Existing V2 control guest; rebuild only after V3 readiness gates. |
 
-The V2 allowlist (101, 102, 104–109, 9701, 103, and the former LXC210)
+The V2 allowlist (`<legacy-vm>`, `<legacy-vm-a>`, `<legacy-vm-first>`–`<legacy-vm-last>`, `<legacy-template>`, `<legacy-vm-b>`, and the former `<legacy-ct>`)
 was already destroyed before V3 began. V3 therefore proceeds from the actual
 state above; it does not assert that a pre-destruction gate can be replayed.
 

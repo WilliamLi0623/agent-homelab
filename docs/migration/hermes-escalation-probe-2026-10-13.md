@@ -412,7 +412,7 @@ worker of any profile will be refused):
    request_changes round-trip as proven in B1-B3.
 ```
 
-## What remains for a LIVE probe on guest 231 (list only — not done here)
+## What remains for a LIVE probe on guest `<hermes-guest>` (list only — not done here)
 
 1. Bootable CLI on the live home (`hermes kanban ...` equivalents of the above)
    and the exact worker-visible tool surface under a real dispatcher spawn.

@@ -25,9 +25,9 @@ executor. The Controller remains authoritative.
 - `4c0c455` — BFF static asset serving and permission test.
 - `dc84c6d` — BFF systemd ordering corrected to `codex-controller-v3.service`.
 
-## LXC210 deployment evidence
+## `<control-guest>` deployment evidence
 
-LXC210 `codex-control` was not stopped. The existing Controller remained
+`<control-guest>` `codex-control` was not stopped. The existing Controller remained
 active on `0.0.0.0:18080` and returned `/v1/ready` HTTP 200. New services were
 installed and enabled:
 
@@ -44,9 +44,9 @@ codex-task-ui-bff       3aa8debf62d9ade5c98f51652734810ac9d10c77fd1d47350ab7253c
 task UI assets           4fa4cbcda5b38c62065eb43e780deaef6d55049548bec2b554f873e40ab1d8d3
 ```
 
-The exact binary hashes were verified on both Windows and LXC210. Env files are
+The exact binary hashes were verified on both Windows and `<control-guest>`. Env files are
 mode `0640`, owned by root
-and their respective service group. Tokens were generated on LXC210 and were
+and their respective service group. Tokens were generated on `<control-guest>` and were
 not printed, committed, or sent back to the client. The MCP gateway has the
 minimum shared-group access needed for the authoritative SQLite database.
 
@@ -81,15 +81,15 @@ production coding-task E2E.
 ## 2026-09-22 VMID collision recovery
 
 The first ChatGPT MCP dispatch reached the Controller but stopped before Job
-creation because the SQLite capacity ledger selected VMID 3011 while a stale,
-stopped LXC3011 existed in Proxmox outside the ledger. Proxmox returned:
+creation because the SQLite capacity ledger selected VMID `<worker-i>` while a stale,
+stopped `<worker-i>` existed in Proxmox outside the ledger. Proxmox returned:
 
 ```text
-CT 3011 already exists on node 'pve-node'
+CT <worker-i> already exists on node 'pve-node'
 ```
 
-The stale LXC3011 was explicitly verified as a dedicated dynamic worker and
-destroyed. Template LXC3013 was preserved. The failed attempt remains
+The stale `<worker-i>` was explicitly verified as a dedicated dynamic worker and
+destroyed. Template `<legacy-template-fixed>` was preserved. The failed attempt remains
 UNKNOWN/unsuitable for replay; the next live test must use a new task and
 idempotency key.
 
@@ -104,7 +104,7 @@ unreachable over SSH; the deployment and live proof are recorded below.
 ## 2026-09-22 collision fix and Controller-dispatched GLM proof
 
 The PVE SSH path recovered. The Controller capacity adapter was rebuilt and
-deployed to LXC210 with a Proxmox inventory preflight and deterministic retry
+deployed to `<control-guest>` with a Proxmox inventory preflight and deterministic retry
 for externally occupied VMIDs. The deployed Controller binary was verified
 with `/v1/ready` and SHA256:
 
@@ -112,7 +112,7 @@ with `/v1/ready` and SHA256:
 466edd7cbd5eeb55417ce17ea1a8aefc5b16bb8d26f6baa16dc93fe2a3503c0
 ```
 
-A live allocation selected VMID 3016 while 3011, 3012, 3014, and 3015 were
+A live allocation selected VMID `<worker-m>` while `<worker-i>`, `<worker-j>`, `<worker-k>`, and `<worker-l>` were
 occupied or retained by prior evidence. This confirms that the allocator no
 longer trusts SQLite alone for Proxmox VMID availability.
 
@@ -170,25 +170,25 @@ connections; the test passes in a 20-run repetition.
 ## 2026-09-22 persistent worker-image bootstrap
 
 The dynamic-worker image gate was closed without modifying the original
-template 3013. A full clone of 3013 was created as VMID 3090, the verified
+template `<legacy-template-fixed>`. A full clone of `<legacy-template-fixed>` was created as VMID `<legacy-template-verified>`, the verified
 GLM worker image was imported into its K3s/containerd store, the temporary K3s
-Node was removed, and VMID 3090 was converted to the preserved template
+Node was removed, and VMID `<legacy-template-verified>` was converted to the preserved template
 `codex-k3s-agent-template-glm`.
 
 The Controller environment was backed up and switched to:
 
 ```text
-PROXMOX_TEMPLATE_VMID=3900
+PROXMOX_TEMPLATE_VMID=<base-template>
 KUBERNETES_WORKER_IMAGE=localhost/codex-worker:agentd-glm-chat-p27-repo-normalize-0296fb99
 ```
 
-Templates 3004, 3005, 3013, and 3090 are privileged legacy/rollback resources.
+Templates `<legacy-template-source>`, `<legacy-template-base>`, `<legacy-template-fixed>`, and `<legacy-template-verified>` are privileged legacy/rollback resources.
 The replacement worker-template migration targets are LXC3900–3902. None of
 these legacy resources are deletion targets as part of this synchronization.
 
 The new template was added to the existing `codex-workers` pool and received
 the same narrow `CodexWorkerController` token ACL as the old template. A
-Controller-dispatched task then cloned VMID 3020 from the new template and
+Controller-dispatched task then cloned VMID `<worker-q>` from the new template and
 started its Job without any per-node image import. The complete lifecycle
 succeeded:
 
@@ -207,12 +207,12 @@ claim, while UNKNOWN network/provider outcomes remain unreconciled. The
 Controller binary containing that fix is deployed with SHA256
 `82ceadd5df084a2594b331a65f1fc892588a7c05425a207ff88a6ff9550009a`.
 
-The historical `CREATING` ledger row for VMID 3019 from the first
-3090-permission rejection was removed after an exact pre-delete check and a
+The historical `CREATING` ledger row for VMID `<worker-p>` from the first
+`<legacy-template-verified>`-permission rejection was removed after an exact pre-delete check and a
 SQLite backup at
 `/var/lib/codex-controller/controller.sqlite.pre-stale-claim-20260922.bak`.
 The exact row was absent after the cleanup, `CREATING` count is zero, Proxmox
-has no VMID 3019, and K3s has no corresponding Job, Pod, or Node. The
+has no VMID `<worker-p>`, and K3s has no corresponding Job, Pod, or Node. The
 Controller was restarted and returned `/v1/ready` with `{"status":"ready"}`.
 ## 2026-09-22 live dual-interface and durable-release checkpoint
 
@@ -268,7 +268,7 @@ The fix is covered by regression tests, and the deployed Controller SHA256 is
 `732008922e734a39dff13377f6a54e4555b55e85bd65f186854ecff6c5876bc8`.
 The previous binary was backed up at
 `/usr/local/bin/codex-controller-v3.pre-p27-durable-release-20260922`.
-For VMID 3021, release progress is now `DONE/COMPLETED`; the PVE container
+For VMID `<worker-r>`, release progress is now `DONE/COMPLETED`; the PVE container
 configuration, matching K3s Job/Pod, and matching K3s Node are absent. The
 historical SQLite claim row remains `CLAIMED` for audit safety and was not
 manually deleted; reclaiming historical rows is a separate capacity-ledger
@@ -294,7 +294,7 @@ The live GLM probe completed through the Controller path:
 task:       task-684a4ebb1243ea29dbebeada2bb41e8b
 attempt:    attempt-a2f438c495493e093d548e13e277fc13
 profile:    glm-5.3-flash
-VMID:       3022
+VMID:       <worker-s>
 validation: PASSED
 commit:     c8d68cbdcdcd16798c97c269366220b80e6727bc
 task state: SUCCEEDED
@@ -302,10 +302,10 @@ release:    DONE/COMPLETED
 ```
 
 The first release observation reached `VERIFY_STOPPED/UNKNOWN`; an exact
-external reconciliation then verified PVE VMID 3022 stopped and its matching
+external reconciliation then verified PVE VMID `<worker-s>` stopped and its matching
 K3s Job, Pod, and Node absent. The Controller resumed release, destroyed the
 worker, and removed the new `capacity_nodes` claim. The PVE configuration for
-3022 is absent. This proves the new claim-reclaim path without manually
+`<worker-s>` is absent. This proves the new claim-reclaim path without manually
 deleting a production database row.
 
 The deployed Controller SHA256 is
@@ -320,7 +320,7 @@ scope.
 
 The explicitly approved cleanup was performed from an exact preview. The preview
 contained 14 historical `CLAIMED`/`CREATING` rows for VMIDs
-`3001,3002,3003,3007,3008,3009,3010,3015,3016,3017,3018,3019,3020,3021`.
+`<worker-b>,<worker-c>,<worker-d>,<worker-e>,<worker-f>,<worker-g>,<worker-h>,<worker-l>,<worker-m>,<worker-n>,<worker-o>,<worker-p>,<worker-q>,<worker-r>`.
 A SQLite backup was created before deletion at:
 
 ```text
@@ -328,12 +328,12 @@ A SQLite backup was created before deletion at:
 ```
 
 Only the three stopped dynamic containers with no matching active K3s Job, Pod,
-or Node were destroyed: LXC3015, LXC3018, and LXC3020. The other 11 historical
+or Node were destroyed: `<worker-l>`, `<worker-o>`, and `<worker-q>`. The other 11 historical
 ledger rows were deleted from the SQLite claim table after the exact VMID check.
 The post-check found zero rows for all 14 target VMIDs, four unrelated
 `UNKNOWN` rows remained untouched, and the base templates were preserved.
 
-The OpenAI Secure MCP Tunnel client v0.0.14 is installed in LXC210 and managed
+The OpenAI Secure MCP Tunnel client v0.0.14 is installed in `<control-guest>` and managed
 by `codex-mcp-tunnel.service`. It uses the root-only environment file
 `/etc/codex/tunnel-client.env`, the tracked profile
 `deploy/tunnel-client/codex-homelab-mcp.yaml`, and the tracked unit
@@ -351,7 +351,7 @@ MCP initialize: protocol 2025-06-18, server codex-controller v3
 tunnel: <tunnel-id>
 ```
 
-The existing installed ChatGPT App `Codex Homelab Controller LXC210 v2` was
+The existing installed ChatGPT App `Codex Homelab Controller <control-guest> v2` was
 used for a read-only smoke test and returned 20 tasks. Tunnel-client logs
 recorded ChatGPT discovery traffic and a subsequent RPC request on the same
 tunnel ID, proving the ChatGPT-to-tunnel-to-MCP path. Creating a new duplicate
@@ -371,7 +371,7 @@ OpenAI's reference for the tunnel association and runtime model is
 ## 2026-09-23 self-hosted UI reachability check
 
 The PVE host's Tailscale daemon is active, but `tailscale serve status`
-reports `No serve config`. LXC210's BFF remains bound to
+reports `No serve config`. `<control-guest>`'s BFF remains bound to
 `127.0.0.1:8081`; Tailscale is not installed/running in that LXC. A local
 request to the BFF serves the UI shell with HTTP 200, while an unauthenticated
 `/ui/api/tasks` request returns HTTP 401 as designed.

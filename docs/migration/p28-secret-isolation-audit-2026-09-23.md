@@ -28,11 +28,11 @@ absent.
 
 | Task | Attempt | Worker | Validation | Local commit |
 | --- | --- | ---: | --- | --- |
-| `task-51d7e77031db4de9884c14aabe0aff78` | `attempt-2ea28962b78f57b2a0f9aecaa844e520` | 3001 | PASSED | `8d3ccea0f646b16232a278ce5e5bee4da81709e6` |
-| `task-2f3e13cc6c588066869fcf53053f49a3` | `attempt-44c92ab228dfd21e258710b6a0d546ef` | 3003 | PASSED | `2a828543fe955367ca67fdc35d5b8b6cc0a2edfa` |
+| `task-51d7e77031db4de9884c14aabe0aff78` | `attempt-2ea28962b78f57b2a0f9aecaa844e520` | `<worker-b>` | PASSED | `8d3ccea0f646b16232a278ce5e5bee4da81709e6` |
+| `task-2f3e13cc6c588066869fcf53053f49a3` | `attempt-44c92ab228dfd21e258710b6a0d546ef` | `<worker-d>` | PASSED | `2a828543fe955367ca67fdc35d5b8b6cc0a2edfa` |
 
 Both task records reached `SUCCEEDED`, and both validation rows are `PASSED`.
-The worker Nodes, Jobs, and Pods are absent. Proxmox reports LXC 3001 and 3003
+The worker Nodes, Jobs, and Pods are absent. Proxmox reports LXC `<worker-b>` and `<worker-d>`
 as `stopped`; their exact task/generation metadata matches these attempts.
 
 At the initial audit checkpoint, release progress for both attempts was
@@ -53,7 +53,7 @@ timeout and fails closed if identity checks or status observation fail.
 
 The live probes ran before the new runtime identity and cleanup checks were
 deployed, so they prove cross-task workspace isolation but not those new checks.
-Commit `ef9caa4` is now running on LXC210. The active binary SHA256 is
+Commit `ef9caa4` is now running on `<control-guest>`. The active binary SHA256 is
 `05c746a8d3f6ca71f479970dfae57629e13e2bd6160ddda32ac30e62f2b91a27`. The prior
 binary is backed up as
 `/usr/local/bin/codex-controller-v3.pre-p28-identity-20260923` with SHA256
@@ -85,10 +85,10 @@ claim deletion was used.
 
 | VMID | Task / attempt | Release | Capacity claim | Proxmox config | K3s Node / Job / Pod |
 | ---: | --- | --- | --- | --- | --- |
-| 3001 | `task-51d7e77031db4de9884c14aabe0aff78` / `attempt-2ea28962b78f57b2a0f9aecaa844e520` | `DONE/COMPLETED` | absent | absent | absent |
-| 3003 | `task-2f3e13cc6c588066869fcf53053f49a3` / `attempt-44c92ab228dfd21e258710b6a0d546ef` | `DONE/COMPLETED` | absent | absent | absent |
+| `<worker-b>` | `task-51d7e77031db4de9884c14aabe0aff78` / `attempt-2ea28962b78f57b2a0f9aecaa844e520` | `DONE/COMPLETED` | absent | absent | absent |
+| `<worker-d>` | `task-2f3e13cc6c588066869fcf53053f49a3` / `attempt-44c92ab228dfd21e258710b6a0d546ef` | `DONE/COMPLETED` | absent | absent | absent |
 
 Final live checks confirmed the Controller `/v1/ready` endpoint remains ready.
 The durable release rows retain the exact generations and node names above;
-their errors are empty. The historical VMID 3002 UNKNOWN claim and all other
+their errors are empty. The historical VMID `<worker-c>` UNKNOWN claim and all other
 guests/claims remain untouched.
