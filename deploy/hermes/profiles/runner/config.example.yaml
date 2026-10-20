@@ -119,7 +119,7 @@ mcp_servers:
         - "reconcile_run"
       exclude: []
       # MUTATION RULE (owner design, exit-75 hole): every mutating tool call
-      # MUST carry idempotency_key=<card_id>:<step>. Exit 75 (EX_TEMPFAIL)
+      # MUST carry idempotency_key=<card_id>:attempt:<N>:<step>. Exit 75 (EX_TEMPFAIL)
       # ALWAYS requeues past --max-retries 0 (PROVEN, no disable switch —
       # ABSENT), so the mutation itself must be idempotent or externally
       # fenced. An outcome_uncertain result exits 78 and may be settled ONLY

@@ -57,7 +57,7 @@ mcp_servers:
       # Shape reminder: include wins over exclude; include: [] = nothing.
       # Built-in toolsets are disabled per-profile via agent.disabled_toolsets
       # (review P1-1) — they must NEVER be re-enabled to compensate for this
-      # list. Mutating tools MUST accept idempotency_key=<card_id>:<step>
+      # list. Mutating tools MUST accept idempotency_key=<card_id>:attempt:<N>:<step>
       # (owner design; parameter spelling OPEN until the probe server
       # confirms it): exit 75 ALWAYS requeues, so only the key makes retry
       # safe. Uncertain outcomes settle ONLY via reconcile_* (never resend).

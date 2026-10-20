@@ -113,6 +113,6 @@ mcp_servers:
       exclude: []
       # SNAPSHOT-FIRST + MUTATION RULE (owner design): snapshot VM101 before
       # any mutation; every mutating tool call MUST carry
-      # idempotency_key=<card_id>:<step> (exit 75 always requeues — PROVEN,
+      # idempotency_key=<card_id>:attempt:<N>:<step> (exit 75 always requeues — PROVEN,
       # no disable switch). An outcome_uncertain result exits 78 and may be
       # settled ONLY by the reconcile_* tools — never resend the mutation.

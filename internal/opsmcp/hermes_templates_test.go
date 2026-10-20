@@ -198,7 +198,7 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 		}
 		// A synthetic, already-pinned read request is visible across all profiles.
 		// It is not a start bypass or authority to settle a run.
-		r := StartRunRequest{Host: "worker.example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "w8", IdempotencyKey: "w8:start"}
+		r := StartRunRequest{Host: "worker.example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "w8", IdempotencyKey: "w8:attempt:1:start"}
 		if profile == "shared" {
 			if err := ssh.pin(r); err != nil {
 				t.Fatal(err)
@@ -230,7 +230,7 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 	}
 	// Distinct server instances must read the same durable UNKNOWN intent. A
 	// profile switch cannot make it disappear and issue another create.
-	req := CreateWorkerRequest{Profile: ProfileStandard, CardID: "w8", IdempotencyKey: "w8:create"}
+	req := CreateWorkerRequest{Profile: ProfileStandard, CardID: "w8", IdempotencyKey: "w8:attempt:1:create"}
 	params, _ := json.Marshal(req)
 	for _, profile := range hermesProfiles {
 		cfg, err := LoadConfig(rendered[profile])
@@ -244,7 +244,7 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = s.submit(&operation{Kind: "create_worker", Card: "w8", Key: "w8:create", Params: params, VMID: 3000, Profile: ProfileStandard})
+			err = s.submit(&operation{Kind: "create_worker", Card: "w8", Key: "w8:attempt:1:create", Params: params, VMID: 3000, Profile: ProfileStandard})
 			unlock()
 			if err != nil {
 				t.Fatal(err)

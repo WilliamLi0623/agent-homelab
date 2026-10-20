@@ -169,7 +169,7 @@ func TestH2RefusesProtectedVMIDsBeforeAPICall(t *testing.T) {
 		if !errors.Is(err, ErrVMIDRefused) {
 			t.Fatalf("GetWorker(%d) = %v, want ErrVMIDRefused", vmid, err)
 		}
-		err = srv.DestroyWorker(context.Background(), DestroyWorkerParams{VMID: vmid, CardID: "c1", IdempotencyKey: "c1:destroy"})
+		err = srv.DestroyWorker(context.Background(), DestroyWorkerParams{VMID: vmid, CardID: "c1", IdempotencyKey: "c1:attempt:1:destroy"})
 		if !errors.Is(err, ErrVMIDRefused) {
 			t.Fatalf("DestroyWorker(%d) = %v, want ErrVMIDRefused", vmid, err)
 		}
@@ -187,7 +187,7 @@ func TestH2UntaggedInstanceCannotBeDeleted(t *testing.T) {
 	fake := newFakeProxmox()
 	fake.guests[3010] = ProxmoxGuest{VMID: 3010, Pool: PoolCodexWorkers, Tags: []string{"something-else"}, Status: WorkerStatusRunning, CardID: "c1"}
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
-	err := srv.DestroyWorker(context.Background(), DestroyWorkerParams{VMID: 3010, CardID: "c1", IdempotencyKey: "c1:destroy"})
+	err := srv.DestroyWorker(context.Background(), DestroyWorkerParams{VMID: 3010, CardID: "c1", IdempotencyKey: "c1:attempt:1:destroy"})
 	if !errors.Is(err, ErrTagMismatch) {
 		t.Fatalf("DestroyWorker(untagged) = %v, want ErrTagMismatch", err)
 	}
@@ -197,14 +197,14 @@ func TestH2UntaggedInstanceCannotBeDeleted(t *testing.T) {
 
 	// Wrong pool.
 	fake.guests[3011] = ProxmoxGuest{VMID: 3011, Pool: "other-pool", Tags: []string{TagWorker, "card-c1"}, Status: WorkerStatusRunning, CardID: "c1"}
-	err = srv.DestroyWorker(context.Background(), DestroyWorkerParams{VMID: 3011, CardID: "c1", IdempotencyKey: "c1:destroy"})
+	err = srv.DestroyWorker(context.Background(), DestroyWorkerParams{VMID: 3011, CardID: "c1", IdempotencyKey: "c1:attempt:1:destroy"})
 	if !errors.Is(err, ErrPoolMismatch) {
 		t.Fatalf("DestroyWorker(wrong pool) = %v, want ErrPoolMismatch", err)
 	}
 
 	// Missing card tag.
 	fake.guests[3012] = ProxmoxGuest{VMID: 3012, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-other"}, Status: WorkerStatusRunning, CardID: "other"}
-	err = srv.DestroyWorker(context.Background(), DestroyWorkerParams{VMID: 3012, CardID: "c1", IdempotencyKey: "c1:destroy"})
+	err = srv.DestroyWorker(context.Background(), DestroyWorkerParams{VMID: 3012, CardID: "c1", IdempotencyKey: "c1:attempt:1:destroy"})
 	if !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatalf("DestroyWorker(wrong card tag) = %v, want ErrOutcomeUncertain", err)
 	}
@@ -217,11 +217,11 @@ func TestH3SameKeySameParamsReturnsSameResult(t *testing.T) {
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
-	first, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:create"})
+	first, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	if err != nil {
 		t.Fatalf("CreateWorker first = %v", err)
 	}
-	second, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:create"})
+	second, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	if err != nil {
 		t.Fatalf("CreateWorker second = %v", err)
 	}
@@ -237,11 +237,11 @@ func TestH3SameKeyDifferentParamsConflicts(t *testing.T) {
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
-	_, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:create"})
+	_, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	if err != nil {
 		t.Fatalf("CreateWorker first = %v", err)
 	}
-	_, err = srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileLarge, CardID: "card-1", IdempotencyKey: "card-1:create"})
+	_, err = srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileLarge, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	if !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("CreateWorker same key different params = %v, want ErrIdempotencyConflict", err)
 	}
@@ -254,7 +254,7 @@ func TestH3IdempotencyKeyMustMatchCardStep(t *testing.T) {
 	if !errors.Is(err, ErrInvalidArguments) {
 		t.Fatalf("bad key format = %v, want ErrInvalidArguments", err)
 	}
-	_, err = srv.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "other:create"})
+	_, err = srv.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "other:attempt:1:create"})
 	if !errors.Is(err, ErrInvalidArguments) {
 		t.Fatalf("key card mismatch = %v, want ErrInvalidArguments", err)
 	}
@@ -264,7 +264,7 @@ func TestH4TimeoutGivesUncertainExit78NoRetry(t *testing.T) {
 	fake := newFakeProxmox()
 	fake.createErr = context.DeadlineExceeded
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
-	_, err := srv.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-9", IdempotencyKey: "card-9:create"})
+	_, err := srv.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-9", IdempotencyKey: "card-9:attempt:1:create"})
 	if !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatalf("timeout CreateWorker = %v, want ErrOutcomeUncertain", err)
 	}
@@ -285,15 +285,15 @@ func TestH7LimitsEnforcedFromConfig(t *testing.T) {
 	cfg.Limits = Limits{MaxWorkers: 1, MaxLarge: 0, VM101MaxRuns: 1}
 	srv2 := NewServer(fake, newFakeSSH(), cfg, NullAudit())
 	ctx := context.Background()
-	_, err := srv2.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "a", IdempotencyKey: "a:create"})
+	_, err := srv2.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "a", IdempotencyKey: "a:attempt:1:create"})
 	if err != nil {
 		t.Fatalf("first CreateWorker = %v", err)
 	}
-	_, err = srv2.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "b", IdempotencyKey: "b:create"})
+	_, err = srv2.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "b", IdempotencyKey: "b:attempt:1:create"})
 	if !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("second CreateWorker = %v, want ErrLimitExceeded", err)
 	}
-	_, err = srv2.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileLarge, CardID: "c", IdempotencyKey: "c:create"})
+	_, err = srv2.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileLarge, CardID: "c", IdempotencyKey: "c:attempt:1:create"})
 	if !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("large CreateWorker with MaxLarge=0 = %v, want ErrLimitExceeded", err)
 	}

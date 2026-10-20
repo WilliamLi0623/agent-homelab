@@ -12,18 +12,23 @@ import (
 // operation is a write-ahead record, never a license to retry. UNKNOWN includes
 // the crash window between persisting intent and observing a definitive result.
 type operation struct {
-	Kind     string
-	Card     string
-	Key      string
-	Params   json.RawMessage
-	Unknown  bool
-	VMID     int
-	Profile  Profile
-	RunID    string
-	Start    *StartRunRequest
-	Receipt  string
-	Released bool
-	Wire     []wireSubmission
+	Attempt   int
+	Kind      string
+	Card      string
+	Key       string
+	Params    json.RawMessage
+	Unknown   bool
+	VMID      int
+	Profile   Profile
+	RunID     string
+	Start     *StartRunRequest
+	Receipt   string
+	Released  bool
+	Wire      []wireSubmission
+	Terminal  *RunRecord
+	Custody   *CustodyReceipt
+	Worker    *WorkerView
+	Completed *completionReceipt
 }
 
 // wireSubmission records intent for each distinct HTTP mutation before transport.
@@ -39,6 +44,17 @@ func auditTarget(ctx context.Context, o *operation) {
 }
 
 func (s *Server) settle(ctx context.Context, o *operation, v any) error {
+	// A completed operation can only be answered, never settled again.
+	if o.Completed != nil {
+		return ErrOutcomeUncertain
+	}
+	if o.Kind == "create_worker" {
+		worker, ok := v.(WorkerView)
+		if !ok {
+			return ErrOutcomeUncertain
+		}
+		o.Worker = &worker
+	}
 	o.Unknown = true
 	s.operations[o.Key] = o
 	if s.save() != nil {
@@ -49,9 +65,19 @@ func (s *Server) settle(ctx context.Context, o *operation, v any) error {
 			return ErrOutcomeUncertain
 		}
 	}
+	result, err := json.Marshal(v)
+	if err != nil || len(result) > 1<<19 || s.hasToken(string(result)) {
+		return ErrOutcomeUncertain
+	}
+	o.Completed = &completionReceipt{RequestDigest: completionRequestDigest(o), Result: result}
+	if _, err := completionReply(o, s.operations); err != nil {
+		o.Completed = nil
+		return err
+	}
 	o.Unknown = false
 	if s.save() != nil {
 		o.Unknown = true
+		o.Completed = nil
 		return ErrOutcomeUncertain
 	}
 	return nil
@@ -95,19 +121,55 @@ func (s *Server) load() error {
 		return ErrOutcomeUncertain
 	}
 	var j journal
-	if err = json.Unmarshal(data, &j); err != nil || j.Version != 1 || j.Operations == nil {
+	if err = json.Unmarshal(data, &j); err != nil || j.Version != journalVersion || j.Operations == nil {
 		return ErrOutcomeUncertain
 	}
 	for key, o := range j.Operations {
 		if o == nil || key != o.Key || !identifier.MatchString(o.Card) || len(o.Params) == 0 || !json.Valid(o.Params) {
 			return ErrOutcomeUncertain
 		}
+
+		step := operationStep(o.Kind)
+		attempt, err := parseStepKey(o.Card, key, step)
+		if step == "" || err != nil || attempt != o.Attempt {
+			return ErrOutcomeUncertain
+		}
+		if o.Kind == "start_run" {
+			var req StartRunRequest
+			if o.Start == nil || json.Unmarshal(o.Params, &req) != nil || req != *o.Start || req.CardID != o.Card || req.IdempotencyKey != key || (o.RunID != "" && o.RunID != runIdentity(req)) {
+				return ErrOutcomeUncertain
+			}
+		}
+		if o.Terminal != nil && (o.Kind != "start_run" || o.Start == nil || o.RunID == "" || validateRun(*o.Terminal, o.RunID, o.Start) != nil || !terminal(o.Terminal.Status)) {
+			return ErrOutcomeUncertain
+		}
+		if o.Custody != nil && (o.Terminal == nil || o.Custody.RunID != o.RunID || !identifier.MatchString(o.Custody.Reference) || s.hasToken(o.Custody.Reference)) {
+			return ErrOutcomeUncertain
+		}
+		if o.Worker != nil {
+			var req CreateWorkerRequest
+			w := o.Worker
+			if o.Kind != "create_worker" || json.Unmarshal(o.Params, &req) != nil || req.CardID != o.Card || req.IdempotencyKey != key || req.Profile != o.Profile || w.Profile != o.Profile || w.CardID != o.Card || w.VMID != o.VMID || validateVMID(w.VMID) != nil || (w.Profile != ProfileStandard && w.Profile != ProfileLarge) {
+				return ErrOutcomeUncertain
+			}
+			if _, err := ParseWorkerStatus(string(w.Status)); err != nil || w.Status == WorkerStatusUnknown {
+				return ErrOutcomeUncertain
+			}
+		}
+		if o.Completed != nil {
+			if o.Unknown {
+				return ErrOutcomeUncertain
+			}
+			if _, err := completionReply(o, j.Operations); err != nil {
+				return err
+			}
+		}
 	}
 	s.operations = j.Operations
 	return nil
 }
 func (s *Server) save() error {
-	data, err := json.Marshal(journal{1, s.operations})
+	data, err := json.Marshal(journal{journalVersion, s.operations})
 	if err != nil || len(data) > 4<<20 {
 		return ErrOutcomeUncertain
 	}
@@ -162,24 +224,28 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 	if old, ok := s.operations[key]; ok {
 		auditTarget(ctx, old)
 		if old.Kind != kind || old.Card != card || string(old.Params) != string(data) {
+			if req, ok := params.(StartRunRequest); ok && old.Start != nil && old.Start.Harness != req.Harness {
+				return nil, errors.Join(ErrV1Unsupported, ErrIdempotencyConflict)
+			}
 			return nil, ErrIdempotencyConflict
 		}
 		if old.Unknown {
 			return nil, ErrOutcomeUncertain
 		}
-		v, err := s.observe(ctx, old)
-		if err != nil {
-			old.Unknown = true
-			_ = s.save()
-			return nil, ErrOutcomeUncertain
+		if v, ok := s.completedReply(old); ok {
+			return s.replyCompleted(ctx, v)
 		}
-		if err = s.settle(ctx, old, v); err != nil {
+		// A legacy completed record without evidence cannot be reconstructed
+		// from today's inventory. Refuse without reopening its history.
+		return nil, ErrOutcomeUncertain
+	}
+	attempt, _ := parseStepKey(card, key, step)
+	if kind == "create_worker" || kind == "start_run" {
+		if err := s.admitAttempt(ctx, kind, card, attempt); err != nil {
 			return nil, err
 		}
-		s.setLastReply(v)
-		return v, nil
 	}
-	o := &operation{Kind: kind, Card: card, Key: key, Params: data}
+	o := &operation{Attempt: attempt, Kind: kind, Card: card, Key: key, Params: data}
 	auditTarget(ctx, o)
 	wireCtx := context.WithValue(ctx, wireJournalContext{}, func(method, path string) error {
 		if s.operations[key] != o || !o.Unknown {
@@ -224,6 +290,9 @@ func (s *Server) releaseRun(id string) {
 func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 	switch o.Kind {
 	case "create_worker":
+		if o.Released {
+			return nil, ErrOutcomeUncertain
+		}
 		var req CreateWorkerRequest
 		if json.Unmarshal(o.Params, &req) != nil {
 			return nil, ErrOutcomeUncertain
@@ -236,7 +305,7 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		if err = validateGuest(g, 0, o.Card, req.Profile); err != nil {
 			return nil, ErrOutcomeUncertain
 		}
-		if o.VMID != 0 && g.VMID != o.VMID {
+		if g.IdempotencyKey != o.Key || (o.VMID != 0 && g.VMID != o.VMID) {
 			return nil, ErrOutcomeUncertain
 		}
 		o.VMID = g.VMID
@@ -247,7 +316,7 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 			return nil, ErrOutcomeUncertain
 		}
 		for _, prior := range s.operations {
-			if prior.Kind == "create_worker" && prior.VMID == o.VMID {
+			if prior.Kind == "create_worker" && prior.VMID == o.VMID && prior.Card == o.Card && prior.Attempt == o.Attempt {
 				prior.Released = true
 			}
 		}
@@ -278,17 +347,29 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		o.RunID = r.RunID
 		if terminal(r.Status) {
 			o.Released = true
+			if err := s.recordTerminal(ctx, o, r); err != nil {
+				return nil, err
+			}
 		}
 		return r, nil
-	case "cancel_run":
+	case "cancel_run", "collect_run":
 		r, err := s.ssh.GetRun(ctx, o.RunID)
-		if err != nil || validateRun(r, o.RunID, nil) != nil || r.CardID != o.Card || s.validatePinnedRun(r) != nil || !terminal(r.Status) {
+		if err != nil || validateRun(r, o.RunID, nil) != nil || r.CardID != o.Card || s.validateRunStep(r, o.Card, o.Key, operationStep(o.Kind)) != nil || !terminal(r.Status) {
 			return nil, ErrOutcomeUncertain
 		}
 		if o.Kind == "cancel_run" && r.Status != RunStatusCanceled {
 			return nil, ErrOutcomeUncertain
 		}
 		s.releaseRun(r.RunID)
+		start := s.operations[stepKey(o.Card, o.Attempt, "start")]
+		if !start.Unknown {
+			if err := s.recordTerminal(ctx, start, r); err != nil {
+				return nil, err
+			}
+		}
+		if o.Kind == "collect_run" {
+			return CollectResult{RunID: r.RunID, Status: r.Status}, nil
+		}
 		return map[string]any{"run_id": r.RunID, "canceled": true}, nil
 	}
 	return nil, ErrOutcomeUncertain
@@ -308,6 +389,12 @@ func (s *Server) reconcile(ctx context.Context, card, key string) (any, error) {
 		return nil, ErrNotFound
 	}
 	auditTarget(ctx, o)
+	if v, ok := s.completedReply(o); ok {
+		return s.replyCompleted(ctx, v)
+	}
+	if !o.Unknown {
+		return nil, ErrOutcomeUncertain
+	}
 	v, err := s.observe(ctx, o)
 	if err != nil {
 		return nil, ErrOutcomeUncertain
@@ -315,5 +402,37 @@ func (s *Server) reconcile(ctx context.Context, card, key string) (any, error) {
 	if err = s.settle(ctx, o, v); err != nil {
 		return nil, err
 	}
+	return v, nil
+}
+
+// These are immutable historical results, not current inventory/status. A
+// completed receipt never reopens UNKNOWN on an unrelated observation or audit
+// failure. UNKNOWN records still require authoritative platform reconciliation.
+func (s *Server) completedReply(o *operation) (any, bool) {
+	if o.Unknown {
+		return nil, false
+	}
+	if o.Completed != nil {
+		v, err := completionReply(o, s.operations)
+		return v, err == nil
+	}
+	// Retain the prior v2 evidence paths without inventing receipts for old
+	// operations whose original responses were never saved.
+	if o.Kind == "create_worker" && o.Worker != nil {
+		return *o.Worker, true
+	}
+	if persistedSettlement(o) {
+		return *o.Terminal, true
+	}
+	return nil, false
+}
+
+func (s *Server) replyCompleted(ctx context.Context, v any) (any, error) {
+	if audit, ok := ctx.Value(auditFenceContext{}).(func(any) error); ok {
+		if audit(v) != nil {
+			return nil, ErrOutcomeUncertain
+		}
+	}
+	s.setLastReply(v)
 	return v, nil
 }

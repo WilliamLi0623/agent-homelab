@@ -23,7 +23,7 @@ func p3Client(t *testing.T, body string) (*ForcedSSH, StartRunRequest) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := StartRunRequest{Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:start"}
+	r := StartRunRequest{Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	if err := s.pin(r); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestP3PrivateRecordCannotSettle(t *testing.T) {
 	if err := os.WriteFile(s.config.SSHBinary, []byte("#!/bin/sh\nprintf '%s' "+remoteQuote(string(b))), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CollectRun(context.Background(), runIdentity(r), "c1:collect"); err == nil {
+	if _, err := s.CollectRun(context.Background(), runIdentity(r), "c1:attempt:1:collect"); err == nil {
 		t.Fatal("collection accepted a terminal status without retained objects")
 	}
 }

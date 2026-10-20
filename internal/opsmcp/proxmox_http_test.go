@@ -38,7 +38,7 @@ func TestProxmoxWorkerLifecycleWithLocalAPI(t *testing.T) {
 	guest := false
 	tags := false
 	submissions := 0
-	metadata := `{"CardID":"c1","Profile":"standard","Key":"c1:create"}`
+	metadata := `{"CardID":"c1","Profile":"standard","Key":"c1:attempt:1:create"}`
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			if r.Header.Get("Idempotency-Key") == "" {
@@ -87,7 +87,7 @@ func TestProxmoxWorkerLifecycleWithLocalAPI(t *testing.T) {
 	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: api.URL, Client: api.Client(), Node: "pve-node", Pool: PoolCodexWorkers})
 	s := NewServer(p, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
-	req := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:create"}
+	req := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
 	g, err := s.CreateWorker(ctx, req)
 	if err != nil || g.VMID != 3000 {
 		t.Fatal(g, err)
@@ -98,10 +98,10 @@ func TestProxmoxWorkerLifecycleWithLocalAPI(t *testing.T) {
 	if submissions != 2 {
 		t.Fatal("creation replayed", submissions)
 	}
-	if err = s.DestroyWorker(ctx, DestroyWorkerParams{3000, "c1", "c1:destroy"}); err != nil {
+	if err = s.DestroyWorker(ctx, DestroyWorkerParams{3000, "c1", "c1:attempt:1:destroy"}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.DestroyWorker(ctx, DestroyWorkerParams{3000, "c1", "c1:destroy"}); err != nil {
+	if err = s.DestroyWorker(ctx, DestroyWorkerParams{3000, "c1", "c1:attempt:1:destroy"}); err != nil {
 		t.Fatal(err)
 	}
 	if submissions != 3 {

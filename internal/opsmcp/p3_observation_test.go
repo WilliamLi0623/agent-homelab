@@ -11,7 +11,7 @@ func TestP3RunOptionalResultCommitPresence(t *testing.T) {
 	r := StartRunRequest{
 		Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example",
 		BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md",
-		CardID: "c1", IdempotencyKey: "c1:start",
+		CardID: "c1", IdempotencyKey: "c1:attempt:1:start",
 	}
 	for _, tc := range []struct {
 		name string

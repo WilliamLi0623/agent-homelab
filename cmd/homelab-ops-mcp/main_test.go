@@ -146,7 +146,7 @@ func TestStdioInitializeAndToolsList(t *testing.T) {
 
 func TestStdioToolsCallExecutesGuardrailedTools(t *testing.T) {
 	backend := testBackend(t)
-	call := roundTrip(t, backend, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_worker","arguments":{"profile":"standard","card_id":"card-1","idempotency_key":"card-1:create"}}}`)
+	call := roundTrip(t, backend, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_worker","arguments":{"profile":"standard","card_id":"card-1","idempotency_key":"card-1:attempt:1:create"}}}`)
 	if call.Error != nil {
 		t.Fatalf("tools/call error = %+v", call.Error)
 	}
@@ -233,4 +233,28 @@ func (f *fakeSSHMain) FindRun(ctx context.Context, req opsmcp.StartRunRequest) (
 		}
 	}
 	return opsmcp.RunRecord{}, opsmcp.ErrNotFound
+}
+
+func TestAttemptRefusalSurvivesStdioFraming(t *testing.T) {
+	for _, params := range []string{
+		`{"name":"reuse_worker","arguments":{}}`,
+		`{"name":"switch_harness","arguments":{}}`,
+		`{"name":"start_run","arguments":{"switch_harness":true}}`,
+		`{"name":"create_worker","arguments":{"reuse_worker":true}}`,
+	} {
+		backend := testBackend(t)
+		var out bytes.Buffer
+		input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":` + params + "}\n"
+		if err := serve(strings.NewReader(input), &out, backend); err != nil {
+			t.Fatal(err)
+		}
+		var rpc rpcResponse
+		var result toolCallResult
+		if json.Unmarshal(out.Bytes(), &rpc) != nil || json.Unmarshal(rpc.Result, &result) != nil || !result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].Text, "unsupported_v1") {
+			t.Fatalf("v1 refusal lost in stdio: %s", out.String())
+		}
+	}
+	if got := toolErrorText(opsmcp.ErrAttemptUnsettled); !strings.Contains(got, "custody") {
+		t.Fatalf("settlement refusal lost in stdio: %s", got)
+	}
 }

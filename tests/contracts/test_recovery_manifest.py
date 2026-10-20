@@ -159,9 +159,9 @@ class RecoveryManifestContract(unittest.TestCase):
         self.manifest = {
             "manifest_revision": 1, "snapshot_id": "synthetic-1", "source_sha": "a" * 40,
             "private_root": "/srv/private/recovery", "directory_mode": "0700", "file_mode": "0600",
-            "versions": {"journal": 1, "hermes_sha": "b" * 40, "ops_sha": "a" * 40,
+            "versions": {"journal": 2, "hermes_sha": "b" * 40, "ops_sha": "a" * 40,
                          "runner_sha": "a" * 40, "runner_public": "unversioned", "worker_record": "private-write-counter"},
-            "identity": {"card_id": "c1", "idempotency_key": "c1:start", "run_id": "r-" + "c" * 48,
+            "identity": {"card_id": "c1", "idempotency_key": "c1:attempt:1:start", "run_id": "r-" + "c" * 48,
                          "vmid": 3000, "host": "example.invalid", "harness": "codex",
                          "repo": "/work/example", "base_ref": "d" * 40, "objective_file": "objective.md"},
             "issuers": [{"name": n, "stopped": True} for n in sorted(ISSUERS)],
@@ -212,7 +212,7 @@ class RecoveryManifestContract(unittest.TestCase):
             for field, original in self.manifest[section].copy().items():
                 with self.subTest(section=section, field=field), self.assertRaises(ValueError):
                     if type(original) is int:
-                        changed = 3001 if field == "vmid" else 2
+                        changed = original + 1
                     elif re.fullmatch(r"[a-f0-9]{40}", original):
                         changed = "e" * 40
                     elif field == "run_id":
@@ -380,7 +380,7 @@ class RecoveryManifestContract(unittest.TestCase):
 # keyword filter may discard prose. Review this table when changing the guide;
 # never regenerate it as part of a test run. This is not a language evaluator.
 SCHEMA_PLACEHOLDER = "<recovery-manifest-schema>"
-SCHEMA_SHA256 = "418c666f0e998eb09a99747c2e6e09c46dfc9e84591dd19eaab3432596beaf22"
+SCHEMA_SHA256 = "ef9236729777248a17bcea279a5b5110bab418e4f913eb0c4405f69c79c841a8"
 RUNBOOK_STATEMENTS = {
     '# Coordinated recovery for the no-Controller path': (
         'WP-10 / C-10, source contract dated 2026-10-15.',
@@ -409,10 +409,11 @@ RUNBOOK_STATEMENTS = {
         'Determine its native consistent snapshot method against the pinned Hermes source; this '
         'package supplies no DB serializer.',
         'Stop every writer first. |',
-        '| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 1`, `Operations` keyed by '
+        '| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 2`, `Operations` keyed by '
         'exact idempotency key.',
-        'Each operation includes `Kind`, `Card`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, '
+        'Each operation includes `Kind`, `Card`, `Attempt`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, '
         '`RunID`, `Start`, `Receipt`, `Released`, `Wire`.',
+        'Optional `Terminal`, `Custody` and `Worker` preserve authoritative terminal state, an identity-bound independent custody receipt and the completed create reply.',
         'Preserve intent and receipts, not just terminal summaries. |',
         '| Ops lock, audit, intent remnants | State path plus `.lock`, configured audit file, '
         'any `.ops-intent-*` files and their original bytes/metadata.',
@@ -442,6 +443,19 @@ RUNBOOK_STATEMENTS = {
         'recipe identities and every captured format.',
         'The public P3 schema is currently unversioned.',
         'Pin the exact compatible implementation SHA; do not invent a version handshake. |',
+        'W5 ops keys are exactly `card:attempt:N:step`, with a canonical positive N starting at 1 and incrementing by one only after the previous attempt is SETTLED.',
+        'SETTLED requires authoritative terminal confirmation AND independent durable result custody; terminal metadata and `Released` alone are insufficient.',
+        "The server persists terminal confirmation and the trusted adapter's custody receipt (`RunID`, opaque `Reference`) under the journal lock before permitting destruction of a worker with a recorded run.",
+        'Later admissions use that saved settlement without contacting the destroyed worker.',
+        'Missing evidence stays unsettled; a receipt cannot be synthesized from a worker-local path or from `Released`.',
+        'Version 2 records without these optional fields grant no settlement and are not silently upgraded to settled records.',
+        'Completed create replies are historical receipts: repeats and readbacks use the saved `Worker` reply, even after destruction or VMID reassignment; use `get_worker` for current inventory.',
+        'UNKNOWN creates still require platform readback and keep the global admission fence.',
+        'Production custody is unavailable, so production reports not-settled and admits no second attempt; the existing start and native settlement fences remain intact.',
+        'Journal v2 refuses legacy keys and older/newer journal versions without migration.',
+        'New create/start calls are blocked journal-wide by any UNKNOWN operation or unsettled run, including replacement cards, keys, hosts and workers.',
+        'V1 refuses idle worker reuse and in-run switching explicitly; create per attempt, collect into durable custody, then use separately authorized worker cleanup.',
+        'A host already pinned to an earlier run cannot be reused; host-generation and VMID-to-host attestation remain separate W4 acceptance work.',
         'Profile configuration, provider sessions and credentials have separate private custody '
         'under their designated owner, outside this manifest and repository.',
         'Keep only custody references and public artifact identities in sanitized receipts; '
@@ -536,7 +550,7 @@ RUNBOOK_STATEMENTS = {
         'Hermes exit 75 requeues even with max-retries=0, leaving the failure counter '
         'unchanged.',
         'A requeued card is not a new operation or permission to retry.',
-        'Keep issuers stopped, retain the original step key and settle UNKNOWN first.',
+        'Keep issuers stopped, retain the original numbered step key and settle UNKNOWN first.',
         'Do not change keys, create replacement cards, unblock/reassign the card or substitute '
         'an account to get past uncertainty.',
         'The offline tests simulate a requeue call with the original key; no Hermes dispatcher '

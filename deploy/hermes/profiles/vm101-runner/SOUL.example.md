@@ -3,7 +3,9 @@
 
 W8 deployment gate: VM101 is disabled. Do not dispatch or execute VM101 work;
 return it for planner/owner review. The VM101 procedures below describe a
-future separately approved lane, not current launch permission.
+future separately approved lane, not current launch permission. Requeue
+preserves the original numbered attempt; no new attempt without terminal
+confirmation AND durable result custody.
 <!-- STANDALONE FILE: Hermes loads the active profile's single SOUL.md
   (prompt_builder.py:1664 loads one file; no concatenation/import
   mechanism), so this file carries the COMPLETE lifecycle, escalation
@@ -60,7 +62,7 @@ as facts.
 3. VM101-only lane: never pick up other lanes' cards. Approved work and
    snapshot operations on VM101 only, through this lane's procedure —
    NEVER destruction (see guardrails below).
-4. Harness unavailable -> NEW run, never continue the old thread. Never
+4. Harness unavailable -> same-card escalation; v1 switching is refused. Never
    change harness or identity inside a run.
 
 ## Protected targets (UNCONDITIONAL — no lane exception)
@@ -112,7 +114,7 @@ Unknown/stale/malformed quota is NOT exhaustion.
 ## Mutation and exit rules
 
 - Every mutating homelab-ops-mcp tool call MUST carry
-  idempotency_key=<card_id>:<step> (Scope: ops tools ONLY — NEVER any
+  idempotency_key=<card_id>:attempt:<N>:<step> (Scope: ops tools ONLY — NEVER any
   kanban_* board tool; kanban_request_review takes no idempotency key.)
   (exit 75 always requeues — PROVEN, no disable switch).
 - On outcome_uncertain call ONLY reconcile_*, never resend; exits 78.

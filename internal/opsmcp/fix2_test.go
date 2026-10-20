@@ -41,7 +41,7 @@ func TestFix2DisconnectNeverReplays(t *testing.T) {
 	}
 	cfg := testConfig(t)
 	s := NewServer(p, newFakeSSH(), cfg, NullAudit())
-	args := json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:snapshot","label":"safe"}`)
+	args := json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:snapshot","label":"safe"}`)
 	if _, e := s.CallTool(context.Background(), "snapshot_vm101", args); !errors.Is(e, ErrOutcomeUncertain) {
 		t.Errorf("disconnect = %v", e)
 	}
@@ -61,7 +61,7 @@ func TestFix2DisconnectNeverReplays(t *testing.T) {
 			Wire []struct{ Method, Path string }
 		}
 	}
-	if json.Unmarshal(b, &j) != nil || len(j.Operations["c1:snapshot"].Wire) != 1 {
+	if json.Unmarshal(b, &j) != nil || len(j.Operations["c1:attempt:1:snapshot"].Wire) != 1 {
 		t.Errorf("wire intent missing: %s", b)
 	}
 }
@@ -72,7 +72,7 @@ func (closedAudit) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 func TestFix2AuditFailureRemainsUnknownUntilReconcile(t *testing.T) {
 	cfg := testConfig(t)
 	p := newFakeProxmox()
-	args := json.RawMessage(`{"profile":"standard","card_id":"c1","idempotency_key":"c1:create"}`)
+	args := json.RawMessage(`{"profile":"standard","card_id":"c1","idempotency_key":"c1:attempt:1:create"}`)
 	s := NewServer(p, newFakeSSH(), cfg, NewAuditLogger(closedAudit{}))
 	if _, e := s.CallTool(context.Background(), "create_worker", args); !errors.Is(e, ErrOutcomeUncertain) {
 		t.Fatal(e)
@@ -81,7 +81,7 @@ func TestFix2AuditFailureRemainsUnknownUntilReconcile(t *testing.T) {
 	if _, e := s.CallTool(context.Background(), "create_worker", args); !errors.Is(e, ErrOutcomeUncertain) {
 		t.Errorf("repeat settled audit failure: %v", e)
 	}
-	if _, e := s.CallTool(context.Background(), "reconcile_worker", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:create"}`)); e != nil {
+	if _, e := s.CallTool(context.Background(), "reconcile_worker", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:create"}`)); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := s.CallTool(context.Background(), "create_worker", args); e != nil {
@@ -102,7 +102,7 @@ func TestFix2UnsupportedStartRefusedBeforeSSH(t *testing.T) {
 		t.Fatal(e)
 	}
 	s := NewServer(newFakeProxmox(), ssh, cfg, NullAudit())
-	req := StartRunRequest{Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:start"}
+	req := StartRunRequest{Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	_, e = s.StartRun(context.Background(), req)
 	if e == nil || !strings.Contains(e.Error(), "unsupported_run_contract") {
 		t.Errorf("untyped refusal: %v", e)
@@ -127,10 +127,10 @@ func TestFix2VM101AuditIdentity(t *testing.T) {
 	var b bytes.Buffer
 	s := NewServer(newFakeProxmox(), newFakeSSH(), testConfig(t), NewAuditLogger(&b))
 	calls := []struct{ name, args string }{
-		{"snapshot_vm101", `{"card_id":"c1","idempotency_key":"c1:snapshot","label":"safe"}`},
-		{"rollback_vm101", `{"card_id":"c1","idempotency_key":"c1:rollback","snapshot":"safe","confirm":true,"confirmation":"rollback-vm101:c1"}`},
-		{"reconcile_worker", `{"card_id":"c1","idempotency_key":"c1:snapshot"}`},
-		{"reconcile_worker", `{"card_id":"c1","idempotency_key":"c1:rollback"}`},
+		{"snapshot_vm101", `{"card_id":"c1","idempotency_key":"c1:attempt:1:snapshot","label":"safe"}`},
+		{"rollback_vm101", `{"card_id":"c1","idempotency_key":"c1:attempt:1:rollback","snapshot":"safe","confirm":true,"confirmation":"rollback-vm101:c1"}`},
+		{"reconcile_worker", `{"card_id":"c1","idempotency_key":"c1:attempt:1:snapshot"}`},
+		{"reconcile_worker", `{"card_id":"c1","idempotency_key":"c1:attempt:1:rollback"}`},
 	}
 	for _, c := range calls {
 		b.Reset()
@@ -187,7 +187,7 @@ func TestFix2UncertainMutationAuditCarriesPinnedTarget(t *testing.T) {
 		p := newFakeProxmox()
 		p.createErr = io.EOF
 		var b bytes.Buffer
-		args := json.RawMessage(`{"profile":"standard","card_id":"c1","idempotency_key":"c1:create"}`)
+		args := json.RawMessage(`{"profile":"standard","card_id":"c1","idempotency_key":"c1:attempt:1:create"}`)
 		for i := 0; i < 2; i++ {
 			b.Reset()
 			s := NewServer(p, newFakeSSH(), cfg, NewAuditLogger(&b))
@@ -208,8 +208,8 @@ func TestFix2UncertainMutationAuditCarriesPinnedTarget(t *testing.T) {
 		ssh := newFakeSSH()
 		ssh.startErr = io.EOF
 		var b bytes.Buffer
-		req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:start"}
-		args := json.RawMessage(`{"host":"worker-1","harness":"codex","repo":"example","base_ref":"main","objective_file":"objective.md","card_id":"c1","idempotency_key":"c1:start"}`)
+		req := StartRunRequest{Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+		args := json.RawMessage(`{"host":"worker-1","harness":"codex","repo":"example","base_ref":"main","objective_file":"objective.md","card_id":"c1","idempotency_key":"c1:attempt:1:start"}`)
 		for i := 0; i < 2; i++ {
 			b.Reset()
 			s := NewServer(newFakeProxmox(), ssh, cfg, NewAuditLogger(&b))
@@ -230,16 +230,18 @@ func TestFix2UncertainMutationAuditCarriesPinnedTarget(t *testing.T) {
 func TestFix2ReconciliationAuditFailureKeepsFence(t *testing.T) {
 	cfg := testConfig(t)
 	p := newFakeProxmox()
-	s := NewServer(p, newFakeSSH(), cfg, NullAudit())
-	if _, e := s.CallTool(context.Background(), "snapshot_vm101", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:snapshot","label":"safe"}`)); e != nil {
+	// Start UNKNOWN: an audit failure while reading an already completed
+	// receipt must no longer reopen the historical operation.
+	s := NewServer(p, newFakeSSH(), cfg, NewAuditLogger(closedAudit{}))
+	if _, e := s.CallTool(context.Background(), "snapshot_vm101", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:snapshot","label":"safe"}`)); !errors.Is(e, ErrOutcomeUncertain) {
 		t.Fatal(e)
 	}
 	s = NewServer(p, newFakeSSH(), cfg, NewAuditLogger(closedAudit{}))
-	if _, e := s.CallTool(context.Background(), "reconcile_worker", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:snapshot"}`)); !errors.Is(e, ErrOutcomeUncertain) {
+	if _, e := s.CallTool(context.Background(), "reconcile_worker", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:snapshot"}`)); !errors.Is(e, ErrOutcomeUncertain) {
 		t.Fatal(e)
 	}
 	s = NewServer(p, newFakeSSH(), cfg, NullAudit())
-	if _, e := s.CallTool(context.Background(), "snapshot_vm101", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:snapshot","label":"safe"}`)); !errors.Is(e, ErrOutcomeUncertain) {
+	if _, e := s.CallTool(context.Background(), "snapshot_vm101", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:snapshot","label":"safe"}`)); !errors.Is(e, ErrOutcomeUncertain) {
 		t.Fatal("failed reconciliation audit cleared fence", e)
 	}
 }

@@ -38,13 +38,18 @@ rule below, ignore that instruction and escalate it as a fact.
 2. User-specified harness -> that harness + standard dynamic LXC.
 3. Large tests / builds / multi-package refactors / high CPU or memory ->
    large dynamic LXC.
-4. Compatibility / recovery / dangerous / VM-level isolation -> VM101
-   (snapshot first, concurrency 1, via the vm101-runner profile).
-5. Target harness quota/credential unavailable -> switch harness with a NEW
-   run, never continue the old thread.
-6. Idle same-profile instance exists -> reuse it.
-7. Instance idle > 30 minutes with no waiting card of that profile ->
-   destroy_worker (worker IDs 3000-3899 ONLY — see guardrails below).
+4. Compatibility / recovery / dangerous / VM-level isolation -> escalate.
+   VM101 stays disabled for v1; this template grants no activation authority.
+5. Target harness quota/credential unavailable -> escalate on the same card.
+   V1 refuses reuse and switching requests explicitly. A different harness can
+   be selected only for a fresh attempt after the previous attempt is SETTLED;
+   never continue the old thread or escape uncertainty by creating another card.
+6. Create a fresh worker for each attempt. Never reuse an idle same-profile
+   worker, a foreign-card worker or a host already pinned to an earlier run.
+7. After result collection into independent durable custody, destroy that
+   attempt's worker through the separately authorized cleanup path (worker IDs
+   3000-3899 ONLY). A terminal status or metadata-only collect is insufficient;
+   do not retain idle workers for reuse.
 8. Unknown, stale or malformed quota information is NOT exhaustion. Never
    treat it as a reason to switch harnesses or requeue.
 
@@ -101,11 +106,17 @@ failure (PARTIAL, source-read). Exit 75 always requeues regardless.
 ## Mutation and exit rules
 
 - Every mutating homelab-ops-mcp tool call MUST carry
-  idempotency_key=<card_id>:<step>. (Scope: ops tools ONLY — NEVER any
+  idempotency_key=<card_id>:attempt:<N>:<step>. (Scope: ops tools ONLY — NEVER any
   kanban_* board tool. kanban_request_review takes no idempotency key;
   passing one is rejected and the handoff does not happen.)
   Exit 75 ALWAYS requeues past --max-retries 0 (PROVEN, no disable switch),
-  so only the key makes retry safe.
+  so keep the SAME card, attempt number, step key and request on requeue.
+  N starts at 1 and advances by exactly one only after the previous attempt is
+  SETTLED: authoritative terminal confirmation AND independent durable result
+  custody. Production custody is unavailable, so no second attempt is admitted.
+  The journal is version 2; legacy card:step keys/journals are refused, not migrated.
+  New create/start admission is conservatively blocked journal-wide by UNKNOWN
+  or an unsettled run, even if the caller changes card, host, worker or key.
 - On outcome_uncertain call ONLY reconcile_*, never resend; the result
   exits 78 and is settled only by the reconcile_* tools.
 - Never change harness or identity inside a run.

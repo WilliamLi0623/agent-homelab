@@ -19,6 +19,12 @@ type ToolDefinition struct {
 
 func stringSchema() map[string]any { return map[string]any{"type": "string", "minLength": 1} }
 
+// The grammar is incompatible with legacy card:step keys. Card equality and
+// contiguous attempts are checked under the journal lock, not just by JSON Schema.
+func stepKeySchema() map[string]any {
+	return map[string]any{"type": "string", "pattern": `^[A-Za-z0-9][A-Za-z0-9_-]{0,95}:attempt:[1-9][0-9]{0,9}:(create|destroy|start|cancel|collect|snapshot|rollback)$`, "description": "Journal v2: card:attempt:N:step; preserve the original key on requeue/UNKNOWN."}
+}
+
 func objectSchema(required []string, properties map[string]any) map[string]any {
 	schema := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
 	if len(required) > 0 {
@@ -35,9 +41,9 @@ func ToolTable() []ToolDefinition {
 	write := ToolAnnotations{IdempotentHint: true}
 	destructive := ToolAnnotations{DestructiveHint: true, IdempotentHint: true}
 	return []ToolDefinition{
-		{Name: "create_worker", Description: "Create a worker instance (idempotent per card step).", InputSchema: objectSchema(
+		{Name: "create_worker", Description: "Create a fresh worker per card attempt; v1 refuses idle worker reuse.", InputSchema: objectSchema(
 			[]string{"profile", "card_id", "idempotency_key"},
-			map[string]any{"profile": stringSchema(), "card_id": stringSchema(), "idempotency_key": stringSchema()},
+			map[string]any{"profile": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: write},
 		{Name: "list_workers", Description: "List worker instances.", InputSchema: objectSchema(nil, map[string]any{}), Annotations: readOnly},
 		{Name: "get_worker", Description: "Get one worker instance.", InputSchema: objectSchema(
@@ -45,22 +51,22 @@ func ToolTable() []ToolDefinition {
 		), Annotations: readOnly},
 		{Name: "destroy_worker", Description: "Destroy a guarded worker instance.", InputSchema: objectSchema(
 			[]string{"vmid", "card_id", "idempotency_key"},
-			map[string]any{"vmid": map[string]any{"type": "integer"}, "card_id": stringSchema(), "idempotency_key": stringSchema()},
+			map[string]any{"vmid": map[string]any{"type": "integer"}, "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: destructive},
 		{Name: "reconcile_worker", Description: "Settle an uncertain instance operation by reading the platform record.", InputSchema: objectSchema(
-			[]string{"card_id", "idempotency_key"}, map[string]any{"card_id": stringSchema(), "idempotency_key": stringSchema()},
+			[]string{"card_id", "idempotency_key"}, map[string]any{"card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: readOnly},
 		{Name: "snapshot_vm101", Description: "Snapshot VM101.", InputSchema: objectSchema(
 			[]string{"card_id", "idempotency_key", "label"},
-			map[string]any{"card_id": stringSchema(), "idempotency_key": stringSchema(), "label": stringSchema()},
+			map[string]any{"card_id": stringSchema(), "idempotency_key": stepKeySchema(), "label": stringSchema()},
 		), Annotations: write},
 		{Name: "rollback_vm101", Description: "Roll back VM101 (needs explicit confirmation).", InputSchema: objectSchema(
 			[]string{"card_id", "idempotency_key", "snapshot", "confirm", "confirmation"},
-			map[string]any{"card_id": stringSchema(), "idempotency_key": stringSchema(), "snapshot": stringSchema(), "confirm": map[string]any{"type": "boolean"}, "confirmation": stringSchema()},
+			map[string]any{"card_id": stringSchema(), "idempotency_key": stepKeySchema(), "snapshot": stringSchema(), "confirm": map[string]any{"type": "boolean"}, "confirmation": stringSchema()},
 		), Annotations: destructive},
-		{Name: "start_run", Description: "Start a run through SSH to the forced command.", InputSchema: objectSchema(
+		{Name: "start_run", Description: "Start one immutable run per card attempt; subsequent attempts require terminal confirmation and durable custody. V1 refuses worker reuse and in-run switching; production start remains fenced.", InputSchema: objectSchema(
 			[]string{"host", "harness", "repo", "base_ref", "objective_file", "card_id", "idempotency_key"},
-			map[string]any{"host": stringSchema(), "harness": stringSchema(), "repo": stringSchema(), "base_ref": stringSchema(), "objective_file": stringSchema(), "card_id": stringSchema(), "idempotency_key": stringSchema()},
+			map[string]any{"host": stringSchema(), "harness": stringSchema(), "repo": stringSchema(), "base_ref": stringSchema(), "objective_file": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: write},
 		{Name: "get_run", Description: "Get one run record.", InputSchema: objectSchema(
 			[]string{"run_id"}, map[string]any{"run_id": stringSchema()},
@@ -70,13 +76,13 @@ func ToolTable() []ToolDefinition {
 		), Annotations: readOnly},
 		{Name: "cancel_run", Description: "Cancel a run.", InputSchema: objectSchema(
 			[]string{"run_id", "card_id", "idempotency_key"},
-			map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stringSchema()},
+			map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: destructive},
 		{Name: "collect_run", Description: "Read a finished run’s completion metadata (no bundle export).", InputSchema: objectSchema(
-			[]string{"run_id", "card_id", "idempotency_key"}, map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stringSchema()},
+			[]string{"run_id", "card_id", "idempotency_key"}, map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: readOnly},
 		{Name: "reconcile_run", Description: "Settle an uncertain run by reading the run record.", InputSchema: objectSchema(
-			[]string{"card_id", "idempotency_key"}, map[string]any{"card_id": stringSchema(), "idempotency_key": stringSchema()},
+			[]string{"card_id", "idempotency_key"}, map[string]any{"card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: readOnly},
 	}
 }
