@@ -25,6 +25,9 @@ type operation struct {
 	Receipt  string
 	Released bool
 	Wire     []wireSubmission
+	Terminal *RunRecord
+	Custody  *CustodyReceipt
+	Worker   *WorkerView
 }
 
 // wireSubmission records intent for each distinct HTTP mutation before transport.
@@ -40,6 +43,13 @@ func auditTarget(ctx context.Context, o *operation) {
 }
 
 func (s *Server) settle(ctx context.Context, o *operation, v any) error {
+	if o.Kind == "create_worker" {
+		worker, ok := v.(WorkerView)
+		if !ok {
+			return ErrOutcomeUncertain
+		}
+		o.Worker = &worker
+	}
 	o.Unknown = true
 	s.operations[o.Key] = o
 	if s.save() != nil {
@@ -115,6 +125,22 @@ func (s *Server) load() error {
 				return ErrOutcomeUncertain
 			}
 		}
+		if o.Terminal != nil && (o.Kind != "start_run" || o.Start == nil || o.RunID == "" || validateRun(*o.Terminal, o.RunID, o.Start) != nil || !terminal(o.Terminal.Status)) {
+			return ErrOutcomeUncertain
+		}
+		if o.Custody != nil && (o.Terminal == nil || o.Custody.RunID != o.RunID || !identifier.MatchString(o.Custody.Reference) || s.hasToken(o.Custody.Reference)) {
+			return ErrOutcomeUncertain
+		}
+		if o.Worker != nil {
+			var req CreateWorkerRequest
+			w := o.Worker
+			if o.Kind != "create_worker" || json.Unmarshal(o.Params, &req) != nil || req.CardID != o.Card || req.IdempotencyKey != key || req.Profile != o.Profile || w.Profile != o.Profile || w.CardID != o.Card || w.VMID != o.VMID || validateVMID(w.VMID) != nil || (w.Profile != ProfileStandard && w.Profile != ProfileLarge) {
+				return ErrOutcomeUncertain
+			}
+			if _, err := ParseWorkerStatus(string(w.Status)); err != nil || w.Status == WorkerStatusUnknown {
+				return ErrOutcomeUncertain
+			}
+		}
 	}
 	s.operations = j.Operations
 	return nil
@@ -183,6 +209,14 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 		if old.Unknown {
 			return nil, ErrOutcomeUncertain
 		}
+		if v, ok := completedReply(old); ok {
+			return s.replyCompleted(ctx, v)
+		}
+		if old.Kind == "create_worker" && old.Released {
+			// An older journal without a receipt cannot be reconstructed from
+			// current inventory. Preserve it without reopening the operation.
+			return nil, ErrOutcomeUncertain
+		}
 		v, err := s.observe(ctx, old)
 		if err != nil {
 			old.Unknown = true
@@ -246,6 +280,9 @@ func (s *Server) releaseRun(id string) {
 func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 	switch o.Kind {
 	case "create_worker":
+		if o.Released {
+			return nil, ErrOutcomeUncertain
+		}
 		var req CreateWorkerRequest
 		if json.Unmarshal(o.Params, &req) != nil {
 			return nil, ErrOutcomeUncertain
@@ -300,6 +337,9 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		o.RunID = r.RunID
 		if terminal(r.Status) {
 			o.Released = true
+			if err := s.recordTerminal(ctx, o, r); err != nil {
+				return nil, err
+			}
 		}
 		return r, nil
 	case "cancel_run":
@@ -311,6 +351,12 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 			return nil, ErrOutcomeUncertain
 		}
 		s.releaseRun(r.RunID)
+		start := s.operations[stepKey(o.Card, o.Attempt, "start")]
+		if !start.Unknown {
+			if err := s.recordTerminal(ctx, start, r); err != nil {
+				return nil, err
+			}
+		}
 		return map[string]any{"run_id": r.RunID, "canceled": true}, nil
 	}
 	return nil, ErrOutcomeUncertain
@@ -330,6 +376,9 @@ func (s *Server) reconcile(ctx context.Context, card, key string) (any, error) {
 		return nil, ErrNotFound
 	}
 	auditTarget(ctx, o)
+	if v, ok := completedReply(o); ok {
+		return s.replyCompleted(ctx, v)
+	}
 	v, err := s.observe(ctx, o)
 	if err != nil {
 		return nil, ErrOutcomeUncertain
@@ -337,5 +386,31 @@ func (s *Server) reconcile(ctx context.Context, card, key string) (any, error) {
 	if err = s.settle(ctx, o, v); err != nil {
 		return nil, err
 	}
+	return v, nil
+}
+
+// These are immutable historical results, not current inventory/status. A
+// completed receipt never reopens UNKNOWN on an unrelated observation or audit
+// failure. UNKNOWN records still require authoritative platform reconciliation.
+func completedReply(o *operation) (any, bool) {
+	if o.Unknown {
+		return nil, false
+	}
+	if o.Kind == "create_worker" && o.Worker != nil {
+		return *o.Worker, true
+	}
+	if persistedSettlement(o) {
+		return *o.Terminal, true
+	}
+	return nil, false
+}
+
+func (s *Server) replyCompleted(ctx context.Context, v any) (any, error) {
+	if audit, ok := ctx.Value(auditFenceContext{}).(func(any) error); ok {
+		if audit(v) != nil {
+			return nil, ErrOutcomeUncertain
+		}
+	}
+	s.setLastReply(v)
 	return v, nil
 }

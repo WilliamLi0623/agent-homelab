@@ -527,6 +527,9 @@ func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error
 		if g.IdempotencyKey != stepKey(r.CardID, o.Attempt, "create") {
 			return nil, ErrV1Unsupported
 		}
+		if start := s.operations[stepKey(r.CardID, o.Attempt, "start")]; start != nil && !s.attemptSettled(ctx, start) {
+			return nil, ErrAttemptUnsettled
+		}
 		o.VMID = r.VMID
 		if err = s.submit(o); err != nil {
 			return nil, err
@@ -617,6 +620,11 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 		}
 		o.RunID = rec.RunID
 		o.Released = terminal(rec.Status)
+		if o.Released {
+			if err := s.recordTerminal(ctx, o, rec); err != nil {
+				return nil, err
+			}
+		}
 		return rec, nil
 	})
 	if err != nil {
@@ -710,6 +718,13 @@ func (s *Server) CollectRun(ctx context.Context, id, card, key string) (CollectR
 		return CollectResult{}, ErrOutcomeUncertain
 	}
 	s.releaseRun(r.RunID)
+	attempt, _ := parseStepKey(card, key, "collect")
+	start := s.operations[stepKey(card, attempt, "start")]
+	if !start.Unknown {
+		if err := s.recordTerminal(ctx, start, r); err != nil {
+			return CollectResult{}, err
+		}
+	}
 	if err = s.save(); err != nil {
 		return CollectResult{}, ErrOutcomeUncertain
 	}

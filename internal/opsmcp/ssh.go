@@ -170,6 +170,10 @@ func (s *ForcedSSH) Settled(context.Context, StartRunRequest, RunRecord) (bool, 
 	return false, nil
 }
 
+func (s *ForcedSSH) CustodyReceipt(context.Context, StartRunRequest, RunRecord) (CustodyReceipt, error) {
+	return CustodyReceipt{}, ErrUnsupportedRunContract
+}
+
 func (s *ForcedSSH) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, error) {
 	return RunRecord{}, s.ValidateStart(r)
 }

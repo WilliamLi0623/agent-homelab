@@ -226,7 +226,7 @@ func TestH3ExistingTagWithDifferentProfileConflicts(t *testing.T) {
 	}
 }
 
-func TestH3RepeatedKeyReadsBackLiveRecord(t *testing.T) {
+func TestH3RepeatedKeyReturnsPersistedReceipt(t *testing.T) {
 	fake := newFakeProxmox()
 	srv := NewServer(fake, newFakeSSH(), testConfig(t), NullAudit())
 	ctx := context.Background()
@@ -234,14 +234,18 @@ func TestH3RepeatedKeyReadsBackLiveRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorker first = %v", err)
 	}
-	// The platform record advances; a repeated key must read it back.
+	// The platform record advances, but a completed create is historical.
 	fake.guests[first.VMID] = ProxmoxGuest{VMID: first.VMID, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-card-1"}, Status: WorkerStatusRunning, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create", Profile: ProfileStandard}
 	second, err := srv.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "card-1", IdempotencyKey: "card-1:attempt:1:create"})
 	if err != nil {
 		t.Fatalf("CreateWorker repeat = %v", err)
 	}
-	if second.Status != WorkerStatusRunning {
-		t.Fatalf("repeat status = %q, want running (live read-back)", second.Status)
+	if second != first {
+		t.Fatalf("repeat = %+v, want original receipt %+v", second, first)
+	}
+	current, err := srv.GetWorker(ctx, first.VMID)
+	if err != nil || current.Status != WorkerStatusRunning {
+		t.Fatalf("current inventory = %+v, err %v", current, err)
 	}
 }
 

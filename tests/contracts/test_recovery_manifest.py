@@ -413,6 +413,7 @@ RUNBOOK_STATEMENTS = {
         'exact idempotency key.',
         'Each operation includes `Kind`, `Card`, `Attempt`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, '
         '`RunID`, `Start`, `Receipt`, `Released`, `Wire`.',
+        'Optional `Terminal`, `Custody` and `Worker` preserve authoritative terminal state, an identity-bound independent custody receipt and the completed create reply.',
         'Preserve intent and receipts, not just terminal summaries. |',
         '| Ops lock, audit, intent remnants | State path plus `.lock`, configured audit file, '
         'any `.ops-intent-*` files and their original bytes/metadata.',
@@ -444,6 +445,12 @@ RUNBOOK_STATEMENTS = {
         'Pin the exact compatible implementation SHA; do not invent a version handshake. |',
         'W5 ops keys are exactly `card:attempt:N:step`, with a canonical positive N starting at 1 and incrementing by one only after the previous attempt is SETTLED.',
         'SETTLED requires authoritative terminal confirmation AND independent durable result custody; terminal metadata and `Released` alone are insufficient.',
+        "The server persists terminal confirmation and the trusted adapter's custody receipt (`RunID`, opaque `Reference`) under the journal lock before permitting destruction of a worker with a recorded run.",
+        'Later admissions use that saved settlement without contacting the destroyed worker.',
+        'Missing evidence stays unsettled; a receipt cannot be synthesized from a worker-local path or from `Released`.',
+        'Version 2 records without these optional fields grant no settlement and are not silently upgraded to settled records.',
+        'Completed create replies are historical receipts: repeats and readbacks use the saved `Worker` reply, even after destruction or VMID reassignment; use `get_worker` for current inventory.',
+        'UNKNOWN creates still require platform readback and keep the global admission fence.',
         'Production custody is unavailable, so production reports not-settled and admits no second attempt; the existing start and native settlement fences remain intact.',
         'Journal v2 refuses legacy keys and older/newer journal versions without migration.',
         'New create/start calls are blocked journal-wide by any UNKNOWN operation or unsettled run, including replacement cards, keys, hosts and workers.',

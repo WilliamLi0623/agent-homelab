@@ -20,10 +20,25 @@ type attemptSSH struct {
 	custodyErr error
 	lost       bool
 	reply      *RunRecord
+	reads      []string
+	receipt    *CustodyReceipt
+	onReceipt  func()
 }
 
 func (f *attemptSSH) Settled(_ context.Context, req StartRunRequest, rec RunRecord) (bool, error) {
 	return f.custody[runIdentity(req)] && rec.RunID == runIdentity(req), f.custodyErr
+}
+func (f *attemptSSH) CustodyReceipt(_ context.Context, req StartRunRequest, rec RunRecord) (CustodyReceipt, error) {
+	if f.onReceipt != nil {
+		f.onReceipt()
+	}
+	if f.receipt != nil {
+		return *f.receipt, nil
+	}
+	if !f.custody[runIdentity(req)] || rec.RunID != runIdentity(req) {
+		return CustodyReceipt{}, ErrNotFound
+	}
+	return CustodyReceipt{RunID: rec.RunID, Reference: "synthetic-" + rec.RunID}, f.custodyErr
 }
 func (f *attemptSSH) StartRun(ctx context.Context, req StartRunRequest) (RunRecord, error) {
 	rec, err := f.fakeSSH.StartRun(ctx, req)
@@ -33,10 +48,285 @@ func (f *attemptSSH) StartRun(ctx context.Context, req StartRunRequest) (RunReco
 	return rec, err
 }
 func (f *attemptSSH) GetRun(ctx context.Context, id string) (RunRecord, error) {
+	f.reads = append(f.reads, id)
 	if f.reply != nil {
 		return *f.reply, nil
 	}
 	return f.fakeSSH.GetRun(ctx, id)
+}
+
+// B1: real worker deletion removes the SSH endpoint, but custody survives.
+func TestAttemptSettledDestroyedWorkerCanAdvance(t *testing.T) {
+	ctx := context.Background()
+	s, f, p, cfg := attemptFixture(t)
+	worker, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := attemptRequest("c1", 1, "worker-1")
+	old := attemptStart(t, s, first)
+	old.Status = RunStatusDone
+	f.runs[old.RunID], f.custody[old.RunID] = old, true
+	if _, err := s.CollectRun(ctx, old.RunID, "c1", "c1:attempt:1:collect"); err != nil {
+		t.Fatal(err)
+	}
+	if !persistedSettlement(recoveryJournal(t, cfg.StatePath).Operations[first.IdempotencyKey]) {
+		t.Fatal("collection did not persist settlement")
+	}
+	if err := s.DestroyWorker(ctx, DestroyWorkerParams{worker.VMID, "c1", "c1:attempt:1:destroy"}); err != nil {
+		t.Fatal(err)
+	}
+	delete(f.runs, old.RunID)
+	f.reads = nil
+	s = NewServer(p, f, cfg, NullAudit())
+	if _, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:2:create"}); err != nil {
+		t.Fatalf("settled attempt blocked after worker deletion: %v", err)
+	}
+	next := attemptRequest("c1", 2, "worker-2")
+	next.Harness = HarnessOpencode
+	rec := attemptStart(t, NewServer(p, f, cfg, NullAudit()), next)
+	if rec.RunID == old.RunID || rec.RunID != runIdentity(next) || f.startCalls != 2 {
+		t.Fatal("new attempt identity or submission count is wrong")
+	}
+	for _, id := range f.reads {
+		if id == old.RunID {
+			t.Fatal("admission contacted the destroyed worker")
+		}
+	}
+	// Late start/readback also use the old receipt, without reopening UNKNOWN.
+	if got := attemptStart(t, s, first); got != old {
+		t.Fatal("late start lost its terminal receipt")
+	}
+	if _, err := s.reconcile(ctx, "c1", first.IdempotencyKey); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAttemptSettlementPersistedBeforeLostDestroy(t *testing.T) {
+	ctx := context.Background()
+	_, f, base, cfg := attemptFixture(t)
+	p := &recoveryPlatform{fakeProxmox: base, lost: "destroy"}
+	s := NewServer(p, f, cfg, NullAudit())
+	worker, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := attemptRequest("c1", 1, "worker-1")
+	rec := attemptStart(t, s, first)
+	rec.Status = RunStatusFailed
+	f.runs[rec.RunID], f.custody[rec.RunID] = rec, true
+	p.onMutate = func() {
+		o := recoveryJournal(t, cfg.StatePath).Operations[first.IdempotencyKey]
+		if !persistedSettlement(o) || *o.Terminal != rec || o.Custody.Reference != "synthetic-"+rec.RunID {
+			t.Fatal("destroy submitted before terminal and custody receipt were saved")
+		}
+		delete(f.runs, rec.RunID)
+	}
+	if err := s.DestroyWorker(ctx, DestroyWorkerParams{worker.VMID, "c1", "c1:attempt:1:destroy"}); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal(err)
+	}
+	p.onMutate = nil
+	s = NewServer(p, f, cfg, NullAudit())
+	next := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:2:create"}
+	if _, err := s.CreateWorker(ctx, next); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatal("settlement bypassed UNKNOWN destroy", err)
+	}
+	if _, err := s.reconcile(ctx, "c1", "c1:attempt:1:destroy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewServer(p, f, cfg, NullAudit()).CreateWorker(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	attemptStart(t, s, attemptRequest("c1", 2, "worker-2"))
+	if len(p.destroyCalls) != 1 {
+		t.Fatal("lost destroy replayed")
+	}
+}
+
+func TestAttemptCustodyReceiptRefusals(t *testing.T) {
+	for _, variant := range []string{"missing", "wrong-run", "invalid-reference", "save-failed"} {
+		t.Run(variant, func(t *testing.T) {
+			ctx := context.Background()
+			s, f, p, cfg := attemptFixture(t)
+			worker, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := attemptRequest("c1", 1, "worker-1")
+			rec := attemptStart(t, s, req)
+			rec.Status = RunStatusDone
+			f.runs[rec.RunID], f.custody[rec.RunID] = rec, true
+			switch variant {
+			case "missing":
+				f.receipt = &CustodyReceipt{}
+			case "wrong-run":
+				f.receipt = &CustodyReceipt{RunID: "another-run", Reference: "synthetic"}
+			case "invalid-reference":
+				f.receipt = &CustodyReceipt{RunID: rec.RunID, Reference: "/worker/local/bundle"}
+			case "save-failed":
+				f.onReceipt = func() { s.config.StatePath = cfg.StatePath + "/missing/operations.json" }
+			}
+			if err := s.DestroyWorker(ctx, DestroyWorkerParams{worker.VMID, "c1", "c1:attempt:1:destroy"}); err == nil {
+				t.Fatal("destroy accepted without a durable identity-bound custody receipt")
+			}
+			if len(p.destroyCalls) != 0 || recoveryJournal(t, cfg.StatePath).Operations[req.IdempotencyKey].Custody != nil {
+				t.Fatal("invalid or unsaved receipt authorized destruction")
+			}
+			if variant == "save-failed" {
+				// Lose access to custody before restart; there must be no saved
+				// receipt to use from the failed write.
+				f.onReceipt = nil
+				f.custodyErr = io.EOF
+			}
+			if _, err := NewServer(p, f, cfg, NullAudit()).CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c2", IdempotencyKey: "c2:attempt:1:create"}); err == nil {
+				t.Fatal("invalid receipt bypassed admission after restart")
+			}
+		})
+	}
+}
+
+func TestAttemptPersistedEvidenceValidation(t *testing.T) {
+	for _, variant := range []string{"terminal-running", "terminal-foreign", "custody-foreign", "custody-without-terminal", "worker-foreign"} {
+		t.Run(variant, func(t *testing.T) {
+			ctx := context.Background()
+			s, f, p, cfg := attemptFixture(t)
+			create := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
+			if _, err := s.CreateWorker(ctx, create); err != nil {
+				t.Fatal(err)
+			}
+			req := attemptRequest("c1", 1, "worker-1")
+			rec := attemptStart(t, s, req)
+			rec.Status = RunStatusDone
+			f.runs[rec.RunID], f.custody[rec.RunID] = rec, true
+			if _, err := s.CollectRun(ctx, rec.RunID, "c1", "c1:attempt:1:collect"); err != nil {
+				t.Fatal(err)
+			}
+			j := recoveryJournal(t, cfg.StatePath)
+			o := j.Operations[req.IdempotencyKey]
+			switch variant {
+			case "terminal-running":
+				o.Terminal.Status = RunStatusRunning
+			case "terminal-foreign":
+				o.Terminal.Host = "worker-2"
+			case "custody-foreign":
+				o.Custody.RunID = "another-run"
+			case "custody-without-terminal":
+				o.Terminal = nil
+			case "worker-foreign":
+				j.Operations[create.IdempotencyKey].Worker.CardID = "c2"
+			}
+			data, _ := json.Marshal(j)
+			recoveryWrite(t, cfg.StatePath, data)
+			if _, err := NewServer(p, f, cfg, NullAudit()).CreateWorker(ctx, create); !errors.Is(err, ErrOutcomeUncertain) {
+				t.Fatal("corrupt evidence accepted", err)
+			}
+			if string(recoveryRead(t, cfg.StatePath)) != string(data) || p.createCalls != 1 {
+				t.Fatal("corrupt journal changed or replayed")
+			}
+		})
+	}
+}
+
+// B2 and the delayed-readback gap: historical creates are immutable receipts,
+// including when their VMID is already assigned to the next attempt.
+func TestAttemptDelayedCreateAfterDestruction(t *testing.T) {
+	for _, withRun := range []bool{false, true} {
+		for _, afterNext := range []bool{false, true} {
+			for _, readback := range []bool{false, true} {
+				t.Run(fmt.Sprintf("run=%t/next=%t/readback=%t", withRun, afterNext, readback), func(t *testing.T) {
+					ctx := context.Background()
+					_, f, base, cfg := attemptFixture(t)
+					p := &recoveryPlatform{fakeProxmox: base}
+					s := NewServer(p, f, cfg, NullAudit())
+					create := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
+					original, err := s.CreateWorker(ctx, create)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if withRun {
+						rec := attemptStart(t, s, attemptRequest("c1", 1, "worker-1"))
+						rec.Status = RunStatusDone
+						f.runs[rec.RunID], f.custody[rec.RunID] = rec, true
+						if _, err := s.CollectRun(ctx, rec.RunID, "c1", "c1:attempt:1:collect"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := s.DestroyWorker(ctx, DestroyWorkerParams{original.VMID, "c1", "c1:attempt:1:destroy"}); err != nil {
+						t.Fatal(err)
+					}
+					if withRun && afterNext {
+						if _, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:2:create"}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					before := recoveryRead(t, cfg.StatePath)
+					p.reads = nil
+					s = NewServer(p, f, cfg, NullAudit())
+					var got WorkerView
+					if readback {
+						got, err = s.ReconcileCreate(ctx, "c1", 1)
+					} else {
+						got, err = s.CreateWorker(ctx, create)
+					}
+					if err != nil || got != original {
+						t.Fatalf("historical create receipt changed: got %+v, err %v", got, err)
+					}
+					if len(p.reads) != 0 || string(recoveryRead(t, cfg.StatePath)) != string(before) {
+						t.Fatal("historical create consulted inventory or changed the journal")
+					}
+					// Exercise both entry points sequentially, across another restart.
+					s = NewServer(p, f, cfg, NullAudit())
+					if _, err := s.CreateWorker(ctx, create); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := s.ReconcileCreate(ctx, "c1", 1); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c2", IdempotencyKey: "c2:attempt:1:create"}); err != nil {
+						t.Fatalf("old create poisoned an unrelated card: %v", err)
+					}
+					if withRun && afterNext {
+						attemptStart(t, s, attemptRequest("c1", 2, "worker-2"))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestAttemptDestroyRequiresDurableSettlement(t *testing.T) {
+	for _, state := range []string{"running", "terminal-without-custody", "custody-error", "unknown"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := context.Background()
+			s, f, p, cfg := attemptFixture(t)
+			worker, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := attemptRequest("c1", 1, "worker-1")
+			f.lost = state == "unknown"
+			_, err = s.StartRun(ctx, req)
+			if err != nil && !errors.Is(err, ErrOutcomeUncertain) {
+				t.Fatal(err)
+			}
+			rec := f.runs[runIdentity(req)]
+			if state != "running" {
+				rec.Status = RunStatusDone
+			}
+			f.runs[rec.RunID] = rec
+			f.custody[rec.RunID] = state != "terminal-without-custody"
+			if state == "custody-error" {
+				f.custodyErr = io.EOF
+			}
+			s = NewServer(p, f, cfg, NullAudit())
+			if err := s.DestroyWorker(ctx, DestroyWorkerParams{worker.VMID, "c1", "c1:attempt:1:destroy"}); err == nil {
+				t.Fatal("destroy accepted without persisted terminal confirmation and custody")
+			}
+			if len(p.destroyCalls) != 0 {
+				t.Fatal("unsettled destroy reached the platform")
+			}
+		})
+	}
 }
 func (f *attemptSSH) FindRun(ctx context.Context, req StartRunRequest) (RunRecord, error) {
 	return f.GetRun(ctx, runIdentity(req))
