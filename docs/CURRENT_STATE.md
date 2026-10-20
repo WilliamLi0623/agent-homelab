@@ -436,7 +436,7 @@ runtime have one fresh Codex writer each; remaining lanes await dispatch. Indepe
 code review uses the fixed Codex reviewer workflow. The owner authorized ordinary lane
 integration, identity-checked pushes, hosted CI and merge commits after independent exact-HEAD
 APPROVE. Production changes, credential use and architectural decisions remain owner-only.
-Guest 231, Hermes, cloudflared and Cloudflare are outside this assignment.
+Guest `<hermes-guest>`, Hermes, cloudflared and Cloudflare are outside this assignment.
 
 - **Fresh repository evidence:** fetched `origin/main` is `02c30bc`. Board PR #36
   (`8044522`, merge `ee3a530`) and P30 minor documentation PR #37 (`005ddea`, merge `69d1e90`)
@@ -537,11 +537,11 @@ does not claim deployment, account isolation, full race acceptance or V3 complet
   on the development LXC, one sole writer per worktree, tasks and results under `_inputs/<task>/`; Muse
   services are stopped and refuse manual start; independent review runs on codex-a (owner, codex-b weekly
   quota 99% used), each run fresh, with stdin closed (a codex exec run with an open stdin hangs).
-- **D36 Hermes (approved, H1-H2 done):** Hermes v0.21.6 for `dev` on 230 and for `hermes` on guest 231
+- **D36 Hermes (approved, H1-H2 done):** Hermes v0.21.6 for `dev` on `<development-guest>` and for `hermes` on guest `<hermes-guest>`
   (`hermes-ops`, privileged LXC, owner-created), GLM 5.3 Flash, SOUL.md written for both; the MCP gateway
   supports named principals with per-principal tool allowlists and read-only annotations (H2). H3 still
   needs the gateway deployment (runtime gate B8), a Hermes token (owner credential action) and closing
-  the terminal-class tools on 231; H4 is blocked until 231 is proven unable to reach the Controller port
+  the terminal-class tools on `<hermes-guest>`; H4 is blocked until `<hermes-guest>` is proven unable to reach the Controller port
   (the firewall now does this: verified).
 - **D37 model routing (owner, 2026-10-09):** repo search, test runs and log analysis by subagents use
   DeepSeek V4.1 Flash at `high`; Hermes reasons with GLM 5.3 Flash at `medium`; MiMo is not adopted (2.5 and
@@ -580,19 +580,19 @@ does not claim deployment, account isolation, full race acceptance or V3 complet
   binary on other machines were not inventoried. Open P3: qualify `effect_absent` in the S0 audit
   document (mutation steps stay UNKNOWN, `VERIFY_*` reopen as PENDING). Revert: `git revert cff8c6e`.
 - **B17 measured, remediation not applied:** production Controller `--listen 0.0.0.0:18080`;
-  Proxmox firewall disabled; guest 210 rules accept; guests 230 and 231 reach the port; unauthenticated
-  `GET /v1/tasks` from 230 returned 29 tasks; write routes unauthenticated in source, not probed on the
+  Proxmox firewall disabled; guest `<legacy-ct>` rules accept; guests `<development-guest>` and `<hermes-guest>` reach the port; unauthenticated
+  `GET /v1/tasks` from `<development-guest>` returned 29 tasks; write routes unauthenticated in source, not probed on the
   running service. A 30-minute read-only sample (04:06-04:36 UTC, every 2 s) saw zero established
   connections to the port. codex-a review: PARTIALLY_SUPPORTED, remediation order firewall, then
   rebinding, then Controller authentication; deployed binary identity not proven. The exact firewall
   change is pending the owner's immediate confirmation (production Controller).
-- **WP-HERMES-01:** guest 231 `hermes-ops` (privileged LXC, owner-created) runs Hermes v0.21.6 for
+- **WP-HERMES-01:** guest `<hermes-guest>` `hermes-ops` (privileged LXC, owner-created) runs Hermes v0.21.6 for
   the unprivileged user `hermes`, GLM 5.3 Flash on the shared cch key (owner has only that key), with
-  an operator SOUL.md; 230 has the development SOUL.md. Behavior test passed (refused direct
-  Controller access, refused to bypass a missing gateway tool). 231 still exposes terminal-class tools:
+  an operator SOUL.md; `<development-guest>` has the development SOUL.md. Behavior test passed (refused direct
+  Controller access, refused to bypass a missing gateway tool). `<hermes-guest>` still exposes terminal-class tools:
   closing them is an H3 acceptance item done with H2 (gateway read-only annotations and a Hermes
   principal, touches `internal/mcp`, now unblocked by the merge of #17 into the WP-01B branch).
-  SSH keys: 230 to 231 (user `hermes`) and 230 to the Proxmox host (root, source-address restricted,
+  SSH keys: `<development-guest>` to `<hermes-guest>` (user `hermes`) and `<development-guest>` to the Proxmox host (root, source-address restricted,
   read-only use) are configured; no other direction is.
 - Critical path unchanged: WP-01B acceptance (T6, T8) then WP-01C/D/R/E/F, then P28 T4.
 
@@ -605,7 +605,7 @@ does not claim deployment, account isolation, full race acceptance or V3 complet
   H-D2: GLM 5.3 Flash answered all three bake-off prompts correctly and drove one read-only
   Claude Code and one OpenCode delegation correctly; DeepSeek V4.1 Flash shares the
   exhausted cch weekly plan (HTTP 503, reset 11:39 UTC) and stays the fallback; Gemini 3.8
-  Flash would need a new credential. H-D3: privileged LXC with the fixed VMID 231
+  Flash would need a new credential. H-D3: privileged LXC with the fixed VMID `<hermes-guest>`
   (`hermes-ops`), MCP toolset only; creation script for the PVE host is in the handover
   directory because the development LXC has no PVE credential. H-D4: the ChatGPT MCP tunnel
   retires in H5, after the H4 parallel run. Record: assessment @ `52f3963`.
@@ -622,12 +622,12 @@ does not claim deployment, account isolation, full race acceptance or V3 complet
   reaching that port could create, dispatch, complete, cancel or retry tasks. Historical
   evidence, not a fresh probe. Next: runtime operator reads the live listen address and
   firewall; then loopback/private binding or Controller request authentication. Hermes H4
-  waits until guest 231 is proven unable to reach the Controller port.
+  waits until guest `<hermes-guest>` is proven unable to reach the Controller port.
 
 ## Checkpoint: 2026-10-09, coder routing change and Hermes track
 
 Recorded by Claude (Opus 5.5) as orchestrator, running inside the development LXC
-(guest 230), from Git, review receipts and lane ledgers read at 02:00-02:30 UTC.
+(guest `<development-guest>`), from Git, review receipts and lane ledgers read at 02:00-02:30 UTC.
 Detailed lane assignments and delegated decisions live in the handover plan
 (`/srv/handover/current/Plan.md`, outside the repository); this board stays the only
 status record.
@@ -692,7 +692,7 @@ the defect before production edits. Earlier APPROVE/green CI missed this conditi
 those records below remain historical, not current T5 acceptance.
 
 - Selected repair: `f09b6d6fadd36624c7cddc85489d62e0b9b88b54`,
-  `agent/wp01b-t6-integration-20261007`, [PR #16](https://github.com/WilliamLi0623/codex-homelab/pull/16), draft/unmerged.
+  `agent/wp01b-t6-integration-20261007`, [PR #16](https://github.com/<owner>/codex-homelab/pull/16), draft/unmerged.
 - Explicit task-record metadata and token principal are checked against the
   receipt; Manager correlates known worker type and numeric VMID with persisted
   issuance. Mismatch retains UNKNOWN/receipt, records a deduplicated invariant
@@ -700,7 +700,7 @@ those records below remain historical, not current T5 acceptance.
 - Local Windows build/vet/full tests-count1, focused regressions, Store event
   failure/stale/dedup controls, hygiene and signed noreply identity checks pass.
   Exact-head Gemini Standards and narrow safety-patch Spec review APPROVE;
-  [Linux/race CI 37722850621](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37722850621)
+  [Linux/race CI 37722850621](https://github.com/<owner>/codex-homelab/actions/runs/37722850621)
   completed SUCCESS, all six jobs. Actual race results: Store 686.379s,
   runtime 571.017s, admission 3.034s, account 1.062s, thread 32.366s.
   a607675's green run remains historical and missed this condition.
@@ -728,7 +728,7 @@ remains `claude/repo-status-audit-da0af8`. Older paragraphs below are historical
 - Remote `main` remains `d6f398b155295661993d97ac8b91d4410213433d`.
 - **Canonical rollup:** `a6076757d0eb202e2b2088c595577e129451d510`,
   branch `agent/wp01b-t6-integration-20261007`, standalone main-based
-  [PR #16](https://github.com/WilliamLi0623/codex-homelab/pull/16), draft/unmerged.
+  [PR #16](https://github.com/<owner>/codex-homelab/pull/16), draft/unmerged.
   Source/tests/workflow are identical to reviewed checkpoint `f2d37b9`;
   the rollup adds the reconciled documentation and preserves both parent lines.
 - **Parallel T5 line:** `247af73` on PR #9 is SUPERSEDED for integration.
@@ -746,11 +746,11 @@ remains `claude/repo-status-audit-da0af8`. Older paragraphs below are historical
   mapping is absent, and production thread identity admission stays closed.
 - **T7:** held-VMID allocation, exact reservation prefilters and inventory
   implemented/reviewed, with Linux and hosted race evidence.
-- **CI at f2d37b9:** [37715937553](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37715937553)
+- **CI at f2d37b9:** [37715937553](https://github.com/<owner>/codex-homelab/actions/runs/37715937553)
   completed SUCCESS, all six jobs, including Store/session-service race
   partitions and the strict original-name aggregate. Board-only CI is not
   implementation CI. Schema 17 literal SQL remains unchanged.
-- **Exact rollup validation:** `a607675` [CI 37719047029](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37719047029)
+- **Exact rollup validation:** `a607675` [CI 37719047029](https://github.com/<owner>/codex-homelab/actions/runs/37719047029)
   completed SUCCESS, all six jobs. Independent exact documentation supplement
   returned Standards and Spec/verification-integrity APPROVE. Parent confirmed
   the clean exact HEAD and identical GitHub test merge tree. Board `7960946`
@@ -914,7 +914,7 @@ restart earlier ones.
 | V3 | G5d2 security gate before destructive reconciliation (`docs/deployment.md`) | OPEN (V3-ACC) | the P28 audit (2026-09-23) ran after the P21 destructive reconciliation (2026-09-22) |
 | V3 | P4 Controller API, MCP, SQLite, codexctl | OPEN (V3-ACC) | `codexctl nodes`, `capacity` and `providers` return "Controller endpoint is not implemented" (`cmd/codexctl/main.go:121`, verified by the orchestrator) |
 | V3 | P18 failure injection | OPEN (V3-ACC) | provider outage, cancellation and duplicate-effect matrix never run |
-| V3 | P19-P27 (Windows bootstrap, readiness, legacy reconcile, LXC210/VM101, runner, E2E, reboot, scale) | HISTORICAL (V3-ACC) | `docs/migration/p19..p27`; 0/1/3/5 scaling not all proven |
+| V3 | P19-P27 (Windows bootstrap, readiness, legacy reconcile, `<legacy-ct>`/`<legacy-vm>`, runner, E2E, reboot, scale) | HISTORICAL (V3-ACC) | `docs/migration/p19..p27`; 0/1/3/5 scaling not all proven |
 | V3 | P28 secret and isolation audit | HISTORICAL; residual B14 | 2026-09-23 audit; GOV-SEC 2026-10-05 |
 | V3 | P29 release CI | PARTIAL: hosted runs green on the GOV-CI PR | PR #3 (`45d3083`) run 37293863209 and manual run 37293871080 passed (Linux Go 1.24.11 build/vet/test 27 packages, UI, gitleaks, hygiene, identity); negative controls rejected (PR #4, closed); workflow not yet on `main`; release still needs the other OPEN rows |
 | V3 | P30 operations docs | OPEN (V3-ACC) | `docs/operations.md` exists; final pass after V3-ACC |
@@ -926,7 +926,7 @@ restart earlier ones.
 | G-LC | WP-01A design R1-R5 | DONE | R5 `69f5982`, acceptance `b99a4df`; adjudication `f622f6e` on the other sub-line (B12) |
 | G-LC | WP-01A amendment A1 | SUPERSEDED by A2 for C6, C8 | sanitized `591b948`; review `193c2f0`: C1, C3 closed; C6, C8 open P1. Adopted byte-identical into `claude/wp01a-a2-20261005` as `2f16b03` |
 | G-LC | WP-01A amendment A2 | ACCEPTED by the owner (D29, 22:00) at `b248125` | Reviews: codex-b rounds 1-4 CHANGES_REQUESTED (fixed), Antigravity rounds 1-2 CHANGES_REQUESTED (fixed), round 3 APPROVE; Muse had no output. C8 closed; C6 closed as an append-only VMID hold log. A2 probe 0/238 (35 mutation checks), A1 probe 0/272. Evidence is design-level on a reduced fixture; WP-01D must re-run the cases on the real migration and Linux |
-| G-LC | WP-01B store transitions | IN PROGRESS: T4b slice 2 APPROVE, CI green | T3a/T3b/T4a REVIEW (e7acbcd, bcb7538 APPROVE); T4b slice 1 (79d1113) APPROVE, slice 2 (d3edc28) APPROVE; CI [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161) all 4 jobs passed at d3edc28; T4b remainder E5r, E5, E6 and T5-T8 pending |
+| G-LC | WP-01B store transitions | IN PROGRESS: T4b slice 2 APPROVE, CI green | T3a/T3b/T4a REVIEW (e7acbcd, bcb7538 APPROVE); T4b slice 1 (79d1113) APPROVE, slice 2 (d3edc28) APPROVE; CI [37602553161](https://github.com/<owner>/codex-homelab/actions/runs/37602553161) all 4 jobs passed at d3edc28; T4b remainder E5r, E5, E6 and T5-T8 pending |
 | G-LC | WP-03 fake App Server, WP-03V | DONE | `babe273`; Linux revalidation `6680442` (non-author review pending) |
 | G-LC | WP-04 fake PVE/clock fixtures | PARTIAL | `58c9b93` + 3 staged files in backup; `b4c99c1` SSH fixture |
 | G-LC | WP-05 startup preflight, WP-05V | DONE | `4ec39ab`; verification `2804283` |
@@ -968,7 +968,7 @@ T5 cutover, T6–T8.
 | WP-01A-A2 | Fix C6 and C8 | DONE: accepted by the owner (D29) | - | `claude/wp01a-a2-20261005` @ `4505d97` (design `b248125`); opened as a PR for merge. Next: WP-01B |
 | INT-WL | Adopt the cleaned P28 working line (Session runtime code of deployed twin `f1b90b4`) into the carrier line | REVIEWED for the change set (Antigravity APPROVE, evidence file `_inputs/agy-int-review/evidence.txt`: merge resolution, one exact fingerprint, token fragments); branch pushed, no PR yet | A2 acceptance is independent; PR order #2, #3, A2, this | Branch `claude/integrate-working-line-20261005` @ `1bbd7d3`: merge of `f1b90b4` (50 commits, authors and dates preserved) with AGENTS.md, CLAUDE.md and the spec resolved to the carrier, old `.claude/` policy files and the old collaboration-setup record dropped; test token written as fragments (`697552c`); GOV-CI merged in for the ignore file; one exact gitleaks fingerprint for `29706e7` added (`1bbd7d3`, surface `.github/workflows/**` reassigned from codex-b for this one line, needs a non-author review). Verified on Windows: go build and vet clean, `go test ./... -count=1` 29 packages ok; gitleaks v8.30.1 offline over `06c57bf..HEAD` (98 commits) and full history of HEAD: no leaks; identity 105/105 noreply. Linux, race and hosted CI not run |
 | B13-ADJ | Adjudicate WP-00A/B review conflict | READY (needs a verifier with PVE access, B11) | - | Re-run the deterministic probes at the deployed source; verdict per finding |
-| WP-01B | Store transitions | IN PROGRESS: T4b slice 2 APPROVE; Muse orchestrating | A2 accepted (done) | Work order: [wp01b-work-order-2026-10-05.md](migration/wp01b-work-order-2026-10-05.md), branch `agent/wp01b-store-20261005` @ `d3edc28`. T1 done, T3a/T3b/T4a reviewed, T4b slice 1 (79d1113) APPROVE, T4b slice 2 (d3edc28) APPROVE. CI [37473684047](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37473684047) all green at e7aed48; CI [37602553161](https://github.com/WilliamLi0623/codex-homelab/actions/runs/37602553161) at d3edc28. T4b remainder E5r, E5, E6 and T5-T8 pending. |
+| WP-01B | Store transitions | IN PROGRESS: T4b slice 2 APPROVE; Muse orchestrating | A2 accepted (done) | Work order: [wp01b-work-order-2026-10-05.md](migration/wp01b-work-order-2026-10-05.md), branch `agent/wp01b-store-20261005` @ `d3edc28`. T1 done, T3a/T3b/T4a reviewed, T4b slice 1 (79d1113) APPROVE, T4b slice 2 (d3edc28) APPROVE. CI [37473684047](https://github.com/<owner>/codex-homelab/actions/runs/37473684047) all green at e7aed48; CI [37602553161](https://github.com/<owner>/codex-homelab/actions/runs/37602553161) at d3edc28. T4b remainder E5r, E5, E6 and T5-T8 pending. |
 | WP-01C/D, R, E, F | Reconciler, L1-L6 tests, review, dry-run, deploy | BLOCKED | WP-01B, WP-04 | as in `docs/execution/TASK_QUEUE.md` (pre-rewrite) |
 | P28-T2 | Residual Linux probes | READY (partial) | - | Close probe gaps in the plan ledger |
 | P28-T4..T14 | Sessions | BLOCKED | G-LIFECYCLE, B5 | `/v1/sessions` stays closed; automatic switching stays disabled |
@@ -1005,7 +1005,7 @@ changes), B7 (pre-rewrite `AGENTS.md` and the ChatGPT tree's edits folded into
 Pre-rewrite blockers still open (from `docs/execution/BLOCKERS.md` at `9a76af9`): B-02
 lifecycle recovery (= G-LIFECYCLE), B-03 WP-00A/B/C findings, B-05 template credential
 evidence incomplete, B-06 15 stale PLANNED legacy tasks could dispatch, B-07 legacy
-plane PAUSED, B-09 quarantined `internal/` and VM102.
+plane PAUSED, B-09 quarantined `internal/` and `<quarantined-vm>`.
 
 V2 bootstrap defects on old `main` are SUPERSEDED; V2 is frozen (`Freeze-V2.ps1`).
 
