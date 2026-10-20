@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Do not restore WebCodex, `cloudflared`, or VM101 runner services.
+- Do not restore WebCodex, `cloudflared`, or `<runner-guest>` runner services.
 - Do not modify OpenAI provider behavior or dynamic VMID ownership.
 - Do not automatically retry an ambiguous worker message.
 - Do not expose raw prompts, secrets, hidden reasoning, or unrestricted tool output in events.

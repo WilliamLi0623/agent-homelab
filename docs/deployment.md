@@ -10,7 +10,7 @@ V3 is staged so that dynamic capacity is proven before it becomes the default. T
 
 1. Freeze V2, inventory live state, preserve Git, and publish the V3 source.
 2. Implement and test Controller, codex-agentd, model discovery, and provider compatibility without enabling an unverified model.
-3. Create privileged LXC220 and prove K3s-agent compatibility in at least three disposable lifecycle cycles. The explicit `/dev/kmsg` device and K3s containerd `disable_apparmor` drop-in are allowed; other host mounts, Docker sockets, host keys, or unsafe devices remain forbidden.
+3. Create privileged `<k3s-control-guest>` and prove K3s-agent compatibility in at least three disposable lifecycle cycles. The explicit `/dev/kmsg` device and K3s containerd `disable_apparmor` drop-in are allowed; other host mounts, Docker sockets, host keys, or unsafe devices remain forbidden.
 4. Build the secret-free template, narrow runtime Proxmox identity, and K3s executor. Demonstrate dedicated-LXC commit and publication flows.
 5. Add Kueue only after plain K3s succeeds. Complete failover, recovery, security, and release CI gates before destructive reconciliation.
 
@@ -89,13 +89,13 @@ go build -trimpath -ldflags "-s -w" -o codex-agentd ./cmd/agentd
 ```
 
 Historical evidence, not re-verified by the P30 documentation pass: on
-2026-09-22/23 the P27 worker-image gate was recorded as verified for LXC3900 and
+2026-09-22/23 the P27 worker-image gate was recorded as verified for `<base-template>` and
 the GLM Chat adapter. The stopped template's K3s/containerd image store was
 recorded as containing `localhost/codex-worker:agentd-glm-chat-ua-b88eb21e`, and
 a Controller-dispatched task on that image passed validation, produced a local
 commit, and released its dedicated LXC (`docs/migration/p27-scale-out-preflight-2026-09-23.md`,
 `docs/migration/p29-release-ci-2026-09-23.md`). That record does not
-prove that templates LXC3901 or LXC3902 contain the same cached image, or close
+prove that templates `<fixed-template>` or `<glm-template>` contain the same cached image, or close
 the broader P25 provider and failure matrix. No model key or `CODEX_HOME`
 contents belong in the template.
 
@@ -103,7 +103,7 @@ Worker-template migration targets are LXC3900–3902; the Controller accepts onl
 a template VMID in that range and never allocates it (`cmd/controller/config.go:19-20`,
 `cmd/controller/main.go:77-80`). LXC3004, LXC3005, LXC3006, LXC3013 and LXC3090
 are also on the Controller's reserved list and are never allocated dynamically.
-The migration record preserved LXC3004, LXC3005, LXC3013 and LXC3090 as
+The migration record preserved `<legacy-template-source>`, `<legacy-template-base>`, `<legacy-template-fixed>` and `<legacy-template-verified>` as
 legacy/rollback resources until the 3900–3902 migration is explicitly verified;
 they are not deletion targets. That all Codex LXCs are privileged, that only
 3900–3902 are approved as new dynamic-worker templates, and that dynamic worker
@@ -113,8 +113,8 @@ the migration notes; no code in this repository proves them.
 ## Recorded storage layout (P22–P25 checkpoint, historical)
 
 At the P22–P25 checkpoint (2026-09-22) the control and special-runner system
-disks were recorded on `local` SSD storage: LXC210 with a 32G `local` rootfs and
-VM101 with a 100G `local` system disk. The `pool` storage class is reserved for
+disks were recorded on `local` SSD storage: `<control-guest>` with a 32G `local` rootfs and
+`<runner-guest>` with a 100G `local` system disk. The `pool` storage class is reserved for
 data and workloads that explicitly need the mechanical array; dynamic worker
 system rootfs stays on `local`. These sizes are historical records and were not
 re-read in this pass (source: `docs/migration/p22-p25-runtime-2026-09-22.md`). The one value fixed in code is the Session runtime

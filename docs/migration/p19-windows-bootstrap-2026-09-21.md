@@ -19,7 +19,7 @@ completed=2026-09-21T16:10:34.9101290Z
 ```
 
 The corresponding `state.json` records `independence_test=success` and
-`git_preservation=success`. LXC210 was running again after the test, with both
+`git_preservation=success`. `<control-guest>` was running again after the test, with both
 `webcodex.service` and `cloudflared.service` active. The detached wrapper could
 not create a child process because local CIM process creation was denied, so the
 same bounded child script was run directly and its result was then accepted by

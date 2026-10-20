@@ -92,7 +92,7 @@ its ten tool names match `internal/mcp/server.go:178-199`.)
   `internal/worker/commit.go:14-36`); MCP "equivalent" to REST (it is not the
   same path); added cancel/retry preconditions, event cursor and stream, tool
   list (ten tools), other protected routes (Session operator, routing state).
-- Not verifiable: LXC210 as active Controller, the worker image tag and the
+- Not verifiable: `<control-guest>` as active Controller, the worker image tag and the
   GLM/Muse results (now under a dated "recorded" heading); that `curl --header @file`
   works on the operator's curl (documented curl feature, not code); that the
   firewall exists.
@@ -103,7 +103,7 @@ its ten tool names match `internal/mcp/server.go:178-199`.)
   gateway/BFF as separate processes; task path and completion path (items 3, 5).
 - Corrected: publication, routing, invariants (VMID range enforced in code, Proxmox
   token privilege not provable), added the authentication boundary.
-- Not verifiable: LXC220 taint, VM101 role, guest names, "dynamic workers contain
+- Not verifiable: `<k3s-control-guest>` taint, `<runner-guest>` role, guest names, "dynamic workers contain
   no provider key before claim" (template/image content). Marked as design facts
   in the document.
 

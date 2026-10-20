@@ -1,7 +1,7 @@
 # Hermes no-Controller templates (P6a)
 
 Templates and docs ONLY for the no-Controller scheme (Kanban schedule on
-guest 231, P6 live setup). Nothing here is live: no credentials, no real
+guest `<hermes-guest>`, P6 live setup). Nothing here is live: no credentials, no real
 hosts, no secret values. Documentation values only: `192.0.2.0/24`,
 `example.invalid`, `pve-node`, `<pve-ssh-alias>`, `<user>`.
 
@@ -51,7 +51,7 @@ owner escalation decision (Shape B, 2026-10-13) on top of that approval.
 | `profiles/runner/SOUL.example.md` | Runner SOUL: work-the-card loop, Shape B escalation (`kanban_request_review`), unconditional protected targets. |
 | `profiles/vm101-runner/config.example.yaml` | `vm101-runner` profile `config.yaml`: same as runner + `snapshot_vm101`/`rollback_vm101` (rollback needs explicit confirmation); VM101-class work only, concurrency 1, snapshot first. Built-ins disabled + explicit platform allowlist. |
 | `profiles/vm101-runner/SOUL.example.md` | vm101-runner SOUL: STANDALONE (Hermes loads one SOUL.md per profile — no import mechanism; shared sections kept in sync by hand). Snapshot-first, concurrency-1, Shape B escalation, unconditional protected targets. |
-| `kanban.example.yaml` | `kanban:` mapping documents `auto_decompose: false`, `review_dispatch: true` (Shape B lane), `dispatch_in_gateway: true` (only on 231), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner, vm101-runner]`, `failure_limit: 1` with per-card `--max-retries 0` for mutating cards, `max_in_progress_per_profile: 1` (caveats in-file); plus the top-level `auxiliary.kanban_decomposer` planner-model route. Install BOTH mappings in every served/launch home. |
+| `kanban.example.yaml` | `kanban:` mapping documents `auto_decompose: false`, `review_dispatch: true` (Shape B lane), `dispatch_in_gateway: true` (only on `<hermes-guest>`), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner, vm101-runner]`, `failure_limit: 1` with per-card `--max-retries 0` for mutating cards, `max_in_progress_per_profile: 1` (caveats in-file); plus the top-level `auxiliary.kanban_decomposer` planner-model route. Install BOTH mappings in every served/launch home. |
 | `mcp.example.yaml` | Shared entry shape for the ONE local stdio server `homelab-ops-mcp`; per-profile allowlists live in the profile configs. Accepted timeout key `timeout`. Mid-call stdio loss = outcome_uncertain, do NOT retry, settle via reconcile_* only. Default `include: []` (registers nothing) until P6 wires the probed tool list. |
 
 Each profile declares its OWN `homelab-ops-mcp` entry (`mcp_servers` is read

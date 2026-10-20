@@ -24,7 +24,7 @@ Go/PowerShell repository tests and live PVE verification.
 - Each guest's existing authorized-key file is backed up before modification.
 - The controller's task/lifecycle/provider routing semantics remain unchanged;
   only the dynamic VMID boundary and template selection are updated.
-- Protected LXC100/LXC200 are not recreated. Legacy worker resources are
+- Protected `<network-guest>`/`<monitoring-guest>` are not recreated. Legacy worker resources are
   preserved as privileged rollback guests with pre-migration vzdump backups.
 
 ### Task 1: Canonical key helper and bootstrap paths
@@ -56,8 +56,8 @@ Go/PowerShell repository tests and live PVE verification.
 
 - [x] Back up PVE guest configuration and each existing guest authorized-key
   file before modification.
-- [x] Inject into LXC100, 200, 210, 220, 3004, 3005, 3006, 3013, and 3090.
-- [x] Inject into VM101's verified `codex` authorized-key file through QEMU
+- [x] Inject into `<network-guest>`, `<monitoring-guest>`, `<control-guest>`, `<k3s-control-guest>`, `<legacy-template-source>`, `<legacy-template-base>`, `<diagnostic-worker>`, `<legacy-template-fixed>`, and `<legacy-template-verified>`.
+- [x] Inject into `<runner-guest>`'s verified `codex` authorized-key file through QEMU
   Guest Agent, without printing file content; future bootstrap remains
   explicitly configured for `webcodex`.
 - [x] Verify exact key hash, one occurrence, file mode, and preserved backups.

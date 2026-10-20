@@ -75,7 +75,7 @@ and `d6f398b` (`main`) where unchanged.
   test suite. MCP therefore stays in P4. Retiring only the ChatGPT tunnel exposure
   (`codex-mcp-tunnel.service`) is a later, separate owner decision (H5). A native plugin is
   the fallback only if the PoC proves the MCP client incompatible.
-- **C2 Host split.** LXC230 is a privileged development LXC where agents run with full
+- **C2 Host split.** `<development-guest>` is a privileged development LXC where agents run with full
   access and `dev` has passwordless sudo; any credential stored there is readable by every
   agent. It may host Hermes only for development delegation, with no Controller, MCP gateway
   or provider-production credentials. An operator-facing Hermes holding a real gateway token
@@ -107,8 +107,8 @@ UI and REST working; Hermes state (`HERMES_HOME`) is backed up and treated as se
 | Phase | Work | Acceptance | Gate |
 | --- | --- | --- | --- |
 | H0 | This assessment and plan amendment | Recorded on the board and in the plan | done by this record |
-| H1 | Hermes v0.21.6 in LXC230 as `dev`, development delegation only | `hermes doctor` passes; bundled skills run a read-only task in a scratch worktree for Claude Code, Codex and OpenCode; no Controller/gateway credential on the host; update checks off; never assigned to a registered lane without the orchestrator | **H-D1** install in LXC230; **H-D2** which provider/credential Hermes reasons with |
-| H2 | Gateway changes and Hermes contract tests (Claude Code worker in tmux, LXC230): `readOnlyHint` on read tools, second named token principal, `docs/integrations/hermes.md` with the config template; local test stack Hermes -> gateway (test token) -> Controller on a temporary SQLite DB | Read tools run without approval, write tools need approval, wrong token and gateway down fail closed, expired session gives `outcome_uncertain` and no replay, duplicate `submit_task` with one idempotency key returns one task; full merge gate | Starts after `WP-ARCH-SIMPLIFY-01` S2 is accepted (both touch `internal/mcp`) |
+| H1 | Hermes v0.21.6 in `<development-guest>` as `dev`, development delegation only | `hermes doctor` passes; bundled skills run a read-only task in a scratch worktree for Claude Code, Codex and OpenCode; no Controller/gateway credential on the host; update checks off; never assigned to a registered lane without the orchestrator | **H-D1** install in `<development-guest>`; **H-D2** which provider/credential Hermes reasons with |
+| H2 | Gateway changes and Hermes contract tests (Claude Code worker in tmux, `<development-guest>`): `readOnlyHint` on read tools, second named token principal, `docs/integrations/hermes.md` with the config template; local test stack Hermes -> gateway (test token) -> Controller on a temporary SQLite DB | Read tools run without approval, write tools need approval, wrong token and gateway down fail closed, expired session gives `outcome_uncertain` and no replay, duplicate `submit_task` with one idempotency key returns one task; full merge gate | Starts after `WP-ARCH-SIMPLIFY-01` S2 is accepted (both touch `internal/mcp`) |
 | H3 | Operator guest for Hermes: unprivileged, reaches only the gateway; dashboard on loopback or with its own auth provider; HTTPS proxy proven against the Host guard; `HERMES_HOME` backup | Reboot survives; no PVE/K8s/Session credential; direct Controller port unreachable from the guest | **H-D3** guest type and VMID outside 3000-4999/3990; infrastructure mutation per `AGENTS.md` |
 | H4 | Parallel run against the real gateway with Hermes's own token | Same task identical in Hermes, UI and REST; cancel/retry approvals; restart and stream reconnect; no duplicate effects | Gateway redeploy follows the runtime deployment gate (B8); token issuance is an owner credential action |
 | H5 | Cutover decision | Hermes primary, UI fallback; decide whether to retire the ChatGPT MCP tunnel | **H-D4** owner |
@@ -123,7 +123,7 @@ those lanes have ready work.
 | --- | --- |
 | Prompt injection drives a write | `include` allowlist, `trust: untrusted`, no recovery or infrastructure tools, Controller-side validation unchanged |
 | A second orchestrator competes with the board | Hermes acts on registered lanes only through the orchestrator's assignment; one writer per worktree |
-| Credentials readable in LXC230 | No Controller/gateway credential in LXC230 (C2) |
+| Credentials readable in `<development-guest>` | No Controller/gateway credential in `<development-guest>` (C2) |
 | Hermes churn breaks the setup | Tag pin, no auto-update, smoke test before upgrade, backup before upgrade |
 | Untrusted repository config runs during Hermes git calls | v0.21.6 minimum (C3) |
 | Ordinary Controller routes are unauthenticated | Hermes never gets a network path to the Controller port; see section 9 (SEC-CTRL-AUTH) |
@@ -132,12 +132,12 @@ those lanes have ready work.
 
 | Decision | Owner answer | Consequence |
 | --- | --- | --- |
-| H-D1 install in LXC230 | Approved | H1 executed (below) |
+| H-D1 install in `<development-guest>` | Approved | H1 executed (below) |
 | H-D2 Hermes reasoning model | Asked whether flash-class models suffice | GLM 5.3 Flash adopted as default after the bake-off below; DeepSeek V4.1 Flash kept as configured fallback; Gemini 3.8 Flash not adopted |
-| H-D3 operator guest | Privileged LXC; orchestrator picks a fixed VMID | VMID **231**, hostname `hermes-ops`, outside every reserved range; creation script for the PVE host prepared (the development LXC has no PVE credential, by design). Because a privileged container's root is close to host root after any escape, guest 231 runs Hermes with the MCP toolset only (no terminal, code execution, browser or coding-agent CLIs) and holds only the Hermes gateway token |
+| H-D3 operator guest | Privileged LXC; orchestrator picks a fixed VMID | VMID **`<hermes-guest>`**, hostname `hermes-ops`, outside every reserved range; creation script for the PVE host prepared (the development LXC has no PVE credential, by design). Because a privileged container's root is close to host root after any escape, guest `<hermes-guest>` runs Hermes with the MCP toolset only (no terminal, code execution, browser or coding-agent CLIs) and holds only the Hermes gateway token |
 | H-D4 retire the ChatGPT MCP tunnel | Approved | Executed in H5, after the Hermes parallel run (H4) passes, so the current entry is not removed before its replacement works |
 
-**H1 (executed 2026-10-09, LXC230, user `dev`).** Installer from tag `v0.21.6` run with
+**H1 (executed 2026-10-09, `<development-guest>`, user `dev`).** Installer from tag `v0.21.6` run with
 `--commit 818c13be1dc4fd28987e1e881a9408224afd4535 --non-interactive`; `hermes --version`
 reports v0.21.6 and the checkout is at that commit. `hermes doctor`: no blocking issue (only
 optional tools without dependencies, and npm advisories in optional browser/web workspaces).
@@ -186,5 +186,5 @@ Plan: (1) the runtime operator reads the live listen address and firewall rules 
 only); (2) if the port is reachable beyond the Controller host, bind it to loopback or a
 private interface reachable only by the BFF/gateway hosts, or add Controller request
 authentication with named service principals; (3) H4 does not start until the operator
-guest 231 is proven unable to reach the Controller port. This item is independent of
+guest `<hermes-guest>` is proven unable to reach the Controller port. This item is independent of
 Hermes and is recorded as blocker B17 on the board.

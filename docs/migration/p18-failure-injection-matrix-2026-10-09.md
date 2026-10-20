@@ -130,7 +130,7 @@ attempt to `CANCELLED`.
 | W7 release UNKNOWN | Teardown stops at the failing step; UNKNOWN is not retried; operator observation is bound to step, marker, nonce and claim identity | Existing `TestReleaseWorkerStopsAtEveryFailureAndUnknownIsNotRetried` (all 8 steps), `TestCapacityAdapterDelayedStopIsNotReplayedAfterRefusedAbsent`, `TestTaskReleaseRecoveryRefusesAbsentEffect`, `TestTaskReleaseRecoveryRejectsStaleStep`, `TestEveryEffectStepSettlesAndReadsBack` | PROVEN (fake) |
 | W8 agentd continuation after losing in-memory state | A follow-up resumes the persisted thread rather than starting a new one | Existing `TestServiceResumesPersistedThreadForFollowUp` (persisted thread record present → `thread/resume`, never `thread/start`; no process is killed in the test) | PROVEN (fake) |
 | W9 worker LXC or K3s node lost mid-attempt | Loss is detected, becomes UNKNOWN, is reconciled against the real VMID and Node, never replayed | none | OPEN (§6 L3) |
-| W10 five unreconciled capacity claims | Historical UNKNOWN claims 3000/3002/3011/3012/3014 | `v3-acceptance` row P11 | HISTORICAL, unreconciled |
+| W10 five unreconciled capacity claims | Historical UNKNOWN claims `<worker-a>`/`<worker-c>`/`<worker-i>`/`<worker-j>`/`<worker-k>` | `v3-acceptance` row P11 | HISTORICAL, unreconciled |
 
 ## 4. New tests and mutation evidence
 
