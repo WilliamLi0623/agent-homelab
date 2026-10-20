@@ -42,7 +42,7 @@ identify a person, so put who observed what into `confirmation` and
 `evidence_ref`. Each task event stream records observable state transitions and
 reconciliation receipts.
 
-VM101 and WebCodex remain diagnostics and recovery paths. They are not the
+`<runner-guest>` and WebCodex remain diagnostics and recovery paths. They are not the
 normal task queue, task database, autoscaler, or model router.
 
 ## Recorded runtime checkpoint (historical, 2026-09-22/23)
@@ -52,7 +52,7 @@ not a fresh probe; the P30 pass read code and documents only and did not run
 anything against a host. Current status and blockers are in
 `docs/CURRENT_STATE.md`.
 
-At the 2026-09-23 updated-image checkpoint (`docs/migration/p27-scale-out-preflight-2026-09-23.md`, section "updated GLM worker image") the active Controller was LXC210 with worker image
+At the 2026-09-23 updated-image checkpoint (`docs/migration/p27-scale-out-preflight-2026-09-23.md`, section "updated GLM worker image") the active Controller was `<control-guest>` with worker image
 `localhost/codex-worker:agentd-glm-chat-ua-b88eb21e`. A GLM-5.3 Flash task on
 that image was recorded as passing Controller validation, creating a local
 commit, and completing the guarded worker-release lifecycle. The coding-agent
@@ -98,7 +98,7 @@ P29 release checks are recorded in
 
 ## Sending a task
 
-The operator sends a task to the Controller on LXC210. The Controller is the
+The operator sends a task to the Controller on `<control-guest>`. The Controller is the
 only component that talks to the Proxmox API; an operator does not send a task
 directly to `pveproxy`, a dynamic LXC, or a K3s Pod.
 
@@ -417,9 +417,9 @@ NONCE="$(date +%s)-$$"
 curl -s -X POST --header "@$AUTH_HEADER" -H 'Content-Type: application/json' \
   "$CONTROLLER/v1/tasks/$TASK_ID/attempts/$ATTEMPT_ID/release/reconcile" \
   -d '{
-    "vmid": 3010,
+    "vmid": <worker-h>,
     "generation": "gen-release",
-    "kube_node": "codex-3010",
+    "kube_node": "codex-<worker-h>",
     "proof": "observed node and guest identity",
     "expected_step": "CORDON",
     "resolution": "effect_observed",

@@ -114,8 +114,20 @@ mcp_servers:
     timeout: 300 # PROVEN accepted per-server key (mcp_tool_common.py:44-57:
       # mcp_servers.<name>.timeout > timeouts.mcp.tool_call > 300 default).
       # "tool_timeout" is an internal attribute, NOT the entry key (review P2-1).
-    env: {} # ${VAR} / ${env:VAR} refs resolve from THIS profile's secret
-      # scope (PROVEN). Names only here — never values.
+    env:
+      # Same complete ops configuration in every profile; see README.
+      # Private values are resolved by name; VM101 stays disabled.
+      HOMELAB_OPS_MCP_PVE_BASE_URL: "${HOMELAB_OPS_MCP_PVE_BASE_URL}"
+      HOMELAB_OPS_MCP_PVE_NODE: "${HOMELAB_OPS_MCP_PVE_NODE}"
+      HOMELAB_OPS_MCP_PVE_TOKEN: "${HOMELAB_OPS_MCP_PVE_TOKEN}"
+      HOMELAB_OPS_MCP_SSH_HOSTS: "${HOMELAB_OPS_MCP_SSH_HOSTS}"
+      HOMELAB_OPS_MCP_VM101_HOST: "${HOMELAB_OPS_MCP_VM101_HOST}"
+      HOMELAB_OPS_MCP_SSH_BINARY: "${HOMELAB_OPS_MCP_SSH_BINARY}"
+      HOMELAB_OPS_MCP_STATE_PATH: "${HOMELAB_OPS_MCP_STATE_PATH}"
+      HOMELAB_OPS_MCP_AUDIT_PATH: "${HOMELAB_OPS_MCP_AUDIT_PATH}"
+      HOMELAB_OPS_MCP_MAX_WORKERS: "${HOMELAB_OPS_MCP_MAX_WORKERS}"
+      HOMELAB_OPS_MCP_MAX_LARGE: "${HOMELAB_OPS_MCP_MAX_LARGE}"
+      HOMELAB_OPS_MCP_VM101_MAX_RUNS: "0"
     tools:
       # Hermes reaches execution ONLY through this server. Exact ops tool
       # names are operator-defined at P6; confirm live (OPEN). fnmatch globs
@@ -124,14 +136,15 @@ mcp_servers:
       # (P2 tool surface: create_worker, list_workers, get_worker,
       # destroy_worker, reconcile_worker, snapshot_vm101, rollback_vm101,
       # start_run, get_run, tail_run, cancel_run, collect_run, reconcile_run).
-      # Planner reads state and reconciles; it never creates/destroys
-      # instances or starts runs.
+      # Planner reads backend state only. reconcile_run observes run records;
+      # collect_run reads completion metadata without exporting a bundle.
+      # reconcile_worker may submit config/boot writes and belongs to runner.
+      # Return continuation instructions through the same-card review handoff.
       include:
         - "list_workers"
         - "get_worker"
         - "get_run"
         - "tail_run"
         - "collect_run"
-        - "reconcile_worker"
         - "reconcile_run"
       exclude: []

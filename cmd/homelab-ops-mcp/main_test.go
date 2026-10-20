@@ -51,7 +51,7 @@ func (f *fakeProxmoxMain) FindByCard(_ context.Context, cardID string) (opsmcp.P
 }
 
 func (f *fakeProxmoxMain) CreateGuest(_ context.Context, req opsmcp.CreateWorkerRequest, vmid int) (opsmcp.ProxmoxGuest, error) {
-	g := opsmcp.ProxmoxGuest{VMID: vmid, Pool: opsmcp.PoolCodexWorkers, Tags: []string{opsmcp.TagWorker, "card-" + req.CardID}, Status: opsmcp.WorkerStatusCreating, CardID: req.CardID, IdempotencyKey: req.IdempotencyKey, Profile: req.Profile}
+	g := opsmcp.ProxmoxGuest{VMID: vmid, Pool: opsmcp.PoolCodexWorkers, Tags: []string{opsmcp.TagWorker, "card-" + req.CardID}, Status: opsmcp.WorkerStatusRunning, CardID: req.CardID, IdempotencyKey: req.IdempotencyKey, Profile: req.Profile}
 	f.guests[vmid] = g
 	return g, nil
 }

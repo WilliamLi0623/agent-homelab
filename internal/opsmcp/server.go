@@ -124,6 +124,7 @@ type ProxmoxGuest struct {
 	Status         WorkerStatus
 	CardID         string
 	Profile        Profile
+	Binding        WorkerBinding
 }
 
 // ProxmoxAPI is the narrow Proxmox boundary. Implementations must refuse
@@ -259,6 +260,10 @@ type WorkerView struct {
 	CardID  string       `json:"card_id"`
 	Status  WorkerStatus `json:"status"`
 	Created bool         `json:"created"`
+	Kind    string       `json:"kind,omitempty"`
+	Node    string       `json:"node,omitempty"`
+	Host    string       `json:"host,omitempty"`
+	HostKey string       `json:"host_key,omitempty"`
 }
 
 // DestroyWorkerParams carries destroy arguments.
@@ -404,7 +409,8 @@ func terminal(status RunStatus) bool {
 	return status == RunStatusDone || status == RunStatusFailed || status == RunStatusCanceled
 }
 func workerView(g ProxmoxGuest) WorkerView {
-	return WorkerView{VMID: g.VMID, Profile: g.Profile, CardID: g.CardID, Status: g.Status}
+	return WorkerView{VMID: g.VMID, Profile: g.Profile, CardID: g.CardID, Status: g.Status,
+		Kind: g.Binding.Kind, Node: g.Binding.Node, Host: g.Binding.Host, HostKey: g.Binding.HostKey}
 }
 func boundedRun(r RunRecord) map[string]any {
 	return map[string]any{"run_id": r.RunID, "status": r.Status, "card_id": r.CardID, "host": r.Host, "harness": r.Harness}
@@ -427,6 +433,11 @@ func (s *Server) CreateWorker(ctx context.Context, r CreateWorkerRequest) (Worke
 			}
 			if g.IdempotencyKey != r.IdempotencyKey {
 				return nil, ErrV1Unsupported
+			}
+			// Inventory is not an issuance receipt. Never adopt an existing
+			// worker when this journal has no original create operation.
+			if _, staged := s.proxmox.(workerLifecycle); staged || g.Status != WorkerStatusRunning {
+				return nil, ErrOutcomeUncertain
 			}
 			o.VMID = g.VMID
 			return workerView(g), nil
@@ -470,14 +481,26 @@ func (s *Server) CreateWorker(ctx context.Context, r CreateWorkerRequest) (Worke
 			return nil, ErrLimitExceeded
 		}
 		o.Profile = r.Profile
+		if lifecycle, ok := s.proxmox.(workerLifecycle); ok {
+			o.Creation, err = lifecycle.planCreate(ctx, r, o.VMID)
+			if err != nil {
+				return nil, err
+			}
+			if !contains(s.config.SSHHosts, o.Creation.Binding.Host) || o.Creation.Binding.Host == s.config.VM101Host {
+				return nil, ErrInvalidArguments
+			}
+		}
 		if err = s.submit(o); err != nil {
 			return nil, err
+		}
+		if o.Creation != nil {
+			return s.advanceCreation(ctx, o)
 		}
 		g, err = s.proxmox.CreateGuest(ctx, r, o.VMID)
 		if err != nil {
 			return nil, ErrOutcomeUncertain
 		}
-		if err = validateGuest(g, o.VMID, r.CardID, r.Profile); err != nil || g.IdempotencyKey != r.IdempotencyKey {
+		if err = validateGuest(g, o.VMID, r.CardID, r.Profile); err != nil || g.IdempotencyKey != r.IdempotencyKey || g.Status != WorkerStatusRunning {
 			return nil, ErrOutcomeUncertain
 		}
 		return workerView(g), nil
@@ -528,6 +551,20 @@ func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error
 		}
 		if g.IdempotencyKey != stepKey(r.CardID, o.Attempt, "create") {
 			return nil, ErrV1Unsupported
+		}
+		create := s.operations[stepKey(r.CardID, o.Attempt, "create")]
+		if _, staged := s.proxmox.(workerLifecycle); staged && (create == nil || create.Creation == nil) {
+			return nil, ErrOutcomeUncertain
+		}
+		if create != nil && create.Creation != nil {
+			if create.Unknown || create.Worker == nil || !creationMatchesGuest(create.Creation, g) {
+				return nil, ErrOutcomeUncertain
+			}
+		}
+		for _, prior := range s.operations {
+			if prior.Kind == "start_run" && prior.Start != nil && g.Binding.Host != "" && prior.Start.Host == g.Binding.Host && !s.attemptSettled(ctx, prior) {
+				return nil, ErrAttemptUnsettled
+			}
 		}
 		if start := s.operations[stepKey(r.CardID, o.Attempt, "start")]; start != nil && !s.attemptSettled(ctx, start) {
 			return nil, ErrAttemptUnsettled
@@ -598,6 +635,20 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 		}
 	}
 	v, err := s.mutate(ctx, "start_run", r.CardID, r.IdempotencyKey, "start", r, func(ctx context.Context, o *operation) (any, error) {
+		for _, prior := range s.operations {
+			if prior.Creation != nil && prior.Creation.Binding.Host == r.Host && (prior.Card != r.CardID || prior.Attempt != o.Attempt) {
+				return nil, ErrV1Unsupported
+			}
+		}
+		if create := s.operations[stepKey(r.CardID, o.Attempt, "create")]; create != nil && create.Creation != nil {
+			if create.Unknown || create.Released || create.Worker == nil || r.Host != create.Creation.Binding.Host {
+				return nil, ErrOutcomeUncertain
+			}
+			guest, err := s.proxmox.GetGuest(ctx, create.VMID)
+			if err != nil || !creationMatchesGuest(create.Creation, guest) || guest.Status != WorkerStatusRunning {
+				return nil, ErrOutcomeUncertain
+			}
+		}
 		if err := s.admitHost(r); err != nil {
 			return nil, err
 		}
@@ -902,6 +953,20 @@ func (s *Server) callTool(ctx context.Context, name string, arguments json.RawMe
 		key, err := callString(args, "idempotency_key", true)
 		if err != nil {
 			return nil, err
+		}
+		steps := []string{"create", "destroy", "snapshot", "rollback"}
+		if name == "reconcile_run" {
+			steps = []string{"start", "cancel", "collect"}
+		}
+		matched := false
+		for _, step := range steps {
+			if _, err := parseStepKey(card, key, step); err == nil {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, ErrInvalidArguments
 		}
 		return s.reconcile(ctx, card, key)
 	case "snapshot_vm101":

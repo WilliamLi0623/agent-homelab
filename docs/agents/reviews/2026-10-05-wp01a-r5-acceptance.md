@@ -6,13 +6,13 @@ Signed design checkpoints: `15e6f9d5186336afd8bf8d4a3b4c06cb3c3f6851`, then the 
 
 ## Independent review
 
-Hooke (Codex agent 01a105f4-25b4-7353-8c56-e98b5ba44d30) approves the exact range; no P0/P1 found. The reviewer inspected immutable blobs, source transport ordering and prior independent evidence. Original spec reproduces frozen hash 01e564d197707f2c8daed9cb4f7df1dc4790e008a99ab679890d08fa2410aa93 after LF/CRLF normalization; original submission matches b00d06d15c54a7d431d7acb552036fd41bc520d63401cdec40eb960f208858eb. Target changes only the two reviewed documents. Guard SQL matches the independently tested amendment. Diff check passes and target tree is clean.
+Hooke (Codex agent `<session-id>`) approves the exact range; no P0/P1 found. The reviewer inspected immutable blobs, source transport ordering and prior independent evidence. Original spec reproduces frozen hash 01e564d197707f2c8daed9cb4f7df1dc4790e008a99ab679890d08fa2410aa93 after LF/CRLF normalization; original submission matches b00d06d15c54a7d431d7acb552036fd41bc520d63401cdec40eb960f208858eb. Target changes only the two reviewed documents. Guard SQL matches the independently tested amendment. Diff check passes and target tree is clean.
 
 Reviewer reused the recorded real-schema 119 PASS/0 FAIL and guard proofs; it did not rerun probes or cryptographic verification. Main separately observed Git signature status G for both normal signed design commits. The historical author-session COMMIT NONE/not-run statements do not describe the later supervisor checkpoints.
 
 ## Supervisor coverage confirmation
 
-Bernoulli (independent agent 01a105f6-2b76-7f51-8949-e9be38f7ee65) checked the exact target. Main confirms the following design coverage in the lifecycle spec:
+Bernoulli (independent agent `<session-id>`) checked the exact target. Main confirms the following design coverage in the lifecycle spec:
 
 | Case | Coverage | Target spec lines |
 | --- | --- | --- |
@@ -25,8 +25,8 @@ Bernoulli (independent agent 01a105f6-2b76-7f51-8949-e9be38f7ee65) checked the e
 
 Production expectations at lines 831–846 cover both recorded rows:
 
-- `p28-accept-1`: binding4002 READY, Session PROVISIONING, epoch STARTING, no intent/thread, workspace pool:subvol-4002-disk-0. Session becomes READY with one projection event. Epoch remains STARTING/awaiting_thread_start; no login/thread/PVE operation.
-- `p28-accept-2`: absent4003, bindingDELETED, Session PROVISIONING, epochSTARTING, no intent/thread/workspace. Epoch becomes FAILED/runtime_deleted; Session becomes DELETED. Two events; binding/history unchanged; no PVE operation.
+- `p28-accept-1`: binding`<session-acceptance-guest-a>` READY, Session PROVISIONING, epoch STARTING, no intent/thread, workspace pool:subvol-`<session-acceptance-guest-a>`-disk-0. Session becomes READY with one projection event. Epoch remains STARTING/awaiting_thread_start; no login/thread/PVE operation.
+- `p28-accept-2`: absent`<session-acceptance-guest-b>`, bindingDELETED, Session PROVISIONING, epochSTARTING, no intent/thread/workspace. Epoch becomes FAILED/runtime_deleted; Session becomes DELETED. Two events; binding/history unchanged; no PVE operation.
 - Exactly three state changes and three deterministic events on the production-copy first pass; zero writes/events on the second. Unexpected task/pending/intent/workspace/runtime facts abort apply.
 
 This is confirmation of design coverage against recorded observations, not a fresh runtime query or executed recovery/dry-run.

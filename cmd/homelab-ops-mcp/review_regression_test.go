@@ -71,7 +71,9 @@ func TestReviewConfiguredBackendAndProcessExit78(t *testing.T) {
 	configureEnv(t, api.URL)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestReviewConfiguredBackendAndProcessExit78$")
 	cmd.Env = append(os.Environ(), "P2_EXIT_HELPER=1")
-	cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_worker","arguments":{"profile":"standard","card_id":"c1","idempotency_key":"c1:attempt:1:create"}}}` + "\n")
+	// Worker creation additionally requires a deployment-enrolled host binding.
+	// Use the existing snapshot path to exercise configured transport/exit 78.
+	cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"snapshot_vm101","arguments":{"label":"synthetic","card_id":"c1","idempotency_key":"c1:attempt:1:snapshot"}}}` + "\n")
 	output, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 78 {
@@ -86,7 +88,7 @@ func TestReviewConfiguredBackendAndProcessExit78(t *testing.T) {
 	// Restart with the same journal and call: no HTTP submission, still exit 78.
 	cmd = exec.Command(os.Args[0], "-test.run=^TestReviewConfiguredBackendAndProcessExit78$")
 	cmd.Env = append(os.Environ(), "P2_EXIT_HELPER=1")
-	cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_worker","arguments":{"profile":"standard","card_id":"c1","idempotency_key":"c1:attempt:1:create"}}}` + "\n")
+	cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"snapshot_vm101","arguments":{"label":"synthetic","card_id":"c1","idempotency_key":"c1:attempt:1:snapshot"}}}` + "\n")
 	if err = cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 78 {
 		t.Fatalf("restart exit %v", err)
 	}

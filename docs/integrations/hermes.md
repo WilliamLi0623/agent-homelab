@@ -1,8 +1,8 @@
 # Hermes integration (D38 scheduler design)
 
-## Selected guest 231 roles (design target)
+## Selected guest `<hermes-guest>` roles (design target)
 
-Under the no-Controller decision recorded as D38, guest 231 additionally runs the
+Under the no-Controller decision recorded as D38, guest `<hermes-guest>` additionally runs the
 Hermes Kanban dispatcher and one local stdio MCP server. Hermes reaches worker
 operations through the `homelab-ops-mcp` tools and `homelab-run-agent` forced command;
 it does not call Proxmox or K3s directly. The platform boundary enforces access. These
@@ -18,7 +18,7 @@ The profile responsibilities are:
 | `runner` | Perform one dispatched card through the authorized MCP and forced-command runner path. | GLM 5.3 Flash; no direct Proxmox/K3s access. |
 | `vm101-runner` | Run a task assigned to the special VM101 runner slot. | GLM 5.3 Flash; VM101 remains a special runner, not a general cleanup target. |
 
-Guest 231 still has no terminal, code-execution, browser or coding-CLI toolsets, no
+Guest `<hermes-guest>` still has no terminal, code-execution, browser or coding-CLI toolsets, no
 Proxmox root access and no generic shell key. Documentation examples use `192.0.2.0/24`,
 `example.invalid`, `pve-node` and `<pve-ssh-alias>`; real deployment values belong in
 configuration. The [template guide](../../deploy/hermes/README.md) contains the

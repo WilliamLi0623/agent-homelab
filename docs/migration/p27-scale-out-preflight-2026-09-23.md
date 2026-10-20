@@ -1,6 +1,6 @@
 # P27 scale-out preflight and live proof — 2026-09-23
 
-This migration record preserves the initial memory-gated preflight and the later successful P27 live scale-out/scale-in test. P27 concurrency passed; the earlier VMID 3002 UNKNOWN claim remains fail-closed with no external worker resource observed.
+This migration record preserves the initial memory-gated preflight and the later successful P27 live scale-out/scale-in test. P27 concurrency passed; the earlier VMID `<worker-c>` UNKNOWN claim remains fail-closed with no external worker resource observed.
 
 ## Initial preflight
 
@@ -9,21 +9,21 @@ The test did not start at this checkpoint because the Proxmox host had insuffici
 ```text
 PVE host memory:       62 GiB total, 57 GiB used, 5 GiB available
 PVE host swap:         975 MiB used, 96 MiB free
-LXC3900 worker limit:  4096 MiB, 2 cores
+<base-template> worker limit:  4096 MiB, 2 cores
 ```
 
 Two simultaneous workers could each use up to 4 GiB. Starting them with only 5 GiB available and almost no free swap would risk host memory pressure, so no concurrent worker was allocated.
 
 ## State preserved during the initial preflight
 
-The preflight made no infrastructure changes. It did not delete or reconcile the four historical `UNKNOWN` capacity claims for VMIDs `3000`, `3011`, `3012`, and `3014`. It also left the old P13 Jobs and Pods untouched:
+The preflight made no infrastructure changes. It did not delete or reconcile the four historical `UNKNOWN` capacity claims for VMIDs `<worker-a>`, `<worker-i>`, `<worker-j>`, and `<worker-k>`. It also left the old P13 Jobs and Pods untouched:
 
 ```text
 codex-p13-e2e-20260920-r7  Pod: CreateContainerConfigError
 codex-p13-e2e-20260920-r8  Pod: CreateContainerConfigError
 ```
 
-No disposable worker was running after P26 cleanup. LXC3006, the fixed infrastructure guests, templates, and VM101 were not changed.
+No disposable worker was running after P26 cleanup. `<diagnostic-worker>`, the fixed infrastructure guests, templates, and `<runner-guest>` were not changed.
 
 ## Gate status after the initial preflight
 
@@ -36,11 +36,11 @@ The P28 secret/isolation audit remains a later gate; this preflight did not run 
 After the PVE host's Cisco VPN agent was gracefully stopped (the unit was not
 disabled), available memory increased to approximately 17 GiB. Tailscale,
 `rathole`, and the Controller remained healthy. The P27 test then exposed a
-real clone race: concurrent dispatches both cloned template 3900, and Proxmox
+real clone race: concurrent dispatches both cloned template `<base-template>`, and Proxmox
 returned `500 CT is locked (disk)` to one request. The rejected request had no
-UPID, but the generic 5xx handling conservatively marked VMID 3002's claim
+UPID, but the generic 5xx handling conservatively marked VMID `<worker-c>`'s claim
 `UNKNOWN`. Read-only checks found no LXC config or matching K3s resources for
-3002. That claim remains untouched rather than being manually deleted.
+`<worker-c>`. That claim remains untouched rather than being manually deleted.
 
 The fix was committed as `0d135ce` (`fix(capacity): serialize Proxmox template
 clones`). A single Controller runtime now serializes template clone plus UPID
@@ -53,7 +53,7 @@ packages passed:
 go test ./internal/capacity ./internal/orchestrator ./internal/api ./cmd/controller
 ```
 
-Controller `0d135ce` was deployed to LXC210 after backing up the previous
+Controller `0d135ce` was deployed to `<control-guest>` after backing up the previous
 binary. The live binary SHA256 is
 `c4ded51f577cb2a609db4b8b8ac72a11699b9208a33e72c921196ba5b48e2fae`; the
 previous binary is preserved at
@@ -68,14 +68,14 @@ Pods were `Running`, and each Pod was on its task's dedicated LXC:
 
 | Task | Attempt | VMID | K3s node IP | Job/Pod overlap | Validation | Local commit |
 | --- | --- | ---: | --- | --- | --- | --- |
-| `task-8cc1e130ef7ff08a1586f22cc9cdee9c` | `attempt-af172af8ee84b68605a0c8db91cf9c18` | 3001 | `192.0.2.67` | Running | PASSED | `c020940263d31b785cbbd27c13537395fdb58816` |
-| `task-040cdc915437f3d5ae9aca8a09322cb6` | `attempt-6b6835c116d01e824312a0310c1d5aff` | 3003 | `192.0.2.68` | Running | PASSED | `6f4880709d539f52139f3efaa4d4a283ad76b09b` |
+| `task-8cc1e130ef7ff08a1586f22cc9cdee9c` | `attempt-af172af8ee84b68605a0c8db91cf9c18` | `<worker-b>` | `192.0.2.67` | Running | PASSED | `c020940263d31b785cbbd27c13537395fdb58816` |
+| `task-040cdc915437f3d5ae9aca8a09322cb6` | `attempt-6b6835c116d01e824312a0310c1d5aff` | `<worker-d>` | `192.0.2.68` | Running | PASSED | `6f4880709d539f52139f3efaa4d4a283ad76b09b` |
 
 Both tasks reached `SUCCEEDED`; each validation verified its own distinct file.
 After exact external checks showed each LXC stopped and its K3s Node, Job, and
 Pod absent, both release records were reconciled and reached `DONE/COMPLETED`.
 The two P27 capacity claims were reclaimed; neither LXC configuration remains.
-Host available memory returned to approximately 17 GiB. The earlier VMID 3002
+Host available memory returned to approximately 17 GiB. The earlier VMID `<worker-c>`
 `UNKNOWN` claim remains a fail-closed ledger entry, with no external worker
 resource observed.
 
@@ -97,8 +97,8 @@ archive SHA:  91982ed4bce766e459804c53b145eff4628577224b2b9827053611139d9cc10a
 agentd SHA:   b88eb21e038737b11885d8a50f64b0049eee434510d0d89e0690e72cd4f707a2
 ```
 
-The archive was imported into the stopped LXC3900 template's K3s/containerd
-image store. LXC3900 was restored to its original stopped template state,
+The archive was imported into the stopped `<base-template>` template's K3s/containerd
+image store. `<base-template>` was restored to its original stopped template state,
 including its original DHCP configuration and protected K3s agent environment.
 The Controller's worker-image setting was backed up and changed to the new
 immutable tag; the service restarted and its readiness probe returned HTTP 200.
@@ -108,7 +108,7 @@ A Controller-dispatched GLM 5.3 Flash task then ran on the new image:
 ```text
 task:       task-7f827972c54bb6a8ec4b8e211d4c1b8c (SUCCEEDED)
 attempt:    attempt-b0975cd8b1ef88c6055d18084a27b656 (COMPLETED)
-VMID:       3001
+VMID:       <worker-b>
 validation: PASSED — codexua_probe.txt contains GLM_CONTROLLER_IMAGE_UA_OK
 branch:     refs/heads/codex/task-7f827972c54bb6a8ec4b8e211d4c1b8c/attempt-b0975cd8b1ef88c6055d18084a27b656
 commit:     e3283c44be8cc5daf4f2e0c19968b38913236bd2 (local; not pushed)
@@ -119,9 +119,9 @@ The first automatic release reconciliation encountered a Kubernetes HTTP 409
 while draining. After checking the exact task/attempt/VMID identity and that
 the task Job/Pod were absent, the guarded Controller reconciliation endpoint
 was used. Final read-only checks confirmed the task succeeded, the attempt
-completed, the capacity claim was absent, LXC3001 and its PVE config were
+completed, the capacity claim was absent, `<worker-b>` and its PVE config were
 absent, and its K3s Node was absent. No manual `pct destroy` was used. The
-earlier VMID 3002 `UNKNOWN` claim and unrelated stale Nodes remain untouched.
+earlier VMID `<worker-c>` `UNKNOWN` claim and unrelated stale Nodes remain untouched.
 
 This closes the updated-image availability and one-task Controller E2E gates
 for the tested GLM Chat adapter path. P28 has since passed separately, as

@@ -2,8 +2,17 @@
 
 ## Proxmox transport
 
-`HOMELAB_OPS_MCP_PVE_BASE_URL` must use HTTPS with a hostname and no userinfo,
-query or fragment. HTTP is refused even for localhost and literal loopback
+The supported Hermes configuration uses an **origin-only**
+`HOMELAB_OPS_MCP_PVE_BASE_URL`, e.g. `https://pve-node.example.invalid:8006`.
+Do not append `/api2/json`: the HTTP adapter appends it when building each
+request. The offline Hermes contract rejects path prefixes (the lower-level
+loader does not). See the [complete input and shared-state contract](../../deploy/hermes/README.md#checked-ops-configuration-w8-offline-only)
+for the required environment names, private path checks and value-free
+prelaunch validation. All profiles must resolve the same journal/audit paths;
+separate stdio processes do not imply separate logical services.
+
+The loader requires HTTPS with a hostname and no userinfo, query or fragment.
+HTTP is refused even for localhost and literal loopback
 addresses. This matches `site.network.pve_transport: "https"` in the
 [offline preflight schema](../../artifacts/manifest.schema.json), enforced by
 [`tools/provisioning/preflight.py`](../../tools/provisioning/preflight.py).
@@ -11,6 +20,40 @@ The HTTP boundary independently checks the request URL before attaching the
 deployment token, including when called without `LoadConfig`. All redirects
 are refused; mutating redirect responses retain UNKNOWN and must be reconciled.
 Tests use synthetic tokens and fake transports or trusted test TLS servers.
+
+## LXC lifecycle contract (W4a, source and fakes)
+
+Worker inventory, configuration, clone, boot and destroy use LXC endpoints.
+Standard and large clones use templates 3900 and 3901; allocation remains
+3000–3899. VM101's separate snapshot/rollback endpoints are unchanged.
+Creation persists an immutable VMID/template/card/attempt/profile and
+node/host/SSH-fingerprint binding before any write. `ProxmoxHTTPConfig.WorkerHosts`
+supplies trusted deployment bindings; none are inferred from tags, DNS or a
+tool argument. The command's environment wiring and actual key enrollment are
+still pending: without a binding, production creation refuses before submission.
+
+Clone, configuration and boot each have durable intent, original reply and
+readback records. Clone and boot require their exact node/type/source-or-target
+UPID to finish successfully. Configuration requires the synchronous null
+acknowledgement and exact metadata/tag readback; unexpected asynchronous replies
+remain UNKNOWN. A create reply is usable only after the bound guest is observed
+RUNNING. Repeated completed calls return the historical immutable reply;
+`get_worker` reads current status.
+
+`reconcile_worker` reads original receipts and may then issue a later step
+whose intent has never been recorded, under the same create operation. Its MCP
+annotation therefore declares a write. A submitted step is never repeated.
+Lost config acknowledgements can settle by exact readback; missing clone/boot
+UPIDs remain UNKNOWN, even if a matching guest exists. No task search, new
+key/card or inventory adoption substitutes for the missing receipt.
+`reconcile_run` accepts only run-step keys and cannot advance worker creation.
+
+Destroy retains the terminal-plus-custody interlock and also checks the bound
+host for active runs. Original destroy-UPID custody, host generation/enrollment,
+checkout preparation, maintenance/recovery admission and live PVE compatibility
+remain later work. Existing journal-v2 records without lifecycle receipts are
+not upgraded from inventory; historical non-RUNNING create results are refused.
+The production start and settlement fences remain unchanged.
 
 ## P3 integration and the start fence
 
@@ -45,6 +88,16 @@ without user SSH config aliases or proxy directives. Commands are bounded by
 the caller deadline and a 30-second maximum, plus a one-second pipe-drain bound;
 transport errors expose no raw stderr. None of this proves installed sshd
 forced-command enforcement or live authentication.
+
+Trust/authentication material must be enrolled separately for the actual Unix
+account in locations OpenSSH uses without ambient configuration or an agent.
+There is no key-file/known-hosts-path environment input in this loader; direct
+worker destinations must work with the fixed transport arguments. Repository
+source acquisition is also separate: `start_run.repo` denotes a prepared
+worker-side worktree, not a repository URL or the MCP process's local cwd.
+The [Hermes preparation notes](../../deploy/hermes/README.md#direct-ssh-enrollment-and-prepared-worker-paths)
+describe these still-open operator/W4 gates. VM101 remains disabled in the
+templates; no production start or settlement fence changes in this wiring slice.
 
 The remaining contract gaps are explicit:
 
@@ -122,5 +175,7 @@ settlement fences above remain intact.
 V1 explicitly refuses `reuse_worker` / `switch_harness` tools and reuse/switching
 options. A new attempt may choose a different harness only after settlement, on a
 fresh worker. Earlier attempt workers must be destroyed before creating the next
-one for that card. Previously pinned hosts cannot be reused; the native request now binds the configured host/VMID, while authenticated
-host-generation/enrollment proof still awaits W4. No idle timeout grants reuse or cleanup authority.
+one for that card. Previously pinned hosts cannot be reused; the native request now
+binds the configured host and worker ID, and W4a carries the exact VMID/host/fingerprint
+binding, while authenticated host-generation/enrollment proof remains pending.
+No idle timeout grants reuse or cleanup authority.

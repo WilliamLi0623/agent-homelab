@@ -48,7 +48,7 @@ Read the current `docs/development/codex-reviewer-profiles.md` before use.
 
 This supersedes the previous Claude-primary/A-first development policy.
 Configured logins are not proof of quota recovery; do not silently restore old
-routing. All four harnesses still run as dev with unrestricted passwordless
+routing. All four harnesses still run as `<agent-user>` with unrestricted passwordless
 sudo and the owner-approved Full access/Danger Mode. Separate profile homes
 isolate credentials/sessions, not Unix authority. Keep exactly one implementation
 writer; the former Claude client was stopped during the owner-requested handoff.
@@ -61,7 +61,7 @@ source deletion, production and publication gates remain unchanged.
 
 Owner requirement (2026-10-08): every new development commit must use the
 configured GPG signer and verified GitHub noreply identity. Default signing and
-commit/push hooks are configured for dev. Never disable signing, bypass hooks,
+commit/push hooks are configured for `<agent-user>`. Never disable signing, bypass hooks,
 substitute another key, or rewrite retained history to satisfy this rule.
 Run `git verify-commit HEAD` after a commit. A valid local signature does not
 establish GitHub's Verified label before the commit is available on GitHub.
@@ -139,7 +139,7 @@ carry over.
   state, never permission to replay a mutation; an operation of unknown outcome is
   settled only by reading back the platform's own record (Proxmox tags, run-agent run
   records), never by repeating it.
-- H-D3: guest 231 additionally runs the Kanban dispatcher and one local stdio MCP
+- H-D3: guest `<hermes-guest>` additionally runs the Kanban dispatcher and one local stdio MCP
   server. It still has no terminal, code-execution, browser or coding-CLI toolsets, no
   Proxmox root access and no generic shell key.
 - Keep durable task, attempt and Session-generation identity idempotent. `UNKNOWN` is a

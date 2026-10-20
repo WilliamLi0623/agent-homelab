@@ -97,6 +97,10 @@ crash. Exit 75 always requeues regardless.
   kanban_* board tool. kanban_request_review takes no idempotency key;
   passing one is rejected and the handoff does not happen.)
 - On outcome_uncertain call ONLY reconcile_*, never resend the mutation.
+- `reconcile_worker` can submit never-submitted config/boot steps after validating
+  original create receipts and binding. Continue only the original card, attempt
+  and step key when authorized for that worker; submitted steps are never retried.
+  Planner review returns instructions to this runner for continuation.
 - Never change harness or identity inside a run. Harness unavailable -> same-card
   escalation. V1 explicitly refuses worker reuse and switching requests.
 - Exit-75 requeue preserves the original attempt number and complete request.

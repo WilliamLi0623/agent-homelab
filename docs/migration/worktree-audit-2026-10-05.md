@@ -22,7 +22,7 @@ stale and must not be used as a base.
 Fresh verification of the published tip (cloud container, Go 1.24.7, `ssh-keygen`):
 `go build ./...`, `go vet ./...`, `go test ./... -count=1` pass for all 27 packages.
 The local line is newer (S3/S4 session code, migration 16) and was verified separately
-by its own agents (Windows suites and a Linux gate on LXC210, per `docs/execution/`).
+by its own agents (Windows suites and a Linux gate on `<control-guest>`, per `docs/execution/`).
 Not re-verified here: UI, Linux/PVE runs, live infrastructure.
 
 ### Worktree audit (2026-10-05)
