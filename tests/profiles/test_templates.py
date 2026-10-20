@@ -55,6 +55,17 @@ class TemplateTests(unittest.TestCase):
                     d['mcp_servers']['homelab-ops-mcp']['tools']['include'].append(
                         'reconcile_worker'))
 
+    def test_runner_comments_disclose_mutating_worker_continuation(self):
+        for profile in ('runner', 'vm101-runner'):
+            with self.subTest(profile=profile):
+                text = (self.templates / 'profiles' / profile /
+                        'config.example.yaml').read_text()
+                comments = ' '.join(line.strip().removeprefix('#').strip()
+                                    for line in text.splitlines()
+                                    if line.lstrip().startswith('#'))
+                self.assertNotIn('settle-only reconcile', comments)
+                self.assertIn('worker continuation can write config/boot', comments)
+
     def test_every_required_top_level_mapping_cannot_be_misnested(self):
         for filename in FILES:
             document = yaml.safe_load((self.templates / filename).read_text())
