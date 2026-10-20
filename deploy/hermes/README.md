@@ -43,7 +43,7 @@ owner escalation decision (Shape B, 2026-10-13) on top of that approval.
 
 | Template | Maps to P6 live setup as |
 |---|---|
-| `profiles/planner/config.example.yaml` | `planner` profile `config.yaml`: `provider: anthropic` (PROVEN), Sonnet 5.5 default / Opus 5.5 escalation (owner design). `ANTHROPIC_API_KEY` lives ONLY in the planner profile's private 0600 `.env`, referenced by NAME, never in config (source-proven profile secret lookup; deployment isolation NOT_PROBED — legacy default `.env` backfill noted, `profiles.py:1566-1591`). Built-ins disabled via `agent.disabled_toolsets` + explicit `platform_toolsets: {cli: [kanban]}`. Least-authority ops list (read + reconcile only). |
+| `profiles/planner/config.example.yaml` | `planner` profile `config.yaml`: `provider: anthropic` (PROVEN), Sonnet 5.5 default / Opus 5.5 escalation (owner design). `ANTHROPIC_API_KEY` lives ONLY in the planner profile's private 0600 `.env`, referenced by NAME, never in config (source-proven profile secret lookup; deployment isolation NOT_PROBED — legacy default `.env` backfill noted, `profiles.py:1566-1591`). Built-ins disabled via `agent.disabled_toolsets` + explicit `platform_toolsets: {cli: [kanban]}`. Backend reads only, including run reconciliation and completion metadata; worker continuation belongs to runner. |
 | `profiles/planner/SOUL.example.md` | Planner SOUL: Shape B review answers via `kanban_request_changes` only (never complete/unblock another card), idempotent for the shared-counter trade-off, GLM-never-plans rule, unconditional protected targets. |
 | `profiles/scheduler/config.example.yaml` | `scheduler` profile `config.yaml`: `provider: zai` (PROVEN), GLM credential via `providers.<name>.key_cmd` STRING (shape in-file; validate live). Built-ins disabled + explicit platform allowlist. Read-only ops list. |
 | `profiles/scheduler/SOUL.example.md` | Scheduler SOUL: routing table, Shape B escalation, unconditional protected targets. |
@@ -53,6 +53,14 @@ owner escalation decision (Shape B, 2026-10-13) on top of that approval.
 | `profiles/vm101-runner/SOUL.example.md` | vm101-runner SOUL: STANDALONE (Hermes loads one SOUL.md per profile — no import mechanism; shared sections kept in sync by hand). Snapshot-first, concurrency-1, Shape B escalation, unconditional protected targets. |
 | `kanban.example.yaml` | `kanban:` mapping documents `auto_decompose: false`, `review_dispatch: true` (Shape B lane), `dispatch_in_gateway: true` (only on 231), `reconcile_orphans: true`, `dispatch_profiles: [planner, runner, vm101-runner]`, `failure_limit: 1` with per-card `--max-retries 0` for mutating cards, `max_in_progress_per_profile: 1` (caveats in-file); plus the top-level `auxiliary.kanban_decomposer` planner-model route. Install BOTH mappings in every served/launch home. |
 | `mcp.example.yaml` | Shared entry shape for the ONE local stdio server `homelab-ops-mcp`; per-profile allowlists live in the profile configs. Accepted timeout key `timeout`. Mid-call stdio loss = outcome_uncertain, do NOT retry, settle via reconcile_* only. Default `include: []` (registers nothing) until P6 wires the probed tool list. |
+
+`reconcile_worker` may submit never-submitted config/boot writes after validating
+the original create receipts and binding. It is excluded from planner and
+scheduler; the authorized runner continues the original operation. A planner
+returns instructions through the same-card `kanban_request_changes` handoff,
+preserving card, attempt and step key. `reconcile_run` observes run records and
+`collect_run` reads completion metadata without backend export. MCP annotations
+describe behavior; the profile include list controls tool reachability.
 
 Each profile declares its OWN `homelab-ops-mcp` entry (`mcp_servers` is read
 from the active profile's config — PROVEN), disables the forbidden

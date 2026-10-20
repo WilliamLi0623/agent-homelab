@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"strconv"
@@ -33,6 +34,8 @@ type lxcPlatform struct {
 	receipts     map[string]string
 	leaveStopped bool
 	loseBefore   bool
+	profile      Profile
+	issuedTasks  map[string]bool
 }
 
 func (f *lxcPlatform) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -41,27 +44,58 @@ func (f *lxcPlatform) RoundTrip(r *http.Request) (*http.Response, error) {
 		b, _ := json.Marshal(map[string]any{"data": data})
 		return &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(b))), Request: r}, nil
 	}
-	if strings.Contains(path, "/qemu/") {
-		return reply(500, nil)
+	if !strings.HasPrefix(r.URL.Path, "/api2/json/") {
+		return reply(400, nil)
+	}
+	profile, template := ProfileStandard, 3900
+	if f.profile == ProfileLarge {
+		profile, template = ProfileLarge, 3901
+	}
+	metadata, _ := json.Marshal(recordMetadata{
+		CardID: "c1", Profile: profile, Key: "c1:attempt:1:create", VMID: 3000, Template: template,
+		Binding: WorkerBinding{Kind: "lxc", Node: "pve-node", Host: "worker-1", HostKey: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+	})
+	var body []byte
+	if r.Body != nil {
+		var err error
+		body, err = io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	form, err := url.ParseQuery(string(body))
+	if err != nil {
+		return reply(400, nil)
 	}
 	if r.Method != http.MethodGet {
-		step := ""
-		switch {
-		case strings.HasSuffix(path, "/clone"):
-			step = "clone"
-		case strings.HasSuffix(path, "/config"):
-			step = "config"
-		case strings.HasSuffix(path, "/status/start"):
-			step = "boot"
-		case r.Method == http.MethodDelete:
-			step = "destroy"
+		step, method := "", ""
+		expected := url.Values{}
+		switch path {
+		case "/nodes/pve-node/lxc/" + strconv.Itoa(template) + "/clone":
+			step, method = "clone", http.MethodPost
+			expected = url.Values{"newid": {"3000"}, "full": {"1"}, "pool": {"codex-workers"},
+				"hostname": {"worker-c1"}, "description": {string(metadata)}}
+		case "/nodes/pve-node/lxc/3000/config":
+			step, method = "config", http.MethodPut
+			expected = url.Values{"tags": {"codex-worker;card-c1"}, "description": {string(metadata)}}
+		case "/nodes/pve-node/lxc/3000/status/start":
+			step, method = "boot", http.MethodPost
+		case "/nodes/pve-node/lxc/3000":
+			step, method = "destroy", http.MethodDelete
 		}
+		key := "c1:attempt:1:create"
+		if step == "destroy" {
+			key = "c1:attempt:1:destroy"
+		}
+		if step == "" || r.Method != method || r.URL.RawQuery != "" ||
+			!reflect.DeepEqual(form, expected) || r.Header.Get("Idempotency-Key") != key {
+			return reply(400, nil)
+		}
+		// Count submissions even when current platform state refuses a replay.
 		f.writes = append(f.writes, step)
-		if step == "" {
-			f.t.Errorf("unexpected mutation: %s %s", r.Method, path)
-		}
-		if r.Header.Get("Idempotency-Key") != "c1:attempt:1:create" && step != "destroy" {
-			f.t.Error("lost original create identity")
+		if step == "clone" && (f.exists || f.occupied) || step != "clone" && !f.exists ||
+			step == "boot" && (!f.tagged || f.running) {
+			return reply(409, nil)
 		}
 		if f.statePath != "" && step != "destroy" {
 			data, err := os.ReadFile(f.statePath)
@@ -83,28 +117,30 @@ func (f *lxcPlatform) RoundTrip(r *http.Request) (*http.Response, error) {
 				}
 			}
 		}
-		_ = r.ParseForm()
 		if f.loseBefore && f.lose == step {
 			return nil, errors.New("synthetic interruption before effect")
 		}
 		var data any
 		switch step {
 		case "clone":
-			if f.exists || path != "/nodes/pve-node/lxc/3900/clone" || r.Form.Get("newid") != "3000" {
-				f.t.Error("clone target/source is not the allocated LXC")
-			}
 			f.exists = true
-			f.metadata = r.Form.Get("description")
-			data = "UPID:pve-node:001:002:003:vzclone:3900:<user>:"
+			f.metadata = form.Get("description")
+			data = "UPID:pve-node:001:002:003:vzclone:" + strconv.Itoa(template) + ":<user>:"
 		case "config":
 			f.tagged = true
-			f.metadata = r.Form.Get("description")
+			f.metadata = form.Get("description")
 		case "boot":
 			f.running = !f.leaveStopped
 			data = "UPID:pve-node:001:002:004:vzstart:3000:<user>:"
 		case "destroy":
 			f.exists = false
 			data = "UPID:pve-node:001:002:005:vzdestroy:3000:<user>:"
+		}
+		if data != nil {
+			if f.issuedTasks == nil {
+				f.issuedTasks = map[string]bool{}
+			}
+			f.issuedTasks["/nodes/pve-node/tasks/"+data.(string)+"/status"] = true
 		}
 		if f.foreign && data != nil {
 			data = strings.ReplaceAll(data.(string), "pve-node", "foreign-node")
@@ -117,6 +153,13 @@ func (f *lxcPlatform) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		return reply(200, data)
 	}
+	expectedQuery := ""
+	if path == "/cluster/resources" {
+		expectedQuery = "type=vm"
+	}
+	if len(body) != 0 || r.URL.RawQuery != expectedQuery {
+		return reply(400, nil)
+	}
 	switch {
 	case path == "/cluster/resources":
 		if f.exists || f.occupied {
@@ -127,12 +170,12 @@ func (f *lxcPlatform) RoundTrip(r *http.Request) (*http.Response, error) {
 			return reply(200, []any{map[string]any{"vmid": 3000, "node": "pve-node", "pool": PoolCodexWorkers, "type": kind}})
 		}
 		return reply(200, []any{})
-	case strings.Contains(path, "/tasks/"):
+	case f.issuedTasks[path]:
 		if f.taskPhase != "" && !strings.Contains(path, ":"+f.taskPhase+":") {
 			return reply(200, map[string]any{"status": "stopped", "exitstatus": "OK"})
 		}
 		return reply(200, map[string]any{"status": f.taskStatus, "exitstatus": f.taskExit})
-	case strings.HasSuffix(path, "/config"):
+	case path == "/nodes/pve-node/lxc/3000/config":
 		if !f.exists {
 			return reply(404, nil)
 		}
@@ -144,17 +187,22 @@ func (f *lxcPlatform) RoundTrip(r *http.Request) (*http.Response, error) {
 			tags = TagWorker + ";card-c1"
 		}
 		return reply(200, map[string]any{"tags": tags, "description": f.metadata})
-	case strings.HasSuffix(path, "/status/current"):
+	case path == "/nodes/pve-node/lxc/3000/status/current":
+		if !f.exists {
+			return reply(404, nil)
+		}
 		status := "stopped"
 		if f.running {
 			status = "running"
 		}
 		return reply(200, map[string]any{"vmid": 3000, "status": status})
 	case path == "/pools/codex-workers":
+		if !f.exists {
+			return reply(200, map[string]any{"members": []any{}})
+		}
 		return reply(200, map[string]any{"members": []any{map[string]any{"vmid": 3000, "node": "pve-node", "type": "lxc"}}})
 	default:
-		f.t.Errorf("unexpected read: %s", path)
-		return reply(500, nil)
+		return reply(400, nil)
 	}
 }
 
@@ -172,23 +220,111 @@ func lxcRequest() CreateWorkerRequest {
 }
 
 func TestW4LXCThreeWritesAndRunningReceipt(t *testing.T) {
-	cfg := testConfig(t)
-	f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK"}
-	s := lxcServer(t, f, cfg)
-	got, err := s.CreateWorker(context.Background(), lxcRequest())
-	if err != nil || got.Status != WorkerStatusRunning {
-		t.Fatalf("LXC clone must be booted and observed running: %+v %v", got, err)
+	for _, profile := range []Profile{ProfileStandard, ProfileLarge} {
+		t.Run(string(profile), func(t *testing.T) {
+			cfg := testConfig(t)
+			f := &lxcPlatform{t: t, taskStatus: "stopped", taskExit: "OK", profile: profile}
+			s := lxcServer(t, f, cfg)
+			req := lxcRequest()
+			req.Profile = profile
+			got, err := s.CreateWorker(context.Background(), req)
+			if err != nil || got.Status != WorkerStatusRunning {
+				t.Fatalf("LXC clone must be booted and observed running: %+v %v", got, err)
+			}
+			if !reflect.DeepEqual(f.writes, []string{"clone", "config", "boot"}) {
+				t.Fatalf("writes = %v", f.writes)
+			}
+			if got.Kind != "lxc" || got.Node != "pve-node" || got.Host != "worker-1" || got.HostKey != "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" {
+				t.Fatalf("worker receipt lost host/key binding: %+v", got)
+			}
+			restarted := lxcServer(t, f, cfg)
+			again, err := restarted.CreateWorker(context.Background(), req)
+			if err != nil || again != got || len(f.writes) != 3 {
+				t.Fatalf("replay changed immutable receipt or repeated mutation: %+v %v %v", again, err, f.writes)
+			}
+		})
 	}
-	if !reflect.DeepEqual(f.writes, []string{"clone", "config", "boot"}) {
-		t.Fatalf("writes = %v", f.writes)
+}
+
+func TestW4LXCFakeRejectsWrongRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, path, form string
+	}{
+		{"config-method", "POST", "/nodes/pve-node/lxc/3000/config", "tags=codex-worker%3Bcard-c1"},
+		{"boot-method", "PUT", "/nodes/pve-node/lxc/3000/status/start", ""},
+		{"boot-template", "POST", "/nodes/pve-node/lxc/3900/status/start", ""},
+		{"boot-large-template", "POST", "/nodes/pve-node/lxc/3901/status/start", ""},
+		{"boot-foreign-worker", "POST", "/nodes/pve-node/lxc/3001/status/start", ""},
+		{"boot-node", "POST", "/nodes/other-node/lxc/3000/status/start", ""},
+		{"boot-fields", "POST", "/nodes/pve-node/lxc/3000/status/start", "force=1"},
+		{"destroy-template", "DELETE", "/nodes/pve-node/lxc/3900", ""},
+		{"destroy-node", "DELETE", "/nodes/other-node/lxc/3000", ""},
+		{"destroy-fields", "DELETE", "/nodes/pve-node/lxc/3000", "purge=1"},
+		{"read-node", "GET", "/nodes/other-node/lxc/3000/config", ""},
+		{"read-template", "GET", "/nodes/pve-node/lxc/3900/status/current", ""},
+		{"read-query", "GET", "/nodes/pve-node/lxc/3000/config?unexpected=1", ""},
+		{"task-node", "GET", "/nodes/other-node/tasks/UPID:pve-node:001:002:003:vzclone:3900:<user>:/status", ""},
+		{"task-foreign-receipt", "GET", "/nodes/pve-node/tasks/UPID:pve-node:001:002:099:vzstart:3000:<user>:/status", ""},
+		{"task-unissued-receipt", "GET", "/nodes/pve-node/tasks/UPID:pve-node:001:002:004:vzstart:3000:<user>:/status", ""},
+		{"config-fields", "PUT", "/nodes/pve-node/lxc/3000/config", "tags=codex-worker%3Bcard-c1&description=wrong"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &lxcPlatform{t: t, exists: true, tagged: true, metadata: "unchanged", taskStatus: "stopped", taskExit: "OK"}
+			req, err := http.NewRequest(tc.method, "https://pve-node.example.invalid/api2/json"+tc.path, strings.NewReader(tc.form))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			key := "c1:attempt:1:create"
+			if tc.method == "DELETE" {
+				key = "c1:attempt:1:destroy"
+			}
+			req.Header.Set("Idempotency-Key", key)
+			response, err := f.RoundTrip(req)
+			if err == nil {
+				defer response.Body.Close()
+				if response.StatusCode < 400 {
+					t.Errorf("fake accepted wrong method/target/receipt/form: %s", tc.name)
+				}
+			}
+			if !f.exists || !f.tagged || f.running || f.metadata != "unchanged" {
+				t.Fatal("rejected request changed the fake guest")
+			}
+		})
 	}
-	if got.Kind != "lxc" || got.Node != "pve-node" || got.Host != "worker-1" || got.HostKey != "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" {
-		t.Fatalf("worker receipt lost host/key binding: %+v", got)
-	}
-	restarted := lxcServer(t, f, cfg)
-	again, err := restarted.CreateWorker(context.Background(), lxcRequest())
-	if err != nil || again != got || len(f.writes) != 3 {
-		t.Fatalf("replay changed immutable receipt or repeated mutation: %+v %v %v", again, err, f.writes)
+}
+
+func TestW4LXCFakeRejectsWrongCloneFields(t *testing.T) {
+	metadata, _ := json.Marshal(recordMetadata{
+		CardID: "c1", Profile: ProfileStandard, Key: "c1:attempt:1:create", VMID: 3000, Template: 3900,
+		Binding: WorkerBinding{Kind: "lxc", Node: "pve-node", Host: "worker-1", HostKey: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+	})
+	for _, field := range []string{"newid", "full", "pool", "hostname", "description", "extra", "duplicate"} {
+		t.Run(field, func(t *testing.T) {
+			form := url.Values{"newid": {"3000"}, "full": {"1"}, "pool": {"codex-workers"}, "hostname": {"worker-c1"}, "description": {string(metadata)}}
+			if field == "duplicate" {
+				form.Add("newid", "3000")
+			} else {
+				form.Set(field, "wrong")
+			}
+			f := &lxcPlatform{t: t}
+			req, err := http.NewRequest("POST", "https://pve-node.example.invalid/api2/json/nodes/pve-node/lxc/3900/clone", strings.NewReader(form.Encode()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Idempotency-Key", "c1:attempt:1:create")
+			response, err := f.RoundTrip(req)
+			if err == nil {
+				defer response.Body.Close()
+				if response.StatusCode < 400 {
+					t.Error("fake accepted wrong clone fields")
+				}
+			}
+			if f.exists {
+				t.Fatal("invalid clone changed the fake guest")
+			}
+		})
 	}
 }
 

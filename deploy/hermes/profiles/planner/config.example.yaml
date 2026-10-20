@@ -124,14 +124,15 @@ mcp_servers:
       # (P2 tool surface: create_worker, list_workers, get_worker,
       # destroy_worker, reconcile_worker, snapshot_vm101, rollback_vm101,
       # start_run, get_run, tail_run, cancel_run, collect_run, reconcile_run).
-      # Planner reads state and reconciles; it never creates/destroys
-      # instances or starts runs.
+      # Planner reads backend state only. reconcile_run observes run records;
+      # collect_run reads completion metadata without exporting a bundle.
+      # reconcile_worker may submit config/boot writes and belongs to runner.
+      # Return continuation instructions through the same-card review handoff.
       include:
         - "list_workers"
         - "get_worker"
         - "get_run"
         - "tail_run"
         - "collect_run"
-        - "reconcile_worker"
         - "reconcile_run"
       exclude: []

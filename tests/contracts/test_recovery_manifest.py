@@ -523,10 +523,18 @@ RUNBOOK_STATEMENTS = {
         'for every uncertain operation and compare them to the frozen inventory:',
         '| Lost reply | Required read-back; no repeated mutation |',
         '| --- | --- |',
-        '| Create | Exact reserved VMID and unique card/create-key, pool, worker/card tags, '
-        'profile and typed status; platform task/UPID where issued.',
-        '`reconcile_worker` reads by card, then validates the reserved VMID.',
-        'Missing/ambiguous/denied evidence remains UNKNOWN. |',
+        '| Create | Validate the original journal-resident per-step intent/receipt and immutable '
+        'card/attempt/create-key, reserved VMID/template/profile, LXC node/host/SSH-fingerprint binding '
+        'against platform readback, including pool, metadata, tags and RUNNING status before usability.',
+        'Clone/boot require the original exact successful UPID; a missing UPID stays UNKNOWN even '
+        'if a matching guest exists.',
+        'A lost config acknowledgement can settle by exact configuration readback.',
+        'Missing/ambiguous/denied evidence or a legacy record without lifecycle receipts stays UNKNOWN; '
+        'inventory/card lookup cannot reconstruct issuance.',
+        '`reconcile_worker` is a runner-authorized continuation: after confirmed predecessor readback '
+        'it may submit never-submitted config/boot successor writes under the original operation.',
+        'It is not observational and never repeats a submitted step; keep it out of planner/scheduler allowlists.',
+        'Continuation during recovery needs explicit authorization for those writes. |',
         '| Start | Exact pinned host and deterministic run ID; authoritative card, request '
         'base/objective/worktree/harness binding and native run record.',
         'Observe status/events without inventing identity fields or resubmitting start.',

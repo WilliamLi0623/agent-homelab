@@ -88,7 +88,8 @@ mcp_servers:
     tools:
       # Runner executes cards: one process per card. Exact P2 tool names
       # (P2-TASK.md:8-10) — least-authority: create/list/get/destroy +
-      # run lifecycle + settle-only reconcile. rollback_vm101 is NOT listed:
+      # run lifecycle + reconciliation (worker continuation can write config/boot).
+      # rollback_vm101 is NOT listed:
       # runner never rolls back VM101 (vm101-runner lane only, and only with
       # explicit confirmation). fnmatch globs accepted; include wins over
       # exclude (PROVEN) — but prefer these exact names over broad globs
