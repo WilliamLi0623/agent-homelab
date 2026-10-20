@@ -191,17 +191,18 @@ func TestVM101RunStartsRefused(t *testing.T) {
 
 func TestConfigFromEnvOnly(t *testing.T) {
 	cfg, err := LoadConfig(map[string]string{
-		"HOMELAB_OPS_MCP_PVE_BASE_URL":   "https://pve-node.example.invalid:8006",
-		"HOMELAB_OPS_MCP_PVE_NODE":       "pve-node",
-		"HOMELAB_OPS_MCP_SSH_HOSTS":      "<pve-ssh-alias>",
-		"HOMELAB_OPS_MCP_MAX_WORKERS":    "8",
-		"HOMELAB_OPS_MCP_MAX_LARGE":      "2",
-		"HOMELAB_OPS_MCP_VM101_MAX_RUNS": "1",
-		"HOMELAB_OPS_MCP_VM101_HOST":     "<pve-ssh-alias>",
-		"HOMELAB_OPS_MCP_STATE_PATH":     "/tmp/operations.json",
-		"HOMELAB_OPS_MCP_AUDIT_PATH":     "/tmp/audit.ndjson",
-		"HOMELAB_OPS_MCP_SSH_BINARY":     "/usr/bin/ssh",
-		"HOMELAB_OPS_MCP_PVE_TOKEN":      "inert-test-token",
+		"HOMELAB_OPS_MCP_PVE_BASE_URL":      "https://pve-node.example.invalid:8006",
+		"HOMELAB_OPS_MCP_PVE_NODE":          "pve-node",
+		"HOMELAB_OPS_MCP_SSH_HOSTS":         "<pve-ssh-alias>",
+		"HOMELAB_OPS_MCP_MAX_WORKERS":       "8",
+		"HOMELAB_OPS_MCP_MAX_LARGE":         "2",
+		"HOMELAB_OPS_MCP_VM101_MAX_RUNS":    "1",
+		"HOMELAB_OPS_MCP_VM101_HOST":        "<pve-ssh-alias>",
+		"HOMELAB_OPS_MCP_STATE_PATH":        "/tmp/operations.json",
+		"HOMELAB_OPS_MCP_CLIENT_GENERATION": "1",
+		"HOMELAB_OPS_MCP_AUDIT_PATH":        "/tmp/audit.ndjson",
+		"HOMELAB_OPS_MCP_SSH_BINARY":        "/usr/bin/ssh",
+		"HOMELAB_OPS_MCP_PVE_TOKEN":         "inert-test-token",
 	})
 	if err != nil {
 		t.Fatalf("LoadConfig = %v", err)

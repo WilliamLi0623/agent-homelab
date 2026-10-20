@@ -18,6 +18,8 @@ ROLES = {
     "worker-record", "worker-lock", "worker-lease", "worker-events",
     "worker-proof", "artifact", "prerequisite-manifest",
 }
+GLOBAL_ROLES = {"kanban", "ops-journal", "ops-lock", "ops-audit", "prerequisite-manifest"}
+RUN_ROLES = ROLES - GLOBAL_ROLES
 ISSUERS = {"gateway", "dispatcher", "planner", "scheduler", "runner", "stdio-client"}
 
 
@@ -94,7 +96,7 @@ def validate_manifest(raw, schema, trusted, blobs, metadata, *, authorized_reloc
     """
     m = strict_json(raw)
     schema_check(m, schema, schema)
-    for key in ("snapshot_id", "source_sha", "versions", "identity"):
+    for key in ("snapshot_id", "source_sha", "versions", "runs", "generation", "gate"):
         if m[key] != trusted[key]:
             raise ValueError("identity/version disagreement")
     if {i["name"] for i in m["issuers"]} != ISSUERS:
@@ -109,9 +111,24 @@ def validate_manifest(raw, schema, trusted, blobs, metadata, *, authorized_reloc
         raise ValueError("incomplete or duplicated inventory")
     if {f["role"] for f in m["files"]} != ROLES:
         raise ValueError("consistency boundary")
+    runs = {r["run_id"]: r for r in m["runs"]}
+    keys = {r["idempotency_key"] for r in m["runs"]}
+    if len(runs) != len(m["runs"]) or len(keys) != len(runs):
+        raise ValueError("duplicate run or operation")
+    for r in runs.values():
+        if not r["idempotency_key"].startswith(r["card_id"] + ":attempt:") or not r["idempotency_key"].endswith(":start"):
+            raise ValueError("card/step binding")
+    coverage = {run: set() for run in runs}
     for f in m["files"]:
+        if f["role"] in GLOBAL_ROLES:
+            if f["run_id"] != "":
+                raise ValueError("global file has run binding")
+        elif f["run_id"] not in runs:
+            raise ValueError("unknown run binding")
+        else:
+            coverage[f["run_id"]].add(f["role"])
         p = f["path"]
-        if not canonical_path(p) or f["snapshot_id"] != m["snapshot_id"] or f["run_id"] != m["identity"]["run_id"]:
+        if not canonical_path(p) or f["snapshot_id"] != m["snapshot_id"]:
             raise ValueError("file identity/path")
         if len(blobs[p]) != f["size"] or hashlib.sha256(blobs[p]).hexdigest() != f["sha256"]:
             raise ValueError("content disagreement")
@@ -121,6 +138,8 @@ def validate_manifest(raw, schema, trusted, blobs, metadata, *, authorized_reloc
                 raise ValueError("private parent")
         if metadata.get(p) != ("file", "0600", "service-account"):
             raise ValueError("private file")
+    if any(roles != RUN_ROLES for roles in coverage.values()):
+        raise ValueError("incomplete per-run boundary")
     expected = trusted
     if authorized_relocation is not None:
         a = authorized_relocation
@@ -157,17 +176,17 @@ class RecoveryManifestContract(unittest.TestCase):
     def setUp(self):
         self.blobs = synthetic_snapshot(dict.fromkeys(ISSUERS, False))
         self.manifest = {
-            "manifest_revision": 1, "snapshot_id": "synthetic-1", "source_sha": "a" * 40,
+            "manifest_revision": 2, "generation": 3, "gate": "captured", "snapshot_id": "synthetic-1", "source_sha": "a" * 40,
             "private_root": "/srv/private/recovery", "directory_mode": "0700", "file_mode": "0600",
-            "versions": {"journal": 2, "hermes_sha": "b" * 40, "ops_sha": "a" * 40,
-                         "runner_sha": "a" * 40, "runner_public": "unversioned", "worker_record": "private-write-counter"},
-            "identity": {"card_id": "c1", "idempotency_key": "c1:attempt:1:start", "run_id": "r-" + "c" * 48,
+            "versions": {"journal": 3, "hermes_sha": "b" * 40, "ops_sha": "a" * 40,
+                         "runner_sha": "a" * 40, "runner_public": 1, "worker_record": "private-write-counter"},
+            "runs": [{"card_id": "c1", "idempotency_key": "c1:attempt:1:start", "run_id": "r-" + "c" * 48,
                          "vmid": 3000, "host": "example.invalid", "harness": "codex",
-                         "repo": "/work/example", "base_ref": "d" * 40, "objective_file": "objective.md"},
+                         "repo": "/work/example", "base_ref": "d" * 40, "objective_file": "objective.md", "objective_sha256": "e" * 64}],
             "issuers": [{"name": n, "stopped": True} for n in sorted(ISSUERS)],
             "files": [{"role": p.split("/")[0], "path": p, "size": len(b),
                        "sha256": hashlib.sha256(b).hexdigest(), "snapshot_id": "synthetic-1",
-                       "run_id": "r-" + "c" * 48} for p, b in self.blobs.items()],
+                       "run_id": "" if p.split("/")[0] in GLOBAL_ROLES else "r-" + "c" * 48} for p, b in self.blobs.items()],
         }
         self.trusted = copy.deepcopy(self.manifest)
         self.metadata = {".": ("directory", "0700", "service-account")}
@@ -181,6 +200,60 @@ class RecoveryManifestContract(unittest.TestCase):
 
     def test_complete_stopped_synthetic_boundary(self):
         self.assertEqual(self.validate()["snapshot_id"], "synthetic-1")
+
+    def add_second_run(self):
+        run = {**self.manifest["runs"][0], "card_id": "c2", "idempotency_key": "c2:attempt:1:start",
+               "run_id": "r-" + "d" * 48, "vmid": 3001, "host": "worker-two.example.invalid"}
+        self.manifest["runs"].append(run)
+        for role in sorted(RUN_ROLES):
+            p = role + "/second"
+            blob = ("synthetic second " + role).encode()
+            self.blobs[p] = blob
+            self.metadata[p] = ("file", "0600", "service-account")
+            self.manifest["files"].append({"role": role, "path": p, "size": len(blob),
+                "sha256": hashlib.sha256(blob).hexdigest(), "snapshot_id": self.manifest["snapshot_id"],
+                "run_id": run["run_id"]})
+        self.trusted = copy.deepcopy(self.manifest)
+
+    def test_multi_run_boundary_requires_every_run_and_exact_generation(self):
+        self.add_second_run()
+        self.assertEqual(len(self.validate()["runs"]), 2)
+        original = copy.deepcopy(self.manifest)
+        for role in RUN_ROLES:
+            with self.subTest(missing_role=role), self.assertRaises(ValueError):
+                self.manifest = copy.deepcopy(original)
+                # Reassign the second run's only member of this role to the first.
+                # Even an internally re-signed manifest cannot omit its coverage.
+                for f in self.manifest["files"]:
+                    if f["role"] == role:
+                        f["run_id"] = original["runs"][0]["run_id"]
+                self.trusted = copy.deepcopy(self.manifest)
+                self.validate()
+        for field, value in (("generation", 2), ("generation", 4), ("gate", "active")):
+            self.manifest = copy.deepcopy(original)
+            self.trusted = copy.deepcopy(original)
+            self.manifest[field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                self.validate()
+
+    def test_multi_run_duplicate_foreign_and_missing_bindings_refuse(self):
+        self.add_second_run()
+        original = copy.deepcopy(self.manifest)
+        for change in ("duplicate-run", "duplicate-key", "wrong-card", "missing-run", "foreign-file"):
+            self.manifest = copy.deepcopy(original)
+            if change == "duplicate-run":
+                self.manifest["runs"][1]["run_id"] = self.manifest["runs"][0]["run_id"]
+            elif change == "duplicate-key":
+                self.manifest["runs"][1]["idempotency_key"] = self.manifest["runs"][0]["idempotency_key"]
+            elif change == "wrong-card":
+                self.manifest["runs"][1]["card_id"] = "foreign"
+            elif change == "missing-run":
+                self.manifest["runs"].pop()
+            else:
+                self.manifest["files"][-1]["run_id"] = "r-" + "f" * 48
+            self.trusted = copy.deepcopy(self.manifest)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.validate()
 
     def test_quiesce_every_issuer_before_snapshot(self):
         for name in ISSUERS:
@@ -208,8 +281,8 @@ class RecoveryManifestContract(unittest.TestCase):
                 self.blobs[p] = original
 
     def test_changed_identity_version_or_artifact_binding_blocks(self):
-        for section in ("versions", "identity"):
-            for field, original in self.manifest[section].copy().items():
+        for section in (self.manifest["versions"], self.manifest["runs"][0]):
+            for field, original in section.copy().items():
                 with self.subTest(section=section, field=field), self.assertRaises(ValueError):
                     if type(original) is int:
                         changed = original + 1
@@ -219,9 +292,9 @@ class RecoveryManifestContract(unittest.TestCase):
                         changed = "r-" + "e" * 48
                     else:
                         changed = original + "-other"
-                    self.manifest[section][field] = changed
+                    section[field] = changed
                     self.validate()
-                self.manifest[section][field] = original
+                section[field] = original
         for field in ("snapshot_id", "source_sha"):
             original = self.manifest[field]
             self.manifest[field] = "e" * 40
@@ -320,11 +393,11 @@ class RecoveryManifestContract(unittest.TestCase):
             with self.subTest(missing=field), self.assertRaises(ValueError):
                 self.validate()
             self.manifest[field] = saved
-        for value in (True, 2, "1"):
+        for value in (True, 1, "2"):
             self.manifest["manifest_revision"] = value
             with self.assertRaises(ValueError):
                 self.validate()
-        self.manifest["manifest_revision"] = 1
+        self.manifest["manifest_revision"] = 2
         self.manifest["credential_value"] = ""
         with self.assertRaises(ValueError):
             self.validate()
@@ -332,7 +405,7 @@ class RecoveryManifestContract(unittest.TestCase):
             strict_json('{"manifest_revision":1,"manifest_revision":1}')
 
     def test_nested_schema_inventory_and_missing_metadata(self):
-        for obj in (self.manifest["identity"], self.manifest["versions"],
+        for obj in (self.manifest["runs"][0], self.manifest["versions"],
                     self.manifest["issuers"][0], self.manifest["files"][0]):
             obj["unexpected"] = ""
             with self.assertRaises(ValueError):
@@ -380,7 +453,7 @@ class RecoveryManifestContract(unittest.TestCase):
 # keyword filter may discard prose. Review this table when changing the guide;
 # never regenerate it as part of a test run. This is not a language evaluator.
 SCHEMA_PLACEHOLDER = "<recovery-manifest-schema>"
-SCHEMA_SHA256 = "ef9236729777248a17bcea279a5b5110bab418e4f913eb0c4405f69c79c841a8"
+SCHEMA_SHA256 = "ad1214137a4995501e13d9ddb0beb533eb25bf8d610e6f921f68e5e4e970d56c"
 RUNBOOK_STATEMENTS = {
     '# Coordinated recovery for the no-Controller path': (
         'WP-10 / C-10, source contract dated 2026-10-15.',
@@ -399,7 +472,7 @@ RUNBOOK_STATEMENTS = {
         'restricted action path.',
         'Preserve the following as one consistency boundary.',
         'A Kanban-only restore is incomplete, even if its database opens successfully.',
-        'Capture all cards/runs, not just the single-run shape used by the offline fixture.',
+        'Capture all cards/runs; the offline inventory now models multiple runs and shared service files.',
         'Record explicit absence for conditional files in the private operator inventory; never '
         'omit something merely because its read failed.',
         '| Component | Current source format and required custody |',
@@ -409,22 +482,20 @@ RUNBOOK_STATEMENTS = {
         'Determine its native consistent snapshot method against the pinned Hermes source; this '
         'package supplies no DB serializer.',
         'Stop every writer first. |',
-        '| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 2`, `Operations` keyed by '
-        'exact idempotency key.',
+        '| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 3`, `Operations` keyed by exact idempotency key.',
         'Each operation includes `Kind`, `Card`, `Attempt`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, '
         '`RunID`, `Start`, `Receipt`, `Released`, `Wire`.',
         'Optional `Terminal`, `Custody` and `Worker` preserve authoritative terminal state, an identity-bound independent custody receipt and the completed create reply.',
         'Optional `Completed` stores an immutable historical completion receipt with `RequestDigest` and `Result`.',
         '`RequestDigest` binds the result to the exact `Kind`, `Card`, `Key` and `Params`; it is a SHA-256 digest, not a signature.',
-        'Preserve intent and receipts, not just terminal summaries. |',
+        '`Generation`, `Gate` and `Transitions` record the admission epoch and explicit operator transitions. Preserve intent and receipts, not just terminal summaries. |',
         '| Ops lock, audit, intent remnants | State path plus `.lock`, configured audit file, '
         'any `.ops-intent-*` files and their original bytes/metadata.',
         'The journal embeds per-wire HTTP intent (`Method`, `Path`), receipts and reservations.',
         'An intent remnant is evidence, never a replacement journal.',
         'Copying a lock file does not copy an OS lock.',
-        'Do not unlink/replace the lock inode while clients exist. |',
-        '| Pinned requests | State path plus `.run-<run_id>`: canonical JSON `StartRunRequest` '
-        '(`Host`, `Harness`, `Repo`, `BaseRef`, `ObjectiveFile`, `CardID`, `IdempotencyKey`).',
+        'Do not unlink/replace the lock inode, including across restart. Its append-only fsynced witness binds the exact journal digest and generation to that inode; copying the bytes does not recreate continuity. |',
+        '| Pinned requests | State path plus `.run-<run_id>`: canonical JSON `StartRunRequest` (`Host`, `Harness`, `Repo`, `BaseRef`, `ObjectiveFile`, `ObjectiveSHA256`, `WorkerID`, `CardID`, `IdempotencyKey`).',
         '`RunIdentity` hashes that exact request; preserve all fields.',
         'A deterministic ID proves local identity only. |',
         '| Worker records and locks | Runner state root: `transactions.lock`, `lease-<digest>`, '
@@ -443,24 +514,24 @@ RUNBOOK_STATEMENTS = {
         '| Artifact and format inventory | Retain the resolved WP-7 prerequisite manifest and '
         'its digests, exact ops/runner/Hermes source and binary identities, dependency/build '
         'recipe identities and every captured format.',
-        'The public P3 schema is currently unversioned.',
-        'Pin the exact compatible implementation SHA; do not invent a version handshake. |',
+        'The public runner protocol is version 1; private record `Version` remains a write counter.',
+        'Pin the exact compatible implementation SHA; a supported protocol alone grants no start or settlement authority. |',
         'W5 ops keys are exactly `card:attempt:N:step`, with a canonical positive N starting at 1 and incrementing by one only after the previous attempt is SETTLED.',
         'SETTLED requires authoritative terminal confirmation AND independent durable result custody; terminal metadata and `Released` alone are insufficient.',
         "The server persists terminal confirmation and the trusted adapter's custody receipt (`RunID`, opaque `Reference`) under the journal lock before permitting destruction of a worker with a recorded run.",
         'Later admissions use that saved settlement without contacting the destroyed worker.',
         'Missing evidence stays unsettled; a receipt cannot be synthesized from a worker-local path or from `Released`.',
-        'Version 2 records without `Terminal` and `Custody` grant no settlement and are not silently upgraded to settled records.',
+        'Records without `Terminal` and `Custody` grant no settlement and are not silently upgraded to settled records.',
         'Completion receipts cover all five worker/run operation kinds: `create_worker`, `start_run`, `cancel_run`, `collect_run` and `destroy_worker`.',
         'Same-key repeats with the original request and keyed `reconcile_worker`/`reconcile_run` readbacks return the saved `Completed.Result` without consulting current worker or run state, including after worker destruction or VMID reassignment.',
         'Use `get_worker` and `get_run` for current observations, subject to their existing production fences.',
         'A historical completion reply is not current status or proof of terminal/custody settlement; it cannot by itself authorize another attempt, destroy or capacity release.',
-        'Legacy completed v2 creates may still return their saved `Worker`, and legacy starts with persisted terminal confirmation AND custody may return their saved `Terminal`.',
+        'Within an admitted v3 journal, completed creates may return their saved `Worker`, and starts with persisted terminal confirmation AND custody may return their saved `Terminal`.',
         'Legacy completed `cancel_run`, `collect_run` and `destroy_worker` records without completion receipts intentionally refuse readback with `ErrOutcomeUncertain`, without reopening `Unknown` or resubmitting the operation.',
         'Current observations cannot reconstruct missing historical receipts; readback audit failures also leave completed history unchanged.',
         'UNKNOWN operations still require authoritative platform reconciliation and keep the global admission fence; never replay a submitted mutation.',
         'Production custody is unavailable, so production reports not-settled and admits no second attempt; the existing start and native settlement fences remain intact.',
-        'Journal v2 refuses legacy keys and older/newer journal versions without migration.',
+        'Journal v3 refuses legacy keys and every other journal format, including v2, without migration.',
         'New create/start calls are blocked journal-wide by any UNKNOWN operation or unsettled run, including replacement cards, keys, hosts and workers.',
         'V1 refuses idle worker reuse and in-run switching explicitly; create per attempt, collect into durable custody, then use separately authorized worker cleanup.',
         'A host already pinned to an earlier run cannot be reused; host-generation and VMID-to-host attestation remain separate W4 acceptance work.',
@@ -472,6 +543,13 @@ RUNBOOK_STATEMENTS = {
         'and plugins; recording the six issuer classes below is not proof that the live '
         'inventory is complete.',
         'No automatic account/provider substitution is allowed.',
+    ),
+    '## Enforced journal admission': (
+        'W7 source admission uses one journal as the sole generation authority and one logical ops service. All Hermes profiles must resolve the same journal, stable lock and audit configuration; W8 refuses independent per-profile journals. `HOMELAB_OPS_MCP_CLIENT_GENERATION` is the generation witnessed by the client or Kanban snapshot, never a value automatically refreshed from a newer journal to bypass refusal.',
+        '`InitializeJournal` is an explicit fresh-install library primitive requiring an empty private directory. Startup never invokes it. Missing state, orphan evidence or a partial initialization refuses without creating or replacing a journal or lock. There is no initializer, maintenance or resume MCP tool and no live backup command in this package.',
+        '`TransitionAdmission` serializes behind in-flight ops calls under the same flock. Explicit maintenance or recovery closes admission durably before an operator stops external issuers or workers. Capture records the snapshot ID and keeps the gate closed; it does not copy files or prove native quiescence. Resume is a separate explicit transition after capture and verified full-boundary read-back. Transition IDs bind exact requests and return historical acknowledgments on retry without repeating an action. Every transition increments the journal generation and is recorded in its transition log; ordinary operation writes retain that admission epoch and update the exact-byte lock witness.',
+        'The writer fsyncs the intent bytes, appends and fsyncs the lock witness, renames the journal and fsyncs its directory before allowing an effect. A crash between witness and journal publication leaves disagreement and a closed gate; failed intent remnants remain evidence. A partial witness, missing lock, copied lock inode, journal digest disagreement or incompatible generation refuses without repair. The lock witness is anti-rollback evidence, not an alternative generation authority. Losing or jointly restoring the journal and witness cannot establish freshness; preserve independent custody and leave operational recovery blocked.',
+        'Every new stdio startup checks admission before opening its audit sink or reading stdin. Existing clients recheck on dispatch, and backend operations and tool audit writes remain inside the flock boundary. Maintenance, recovery and captured states refuse all ordinary clients with typed `AdmissionError` and exit 78 before backend access. Resume refuses while any operation is UNKNOWN; it does not reconcile, cancel, replay or change custody. Resolving UNKNOWN during a recovery outage still requires separately authorized platform evidence and a reviewed recovery procedure; no bypass API is supplied.',
     ),
     '## Stop, preserve, verify': (
         '1. Obtain exact owner authorization for the target and operation.',
@@ -554,8 +632,7 @@ RUNBOOK_STATEMENTS = {
         '| Destroy | Exact original guest identity and destroy intent/UPID outcome, verified '
         'platform absence and retained artifacts.',
         'A denied/missing response is not absence.',
-        'Ops currently settles on typed `ErrNotFound`; this alone is insufficient to attest the '
-        'original task/UPID or retained artifact custody.',
+        'Source destroy reconciliation now requires its original successful UPID, verified custody and typed absence; installed platform evidence remains unproven.',
         'Never submit another DELETE or generic destroy. |',
         'Reads named `status`/`reconcile` on the runner may update private counters/process '
         'observations; record this in the operator receipt and retain pre-read bytes.',
@@ -569,25 +646,22 @@ RUNBOOK_STATEMENTS = {
         'Keep issuers stopped, retain the original numbered step key and settle UNKNOWN first.',
         'Do not change keys, create replacement cards, unblock/reassign the card or substitute '
         'an account to get past uncertainty.',
-        'The offline tests simulate a requeue call with the original key; no Hermes dispatcher '
-        'is executed.',
-        'New-key requeue fencing and complete live issuer isolation remain OPEN deployment '
-        'acceptance cells.',
+        'The offline tests simulate original-key requeues and fresh-key/replacement-card attempts; no Hermes dispatcher is executed.',
+        'Source admission blocks fresh-key/replacement-card escape from UNKNOWN; complete live issuer isolation remains OPEN deployment acceptance.',
         'Resume needs a separate exact-target owner authorization and sanitized read-back '
         'receipt after all disagreements are resolved and platform blockers below are closed.',
         'A valid manifest never authorizes resume.',
         'No automatic bootstrap rerun, uncertain replay, worker reclaim, generic destroy or '
         'account substitution occurs.',
     ),
-    '## Manifest schema (offline contract revision 1)': (
+    '## Manifest schema (offline contract revision 2)': (
         "This schema is embedded to keep WP-10's four-file surface bounded.",
         'It is a proposed private inventory format, not a change to production journals or '
         'runner records.',
         '`tests/contracts/test_recovery_manifest.py` checks its closed shapes plus semantic '
         'rules using only in-memory blobs and modeled metadata; it opens no manifest path.',
-        'For the single-run fixture each listed role is required at least once.',
-        'Real conditional/absent files, multi-run/guest mappings and platform read-back '
-        'receipts need an owner-reviewed expansion before operational use.',
+        'Each global role is required, and every listed run requires its own complete role coverage.',
+        'The `runs` array binds every run/card/attempt/worker, and each file names its run or uses an empty run ID for a shared service file. The manifest pins the journal generation and captured gate. Real conditional/absent files and platform read-back receipts still need an owner-reviewed expansion before operational use.',
         'An absent conditional file needs a privately verified absence receipt, never a '
         'fabricated empty file.',
         'The full proposed inventory, including `private_root`, must match independently '
@@ -615,8 +689,7 @@ RUNBOOK_STATEMENTS = {
         'Record current and candidate exact source SHAs, binary/artifact SHA-256 values, '
         'dependency identities, native formats, inventory digest, private custody references '
         'and compatibility verdict.',
-        'A changed artifact version blocks this revision of the offline contract until a '
-        'separate reviewed compatibility exercise exists.',
+        'A changed artifact version blocks this revision of the offline contract until a separate reviewed compatibility exercise exists. The supported source matrix is manifest revision 2, journal v3, runner protocol 1 and exact pinned Hermes/ops/runner artifacts. Old journals, future formats, older restored generations and same-format newer journals all refuse startup; none is automatically migrated. Resume requires the current captured generation, the matching snapshot ID, a manifest digest and a separately verified owner receipt; the transition advances the journal generation and invalidates every prior client generation.',
         "Do not infer compatibility from the runner's write counter or an HTTP success.",
         'Test the candidate only in the authorized disposable environment.',
         'On incompatibility or uncertain outcome, stop and preserve both generations.',
@@ -646,32 +719,18 @@ RUNBOOK_STATEMENTS = {
         'enumerate every writer/client, drain in-flight submissions, prove '
         'gateway/review/orphan/cron/hooks/plugins and independent stdio clients stay stopped; '
         'obtain native Kanban/worker consistency and recover private credentials separately. |',
-        '| RC-2 missing/newer journal binding | OPEN | P2 ops owner with Hermes owner: '
-        'production `load` accepts a missing journal as empty, and has no cross-system snapshot '
-        'generation binding.',
-        'It cannot distinguish a restored Kanban from a missing/newer same-format journal.',
-        'The proposed external manifest gate is not installed or enforced.',
-        'Keep service startup/resume blocked; no storage redesign is included here. |',
-        '| RC-3 full runner reconciliation | OPEN | P3 runner and P2 integration owners (WP-6): '
-        'native unversioned P3 cannot attest the full card/base/objective/worktree binding '
-        'required by `RunRecord`; production start/cancel/collect remain fenced.',
+        '| RC-2 missing/newer journal binding | OPEN | P2 ops owner with Hermes owner: source startup now rejects missing, incompatible or witness-disagreeing journals and stale client generations. Native multi-system capture, installed Kanban generation presentation and preservation of the independent lock evidence still need disposable operational proof; no live restore is established. |',
+        '| RC-3 full runner reconciliation | OPEN | P3 runner and P2 integration owners (WP-6): bound protocol-1 observations exist, but production start/cancel/collect and authoritative settlement remain fenced pending custody and cancellation acceptance.',
         'Fake full-contract reconciliation is not live support.',
         'Missing/corrupt/cross-run worker evidence must stay UNKNOWN. |',
-        '| RC-4 artifact custody and destroy evidence | OPEN | P3/P2 owners: independent '
-        'immutable artifact transfer/base retention and keyed custody receipt are absent; '
-        'native collect metadata alone is insufficient.',
-        'P2 destroy reconciliation accepts typed absence but does not verify a durable original '
-        'destroy UPID completion/custody receipt.',
+        '| RC-4 artifact custody and destroy evidence | OPEN | P3/P2 owners: W2 source fakes implement independent artifact retention and keyed custody, but production storage/trust and transfer acceptance remain open; native collect metadata alone is insufficient.',
+        'P2 source destroy reconciliation requires the original successful UPID and custody receipt; installed behavior remains unverified.',
         'Keep destroy/reclaim and capacity release gated pending owner-approved proof. |',
         '| RC-5 version compatibility and upgrade/rollback | OPEN | Artifact/provisioning and '
         'P2/P3/Hermes owners: exact binary/dependency pins, native-format validation, '
         'compatibility across upgrades and a fully authorized disposable restore/rollback.',
         'WP-7 preflight and these schema tests establish no native restore capability. |',
-        '| RC-6 requeue, restart and resume | OPEN | Hermes/P6 operator: exit-75 requeue '
-        'preserving durable step identity, single issuer enforcement including a new stdio '
-        'client, no fresh-key/replacement-card bypass, exact-target authenticated read-back, '
-        'explicit owner resume gate and restart isolation.',
-        'File flock only serializes shared-journal operations; it is not a maintenance fence. |',
+        '| RC-6 requeue, restart and resume | OPEN | Hermes/P6 operator: verify installed exit-75 requeue identity, one logical service across every profile, exact-target authenticated read-back and separate owner resume authorization. Source tests now cover new stdio refusal, shared flock serialization, a durable maintenance gate and fresh-key/replacement-card UNKNOWN refusal; they do not establish live issuer isolation. |',
         '| RC-7 independent operational acceptance | OPEN | Dispatcher / owner/runtime '
         'verifier: dispatcher assigns an independent exact-SHA reviewer; owner/runtime verifier '
         'exercises only the separately authorized disposable target with sanitized SHA/digest '
@@ -709,7 +768,7 @@ RUNBOOK_STATEMENTS = {
         'Native runner fixtures build the current binary, replace transport and tmux locally, '
         'generate its real `run.json` and P3 observations, and prove the production fence and '
         'UNKNOWN reservation survive missing/corrupt/mismatched evidence.',
-        'The missing/newer journal probe characterizes RC-2 rather than claiming it repaired.',
+        'Native admission tests now reject missing/newer/older journals, stale clients and copied lock evidence, preserve refusal bytes/inodes, and exercise closed-gate crash cuts. Test-only reconstruction of native worker fixtures is not a supported journal restore procedure.',
         'Python tests check synthetic manifest custody, not a real Kanban DB or real filesystem '
         'permissions.',
         'A green suite proves this source contract only.',
@@ -988,7 +1047,7 @@ class RecoveryRunbookContract(unittest.TestCase):
                           f"non-operative/unsupported {block.kind} at line {block.line}")
             wording = normalize_wording(block.text)
             if block.kind == "fenced_code" and block.text.startswith("```json recovery-manifest-schema\n"):
-                self.assertEqual(heading, "## Manifest schema (offline contract revision 1)")
+                self.assertEqual(heading, "## Manifest schema (offline contract revision 2)")
                 # A new prose permission hidden in a schema description must also
                 # require review. Canonical JSON permits whitespace/key reordering.
                 try:

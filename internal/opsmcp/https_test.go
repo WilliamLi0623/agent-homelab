@@ -51,16 +51,17 @@ var acceptedProxmoxURLs = []string{
 func TestN01LoadConfigRequiresHTTPS(t *testing.T) {
 	dir := t.TempDir()
 	env := map[string]string{
-		"HOMELAB_OPS_MCP_PVE_NODE":       "pve-node",
-		"HOMELAB_OPS_MCP_SSH_HOSTS":      "pve-node",
-		"HOMELAB_OPS_MCP_MAX_WORKERS":    "2",
-		"HOMELAB_OPS_MCP_MAX_LARGE":      "1",
-		"HOMELAB_OPS_MCP_VM101_MAX_RUNS": "1",
-		"HOMELAB_OPS_MCP_VM101_HOST":     "pve-node",
-		"HOMELAB_OPS_MCP_STATE_PATH":     filepath.Join(dir, "state.json"),
-		"HOMELAB_OPS_MCP_AUDIT_PATH":     filepath.Join(dir, "audit.ndjson"),
-		"HOMELAB_OPS_MCP_SSH_BINARY":     "/usr/bin/ssh",
-		"HOMELAB_OPS_MCP_PVE_TOKEN":      "synthetic-n01-token",
+		"HOMELAB_OPS_MCP_PVE_NODE":          "pve-node",
+		"HOMELAB_OPS_MCP_SSH_HOSTS":         "pve-node",
+		"HOMELAB_OPS_MCP_MAX_WORKERS":       "2",
+		"HOMELAB_OPS_MCP_MAX_LARGE":         "1",
+		"HOMELAB_OPS_MCP_VM101_MAX_RUNS":    "1",
+		"HOMELAB_OPS_MCP_VM101_HOST":        "pve-node",
+		"HOMELAB_OPS_MCP_STATE_PATH":        filepath.Join(dir, "state.json"),
+		"HOMELAB_OPS_MCP_CLIENT_GENERATION": "1",
+		"HOMELAB_OPS_MCP_AUDIT_PATH":        filepath.Join(dir, "audit.ndjson"),
+		"HOMELAB_OPS_MCP_SSH_BINARY":        "/usr/bin/ssh",
+		"HOMELAB_OPS_MCP_PVE_TOKEN":         "synthetic-n01-token",
 	}
 	for _, tc := range refusedProxmoxURLs {
 		t.Run(tc.name, func(t *testing.T) {

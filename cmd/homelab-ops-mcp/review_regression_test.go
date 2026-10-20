@@ -13,14 +13,19 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
 )
 
 func configureEnv(t *testing.T, base string) {
 	t.Helper()
 	for k, v := range map[string]string{
-		"PVE_BASE_URL": base, "PVE_NODE": "pve-node", "SSH_HOSTS": "pve-node", "MAX_WORKERS": "2", "MAX_LARGE": "1", "VM101_MAX_RUNS": "1", "VM101_HOST": "pve-node", "STATE_PATH": filepath.Join(t.TempDir(), "state.json"), "AUDIT_PATH": filepath.Join(t.TempDir(), "audit.ndjson"), "SSH_BINARY": "/usr/bin/ssh", "PVE_TOKEN": "inert-test-token",
+		"CLIENT_GENERATION": "1", "PVE_BASE_URL": base, "PVE_NODE": "pve-node", "SSH_HOSTS": "pve-node", "MAX_WORKERS": "2", "MAX_LARGE": "1", "VM101_MAX_RUNS": "1", "VM101_HOST": "pve-node", "STATE_PATH": filepath.Join(t.TempDir(), "state.json"), "AUDIT_PATH": filepath.Join(t.TempDir(), "audit.ndjson"), "SSH_BINARY": "/usr/bin/ssh", "PVE_TOKEN": "inert-test-token",
 	} {
 		t.Setenv("HOMELAB_OPS_MCP_"+k, v)
+	}
+	if err := opsmcp.InitializeJournal(os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")); err != nil {
+		t.Fatal(err)
 	}
 }
 

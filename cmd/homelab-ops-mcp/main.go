@@ -60,20 +60,29 @@ func run(stdin io.Reader, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	auditFile, err := os.OpenFile(config.AuditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return errors.New("audit sink unavailable")
+	if err := opsmcp.NewServer(nil, nil, config, opsmcp.NullAudit()).CheckAdmission(); err != nil {
+		return err
 	}
-	defer auditFile.Close()
 	pve := opsmcp.NewProxmoxHTTP(opsmcp.ProxmoxHTTPConfig{BaseURL: config.PVEBaseURL, Node: config.PVENode, Pool: config.Pool, Token: config.Token})
 	ssh, err := opsmcp.NewSSHExecutor(config)
 	if err != nil {
 		return err
 	}
-	backend := newBackend(opsmcp.NewServer(pve, ssh, config, opsmcp.NewAuditLogger(auditFile)))
+	server := opsmcp.NewServer(pve, ssh, config, opsmcp.NullAudit())
+	auditFile, err := server.OpenAuditSink()
+	if err != nil {
+		return err
+	}
+	defer auditFile.Close()
+	backend := newBackend(server)
 	return serve(stdin, stdout, backend)
 }
 func serve(stdin io.Reader, stdout io.Writer, backend *stdioBackend) error {
+	if backend.server != nil {
+		if err := backend.server.CheckAdmission(); err != nil {
+			return err
+		}
+	}
 	writer := bufio.NewWriter(stdout)
 	scanner := bufio.NewScanner(stdin)
 	scanner.Buffer(make([]byte, 64*1024), maxPayload)
@@ -144,6 +153,12 @@ func (b *stdioBackend) dispatch(input rpcRequest) rpcResponse {
 	}
 	if input.JSONRPC != "2.0" || strings.TrimSpace(input.Method) == "" {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32600, Message: "Invalid Request"}}
+	}
+	if b.server != nil {
+		if err := b.server.CheckAdmission(); err != nil {
+			b.uncertain = true
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32001, Message: toolErrorText(err)}}
+		}
 	}
 	switch input.Method {
 	case "initialize":
@@ -220,6 +235,10 @@ func toolResult(id json.RawMessage, text string, isError bool) rpcResponse {
 // outcomes keep their outcome_uncertain marker so the caller exits 78 and
 // reconciles instead of retrying.
 func toolErrorText(err error) string {
+	var admission *opsmcp.AdmissionError
+	if errors.As(err, &admission) {
+		return admission.Error()
+	}
 	switch {
 	case errors.Is(err, opsmcp.ErrV1Unsupported):
 		return opsmcp.ErrV1Unsupported.Error()

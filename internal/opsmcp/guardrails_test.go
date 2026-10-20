@@ -149,8 +149,10 @@ func (f *fakeSSH) CollectRun(_ context.Context, runID, key string) (CollectResul
 }
 
 func testConfig(t *testing.T) Config {
-	return Config{
+	t.Helper()
+	cfg := Config{
 		StatePath:         filepath.Join(t.TempDir(), "operations.json"),
+		ClientGeneration:  1,
 		VM101Host:         "vm101",
 		PVEBaseURL:        "https://pve-node.example.invalid:8006",
 		PVENode:           "pve-node",
@@ -163,6 +165,10 @@ func testConfig(t *testing.T) Config {
 		TemplateVMIDLarge: 3901,
 		TemplateVMIDStd:   3900,
 	}
+	if err := InitializeJournal(cfg.StatePath); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }
 
 func TestH2RefusesProtectedVMIDsBeforeAPICall(t *testing.T) {

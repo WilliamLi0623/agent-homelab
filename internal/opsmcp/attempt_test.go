@@ -376,7 +376,7 @@ func TestAttemptRequeueSameIdentityAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	op := j["Operations"].(map[string]any)[req.IdempotencyKey].(map[string]any)
-	if j["Version"] != float64(2) || op["Attempt"] != float64(1) {
+	if j["Version"] != float64(3) || op["Attempt"] != float64(1) {
 		t.Fatal("attempt not durably versioned")
 	}
 }

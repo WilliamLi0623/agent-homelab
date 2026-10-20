@@ -13,19 +13,19 @@ procedure. [Prerequisites](../provisioning/prerequisites.md) and the
 Hermes Kanban owns scheduling; ops MCP and the forced-command runner own the
 restricted action path. Preserve the following as **one consistency boundary**.
 A Kanban-only restore is incomplete, even if its database opens successfully.
-Capture all cards/runs, not just the single-run shape used by the offline fixture.
+Capture all cards/runs; the offline inventory now models multiple runs and shared service files.
 Record explicit absence for conditional files in the private operator inventory;
 never omit something merely because its read failed.
 
 | Component | Current source format and required custody |
 | --- | --- |
 | Kanban state | Exact pinned Hermes database, journals/WAL/sidecars and card/run/review/failure/requeue identity. Determine its native consistent snapshot method against the pinned Hermes source; this package supplies no DB serializer. Stop every writer first. |
-| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 2`, `Operations` keyed by exact idempotency key. Each operation includes `Kind`, `Card`, `Attempt`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, `RunID`, `Start`, `Receipt`, `Released`, `Wire`. Optional `Terminal`, `Custody` and `Worker` preserve authoritative terminal state, an identity-bound independent custody receipt and the completed create reply. Optional `Completed` stores an immutable historical completion receipt with `RequestDigest` and `Result`. `RequestDigest` binds the result to the exact `Kind`, `Card`, `Key` and `Params`; it is a SHA-256 digest, not a signature. Preserve intent and receipts, not just terminal summaries. |
-| Ops lock, audit, intent remnants | State path plus `.lock`, configured audit file, any `.ops-intent-*` files and their original bytes/metadata. The journal embeds per-wire HTTP intent (`Method`, `Path`), receipts and reservations. An intent remnant is evidence, never a replacement journal. Copying a lock file does not copy an OS lock. Do not unlink/replace the lock inode while clients exist. |
-| Pinned requests | State path plus `.run-<run_id>`: canonical JSON `StartRunRequest` (`Host`, `Harness`, `Repo`, `BaseRef`, `ObjectiveFile`, `CardID`, `IdempotencyKey`). `RunIdentity` hashes that exact request; preserve all fields. A deterministic ID proves local identity only. |
+| Ops journal | `HOMELAB_OPS_MCP_STATE_PATH`: JSON `Version: 3`, `Operations` keyed by exact idempotency key. Each operation includes `Kind`, `Card`, `Attempt`, `Key`, `Params`, `Unknown`, `VMID`, `Profile`, `RunID`, `Start`, `Receipt`, `Released`, `Wire`. Optional `Terminal`, `Custody` and `Worker` preserve authoritative terminal state, an identity-bound independent custody receipt and the completed create reply. Optional `Completed` stores an immutable historical completion receipt with `RequestDigest` and `Result`. `RequestDigest` binds the result to the exact `Kind`, `Card`, `Key` and `Params`; it is a SHA-256 digest, not a signature. `Generation`, `Gate` and `Transitions` record the admission epoch and explicit operator transitions. Preserve intent and receipts, not just terminal summaries. |
+| Ops lock, audit, intent remnants | State path plus `.lock`, configured audit file, any `.ops-intent-*` files and their original bytes/metadata. The journal embeds per-wire HTTP intent (`Method`, `Path`), receipts and reservations. An intent remnant is evidence, never a replacement journal. Copying a lock file does not copy an OS lock. Do not unlink/replace the lock inode, including across restart. Its append-only fsynced witness binds the exact journal digest and generation to that inode; copying the bytes does not recreate continuity. |
+| Pinned requests | State path plus `.run-<run_id>`: canonical JSON `StartRunRequest` (`Host`, `Harness`, `Repo`, `BaseRef`, `ObjectiveFile`, `ObjectiveSHA256`, `WorkerID`, `CardID`, `IdempotencyKey`). `RunIdentity` hashes that exact request; preserve all fields. A deterministic ID proves local identity only. |
 | Worker records and locks | Runner state root: `transactions.lock`, `lease-<digest>`, each run's `run.json`, `events.ndjson`, `quiescence-*` evidence, and required worktree/base/branch objects. Preserve source state before any reconciliation. Private `run.json` has native capitalized fields, `result_commit`, optional `exit_code`/`process_group`; `Version` is a write counter, **not a schema version**. Never print its process capability or environment. |
 | Immutable collected artifacts | Retain actual bundle bytes, required base objects, result commit, byte length, digest and separate custody receipt bound to card/run/source SHA. Preserve original worker bundles and any already collected copies. A worker-local `result.bundle` path/hash/size is not transfer or independent retention proof. |
-| Artifact and format inventory | Retain the resolved WP-7 prerequisite manifest and its digests, exact ops/runner/Hermes source and binary identities, dependency/build recipe identities and every captured format. The public P3 schema is currently unversioned. Pin the exact compatible implementation SHA; do not invent a version handshake. |
+| Artifact and format inventory | Retain the resolved WP-7 prerequisite manifest and its digests, exact ops/runner/Hermes source and binary identities, dependency/build recipe identities and every captured format. The public runner protocol is version 1; private record `Version` remains a write counter. Pin the exact compatible implementation SHA; a supported protocol alone grants no start or settlement authority. |
 
 W5 ops keys are exactly `card:attempt:N:step`, with a canonical positive N starting
 at 1 and incrementing by one only after the previous attempt is SETTLED.
@@ -35,9 +35,7 @@ The server persists terminal confirmation and the trusted adapter's custody rece
 (`RunID`, opaque `Reference`) under the journal lock before permitting destruction
 of a worker with a recorded run. Later admissions use that saved settlement without
 contacting the destroyed worker. Missing evidence stays unsettled; a receipt cannot
-be synthesized from a worker-local path or from `Released`. Version 2 records
-without `Terminal` and `Custody` grant no settlement and are not silently upgraded
-to settled records.
+be synthesized from a worker-local path or from `Released`. Records without `Terminal` and `Custody` grant no settlement and are not silently upgraded to settled records.
 
 Completion receipts cover all five worker/run operation kinds: `create_worker`,
 `start_run`, `cancel_run`, `collect_run` and `destroy_worker`. Same-key repeats
@@ -49,9 +47,7 @@ fences. A historical completion reply is not current status or proof of
 terminal/custody settlement; it cannot by itself authorize another attempt,
 destroy or capacity release.
 
-Legacy completed v2 creates may still return their saved `Worker`, and legacy
-starts with persisted terminal confirmation AND custody may return their saved
-`Terminal`. Legacy completed `cancel_run`, `collect_run` and `destroy_worker`
+Within an admitted v3 journal, completed creates may return their saved `Worker`, and starts with persisted terminal confirmation AND custody may return their saved `Terminal`. Legacy completed `cancel_run`, `collect_run` and `destroy_worker`
 records without completion receipts intentionally refuse readback with
 `ErrOutcomeUncertain`, without reopening `Unknown` or resubmitting the operation.
 Current observations cannot reconstruct missing historical receipts; readback
@@ -61,7 +57,7 @@ fence; never replay a submitted mutation.
 
 Production custody is unavailable, so production reports not-settled and admits no
 second attempt; the existing start and native settlement fences remain intact.
-Journal v2 refuses legacy keys and older/newer journal versions without migration.
+Journal v3 refuses legacy keys and every other journal format, including v2, without migration.
 New create/start calls are blocked journal-wide by any UNKNOWN operation or
 unsettled run, including replacement cards, keys, hosts and workers.
 V1 refuses idle worker reuse and in-run switching explicitly; create per attempt,
@@ -76,6 +72,18 @@ print or copy credential values into a manifest, log, prompt, bundle or handoff.
 Inspect all served/launch homes privately for issuer configuration, cron jobs,
 hooks and plugins; recording the six issuer classes below is not proof that the
 live inventory is complete. No automatic account/provider substitution is allowed.
+
+## Enforced journal admission
+
+W7 source admission uses one journal as the sole generation authority and one logical ops service. All Hermes profiles must resolve the same journal, stable lock and audit configuration; W8 refuses independent per-profile journals. `HOMELAB_OPS_MCP_CLIENT_GENERATION` is the generation witnessed by the client or Kanban snapshot, never a value automatically refreshed from a newer journal to bypass refusal.
+
+`InitializeJournal` is an explicit fresh-install library primitive requiring an empty private directory. Startup never invokes it. Missing state, orphan evidence or a partial initialization refuses without creating or replacing a journal or lock. There is no initializer, maintenance or resume MCP tool and no live backup command in this package.
+
+`TransitionAdmission` serializes behind in-flight ops calls under the same flock. Explicit maintenance or recovery closes admission durably before an operator stops external issuers or workers. Capture records the snapshot ID and keeps the gate closed; it does not copy files or prove native quiescence. Resume is a separate explicit transition after capture and verified full-boundary read-back. Transition IDs bind exact requests and return historical acknowledgments on retry without repeating an action. Every transition increments the journal generation and is recorded in its transition log; ordinary operation writes retain that admission epoch and update the exact-byte lock witness.
+
+The writer fsyncs the intent bytes, appends and fsyncs the lock witness, renames the journal and fsyncs its directory before allowing an effect. A crash between witness and journal publication leaves disagreement and a closed gate; failed intent remnants remain evidence. A partial witness, missing lock, copied lock inode, journal digest disagreement or incompatible generation refuses without repair. The lock witness is anti-rollback evidence, not an alternative generation authority. Losing or jointly restoring the journal and witness cannot establish freshness; preserve independent custody and leave operational recovery blocked.
+
+Every new stdio startup checks admission before opening its audit sink or reading stdin. Existing clients recheck on dispatch, and backend operations and tool audit writes remain inside the flock boundary. Maintenance, recovery and captured states refuse all ordinary clients with typed `AdmissionError` and exit 78 before backend access. Resume refuses while any operation is UNKNOWN; it does not reconcile, cancel, replay or change custody. Resolving UNKNOWN during a recovery outage still requires separately authorized platform evidence and a reviewed recovery procedure; no bypass API is supplied.
 
 ## Stop, preserve, verify
 
@@ -133,7 +141,7 @@ records for every uncertain operation and compare them to the frozen inventory:
 | Create | Validate the original journal-resident per-step intent/receipt and immutable card/attempt/create-key, reserved VMID/template/profile, LXC node/host/SSH-fingerprint binding against platform readback, including pool, metadata, tags and RUNNING status before usability. Clone/boot require the original exact successful UPID; a missing UPID stays UNKNOWN even if a matching guest exists. A lost config acknowledgement can settle by exact configuration readback. Missing/ambiguous/denied evidence or a legacy record without lifecycle receipts stays UNKNOWN; inventory/card lookup cannot reconstruct issuance. `reconcile_worker` is a runner-authorized continuation: after confirmed predecessor readback it may submit never-submitted config/boot successor writes under the original operation. It is not observational and never repeats a submitted step; keep it out of planner/scheduler allowlists. Continuation during recovery needs explicit authorization for those writes. |
 | Start | Exact pinned host and deterministic run ID; authoritative card, request base/objective/worktree/harness binding and native run record. Observe status/events without inventing identity fields or resubmitting start. Native P3 evidence is insufficient today; keep UNKNOWN. |
 | Cancel | Exact run ID, card and original pinned request; authoritative cancelled terminal state, process quiescence and retained artifacts. Do not reissue cancel or equate failed/finished with cancelled. Native P3 cannot supply the complete reconciliation contract today. |
-| Destroy | Exact original guest identity and destroy intent/UPID outcome, verified platform absence and retained artifacts. A denied/missing response is not absence. Ops currently settles on typed `ErrNotFound`; this alone is insufficient to attest the original task/UPID or retained artifact custody. Never submit another DELETE or generic destroy. |
+| Destroy | Exact original guest identity and destroy intent/UPID outcome, verified platform absence and retained artifacts. A denied/missing response is not absence. Source destroy reconciliation now requires its original successful UPID, verified custody and typed absence; installed platform evidence remains unproven. Never submit another DELETE or generic destroy. |
 
 Reads named `status`/`reconcile` on the runner may update private counters/process
 observations; record this in the operator receipt and retain pre-read bytes. Run
@@ -145,24 +153,20 @@ Hermes **exit 75** requeues even with **max-retries=0**, leaving the failure cou
 unchanged. A requeued card is not a new operation or permission to retry. Keep
 issuers stopped, retain the original numbered step key and settle UNKNOWN first. Do not
 change keys, create replacement cards, unblock/reassign the card or substitute an
-account to get past uncertainty. The offline tests simulate a requeue call with
-the original key; no Hermes dispatcher is executed. New-key requeue fencing and
-complete live issuer isolation remain OPEN deployment acceptance cells.
+account to get past uncertainty. The offline tests simulate original-key requeues and fresh-key/replacement-card attempts; no Hermes dispatcher is executed. Source admission blocks fresh-key/replacement-card escape from UNKNOWN; complete live issuer isolation remains OPEN deployment acceptance.
 
 Resume needs a separate exact-target owner authorization and sanitized read-back
 receipt after **all** disagreements are resolved and platform blockers below are
 closed. A valid manifest never authorizes resume. No automatic bootstrap rerun,
 uncertain replay, worker reclaim, generic destroy or account substitution occurs.
 
-## Manifest schema (offline contract revision 1)
+## Manifest schema (offline contract revision 2)
 
 This schema is embedded to keep WP-10's four-file surface bounded. It is a proposed
 private inventory format, **not** a change to production journals or runner records.
 `tests/contracts/test_recovery_manifest.py` checks its closed shapes plus semantic
 rules using only in-memory blobs and modeled metadata; it opens no manifest path.
-For the single-run fixture each listed role is required at least once. Real
-conditional/absent files, multi-run/guest mappings and platform read-back receipts
-need an owner-reviewed expansion before operational use. An absent conditional
+Each global role is required, and every listed run requires its own complete role coverage. The `runs` array binds every run/card/attempt/worker, and each file names its run or uses an empty run ID for a shared service file. The manifest pins the journal generation and captured gate. Real conditional/absent files and platform read-back receipts still need an owner-reviewed expansion before operational use. An absent conditional
 file needs a privately verified absence receipt, never a fabricated empty file.
 The full proposed inventory, including `private_root`, must match independently
 retained original receipt evidence even if a replacement set is internally
@@ -184,7 +188,7 @@ field or credential values.
   "properties": {
     "manifest_revision": {
       "type": "integer",
-      "const": 1
+      "const": 2
     },
     "snapshot_id": {
       "type": "string",
@@ -210,7 +214,7 @@ field or credential values.
       "properties": {
         "journal": {
           "type": "integer",
-          "const": 2
+          "const": 3
         },
         "hermes_sha": {
           "type": "string",
@@ -225,7 +229,8 @@ field or credential values.
           "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
         },
         "runner_public": {
-          "const": "unversioned"
+          "type": "integer",
+          "const": 1
         },
         "worker_record": {
           "const": "private-write-counter"
@@ -238,66 +243,6 @@ field or credential values.
         "runner_sha",
         "runner_public",
         "worker_record"
-      ],
-      "additionalProperties": false
-    },
-    "identity": {
-      "type": "object",
-      "properties": {
-        "card_id": {
-          "type": "string",
-          "pattern": "^(?:[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127})$"
-        },
-        "idempotency_key": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}:attempt:[1-9][0-9]{0,9}:(create|start|cancel|collect|destroy|snapshot|rollback)$"
-        },
-        "run_id": {
-          "type": "string",
-          "pattern": "^(?:r-[a-f0-9]{48})$"
-        },
-        "vmid": {
-          "type": "integer",
-          "minimum": 3000,
-          "maximum": 3899
-        },
-        "host": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
-        },
-        "harness": {
-          "enum": [
-            "codex",
-            "claude-code",
-            "opencode"
-          ]
-        },
-        "repo": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
-        },
-        "base_ref": {
-          "type": "string",
-          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
-        },
-        "objective_file": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
-        }
-      },
-      "required": [
-        "card_id",
-        "idempotency_key",
-        "run_id",
-        "vmid",
-        "host",
-        "harness",
-        "repo",
-        "base_ref",
-        "objective_file"
       ],
       "additionalProperties": false
     },
@@ -333,7 +278,7 @@ field or credential values.
     "files": {
       "type": "array",
       "minItems": 12,
-      "maxItems": 256,
+      "maxItems": 4096,
       "items": {
         "type": "object",
         "properties": {
@@ -372,7 +317,7 @@ field or credential values.
           },
           "run_id": {
             "type": "string",
-            "pattern": "^(?:r-[a-f0-9]{48})$"
+            "pattern": "^(?:r-[a-f0-9]{48})?$"
           }
         },
         "required": [
@@ -382,6 +327,84 @@ field or credential values.
           "size",
           "snapshot_id",
           "run_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "gate": {
+      "const": "captured"
+    },
+    "runs": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "properties": {
+          "card_id": {
+            "type": "string",
+            "pattern": "^(?:[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127})$"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}:attempt:[1-9][0-9]{0,9}:(create|start|cancel|collect|destroy|snapshot|rollback)$"
+          },
+          "run_id": {
+            "type": "string",
+            "pattern": "^(?:r-[a-f0-9]{48})$"
+          },
+          "vmid": {
+            "type": "integer",
+            "minimum": 3000,
+            "maximum": 3899
+          },
+          "host": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "harness": {
+            "enum": [
+              "codex",
+              "claude-code",
+              "opencode"
+            ]
+          },
+          "repo": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "base_ref": {
+            "type": "string",
+            "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+          },
+          "objective_file": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "objective_sha256": {
+            "type": "string",
+            "pattern": "^(?:[a-f0-9]{64})$"
+          }
+        },
+        "required": [
+          "card_id",
+          "idempotency_key",
+          "run_id",
+          "vmid",
+          "host",
+          "harness",
+          "repo",
+          "base_ref",
+          "objective_file",
+          "objective_sha256"
         ],
         "additionalProperties": false
       }
@@ -395,9 +418,11 @@ field or credential values.
     "directory_mode",
     "file_mode",
     "versions",
-    "identity",
+    "runs",
     "issuers",
-    "files"
+    "files",
+    "generation",
+    "gate"
   ],
   "additionalProperties": false
 }
@@ -409,9 +434,7 @@ Upgrade, rollback, restore and subsequent resume are distinct, separately
 owner-authorized operations. Freeze all issuers and preserve the full pre-upgrade
 boundary first. Record current and candidate exact source SHAs, binary/artifact
 SHA-256 values, dependency identities, native formats, inventory digest, private
-custody references and compatibility verdict. A changed artifact version blocks
-this revision of the offline contract until a separate reviewed compatibility
-exercise exists. Do not infer compatibility from the runner's write counter or an
+custody references and compatibility verdict. A changed artifact version blocks this revision of the offline contract until a separate reviewed compatibility exercise exists. The supported source matrix is manifest revision 2, journal v3, runner protocol 1 and exact pinned Hermes/ops/runner artifacts. Old journals, future formats, older restored generations and same-format newer journals all refuse startup; none is automatically migrated. Resume requires the current captured generation, the matching snapshot ID, a manifest digest and a separately verified owner receipt; the transition advances the journal generation and invalidates every prior client generation. Do not infer compatibility from the runner's write counter or an
 HTTP success. Test the candidate only in the authorized disposable environment.
 
 On incompatibility or uncertain outcome, stop and preserve both generations.
@@ -439,11 +462,11 @@ All cells below are **OPEN**. Offline passes do not close them.
 | Cell | Status | Owner / acceptance still required |
 | --- | --- | --- |
 | RC-1 coordinated snapshot and issuer exclusion | OPEN | P6 runtime/Hermes owner: enumerate every writer/client, drain in-flight submissions, prove gateway/review/orphan/cron/hooks/plugins and independent stdio clients stay stopped; obtain native Kanban/worker consistency and recover private credentials separately. |
-| RC-2 missing/newer journal binding | OPEN | P2 ops owner with Hermes owner: production `load` accepts a missing journal as empty, and has no cross-system snapshot generation binding. It cannot distinguish a restored Kanban from a missing/newer same-format journal. The proposed external manifest gate is not installed or enforced. Keep service startup/resume blocked; no storage redesign is included here. |
-| RC-3 full runner reconciliation | OPEN | P3 runner and P2 integration owners (WP-6): native unversioned P3 cannot attest the full card/base/objective/worktree binding required by `RunRecord`; production start/cancel/collect remain fenced. Fake full-contract reconciliation is not live support. Missing/corrupt/cross-run worker evidence must stay UNKNOWN. |
-| RC-4 artifact custody and destroy evidence | OPEN | P3/P2 owners: independent immutable artifact transfer/base retention and keyed custody receipt are absent; native collect metadata alone is insufficient. P2 destroy reconciliation accepts typed absence but does not verify a durable original destroy UPID completion/custody receipt. Keep destroy/reclaim and capacity release gated pending owner-approved proof. |
+| RC-2 missing/newer journal binding | OPEN | P2 ops owner with Hermes owner: source startup now rejects missing, incompatible or witness-disagreeing journals and stale client generations. Native multi-system capture, installed Kanban generation presentation and preservation of the independent lock evidence still need disposable operational proof; no live restore is established. |
+| RC-3 full runner reconciliation | OPEN | P3 runner and P2 integration owners (WP-6): bound protocol-1 observations exist, but production start/cancel/collect and authoritative settlement remain fenced pending custody and cancellation acceptance. Fake full-contract reconciliation is not live support. Missing/corrupt/cross-run worker evidence must stay UNKNOWN. |
+| RC-4 artifact custody and destroy evidence | OPEN | P3/P2 owners: W2 source fakes implement independent artifact retention and keyed custody, but production storage/trust and transfer acceptance remain open; native collect metadata alone is insufficient. P2 source destroy reconciliation requires the original successful UPID and custody receipt; installed behavior remains unverified. Keep destroy/reclaim and capacity release gated pending owner-approved proof. |
 | RC-5 version compatibility and upgrade/rollback | OPEN | Artifact/provisioning and P2/P3/Hermes owners: exact binary/dependency pins, native-format validation, compatibility across upgrades and a fully authorized disposable restore/rollback. WP-7 preflight and these schema tests establish no native restore capability. |
-| RC-6 requeue, restart and resume | OPEN | Hermes/P6 operator: exit-75 requeue preserving durable step identity, single issuer enforcement including a new stdio client, no fresh-key/replacement-card bypass, exact-target authenticated read-back, explicit owner resume gate and restart isolation. File flock only serializes shared-journal operations; it is not a maintenance fence. |
+| RC-6 requeue, restart and resume | OPEN | Hermes/P6 operator: verify installed exit-75 requeue identity, one logical service across every profile, exact-target authenticated read-back and separate owner resume authorization. Source tests now cover new stdio refusal, shared flock serialization, a durable maintenance gate and fresh-key/replacement-card UNKNOWN refusal; they do not establish live issuer isolation. |
 | RC-7 independent operational acceptance | OPEN | Dispatcher / owner/runtime verifier: dispatcher assigns an independent exact-SHA reviewer; owner/runtime verifier exercises only the separately authorized disposable target with sanitized SHA/digest receipts. No backup/restore, guest access, live stop, deployment or second-site acceptance has occurred in WP-10. |
 
 ## Offline verification and evidence limits
@@ -481,7 +504,6 @@ after exactly one effect, then reconcile through reads at the reserved identity;
 requeued/concurrent same-key callers never resubmit a mutation. Native runner
 fixtures build the current binary, replace transport and tmux locally, generate its
 real `run.json` and P3 observations, and prove the production fence and UNKNOWN
-reservation survive missing/corrupt/mismatched evidence. The missing/newer journal
-probe characterizes RC-2 rather than claiming it repaired. Python tests check
+reservation survive missing/corrupt/mismatched evidence. Native admission tests now reject missing/newer/older journals, stale clients and copied lock evidence, preserve refusal bytes/inodes, and exercise closed-gate crash cuts. Test-only reconstruction of native worker fixtures is not a supported journal restore procedure. Python tests check
 synthetic manifest custody, not a real Kanban DB or real filesystem permissions.
 A green suite proves this source contract only. Every live cell remains OPEN.

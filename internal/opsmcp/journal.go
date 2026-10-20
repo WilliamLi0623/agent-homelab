@@ -37,6 +37,14 @@ type wireSubmission struct{ Method, Path string }
 type wireJournalContext struct{}
 type auditFenceContext struct{}
 type auditTargetContext struct{}
+type journalLockContext struct{}
+
+func (s *Server) lockFor(ctx context.Context) (func(), error) {
+	if ctx.Value(journalLockContext{}) == s {
+		return func() {}, nil
+	}
+	return s.lock()
+}
 
 func auditTarget(ctx context.Context, o *operation) {
 	if set, ok := ctx.Value(auditTargetContext{}).(func(*operation)); ok {
@@ -85,11 +93,26 @@ func (s *Server) settle(ctx context.Context, o *operation, v any) error {
 }
 
 type journal struct {
-	Version    int
-	Operations map[string]*operation
+	Version     int
+	Generation  uint64
+	Gate        string
+	Transitions []admissionEvent
+	Operations  map[string]*operation
 }
 
 func (s *Server) lock() (func(), error) {
+	unlock, err := s.lockJournal()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkAdmission(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+func (s *Server) lockJournal() (func(), error) {
 	s.operationMu.Lock()
 	if s.config.StatePath == "" {
 		s.operationMu.Unlock()
@@ -98,20 +121,21 @@ func (s *Server) lock() (func(), error) {
 	f, err := openLocked(s.config.StatePath + ".lock")
 	if err != nil {
 		s.operationMu.Unlock()
-		return nil, ErrOutcomeUncertain
+		return nil, admissionRefused("lock_evidence")
 	}
-	unlock := func() { _ = f.Close(); s.operationMu.Unlock() }
+	s.lockFile = f
+	s.writeFailed = false
+	unlock := func() { s.lockFile = nil; _ = f.Close(); s.operationMu.Unlock() }
 	if err = s.load(); err != nil {
 		unlock()
-		return nil, ErrOutcomeUncertain
+		return nil, admissionError(err)
 	}
 	return unlock, nil
 }
 func (s *Server) load() error {
 	f, err := openJournal(s.config.StatePath)
 	if errors.Is(err, os.ErrNotExist) {
-		s.operations = map[string]*operation{}
-		return nil
+		return admissionRefused("missing_journal")
 	}
 	if err != nil {
 		return err
@@ -122,8 +146,15 @@ func (s *Server) load() error {
 		return ErrOutcomeUncertain
 	}
 	var j journal
-	if err = json.Unmarshal(data, &j); err != nil || j.Version != journalVersion || j.Operations == nil {
-		return ErrOutcomeUncertain
+	if err = decodeJournalJSON(data, &j); err != nil || j.Version != journalVersion || j.Operations == nil {
+		return admissionRefused("journal_format")
+	}
+	if err = validateAdmission(j); err != nil {
+		return err
+	}
+	s.journal = j
+	if err = s.readWitness(data); err != nil {
+		return err
 	}
 	for key, o := range j.Operations {
 		if o == nil || key != o.Key || !identifier.MatchString(o.Card) || len(o.Params) == 0 || !json.Valid(o.Params) {
@@ -187,8 +218,21 @@ func (s *Server) load() error {
 	s.operations = j.Operations
 	return nil
 }
-func (s *Server) save() error {
-	data, err := json.Marshal(journal{journalVersion, s.operations})
+func (s *Server) save() (err error) {
+	if s.writeFailed || s.lockFile == nil || sameLockPath(s.lockFile) != nil {
+		return ErrOutcomeUncertain
+	}
+	defer func() {
+		if err != nil {
+			// A later error path must not overwrite a partially durable write.
+			s.writeFailed = true
+		}
+	}()
+	s.journal.Operations = s.operations
+	if err = validateAdmission(s.journal); err != nil {
+		return err
+	}
+	data, err := json.Marshal(s.journal)
 	if err != nil || len(data) > 4<<20 {
 		return ErrOutcomeUncertain
 	}
@@ -198,7 +242,7 @@ func (s *Server) save() error {
 		return err
 	}
 	name := f.Name()
-	defer os.Remove(name)
+	// Retain a failed intent file as evidence. Successful rename consumes it.
 	if _, err = f.Write(data); err == nil {
 		err = f.Sync()
 	}
@@ -209,15 +253,23 @@ func (s *Server) save() error {
 	if closeErr != nil {
 		return closeErr
 	}
+	if err = s.appendWitness(data); err != nil {
+		return err
+	}
+	if s.journalFault != nil {
+		if err = s.journalFault("witness_synced"); err != nil {
+			return err
+		}
+	}
 	if err = os.Rename(name, s.config.StatePath); err != nil {
 		return err
 	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
+	if s.journalFault != nil {
+		if err = s.journalFault("journal_renamed"); err != nil {
+			return err
+		}
 	}
-	defer d.Close()
-	return d.Sync()
+	return syncJournalDir(s.config.StatePath)
 }
 func (s *Server) submit(o *operation) error {
 	o.Unknown = true
@@ -235,7 +287,7 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 	if err != nil || s.hasToken(string(data)) {
 		return nil, ErrInvalidArguments
 	}
-	unlock, err := s.lock()
+	unlock, err := s.lockFor(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -424,7 +476,7 @@ func (s *Server) reconcile(ctx context.Context, card, key string) (any, error) {
 	if !identifier.MatchString(card) {
 		return nil, ErrInvalidArguments
 	}
-	unlock, err := s.lock()
+	unlock, err := s.lockFor(ctx)
 	if err != nil {
 		return nil, err
 	}

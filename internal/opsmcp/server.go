@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -162,6 +163,7 @@ type Limits struct {
 // or a config file; source/docs/tests use documentation values only.
 type Config struct {
 	StatePath         string
+	ClientGeneration  uint64
 	VM101Host         string
 	SSHBinary         string
 	Token             string
@@ -212,6 +214,12 @@ func LoadConfig(env map[string]string) (Config, error) {
 		*item.dst = n
 	}
 	cfg.StatePath = env["HOMELAB_OPS_MCP_STATE_PATH"]
+	generation := env["HOMELAB_OPS_MCP_CLIENT_GENERATION"]
+	clientGeneration, err := strconv.ParseUint(generation, 10, 64)
+	if err != nil || clientGeneration == 0 || strconv.FormatUint(clientGeneration, 10) != generation {
+		return Config{}, ErrInvalidArguments
+	}
+	cfg.ClientGeneration = clientGeneration
 	cfg.AuditPath = env["HOMELAB_OPS_MCP_AUDIT_PATH"]
 	cfg.VM101Host = env["HOMELAB_OPS_MCP_VM101_HOST"]
 	cfg.SSHBinary = env["HOMELAB_OPS_MCP_SSH_BINARY"]
@@ -315,15 +323,20 @@ type CollectResult struct {
 // Server serializes admission and submissions, including other local processes
 // using the same durable journal. An intent remains UNKNOWN until read-back.
 type Server struct {
-	proxmox     ProxmoxAPI
-	ssh         SSHExecutor
-	config      Config
-	audit       *AuditLogger
-	token       string
-	mutex       sync.Mutex
-	operationMu sync.Mutex
-	operations  map[string]*operation
-	lastReply   any
+	proxmox      ProxmoxAPI
+	ssh          SSHExecutor
+	config       Config
+	audit        *AuditLogger
+	token        string
+	mutex        sync.Mutex
+	operationMu  sync.Mutex
+	operations   map[string]*operation
+	lastReply    any
+	journal      journal
+	lockFile     *os.File
+	witness      journalWitness
+	writeFailed  bool
+	journalFault func(string) error // test-only crash cut; never configured by clients
 }
 
 func NewServer(p ProxmoxAPI, ssh SSHExecutor, cfg Config, audit *AuditLogger) *Server {
@@ -512,6 +525,11 @@ func (s *Server) CreateWorker(ctx context.Context, r CreateWorkerRequest) (Worke
 	return v.(WorkerView), nil
 }
 func (s *Server) ListWorkers(ctx context.Context) ([]WorkerView, error) {
+	unlock, err := s.lockFor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	gs, err := s.proxmox.ListWorkers(ctx)
 	if err != nil {
 		return nil, err
@@ -529,6 +547,11 @@ func (s *Server) GetWorker(ctx context.Context, id int) (WorkerView, error) {
 	if err := validateVMID(id); err != nil {
 		return WorkerView{}, err
 	}
+	unlock, err := s.lockFor(ctx)
+	if err != nil {
+		return WorkerView{}, err
+	}
+	defer unlock()
 	g, err := s.proxmox.GetGuest(ctx, id)
 	if err != nil {
 		return WorkerView{}, err
@@ -707,6 +730,19 @@ func (s *Server) GetRun(ctx context.Context, id string) (RunRecord, error) {
 	if !identifier.MatchString(id) {
 		return RunRecord{}, ErrInvalidArguments
 	}
+	unlock, err := s.lockFor(ctx)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	defer unlock()
+	return s.getRun(ctx, id)
+}
+
+// getRun is used by mutations that already hold the admission lock.
+func (s *Server) getRun(ctx context.Context, id string) (RunRecord, error) {
+	if !identifier.MatchString(id) {
+		return RunRecord{}, ErrInvalidArguments
+	}
 	r, err := s.ssh.GetRun(ctx, id)
 	if err != nil {
 		return RunRecord{}, err
@@ -727,6 +763,11 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) (TailResult,
 	if lines > 200 {
 		lines = 200
 	}
+	unlock, err := s.lockFor(ctx)
+	if err != nil {
+		return TailResult{}, err
+	}
+	defer unlock()
 	records, err := s.ssh.TailRun(ctx, id, lines)
 	if err != nil {
 		return TailResult{}, err
@@ -751,7 +792,7 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) (TailResult,
 }
 func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
 	_, err := s.mutate(ctx, "cancel_run", card, key, "cancel", map[string]string{"run_id": id}, func(ctx context.Context, o *operation) (any, error) {
-		r, err := s.GetRun(ctx, id)
+		r, err := s.getRun(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -787,7 +828,7 @@ func (s *Server) TransferRun(ctx context.Context, id, card, key string) (Collect
 }
 func (s *Server) collectRun(ctx context.Context, id, card, key string, transfer bool) (CollectResult, error) {
 	v, err := s.mutate(ctx, "collect_run", card, key, "collect", map[string]string{"run_id": id}, func(ctx context.Context, o *operation) (any, error) {
-		r, err := s.GetRun(ctx, id)
+		r, err := s.getRun(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -832,6 +873,11 @@ func (s *Server) ReconcileWorker(ctx context.Context, id int, card string) (Work
 	if err := validateVMID(id); err != nil {
 		return WorkerView{}, err
 	}
+	unlock, err := s.lockFor(ctx)
+	if err != nil {
+		return WorkerView{}, err
+	}
+	defer unlock()
 	g, err := s.proxmox.GetGuest(ctx, id)
 	if err != nil {
 		return WorkerView{}, err
@@ -1188,6 +1234,10 @@ func (s *Server) hasToken(text string) bool {
 	return false
 }
 func safeError(err error) error {
+	var admission *AdmissionError
+	if errors.As(err, &admission) {
+		return admission
+	}
 	for _, known := range []error{ErrV1Unsupported, ErrAttemptUnsettled, ErrUnsupportedRunContract, ErrOutcomeUncertain, ErrInvalidArguments, ErrVMIDRefused, ErrPoolMismatch, ErrTagMismatch, ErrNotFound, ErrIdempotencyConflict, ErrLimitExceeded, ErrUnknownUnresolved} {
 		if errors.Is(err, known) {
 			return known
@@ -1198,6 +1248,15 @@ func safeError(err error) error {
 
 // RefuseToolCall audits dispatch refusals with a fixed identity and no caller data.
 func (s *Server) RefuseToolCall() error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.refuseToolCall()
+}
+
+func (s *Server) refuseToolCall() error {
 	if err := s.audit.Write("scheduler", "invalid", "", "refused", 0, "", time.Now()); err != nil {
 		return ErrOutcomeUncertain
 	}
@@ -1206,6 +1265,12 @@ func (s *Server) RefuseToolCall() error {
 
 // CallTool is the single audit/reply boundary, including rejected arguments.
 func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage) (value any, err error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	ctx = context.WithValue(ctx, journalLockContext{}, s)
 	known := name == "reuse_worker" || name == "switch_harness"
 	for _, tool := range ToolTable() {
 		if tool.Name == name {
@@ -1214,7 +1279,7 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 		}
 	}
 	if !known {
-		return nil, s.RefuseToolCall()
+		return nil, s.refuseToolCall()
 	}
 	start := time.Now()
 	profile := "scheduler"
