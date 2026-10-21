@@ -83,7 +83,12 @@ PID/start-time identity. Crash or lost reply never authorizes another launch.
 The supervisor has its own deadline even if the worker is lost.
 
 After spawn, terminal cancellation requires descendant quiescence using the
-process group, pidfds and subreaper ancestry. If the supervisor disappears before
+process group, pidfds and subreaper ancestry. The supervisor re-enumerates and
+reaps until two empty descendant censuses are each backed by `wait4` returning
+`ECHILD`; a zero return means children still exist and never authorizes proof.
+Cancellation and worker budget expiry kill observed descendants while keeping
+the supervisor alive to complete that proof. Cleanup timeout or incomplete
+observations retain UNKNOWN with `quiescent=false`. If the supervisor disappears before
 proof, an empty process scan cannot establish termination of detached children;
 status remains UNKNOWN. Inherited output descriptors have bounded waits. Ops
 fake transports reconcile the original cancellation key and quiescence receipt

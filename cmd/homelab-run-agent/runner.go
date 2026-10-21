@@ -973,96 +973,59 @@ func ownedProcesses(r record) ([]processIdentity, error) {
 	return out, nil
 }
 func quiesce(r record) error {
-	if r.ProcessGroup > 0 && r.ProcessStart == "" {
-		return errors.New("unbound process identity")
-	}
-	leader, _, _, le := processInfo(r.ProcessGroup)
-	bound := le == nil && r.ProcessStart != "" && leader.Start == r.ProcessStart
-	if r.WorkerStarted && !bound && !r.Quiescent {
-		proof, e := readBounded(r.ProofPath, 256)
-		if e != nil || string(proof) != r.ProcessStart || r.ProcessStart == "" {
+	// A never-spawned worker may already have acknowledged cancellation. Every
+	// spawned worker needs the supervisor's bound child-exhaustion proof; neither
+	// a previous flag nor an empty /proc scan substitutes for that proof.
+	if !r.WorkerStarted && r.Quiescent {
+		ps, err := ownedProcesses(r)
+		if err != nil || len(ps) != 0 {
 			return ErrOutcomeUncertain
 		}
+		return nil
+	}
+	if r.ProcessGroup <= 0 || r.ProcessStart == "" {
+		return ErrOutcomeUncertain
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	seen := map[int]processIdentity{}
-	controlled := r.Quiescent
-	for {
-		ps, e := ownedProcesses(r)
-		if e != nil {
-			return e
+	empty := false
+	for time.Now().Before(deadline) {
+		ps, err := ownedProcesses(r)
+		if err != nil {
+			return err
 		}
 		for _, p := range ps {
-			seen[p.PID] = p
-			if e = signalIdentity(p, syscall.SIGSTOP); e != nil {
-				return e
-			}
-		}
-		// Rescan after all observed processes are stopped; newly forked descendants must also stop.
-		next, e := ownedProcesses(r)
-		if e != nil {
-			return e
-		}
-		stable := true
-		for _, p := range next {
-			if prior, ok := seen[p.PID]; !ok || prior.Start != p.Start {
-				stable = false
-			}
-		}
-		if stable {
-			// Loss of the subreaper before we stopped its descendants can hide
-			// reparented, environment-free children. Absence is not proof.
-			if r.WorkerStarted && !controlled {
-				alive, err := processAlive(processIdentity{PID: r.ProcessGroup, Start: r.ProcessStart})
-				if err != nil {
+			// Killing the subreaper would destroy our last discovery link to
+			// detached, environment-free children. Kill the harness/descendants
+			// and let the supervisor finish its authoritative cleanup instead.
+			if p.PID != r.ProcessGroup {
+				if err := killIdentity(p); err != nil {
 					return err
 				}
-				if !alive {
-					proof, err := readBounded(r.ProofPath, 256)
-					if err != nil || string(proof) != r.ProcessStart || r.ProcessStart == "" {
-						return ErrOutcomeUncertain
-					}
-				}
-			}
-			controlled = true
-			for pid, p := range seen {
-				if pid == r.ProcessGroup {
-					continue
-				}
-				if e = killIdentity(p); e != nil {
-					return e
-				}
-			}
-			if p, ok := seen[r.ProcessGroup]; ok {
-				if e = killIdentity(p); e != nil {
-					return e
-				}
 			}
 		}
-		remaining := false
-		for _, p := range seen {
-			alive, e := processAlive(p)
-			if e != nil {
-				return e
-			}
-			if alive {
-				remaining = true
-			}
+		alive, err := processAlive(processIdentity{PID: r.ProcessGroup, Start: r.ProcessStart})
+		if err != nil {
+			return err
 		}
-		if stable && !remaining {
-			ps, e = ownedProcesses(r)
-			if e != nil {
-				return e
+		if !alive {
+			proof, err := readBounded(r.ProofPath, 256)
+			if err != nil || string(proof) != r.ProcessStart {
+				return ErrOutcomeUncertain
 			}
 			if len(ps) == 0 {
-				return nil
+				if empty {
+					return nil
+				}
+				empty = true
+			} else {
+				empty = false
 			}
-		}
-		if time.Now().After(deadline) {
-			return errors.New("descendant quiescence unproven")
+		} else {
+			empty = false
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	return ErrOutcomeUncertain
 }
 func killIdentity(p processIdentity) error { return signalIdentity(p, syscall.SIGKILL) }
 func processGroupExists(group int) bool {
@@ -1314,7 +1277,7 @@ func (s *Store) Worker(id, harness, worktree string) (result error) {
 			return e
 		}
 		wait = <-waited
-		// The scan above proved quiescence before killing the supervisor.
+		// The supervisor proved child exhaustion before exiting.
 		r.Quiescent = true
 	}
 	// Another cancel caller may already have proved quiescence.

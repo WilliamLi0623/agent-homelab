@@ -91,37 +91,8 @@ func supervise() int {
 		os.Exit(125)
 	}
 	r := record{ProcessGroup: self.PID, ProcessStart: self.Start}
-	cleanupDeadline := time.Now().Add(3 * time.Second)
-	for {
-		ps, err := ownedProcesses(r)
-		if err != nil {
-			os.Exit(125)
-		}
-		remaining := false
-		for _, p := range ps {
-			if p.PID == self.PID {
-				continue
-			}
-			remaining = true
-			if killIdentity(p) != nil {
-				os.Exit(125)
-			}
-		}
-		// Adopted descendants must be reaped as well as killed.
-		for {
-			var status syscall.WaitStatus
-			pid, e := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
-			if e != nil || pid <= 0 {
-				break
-			}
-		}
-		if !remaining {
-			break
-		}
-		if time.Now().After(cleanupDeadline) {
-			os.Exit(125)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if err := cleanupSupervisor(r, time.Now().Add(3*time.Second), ownedProcesses, reapChildren); err != nil {
+		return 125
 	}
 	proof := os.Getenv("HOMELAB_RUN_PROOF")
 	if proof == "" || atomicFile(proof, []byte(self.Start)) != nil {
@@ -131,6 +102,70 @@ func supervise() int {
 		code = 128
 	}
 	return code
+}
+
+// A /proc census can miss a child that replaced itself between enumeration and
+// inspection. Only the subreaper can establish that no children remain. Keep it
+// alive until two fresh empty censuses are each backed by ECHILD. The callbacks
+// permit deterministic fault/interleaving tests without changing kernel inputs.
+func cleanupSupervisor(r record, deadline time.Time, scan func(record) ([]processIdentity, error), reap func() (bool, error)) error {
+	empty := false
+	for time.Now().Before(deadline) {
+		// Drain adopted zombies before scanning: a fast replacing chain can
+		// otherwise make each census increasingly expensive to inspect.
+		exhausted, err := reap()
+		if err != nil {
+			return err
+		}
+		ps, err := scan(r)
+		if err != nil {
+			return err
+		}
+		remaining := false
+		for _, p := range ps {
+			if p.PID == r.ProcessGroup {
+				continue
+			}
+			remaining = true
+			if err := killIdentity(p); err != nil {
+				return err
+			}
+		}
+		if !remaining && exhausted {
+			if empty {
+				return nil
+			}
+			empty = true
+		} else {
+			empty = false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return ErrOutcomeUncertain
+}
+
+func reapChildren() (bool, error) {
+	// Bound each reap batch so continuous exits cannot bypass cleanup's deadline.
+	for n := 0; n < 4096; n++ {
+		var status syscall.WaitStatus
+		// Include clone children with a non-SIGCHLD exit signal as well. This
+		// runs only after cmd.Run has reaped the direct harness process.
+		pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG|unix.WALL, nil)
+		switch {
+		case errors.Is(err, syscall.EINTR):
+			continue
+		case errors.Is(err, syscall.ECHILD):
+			return true, nil
+		case err != nil:
+			return false, err
+		case pid == 0:
+			// Children still exist, even if this /proc census missed them.
+			return false, nil
+		case pid < 0:
+			return false, ErrOutcomeUncertain
+		}
+	}
+	return false, nil
 }
 
 // A pidfd closes the race between checking start ticks and signalling a PID.
