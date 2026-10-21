@@ -144,14 +144,16 @@ func signalIdentity(p processIdentity, signal syscall.Signal) error {
 		return e
 	}
 	defer unix.Close(fd)
-	current, _, state, e := processInfo(p.PID)
+	current, _, _, e := processInfo(p.PID)
 	if errors.Is(e, os.ErrNotExist) {
 		return nil
 	}
 	if e != nil {
 		return e
 	}
-	if state == 'Z' || current.Start != p.Start {
+	// A zombie leader can still have live threads. The pidfd addresses the
+	// entire pinned thread group, including when its main thread has exited.
+	if current.Start != p.Start {
 		return nil
 	}
 	e = unix.PidfdSendSignal(fd, signal, nil, 0)

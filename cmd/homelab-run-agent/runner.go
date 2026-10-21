@@ -689,8 +689,10 @@ func (s *Store) reconcile(id string) (record, error) {
 		}
 		r.LiveProcesses = len(owned)
 		if !terminal(r.State) {
-			leader, _, state, err := processInfo(r.ProcessGroup)
-			bound := err == nil && state != 'Z' && r.ProcessStart != "" && leader.Start == r.ProcessStart
+			bound, err := processAlive(processIdentity{PID: r.ProcessGroup, Start: r.ProcessStart})
+			if err != nil {
+				return err
+			}
 			if len(owned) > 0 && bound && r.WorkerStarted && !r.CancelRequested {
 				r.State = "running"
 			} else {
@@ -859,22 +861,35 @@ type processIdentity struct {
 }
 
 func processInfo(pid int) (processIdentity, int, byte, error) {
-	b, e := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if e != nil {
-		return processIdentity{}, 0, 0, e
+	for attempt := 0; ; attempt++ {
+		b, e := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		// An already opened proc file can return ESRCH as its task exits.
+		// Reopen it for fresh evidence; persistent read errors stay uncertain.
+		if errors.Is(e, syscall.ESRCH) && attempt < 2 {
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		if e != nil {
+			return processIdentity{}, 0, 0, e
+		}
+		return parseProcessInfo(b, pid)
 	}
+}
+
+func parseProcessInfo(b []byte, pid int) (processIdentity, int, byte, error) {
 	i := strings.LastIndex(string(b), ") ")
 	if i < 0 {
 		return processIdentity{}, 0, 0, errors.New("invalid stat")
 	}
 	fields := strings.Fields(string(b[i+2:]))
-	if len(fields) < 20 {
+	if len(fields) < 20 || len(fields[0]) != 1 || !strings.ContainsRune("RSDTtZXxKWPI", rune(fields[0][0])) {
 		return processIdentity{}, 0, 0, errors.New("short stat")
 	}
 	group, e := strconv.Atoi(fields[2])
 	parent, pe := strconv.Atoi(fields[1])
-	if pe != nil {
-		return processIdentity{}, 0, 0, pe
+	_, se := strconv.ParseUint(fields[19], 10, 64)
+	if pe != nil || parent < 0 || se != nil {
+		return processIdentity{}, 0, 0, errors.New("invalid process identity")
 	}
 	return processIdentity{PID: pid, Parent: parent, Start: fields[19]}, group, fields[0][0], e
 }
@@ -891,9 +906,13 @@ func ownedProcesses(r record) ([]processIdentity, error) {
 			continue
 		}
 		p, _, _, err := processInfo(pid)
-		if err == nil {
-			all[pid] = p
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
 		}
+		all[pid] = p
 	}
 	leader, hasLeader := all[r.ProcessGroup]
 	boundLeader := hasLeader && r.ProcessStart != "" && leader.Start == r.ProcessStart
@@ -902,9 +921,12 @@ func ownedProcesses(r record) ([]processIdentity, error) {
 		if e != nil {
 			continue
 		}
-		p, g, state, e := processInfo(pid)
-		if e != nil || state == 'Z' {
-			continue
+		p, g, _, e := processInfo(pid)
+		if e != nil {
+			if errors.Is(e, os.ErrNotExist) {
+				continue
+			}
+			return nil, e
 		}
 		owned := false
 		if boundLeader {
@@ -939,7 +961,13 @@ func ownedProcesses(r record) ([]processIdentity, error) {
 			}
 		}
 		if owned {
-			out = append(out, p)
+			alive, err := processAlive(p)
+			if err != nil {
+				return nil, err
+			}
+			if alive {
+				out = append(out, p)
+			}
 		}
 	}
 	return out, nil
@@ -966,11 +994,8 @@ func quiesce(r record) error {
 		}
 		for _, p := range ps {
 			seen[p.PID] = p
-			current, _, state, e := processInfo(p.PID)
-			if e == nil && state != 'Z' && current.Start == p.Start {
-				if e = signalIdentity(p, syscall.SIGSTOP); e != nil {
-					return e
-				}
+			if e = signalIdentity(p, syscall.SIGSTOP); e != nil {
+				return e
 			}
 		}
 		// Rescan after all observed processes are stopped; newly forked descendants must also stop.
@@ -988,8 +1013,11 @@ func quiesce(r record) error {
 			// Loss of the subreaper before we stopped its descendants can hide
 			// reparented, environment-free children. Absence is not proof.
 			if r.WorkerStarted && !controlled {
-				current, _, state, err := processInfo(r.ProcessGroup)
-				if err != nil || state == 'Z' || current.Start != r.ProcessStart {
+				alive, err := processAlive(processIdentity{PID: r.ProcessGroup, Start: r.ProcessStart})
+				if err != nil {
+					return err
+				}
+				if !alive {
 					proof, err := readBounded(r.ProofPath, 256)
 					if err != nil || string(proof) != r.ProcessStart || r.ProcessStart == "" {
 						return ErrOutcomeUncertain
@@ -1012,9 +1040,12 @@ func quiesce(r record) error {
 			}
 		}
 		remaining := false
-		for pid, p := range seen {
-			current, _, state, e := processInfo(pid)
-			if e == nil && current.Start == p.Start && state != 'Z' {
+		for _, p := range seen {
+			alive, e := processAlive(p)
+			if e != nil {
+				return e
+			}
+			if alive {
 				remaining = true
 			}
 		}
@@ -1035,12 +1066,24 @@ func quiesce(r record) error {
 }
 func killIdentity(p processIdentity) error { return signalIdentity(p, syscall.SIGKILL) }
 func processGroupExists(group int) bool {
-	entries, _ := os.ReadDir("/proc")
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return true // Incomplete evidence cannot prove absence.
+	}
 	for _, ent := range entries {
-		pid, _ := strconv.Atoi(ent.Name())
-		_, g, state, e := processInfo(pid)
-		if e == nil && g == group && state != 'Z' {
+		pid, err := strconv.Atoi(ent.Name())
+		if err != nil {
+			continue
+		}
+		p, g, _, e := processInfo(pid)
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
 			return true
+		}
+		if e == nil && g == group {
+			alive, err := processAlive(p)
+			if err != nil || alive {
+				return true
+			}
 		}
 	}
 	return false
