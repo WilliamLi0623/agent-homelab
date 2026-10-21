@@ -8,7 +8,7 @@ import (
 )
 
 func TestP3RunOptionalResultCommitPresence(t *testing.T) {
-	r := StartRunRequest{
+	r := StartRunRequest{Budget: testBudget(),
 		WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "pve-node", Harness: HarnessCodex, Repo: "/work/example",
 		BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md",
 		CardID: "c1", IdempotencyKey: "c1:attempt:1:start",

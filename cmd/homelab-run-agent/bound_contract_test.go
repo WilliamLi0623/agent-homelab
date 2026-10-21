@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 )
@@ -23,7 +24,7 @@ func boundWire(t *testing.T, c Command) map[string]any {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256(objective)
-	return map[string]any{"protocol_version": 1, "run_id": c.RunID, "card_id": "c1", "attempt": 1, "host": "example.invalid", "worker_id": 3000, "worktree": c.Worktree, "base": head, "objective_file": "fixture.txt", "objective_sha256": hex.EncodeToString(digest[:]), "harness": c.Harness}
+	return map[string]any{"runtime_seconds": 60, "file_size_bytes": 1048576, "protocol_version": 1, "run_id": c.RunID, "card_id": "c1", "attempt": 1, "host": "example.invalid", "worker_id": 3000, "worktree": c.Worktree, "base": head, "objective_file": "fixture.txt", "objective_sha256": hex.EncodeToString(digest[:]), "harness": c.Harness}
 }
 func wireCommand(t *testing.T, request map[string]any) Command {
 	t.Helper()
@@ -143,6 +144,9 @@ func TestW1TerminalRequiresQuiescence(t *testing.T) {
 // Only test fixtures may synthesize a binding. Production never upgrades legacy records.
 func boundCommand(t *testing.T, c Command) Command { return wireCommand(t, boundWire(t, c)) }
 func boundRecord(r record) record {
+	if r.Created.IsZero() {
+		r.Created = time.Now().UTC()
+	}
 	if r.Harness == "" {
 		r.Harness = "codex"
 	}
@@ -153,7 +157,7 @@ func boundRecord(r record) record {
 		r.Base = strings.Repeat("a", 40)
 	}
 	h := sha256.Sum256([]byte("fixture\n"))
-	r.Request = runcontract.Request{ProtocolVersion: 1, RunID: r.ID, CardID: "c1", Attempt: 1, Host: "example.invalid", WorkerID: 3000, Worktree: r.Worktree, Base: r.Base, ObjectiveFile: "fixture.txt", ObjectiveSHA256: hex.EncodeToString(h[:]), Harness: r.Harness}
+	r.Request = runcontract.Request{Budget: runcontract.Budget{RuntimeSeconds: 60, FileSizeBytes: 1048576}, ProtocolVersion: 1, RunID: r.ID, CardID: "c1", Attempt: 1, Host: "example.invalid", WorkerID: 3000, Worktree: r.Worktree, Base: r.Base, ObjectiveFile: "fixture.txt", ObjectiveSHA256: hex.EncodeToString(h[:]), Harness: r.Harness}
 	r.RequestHash = r.Request.Hash()
 	return r
 }

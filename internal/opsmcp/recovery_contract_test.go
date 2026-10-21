@@ -110,7 +110,7 @@ func TestRecoveryContractLostReplies(t *testing.T) {
 			p := &recoveryPlatform{fakeProxmox: newFakeProxmox(), lost: step}
 			r := &recoveryRuns{fakeSSH: newFakeSSH(), lost: step}
 			s := NewServer(p, r, cfg, NullAudit())
-			req := StartRunRequest{WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+			req := StartRunRequest{Budget: testBudget(), WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 			create := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
 			if step == "cancel" {
 				if _, err := s.StartRun(ctx, req); err != nil {

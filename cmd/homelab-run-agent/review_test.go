@@ -282,23 +282,28 @@ func pidString(pid int) string { b, _ := json.Marshal(pid); return string(b) }
 
 func TestReviewFinishedCancelStillKillsGroup(t *testing.T) {
 	s, c := startFixture(t, "exit 0\n")
-	cmd := exec.Command("/bin/sleep", "30")
-	cmd.Env = []string{}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	if _, err := s.Start(c); err != nil {
 		t.Fatal(err)
 	}
-	defer cmd.Wait()
-	defer cmd.Process.Kill()
-	p, _, _, err := processInfo(cmd.Process.Pid)
-	if err != nil {
+	marker := filepath.Join(t.TempDir(), "ready")
+	branchHarness(t, "echo $$ > "+shellQuote(marker)+"\nexec sleep 30")
+	done := make(chan error, 1)
+	go func() { done <- s.Worker(c.RunID, c.Harness, c.Worktree); close(done) }()
+	p := waitW3PID(t, marker)
+	t.Cleanup(func() {
+		_ = killIdentity(p)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("fixture worker did not finish")
+		}
+	})
+	// A stale terminal label is not proof. Use the real supervisor so that
+	// cancellation must obtain child exhaustion before acknowledging success.
+	if _, err := s.update(c.RunID, func(r *record) error { r.State = "finished"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	os.MkdirAll(s.runDir(c.RunID), 0700)
-	if err = s.write(boundRecord(record{ID: c.RunID, Worktree: c.Worktree, Harness: c.Harness, State: "finished", ProcessGroup: p.PID, ProcessStart: p.Start, WorkerStarted: true})); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = s.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: c.RunID}); err != nil {
+	if _, err := s.Execute(Command{ProtocolVersion: 1, Action: "cancel", RunID: c.RunID}); err != nil {
 		t.Fatal(err)
 	}
 	if processAliveForTest(p.PID) {

@@ -30,6 +30,7 @@ type P3RunObservation struct {
 	Quiescent        bool   `json:"quiescent"`
 	LiveProcesses    int    `json:"live_processes"`
 	CancelRequested  bool   `json:"cancel_requested"`
+	CancelReceipt    string `json:"cancel_receipt,omitempty"`
 	Bytes            uint64 `json:"bytes"`
 	Lines            uint64 `json:"lines"`
 	Truncated        bool   `json:"truncated"`
@@ -127,7 +128,7 @@ func decodeP3Run(b []byte, r StartRunRequest) (P3RunObservation, error) {
 		"bytes": &p.Bytes, "lines": &p.Lines, "truncated": &p.Truncated,
 		"outcome_uncertain": &p.OutcomeUncertain,
 	}
-	optional := map[string]any{"exit_code": &p.ExitCode, "result_commit": &resultCommit}
+	optional := map[string]any{"exit_code": &p.ExitCode, "result_commit": &resultCommit, "cancel_receipt": &p.CancelReceipt}
 	request := nativeRequest(r)
 	if request.Validate() != nil || decodeP3Object(b, required, optional) != nil || p.ProtocolVersion != runcontract.Version || p.RequestHash != request.Hash() || p.Attempt != request.Attempt || p.RunID != runIdentity(r) ||
 		p.Harness != string(r.Harness) || !validHarness(Harness(p.Harness), []string{"codex", "claude-code", "opencode"}) ||
@@ -136,6 +137,10 @@ func decodeP3Run(b []byte, r StartRunRequest) (P3RunObservation, error) {
 		(resultCommit != nil && !p3Commit.MatchString(*resultCommit)) ||
 		!p3Exit(p.ExitCode) || p.LiveProcesses < 0 || p.Lines > p.Bytes || p.Bytes > math.MaxInt64 ||
 		(p.State == "outcome_uncertain" && !p.OutcomeUncertain) {
+		return P3RunObservation{}, ErrOutcomeUncertain
+	}
+	if (p.CancelRequested && p.CancelReceipt != request.CancellationReceipt()) ||
+		(!p.CancelRequested && p.CancelReceipt != "") || (p.State == "cancelled" && !p.CancelRequested) {
 		return P3RunObservation{}, ErrOutcomeUncertain
 	}
 	if resultCommit != nil {

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 PROFILES = ('shared', 'planner', 'scheduler', 'runner', 'vm101-runner')
 INPUTS = tuple('HOMELAB_OPS_MCP_' + name for name in (
     'PVE_BASE_URL', 'PVE_NODE', 'PVE_TOKEN', 'SSH_HOSTS', 'VM101_HOST',
-    'SSH_BINARY', 'STATE_PATH', 'CLIENT_GENERATION', 'AUDIT_PATH', 'MAX_WORKERS', 'MAX_LARGE'))
+    'SSH_BINARY', 'STATE_PATH', 'CLIENT_GENERATION', 'AUDIT_PATH', 'MAX_WORKERS', 'MAX_LARGE', 'RUN_RUNTIME_SECONDS', 'RUN_FILE_SIZE_BYTES'))
 ENVIRONMENT = {name: '${' + name + '}' for name in INPUTS}
 ENVIRONMENT['HOMELAB_OPS_MCP_VM101_MAX_RUNS'] = '0'
 
@@ -87,6 +87,11 @@ def validate_values(env):
             raise ConfigError()
     if int(get('MAX_LARGE')) > int(get('MAX_WORKERS')) or get('VM101_MAX_RUNS') != '0':
         raise ConfigError()
+    for name, low, high in (('RUN_RUNTIME_SECONDS', 1, 86400),
+                            ('RUN_FILE_SIZE_BYTES', 1048576, 1073741824)):
+        value = get(name)
+        if re.fullmatch(r'[0-9]{1,10}', value) is None or not low <= int(value) <= high:
+            raise ConfigError()
     generation = get('CLIENT_GENERATION')
     if re.fullmatch(r'[1-9][0-9]{0,19}', generation) is None or int(generation) > 2**64 - 1:
         raise ConfigError()

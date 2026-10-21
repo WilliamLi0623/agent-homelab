@@ -589,7 +589,7 @@ func TestW4LXCHostMismatchAndActiveRunDestroy(t *testing.T) {
 	if _, err := s.CreateWorker(context.Background(), lxcRequest()); err != nil {
 		t.Fatal(err)
 	}
-	req := StartRunRequest{Host: "vm101", Harness: HarnessCodex, Repo: "/work/repo", BaseRef: "main",
+	req := StartRunRequest{Budget: testBudget(), Host: "vm101", Harness: HarnessCodex, Repo: "/work/repo", BaseRef: "main",
 		ObjectiveFile: "/work/objective.txt", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 	if _, err := s.StartRun(context.Background(), req); err == nil || s.ssh.(*fakeSSH).startCalls != 0 {
 		t.Fatal("independently supplied host bypassed worker receipt")

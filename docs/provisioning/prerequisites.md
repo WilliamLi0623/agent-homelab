@@ -161,6 +161,8 @@ the manifest. Unknown names and omissions are invalid.
 | `HOMELAB_OPS_MCP_PVE_NODE` | Valid node identifier. |
 | `HOMELAB_OPS_MCP_SSH_HOSTS` | Nonempty allowed hosts including the VM101 host. |
 | `HOMELAB_OPS_MCP_MAX_WORKERS` | Nonnegative worker limit, within the declared range capacity. |
+| `HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS` | Required deployment-owned run wall budget, 1–86400 seconds; no default. |
+| `HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES` | Required inherited hard per-file write limit, 1048576–1073741824 bytes; no default. |
 | `HOMELAB_OPS_MCP_MAX_LARGE` | Nonnegative limit no larger than the worker limit. |
 | `HOMELAB_OPS_MCP_VM101_MAX_RUNS` | 0 or 1. |
 | `HOMELAB_OPS_MCP_STATE_PATH` | Absolute private state path. |

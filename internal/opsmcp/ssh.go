@@ -279,5 +279,5 @@ func runIdentity(r StartRunRequest) string { return RunIdentity(r) }
 // The attempt is parsed from W5's canonical key, never inferred from sequence.
 func nativeRequest(r StartRunRequest) runcontract.Request {
 	attempt, _ := parseStepKey(r.CardID, r.IdempotencyKey, "start")
-	return runcontract.Request{ProtocolVersion: runcontract.Version, RunID: runIdentity(r), CardID: r.CardID, Attempt: int64(attempt), Host: r.Host, WorkerID: r.WorkerID, Worktree: r.Repo, Base: r.BaseRef, ObjectiveFile: r.ObjectiveFile, ObjectiveSHA256: r.ObjectiveSHA256, Harness: string(r.Harness)}
+	return runcontract.Request{Budget: r.Budget, ProtocolVersion: runcontract.Version, RunID: runIdentity(r), CardID: r.CardID, Attempt: int64(attempt), Host: r.Host, WorkerID: r.WorkerID, Worktree: r.Repo, Base: r.BaseRef, ObjectiveFile: r.ObjectiveFile, ObjectiveSHA256: r.ObjectiveSHA256, Harness: string(r.Harness)}
 }

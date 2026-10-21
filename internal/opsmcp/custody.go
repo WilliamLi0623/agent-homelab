@@ -42,6 +42,17 @@ type FakeCustodyTransport struct {
 	Storage resultcustody.Storage
 }
 
+func (f *FakeCustodyTransport) ObserveCancellation(ctx context.Context, req StartRunRequest) (CancellationObservation, error) {
+	if f.ValidateStart(req) != nil {
+		return CancellationObservation{}, ErrUnsupportedRunContract
+	}
+	observer, ok := f.SSHExecutor.(cancellationObserver)
+	if !ok {
+		return CancellationObservation{}, ErrUnsupportedRunContract
+	}
+	return observer.ObserveCancellation(ctx, req)
+}
+
 func (f *FakeCustodyTransport) ValidateStart(req StartRunRequest) error {
 	if _, production := f.SSHExecutor.(*ForcedSSH); production {
 		return ErrUnsupportedRunContract

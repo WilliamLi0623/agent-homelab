@@ -181,7 +181,7 @@ func (s *Server) load() error {
 		}
 		if o.Kind == "start_run" {
 			var req StartRunRequest
-			if o.Start == nil || json.Unmarshal(o.Params, &req) != nil || req != *o.Start || req.CardID != o.Card || req.IdempotencyKey != key || (o.RunID != "" && o.RunID != runIdentity(req)) {
+			if o.Start == nil || json.Unmarshal(o.Params, &req) != nil || req.Budget.Validate() != nil || req != *o.Start || req.CardID != o.Card || req.IdempotencyKey != key || (o.RunID != "" && o.RunID != runIdentity(req)) {
 				return ErrOutcomeUncertain
 			}
 		}
@@ -505,6 +505,11 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		}
 		if o.Kind == "cancel_run" && r.Status != RunStatusCanceled {
 			return nil, ErrOutcomeUncertain
+		}
+		if o.Kind == "cancel_run" {
+			if err := s.observeCancellation(ctx, o); err != nil {
+				return nil, err
+			}
 		}
 		s.releaseRun(ctx, r.RunID)
 		start := s.operations[stepKey(o.Card, o.Attempt, "start")]

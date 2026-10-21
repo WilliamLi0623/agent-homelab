@@ -105,13 +105,21 @@ kanban:
     # SPAWN only: a wedged worker still occupies its slot until reclaim
     # (TTL / crash sweep / heartbeat backstop). Count is per board DB.
 
-  # --- per-task budgets (set at card creation; values operator-chosen) ---
-  # CLI: --max-runtime 30m|2h|1d|<seconds> (PROVEN); killer enforce_max_runtime
-  # (PROVEN). max_runtime_seconds per resource profile (owner design) — exact
-  # budgets are a P6 live-setup decision, not set here (OPEN).
-  # Claim TTL: HERMES_KANBAN_CLAIM_TTL_SECONDS, default 900 s (PROVEN);
-  # wedged-worker backstop 3600 s (PROVEN). Heartbeat via kanban_heartbeat
-  # extends claim_expires (PROVEN worker tool).
+  # --- per-task budgets (deployment-owned, passed in the native request) ---
+  # HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS is required (1..86400); the immutable
+  # worker deadline starts at durable run creation, including admission delay.
+  # HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES is required (1048576..1073741824).
+  # It bounds each regular file via inherited hard RLIMIT_FSIZE, not total disk,
+  # memory or CPU. These are source ceilings, NOT chosen production budgets.
+  # Set each card's --max-runtime to RUN_RUNTIME_SECONDS + 300 seconds for
+  # cancellation/readback. Never turn a timeout into a fresh attempt: UNKNOWN
+  # stays held and SETTLED still requires terminal confirmation AND custody.
+  # Claim TTL is 900 seconds; kanban_heartbeat must renew at most every 60
+  # seconds, including observation/cancellation. The 3600-second heartbeat
+  # backstop and stale reconciliation are not permission to replay mutations.
+  # Offline validator checks this documentation contract; installed Hermes
+  # enforcement, heartbeat scheduling and live policy remain owner gates.
+  # run_budget_contract: {"claim_ttl_seconds":900,"heartbeat_seconds":60,"readback_grace_seconds":300}
 
   # --- task hooks (PROVEN registry; claimed fires in dispatcher, ---
   # --- completed/blocked fire in worker) ---

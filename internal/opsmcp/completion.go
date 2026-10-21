@@ -76,7 +76,8 @@ func completionReply(o *operation, operations map[string]*operation) (any, error
 		}
 		v := map[string]any{"run_id": o.RunID, "canceled": true}
 		expected, _ := json.Marshal(v)
-		if !bytes.Equal(c.Result, expected) || (start.Terminal != nil && start.Terminal.Status != RunStatusCanceled) {
+		if o.Receipt != nativeRequest(*start.Start).CancellationReceipt() ||
+			!bytes.Equal(c.Result, expected) || (start.Terminal != nil && start.Terminal.Status != RunStatusCanceled) {
 			return nil, ErrOutcomeUncertain
 		}
 		return v, nil

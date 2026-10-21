@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 )
 
 const (
@@ -162,6 +164,7 @@ type Limits struct {
 // Config carries deployment configuration. Real values come from env vars
 // or a config file; source/docs/tests use documentation values only.
 type Config struct {
+	RunBudget         runcontract.Budget
 	StatePath         string
 	ClientGeneration  uint64
 	VM101Host         string
@@ -214,6 +217,15 @@ func LoadConfig(env map[string]string) (Config, error) {
 		*item.dst = n
 	}
 	cfg.StatePath = env["HOMELAB_OPS_MCP_STATE_PATH"]
+	var budgetErr error
+	cfg.RunBudget.RuntimeSeconds, budgetErr = strconv.ParseInt(env["HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS"], 10, 64)
+	if budgetErr != nil {
+		return Config{}, ErrInvalidArguments
+	}
+	cfg.RunBudget.FileSizeBytes, budgetErr = strconv.ParseInt(env["HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES"], 10, 64)
+	if budgetErr != nil || cfg.RunBudget.Validate() != nil {
+		return Config{}, ErrInvalidArguments
+	}
 	generation := env["HOMELAB_OPS_MCP_CLIENT_GENERATION"]
 	clientGeneration, err := strconv.ParseUint(generation, 10, 64)
 	if err != nil || clientGeneration == 0 || strconv.FormatUint(clientGeneration, 10) != generation {
@@ -303,6 +315,7 @@ type RunRecord struct {
 
 // StartRunRequest carries start_run arguments.
 type StartRunRequest struct {
+	Budget          runcontract.Budget
 	WorkerID        int
 	ObjectiveSHA256 string
 	Host            string
@@ -666,6 +679,10 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 	if r.Host == s.config.VM101Host || r.WorkerID == 101 {
 		return RunRecord{}, ErrUnsupportedRunContract
 	}
+	if s.config.RunBudget.Validate() != nil || (r.Budget != (runcontract.Budget{}) && r.Budget != s.config.RunBudget) {
+		return RunRecord{}, ErrInvalidArguments
+	}
+	r.Budget = s.config.RunBudget
 	if !contains(s.config.SSHHosts, r.Host) || !validHarness(r.Harness, s.config.AllowedHarnesses) || r.Repo == "" || r.BaseRef == "" || r.ObjectiveFile == "" {
 		return RunRecord{}, ErrInvalidArguments
 	}
@@ -792,6 +809,9 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) (TailResult,
 	return result, nil
 }
 func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
+	if _, ok := s.ssh.(cancellationObserver); !ok {
+		return ErrUnsupportedRunContract
+	}
 	_, err := s.mutate(ctx, "cancel_run", card, key, "cancel", map[string]string{"run_id": id}, func(ctx context.Context, o *operation) (any, error) {
 		r, err := s.getRun(ctx, id)
 		if err != nil {
