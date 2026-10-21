@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -239,12 +240,39 @@ func (p *ProxmoxHTTP) census(ctx context.Context) ([]censusGuest, error) {
 }
 
 // Require exact, non-null required fields while allowing other documented PVE
-// properties (resource metrics, config options). Reject case aliases too: Go's
-// case-insensitive struct decoding must not override an exact identity field.
+// properties (resource metrics, config options). Reject decoding aliases for
+// every consumed field, including optional fields: encoding/json uses Unicode
+// folding, so lowercasing keys or checking only required fields is insufficient.
+// Response shapes are flat structs; nested objects are validated separately.
 func requiredEvidence(data json.RawMessage, out any, required ...string) error {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(data, &fields) != nil || uniqueJSON(bytes.NewReader(data)) != nil || fields == nil {
 		return ErrOutcomeUncertain
+	}
+	schema := reflect.TypeOf(out)
+	if schema == nil || schema.Kind() != reflect.Pointer || schema.Elem().Kind() != reflect.Struct {
+		return ErrOutcomeUncertain
+	}
+	schema = schema.Elem()
+	for i := 0; i < schema.NumField(); i++ {
+		member := schema.Field(i)
+		// Embedded fields would need encoding/json's field promotion rules.
+		// Refuse them instead of silently leaving a consumed field unchecked.
+		if member.Anonymous {
+			return ErrOutcomeUncertain
+		}
+		key, _, _ := strings.Cut(member.Tag.Get("json"), ",")
+		if member.PkgPath != "" || key == "-" {
+			continue
+		}
+		if key == "" {
+			key = member.Name
+		}
+		for field := range fields {
+			if field != key && strings.EqualFold(field, key) {
+				return ErrOutcomeUncertain
+			}
+		}
 	}
 	for field := range fields {
 		if field != strings.ToLower(field) {
@@ -255,11 +283,6 @@ func requiredEvidence(data json.RawMessage, out any, required ...string) error {
 		value, ok := fields[key]
 		if !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			return ErrOutcomeUncertain
-		}
-		for field := range fields {
-			if field != key && strings.EqualFold(field, key) {
-				return ErrOutcomeUncertain
-			}
 		}
 	}
 	if json.Unmarshal(data, out) != nil {
@@ -327,7 +350,11 @@ func (p *ProxmoxHTTP) readGuest(ctx context.Context, id int, requireTags bool) (
 	if err := p.request(ctx, http.MethodGet, p.guestPath(id)+"/config", nil, &data); err != nil {
 		return ProxmoxGuest{}, err
 	}
-	if requiredEvidence(data, &conf, "description") != nil {
+	required := []string{"description"}
+	if requireTags {
+		required = append(required, "tags")
+	}
+	if requiredEvidence(data, &conf, required...) != nil {
 		return ProxmoxGuest{}, ErrOutcomeUncertain
 	}
 	var state struct {
