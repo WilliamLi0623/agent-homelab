@@ -893,6 +893,33 @@ func parseProcessInfo(b []byte, pid int) (processIdentity, int, byte, error) {
 	}
 	return processIdentity{PID: pid, Parent: parent, Start: fields[19]}, group, fields[0][0], e
 }
+
+func processEnvironment(p processIdentity, readFile func(string) ([]byte, error), readInfo func(int) (processIdentity, int, byte, error)) ([]byte, error) {
+	// An opened environ file can return ESRCH during exit. Retry only this
+	// observation, with fresh identity evidence before each retry. ESRCH alone
+	// never proves absence, nor does a zombie leader with potentially live tasks.
+	// Callbacks allow fault injection; production supplies os.ReadFile/processInfo.
+	for attempt := 0; ; attempt++ {
+		b, err := readFile(fmt.Sprintf("/proc/%d/environ", p.PID))
+		if !errors.Is(err, syscall.ESRCH) {
+			return b, err
+		}
+		current, _, _, statErr := readInfo(p.PID)
+		if errors.Is(statErr, os.ErrNotExist) || (statErr == nil && current.Start != p.Start) {
+			return nil, nil // The observed identity is gone, not merely unreadable.
+		}
+		if statErr != nil {
+			// Do not let the caller's optional-environment permission handling
+			// swallow an incomplete identity observation.
+			return nil, ErrOutcomeUncertain
+		}
+		if attempt == 2 {
+			return nil, err
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func ownedProcesses(r record) ([]processIdentity, error) {
 	entries, e := os.ReadDir("/proc")
 	if e != nil {
@@ -943,7 +970,7 @@ func ownedProcesses(r record) ([]processIdentity, error) {
 			}
 		}
 		if r.Token != "" {
-			b, e := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+			b, e := processEnvironment(p, os.ReadFile, processInfo)
 			if e == nil {
 				for _, v := range bytes.Split(b, []byte{0}) {
 					if string(v) == "HOMELAB_RUN_TOKEN="+r.Token {

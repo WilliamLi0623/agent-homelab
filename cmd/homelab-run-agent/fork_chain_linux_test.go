@@ -149,25 +149,104 @@ func TestW3ForkChainQuiescence(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				before := chainCounterBytes(counter)
-				time.Sleep(60 * time.Millisecond)
-				after := chainCounterBytes(counter)
-				proof, proofErr := os.ReadFile(r.ProofPath)
-				boundProof := proofErr == nil && string(proof) == r.ProcessStart && r.ProcessStart != ""
-				if boundProof && before != after {
-					t.Errorf("supervisor certified a live fork chain: counter bytes %d -> %d", before, after)
-				}
-				if terminal(r.State) {
-					if !boundProof || !r.Quiescent || r.LiveProcesses != 0 || before != after || cancelErr != nil {
-						t.Fatalf("false terminal proof: state=%s quiescent=%v live=%d proof=%v cancel=%v counter=%d->%d", r.State, r.Quiescent, r.LiveProcesses, boundProof, cancelErr, before, after)
-					}
-				} else if r.State != "outcome_uncertain" || r.Quiescent || (cancelErr != nil && !errors.Is(cancelErr, ErrOutcomeUncertain)) {
-					t.Fatalf("incomplete evidence did not retain UNKNOWN: state=%s quiescent=%v cancel=%v", r.State, r.Quiescent, cancelErr)
+				if err := checkForkChainQuiescence(r, cancelErr, func() bool {
+					proof, err := os.ReadFile(r.ProofPath)
+					return err == nil && string(proof) == r.ProcessStart && r.ProcessStart != ""
+				}, func() int64 { return chainCounterBytes(counter) }, func() { time.Sleep(60 * time.Millisecond) }); err != nil {
+					t.Fatal(err)
 				}
 				if _, err := os.Stat(s.leasePath(c.Worktree)); err != nil {
 					t.Fatal("W2 custody hold was released", err)
 				}
 			})
 		}
+	}
+}
+
+func checkForkChainQuiescence(r record, cancelErr error, readProof func() bool, counter func() int64, wait func()) error {
+	// Observe proof before measuring activity: the worker can return UNKNOWN
+	// while its supervisor is still cleaning up. Growth before that supervisor
+	// publishes proof says nothing about activity after certified quiescence.
+	boundProof := readProof()
+	if terminal(r.State) {
+		if !boundProof || !r.Quiescent || r.LiveProcesses != 0 || cancelErr != nil {
+			return fmt.Errorf("false terminal proof: state=%s quiescent=%v live=%d proof=%v cancel=%v", r.State, r.Quiescent, r.LiveProcesses, boundProof, cancelErr)
+		}
+	} else if r.State != "outcome_uncertain" || r.Quiescent || (cancelErr != nil && !errors.Is(cancelErr, ErrOutcomeUncertain)) {
+		return fmt.Errorf("incomplete evidence did not retain UNKNOWN: state=%s quiescent=%v cancel=%v", r.State, r.Quiescent, cancelErr)
+	}
+	if !boundProof {
+		return nil // UNKNOWN is checked above; cleanup may still make progress.
+	}
+	before := counter()
+	wait()
+	after := counter()
+	if before != after {
+		return fmt.Errorf("supervisor certified a live fork chain: counter bytes %d -> %d", before, after)
+	}
+	return nil
+}
+
+func TestW3ForkChainObservationOrder(t *testing.T) {
+	for _, hasProof := range []bool{false, true} {
+		t.Run(fmt.Sprintf("proof=%v", hasProof), func(t *testing.T) {
+			var order string
+			var count int64 = 32
+			proof := hasProof
+			err := checkForkChainQuiescence(record{State: "outcome_uncertain"}, ErrOutcomeUncertain, func() bool {
+				order += "proof;"
+				return proof
+			}, func() int64 {
+				order += "counter;"
+				return count
+			}, func() {
+				order += "wait;"
+				if !proof {
+					// Cleanup finishes during the interval. All growth is BEFORE
+					// proof, and UNKNOWN was the correct earlier observation.
+					count++
+					proof = true
+				}
+			})
+			want := "proof;"
+			if hasProof {
+				want += "counter;wait;counter;"
+			}
+			if err != nil || order != want {
+				t.Fatalf("oracle counted pre-proof activity: order=%s want=%s err=%v", order, want, err)
+			}
+		})
+	}
+}
+
+func TestW3ForkChainObservationRejectsFalseProof(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		r         record
+		proof     bool
+		grow      bool
+		cancelErr error
+	}{
+		{"growth-after-proof", record{State: "outcome_uncertain"}, true, true, ErrOutcomeUncertain},
+		{"terminal-growth", record{State: "cancelled", Quiescent: true}, true, true, nil},
+		{"terminal-without-proof", record{State: "cancelled", Quiescent: true}, false, false, nil},
+		{"terminal-not-quiescent", record{State: "cancelled"}, true, false, nil},
+		{"terminal-live-process", record{State: "cancelled", Quiescent: true, LiveProcesses: 1}, true, false, nil},
+		{"terminal-cancel-error", record{State: "cancelled", Quiescent: true}, true, false, ErrOutcomeUncertain},
+		{"unknown-quiescent", record{State: "outcome_uncertain", Quiescent: true}, false, false, nil},
+		{"not-unknown", record{State: "running"}, false, false, nil},
+		{"unexpected-cancel-error", record{State: "outcome_uncertain"}, false, false, os.ErrPermission},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var count int64 = 32
+			err := checkForkChainQuiescence(tc.r, tc.cancelErr, func() bool { return tc.proof }, func() int64 { return count }, func() {
+				if tc.grow {
+					count++
+				}
+			})
+			if err == nil {
+				t.Fatal("oracle accepted incomplete evidence or post-proof counter growth")
+			}
+		})
 	}
 }
