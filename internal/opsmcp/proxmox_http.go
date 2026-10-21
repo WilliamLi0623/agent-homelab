@@ -1,6 +1,7 @@
 package opsmcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -177,9 +178,8 @@ func (p *ProxmoxHTTP) requestResult(ctx context.Context, method, path string, fo
 		return err
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusNotFound && method == http.MethodGet {
-		return ErrNotFound
-	}
+	// A route-level 404 (including a task/config 404) is not an inventory
+	// assertion. Only a successful complete census can establish guest absence.
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return ErrOutcomeUncertain
 	}
@@ -187,13 +187,17 @@ func (p *ProxmoxHTTP) requestResult(ctx context.Context, method, path string, fo
 	if err != nil || len(payload) > 1<<20 {
 		return ErrOutcomeUncertain
 	}
-	var envelope struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if json.Unmarshal(payload, &envelope) != nil || len(envelope.Data) == 0 || (out != nil && !allowNull && string(envelope.Data) == "null") {
+	var envelope map[string]json.RawMessage
+	// Decode first to apply encoding/json's syntax and nesting bound before
+	// walking members for ambiguity. No decoded value is used before both pass.
+	if json.Unmarshal(payload, &envelope) != nil || uniqueJSON(bytes.NewReader(payload)) != nil || len(envelope) != 1 {
 		return ErrOutcomeUncertain
 	}
-	if out != nil && json.Unmarshal(envelope.Data, out) != nil {
+	data, ok := envelope["data"]
+	if !ok || (!allowNull && bytes.Equal(bytes.TrimSpace(data), []byte("null"))) {
+		return ErrOutcomeUncertain
+	}
+	if out != nil && json.Unmarshal(data, out) != nil {
 		return ErrOutcomeUncertain
 	}
 	return nil
@@ -204,14 +208,69 @@ func (p *ProxmoxHTTP) guestPath(id int) string {
 func (p *ProxmoxHTTP) vm101Path() string {
 	return "/nodes/" + url.PathEscape(p.node) + "/qemu/101"
 }
-func (p *ProxmoxHTTP) ListWorkers(ctx context.Context) ([]ProxmoxGuest, error) {
-	var records []struct {
-		VMID int    `json:"vmid"`
-		Pool string `json:"pool"`
-		Node string `json:"node"`
-		Type string `json:"type"`
+
+type censusGuest struct {
+	VMID int    `json:"vmid"`
+	Pool string `json:"pool"`
+	Node string `json:"node"`
+	Type string `json:"type"`
+}
+
+// census is the single absence authority, shared by allocation and reclaim.
+// Pool is optional for unrelated guests; identity is required for every row,
+// including protected/template IDs, before an omitted ID can mean absent.
+func (p *ProxmoxHTTP) census(ctx context.Context) ([]censusGuest, error) {
+	var rows []json.RawMessage
+	if err := p.request(ctx, http.MethodGet, "/cluster/resources?type=vm", nil, &rows); err != nil {
+		return nil, err
 	}
-	if err := p.request(ctx, http.MethodGet, "/cluster/resources?type=vm", nil, &records); err != nil {
+	records := make([]censusGuest, 0, len(rows))
+	seen := map[int]bool{}
+	for _, row := range rows {
+		var r censusGuest
+		if requiredEvidence(row, &r, "vmid", "node", "type") != nil || r.VMID <= 0 || seen[r.VMID] ||
+			!identifier.MatchString(r.Node) || (r.Type != "lxc" && r.Type != "qemu") {
+			return nil, ErrOutcomeUncertain
+		}
+		seen[r.VMID] = true
+		records = append(records, r)
+	}
+	return records, nil
+}
+
+// Require exact, non-null required fields while allowing other documented PVE
+// properties (resource metrics, config options). Reject case aliases too: Go's
+// case-insensitive struct decoding must not override an exact identity field.
+func requiredEvidence(data json.RawMessage, out any, required ...string) error {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || uniqueJSON(bytes.NewReader(data)) != nil || fields == nil {
+		return ErrOutcomeUncertain
+	}
+	for field := range fields {
+		if field != strings.ToLower(field) {
+			return ErrOutcomeUncertain
+		}
+	}
+	for _, key := range required {
+		value, ok := fields[key]
+		if !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return ErrOutcomeUncertain
+		}
+		for field := range fields {
+			if field != key && strings.EqualFold(field, key) {
+				return ErrOutcomeUncertain
+			}
+		}
+	}
+	if json.Unmarshal(data, out) != nil {
+		return ErrOutcomeUncertain
+	}
+	return nil
+}
+
+func (p *ProxmoxHTTP) ListWorkers(ctx context.Context) ([]ProxmoxGuest, error) {
+	records, err := p.census(ctx)
+	if err != nil {
 		return nil, err
 	}
 	out := []ProxmoxGuest{}
@@ -244,32 +303,68 @@ func (p *ProxmoxHTTP) readGuest(ctx context.Context, id int, requireTags bool) (
 	if err := validateVMID(id); err != nil {
 		return ProxmoxGuest{}, err
 	}
+	records, err := p.census(ctx)
+	if err != nil {
+		return ProxmoxGuest{}, err
+	}
+	found := false
+	for _, r := range records {
+		if r.VMID == id {
+			if r.Node != p.node || r.Type != "lxc" || r.Pool != p.pool || p.pool != PoolCodexWorkers {
+				return ProxmoxGuest{}, ErrOutcomeUncertain
+			}
+			found = true
+		}
+	}
+	if !found {
+		return ProxmoxGuest{}, ErrNotFound
+	}
 	var conf struct {
 		Tags        string `json:"tags"`
 		Description string `json:"description"`
 	}
-	if err := p.request(ctx, http.MethodGet, p.guestPath(id)+"/config", nil, &conf); err != nil {
+	var data json.RawMessage
+	if err := p.request(ctx, http.MethodGet, p.guestPath(id)+"/config", nil, &data); err != nil {
 		return ProxmoxGuest{}, err
+	}
+	if requiredEvidence(data, &conf, "description") != nil {
+		return ProxmoxGuest{}, ErrOutcomeUncertain
 	}
 	var state struct {
 		VMID   int          `json:"vmid"`
 		Status WorkerStatus `json:"status"`
 	}
-	if err := p.request(ctx, http.MethodGet, p.guestPath(id)+"/status/current", nil, &state); err != nil {
+	if err := p.request(ctx, http.MethodGet, p.guestPath(id)+"/status/current", nil, &data); err != nil {
 		return ProxmoxGuest{}, err
+	}
+	if requiredEvidence(data, &state, "vmid", "status") != nil {
+		return ProxmoxGuest{}, ErrOutcomeUncertain
 	}
 	var pool struct {
-		Members []struct {
-			VMID int    `json:"vmid"`
-			Node string `json:"node"`
-			Type string `json:"type"`
-		} `json:"members"`
+		Members []json.RawMessage `json:"members"`
 	}
-	if err := p.request(ctx, http.MethodGet, "/pools/"+url.PathEscape(p.pool), nil, &pool); err != nil {
+	if err := p.request(ctx, http.MethodGet, "/pools/"+url.PathEscape(p.pool), nil, &data); err != nil {
 		return ProxmoxGuest{}, err
 	}
+	if requiredEvidence(data, &pool, "members") != nil {
+		return ProxmoxGuest{}, ErrOutcomeUncertain
+	}
 	inPool := false
-	for _, member := range pool.Members {
+	seen := map[int]bool{}
+	for _, row := range pool.Members {
+		var member censusGuest
+		if requiredEvidence(row, &member, "type") != nil {
+			return ProxmoxGuest{}, ErrOutcomeUncertain
+		}
+		// Pools may also contain storage entries, which have no guest VMID.
+		if member.Type == "storage" {
+			continue
+		}
+		if requiredEvidence(row, &member, "vmid", "node", "type") != nil || member.VMID <= 0 ||
+			seen[member.VMID] || !identifier.MatchString(member.Node) || (member.Type != "qemu" && member.Type != "lxc") {
+			return ProxmoxGuest{}, ErrOutcomeUncertain
+		}
+		seen[member.VMID] = true
 		if member.VMID == id {
 			if inPool || member.Node != p.node || member.Type != "lxc" {
 				return ProxmoxGuest{}, ErrOutcomeUncertain
@@ -281,7 +376,7 @@ func (p *ProxmoxHTTP) readGuest(ctx context.Context, id int, requireTags bool) (
 		return ProxmoxGuest{}, ErrOutcomeUncertain
 	}
 	var metadata recordMetadata
-	if json.Unmarshal([]byte(conf.Description), &metadata) != nil {
+	if !json.Valid([]byte(conf.Description)) || decodeJournalJSON([]byte(conf.Description), &metadata) != nil {
 		return ProxmoxGuest{}, ErrOutcomeUncertain
 	}
 	c := &workerCreation{Request: CreateWorkerRequest{CardID: metadata.CardID, Profile: metadata.Profile, IdempotencyKey: metadata.Key},
@@ -326,16 +421,41 @@ func (p *ProxmoxHTTP) taskDone(ctx context.Context, receipt string, id int, kind
 		return false, ErrOutcomeUncertain
 	}
 	var result struct {
+		UPID       string `json:"upid"`
+		Node       string `json:"node"`
+		PID        uint64 `json:"pid"`
+		PStart     uint64 `json:"pstart"`
+		StartTime  uint64 `json:"starttime"`
+		Type       string `json:"type"`
+		ID         string `json:"id"`
+		User       string `json:"user"`
 		Status     string `json:"status"`
 		ExitStatus string `json:"exitstatus"`
 	}
-	if err := p.request(ctx, http.MethodGet, "/nodes/"+url.PathEscape(p.node)+"/tasks/"+url.PathEscape(receipt)+"/status", nil, &result); err != nil {
+	var data json.RawMessage
+	if err := p.request(ctx, http.MethodGet, "/nodes/"+url.PathEscape(p.node)+"/tasks/"+url.PathEscape(receipt)+"/status", nil, &data); err != nil {
 		return false, err
+	}
+	if requiredEvidence(data, &result, "upid", "node", "pid", "pstart", "starttime", "type", "id", "user", "status") != nil {
+		return false, ErrOutcomeUncertain
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(data, &fields)
+	if _, present := fields["exitstatus"]; present && requiredEvidence(data, &result, "exitstatus") != nil {
+		return false, ErrOutcomeUncertain
+	}
+	parts := strings.Split(receipt, ":")
+	pid, _ := strconv.ParseUint(parts[2], 16, 64)
+	pstart, _ := strconv.ParseUint(parts[3], 16, 64)
+	start, _ := strconv.ParseUint(parts[4], 16, 64)
+	if result.UPID != receipt || result.Node != p.node || result.Type != kind || result.ID != strconv.Itoa(id) ||
+		result.User != parts[7] || result.PID != pid || result.PStart != pstart || result.StartTime != start {
+		return false, ErrOutcomeUncertain
 	}
 	if result.Status == "running" && result.ExitStatus == "" {
 		return false, nil
 	}
-	if result.Status != "stopped" || result.ExitStatus != "OK" {
+	if result.Status != "stopped" || result.ExitStatus != "OK" || requiredEvidence(data, &result, "exitstatus") != nil {
 		return false, ErrOutcomeUncertain
 	}
 	return true, nil

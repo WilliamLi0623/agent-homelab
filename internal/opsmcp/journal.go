@@ -13,24 +13,25 @@ import (
 // operation is a write-ahead record, never a license to retry. UNKNOWN includes
 // the crash window between persisting intent and observing a definitive result.
 type operation struct {
-	Attempt   int
-	Kind      string
-	Card      string
-	Key       string
-	Params    json.RawMessage
-	Unknown   bool
-	VMID      int
-	Profile   Profile
-	RunID     string
-	Start     *StartRunRequest
-	Receipt   string
-	Released  bool
-	Wire      []wireSubmission
-	Terminal  *RunRecord
-	Custody   *CustodyReceipt
-	Worker    *WorkerView
-	Completed *completionReceipt
-	Creation  *workerCreation
+	Attempt     int
+	Kind        string
+	Card        string
+	Key         string
+	Params      json.RawMessage
+	Unknown     bool
+	VMID        int
+	Profile     Profile
+	RunID       string
+	Start       *StartRunRequest
+	Receipt     string
+	Released    bool
+	Wire        []wireSubmission
+	Terminal    *RunRecord
+	Custody     *CustodyReceipt
+	Worker      *WorkerView
+	Completed   *completionReceipt
+	Creation    *workerCreation
+	Destruction *workerDestruction
 }
 
 // wireSubmission records intent for each distinct HTTP mutation before transport.
@@ -218,6 +219,9 @@ func (s *Server) load() error {
 				o.Worker.HostKey != o.Creation.Binding.HostKey || o.Worker.Kind != o.Creation.Binding.Kind || o.Worker.Node != o.Creation.Binding.Node) {
 				return ErrOutcomeUncertain
 			}
+		}
+		if o.Destruction != nil && !validDestruction(o, j.Operations[o.Destruction.CreateKey]) {
+			return ErrOutcomeUncertain
 		}
 		if o.Completed != nil {
 			if o.Unknown {
@@ -447,13 +451,22 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		if !ok || o.Receipt == "" || !s.verifiedSettlement(ctx, start) {
 			return nil, ErrOutcomeUncertain
 		}
-		done, err := observer.ObserveDestroy(ctx, o.VMID, o.Receipt)
-		if err != nil || !done {
-			return nil, ErrOutcomeUncertain
-		}
-		_, err = s.proxmox.GetGuest(ctx, o.VMID)
-		if !errors.Is(err, ErrNotFound) {
-			return nil, ErrOutcomeUncertain
+		if bound, ok := s.proxmox.(destructionObserver); ok {
+			if !validDestruction(o, s.operations[stepKey(o.Card, o.Attempt, "create")]) {
+				return nil, ErrOutcomeUncertain
+			}
+			if done, err := bound.observeDestruction(ctx, o.Destruction, o.Receipt); err != nil || !done {
+				return nil, ErrOutcomeUncertain
+			}
+		} else {
+			done, err := observer.ObserveDestroy(ctx, o.VMID, o.Receipt)
+			if err != nil || !done {
+				return nil, ErrOutcomeUncertain
+			}
+			_, err = s.proxmox.GetGuest(ctx, o.VMID)
+			if !errors.Is(err, ErrNotFound) {
+				return nil, ErrOutcomeUncertain
+			}
 		}
 		for _, prior := range s.operations {
 			if prior.Kind == "create_worker" && prior.VMID == o.VMID && prior.Card == o.Card && prior.Attempt == o.Attempt {

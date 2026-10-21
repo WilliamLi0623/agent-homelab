@@ -613,6 +613,10 @@ func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error
 			return nil, ErrAttemptUnsettled
 		}
 		o.VMID = r.VMID
+		if create != nil && create.Creation != nil {
+			o.Destruction = &workerDestruction{Request: r, CreateKey: create.Key,
+				Template: create.Creation.Template, Binding: create.Creation.Binding}
+		}
 		if err = s.submit(o); err != nil {
 			return nil, err
 		}

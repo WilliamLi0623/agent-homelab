@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -59,7 +60,12 @@ func (tr *vm101AdmissionTransport) RoundTrip(r *http.Request) (*http.Response, e
 		if !tr.ready {
 			return nil, io.ErrUnexpectedEOF
 		}
-		data = map[string]string{"status": "stopped", "exitstatus": "OK"}
+		parts := strings.Split(receipt, ":")
+		pid, _ := strconv.ParseUint(parts[2], 16, 64)
+		pstart, _ := strconv.ParseUint(parts[3], 16, 64)
+		start, _ := strconv.ParseUint(parts[4], 16, 64)
+		data = map[string]any{"upid": receipt, "node": parts[1], "pid": pid, "pstart": pstart,
+			"starttime": start, "type": parts[5], "id": parts[6], "user": parts[7], "status": "stopped", "exitstatus": "OK"}
 	default:
 		tr.t.Fatalf("unexpected method: %s", r.Method)
 	}
