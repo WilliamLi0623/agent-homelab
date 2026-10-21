@@ -21,6 +21,7 @@ func (e *AdmissionError) Error() string {
 	case "active", "maintenance", "recovery", "captured", "client_generation", "audit_sink",
 		"initialization_requires_empty_directory", "lock_evidence", "journal_evidence",
 		"missing_journal", "journal_format", "unknown_operation", "transition_contract",
+		"incomplete_transition", "witness_capacity",
 		"generation_evidence", "transition_evidence", "snapshot_evidence", "journal_witness_disagreement":
 		return "admission_refused: " + e.Reason
 	default:
@@ -72,6 +73,8 @@ type journalWitness struct {
 	Device     uint64
 	Inode      uint64
 }
+
+const maxWitnessBytes = 16 << 20
 
 func digestJournal(data []byte) string {
 	sum := sha256.Sum256(data)
@@ -351,8 +354,8 @@ func (s *Server) readWitness(data []byte) error {
 	if _, err = s.lockFile.Seek(0, io.SeekStart); err != nil {
 		return admissionRefused("lock_evidence")
 	}
-	raw, err := io.ReadAll(io.LimitReader(s.lockFile, 16<<20+1))
-	if err != nil || len(raw) == 0 || len(raw) > 16<<20 || raw[len(raw)-1] != '\n' {
+	raw, err := io.ReadAll(io.LimitReader(s.lockFile, maxWitnessBytes+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxWitnessBytes || raw[len(raw)-1] != '\n' {
 		return admissionRefused("lock_evidence")
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
@@ -382,23 +385,38 @@ func syncJournalDir(path string) error {
 	return d.Sync()
 }
 
-func (s *Server) appendWitness(data []byte) error {
+// prepareWitness checks the exact prospective size before any write. The
+// caller holds the flock until appendWitness completes; no retention or inode
+// replacement is supported when the append-only witness reaches its limit.
+func (s *Server) prepareWitness(data []byte) (journalWitness, []byte, error) {
 	device, inode, err := lockIdentity(s.lockFile)
 	if err != nil || s.witness.Sequence == ^uint64(0) {
-		return admissionRefused("lock_evidence")
+		return journalWitness{}, nil, admissionRefused("lock_evidence")
 	}
 	w := journalWitness{s.witness.Sequence + 1, s.journal.Generation, digestJournal(data), device, inode}
 	line, err := json.Marshal(w)
 	if err != nil {
+		return journalWitness{}, nil, err
+	}
+	line = append(line, '\n')
+	info, err := s.lockFile.Stat()
+	if err != nil || info.Size() < 0 || info.Size() > maxWitnessBytes {
+		return journalWitness{}, nil, admissionRefused("lock_evidence")
+	}
+	if int64(len(line)) > maxWitnessBytes-info.Size() {
+		return journalWitness{}, nil, admissionRefused("witness_capacity")
+	}
+	return w, line, nil
+}
+
+func (s *Server) appendWitness(w journalWitness, line []byte) error {
+	if _, err := s.lockFile.Seek(0, io.SeekEnd); err != nil {
 		return err
 	}
-	if _, err = s.lockFile.Seek(0, io.SeekEnd); err != nil {
+	if _, err := s.lockFile.Write(line); err != nil {
 		return err
 	}
-	if _, err = s.lockFile.Write(append(line, '\n')); err != nil {
-		return err
-	}
-	if err = s.lockFile.Sync(); err != nil {
+	if err := s.lockFile.Sync(); err != nil {
 		return err
 	}
 	s.witness = w

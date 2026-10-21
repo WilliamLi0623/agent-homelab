@@ -3,7 +3,9 @@ package opsmcp
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -142,7 +144,7 @@ func preserveAdmissionEvidence(t *testing.T, cfg Config, call func() error) erro
 
 func TestAdmissionRefusalsPreserveEvidence(t *testing.T) {
 	for _, variant := range []string{"missing", "missing-lock", "missing-both", "older", "newer", "same-generation-changed",
-		"future-format", "legacy-format", "corrupt", "stale-client", "zero-client", "future-client", "copied-lock", "torn-witness"} {
+		"future-format", "legacy-format", "corrupt", "stale-client", "zero-client", "future-client", "copied-lock", "torn-witness", "retained-intent"} {
 		t.Run(variant, func(t *testing.T) {
 			cfg := testConfig(t)
 			old := recoveryRead(t, cfg.StatePath)
@@ -152,8 +154,9 @@ func TestAdmissionRefusalsPreserveEvidence(t *testing.T) {
 			cfg.ClientGeneration = 4
 			current := recoveryRead(t, cfg.StatePath)
 			recoveryWrite(t, cfg.StatePath+".run-synthetic", []byte("synthetic pinned evidence"))
-			recoveryWrite(t, filepath.Join(filepath.Dir(cfg.StatePath), ".ops-intent-synthetic"), []byte("synthetic retained intent"))
 			switch variant {
+			case "retained-intent":
+				recoveryWrite(t, filepath.Join(filepath.Dir(cfg.StatePath), ".ops-intent-synthetic"), []byte("synthetic retained intent"))
 			case "missing":
 				os.Remove(cfg.StatePath)
 			case "missing-lock":
@@ -300,8 +303,8 @@ func TestAdmissionInvalidResumeNeverOpensGate(t *testing.T) {
 }
 
 func TestAdmissionCrashCutsRetainClosedGateAndIntent(t *testing.T) {
-	for _, action := range []string{AdmissionMaintenance, "capture"} {
-		for _, cut := range []string{"witness_synced", "journal_renamed"} {
+	for _, action := range []string{AdmissionMaintenance, AdmissionRecovery, "capture"} {
+		for _, cut := range []string{"intent_synced", "witness_synced", "journal_renamed"} {
 			t.Run(action+"/"+cut, func(t *testing.T) {
 				cfg := testConfig(t)
 				if action == "capture" {
@@ -309,6 +312,12 @@ func TestAdmissionCrashCutsRetainClosedGateAndIntent(t *testing.T) {
 				}
 				s := NewServer(nil, nil, cfg, NullAudit())
 				unlock, err := s.lockJournal()
+				if err != nil {
+					t.Fatal(err)
+				}
+				beforeJournal := recoveryRead(t, cfg.StatePath)
+				beforeLock := recoveryRead(t, cfg.StatePath+".lock")
+				beforeInode, err := os.Stat(cfg.StatePath + ".lock")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -320,31 +329,169 @@ func TestAdmissionCrashCutsRetainClosedGateAndIntent(t *testing.T) {
 				s.journal.Generation++
 				s.journal.Gate = next
 				s.journal.Transitions = append(s.journal.Transitions, admissionEvent{r, s.journal.Generation, next})
+				intent, err := json.Marshal(s.journal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				crash := errors.New("synthetic crash")
 				s.journalFault = func(point string) error {
 					if point == cut {
-						return errors.New("synthetic crash")
+						return crash
 					}
 					return nil
 				}
-				if err := s.save(); err == nil {
-					t.Fatal("crash cut not reached")
+				if err := s.save(); !errors.Is(err, crash) {
+					t.Fatal("crash cut not reached", err)
 				}
 				unlock()
-				if cut == "witness_synced" {
-					files, _ := filepath.Glob(filepath.Join(filepath.Dir(cfg.StatePath), ".ops-intent-*"))
-					if len(files) != 1 {
+				files, err := filepath.Glob(filepath.Join(filepath.Dir(cfg.StatePath), ".ops-intent-*"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cut != "journal_renamed" {
+					if len(files) != 1 || !bytes.Equal(intent, recoveryRead(t, files[0])) {
 						t.Fatal("intent evidence lost")
 					}
+					if !bytes.Equal(beforeJournal, recoveryRead(t, cfg.StatePath)) {
+						t.Fatal("unpublished journal changed")
+					}
+				} else if len(files) != 0 || !bytes.Equal(intent, recoveryRead(t, cfg.StatePath)) {
+					t.Fatal("renamed journal does not retain intent")
 				}
-				cfg.ClientGeneration = r.ExpectedGeneration + 1
-				err = preserveAdmissionEvidence(t, cfg, func() error {
-					return NewServer(nil, nil, cfg, NullAudit()).CheckAdmission()
-				})
-				if admissionReason(err) == "" {
-					t.Fatal("crash reopened admission", err)
+				if cut == "intent_synced" && !bytes.Equal(beforeLock, recoveryRead(t, cfg.StatePath+".lock")) {
+					t.Fatal("pre-witness cut changed witness")
+				}
+				afterInode, err := os.Stat(cfg.StatePath + ".lock")
+				if err != nil || !os.SameFile(beforeInode, afterInode) {
+					t.Fatal("crash changed lock inode", err)
+				}
+				for _, generation := range []uint64{r.ExpectedGeneration, r.ExpectedGeneration + 1} {
+					t.Run(fmt.Sprintf("generation-%d", generation), func(t *testing.T) {
+						cfg.ClientGeneration = generation
+						p := newFakeProxmox()
+						err := preserveAdmissionEvidence(t, cfg, func() error {
+							s := NewServer(p, nil, cfg, NullAudit())
+							if err := s.CheckAdmission(); admissionReason(err) == "" {
+								t.Errorf("crash reopened startup admission: %v", err)
+							}
+							_, err := s.CreateWorker(context.Background(), CreateWorkerRequest{
+								ProfileStandard, "replacement", "replacement:attempt:1:create"})
+							if admissionReason(err) == "" || p.createCalls != 0 {
+								t.Errorf("crash admitted a mutation: error=%v effects=%d", err, p.createCalls)
+							}
+							return err
+						})
+						if admissionReason(err) == "" {
+							t.Fatal("crash reopened admission", err)
+						}
+					})
+				}
+				if cut != "journal_renamed" {
+					err := preserveAdmissionEvidence(t, cfg, func() error {
+						_, err := TransitionAdmission(cfg.StatePath, r)
+						return err
+					})
+					if admissionReason(err) == "" {
+						t.Fatal("incomplete transition was replayed", err)
+					}
 				}
 			})
 		}
+	}
+}
+
+func TestAdmissionWitnessCapacityPreservesReadablePair(t *testing.T) {
+	for _, excess := range []int{0, 1} {
+		t.Run(fmt.Sprintf("prospective-excess-%d", excess), func(t *testing.T) {
+			cfg := testConfig(t)
+			// Build valid consecutive records on the original inode. Whitespace
+			// on the first line puts the next append exactly at the 16 MiB
+			// reader boundary, or one byte over it, independent of inode digits.
+			initial := recoveryRead(t, cfg.StatePath+".lock")
+			var w journalWitness
+			if err := json.Unmarshal(bytes.TrimSpace(initial), &w); err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			buf.Write(initial)
+			var nextLine []byte
+			for {
+				w.Sequence++
+				line, err := json.Marshal(w)
+				if err != nil {
+					t.Fatal(err)
+				}
+				nextLine = append(line, '\n')
+				if buf.Len()+2*len(nextLine) > 16<<20 {
+					break
+				}
+				buf.Write(nextLine)
+			}
+			padding := (16 << 20) - buf.Len() - len(nextLine) + excess
+			data := append(bytes.Repeat([]byte(" "), padding), buf.Bytes()...)
+			f, err := os.OpenFile(cfg.StatePath+".lock", os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteAt(data, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			save := func() error {
+				s := NewServer(nil, nil, cfg, NullAudit())
+				unlock, err := s.lockJournal()
+				if err != nil {
+					t.Fatal("readable pair rejected", err)
+				}
+				defer unlock()
+				return s.save()
+			}
+			if excess == 0 {
+				if err := save(); err != nil {
+					t.Fatal("exact-boundary write refused", err)
+				}
+				if info, err := os.Stat(cfg.StatePath + ".lock"); err != nil || info.Size() != 16<<20 {
+					t.Fatal("write missed exact reader boundary", err)
+				}
+			}
+			if err := NewServer(nil, nil, cfg, NullAudit()).CheckAdmission(); err != nil {
+				t.Fatal("last readable pair refused", err)
+			}
+			err = preserveAdmissionEvidence(t, cfg, func() error {
+				err := save()
+				if admissionReason(err) != "witness_capacity" {
+					t.Errorf("overflowing write was not refused: %v", err)
+				}
+				return err
+			})
+			if admissionReason(err) != "witness_capacity" {
+				t.Fatal(err)
+			}
+			// Restart, a real operation's intent, and a transition all retain
+			// the readable pair; no intent remnant or backend mutation is made.
+			p := newFakeProxmox()
+			preserveAdmissionEvidence(t, cfg, func() error {
+				s := NewServer(p, nil, cfg, NullAudit())
+				if err := s.CheckAdmission(); err != nil {
+					t.Fatal("capacity refusal damaged startup", err)
+				}
+				_, err := s.CreateWorker(context.Background(), CreateWorkerRequest{
+					ProfileStandard, "replacement", "replacement:attempt:1:create"})
+				if !errors.Is(err, ErrOutcomeUncertain) || p.createCalls != 0 {
+					t.Fatal("capacity refusal admitted a mutation", err, p.createCalls)
+				}
+				_, err = TransitionAdmission(cfg.StatePath, transitionRequest(AdmissionMaintenance, 1))
+				if admissionReason(err) != "witness_capacity" {
+					t.Fatal("capacity refusal admitted a transition", err)
+				}
+				return err
+			})
+		})
 	}
 }
 

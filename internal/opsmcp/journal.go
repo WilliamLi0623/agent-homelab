@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // operation is a write-ahead record, never a license to retry. UNKNOWN includes
@@ -133,6 +134,18 @@ func (s *Server) lockJournal() (func(), error) {
 	return unlock, nil
 }
 func (s *Server) load() error {
+	// The caller holds the stable journal flock. A retained intent is an
+	// incomplete write even when the published journal and witness still match.
+	// Never infer its outcome, replay it, or remove any of the evidence.
+	entries, err := os.ReadDir(filepath.Dir(s.config.StatePath))
+	if err != nil {
+		return admissionRefused("journal_evidence")
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".ops-intent-") {
+			return admissionRefused("incomplete_transition")
+		}
+	}
 	f, err := openJournal(s.config.StatePath)
 	if errors.Is(err, os.ErrNotExist) {
 		return admissionRefused("missing_journal")
@@ -236,6 +249,12 @@ func (s *Server) save() (err error) {
 	if err != nil || len(data) > 4<<20 {
 		return ErrOutcomeUncertain
 	}
+	// Capacity refusal must precede intent creation: an abandoned intent would
+	// itself close admission. Hold the same flock through witness publication.
+	witness, line, err := s.prepareWitness(data)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Dir(s.config.StatePath)
 	f, err := os.CreateTemp(dir, ".ops-intent-")
 	if err != nil {
@@ -253,7 +272,12 @@ func (s *Server) save() (err error) {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err = s.appendWitness(data); err != nil {
+	if s.journalFault != nil {
+		if err = s.journalFault("intent_synced"); err != nil {
+			return err
+		}
+	}
+	if err = s.appendWitness(witness, line); err != nil {
 		return err
 	}
 	if s.journalFault != nil {

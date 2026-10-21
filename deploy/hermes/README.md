@@ -114,8 +114,8 @@ The shared entry and all four profile entries now declare the complete input
 contract of `internal/opsmcp.LoadConfig`. `PROXMOX_API_URL` and
 `PROXMOX_SSH_TARGET` are not consumed by this server. There is no Proxmox SSH
 connection: Proxmox uses the HTTPS API; SSH targets the worker run agent.
-The ten private bindings below must resolve in **every** profile's effective
-secret scope. The eleventh loader input, `HOMELAB_OPS_MCP_VM101_MAX_RUNS`, is
+The eleven private bindings below must resolve in **every** profile's effective
+secret scope. The twelfth loader input, `HOMELAB_OPS_MCP_VM101_MAX_RUNS`, is
 the literal string `"0"` in every template and is not an operator binding.
 Missing values are not defaults, and provider credentials are not ops inputs.
 
