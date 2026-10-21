@@ -117,6 +117,14 @@ func (f *lxcPlatform) RoundTrip(r *http.Request) (*http.Response, error) {
 				}
 			}
 		}
+		if f.statePath != "" && step == "destroy" {
+			j := recoveryJournal(f.t, f.statePath)
+			o := j.Operations[key]
+			if o == nil || !o.Unknown || o.Receipt != "" || !validDestruction(o, j.Operations["c1:attempt:1:create"]) ||
+				len(o.Wire) != 1 || o.Wire[0] != (wireSubmission{http.MethodDelete, path}) {
+				f.t.Error("DELETE without original durable source/target/key and wire intent")
+			}
+		}
 		if f.loseBefore && f.lose == step {
 			return nil, errors.New("synthetic interruption before effect")
 		}
@@ -171,10 +179,32 @@ func (f *lxcPlatform) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		return reply(200, []any{})
 	case f.issuedTasks[path]:
-		if f.taskPhase != "" && !strings.Contains(path, ":"+f.taskPhase+":") {
-			return reply(200, map[string]any{"status": "stopped", "exitstatus": "OK"})
+		receipt := strings.TrimSuffix(strings.TrimPrefix(path, "/nodes/pve-node/tasks/"), "/status")
+		if f.statePath != "" {
+			j := recoveryJournal(f.t, f.statePath)
+			saved := false
+			for _, o := range j.Operations {
+				if o.Receipt == receipt || o.Creation != nil && (o.Creation.Clone.Receipt == receipt || o.Creation.Boot.Receipt == receipt) {
+					saved = true
+				}
+			}
+			if !saved {
+				f.t.Error("task observation preceded durable original receipt")
+			}
 		}
-		return reply(200, map[string]any{"status": f.taskStatus, "exitstatus": f.taskExit})
+		parts := strings.Split(receipt, ":")
+		pid, _ := strconv.ParseUint(parts[2], 16, 64)
+		pstart, _ := strconv.ParseUint(parts[3], 16, 64)
+		start, _ := strconv.ParseUint(parts[4], 16, 64)
+		data := map[string]any{"upid": receipt, "node": parts[1], "pid": pid, "pstart": pstart,
+			"starttime": start, "type": parts[5], "id": parts[6], "user": parts[7], "status": f.taskStatus}
+		if f.taskExit != "" {
+			data["exitstatus"] = f.taskExit
+		}
+		if f.taskPhase != "" && !strings.Contains(path, ":"+f.taskPhase+":") {
+			data["status"], data["exitstatus"] = "stopped", "OK"
+		}
+		return reply(200, data)
 	case path == "/nodes/pve-node/lxc/3000/config":
 		if !f.exists {
 			return reply(404, nil)

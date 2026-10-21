@@ -142,20 +142,59 @@ func (p *ProxmoxHTTP) planCreate(ctx context.Context, r CreateWorkerRequest, id 
 }
 
 func (p *ProxmoxHTTP) requireVacant(ctx context.Context, id int) error {
-	var records []struct {
-		VMID int `json:"vmid"`
-	}
-	if err := p.request(ctx, http.MethodGet, "/cluster/resources?type=vm", nil, &records); err != nil {
+	records, err := p.census(ctx)
+	if err != nil {
 		return err
 	}
-	seen := map[int]bool{}
 	for _, r := range records {
-		if r.VMID <= 0 || seen[r.VMID] || r.VMID == id {
+		if r.VMID == id {
 			return ErrOutcomeUncertain
 		}
-		seen[r.VMID] = true
 	}
 	return nil
+}
+
+// Destruction binds the original create source and target to the destroy key
+// before DELETE. The original UPID lives in operation.Receipt; no missing
+// binding or receipt is reconstructed from today's configuration or inventory.
+type workerDestruction struct {
+	Request   DestroyWorkerParams
+	CreateKey string
+	Template  int
+	Binding   WorkerBinding
+}
+
+func validDestruction(o, create *operation) bool {
+	d := o.Destruction
+	if o.Kind != "destroy_worker" || d == nil || create == nil || create.Creation == nil ||
+		validateCreation(create.Creation) != nil || create.Unknown || create.Worker == nil {
+		return false
+	}
+	var req DestroyWorkerParams
+	return json.Unmarshal(o.Params, &req) == nil && req == d.Request && req.VMID == o.VMID &&
+		req.CardID == o.Card && req.IdempotencyKey == o.Key &&
+		d.CreateKey == stepKey(o.Card, o.Attempt, "create") && d.CreateKey == create.Key &&
+		create.Card == o.Card && create.Attempt == o.Attempt && create.VMID == o.VMID &&
+		d.Template == create.Creation.Template && d.Binding == create.Creation.Binding
+}
+
+type destructionObserver interface {
+	observeDestruction(context.Context, *workerDestruction, string) (bool, error)
+}
+
+func (p *ProxmoxHTTP) observeDestruction(ctx context.Context, d *workerDestruction, receipt string) (bool, error) {
+	if d == nil || d.Binding.Kind != "lxc" || d.Binding.Node != p.node || p.pool != PoolCodexWorkers ||
+		p.workerHosts[d.Request.VMID] != (WorkerHost{d.Binding.Host, d.Binding.HostKey}) {
+		return false, ErrOutcomeUncertain
+	}
+	done, err := p.ObserveDestroy(ctx, d.Request.VMID, receipt)
+	if err != nil || !done {
+		return false, ErrOutcomeUncertain
+	}
+	if err = p.requireVacant(ctx, d.Request.VMID); err != nil {
+		return false, ErrOutcomeUncertain
+	}
+	return true, nil
 }
 
 func (p *ProxmoxHTTP) advanceCreate(ctx context.Context, c *workerCreation, save func() error) (ProxmoxGuest, error) {

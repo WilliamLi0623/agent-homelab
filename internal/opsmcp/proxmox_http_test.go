@@ -14,7 +14,7 @@ func TestProxmoxExactTaskReceiptAndNullWriteReply(t *testing.T) {
 			io.WriteString(w, `{"data":null}`)
 			return
 		}
-		io.WriteString(w, `{"data":{"status":"stopped","exitstatus":"OK"}}`)
+		io.WriteString(w, `{"data":{"upid":"UPID:pve-node:001:002:003:qmsnapshot:101:<user>:","node":"pve-node","pid":1,"pstart":2,"starttime":3,"type":"qmsnapshot","id":"101","user":"<user>","status":"stopped","exitstatus":"OK"}}`)
 	}))
 	defer api.Close()
 	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: api.URL, Client: api.Client(), Node: "pve-node", Pool: PoolCodexWorkers})
@@ -27,7 +27,7 @@ func TestProxmoxExactTaskReceiptAndNullWriteReply(t *testing.T) {
 			t.Fatal("foreign task settled")
 		}
 	}
-	if err = p.request(context.Background(), http.MethodPut, "/nodes/pve-node/lxc/3000/config", nil, nil); err != nil {
+	if err = p.requestResult(context.Background(), http.MethodPut, "/nodes/pve-node/lxc/3000/config", nil, nil, true); err != nil {
 		t.Fatal("normal null write result rejected", err)
 	}
 }
