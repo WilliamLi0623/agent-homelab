@@ -323,20 +323,21 @@ type CollectResult struct {
 // Server serializes admission and submissions, including other local processes
 // using the same durable journal. An intent remains UNKNOWN until read-back.
 type Server struct {
-	proxmox      ProxmoxAPI
-	ssh          SSHExecutor
-	config       Config
-	audit        *AuditLogger
-	token        string
-	mutex        sync.Mutex
-	operationMu  sync.Mutex
-	operations   map[string]*operation
-	lastReply    any
-	journal      journal
-	lockFile     *os.File
-	witness      journalWitness
-	writeFailed  bool
-	journalFault func(string) error // test-only crash cut; never configured by clients
+	proxmox        ProxmoxAPI
+	ssh            SSHExecutor
+	config         Config
+	audit          *AuditLogger
+	token          string
+	mutex          sync.Mutex
+	operationMu    sync.Mutex
+	operations     map[string]*operation
+	lastReply      any
+	journal        journal
+	lockFile       *os.File
+	witness        journalWitness
+	writeFailed    bool
+	journalFault   func(string) error // test-only crash cut; never configured by clients
+	journalDirSync func(string) error // test-only durability model; never configured by clients
 }
 
 func NewServer(p ProxmoxAPI, ssh SSHExecutor, cfg Config, audit *AuditLogger) *Server {

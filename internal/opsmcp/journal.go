@@ -272,6 +272,12 @@ func (s *Server) save() (err error) {
 	if closeErr != nil {
 		return closeErr
 	}
+	// File fsync alone does not persist the newly created intent name. Make
+	// the directory entry durable before the crash cut or witness append, so
+	// restart cannot admit the previous journal/witness after losing the name.
+	if err = s.syncJournalDir(); err != nil {
+		return err
+	}
 	if s.journalFault != nil {
 		if err = s.journalFault("intent_synced"); err != nil {
 			return err
@@ -292,6 +298,13 @@ func (s *Server) save() (err error) {
 		if err = s.journalFault("journal_renamed"); err != nil {
 			return err
 		}
+	}
+	return s.syncJournalDir()
+}
+
+func (s *Server) syncJournalDir() error {
+	if s.journalDirSync != nil {
+		return s.journalDirSync(s.config.StatePath)
 	}
 	return syncJournalDir(s.config.StatePath)
 }
