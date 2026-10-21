@@ -67,16 +67,17 @@ func hermesTemplateEnvs(t *testing.T) map[string]map[string]string {
 
 func hermesBindings(dir, ssh string) map[string]string {
 	return map[string]string{
-		"HOMELAB_OPS_MCP_PVE_BASE_URL": "https://pve-node.example.invalid:8006",
-		"HOMELAB_OPS_MCP_PVE_NODE":     "pve-node",
-		"HOMELAB_OPS_MCP_PVE_TOKEN":    "synthetic-w8-secret",
-		"HOMELAB_OPS_MCP_SSH_HOSTS":    "worker.example.invalid,vm101.example.invalid",
-		"HOMELAB_OPS_MCP_VM101_HOST":   "vm101.example.invalid",
-		"HOMELAB_OPS_MCP_MAX_WORKERS":  "2",
-		"HOMELAB_OPS_MCP_MAX_LARGE":    "1",
-		"HOMELAB_OPS_MCP_STATE_PATH":   filepath.Join(dir, "journal.json"),
-		"HOMELAB_OPS_MCP_AUDIT_PATH":   filepath.Join(dir, "audit.ndjson"),
-		"HOMELAB_OPS_MCP_SSH_BINARY":   ssh,
+		"HOMELAB_OPS_MCP_PVE_BASE_URL":      "https://pve-node.example.invalid:8006",
+		"HOMELAB_OPS_MCP_PVE_NODE":          "pve-node",
+		"HOMELAB_OPS_MCP_PVE_TOKEN":         "synthetic-w8-secret",
+		"HOMELAB_OPS_MCP_SSH_HOSTS":         "worker.example.invalid,vm101.example.invalid",
+		"HOMELAB_OPS_MCP_VM101_HOST":        "vm101.example.invalid",
+		"HOMELAB_OPS_MCP_MAX_WORKERS":       "2",
+		"HOMELAB_OPS_MCP_MAX_LARGE":         "1",
+		"HOMELAB_OPS_MCP_STATE_PATH":        filepath.Join(dir, "journal.json"),
+		"HOMELAB_OPS_MCP_CLIENT_GENERATION": "1",
+		"HOMELAB_OPS_MCP_AUDIT_PATH":        filepath.Join(dir, "audit.ndjson"),
+		"HOMELAB_OPS_MCP_SSH_BINARY":        ssh,
 	}
 }
 
@@ -146,6 +147,9 @@ func renderHermes(t *testing.T, templates, bindings map[string]map[string]string
 
 func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 	dir := t.TempDir()
+	if err := InitializeJournal(filepath.Join(dir, "journal.json")); err != nil {
+		t.Fatal(err)
+	}
 	sshPath := filepath.Join(dir, "fake-ssh")
 	marker := filepath.Join(dir, "ssh-calls")
 	// No socket, host or credential is used. Fail if SSH receives ambient secrets
@@ -210,7 +214,7 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 		if _, err := s.StartRun(context.Background(), r); !errors.Is(err, ErrUnsupportedRunContract) {
 			t.Fatal("start fence changed")
 		}
-		if _, err := os.Stat(cfg.StatePath); !errors.Is(err, os.ErrNotExist) {
+		if len(recoveryJournal(t, cfg.StatePath).Operations) != 0 {
 			t.Fatal("refused start wrote an intent")
 		}
 		if _, err := s.CallTool(context.Background(), cfg.Token, nil); !errors.Is(err, ErrInvalidArguments) {

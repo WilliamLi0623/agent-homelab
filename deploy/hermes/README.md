@@ -114,8 +114,8 @@ The shared entry and all four profile entries now declare the complete input
 contract of `internal/opsmcp.LoadConfig`. `PROXMOX_API_URL` and
 `PROXMOX_SSH_TARGET` are not consumed by this server. There is no Proxmox SSH
 connection: Proxmox uses the HTTPS API; SSH targets the worker run agent.
-The ten private bindings below must resolve in **every** profile's effective
-secret scope. The eleventh loader input, `HOMELAB_OPS_MCP_VM101_MAX_RUNS`, is
+The eleven private bindings below must resolve in **every** profile's effective
+secret scope. The twelfth loader input, `HOMELAB_OPS_MCP_VM101_MAX_RUNS`, is
 the literal string `"0"` in every template and is not an operator binding.
 Missing values are not defaults, and provider credentials are not ops inputs.
 
@@ -130,6 +130,7 @@ Missing values are not defaults, and provider credentials are not ops inputs.
 | `HOMELAB_OPS_MCP_MAX_WORKERS` | Explicit nonnegative integer limit chosen by the operator; zero refuses new workers. |
 | `HOMELAB_OPS_MCP_MAX_LARGE` | Explicit nonnegative integer no greater than MAX_WORKERS. |
 | `HOMELAB_OPS_MCP_STATE_PATH` | Canonical absolute path ending in `journal.json`, e.g. `/srv/private/ops/journal.json`. |
+| `HOMELAB_OPS_MCP_CLIENT_GENERATION` | Canonical positive decimal uint64 from the client/Kanban witnessed generation; identical in every profile. Never auto-refresh it from a newer journal. |
 | `HOMELAB_OPS_MCP_AUDIT_PATH` | Canonical absolute path ending in `audit.ndjson` in the **same directory**, e.g. `/srv/private/ops/audit.ndjson`. |
 
 Each active profile may spawn a separate stdio process. They represent one
@@ -139,9 +140,12 @@ and `journal.json.run-*` beside the journal; do not make per-profile copies or
 fresh roots on reconnect/restart. The operator must verify the same underlying
 files/lock inode and mount namespace under the same dedicated Unix account,
 with private directory/file modes (0700/0600), safe ancestry and no symlinks.
-The offline path comparison cannot verify those filesystem facts. Missing
-journal handling and coordinated restore/admission remain W7/open recovery
-gates; matching paths alone does not make recovery safe. No daemon is added.
+The offline path comparison cannot verify those filesystem facts. W7 startup
+requires an explicitly initialized v3 journal and its stable lock witness; a
+missing/restored/mismatched journal or stale client generation refuses before
+backend access. Maintenance, recovery and captured states reject new stdio clients.
+Installed multi-system capture, owner resume authorization and recovery acceptance
+remain open; matching paths alone does not make recovery safe. No daemon is added.
 
 Before any owner-authorized launch, check the complete binding bundle using
 the pinned parser in `tests/requirements.txt`, from the repository root:
@@ -362,7 +366,7 @@ print('kanban/auxiliary nesting OK')"
 
 ## V1 attempt and worker lifecycle contract (W5)
 
-Ops journal v2 uses exactly `<card_id>:attempt:<N>:<step>` with a canonical
+Ops journal v3 uses exactly `<card_id>:attempt:<N>:<step>` with a canonical
 positive N, starting at 1. These are ops keys, separate from Kanban board-tool
 idempotency. Exit 75 and dispatcher requeue preserve the original complete request,
 card, attempt and key. UNKNOWN is reconciled at that identity; a new card, host,
@@ -373,8 +377,8 @@ AND independent durable result custody. `AttemptSettler` is trusted adapter evid
 not a tool argument. Production returns not-settled until the custody package lands;
 `ValidateStart` and native settlement remain fenced. New create/start admission is
 conservatively serialized across unsettled runs in the shared journal, because a
-replacement card has no independently proven lineage. Missing/restored journals and
-independent journal roots remain the separate recovery-admission gate.
+replacement card has no independently proven lineage. W7 also fences missing/restored journals and stale client generations; independent
+profile journal roots remain forbidden by the shared configuration contract.
 
 V1 refuses `reuse_worker` and `switch_harness` requests explicitly, including those
 options on start/create calls. Select a harness for a fresh settled attempt; never

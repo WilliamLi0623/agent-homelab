@@ -14,7 +14,10 @@ import (
 func testBackend(t *testing.T) *stdioBackend {
 	fake := &fakeProxmoxMain{guests: make(map[int]opsmcp.ProxmoxGuest)}
 	ssh := &fakeSSHMain{runs: make(map[string]opsmcp.RunRecord)}
-	config := opsmcp.Config{StatePath: filepath.Join(t.TempDir(), "operations.json"), Limits: opsmcp.Limits{MaxWorkers: 10, MaxLarge: 2, VM101MaxRuns: 1}, SSHHosts: []string{"<pve-ssh-alias>"}, VM101Host: "<pve-ssh-alias>", AllowedHarnesses: []string{"codex", "claude-code", "opencode"}}
+	config := opsmcp.Config{ClientGeneration: 1, StatePath: filepath.Join(t.TempDir(), "operations.json"), Limits: opsmcp.Limits{MaxWorkers: 10, MaxLarge: 2, VM101MaxRuns: 1}, SSHHosts: []string{"<pve-ssh-alias>"}, VM101Host: "<pve-ssh-alias>", AllowedHarnesses: []string{"codex", "claude-code", "opencode"}}
+	if err := opsmcp.InitializeJournal(config.StatePath); err != nil {
+		t.Fatal(err)
+	}
 	server := opsmcp.NewServer(fake, ssh, config, opsmcp.NullAudit())
 	return &stdioBackend{server: server}
 }

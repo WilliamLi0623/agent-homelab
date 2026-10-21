@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const journalVersion = 2
+const journalVersion = 3
 
 var (
 	ErrAttemptUnsettled = errors.New("attempt_not_settled: terminal confirmation and durable result custody are required")

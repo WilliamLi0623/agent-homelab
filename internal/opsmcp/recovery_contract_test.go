@@ -147,11 +147,10 @@ func TestRecoveryContractLostReplies(t *testing.T) {
 			if !recoveryJournal(t, cfg.StatePath).Operations[key].Unknown {
 				t.Fatal("lost reply cleared intent")
 			}
-			// Quiescent synthetic snapshot: no issuer runs while copying; fake
-			// platform state remains frozen. Restore only to a fresh temp root.
+			// Restart on the original stable inode. Preserve a separate byte
+			// snapshot; a copied lock is deliberately not an admission authority.
 			copyCfg := cfg
-			copyCfg.StatePath = filepath.Join(t.TempDir(), "operations.json")
-			recoveryWrite(t, copyCfg.StatePath, recoveryRead(t, cfg.StatePath))
+			recoveryWrite(t, filepath.Join(t.TempDir(), "snapshot.json"), recoveryRead(t, cfg.StatePath))
 			s = NewServer(p, r, copyCfg, NullAudit())
 			creates, starts, destroys, cancels := p.createCalls, r.startCalls, len(p.destroyCalls), len(r.cancelCalls)
 			// A simulated exit-75 requeue / concurrent independent stdio client
@@ -323,7 +322,22 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 	// Worktree/base objects remain at their unchanged synthetic source location;
 	// no claim of portable live process identity is made.
 	destination := t.TempDir()
+	opsPath := filepath.Join(destination, "ops", "journal")
+	if err := os.MkdirAll(filepath.Dir(opsPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitializeJournal(opsPath); err != nil {
+		t.Fatal(err)
+	}
+	fixtureConfig := f.client.config
+	fixtureConfig.StatePath = opsPath
+	// Test-only reconstruction to reach native record validation below. This
+	// is NOT an accepted restore: real copied lock evidence must refuse.
+	installRecoveryJournal(t, fixtureConfig, recoveryJournal(t, f.client.config.StatePath))
 	for name, data := range files {
+		if name == "ops/journal" || name == "ops/journal.lock" {
+			continue
+		}
 		path := filepath.Join(destination, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
@@ -420,8 +434,7 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 				recoveryWrite(t, f.recordPath(), b)
 				j := recoveryJournal(t, client.config.StatePath)
 				j.Operations["c1:attempt:1:cancel"] = &operation{Attempt: 1, Kind: "cancel_run", Card: "c1", Key: "c1:attempt:1:cancel", RunID: runIdentity(f.req), Params: json.RawMessage(`{"run_id":"` + runIdentity(f.req) + `"}`), Unknown: true}
-				b, _ = json.Marshal(j)
-				recoveryWrite(t, client.config.StatePath, b)
+				installRecoveryJournal(t, client.config, j)
 			}
 			if _, err := s.reconcile(ctx, "c1", "c1:attempt:1:start"); !errors.Is(err, ErrOutcomeUncertain) {
 				t.Fatal("native evidence settled start", err)
@@ -450,36 +463,25 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 	}
 }
 
-func TestRecoveryContractJournalRestoreLimits(t *testing.T) {
-	for _, variant := range []string{"missing", "newer-format", "corrupt", "newer-same-format"} {
-		t.Run(variant, func(t *testing.T) {
-			cfg := testConfig(t)
-			p := newFakeProxmox()
-			s := NewServer(p, newFakeSSH(), cfg, NullAudit())
-			switch variant {
-			case "newer-format":
-				recoveryWrite(t, cfg.StatePath, []byte(`{"Version":3,"Operations":{}}`))
-			case "corrupt":
-				recoveryWrite(t, cfg.StatePath, []byte(`{`))
-			case "newer-same-format":
-				recoveryWrite(t, cfg.StatePath, []byte(`{"Version":2,"Operations":{}}`))
-			}
-			_, err := s.reconcile(context.Background(), "c1", "c1:attempt:1:create")
-			if variant == "missing" || variant == "newer-same-format" {
-				// Known production gap: there is no Kanban/snapshot generation
-				// binding, and a missing journal bootstraps empty state. The
-				// external manifest gate MUST block before starting the server.
-				if !errors.Is(err, ErrNotFound) {
-					t.Fatal("update documented restore limitation", err)
-				}
-			} else if !errors.Is(err, ErrOutcomeUncertain) {
-				t.Fatal(err)
-			}
-			if p.createCalls != 0 || len(p.destroyCalls) != 0 {
-				t.Fatal("restore probe mutated platform")
-			}
-		})
+// installRecoveryJournal is a synthetic fixture writer, never a product restore
+// or migration API. It preserves the new fixture's own stable lock evidence.
+func installRecoveryJournal(t *testing.T, cfg Config, j journal) {
+	t.Helper()
+	s := NewServer(nil, nil, cfg, NullAudit())
+	unlock, err := s.lockJournal()
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer unlock()
+	s.journal, s.operations = j, j.Operations
+	if err := s.save(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoveryContractJournalRestoreLimits(t *testing.T) {
+	// Native admission refusals now replace the former gap characterization.
+	TestAdmissionRefusalsPreserveEvidence(t)
 }
 
 func (r *recoveryRuns) Settled(_ context.Context, req StartRunRequest, rec RunRecord) (bool, error) {

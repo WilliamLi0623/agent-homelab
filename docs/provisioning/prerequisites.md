@@ -164,6 +164,7 @@ the manifest. Unknown names and omissions are invalid.
 | `HOMELAB_OPS_MCP_MAX_LARGE` | Nonnegative limit no larger than the worker limit. |
 | `HOMELAB_OPS_MCP_VM101_MAX_RUNS` | 0 or 1. |
 | `HOMELAB_OPS_MCP_STATE_PATH` | Absolute private state path. |
+| `HOMELAB_OPS_MCP_CLIENT_GENERATION` | Canonical positive decimal uint64 witnessed by the client or Kanban snapshot; identical in every profile. Never auto-refresh it from a newer journal. |
 | `HOMELAB_OPS_MCP_AUDIT_PATH` | Distinct absolute private audit path. |
 | `HOMELAB_OPS_MCP_VM101_HOST` | Explicit allowlisted VM101 host; no adoption/mutation authority. |
 | `HOMELAB_OPS_MCP_SSH_BINARY` | Absolute path to the deployment-supplied SSH executable. |
