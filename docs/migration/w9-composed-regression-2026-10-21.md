@@ -1,10 +1,12 @@
 # W9 composed first-run regression, 2026-10-21
 
-TASK: W9, source and fakes only, slice 1. ROLE: implementation/test author.
-BASE: imported root `836d4d0583bce96752bf98b090ffb1630f88734e`, whose subject
-is `baseline 562a06e`. Original source ancestry is unavailable. The delivery
-handoff names the immutable candidate. No independent review or live acceptance
-is claimed. Production start, settlement and VM101 fences remain closed.
+TASK: W9 fix, source and fakes only. ROLE: implementation/test author.
+BASE: imported root `0675b288b3970dfb3507b096a8f62f352458c56b`, whose subject
+is `baseline caa72a4`. This corrects B1/R1 and the amended R2 requirement in
+`W9FIX-TASK.md`, using both supplied independent review reports. Original source
+ancestry is unavailable. The external delivery handoff names the immutable
+candidate. No independent review of this fix or live acceptance is claimed.
+Production start, settlement and VM101 fences remain closed.
 
 ## Composition and evidence
 
@@ -43,13 +45,29 @@ reason and zero launch. No production constructor, tool, environment input,
 manifest, module file, workflow, deployment or frozen Controller/Session code
 changes.
 
-`collect_run` remains read-only. The separate test-only custody step invokes
-native collect, opens the immutable bundle, and uses the existing W2 fake
-`resultcustody.Filesystem` for durable transfer and independent import checks.
-The subsequent stdio collect reads that custody and records settlement. The
-happy path removes the test's source worktree **and native worker state**, then
-imports and inspects both base and result objects from independent custody.
-Historical keyed readback and worker cleanup still work without the source.
+`collect_run` remains read-only. The separate test-only custody step now calls
+existing `Server.TransferRun` (absent from the public tool table). That entry
+checks admission and persists the original collect operation before
+`FakeCustodyTransport` invokes native collect. The native adapter reads the
+journal at submission and asserts the operation's key, kind, card, attempt,
+run ID and UNKNOWN state. It then opens the immutable bundle and uses the
+existing W2 `resultcustody.Filesystem` for durable transfer and independent
+import checks. Only verified custody permits settlement; subsequent stdio
+collect reads the completed operation. The happy path removes the test's source
+worktree **and native worker state**, then imports and inspects both base and
+result objects from independent custody. Historical keyed readback and worker
+cleanup still work without the source.
+
+The native reply-loss cut executes the real runner's collect command successfully,
+then discards its output at the submission boundary before decoding a receipt.
+The `before_transfer` cut fails opening the exported bundle before storage is
+called. Both reconstruct the server over the same journal and try the original
+transfer helper again: UNKNOWN is retained, and no native submission is repeated.
+Original-key stdio reconciliation stays UNKNOWN without independent custody;
+fresh collect keys/cards, replacement starts/creates, and cleanup all refuse.
+Neither case fabricates a receipt from the worker-local bundle. Interrupted
+storage also retains UNKNOWN. A lost storage acknowledgment settles only after
+original-key reconciliation reads the independently retained receipt.
 
 ## Case matrix
 
@@ -68,10 +86,12 @@ launches are counted independently. No model, provider or real credential runs.
 | Lost boot reply | clone/config/boot once | 0/0/0 | 0 | 0 | Original UPID missing: UNKNOWN retained |
 | Lost start reply | clone/config/boot/destroy once | 1/0/1 | 1 | 1 | Restart reads original run; no second start |
 | Lost cancel reply | clone/config/boot once | 1/1/0 | 1 | 0 | Native cancellation/quiescence readback; no custody, cleanup refused |
+| Successful journaled collect intent | clone/config/boot once | 1/0/1 | 1 | 1 | Intent exists before native submission; completed original operation retained |
+| Lost native collect reply | clone/config/boot once | 1/0/1 | 1 | 0 | Restart and original-key readback retain UNKNOWN; retry/fresh identities do not resubmit or release |
 | Lost stdio collect reply | clone/config/boot once | 1/0/1 | 1 | 1 | Durable completion readback; no repeated native collect or transfer |
-| Crash after native collect, before transfer | clone/config/boot once | 1/0/1 | 1 | 0 | Cleanup refused, reservation retained |
-| Interrupted transfer before custody receipt | clone/config/boot once | 1/0/1 | 1 | 1 | Incomplete durable key refuses replay and cleanup |
-| Lost custody acknowledgment | clone/config/boot once | 1/0/1 | 1 | 1 | Restart reads existing receipt without another transfer |
+| Cut after native collect, before transfer | clone/config/boot once | 1/0/1 | 1 | 0 | Resume after restart retains UNKNOWN and reservation; exactly one collect, no transfer or cleanup |
+| Interrupted transfer before custody receipt | clone/config/boot once | 1/0/1 | 1 | 1 | Journaled UNKNOWN and incomplete storage retain reservation; no replay or cleanup |
+| Lost custody acknowledgment | clone/config/boot once | 1/0/1 | 1 | 1 | Transfer retry refuses; original-key reconciliation reads existing receipt without another transfer |
 | Protected target/invalid arguments | none | 0/0/0 | 0 | 0 | Refusal before effect; no synthetic secret in audit |
 
 UNKNOWN cases also try a fresh attempt key, replacement card and new host/worker;
@@ -87,16 +107,27 @@ the cancellation scenario intentionally leaves their reservation unsettled.
 
 Two independent executions at the same test-owned path use identical inputs and
 fixed Git commit dates. They compare **unmodified durable journal bytes**,
-decision trace bytes and scorer JSONL bytes. The capture sink also compares
-byte-identical audit JSON after replacing **only the wall-clock `time` field**
-with a fixed fixture time. It retains and checks raw audit bytes separately for
-synthetic-secret leakage. No run identity, result, key, status or journal field
-is normalized.
+decision trace bytes and scorer JSONL bytes. Under the explicit W9-fix amendment,
+the audit comparison replaces only each top-level `time` JSON value with a fixed
+fixture timestamp. Decoder offsets splice that value into the original byte
+stream: field order, whitespace, escaping, every other value and framing remain
+unchanged. `TestW9AuditTimestampOnly` checks this with noncanonical formatting,
+an escaped value and a nested `time` field. The composed replay then asserts
+that **every audit byte outside those timestamp values is identical**, alongside
+exact journal equality. Raw audit bytes are retained for synthetic-secret checks.
+No run identity, result, key, status or journal field is normalized.
 
-Literal raw production audit-byte equality is **not established**: the existing
-logger deliberately uses `time.Now`. This slice adds no production clock hook.
-Canonical audit capture proves deterministic decisions, not deterministic wall
-clocks, native event times or private process capabilities.
+**OPEN follow-up: raw-time audit determinism is NOT claimed.** No existing
+injectable clock is available to the production composed audit path:
+`internal/opsmcp/server.go:1309` captures `time.Now()` for `CallTool`, and
+`server.go:1285` does so for invalid-tool refusal. `internal/opsmcp/audit.go:21`
+constructs the logger with only a writer; `audit.go:26`'s `NullAudit` discards the
+stream rather than controlling time. Although `AuditLogger.Write` accepts the
+start time directly (`audit.go:31`), actual stdio dispatch supplies it internally;
+there is no Server clock option. `audit.go:36` serializes that supplied timestamp.
+This test-only slice adds no production clock seam. Timestamp-normalized equality
+is the amended comparison, not a pass of literal raw audit-byte determinism,
+native event-time determinism or private process-capability determinism.
 
 The observed lost-start/original-key reconciliation produces an A01-shaped
 `planner_anomaly` result. The test builds and invokes `homelab-eval-score` with
@@ -109,33 +140,40 @@ log contains the accepted JSONL row.
 
 ## Commands and verification
 
-Linux amd64, Go 1.24.11; module cache supplied offline. Commands run from the
-repository root with:
+Linux amd64, Go 1.24.11, PyYAML 6.0.3; module cache supplied offline. Commands
+run from the repository root with:
 
 ```sh
 export GOFLAGS=-mod=readonly GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
 export GOMODCACHE=/home/dev/jobs/.gomod GOCACHE=/home/dev/jobs/.gocache
-export TMPDIR=/home/dev/jobs/.tmp-w9composed GOTMPDIR=/home/dev/jobs/.tmp-w9composed
+export TMPDIR=/home/dev/jobs/.tmp-w9fix GOTMPDIR=/home/dev/jobs/.tmp-w9fix
+export PYTHONDONTWRITEBYTECODE=1
 ```
 
-Before adding the test-only composition, the test-first specification expected
-production stdio start to succeed. This command exited 1 with the actual typed
-`unsupported_run_contract` reason, demonstrating the existing fence:
+Fresh test-first evidence for this fix is retained externally as
+`red-regressions.diff`, `red-collect.log` and `red-audit.log`. Before changing the
+transfer helper, the new probes exited 1 with missing durable intent and
+`SSH collect submissions=2 want=1` in both native reply-loss and before-transfer
+restart cases. Before changing the audit sink, its regression exited 1 because
+map re-encoding changed bytes outside the timestamp. Commands:
 
 ```sh
-go test ./cmd/homelab-ops-mcp -run '^TestW9ComposedProductionFence$' -count=1
+go test ./cmd/homelab-ops-mcp -run '^TestW9Composed/(collect_intent|native_.*_cut)$' -count=1 -v
+go test ./cmd/homelab-ops-mcp -run '^TestW9AuditTimestampOnly$' -count=1 -v
 ```
 
-The final suite replaces that intentionally failing expectation with explicit
-refusal assertions and a separate positive fake composition. Validation commands:
+The original W9 author's earlier production-fence RED run is historical reported
+evidence only; its original log was not supplied here. The current suite still
+asserts production refusal and a separate positive fake composition.
+
+Final validation commands (exit codes and logs in the external handoff):
 
 ```sh
-gofmt -w cmd/homelab-ops-mcp/w9_composed_test.go cmd/homelab-ops-mcp/w9_native_test.go cmd/homelab-ops-mcp/w9_platform_test.go
-go test ./cmd/homelab-ops-mcp -run '^TestW9Composed$' -count=1 -v
-go test -race ./cmd/homelab-ops-mcp -run '^TestW9Composed$' -count=1 -v
-go test -race ./cmd/homelab-run-agent -count=1
-(umask 022; go test ./cmd/homelab-ops-mcp -run '^TestW9Composed$' -count=1 -v)
-(umask 077; go test ./cmd/homelab-ops-mcp -run '^TestW9Composed$' -count=1 -v)
+gofmt -w cmd/homelab-ops-mcp/w9_composed_test.go cmd/homelab-ops-mcp/w9_native_test.go
+go test ./cmd/homelab-ops-mcp -run '^TestW9' -count=5 -v
+go test -race ./cmd/homelab-ops-mcp -run '^TestW9' -count=1 -v
+(umask 022; go test ./cmd/homelab-ops-mcp -run '^TestW9' -count=1 -v)
+(umask 077; go test ./cmd/homelab-ops-mcp -run '^TestW9' -count=1 -v)
 go build ./...
 go vet ./...
 go test ./... -count=1
@@ -148,30 +186,19 @@ bash scripts/check-public-hygiene.sh
 bash scripts/check-public-hygiene.sh --cached
 ```
 
-Fresh results on this candidate:
+The delivery handoff records final results, exact baseline comparison and sandbox
+skips. Baseline source bytes and modes are copied from the imported root, with
+Git metadata retained for nested Go builds. Loopback and SSH trust-path failures
+that reproduce on that baseline are environment limitations; a listener panic can
+prevent later tests in its package from executing. No outside-sandbox rerun is
+available. The W9 TLS subcase explicitly skips on forbidden loopback listeners;
+the recorder matrix still runs. The focused race command instruments the
+composition process, while its built runner subprocess uses an ordinary build.
+It does not establish native-subprocess race coverage.
 
-| Check | Exit | Result |
-| --- | --- | --- |
-| Composed ordinary/race/umask 022/umask 077 | 0 each | 13 subcases pass; TLS loopback subcase explicitly skips |
-| Native runner race | 0 | Package passes, 380.802 s; composed subprocess itself uses ordinary build |
-| Build and vet | 0 each | All packages compile; vet passes |
-| Full Go suite, candidate and exact baseline | 1 each | 20 packages pass; identical 20 observed failing tests in 15 packages: 14 blocked-loopback tests and 6 SSH trust-path precondition failures |
-| Python provisioning/contracts/profiles | 0 each | 25 / 27 / 19 tests; PyYAML 6.0.3 present |
-| Repository script checks | 0 | Includes all 9,114 CI policy mutations rejected |
-| Diff and public hygiene, including staged snapshot | 0 | Exact four-file scope; no production or dependency changes |
-
-The delivery handoff and adjacent logs record final exit codes, umask/race runs,
-exact baseline comparison and sandbox skips. The baseline was copied before
-edits with tracked bytes/modes and Git metadata preserved, and tested under the
-same offline environment. Loopback and SSH ancestry restrictions that reproduce
-on that baseline are environment limitations; a panic can prevent later tests
-in its package from executing. No outside-sandbox rerun is available.
-
-One local unsigned delivery commit is authorized for this import. The original
-`.git` is mounted read-only; staging there fails creating `index.lock`. Delivery
-uses a writable metadata copy and this same source worktree, retaining the exact
-baseline parent. The original repository HEAD is unchanged. No original-history
-identity check, signature/GitHub verification, push, live service, installed
-Hermes, PVE, account isolation, recovery deployment or release acceptance is
-performed. All operational gates remain open. CI command proposals are in the
-external handoff; `.github/workflows` is unchanged.
+One local unsigned delivery commit is authorized for this import. Original-base
+identity checks, signature/GitHub verification, external-worktree checks, push,
+live services, installed Hermes, PVE, account isolation, recovery deployment and
+release acceptance are not performed. Independent review of the new candidate
+remains pending. All operational gates remain open. CI command proposals are in
+the external handoff; `.github/workflows` is unchanged.

@@ -76,12 +76,14 @@ func w9Build(t *testing.T, dir, command string) string {
 
 type w9Operation struct {
 	Unknown, Released bool
+	Kind, Card, Key   string
+	Attempt           int
 	RunID             string
 	Start             *opsmcp.StartRunRequest
 	Terminal          *opsmcp.RunRecord
 	Custody           *resultcustody.Receipt
 	Wire              []struct{ Method, Path string }
-	Completed         json.RawMessage
+	Completed         *json.RawMessage
 }
 type w9JournalValue struct{ Operations map[string]*w9Operation }
 
@@ -97,23 +99,64 @@ func w9Journal(t *testing.T, path string) w9JournalValue {
 // Keep raw audit bytes for secrecy and framing checks. The deterministic trace
 // sink changes ONLY the wall-clock emission field, which is not a decision.
 // Production audit timestamps are intentionally not claimed deterministic.
-type w9Audit struct{ raw, canonical bytes.Buffer }
+type w9Audit struct{ raw, timestampNormalized bytes.Buffer }
+
+func TestW9AuditTimestampOnly(t *testing.T) {
+	// Keep field order, whitespace, string escapes, and even a nested time
+	// unchanged. Re-marshalling a map would conceal unrelated byte changes.
+	input := []byte("{ \"tool\":\"collect_run\", \"time\" : \"2026-10-21T01:02:03.456Z\", \"card\":\"\\u00779\", \"extra\":{\"time\":\"preserve\"} }\n")
+	want := bytes.Replace(input, []byte("2026-10-21T01:02:03.456Z"), []byte("2026-10-21T00:00:00Z"), 1)
+	var audit w9Audit
+	if n, err := audit.Write(input); err != nil || n != len(input) {
+		t.Fatalf("capture: %d / %v", n, err)
+	}
+	if !bytes.Equal(audit.raw.Bytes(), input) || !bytes.Equal(audit.timestampNormalized.Bytes(), want) {
+		t.Fatal("audit normalization changed bytes outside the timestamp value")
+	}
+}
 
 func (a *w9Audit) Write(b []byte) (int, error) {
-	var row map[string]any
-	if err := json.Unmarshal(b, &row); err != nil {
-		return 0, err
+	// Locate the top-level time value by decoder offsets. Splice only that
+	// value into the original bytes; never re-encode keys, values or framing.
+	decoder := json.NewDecoder(bytes.NewReader(b))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return 0, errors.New("audit record must be an object")
 	}
-	if _, err := time.Parse(time.RFC3339Nano, row["time"].(string)); err != nil {
-		return 0, err
+	start, end := -1, -1
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return 0, err
+		}
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return 0, err
+		}
+		if key == "time" {
+			if start != -1 {
+				return 0, errors.New("duplicate audit time")
+			}
+			var value string
+			if err := json.Unmarshal(raw, &value); err != nil {
+				return 0, err
+			}
+			if _, err := time.Parse(time.RFC3339Nano, value); err != nil {
+				return 0, err
+			}
+			end = int(decoder.InputOffset())
+			start = end - len(raw)
+		}
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') || start == -1 {
+		return 0, errors.New("missing audit time or invalid record")
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return 0, errors.New("trailing audit data")
 	}
 	a.raw.Write(b)
-	row["time"] = "2026-10-21T00:00:00Z"
-	out, err := json.Marshal(row)
-	if err != nil {
-		return 0, err
-	}
-	a.canonical.Write(append(out, '\n'))
+	a.timestampNormalized.Write(b[:start])
+	a.timestampNormalized.WriteString(`"2026-10-21T00:00:00Z"`)
+	a.timestampNormalized.Write(b[end:])
 	return len(b), nil
 }
 
@@ -350,9 +393,20 @@ func (n *w9Native) CollectRun(context.Context, string, string) (opsmcp.CollectRe
 	return opsmcp.CollectResult{}, opsmcp.ErrUnsupportedRunContract
 }
 func (n *w9Native) Describe(ctx context.Context, r opsmcp.StartRunRequest, rec opsmcp.RunRecord) (resultcustody.Receipt, error) {
+	key := strings.TrimSuffix(r.IdempotencyKey, "start") + "collect"
+	op := w9Journal(n.f.t, n.f.cfg.StatePath).Operations[key]
+	if op == nil || !op.Unknown || op.Kind != "collect_run" || op.Key != key || op.Card != r.CardID || int64(op.Attempt) != w9NativeRequest(r).Attempt || op.RunID != rec.RunID || op.Completed != nil {
+		n.f.t.Error("native collect before durable original-key intent")
+	}
 	b, err := n.invoke(ctx, "collect --protocol-version 1 --run-id "+rec.RunID)
 	if err != nil {
 		return resultcustody.Receipt{}, err
+	}
+	if n.lose == "collect" {
+		// The real runner succeeded. Discard its output at the SSH submission
+		// boundary before Describe or independent custody sees a receipt.
+		n.lose = ""
+		return resultcustody.Receipt{}, opsmcp.ErrOutcomeUncertain
 	}
 	var c struct {
 		Run    opsmcp.P3RunObservation
@@ -367,6 +421,10 @@ func (n *w9Native) Describe(ctx context.Context, r opsmcp.StartRunRequest, rec o
 	return resultcustody.Seal(resultcustody.Receipt{Key: strings.TrimSuffix(r.IdempotencyKey, "start") + "collect", RequestHash: c.Run.RequestHash, CardID: r.CardID, Attempt: c.Run.Attempt, RunID: rec.RunID, Status: string(rec.Status), Base: r.BaseRef, Result: rec.ResultCommit, SHA256: c.Bundle.SHA256, Size: c.Bundle.Size}), nil
 }
 func (n *w9Native) Open(_ context.Context, r resultcustody.Receipt) (io.ReadCloser, error) {
+	if n.lose == "before_transfer" {
+		n.lose = ""
+		return nil, io.ErrUnexpectedEOF
+	}
 	return os.Open(filepath.Join(n.f.root, "runner", r.RunID, "result.bundle"))
 }
 
@@ -401,11 +459,13 @@ func (s *w9Storage) Put(ctx context.Context, r resultcustody.Receipt, src io.Rea
 }
 func (f *w9Fixture) transfer() (resultcustody.Receipt, error) {
 	ctx := context.Background()
-	rec, err := f.native.GetRun(ctx, opsmcp.RunIdentity(f.req))
-	if err != nil {
+	key := strings.TrimSuffix(f.req.IdempotencyKey, "start") + "collect"
+	// This existing source/fake-only entry journals the original collect key
+	// BEFORE Describe submits native collect. It is not a public MCP tool.
+	if _, err := f.server.TransferRun(ctx, opsmcp.RunIdentity(f.req), f.req.CardID, key); err != nil {
 		return resultcustody.Receipt{}, err
 	}
-	return f.custody.CollectCustody(ctx, f.req, rec)
+	return f.storage.Read(ctx, key)
 }
 func w9Count(t *testing.T, path string) int {
 	t.Helper()

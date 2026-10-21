@@ -137,6 +137,14 @@ func (f *w9Fixture) assertReserved(unknown bool) {
 		f.t.Fatal("reservation or original UNKNOWN/custody state lost")
 	}
 }
+func (f *w9Fixture) assertCollectUnknown() {
+	f.t.Helper()
+	key := strings.TrimSuffix(f.req.IdempotencyKey, "start") + "collect"
+	op := w9Journal(f.t, f.cfg.StatePath).Operations[key]
+	if op == nil || !op.Unknown || op.RunID != opsmcp.RunIdentity(f.req) || op.Kind != "collect_run" || op.Card != f.req.CardID || op.Key != key || int64(op.Attempt) != w9NativeRequest(f.req).Attempt || op.Released || op.Custody != nil || op.Completed != nil {
+		f.t.Fatal("original collect intent/UNKNOWN reservation was lost or falsely settled")
+	}
+}
 func (f *w9Fixture) noUnknownEscape() {
 	f.t.Helper()
 	for _, key := range []string{"w9:attempt:2:create", "replacement:attempt:1:create"} {
@@ -371,7 +379,65 @@ func TestW9Composed(t *testing.T) {
 		f.assertEffects([]string{"clone", "config", "boot"}, 1, 1, 0, 1, 0)
 		cleanupNeeded = false
 	})
-	t.Run("lost_collect_reply", func(t *testing.T) {
+	t.Run("collect_intent", func(t *testing.T) {
+		f := fixture(t)
+		f.prepare(f.create(1), 1)
+		f.call("start_run", w9StartArgs(f.req), "")
+		if _, err := f.transfer(); err != nil {
+			t.Fatal(err)
+		}
+		if op := w9Journal(t, f.cfg.StatePath).Operations["w9:attempt:1:collect"]; op == nil || op.Unknown || op.Completed == nil {
+			t.Error("successful native collect has no durable completed operation")
+		}
+		f.assertEffects([]string{"clone", "config", "boot"}, 1, 0, 1, 1, 1)
+	})
+	for _, cut := range []string{"collect", "before_transfer"} {
+		t.Run("native_"+cut+"_cut", func(t *testing.T) {
+			f := fixture(t)
+			f.prepare(f.create(1), 1)
+			f.call("start_run", w9StartArgs(f.req), "")
+			f.native.lose = cut
+			if _, err := f.transfer(); !errors.Is(err, opsmcp.ErrOutcomeUncertain) {
+				t.Fatalf("native cut did not retain UNKNOWN: %v", err)
+			}
+			// Prove native export happened, even though no custody was acquired.
+			if len(w9Read(t, filepath.Join(f.root, "runner", opsmcp.RunIdentity(f.req), "result.bundle"))) == 0 {
+				t.Fatal("native cut happened before export")
+			}
+			f.assertEffects([]string{"clone", "config", "boot"}, 1, 0, 1, 1, 0)
+			f.assertCollectUnknown()
+			f.restart()
+			if _, err := f.transfer(); !errors.Is(err, opsmcp.ErrOutcomeUncertain) {
+				t.Errorf("resuming original transfer must retain UNKNOWN: %v", err)
+			}
+			f.assertEffects([]string{"clone", "config", "boot"}, 1, 0, 1, 1, 0)
+			for i := 0; i < 2; i++ {
+				f.call("reconcile_run", w9KeyArgs("w9:attempt:1:collect"), "outcome_uncertain")
+				f.call("collect_run", f.runArgs("collect"), "outcome_uncertain")
+				f.call("destroy_worker", f.destroyArgs(), "outcome_uncertain")
+				f.noUnknownEscape()
+				for _, key := range []string{"w9:attempt:2:collect", "replacement:attempt:1:collect"} {
+					card := strings.Split(key, ":")[0]
+					if _, err := f.server.TransferRun(context.Background(), opsmcp.RunIdentity(f.req), card, key); !errors.Is(err, opsmcp.ErrOutcomeUncertain) {
+						t.Fatalf("fresh collect identity escaped: %v", err)
+					}
+					args := w9KeyArgs(key)
+					args["run_id"] = opsmcp.RunIdentity(f.req)
+					f.call("collect_run", args, "outcome_uncertain")
+					f.call("reconcile_run", w9KeyArgs(key), "not found")
+				}
+				f.assertCollectUnknown()
+				f.assertReserved(false)
+				f.restart()
+				if _, err := f.transfer(); !errors.Is(err, opsmcp.ErrOutcomeUncertain) {
+					t.Fatalf("original transfer replay after reconciliation: %v", err)
+				}
+			}
+			f.assertEffects([]string{"clone", "config", "boot"}, 1, 0, 1, 1, 0)
+			f.assertSecretAbsent()
+		})
+	}
+	t.Run("lost_stdio_collect_reply", func(t *testing.T) {
 		f := fixture(t)
 		f.prepare(f.create(1), 1)
 		f.call("start_run", w9StartArgs(f.req), "")
@@ -389,48 +455,46 @@ func TestW9Composed(t *testing.T) {
 		f.call("collect_run", f.runArgs("collect"), "")
 		f.assertEffects([]string{"clone", "config", "boot"}, 1, 0, 1, 1, 1)
 	})
-	for _, cut := range []string{"before_transfer", "during_transfer", "lost_receipt_reply"} {
+	for _, cut := range []string{"during_transfer", "lost_receipt_reply"} {
 		t.Run("custody_"+cut, func(t *testing.T) {
 			f := fixture(t)
 			f.prepare(f.create(1), 1)
 			f.call("start_run", w9StartArgs(f.req), "")
-			transfers := 0
-			if cut == "before_transfer" {
-				rec, err := f.native.GetRun(context.Background(), opsmcp.RunIdentity(f.req))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err = f.native.Describe(context.Background(), f.req, rec); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				f.storage.crash = cut == "during_transfer"
-				f.storage.lose = cut == "lost_receipt_reply"
-				if _, err := f.transfer(); err == nil {
-					t.Fatal("injected custody cut did not fail")
-				}
-				transfers = 1
+			f.storage.crash = cut == "during_transfer"
+			f.storage.lose = cut == "lost_receipt_reply"
+			if _, err := f.transfer(); !errors.Is(err, opsmcp.ErrOutcomeUncertain) {
+				t.Fatalf("injected custody cut did not retain UNKNOWN: %v", err)
 			}
+			f.assertCollectUnknown()
 			f.restart()
+			// Retrying transfer is never reconciliation, even when storage has
+			// the receipt. Only original-key readback may settle the operation.
+			if _, err := f.transfer(); !errors.Is(err, opsmcp.ErrOutcomeUncertain) {
+				t.Fatalf("custody cut replay: %v", err)
+			}
 			if cut == "lost_receipt_reply" {
+				f.call("reconcile_run", w9KeyArgs("w9:attempt:1:collect"), "")
 				f.call("collect_run", f.runArgs("collect"), "")
+				if _, err := f.transfer(); err != nil {
+					t.Fatalf("completed transfer readback: %v", err)
+				}
 			} else {
 				for i := 0; i < 2; i++ {
-					f.call("collect_run", f.runArgs("collect"), opsmcp.ErrAttemptUnsettled.Error())
-					f.call("destroy_worker", f.destroyArgs(), opsmcp.ErrAttemptUnsettled.Error())
+					f.call("reconcile_run", w9KeyArgs("w9:attempt:1:collect"), "outcome_uncertain")
+					f.call("collect_run", f.runArgs("collect"), "outcome_uncertain")
+					f.call("destroy_worker", f.destroyArgs(), "outcome_uncertain")
+					f.assertCollectUnknown()
 					f.restart()
 				}
 				f.assertReserved(false)
 				a := w9KeyArgs("w9:attempt:2:create")
 				a["profile"] = "standard"
-				f.call("create_worker", a, opsmcp.ErrAttemptUnsettled.Error())
-				if cut == "during_transfer" {
-					if _, err := f.transfer(); err == nil {
-						t.Fatal("incomplete transfer was replayed")
-					}
+				f.call("create_worker", a, "outcome_uncertain")
+				if _, err := f.transfer(); !errors.Is(err, opsmcp.ErrOutcomeUncertain) {
+					t.Fatalf("incomplete transfer was replayed: %v", err)
 				}
 			}
-			f.assertEffects([]string{"clone", "config", "boot"}, 1, 0, 1, 1, transfers)
+			f.assertEffects([]string{"clone", "config", "boot"}, 1, 0, 1, 1, 1)
 		})
 	}
 	t.Run("refused_input", func(t *testing.T) {
@@ -459,12 +523,12 @@ func TestW9Composed(t *testing.T) {
 			f.call("reconcile_run", w9KeyArgs(f.req.IdempotencyKey), "")
 			f.finish()
 			f.assertEffects([]string{"clone", "config", "boot", "destroy"}, 1, 0, 1, 1, 1)
-			j, a, tr := w9Read(t, f.cfg.StatePath), append([]byte(nil), f.audit.canonical.Bytes()...), w9JSON(t, f.trace)
+			j, a, tr := w9Read(t, f.cfg.StatePath), append([]byte(nil), f.audit.timestampNormalized.Bytes()...), w9JSON(t, f.trace)
 			rows := w9ScoreRows(t, f.trace)
 			if i == 0 {
 				journal, audit, trace, results = j, a, tr, rows
 			} else if !bytes.Equal(journal, j) || !bytes.Equal(audit, a) || !bytes.Equal(trace, tr) || !bytes.Equal(results, rows) {
-				t.Fatal("identical input sequence changed durable journal / canonical audit / decision trace / scorer rows")
+				t.Fatal("identical input sequence changed durable journal / audit bytes outside time values / decision trace / scorer rows")
 			}
 			if err := os.RemoveAll(root); err != nil {
 				t.Fatal(err)
