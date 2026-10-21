@@ -77,7 +77,7 @@ func hermesBindings(dir, ssh string) map[string]string {
 		"HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES": "1048576",
 		"HOMELAB_OPS_MCP_MAX_LARGE":           "1",
 		"HOMELAB_OPS_MCP_STATE_PATH":          filepath.Join(dir, "journal.json"),
-		"HOMELAB_OPS_MCP_CLIENT_GENERATION": "1",
+		"HOMELAB_OPS_MCP_CLIENT_GENERATION":   "1",
 		"HOMELAB_OPS_MCP_AUDIT_PATH":          filepath.Join(dir, "audit.ndjson"),
 		"HOMELAB_OPS_MCP_SSH_BINARY":          ssh,
 	}
