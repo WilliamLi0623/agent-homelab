@@ -313,7 +313,8 @@ func TestCompletionLegacyMissingReceiptRefusesWithoutReopening(t *testing.T) {
 	j := recoveryJournal(t, cfg.StatePath)
 	j.Operations[key].Completed = nil // Prior v2 completed destroy lacks a receipt.
 	before, _ := json.Marshal(j)
-	recoveryWrite(t, cfg.StatePath, before)
+	installRecoveryJournal(t, cfg, j)
+	before = recoveryRead(t, cfg.StatePath)
 	p.reads = nil
 	s = NewServer(p, f, cfg, NullAudit())
 	if err := s.DestroyWorker(ctx, DestroyWorkerParams{worker.VMID, "c1", key}); !errors.Is(err, ErrOutcomeUncertain) {

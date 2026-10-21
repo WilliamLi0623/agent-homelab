@@ -19,7 +19,7 @@ func TestW1VM101StartDisabled(t *testing.T) {
 	if _, err := s.StartRun(context.Background(), r); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal("VM101 must remain disabled", err)
 	}
-	if _, err := os.Stat(cfg.StatePath); !os.IsNotExist(err) {
+	if len(recoveryJournal(t, cfg.StatePath).Operations) != 0 {
 		t.Fatal("VM101 wrote intent")
 	}
 }

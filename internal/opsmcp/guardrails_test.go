@@ -163,8 +163,10 @@ func testBudget() runcontract.Budget {
 }
 
 func testConfig(t *testing.T) Config {
-	return Config{RunBudget: testBudget(),
+	t.Helper()
+	cfg := Config{RunBudget: testBudget(),
 		StatePath:         filepath.Join(t.TempDir(), "operations.json"),
+		ClientGeneration:  1,
 		VM101Host:         "vm101",
 		PVEBaseURL:        "https://pve-node.example.invalid:8006",
 		PVENode:           "pve-node",
@@ -177,6 +179,10 @@ func testConfig(t *testing.T) Config {
 		TemplateVMIDLarge: 3901,
 		TemplateVMIDStd:   3900,
 	}
+	if err := InitializeJournal(cfg.StatePath); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }
 
 func TestH2RefusesProtectedVMIDsBeforeAPICall(t *testing.T) {

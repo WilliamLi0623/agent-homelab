@@ -110,7 +110,7 @@ func TestFix2UnsupportedStartRefusedBeforeSSH(t *testing.T) {
 	if _, e = os.Stat(marker); !errors.Is(e, os.ErrNotExist) {
 		t.Error("SSH executed")
 	}
-	if _, e = os.Stat(cfg.StatePath); !errors.Is(e, os.ErrNotExist) {
+	if len(recoveryJournal(t, cfg.StatePath).Operations) != 0 {
 		t.Error("unsupported start journaled as submitted")
 	}
 }

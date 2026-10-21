@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
 )
 
 func configureEnv(t *testing.T, base string) {
@@ -22,9 +24,12 @@ func configureEnv(t *testing.T, base string) {
 	// can accidentally occur in a newly hashed synthetic run ID.
 	t.Setenv("XDG_SESSION_ID", "")
 	for k, v := range map[string]string{
-		"RUN_RUNTIME_SECONDS": "60", "RUN_FILE_SIZE_BYTES": "1048576", "PVE_BASE_URL": base, "PVE_NODE": "pve-node", "SSH_HOSTS": "pve-node", "MAX_WORKERS": "2", "MAX_LARGE": "1", "VM101_MAX_RUNS": "1", "VM101_HOST": "pve-node", "STATE_PATH": filepath.Join(t.TempDir(), "state.json"), "AUDIT_PATH": filepath.Join(t.TempDir(), "audit.ndjson"), "SSH_BINARY": "/usr/bin/ssh", "PVE_TOKEN": "inert-test-token",
+		"CLIENT_GENERATION": "1", "RUN_RUNTIME_SECONDS": "60", "RUN_FILE_SIZE_BYTES": "1048576", "PVE_BASE_URL": base, "PVE_NODE": "pve-node", "SSH_HOSTS": "pve-node", "MAX_WORKERS": "2", "MAX_LARGE": "1", "VM101_MAX_RUNS": "1", "VM101_HOST": "pve-node", "STATE_PATH": filepath.Join(t.TempDir(), "state.json"), "AUDIT_PATH": filepath.Join(t.TempDir(), "audit.ndjson"), "SSH_BINARY": "/usr/bin/ssh", "PVE_TOKEN": "inert-test-token",
 	} {
 		t.Setenv("HOMELAB_OPS_MCP_"+k, v)
+	}
+	if err := opsmcp.InitializeJournal(os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")); err != nil {
+		t.Fatal(err)
 	}
 }
 

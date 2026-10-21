@@ -31,7 +31,7 @@ def bindings():
         'VM101_HOST': 'vm101.example.invalid', 'SSH_BINARY': '/usr/bin/ssh',
         'STATE_PATH': '/srv/private/ops/journal.json',
         'AUDIT_PATH': '/srv/private/ops/audit.ndjson',
-        'MAX_WORKERS': '2', 'MAX_LARGE': '1',
+        'MAX_WORKERS': '2', 'MAX_LARGE': '1', 'CLIENT_GENERATION': '1',
         'RUN_RUNTIME_SECONDS': '60', 'RUN_FILE_SIZE_BYTES': '1048576',
     }
     return {p: {'HOMELAB_OPS_MCP_' + k: v for k, v in values.items()}
@@ -113,7 +113,8 @@ class OpsConfigurationTests(unittest.TestCase):
             for key, value in (
                     ('STATE_PATH', '/srv/private/other/journal.json'),
                     ('AUDIT_PATH', '/srv/private/other/audit.ndjson'),
-                    ('PVE_TOKEN', SECRET + '-different'), ('MAX_WORKERS', '3')):
+                    ('PVE_TOKEN', SECRET + '-different'), ('MAX_WORKERS', '3'),
+                    ('CLIENT_GENERATION', '2')):
                 data = bindings()
                 data[profile]['HOMELAB_OPS_MCP_' + key] = value
                 self.reject(inputs=data)
@@ -137,6 +138,7 @@ class OpsConfigurationTests(unittest.TestCase):
             'SSH_BINARY': ['ssh', '/usr/bin/../bin/ssh'],
             'SSH_HOSTS': ['worker.example.invalid,,vm101.example.invalid', '-oProxyCommand=x'],
             'VM101_HOST': ['unlisted.example.invalid'],
+            'CLIENT_GENERATION': ['0', '-1', '01', '18446744073709551616'],
             'MAX_WORKERS': ['-1', 'not-an-int'], 'MAX_LARGE': ['3'],
         }
         for name, bad_values in mutations.items():

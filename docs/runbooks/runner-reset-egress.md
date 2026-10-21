@@ -1,8 +1,11 @@
 # Runner snapshot reset and guest egress
 
-This is a repository-only implementation of the owner's 2026-10-17 decisions,
-with the 2026-10-20 STUCK-stop policy below. The latter is a source change only;
-its deployment and live acceptance remain separate owner-run steps.
+This runbook covers the owner's 2026-10-17 reset/egress decisions and the
+2026-10-20 STUCK-stop policy below. The earlier live reset is deployed, with
+scoped four-run step 8 acceptance reported by the supplied DOCSREF task on
+2026-10-20; the board records execution on 2026-10-19. The newer STUCK-stop
+policy is a source change only; its deployment and live acceptance remain
+separate owner-run steps.
 The PVE host rolls back one configured unprivileged LXC; root-owned nftables
 inside that guest restricts OUTPUT. No new credential is required. No live
 installation, storage move, snapshot, connectivity check, GitHub run or reset
@@ -537,9 +540,19 @@ rolled back; they are not the durable reset evidence.
    Do not delete the pending latch by hand: reconcile the platform outcome
    first, then use `--clear-pending --confirm-reconciled` as documented below.
 
-   **A01/C-01 remains OPEN.** Step 8's synthetic first/second/failed/cancelled
-   job acceptance has not been executed at this commit. These observations
-   do not establish step 8 acceptance or end-to-end readiness.
+   **Later supplied evidence:** the [board's October 19 checkpoint](../CURRENT_STATE.md)
+   records the #82 resetter/witness redeploy with matching artifact hashes and
+   four step 8 runs on source main `ca2c6af`. The first and second jobs succeeded,
+   with workspace/cache markers absent in the second; the failed-first job
+   failed as intended. The cancelled job's Worker kept running until it exited,
+   and reset waited for that exit without force-stopping it. The final read-back
+   reported active services, witness counter zero and no latches. The supplied
+   DOCSREF task records acceptance of this live reset exercise on **2026-10-20**.
+   These are attributed results, not fresh probes here or acceptance of the
+   later STUCK-stop source change. The earlier pending-step-8 status is
+   superseded for those four runs only. **A01/C-01 remains OPEN**: lost-contact
+   reconciliation, required-check enforcement, broader admission while DIRTY
+   and strict per-job isolation are not established by that exercise.
 
 8. **Acceptance on the exact installed commit.** Record artifact hashes and
    the real runner identity/labels. Admit a synthetic first job which creates

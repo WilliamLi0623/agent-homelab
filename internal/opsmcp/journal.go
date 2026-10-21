@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // operation is a write-ahead record, never a license to retry. UNKNOWN includes
@@ -37,6 +38,14 @@ type wireSubmission struct{ Method, Path string }
 type wireJournalContext struct{}
 type auditFenceContext struct{}
 type auditTargetContext struct{}
+type journalLockContext struct{}
+
+func (s *Server) lockFor(ctx context.Context) (func(), error) {
+	if ctx.Value(journalLockContext{}) == s {
+		return func() {}, nil
+	}
+	return s.lock()
+}
 
 func auditTarget(ctx context.Context, o *operation) {
 	if set, ok := ctx.Value(auditTargetContext{}).(func(*operation)); ok {
@@ -85,11 +94,26 @@ func (s *Server) settle(ctx context.Context, o *operation, v any) error {
 }
 
 type journal struct {
-	Version    int
-	Operations map[string]*operation
+	Version     int
+	Generation  uint64
+	Gate        string
+	Transitions []admissionEvent
+	Operations  map[string]*operation
 }
 
 func (s *Server) lock() (func(), error) {
+	unlock, err := s.lockJournal()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkAdmission(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+func (s *Server) lockJournal() (func(), error) {
 	s.operationMu.Lock()
 	if s.config.StatePath == "" {
 		s.operationMu.Unlock()
@@ -98,20 +122,33 @@ func (s *Server) lock() (func(), error) {
 	f, err := openLocked(s.config.StatePath + ".lock")
 	if err != nil {
 		s.operationMu.Unlock()
-		return nil, ErrOutcomeUncertain
+		return nil, admissionRefused("lock_evidence")
 	}
-	unlock := func() { _ = f.Close(); s.operationMu.Unlock() }
+	s.lockFile = f
+	s.writeFailed = false
+	unlock := func() { s.lockFile = nil; _ = f.Close(); s.operationMu.Unlock() }
 	if err = s.load(); err != nil {
 		unlock()
-		return nil, ErrOutcomeUncertain
+		return nil, admissionError(err)
 	}
 	return unlock, nil
 }
 func (s *Server) load() error {
+	// The caller holds the stable journal flock. A retained intent is an
+	// incomplete write even when the published journal and witness still match.
+	// Never infer its outcome, replay it, or remove any of the evidence.
+	entries, err := os.ReadDir(filepath.Dir(s.config.StatePath))
+	if err != nil {
+		return admissionRefused("journal_evidence")
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".ops-intent-") {
+			return admissionRefused("incomplete_transition")
+		}
+	}
 	f, err := openJournal(s.config.StatePath)
 	if errors.Is(err, os.ErrNotExist) {
-		s.operations = map[string]*operation{}
-		return nil
+		return admissionRefused("missing_journal")
 	}
 	if err != nil {
 		return err
@@ -122,8 +159,15 @@ func (s *Server) load() error {
 		return ErrOutcomeUncertain
 	}
 	var j journal
-	if err = json.Unmarshal(data, &j); err != nil || j.Version != journalVersion || j.Operations == nil {
-		return ErrOutcomeUncertain
+	if err = decodeJournalJSON(data, &j); err != nil || j.Version != journalVersion || j.Operations == nil {
+		return admissionRefused("journal_format")
+	}
+	if err = validateAdmission(j); err != nil {
+		return err
+	}
+	s.journal = j
+	if err = s.readWitness(data); err != nil {
+		return err
 	}
 	for key, o := range j.Operations {
 		if o == nil || key != o.Key || !identifier.MatchString(o.Card) || len(o.Params) == 0 || !json.Valid(o.Params) {
@@ -187,10 +231,29 @@ func (s *Server) load() error {
 	s.operations = j.Operations
 	return nil
 }
-func (s *Server) save() error {
-	data, err := json.Marshal(journal{journalVersion, s.operations})
+func (s *Server) save() (err error) {
+	if s.writeFailed || s.lockFile == nil || sameLockPath(s.lockFile) != nil {
+		return ErrOutcomeUncertain
+	}
+	defer func() {
+		if err != nil {
+			// A later error path must not overwrite a partially durable write.
+			s.writeFailed = true
+		}
+	}()
+	s.journal.Operations = s.operations
+	if err = validateAdmission(s.journal); err != nil {
+		return err
+	}
+	data, err := json.Marshal(s.journal)
 	if err != nil || len(data) > 4<<20 {
 		return ErrOutcomeUncertain
+	}
+	// Capacity refusal must precede intent creation: an abandoned intent would
+	// itself close admission. Hold the same flock through witness publication.
+	witness, line, err := s.prepareWitness(data)
+	if err != nil {
+		return err
 	}
 	dir := filepath.Dir(s.config.StatePath)
 	f, err := os.CreateTemp(dir, ".ops-intent-")
@@ -198,7 +261,7 @@ func (s *Server) save() error {
 		return err
 	}
 	name := f.Name()
-	defer os.Remove(name)
+	// Retain a failed intent file as evidence. Successful rename consumes it.
 	if _, err = f.Write(data); err == nil {
 		err = f.Sync()
 	}
@@ -209,15 +272,41 @@ func (s *Server) save() error {
 	if closeErr != nil {
 		return closeErr
 	}
+	// File fsync alone does not persist the newly created intent name. Make
+	// the directory entry durable before the crash cut or witness append, so
+	// restart cannot admit the previous journal/witness after losing the name.
+	if err = s.syncJournalDir(); err != nil {
+		return err
+	}
+	if s.journalFault != nil {
+		if err = s.journalFault("intent_synced"); err != nil {
+			return err
+		}
+	}
+	if err = s.appendWitness(witness, line); err != nil {
+		return err
+	}
+	if s.journalFault != nil {
+		if err = s.journalFault("witness_synced"); err != nil {
+			return err
+		}
+	}
 	if err = os.Rename(name, s.config.StatePath); err != nil {
 		return err
 	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
+	if s.journalFault != nil {
+		if err = s.journalFault("journal_renamed"); err != nil {
+			return err
+		}
 	}
-	defer d.Close()
-	return d.Sync()
+	return s.syncJournalDir()
+}
+
+func (s *Server) syncJournalDir() error {
+	if s.journalDirSync != nil {
+		return s.journalDirSync(s.config.StatePath)
+	}
+	return syncJournalDir(s.config.StatePath)
 }
 func (s *Server) submit(o *operation) error {
 	o.Unknown = true
@@ -235,7 +324,7 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 	if err != nil || s.hasToken(string(data)) {
 		return nil, ErrInvalidArguments
 	}
-	unlock, err := s.lock()
+	unlock, err := s.lockFor(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +349,18 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 		// A legacy completed record without evidence cannot be reconstructed
 		// from today's inventory. Refuse without reopening its history.
 		return nil, ErrOutcomeUncertain
+	}
+	// VM101 snapshot/rollback are fresh mutations too. Conservatively use the
+	// same journal-wide UNKNOWN fence as create/start: neither a new card, key,
+	// label nor a different VM101 mutation kind can establish a settled target.
+	// Keep this after original-key readback and outside cancellation/custody
+	// paths; only reconciliation of the original intent may clear UNKNOWN.
+	if kind == "snapshot_vm101" || kind == "rollback_vm101" {
+		for _, prior := range s.operations {
+			if prior.Unknown {
+				return nil, ErrOutcomeUncertain
+			}
+		}
 	}
 	attempt, _ := parseStepKey(card, key, step)
 	if kind == "create_worker" || kind == "start_run" {
@@ -429,7 +530,7 @@ func (s *Server) reconcile(ctx context.Context, card, key string) (any, error) {
 	if !identifier.MatchString(card) {
 		return nil, ErrInvalidArguments
 	}
-	unlock, err := s.lock()
+	unlock, err := s.lockFor(ctx)
 	if err != nil {
 		return nil, err
 	}

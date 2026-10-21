@@ -201,6 +201,7 @@ func TestConfigFromEnvOnly(t *testing.T) {
 		"HOMELAB_OPS_MCP_VM101_MAX_RUNS":      "1",
 		"HOMELAB_OPS_MCP_VM101_HOST":          "<pve-ssh-alias>",
 		"HOMELAB_OPS_MCP_STATE_PATH":          "/tmp/operations.json",
+		"HOMELAB_OPS_MCP_CLIENT_GENERATION": "1",
 		"HOMELAB_OPS_MCP_AUDIT_PATH":          "/tmp/audit.ndjson",
 		"HOMELAB_OPS_MCP_SSH_BINARY":          "/usr/bin/ssh",
 		"HOMELAB_OPS_MCP_PVE_TOKEN":           "inert-test-token",

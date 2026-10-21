@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 PROFILES = ('shared', 'planner', 'scheduler', 'runner', 'vm101-runner')
 INPUTS = tuple('HOMELAB_OPS_MCP_' + name for name in (
     'PVE_BASE_URL', 'PVE_NODE', 'PVE_TOKEN', 'SSH_HOSTS', 'VM101_HOST',
-    'SSH_BINARY', 'STATE_PATH', 'AUDIT_PATH', 'MAX_WORKERS', 'MAX_LARGE', 'RUN_RUNTIME_SECONDS', 'RUN_FILE_SIZE_BYTES'))
+    'SSH_BINARY', 'STATE_PATH', 'CLIENT_GENERATION', 'AUDIT_PATH', 'MAX_WORKERS', 'MAX_LARGE', 'RUN_RUNTIME_SECONDS', 'RUN_FILE_SIZE_BYTES'))
 ENVIRONMENT = {name: '${' + name + '}' for name in INPUTS}
 ENVIRONMENT['HOMELAB_OPS_MCP_VM101_MAX_RUNS'] = '0'
 
@@ -92,6 +92,9 @@ def validate_values(env):
         value = get(name)
         if re.fullmatch(r'[0-9]{1,10}', value) is None or not low <= int(value) <= high:
             raise ConfigError()
+    generation = get('CLIENT_GENERATION')
+    if re.fullmatch(r'[1-9][0-9]{0,19}', generation) is None or int(generation) > 2**64 - 1:
+        raise ConfigError()
     state, audit = absolute_path(get('STATE_PATH')), absolute_path(get('AUDIT_PATH'))
     # Fixed, distinct leaf names also avoid aliasing the journal's .lock or
     # .run-* files. Text checks cannot prove mount, symlink or inode identity.

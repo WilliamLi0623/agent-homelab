@@ -21,6 +21,34 @@ deployment token, including when called without `LoadConfig`. All redirects
 are refused; mutating redirect responses retain UNKNOWN and must be reconciled.
 Tests use synthetic tokens and fake transports or trusted test TLS servers.
 
+## Startup and maintenance admission (W7, source and fakes)
+
+Startup requires an existing v3 journal, its original stable lock inode and
+`HOMELAB_OPS_MCP_CLIENT_GENERATION`, a canonical positive decimal uint64 witnessed
+by the client/Kanban generation. Never read a newer journal to refresh a stale
+client automatically. Every profile uses the same generation and journal/lock;
+there is one logical service even when stdio processes differ.
+
+The journal owns the generation counter and maintenance/recovery/captured gate.
+A fsynced append-only witness in the lock inode binds each journal write to its
+exact bytes and generation. Missing, older, newer, incompatible or witness-mismatched
+state refuses with typed `AdmissionError` and exit 78 before backend access.
+Startup neither creates missing files nor repairs evidence. The lock is never
+recreated or replaced on startup. All ordinary backend calls and tool audit writes
+serialize with maintenance under the same flock.
+
+`InitializeJournal` is an explicit fresh-install library primitive requiring a new
+empty private directory. `TransitionAdmission` records explicit, idempotent
+maintenance/recovery, capture and resume transitions. Neither is exposed as an MCP
+tool or deployment command. Capture leaves admission closed and does not perform a
+backup. Resume requires the matching captured generation/snapshot, supported journal
+format, manifest digest and independently verified owner receipt, and refuses UNKNOWN
+operations. It advances the generation, invalidating previous clients. The library
+checks the receipt shape; it does not authenticate owner authorization or prove
+multi-system consistency. No old-journal migration, automatic repair or live restore
+is implemented. See the [recovery contract](../../docs/runbooks/noncontroller-recovery.md)
+for compatibility, crash behavior and still-open operational acceptance.
+
 ## LXC lifecycle contract (W4a, source and fakes)
 
 Worker inventory, configuration, clone, boot and destroy use LXC endpoints.
@@ -53,9 +81,9 @@ verified custody, and checks worker ID and bound host for active or UNKNOWN runs
 The original destroy UPID is saved before polling and retained across restart.
 Reconciliation requires that exact task to succeed plus typed guest absence; a
 missing/foreign UPID or a 404 alone cannot release the allocation. Host generation,
-enrollment, checkout preparation, maintenance/recovery admission and live PVE
-compatibility remain later work. Existing journal-v2 records without lifecycle receipts are
-not upgraded from inventory; historical non-RUNNING create results are refused.
+enrollment, checkout preparation and live PVE compatibility remain later work.
+Journal-v2 files are refused by v3 admission; lifecycle receipts are never
+reconstructed from inventory; historical non-RUNNING create results are refused.
 The production start and settlement fences remain unchanged.
 
 ## P3 integration and the start fence
@@ -166,7 +194,7 @@ an outcome-uncertain error. These observations never settle a journal operation.
 The contract is implemented in `internal/opsmcp/status_events.go` and
 `internal/opsmcp/server.go`.
 
-## Durable attempts (journal v2)
+## Durable attempts (journal v3)
 
 Every ops step key is exactly `card:attempt:N:step` (N starts at 1, no leading
 zeroes); the journal stores N explicitly and validates it against the key.
