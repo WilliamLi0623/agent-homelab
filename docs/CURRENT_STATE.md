@@ -1,5 +1,170 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-10-21, COREGAP source packages W1-W9 merged
+
+Updated by BOARD8 using `BOARD8-TASK.md` at source main `1f72781`,
+imported without history as local baseline
+`77cc8bec17555623476ddd05b72c383989ea5cbf`. The merge, review, CI, decision
+and operational facts below are supplied by the orchestrator, reported as
+verified against Git, GitHub and the recorded reviews, with operations
+attributed to the owner's authorization and intent log. They are **not
+independently reverified in this documentation update**. Dates and times for
+the new evidence are UTC, 2026-10-20/21. This checkpoint claims no production
+fix, deployment acceptance or release readiness and grants no publication
+approval. Every older checkpoint and everything below it is retained unchanged
+as historical evidence.
+
+### Reported merged PRs
+
+The current ledger spans **#79–#101**. Entries #79–#86 are carried forward
+from the preceding checkpoint; #87–#101 extend that ledger after #86. The
+orchestrator reports these as merge commits on source `main`, in first-parent
+order, **not squash merges**. The imported baseline does not contain that
+history for independent verification here.
+
+- #79 `7250776` — board update
+- #80 `8338ce0` — manual reset-acceptance workflow, policy checker and tests
+- #81 `75e2a9f` — runbook operator notes
+- #82 `d6e3893` — reset-path P1 fixes: protected-guest and mount-point refusal,
+  plus witness counter-read revalidation
+- #83 `d72af29` — README and documentation refresh
+- #84 `f6a7c93` — acceptance-boundary tests
+- #85 `a3805a1` — runbook aligned with the #82 fixes
+- #86 `ca2c6af` — admission-while-dirty design proposal, documentation only
+- #87 `5cb9961` — board: merged reset fixes, live reset status and open items,
+  documentation only
+- #88 `aa15600` — placeholder cleanup in the board/docs, documentation only
+- #89 `ed7c68b` — placeholder cleanup in the board/docs, documentation only
+- #90 `099a8f6` — **W8:** Hermes/ops configuration and shared-state contract
+  wiring
+- #91 `94207bb` — runner: the **STUCK** latch stops the managed service on
+  `<runner-guest>` and keeps it stopped until the owner clears the latch
+- #92 `bd5b9a0` — placeholder cleanup in the board/docs, documentation only
+- #93 `44dd38b` — **W5:** numbered attempts, settlement fence and immutable
+  completed-operation receipts
+- #94 `91a9aec` — **W4a:** LXC worker lifecycle with journaled clone,
+  configuration and boot
+- #95 `dd08388` — **W1:** versioned, fully bound run request and native
+  observation contract
+- #96 `5f3c8dc` — runner status and recovery-contract documentation refresh
+- #97 `1b5a4b5` — **W2:** result custody before worker release, with an
+  unconditional lease hold
+- #98 `570fd97` — **W7:** recovery admission fence using a journal-resident
+  generation counter plus lock witness and one logical ops service; startup
+  and maintenance fail closed, retained incomplete-transition evidence is
+  refused, and fresh protected-guest mutation identities remain fenced behind
+  any unresolved/**UNKNOWN** operation. Directory entries are made durable
+  before the witness append, and witness capacity is bounded.
+- #99 `01ace7e` — **W3:** cancellation and per-run budgets. Deployment-owned
+  runtime/file-size budgets are bound into the request hash; cancellation has
+  one submission under lost reply/restart. Liveness covers the whole thread
+  group behind zombie leaders, child exhaustion is established by the
+  authoritative subreaper, and incomplete evidence remains **UNKNOWN**.
+- #100 `562a06e` — **W6:** authoritative lifecycle receipt validation.
+  Missing, denied, null or partial evidence remains **UNKNOWN**, distinct
+  from explicit absence. Original clone/destroy receipts are persisted;
+  exact raw-key comparison prevents folded aliases from overriding canonical
+  fields, and tags are required exactly where relied on.
+- #101 `1f72781` — **W9:** hermetic composed first-run regression, tests and
+  a migration note only. It exercises actual stdio dispatch, the real Proxmox
+  HTTP adapter against a validating LXC fake and a real run-agent binary.
+  Production start, settlement and protected-guest mutation fences are
+  asserted closed; composition uses a separate test-only path.
+
+### Reported review and CI evidence
+
+For every code PR in **#93–#101**, the orchestrator reports green hosted CI
+on the exact head and independent non-author **APPROVE** verdicts on that
+same head from both the `<worker-guest>` reviewer and the fixed `codex-b`
+reviewer, each using `gpt-6.1-sol` at **high** reasoning effort, before merge.
+Several packages needed **2–4 fix rounds** before both reviewers approved:
+
+- **W7:** the intent-crash window, directory-entry durability and escape from
+  **UNKNOWN** through a fresh protected-guest mutation identity.
+- **W3:** zombie thread-group leaders, self-replacing detached descendants
+  and the proof-first test oracle.
+- **W6:** Unicode-folded alias keys.
+- **W9:** collect bypassing the journaled path.
+
+Hosted CI also caught the requirement to register every new
+`HOMELAB_OPS_MCP_*` input in the provisioning manifests, fixtures and docs.
+The [preflight tests](../tests/provisioning/test_preflight.py) check that
+contract; the reported local merge gate now includes `tests/provisioning`
+and `tests/contracts`. These are attributed review/CI outcomes, not newly
+verified receipts or a replacement for the checks required by
+[AGENTS.md](../AGENTS.md). Its current implementation/reviewer policy remains
+the routing authority; this checkpoint introduces no fallback or routing
+change.
+
+### Binding owner decisions and source boundaries
+
+The orchestrator records these owner decisions of **2026-10-20** as now
+implemented at **source/fake level**:
+
+- Worker kind is **LXC**; v1 never reuses idle workers.
+- A new attempt on the same card is admitted only after the previous attempt
+  is **SETTLED**: terminal state confirmed and result in durable custody.
+- **UNKNOWN** cannot be escaped through a new key, card, host or worker.
+- Recovery generation authority is the **ops journal counter plus one
+  logical ops service**.
+- **STUCK** stops the runner and keeps it stopped until owner clearance.
+
+All production fences remain **closed**: run start, settlement over the
+forced-command path and protected-guest mutations. Source/fake results do
+not authorize enabling any of them. Hermes Kanban retains scheduling and
+execution ownership through `homelab-ops-mcp` and the forced-command
+`homelab-run-agent`; the legacy Controller remains frozen under AGENTS.md.
+
+### Evidence limits and open acceptance
+
+**Nothing in the COREGAP source/fake evidence is live-verified here.** Real
+Proxmox compatibility, token visibility, installed-service behaviour,
+filesystem power-loss behaviour, a TLS composed run and recovery acceptance
+remain unproven. No deployment acceptance follows from the reported merges,
+reviews or hosted CI.
+
+The [W9 migration note](migration/w9-composed-regression-2026-10-21.md)
+records timestamp-only normalization with all other bytes compared. **Raw
+audit-time byte determinism is not claimed:** the production audit writer
+has no injectable clock. The TLS composed case was skipped in restricted
+environments. The orchestrator reports local sandbox Go test failures in
+four SSH/socket-dependent packages, identical on unmodified main, while
+hosted CI is green. That baseline comparison remains supplied evidence,
+not an independently reverified comparison in this documentation update;
+those sandbox restrictions are not counted as product failures or as
+passing acceptance.
+
+### Reported operations and owner gates
+
+On **2026-10-21**, after `<worker-guest>` ran out of space, the owner
+authorized growing its root volume from **20G to 60G**, recorded in the host
+intent log. The Go build cache in the job area was cleared **twice** under
+owner authorization; old job directories were not touched. These are
+orchestrator-supplied operational facts, not fresh probes or actions by this
+documentation writer.
+
+Owner-side open items remain: the deferred **ZFS replacement disk**;
+**draft PR #67, shelved**; the decision on **PR #86's admission-while-dirty
+options**; public-hygiene **P2 decisions**; and publication, repository
+visibility and release tags. The `go.mod` module path is kept. The merged
+STUCK stop policy does not close **A01/C-01** or choose the remaining #86
+admission option. Publication, credentials, deployment and live mutations
+remain subject to the exact owner gates in AGENTS.md; this record authorizes
+none of them.
+
+**We are here:** COREGAP **W1–W9 source packages are merged**, including the
+W4a lifecycle slice and W9's test-only composition. Production fences remain
+closed and operational acceptance remains open. Next:
+
+1. **W10 — reproducible artifacts and Hermes launch prerequisites:**
+   owner-gated.
+2. **W11 — A01/C-01 admission-while-dirty closure:** awaits the owner's
+   decision on the [PR #86 options](design/runner-admission-while-dirty.md).
+3. **W12 — owner-run first live path:** owner-gated, with exact target and
+   credential authorizations.
+4. Then close the applicable **V3-ACC OPEN rows** and the **release gates**;
+   source merges and green CI do not establish release readiness.
+
 ## Checkpoint: 2026-10-19, live STUCK incident, deployment and step 8 results
 
 Updated by BOARD7B at base `1acb0fb07c4c8306cd1be4d4e1366345b6155c27`
