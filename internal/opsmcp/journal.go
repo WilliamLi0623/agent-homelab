@@ -350,6 +350,18 @@ func (s *Server) mutate(ctx context.Context, kind, card, key, step string, param
 		// from today's inventory. Refuse without reopening its history.
 		return nil, ErrOutcomeUncertain
 	}
+	// VM101 snapshot/rollback are fresh mutations too. Conservatively use the
+	// same journal-wide UNKNOWN fence as create/start: neither a new card, key,
+	// label nor a different VM101 mutation kind can establish a settled target.
+	// Keep this after original-key readback and outside cancellation/custody
+	// paths; only reconciliation of the original intent may clear UNKNOWN.
+	if kind == "snapshot_vm101" || kind == "rollback_vm101" {
+		for _, prior := range s.operations {
+			if prior.Unknown {
+				return nil, ErrOutcomeUncertain
+			}
+		}
+	}
 	attempt, _ := parseStepKey(card, key, step)
 	if kind == "create_worker" || kind == "start_run" {
 		if err := s.admitAttempt(ctx, kind, card, attempt); err != nil {
