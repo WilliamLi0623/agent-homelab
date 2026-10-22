@@ -151,10 +151,102 @@ alone cannot prove what the restricted token sees.
 | I4 restricted view: `curl --disable --config "$PVE_READONLY_CURL_CONFIG" --request GET --retry 0 --connect-timeout 10 --max-time 30 --url '<pve-https-origin>/api2/json/access/permissions'`; repeat GET for `/cluster/resources?type=vm`, `/pools/<worker-pool>`, `/nodes/<pve-node>/lxc/<worker-guest>/config`, `/nodes/<pve-node>/lxc/<worker-guest>/status/current` and `/nodes/<pve-node>/tasks/<original-upid>/status`, all under the same `/api2/json` prefix; guest/task reads apply to existing inventoried guests and recorded UPIDs only | Private curl config contains only the separately authorized restricted header, TLS trust and approved output settings; no redirects, retries, verbose/trace, insecure TLS or credential argv. Inspect HTTP status privately as well as complete `data` with the expected schema; curl exit 0 alone is insufficient. Compare visibility to I1–I3; inspect effective privileges for each exact target path. | HTTP error, redirect, TLS mismatch, hidden/partial census or task record; absence under restricted visibility never means a free ID. |
 | I5 allocation and reserved ranges: `rg -n 'DynamicVMIDMin|DynamicVMIDMax|Template|template' internal/opsmcp/server.go internal/opsmcp/proxmox_http.go`; compare I1 census with the resolved manifest | Private range sheet binds `<worker-id-min>`..`<worker-id-max>` and `<template-id-min>`..`<template-id-max>` to the pinned source. Proposed worker slots must be unoccupied cluster-wide. Reserved template slots are either the exact approved templates or verified free if installation is separately planned; templates are not worker capacity. Exclude key-source, persistent Sessions and all protected aliases. | Overlap, an occupied proposed allocation, foreign template occupant or inability to establish cluster-wide completeness. Do not reclaim an ID. |
 | I6 host-key/trust pins: `ssh-keygen -lf "$WORKER_HOST_PUBLIC_KEY" -E sha256`; `ssh-keygen -F '<worker-direct-host>' -f "$ENROLLED_KNOWN_HOSTS"` | Public-key fingerprint matches an independently obtained platform enrollment receipt for the exact worker/node/host generation, and the exact known-host entry used by the ops Unix account. Verify the separately pinned PVE TLS CA/certificate. | First-use acceptance, missing/mismatched pin, DNS-only inference, ambient alias/proxy dependence or unknown host generation. `ssh-keyscan` alone is not trusted enrollment. |
-| I7 image and installed confinement: `pvesh get '/nodes/<pve-node>/lxc/<standard-template>/config' --output-format json`; `sha256sum '<standard-image-artifact>' '<installed-runner-binary>' '<installed-harness-binary>'`; `sshd -T -C 'user=<run-account>,host=<worker-direct-host>,addr=<ops-address>'` in the authorized guest console | Template receipt ties image to Ubuntu 24.04/amd64 and pinned installed hashes. Effective sshd policy plus a private names/options-only authorized-key inventory shows the forced command, no generic shell, PTY or forwarding. Record account/cgroup/mount/network restrictions and absence of hypervisor credentials, other provider sessions and inherited worker services. | Hash/OS mismatch, generic access, unknown inherited process/secret state or missing template sanitation. Separate homes and a forced-command string alone do not prove OS isolation. |
+| I7 image and installed confinement: `pvesh get '/nodes/<pve-node>/lxc/<standard-template>/config' --output-format json`; `sha256sum '<standard-image-artifact>' '<installed-runner-binary>' '<installed-harness-binary>'`; complete the I7 listener-to-policy binding below in the authorized guest console | Template receipt ties image to Ubuntu 24.04/amd64 and pinned installed hashes. Effective sshd policy plus a private names/options-only authorized-key inventory shows the forced command, no generic shell, PTY or forwarding. Record account/cgroup/mount/network restrictions and absence of hypervisor credentials, other provider sessions and inherited worker services. | Hash/OS mismatch, generic access, unknown inherited process/secret state or missing template sanitation. Stop if the listener-to-policy binding cannot be established. Separate homes and a forced-command string alone do not prove OS isolation. |
 | I8 paths/modes: `namei -l "$OPS_STATE_PATH"`; `namei -l "$OPS_AUDIT_PATH"`; `stat -c '%F %a %u %g %d %i %s' -- "$OPS_STATE_DIR" "$OPS_STATE_PATH" "$OPS_STATE_PATH.lock" "$OPS_AUDIT_PATH"`; `getfacl -cp -- "$OPS_STATE_DIR" "$OPS_STATE_PATH" "$OPS_STATE_PATH.lock" "$OPS_AUDIT_PATH"`; `findmnt -T "$OPS_STATE_PATH" -o TARGET,SOURCE,FSTYPE,OPTIONS` | Canonical paths, safe symlink-free ancestry, service ownership, directory 0700/files 0600, no ACL widening, approved durable mount. Repeat for Kanban, custody, runner state/leases and profile homes. Same underlying journal/lock device+inode and namespace for every profile. | Public/writable ancestry, wrong owner/mode/type, symlink, alternate mount or per-profile copy. Do not chmod, recreate or repair during inventory. |
 | I9 configuration/budgets: `python3 tests/profiles/validate_templates.py --check-ops-inputs < "$OPS_INPUT_BUNDLE"`; `systemctl show '<hermes-launch-unit>' --property=ActiveState,SubState,User,Group,ControlGroup,MemoryMax,CPUQuotaPerSecUSec,TasksMax`; `cat '<worker-cgroup>/memory.max' '<worker-cgroup>/cpu.max' '<worker-cgroup>/pids.max'` | Value-free validator success and privately verified effective settings across shared/planner/scheduler/runner/dormant profile; exact inputs from `LoadConfig`. Inspect the actual launcher/guest cgroups; no separate ops daemon is assumed. Owner wall/file budgets match runner request, guest limits and Kanban wall budget plus 300 seconds. Claim duration 900 seconds renewed at most every 60 seconds. Standard test capacity bounded to one; VM101 and large allocations disabled for this exercise. | Unset/unresolved/drifting values, absent cgroup enforcement, unbounded resource policy or no installed heartbeat evidence. Per-file `RLIMIT_FSIZE` is not aggregate disk/CPU/memory/process isolation. |
 | I10 issuers: `systemctl show '<hermes-unit>' --property=ActiveState,SubState,MainPID,ControlGroup`; `systemctl list-timers --all --no-pager`; `hermes cron list` separately in every authorized served/launch home | Complete private issuer list: gateway, embedded dispatcher/review/orphan paths, planner/scheduler/runner, interactive/stdio clients, managers/restarts, cron/hooks/plugins. Cron stores empty, hooks absent or `{}`, execution-capable plugins absent. Record only names/counts publicly. Inspect effective config privately without dumping `.env`. | Unknown issuer, active disallowed hook/script, hidden home, unexpected restart mechanism or unavailable planner. No new service launch or disabling occurs in inventory. |
+
+**I7 listener-to-policy binding.** Use these read-only shapes in the authorized
+guest console, in the listener's service/root/mount/network context. Raw service
+options, process arguments, effective configuration and private paths stay in
+restricted custody and are never pasted into receipts. Retain only sanitized
+aliases, verification booleans and artifact/evidence digests in shared receipts.
+No service restart, reload, socket activation or configuration change is needed
+or authorized for this inventory.
+
+1. Identify the installed units and every listener reachable by the ops client;
+   do not assume a unit name or that the service's MainPID owns the socket:
+
+   ```sh
+   systemctl list-unit-files --type=service --type=socket --no-pager
+   systemctl list-sockets --all --no-pager
+   ss -ltnpe
+   systemctl show '<ssh-service-unit>' --no-pager \
+     --property=Id,LoadState,ActiveState,SubState,MainPID,ControlGroup,ExecStart,FragmentPath,DropInPaths,EnvironmentFiles,RootDirectory,RootImage,WorkingDirectory
+   systemctl cat '<ssh-service-unit>' --no-pager
+   systemctl show '<ssh-socket-unit>' --no-pager \
+     --property=Id,ActiveState,Listen,Accept,Triggers,FragmentPath,DropInPaths
+   systemctl cat '<ssh-socket-unit>' --no-pager
+   ```
+
+   Expect a complete address/port/socket-inode/PID/fd mapping to the installed
+   service and its cgroup; run socket-unit reads only when such a unit exists.
+   For socket activation, trace the owning socket through its trigger to the
+   actual serving sshd process, including any instantiated service. An inactive
+   sshd behind an accepting socket is not a proven running policy: stop without
+   opening a connection to activate it. Stop on an unexplained listener, denied
+   process visibility, wrapper or socket/service mapping that cannot be resolved.
+
+2. Bind that serving process to its executable and effective startup arguments:
+
+   ```sh
+   ps -p '<sshd-pid>' -o pid=,ppid=,lstart=,args=
+   cat '/proc/<sshd-pid>/cgroup'
+   readlink -- '/proc/<sshd-pid>/exe'
+   sha256sum '/proc/<sshd-pid>/exe' '<resolved-sshd-executable>'
+   python3 -c 'import pathlib; print(pathlib.Path("/proc/<sshd-pid>/cmdline").read_bytes().split(b"\0"))'
+   ```
+
+   Expect the executable hashes to agree and process ancestry/cgroup to match
+   the listener and unit. Reconcile runtime argv with the manager's effective
+   `ExecStart`, unit/drop-ins, wrapper expansion and any referenced startup option
+   files, inspected privately without dumping credential environments. Preserve
+   argument boundaries and order, especially the exact `-f` selection and every
+   `-o` override; include other policy-affecting flags such as `-p`, `-g` and `-h`
+   when present. Do not execute a wrapper or `eval` displayed options. Process
+   titles may overwrite argv; a title, unit file or default binary alone is not
+   startup evidence. Require trusted launch/reload evidence binding the loaded
+   configuration and all `Include` files to their current bytes. Unknown startup
+   options, changed/deleted executable, configuration drift since load or an
+   unprovable runtime binding means STOP; parsing today's files cannot establish
+   what an already-running listener loaded.
+
+3. Only after that binding, run **that executable's** extended test mode with
+   the same configuration and policy-affecting startup options. This shape shows
+   two `-o` arguments; replace them with the exact observed list (including an
+   empty list), preserving order and adding any other relevant startup flags:
+
+   ```sh
+   '<resolved-sshd-executable>' -T -f '<listener-config-file>' \
+     -o '<observed-option-1=value>' -o '<observed-option-2=value>' \
+     -C 'user=<run-account>,host=<ops-client-resolved-host>,addr=<ops-source-address>,laddr=<worker-listen-address>,lport=<worker-listen-port>'
+   ```
+
+   If startup omitted `-f`, establish that exact executable's default file and
+   its include resolution before selecting it explicitly. Match the real target
+   account, client source address and resolved **client** hostname as seen by
+   sshd, plus local listener address/port; add `rdomain=<routing-domain>` when
+   applicable. The worker destination hostname is not the `host` criterion.
+   Keep the same path resolution and account lookup context. Retain `-T`; do not
+   copy daemon/debug/inetd modes or logging flags that could start a listener or
+   write a log. Expect exit 0 and complete effective keyword/value output for
+   those exact `Match` criteria. Missing criteria, parse failure, ambiguous
+   options or any listener/configuration change during inventory means STOP.
+
+4. Inspect the authentication and key sources **selected by that output**:
+   `AuthenticationMethods`, `PubkeyAuthentication`, password/keyboard-interactive,
+   host-based and GSSAPI authentication; `AuthorizedKeysFile` (all expanded
+   paths), `AuthorizedKeysCommand`/`AuthorizedKeysCommandUser`, `TrustedUserCAKeys`,
+   `AuthorizedPrincipalsFile` and `AuthorizedPrincipalsCommand`/user. Check the
+   selected files' ownership/modes and all applicable key/certificate/principal
+   restrictions privately, including revocation policy. Verify `ForceCommand`
+   or every admitted key's forced-command options, `PermitTTY` and all forwarding
+   paths (TCP, Unix sockets, agent, X11 and tunnels); no alternative authentication
+   path may bypass confinement. Inspect configured helpers and their trusted
+   evidence without executing them during inventory. An unverified dynamic key
+   source, unconstrained admitted key/method or missing restriction stops I7.
+   Expect only the approved runner command and no generic shell, PTY or forwarding.
+   A parser pass is not authenticated confinement or OS-isolation acceptance.
 
 I11 records the journal counter and lock identity without starting ops or a native
 run-agent observation. After I8 establishes trusted paths, use this read-only
