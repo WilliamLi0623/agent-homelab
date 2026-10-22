@@ -121,7 +121,13 @@ def _local_path(path):
         for part in parts))
 
 
-def _upstream(reference):
+def _upstream(reference, artifact):
+    # Local source identity for the two in-repo binaries only. This is neither
+    # a remote locator nor proof of authenticity; the exact revision must agree.
+    if reference.startswith("git:"):
+        return (artifact["consumer"] in ("homelab-ops-mcp", "homelab-run-agent")
+                and re.fullmatch(r"git:(?:[a-f0-9]{40}|[a-f0-9]{64})", reference) is not None
+                and reference[4:] == artifact["revision"])
     try:
         url = urlsplit(reference)
         return (url.scheme == "https" and bool(url.hostname) and url.username is None
@@ -247,7 +253,7 @@ def evaluate(manifest, artifact_dir):
         if artifact["provenance"] is not None:
             provenance = artifact["provenance"]
             local.append((provenance["notice"], loc + "/provenance/notice"))
-            if not _upstream(provenance["upstream"]):
+            if not _upstream(provenance["upstream"], artifact):
                 _diagnostic(diagnostics, loc + "/provenance/upstream", "upstream_reference")
         for record, location in local:
             if not _local_path(record["file"]):

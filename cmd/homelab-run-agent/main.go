@@ -8,7 +8,25 @@ import (
 	"strings"
 )
 
+// The offline recipe sets this from the full source commit, without VCS stamping.
+var version = "0.0.0+development"
+
 func main() {
+	// These probes never inspect SSH_ORIGINAL_COMMAND or construct a Store.
+	if len(os.Args) > 1 && (os.Args[1] == "--help" || os.Args[1] == "--version") {
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, diagnostic("invalid_command"))
+			os.Exit(2)
+		}
+		switch os.Args[1] {
+		case "--version":
+			fmt.Println("homelab-run-agent " + version)
+			return
+		case "--help":
+			fmt.Println("Usage: homelab-run-agent [--help | --version]\nWithout arguments, accepts the restricted SSH forced-command protocol.")
+			return
+		}
+	}
 	if len(os.Args) > 1 && os.Args[1] == "__worker" {
 		if len(os.Args) != 5 {
 			os.Exit(2)

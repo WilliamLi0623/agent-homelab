@@ -106,8 +106,8 @@ short commits, branches, and malformed digests are rejected. Required consumers:
 | --- | --- |
 | `hermes-environment` | Reproducible dependency environment with exact transitive pins, offline dependencies and recipe. |
 | `hermes-launcher` | Launcher for that environment, declaring its dependency on the environment. |
-| `homelab-ops-mcp` | Exact built server artifact and recipe for the reviewed source revision. |
-| `homelab-run-agent` | Exact forced-command runner artifact and recipe; absence blocks. |
+| `homelab-ops-mcp` | Build and compare the exact source using the [offline binary recipe](reproducible-binaries.md); review the generated records. |
+| `homelab-run-agent` | Build and compare the exact source using the same offline recipe; absence still blocks. |
 | `worker-template-standard` | Exact standard template artifact and recipe, associated with template 3900. |
 | `worker-template-large` | Exact large template artifact and recipe, associated with template 3901. |
 
@@ -128,8 +128,10 @@ For a resolved artifact, the artifact bytes, recipe bytes and notice bytes are
 all verified against SHA-256 digests. `build_recipe` is `{file, sha256}` for an
 owner-reviewed build/retrieval recipe, including exact tools and instructions.
 `provenance` is `{upstream, notice: {file, sha256}}`: `upstream` must be HTTPS
-without user info, query or fragment, and `notice` carries upstream/license
-attribution. Neither recipe nor artifact is executed or unpacked. The artifact
+without user info, query or fragment. For the two in-repository binary consumers
+only, `upstream` may instead be `git:` followed by the full source commit, exactly
+matching `revision`. This local identity contains no locator and makes no
+authenticity claim. `notice` carries upstream/license attribution. Neither recipe nor artifact is executed or unpacked. The artifact
 owner must verify actual versions, upstream authenticity, licensing, recipe
 completeness and dependency closure before supplying trusted records.
 
