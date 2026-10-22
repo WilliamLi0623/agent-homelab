@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -87,7 +88,9 @@ class ReproductionTests(unittest.TestCase):
             with self.assertRaisesRegex(build.BuildError, "non_reproducible"):
                 build.double_build(source, root / "work", REVISION, "unused", root, builder=fixture)
             self.assertEqual(len(set(calls)), 2)
-            self.assertFalse((root / "work/artifacts.json").exists())
+            for attempt in ("first", "second"):
+                output = root / "work" / attempt / "output"
+                self.assertEqual({p.name for p in output.iterdir()}, set(NAMES))
 
     def test_comparison_checks_size_digest_and_missing_output(self):
         build = builder_module()
@@ -221,6 +224,244 @@ class ReproductionTests(unittest.TestCase):
                     build.verify_recipe(root)
             recipe.write_bytes((ROOT / "tools/provisioning/build_binaries.py").read_bytes())
             build.verify_recipe(root)
+
+
+class OfflineCLITests(unittest.TestCase):
+    """Real Git and CLI boundaries; the compiler emits explicitly synthetic bytes."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.git_env = {"PATH": os.defpath, "LC_ALL": "C",
+                        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                        "GIT_TERMINAL_PROMPT": "0"}
+        self.git("init", "--quiet", "--template=")
+        recipe = self.source / "tools/provisioning/build_binaries.py"
+        recipe.parent.mkdir(parents=True)
+        recipe.write_bytes((ROOT / "tools/provisioning/build_binaries.py").read_bytes())
+        (self.source / "go.mod").write_text("module example.invalid/synthetic\n\ngo 1.22\n")
+        (self.source / "go.sum").write_text("")
+        (self.source / ".gitignore").write_text("w10a-*/\n")
+        (self.source / "LICENSE").write_text("Synthetic licence notice.\n")
+        (self.source / "excluded.txt").write_text("Synthetic excluded blob.\n")
+        self.git("add", ".")
+        self.git("-c", "user.name=Synthetic", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "synthetic fixture")
+        self.cache = self.root / "modules"
+        self.cache.mkdir()
+        self.toolchain = self.root / "toolchain"
+        tools = self.toolchain / "pkg/tool/linux_amd64"
+        tools.mkdir(parents=True)
+        for name in ("compile", "link"):
+            (tools / name).write_bytes(b"synthetic tool")
+        (self.toolchain / "LICENSE").write_text("Synthetic toolchain licence.\n")
+        self.go = self.toolchain / "go"
+        self.go.write_text("#!" + sys.executable + "\n" + '''
+import json
+from pathlib import Path
+import sys
+root = Path(__file__).parent
+args = sys.argv[1:]
+if args == ["env", "GOVERSION", "GOHOSTOS", "GOHOSTARCH"]:
+    print("go1.24.11\\nlinux\\namd64")
+elif args == ["env", "GOROOT"]:
+    print(root)
+elif args == ["mod", "edit", "-json"]:
+    print(json.dumps({"Go": "1.22", "Require": []}))
+elif args == ["mod", "verify"]:
+    pass
+elif args[0] == "build":
+    output = Path(args[args.index("-o") + 1])
+    output.write_bytes(b"synthetic binary " + output.name.encode())
+    with (root / "builds.jsonl").open("a") as log:
+        log.write(json.dumps({"source": str(Path.cwd()), "output": str(output)}) + "\\n")
+    if (root / "fail-second").exists() and len((root / "builds.jsonl").read_text().splitlines()) == 3:
+        print("synthetic private failure", file=sys.stderr)
+        sys.exit(17)
+else:
+    sys.exit(19)
+''')
+        self.go.chmod(0o755)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.source), *args],
+                              env=self.git_env, capture_output=True, check=True).stdout
+
+    def cli(self, output, mode="reproduce"):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "tools/provisioning/build_binaries.py"), mode,
+             "--offline", "--source", str(self.source), "--module-cache", str(self.cache),
+             "--output", str(output), "--go", str(self.go)],
+            capture_output=True, text=True, timeout=30)
+
+    def missing_blob(self, promisor):
+        # All remote bytes and transport processes are local synthetic fixtures.
+        remote = self.root / "remote.git"
+        self.git("clone", "--quiet", "--bare", "--no-hardlinks", str(self.source), str(remote))
+        marker = self.root / "transport-invoked"
+        upload = self.root / "upload-pack"
+        upload.write_text("#!" + sys.executable + "\nimport os, sys\nfrom pathlib import Path\n"
+                          + "Path(" + repr(str(marker)) + ").touch()\n"
+                          + "os.execv(" + repr(shutil.which("git"))
+                          + ", ['git', 'upload-pack', *sys.argv[1:]])\n")
+        upload.chmod(0o755)
+        self.git("remote", "add", "origin", str(remote))
+        self.git("config", "remote.origin.uploadpack", str(upload))
+        self.git("config", "protocol.file.allow", "always")
+        if promisor:
+            self.git("config", "remote.origin.promisor", "true")
+        blob = self.git("rev-parse", "HEAD:excluded.txt").decode().strip()
+        self.git("sparse-checkout", "set", "--no-cone", "/*", "!/excluded.txt")
+        loose = self.source / ".git/objects" / blob[:2] / blob[2:]
+        self.assertTrue(loose.is_file())
+        loose.unlink()
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+        self.assertFalse(marker.exists())
+        return marker, blob
+
+    def test_missing_promised_blob_never_invokes_transport(self):
+        marker, blob = self.missing_blob(promisor=True)
+        build = builder_module()
+        error = None
+        try:
+            build.snapshot(self.source, self.root / "snapshot")
+        except build.BuildError as exc:
+            error = str(exc)
+        self.assertFalse(marker.exists(), "offline snapshot invoked the remote transport")
+        self.assertEqual(error, "source_incomplete")
+        self.assertFalse((self.root / "snapshot").exists())
+        # Positive control: without the recipe's guards the same real Git fixture
+        # fetches the missing object and invokes the instrumented local transport.
+        self.git("cat-file", "blob", blob)
+        self.assertTrue(marker.is_file())
+
+    def test_cli_missing_promised_blob_publishes_nothing(self):
+        marker, _ = self.missing_blob(promisor=True)
+        output = self.root / "public"
+        result = self.cli(output)
+        self.assertFalse(marker.exists(), "offline CLI invoked the remote transport")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["category"], "source_incomplete")
+        self.assertFalse(output.exists())
+        self.assertEqual(list(self.root.glob("w10a-*")), [])
+
+    def test_git_environment_blocks_lazy_fetch_and_transport_independently(self):
+        marker, blob = self.missing_blob(promisor=True)
+        build = builder_module()
+        for lazy_guard in (True, False):
+            with self.subTest(lazy_guard=lazy_guard):
+                env = build.git_environment()
+                if not lazy_guard:
+                    env.pop("GIT_NO_LAZY_FETCH")
+                result = subprocess.run(["git", "-C", str(self.source), "cat-file", "blob", blob],
+                                        env=env, capture_output=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(marker.exists(), "repository protocol.file.allow bypassed the offline fence")
+        self.git("cat-file", "blob", blob)
+        self.assertTrue(marker.is_file())
+
+    def test_missing_unpromised_blob_is_refused_before_export(self):
+        marker, _ = self.missing_blob(promisor=False)
+        # Even export-ignore must not conceal incomplete source inputs.
+        (self.source / ".git/info/attributes").write_text("excluded.txt export-ignore\n")
+        build = builder_module()
+        with self.assertRaisesRegex(build.BuildError, "source_incomplete"):
+            build.snapshot(self.source, self.root / "snapshot")
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.root / "snapshot").exists())
+
+    def test_promisor_metadata_is_refused_even_with_complete_objects(self):
+        build = builder_module()
+        for key, value in (("extensions.partialClone", "origin"),
+                           ("remote.origin.promisor", "true"),
+                           ("remote.origin.promisor", "false")):
+            with self.subTest(key=key, value=value):
+                self.git("config", key, value)
+                try:
+                    with self.assertRaisesRegex(build.BuildError, "source_incomplete"):
+                        build.snapshot(self.source, self.root / (key + value))
+                finally:
+                    self.git("config", "--unset-all", key)
+        # A leftover promisor pack marker is sufficient even without config.
+        pack = self.source / ".git/objects/pack"
+        (pack / ("pack-" + "1" * 40 + ".promisor")).touch()
+        with self.assertRaisesRegex(build.BuildError, "source_incomplete"):
+            build.snapshot(self.source, self.root / "pack-snapshot")
+
+    def test_gitfile_and_included_promisor_config_are_checked(self):
+        build = builder_module()
+        metadata = self.root / "metadata"
+        (self.source / ".git").rename(metadata)
+        (self.source / ".git").write_text("gitdir: ../metadata\n")
+        # Ordinary .git indirection remains supported.
+        build.snapshot(self.source, self.root / "complete")
+        included = self.root / "included.config"
+        included.write_text('[remote "fixture"]\n\tpromisor = true\n')
+        self.git("config", "include.path", str(included))
+        with self.assertRaisesRegex(build.BuildError, "source_incomplete"):
+            build.snapshot(self.source, self.root / "included")
+        self.git("config", "--unset-all", "include.path")
+        (metadata / "objects/pack" / ("pack-" + "1" * 40 + ".promisor")).touch()
+        with self.assertRaisesRegex(build.BuildError, "source_incomplete"):
+            build.snapshot(self.source, self.root / "pack")
+
+    def test_alternate_object_store_is_refused(self):
+        build = builder_module()
+        alternate = self.root / "alternate-objects"
+        alternate.mkdir()
+        (self.source / ".git/objects/info/alternates").write_text(str(alternate) + "\n")
+        with self.assertRaisesRegex(build.BuildError, "source_incomplete"):
+            build.snapshot(self.source, self.root / "snapshot")
+
+    def test_cli_output_parent_alias_cannot_enter_source(self):
+        alias = self.root / "source-alias"
+        alias.symlink_to(self.source, target_is_directory=True)
+        for mode in ("build", "reproduce"):
+            with self.subTest(mode=mode):
+                output = alias / ("public-" + mode)
+                result = self.cli(output, mode)
+                try:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["category"], "output_must_be_outside_source")
+                    self.assertFalse(output.exists())
+                    self.assertEqual(self.git("status", "--porcelain"), b"")
+                    self.assertFalse((self.toolchain / "builds.jsonl").exists())
+                finally:
+                    if output.is_dir():
+                        shutil.rmtree(output)  # Only this disposable fixture's output.
+
+    def test_cli_second_build_failure_never_publishes_partial_output(self):
+        output = self.root / "public"
+        (self.toolchain / "fail-second").touch()
+        result = self.cli(output)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"status": "failed", "category": "command_failed"})
+        self.assertEqual(result.stderr, "")
+        calls = [json.loads(line) for line in (self.toolchain / "builds.jsonl").read_text().splitlines()]
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0]["source"], calls[1]["source"])
+        self.assertNotEqual(calls[1]["source"], calls[2]["source"])
+        self.assertFalse(output.exists())
+        self.assertEqual(list(self.root.glob("w10a-*")), [])
+        self.assertTrue(all(not Path(call["output"]).exists() for call in calls))
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+
+    def test_cli_complete_source_and_outside_alias_succeed(self):
+        actual = self.root / "outputs"
+        actual.mkdir()
+        alias = self.root / "output-alias"
+        alias.symlink_to(actual, target_is_directory=True)
+        output = alias / "public"
+        result = self.cli(output)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "reproduced")
+        self.assertTrue((actual / "public/artifacts.json").is_file())
+        self.assertEqual(len((self.toolchain / "builds.jsonl").read_text().splitlines()), 4)
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+        self.assertEqual(list(actual.glob("w10a-*")), [])
 
 
 class BinaryProbeTests(unittest.TestCase):

@@ -30,11 +30,30 @@ python3 tools/provisioning/build_binaries.py reproduce --offline \
   --output '<new-artifact-directory>'
 ```
 
-Both modes require explicit inputs and an output outside the source checkout.
+Both modes require explicit inputs and a new output outside the source checkout.
+The existing output parent is resolved through symlinks before the containment
+check; that resolved destination is used for staging and publication. An alias
+into the source is refused before any build or staging write.
 `--go` can select an installed executable; the default looks up `go`, resolves its
 path, then verifies its exact version. The running recipe must byte-match the
 recipe in the exported commit; older or different source recipes are refused. Run as an ordinary build user with no deployment credentials.
 These commands are opt-in local builds; there is no scheduled or automatic run.
+
+Before source inspection/export, the tool refuses partial-clone/promisor config
+(including local includes), promisor pack markers and alternate object stores.
+Inputs must have a self-contained local object store. It checks that the entire
+selected commit tree is present, including blobs excluded by archive attributes;
+`source_incomplete` blocks these inputs. Supply a complete checkout prepared
+separately; this tool never repairs it by fetching objects.
+
+Every Git subprocess starts with a fresh environment: `GIT_NO_LAZY_FETCH=1`,
+`GIT_TERMINAL_PROMPT=0`, an empty `GIT_ALLOW_PROTOCOL` (all transports denied,
+including local file transports), and `GIT_PROTOCOL_FROM_USER=0`. System/global
+config is disabled, replacement objects and optional index writes are disabled,
+and command-line settings disable fsmonitor/hooks and set `protocol.allow=never`.
+The empty transport allowlist also blocks fetching on Git versions that do not
+recognize `GIT_NO_LAZY_FETCH`. Local config is read for repository layout and
+the refusal checks; ambient Git overrides and credentials are not inherited.
 
 The tool captures the full HEAD commit, refuses staged/unstaged/untracked changes,
 rejects symlinks and submodules in the source tree, then exports that immutable

@@ -132,16 +132,44 @@ def double_build(source, work, revision, go, module_cache, builder=build_once):
     return outputs[0], compare_outputs(*outputs)
 
 
+def git_environment():
+    # Apply before even metadata discovery. An empty allowlist denies every
+    # transport (including file/ext/helpers), regardless of repository config.
+    # The transport fence also protects Git versions without NO_LAZY_FETCH.
+    return {"PATH": os.defpath, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+            "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "",
+            "GIT_PROTOCOL_FROM_USER": "0", "GIT_OPTIONAL_LOCKS": "0"}
+
+
 def snapshot(source, destination):
-    env = {"PATH": os.defpath, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1",
-           "GIT_TERMINAL_PROMPT": "0"}
+    env = git_environment()
     def git(*args):
-        return command(["git", "-C", str(source), *args], source, env)
-    if git("status", "--porcelain", "--untracked-files=all"):
-        raise BuildError("source_not_clean")
+        return command(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
+                        "-c", "protocol.allow=never", "-C", str(source), *args], source, env)
+    # Inspect metadata only, before status/tree traversal/export. Read effective
+    # local config (including includes/worktree config), never ambient config.
+    for entry in git("config", "--null", "--list").split(b"\0"):
+        key = entry.split(b"\n", 1)[0].lower()
+        if (key == b"extensions.partialclone" or
+                (key.startswith(b"remote.") and key.endswith((b".promisor", b".partialclonefilter")))):
+            raise BuildError("source_incomplete")
+    # rev-parse accounts for .git indirection and linked worktrees' common store.
+    objects = source / os.fsdecode(git("rev-parse", "--git-path", "objects").rstrip(b"\n"))
+    if (any((objects / "pack").glob("*.promisor")) or
+            (objects / "info/alternates").exists()):
+        # Alternate stores could conceal promisor packs; require self-contained
+        # inputs rather than silently depend on a second mutable object store.
+        raise BuildError("source_incomplete")
     revision = git("rev-parse", "--verify", "HEAD").decode().strip()
     version_string(revision)
+    # Check the entire selected tree, even blobs excluded by archive attributes.
+    objects = git("rev-list", "--objects", "--no-object-names", "--missing=print", "--no-walk", revision)
+    if any(line.startswith(b"?") for line in objects.splitlines()):
+        raise BuildError("source_incomplete")
+    if git("status", "--porcelain", "--untracked-files=all"):
+        raise BuildError("source_not_clean")
     # Reject submodules and symlinks rather than silently omit build inputs.
     for record in git("ls-tree", "-rz", revision).split(b"\0"):
         if record and record.split(b" ", 1)[0] not in (b"100644", b"100755"):
@@ -284,6 +312,9 @@ def main(argv=None):
         go = str(Path(go).resolve())
         if output.exists() or output.is_symlink() or not output.parent.is_dir():
             raise BuildError("output_must_be_new")
+        # Resolve the existing parent before containment checks and keep this
+        # validated destination for staging and publication, not the alias.
+        output = output.parent.resolve(strict=True) / output.name
         if source == output or source in output.parents:
             raise BuildError("output_must_be_outside_source")
         # Same-filesystem staging: publish the directory only after all checks.
