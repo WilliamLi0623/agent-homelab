@@ -426,7 +426,7 @@ REVIEWED_STEPS.update({'profiles': [{'uses': 'actions/checkout@11d5960a326750d58
                    '-timeout=10m',
             'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}]})
 TIMEOUTS = {"go": "20", "ui": "15", "secrets": "15", "race-packages": "15", "race": "2",
-            "profiles": "10", "python-contracts": "10", "umask": "15"}
+            "profiles": "10", "python-contracts": "20", "umask": "15"}
 JOB_ENVS = {job: {"GOFLAGS": "-mod=readonly"} for job in ("go", "race-packages", "umask")}
 NEEDS = {job: ["race-packages"] if job == "race" else [] for job in WORKERS}
 RACE_STRATEGY = {'fail-fast': 'false',

@@ -400,6 +400,32 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn(True, self.workflow)
         POLICY.check_path(ROOT / '.github/workflows/ci.yml')
 
+    def test_every_job_declares_a_bounded_literal_timeout(self):
+        for job, fields in self.workflow['jobs'].items():
+            with self.subTest(job=job):
+                timeout = fields['timeout-minutes']
+                self.assertRegex(timeout, r'^[1-9][0-9]*$')
+                self.assertLessEqual(int(timeout), 25)
+                if job == 'python-contracts':
+                    # The previous ten-minute limit expired during provisioning.
+                    self.assertGreaterEqual(int(timeout), 15)
+
+    def test_missing_job_timeouts_are_rejected(self):
+        import copy
+        for job in self.workflow['jobs']:
+            with self.subTest(job=job):
+                candidate = copy.deepcopy(self.workflow)
+                del candidate['jobs'][job]['timeout-minutes']
+                self.reject(candidate)
+
+    def test_python_contracts_timeout_regressions_are_rejected(self):
+        import copy
+        for timeout in ('10', '14', '26', '1.5', 'true', '${{ 20 }}', None):
+            with self.subTest(timeout=timeout):
+                candidate = copy.deepcopy(self.workflow)
+                candidate['jobs']['python-contracts']['timeout-minutes'] = timeout
+                self.reject(candidate)
+
     def test_retired_race_scope_names_are_rejected(self):
         import copy
         import tempfile
