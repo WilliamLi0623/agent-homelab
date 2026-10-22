@@ -1,0 +1,13 @@
+[Unit]
+Description=Check runner admission independently of witness progress
+Requires=homelab-runner-admission.service
+After=homelab-runner-admission.service
+
+[Timer]
+OnBootSec=1s
+OnUnitInactiveSec=500ms
+AccuracySec=100ms
+Unit=homelab-runner-admission-monitor.service
+
+[Install]
+WantedBy=timers.target

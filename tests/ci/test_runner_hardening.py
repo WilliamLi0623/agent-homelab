@@ -70,9 +70,9 @@ SAFETY = {
     "runner-reset.sh": [
         'set -euo pipefail', 'require_root', 'mode=${1:---dry-run}',
         'trusted_path "$CONFIG"', 'flock -n 9 || die \'another reset is running\'',
-        'trusted_path "$STATE_DIR"', 'sync -f "$PENDING"',
+        'trusted_path "$STATE_DIR"', 'sync -f "$PENDING" || exit 1',
         'validate_config "$config" current', 'validate_config "$snapshot_config" snapshot',
-        'validate_target', 'intent stuck-stop-runner', 'intent stop-runner', 'intent shutdown', 'intent rollback', 'intent start',
+        'validate_target', 'intent shutdown', 'intent rollback', 'intent start',
     ],
     "install-egress.sh": [
         'set -euo pipefail', 'require_root', 'mode=${1:---dry-run}',
@@ -103,7 +103,7 @@ DROP_RULES += ["ip6 daddr $ULA6 counter drop", "ip6 daddr fe80::/10 meta l4proto
 
 REQUIRED_COUNTS = {
     ("runner-reset.sh", "set -euo pipefail"): 2,
-    ("runner-reset.sh", "validate_target"): 4,
+    ("runner-reset.sh", "validate_target"): 3,
 }
 
 
@@ -302,12 +302,40 @@ elif command == 'exec':
         countfile = base / 'probes'
         count = int(countfile.read_text()) + 1 if countfile.exists() else 1
         countfile.write_text(str(count))
-        if stuck_case and not (base / 'runner-stopped').exists(): print('busy'); sys.exit(0)
+        if stuck_case and scenario != 'clean': print('busy'); sys.exit(0)
         if scenario == 'probe-error': print('absent'); sys.exit(1)
         if scenario == 'probe-garbage': print('unknown'); sys.exit(0)
-        print('busy' if scenario == 'worker-remains' or (scenario == 'busy' and not (base / 'runner-stopped').exists()) or (scenario == 'late-worker' and count > 2) else 'absent')
+        print('busy' if scenario == 'worker-remains' or scenario == 'busy' or (scenario == 'late-worker' and count > 2) else 'absent')
+        sys.exit(0)
+    if sub[0] == '/usr/bin/python3' and sub[3].endswith('/admission.py'):
+        action = sub[4]
+        session = 'b' * 64 if (base / 'restored').exists() else 'a' * 64
+        if action == '--session': print(session)
+        elif action == '--status':
+            release = base / 'release-binding'
+            print('released:' + release.read_text() if release.exists() else 'held:' + session)
+        elif action == '--release':
+            assert not (base / 'state-dir/pending').read_text().endswith('step=start\n')
+            if scenario == 'release-error': sys.exit(2)
+            (base / 'release-binding').write_text(':'.join(sub[5:]))
+        elif action == '--hold':
+            records = {}
+            for name in ('pending', 'stuck', 'admission-veto'):
+                path = base / 'state-dir' / name
+                records[name] = path.read_text() if path.exists() else None
+            (base / 'stop-records').write_text(json.dumps(records))
+            (base / 'runner-stopped').touch()
+            if scenario == 'stop-error': sys.exit(2)
+            if scenario == 'stop-timeout': sys.exit(124)
+            if scenario == 'stop-delay':
+                import time
+                time.sleep(5)
+                sys.exit(2)
+            print('closed')
+        else: sys.exit(99)
         sys.exit(0)
     if sub[0].endswith('/job-witness.sh'):
+        if sub[1] == '--read-admission': print('1'); sys.exit(0)
         if scenario in ('dirty-error', 'witness-missing', 'witness-unreadable', 'witness-inactive', 'witness-marker-missing', 'witness-stalled') and not (base / 'restored').exists(): sys.exit(2)
         if scenario == 'witness-garbage': print('garbage')
         elif scenario == 'witness-gap' and not (base / 'restored').exists(): print('observation-gap')
@@ -331,6 +359,7 @@ elif command == 'exec':
         if scenario == 'service-error': sys.exit(2)
         if scenario == 'service-garbage': print('unknown'); sys.exit(0)
         print('active' if scenario == 'still-active' else 'inactive')
+    elif sub[1] == 'start': pass
     elif sub[1] == 'is-active': sys.exit(1 if scenario == 'not-ready' else 0)
     else: sys.exit(99)
 elif command == 'shutdown':
@@ -383,6 +412,8 @@ class ResetBehavior(unittest.TestCase):
         script = script.replace("/var/lib/homelab-runner-reset", str(self.state))
         (self.base / "runner-reset.sh").write_text(script)
         self.initial_script = script
+        (self.base / 'host-admission.sh').write_text(
+            self.sources.get('host-admission.sh', source_text('host-admission.sh')))
         self.config = ("VMID=900001\nSNAPSHOT=clean-synthetic\nGUEST_SERVICE=runner-test.service\n"
                        "RUNNER_DIR=/opt/runner\nIDLE_SECONDS=1\nEXPECT_HOSTNAME=example.invalid\n"
                        f"LOCKFILE={self.state}/reset.lock\n")
@@ -414,12 +445,13 @@ class ResetBehavior(unittest.TestCase):
     @staticmethod
     def mutations(calls):
         return [a for a in calls if a[0] in ("shutdown", "stop", "rollback", "start") or
-                (a[0] == "exec" and a[3:5] == ["systemctl", "stop"])]
+                (a[0] == "exec" and (a[3:5] in (["systemctl", "stop"], ["systemctl", "start"]) or
+                 any(op in a for op in ('--hold', '--release'))))]
 
     def test_live_success_order_and_target(self):
         result, calls = self.run_case()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual([a[0] for a in self.mutations(calls)], ["exec", "shutdown", "rollback", "start"])
+        self.assertEqual([a[0] for a in self.mutations(calls)], ["exec", "shutdown", "rollback", "start", "exec", "exec"])
         self.assertTrue(all(a[1] == "900001" for a in calls))
         self.assertIn(["rollback", "900001", "clean-synthetic"], calls)
         self.assertIn(["shutdown", "900001", "--timeout", "60", "--forceStop", "0"], calls)
@@ -469,7 +501,7 @@ exit 99
                 result, calls = self.run_case()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([a[0] for a in self.mutations(calls)],
-                                 ['exec', 'shutdown', 'rollback', 'start'])
+                                 ['exec', 'shutdown', 'rollback', 'start', 'exec', 'exec'])
                 self.assertTrue(all(a[1] == str(vmid) for a in calls))
                 self.assertFalse((self.state / 'pending').exists())
 
@@ -481,10 +513,13 @@ exit 99
             self.assertEqual(self.mutations(calls), [])
 
     def test_clean_and_busy_never_mutate(self):
-        for scenario in ("clean", "busy"):
+        # W11 closes admission while busy; shutdown still requires idle.
+        for scenario in ('clean', 'busy'):
+            self.fresh()
             result, calls = self.run_case(scenario)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(self.mutations(calls), [])
+            self.assertEqual(len(self.mutations(calls)), 0 if scenario == 'clean' else 1)
+            self.assertFalse(any(c[0] == 'shutdown' for c in calls))
 
     def seed_busy_limit(self):
         (self.base / 'reset.conf').write_text(self.config + 'DIRTY_BUSY_TICKS=2\n')
@@ -494,7 +529,7 @@ exit 99
 
     def assert_single_stuck_stop(self, calls):
         self.assertEqual(self.mutations(calls),
-                         [['exec', '900001', '--', 'systemctl', 'stop', '--', 'runner-test.service']])
+                         [['exec', '900001', '--', '/usr/bin/python3', '-I', '-S', '/usr/local/lib/homelab-runner/admission.py', '--hold']])
         self.assertTrue((self.state / 'stuck').is_file())
 
     def assert_latched_without_calls(self, before):
@@ -513,14 +548,14 @@ exit 99
         self.assertNotEqual(result.returncode, 0, 'STUCK must remain an alert')
         self.assert_single_stuck_stop(calls)
         self.assertFalse((self.state / 'pending').exists(), result.stderr)
-        self.assertIn('managed runner inactive and Worker absent', result.stderr)
+        self.assertIn('admission CLOSED: managed runner inactive', result.stderr)
         records = json.loads((self.base / 'stop-records').read_text())
         self.assertEqual(records['pending'], 'vmid=900001\nsnapshot=clean-synthetic\n'
-                         'hostname=example.invalid\nstep=stuck-stop-runner\n')
-        self.assertTrue(records['stuck'].endswith('\n2\n'))
+                         'hostname=example.invalid\nstep=stop-runner\n')
+        self.assertIsNone(records['stuck'], 'first dirty stop must precede STUCK escalation')
         events = (self.base / 'events').read_text().splitlines()
         stop = events.index('pct ' + json.dumps(self.mutations(calls)[0]))
-        intent_log = next(i for i, e in enumerate(events) if e.startswith('journal ') and 'intent=stuck-stop-runner' in e)
+        intent_log = next(i for i, e in enumerate(events) if e.startswith('journal ') and 'intent=stop-runner' in e)
         sync_file = events.index(f'sync -f {self.state}/pending')
         sync_dir = next(i for i in range(sync_file + 1, len(events)) if events[i] == f'sync -f {self.state}')
         self.assertTrue(any(e.startswith(f'sync -f {self.state}/.pending.') for e in events[:sync_file]))
@@ -531,29 +566,29 @@ exit 99
         stop_index = calls.index(self.mutations(calls)[0])
         self.assertEqual(calls[stop_index + 1], ['exec', '900001', '--', 'systemctl',
                                               'show', '-p', 'ActiveState', '--value', '--', 'runner-test.service'])
-        self.assertEqual(calls[stop_index + 2][3:6], ['/bin/bash', '-p', '-c'])
+        self.assertIn('--status', calls[stop_index + 2])
         self.assert_latched_without_calls(calls)
 
     def test_stuck_unknown_stop_and_readback_never_retry(self):
+        # Stop uncertainty occurs before busy sampling, so the UNKNOWN veto
+        # precedes STUCK. No original stop is repeated by any later tick.
         for scenario in ('stop-error', 'stop-timeout', 'stop-delay', 'service-error',
-                         'service-garbage', 'still-active', 'worker-remains', 'probe-error', 'probe-garbage'):
+                         'service-garbage', 'still-active'):
             with self.subTest(scenario=scenario):
                 self.fresh()
                 self.seed_busy_limit()
-                script = self.initial_script
                 if scenario == 'stop-delay':
-                    script = script.replace('timeout 90 pct exec', 'timeout 1 pct exec')
-                (self.base / 'runner-reset.sh').write_text(script)
+                    (self.base / 'host-admission.sh').write_text(source_text('host-admission.sh').replace('timeout 100 pct exec', 'timeout 1 pct exec'))
                 result, calls = self.run_case('stuck-' + scenario)
                 self.assertNotEqual(result.returncode, 0)
-                self.assert_single_stuck_stop(calls)
-                self.assertIn('step=stuck-stop-runner', (self.state / 'pending').read_text())
+                self.assertEqual(len(self.mutations(calls)), 1)
+                self.assertIn('step=stop-runner', (self.state / 'pending').read_text())
                 self.assertEqual((self.state / 'pending').stat().st_mode & 0o777, 0o600)
-                self.assertNotIn('managed runner inactive and Worker absent', result.stderr)
+                self.assertNotIn('admission CLOSED', result.stderr)
                 self.assert_latched_without_calls(calls)
                 result, _ = self.run_case(mode='--status')
                 self.assertIn('UNKNOWN', result.stderr)
-                self.assertIn('unconfirmed step=stuck-stop-runner', result.stderr)
+                self.assertIn('unconfirmed step=stop-runner', result.stderr)
 
     def test_stuck_intent_sync_failure_never_submits(self):
         self.seed_busy_limit()
@@ -562,7 +597,8 @@ exit 99
         result, calls = self.run_case('stuck-success')
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue((self.state / 'pending').exists())
-        self.assertTrue((self.state / 'stuck').exists())
+        self.assertFalse((self.state / 'stuck').exists())
+        self.assertTrue((self.state / 'admission-veto').exists())
         self.assertEqual(self.mutations(calls), [])
         self.assert_latched_without_calls(calls)
 
@@ -594,7 +630,7 @@ exit 99
                 if scenario in ('clean', 'stuck-clean'):
                     self.assertEqual(self.mutations(calls), [])
                 else:
-                    self.assertEqual([c[0] for c in self.mutations(calls)], ['exec', 'shutdown', 'rollback', 'start'])
+                    self.assertEqual([c[0] for c in self.mutations(calls)], ['exec', 'shutdown', 'rollback', 'start', 'exec', 'exec'])
 
     def test_stuck_without_pending_never_submits_on_later_runs(self):
         # Old-script STUCK or interruption after STUCK but before stop intent.
@@ -636,6 +672,9 @@ exit 99
         self.seed_busy_limit()
         result, calls = self.run_case('stuck-stop-error')
         self.assertNotEqual(result.returncode, 0)
+        # Simulate a retained older STUCK latch during explicit recovery.
+        (self.state / 'stuck').write_bytes((self.state / 'dirty-busy').read_bytes())
+        (self.state / 'stuck').chmod(0o600)
         self.assert_single_stuck_stop(calls)
         for scenario in ('missing-snapshot', 'wrong-host'):
             result, _ = self.run_case(scenario, '--clear-pending', '--confirm-reconciled')
@@ -693,7 +732,7 @@ exit 99
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(record.exists(), 'unknown probe erased the streak')
         self.assertEqual(record.read_text(), saved)
-        self.assertEqual(self.mutations(calls), [])
+        self.assertEqual(len(self.mutations(calls)), 1)
         (self.base / 'reset.conf').write_text(self.config + 'DIRTY_BUSY_TICKS=1\n')
         result, calls = self.run_case('busy')
         self.assertNotEqual(result.returncode, 0)
@@ -762,7 +801,7 @@ exit 99
             self.fresh()
             result, calls = self.run_case(scenario)
             self.assertNotEqual(result.returncode, 0, scenario)
-            self.assertEqual(self.mutations(calls), [], scenario)
+            self.assertEqual(len(self.mutations(calls)), 1 if scenario in ('probe-error', 'probe-garbage', 'baseline-mismatch') else 0, scenario)
             if scenario in expected:
                 self.assertIn(expected[scenario], result.stderr)
 
@@ -786,7 +825,8 @@ exit 99
         result, calls = self.run_case("late-worker")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual([a[0] for a in self.mutations(calls)], ["exec"])
-        self.assertTrue((self.state / "pending").exists())
+        self.assertTrue((self.state / 'admission-veto').exists())
+        self.assertFalse((self.state / 'pending').exists())
 
     def test_identity_rechecked_before_first_mutation(self):
         result, calls = self.run_case("target-changed")
@@ -821,10 +861,12 @@ exit 99
     def fresh(self):
         # Each adversarial fixture is independent; no earlier latch can hide a mutant.
         for name in ("calls", "state", "target-seen", "probes", "restored", "outstanding-task",
-                     "runner-stopped", "stop-records", "events"):
+                     "runner-stopped", "stop-records", "events", "release-binding"):
             (self.base / name).unlink(missing_ok=True)
-        for name in ('pending', 'dirty-busy', 'stuck'):
+        for name in ('pending', 'dirty-busy', 'stuck', 'admission-veto'):
             (self.state / name).unlink(missing_ok=True)
+        for pattern in ('completed-*', 'release-*'):
+            for path in self.state.glob(pattern): path.unlink()
 
     def test_slow_failure_and_outer_timeout_never_advance(self):
         for scenario in ("shutdown-error", "shutdown-timeout", "shutdown-failed-stopped", "shutdown-still-running", "shutdown-delay"):
@@ -935,7 +977,7 @@ exit 99
             result, calls = self.run_case(scenario)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("DIRTY", result.stderr)
-            self.assertEqual([a[0] for a in self.mutations(calls)], ["exec", "shutdown", "rollback", "start"])
+            self.assertEqual([a[0] for a in self.mutations(calls)], ["exec", "shutdown", "rollback", "start", "exec", "exec"])
 
     def test_restored_counter_must_be_zero(self):
         result, calls = self.run_case("restored-dirty")
@@ -958,6 +1000,14 @@ exit 99
             result, calls = self.run_case(scenario, "--clear-pending", "--confirm-reconciled")
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue((self.state / "pending").exists())
+        pending = self.state / 'pending'
+        saved = pending.read_text()
+        pending.write_text(saved.replace('900001', '900002'))
+        before = len(calls)
+        result, calls = self.run_case(mode='--clear-pending', confirmation='--confirm-reconciled')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls), before)
+        pending.write_text(saved)
         (self.base / "reset.conf").write_text(self.config.replace("900001", "900002"))
         before = len(calls)
         result, calls = self.run_case(mode="--clear-pending", confirmation="--confirm-reconciled")
@@ -1007,6 +1057,8 @@ exit 99
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("reset complete", result.stdout)
         self.assertTrue((self.state / "pending").exists())
+        self.assertFalse(any("--release" in call for call in calls))
+        self.assertFalse(any(call[3:5] == ["systemctl", "start"] for call in calls))
 
     def test_failed_command_messages(self):
         for scenario, message in (("stop-error", "runner stop outcome unknown"),
@@ -1104,7 +1156,7 @@ exit 99
         common.write_text(text)
         pending = self.state / "pending"
         for path, recovery, occurrences in ((self.base / "reset.conf", False, 1), (self.state, False, 2),
-                                            (self.state / "reset.lock", False, 1), (pending, True, 2)):
+                                            (self.state / "reset.lock", False, 1), (self.base / 'host-admission.sh', False, 1), (pending, True, 2)):
             for occurrence in range(1, occurrences + 1):
                 self.fresh()
                 (self.base / "trust-count").unlink(missing_ok=True)
@@ -1121,12 +1173,22 @@ exit 99
                 self.assertIn("untrusted fixture path", result.stderr)
 
     def test_validation_occurrences(self):
-        self.fresh()
-        result, calls = self.run_case('target-changed')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.mutations(calls), [])
-        self.assertIn('not a readable LXC container', result.stderr)
-        self.assertFalse((self.state / 'pending').exists())
+        # Drift at initial observation, before hold, and before shutdown must
+        # be caught at each boundary, not hidden by an earlier failing probe.
+        for changed_at, allowed in ((1, 0), (2, 0), (3, 1)):
+            self.fresh()
+            (self.base / 'validation-count').unlink(missing_ok=True)
+            pct = FAKE_PCT.replace("if command == 'config':", f"""if command == 'config':
+    if '--snapshot' not in args:
+        path = base / 'validation-count'
+        count = int(path.read_text()) + 1 if path.exists() else 1
+        path.write_text(str(count))
+        if count >= {changed_at}: sys.exit(2)""")
+            (self.bin / 'pct').write_text(pct)
+            result, calls = self.run_case()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(len(self.mutations(calls)), allowed)
+            self.assertIn('not a readable LXC container', result.stderr)
 
     def test_state_guard_cases(self):
         for scenario, message, allowed in (
@@ -1998,7 +2060,7 @@ class ResetControlSuite(unittest.TestSuite):
         fixture = ResetBehavior()
         fixture.setUp()
         try:
-            sources = {name: source_text(name) for name in ('runner-reset.sh', 'common.sh')}
+            sources = {name: source_text(name) for name in ('runner-reset.sh', 'host-admission.sh', 'common.sh')}
             with multiprocessing.get_context('spawn').Pool(
                     processes=4, initializer=mutation_worker_init,
                     initargs=(str(fixture.bin), sources)) as pool:
@@ -2084,7 +2146,7 @@ class GuardMutations(unittest.TestCase):
                 test = 'test_precondition_and_observation_errors_never_mutate'
             elif stripped == 'flock -n 9 || die \'another reset is running\'':
                 test = 'test_lock_contention'
-            elif stripped == '[[ $mode == --clear-pending ]] || exit 1':
+            elif stripped == '[[ $mode == --clear-pending || $mode == --reconcile-admission ]] || exit 1':
                 test = 'test_unknown_rollback_cannot_be_retried_by_next_timer'
             elif stripped.startswith('[[ $dirty ==') or stripped.startswith('if ! worker_absent;'):
                 test = 'test_clean_and_busy_never_mutate'
@@ -2102,7 +2164,7 @@ class GuardMutations(unittest.TestCase):
                 test = 'test_precondition_and_observation_errors_never_mutate'
             elif stripped.startswith('timeout 90 pct exec') or stripped.startswith('service_state=$(timeout') or stripped.startswith('timeout 180 pct rollback') or stripped.startswith('timeout 90 pct start'):
                 test = 'test_failed_command_messages'
-            elif stripped.startswith('baseline-mismatch)'):
+            elif stripped.startswith('[[ $dirty != mismatch ]]'):
                 test = 'test_precondition_and_observation_errors_never_mutate'
             elif stripped.startswith('[[ $service_state == inactive ]]'):
                 test = 'test_inactive_service_is_required_after_stop'
@@ -2123,7 +2185,7 @@ class GuardMutations(unittest.TestCase):
                 targets.append(('runner-reset.sh', index, '' if stripped.startswith('baseline-mismatch)') else ': # removed guard', test))
             elif ('|| die ' in stripped or '|| refuse ' in stripped or stripped.startswith('trusted_path ')) and not stripped.startswith('#'):
                 # Multiline Worker transport guard is mapped explicitly below.
-                self.assertEqual(stripped, "fi' _ \"$RUNNER_DIR\" 2>/dev/null) || refuse 'Worker probe unknown'",
+                self.assertEqual(stripped, "fi' _ \"$RUNNER_DIR\" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }",
                                  'unmapped guard: ' + stripped)
         for index, line in enumerate(common.splitlines()):
             if any(message in line for message in ('unsafe path', 'symlink in trusted path',
@@ -2132,7 +2194,7 @@ class GuardMutations(unittest.TestCase):
         special = [
             ('if [[ -e $PENDING || -L $PENDING ]]; then', 'if false; then',
              'test_unknown_rollback_cannot_be_retried_by_next_timer'),
-            ("fi' _ \"$RUNNER_DIR\" 2>/dev/null) || refuse 'Worker probe unknown'", "fi' _ \"$RUNNER_DIR\" 2>/dev/null) || true",
+            ("fi' _ \"$RUNNER_DIR\" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }", "fi' _ \"$RUNNER_DIR\" 2>/dev/null) || true",
              'test_precondition_and_observation_errors_never_mutate'),
         ]
         for needle, replacement, test in special:
@@ -2140,7 +2202,7 @@ class GuardMutations(unittest.TestCase):
             self.assertEqual(len(matches), 1)
             targets.append(('runner-reset.sh', matches[0], replacement, test))
         print(f"Executing {len(targets)} scratch guard mutants against behavioral tests", flush=True)
-        self.assertGreaterEqual(len(targets), 66)  # Keep adopted and reset audit guards.
+        self.assertGreaterEqual(len(targets), 66)  # Stop/release guards moved to AdmissionMutations; retained guards stay mapped.
         self.assertEqual(len({(name, index) for name, index, _, _ in targets}), len(targets))
         for _, _, _, behavior in targets:
             self.assertTrue(callable(getattr(ResetBehavior, behavior, None)), 'unmapped behavior: ' + behavior)

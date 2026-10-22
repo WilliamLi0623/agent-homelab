@@ -75,14 +75,15 @@ class WorkerIdentity(unittest.TestCase):
         self.lookalike()
         result, calls = self.case.run_case('identity-fixture')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([a[0] for a in self.case.mutations(calls)], ['exec', 'shutdown', 'rollback', 'start'])
+        self.assertEqual([a[0] for a in self.case.mutations(calls)], ['exec', 'shutdown', 'rollback', 'start', 'exec', 'exec'])
 
     def test_correct_executable_and_listener_parent_veto_without_shutdown(self):
         parent, child = self.worker_pair()
         result, calls = self.case.run_case('identity-fixture')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('idle=no', result.stderr)
-        self.assertEqual(self.case.mutations(calls), [])
+        self.assertEqual(len(self.case.mutations(calls)), 1)
+        self.assertFalse(any(c[0] in ('shutdown', 'rollback', 'start') for c in calls))
         self.assertTrue((parent / 'exe').exists())
         self.assertTrue((child / 'exe').exists())
 
@@ -97,7 +98,8 @@ class WorkerIdentity(unittest.TestCase):
         result, calls = self.case.run_case('identity-fixture')
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertIn('Worker probe unknown', result.stderr)
-        self.assertEqual(self.case.mutations(calls), [])
+        self.assertEqual(len(self.case.mutations(calls)), 1)
+        self.assertFalse(any(c[0] in ('shutdown', 'rollback', 'start') for c in calls))
         witness = hardening.WitnessBehavior()
         witness.setUp()
         self.addCleanup(witness.doCleanups)
@@ -195,7 +197,8 @@ class WorkerIdentity(unittest.TestCase):
         self.assertNotEqual(second.returncode, 0)
         self.assertIn('STUCK', second.stderr)
         self.case.assert_single_stuck_stop(calls)
-        self.assertIn('step=stuck-stop-runner', (self.case.state / 'pending').read_text())
+        self.assertFalse((self.case.state / 'pending').exists())
+        self.assertIn('stop=CLOSED', (self.case.state / 'admission-veto').read_text())
         self.assertNotIn('managed runner inactive and Worker absent', second.stderr)
         self.assertEqual((self.case.state / 'stuck').stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.case.state / 'dirty-busy').stat().st_mode & 0o777, 0o600)
@@ -246,7 +249,7 @@ class WorkerIdentity(unittest.TestCase):
             result, calls = self.case.run_case('identity-fixture')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual([a[0] for a in self.case.mutations(calls)],
-                             ['exec', 'shutdown', 'rollback', 'start'])
+                             ['exec', 'shutdown', 'rollback', 'start', 'exec', 'exec'])
         witness = self.shared_witness()
         with self.subTest(caller='baseline'):
             baseline = witness.run_witness('--set-clean-baseline', 'clean-synthetic',
@@ -539,7 +542,8 @@ PROC = Path(PROC)
         result, calls = self.case.run_case('identity-fixture')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('idle=no', result.stderr)
-        self.assertEqual(self.case.mutations(calls), [])
+        self.assertEqual(len(self.case.mutations(calls)), 1)
+        self.assertFalse(any(c[0] in ('shutdown', 'rollback', 'start') for c in calls))
         witness = self.shared_witness()
         daemon = witness.start_ready()
         witness.wait_count(1)
@@ -869,7 +873,8 @@ def workers(expected=None, proc=None):
         self.config.write_text('RUNNER_DIR=relative\n')
         result, calls = self.case.run_case('identity-fixture')
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.case.mutations(calls), [])
+        self.assertEqual(len(self.case.mutations(calls)), 1)
+        self.assertFalse(any(c[0] in ('shutdown', 'rollback', 'start') for c in calls))
         self.assert_unknown_callers()
 
     def test_unreadable_candidate_exe_is_unknown_not_absent(self):
@@ -901,7 +906,8 @@ def workers(expected=None, proc=None):
                     result, calls = self.case.run_case('identity-fixture')
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('Worker probe unknown', result.stderr)
-                    self.assertEqual(self.case.mutations(calls), [])
+                    self.assertEqual(len(self.case.mutations(calls)), 1)
+                    self.assertFalse(any(c[0] in ('shutdown', 'rollback', 'start') for c in calls))
             (entry / 'stat').write_text(original)
 
     def test_deleted_candidate_executable_refuses_before_mutation(self):
@@ -915,7 +921,8 @@ def workers(expected=None, proc=None):
                 result, calls = self.case.run_case('identity-fixture')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('Worker probe unknown', result.stderr)
-                self.assertEqual(self.case.mutations(calls), [])
+                self.assertEqual(len(self.case.mutations(calls)), 1)
+                self.assertFalse(any(c[0] in ('shutdown', 'rollback', 'start') for c in calls))
                 self.assert_unknown_callers()
             link.unlink()
             link.symlink_to(original)
@@ -931,7 +938,8 @@ def workers(expected=None, proc=None):
         result, calls = self.case.run_case('identity-fixture')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('idle=no', result.stderr)
-        self.assertEqual(self.case.mutations(calls), [])
+        self.assertEqual(len(self.case.mutations(calls)), 1)
+        self.assertFalse(any(c[0] in ('shutdown', 'rollback', 'start') for c in calls))
 
     def test_missing_worker_record_without_proven_exit_is_unknown(self):
         _, child = self.worker_pair()
