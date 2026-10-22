@@ -1,0 +1,19 @@
+[Unit]
+Description=Latch runner admission closed after monitor failure
+# Never pull in/restart the boot gate from failure handling.
+After=homelab-runner-admission.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+# --hold persists VETO before one stop; later invocations only reconcile it.
+# It waits for the shared lock so a concurrent release cannot discard the veto.
+ExecStart=/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py --hold
+TimeoutStartSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/homelab-runner-admission /run/homelab-runner-admission

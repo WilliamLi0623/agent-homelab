@@ -2,6 +2,11 @@
 Description=Independently revoke stale or dirty runner admission
 Requires=homelab-runner-admission.service
 After=homelab-runner-admission.service
+# Successful timer starts also consume the manager's default start budget.
+StartLimitIntervalSec=0
+# A refused/failed start never reaches --monitor. Revoke through the same
+# locked, durable, read-back-only stop path even while the witness is clean.
+OnFailure=homelab-runner-admission-failure.service
 
 [Service]
 Type=oneshot

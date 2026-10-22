@@ -120,15 +120,22 @@ def witness(snapshot):
     return value[:-1]
 
 
-def record():
+def record(*, require_session=True):
     data = read(STATE / 'admission.json')
-    if (not isinstance(data, dict) or set(data) !=
-            {'session', 'phase', 'token', 'generation', 'stop'} or
+    fields = {'session', 'phase', 'token', 'generation', 'stop'}
+    if (not isinstance(data, dict) or set(data) not in (fields, fields | {'stop_session'}) or
             not isinstance(data['session'], str) or not TOKEN.fullmatch(data['session']) or
             data['phase'] not in ('HELD', 'RELEASED', 'VETO') or
             data['stop'] not in ('NONE', 'UNKNOWN', 'CLOSED')):
         raise ValueError('invalid admission record')
-    if read(RUNTIME / 'session') != data['session']:
+    # Upgrade the original schema without discarding an outstanding intent.
+    # Its session identified the stop before admission sessions could rotate.
+    data.setdefault('stop_session', data['session'] if data['stop'] != 'NONE' else '')
+    if (not isinstance(data['stop_session'], str) or
+            (data['stop'] == 'NONE' and data['stop_session'] != '') or
+            (data['stop'] != 'NONE' and not TOKEN.fullmatch(data['stop_session']))):
+        raise ValueError('invalid stop identity')
+    if require_session and read(RUNTIME / 'session') != data['session']:
         raise ValueError('boot session mismatch')
     return data
 
@@ -151,12 +158,21 @@ def boot():
             directory.mkdir(mode=0o700)
             sync_dir(directory.parent)
         protected(directory, 0o700)
-    # No successful intermediate write grants authority. This changes the
-    # session even if systemd restarts the boot unit in the same kernel boot.
+    # RuntimeDirectory can disappear on unit restart as well as kernel boot.
+    # Neither event proves the original stop settled. Load disk state without
+    # trusting /run, including after an interrupted session rollover. Preserve
+    # the intent even across a real reboot; only read-back or a checked host
+    # release may settle it. Corrupt retained records fail closed.
+    path = STATE / 'admission.json'
+    previous = record(require_session=False) if path.exists() or path.is_symlink() else {
+        'stop': 'NONE', 'stop_session': ''}
+    # No successful intermediate write grants authority. The release session
+    # rotates, but the stop identity does not.
     session = secrets.token_hex(32)
     write(RUNTIME / 'session', session)
     write(STATE / 'admission.json', dict(session=session, phase='HELD',
-                                      token='', generation='', stop='NONE'))
+                                      token='', generation='', stop=previous['stop'],
+                                      stop_session=previous['stop_session']))
     remove_marker()
 
 
@@ -184,6 +200,8 @@ def close(boot_hold=False):
     data = record()
     data['phase'] = 'HELD' if boot_hold and data['phase'] == 'HELD' else 'VETO'
     submit = data['stop'] == 'NONE'
+    if submit:
+        data['stop_session'] = data['session']
     data['stop'] = 'UNKNOWN'
     write(STATE / 'admission.json', data)  # Veto + intent durable BEFORE stop.
     remove_marker()
@@ -223,21 +241,21 @@ def release(session, token, generation):
     # Consume FIRST. A crash loses availability, never renews a release. This
     # command never starts the runner; the host must read it back before the
     # separately journaled start. Lost delivery therefore leaves it inactive.
-    data.update(phase='RELEASED', token=token, generation=generation, stop='NONE')
+    data.update(phase='RELEASED', token=token, generation=generation, stop='NONE', stop_session='')
     write(STATE / 'admission.json', data)
     write(RUNTIME / 'admissible', dict(session=session, token=token,
                                      generation=generation, issued=time.monotonic_ns()))
 
 
 @contextlib.contextmanager
-def locked():
+def locked(*, wait=False):
     protected(STATE, 0o700)
     path = STATE / 'lock'
     if path.exists() or path.is_symlink():
         protected(path, 0o600)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         yield
     finally:
         os.close(fd)
@@ -256,7 +274,10 @@ def main(args):
     if args not in (['--check'], ['--monitor'], ['--hold'], ['--status']) and not (len(args) == 3 and args[0] == '--session') and not (
             len(args) == 4 and args[0] == '--release'):
         raise ValueError('invalid admission operation')
-    with locked():
+    # A failure-triggered hold must not disappear on a collision with release.
+    # Queue behind the existing transaction, then re-read its durable intent.
+    # The caller's service/transport timeout bounds waiting; timeout is UNKNOWN.
+    with locked(wait=args == ['--hold']):
         if args == ['--check']:
             try:
                 check()

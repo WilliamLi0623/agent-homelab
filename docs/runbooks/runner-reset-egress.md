@@ -37,6 +37,13 @@ Current source behavior:
   The latter must be volatile and excluded from disk snapshots. A persisted
   clean marker or an old release cannot authorize the new session. A boot
   session starts **HELD**, including while the host has pending intent.
+  Initialization preserves the durable stop state and its original
+  `stop_session`, including UNKNOWN, across same-boot unit restarts, recreated
+  runtime directories and interrupted initialization. Older records retain
+  their original session as the stop identity. This is conservative across
+  kernel boots too: boot never resets a retained stop intent. Only inactive,
+  no-job service read-back can settle it; a fresh matching host release checks
+  that evidence and the clean witness before authorizing another admission.
 - The reviewed `30-admission.conf` belongs only in the selected managed runner's
   drop-in directory. It preserves witness/egress dependencies, binds the boot
   gate and runs a fixed privileged `ExecStartPre` check. The Listener remains
@@ -53,6 +60,22 @@ Current source behavior:
   fields. Marker freshness is two seconds; witness freshness remains one
   second. These are thresholds, **not measured maximum closure latency**;
   scheduling, storage, probes and stop completion add delay.
+  The monitor explicitly sets `[Unit] StartLimitIntervalSec=0`: successful
+  timer starts otherwise consume the manager's ordinary start budget (commonly
+  five starts per ten seconds). Failed starts, including start-limit refusal,
+  activate `homelab-runner-admission-failure.service` through `OnFailure`.
+  That root oneshot runs the fixed `--hold` operation, persisting VETO and
+  revoking the marker even if the witness is still clean. Its own start limit
+  is also disabled. It neither initializes the boot gate nor releases or starts
+  the runner; repeated failure handling uses the original stop/read-back path.
+  Holds wait for the shared lock before reading state, so a concurrent release
+  cannot discard the veto through an immediate lock refusal. The unit/transport
+  timeout still bounds the caller; timeout remains UNKNOWN, never retry authority.
+  A successful monitor oneshot normally becomes inactive, so binding the
+  runner directly to that transient active state would stop every clean run.
+  Failure handling instead latches the existing admission gate closed.
+  Failure-handler/stop failure still requires an alert and authoritative
+  reconciliation; a failed unit alone never proves closure.
 - Revocation persists guest VETO plus stop UNKNOWN before removing the marker
   and submitting the one managed-service stop. Read-back must show inactive
   with no outstanding systemd job before CLOSED. Timeout, active service or
@@ -107,7 +130,8 @@ until local detection/stop succeeds; a veto file or alert is not a stopped runne
 
 Installation is a separate owner-authorized operation. It must install and hash
 both host scripts and all guest admission/witness files; establish root ownership,
-non-writable ancestry and ACLs; include the boot unit, monitor service/timer and
+non-writable ancestry and ACLs; include the boot unit, monitor service/timer,
+monitor failure service and
 managed runner drop-in in a **new held snapshot**; and ensure `/run` is volatile.
 The old snapshot that boots an enabled, ungated Listener is incompatible.
 No bootstrap release is inferred from a clean counter: initial/recovery admission
@@ -121,6 +145,9 @@ held restored sessions, release crash boundaries, stale/duplicate release,
 non-mutating observers, lock overlap, rejected notification forms, protected IDs
 and observed storage drift. Mutation tests remove these protections and require
 behavioral assertion failures; syntax errors/timeouts are not accepted as kills.
+The scheduler fixture models the manager's start budget at the checked-in
+timer cadence, sustained clean/HELD activations and failure propagation through
+the real admission entrypoints. It is not an installed-systemd timing result.
 Those fixtures do not establish actual root/job isolation or durable power-loss
 behavior on the installed filesystems.
 
@@ -136,6 +163,11 @@ behavior on the installed filesystems.
    detection-to-confirmed-stop time and inspect original systemd jobs. Recover
    the witness and recreate a marker; require no reopening. Inject stop timeout:
    require durable veto/alert and read-back-only reconciliation, without force kill.
+   Restart the admission boot unit in the **same kernel boot** while that stop
+   is UNKNOWN; record a new admission session, the unchanged original stop
+   identity and exactly one submission. Include runtime-directory removal and
+   interrupted initialization. Require inactive **and no pending job** before
+   settlement; neither witness recovery nor session rotation may reopen it.
 3. Queue two synthetic jobs continuously. Record assignment, execution,
    interruption and remote outcomes, including any second job inside the closure
    window. A second assignment disproves strict isolation; do not hide lost jobs
@@ -154,6 +186,23 @@ behavior on the installed filesystems.
    rollback guest. Exact live targets, snapshots and fault-injection windows,
    installed-version acceptance and required-check acceptance each require the
    owner's separate authorization. Leave all unperformed cells OPEN.
+6. **Sustained monitor and failure propagation — NOT RUN.** On the exact
+   installed systemd version, inspect the effective monitor/failure units,
+   `StartLimitIntervalUSec`, `StartLimitBurst`, `OnFailure`, timer cadence and
+   journal results. Observe at least 60 seconds each of a clean released
+   runner and a HELD runner: repeated successful activations must continue
+   beyond five starts with no start-limit refusal. Under a separately approved
+   fault window, force a monitor ExecStart failure and, separately, temporarily
+   restore a five-start/ten-second budget to induce a refused sixth start.
+   Verify the failure service actually runs, persists VETO, revokes the marker
+   and stops the managed runner before claiming closure. Repeat with DIRTY
+   immediately after refusal, a still-clean witness, stop timeout and an
+   outstanding stop job. Confirm one submission and read-back-only settlement,
+   including repeated failure events beyond the handler's former default
+   budget. Restoring the monitor must not reopen admission. Inspect handler
+   failures/lock overlap as well; missing veto or unconfirmed stop fails this
+   acceptance. Restore the reviewed units under recorded owner authorization
+   and reconcile the original outcomes before any host-authorized release.
 
 ## Boundaries and prerequisites
 
@@ -191,9 +240,11 @@ extra mounts or container sockets. Retain an owner-controlled configuration
 record and old volume identity. The resetter rejects added mount-point keys
 (`mp0`, `mp1`, …) in both current and snapshot configs before mutation,
 including on revalidation immediately before the first mutation. It requires
-a nonempty rootfs but does **not** pin or compare the rootfs volume identity
-across current/snapshot configs or successive observations. That storage
-identity residual depends on this manual configuration/storage audit.
+a nonempty rootfs and compares its reported value across current/snapshot
+configs and successive observations in the same invocation, refusing observed
+disagreement or drift. Equality of those observations does **not** authenticate
+or externally pin the intended storage volume. That storage identity residual
+still depends on this manual configuration/storage audit.
 Confirm `pct config --snapshot`, rollback,
 move-volume options and shutdown semantics on the installed PVE version.
 This source has not been tested against that installation. The guest needs
@@ -565,8 +616,9 @@ rolled back; they are not the durable reset evidence.
    configs must match it exactly. Templates, privileged/rootfs-less configs
    and added mount-point keys (`mp0`, `mp1`, …) in either config are refused
    before any guest mutation. Duplicate identity keys are refused. Rootfs
-   volume identity remains subject to the manual audit above, not a script
-   comparison. The VMID is required, with no deployment default, and must be
+   volume identity remains subject to the manual audit above; W11's reported
+   rootfs equality/drift checks do not authenticate it. The VMID is required,
+   with no deployment default, and must be
    outside the protected IDs/ranges above in every mode, including latch-clear.
    Snapshot names are
    letters followed by letters/digits/underscore/hyphen, at most 40 characters;

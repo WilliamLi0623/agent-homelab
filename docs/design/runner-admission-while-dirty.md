@@ -17,6 +17,17 @@ submits a separate managed-service start. UNKNOWN stop/start/delivery is never
 permission to resubmit. A pre-existing pending latch still exits before PVE
 calls; explicit admission reconciliation reads back the original stop only.
 
+The W11 review fixes preserve the original durable stop identity across
+admission-unit restarts and runtime-directory loss while issuing a fresh held
+session. Boot does not erase UNKNOWN, even across a kernel restart; release
+still requires matching host authority, a clean witness and inactive/no-job
+service read-back. The 500 ms monitor disables the manager's ordinary start
+limit and routes failed/refused starts to a fixed root failure unit that latches
+the existing gate with `--hold`. Offline start-budget and restart regressions
+exercise these paths; sustained installed-systemd activation and failure
+propagation remain **NOT RUN**. The scope is still **bounded closure** and
+**A01/C-01 remains OPEN**.
+
 [Offline admission fixtures](../../tests/ci/test_runner_admission.py) exercise
 these source contracts with fake systemd, witness and host transport. The
 [runbook W11 status](../runbooks/runner-reset-egress.md#w11-source-status-and-unperformed-acceptance)

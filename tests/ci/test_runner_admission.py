@@ -1,12 +1,17 @@
 """W11 bounded closure; fake host transport/systemd only, never live services."""
 import importlib.util
+import configparser
+import contextlib
+import io
 import json
 import multiprocessing
 import subprocess
 import os
 from pathlib import Path
 import stat
+import shlex
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -160,6 +165,92 @@ class AdmissionGuest(unittest.TestCase):
         self.assertNotEqual(self.record()['session'], self.session)
         self.assertFalse(any(c[0] == 'start' for c in self.commands))
 
+    def invoke(self, *args):
+        with mock.patch.object(self.gate.os, 'geteuid', return_value=0):
+            self.gate.main(list(args))
+
+    def test_unknown_stop_survives_boot_entrypoint_restart(self):
+        # Combined reviewer repro: monitor -> boot-unit restart -> monitor.
+        self.release()
+        self.active = self.fail_stop = True
+        self.clean = False
+        with self.assertRaises(ValueError): self.invoke('--monitor')
+        original = self.record()
+        self.assertEqual(original['stop'], 'UNKNOWN')
+        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.invoke('--boot')
+        self.assertNotEqual(self.record()['session'], original['session'])
+        self.assertEqual(self.record()['stop'], 'UNKNOWN')
+        self.assertEqual(self.record()['stop_session'], original['session'])
+        self.assertEqual(self.record()['token'], '')
+        self.assertFalse(self.marker.exists())
+        with self.assertRaises(ValueError): self.invoke('--monitor')
+        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.active = False
+        self.pending_job = True
+        with self.assertRaises(ValueError): self.invoke('--monitor')
+        self.assertEqual(self.record()['stop'], 'UNKNOWN')
+        self.pending_job = False
+        self.invoke('--monitor')
+        self.assertEqual(self.record()['stop'], 'CLOSED')
+        self.assertEqual(self.record()['stop_session'], original['session'])
+        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.clean = True
+        with self.assertRaises(ValueError): self.invoke('--check')
+
+    def test_boot_crash_and_lost_runtime_preserve_legacy_stop_intent(self):
+        self.release()
+        self.active = self.fail_stop = True
+        self.clean = False
+        with self.assertRaises(ValueError): self.invoke('--monitor')
+        # Pre-fix records did not store stop_session separately. Retain their
+        # original session as the stop identity, even with /run recreated.
+        legacy = self.record()
+        legacy.pop('stop_session', None)
+        self.gate.write(self.gate.STATE / 'admission.json', legacy)
+        (self.gate.RUNTIME / 'session').unlink()
+        original_write = self.gate.write
+        def crash(path, data):
+            if path == self.gate.STATE / 'admission.json':
+                raise OSError('synthetic initialization crash')
+            original_write(path, data)
+        with mock.patch.object(self.gate, 'write', crash):
+            with self.assertRaises(OSError): self.invoke('--boot')
+        self.assertEqual(self.record(), legacy)
+        self.invoke('--boot')
+        self.assertEqual(self.record()['stop'], 'UNKNOWN')
+        self.assertEqual(self.record()['stop_session'], legacy['session'])
+        with self.assertRaises(ValueError): self.invoke('--monitor')
+        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+
+    def test_restarted_release_requires_authoritative_stop_readback(self):
+        self.release()
+        self.active = self.fail_stop = True
+        self.clean = False
+        with self.assertRaises(ValueError): self.invoke('--monitor')
+        self.invoke('--boot')
+        self.assertEqual(self.record()['stop'], 'UNKNOWN')
+        self.clean = True
+        new_session = self.record()['session']
+        for active, job in ((True, False), (False, True)):
+            self.active, self.pending_job = active, job
+            with self.assertRaises(ValueError):
+                self.invoke('--release', new_session, 'b' * 64, self.generation)
+            self.assertEqual(self.record()['stop'], 'UNKNOWN')
+        self.pending_job = False
+        self.invoke('--release', new_session, 'b' * 64, self.generation)
+        self.assertEqual(self.record()['stop'], 'NONE')
+        self.invoke('--check')
+        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+
+    def test_boot_rejects_corrupt_retained_stop_without_replacing_it(self):
+        path = self.gate.STATE / 'admission.json'
+        path.write_text('{"stop":"UNKNOWN"}\n')
+        before = path.read_bytes()
+        with self.assertRaises(ValueError): self.invoke('--boot')
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.commands, [])
+
     def test_release_is_consumed_before_marker_and_does_not_start(self):
         original = self.gate.write
         def crash(path, value):
@@ -213,6 +304,181 @@ class AdmissionGuest(unittest.TestCase):
         self.assertEqual(events[:stop], ['file', 'rename', 'directory', 'directory'])
         self.assertEqual(events[-3:], ['file', 'rename', 'directory'])
 
+
+
+def unit_config(name):
+    unit = configparser.ConfigParser(interpolation=None)
+    unit.optionxform = str
+    unit.read_string(hardening.source_text(name))
+    return unit
+
+
+def seconds(value):
+    if value.endswith('ms'):
+        return float(value[:-2]) / 1000
+    return float(value.removesuffix('s'))
+
+
+class MonitorScheduler:
+    """Offline model of timer starts, manager start budgets and OnFailure.
+
+    This models only the reviewed interaction, not installed systemd. All
+    allowed commands run the real admission entrypoint against its fakes.
+    """
+    def __init__(self, case, *, default_limit=False):
+        self.case = case
+        self.monitor = 'homelab-runner-admission-monitor.service'
+        self.units = {self.monitor: unit_config(self.monitor)}
+        if default_limit:
+            self.units[self.monitor].remove_option('Unit', 'StartLimitIntervalSec')
+            self.units[self.monitor].remove_option('Unit', 'StartLimitBurst')
+        timer = unit_config('homelab-runner-admission-monitor.timer')
+        case.assertEqual(timer['Timer']['Unit'], self.monitor)
+        self.period = seconds(timer['Timer']['OnUnitInactiveSec'])
+        self.elapsed = 0
+        self.budgets = {}
+        self.executed = self.refused = 0
+
+    def start(self, name, *, fail_launch=False):
+        if name not in self.units:
+            self.case.assertTrue((hardening.DEPLOY / name).is_file(), 'missing failure unit')
+            self.units[name] = unit_config(name)
+        unit = self.units[name]
+        interval = seconds(unit.get('Unit', 'StartLimitIntervalSec', fallback='10s'))
+        burst = unit.getint('Unit', 'StartLimitBurst', fallback=5)
+        beginning, count = self.budgets.get(name, (self.elapsed, 0))
+        if self.elapsed - beginning > interval:
+            beginning, count = self.elapsed, 0
+        refused = bool(interval and count >= burst)
+        failed = refused or fail_launch
+        if refused:
+            self.refused += 1
+        else:
+            self.budgets[name] = (beginning, count + 1)
+            if not fail_launch:
+                command = shlex.split(unit['Service']['ExecStart'])
+                self.case.assertEqual(command[:4], ['/usr/bin/python3', '-I', '-S',
+                                                   '/usr/local/lib/homelab-runner/admission.py'])
+                self.case.assertEqual(unit['Service']['User'], 'root')
+                if name == self.monitor:
+                    self.executed += 1
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.case.invoke(*command[4:])
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    failed = True
+        if failed:
+            for handler in unit.get('Unit', 'OnFailure', fallback='').split():
+                self.start(handler)
+
+    def tick(self, *, fail_launch=False):
+        self.elapsed += self.period
+        self.case.now += int(self.period * 1_000_000_000)
+        self.start(self.monitor, fail_launch=fail_launch)
+
+
+class AdmissionMonitor(unittest.TestCase):
+    def setUp(self):
+        self.case = AdmissionGuest()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+
+    def test_sustained_clean_and_held_monitor_starts(self):
+        scheduler = MonitorScheduler(self.case)
+        self.case.release()
+        self.case.active = True
+        for _ in range(120): scheduler.tick()
+        self.assertEqual(scheduler.executed, 120)
+        self.assertEqual(scheduler.refused, 0)
+        self.assertTrue(self.case.active)
+        self.assertEqual(self.case.record()['phase'], 'RELEASED')
+        self.case.invoke('--boot')
+        for _ in range(120): scheduler.tick()
+        self.assertEqual(scheduler.executed, 240)
+        self.assertEqual(scheduler.refused, 0)
+        self.assertFalse(self.case.active)
+        self.assertEqual(self.case.record()['phase'], 'HELD')
+        self.assertEqual(sum(c[0] == 'stop' for c in self.case.commands), 1)
+
+    def test_refused_monitor_start_latches_veto_before_dirty(self):
+        # Fault injection restores the manager's default budget. OnFailure
+        # must close admission even when --monitor never executes again.
+        scheduler = MonitorScheduler(self.case, default_limit=True)
+        self.case.release()
+        self.case.active = True
+        for _ in range(5): scheduler.tick()
+        self.assertEqual(scheduler.executed, 5)
+        self.assertTrue(self.case.active)
+        scheduler.tick()
+        self.case.clean = False
+        scheduler.tick()
+        self.assertEqual(scheduler.executed, 5)
+        self.assertEqual(scheduler.refused, 2)
+        self.assertFalse(self.case.active, 'refused monitor left runner admitting')
+        self.assertEqual(self.case.record()['phase'], 'VETO')
+        self.assertEqual(self.case.record()['stop'], 'CLOSED')
+        self.assertFalse(self.case.marker.exists())
+        self.assertEqual(sum(c[0] == 'stop' for c in self.case.commands), 1)
+
+    def test_failed_monitor_launch_latches_and_never_replays_unknown(self):
+        scheduler = MonitorScheduler(self.case)
+        self.case.release()
+        self.case.active = self.case.fail_stop = True
+        # Fail before ExecStart, with a fresh clean marker and healthy witness.
+        for _ in range(8): scheduler.tick(fail_launch=True)
+        self.assertEqual(self.case.record()['phase'], 'VETO')
+        self.assertEqual(self.case.record()['stop'], 'UNKNOWN')
+        self.assertFalse(self.case.marker.exists())
+        self.assertEqual(sum(c[0] == 'stop' for c in self.case.commands), 1)
+        self.assertEqual(scheduler.refused, 0, 'failure handler exhausted its start budget')
+        self.case.active = False
+        self.case.pending_job = True
+        scheduler.tick(fail_launch=True)
+        self.assertEqual(self.case.record()['stop'], 'UNKNOWN')
+        self.case.pending_job = False
+        scheduler.tick(fail_launch=True)
+        self.assertEqual(self.case.record()['stop'], 'CLOSED')
+        scheduler.tick()
+        with self.assertRaises(ValueError): self.case.invoke('--check')
+        with self.assertRaises(ValueError): self.case.release()
+        self.assertEqual(sum(c[0] == 'stop' for c in self.case.commands), 1)
+
+    def test_failed_monitor_waits_for_concurrent_release_before_veto(self):
+        scheduler = MonitorScheduler(self.case)
+        attempting = threading.Event()
+        finished = threading.Event()
+        errors = []
+        original = self.case.gate.fcntl.flock
+        def flock(fd, operation):
+            if threading.current_thread() is worker:
+                attempting.set()
+            return original(fd, operation)
+        def failed_start():
+            try:
+                scheduler.tick(fail_launch=True)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                finished.set()
+        worker = threading.Thread(target=failed_start)
+        with mock.patch.object(self.case.gate.fcntl, 'flock', flock):
+            try:
+                with self.case.gate.locked():
+                    worker.start()
+                    self.assertTrue(attempting.wait(5), 'handler did not reach the lock')
+                    self.assertFalse(finished.wait(.1), 'handler abandoned its veto on lock overlap')
+                    # An already-authorized release owns the lock first.
+                    self.case.release()
+                    self.case.active = True
+            finally:
+                # Always release the lock before joining, including red runs.
+                worker.join(5)
+        self.assertFalse(worker.is_alive(), 'handler did not finish after lock release')
+        self.assertEqual(errors, [])
+        self.assertEqual(self.case.record()['phase'], 'VETO')
+        self.assertFalse(self.case.active)
+        self.assertFalse(self.case.marker.exists())
+        self.assertEqual(sum(c[0] == 'stop' for c in self.case.commands), 1)
 
 
 class AdmissionHost(unittest.TestCase):
@@ -451,6 +717,24 @@ class AdmissionTrust(unittest.TestCase):
 
 # New behavior plus the stop/intent guards relocated from the STUCK path.
 ADMISSION_MUTANTS = [
+    ('boot-stop-replay', 'admission.py', "stop=previous['stop'],", "stop='NONE',",
+     'AdmissionGuest', 'test_unknown_stop_survives_boot_entrypoint_restart'),
+    ('boot-stop-identity', 'admission.py', "stop_session=previous['stop_session']", "stop_session=(session if previous['stop_session'] else '')",
+     'AdmissionGuest', 'test_unknown_stop_survives_boot_entrypoint_restart'),
+    ('release-stop-proof', 'admission.py', 'if not stopped(service) or witness(snapshot) != generation:',
+     'if witness(snapshot) != generation:',
+     'AdmissionGuest', 'test_restarted_release_requires_authoritative_stop_readback'),
+    ('monitor-start-budget', 'homelab-runner-admission-monitor.service', 'StartLimitIntervalSec=0\n', '',
+     'AdmissionMonitor', 'test_sustained_clean_and_held_monitor_starts'),
+    ('monitor-failure-veto', 'homelab-runner-admission-monitor.service',
+     'OnFailure=homelab-runner-admission-failure.service\n', '',
+     'AdmissionMonitor', 'test_refused_monitor_start_latches_veto_before_dirty'),
+    ('monitor-failure-hold', 'homelab-runner-admission-failure.service', 'admission.py --hold', 'admission.py --status',
+     'AdmissionMonitor', 'test_failed_monitor_launch_latches_and_never_replays_unknown'),
+    ('failure-start-budget', 'homelab-runner-admission-failure.service', 'StartLimitIntervalSec=0\n', '',
+     'AdmissionMonitor', 'test_failed_monitor_launch_latches_and_never_replays_unknown'),
+    ('failure-lock-overlap', 'admission.py', "with locked(wait=args == ['--hold']):", 'with locked():',
+     'AdmissionMonitor', 'test_failed_monitor_waits_for_concurrent_release_before_veto'),
     ('veto-sync-in-conditional', 'host-admission.sh', '    sync -f "$file" || exit 1', '    sync -f "$file"',
      'AdmissionProtocol', 'test_unknown_worker_durability_failure_cannot_submit_stop'),
     ('intent-sync-in-conditional', 'runner-reset.sh', '    sync -f "$PENDING" || exit 1', '    sync -f "$PENDING"',
@@ -479,7 +763,7 @@ ADMISSION_MUTANTS = [
      'AdmissionTrust', 'test_original_protected_metadata_rejects_job_writes_and_aliases'),
     ('root-caller', 'admission.py', 'if os.geteuid() != 0:', 'if False:',
      'AdmissionGuest', 'test_guest_lock_overlap_and_malformed_release_never_mutate'),
-    ('guest-lock', 'admission.py', 'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)', 'pass',
+    ('guest-lock', 'admission.py', 'fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))', 'pass',
      'AdmissionGuest', 'test_guest_lock_overlap_and_malformed_release_never_mutate'),
     ('intent-durability', 'admission.py', '            os.fsync(stream.fileno())', '            pass',
      'AdmissionGuest', 'test_guest_veto_and_stop_receipt_fsync_before_external_command'),
@@ -512,10 +796,18 @@ def admission_mutant(target):
     changed = original.replace(needle, replacement)
     if source.endswith('.py'):
         compile(changed, source, 'exec')
-    else:
+    elif source.endswith('.sh'):
         syntax = subprocess.run(['bash', '-n'], input=changed, text=True, capture_output=True)
         if syntax.returncode:
             return name, 'invalid shell syntax', 0, []
+    else:
+        # Units are data, not shell. Parse them before running the scheduler
+        # oracle; a malformed unit is not a behavioral mutation kill.
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read_string(changed)
+        except configparser.Error:
+            return name, 'invalid unit syntax', 0, []
     outcome = unittest.TestResult()
     outcome.failfast = True
     with mock.patch.dict(hardening.SOURCE_CACHE, {source: changed}):
