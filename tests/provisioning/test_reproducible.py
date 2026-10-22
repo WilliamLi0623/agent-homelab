@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -239,6 +240,7 @@ class OfflineCLITests(unittest.TestCase):
                         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                         "GIT_TERMINAL_PROMPT": "0"}
         self.git("init", "--quiet", "--template=")
+        (self.source / ".git/info").mkdir(exist_ok=True)
         recipe = self.source / "tools/provisioning/build_binaries.py"
         recipe.parent.mkdir(parents=True)
         recipe.write_bytes((ROOT / "tools/provisioning/build_binaries.py").read_bytes())
@@ -290,12 +292,182 @@ else:
         return subprocess.run(["git", "-C", str(self.source), *args],
                               env=self.git_env, capture_output=True, check=True).stdout
 
-    def cli(self, output, mode="reproduce"):
+    def cli(self, output, mode="reproduce", env=None):
         return subprocess.run(
             [sys.executable, str(ROOT / "tools/provisioning/build_binaries.py"), mode,
              "--offline", "--source", str(self.source), "--module-cache", str(self.cache),
              "--output", str(output), "--go", str(self.go)],
-            capture_output=True, text=True, timeout=30)
+            env=env, capture_output=True, text=True, timeout=30)
+
+    def filter_helper(self, kind):
+        marker = self.root / (kind + "-filter-invoked")
+        helper = self.root / (kind + "-filter")
+        helper.write_text("#!" + sys.executable + "\n"
+                          + "from pathlib import Path\nimport sys\n"
+                          + "Path(" + repr(str(marker)) + ").touch()\n"
+                          + ('''sys.stdout.buffer.write(sys.stdin.buffer.read())
+''' if kind == "clean" else '''
+# A real persistent Git filter process, serving every request until Git closes
+# stdin. No sleeps or external IO; a broken guard must not leak a hung helper.
+def read_packets():
+    packets = []
+    while True:
+        header = sys.stdin.buffer.read(4)
+        if not header:
+            sys.exit(0)
+        size = int(header, 16)
+        if size == 0:
+            return packets
+        packets.append(sys.stdin.buffer.read(size - 4))
+
+def write_packets(packets):
+    for packet in packets:
+        sys.stdout.buffer.write(("%04x" % (len(packet) + 4)).encode() + packet)
+    sys.stdout.buffer.write(b"0000")
+    sys.stdout.buffer.flush()
+
+assert read_packets() == [b"git-filter-client\\n", b"version=2\\n"]
+write_packets([b"git-filter-server\\n", b"version=2\\n"])
+assert b"capability=clean\\n" in read_packets()
+write_packets([b"capability=clean\\n"])
+while True:
+    request = read_packets()
+    assert b"command=clean\\n" in request
+    content = read_packets()
+    write_packets([b"status=success\\n"])
+    write_packets(content)
+    write_packets([])
+'''))
+        helper.chmod(0o755)
+        return marker, shlex.quote(str(helper))
+
+    def touch_filter_input(self):
+        # Force real Git status to compare content without changing source bytes.
+        path = self.source / "excluded.txt"
+        before = path.stat()
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000))
+
+    def assert_cli_filter_refused(self, marker):
+        self.filter_attempt = getattr(self, "filter_attempt", 0) + 1
+        for mode in ("build", "reproduce"):
+            with self.subTest(mode=mode):
+                self.touch_filter_input()
+                output = self.root / (f"public-{self.filter_attempt}-" + mode)
+                result = self.cli(output, mode)
+                self.assertFalse(marker.exists(),
+                                 f"offline {mode} ran a filter; exit={result.returncode}, "
+                                 f"published={output.exists()}")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout),
+                                 {"status": "failed", "category": "source_filter_config"})
+                self.assertEqual(result.stderr, "")
+                self.assertFalse(output.exists())
+                self.assertFalse((self.toolchain / "builds.jsonl").exists())
+                self.assertEqual(list(self.root.glob("w10a-*")), [])
+
+    def test_cli_clean_filter_from_info_attributes_never_runs(self):
+        # Review B1: clean source + local config + info attributes + mtime only.
+        marker, helper = self.filter_helper("clean")
+        self.git("config", "filter.localprobe.clean", helper)
+        (self.source / ".git/info/attributes").write_text("excluded.txt filter=localprobe\n")
+        self.assert_cli_filter_refused(marker)
+        # Positive control proves the real fixture invokes the helper without
+        # the offline CLI's guard, yet still reports a clean worktree.
+        self.touch_filter_input()
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+        self.assertTrue(marker.is_file())
+
+    def test_cli_included_filters_and_all_attribute_sources_never_run(self):
+        # Both executable filter protocols, all attribute sources, and a
+        # conditional include resolved by real Git rather than a config parser.
+        included = self.root / "included config"
+        include_key = "includeIf.gitdir:" + str(self.source / ".git") + ".path"
+        for attributes in ("info", "tracked", "core"):
+            if attributes == "info":
+                attr = self.source / ".git/info/attributes"
+            elif attributes == "tracked":
+                attr = self.source / ".gitattributes"
+            else:
+                attr = self.root / "global attributes"
+                self.git("config", "core.attributesFile", str(attr))
+            attr.write_text("excluded.txt filter=localprobe\n")
+            if attributes == "tracked":
+                self.git("add", ".gitattributes")
+                self.git("-c", "user.name=Synthetic", "-c", "user.email=fixture@example.invalid",
+                         "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "synthetic attributes")
+            for kind in ("clean", "process"):
+                with self.subTest(attributes=attributes, kind=kind):
+                    marker, helper = self.filter_helper(kind)
+                    self.git("config", "--file", str(included), "filter.localprobe." + kind, helper)
+                    self.git("config", include_key, str(included))
+                    try:
+                        self.assert_cli_filter_refused(marker)
+                        self.touch_filter_input()
+                        self.assertEqual(self.git("status", "--porcelain"), b"")
+                        self.assertTrue(marker.is_file())
+                    finally:
+                        self.git("config", "--unset-all", include_key)
+                        included.unlink()
+                        marker.unlink(missing_ok=True)
+            if attributes == "tracked":
+                self.git("rm", "--quiet", ".gitattributes")
+                self.git("-c", "user.name=Synthetic", "-c", "user.email=fixture@example.invalid",
+                         "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "remove synthetic attributes")
+            else:
+                attr.unlink()
+
+    def test_cli_worktree_filters_never_run(self):
+        self.git("config", "extensions.worktreeConfig", "true")
+        (self.source / ".git/info/attributes").write_text("excluded.txt filter=localprobe\n")
+        for kind in ("clean", "process"):
+            with self.subTest(kind=kind):
+                marker, helper = self.filter_helper(kind)
+                key = "filter.localprobe." + kind
+                self.git("config", "--worktree", key, helper)
+                try:
+                    self.assert_cli_filter_refused(marker)
+                    self.touch_filter_input()
+                    self.assertEqual(self.git("status", "--porcelain"), b"")
+                    self.assertTrue(marker.is_file())
+                finally:
+                    self.git("config", "--worktree", "--unset-all", key)
+                    marker.unlink(missing_ok=True)
+
+    def test_cli_refuses_every_filter_key_even_inactive_or_empty(self):
+        # Attributes need not currently select the driver. Also cover section
+        # case folding, dots in subsection names, and false/empty
+        # values: refusal depends on keys, never on parsing or echoing commands.
+        for name in ("localprobe", "Probe.with.dots"):
+            for setting, value in (("clean", ""), ("smudge", ""),
+                                   ("process", ""), ("required", "false")):
+                with self.subTest(name=name, setting=setting):
+                    key = "FiLtEr." + name + "." + setting.upper()
+                    self.git("config", key, value)
+                    try:
+                        self.assert_cli_filter_refused(self.root / "never-invoked")
+                    finally:
+                        self.git("config", "--unset-all", key)
+
+    def test_cli_ambient_filter_config_is_disabled_and_local_include_is_refused(self):
+        marker, helper = self.filter_helper("clean")
+        ambient = self.root / "ambient.config"
+        self.git("config", "--file", str(ambient), "filter.localprobe.clean", helper)
+        (self.source / ".git/info/attributes").write_text("excluded.txt filter=localprobe\n")
+        for scope in ("SYSTEM", "GLOBAL"):
+            for mode in ("build", "reproduce"):
+                with self.subTest(scope=scope, mode=mode):
+                    self.touch_filter_input()
+                    output = self.root / (scope + mode)
+                    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="0")
+                    env["GIT_CONFIG_" + scope] = str(ambient)
+                    result = self.cli(output, mode, env=env)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertTrue(output.is_dir())
+        # The same config becomes effective if local config includes it.
+        (self.toolchain / "builds.jsonl").unlink()
+        self.git("config", "include.path", str(ambient))
+        self.assert_cli_filter_refused(marker)
 
     def missing_blob(self, promisor):
         # All remote bytes and transport processes are local synthetic fixtures.

@@ -41,6 +41,15 @@ These commands are opt-in local builds; there is no scheduled or automatic run.
 
 Before source inspection/export, the tool refuses partial-clone/promisor config
 (including local includes), promisor pack markers and alternate object stores.
+It also refuses every effective `filter.<name>.clean`, `.smudge`, `.process` or
+`.required` setting, including included and worktree config, before traversing
+content or checking status. The fixed diagnostic is `source_filter_config`;
+empty commands and `required = false` are refused too. This check does not depend
+on which paths currently select a filter: `.gitattributes`, `.git/info/attributes`
+and `core.attributesFile` cannot activate an external driver in an accepted
+checkout. Filters can otherwise execute arbitrary helpers outside Git's transport
+controls, even during a cleanliness check. Use a complete checkout without these
+filter settings, prepared separately; the tool never runs a filter to prepare it.
 Inputs must have a self-contained local object store. It checks that the entire
 selected commit tree is present, including blobs excluded by archive attributes;
 `source_incomplete` blocks these inputs. Supply a complete checkout prepared

@@ -150,8 +150,14 @@ def snapshot(source, destination):
                         "-c", "protocol.allow=never", "-C", str(source), *args], source, env)
     # Inspect metadata only, before status/tree traversal/export. Read effective
     # local config (including includes/worktree config), never ambient config.
-    for entry in git("config", "--null", "--list").split(b"\0"):
-        key = entry.split(b"\n", 1)[0].lower()
+    # Read only NUL-terminated keys, without parsing or retaining command values.
+    # Refuse drivers regardless of values or current attributes: status can run
+    # clean/process helpers selected by any attribute source, outside Git's
+    # transport fence. System/global config is already disabled in env.
+    for entry in git("config", "--includes", "--null", "--name-only", "--list").split(b"\0"):
+        key = entry.lower()
+        if key.startswith(b"filter.") and key.endswith((b".clean", b".smudge", b".process", b".required")):
+            raise BuildError("source_filter_config")
         if (key == b"extensions.partialclone" or
                 (key.startswith(b"remote.") and key.endswith((b".promisor", b".partialclonefilter")))):
             raise BuildError("source_incomplete")
