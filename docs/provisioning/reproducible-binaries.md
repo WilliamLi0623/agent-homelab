@@ -39,40 +39,57 @@ path, then verifies its exact version. The running recipe must byte-match the
 recipe in the exported commit; older or different source recipes are refused. Run as an ordinary build user with no deployment credentials.
 These commands are opt-in local builds; there is no scheduled or automatic run.
 
-Before source inspection/export, the tool refuses partial-clone/promisor config
-(including local includes), promisor pack markers and alternate object stores.
-It also refuses every effective `filter.<name>.clean`, `.smudge`, `.process` or
-`.required` setting, including included and worktree config, before traversing
-content or checking status. The fixed diagnostic is `source_filter_config`;
-empty commands and `required = false` are refused too. This check does not depend
-on which paths currently select a filter: `.gitattributes`, `.git/info/attributes`
-and `core.attributesFile` cannot activate an external driver in an accepted
-checkout. Filters can otherwise execute arbitrary helpers outside Git's transport
-controls, even during a cleanliness check. Use a complete checkout without these
-filter settings, prepared separately; the tool never runs a filter to prepare it.
-Inputs must have a self-contained local object store. It checks that the entire
-selected commit tree is present, including blobs excluded by archive attributes;
-`source_incomplete` blocks these inputs. Supply a complete checkout prepared
-separately; this tool never repairs it by fetching objects.
+The source must have a self-contained local object store. Before reading objects,
+the tool refuses partial-clone/promisor configuration (including local includes),
+promisor pack markers and alternate stores. Missing commits, trees or blobs fail
+closed with `source_incomplete`; no object is fetched. Replacement refs (loose or
+packed) and grafts are refused with `source_history_override` even though object
+replacement is also disabled. Prepare complete source inputs separately.
 
 Every Git subprocess starts with a fresh environment: `GIT_NO_LAZY_FETCH=1`,
-`GIT_TERMINAL_PROMPT=0`, an empty `GIT_ALLOW_PROTOCOL` (all transports denied,
-including local file transports), and `GIT_PROTOCOL_FROM_USER=0`. System/global
-config is disabled, replacement objects and optional index writes are disabled,
-and command-line settings disable fsmonitor/hooks and set `protocol.allow=never`.
-The empty transport allowlist also blocks fetching on Git versions that do not
-recognize `GIT_NO_LAZY_FETCH`. Local config is read for repository layout and
-the refusal checks; ambient Git overrides and credentials are not inherited.
+`GIT_NO_REPLACE_OBJECTS=1`, `GIT_TERMINAL_PROMPT=0`, an empty `GIT_ALLOW_PROTOCOL`
+(all transports denied, including local file transports), and
+`GIT_PROTOCOL_FROM_USER=0`. System/global config is empty, optional index writes
+are disabled, and command-line settings disable fsmonitor/hooks, empty
+`core.attributesFile` and set `protocol.allow=never`. The empty transport allowlist
+also blocks fetching on Git versions that do not recognize `GIT_NO_LAZY_FETCH`.
+Local config is read for repository layout and the refusal checks; ambient Git
+overrides and credentials are not inherited.
 
-The tool captures the full HEAD commit, refuses staged/unstaged/untracked changes,
-rejects symlinks and submodules in the source tree, then exports that immutable
-commit with `git archive`. Ignored/untracked files cannot enter the archive.
+The tool captures HEAD's full commit and tree IDs, enumerates entries using
+`git ls-tree -r -z --full-tree <tree>`, and reads the commit and blobs with
+`git cat-file`. These object-only operations never apply attributes, filters or
+archive transformations. Local `.git/info/attributes`, committed `.gitattributes`,
+filter settings and includes cannot omit or substitute bytes. Neither `git status`
+nor `git archive` is used. Each object's ID is recomputed from its Git type/length
+header and raw bytes, using the repository's SHA-1 or SHA-256 object format.
+
+The recipe writes the blobs into private scratch storage, preserving regular
+files, executable bits and symlink text. It refuses gitlinks/submodules, unusual
+modes, unsafe paths, duplicate entries, and case/Unicode-normalization collisions
+at any path component. Symlinks must resolve to existing entries inside the
+snapshot: absolute, escaping, dangling and cyclic links are refused. It re-reads
+every written blob and mode and recomputes the entire recursive Git tree hash;
+that hash must equal the tree bound by the verified commit. No index or worktree
+bytes supply build inputs. Empty-tree entries that cannot be reconstructed from
+the recursive file listing also fail the tree comparison.
+
+As a separate informational check, a raw filesystem comparison refuses a worktree
+whose paths, bytes or Git executable bits differ from the commit with
+`source_not_clean`. It ignores only the root `.git` metadata entry; untracked and
+even ignored extras are refused. Attribute conversions such as CRLF checkout
+conversion therefore require a checkout containing the literal committed bytes.
+Index flags such as `assume-unchanged` cannot hide differences; staged index state
+is not an input. A HEAD change during extraction is refused. This check is not
+the source-integrity proof: only the verified object snapshot is ever built.
+
 Outputs are published into the new directory only on success; failures return
 exit 1 with a fixed category and no raw input or subprocess diagnostics. CLI
 syntax errors return exit 2. Single-build mode emits only the two binaries and
-does **not** claim reproducibility. Reproduce mode makes two fresh copies of the
-exported source with independent empty Go build caches and temporary directories,
-compares **both SHA-256 and byte size**, and refuses any mismatch or missing file.
+does **not** claim reproducibility. Reproduce mode copies the verified tree twice,
+preserving symlinks, and verifies each copy's tree hash before compilation. Each
+build uses independent empty Go build caches and temporary directories. The tool
+compares **both SHA-256 and byte size**, refusing mismatches or missing files.
 It never executes either built binary.
 
 Each build runs the equivalent of the following for both command packages, with
@@ -106,9 +123,11 @@ The recipe constructs the subprocess environment instead of inheriting it:
 | Child process umask | `022` |
 
 The recorded environment includes the exact compiler version, hashes and sizes
-of the `go`, `compile` and `link` executables, source archive and module-file
-hashes, fixed flags and settings. Temporary directory paths, host inventory,
-timestamps and credential values are omitted. Cached module contents are checked
+of the `go`, `compile` and `link` executables, the verified `source_tree` and
+`source_object_format`, module-file hashes, fixed flags and settings. The recipe
+sidecar is revision 2; it replaces the former archive digest with the verified
+Git tree identity. The artifact manifest schema remains revision 1. Temporary
+directory paths, host inventory, timestamps and credential values are omitted. Cached module contents are checked
 with `go mod verify` before and after the builds. No checksum is a substitute for
 trusted provisioning of the toolchain/cache, independent review, or signatures.
 

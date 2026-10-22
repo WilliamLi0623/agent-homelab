@@ -3,6 +3,7 @@ import base64
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tarfile
 import unittest
 from unittest import mock
 import zipfile
@@ -92,6 +94,24 @@ class ReproductionTests(unittest.TestCase):
             for attempt in ("first", "second"):
                 output = root / "work" / attempt / "output"
                 self.assertEqual({p.name for p in output.iterdir()}, set(NAMES))
+
+    def test_corrupt_source_copy_is_refused_before_compilation(self):
+        build = builder_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "input").write_bytes(b"synthetic committed source")
+            copytree = shutil.copytree
+            def corrupted_copy(src, dst, **kwargs):
+                result = copytree(src, dst, **kwargs)
+                (dst / "input").write_bytes(b"synthetic corrupted copy")
+                return result
+            compiler = mock.Mock()
+            with mock.patch.object(build.shutil, "copytree", side_effect=corrupted_copy):
+                with self.assertRaisesRegex(build.BuildError, "source_tree_mismatch"):
+                    build.double_build(source, root / "work", REVISION, "unused", root, builder=compiler)
+            compiler.assert_not_called()
 
     def test_comparison_checks_size_digest_and_missing_output(self):
         build = builder_module()
@@ -292,12 +312,250 @@ else:
         return subprocess.run(["git", "-C", str(self.source), *args],
                               env=self.git_env, capture_output=True, check=True).stdout
 
-    def cli(self, output, mode="reproduce", env=None):
+    def cli(self, output, mode="reproduce", env=None, timeout=30):
         return subprocess.run(
             [sys.executable, str(ROOT / "tools/provisioning/build_binaries.py"), mode,
              "--offline", "--source", str(self.source), "--module-cache", str(self.cache),
              "--output", str(output), "--go", str(self.go)],
-            env=env, capture_output=True, text=True, timeout=30)
+            env=env, capture_output=True, text=True, timeout=timeout)
+
+    def commit_fixture(self):
+        self.git("add", ".")
+        self.git("-c", "user.name=Synthetic", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "synthetic source")
+
+    def test_archive_attributes_cannot_omit_or_substitute_committed_go_bytes(self):
+        build = builder_module()
+        go_file = self.source / "cmd/homelab-ops-mcp/committed.go"
+        go_file.parent.mkdir(parents=True)
+        payload = b'package main\nconst marker = "$Format:%H$"\n'
+        go_file.write_bytes(payload)
+        self.commit_fixture()
+        revision = self.git("rev-parse", "HEAD").decode().strip()
+        for attribute in ("export-ignore", "export-subst"):
+            with self.subTest(attribute=attribute):
+                (self.source / ".git/info/attributes").write_text(
+                    "cmd/homelab-ops-mcp/committed.go " + attribute + "\n")
+                self.assertEqual(self.git("status", "--porcelain"), b"")
+                # Positive control: real Git's archive differs at the same HEAD.
+                with tarfile.open(fileobj=io.BytesIO(self.git("archive", "HEAD"))) as archive:
+                    if attribute == "export-ignore":
+                        self.assertNotIn("cmd/homelab-ops-mcp/committed.go", archive.getnames())
+                    else:
+                        self.assertNotEqual(archive.extractfile(
+                            "cmd/homelab-ops-mcp/committed.go").read(), payload)
+                destination = self.root / attribute
+                actual, tree = build.snapshot(self.source, destination)
+                self.assertEqual(actual, revision)
+                self.assertEqual((destination / go_file.relative_to(self.source)).read_bytes(), payload)
+                self.assertEqual(tree, self.git("rev-parse", "HEAD^{tree}").decode().strip())
+
+    def test_replace_refs_and_grafts_refuse_both_cli_modes(self):
+        blob = self.git("rev-parse", "HEAD:excluded.txt").decode().strip()
+        replacement = self.git("rev-parse", "HEAD:LICENSE").decode().strip()
+        for metadata in ("replace", "packed-replace", "grafts"):
+            if metadata != "grafts":
+                self.git("replace", blob, replacement)
+                if metadata == "packed-replace":
+                    self.git("pack-refs", "--all")
+            else:
+                (self.source / ".git/info/grafts").write_text(
+                    self.git("rev-parse", "HEAD").decode())
+            try:
+                for mode in ("build", "reproduce"):
+                    with self.subTest(metadata=metadata, mode=mode):
+                        output = self.root / (metadata + mode)
+                        result = self.cli(output, mode)
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertEqual(json.loads(result.stdout)["category"], "source_history_override")
+                        self.assertFalse(output.exists())
+                        self.assertFalse((self.toolchain / "builds.jsonl").exists())
+            finally:
+                if metadata != "grafts":
+                    self.git("replace", "-d", blob)
+                else:
+                    (self.source / ".git/info/grafts").unlink()
+
+    def test_case_and_unicode_collisions_refuse_before_build(self):
+        build = builder_module()
+        for left, right in (("case.go", "CASE.go"), ("caf\u00e9.go", "cafe\u0301.go"),
+                            ("Dir/a.go", "dir/b.go")):
+            with self.subTest(left=left, right=right):
+                for name in (left, right):
+                    path = self.source / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("synthetic source")
+                self.commit_fixture()
+                with self.assertRaisesRegex(build.BuildError, "source_path_collision"):
+                    build.snapshot(self.source, self.root / "snapshot")
+                for name in (left, right):
+                    (self.source / name).unlink()
+                self.commit_fixture()
+
+    def test_hidden_worktree_change_is_refused_without_status(self):
+        self.git("update-index", "--assume-unchanged", "excluded.txt")
+        (self.source / "excluded.txt").write_text("synthetic altered bytes")
+        self.assertEqual(self.git("status", "--porcelain"), b"")
+        build = builder_module()
+        with self.assertRaisesRegex(build.BuildError, "source_not_clean"):
+            build.snapshot(self.source, self.root / "snapshot")
+
+    def test_object_formats_preserve_modes_symlinks_and_tree_identity(self):
+        build = builder_module()
+        for algorithm in ("sha1", "sha256"):
+            with self.subTest(algorithm=algorithm):
+                self.source = self.root / algorithm
+                self.source.mkdir()
+                self.git("init", "--quiet", "--template=", "--object-format=" + algorithm)
+                (self.source / "dir").mkdir()
+                (self.source / "dir/executable").write_bytes(b"synthetic executable\0\xff\n")
+                (self.source / "dir/executable").chmod(0o755)
+                (self.source / "dir.c").write_bytes(b"synthetic regular\r\n")
+                (self.source / "link").symlink_to("dir/executable")
+                (self.source / "dir/relative-link").symlink_to("../dir.c")
+                self.commit_fixture()
+                expected_tree = self.git("rev-parse", "HEAD^{tree}").decode().strip()
+                destination = self.root / (algorithm + "-snapshot")
+                revision, actual_tree = build.snapshot(self.source, destination)
+                self.assertEqual(actual_tree, expected_tree)
+                self.assertEqual(len(actual_tree), 40 if algorithm == "sha1" else 64)
+                self.assertEqual((destination / "dir/executable").stat().st_mode & 0o777, 0o755)
+                self.assertEqual((destination / "dir.c").stat().st_mode & 0o777, 0o644)
+                self.assertTrue((destination / "link").is_symlink())
+                self.assertEqual(os.readlink(destination / "dir/relative-link"), "../dir.c")
+                def fixture(src, out, *args):
+                    self.assertTrue((src / "link").is_symlink())
+                    self.assertEqual(build.tree_id(src, algorithm), expected_tree)
+                    out.mkdir()
+                    for name in NAMES:
+                        (out / name).write_bytes(b"synthetic")
+                build.double_build(destination, self.root / (algorithm + "-builds"), revision,
+                                   "unused", self.cache, builder=fixture, expected_tree=expected_tree)
+
+    def test_unsafe_symlinks_and_gitlinks_refuse(self):
+        build = builder_module()
+        for target in ("../outside", "/synthetic-only", "missing", "link"):
+            with self.subTest(target=target):
+                link = self.source / "link"
+                link.symlink_to(target)
+                self.commit_fixture()
+                with self.assertRaisesRegex(build.BuildError, "unsafe_source_symlink"):
+                    build.snapshot(self.source, self.root / "snapshot")
+                self.assertFalse((self.root / "snapshot").exists())
+                link.unlink()
+                self.commit_fixture()
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("update-index", "--add", "--cacheinfo", "160000," + head + ",submodule")
+        self.git("-c", "user.name=Synthetic", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "synthetic gitlink")
+        with self.assertRaisesRegex(build.BuildError, "unsupported_source_entry"):
+            build.snapshot(self.source, self.root / "snapshot")
+
+    def test_unsafe_paths_and_modes_refuse_before_writes(self):
+        build = builder_module()
+        oid = self.git("rev-parse", "HEAD:LICENSE").strip()
+        for path in (b"../outside", b"/absolute", b"a/./b", b"a//b", b"a/../../b",
+                     b"a\\b", b".git/config", b"dir/.GIT/config", b"bad\nname"):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(build.BuildError, "unsafe_source_path"):
+                    build.source_entries(b"100644 blob " + oid + b"\t" + path + b"\0", "sha1")
+        for mode in (b"100664", b"100600", b"040000", b"160000", b"010644"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(build.BuildError, "unsupported_source_entry"):
+                    build.source_entries(mode + b" blob " + oid + b"\tfile\0", "sha1")
+
+    def test_missing_objects_refuse_both_cli_modes_without_transport(self):
+        marker, _ = self.missing_blob(promisor=False)
+        for mode in ("build", "reproduce"):
+            with self.subTest(mode=mode):
+                output = self.root / mode
+                result = self.cli(output, mode)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout)["category"], "source_incomplete")
+                self.assertFalse(marker.exists())
+                self.assertFalse(output.exists())
+                self.assertFalse((self.toolchain / "builds.jsonl").exists())
+
+    def test_missing_commit_and_tree_refuse_without_building(self):
+        for spec in ("HEAD", "HEAD^{tree}"):
+            oid = self.git("rev-parse", spec).decode().strip()
+            path = self.source / ".git/objects" / oid[:2] / oid[2:]
+            data = path.read_bytes()
+            path.unlink()
+            try:
+                for mode in ("build", "reproduce"):
+                    with self.subTest(spec=spec, mode=mode):
+                        result = self.cli(self.root / mode, mode)
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertEqual(json.loads(result.stdout)["category"], "source_incomplete")
+                        self.assertFalse((self.root / mode).exists())
+                        self.assertFalse((self.toolchain / "builds.jsonl").exists())
+            finally:
+                path.write_bytes(data)
+
+    def test_object_and_written_bytes_and_whole_tree_are_verified(self):
+        build = builder_module()
+        command = build.command
+        def corrupted_object(args, cwd, env):
+            data = command(args, cwd, env)
+            return data + b"synthetic alteration" if "blob" in args else data
+        with mock.patch.object(build, "command", side_effect=corrupted_object):
+            with self.assertRaisesRegex(build.BuildError, "source_object_mismatch"):
+                build.snapshot(self.source, self.root / "snapshot")
+        verify = build.verify_tree
+        for mutation, category in (("blob", "source_blob_mismatch"),
+                                   ("mode", "source_blob_mismatch"),
+                                   ("directory", "source_tree_mismatch")):
+            def corrupted_write(src, algorithm, tree, entries):
+                if mutation == "blob":
+                    (src / "excluded.txt").write_bytes(b"synthetic alteration")
+                elif mutation == "mode":
+                    (src / "excluded.txt").chmod(0o755)
+                else:
+                    (src / "unexpected-empty-directory").mkdir()
+                verify(src, algorithm, tree, entries)
+            with self.subTest(mutation=mutation), mock.patch.object(build, "verify_tree", side_effect=corrupted_write):
+                with self.assertRaisesRegex(build.BuildError, category):
+                    build.snapshot(self.source, self.root / "snapshot")
+                self.assertFalse((self.root / "snapshot").exists())
+
+    def test_cli_archive_attributes_preserve_real_compiled_behavior(self):
+        # No compiler stub: both CLI modes must compile exactly the committed Go
+        # bytes even though real git archive would omit or rewrite this init.
+        self.go = Path(shutil.which("go")).resolve()
+        for name in NAMES:
+            package = self.source / "cmd" / name
+            package.mkdir(parents=True)
+            (package / "main.go").write_text(
+                'package main\nvar version string\nfunc main() {}\n')
+            (package / "committed.go").write_text(
+                'package main\nimport "fmt"\n'
+                'func init() { fmt.Println("synthetic committed $Format:%H$") }\n')
+        self.commit_fixture()
+        revision = self.git("rev-parse", "HEAD").decode().strip()
+        for attribute in ("export-ignore", "export-subst"):
+            (self.source / ".git/info/attributes").write_text(
+                "cmd/*/committed.go " + attribute + "\n")
+            self.assertEqual(self.git("status", "--porcelain"), b"")
+            for mode in ("build", "reproduce"):
+                with self.subTest(attribute=attribute, mode=mode):
+                    output = self.root / (attribute + mode)
+                    result = self.cli(output, mode, timeout=600)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["revision"], revision)
+                    if mode == "reproduce":
+                        for name in NAMES:
+                            recipe = json.loads((output / (name + ".recipe.json")).read_text())
+                            self.assertEqual(recipe["recipe_revision"], 2)
+                            self.assertEqual(recipe["environment"]["source_tree"],
+                                             self.git("rev-parse", "HEAD^{tree}").decode().strip())
+                            self.assertEqual(recipe["environment"]["source_object_format"], "sha1")
+                            self.assertNotIn("source_archive_sha256", recipe["environment"])
+                    for name in NAMES:
+                        probe = subprocess.run([str(output / name)], env={}, capture_output=True,
+                                               check=True, timeout=5)
+                        self.assertEqual(probe.stdout, b"synthetic committed $Format:%H$\n")
+                        self.assertEqual(probe.stderr, b"")
 
     def filter_helper(self, kind):
         marker = self.root / (kind + "-filter-invoked")
@@ -347,7 +605,7 @@ while True:
         before = path.stat()
         os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000))
 
-    def assert_cli_filter_refused(self, marker):
+    def assert_cli_filters_unused(self, marker):
         self.filter_attempt = getattr(self, "filter_attempt", 0) + 1
         for mode in ("build", "reproduce"):
             with self.subTest(mode=mode):
@@ -357,12 +615,12 @@ while True:
                 self.assertFalse(marker.exists(),
                                  f"offline {mode} ran a filter; exit={result.returncode}, "
                                  f"published={output.exists()}")
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertEqual(json.loads(result.stdout),
-                                 {"status": "failed", "category": "source_filter_config"})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout)["status"],
+                                 "built" if mode == "build" else "reproduced")
                 self.assertEqual(result.stderr, "")
-                self.assertFalse(output.exists())
-                self.assertFalse((self.toolchain / "builds.jsonl").exists())
+                self.assertTrue(output.is_dir())
+                self.assertTrue((self.toolchain / "builds.jsonl").is_file())
                 self.assertEqual(list(self.root.glob("w10a-*")), [])
 
     def test_cli_clean_filter_from_info_attributes_never_runs(self):
@@ -370,7 +628,7 @@ while True:
         marker, helper = self.filter_helper("clean")
         self.git("config", "filter.localprobe.clean", helper)
         (self.source / ".git/info/attributes").write_text("excluded.txt filter=localprobe\n")
-        self.assert_cli_filter_refused(marker)
+        self.assert_cli_filters_unused(marker)
         # Positive control proves the real fixture invokes the helper without
         # the offline CLI's guard, yet still reports a clean worktree.
         self.touch_filter_input()
@@ -401,7 +659,7 @@ while True:
                     self.git("config", "--file", str(included), "filter.localprobe." + kind, helper)
                     self.git("config", include_key, str(included))
                     try:
-                        self.assert_cli_filter_refused(marker)
+                        self.assert_cli_filters_unused(marker)
                         self.touch_filter_input()
                         self.assertEqual(self.git("status", "--porcelain"), b"")
                         self.assertTrue(marker.is_file())
@@ -425,7 +683,7 @@ while True:
                 key = "filter.localprobe." + kind
                 self.git("config", "--worktree", key, helper)
                 try:
-                    self.assert_cli_filter_refused(marker)
+                    self.assert_cli_filters_unused(marker)
                     self.touch_filter_input()
                     self.assertEqual(self.git("status", "--porcelain"), b"")
                     self.assertTrue(marker.is_file())
@@ -433,10 +691,10 @@ while True:
                     self.git("config", "--worktree", "--unset-all", key)
                     marker.unlink(missing_ok=True)
 
-    def test_cli_refuses_every_filter_key_even_inactive_or_empty(self):
+    def test_cli_ignores_every_filter_key_even_inactive_or_empty(self):
         # Attributes need not currently select the driver. Also cover section
         # case folding, dots in subsection names, and false/empty
-        # values: refusal depends on keys, never on parsing or echoing commands.
+        # values: none may cause object plumbing to invoke or echo commands.
         for name in ("localprobe", "Probe.with.dots"):
             for setting, value in (("clean", ""), ("smudge", ""),
                                    ("process", ""), ("required", "false")):
@@ -444,11 +702,11 @@ while True:
                     key = "FiLtEr." + name + "." + setting.upper()
                     self.git("config", key, value)
                     try:
-                        self.assert_cli_filter_refused(self.root / "never-invoked")
+                        self.assert_cli_filters_unused(self.root / "never-invoked")
                     finally:
                         self.git("config", "--unset-all", key)
 
-    def test_cli_ambient_filter_config_is_disabled_and_local_include_is_refused(self):
+    def test_cli_ambient_and_included_filter_config_never_runs(self):
         marker, helper = self.filter_helper("clean")
         ambient = self.root / "ambient.config"
         self.git("config", "--file", str(ambient), "filter.localprobe.clean", helper)
@@ -464,10 +722,10 @@ while True:
                     self.assertFalse(marker.exists())
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertTrue(output.is_dir())
-        # The same config becomes effective if local config includes it.
+        # Locally included config also cannot activate object transformations.
         (self.toolchain / "builds.jsonl").unlink()
         self.git("config", "include.path", str(ambient))
-        self.assert_cli_filter_refused(marker)
+        self.assert_cli_filters_unused(marker)
 
     def missing_blob(self, promisor):
         # All remote bytes and transport processes are local synthetic fixtures.

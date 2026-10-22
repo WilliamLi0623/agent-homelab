@@ -7,7 +7,6 @@ network, runtime probes, deployment configuration or credential lookup.
 import argparse
 import base64
 import hashlib
-import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -15,8 +14,9 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
+import stat
 import tempfile
+import unicodedata
 import zipfile
 
 
@@ -118,14 +118,17 @@ def compare_outputs(left, right):
     return records
 
 
-def double_build(source, work, revision, go, module_cache, builder=build_once):
+def double_build(source, work, revision, go, module_cache, builder=build_once, expected_tree=None):
+    algorithm = "sha1" if len(revision) == 40 else "sha256"
+    expected_tree = expected_tree or tree_id(source, algorithm)
     work.mkdir()
     outputs = []
     for name in ("first", "second"):
         attempt = work / name
         attempt.mkdir()
         snapshot = attempt / "source"
-        shutil.copytree(source, snapshot)
+        shutil.copytree(source, snapshot, symlinks=True)
+        verify_tree(snapshot, algorithm, expected_tree)
         output = attempt / "output"
         builder(snapshot, output, revision, go, module_cache)
         outputs.append(output)
@@ -143,63 +146,196 @@ def git_environment():
             "GIT_PROTOCOL_FROM_USER": "0", "GIT_OPTIONAL_LOCKS": "0"}
 
 
+def object_id(kind, data, algorithm):
+    return hashlib.new(algorithm, kind + b" " + str(len(data)).encode() + b"\0" + data).hexdigest()
+
+
+def source_entries(listing, algorithm):
+    """Validate every path/prefix before writing anything, without normalization."""
+    entries, prefixes = {}, {}
+    length = hashlib.new(algorithm).digest_size * 2
+    if listing and not listing.endswith(b"\0"):
+        raise BuildError("invalid_source_tree")
+    for record in listing.split(b"\0")[:-1]:
+        metadata, raw_path = record.split(b"\t", 1)
+        mode, kind, oid = metadata.split(b" ")
+        if mode not in (b"100644", b"100755", b"120000") or kind != b"blob":
+            raise BuildError("unsupported_source_entry")
+        if re.fullmatch(rb"[a-f0-9]{%d}" % length, oid) is None:
+            raise BuildError("invalid_source_tree")
+        parts = raw_path.decode("utf-8").split("/")
+        for i, part in enumerate(parts):
+            folded = unicodedata.normalize("NFKC", part).casefold()
+            if (folded in ("", ".", "..", ".git") or "/" in folded or "\\" in folded
+                    or any(ord(c) < 32 or ord(c) == 127 for c in part)):
+                raise BuildError("unsafe_source_path")
+            prefix = tuple(parts[:i + 1])
+            key = tuple(unicodedata.normalize("NFKC", c).casefold() for c in prefix)
+            # Directories and files share a namespace; aliases at any depth fail.
+            entry = (prefix, i == len(parts) - 1)
+            if key in prefixes and (prefixes[key] != entry or entry[1]):
+                raise BuildError("source_path_collision")
+            prefixes[key] = entry
+        entries["/".join(parts)] = (mode, oid.decode("ascii"))
+    return entries
+
+
+def tree_id(root, algorithm, expected=None, worktree=False):
+    """Hash actual filesystem bytes using Git's blob/tree encoding, never Git IO.
+
+    Symlinks are hashed as link text, never followed. Optional expected entries
+    bind every leaf to ls-tree, in addition to the final recursive tree check.
+    """
+    seen = set()
+
+    def visit(directory, prefix):
+        items = []
+        for path in directory.iterdir():
+            if worktree and not prefix and path.name == ".git":
+                continue
+            name = os.fsencode(path.name)
+            relative = prefix + path.name
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                oid = visit(path, relative + "/")
+                entry_mode, sort_key = b"40000", name + b"/"
+            else:
+                if stat.S_ISLNK(mode):
+                    data = os.readlink(os.fsencode(path))
+                    entry_mode = b"120000"
+                elif stat.S_ISREG(mode):
+                    # Refuse a concurrent replacement with a link or special file.
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(fd, "rb") as stream:
+                        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                            raise BuildError("unsupported_source_entry")
+                        data = stream.read()
+                    entry_mode = b"100755" if mode & 0o111 else b"100644"
+                else:
+                    raise BuildError("unsupported_source_entry")
+                oid = object_id(b"blob", data, algorithm)
+                if expected is not None and expected.get(relative) != (entry_mode, oid):
+                    raise BuildError("source_blob_mismatch")
+                seen.add(relative)
+                sort_key = name
+            items.append((sort_key, entry_mode + b" " + name + b"\0" + bytes.fromhex(oid)))
+        return object_id(b"tree", b"".join(item[1] for item in sorted(items)), algorithm)
+
+    result = visit(root, "")
+    if expected is not None and seen != set(expected):
+        raise BuildError("source_tree_mismatch")
+    return result
+
+
+def verify_tree(source, algorithm, expected_tree, entries=None):
+    if tree_id(source, algorithm, entries) != expected_tree:
+        raise BuildError("source_tree_mismatch")
+
+
+def check_worktree(source, algorithm, expected_tree):
+    # Informational refusal only: neither the index, ignore rules, attributes nor
+    # worktree bytes ever supply build inputs. Even ignored extras are refused.
+    try:
+        if tree_id(source, algorithm, worktree=True) == expected_tree:
+            return
+    except (BuildError, OSError, ValueError):
+        pass
+    raise BuildError("source_not_clean")
+
+
 def snapshot(source, destination):
     env = git_environment()
+
     def git(*args):
         return command(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
-                        "-c", "protocol.allow=never", "-C", str(source), *args], source, env)
-    # Inspect metadata only, before status/tree traversal/export. Read effective
-    # local config (including includes/worktree config), never ambient config.
-    # Read only NUL-terminated keys, without parsing or retaining command values.
-    # Refuse drivers regardless of values or current attributes: status can run
-    # clean/process helpers selected by any attribute source, outside Git's
-    # transport fence. System/global config is already disabled in env.
+                        "-c", "core.attributesFile=" + os.devnull, "-c", "protocol.allow=never",
+                        "-C", str(source), *args], source, env)
+
+    def git_path(name):
+        return source / os.fsdecode(git("rev-parse", "--git-path", name).rstrip(b"\n"))
+
+    # Metadata checks retain the self-contained-store policy. None of the
+    # plumbing below applies attributes or invokes clean/smudge/process filters.
     for entry in git("config", "--includes", "--null", "--name-only", "--list").split(b"\0"):
         key = entry.lower()
-        if key.startswith(b"filter.") and key.endswith((b".clean", b".smudge", b".process", b".required")):
-            raise BuildError("source_filter_config")
         if (key == b"extensions.partialclone" or
                 (key.startswith(b"remote.") and key.endswith((b".promisor", b".partialclonefilter")))):
             raise BuildError("source_incomplete")
-    # rev-parse accounts for .git indirection and linked worktrees' common store.
-    objects = source / os.fsdecode(git("rev-parse", "--git-path", "objects").rstrip(b"\n"))
+    objects = git_path("objects")
     if (any((objects / "pack").glob("*.promisor")) or
             (objects / "info/alternates").exists()):
-        # Alternate stores could conceal promisor packs; require self-contained
-        # inputs rather than silently depend on a second mutable object store.
         raise BuildError("source_incomplete")
-    revision = git("rev-parse", "--verify", "HEAD").decode().strip()
-    version_string(revision)
-    # Check the entire selected tree, even blobs excluded by archive attributes.
-    objects = git("rev-list", "--objects", "--no-object-names", "--missing=print", "--no-walk", revision)
-    if any(line.startswith(b"?") for line in objects.splitlines()):
-        raise BuildError("source_incomplete")
-    if git("status", "--porcelain", "--untracked-files=all"):
-        raise BuildError("source_not_clean")
-    # Reject submodules and symlinks rather than silently omit build inputs.
-    for record in git("ls-tree", "-rz", revision).split(b"\0"):
-        if record and record.split(b" ", 1)[0] not in (b"100644", b"100755"):
-            raise BuildError("unsupported_source_entry")
-    archive = git("archive", "--format=tar", revision)
-    destination.mkdir()
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as stream:
-        for member in stream:
-            parts = PurePosixPath(member.name).parts
-            if not parts or member.name.startswith("/") or ".." in parts:
-                raise BuildError("unsafe_source_archive")
-            path = destination.joinpath(*parts)
-            if member.isdir():
-                path.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with stream.extractfile(member) as contents:
-                    path.write_bytes(contents.read())
-                path.chmod(member.mode & 0o777)
+    replacements = git_path("refs/replace")
+    grafts = git_path("info/grafts")
+    if (grafts.exists() or grafts.is_symlink() or
+            (replacements.exists() and any(replacements.iterdir())) or
+            git("for-each-ref", "--format=%(refname)", "refs/replace/")):
+        raise BuildError("source_history_override")
+    algorithm = git("rev-parse", "--show-object-format").decode().strip()
+    if algorithm not in ("sha1", "sha256"):
+        raise BuildError("unsupported_object_format")
+
+    def read_object(kind, oid):
+        try:
+            data = git("cat-file", kind.decode("ascii"), oid)
+        except BuildError as exc:
+            raise BuildError("source_incomplete") from exc
+        if object_id(kind, data, algorithm) != oid:
+            raise BuildError("source_object_mismatch")
+        return data
+
+    try:
+        revision = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+        version_string(revision)
+        committed_tree = git("rev-parse", "--verify", revision + "^{tree}").decode().strip()
+        # Verify the commit itself as well as every blob; replacements cannot
+        # silently redirect the commit-to-tree binding even on older Git.
+        commit = read_object(b"commit", revision)
+        if commit.split(b"\n", 1)[0] != b"tree " + committed_tree.encode("ascii"):
+            raise BuildError("source_tree_mismatch")
+        listing = git("ls-tree", "-r", "-z", "--full-tree", committed_tree)
+    except BuildError as exc:
+        if str(exc) == "command_failed":
+            raise BuildError("source_incomplete") from exc
+        raise
+    entries = source_entries(listing, algorithm)
+    if destination.exists() or destination.is_symlink():
+        raise BuildError("snapshot_must_be_new")
+    with tempfile.TemporaryDirectory(prefix="w10a-source-", dir=destination.parent) as tmp:
+        scratch = Path(tmp) / "source"
+        scratch.mkdir()
+        links = []
+        for relative, (mode, oid) in entries.items():
+            path = scratch / relative
+            data = read_object(b"blob", oid)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if mode == b"120000":
+                # Symlinks may refer only to existing entries inside this tree.
+                # Validate both lexical containment and the fully resolved chain.
+                target = os.fsdecode(data)
+                if (not target or "\0" in target or "\\" in target or os.path.isabs(target)
+                        or not Path(os.path.abspath(path.parent / target)).is_relative_to(scratch)):
+                    raise BuildError("unsafe_source_symlink")
+                path.symlink_to(target)
+                links.append(path)
             else:
-                raise BuildError("unsupported_source_entry")
-    if git("rev-parse", "HEAD").decode().strip() != revision or git("status", "--porcelain", "--untracked-files=all"):
-        raise BuildError("source_changed")
-    return revision, sha256(archive)
+                with path.open("xb") as stream:
+                    stream.write(data)
+                path.chmod(0o755 if mode == b"100755" else 0o644)
+        for path in links:
+            try:
+                if not path.resolve(strict=True).is_relative_to(scratch):
+                    raise BuildError("unsafe_source_symlink")
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise BuildError("unsafe_source_symlink") from exc
+        # Re-read the written bytes and modes, checking every blob and the entire
+        # reconstructed tree. No archive, index or worktree hash is trusted.
+        verify_tree(scratch, algorithm, committed_tree, entries)
+        check_worktree(source, algorithm, committed_tree)
+        if git("rev-parse", "--verify", "HEAD^{commit}").decode().strip() != revision:
+            raise BuildError("source_changed")
+        scratch.rename(destination)
+    return revision, committed_tree
 
 
 def verify_recipe(source):
@@ -261,7 +397,7 @@ def module_notices(source, module, module_cache, goroot):
             "modules": modules}
 
 
-def environment_record(source, revision, archive_hash, go, env):
+def environment_record(source, revision, committed_tree, go, env):
     module = check_toolchain(go, source, env)
     goroot = Path(command([go, "env", "GOROOT"], source, env).decode().strip())
     tool_dir = goroot / "pkg/tool/linux_amd64"
@@ -269,7 +405,8 @@ def environment_record(source, revision, archive_hash, go, env):
         ("go", Path(go)), ("compile", tool_dir / "compile"), ("link", tool_dir / "link"))}
     return {"toolchain": PINNED_GO, "go_mod_minimum": module["Go"], "host": "linux/amd64",
             "target": "linux/amd64", "environment": FIXED_ENV, "tools": tools,
-            "flags": build_flags(revision), "source_archive_sha256": archive_hash,
+            "flags": build_flags(revision), "source_tree": committed_tree,
+            "source_object_format": "sha1" if len(revision) == 40 else "sha256",
             "go_mod_sha256": sha256((source / "go.mod").read_bytes()),
             "go_sum_sha256": sha256((source / "go.sum").read_bytes())}, module, goroot
 
@@ -282,11 +419,11 @@ def write_records(output, revision, summaries, environment, notices):
     for summary in sorted(summaries, key=lambda r: r["name"]):
         name = summary["name"]
         recipe_name = name + ".recipe.json"
-        recipe = {"recipe_revision": 1, "source_revision": revision,
+        recipe = {"recipe_revision": 2, "source_revision": revision,
                   "artifact": dict(summary, version=version), "environment": environment,
                   "recipe": "tools/provisioning/build_binaries.py",
                   "command": "python3 tools/provisioning/build_binaries.py reproduce --offline --source SOURCE --module-cache MODULE_CACHE --output OUTPUT",
-                  "inputs": "clean source at source_revision; pinned local Go; pre-populated modules matching go.mod/go.sum",
+                  "inputs": "verified Git object tree at source_revision; pinned local Go; pre-populated modules matching go.mod/go.sum",
                   "comparison": "two fresh source directories and independent empty Go build caches; sha256 and size equal"}
         recipe_data = canonical(recipe)
         (output / recipe_name).write_bytes(recipe_data)
@@ -326,25 +463,26 @@ def main(argv=None):
         # Same-filesystem staging: publish the directory only after all checks.
         with tempfile.TemporaryDirectory(prefix="w10a-", dir=output.parent) as tmp:
             work = Path(tmp)
-            revision, archive_hash = snapshot(source, work / "snapshot")
+            revision, committed_tree = snapshot(source, work / "snapshot")
             src = work / "snapshot"
             verify_recipe(src)
             env = build_environment(work / "metadata", cache)
-            environment, module, goroot = environment_record(src, revision, archive_hash, go, env)
+            environment, module, goroot = environment_record(src, revision, committed_tree, go, env)
             notices = module_notices(src, module, cache, goroot)
             command([go, "mod", "verify"], src, env)
             if args.mode == "reproduce":
-                binaries, summaries = double_build(src, work / "builds", revision, go, cache)
+                binaries, summaries = double_build(src, work / "builds", revision, go, cache, expected_tree=committed_tree)
                 write_records(binaries, revision, summaries, environment, notices)
             else:
                 binaries = work / "output"
+                verify_tree(src, "sha1" if len(revision) == 40 else "sha256", committed_tree)
                 build_once(src, binaries, revision, go, cache)
             command([go, "mod", "verify"], src, env)
             binaries.rename(output)
         print(json.dumps({"status": "reproduced" if args.mode == "reproduce" else "built",
                           "revision": revision}, sort_keys=True))
         return 0
-    except (BuildError, OSError, ValueError, zipfile.BadZipFile, tarfile.TarError) as exc:
+    except (BuildError, OSError, ValueError, zipfile.BadZipFile) as exc:
         category = str(exc) if isinstance(exc, BuildError) else "local_input_error"
         print(json.dumps({"status": "failed", "category": category}, sort_keys=True))
         return 1
