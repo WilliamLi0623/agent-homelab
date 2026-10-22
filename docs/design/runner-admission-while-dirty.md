@@ -1,14 +1,41 @@
 # Runner admission while the guest is dirty
 
-**PROPOSAL ONLY — 2026-10-19. Nothing in this proposal is implemented,
-deployed or approved. A01/C-01 remains OPEN.** This is an owner decision aid,
-not an implementation task, operational procedure or change to existing policy.
+**W11 slice 1 — B+C selected by the owner on 2026-10-22; source and
+synthetic fixtures only. A01/C-01 remains OPEN.** No live system, service,
+snapshot, registration or GitHub setting was accessed or changed. The original
+2026-10-19 option analysis below is retained as historical design context,
+including its original source base and recommendations; it is not a statement
+of the current installed version.
 
-Source base: `75e2a9f7a5a7dabe0a664cd4bbc9e55539192f94`. Scope is the
-self-hosted CI runner, not Hermes scheduling or worker lifecycle. Only this
-new document is delivered. The README uses relative links to topic documents;
-there is no general docs index at this base. This proposal adds no index or
-board link and changes no canonical status record.
+The selected meaning is **bounded closure**, with possible first-job
+interruption and a race before detection and confirmed stop. The source now
+includes a root precheck, boot-session hold, independent freshness monitor,
+latched guest stop, host admission veto before idle sampling, and a one-use
+host release after validated reset completion. A release delivery never starts
+the runner: the host first reads back the matching release, then records and
+submits a separate managed-service start. UNKNOWN stop/start/delivery is never
+permission to resubmit. A pre-existing pending latch still exits before PVE
+calls; explicit admission reconciliation reads back the original stop only.
+
+[Offline admission fixtures](../../tests/ci/test_runner_admission.py) exercise
+these source contracts with fake systemd, witness and host transport. The
+[runbook W11 status](../runbooks/runner-reset-egress.md#w11-source-status-and-unperformed-acceptance)
+records the protocol, installation prerequisites and **NOT-RUN** live acceptance.
+Existing reset, identity, witness and mutation regressions remain required;
+the tests' earlier busy/no-stop expectations are updated for the selected B+C
+policy. Source success is not installed acceptance or an independent review.
+
+Unmanaged Listeners, A4 forged-busy provenance, writable installation and
+storage identity remain unresolved. The new host comparison refuses observed
+rootfs disagreement/drift; it does not authenticate storage identity or replace
+the owner's storage-boundary disposition. **Audit R1/R2 repair and the storage
+boundary must be dispositioned before anyone relies on reset.** Installed-version
+and required-check acceptance, exact targets/snapshots and fault-injection
+windows remain separate owner authorizations. No A01/C-01 closure is claimed.
+
+Original proposal source base: `75e2a9f7a5a7dabe0a664cd4bbc9e55539192f94`.
+Scope remains the self-hosted CI runner, not Hermes scheduling or worker
+lifecycle. The canonical board is unchanged by this slice.
 
 ## Evidence and the problem
 
@@ -154,7 +181,7 @@ no job-supplied command/path/environment evaluation, and bounded execution.
 On any uncertainty the proposed result is a latched stop, not an endless
 hook or repeated failed jobs. A4 remains a provenance/availability residual.
 
-**Proposed acceptance tests, all unexecuted:**
+**Original proposed acceptance cases (live execution remains NOT-RUN here):**
 
 1. Exercise first-job hook entry before and after witness PID counting. Show
    the naive zero check's race; a redesigned permit must admit exactly once.
@@ -217,7 +244,7 @@ veto; it still does not authenticate provenance. Extra units, marker races,
 stale permissions, reboot ordering and restart loops are new attack surface.
 Writable binaries or a replacement Listener still defeat service-only scope.
 
-**Proposed acceptance tests, all unexecuted:**
+**Original proposed acceptance cases (live execution remains NOT-RUN here):**
 
 1. Start with absent, stale, wrong-generation, symlinked or job-writable
    marker; require the runner inactive. Test file deletion during an active
@@ -276,7 +303,7 @@ still has its own observation latency. Additional root transport operations,
 notification parsing, cross-boot state and uncertain outcomes increase
 complexity; no generic job-to-host execution channel is acceptable.
 
-**Proposed acceptance tests, all unexecuted:**
+**Original proposed acceptance cases (live execution remains NOT-RUN here):**
 
 1. In the fake reset command log, require durable stop intent and confirmed
    service stop before any idle waiting or shutdown. DIRTY plus A4 busy must
@@ -346,7 +373,7 @@ registration service. It must not become a second Hermes scheduler or add
 Proxmox credentials/tools to jobs. Owner architecture and credential decisions
 must precede a separately scoped implementation.
 
-**Proposed acceptance tests, all unexecuted:**
+**Original proposed acceptance cases (live execution remains NOT-RUN here):**
 
 1. Queue two synthetic jobs; server assignment evidence must show exactly one
    on the first registration, even with a continuously busy or restarted
@@ -457,4 +484,5 @@ Choose E only through explicit acceptance of the continuing admission gaps.
 6. Authorize exact live targets, service changes, snapshots and fault-injection
    windows only after reviewed implementation and offline checks. Require
    installed-version and required-check acceptance before any closure claim.
-   **Nothing here is implemented, deployed or approved; A01/C-01 remains OPEN.**
+   **W11 B+C source/fixtures are implemented; deployment and live acceptance
+   remain unperformed. A01/C-01 remains OPEN.**

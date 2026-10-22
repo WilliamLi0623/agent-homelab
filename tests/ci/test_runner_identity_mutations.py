@@ -131,18 +131,18 @@ STATE_MUTANTS = [
      ':', 'test_dirty_busy_threshold_validation'),
     ('default-bound', 'DIRTY_BUSY_TICKS=${settings[DIRTY_BUSY_TICKS]:-60}',
      'DIRTY_BUSY_TICKS=${settings[DIRTY_BUSY_TICKS]:-61}', 'test_dirty_busy_threshold_validation'),
-    ('unknown-preserves-streak', "|| refuse 'Worker probe unknown'",
-     "|| { rm -f -- \"$BUSY\"; refuse 'Worker probe unknown'; }",
+    ('unknown-preserves-streak', "|| { admission_close; refuse 'Worker probe unknown'; }",
+     "|| { admission_close; rm -f -- \"$BUSY\"; refuse 'Worker probe unknown'; }",
      'test_dirty_busy_unknown_preserves_streak_and_lower_limit_saturates'),
     ('stuck-nonzero', "refuse 'STUCK: dirty/busy limit reached; owner reconciliation required; no automatic retry, reset or runner restart'",
      "log 'STUCK: mutant accepted'", 'test_dirty_busy_records_and_bound'),
     ('stuck-observers', 'if [[ $mode != --live ]]; then return 0; fi', ':',
      'test_stuck_observers_do_not_change_counter_or_latches'),
-    ('stuck-intent', 'intent stuck-stop-runner', ':',
+    ('stuck-intent', 'intent stop-runner', ':',
      'test_stuck_stop_once_after_durable_intent_and_before_readback'),
-    ('stuck-stop', '            stop_runner', '            :',
+    ('stuck-stop', '    admission_hold', '    :',
      'test_stuck_stop_once_after_durable_intent_and_before_readback'),
-    ('stuck-clear-only', 'if [[ $mode != --clear-pending ]]; then', 'if false; then',
+    ('stuck-clear-only', 'if [[ $mode != --clear-pending && $mode != --reconcile-admission ]]; then', 'if false; then',
      'test_stuck_stop_once_after_durable_intent_and_before_readback'),
 ]
 
@@ -176,7 +176,7 @@ class SafetyMutations(unittest.TestCase):
     def test_identity_and_streak_safety_mutants(self):
         targets = [(name, 'worker_identity.py', needle, replacement, suite, method)
                    for name, needle, replacement, suite, method in IDENTITY_MUTANTS]
-        targets += [(name, 'runner-reset.sh', needle, replacement, 'ResetBehavior', method)
+        targets += [(name, 'host-admission.sh' if name == 'stuck-intent' else 'runner-reset.sh', needle, replacement, 'ResetBehavior', method)
                     for name, needle, replacement, method in STATE_MUTANTS]
         targets += [(name, 'job-witness.sh', needle, replacement, suite, method)
                     for name, needle, replacement, suite, method in WITNESS_MUTANTS]
@@ -184,7 +184,7 @@ class SafetyMutations(unittest.TestCase):
         fixture.setUp()
         try:
             sources = {name: hardening.source_text(name) for name in
-                       ('worker_identity.py', 'job-witness.sh', 'runner-reset.sh', 'common.sh')}
+                       ('worker_identity.py', 'job-witness.sh', 'runner-reset.sh', 'host-admission.sh', 'common.sh')}
             with multiprocessing.get_context('spawn').Pool(
                     processes=4, initializer=hardening.mutation_worker_init,
                     initargs=(str(fixture.bin), sources)) as pool:

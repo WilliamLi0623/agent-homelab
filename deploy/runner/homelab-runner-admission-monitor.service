@@ -1,0 +1,16 @@
+[Unit]
+Description=Independently revoke stale or dirty runner admission
+Requires=homelab-runner-admission.service
+After=homelab-runner-admission.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py --monitor
+TimeoutStartSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/homelab-runner-admission /run/homelab-runner-admission

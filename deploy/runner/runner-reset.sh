@@ -5,7 +5,7 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/common.sh"
 require_root
 mode=${1:---dry-run}
-[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live ) ) || ( $# == 2 && $mode == --clear-pending && $2 == --confirm-reconciled ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live] | --clear-pending --confirm-reconciled'
+[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live || $mode == --reconcile-admission ) ) || ( $# == 2 && $mode == --clear-pending && $2 == --confirm-reconciled ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live|--reconcile-admission] | --clear-pending --confirm-reconciled'
 CONFIG=/etc/homelab-runner/reset.conf
 trusted_path "$CONFIG"
 [[ -f $CONFIG ]] || die 'config must be a regular file'
@@ -52,12 +52,12 @@ log() {
 }
 intent() {
     local record
-    record=$(mktemp "$STATE_DIR/.pending.XXXXXX")
-    printf 'vmid=%s\nsnapshot=%s\nhostname=%s\nstep=%s\n' "$VMID" "$SNAPSHOT" "$EXPECT_HOSTNAME" "$1" > "$record"
-    sync -f "$record"
-    mv -T -- "$record" "$PENDING"
-    sync -f "$PENDING"
-    sync -f "$STATE_DIR"
+    record=$(mktemp "$STATE_DIR/.pending.XXXXXX") || exit 1
+    printf 'vmid=%s\nsnapshot=%s\nhostname=%s\nstep=%s\n' "$VMID" "$SNAPSHOT" "$EXPECT_HOSTNAME" "$1" > "$record" || exit 1
+    sync -f "$record" || exit 1
+    mv -T -- "$record" "$PENDING" || exit 1
+    sync -f "$PENDING" || exit 1
+    sync -f "$STATE_DIR" || exit 1
     log "intent=$1"
 }
 refuse() { log "REFUSE: $1"; exit 1; }
@@ -72,7 +72,7 @@ pending_status() {
         while IFS='=' read -r key value; do
             if [[ $key == step ]]; then
                 case "$value" in
-                    stuck-stop-runner|stop-runner|shutdown|rollback|start) log "unconfirmed step=$value" ;;
+                    stuck-stop-runner|stop-runner|shutdown|rollback|start|release|start-runner) log "unconfirmed step=$value" ;;
                     *) log 'unconfirmed step=unrecognized; inspect the protected record locally' ;;
                 esac
             fi
@@ -85,8 +85,12 @@ pending_status() {
 # No PVE call, including status/config, is allowed on an automatic retry.
 if [[ -e $PENDING || -L $PENDING ]]; then
     pending_status
-    [[ $mode == --clear-pending ]] || exit 1
+    [[ $mode == --clear-pending || $mode == --reconcile-admission ]] || exit 1
 fi
+
+trusted_path "$HERE/host-admission.sh"
+source "$HERE/host-admission.sh"
+admission_load
 
 # Host-only ticks survive reboot; neither date nor guest state can age them out.
 # Validate retained records even when the current observation would be clean.
@@ -118,7 +122,7 @@ write_busy_record() {
 if [[ -e $BUSY || -L $BUSY ]]; then check_busy_record "$BUSY"; fi
 if [[ -e $STUCK || -L $STUCK ]]; then
     check_busy_record "$STUCK"
-    if [[ $mode != --clear-pending ]]; then
+    if [[ $mode != --clear-pending && $mode != --reconcile-admission ]]; then
         refuse 'STUCK: dirty/busy limit reached; owner reconciliation required; no automatic retry, reset or runner restart'
     fi
 fi
@@ -132,15 +136,10 @@ busy_observation() {
         log "WARNING: dirty/busy deferral ticks=$busy_ticks limit=$DIRTY_BUSY_TICKS"
         if (( busy_ticks >= DIRTY_BUSY_TICKS )); then
             write_busy_record "$STUCK"
-            log 'STUCK: attempting one graceful managed runner stop; no guest reset'
-            # A crash here leaves STUCK closed to automatic work, even if the
-            # stop was not submitted. Only the owner can reconcile that case.
-            validate_target
-            intent stuck-stop-runner
-            stop_runner
-            log 'STUCK: managed runner inactive and Worker absent; keeping latch until owner recovery'
-            rm -- "$PENDING"
-            sync -f "$STATE_DIR"
+            log 'STUCK: admission already closed; no guest reset or second stop'
+            # Closure preceded idle sampling, including forged busy. Preserve
+            # the latch; an unmanaged Worker is a cleanup veto, not permission
+            # to resubmit the managed service stop.
             refuse 'STUCK: dirty/busy limit reached; owner reconciliation required; no automatic retry, reset or runner restart'
         fi
     elif [[ -e $BUSY ]]; then
@@ -166,6 +165,7 @@ validate_config() {
     [[ ${fields[unprivileged]:-} == 1 ]] || refuse "$label must be unprivileged"
     [[ ${fields[template]:-0} == 0 ]] || refuse "$label must not be a template"
     [[ ${fields[hostname]:-} == "$EXPECT_HOSTNAME" ]] || refuse "$label hostname mismatch"
+    if [[ $label == current ]]; then current_rootfs=${fields[rootfs]}; else snapshot_rootfs=${fields[rootfs]}; fi
 }
 validate_target() {
     local config snapshot_config
@@ -173,6 +173,7 @@ validate_target() {
     validate_config "$config" current
     snapshot_config=$(timeout 30 pct config "$VMID" --snapshot "$SNAPSHOT" 2>/dev/null) || refuse 'snapshot does not exist'
     validate_config "$snapshot_config" snapshot
+    admission_storage_check
 }
 guest_state() {
     local state
@@ -191,8 +192,8 @@ else
     rc=$?
     [[ $rc == 10 ]] || exit 2
     printf absent
-fi' _ "$RUNNER_DIR" 2>/dev/null) || refuse 'Worker probe unknown'
-    case "$result" in busy) return 1 ;; absent) return 0 ;; *) refuse 'Worker probe unknown' ;; esac
+fi' _ "$RUNNER_DIR" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }
+    case "$result" in busy) return 1 ;; absent) return 0 ;; *) admission_close; refuse 'Worker probe unknown' ;; esac
 }
 dirty_state() {
     local result
@@ -200,7 +201,7 @@ dirty_state() {
     result=$(timeout 30 pct exec "$VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-counter "$SNAPSHOT" 2>/dev/null) || result=unavailable
     case "$result" in
         0) printf clean ;;
-        baseline-mismatch) refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline' ;;
+        baseline-mismatch) printf mismatch ;;
         observation-gap)
             log 'WARNING: witness unavailable (recorded observation gap); treating guest as DIRTY'
             printf dirty ;;
@@ -215,11 +216,15 @@ stop_runner() {
     local service_state
     # One bounded submission. Timeout/lost reply remains UNKNOWN, even if the
     # guest later finishes stopping; do not force-kill or retry it here.
-    timeout 90 pct exec "$VMID" -- systemctl stop -- "$GUEST_SERVICE" >/dev/null 2>&1 || refuse 'runner stop outcome unknown'
+    admission_hold
     service_state=$(timeout 30 pct exec "$VMID" -- systemctl show -p ActiveState --value -- "$GUEST_SERVICE" 2>/dev/null) || refuse 'service state unknown'
     [[ $service_state == inactive ]] || refuse 'runner did not become inactive'
-    worker_absent || refuse 'Worker appeared after stopping runner; operator must reconcile'
 }
+
+if [[ $mode == --reconcile-admission ]]; then
+    admission_reconcile
+    exit 0
+fi
 
 if [[ $mode == --clear-pending ]]; then
     [[ -f $PENDING && ! -L $PENDING ]] || refuse 'no regular pending record to clear'
@@ -237,9 +242,11 @@ fi
 validate_target
 [[ $(guest_state) == running ]] || refuse 'container must already be running'
 dirty=$(dirty_state)
+if [[ $dirty != clean ]]; then admission_close; fi
+[[ $dirty != mismatch ]] || refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline'
 idle=yes
 for ((sample=0; sample<=IDLE_SECONDS; sample++)); do
-    if ! worker_absent; then idle=no; break; fi
+    if ! worker_absent; then idle=no; admission_close; break; fi
     (( sample == IDLE_SECONDS )) || sleep 1
 done
 log "mode=$mode dirty=$dirty idle=$idle interval=$IDLE_SECONDS"
@@ -247,10 +254,9 @@ busy_observation
 [[ $dirty == dirty && $idle == yes ]] || exit 0
 [[ $mode == --live ]] || { log 'would stop runner, recheck Worker, shutdown, rollback, start, verify'; exit 0; }
 
-# Revalidate immediately before the first mutation, while still holding flock.
+# Revalidate before guest shutdown, while still holding the host lock.
 validate_target
-intent stop-runner
-stop_runner
+worker_absent || refuse 'Worker appeared after stopping runner; operator must reconcile'
 intent shutdown
 timeout 75 pct shutdown "$VMID" --timeout 60 --forceStop 0 >/dev/null 2>&1 || refuse 'shutdown failed or outcome unknown; pending shutdown retained; inspect the PVE task log, never retry automatically'
 [[ $(guest_state) == stopped ]] || refuse 'shutdown returned success but guest is not stopped; pending shutdown retained'
@@ -262,11 +268,9 @@ timeout 90 pct start "$VMID" >/dev/null 2>&1 || refuse 'start outcome unknown'
 [[ $(guest_state) == running ]] || refuse 'start not confirmed'
 ready=no
 for ((attempt=0; attempt<60; attempt++)); do
-    if timeout 10 pct exec "$VMID" -- systemctl is-active --quiet "$GUEST_SERVICE" >/dev/null 2>&1; then ready=yes; break; fi
+    if timeout 10 pct exec "$VMID" -- systemctl is-active --quiet homelab-runner-witness.service >/dev/null 2>&1; then ready=yes; break; fi
     sleep 2
 done
-[[ $ready == yes ]] || refuse 'runner service not active after start'
+[[ $ready == yes ]] || refuse 'witness service not active after start'
 [[ $(dirty_state) == clean ]] || refuse 'restored witness is not zero/available: baseline mismatch or early job; reconcile before clearing pending'
-log 'reset complete; runner service active (GitHub online state not established)'
-rm -- "$PENDING"
-sync -f "$STATE_DIR"
+admission_finish

@@ -1,0 +1,23 @@
+[Unit]
+Description=Initialize a fresh held runner admission generation
+After=local-fs.target
+Before=homelab-runner-admission-monitor.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Group=root
+UMask=0077
+StateDirectory=homelab-runner-admission
+StateDirectoryMode=0700
+RuntimeDirectory=homelab-runner-admission
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py --boot
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/homelab-runner-admission /run/homelab-runner-admission
+
+[Install]
+WantedBy=multi-user.target

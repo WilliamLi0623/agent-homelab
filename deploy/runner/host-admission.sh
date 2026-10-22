@@ -1,0 +1,130 @@
+#!/bin/bash -p
+# Sourced only by runner-reset.sh AFTER protected config and exclusive host lock.
+# No notification endpoint: the host polls fixed guest-root commands only.
+ADMISSION=$STATE_DIR/admission-veto
+admission_identity=$(printf 'vmid=%s\nsnapshot=%s\nhostname=%s\nservice=%s\nrunner_dir=%s' "$VMID" "$SNAPSHOT" "$EXPECT_HOSTNAME" "$GUEST_SERVICE" "$RUNNER_DIR")
+admission_session=''
+admission_stop=''
+validated_rootfs=''
+
+admission_record() {
+    local file=$1 value=$2 temporary
+    temporary=$(mktemp "$STATE_DIR/.admission.XXXXXX") || exit 1
+    printf '%s\n' "$value" > "$temporary" || exit 1
+    sync -f "$temporary" || exit 1
+    mv -T -- "$temporary" "$file" || exit 1
+    sync -f "$file" || exit 1
+    sync -f "$STATE_DIR" || exit 1
+}
+admission_load() {
+    local content suffix
+    [[ -e $ADMISSION || -L $ADMISSION ]] || return 0
+    trusted_path "$ADMISSION"
+    [[ -f $ADMISSION && $(stat -c '%a' -- "$ADMISSION") == 600 ]] || refuse 'admission record must be root-only regular state'
+    content=$(cat -- "$ADMISSION")
+    suffix=${content#"$admission_identity"$'\n'}
+    [[ $content != "$suffix" && $suffix =~ ^session=([0-9a-f]{64})$'\n'stop=(UNKNOWN|CLOSED)$ ]] || refuse 'admission identity or record changed; reconcile'
+    admission_session=${BASH_REMATCH[1]}
+    admission_stop=${BASH_REMATCH[2]}
+}
+admission_save() {
+    admission_record "$ADMISSION" "$admission_identity"$'\n'"session=$admission_session"$'\n'"stop=$admission_stop"
+}
+admission_guest() {
+    timeout 100 pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null
+}
+admission_read_session() {
+    local session
+    session=$(admission_guest --session "$GUEST_SERVICE" "$SNAPSHOT") || refuse 'admission session unavailable'
+    [[ $session =~ ^[0-9a-f]{64}$ ]] || refuse 'admission session malformed'
+    printf '%s' "$session"
+}
+admission_hold() {
+    local result
+    result=$(admission_guest --hold) || refuse 'runner stop outcome unknown'
+    [[ $result == closed ]] || refuse 'runner stop outcome unknown'
+}
+admission_confirm() {
+    local result
+    result=$(admission_guest --status) || refuse 'admission read-back unknown'
+    [[ $result == "held:$admission_session" ]] || refuse 'admission is not held for the stopped generation'
+    admission_stop=CLOSED
+    admission_save
+}
+admission_close() {
+    [[ $mode == --live ]] || return 0
+    if [[ $admission_stop == UNKNOWN ]]; then
+        refuse 'admission stop UNKNOWN; reconcile original action without resubmission'
+    fi
+    if [[ $admission_stop == CLOSED ]]; then
+        admission_confirm
+        return
+    fi
+    # Revalidate target before even requesting a guest hold. Retain a durable
+    # veto/UNKNOWN before submission; a crash here never authorizes another try.
+    validate_target
+    admission_session=$(admission_read_session) || exit 1
+    admission_stop=UNKNOWN
+    admission_save
+    intent stop-runner
+    stop_runner
+    admission_confirm
+    log 'admission CLOSED: managed runner inactive; Worker absence not yet established'
+    rm -- "$PENDING" || exit 1
+    sync -f "$STATE_DIR" || exit 1
+}
+admission_storage_check() {
+    # Refuse observed drift, without claiming authenticity of the configured
+    # storage volume. The owner's storage-boundary disposition is still needed.
+    [[ $current_rootfs == "$snapshot_rootfs" ]] || refuse 'current/snapshot storage drift'
+    [[ -z $validated_rootfs || $validated_rootfs == "$current_rootfs" ]] || refuse 'storage changed during observation'
+    validated_rootfs=$current_rootfs
+}
+admission_finish() {
+    local session generation token result release_identity
+    validate_target
+    session=$(admission_read_session)
+    [[ $session != "$admission_session" ]] || refuse 'restored guest did not establish a fresh held session'
+    result=$(admission_guest --status) || refuse 'restored admission state unknown'
+    [[ $result == "held:$session" ]] || refuse 'restored runner is not held'
+    generation=$(timeout 30 pct exec "$VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-admission "$SNAPSHOT" 2>/dev/null) || refuse 'restored admission witness unavailable'
+    [[ $generation =~ ^[1-9][0-9]{0,19}$ ]] || refuse 'restored witness generation invalid'
+    token=$(python3 -I -S -c 'import secrets; print(secrets.token_hex(32))')
+    [[ $token =~ ^[0-9a-f]{64}$ ]] || refuse 'release generation unavailable'
+    release_identity="$admission_identity"$'\n'"session=$session"$'\n'"generation=$generation"$'\n'"release=$token"
+    # Completion, pending settlement, then authorization. Crashes at any earlier
+    # boundary leave the guest held; neither timer nor witness manufactures a
+    # replacement release. Immutable per-release receipts stay on the host.
+    admission_record "$STATE_DIR/completed-$token" "$release_identity"
+    rm -- "$PENDING" || exit 1
+    sync -f "$STATE_DIR" || exit 1
+    admission_record "$STATE_DIR/release-$token" "$release_identity"
+    intent release
+    admission_guest --release "$session" "$token" "$generation" >/dev/null || refuse 'release delivery UNKNOWN; do not resend'
+    result=$(admission_guest --status) || refuse 'release read-back UNKNOWN'
+    [[ $result == "released:$session:$token:$generation" ]] || refuse 'release binding mismatch'
+    # Delivery alone never starts the service. Only confirmed matching release
+    # permits this distinct, once-only start with its own durable intent.
+    intent start-runner
+    timeout 90 pct exec "$VMID" -- systemctl start -- "$GUEST_SERVICE" >/dev/null 2>&1 || refuse 'runner start UNKNOWN; do not resend'
+    timeout 10 pct exec "$VMID" -- systemctl is-active --quiet "$GUEST_SERVICE" >/dev/null 2>&1 || refuse 'released runner start not confirmed'
+    log 'reset complete; matching admission released and managed runner active (GitHub online state not established)'
+    rm -- "$PENDING" "$ADMISSION" || exit 1
+    sync -f "$STATE_DIR" || exit 1
+}
+
+admission_reconcile() {
+    [[ $admission_stop == UNKNOWN ]] || refuse 'no UNKNOWN admission stop to reconcile'
+    if [[ -e $PENDING || -L $PENDING ]]; then
+        trusted_path "$PENDING"
+        [[ -f $PENDING && $(cat -- "$PENDING") == "$busy_identity"$'\n''step=stop-runner' ]] || refuse 'pending is not this admission stop; reconcile separately'
+    fi
+    validate_target
+    [[ $(guest_state) == running ]] || refuse 'admission guest unavailable for read-back'
+    admission_confirm
+    if [[ -e $PENDING ]]; then
+        rm -- "$PENDING" || exit 1
+        sync -f "$STATE_DIR" || exit 1
+    fi
+    log 'admission stop reconciled from guest state; no stop submission or release'
+}
