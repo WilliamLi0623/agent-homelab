@@ -242,7 +242,11 @@ def cases(base):
             if fields.get('needs') == other:
                 continue
             yield changed('needs/{}/{}'.format(job, other), ['jobs', job], 'needs', other)
-        for limit in ('0', '-1', '999999', '${{ 0 }}'):
+        yield changed('timeout/missing/' + job, ['jobs', job], 'timeout-minutes', remove=True)
+        limits = ('0', '-1', '999999', '${{ 0 }}')
+        if job == 'python-contracts':
+            limits += ('10', '14', '26')
+        for limit in limits:
             yield changed('timeout/{}/{}'.format(job, limit), ['jobs', job], 'timeout-minutes', limit)
         for key, value in (
             ('continue-on-error', 'true'), ('container', 'synthetic'),

@@ -16,6 +16,9 @@ import (
 const protocolVersion = "2025-06-18"
 const maxPayload = 1 << 20
 
+// The offline recipe sets this from the full source commit, without VCS stamping.
+var version = "0.0.0+development"
+
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
@@ -36,6 +39,21 @@ type rpcError struct {
 }
 
 func main() {
+	// Local information probes must precede configuration, admission and audit IO.
+	if len(os.Args) > 1 && (os.Args[1] == "--help" || os.Args[1] == "--version") {
+		if len(os.Args) == 2 {
+			switch os.Args[1] {
+			case "--version":
+				fmt.Println("homelab-ops-mcp " + version)
+				return
+			case "--help":
+				fmt.Println("Usage: homelab-ops-mcp [--help | --version]\nWithout arguments, serves MCP over stdio using deployment configuration.")
+				return
+			}
+		}
+		fmt.Fprintln(os.Stderr, "homelab-ops-mcp: unsupported arguments")
+		os.Exit(2)
+	}
 	if err := run(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "homelab-ops-mcp: %v\n", err)
 		code := opsmcp.ExitCodeFor(err)
