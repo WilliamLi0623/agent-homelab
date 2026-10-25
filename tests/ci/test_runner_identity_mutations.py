@@ -6,21 +6,46 @@ from unittest import mock
 
 import test_runner_hardening as hardening
 import test_runner_identity as identity
+import test_runner_update as update
 
 
 # Each entry alters one safety decision and names a behavioral oracle. No source
 # substring assertion or syntax/runtime error is accepted as a mutant kill.
 IDENTITY_MUTANTS = [
+    ('update-return-alias', '    return resolved', '    return str(path)',
+     'RunnerUpdate', 'test_oct24_2026_runner_self_update_outage'),
+    ('update-sibling-spelling', "target not in (sibling, str(root / sibling)) or", '',
+     'RunnerUpdate', 'test_only_versioned_sibling_links_are_accepted'),
+    ('update-version', r"not re.fullmatch(re.escape(name) + r'\.[0-9]+(\.[0-9]+){1,3}', sibling)", 'False',
+     'RunnerUpdate', 'test_only_versioned_sibling_links_are_accepted'),
+    ('update-directory-chain', 'not stat.S_ISDIR(directory.lstat().st_mode)',
+     'not stat.S_ISDIR(directory.stat().st_mode)',
+     'RunnerUpdate', 'test_only_versioned_sibling_links_are_accepted'),
+    ('update-executable-alias', 'resolved != str(directory / path.name) or', '',
+     'RunnerUpdate', 'test_symlinked_install_or_parent_and_executable_aliases_refuse'),
+    ('update-executable-owner', 'info.st_uid not in (0, owner)', 'False',
+     'RunnerUpdate', 'test_executable_modes_and_owners'),
+    ('update-executable-mode', 'or info.st_mode & 0o022):', '):',
+     'RunnerUpdate', 'test_executable_modes_and_owners'),
+    ('update-forget-pin', 'if _pinned_identity is not None and pin != _pinned_identity:', 'if False:',
+     'RunnerUpdate', 'test_witness_update_between_scans_cannot_repin_or_publish_progress'),
+    ('update-pin-externals', 'Path(worker).parent, externals,', 'Path(worker).parent,',
+     'RunnerUpdate', 'test_layout_is_rechecked_at_scan_end_and_pin_survives_retry'),
+    ('update-scan-end', '    identity(expected)\n    return found', '    return found',
+     'RunnerUpdate', 'test_witness_mid_scan_update_refuses_all_retries_before_ready'),
+    ('update-noncurrent-worker', "if Path(executable.removesuffix(' (deleted)')).name == 'Runner.Worker':", 'if False:',
+     'RunnerUpdate', 'test_noncurrent_worker_or_listener_image_is_unknown'),
     ('per-scan-process', 'resolved = os.path.realpath(path, strict=True)',
      "resolved = __import__('subprocess').check_output(['/usr/bin/readlink', '-e', '--', str(path)], text=True, timeout=5).strip()",
-     'WorkerIdentity', 'test_scan_does_not_spawn_and_validates_identity_once'),
+     'WorkerIdentity', 'test_scan_does_not_spawn_and_revalidates_identity'),
     ('identity-exception-type', "f'{type(error).__name__}: {error}'", "f'{error}'",
      'WorkerIdentity', 'test_cli_reports_exception_type_and_message'),
     ('root-owner', 'info.st_uid != 0 or', '', 'ConfigTrust', 'test_original_config_trust_metadata'),
     ('ancestry', 'for item in (path, *path.parents):', 'for item in (path,):',
      'ConfigTrust', 'test_original_config_trust_metadata'),
     ('symlink', 'stat.S_ISLNK(info.st_mode) or ', '', 'ConfigTrust', 'test_original_config_trust_metadata'),
-    ('writable', 'info.st_mode & 0o022', 'False', 'ConfigTrust', 'test_original_config_trust_metadata'),
+    ('writable', '                info.st_mode & 0o022):', '                False):',
+     'ConfigTrust', 'test_original_config_trust_metadata'),
     ('wrong-parent-absence', "raise ValueError('Worker lineage unavailable; reconcile')", 'continue',
      'WorkerIdentity', 'test_wrong_parent_is_unknown'),
     ('deleted-worker', "raise ValueError('running Worker executable was replaced; reconcile')", 'continue',
@@ -161,7 +186,8 @@ def run_safety_mutant(target):
         syntax = subprocess.run(['bash', '-n'], input=mutant, text=True, capture_output=True)
         if syntax.returncode:
             return name, syntax.stderr, 0, []
-    case_type = getattr(hardening if suite in ('ResetBehavior', 'WitnessBehavior') else identity, suite)
+    module = update if suite == 'RunnerUpdate' else hardening if suite in ('ResetBehavior', 'WitnessBehavior') else identity
+    case_type = getattr(module, suite)
     if source == 'job-witness.sh':
         compile(mutant.split("<<'PYTHON'\n", 1)[1].rsplit('\nPYTHON', 1)[0], source, 'exec')
     case = case_type(method)
@@ -180,6 +206,9 @@ class SafetyMutations(unittest.TestCase):
                     for name, needle, replacement, method in STATE_MUTANTS]
         targets += [(name, 'job-witness.sh', needle, replacement, suite, method)
                     for name, needle, replacement, suite, method in WITNESS_MUTANTS]
+        targets += [('update-unknown-alert', 'runner-reset.sh',
+                     "        log 'ALERT: Worker probe unknown; inspect witness and runner layout; reset remains refused'",
+                     '        :', 'RunnerUpdate', 'test_unknown_probe_alert_does_not_consume_busy_ticks')]
         fixture = hardening.ResetBehavior()
         fixture.setUp()
         try:

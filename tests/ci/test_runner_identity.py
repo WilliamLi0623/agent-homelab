@@ -768,7 +768,7 @@ def workers(expected=None, proc=None):
                 self.assertIn(f'{type(error).__name__}: {error}', result.stderr)
                 self.assertEqual(witness.attempts(), ['1', '2'])
                 self.assertEqual((witness.base / 'identity-reads').read_text().splitlines(),
-                                 ['read', 'read'])
+                                 ['read', 'read', 'read'])  # Retry plus successful scan-end revalidation.
                 self.assertEqual((witness.state / 'jobs-seen').read_text(), '1\n')
                 self.assertEqual(witness.notifications(), ['READY=1', 'WATCHDOG=1'])
                 self.assertFalse((witness.state / 'gap').exists())
@@ -801,7 +801,7 @@ def workers(expected=None, proc=None):
                 for content in (environment_content, file_content):
                     self.assertNotIn(content, result.stdout + result.stderr)
 
-    def test_scan_does_not_spawn_and_validates_identity_once(self):
+    def test_scan_does_not_spawn_and_revalidates_identity(self):
         _, child = self.worker_pair()
         module = self.helper()
         with mock.patch.object(subprocess, 'Popen', side_effect=OSError('synthetic fork failure')), \
@@ -814,7 +814,7 @@ def workers(expected=None, proc=None):
             except OSError as error:
                 self.fail(f'scan depended on process creation: {error}')
             self.assertEqual(found, {child.name})
-            identity.assert_called_once_with(None)
+            self.assertEqual(identity.call_args_list, [mock.call(None), mock.call(None)])
             terminal.assert_not_called()
             clock.monotonic.assert_not_called()
             clock.sleep.assert_not_called()

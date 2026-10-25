@@ -13,6 +13,9 @@ import time
 
 CONFIG = Path('/etc/homelab-runner/identity.conf')
 PROC = Path('/proc')
+# A witness imports this module once. Keep its first validated layout across
+# scans AND whole-scan retries; only a new observer may establish a new pin.
+_pinned_identity = None
 
 
 def protected_config(path):
@@ -26,16 +29,50 @@ def protected_config(path):
         raise ValueError('identity config must be a root-only regular file')
 
 
+def runner_root(root):
+    if not root.is_absolute() or '..' in root.parts:
+        raise ValueError('invalid runner directory')
+    for ancestor in (root, *root.parents):
+        if not stat.S_ISDIR(ancestor.lstat().st_mode):
+            raise ValueError('runner directory ancestry must be real directories')
+    return root.stat()
+
+
+def layout_directory(root, name):
+    if name not in ('bin', 'externals'):
+        raise ValueError('invalid runner layout directory')
+    directory = root / name
+    if stat.S_ISLNK(directory.lstat().st_mode):
+        target = os.readlink(directory)
+        sibling = Path(target).name
+        # Accept only a bare sibling name or its exact absolute spelling.
+        # In particular, do not normalize away '..', '.', or nested aliases.
+        if (target not in (sibling, str(root / sibling)) or
+                not re.fullmatch(re.escape(name) + r'\.[0-9]+(\.[0-9]+){1,3}', sibling)):
+            raise ValueError('runner update link must name a versioned sibling')
+        directory = root / sibling
+    # lstat refuses a chain even if realpath would reach a valid directory.
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError('runner layout target must be a real directory')
+    return directory
+
+
 def canonical_binary(path):
-    # Require every component to exist, without fork/exec in the scan path.
-    # Reject aliases, including a job-controlled symlink in a parent directory.
+    root = path.parent.parent
+    owner = runner_root(root).st_uid
+    directory = layout_directory(root, path.parent.name)
+    # Resolve without fork/exec; no alias is permitted on the executable leaf.
     resolved = os.path.realpath(path, strict=True)
-    if resolved != str(path) or not stat.S_ISREG(os.stat(path).st_mode) or not os.access(path, os.X_OK):
+    info = Path(resolved).lstat()
+    if (resolved != str(directory / path.name) or
+            not stat.S_ISREG(info.st_mode) or not os.access(resolved, os.X_OK) or
+            info.st_uid not in (0, owner) or info.st_mode & 0o022):
         raise ValueError('runner executable must be a canonical executable regular file')
     return resolved
 
 
 def identity(expected=None):
+    global _pinned_identity
     protected_config(CONFIG)
     data = CONFIG.read_text()
     match = re.fullmatch(r'RUNNER_DIR=(/[a-zA-Z0-9_./-]+)\n', data)
@@ -47,8 +84,21 @@ def identity(expected=None):
     if expected is not None and directory != expected:
         raise ValueError('host/guest runner directory mismatch')
     root = Path(directory)
-    return (canonical_binary(root / 'bin/Runner.Worker'),
-            canonical_binary(root / 'bin/Runner.Listener'))
+    runner_root(root)
+    externals = layout_directory(root, 'externals')
+    worker = canonical_binary(root / 'bin/Runner.Worker')
+    listener = canonical_binary(root / 'bin/Runner.Listener')
+    paths = (root, Path(worker).parent, externals, Path(worker), Path(listener))
+    # Paths detect version switches; inode/owner/mode detect replacement at an
+    # unchanged name. This does not attest contents of a runner-writable inode.
+    pin = []
+    for path in paths:
+        info = path.lstat()
+        pin.append((str(path), info.st_dev, info.st_ino, info.st_uid, info.st_mode))
+    if _pinned_identity is not None and pin != _pinned_identity:
+        raise ValueError('runner identity changed; reconcile before restarting observer')
+    _pinned_identity = pin
+    return worker, listener
 
 
 def incarnation(entry):
@@ -167,6 +217,10 @@ def workers(expected=None, proc=None):
             if executable == worker + ' (deleted)':
                 raise ValueError('running Worker executable was replaced; reconcile')
             if executable != worker:
+                # An old version (or a same-named job alias) cannot prove idle
+                # after the updater changes bin. comm alone remains irrelevant.
+                if Path(executable.removesuffix(' (deleted)')).name == 'Runner.Worker':
+                    raise ValueError('Worker executable is not the resolved runner identity')
                 continue
             if str(executable_link.resolve(strict=True)) != worker:
                 raise ValueError('Worker executable resolution changed')
@@ -196,6 +250,9 @@ def workers(expected=None, proc=None):
             except (FileNotFoundError, ProcessLookupError):
                 continue
             raise ValueError('process still present after incomplete scan; reconcile')
+    # Bracket even empty/terminal-only scans. Re-resolve the configured links;
+    # validating the already-resolved files would miss an updater switch.
+    identity(expected)
     return found
 
 

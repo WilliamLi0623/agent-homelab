@@ -204,6 +204,97 @@ behavior on the installed filesystems.
    acceptance. Restore the reviewed units under recorded owner authorization
    and reconcile the original outcomes before any host-authorized release.
 
+## W11c runner self-update layout and unknown-probe alerts
+
+**Incident supplied by the orchestrator, 2026-10-25; not a fresh live probe.**
+At 2026-10-24 08:50Z the runner updated from 2.337.0 to 2.338.0 on a job
+boundary. It retained the old version directories and replaced `bin` and
+`externals` with links to `bin.2.338.0` and `externals.2.338.0`. The former
+identity check rejected every symlink. Witness startup failed until systemd's
+start limit was reached, the runner stayed stopped, and the host refused with
+`Worker probe unknown` for roughly 29 hours without reaching STUCK. Restoring
+the older baseline repeated the update. The supplied recovery renamed the
+directories and captured a new baseline; that was operator work, not work
+performed or independently verified by this source change.
+
+The source accepts real `bin`/`externals` directories or, independently, one
+symlink at either name. Its target must be a sibling named `<name>.<version>`,
+with two to four numeric version components (`^[0-9]+(\.[0-9]+){1,3}$`). A bare
+sibling name or its exact absolute path under the configured `RUNNER_DIR` is
+accepted. Dot components, nested paths, outside targets, dangling links,
+versionless aliases and chains are refused. The target must be a real directory;
+all ancestors through `RUNNER_DIR` and the executable leaves must be free of
+symlinks. Each executable must be a regular executable file, owned by root or
+the runner account, with no group/other write bits. The helper takes the owner
+of the configured real `RUNNER_DIR` as that runner UID; a root-owned installation
+therefore requires root-owned executable files. Verify this ownership convention
+against the actual service user before installation. No new username/config key
+or environment override is introduced.
+
+Process, live-thread and Listener-parent comparisons use resolved executable
+paths. A noncurrent `Runner.Worker` image is UNKNOWN, including one still running
+from the retained old version. Every scan revalidates the configured layout at
+entry and completion, even when no process was found. The witness pins resolved
+paths and file/directory inode, owner and mode identities for its process
+lifetime, including retry attempts. An observed change refuses further scans;
+retries cannot silently adopt the update. A new witness process may validate
+the stable new layout, but the retained active marker makes an unclean restart
+DIRTY through the existing gap protocol. Recovery does not reopen admission or
+clear a gap. These are sampled identity checks, not atomic filesystem snapshots
+or binary-content attestation; writable installation and A4 remain open.
+
+**Refresh the baseline snapshot after each runner release**, through the
+owner-authorized held-runner preparation, cleanup, validation and snapshot
+procedure. Retain the prior snapshot/evidence. Verify the installed bundle and
+new layout before capture, and ensure the snapshot includes the intended updated
+runner, witness and admission controls. Rolling back to an older runner version
+can trigger the same self-update again. No snapshot, restart or deployment is
+authorized by this documentation; installed behavior and A01/C-01 remain OPEN.
+
+**Alert policy: N = 5 minutes.** Every `Worker probe unknown` refusal now emits
+the fixed `ALERT: Worker probe unknown` line to stderr and the host's persistent
+`homelab-runner-reset` journal tag, alongside the failed reset oneshot. Feed that
+signal to the existing journal/failed-unit alert monitoring; unexpected refusals
+sustained for **more than five elapsed minutes** require operator escalation,
+even with no STUCK latch. The threshold is an operational monitoring rule, not
+a new retry or timer counter: use journal timestamps, since timer ticks occur
+after completion and manual probes also log. No external notification service
+is shipped here; delivery/escalation must be verified in installed monitoring.
+UNKNOWN still preserves, but never increments, the dirty/busy streak. It grants
+no reset/retry authority. Pending, admission and STUCK semantics are unchanged;
+their own failed-unit/UNKNOWN alerts also remain actionable if they prevent
+subsequent probes. Do not clear latches or restart blindly to silence an alert.
+
+Read-only installed-layout verification (guest root, privately configured
+`RUNNER_DIR` and `RUNNER_SERVICE`; retain only sanitized evidence):
+
+```sh
+namei -l -- "$RUNNER_DIR/bin/Runner.Worker" "$RUNNER_DIR/bin/Runner.Listener" "$RUNNER_DIR/externals"
+for name in bin externals; do
+    stat -c '%F uid=%u gid=%g mode=%a %n' -- "$RUNNER_DIR/$name"
+    if test -L "$RUNNER_DIR/$name"; then readlink -- "$RUNNER_DIR/$name"; fi
+done
+python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --report
+if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$RUNNER_DIR"; then
+    printf 'Worker present\n'
+else
+    rc=$?
+    printf 'Probe exit=%s (10=absent, other=UNKNOWN)\n' "$rc"
+fi
+systemctl show "$RUNNER_SERVICE" -p User -p ActiveState -p SubState
+systemctl show homelab-runner-witness.service -p ActiveState -p Result -p NRestarts
+journalctl -u homelab-runner-witness.service --since '-10min'
+```
+
+On the host, inspect `journalctl -t homelab-runner-reset --since '-10min'`
+and `systemctl show homelab-runner-reset.service -p Result -p ExecMainStatus`.
+Confirm monitored alert delivery for a sustained refusal in a separately
+authorized acceptance window. Live updater transitions, systemd start-limit
+recovery, alert delivery and refreshed-snapshot acceptance are **NOT RUN** here.
+The offline incident regression uses real version directories and symlinks,
+private proc records, the actual shared helper and the witness's embedded Python
+entrypoint; systemd, host transport and notification sockets are fakes.
+
 ## Boundaries and prerequisites
 
 Use one designated runtime operator. For **each** mutation below, record a
@@ -629,11 +720,11 @@ rolled back; they are not the durable reset evidence.
    one `RUNNER_DIR=<absolute-path>` line with a final newline. Unknown/duplicate
    keys, symlinked config ancestry, writable/non-root config ancestry, invalid
    paths and missing/non-executable binaries fail closed. Under that directory,
-   `bin/Runner.Worker` and `bin/Runner.Listener` must be canonical paths without
-   symlinks in any component; Python validates both with
-   `os.path.realpath(strict=True)`, regular-file and executable-access checks,
-   without a subprocess. The immediate parent
-   executable must be `bin/Runner.Listener`, not a shell running `runsvc.sh` or
+   `bin/Runner.Worker` and `bin/Runner.Listener` must resolve through the narrow
+   [W11c updater layout](#w11c-runner-self-update-layout-and-unknown-probe-alerts).
+   Python validates directory ancestry, exact link targets, executable type,
+   access, ownership and write bits without a subprocess. The immediate parent
+   executable must be the resolved `Runner.Listener`, not a shell running `runsvc.sh` or
    a same-named executable elsewhere. Verify this actual lineage on the target
    before rollout; an installation with different parentage needs review.
    IDLE_SECONDS is 1..3600. DIRTY_BUSY_TICKS is optional, defaults to 60, and
@@ -835,8 +926,10 @@ claim A4 closure; this residual is independent of writable-install risk below.
 runs the identity helper's `--report` before any installation, printing numeric
 owner/group/mode for the install directory, `bin`, and both executables, plus
 an unconditional warning. Review job-user access through ancestors, groups and
-ACLs as well. These permissions are reported, not changed or refused: upstream
-runner self-update can require job-user write access. If job code can overwrite
+ACLs as well. Directory permissions are reported, not changed; W11c additionally
+refuses executable ownership outside root/the installation owner and group/other
+write bits. Upstream self-update can still require runner-owner write access.
+If job code can overwrite
 or replace these binaries/directories, it can forge executable identity; that
 attack is **out of scope** here. Path checks are not a claim of protected binary
 contents. Preserve the report and this residual risk in live acceptance.

@@ -35,6 +35,7 @@ def source_text(name):
 def identity_fixture(base):
     install = base / 'runner'
     (install / 'bin').mkdir(parents=True, exist_ok=True)
+    (install / 'externals').mkdir(exist_ok=True)
     for name in ('Runner.Worker', 'Runner.Listener'):
         shutil.copy2('/usr/bin/true', install / 'bin' / name)
     config = base / 'identity.conf'

@@ -60,7 +60,13 @@ intent() {
     sync -f "$STATE_DIR" || exit 1
     log "intent=$1"
 }
-refuse() { log "REFUSE: $1"; exit 1; }
+refuse() {
+    if [[ $1 == 'Worker probe unknown' ]]; then
+        log 'ALERT: Worker probe unknown; inspect witness and runner layout; reset remains refused'
+    fi
+    log "REFUSE: $1"
+    exit 1
+}
 trap 'log "failure; inspect pending latch and platform state before retry"' ERR
 
 pending_status() {
