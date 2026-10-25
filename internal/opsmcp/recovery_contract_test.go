@@ -107,11 +107,15 @@ func TestRecoveryContractLostReplies(t *testing.T) {
 			ctx := context.Background()
 			cfg := testConfig(t)
 			cfg.SSHHosts = []string{"example.invalid"}
+			cfg.WorkerHosts = map[int]WorkerHost{3000: x2Host("example.invalid")}
 			p := &recoveryPlatform{fakeProxmox: newFakeProxmox(), lost: step}
 			r := &recoveryRuns{fakeSSH: newFakeSSH(), lost: step}
 			s := NewServer(p, r, cfg, NullAudit())
 			req := StartRunRequest{Budget: testBudget(), WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "example.invalid", Harness: HarnessCodex, Repo: "/work/example", BaseRef: strings.Repeat("a", 40), ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 			create := CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}
+			if step == "start" || step == "cancel" {
+				prepareBoundStart(t, s, req)
+			}
 			if step == "cancel" {
 				if _, err := s.StartRun(ctx, req); err != nil {
 					t.Fatal(err)
@@ -267,7 +271,9 @@ func (p recoveryDenied) FindByCard(context.Context, string) (ProxmoxGuest, bool,
 func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 	f := newP3Fixture(t)
 	ctx := context.Background()
+	f.client.config.WorkerHosts = map[int]WorkerHost{3000: x2Host(f.req.Host)}
 	server := NewServer(newFakeProxmox(), lostP3Reply{f.client, f}, f.client.config, NullAudit())
+	prepareBoundStart(t, server, f.req)
 	if _, err := server.StartRun(ctx, f.req); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
@@ -324,6 +330,9 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 	destination := t.TempDir()
 	opsPath := filepath.Join(destination, "ops", "journal")
 	if err := os.MkdirAll(filepath.Dir(opsPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(opsPath), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := InitializeJournal(opsPath); err != nil {

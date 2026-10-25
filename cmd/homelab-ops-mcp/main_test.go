@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,7 +15,10 @@ import (
 func testBackend(t *testing.T) *stdioBackend {
 	fake := &fakeProxmoxMain{guests: make(map[int]opsmcp.ProxmoxGuest)}
 	ssh := &fakeSSHMain{runs: make(map[string]opsmcp.RunRecord)}
-	config := opsmcp.Config{ClientGeneration: 1, StatePath: filepath.Join(t.TempDir(), "operations.json"), Limits: opsmcp.Limits{MaxWorkers: 10, MaxLarge: 2, VM101MaxRuns: 1}, SSHHosts: []string{"<pve-ssh-alias>"}, VM101Host: "<pve-ssh-alias>", AllowedHarnesses: []string{"codex", "claude-code", "opencode"}}
+	config := opsmcp.Config{WorkerHosts: map[int]opsmcp.WorkerHost{3000: {Host: "worker.example.invalid", HostKey: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}, ClientGeneration: 1, StatePath: filepath.Join(t.TempDir(), "operations.json"), Limits: opsmcp.Limits{MaxWorkers: 10, MaxLarge: 2, VM101MaxRuns: 1}, SSHHosts: []string{"<pve-ssh-alias>", "worker.example.invalid"}, VM101Host: "<pve-ssh-alias>", AllowedHarnesses: []string{"codex", "claude-code", "opencode"}}
+	if err := os.Chmod(filepath.Dir(config.StatePath), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := opsmcp.InitializeJournal(config.StatePath); err != nil {
 		t.Fatal(err)
 	}

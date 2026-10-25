@@ -37,10 +37,30 @@ Startup neither creates missing files nor repairs evidence. The lock is never
 recreated or replaced on startup. All ordinary backend calls and tool audit writes
 serialize with maintenance under the same flock.
 
-`InitializeJournal` is an explicit fresh-install library primitive requiring a new
-empty private directory. `TransitionAdmission` records explicit, idempotent
-maintenance/recovery, capture and resume transitions. Neither is exposed as an MCP
-tool or deployment command. Capture leaves admission closed and does not perform a
+`homelab-ops-mcp initialize-journal` is an explicit, Linux-only fresh-install
+command. Run it as the ops service account after preparing an **empty 0700**
+directory and setting the existing `HOMELAB_OPS_MCP_STATE_PATH` to its canonical
+absolute `journal.json` path. It reads only that environment input; it accepts no
+additional arguments or flags and needs no Proxmox/SSH credentials. It calls
+`InitializeJournal` to create journal v3 at generation 1, gate `active`, zero
+operations and the original 0600 lock/witness. Success prints only
+`journal_initialized`; refusal diagnostics contain no paths or configuration
+values. A second invocation refuses with exit 78, retaining the original bytes
+and lock inode. Invalid argv/path syntax exits 2.
+
+Bootstrap refuses a missing directory, any existing member (including a journal,
+lock, audit or retained intent), symlinks in any path component, wrong directory
+ownership or a mode other than 0700. The directory must belong to the effective
+service UID; root ownership is insufficient when running as another account.
+All writes use a pinned directory descriptor. Partial initialization is retained
+and refuses subsequent initialization; do not delete evidence and retry. Bootstrap
+does not establish X1 ancestor trust, client/Kanban generation agreement, installed
+storage/ACL policy or recovery freshness. Ordinary startup still refuses missing
+state and never calls the initializer. Do not initialize per-profile roots.
+
+`TransitionAdmission` records explicit, idempotent maintenance/recovery, capture
+and resume transitions. It remains library-only. Neither primitive is an MCP
+tool, and initialization is not a restore or resume command. Capture leaves admission closed and does not perform a
 backup. Resume requires the matching captured generation/snapshot, supported journal
 format, manifest digest and independently verified owner receipt, and refuses UNKNOWN
 operations. It advances the generation, invalidating previous clients. The library
@@ -52,8 +72,15 @@ for compatibility, crash behavior and still-open operational acceptance.
 ## LXC lifecycle contract (W4a, source and fakes)
 
 Worker inventory, configuration, clone, boot and destroy use LXC endpoints.
-Standard and large clones use templates 3900 and 3901; allocation remains
-3000–3899. VM101's separate snapshot/rollback endpoints are unchanged.
+Standard and large clones use templates 3900 and 3901. Allocation chooses the
+lowest free slot in 3000–3899 that occurs in the X1 worker-hosts binding file;
+unbound lower IDs are ignored. Occupancy is checked against the all-kind census,
+including guests outside the worker inventory, before intent. No available bound
+slot refuses without submission. A selected slot whose host was pinned to any
+prior run also refuses before intent, even after destruction or reassignment to
+another VMID; equivalent DNS/IP spellings do not grant reuse. Changing a binding
+requires the existing deployment/enrollment review gates; there is no host-reuse
+override or automatic fallback to an unbound slot. VM101's separate snapshot/rollback endpoints are unchanged.
 Creation persists an immutable VMID/template/card/attempt/profile and
 node/host/SSH-fingerprint binding before any write. `ProxmoxHTTPConfig.WorkerHosts`
 supplies trusted deployment bindings; none are inferred from tags, DNS or a
@@ -67,7 +94,13 @@ UPID to finish successfully. Configuration accepts either a received synchronous
 null acknowledgement (saved as `ack`) or an original `vzconfig` UPID for the
 target VMID. The asynchronous task must be observed stopped with exit status
 exactly `OK`; both paths also require exact metadata/tag readback. A create reply
-is usable only after the bound guest is observed RUNNING. Repeated completed
+is usable only after the bound guest is observed RUNNING. A fresh `start_run`
+requires that same card/attempt's unreleased completed create, its validated W6
+completion receipt and W4 lifecycle evidence. The requested `worker_id` and host
+must match the saved creation binding, current X1 slot/fingerprint and current
+RUNNING guest. Missing, unfinished, foreign or changed evidence refuses before
+start intent/SSH and before recording another attempt's settlement. The checks
+survive restart; inventory alone cannot replace the original create receipt. Repeated completed
 calls return the historical immutable reply; `get_worker` reads current status.
 
 Original clone/config/boot/destroy UPIDs are saved before read-only status polling.

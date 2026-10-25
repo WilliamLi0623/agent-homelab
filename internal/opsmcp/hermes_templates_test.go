@@ -154,6 +154,9 @@ func renderHermes(t *testing.T, templates, bindings map[string]map[string]string
 
 func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := InitializeJournal(filepath.Join(dir, "journal.json")); err != nil {
 		t.Fatal(err)
 	}

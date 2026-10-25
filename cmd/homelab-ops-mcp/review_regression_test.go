@@ -35,6 +35,9 @@ func configureEnv(t *testing.T, base string) {
 	if cert := os.Getenv("X1_TEST_CA_FILE"); cert != "" {
 		t.Setenv("HOMELAB_OPS_MCP_PVE_CA_FILE", cert)
 	}
+	if err := os.Chmod(filepath.Dir(os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := opsmcp.InitializeJournal(os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")); err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +67,7 @@ func TestReviewConfiguredLoopSkipsNotifications(t *testing.T) {
 }
 func TestReviewConfiguredBackendAndProcessExit78(t *testing.T) {
 	if os.Getenv("P2_EXIT_HELPER") == "1" {
+		os.Args = os.Args[:1]
 		main()
 		return
 	}

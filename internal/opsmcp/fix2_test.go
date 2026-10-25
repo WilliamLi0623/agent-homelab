@@ -210,9 +210,11 @@ func TestFix2UncertainMutationAuditCarriesPinnedTarget(t *testing.T) {
 		var b bytes.Buffer
 		req := StartRunRequest{Budget: testBudget(), WorkerID: 3000, ObjectiveSHA256: strings.Repeat("a", 64), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "objective.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 		args := json.RawMessage(`{"worker_id":3000,"objective_sha256":"` + strings.Repeat("a", 64) + `","host":"worker-1","harness":"codex","repo":"example","base_ref":"main","objective_file":"objective.md","card_id":"c1","idempotency_key":"c1:attempt:1:start"}`)
+		p := newFakeProxmox()
+		prepareBoundStart(t, NewServer(p, ssh, cfg, NullAudit()), req)
 		for i := 0; i < 2; i++ {
 			b.Reset()
-			s := NewServer(newFakeProxmox(), ssh, cfg, NewAuditLogger(&b))
+			s := NewServer(p, ssh, cfg, NewAuditLogger(&b))
 			if _, e := s.CallTool(context.Background(), "start_run", args); !errors.Is(e, ErrOutcomeUncertain) {
 				t.Fatal(e)
 			}
