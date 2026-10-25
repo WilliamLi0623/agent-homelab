@@ -242,7 +242,9 @@ func lxcServer(t *testing.T, f *lxcPlatform, cfg Config) *Server {
 		WorkerHosts: map[int]WorkerHost{3000: {Host: "worker-1", HostKey: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}},
 		Client:      &http.Client{Transport: f}}
 	f.statePath = cfg.StatePath
-	return NewServer(NewProxmoxHTTP(pc), newFakeSSH(), cfg, NullAudit())
+	p := NewProxmoxHTTP(pc)
+	p.taskClock = &x3Clock{}
+	return NewServer(p, newFakeSSH(), cfg, NullAudit())
 }
 
 func lxcRequest() CreateWorkerRequest {

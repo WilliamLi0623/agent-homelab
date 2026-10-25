@@ -630,6 +630,8 @@ func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error
 			o.Receipt = receipt
 			return s.save()
 		})
+		ctx, cancel := s.destructionContext(ctx, o)
+		defer cancel()
 		if err = s.proxmox.DestroyGuest(ctx, r.VMID, r.IdempotencyKey); err != nil {
 			return nil, ErrOutcomeUncertain
 		}
