@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
 )
@@ -86,14 +87,25 @@ func TestTrustDirectoryWalker(t *testing.T) {
 }
 
 func TestTrustPinDetectsReplacement(t *testing.T) {
-	for _, mutation := range []string{"unchanged", "same-bytes-inode", "different-bytes", "same-bytes-write"} {
+	for _, mutation := range []string{"unchanged", "same-bytes-inode", "different-bytes", "same-bytes-write", "hard-link", "mode", "owner-preserving-size", "truncate-and-rewrite"} {
 		t.Run(mutation, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "input")
 			data := []byte("synthetic-private-input")
 			if err := os.WriteFile(path, data, 0600); err != nil {
 				t.Fatal(err)
 			}
+			// Use explicit, widely separated mtimes. Same-byte writes need not
+			// advance ctime on a filesystem with coarse timestamp resolution.
+			originalTime := time.Unix(1700000000, 0)
+			setTime := func(stamp time.Time) {
+				t.Helper()
+				if err := os.Chtimes(path, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setTime(originalTime)
 			read := func() trustInput {
+				t.Helper()
 				f, err := os.Open(path)
 				if err != nil {
 					t.Fatal(err)
@@ -106,12 +118,17 @@ func TestTrustPinDetectsReplacement(t *testing.T) {
 				return pin
 			}
 			before := read()
+			if !before.info.ModTime().Equal(originalTime) {
+				t.Fatal("initial timestamp was not set")
+			}
 			switch mutation {
 			case "same-bytes-inode":
-				if err := os.Rename(path, path+"-old"); err != nil {
+				// Create the replacement while the original inode still exists,
+				// then atomically replace the name with identical bytes.
+				if err := os.WriteFile(path+"-new", data, 0600); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(path, data, 0600); err != nil {
+				if err := os.Rename(path+"-new", path); err != nil {
 					t.Fatal(err)
 				}
 			case "different-bytes", "same-bytes-write":
@@ -121,12 +138,78 @@ func TestTrustPinDetectsReplacement(t *testing.T) {
 				if err := os.WriteFile(path, data, 0600); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Chtimes(path, before.info.ModTime(), before.info.ModTime()); err != nil {
+			case "hard-link":
+				if err := os.Link(path, path+"-link"); err != nil {
+					t.Fatal(err)
+				}
+			case "mode":
+				if err := os.Chmod(path, 0640); err != nil {
+					t.Fatal(err)
+				}
+			case "owner-preserving-size":
+				if err := os.Truncate(path, int64(len(data)+1)); err != nil {
+					t.Fatal(err)
+				}
+			case "truncate-and-rewrite":
+				if err := os.Truncate(path, 0); err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Stat(path)
+				if err != nil || info.Size() != 0 {
+					t.Fatal("file was not truncated")
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if before.matches(read()) != (mutation == "unchanged") {
+			wantTime := originalTime
+			if mutation == "same-bytes-write" || mutation == "truncate-and-rewrite" {
+				wantTime = originalTime.Add(time.Hour)
+			}
+			if mutation != "unchanged" {
+				setTime(wantTime)
+			}
+			now := read()
+			if !now.info.ModTime().Equal(wantTime) {
+				t.Fatal("mutation timestamp was not set")
+			}
+			x := before.info.Sys().(*syscall.Stat_t)
+			y := now.info.Sys().(*syscall.Stat_t)
+			if x.Uid != y.Uid || x.Gid != y.Gid {
+				t.Fatal("mutation changed ownership")
+			}
+			if os.SameFile(before.info, now.info) != (mutation != "same-bytes-inode") {
+				t.Fatal("unexpected inode identity after mutation")
+			}
+			wantSameBytes := mutation != "different-bytes" && mutation != "owner-preserving-size"
+			if (before.digest == now.digest) != wantSameBytes {
+				t.Fatal("unexpected content after mutation")
+			}
+			switch mutation {
+			case "hard-link":
+				if y.Nlink != x.Nlink+1 {
+					t.Fatal("hard link did not change link count")
+				}
+			case "mode":
+				if now.info.Mode().Perm() != 0640 {
+					t.Fatal("mode was not changed")
+				}
+			case "owner-preserving-size":
+				if now.info.Size() != before.info.Size()+1 {
+					t.Fatal("size was not changed")
+				}
+			}
+			wantMatch := mutation == "unchanged"
+			if before.matches(now) != wantMatch {
 				t.Fatal("replacement was not distinguished")
+			}
+			// Also model a kernel returning the same ctime. Only these observed
+			// stat copies change, not the filesystem or production pin checks.
+			// The content/inode/link/mode/size cases already have equal mtimes;
+			// same-byte rewrites must be caught by the explicitly changed mtime.
+			y.Ctim = x.Ctim
+			if before.matches(now) != wantMatch {
+				t.Fatal("replacement detection depended on ctime advancing")
 			}
 			changedDigest := before
 			changedDigest.digest = sha256.Sum256([]byte("different"))
