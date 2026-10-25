@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
 	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 )
 
@@ -65,7 +66,11 @@ var p3Commit = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 // Version on the private disk record is a write counter, not a wire version.
 // Only the explicitly supported protocol version is accepted.
 func decodeP3Object(b []byte, required, optional map[string]any) error {
-	if len(b) > 4096 {
+	return decodeP3ObjectLimit(b, required, optional, 4096)
+}
+
+func decodeP3ObjectLimit(b []byte, required, optional map[string]any, limit int) error {
+	if len(b) > limit {
 		return ErrOutcomeUncertain
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
@@ -245,6 +250,9 @@ func projectP3Event(e P3EventObservation) StatusEvent {
 	case "exit":
 		p.Type = StatusEventExit
 	}
+	if e.OutcomeUncertain {
+		return p
+	}
 	switch e.State {
 	case "running":
 		p.State = RunStatusRunning
@@ -259,4 +267,60 @@ func projectP3Event(e P3EventObservation) StatusEvent {
 		p.State = RunStatusCanceled
 	}
 	return p
+}
+
+// This projection is private to the dormant native path. decodePlatformRun
+// remains the exported transport's custody fence, even for valid terminal data.
+func decodeNativeRun(b []byte, r StartRunRequest) (RunRecord, error) {
+	p, err := decodeP3Run(b, r)
+	if err != nil {
+		return unknownNativeRun(r), ErrOutcomeUncertain
+	}
+	rec := unknownNativeRun(r)
+	if p.OutcomeUncertain {
+		return rec, nil
+	}
+	rec.Status = projectP3Event(P3EventObservation{State: p.State, ExitCode: p.ExitCode}).State
+	rec.ResultCommit = p.ResultCommit
+	return rec, nil
+}
+
+// Decode every nested object independently with exact keys, including events
+// that are not returned to the caller. No arbitrary peer text is retained.
+func decodeNativeCollection(b []byte, r StartRunRequest, rec RunRecord) (CustodyReceipt, error) {
+	var run, bundle json.RawMessage
+	var events []json.RawMessage
+	if decodeP3ObjectLimit(b, map[string]any{"run": &run, "events": &events, "bundle": &bundle}, nil, p3MaxReply) != nil {
+		return CustodyReceipt{}, ErrOutcomeUncertain
+	}
+	p, err := decodeP3Run(run, r)
+	got, e := decodeNativeRun(run, r)
+	if err != nil || e != nil || got != rec || p.State != "finished" || p.OutcomeUncertain {
+		return CustodyReceipt{}, ErrOutcomeUncertain
+	}
+	var path, digest string
+	var size int64
+	if decodeP3Object(bundle, map[string]any{"path": &path, "sha256": &digest, "size": &size}, nil) != nil ||
+		path != rec.RunID+"/result.bundle" || !p3Digest.MatchString(digest) || size <= 0 || size > resultcustody.MaxBundleSize {
+		return CustodyReceipt{}, ErrOutcomeUncertain
+	}
+	var lines bytes.Buffer
+	for _, event := range events {
+		lines.Write(event)
+		lines.WriteByte('\n')
+	}
+	observed, err := decodeP3Events(lines.Bytes(), rec.RunID)
+	if err != nil {
+		return CustodyReceipt{}, ErrOutcomeUncertain
+	}
+	for _, event := range observed {
+		if event.RequestHash != p.RequestHash || event.Attempt != p.Attempt || event.Bytes > p.Bytes || event.Lines > p.Lines {
+			return CustodyReceipt{}, ErrOutcomeUncertain
+		}
+	}
+	receipt := resultcustody.Seal(CustodyReceipt{Key: stepKey(r.CardID, int(p.Attempt), "collect"), RequestHash: p.RequestHash, CardID: r.CardID, Attempt: p.Attempt, RunID: rec.RunID, Status: string(rec.Status), Base: r.BaseRef, Result: p.ResultCommit, SHA256: digest, Size: size})
+	if !validCustody(receipt, r, rec) {
+		return CustodyReceipt{}, ErrOutcomeUncertain
+	}
+	return receipt, nil
 }
