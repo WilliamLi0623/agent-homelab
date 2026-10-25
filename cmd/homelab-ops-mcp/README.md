@@ -62,19 +62,55 @@ still pending: without a binding, production creation refuses before submission.
 
 Clone, configuration and boot each have durable intent, original reply and
 readback records. Clone and boot require their exact node/type/source-or-target
-UPID to finish successfully. Configuration requires the synchronous null
-acknowledgement and exact metadata/tag readback; unexpected asynchronous replies
-remain UNKNOWN. A create reply is usable only after the bound guest is observed
-RUNNING. Repeated completed calls return the historical immutable reply;
-`get_worker` reads current status.
+UPID to finish successfully. Configuration accepts either a received synchronous
+null acknowledgement (saved as `ack`) or an original `vzconfig` UPID for the
+target VMID. The asynchronous task must be observed stopped with exit status
+exactly `OK`; both paths also require exact metadata/tag readback. A create reply
+is usable only after the bound guest is observed RUNNING. Repeated completed
+calls return the historical immutable reply; `get_worker` reads current status.
+
+Original clone/config/boot/destroy UPIDs are saved before read-only status polling.
+`ProxmoxHTTPConfig.TaskWaitTimeout` and `TaskPollInterval` are deployment-owned
+constructor settings, not tool arguments or new environment inputs. Zero selects
+defaults of two minutes and one second. Timeout must be positive and at most ten
+minutes; the interval must be 10 ms–5 s and no longer than the timeout. Invalid
+settings refuse before submission. One total wait budget covers a create's steps
+or a destroy's observations; caller cancellation and a shorter MCP call deadline
+also bound HTTP reads and sleeps. Running tasks at the deadline remain UNKNOWN
+with their original receipts and reservations. Denied, malformed, partial,
+duplicate or foreign evidence is UNKNOWN; a terminal non-`OK` status latches
+failure against the original task without persisting arbitrary error text.
 
 `reconcile_worker` reads original receipts and may then issue a later step
 whose intent has never been recorded, under the same create operation. Its MCP
 annotation therefore declares a write. A submitted step is never repeated.
-Lost config acknowledgements can settle by exact readback; missing clone/boot
-UPIDs remain UNKNOWN, even if a matching guest exists. No task search, new
-key/card or inventory adoption substitutes for the missing receipt.
+Missing clone/config/boot receipts remain UNKNOWN, even if matching metadata,
+tags or a running guest are visible. The config adapter supports asynchronous
+submissions and records no synchronous-only contract before issuance. Therefore
+even a lost reply from a synchronous endpoint cannot settle by readback alone.
+A future synchronous-only adapter would need to persist that established
+contract with the intent before submission. It must never infer it from later
+inventory. Legacy `readback` config markers establish neither a synchronous
+acknowledgement nor an original task: pending operations cannot advance on them,
+and journals marking them observed fail validation and require owner recovery.
+There is no automatic conversion of these records. With a saved UPID, restart
+and reconciliation read that same task; they never repeat the submitted mutation.
 `reconcile_run` accepts only run-step keys and cannot advance worker creation.
+
+**Lost-reply recovery:** this slice does not implement automatic task discovery or
+a receipt-import command. Preserve the original journal and reservation for the
+owner. Recovery requires authoritative platform submission/audit evidence tying
+the original UPID to the recorded step, node, source/target and original request,
+then reading that exact task to stopped/`OK` plus the required guest observation.
+A `vzconfig` listing filtered only by target VMID/type is insufficient: the
+journal has no per-step submission time window, and another actor's task could
+match. Do not adopt a convenient task, manufacture `ack`/`readback`, edit the
+journal ad hoc or replay a mutation to obtain a receipt. Receipt restoration
+requires a separately reviewed, owner-authorized recovery procedure. If the
+original identity cannot be established unambiguously, the operation stays
+UNKNOWN with its reservation; no successor boot or release is permitted. The
+same rule applies to lost clone, boot and destroy replies (clone task ID is the
+source template; the other task IDs are the target VMID).
 
 Destroy requires a matching worker/attempt, terminal evidence and independently
 verified custody, and checks worker ID and bound host for active or UNKNOWN runs.

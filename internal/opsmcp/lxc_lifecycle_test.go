@@ -377,12 +377,10 @@ func TestW4LXCLostReplies(t *testing.T) {
 					t.Fatal("UNKNOWN was retried")
 				}
 				for i := 0; i < 2; i++ {
-					got, err := s.ReconcileCreate(context.Background(), "c1", 1)
-					if step == "config" && !beforeEffect {
-						if err != nil || got.Status != WorkerStatusRunning || !reflect.DeepEqual(f.writes, []string{"clone", "config", "boot"}) {
-							t.Fatalf("config readback did not resolve lost ack: %+v %v %v", got, err, f.writes)
-						}
-					} else if !errors.Is(err, ErrOutcomeUncertain) || len(f.writes) != before {
+					_, err := s.ReconcileCreate(context.Background(), "c1", 1)
+					// The adapter cannot know that this fake's lost config reply
+					// was synchronous; no such contract preceded submission.
+					if !errors.Is(err, ErrOutcomeUncertain) || len(f.writes) != before {
 						t.Fatalf("missing UPID permitted settlement/replay: %v %v", err, f.writes)
 					}
 				}
@@ -421,9 +419,9 @@ func TestW4LXCPersistenceCrashBoundaries(t *testing.T) {
 				t.Fatal("bad durable receipt")
 			}
 			got, err := p.advanceCreate(context.Background(), c, func() error { return nil })
-			if failAt == 2 || failAt == 8 {
+			if failAt == 2 || failAt == 5 || failAt == 8 {
 				if !errors.Is(err, ErrOutcomeUncertain) {
-					t.Fatal("lost UPID was guessed")
+					t.Fatal("lost original receipt was guessed")
 				}
 			} else if err != nil || got.Status != WorkerStatusRunning {
 				t.Fatalf("readback could not continue unissued steps: %+v %v", got, err)

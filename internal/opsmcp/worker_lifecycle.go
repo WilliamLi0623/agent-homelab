@@ -28,8 +28,10 @@ type WorkerBinding struct {
 }
 
 // Each step has write-ahead intent, its original reply (UPID for async steps,
-// "ack" for the synchronous config write), and authoritative readback. An
-// intent without a reply is never permission to resubmit.
+// "ack" for a received synchronous config acknowledgement), and authoritative
+// readback. An intent without a reply is never permission to resubmit or infer
+// completion from visible effects. This adapter is async-capable; its intent
+// does not establish synchronous-only config semantics.
 type creationStep struct {
 	Intent   bool
 	Receipt  string
@@ -85,7 +87,7 @@ func validateCreation(c *workerCreation) error {
 		}
 	}
 	if (c.Config.Intent && !c.Clone.Observed) || (c.Boot.Intent && !c.Config.Observed) ||
-		(c.Config.Observed && c.Config.Receipt != "ack" && c.Config.Receipt != "readback" &&
+		(c.Config.Observed && c.Config.Receipt != "ack" &&
 			!validTaskReceipt(c.Config.Receipt, c.Binding.Node, c.VMID, "vzconfig")) {
 		return ErrOutcomeUncertain
 	}
@@ -296,7 +298,15 @@ func (p *ProxmoxHTTP) advanceCreate(ctx context.Context, c *workerCreation, save
 			return fail()
 		}
 	}
-	if c.Config.Receipt != "" && c.Config.Receipt != "ack" && c.Config.Receipt != "readback" {
+	// Only a durably received null acknowledgement proves synchronous completion.
+	// Otherwise require the original async task, including when the reply was
+	// lost. Empty receipts and legacy "readback" markers fail closed in waitTask:
+	// tags may be visible while vzconfig is running or before it fails. There is
+	// no automatic task discovery/receipt repair here. A missing UPID needs owner
+	// recovery of the original platform record; matching inventory or a task
+	// selected only by VMID cannot establish that identity. Keep UNKNOWN and the
+	// reservation until that evidence can be recovered (see the command README).
+	if c.Config.Receipt != "ack" {
 		done, err = p.waitCreationStep(ctx, &c.Config, c.VMID, "vzconfig", save)
 		if err != nil || !done {
 			return fail()
@@ -307,11 +317,6 @@ func (p *ProxmoxHTTP) advanceCreate(ctx context.Context, c *workerCreation, save
 		return fail()
 	}
 	if !c.Config.Observed {
-		// Config is synchronous (null response); exact config readback can
-		// resolve a lost acknowledgement without another PUT.
-		if c.Config.Receipt == "" {
-			c.Config.Receipt = "readback"
-		}
 		c.Config.Observed = true
 		if save() != nil {
 			return fail()
