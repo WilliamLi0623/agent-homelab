@@ -405,7 +405,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job):
                 timeout = fields['timeout-minutes']
                 self.assertRegex(timeout, r'^[1-9][0-9]*$')
-                self.assertLessEqual(int(timeout), 25)
+                self.assertLessEqual(int(timeout), 40 if job == 'race-packages' else 25)
                 if job == 'python-contracts':
                     # The previous ten-minute limit expired during provisioning.
                     self.assertGreaterEqual(int(timeout), 15)
@@ -424,6 +424,44 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(timeout=timeout):
                 candidate = copy.deepcopy(self.workflow)
                 candidate['jobs']['python-contracts']['timeout-minutes'] = timeout
+                self.reject(candidate)
+
+    def test_race_timeout_budget_has_headroom_and_upper_bounds(self):
+        import shlex
+        for source in (ROOT / '.github/workflows/ci.yml', ROOT / 'tests/ci/fixtures/safe.yml'):
+            with self.subTest(source=source):
+                job = parse(source.read_text())['jobs']['race-packages']
+                flags = [arg for arg in shlex.split(job['steps'][-1]['run'])
+                         if arg.startswith('-timeout=')]
+                self.assertEqual(len(flags), 1)
+                self.assertRegex(flags[0], r'^-timeout=[1-9][0-9]*m$')
+                test_minutes = int(flags[0].removeprefix('-timeout=')[:-1])
+                # The supplied CI evidence hit 600 seconds; require at least
+                # 100% headroom and retain a finite, reviewed upper bound.
+                self.assertGreaterEqual(test_minutes, 20)
+                self.assertLessEqual(test_minutes, 30)
+                self.assertRegex(job['timeout-minutes'], r'^[1-9][0-9]*$')
+                job_minutes = int(job['timeout-minutes'])
+                self.assertGreaterEqual(job_minutes, test_minutes + 5)
+                self.assertLessEqual(job_minutes, 40)
+
+    def test_race_job_timeout_regressions_are_rejected(self):
+        import copy
+        for timeout in ('15', '24', '25', '29', '41', '1.5', 'true', '${{ 35 }}', None):
+            with self.subTest(timeout=timeout):
+                candidate = copy.deepcopy(self.workflow)
+                candidate['jobs']['race-packages']['timeout-minutes'] = timeout
+                self.reject(candidate)
+
+    def test_race_test_timeout_regressions_are_rejected(self):
+        import copy
+        import re
+        for timeout in ('10m', '19m', '31m', '0', '-1m', '24h', '${{ 25 }}', None):
+            with self.subTest(timeout=timeout):
+                candidate = copy.deepcopy(self.workflow)
+                step = candidate['jobs']['race-packages']['steps'][-1]
+                replacement = '' if timeout is None else ' -timeout=' + timeout
+                step['run'] = re.sub(r' -timeout=\S+', replacement, step['run'])
                 self.reject(candidate)
 
     def test_retired_race_scope_names_are_rejected(self):

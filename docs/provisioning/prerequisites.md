@@ -161,7 +161,7 @@ the manifest. Unknown names and omissions are invalid.
 | --- | --- |
 | `HOMELAB_OPS_MCP_PVE_BASE_URL` | Proxmox base URL; this contract requires HTTPS. |
 | `HOMELAB_OPS_MCP_PVE_NODE` | Valid node identifier. |
-| `HOMELAB_OPS_MCP_SSH_HOSTS` | Nonempty allowed hosts including the VM101 host. |
+| `HOMELAB_OPS_MCP_SSH_HOSTS` | Nonempty bare DNS/IP hosts including the VM101 host; no `<user>@host`. |
 | `HOMELAB_OPS_MCP_MAX_WORKERS` | Nonnegative worker limit, within the declared range capacity. |
 | `HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS` | Required deployment-owned run wall budget, 1–86400 seconds; no default. |
 | `HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES` | Required inherited hard per-file write limit, 1048576–1073741824 bytes; no default. |
@@ -172,7 +172,21 @@ the manifest. Unknown names and omissions are invalid.
 | `HOMELAB_OPS_MCP_AUDIT_PATH` | Distinct absolute private audit path. |
 | `HOMELAB_OPS_MCP_VM101_HOST` | Explicit allowlisted VM101 host; no adoption/mutation authority. |
 | `HOMELAB_OPS_MCP_SSH_BINARY` | Absolute path to the deployment-supplied SSH executable. |
+| `HOMELAB_OPS_MCP_WORKER_HOSTS_FILE` | Absolute path to a private JSON worker-slot binding file; format and key checks below. |
+| `HOMELAB_OPS_MCP_SSH_KNOWN_HOSTS_FILE` | Absolute path to the sole pinned known_hosts file; exact bound worker hosts and keys only. |
+| `HOMELAB_OPS_MCP_SSH_IDENTITY_FILE` | Absolute path to the dedicated SSH identity file; never the identity bytes or an agent reference. |
+| `HOMELAB_OPS_MCP_SSH_LOGIN_FILE` | Absolute path to a file containing the SSH login name, optionally followed by one LF. |
+| `HOMELAB_OPS_MCP_PVE_CA_FILE` | Absolute path to a PEM CA bundle; only these CA certificates are trusted, with no system-root or proxy fallback. |
+| `HOMELAB_OPS_MCP_CUSTODY_ROOT` | Absolute path to an existing private 0700 directory disjoint from the journal and audit directories; configuration only, no transfer or settlement. |
 | `HOMELAB_OPS_MCP_PVE_TOKEN` | Required runtime secret; enrollment and verification are separate owner gates. |
+
+X1's six trust paths are declarations here: the offline verifier never opens
+private deployment trust files or custody. The actual loader validates ownership,
+0600 files, a disjoint 0700 custody directory, symlink-free paths, slot/key equality
+and a pinned CA before serving. The [Hermes trust contract](../../deploy/hermes/README.md#direct-ssh-enrollment-and-prepared-worker-paths)
+defines exact formats, supported public keys, SSH login grammar and path restrictions.
+All profiles must use the same private bundle. No production execution, custody,
+cancellation or settlement gate is opened by declaring or validating it.
 
 `site.limits` declares the three integer limits for consistency checks; it does
 not configure the server. The owner must map them and the declared state/audit

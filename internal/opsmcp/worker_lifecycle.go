@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,12 +28,15 @@ type WorkerBinding struct {
 }
 
 // Each step has write-ahead intent, its original reply (UPID for async steps,
-// "ack" for the synchronous config write), and authoritative readback. An
-// intent without a reply is never permission to resubmit.
+// "ack" for a received synchronous config acknowledgement), and authoritative
+// readback. An intent without a reply is never permission to resubmit or infer
+// completion from visible effects. This adapter is async-capable; its intent
+// does not establish synchronous-only config semantics.
 type creationStep struct {
 	Intent   bool
 	Receipt  string
 	Observed bool
+	Failed   bool `json:",omitempty"`
 }
 
 type workerCreation struct {
@@ -52,18 +56,31 @@ type workerLifecycle interface {
 
 func validWorkerHost(h WorkerHost) bool {
 	key, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(h.HostKey, "SHA256:"))
-	hostOK := net.ParseIP(h.Host) != nil
-	if !hostOK && len(h.Host) <= 253 {
-		hostOK = h.Host != ""
-		for _, label := range strings.Split(h.Host, ".") {
+	return validSSHHost(h.Host) && strings.HasPrefix(h.HostKey, "SHA256:") && err == nil && len(key) == 32 &&
+		base64.RawStdEncoding.EncodeToString(key) == strings.TrimPrefix(h.HostKey, "SHA256:")
+}
+
+func validSSHHost(host string) bool {
+	hostOK := net.ParseIP(host) != nil
+	if !hostOK && len(host) <= 253 {
+		hostOK = host != ""
+		for _, label := range strings.Split(host, ".") {
 			if len(label) == 0 || len(label) > 63 || strings.Trim(label, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") != "" ||
 				strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
 				hostOK = false
 			}
 		}
 	}
-	return hostOK && strings.HasPrefix(h.HostKey, "SHA256:") && err == nil && len(key) == 32 &&
-		base64.RawStdEncoding.EncodeToString(key) == strings.TrimPrefix(h.HostKey, "SHA256:")
+	return hostOK
+}
+
+// Canonical identity prevents case or equivalent IP spellings from assigning
+// the same destination twice or disguising the protected VM101 destination.
+func hostIdentity(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(host)
 }
 
 func validateCreation(c *workerCreation) error {
@@ -77,12 +94,14 @@ func validateCreation(c *workerCreation) error {
 		return ErrOutcomeUncertain
 	}
 	for _, s := range []creationStep{c.Clone, c.Config, c.Boot} {
-		if (!s.Intent && (s.Receipt != "" || s.Observed)) || (s.Observed && s.Receipt == "") {
+		if (!s.Intent && (s.Receipt != "" || s.Observed || s.Failed)) ||
+			(s.Observed && s.Receipt == "") || (s.Failed && (s.Receipt == "" || s.Observed)) {
 			return ErrOutcomeUncertain
 		}
 	}
 	if (c.Config.Intent && !c.Clone.Observed) || (c.Boot.Intent && !c.Config.Observed) ||
-		(c.Config.Observed && c.Config.Receipt != "ack" && c.Config.Receipt != "readback") {
+		(c.Config.Observed && c.Config.Receipt != "ack" &&
+			!validTaskReceipt(c.Config.Receipt, c.Binding.Node, c.VMID, "vzconfig")) {
 		return ErrOutcomeUncertain
 	}
 	// Unobserved foreign/malformed replies remain durable UNKNOWN evidence.
@@ -130,7 +149,7 @@ func (p *ProxmoxHTTP) planCreate(ctx context.Context, r CreateWorkerRequest, id 
 	if r.Profile == ProfileLarge {
 		c.Template = 3901
 	}
-	if p.pool != PoolCodexWorkers || validateCreation(c) != nil {
+	if p.pool != PoolCodexWorkers || validateCreation(c) != nil || !p.validTaskWait() {
 		return nil, ErrInvalidArguments
 	}
 	// A fresh all-kind census closes the planning window before any intent.
@@ -162,6 +181,26 @@ type workerDestruction struct {
 	CreateKey string
 	Template  int
 	Binding   WorkerBinding
+	Failed    bool `json:",omitempty"`
+}
+
+type taskFailureContext struct{}
+
+// Both initial destruction and reconciliation save a terminal failure on the
+// original operation. No platform-supplied error text enters the journal.
+func (s *Server) destructionContext(ctx context.Context, o *operation) (context.Context, context.CancelFunc) {
+	cancel := func() {}
+	if p, ok := s.proxmox.(*ProxmoxHTTP); ok && p.validTaskWait() {
+		ctx, cancel = p.withTaskWait(ctx)
+	}
+	return context.WithValue(ctx, taskFailureContext{}, func(receipt string) error {
+		if o.Receipt != receipt || !validDestruction(o, s.operations[stepKey(o.Card, o.Attempt, "create")]) ||
+			!validTaskReceipt(receipt, o.Destruction.Binding.Node, o.VMID, "vzdestroy") {
+			return ErrOutcomeUncertain
+		}
+		o.Destruction.Failed = true
+		return s.save()
+	}), cancel
 }
 
 func validDestruction(o, create *operation) bool {
@@ -183,7 +222,7 @@ type destructionObserver interface {
 }
 
 func (p *ProxmoxHTTP) observeDestruction(ctx context.Context, d *workerDestruction, receipt string) (bool, error) {
-	if d == nil || d.Binding.Kind != "lxc" || d.Binding.Node != p.node || p.pool != PoolCodexWorkers ||
+	if d == nil || d.Failed || d.Binding.Kind != "lxc" || d.Binding.Node != p.node || p.pool != PoolCodexWorkers ||
 		p.workerHosts[d.Request.VMID] != (WorkerHost{d.Binding.Host, d.Binding.HostKey}) {
 		return false, ErrOutcomeUncertain
 	}
@@ -199,8 +238,13 @@ func (p *ProxmoxHTTP) observeDestruction(ctx context.Context, d *workerDestructi
 
 func (p *ProxmoxHTTP) advanceCreate(ctx context.Context, c *workerCreation, save func() error) (ProxmoxGuest, error) {
 	fail := func() (ProxmoxGuest, error) { return ProxmoxGuest{}, ErrOutcomeUncertain }
-	if save == nil || validateCreation(c) != nil || c.Binding.Node != p.node || p.pool != PoolCodexWorkers ||
+	if save == nil || validateCreation(c) != nil || !p.validTaskWait() || c.Binding.Node != p.node || p.pool != PoolCodexWorkers ||
 		p.workerHosts[c.VMID] != (WorkerHost{c.Binding.Host, c.Binding.HostKey}) {
+		return fail()
+	}
+	ctx, cancel := p.withTaskWait(ctx)
+	defer cancel()
+	if p.taskWaitRemaining(ctx) <= 0 || c.Clone.Failed || c.Config.Failed || c.Boot.Failed {
 		return fail()
 	}
 	ctx = context.WithValue(ctx, operationKeyContext{}, c.Request.IdempotencyKey)
@@ -225,7 +269,7 @@ func (p *ProxmoxHTTP) advanceCreate(ctx context.Context, c *workerCreation, save
 	}
 	// No UPID means no authoritative task to poll. Do not search by card or
 	// adopt a convenient guest/task. Retain the original reservation.
-	done, err := p.taskDone(ctx, c.Clone.Receipt, c.Template, "vzclone")
+	done, err := p.waitCreationStep(ctx, &c.Clone, c.Template, "vzclone", save)
 	if err != nil || !done {
 		return fail()
 	}
@@ -240,6 +284,9 @@ func (p *ProxmoxHTTP) advanceCreate(ctx context.Context, c *workerCreation, save
 		}
 	}
 	if !c.Config.Intent {
+		if p.taskWaitRemaining(ctx) <= 0 {
+			return fail()
+		}
 		c.Config.Intent = true
 		if save() != nil {
 			return fail()
@@ -252,32 +299,46 @@ func (p *ProxmoxHTTP) advanceCreate(ctx context.Context, c *workerCreation, save
 		c.Config.Receipt = string(reply)
 		if c.Config.Receipt == "null" {
 			c.Config.Receipt = "ack"
+		} else {
+			// Retain unexpected replies, but decode a valid async UPID string
+			// so subsequent reads stay bound to exactly that original task.
+			var receipt string
+			if json.Unmarshal(reply, &receipt) == nil && validTaskReceipt(receipt, p.node, c.VMID, "vzconfig") {
+				c.Config.Receipt = receipt
+			}
 		}
 		if save() != nil {
 			return fail()
 		}
 	}
-	if c.Config.Receipt != "" && c.Config.Receipt != "ack" && c.Config.Receipt != "readback" {
-		// This slice supports the synchronous LXC config contract only.
-		// Persist unexpected replies; do not turn a foreign task into an ack.
-		return fail()
+	// Only a durably received null acknowledgement proves synchronous completion.
+	// Otherwise require the original async task, including when the reply was
+	// lost. Empty receipts and legacy "readback" markers fail closed in waitTask:
+	// tags may be visible while vzconfig is running or before it fails. There is
+	// no automatic task discovery/receipt repair here. A missing UPID needs owner
+	// recovery of the original platform record; matching inventory or a task
+	// selected only by VMID cannot establish that identity. Keep UNKNOWN and the
+	// reservation until that evidence can be recovered (see the command README).
+	if c.Config.Receipt != "ack" {
+		done, err = p.waitCreationStep(ctx, &c.Config, c.VMID, "vzconfig", save)
+		if err != nil || !done {
+			return fail()
+		}
 	}
 	g, err = p.GetGuest(ctx, c.VMID)
 	if err != nil || !creationMatchesGuest(c, g) {
 		return fail()
 	}
 	if !c.Config.Observed {
-		// Config is synchronous (null response); exact config readback can
-		// resolve a lost acknowledgement without another PUT.
-		if c.Config.Receipt == "" {
-			c.Config.Receipt = "readback"
-		}
 		c.Config.Observed = true
 		if save() != nil {
 			return fail()
 		}
 	}
 	if !c.Boot.Intent {
+		if p.taskWaitRemaining(ctx) <= 0 {
+			return fail()
+		}
 		// A clone unexpectedly booted by another actor is not our boot receipt.
 		if g.Status != WorkerStatusStopped {
 			return fail()
@@ -293,7 +354,7 @@ func (p *ProxmoxHTTP) advanceCreate(ctx context.Context, c *workerCreation, save
 			return fail()
 		}
 	}
-	done, err = p.taskDone(ctx, c.Boot.Receipt, c.VMID, "vzstart")
+	done, err = p.waitCreationStep(ctx, &c.Boot, c.VMID, "vzstart", save)
 	if err != nil || !done {
 		return fail()
 	}
@@ -306,4 +367,19 @@ func (p *ProxmoxHTTP) advanceCreate(ctx context.Context, c *workerCreation, save
 		return fail()
 	}
 	return g, nil
+}
+
+func (p *ProxmoxHTTP) waitCreationStep(ctx context.Context, step *creationStep, id int, kind string, save func() error) (bool, error) {
+	if step.Failed {
+		return false, ErrOutcomeUncertain
+	}
+	done, err := p.waitTask(ctx, step.Receipt, id, kind)
+	var failure *taskFailure
+	if errors.As(err, &failure) && failure.Receipt == step.Receipt {
+		step.Failed = true
+		if save() != nil {
+			return false, ErrOutcomeUncertain
+		}
+	}
+	return done, err
 }

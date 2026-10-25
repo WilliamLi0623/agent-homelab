@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -20,24 +24,45 @@ import (
 // from deployment configuration (env var name in Config.TokenEnvVar), never
 // from source.
 type ProxmoxHTTPConfig struct {
+	RootCAs     *x509.CertPool
 	BaseURL     string
 	Node        string
 	Pool        string
 	Token       string
 	Client      *http.Client
 	WorkerHosts map[int]WorkerHost
+	// Deployment-owned bounds, never tool arguments. Zero selects 2 minutes
+	// and 1 second respectively. Invalid values fail closed before issuance.
+	// Timeout must be <= 10 minutes; interval must be 10ms..5s and <= timeout.
+	TaskWaitTimeout  time.Duration
+	TaskPollInterval time.Duration
 }
 
 // ProxmoxHTTP is the production Proxmox boundary. Tests use fakes; this type
 // exists so the redirect-refusal and reply-framing policy is shared and
 // reviewed in one place.
 type ProxmoxHTTP struct {
-	baseURL     string
-	node        string
-	pool        string
-	token       string
-	client      *http.Client
-	workerHosts map[int]WorkerHost
+	trust            *trustBundle
+	baseURL          string
+	node             string
+	pool             string
+	token            string
+	client           *http.Client
+	workerHosts      map[int]WorkerHost
+	taskWaitTimeout  time.Duration
+	taskPollInterval time.Duration
+	taskClock        taskWaitClock
+}
+
+// NewProxmoxHTTPFromConfig retains the loader's input pins for the production
+// credential boundary. TLS and worker bindings are already in-memory snapshots.
+func NewProxmoxHTTPFromConfig(c Config) *ProxmoxHTTP {
+	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: c.PVEBaseURL, Node: c.PVENode, Pool: c.Pool, Token: c.Token, WorkerHosts: c.WorkerHosts, RootCAs: c.PVERootCAs})
+	p.trust = c.trust
+	if p.trust == nil {
+		p.trust = &trustBundle{} // A caller bypassing LoadConfig still fails closed.
+	}
+	return p
 }
 
 // NewProxmoxHTTP builds an HTTPS-only boundary with redirect refusal on the client.
@@ -46,7 +71,16 @@ type ProxmoxHTTP struct {
 func NewProxmoxHTTP(config ProxmoxHTTPConfig) *ProxmoxHTTP {
 	client := config.Client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		roots := x509.NewCertPool() // An absent pin trusts nothing, never system roots.
+		if config.RootCAs != nil {
+			roots = config.RootCAs.Clone()
+		}
+		client = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+			Proxy:               nil, // Ignore HTTP(S)_PROXY, ALL_PROXY and NO_PROXY.
+			DialContext:         (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
+			TLSClientConfig:     &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+			TLSHandshakeTimeout: 10 * time.Second,
+		}}
 	}
 	// Never follow redirects: a redirect on a mutating call keeps the outcome
 	// UNKNOWN (H4) instead of resubmitting credentials or bodies elsewhere.
@@ -56,13 +90,22 @@ func NewProxmoxHTTP(config ProxmoxHTTPConfig) *ProxmoxHTTP {
 	for id, host := range config.WorkerHosts {
 		hosts[id] = host
 	}
+	if config.TaskWaitTimeout == 0 {
+		config.TaskWaitTimeout = 2 * time.Minute
+	}
+	if config.TaskPollInterval == 0 {
+		config.TaskPollInterval = time.Second
+	}
 	return &ProxmoxHTTP{
-		baseURL:     strings.TrimRight(config.BaseURL, "/"),
-		node:        config.Node,
-		pool:        config.Pool,
-		token:       config.Token,
-		client:      &refusing,
-		workerHosts: hosts,
+		baseURL:          strings.TrimRight(config.BaseURL, "/"),
+		node:             config.Node,
+		pool:             config.Pool,
+		token:            config.Token,
+		client:           &refusing,
+		workerHosts:      hosts,
+		taskWaitTimeout:  config.TaskWaitTimeout,
+		taskPollInterval: config.TaskPollInterval,
+		taskClock:        realTaskWaitClock{},
 	}
 }
 
@@ -108,6 +151,11 @@ func (p *ProxmoxHTTP) do(ctx context.Context, method, path string, form url.Valu
 			if record(method, path) != nil {
 				return nil, ErrOutcomeUncertain
 			}
+		}
+	}
+	if p.trust != nil {
+		if err := p.trust.validate(); err != nil {
+			return nil, err
 		}
 	}
 	response, err := p.client.Do(request)
@@ -443,6 +491,95 @@ func (p *ProxmoxHTTP) FindByCard(ctx context.Context, card string) (ProxmoxGuest
 	}
 	return ProxmoxGuest{}, false, nil
 }
+
+// The clock/sleeper is injectable without sockets or real delays in tests.
+// The context deadline independently bounds HTTP I/O as well as sleeping.
+type taskWaitClock interface {
+	Now() time.Time
+	Sleep(context.Context, time.Duration) error
+}
+
+type realTaskWaitClock struct{}
+
+func (realTaskWaitClock) Now() time.Time { return time.Now() }
+func (realTaskWaitClock) Sleep(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (p *ProxmoxHTTP) validTaskWait() bool {
+	return p.taskWaitTimeout > 0 && p.taskWaitTimeout <= 10*time.Minute &&
+		p.taskPollInterval >= 10*time.Millisecond && p.taskPollInterval <= 5*time.Second &&
+		p.taskPollInterval <= p.taskWaitTimeout && p.taskClock != nil
+}
+
+type taskWaitContext struct{}
+type taskWaitBudget struct {
+	owner    *ProxmoxHTTP
+	deadline time.Time
+}
+
+func (p *ProxmoxHTTP) withTaskWait(ctx context.Context) (context.Context, context.CancelFunc) {
+	if budget, ok := ctx.Value(taskWaitContext{}).(taskWaitBudget); ok && budget.owner == p {
+		return ctx, func() {}
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.taskWaitTimeout)
+	return context.WithValue(ctx, taskWaitContext{}, taskWaitBudget{p, p.taskClock.Now().Add(p.taskWaitTimeout)}), cancel
+}
+
+func (p *ProxmoxHTTP) taskWaitRemaining(ctx context.Context) time.Duration {
+	if ctx.Err() != nil {
+		return 0
+	}
+	budget, ok := ctx.Value(taskWaitContext{}).(taskWaitBudget)
+	if !ok || budget.owner != p {
+		return 0
+	}
+	return budget.deadline.Sub(p.taskClock.Now())
+}
+
+func (p *ProxmoxHTTP) waitTask(ctx context.Context, receipt string, id int, kind string) (bool, error) {
+	if !p.validTaskWait() || !validTaskReceipt(receipt, p.node, id, kind) {
+		return false, ErrOutcomeUncertain
+	}
+	ctx, cancel := p.withTaskWait(ctx)
+	defer cancel()
+	for p.taskWaitRemaining(ctx) > 0 {
+		done, err := p.taskDone(ctx, receipt, id, kind)
+		if err != nil {
+			return false, err
+		}
+		remaining := p.taskWaitRemaining(ctx)
+		if remaining <= 0 {
+			break
+		}
+		if done {
+			return true, nil
+		}
+		delay := p.taskPollInterval
+		if delay > remaining {
+			delay = remaining
+		}
+		if p.taskClock.Sleep(ctx, delay) != nil {
+			break
+		}
+	}
+	return false, ErrOutcomeUncertain
+}
+
+// A failed terminal task never authorizes release or a second submission.
+// Keep the original receipt, and do not persist/log arbitrary platform text.
+type taskFailure struct{ Receipt string }
+
+func (*taskFailure) Error() string { return "original Proxmox task failed" }
+func (*taskFailure) Unwrap() error { return ErrOutcomeUncertain }
+
 func (p *ProxmoxHTTP) taskDone(ctx context.Context, receipt string, id int, kind string) (bool, error) {
 	if !validTaskReceipt(receipt, p.node, id, kind) {
 		return false, ErrOutcomeUncertain
@@ -482,8 +619,11 @@ func (p *ProxmoxHTTP) taskDone(ctx context.Context, receipt string, id int, kind
 	if result.Status == "running" && result.ExitStatus == "" {
 		return false, nil
 	}
-	if result.Status != "stopped" || result.ExitStatus != "OK" || requiredEvidence(data, &result, "exitstatus") != nil {
+	if result.Status != "stopped" || requiredEvidence(data, &result, "exitstatus") != nil {
 		return false, ErrOutcomeUncertain
+	}
+	if result.ExitStatus != "OK" {
+		return false, &taskFailure{Receipt: receipt}
 	}
 	return true, nil
 }
@@ -510,8 +650,13 @@ func (p *ProxmoxHTTP) CreateGuest(ctx context.Context, r CreateWorkerRequest, id
 }
 func (p *ProxmoxHTTP) DestroyGuest(ctx context.Context, id int, key string) error {
 	ctx = context.WithValue(ctx, operationKeyContext{}, key)
-	if validateVMID(id) != nil || key == "" {
+	if validateVMID(id) != nil || key == "" || !p.validTaskWait() {
 		return ErrInvalidArguments
+	}
+	ctx, cancel := p.withTaskWait(ctx)
+	defer cancel()
+	if p.taskWaitRemaining(ctx) <= 0 {
+		return ErrOutcomeUncertain
 	}
 	save, ok := ctx.Value(destroyReceiptContext{}).(func(string) error)
 	if !ok {
@@ -524,7 +669,7 @@ func (p *ProxmoxHTTP) DestroyGuest(ctx context.Context, id int, key string) erro
 	if save(receipt) != nil {
 		return ErrOutcomeUncertain
 	}
-	done, err := p.taskDone(ctx, receipt, id, "vzdestroy")
+	done, err := p.ObserveDestroy(ctx, id, receipt)
 	if err != nil || !done {
 		return ErrOutcomeUncertain
 	}
@@ -571,5 +716,14 @@ type destroyObserver interface {
 }
 
 func (p *ProxmoxHTTP) ObserveDestroy(ctx context.Context, id int, receipt string) (bool, error) {
-	return p.taskDone(ctx, receipt, id, "vzdestroy")
+	done, err := p.waitTask(ctx, receipt, id, "vzdestroy")
+	var failure *taskFailure
+	if errors.As(err, &failure) && failure.Receipt == receipt {
+		if save, ok := ctx.Value(taskFailureContext{}).(func(string) error); ok {
+			if save(receipt) != nil {
+				return false, ErrOutcomeUncertain
+			}
+		}
+	}
+	return done, err
 }

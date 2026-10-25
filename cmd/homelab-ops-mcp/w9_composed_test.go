@@ -243,6 +243,7 @@ func TestW9Composed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = production.Close() })
 		f.server = opsmcp.NewServer(f.pve, production, f.cfg, opsmcp.NewAuditLogger(&f.audit))
 		f.call("start_run", w9StartArgs(f.req), opsmcp.ErrUnsupportedRunContract.Error())
 		vm := f.req
@@ -308,8 +309,7 @@ func TestW9Composed(t *testing.T) {
 			want := "outcome_uncertain"
 			writes := []string{"clone"}
 			if step == "config" {
-				want = ""
-				writes = []string{"clone", "config", "boot"}
+				writes = []string{"clone", "config"}
 			} else if step == "boot" {
 				writes = []string{"clone", "config", "boot"}
 			}
@@ -319,7 +319,7 @@ func TestW9Composed(t *testing.T) {
 			}
 			op := w9Journal(t, f.cfg.StatePath).Operations["w9:attempt:1:create"]
 			if op == nil || op.Unknown != (want != "") {
-				t.Fatal("missing original UPID guessed or config readback lost")
+				t.Fatal("missing original receipt guessed")
 			}
 			f.assertEffects(writes, 0, 0, 0, 0, 0)
 		})

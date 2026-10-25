@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
 )
 
 func configureEnv(t *testing.T, base string) {
@@ -24,17 +25,23 @@ func configureEnv(t *testing.T, base string) {
 	// can accidentally occur in a newly hashed synthetic run ID.
 	t.Setenv("XDG_SESSION_ID", "")
 	for k, v := range map[string]string{
-		"CLIENT_GENERATION": "1", "RUN_RUNTIME_SECONDS": "60", "RUN_FILE_SIZE_BYTES": "1048576", "PVE_BASE_URL": base, "PVE_NODE": "pve-node", "SSH_HOSTS": "pve-node", "MAX_WORKERS": "2", "MAX_LARGE": "1", "VM101_MAX_RUNS": "1", "VM101_HOST": "pve-node", "STATE_PATH": filepath.Join(t.TempDir(), "state.json"), "AUDIT_PATH": filepath.Join(t.TempDir(), "audit.ndjson"), "SSH_BINARY": "/usr/bin/ssh", "PVE_TOKEN": "inert-test-token",
+		"CLIENT_GENERATION": "1", "RUN_RUNTIME_SECONDS": "60", "RUN_FILE_SIZE_BYTES": "1048576", "PVE_BASE_URL": base, "PVE_NODE": "pve-node", "SSH_HOSTS": "worker.example.invalid,pve-node", "MAX_WORKERS": "2", "MAX_LARGE": "1", "VM101_MAX_RUNS": "1", "VM101_HOST": "pve-node", "STATE_PATH": filepath.Join(t.TempDir(), "state.json"), "AUDIT_PATH": filepath.Join(t.TempDir(), "audit.ndjson"), "SSH_BINARY": "/usr/bin/ssh", "PVE_TOKEN": "inert-test-token",
 	} {
 		t.Setenv("HOMELAB_OPS_MCP_"+k, v)
+	}
+	for k, v := range testfixture.TrustFiles(t, "worker.example.invalid") {
+		t.Setenv(k, v)
+	}
+	if cert := os.Getenv("X1_TEST_CA_FILE"); cert != "" {
+		t.Setenv("HOMELAB_OPS_MCP_PVE_CA_FILE", cert)
 	}
 	if err := opsmcp.InitializeJournal(os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// Trust the fixture certificate, including in the exit-code subprocess.
-// No production TLS option or plaintext exception is needed for these tests.
+// Pin the synthetic fixture CA through the production path input, including
+// in the exit-code subprocess; no ambient roots or transport override.
 func trustProxmoxTestTLS(t *testing.T, api *httptest.Server) {
 	t.Helper()
 	certPath := filepath.Join(t.TempDir(), "pve-test-ca.pem")
@@ -42,10 +49,8 @@ func trustProxmoxTestTLS(t *testing.T, api *httptest.Server) {
 	if err := os.WriteFile(certPath, cert, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SSL_CERT_FILE", certPath)
-	previous := http.DefaultTransport
-	http.DefaultTransport = api.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = previous })
+	t.Setenv("X1_TEST_CA_FILE", certPath)
+	t.Setenv("HOMELAB_OPS_MCP_PVE_CA_FILE", certPath)
 }
 func TestReviewConfiguredLoopSkipsNotifications(t *testing.T) {
 	configureEnv(t, "https://example.invalid")

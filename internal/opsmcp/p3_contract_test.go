@@ -239,7 +239,7 @@ func TestP3LostReplyRestartKeepsFence(t *testing.T) {
 	if _, err := server.StartRun(ctx, f.req); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
-	client, _ := NewSSHExecutor(f.client.config)
+	client, _ := newFixtureSSHExecutor(t, f.client.config)
 	server = NewServer(newFakeProxmox(), lostP3Reply{client, f}, client.config, NullAudit())
 	if _, err := server.StartRun(ctx, f.req); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)

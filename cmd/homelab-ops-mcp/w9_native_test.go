@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
 	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
 	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 )
@@ -188,9 +189,21 @@ func newW9Fixture(t *testing.T, binary, root string, loopback bool) *w9Fixture {
 		}
 	}
 	f := &w9Fixture{t: t, root: root, binary: binary}
-	f.cfg = opsmcp.Config{StatePath: filepath.Join(journalDir, "journal.json"), ClientGeneration: 1,
-		SSHBinary: filepath.Join(root, "ssh"), SSHHosts: []string{"worker-3000.example.invalid", "worker-3001.example.invalid"}, VM101Host: "vm101.example.invalid",
-		AllowedHarnesses: []string{"codex"}, Limits: opsmcp.Limits{MaxWorkers: 2, MaxLarge: 1, VM101MaxRuns: 1}, RunBudget: runcontract.Budget{RuntimeSeconds: 30, FileSizeBytes: 1 << 20}}
+	env := testfixture.TrustFiles(t, "worker-3000.example.invalid")
+	for k, v := range map[string]string{
+		"STATE_PATH": filepath.Join(journalDir, "journal.json"), "AUDIT_PATH": filepath.Join(journalDir, "audit.ndjson"), "CLIENT_GENERATION": "1",
+		"SSH_BINARY": filepath.Join(root, "ssh"), "SSH_HOSTS": "worker-3000.example.invalid,worker-3001.example.invalid,vm101.example.invalid", "VM101_HOST": "vm101.example.invalid",
+		"MAX_WORKERS": "2", "MAX_LARGE": "1", "VM101_MAX_RUNS": "1", "RUN_RUNTIME_SECONDS": "30", "RUN_FILE_SIZE_BYTES": "1048576",
+		"PVE_BASE_URL": "https://pve-node.example.invalid", "PVE_NODE": "pve-node", "PVE_TOKEN": "synthetic-w9-token",
+	} {
+		env["HOMELAB_OPS_MCP_"+k] = v
+	}
+	var configErr error
+	f.cfg, configErr = opsmcp.LoadConfig(env)
+	if configErr != nil {
+		t.Fatal(configErr)
+	}
+	f.cfg.AllowedHarnesses = []string{"codex"}
 	if err := opsmcp.InitializeJournal(f.cfg.StatePath); err != nil {
 		t.Fatal(err)
 	}
@@ -226,6 +239,7 @@ func (f *w9Fixture) restart() {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	f.t.Cleanup(func() { _ = observer.Close() })
 	f.native = &w9Native{f: f, observer: observer}
 	f.custody = &opsmcp.FakeCustodyTransport{SSHExecutor: f.native, Source: f.native, Storage: f.storage}
 	f.server = opsmcp.NewServer(f.pve, f.custody, f.cfg, opsmcp.NewAuditLogger(&f.audit))

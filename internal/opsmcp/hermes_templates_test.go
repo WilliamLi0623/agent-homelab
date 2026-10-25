@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
 )
 
 var hermesProfiles = []string{"shared", "planner", "scheduler", "runner", "vm101-runner"}
@@ -85,6 +87,9 @@ func hermesBindings(dir, ssh string) map[string]string {
 
 func TestHermesTemplatesReachActualLoadConfig(t *testing.T) {
 	bindings := hermesBindings(t.TempDir(), "/usr/bin/ssh")
+	for k, v := range testfixture.TrustFiles(t, "worker.example.invalid") {
+		bindings[k] = v
+	}
 	for profile, template := range hermesTemplateEnvs(t) {
 		t.Run(profile, func(t *testing.T) {
 			env := map[string]string{}
@@ -166,8 +171,12 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 		t.Fatal(err)
 	}
 	bindings := map[string]map[string]string{}
+	trust := testfixture.TrustFiles(t, "worker.example.invalid")
 	for _, profile := range hermesProfiles {
 		bindings[profile] = hermesBindings(dir, sshPath)
+		for k, v := range trust {
+			bindings[profile][k] = v
+		}
 	}
 	rendered, err := renderHermes(t, hermesTemplateEnvs(t), bindings)
 	if err != nil {
@@ -190,7 +199,7 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[]}`)), Request: r}, nil
 		})}
 		pve := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: cfg.PVEBaseURL, Node: cfg.PVENode, Pool: cfg.Pool, Token: cfg.Token, Client: client})
-		ssh, err := NewSSHExecutor(cfg)
+		ssh, err := newFixtureSSHExecutor(t, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -269,8 +278,12 @@ func TestHermesConfigRefusalBeforeLaunch(t *testing.T) {
 			t.Run(profile+"/"+mutation, func(t *testing.T) {
 				templates := hermesTemplateEnvs(t)
 				bindings := map[string]map[string]string{}
+				trust := testfixture.TrustFiles(t, "worker.example.invalid")
 				for _, p := range hermesProfiles {
 					bindings[p] = hermesBindings(dir, "/usr/bin/ssh")
+					for k, v := range trust {
+						bindings[p][k] = v
+					}
 				}
 				env := bindings[profile]
 				switch mutation {
