@@ -7,11 +7,22 @@ from unittest import mock
 import test_runner_hardening as hardening
 import test_runner_identity as identity
 import test_runner_update as update
+import test_runner_identity_fix as identity_fix
 
 
 # Each entry alters one safety decision and names a behavioral oracle. No source
 # substring assertion or syntax/runtime error is accepted as a mutant kill.
 IDENTITY_MUTANTS = [
+    ('identity-forget-invalidation', '            _identity_invalid = True', '            pass',
+     'RunnerIdentityFix', 'test_observed_a_b_a_layout_change_is_sticky'),
+    ('identity-ignore-invalidation', '    if _identity_invalid:', '    if False:',
+     'RunnerIdentityFix', 'test_observed_a_b_a_layout_change_is_sticky'),
+    ('identity-directory-owner', 'owner = runner_uid(match[2])', 'owner = Path(directory).stat().st_uid',
+     'RunnerIdentityFix', 'test_executable_owner_is_runner_account_not_directory_owner'),
+    ('identity-account-pin', 'pin = [owner]', 'pin = []',
+     'RunnerIdentityFix', 'test_config_uid_change_and_invalid_layout_cannot_be_restored_clean'),
+    ('identity-host-uid-binding', 'expected_uid is not None and owner != runner_uid(expected_uid)', 'False',
+     'RunnerIdentityFix', 'test_host_and_guest_uid_must_agree'),
     ('update-return-alias', '    return resolved', '    return str(path)',
      'RunnerUpdate', 'test_oct24_2026_runner_self_update_outage'),
     ('update-sibling-spelling', "target not in (sibling, str(root / sibling)) or", '',
@@ -31,7 +42,7 @@ IDENTITY_MUTANTS = [
      'RunnerUpdate', 'test_witness_update_between_scans_cannot_repin_or_publish_progress'),
     ('update-pin-externals', 'Path(worker).parent, externals,', 'Path(worker).parent,',
      'RunnerUpdate', 'test_layout_is_rechecked_at_scan_end_and_pin_survives_retry'),
-    ('update-scan-end', '    identity(expected)\n    return found', '    return found',
+    ('update-scan-end', '    identity(expected, expected_uid)\n    return found', '    return found',
      'RunnerUpdate', 'test_witness_mid_scan_update_refuses_all_retries_before_ready'),
     ('update-noncurrent-worker', "if Path(executable.removesuffix(' (deleted)')).name == 'Runner.Worker':", 'if False:',
      'RunnerUpdate', 'test_noncurrent_worker_or_listener_image_is_unknown'),
@@ -97,6 +108,13 @@ WITNESS_RECHECK = """                if (gap_present() or counter() != count or
                         read('clean-baseline') != baseline):"""
 
 WITNESS_MUTANTS = [
+    ('identity-change-retry',
+     '        except identity_module.IdentityChanged:\n            # An observed layout/config change is not a transient proc exit.\n            raise\n',
+     '', 'RunnerIdentityFix', 'test_witness_observed_a_b_a_records_gap_and_stops_progress'),
+    ('identity-change-gap',
+     '                    except identity_module.IdentityChanged:\n                        count = record_gap(count, generation)',
+     '                    except identity_module.IdentityChanged:\n                        pass',
+     'RunnerIdentityFix', 'test_witness_observed_a_b_a_records_gap_and_stops_progress'),
     ('incoherent-reader', WITNESS_RECHECK, '                if False:',
      'WitnessBehavior', 'test_read_counter_stall_recovery_is_coherent'),
     ('incoherent-restored-reader', WITNESS_RECHECK, '                if False:',
@@ -186,7 +204,7 @@ def run_safety_mutant(target):
         syntax = subprocess.run(['bash', '-n'], input=mutant, text=True, capture_output=True)
         if syntax.returncode:
             return name, syntax.stderr, 0, []
-    module = update if suite == 'RunnerUpdate' else hardening if suite in ('ResetBehavior', 'WitnessBehavior') else identity
+    module = identity_fix if suite == 'RunnerIdentityFix' else update if suite == 'RunnerUpdate' else hardening if suite in ('ResetBehavior', 'WitnessBehavior') else identity
     case_type = getattr(module, suite)
     if source == 'job-witness.sh':
         compile(mutant.split("<<'PYTHON'\n", 1)[1].rsplit('\nPYTHON', 1)[0], source, 'exec')

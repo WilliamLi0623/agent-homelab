@@ -13,8 +13,11 @@ trusted_path "$HERE"
 for file in common.sh egress.nft render-egress.py verify-egress.sh verify-egress.py homelab-runner-egress.service worker_identity.py; do
     trusted_path "$HERE/$file"
 done
-# Validate protected guest identity and report install ownership/modes loudly.
-python3 -I -S "$HERE/worker_identity.py" --report
+# Bind the protected UID to the root-managed unit, not installation ownership.
+runner_user=$(systemctl show -p User --value -- "$RUNNER_SERVICE")
+[[ -n $runner_user ]] || die 'runner service must name a non-root account'
+runner_uid=$(id -u -- "$runner_user")
+python3 -I -S "$HERE/worker_identity.py" --report "$runner_uid"
 candidate=$(mktemp)
 trap 'rm -f -- "$candidate"' EXIT
 python3 -I -S "$HERE/render-egress.py" "$HERE/egress.nft" "$vars" > "$candidate"

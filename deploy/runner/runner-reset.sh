@@ -15,12 +15,13 @@ while IFS= read -r line || [[ -n $line ]]; do
     [[ -z $line || $line == \#* ]] && continue
     [[ $line == *=* ]] || die 'config must contain key=value lines'
     key=${line%%=*}; value=${line#*=}
-    case "$key" in VMID|SNAPSHOT|GUEST_SERVICE|RUNNER_DIR|IDLE_SECONDS|LOCKFILE|EXPECT_HOSTNAME|DIRTY_BUSY_TICKS) ;; *) die 'unknown config key' ;; esac
+    case "$key" in VMID|SNAPSHOT|GUEST_SERVICE|RUNNER_DIR|RUNNER_UID|IDLE_SECONDS|LOCKFILE|EXPECT_HOSTNAME|DIRTY_BUSY_TICKS) ;; *) die 'unknown config key' ;; esac
     [[ ! -v settings[$key] && -n $value ]] || die 'duplicate or empty config key'
     settings[$key]=$value
 done < "$CONFIG"
 VMID=${settings[VMID]:-}; SNAPSHOT=${settings[SNAPSHOT]:-}
 GUEST_SERVICE=${settings[GUEST_SERVICE]:-}; RUNNER_DIR=${settings[RUNNER_DIR]:-}
+RUNNER_UID=${settings[RUNNER_UID]:-}
 IDLE_SECONDS=${settings[IDLE_SECONDS]:-}; LOCKFILE=${settings[LOCKFILE]:-}
 EXPECT_HOSTNAME=${settings[EXPECT_HOSTNAME]:-}
 DIRTY_BUSY_TICKS=${settings[DIRTY_BUSY_TICKS]:-60}
@@ -31,6 +32,7 @@ DIRTY_BUSY_TICKS=${settings[DIRTY_BUSY_TICKS]:-60}
 [[ $SNAPSHOT =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,39}$ && $SNAPSHOT != current ]] || die 'invalid snapshot name'
 service_name "$GUEST_SERVICE" || die 'invalid guest service'
 [[ $RUNNER_DIR =~ ^/[a-zA-Z0-9_/-]+$ && $RUNNER_DIR != / && $RUNNER_DIR != */ ]] || die 'invalid runner install directory'
+[[ $RUNNER_UID =~ ^[1-9][0-9]{0,9}$ ]] && (( RUNNER_UID < 4294967295 )) || die 'invalid runner UID'
 [[ $IDLE_SECONDS =~ ^[1-9][0-9]{0,3}$ ]] && (( IDLE_SECONDS <= 3600 )) || die 'invalid idle interval'
 [[ $LOCKFILE =~ ^/var/lib/homelab-runner-reset/[a-zA-Z0-9_-]+\.lock$ ]] || die 'lock must be in the root-owned reset state directory'
 [[ $EXPECT_HOSTNAME =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || die 'invalid expected hostname'
@@ -192,13 +194,13 @@ worker_absent() {
     result=$(timeout 30 pct exec "$VMID" -- /bin/bash -p -c '
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1"; then
+if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1" "$2"; then
     printf busy
 else
     rc=$?
     [[ $rc == 10 ]] || exit 2
     printf absent
-fi' _ "$RUNNER_DIR" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }
+fi' _ "$RUNNER_DIR" "$RUNNER_UID" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }
     case "$result" in busy) return 1 ;; absent) return 0 ;; *) admission_close; refuse 'Worker probe unknown' ;; esac
 }
 dirty_state() {

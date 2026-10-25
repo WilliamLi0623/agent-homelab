@@ -44,7 +44,7 @@ class RunnerUpdate(unittest.TestCase):
         except (ValueError, OSError) as error:
             self.fail(f'stable updater layout refused: {error}')
         result = subprocess.run([sys.executable, '-I', '-S', str(case.base / 'worker_identity.py'),
-                                 '--probe', str(case.install)], capture_output=True, text=True)
+                                 '--probe', str(case.install), str(os.getuid() or 1001)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0 if expected else 10, result.stderr)
         witness = case.shared_witness()
         witness.scan_fixture(sleeps=2)
@@ -58,7 +58,7 @@ class RunnerUpdate(unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             case.helper().workers()
         result = subprocess.run([sys.executable, '-I', '-S', str(case.base / 'worker_identity.py'),
-                                 '--probe', str(case.install)], capture_output=True, text=True)
+                                 '--probe', str(case.install), str(os.getuid() or 1001)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, '')
         witness = case.shared_witness()
@@ -76,7 +76,7 @@ class RunnerUpdate(unittest.TestCase):
                 self.assertTrue((case.install / 'bin.2.337.0/Runner.Worker').is_file())
                 self.assert_accepted(case, {child.name})
                 try:
-                    resolved = case.helper().canonical_binary(case.install / 'bin/Runner.Worker')
+                    resolved = case.helper().canonical_binary(case.install / 'bin/Runner.Worker', os.getuid() or 1001)
                 except (ValueError, OSError) as error:
                     self.fail(f'updater binary refused: {error}')
                 self.assertEqual(resolved, str(case.install / 'bin.2.338.0/Runner.Worker'))
@@ -154,7 +154,7 @@ class RunnerUpdate(unittest.TestCase):
                         alias_parent = case.base / 'job-parent'
                         alias_parent.symlink_to(case.base)
                         alias = alias_parent / 'runner'
-                    case.config.write_text(f'RUNNER_DIR={alias}\n')
+                    case.config.write_text(f'RUNNER_DIR={alias}\nRUNNER_UID={os.getuid() or 1001}\n')
                     # Probe expected directory must match, to exercise ancestry.
                     case.install = alias
                 elif damage == 'job-alias':
@@ -250,7 +250,8 @@ class RunnerUpdate(unittest.TestCase):
                 result = witness.run_witness()
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertIn('identity changed', result.stderr)
-                self.assertEqual(witness.attempts(), ['1', '2', '3', '4'])
+                self.assertEqual(witness.attempts(), ['1', '2'])
+                self.assertTrue((witness.state / 'gap').exists())
                 self.assertEqual(witness.notifications(), ['READY=1', 'WATCHDOG=1'])
                 self.assertEqual((witness.state / 'scan-progress').read_text(), '1\n10000000000\n')
                 self.assertTrue((witness.state / 'observer-active').exists())
@@ -283,9 +284,14 @@ class RunnerUpdate(unittest.TestCase):
                 witness = case.shared_witness()
                 witness.scan_fixture()
                 result = witness.run_witness()
-                witness.assert_scan_refused(result)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertIn('identity changed', result.stderr)
-                self.assertEqual(witness.attempts(), ['1', '2', '3'])
+                self.assertEqual(witness.attempts(), ['1'])
+                self.assertEqual(witness.notifications(), [])
+                self.assertFalse((witness.state / 'scan-progress').exists())
+                self.assertTrue((witness.state / 'observer-active').exists())
+                self.assertEqual((witness.state / 'jobs-seen').read_text(), '1\n')
+                self.assertEqual(witness.assert_dirty().stdout, 'observation-gap\n')
 
     def test_unknown_probe_alert_does_not_consume_busy_ticks(self):
         case = self.fixture()

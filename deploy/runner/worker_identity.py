@@ -16,6 +16,11 @@ PROC = Path('/proc')
 # A witness imports this module once. Keep its first validated layout across
 # scans AND whole-scan retries; only a new observer may establish a new pin.
 _pinned_identity = None
+_identity_invalid = False
+
+
+class IdentityChanged(ValueError):
+    """Terminal uncertainty for this observer, even if the old layout returns."""
 
 
 def protected_config(path):
@@ -57,9 +62,9 @@ def layout_directory(root, name):
     return directory
 
 
-def canonical_binary(path):
+def canonical_binary(path, owner):
     root = path.parent.parent
-    owner = runner_root(root).st_uid
+    runner_root(root)
     directory = layout_directory(root, path.parent.name)
     # Resolve without fork/exec; no alias is permitted on the executable leaf.
     resolved = os.path.realpath(path, strict=True)
@@ -71,11 +76,18 @@ def canonical_binary(path):
     return resolved
 
 
-def identity(expected=None):
-    global _pinned_identity
+def runner_uid(value):
+    # A configured, non-root service account; never infer authority from an
+    # installation directory's owner. Reject Linux's invalid UID sentinel.
+    if not re.fullmatch(r'[1-9][0-9]{0,9}', value) or int(value) >= 4294967295:
+        raise ValueError('invalid runner UID')
+    return int(value)
+
+
+def resolve_identity(expected, expected_uid):
     protected_config(CONFIG)
     data = CONFIG.read_text()
-    match = re.fullmatch(r'RUNNER_DIR=(/[a-zA-Z0-9_./-]+)\n', data)
+    match = re.fullmatch(r'RUNNER_DIR=(/[a-zA-Z0-9_./-]+)\nRUNNER_UID=([^\n]+)\n', data)
     if not match:
         raise ValueError('invalid identity config')
     directory = match[1]
@@ -83,20 +95,39 @@ def identity(expected=None):
         raise ValueError('invalid runner directory')
     if expected is not None and directory != expected:
         raise ValueError('host/guest runner directory mismatch')
+    owner = runner_uid(match[2])
+    if expected_uid is not None and owner != runner_uid(expected_uid):
+        raise ValueError('host/guest runner UID mismatch')
     root = Path(directory)
     runner_root(root)
     externals = layout_directory(root, 'externals')
-    worker = canonical_binary(root / 'bin/Runner.Worker')
-    listener = canonical_binary(root / 'bin/Runner.Listener')
+    worker = canonical_binary(root / 'bin/Runner.Worker', owner)
+    listener = canonical_binary(root / 'bin/Runner.Listener', owner)
     paths = (root, Path(worker).parent, externals, Path(worker), Path(listener))
     # Paths detect version switches; inode/owner/mode detect replacement at an
     # unchanged name. This does not attest contents of a runner-writable inode.
-    pin = []
+    pin = [owner]
     for path in paths:
         info = path.lstat()
         pin.append((str(path), info.st_dev, info.st_ino, info.st_uid, info.st_mode))
-    if _pinned_identity is not None and pin != _pinned_identity:
-        raise ValueError('runner identity changed; reconcile before restarting observer')
+    return worker, listener, pin
+
+
+def identity(expected=None, expected_uid=None):
+    global _pinned_identity, _identity_invalid
+    if _identity_invalid:
+        raise IdentityChanged('runner identity changed; reconcile before restarting observer')
+    try:
+        worker, listener, pin = resolve_identity(expected, expected_uid)
+        if _pinned_identity is not None and pin != _pinned_identity:
+            raise ValueError('runner identity pin mismatch')
+    except (OSError, ValueError) as error:
+        if _pinned_identity is not None:
+            # Includes an invalid/disappearing layout after a successful pin.
+            # Process-exit races happen outside identity() and remain retryable.
+            _identity_invalid = True
+            raise IdentityChanged('runner identity changed; reconcile before restarting observer') from error
+        raise
     _pinned_identity = pin
     return worker, listener
 
@@ -171,8 +202,8 @@ def terminal_group(entry, before, seen_tasks):
     return None, None, None
 
 
-def workers(expected=None, proc=None):
-    worker, listener = identity(expected)
+def workers(expected=None, proc=None, expected_uid=None):
+    worker, listener = identity(expected, expected_uid)
     proc = PROC if proc is None else proc
     found = set()
     exit_deadline = None
@@ -252,12 +283,12 @@ def workers(expected=None, proc=None):
             raise ValueError('process still present after incomplete scan; reconcile')
     # Bracket even empty/terminal-only scans. Re-resolve the configured links;
     # validating the already-resolved files would miss an updater switch.
-    identity(expected)
+    identity(expected, expected_uid)
     return found
 
 
-def report():
-    worker, listener = identity()
+def report(expected_uid=None):
+    worker, listener = identity(expected_uid=expected_uid)
     print('WARNING: executable path/parent identity is not binary integrity; runner self-update remains enabled', file=sys.stderr)
     for path in (Path(worker).parent.parent, Path(worker).parent, Path(worker), Path(listener)):
         info = path.stat()
@@ -269,11 +300,13 @@ if __name__ == '__main__':
     try:
         if sys.argv[1:] == ['--report']:
             report()
-        elif len(sys.argv) == 3 and sys.argv[1] == '--probe':
+        elif len(sys.argv) == 3 and sys.argv[1] == '--report':
+            report(sys.argv[2])
+        elif len(sys.argv) == 4 and sys.argv[1] == '--probe':
             # Reserve 10 for absence; Python startup/unhandled errors exit 1.
-            sys.exit(0 if workers(sys.argv[2]) else 10)
+            sys.exit(0 if workers(sys.argv[2], expected_uid=sys.argv[3]) else 10)
         else:
-            raise ValueError('usage: --report | --probe RUNNER_DIR')
+            raise ValueError('usage: --report [RUNNER_UID] | --probe RUNNER_DIR RUNNER_UID')
     except (OSError, ValueError, IndexError) as error:
         print(f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
         print('REFUSE: Worker identity unavailable; inspect protected config and executables', file=sys.stderr)

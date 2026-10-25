@@ -225,22 +225,27 @@ accepted. Dot components, nested paths, outside targets, dangling links,
 versionless aliases and chains are refused. The target must be a real directory;
 all ancestors through `RUNNER_DIR` and the executable leaves must be free of
 symlinks. Each executable must be a regular executable file, owned by root or
-the runner account, with no group/other write bits. The helper takes the owner
-of the configured real `RUNNER_DIR` as that runner UID; a root-owned installation
-therefore requires root-owned executable files. Verify this ownership convention
-against the actual service user before installation. No new username/config key
-or environment override is introduced.
+the runner account, with no group/other write bits. The permitted non-root owner
+is the required numeric `RUNNER_UID` in the protected root-only identity config,
+bound during installation to the managed unit's `User=` account. Installation
+directory ownership grants no executable authority: a root-owned installation
+may contain runner-owned binaries, and an unrelated directory owner's binaries
+are refused. No environment override or account lookup occurs during scans.
 
 Process, live-thread and Listener-parent comparisons use resolved executable
 paths. A noncurrent `Runner.Worker` image is UNKNOWN, including one still running
 from the retained old version. Every scan revalidates the configured layout at
 entry and completion, even when no process was found. The witness pins resolved
 paths and file/directory inode, owner and mode identities for its process
-lifetime, including retry attempts. An observed change refuses further scans;
-retries cannot silently adopt the update. A new witness process may validate
-the stable new layout, but the retained active marker makes an unclean restart
-DIRTY through the existing gap protocol. Recovery does not reopen admission or
-clear a gap. These are sampled identity checks, not atomic filesystem snapshots
+lifetime, including retry attempts and the configured runner UID. An observed
+change permanently invalidates that observer, even if the old links/inodes are
+restored. Failure to revalidate an already pinned layout/config also invalidates
+it. The witness bypasses scan retries, durably records the existing observation
+gap before exiting, retains the active marker and publishes no further progress
+or READY/WATCHDOG notifications. Transient process-exit retries remain bounded
+and unchanged. A new witness may validate a stable layout, but cannot clear the
+gap: only the existing stopped clean-baseline preparation can do that. Recovery
+does not reopen admission. These are sampled checks, not atomic filesystem snapshots
 or binary-content attestation; writable installation and A4 remain open.
 
 **Refresh the baseline snapshot after each runner release**, through the
@@ -266,7 +271,7 @@ their own failed-unit/UNKNOWN alerts also remain actionable if they prevent
 subsequent probes. Do not clear latches or restart blindly to silence an alert.
 
 Read-only installed-layout verification (guest root, privately configured
-`RUNNER_DIR` and `RUNNER_SERVICE`; retain only sanitized evidence):
+`RUNNER_DIR`, `RUNNER_UID` and `RUNNER_SERVICE`; retain only sanitized evidence):
 
 ```sh
 namei -l -- "$RUNNER_DIR/bin/Runner.Worker" "$RUNNER_DIR/bin/Runner.Listener" "$RUNNER_DIR/externals"
@@ -274,8 +279,10 @@ for name in bin externals; do
     stat -c '%F uid=%u gid=%g mode=%a %n' -- "$RUNNER_DIR/$name"
     if test -L "$RUNNER_DIR/$name"; then readlink -- "$RUNNER_DIR/$name"; fi
 done
-python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --report
-if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$RUNNER_DIR"; then
+service_user=$(systemctl show -p User --value -- "$RUNNER_SERVICE")
+test -n "$service_user" && test "$(id -u -- "$service_user")" = "$RUNNER_UID" || exit 1
+python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --report "$RUNNER_UID"
+if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$RUNNER_DIR" "$RUNNER_UID"; then
     printf 'Worker present\n'
 else
     rc=$?
@@ -403,11 +410,17 @@ rolled back; they are not the durable reset evidence.
    install -o root -g root -m 0755 "$BUNDLE/common.sh" "$BUNDLE/job-witness.sh" "$BUNDLE/worker_identity.py" /usr/local/lib/homelab-runner/
    install -o root -g root -m 0644 "$BUNDLE/homelab-runner-witness.service" /etc/systemd/system/
    install -d -o root -g root -m 0755 /etc/homelab-runner
-   # RUNNER_DIR is the same privately configured absolute install path as on the host.
-   (umask 077; printf 'RUNNER_DIR=%s\n' "$RUNNER_DIR" > /etc/homelab-runner/identity.conf)
+   # Derive the UID in the guest from the reviewed root-managed service.
+   # Check the unit/drop-ins are protected and DynamicUser=no before this step.
+   service_user=$(systemctl show -p User --value -- "$RUNNER_SERVICE")
+   test -n "$service_user" || exit 1
+   RUNNER_UID=$(id -u -- "$service_user") || exit 1
+   test "$RUNNER_UID" -gt 0 || exit 1
+   # RUNNER_DIR and this guest UID must also be recorded in host reset.conf.
+   (umask 077; printf 'RUNNER_DIR=%s\nRUNNER_UID=%s\n' "$RUNNER_DIR" "$RUNNER_UID" > /etc/homelab-runner/identity.conf)
    chown root:root /etc/homelab-runner/identity.conf
    chmod 0600 /etc/homelab-runner/identity.conf
-   python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --report
+   python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --report "$RUNNER_UID"
    install -d -o root -g root -m 0700 /var/lib/homelab-runner-witness
    install -d -o root -g root -m 0755 "/etc/systemd/system/$RUNNER_SERVICE.d"
    printf '[Unit]\nBindsTo=homelab-runner-witness.service\nAfter=homelab-runner-witness.service\n' > "/etc/systemd/system/$RUNNER_SERVICE.d/10-witness.conf"
@@ -696,6 +709,7 @@ rolled back; they are not the durable reset evidence.
    SNAPSHOT=<filtered-clean-snapshot>
    GUEST_SERVICE=<runner-service>.service
    RUNNER_DIR=<absolute-runner-install-directory>
+   RUNNER_UID=<numeric-runner-uid-in-guest>
    IDLE_SECONDS=30
    DIRTY_BUSY_TICKS=60
    LOCKFILE=/var/lib/homelab-runner-reset/reset.lock
@@ -717,7 +731,19 @@ rolled back; they are not the durable reset evidence.
    digits, slash, underscore and hyphen, with no trailing slash. It is retained
    as the expected guest installation identity. It must match the guest's
    root:root 0600 `/etc/homelab-runner/identity.conf`, whose entire content is
-   one `RUNNER_DIR=<absolute-path>` line with a final newline. Unknown/duplicate
+   exactly `RUNNER_DIR=<absolute-path>` then `RUNNER_UID=<decimal-uid>`, each
+   with a final newline. RUNNER_UID is required in both configs, is 1..4294967294
+   with no leading zero, and names the fixed guest service account, not a host
+   UID or the installation directory owner. The host passes both expected values
+   to every probe; either mismatch is UNKNOWN. The egress installer resolves the
+   managed unit's `User=` and checks its UID against the protected config before
+   installing anything. Keep the unit/drop-ins root-controlled and inspect
+   `DynamicUser=no`; account/unit changes require reviewed config and baseline
+   preparation. The host admission records also bind this UID. Existing configs
+   without it and old admission records are refused: upgrade the bundle and
+   configs together while held, and reconcile retained records through the
+   existing owner recovery protocol, never by deleting them to bypass refusal.
+   Unknown/duplicate
    keys, symlinked config ancestry, writable/non-root config ancestry, invalid
    paths and missing/non-executable binaries fail closed. Under that directory,
    `bin/Runner.Worker` and `bin/Runner.Listener` must resolve through the narrow
@@ -927,7 +953,7 @@ runs the identity helper's `--report` before any installation, printing numeric
 owner/group/mode for the install directory, `bin`, and both executables, plus
 an unconditional warning. Review job-user access through ancestors, groups and
 ACLs as well. Directory permissions are reported, not changed; W11c additionally
-refuses executable ownership outside root/the installation owner and group/other
+refuses executable ownership outside root/the configured runner UID and group/other
 write bits. Upstream self-update can still require runner-owner write access.
 If job code can overwrite
 or replace these binaries/directories, it can forge executable identity; that
