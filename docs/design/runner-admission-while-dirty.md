@@ -37,12 +37,25 @@ busy without this bound release does not grant drain authority. UNKNOWN stop,
 start or release delivery remains read-back-only, never permission to resubmit.
 A pre-existing pending latch still exits before PVE calls.
 
-Every racing guest operation uses the same bounded 250 ms lock wait, shorter
-than the 500 ms completion-relative monitor interval. Exit 75 means no state
-mutation/submission occurred; it refuses startup and skips that monitor tick
-without a spurious failure-handler VETO. Genuine monitor failure still invokes
-hold. Freshness is still required, and prolonged lock/transport failure cannot
-be called closed. See the runbook for host pending and recovery semantics.
+Ordinary guest operations use a bounded 250 ms lock wait, shorter than the
+500 ms completion-relative monitor interval. Exit 75 means no state mutation
+or submission occurred; it refuses startup and skips that monitor tick without
+a spurious failure-handler VETO. Safety `--hold`, including OnFailure, instead
+publishes a root-only, atomic, file- and directory-synced `revoke-request` nonce
+in persistent state **before** waiting up to two seconds. Exhaustion exits 1,
+retains the request and leaves closure unconfirmed. The next monitor consumes
+the request through the existing VETO/intent -> one stop -> read-back protocol;
+start/status and release cannot authorize the revoked session even with a
+fresh clean witness. Restart and runtime loss preserve that fence.
+
+The nonce is retained, not unlinked: a concurrent publisher must never lose
+its request to release cleanup. After confirmed original-stop settlement, a
+new HELD session captures the nonce; only its validated host release makes
+that acknowledgement usable. An unsettled restart preserves the older fence
+and still vetoes. Each later hold publishes a fresh nonce, invalidating even
+an in-progress release without overwriting its admission record. Freshness
+remains mandatory, and a stuck lock or alert is not proof of stop. See the
+runbook for recovery and NOT-RUN live acceptance.
 
 Stopped read-back accepts inactive or failed only with no systemd job,
 main/control process or populated unit cgroup (including descendant groups).

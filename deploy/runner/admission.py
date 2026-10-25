@@ -3,7 +3,8 @@
 
 A fresh /run session is issued by the boot unit; disk snapshots cannot release
 it. The host alone supplies a one-use release after settling reset completion.
-All mutations share a guest lock. An uncertain stop is only read back, never
+Admission mutations share a guest lock; a safety request is published before
+waiting for it. An uncertain stop is only read back, never
 submitted again, even after process death. Service state is bounded evidence,
 not proof of absence of unmanaged Listeners or remote job assignment.
 """
@@ -27,6 +28,7 @@ WITNESS = '/usr/local/lib/homelab-runner/job-witness.sh'
 ROOT_UID = ROOT_GID = 0
 MAX_AGE_NS = 2_000_000_000
 LOCK_WAIT_SECONDS = 0.25  # Less than the monitor's 500 ms completion-relative period.
+HOLD_LOCK_WAIT_SECONDS = 2.0  # Safety holds outwait ordinary contention, but are bounded.
 CGROUP_ROOT = Path('/sys/fs/cgroup')
 TOKEN = re.compile(r'[0-9a-f]{64}')
 GENERATION = re.compile(r'[1-9][0-9]{0,19}')
@@ -177,7 +179,7 @@ def observation(snapshot):
 def record(*, require_session=True):
     data = read(STATE / 'admission.json')
     fields = {'session', 'phase', 'token', 'generation', 'stop'}
-    if (not isinstance(data, dict) or not fields <= set(data) or set(data) - fields - {'stop_session', 'job'} or
+    if (not isinstance(data, dict) or not fields <= set(data) or set(data) - fields - {'stop_session', 'job', 'revoke'} or
             not isinstance(data['session'], str) or not TOKEN.fullmatch(data['session']) or
             data['phase'] not in ('HELD', 'RELEASED', 'VETO') or
             data['stop'] not in ('NONE', 'UNKNOWN', 'CLOSED')):
@@ -186,6 +188,9 @@ def record(*, require_session=True):
     # Its session identified the stop before admission sessions could rotate.
     data.setdefault('stop_session', data['session'] if data['stop'] != 'NONE' else '')
     data.setdefault('job', 0)
+    data.setdefault('revoke', '')
+    if not isinstance(data['revoke'], str) or (data['revoke'] and not TOKEN.fullmatch(data['revoke'])):
+        raise ValueError('invalid revocation fence')
     if type(data['job']) is not int or data['job'] not in (0, 1):
         raise ValueError('invalid authorized job record')
     if (not isinstance(data['stop_session'], str) or
@@ -195,6 +200,21 @@ def record(*, require_session=True):
     if require_session and read(RUNTIME / 'session') != data['session']:
         raise ValueError('boot session mismatch')
     return data
+
+
+def revoke_request():
+    protected(STATE, 0o700)
+    path = STATE / 'revoke-request'
+    if not path.exists() and not path.is_symlink():
+        return ''
+    value = read(path)
+    if not isinstance(value, str) or not TOKEN.fullmatch(value):
+        raise ValueError('invalid revocation request')
+    return value
+
+
+def revocation_pending(data):
+    return revoke_request() != data['revoke']
 
 
 def remove_marker():
@@ -222,20 +242,27 @@ def boot():
     # release may settle it. Corrupt retained records fail closed.
     path = STATE / 'admission.json'
     previous = record(require_session=False) if path.exists() or path.is_symlink() else {
-        'stop': 'NONE', 'stop_session': ''}
+        'stop': 'NONE', 'stop_session': '', 'revoke': ''}
+    # Only a NEW session after confirmed stop can nominate the current request
+    # for acknowledgement by host release. Restart before settlement preserves
+    # the pending fence, just like the original stop identity. Never unlink the
+    # request: a lock-free publisher could replace it while release is running.
+    revoke = revoke_request() if previous['stop'] == 'CLOSED' else previous['revoke']
     # No successful intermediate write grants authority. The release session
     # rotates, but the stop identity does not.
     session = secrets.token_hex(32)
     write(RUNTIME / 'session', session)
     write(STATE / 'admission.json', dict(session=session, phase='HELD',
                                       token='', generation='', stop=previous['stop'],
-                                      stop_session=previous['stop_session'], job=0))
+                                      stop_session=previous['stop_session'], job=0, revoke=revoke))
     remove_marker()
 
 
 def checked_observation():
-    _, snapshot = config()
     data = record()
+    if revocation_pending(data):
+        raise ValueError('admission revocation pending')
+    _, snapshot = config()
     if data['phase'] != 'RELEASED':
         raise ValueError('admission HELD')
     marker = read(RUNTIME / 'admissible')
@@ -296,10 +323,12 @@ def close(boot_hold=False):
 
 def monitor():
     data = record()
+    pending = True
     try:
+        pending = revocation_pending(data)
         data, marker, sample = checked_observation()
     except (ValueError, OSError, subprocess.SubprocessError):
-        close(boot_hold=data['phase'] == 'HELD')
+        close(boot_hold=data['phase'] == 'HELD' and not pending)
         return
     if sample['count'] == 1:
         if data['job'] == 0:
@@ -319,6 +348,9 @@ def release(session, token, generation):
     data = record()
     if data['phase'] != 'HELD' or data['session'] != session or data['token']:
         raise ValueError('release stale, duplicate or vetoed')
+    if revocation_pending(data):
+        close()
+        raise ValueError('release cannot discard pending revocation')
     if not releasable(unit_state(service)) or witness(snapshot) != generation:
         raise ValueError('release requires stopped runner and matching clean witness')
     # Consume FIRST. A crash loses availability, never renews a release. This
@@ -331,18 +363,18 @@ def release(session, token, generation):
 
 
 class LockBusy(BlockingIOError):
-    """No lock acquired: this invocation has submitted/written nothing."""
+    """No lock acquired; a safety hold has already published its request."""
 
 
 @contextlib.contextmanager
-def locked():
+def locked(*, hold=False):
     protected(STATE, 0o700)
     path = STATE / 'lock'
     if path.exists() or path.is_symlink():
         protected(path, 0o600)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        deadline = time.monotonic() + (HOLD_LOCK_WAIT_SECONDS if hold else LOCK_WAIT_SECONDS)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -350,7 +382,7 @@ def locked():
             except BlockingIOError:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise LockBusy('admission lock busy; no operation submitted') from None
+                    raise LockBusy('admission lock busy') from None
                 time.sleep(min(.01, remaining))
         yield
     finally:
@@ -370,8 +402,13 @@ def main(args):
     if args not in (['--check'], ['--monitor'], ['--hold'], ['--status']) and not (len(args) == 3 and args[0] == '--session') and not (
             len(args) == 4 and args[0] == '--release'):
         raise ValueError('invalid admission operation')
-    # All entrypoints share the same bounded wait, including the startup check.
-    with locked():
+    if args == ['--hold']:
+        # Atomic, root-only and file+directory synced before any lock wait.
+        # A unique nonce fences even an in-progress release; only a later held
+        # session can acknowledge it. Process death/cap exhaustion cannot lose
+        # this request, and it is NOT evidence that a stop was submitted.
+        write(STATE / 'revoke-request', secrets.token_hex(32))
+    with locked(hold=args == ['--hold']):
         if args == ['--check']:
             try:
                 check()
@@ -411,9 +448,13 @@ def main(args):
 
 
 def contention_status(args):
+    if args == ['--hold']:
+        return 1  # Request retained; closure unconfirmed, never non-submission.
     if args == ['--monitor']:
         try:
             data = record()
+            if revocation_pending(data):
+                return 1
             if data['phase'] == 'RELEASED':
                 marker = read(RUNTIME / 'admissible')
                 age = time.monotonic_ns() - marker['issued']
@@ -430,11 +471,13 @@ if __name__ == '__main__':
     try:
         main(sys.argv[1:])
     except LockBusy:
-        # 75 proves non-submission, unlike a transport timeout. The timer may
-        # observe again; do not turn ordinary lock overlap into a durable VETO.
+        # Ordinary 75 proves non-submission, unlike a transport timeout. A
+        # safety hold already persisted its request and must report failure.
         status = contention_status(sys.argv[1:])
         if status == 75:
             print('lock-busy:no-submission')
+        elif sys.argv[1:] == ['--hold']:
+            print('ALERT: revocation pending; stop unconfirmed', file=sys.stderr)
         sys.exit(status)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         # No record, environment or transport contents in diagnostics.

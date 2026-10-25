@@ -133,7 +133,7 @@ After exit, admission closes and the full existing idle interval and final
 Worker-absence check still precede shutdown/rollback. Unmanaged busy can still
 prevent cleanup and trigger STUCK, which remains owner-cleared only.
 
-Every guest operation (monitor, check, session, status, release, hold and boot)
+Ordinary guest operations (monitor, check, session, status, release and boot)
 waits up to **250 ms** for the shared lock, less than the monitor's 500 ms
 interval budget, polling at most every 10 ms. An exhausted wait exits **75**
 before state mutation or command submission. This is a definite non-submission,
@@ -144,12 +144,43 @@ OnFailure -> hold -> VETO. Startup still refuses on 75. A host drain-status read
 that invocation before a veto or pending latch is created; it is not dirty
 evidence. A transport exit 75 without that exact helper receipt remains
 observation uncertainty and follows the closure path. Other host command failures remain closed; a pending mutation is retained for explicit reconciliation,
-not blindly resent. A prolonged transaction or failed failure-handler hold
-still needs investigation; lock contention is not proof of continued freshness
-or a stopped service. If contention finds a stale, mismatched or unreadable released marker, the
-monitor exits 1 instead, activating the safety hold. That handler may itself
-fail to acquire a stuck lock; report UNKNOWN and investigate, never claim
-closure. Freshness guards remain mandatory on the next observation.
+not blindly resent. If contention finds a pending revocation or a stale,
+mismatched or unreadable released marker, the monitor exits 1 instead,
+activating the safety hold. Freshness guards remain mandatory.
+
+Safety `--hold` (including the failure unit's exact entrypoint) first publishes
+a fresh random nonce in `/var/lib/homelab-runner-admission/revoke-request`.
+The regular root:root 0600 file in the protected 0700 state directory uses
+atomic replacement, file fsync and directory fsync **without acquiring the
+admission lock**. Only then does hold wait up to **two seconds** for that lock,
+polling at most every 10 ms. This is the safety exception to ordinary contention:
+the request must survive handler death, lock exhaustion and `/run` loss. At
+the cap it exits **1**, alerts that stop is unconfirmed and leaves the request;
+it never returns the exit-75 non-submission receipt. A 400 ms collision is
+waited out normally. Stop intent is still written under the lock before any
+stop submission, and UNKNOWN still permits original read-back only.
+
+Before trusting witness/marker freshness, check/status and monitor compare
+the request nonce with the session's `revoke` fence. A mismatch denies startup
+and released status; the precheck only vetoes to avoid deadlocking its own
+systemd start transaction. Monitor forces VETO and performs the existing
+durable intent -> one stop -> read-back protocol. A held-session release with
+a mismatching nonce closes and refuses, even with a clean witness. The request
+alone never proves that stop was submitted or confirmed. A permanently stuck
+lock, failed persistence or unavailable systemd still requires alert and
+authoritative reconciliation; bounded waits do not promise bounded stop time.
+
+The nonce is deliberately retained rather than deleted. Boot preserves the
+older `revoke` fence while an original stop is unsettled, so restart cannot
+acknowledge a lost hold. After CLOSED read-back, a **new HELD session** captures
+the current nonce. Only a matching host release, after stopped/disabled/
+reconciled unit and clean witness validation, makes that acknowledgement usable.
+Boot alone grants nothing. If a pending request survived an unsettled restart,
+first reconcile closure; a subsequent new held session is required for release.
+This adds no automatic restart/release recovery. A concurrent hold always writes
+a new nonce; even if release already passed its checks, it cannot erase that
+nonce and the resulting grant fails the next check/status/monitor. Missing or
+malformed retained requests cannot match a previously acknowledged fence.
 
 `--status` remains read-only. A stopped unit that is enabled-for-boot or has an
 unreconciled failure reports `held-unreconciled`, not release-ready `held`.
@@ -233,9 +264,16 @@ All of the following remain **NOT RUN** against a live installation:
    beyond five starts and continue for at least 60 seconds in each phase.
 5. Run concurrent monitor/start-time check/host session/status/release/hold at
    the actual cadence. Require no spurious VETO, pending latch or second stop
-   for ordinary collisions. Exhaust the 250 ms wait separately: verify exit 75,
+   for ordinary collisions. Exhaust the ordinary 250 ms wait separately: verify exit 75,
    definite non-submission, startup refusal and retained host uncertainty where
-   applicable. A genuine launch/safety failure must still trigger hold.
+   applicable. A genuine launch/safety failure must still trigger hold. Hold
+   the real lock for 400 ms during the failure unit's exact `--hold` entrypoint:
+   require VETO and confirmed stop. Separately hold it past two seconds: require
+   exit 1 and a durable root-only revoke-request, then release the lock and run
+   a healthy monitor with fresh witness/marker evidence; require one stop and
+   VETO. Repeat across handler death, boot-gate restart and runtime loss. Test
+   same-session release refusal, new-session acknowledgement only after original
+   stop settlement and host validation, and another request racing release.
 6. Inject lost response, crash and lock overlap at stop, guest start, restored
    validation, pending settlement, release delivery and managed start. Reconcile
    original outcomes without resubmission. Include failed units with retained
@@ -254,6 +292,11 @@ It also detects/cancels a synthetic second assignment. Existing marker,
 UNKNOWN/restart, reset, identity and mutation suites remain required. Fixture
 success proves source behavior only, not live timing, power-loss durability,
 root/job isolation, binary integrity, remote assignment or readiness.
+
+The failure-hold regressions run with
+`python3 -m unittest discover -s tests/ci -p test_runner_revocation.py -v`.
+They use the real CLI/flock with fake systemd and include the 400 ms review
+scenario, cap exhaustion, restart recovery and a short-deadline mutation guard.
 
 ## Boundaries and prerequisites
 

@@ -503,7 +503,7 @@ else: sys.exit(99)
                 self.assertFalse((self.guest / 'active').exists())
                 commands = [json.loads(line) for line in (self.guest / 'calls').read_text().splitlines()]
                 stops = sum(c[0] == 'stop' for c in commands)
-                self.invoke('--hold', allowed=(0, 75))
+                self.invoke('--hold')
                 self.invoke('--monitor', allowed=(0, 75))
                 again = [json.loads(line) for line in (self.guest / 'calls').read_text().splitlines()]
                 self.assertEqual(sum(c[0] == 'stop' for c in again), stops, 'resubmitted stop')
@@ -521,7 +521,7 @@ else: sys.exit(99)
         before = (self.guest / 'state/admission.json').read_bytes()
         with (self.guest / 'state/lock').open('r+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            for args in (('--monitor',), ('--check',), ('--status',), ('--hold',),
+            for args in (('--monitor',), ('--check',), ('--status',),
                          ('--session', 'runner-test.service', 'clean-synthetic'),
                          ('--release', session, 'd' * 64, '1')):
                 self.assertEqual(self.invoke(*args, allowed=(75,)).stdout, 'lock-busy:no-submission\n')

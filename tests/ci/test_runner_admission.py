@@ -475,12 +475,12 @@ class AdmissionMonitor(unittest.TestCase):
         with mock.patch.object(self.case.gate.fcntl, 'flock', flock):
             try:
                 with self.case.gate.locked():
-                    worker.start()
-                    self.assertTrue(attempting.wait(5), 'handler did not reach the lock')
-                    self.assertFalse(finished.wait(.1), 'handler abandoned its veto on lock overlap')
                     # An already-authorized release owns the lock first.
                     self.case.release()
                     self.case.active = True
+                    worker.start()
+                    self.assertTrue(attempting.wait(5), 'handler did not reach the lock')
+                    self.assertFalse(finished.wait(.4), 'handler abandoned its veto on lock overlap')
             finally:
                 # Always release the lock before joining, including red runs.
                 worker.join(5)
@@ -744,7 +744,7 @@ ADMISSION_MUTANTS = [
      'AdmissionMonitor', 'test_failed_monitor_launch_latches_and_never_replays_unknown'),
     ('failure-start-budget', 'homelab-runner-admission-failure.service', 'StartLimitIntervalSec=0\n', '',
      'AdmissionMonitor', 'test_failed_monitor_launch_latches_and_never_replays_unknown'),
-    ('failure-lock-overlap', 'admission.py', 'LOCK_WAIT_SECONDS = 0.25', 'LOCK_WAIT_SECONDS = 0',
+    ('failure-lock-overlap', 'admission.py', 'HOLD_LOCK_WAIT_SECONDS = 2.0', 'HOLD_LOCK_WAIT_SECONDS = 0.25',
      'AdmissionMonitor', 'test_failed_monitor_waits_for_concurrent_release_before_veto'),
     ('veto-sync-in-conditional', 'host-admission.sh', '    sync -f "$file" || exit 1', '    sync -f "$file"',
      'AdmissionProtocol', 'test_unknown_worker_durability_failure_cannot_submit_stop'),
