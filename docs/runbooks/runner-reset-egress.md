@@ -38,7 +38,8 @@ Boot issues a fresh session in **HELD**, removes any admissible marker and
 preserves any original stop identity and UNKNOWN outcome, including across
 same-boot gate restarts and interrupted initialization. A restored disk
 marker never grants boot authority. Only a host release following completed,
-validated reset can consume that session once. `--read-admission` still
+validated reset, or the explicit installation bootstrap below, can consume
+that session once. `--read-admission` still
 requires a zero witness counter for release and startup. The separate
 `--read-observation` returns a coherent generation/counter/Worker sample for
 monitoring a released generation; it does not authorize a release.
@@ -200,6 +201,63 @@ settles pending, persists release authority, delivers once, reads back that
 binding and then journals/submits one start. UNKNOWN delivery/start is never
 retry authority. A delivered release alone does not start the runner.
 
+### Explicit first release from the clean baseline
+
+The normal timer deliberately does nothing to a clean HELD guest. Zero is
+necessary for release but is never host authorization. Initial installation
+uses two operator-invoked host modes, both requiring the exact configured
+snapshot confirmation, the existing exclusive host lock and protected config:
+
+```sh
+/usr/local/lib/homelab-runner/runner-reset.sh --record-baseline --confirm-baseline "$CLEAN_SNAPSHOT"
+/usr/local/lib/homelab-runner/runner-reset.sh --bootstrap-release --confirm-baseline "$CLEAN_SNAPSHOT"
+```
+
+These commands are separate installation steps; **never put either in the
+timer/service**. `--record-baseline` records the operator's completed capture
+attestation and validates the booted clean HELD guest; it does not release or
+start anything. The root-only `baseline` receipt contains VMID, hostname,
+snapshot, runner service/install directory, SHA-256 hashes of the protected
+host config and complete current/snapshot PVE config read-backs, and the
+current guest session and witness generation. Atomic hard-link publication
+refuses to replace any existing receipt (including a symlink), syncing the
+file and directory. Configuration hashes detect drift; they do not authenticate
+snapshot contents or storage identity. The owner must verify the captured
+disk and snapshot order in the installation step.
+
+Both commands refuse pending, STUCK, dirty-busy, admission-veto, prior
+completion/release receipts or a consumed bootstrap **before PVE calls**.
+The guest's locked, read-only `--bootstrap-status` checks the exact service
+and snapshot, an unused HELD session, no UNKNOWN stop or pending revocation,
+no admissible marker, inactive/disabled/reconciled and process-free unit,
+and a fresh coherent zero/Worker-free witness generation. The host also
+probes Worker absence independently. Bootstrap compares all these bindings
+to the immutable receipt and revalidates target/config, guest generation
+and Worker absence before consuming authority. Do not restart the guest,
+gate or witness, or change configuration, between recording and bootstrap:
+the receipt is bound to that current generation, never a replacement session.
+
+`bootstrap-used` is durably published once before any release submission.
+Then the host records `pending` with `step=bootstrap-release` and enters the
+**same** completion/release receipt and delivery path as normal reset:
+completed receipt -> pending settlement -> release receipt -> durable release
+intent -> one guest release -> matching authoritative guest status -> durable
+start-runner intent -> one start -> active read-back. Bootstrap does not
+shutdown, rollback, create a new generation or submit a stop. The guest also
+revalidates clean/disabled/stopped state on release and its precheck on start.
+
+Any crash or lost reply retains evidence; UNKNOWN requires reading back the
+original guest admission/session/token/generation and original systemd job.
+A lost release reply never triggers start. A lost start reply can mean an
+active runner. Disable the timer and preserve the receipts and pending
+record during owner reconciliation; use the existing confirmed pending-clear
+procedure only after settlement. Never rerun bootstrap to recover either
+outcome. Even clearing pending or rebooting cannot reuse `bootstrap-used`.
+A crash after consumption but before submission loses availability, not
+authority; further recovery is an exact owner decision. Do not delete or
+rewrite receipts to bypass refusal. Do not stop the witness to manufacture a
+dirty counter for first release.
+
 For a failed runner unit, preserve its original Result, ExecMainStatus, Job,
 cgroup/process read-back and admission records. With the owner-approved exact
 recovery target and the timer disabled, first settle any outstanding operation
@@ -235,6 +293,18 @@ image is incompatible. Verify `systemctl show -p ActiveState -p Job --
 empty Job for no pending job), plus the additional process/cgroup/Result/boot
 properties consumed by the gate. The offline parser is not installed proof.
 
+After the snapshot task succeeds, read back its exact target/config and
+NEWEST position. With the timer disabled, record durable intent for one guest
+boot, submit it once and read back running plus witness readiness. The runner
+must remain DISABLED/inactive/HELD, with counter 0 and no Worker. In this same
+installation step run `--record-baseline --confirm-baseline "$CLEAN_SNAPSHOT"`
+on the host and retain the protected receipt outside the rollback guest.
+Verify the receipt and its identity before the separately authorized
+`--bootstrap-release --confirm-baseline "$CLEAN_SNAPSHOT"`. Read back matching
+completed/release receipts, current RELEASED session and managed service
+activity with no pending latch. Only then resume the normal timer as authorized.
+Do not create an intermediate dirty generation or manually start the Listener.
+
 All of the following remain **NOT RUN** against a live installation:
 
 1. Restore the new baseline: require DISABLED, HELD, clean witness, no Worker,
@@ -243,9 +313,13 @@ All of the following remain **NOT RUN** against a live installation:
    starts. Inject a refused ExecStartPre; verify failed-and-empty counts as
    stopped, release refuses until the intent-logged reset-failed recovery, and
    enabled-for-boot is rejected independently.
-2. Dispatch a harmless acceptance workflow under the owner's exact authorization.
-   Observe boot -> release -> start -> first Worker -> job exit -> Listener exit
-   or confirmed monitor stop -> host reset. Require that the **authorized job
+2. From the actual captured baseline, alternate monitor and normal host ticks
+   three times: require HELD, counter 0, inactive runner and no host mutation.
+   Record the baseline receipt and perform the explicit bootstrap above. Under
+   the owner's exact authorization, dispatch a harmless acceptance workflow.
+   Observe boot HELD -> bootstrap -> release -> start -> first Worker -> job
+   exit -> Listener exit or confirmed monitor stop -> host reset -> new release.
+   Require that the **authorized job
    completes** and **no job is cancelled** in the normal case. Correlate job
    result, witness 0 -> 1, job=1, stop intent/read-back and fresh held session;
    inspect no pending latch or spurious VETO during the running job.
@@ -278,6 +352,13 @@ All of the following remain **NOT RUN** against a live installation:
    validation, pending settlement, release delivery and managed start. Reconcile
    original outcomes without resubmission. Include failed units with retained
    main/child processes and queued systemd jobs; they remain UNKNOWN.
+   Include bootstrap receipt/claim durability, release delivery and start
+   fault windows. Verify missing/unsafe/changed receipts, wrong snapshot or
+   target/config, enabled boot, failed/active unit, Worker presence, stale/gap/
+   dead/incoherent witness, VETO/revocation, pending/STUCK/dirty-busy and repeat
+   bootstrap all refuse without release/start. Verify repetition remains
+   refused after guest reboot or reconciled pending-clear, and a zero witness
+   with a valid receipt still cannot make the normal timer bootstrap.
 7. Perform the existing no-sudo, egress, canary-erasure, required-check and A4/
    unmanaged Listener acceptance separately. Retain sanitized evidence outside
    the guest. Exact live targets/snapshots/fault windows, installed-version and
@@ -286,12 +367,19 @@ All of the following remain **NOT RUN** against a live installation:
 The executable offline timeline is
 `python3 -m unittest discover -s tests/ci -p test_runner_drain.py -v`.
 It uses the real admission CLI and host scripts with fake systemd, witness and
-PVE transport, repeats the full host sequence for 12 generations alongside a
+PVE transport, begins at the captured clean HELD baseline and explicitly
+records/bootstrap-releases it without an injected dirty counter, then repeats
+the full host reset sequence for 12 generations alongside a
 500 ms monitor loop, and models natural Listener exit and post-job closure.
 It also detects/cancels a synthetic second assignment. Existing marker,
 UNKNOWN/restart, reset, identity and mutation suites remain required. Fixture
 success proves source behavior only, not live timing, power-loss durability,
 root/job isolation, binary integrity, remote assignment or readiness.
+
+`python3 -m unittest discover -s tests/ci -p test_runner_bootstrap.py -v`
+checks bootstrap preconditions, immutable receipts, one-use authority, intent
+ordering, UNKNOWN read-back/no replay and behavioral mutation guards. Platform
+commands and host syncs are faked; disk power-loss acceptance remains NOT RUN.
 
 The failure-hold regressions run with
 `python3 -m unittest discover -s tests/ci -p test_runner_revocation.py -v`.

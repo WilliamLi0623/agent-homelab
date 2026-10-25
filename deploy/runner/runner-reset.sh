@@ -5,7 +5,7 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/common.sh"
 require_root
 mode=${1:---dry-run}
-[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live || $mode == --reconcile-admission ) ) || ( $# == 2 && $mode == --clear-pending && $2 == --confirm-reconciled ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live|--reconcile-admission] | --clear-pending --confirm-reconciled'
+[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live || $mode == --reconcile-admission ) ) || ( $# == 2 && $mode == --clear-pending && $2 == --confirm-reconciled ) || ( $# == 3 && ( $mode == --record-baseline || $mode == --bootstrap-release ) && $2 == --confirm-baseline ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live|--reconcile-admission] | --clear-pending --confirm-reconciled | --record-baseline|--bootstrap-release --confirm-baseline SNAPSHOT'
 CONFIG=/etc/homelab-runner/reset.conf
 trusted_path "$CONFIG"
 [[ -f $CONFIG ]] || die 'config must be a regular file'
@@ -72,7 +72,7 @@ pending_status() {
         while IFS='=' read -r key value; do
             if [[ $key == step ]]; then
                 case "$value" in
-                    stuck-stop-runner|stop-runner|shutdown|rollback|start|release|start-runner) log "unconfirmed step=$value" ;;
+                    stuck-stop-runner|stop-runner|shutdown|rollback|start|bootstrap-release|release|start-runner) log "unconfirmed step=$value" ;;
                     *) log 'unconfirmed step=unrecognized; inspect the protected record locally' ;;
                 esac
             fi
@@ -90,6 +90,7 @@ fi
 
 trusted_path "$HERE/host-admission.sh"
 source "$HERE/host-admission.sh"
+admission_bootstrap_fence "${3:-}"
 admission_load
 
 # Host-only ticks survive reboot; neither date nor guest state can age them out.
@@ -174,6 +175,10 @@ validate_target() {
     snapshot_config=$(timeout 30 pct config "$VMID" --snapshot "$SNAPSHOT" 2>/dev/null) || refuse 'snapshot does not exist'
     validate_config "$snapshot_config" snapshot
     admission_storage_check
+    # Used only by the explicit baseline receipt; retain the complete observed
+    # configuration, not just the minimum reset identity fields.
+    current_config=$config
+    baseline_config=$snapshot_config
 }
 guest_state() {
     local state
@@ -238,6 +243,11 @@ if [[ $mode == --clear-pending ]]; then
     log "operator confirmed reconciliation; clearing latch only; guest=$state"
     rm -- "$PENDING"
     sync -f "$STATE_DIR"
+    exit 0
+fi
+
+if [[ $mode == --record-baseline || $mode == --bootstrap-release ]]; then
+    admission_bootstrap
     exit 0
 fi
 

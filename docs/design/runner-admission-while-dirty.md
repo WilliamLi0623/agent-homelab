@@ -37,6 +37,21 @@ busy without this bound release does not grant drain authority. UNKNOWN stop,
 start or release delivery remains read-back-only, never permission to resubmit.
 A pre-existing pending latch still exits before PVE calls.
 
+The first clean HELD baseline has an explicit installation transition:
+`runner-reset.sh --record-baseline --confirm-baseline <snapshot>` creates an
+immutable host receipt after capture/boot verification; separately authorized
+`--bootstrap-release --confirm-baseline <snapshot>` consumes it for the current
+held session and coherent zero witness generation. Both require the exact
+target/config identity, inactive and DISABLED runner, no Worker, no unsafe
+guest admission state and no retained pending/STUCK/dirty-busy/veto/prior
+release evidence. The receipt binds complete host/current/snapshot config
+hashes and guest generation; bootstrap revalidates them under the host lock.
+An immutable `bootstrap-used` claim precedes the shared normal completion,
+release, read-back and once-only managed-start protocol. Lost replies are
+UNKNOWN, never permission to resubmit, even after pending-clear or guest boot.
+The timer remains dirty-only and never bootstraps from a zero witness. See the
+runbook for the exact capture/receipt ordering and owner recovery boundaries.
+
 Ordinary guest operations use a bounded 250 ms lock wait, shorter than the
 500 ms completion-relative monitor interval. Exit 75 means no state mutation
 or submission occurred; it refuses startup and skips that monitor tick without
@@ -68,8 +83,9 @@ snapshot must be NEWEST; both services are stopped for witness baseline reset,
 and host/guest SNAPSHOT settings must match the new capture.
 
 [Offline drain model](../../tests/ci/test_runner_drain.py) executes the real
-host and guest protocol with platform fakes, including concurrent monitor and
-full host calls across repeated generations. Existing admission, identity,
+host and guest protocol with platform fakes, starting from the captured clean
+HELD baseline through explicit bootstrap, then concurrent monitor and full
+host calls across repeated generations. Existing admission, identity,
 reset and mutation regressions remain required. The
 [runbook](../runbooks/runner-reset-egress.md#w11-source-status-and-unperformed-acceptance)
 defines precise state/read-back semantics, deployment ordering and NOT-RUN

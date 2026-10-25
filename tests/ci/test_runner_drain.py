@@ -363,6 +363,8 @@ class DrainTimeline(unittest.TestCase):
 import json, pathlib, sys
 base = pathlib.Path(__file__).parent
 sample = json.loads((base / 'sample').read_text())
+if (base / 'witness-fault').exists(): sys.exit(2)
+if sys.argv[2] != 'clean-synthetic': sys.exit(2)
 if sys.argv[1] == '--read-counter': print(sample['count'])
 elif sys.argv[1] == '--read-admission':
     if sample['count'] or sample['workers']: sys.exit(2)
@@ -390,6 +392,8 @@ elif args[0] == 'show':
     state = 'active' if active.exists() else 'inactive'
     fields = dict(ActiveState=state, Job='', MainPID='0', ControlPID='0',
                   ControlGroup='', UnitFileState='disabled', Result='success')
+    if (base / 'unit-overrides').exists():
+        fields.update(json.loads((base / 'unit-overrides').read_text()))
     if '--value' in args: print(state)
     else:
         for key, value in fields.items():
@@ -418,8 +422,22 @@ else: sys.exit(99)
         gate.write_text(body)
         self.sample(0, [])
         self.invoke('--boot')
+        # Freeze exactly the initial HELD/disabled/zero disk state. The fake
+        # platform restores these bytes on rollback, rather than manufacturing
+        # a dirty first reset or preserving the previous live admission record.
+        (guest / 'captured-admission').write_bytes((guest / 'state/admission.json').read_bytes())
+        (guest / 'captured-sample').write_bytes((guest / 'sample').read_bytes())
         pct = self.case.bin / 'pct'
         body = pct.read_text()
+        # A stopped fake guest cannot execute timer callbacks. Serialize fake
+        # power transitions with in-flight monitor calls, as guest shutdown
+        # does, while host admission calls still race the running monitor.
+        body = body.replace('command = args[0]', """command = args[0]
+if command in ('shutdown', 'rollback', 'start'):
+    import fcntl
+    power = (base / 'power.lock').open('a')
+    fcntl.flock(power, fcntl.LOCK_EX)
+""")
         insertion = f"""
     import subprocess
     guest = pathlib.Path({str(guest)!r})
@@ -430,10 +448,18 @@ else: sys.exit(99)
     if sub[:1] == ['systemctl'] and sub[-1] == 'runner-test.service':
         sys.exit(subprocess.run([{str(ctl)!r}, *sub[1:]]).returncode)
     if sub[:3] == ['/bin/bash', '-p', '-c']:
-        print('busy' if json.loads((guest / 'sample').read_text())['workers'] else 'absent')
+        print('busy' if (guest / 'external-worker').exists() or json.loads((guest / 'sample').read_text())['workers'] else 'absent')
         sys.exit(0)
 """
         body = body.replace('    sub = args[3:]', '    sub = args[3:]\n' + insertion)
+        body = body.replace("    (base / 'restored').touch()", f"""
+    (base / 'restored').touch()
+    guest = pathlib.Path({str(guest)!r})
+    (guest / 'state/admission.json').write_bytes((guest / 'captured-admission').read_bytes())
+    (guest / 'sample').write_bytes((guest / 'captured-sample').read_bytes())
+    for path in (guest / 'runtime').iterdir(): path.unlink()
+    (guest / 'state/revoke-request').unlink(missing_ok=True)
+""")
         body = body.replace("    (base / 'state').write_text('stopped' if scenario == 'start-stopped' else 'running')", f"""
     (base / 'state').write_text('running')
     import subprocess
@@ -449,8 +475,15 @@ else: sys.exit(99)
         temporary.replace(self.guest / 'sample')
 
     def invoke(self, *args, allowed=(0,)):
-        result = subprocess.run(['/usr/bin/python3', '-I', '-S', str(self.gate), *args],
-                                text=True, capture_output=True, timeout=5)
+        with contextlib.ExitStack() as stack:
+            if args == ('--monitor',):
+                lock = stack.enter_context((self.base / 'power.lock').open('a'))
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                state = self.base / 'state'
+                if state.exists() and state.read_text() != 'running':
+                    return subprocess.CompletedProcess(args, 0, '', '')
+            result = subprocess.run(['/usr/bin/python3', '-I', '-S', str(self.gate), *args],
+                                    text=True, capture_output=True, timeout=5)
         self.assertIn(result.returncode, allowed, result.stderr)
         return result
 
@@ -459,6 +492,34 @@ else: sys.exit(99)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.case.state / 'pending').exists())
         return calls
+
+    def baseline_command(self, mode, snapshot='clean-synthetic'):
+        return subprocess.run(
+            ['bash', str(self.base / 'runner-reset.sh'), mode, '--confirm-baseline', snapshot],
+            env=dict(os.environ, RUNNER_CASE=str(self.base)),
+            text=True, capture_output=True, timeout=15)
+
+    def bootstrap(self):
+        for mode in ('--record-baseline', '--bootstrap-release'):
+            result = self.baseline_command(mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.case.state / 'pending').exists())
+
+    def test_clean_boot_requires_explicit_bootstrap(self):
+        # Review R1 reproduction: normal timer ticks must keep this captured
+        # zero/disabled/HELD baseline closed, with no injected dirty counter.
+        for _ in range(3):
+            self.invoke('--monitor')
+            self.assertEqual(self.case.mutations(self.host()), [])
+            record = json.loads((self.guest / 'state/admission.json').read_text())
+            self.assertEqual((record['phase'], record['stop']), ('HELD', 'CLOSED'))
+            self.assertFalse((self.guest / 'active').exists())
+        session = record['session']
+        self.bootstrap()
+        record = json.loads((self.guest / 'state/admission.json').read_text())
+        self.assertEqual(record['phase'], 'RELEASED')
+        self.assertEqual(record['session'], session, 'bootstrap must use the current generation')
+        self.assertTrue((self.guest / 'active').exists())
 
     def test_whole_timeline_with_monitor_and_host_concurrently(self):
         period = admission.seconds(admission.unit_config(
@@ -475,9 +536,9 @@ else: sys.exit(99)
         thread = threading.Thread(target=monitor)
         thread.start()
         try:
-            # First reset starts HELD and restores a fresh release. Each later
-            # pass repeats the FULL host reset/session/status/release/start path.
-            self.sample(2, [])
+            # Start from the actual clean/disabled/HELD capture. Only the
+            # explicit operator bootstrap may supply its first release.
+            self.bootstrap()
             for iteration in range(12):
                 self.host()
                 record = json.loads((self.guest / 'state/admission.json').read_text())
@@ -488,7 +549,8 @@ else: sys.exit(99)
                 self.sample(1, ['301'])
                 time.sleep(period + .1)
                 self.host()  # Busy authorized job must defer without a latch.
-                self.assertTrue((self.guest / 'active').exists())
+                self.assertTrue((self.guest / 'active').exists(),
+                                (iteration, (self.guest / 'state/admission.json').read_text(), errors))
                 self.assertFalse((self.guest / 'cancelled').exists())
                 self.sample(1, [])
                 if iteration % 2: (self.guest / 'active').unlink()  # --once natural exit
@@ -536,8 +598,7 @@ else: sys.exit(99)
                          ['Service']['SuccessExitStatus'], '75')
 
     def test_detectable_second_assignment_is_cancelled_and_latched(self):
-        self.sample(2, [])
-        self.host()
+        self.bootstrap()
         self.sample(1, ['301'])
         self.invoke('--monitor')
         self.assertFalse((self.guest / 'cancelled').exists())

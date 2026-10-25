@@ -362,6 +362,27 @@ def release(session, token, generation):
                                      generation=generation, issued=time.monotonic_ns()))
 
 
+def bootstrap_status(service, snapshot):
+    """Read-only proof for operator bootstrap; ordinary status also covers VETO."""
+    if (service, snapshot) != config():
+        raise ValueError('host/guest bootstrap binding mismatch')
+    data = record()
+    if (data['phase'] != 'HELD' or data['token'] or data['job'] or
+            data['stop'] == 'UNKNOWN' or revocation_pending(data)):
+        raise ValueError('bootstrap requires an unused held session')
+    marker = RUNTIME / 'admissible'
+    if marker.exists() or marker.is_symlink():
+        raise ValueError('bootstrap marker must be absent')
+    if not releasable(unit_state(service)):
+        raise ValueError('bootstrap runner must be inactive and disabled')
+    generation = witness(snapshot)
+    sample = observation(snapshot)
+    if (sample != dict(generation=generation, count=0, workers=[]) or
+            witness(snapshot) != generation):
+        raise ValueError('bootstrap witness changed or is not clean')
+    print('held:' + data['session'] + ':' + generation)
+
+
 class LockBusy(BlockingIOError):
     """No lock acquired; a safety hold has already published its request."""
 
@@ -399,7 +420,7 @@ def main(args):
         with locked():
             boot()
         return
-    if args not in (['--check'], ['--monitor'], ['--hold'], ['--status']) and not (len(args) == 3 and args[0] == '--session') and not (
+    if args not in (['--check'], ['--monitor'], ['--hold'], ['--status']) and not (len(args) == 3 and args[0] in ('--session', '--bootstrap-status')) and not (
             len(args) == 4 and args[0] == '--release'):
         raise ValueError('invalid admission operation')
     if args == ['--hold']:
@@ -426,6 +447,8 @@ def main(args):
         elif args == ['--hold']:
             close()
             print('closed')
+        elif args[0] == '--bootstrap-status':
+            bootstrap_status(*args[1:])
         elif args[0] == '--session':
             if tuple(args[1:]) != config():
                 raise ValueError('host/guest admission binding mismatch')
