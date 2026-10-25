@@ -165,6 +165,7 @@ func testBudget() runcontract.Budget {
 func testConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := Config{RunBudget: testBudget(),
+		sshTrust:          sshTrust{knownHosts: "/synthetic/known_hosts", identity: "/synthetic/identity", login: "worker"},
 		StatePath:         filepath.Join(t.TempDir(), "operations.json"),
 		ClientGeneration:  1,
 		VM101Host:         "vm101",

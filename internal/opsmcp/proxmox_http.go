@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -20,6 +23,7 @@ import (
 // from deployment configuration (env var name in Config.TokenEnvVar), never
 // from source.
 type ProxmoxHTTPConfig struct {
+	RootCAs     *x509.CertPool
 	BaseURL     string
 	Node        string
 	Pool        string
@@ -46,7 +50,16 @@ type ProxmoxHTTP struct {
 func NewProxmoxHTTP(config ProxmoxHTTPConfig) *ProxmoxHTTP {
 	client := config.Client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		roots := x509.NewCertPool() // An absent pin trusts nothing, never system roots.
+		if config.RootCAs != nil {
+			roots = config.RootCAs.Clone()
+		}
+		client = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+			Proxy:               nil, // Ignore HTTP(S)_PROXY, ALL_PROXY and NO_PROXY.
+			DialContext:         (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
+			TLSClientConfig:     &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+			TLSHandshakeTimeout: 10 * time.Second,
+		}}
 	}
 	// Never follow redirects: a redirect on a mutating call keeps the outcome
 	// UNKNOWN (H4) instead of resubmitting credentials or bodies elsewhere.

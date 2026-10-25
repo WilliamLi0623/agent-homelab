@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -20,13 +19,19 @@ import (
 
 // ForcedSSH observes the versioned native contract. Production mutations and
 // settlement stay fenced pending custody and cancellation acceptance.
-type ForcedSSH struct{ config Config }
+type ForcedSSH struct {
+	config Config
+	trust  sshTrust
+}
 
 func NewSSHExecutor(c Config) (*ForcedSSH, error) {
 	if !filepath.IsAbs(c.SSHBinary) || c.StatePath == "" || len(c.SSHHosts) == 0 {
 		return nil, ErrInvalidArguments
 	}
-	return &ForcedSSH{c}, nil
+	if c.sshTrust.knownHosts == "" || c.sshTrust.identity == "" || !sshLogin.MatchString(c.sshTrust.login) {
+		return nil, &ConfigError{"ssh_trust"}
+	}
+	return &ForcedSSH{config: c, trust: c.sshTrust}, nil
 }
 
 // RunIdentity binds the complete request to a stable platform run identifier.
@@ -113,8 +118,6 @@ func (b *boundedCapture) Write(p []byte) (int, error) {
 	return b.buffer.Write(p)
 }
 
-var sshHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]{0,253}$`)
-
 func remoteQuote(v string) string { return "'" + strings.ReplaceAll(v, "'", "'\\''") + "'" }
 func (s *ForcedSSH) command(ctx context.Context, r StartRunRequest, action string) ([]byte, error) {
 	switch action {
@@ -124,8 +127,11 @@ func (s *ForcedSSH) command(ctx context.Context, r StartRunRequest, action strin
 	default:
 		return nil, ErrInvalidArguments
 	}
-	if !contains(s.config.SSHHosts, r.Host) || !sshHost.MatchString(r.Host) {
+	if !contains(s.config.SSHHosts, r.Host) || !validSSHHost(r.Host) {
 		return nil, ErrInvalidArguments
+	}
+	if s.trust.knownHosts == "" || s.trust.identity == "" || !sshLogin.MatchString(s.trust.login) {
+		return nil, &ConfigError{"ssh_trust"}
 	}
 	words := []string{action, "--protocol-version", "1", "--run-id", runIdentity(r)}
 	for i := range words {
@@ -139,6 +145,9 @@ func (s *ForcedSSH) command(ctx context.Context, r StartRunRequest, action strin
 		"-F", os.DevNull, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 		"-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
 		"-o", "PermitLocalCommand=no", "-o", "ProxyCommand=none", "-o", "ProxyJump=none",
+		"-o", "UserKnownHostsFile="+s.trust.knownHosts, "-o", "GlobalKnownHostsFile="+os.DevNull,
+		"-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i", s.trust.identity, "-l", s.trust.login,
+		"-o", "CertificateFile=none", "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no", "-o", "UpdateHostKeys=no",
 		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
 		"--", r.Host, strings.Join(words, " "))
 	limit := 4096

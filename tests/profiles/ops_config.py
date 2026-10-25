@@ -5,6 +5,7 @@ CLI is a test bridge: JSON in/out may contain resolved values and must stay on
 private pipes. Use validate_templates.py --check-ops-inputs for a value-free
 prelaunch check. Neither command installs a runtime admission gate.
 """
+import ipaddress
 import json
 from pathlib import PurePosixPath
 import re
@@ -14,7 +15,10 @@ from urllib.parse import urlsplit
 PROFILES = ('shared', 'planner', 'scheduler', 'runner', 'vm101-runner')
 INPUTS = tuple('HOMELAB_OPS_MCP_' + name for name in (
     'PVE_BASE_URL', 'PVE_NODE', 'PVE_TOKEN', 'SSH_HOSTS', 'VM101_HOST',
-    'SSH_BINARY', 'STATE_PATH', 'CLIENT_GENERATION', 'AUDIT_PATH', 'MAX_WORKERS', 'MAX_LARGE', 'RUN_RUNTIME_SECONDS', 'RUN_FILE_SIZE_BYTES'))
+    'SSH_BINARY', 'WORKER_HOSTS_FILE', 'SSH_KNOWN_HOSTS_FILE',
+    'SSH_IDENTITY_FILE', 'SSH_LOGIN_FILE', 'PVE_CA_FILE', 'CUSTODY_ROOT',
+    'STATE_PATH', 'CLIENT_GENERATION', 'AUDIT_PATH', 'MAX_WORKERS', 'MAX_LARGE',
+    'RUN_RUNTIME_SECONDS', 'RUN_FILE_SIZE_BYTES'))
 ENVIRONMENT = {name: '${' + name + '}' for name in INPUTS}
 ENVIRONMENT['HOMELAB_OPS_MCP_VM101_MAX_RUNS'] = '0'
 
@@ -57,6 +61,16 @@ def absolute_path(value):
     return path
 
 
+def valid_host(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return (0 < len(host) <= 253 and all(
+            re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label)
+            for label in host.split('.')))
+
+
 def validate_values(env):
     for value in env.values():
         if (type(value) is not str or not value or value.strip() != value or
@@ -78,8 +92,8 @@ def validate_values(env):
     if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,95}', get('PVE_NODE')) is None:
         raise ConfigError()
     hosts = get('SSH_HOSTS').split(',')
-    if (len(set(hosts)) != len(hosts) or get('VM101_HOST') not in hosts or
-            any(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@-]{0,253}', h) is None for h in hosts)):
+    if (len({h.lower() for h in hosts}) != len(hosts) or get('VM101_HOST') not in hosts or
+            any(not valid_host(h) for h in hosts)):
         raise ConfigError()
     for name in ('MAX_WORKERS', 'MAX_LARGE'):
         value = get(name)
@@ -102,6 +116,16 @@ def validate_values(env):
             state.parent != audit.parent or state.parent == PurePosixPath('/')):
         raise ConfigError()
     absolute_path(get('SSH_BINARY'))
+    for name in ('WORKER_HOSTS_FILE', 'SSH_KNOWN_HOSTS_FILE', 'SSH_IDENTITY_FILE',
+                 'SSH_LOGIN_FILE', 'PVE_CA_FILE', 'CUSTODY_ROOT'):
+        value = get(name)
+        if any(c.isspace() or c in ("%", "~", "\\", '"', "'") for c in value):
+            raise ConfigError()
+        if absolute_path(value) == PurePosixPath('/'):
+            raise ConfigError()
+    custody = absolute_path(get('CUSTODY_ROOT'))
+    if custody == state.parent or custody in state.parents or state.parent in custody.parents:
+        raise ConfigError()
 
 
 def render(templates, bindings):

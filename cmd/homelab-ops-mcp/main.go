@@ -81,7 +81,7 @@ func run(stdin io.Reader, stdout io.Writer) error {
 	if err := opsmcp.NewServer(nil, nil, config, opsmcp.NullAudit()).CheckAdmission(); err != nil {
 		return err
 	}
-	pve := opsmcp.NewProxmoxHTTP(opsmcp.ProxmoxHTTPConfig{BaseURL: config.PVEBaseURL, Node: config.PVENode, Pool: config.Pool, Token: config.Token})
+	pve := opsmcp.NewProxmoxHTTP(opsmcp.ProxmoxHTTPConfig{BaseURL: config.PVEBaseURL, Node: config.PVENode, Pool: config.Pool, Token: config.Token, WorkerHosts: config.WorkerHosts, RootCAs: config.PVERootCAs})
 	ssh, err := opsmcp.NewSSHExecutor(config)
 	if err != nil {
 		return err

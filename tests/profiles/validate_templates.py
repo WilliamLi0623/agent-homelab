@@ -92,7 +92,7 @@ def contracts():
 
 
 def validate_ops_consumer(source):
-    """Pin names to the actual loader, including its indirect token/limit keys.
+    """Pin names to the actual loader, including its indirect token/limit and X1 trust-path keys.
 
     This intentionally narrow source check fails closed if the loader's shape
     changes. Native Go tests separately exercise its semantics and transports.
