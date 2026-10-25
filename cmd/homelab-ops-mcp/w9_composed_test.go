@@ -243,6 +243,7 @@ func TestW9Composed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = production.Close() })
 		f.server = opsmcp.NewServer(f.pve, production, f.cfg, opsmcp.NewAuditLogger(&f.audit))
 		f.call("start_run", w9StartArgs(f.req), opsmcp.ErrUnsupportedRunContract.Error())
 		vm := f.req

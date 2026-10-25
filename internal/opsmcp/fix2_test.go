@@ -97,7 +97,7 @@ func TestFix2UnsupportedStartRefusedBeforeSSH(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "called")
 	cfg.SSHBinary = filepath.Join(t.TempDir(), "ssh")
 	os.WriteFile(cfg.SSHBinary, []byte("#!/bin/sh\ntouch "+remoteQuote(marker)+"\n"), 0700)
-	ssh, e := NewSSHExecutor(cfg)
+	ssh, e := newFixtureSSHExecutor(t, cfg)
 	if e != nil {
 		t.Fatal(e)
 	}

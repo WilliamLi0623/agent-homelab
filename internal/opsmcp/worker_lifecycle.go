@@ -56,18 +56,31 @@ type workerLifecycle interface {
 
 func validWorkerHost(h WorkerHost) bool {
 	key, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(h.HostKey, "SHA256:"))
-	hostOK := net.ParseIP(h.Host) != nil
-	if !hostOK && len(h.Host) <= 253 {
-		hostOK = h.Host != ""
-		for _, label := range strings.Split(h.Host, ".") {
+	return validSSHHost(h.Host) && strings.HasPrefix(h.HostKey, "SHA256:") && err == nil && len(key) == 32 &&
+		base64.RawStdEncoding.EncodeToString(key) == strings.TrimPrefix(h.HostKey, "SHA256:")
+}
+
+func validSSHHost(host string) bool {
+	hostOK := net.ParseIP(host) != nil
+	if !hostOK && len(host) <= 253 {
+		hostOK = host != ""
+		for _, label := range strings.Split(host, ".") {
 			if len(label) == 0 || len(label) > 63 || strings.Trim(label, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") != "" ||
 				strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
 				hostOK = false
 			}
 		}
 	}
-	return hostOK && strings.HasPrefix(h.HostKey, "SHA256:") && err == nil && len(key) == 32 &&
-		base64.RawStdEncoding.EncodeToString(key) == strings.TrimPrefix(h.HostKey, "SHA256:")
+	return hostOK
+}
+
+// Canonical identity prevents case or equivalent IP spellings from assigning
+// the same destination twice or disguising the protected VM101 destination.
+func hostIdentity(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(host)
 }
 
 func validateCreation(c *workerCreation) error {

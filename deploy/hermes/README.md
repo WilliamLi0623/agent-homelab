@@ -114,8 +114,8 @@ The shared entry and all four profile entries now declare the complete input
 contract of `internal/opsmcp.LoadConfig`. `PROXMOX_API_URL` and
 `PROXMOX_SSH_TARGET` are not consumed by this server. There is no Proxmox SSH
 connection: Proxmox uses the HTTPS API; SSH targets the worker run agent.
-The thirteen private bindings below must resolve in **every** profile's effective
-secret scope. The fourteenth loader input, `HOMELAB_OPS_MCP_VM101_MAX_RUNS`, is
+The nineteen private bindings below must resolve in **every** profile's effective
+secret scope. The twentieth loader input, `HOMELAB_OPS_MCP_VM101_MAX_RUNS`, is
 the literal string `"0"` in every template and is not an operator binding.
 Missing values are not defaults, and provider credentials are not ops inputs.
 
@@ -124,9 +124,15 @@ Missing values are not defaults, and provider credentials are not ops inputs.
 | `HOMELAB_OPS_MCP_PVE_BASE_URL` | HTTPS **origin only**, e.g. `https://pve-node.example.invalid:8006`. No `/api2/json`, other path, userinfo, query or fragment. The HTTP adapter appends `/api2/json` exactly once. A trailing `/` is accepted. |
 | `HOMELAB_OPS_MCP_PVE_NODE` | API node identifier, e.g. `pve-node`. |
 | `HOMELAB_OPS_MCP_PVE_TOKEN` | Complete restricted-token Authorization header value supplied privately; never print it, put it in argv, source or rendered logs. This is not a Hermes provider token or a separate MCP bearer token. |
-| `HOMELAB_OPS_MCP_SSH_HOSTS` | Comma-separated direct destinations with no whitespace, e.g. `worker.example.invalid,vm101.example.invalid`; optional explicit SSH login user. Not SSH config aliases. |
+| `HOMELAB_OPS_MCP_SSH_HOSTS` | Comma-separated direct destinations with no whitespace, e.g. `worker.example.invalid,vm101.example.invalid`; bare DNS names or IP addresses only. `<user>@host` is rejected, as are SSH config aliases. Supply the login separately through SSH_LOGIN_FILE. |
 | `HOMELAB_OPS_MCP_VM101_HOST` | Required loader identity included in SSH_HOSTS even while the VM101 lane is disabled. This requirement grants no access or enrollment authority. |
 | `HOMELAB_OPS_MCP_SSH_BINARY` | Absolute trusted executable path, e.g. `/usr/bin/ssh`; no shell command or extra arguments. |
+| `HOMELAB_OPS_MCP_WORKER_HOSTS_FILE` | Absolute path to a private JSON worker-slot binding file; format and key checks below. |
+| `HOMELAB_OPS_MCP_SSH_KNOWN_HOSTS_FILE` | Absolute path to the sole pinned known_hosts file; exact bound worker hosts and keys only. |
+| `HOMELAB_OPS_MCP_SSH_IDENTITY_FILE` | Absolute path to the dedicated SSH identity file; never the identity bytes or an agent reference. |
+| `HOMELAB_OPS_MCP_SSH_LOGIN_FILE` | Absolute path to a file containing the SSH login name, optionally followed by one LF. |
+| `HOMELAB_OPS_MCP_PVE_CA_FILE` | Absolute path to a PEM CA bundle; only these CA certificates are trusted, with no system-root or proxy fallback. |
+| `HOMELAB_OPS_MCP_CUSTODY_ROOT` | Absolute path to an existing private 0700 directory disjoint from the journal and audit directories; configuration only, no transfer or settlement. |
 | `HOMELAB_OPS_MCP_MAX_WORKERS` | Explicit nonnegative integer limit chosen by the operator; zero refuses new workers. |
 | `HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS` | Required deployment-owned run wall budget, 1–86400 seconds; no default. |
 | `HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES` | Required inherited hard per-file write limit, 1048576–1073741824 bytes; no default. |
@@ -158,7 +164,7 @@ python3 tests/profiles/validate_templates.py --check-ops-inputs < "$OPS_INPUT_BU
 
 `OPS_INPUT_BUNDLE` is a private operator-owned JSON input file, outside the
 repository. Its only top-level keys are `shared`, `planner`, `scheduler`,
-`runner` and `vm101-runner`; each maps the ten variable names in the table to
+`runner` and `vm101-runner`; each maps the nineteen variable names in the table to
 resolved string values. `shared` is the canonical deployment binding, and
 the other four maps must represent each profile's effective ops scope and
 match it exactly. Include the dormant profile to detect drift before any
@@ -183,27 +189,95 @@ operator diagnostics. Do not log or install test-bridge output.
 
 ## Direct SSH enrollment and prepared worker paths
 
-The ops SSH transport uses `-F /dev/null`, `BatchMode=yes` and
-`StrictHostKeyChecking=yes`; it disables proxies, connection sharing, local
-commands and forwarding. It supplies only PATH and LANG to the subprocess,
-so an ambient SSH agent or HOME override is not a credential mechanism.
-`<pve-ssh-alias>`/Host aliases, custom ports and IdentityFile/ProxyJump settings
-in ambient SSH config will not work. Use a directly reachable host (optionally
-`<user>@worker.example.invalid`) on the transport's supported default port.
-The designated operator must independently enroll and verify that host's key
-and the dedicated account's authentication material in the default locations
-OpenSSH actually uses for that Unix account. No configurable key-file or
-known-hosts-path input exists in LoadConfig. Do not improvise one or relax
-strict checking; compatibility and installed forced-command confinement need
-separate authorized evidence. Never put a hypervisor credential on a worker.
+X1 validates all six new paths during `LoadConfig`, before admission, audit IO
+or stdio serving. On Linux, files must already exist, be regular files with one
+hard link, have exact mode **0600**, and belong to root or the effective service
+account. There is no 0640 exception. The custody directory has exact mode **0700**
+and the same owner rule. The service must be able to read the files. Every path
+component is opened without following symlinks; other platforms fail closed.
+Every ancestor, including the filesystem root, must belong to root or the service
+account. Group/other write permission is refused unless that trusted directory
+has the sticky bit set. A sticky temporary ancestor is allowed only with trusted
+ownership of each subsequent component; an untrusted-owned sticky directory is
+never accepted.
+Paths are canonical absolute literals: no traversal, whitespace, backslash,
+quotes, dollar signs (including `${...}`), tilde or percent expansion. The SSH
+executable path obeys the same literal syntax. The directory containing the journal and the
+one containing the audit file must exist and must neither contain nor be inside
+the custody root. Direct inode aliases are refused as well. These checks create
+no directories, enroll no keys, transfer no bytes and repair no state.
+
+During executor construction, the service creates a unique **0700** temporary
+directory and **0600** copies of the validated known_hosts and identity bytes.
+The temporary directory's entire ancestry must satisfy the same policy; configure
+the service's temporary location accordingly. OpenSSH receives only these generated
+literal paths. Before every observation command, the service reopens all original
+trust inputs without following symlinks and checks their inode identities, file
+metadata and SHA256 digests; it also checks the custody directory identity and
+permissions and the private copies. Any replacement or edit refuses. Copies
+prevent a source-path replacement after the check from redirecting OpenSSH.
+The executor serializes commands with `Close`, which removes only its own copies
+and directory on normal shutdown. After a crash, leftover private copies require
+operator-managed temporary-file retention/cleanup; they are never reused.
+
+The worker file is a nonempty JSON array of objects with exactly `vmid`, `host`
+and `public_key`. Shape only (placeholders must be replaced privately):
+
+```json
+[{"vmid": 3000, "host": "worker.example.invalid", "public_key": "ssh-ed25519 <base64-public-key>"}]
+```
+
+Each slot must be in 3000–3899 and have a unique VMID and destination. The bare
+host must pass the same host grammar as `validWorkerHost`, occur exactly in
+SSH_HOSTS and differ from the VM101 host; case and equivalent IP spellings cannot
+hide duplicate/protected destinations. Never embed `<user>@host`. The separate
+login file accepts a Unix login matching `[a-z_][a-z0-9_-]{0,31}`; this login is
+passed with `-l`, leaving the bound host unchanged.
+
+Public keys are plain Ed25519, RSA (at least 2048 bits), or ECDSA NIST
+P-256/P-384/P-521, with a matching canonical SSH wire type and base64 payload.
+The loader derives the OpenSSH SHA256 fingerprint from decoded key bytes.
+Each known_hosts entry is exactly `host type base64`, with one entry per bound
+worker and the same derived fingerprint. Blank lines and full-line comments
+are allowed. Hashed names, host lists, wildcards, markers (`@cert-authority`,
+`@revoked`), duplicate/extra/missing hosts, key comments and mismatches refuse.
+VM101 is still a required SSH_HOSTS identity but is not a worker binding or an
+extra known_hosts entry. This package grants no VM101 SSH authority.
+
+The private SSH options use `-F /dev/null`, `BatchMode=yes`,
+`StrictHostKeyChecking=yes`, the one `UserKnownHostsFile`,
+`GlobalKnownHostsFile=/dev/null`, `IdentitiesOnly=yes`, `IdentityAgent=none`,
+the explicit identity and login, and no forwarding, DNS key lookup, key updates,
+certificate files, known-host commands, proxies or connection sharing. Only PATH
+and LANG reach the subprocess. Ambient ssh_config, default identities and agents
+are not used. Hosts must be directly reachable on the default SSH port.
+
+The PVE CA bundle contains only PEM CA certificates with CA signing usage.
+Every PEM block must parse; malformed leading blocks cannot be skipped in favor
+of a later valid certificate. Production TLS uses a fresh root pool from those certificates, never system roots
+or SSL_CERT_FILE/SSL_CERT_DIR. HTTP(S)_PROXY, ALL_PROXY and NO_PROXY do not select a
+proxy; redirects remain refused. The production HTTP adapter retains in-memory
+CA/binding snapshots and revalidates the original trust inputs before each request.
+Custom HTTP clients remain a test/fake boundary.
+Missing, malformed or inaccessible trust inputs return a typed `ConfigError`
+containing only a fixed input category, never values or parser/filesystem errors.
+
+Keep the private bundle and its trusted parent directories stable while the
+service runs; replacement/rotation requires stopping clients, revalidation and
+separate operator acceptance. File validation is not platform enrollment or
+proof of sshd confinement, account isolation or mount/ACL policy. In particular,
+X1 does not implement key generation/distribution, host-generation attestation,
+authentication acceptance, private-identity decryption checks or custody storage.
+The options are wired only into existing observation commands; start, cancel,
+collection transfer and settlement remain fenced.
 
 A card's repository source (URL/bundle plus immutable revision) is preparation
 input, not `start_run.repo`. The latter must identify an **already prepared
 worker-side worktree**, e.g. `/work/example`, with its branch/base and objective
 delivered and checked by the future preparation contract (W4). The MCP entry's
 local `cwd: /home/<user>` is neither that worker path nor a clone instruction.
-This change implements no checkout, host-to-allocation binding, key enrollment
-or objective delivery. Production run/start/settlement fences remain closed.
+X1 carries the configured VMID/host/fingerprint binding; it implements no
+checkout, authenticated enrollment or objective delivery. Production run/start/settlement fences remain closed.
 VM101 remains disabled: zero ops run limit, empty VM101 tool list and no
 VM101 dispatcher entry. A valid configuration is not authorization to run it.
 

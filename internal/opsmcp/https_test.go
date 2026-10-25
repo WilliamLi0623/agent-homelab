@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
 )
 
 // The preflight schema requires site.network.pve_transport == "https";
@@ -52,7 +54,7 @@ func TestN01LoadConfigRequiresHTTPS(t *testing.T) {
 	dir := t.TempDir()
 	env := map[string]string{
 		"HOMELAB_OPS_MCP_PVE_NODE":            "pve-node",
-		"HOMELAB_OPS_MCP_SSH_HOSTS":           "pve-node",
+		"HOMELAB_OPS_MCP_SSH_HOSTS":           "worker.example.invalid,pve-node",
 		"HOMELAB_OPS_MCP_MAX_WORKERS":         "2",
 		"HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS": "60",
 		"HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES": "1048576",
@@ -64,6 +66,9 @@ func TestN01LoadConfigRequiresHTTPS(t *testing.T) {
 		"HOMELAB_OPS_MCP_AUDIT_PATH":          filepath.Join(dir, "audit.ndjson"),
 		"HOMELAB_OPS_MCP_SSH_BINARY":          "/usr/bin/ssh",
 		"HOMELAB_OPS_MCP_PVE_TOKEN":           "synthetic-n01-token",
+	}
+	for k, v := range testfixture.TrustFiles(t, "worker.example.invalid") {
+		env[k] = v
 	}
 	for _, tc := range refusedProxmoxURLs {
 		t.Run(tc.name, func(t *testing.T) {

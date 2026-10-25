@@ -348,7 +348,7 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 	cfg := f.client.config
 	cfg.StatePath = filepath.Join(destination, "ops", "journal")
 	cfg.SSHBinary = filepath.Join(destination, "fake-ssh")
-	client, err := NewSSHExecutor(cfg)
+	client, err := newFixtureSSHExecutor(t, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +388,7 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 			pinned := recoveryRead(t, pin)
 			defer recoveryWrite(t, f.recordPath(), original)
 			defer recoveryWrite(t, pin, pinned)
-			client, err := NewSSHExecutor(f.client.config)
+			client, err := newFixtureSSHExecutor(t, f.client.config)
 			if err != nil {
 				t.Fatal(err)
 			}
