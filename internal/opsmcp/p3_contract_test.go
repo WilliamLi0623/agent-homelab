@@ -232,20 +232,48 @@ func (s lostP3Reply) StartRun(_ context.Context, r StartRunRequest) (RunRecord, 
 	return RunRecord{}, ErrOutcomeUncertain // drop the real platform reply
 }
 
+func (f *p3Fixture) assertLostStart(t *testing.T) {
+	t.Helper()
+	j := recoveryJournal(t, f.client.config.StatePath)
+	o := j.Operations[f.req.IdempotencyKey]
+	if o == nil || o.Kind != "start_run" || o.Card != f.req.CardID || o.Attempt != 1 ||
+		o.Key != f.req.IdempotencyKey || o.Start == nil || *o.Start != f.req ||
+		!o.Unknown || o.Released || o.Completed != nil {
+		t.Fatal("lost reply lacks the original durable UNKNOWN start intent")
+	}
+	if string(recoveryRead(t, f.launches+".submissions")) != "submit\n" ||
+		string(recoveryRead(t, f.launches)) != "start\n" {
+		t.Fatal("lost reply must follow exactly one native submission and launch")
+	}
+	if _, err := os.Stat(f.recordPath()); err != nil {
+		t.Fatal("lost reply has no native run record", err)
+	}
+}
+
 func TestP3LostReplyRestartKeepsFence(t *testing.T) {
 	f := newP3Fixture(t)
 	ctx := context.Background()
-	server := NewServer(newFakeProxmox(), lostP3Reply{f.client, f}, f.client.config, NullAudit())
+	f.client.config.WorkerHosts = map[int]WorkerHost{f.req.WorkerID: x2Host(f.req.Host)}
+	platform := newFakeProxmox()
+	server := NewServer(platform, lostP3Reply{f.client, f}, f.client.config, NullAudit())
+	prepareBoundStart(t, server, f.req)
+	create := recoveryJournal(t, f.client.config.StatePath).Operations["c1:attempt:1:create"]
+	requireRetainedCreate(t, recoveryJournal(t, f.client.config.StatePath), create)
 	if _, err := server.StartRun(ctx, f.req); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
-	client, _ := newFixtureSSHExecutor(t, f.client.config)
-	server = NewServer(newFakeProxmox(), lostP3Reply{client, f}, client.config, NullAudit())
+	f.assertLostStart(t)
+	client, err := newFixtureSSHExecutor(t, f.client.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server = NewServer(platform, lostP3Reply{client, f}, client.config, NullAudit())
 	if _, err := server.StartRun(ctx, f.req); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
+	f.assertLostStart(t)
 	// Reconcile uses the production read-only adapter after both sides restart.
-	server = NewServer(newFakeProxmox(), client, client.config, NullAudit())
+	server = NewServer(platform, client, client.config, NullAudit())
 	for _, corrupt := range []string{"valid", "missing", "corrupt", "cross-run", "terminal"} {
 		t.Run(corrupt, func(t *testing.T) {
 			original, err := os.ReadFile(f.recordPath())
@@ -292,9 +320,14 @@ func TestP3LostReplyRestartKeepsFence(t *testing.T) {
 				t.Fatal(err)
 			}
 			var j journal
-			if json.Unmarshal(b, &j) != nil || !j.Operations["c1:attempt:1:start"].Unknown || j.Operations["c1:attempt:1:start"].Released {
+			if json.Unmarshal(b, &j) != nil {
+				t.Fatal("invalid recovery journal")
+			}
+			o := j.Operations[f.req.IdempotencyKey]
+			if o == nil || !o.Unknown || o.Released || o.Completed != nil || o.Start == nil || *o.Start != f.req {
 				t.Fatal("unknown reservation lost")
 			}
+			requireRetainedCreate(t, j, create)
 		})
 	}
 	if _, err := server.StartRun(ctx, f.req); !errors.Is(err, ErrUnsupportedRunContract) {

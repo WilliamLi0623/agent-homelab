@@ -344,6 +344,9 @@ func TestUnresolvedDestroyStillBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	spare := attemptRequest("c2", 1, "worker-2")
+	spare.WorkerID = 3001
+	prepareBoundStart(t, s, spare)
 	unitCustody(t, s)
 	p.destroyErr = io.EOF // Never observed complete; the guest remains.
 	destroy := DestroyWorkerParams{worker.VMID, "c1", "c1:attempt:1:destroy"}
@@ -358,14 +361,12 @@ func TestUnresolvedDestroyStillBlocks(t *testing.T) {
 		if _, err := s.reconcile(ctx, "c1", destroy.IdempotencyKey); !errors.Is(err, ErrOutcomeUncertain) {
 			t.Fatal("present guest settled an unresolved destroy", err)
 		}
-		if _, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c2", "c2:attempt:1:create"}); !errors.Is(err, ErrOutcomeUncertain) {
+		if _, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c3", "c3:attempt:1:create"}); !errors.Is(err, ErrOutcomeUncertain) {
 			t.Fatal("unresolved destroy allowed a new create", err)
 		}
-		if _, err := s.StartRun(ctx, attemptRequest("c2", 1, "worker-2")); !errors.Is(err, ErrOutcomeUncertain) {
-			t.Fatal("unresolved destroy allowed a new start", err)
-		}
+		requireBoundStartRefusal(t, s, spare, ErrOutcomeUncertain)
 	}
-	if len(p.destroyCalls) != 1 || p.createCalls != 1 || f.startCalls != 1 {
+	if len(p.destroyCalls) != 1 || p.createCalls != 2 || f.startCalls != 1 {
 		t.Fatal("UNKNOWN allowed a new submission")
 	}
 }

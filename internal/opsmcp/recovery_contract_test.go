@@ -272,11 +272,15 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 	f := newP3Fixture(t)
 	ctx := context.Background()
 	f.client.config.WorkerHosts = map[int]WorkerHost{3000: x2Host(f.req.Host)}
-	server := NewServer(newFakeProxmox(), lostP3Reply{f.client, f}, f.client.config, NullAudit())
+	platform := newFakeProxmox()
+	server := NewServer(platform, lostP3Reply{f.client, f}, f.client.config, NullAudit())
 	prepareBoundStart(t, server, f.req)
+	create := recoveryJournal(t, f.client.config.StatePath).Operations["c1:attempt:1:create"]
+	requireRetainedCreate(t, recoveryJournal(t, f.client.config.StatePath), create)
 	if _, err := server.StartRun(ctx, f.req); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
+	f.assertLostStart(t)
 	// Model every issuer stopped before taking a coordinated snapshot of the
 	// actual journal, lock, pin and native worker files. A new stdio client
 	// invalidates that maintenance condition even though flock still works.
@@ -401,7 +405,7 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s := NewServer(newFakeProxmox(), client, client.config, NullAudit())
+			s := NewServer(platform, client, client.config, NullAudit())
 			switch variant {
 			case "missing-receipt":
 				if err := os.Remove(f.recordPath()); err != nil {
@@ -454,11 +458,29 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 				}
 			}
 			j := recoveryJournal(t, client.config.StatePath)
-			for _, o := range j.Operations {
-				if !o.Unknown || o.Released {
-					t.Fatal("unproven evidence cleared reservation")
+			keys := []string{f.req.IdempotencyKey}
+			if variant == "cancel-reply-lost" {
+				keys = append(keys, "c1:attempt:1:cancel")
+			}
+			if len(j.Operations) != 1+len(keys) {
+				t.Fatal("recovery added or removed an operation")
+			}
+			for _, key := range keys {
+				o := j.Operations[key]
+				if o == nil || o.Key != key || o.Card != f.req.CardID || o.Attempt != 1 ||
+					!o.Unknown || o.Released || o.Completed != nil {
+					t.Fatalf("unproven evidence cleared reservation %s", key)
 				}
 			}
+			start := j.Operations[f.req.IdempotencyKey]
+			if start.Kind != "start_run" || start.Start == nil || *start.Start != f.req {
+				t.Fatal("recovery changed the start identity")
+			}
+			if cancel := j.Operations["c1:attempt:1:cancel"]; variant == "cancel-reply-lost" &&
+				(cancel.Kind != "cancel_run" || cancel.RunID != runIdentity(f.req)) {
+				t.Fatal("recovery changed the cancel identity")
+			}
+			requireRetainedCreate(t, j, create)
 			if _, err := s.StartRun(ctx, f.req); !errors.Is(err, ErrUnsupportedRunContract) {
 				t.Fatal("production start fence opened", err)
 			}

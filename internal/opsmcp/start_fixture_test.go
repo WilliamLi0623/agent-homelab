@@ -1,8 +1,10 @@
 package opsmcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 )
@@ -74,4 +76,52 @@ func (f *fakeProxmox) bindGuest(id int, b WorkerBinding) {
 	g := f.guests[id]
 	g.Binding = b
 	f.guests[id] = g
+}
+
+// Prove a negative admission test passes the create/worker preflight, so a
+// missing or foreign create cannot masquerade as the fence under test.
+func requireBoundStartRefusal(t *testing.T, s *Server, r StartRunRequest, want error) {
+	t.Helper()
+	attempt, err := parseStepKey(r.CardID, r.IdempotencyKey, "start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.validateStartWorker(context.Background(), r, attempt)
+	unlock()
+	if err != nil {
+		t.Fatal("refusal fixture does not pass the bound worker preflight", err)
+	}
+	if _, err := s.StartRun(context.Background(), r); !errors.Is(err, want) {
+		t.Fatalf("bound start refusal = %v, want %v", err, want)
+	}
+	if recoveryJournal(t, s.config.StatePath).Operations[r.IdempotencyKey] != nil {
+		t.Fatal("refused start persisted an intent")
+	}
+}
+
+func requireRetainedCreate(t *testing.T, j journal, original *operation) {
+	t.Helper()
+	if original == nil {
+		t.Fatal("missing original completed create")
+	}
+	o := j.Operations[original.Key]
+	if o == nil || o.Unknown || o.Released || o.Completed == nil || o.Creation == nil ||
+		validateCreation(o.Creation) != nil {
+		t.Fatal("completed create lost its valid unreleased lifecycle evidence")
+	}
+	if _, err := completionReply(o, j.Operations); err != nil {
+		t.Fatal("completed create receipt became invalid", err)
+	}
+	before, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := json.Marshal(o)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("recovery changed the completed create")
+	}
 }

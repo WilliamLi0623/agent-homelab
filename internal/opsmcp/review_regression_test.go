@@ -144,23 +144,22 @@ func TestReviewRestartFencesUnknownStart(t *testing.T) {
 	ssh := newFakeSSH()
 	ssh.startErr = io.EOF
 	req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
-	s := NewServer(newFakeProxmox(), ssh, cfg, NullAudit())
+	p := newFakeProxmox()
+	s := NewServer(p, ssh, cfg, NullAudit())
 	prepareBoundStart(t, s, req)
+	second := attemptRequest("c2", 1, "worker-2")
+	second.WorkerID = 3001
+	prepareBoundStart(t, s, second)
 	_, err := s.StartRun(context.Background(), req)
 	if !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
-	s = NewServer(newFakeProxmox(), ssh, cfg, NullAudit())
+	s = NewServer(p, ssh, cfg, NullAudit())
 	_, err = s.StartRun(context.Background(), req)
 	if !errors.Is(err, ErrOutcomeUncertain) || ssh.startCalls != 1 {
 		t.Fatal("unknown start replayed", err)
 	}
-	second := req
-	second.CardID = "c2"
-	second.IdempotencyKey = "c2:attempt:1:start"
-	if _, err = s.StartRun(context.Background(), second); !errors.Is(err, ErrOutcomeUncertain) {
-		t.Fatal("restart forgot reservation", err)
-	}
+	requireBoundStartRefusal(t, s, second, ErrOutcomeUncertain)
 	ssh.startErr = nil
 	ssh.runs[runIdentity(req)] = RunRecord{RunID: runIdentity(req), CardID: "c1", Host: req.Host, Harness: req.Harness, Status: RunStatusRunning}
 	if _, err = s.CallTool(context.Background(), "reconcile_run", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:start"}`)); err != nil {
