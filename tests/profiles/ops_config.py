@@ -115,11 +115,10 @@ def validate_values(env):
     if (state.name != 'journal.json' or audit.name != 'audit.ndjson' or
             state.parent != audit.parent or state.parent == PurePosixPath('/')):
         raise ConfigError()
-    absolute_path(get('SSH_BINARY'))
-    for name in ('WORKER_HOSTS_FILE', 'SSH_KNOWN_HOSTS_FILE', 'SSH_IDENTITY_FILE',
+    for name in ('SSH_BINARY', 'WORKER_HOSTS_FILE', 'SSH_KNOWN_HOSTS_FILE', 'SSH_IDENTITY_FILE',
                  'SSH_LOGIN_FILE', 'PVE_CA_FILE', 'CUSTODY_ROOT'):
         value = get(name)
-        if any(c.isspace() or c in ("%", "~", "\\", '"', "'") for c in value):
+        if any(c.isspace() or c in ("$", "%", "~", "\\", '"', "'") for c in value):
             raise ConfigError()
         if absolute_path(value) == PurePosixPath('/'):
             raise ConfigError()

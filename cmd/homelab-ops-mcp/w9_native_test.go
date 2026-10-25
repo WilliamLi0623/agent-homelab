@@ -239,6 +239,7 @@ func (f *w9Fixture) restart() {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	f.t.Cleanup(func() { _ = observer.Close() })
 	f.native = &w9Native{f: f, observer: observer}
 	f.custody = &opsmcp.FakeCustodyTransport{SSHExecutor: f.native, Source: f.native, Storage: f.storage}
 	f.server = opsmcp.NewServer(f.pve, f.custody, f.cfg, opsmcp.NewAuditLogger(&f.audit))

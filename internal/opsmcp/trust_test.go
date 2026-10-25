@@ -38,6 +38,24 @@ func trustEnv(t *testing.T) map[string]string {
 	return env
 }
 
+// Old transport fakes supplied nonexistent paths. Give those fixtures genuine
+// synthetic trust while retaining their fake transport/request configuration.
+func newFixtureSSHExecutor(t *testing.T, cfg Config) (*ForcedSSH, error) {
+	t.Helper()
+	if cfg.trust == nil {
+		loaded, err := LoadConfig(trustEnv(t))
+		if err != nil {
+			return nil, err
+		}
+		cfg.trust, cfg.sshTrust = loaded.trust, loaded.sshTrust
+	}
+	s, err := NewSSHExecutor(cfg)
+	if err == nil {
+		t.Cleanup(func() { _ = s.Close() })
+	}
+	return s, err
+}
+
 func TestX1TrustRefusals(t *testing.T) {
 	cases := map[string]func(map[string]string){}
 	put := func(e map[string]string, key, s string) {
@@ -121,7 +139,7 @@ func TestX1TrustRefusals(t *testing.T) {
 			if err == nil {
 				p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: cfg.PVEBaseURL, Client: &http.Client{Transport: n01RoundTripper(func(r *http.Request) (*http.Response, error) { calls++; return n01Response(r, 200, nil), nil })}})
 				_, _ = p.ListWorkers(context.Background())
-				if ssh, err := NewSSHExecutor(cfg); err == nil {
+				if ssh, err := newFixtureSSHExecutor(t, cfg); err == nil {
 					_, _ = ssh.FindRun(context.Background(), StartRunRequest{Host: "worker.example.invalid"})
 				}
 			}
@@ -155,7 +173,7 @@ func TestX1PinnedSSHArgvAndFences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewSSHExecutor(cfg)
+	s, err := newFixtureSSHExecutor(t, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,8 +206,8 @@ func TestX1PinnedSSHArgvAndFences(t *testing.T) {
 	expected := []string{"-F", os.DevNull, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 		"-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no",
 		"-o", "ProxyCommand=none", "-o", "ProxyJump=none",
-		"-o", "UserKnownHostsFile=" + env["HOMELAB_OPS_MCP_SSH_KNOWN_HOSTS_FILE"], "-o", "GlobalKnownHostsFile=" + os.DevNull,
-		"-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i", env["HOMELAB_OPS_MCP_SSH_IDENTITY_FILE"], "-l", "worker",
+		"-o", "UserKnownHostsFile=" + s.trust.knownHosts, "-o", "GlobalKnownHostsFile=" + os.DevNull,
+		"-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i", s.trust.identity, "-l", "worker",
 		"-o", "CertificateFile=none", "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no", "-o", "UpdateHostKeys=no",
 		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no", "--", r.Host,
 		"'status' '--protocol-version' '1' '--run-id' '" + runIdentity(r) + "'"}

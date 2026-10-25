@@ -36,12 +36,24 @@ type ProxmoxHTTPConfig struct {
 // exists so the redirect-refusal and reply-framing policy is shared and
 // reviewed in one place.
 type ProxmoxHTTP struct {
+	trust       *trustBundle
 	baseURL     string
 	node        string
 	pool        string
 	token       string
 	client      *http.Client
 	workerHosts map[int]WorkerHost
+}
+
+// NewProxmoxHTTPFromConfig retains the loader's input pins for the production
+// credential boundary. TLS and worker bindings are already in-memory snapshots.
+func NewProxmoxHTTPFromConfig(c Config) *ProxmoxHTTP {
+	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: c.PVEBaseURL, Node: c.PVENode, Pool: c.Pool, Token: c.Token, WorkerHosts: c.WorkerHosts, RootCAs: c.PVERootCAs})
+	p.trust = c.trust
+	if p.trust == nil {
+		p.trust = &trustBundle{} // A caller bypassing LoadConfig still fails closed.
+	}
+	return p
 }
 
 // NewProxmoxHTTP builds an HTTPS-only boundary with redirect refusal on the client.
@@ -121,6 +133,11 @@ func (p *ProxmoxHTTP) do(ctx context.Context, method, path string, form url.Valu
 			if record(method, path) != nil {
 				return nil, ErrOutcomeUncertain
 			}
+		}
+	}
+	if p.trust != nil {
+		if err := p.trust.validate(); err != nil {
+			return nil, err
 		}
 	}
 	response, err := p.client.Do(request)

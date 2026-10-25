@@ -195,11 +195,30 @@ hard link, have exact mode **0600**, and belong to root or the effective service
 account. There is no 0640 exception. The custody directory has exact mode **0700**
 and the same owner rule. The service must be able to read the files. Every path
 component is opened without following symlinks; other platforms fail closed.
+Every ancestor, including the filesystem root, must belong to root or the service
+account. Group/other write permission is refused unless that trusted directory
+has the sticky bit set. A sticky temporary ancestor is allowed only with trusted
+ownership of each subsequent component; an untrusted-owned sticky directory is
+never accepted.
 Paths are canonical absolute literals: no traversal, whitespace, backslash,
-quotes, tilde or percent expansion. The directory containing the journal and the
+quotes, dollar signs (including `${...}`), tilde or percent expansion. The SSH
+executable path obeys the same literal syntax. The directory containing the journal and the
 one containing the audit file must exist and must neither contain nor be inside
 the custody root. Direct inode aliases are refused as well. These checks create
 no directories, enroll no keys, transfer no bytes and repair no state.
+
+During executor construction, the service creates a unique **0700** temporary
+directory and **0600** copies of the validated known_hosts and identity bytes.
+The temporary directory's entire ancestry must satisfy the same policy; configure
+the service's temporary location accordingly. OpenSSH receives only these generated
+literal paths. Before every observation command, the service reopens all original
+trust inputs without following symlinks and checks their inode identities, file
+metadata and SHA256 digests; it also checks the custody directory identity and
+permissions and the private copies. Any replacement or edit refuses. Copies
+prevent a source-path replacement after the check from redirecting OpenSSH.
+The executor serializes commands with `Close`, which removes only its own copies
+and directory on normal shutdown. After a crash, leftover private copies require
+operator-managed temporary-file retention/cleanup; they are never reused.
 
 The worker file is a nonempty JSON array of objects with exactly `vmid`, `host`
 and `public_key`. Shape only (placeholders must be replaced privately):
@@ -234,9 +253,12 @@ and LANG reach the subprocess. Ambient ssh_config, default identities and agents
 are not used. Hosts must be directly reachable on the default SSH port.
 
 The PVE CA bundle contains only PEM CA certificates with CA signing usage.
-Production TLS uses a fresh root pool from those certificates, never system roots
+Every PEM block must parse; malformed leading blocks cannot be skipped in favor
+of a later valid certificate. Production TLS uses a fresh root pool from those certificates, never system roots
 or SSL_CERT_FILE/SSL_CERT_DIR. HTTP(S)_PROXY, ALL_PROXY and NO_PROXY do not select a
-proxy; redirects remain refused. Custom HTTP clients remain a test/fake boundary.
+proxy; redirects remain refused. The production HTTP adapter retains in-memory
+CA/binding snapshots and revalidates the original trust inputs before each request.
+Custom HTTP clients remain a test/fake boundary.
 Missing, malformed or inaccessible trust inputs return a typed `ConfigError`
 containing only a fixed input category, never values or parser/filesystem errors.
 

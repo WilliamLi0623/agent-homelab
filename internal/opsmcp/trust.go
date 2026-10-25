@@ -9,7 +9,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
-	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -26,7 +25,10 @@ func (e *ConfigError) Unwrap() error { return ErrInvalidArguments }
 
 // sshTrust is deliberately private. It supplies only the existing observation
 // transport; no start/cancel/collection/settlement capability is added.
-type sshTrust struct{ knownHosts, identity, login string }
+type sshTrust struct {
+	knownHosts, identity, login string
+	knownBytes, identityBytes   []byte
+}
 type trustPaths struct{ workers, knownHosts, identity, login, ca, custody string }
 
 var sshLogin = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
@@ -35,24 +37,24 @@ var sshLogin = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 // UserKnownHostsFile list syntax. Do not silently normalize deployment input.
 func literalTrustPath(path string) bool {
 	return filepath.IsAbs(path) && path != string(filepath.Separator) && filepath.Clean(path) == path &&
-		!strings.ContainsAny(path, "\\%~\"' \t\r\n") && strings.IndexFunc(path, func(r rune) bool { return r < 32 || r == 127 }) < 0
+		!strings.ContainsAny(path, "\\$%~\"' \t\r\n") && strings.IndexFunc(path, func(r rune) bool { return r < 32 || r == 127 }) < 0
 }
 func overlapsPath(a, b string) bool {
-	return a == b || strings.HasPrefix(a, b+string(filepath.Separator)) || strings.HasPrefix(b, a+string(filepath.Separator))
+	within := func(child, parent string) bool {
+		rel, err := filepath.Rel(parent, child)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	return within(a, b) || within(b, a)
 }
 
 func loadTrust(c *Config, p trustPaths) error {
+	bundle := &trustBundle{}
 	read := func(path, input string) ([]byte, error) {
-		f, err := openTrustPath(path, false)
-		if err != nil {
-			return nil, &ConfigError{input}
+		b, pin, err := readTrustInput(path, input, false)
+		if err == nil {
+			bundle.inputs = append(bundle.inputs, pin)
 		}
-		defer f.Close()
-		b, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
-		if err != nil || len(b) == 0 || len(b) > 1<<20 {
-			return nil, &ConfigError{input}
-		}
-		return b, nil
+		return b, err
 	}
 	workers, err := read(p.workers, "worker_hosts")
 	if err != nil {
@@ -62,7 +64,8 @@ func loadTrust(c *Config, p trustPaths) error {
 	if err != nil {
 		return err
 	}
-	if _, err = read(p.identity, "ssh_identity"); err != nil {
+	identity, err := read(p.identity, "ssh_identity")
+	if err != nil {
 		return err
 	}
 	login, err := read(p.login, "ssh_login")
@@ -77,44 +80,22 @@ func loadTrust(c *Config, p trustPaths) error {
 	if err != nil {
 		return err
 	}
-	roots := x509.NewCertPool()
-	count := 0
-	for len(bytes.TrimSpace(ca)) > 0 {
-		ca = bytes.TrimSpace(ca)
-		if !bytes.HasPrefix(ca, []byte("-----BEGIN CERTIFICATE-----")) {
-			return &ConfigError{"pve_ca"}
-		}
-		block, rest := pem.Decode(ca)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
-			return &ConfigError{"pve_ca"}
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil || !cert.IsCA || !cert.BasicConstraintsValid || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
-			return &ConfigError{"pve_ca"}
-		}
-		roots.AddCert(cert)
-		count++
-		ca = rest
-	}
-	if count == 0 {
-		return &ConfigError{"pve_ca"}
-	}
-	f, err := openTrustPath(p.custody, true)
+	roots, err := parseTrustCA(ca)
 	if err != nil {
-		return &ConfigError{"custody_root"}
+		return err
 	}
-	custodyInfo, err := f.Stat()
-	f.Close()
+	_, custodyPin, err := readTrustInput(p.custody, "custody_root", true)
 	if err != nil {
-		return &ConfigError{"custody_root"}
+		return err
 	}
+	bundle.inputs = append(bundle.inputs, custodyPin)
+	custodyInfo := custodyPin.info
 	for _, path := range []string{c.StatePath, c.AuditPath} {
 		parent := filepath.Dir(path)
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path || overlapsPath(p.custody, parent) {
 			return &ConfigError{"custody_root"}
 		}
-		// Check ancestry, including aliases through symlinks, without opening or
-		// creating journal/audit files. Their admission checks remain independent.
+		// Check ancestry without opening or creating journal/audit files.
 		d, err := openTrustDirectory(parent)
 		if err != nil {
 			return &ConfigError{"custody_root"}
@@ -152,11 +133,53 @@ func loadTrust(c *Config, p trustPaths) error {
 	if len(seen) != len(expected) {
 		return &ConfigError{"known_hosts"}
 	}
+	if err := bundle.validate(); err != nil {
+		return err
+	}
 	c.WorkerHosts = hosts
 	c.PVERootCAs = roots
 	c.CustodyRoot = p.custody
-	c.sshTrust = sshTrust{knownHosts: p.knownHosts, identity: p.identity, login: user}
+	c.trust = bundle
+	c.sshTrust = sshTrust{knownHosts: p.knownHosts, identity: p.identity, login: user, knownBytes: known, identityBytes: identity}
 	return nil
+}
+
+func parseTrustCA(ca []byte) (*x509.CertPool, error) {
+	roots := x509.NewCertPool()
+	count := 0
+	for len(bytes.TrimSpace(ca)) > 0 {
+		ca = bytes.TrimSpace(ca)
+		if !bytes.HasPrefix(ca, []byte("-----BEGIN CERTIFICATE-----")) {
+			return nil, &ConfigError{"pve_ca"}
+		}
+		// pem.Decode searches past malformed input. Isolate precisely the first
+		// block and reject a nested BEGIN so it cannot skip to a later valid CA.
+		endMarker := []byte("-----END CERTIFICATE-----")
+		end := bytes.Index(ca, endMarker)
+		if end < 0 {
+			return nil, &ConfigError{"pve_ca"}
+		}
+		end += len(endMarker)
+		first := ca[:end]
+		if bytes.Count(first, []byte("-----BEGIN")) != 1 {
+			return nil, &ConfigError{"pve_ca"}
+		}
+		block, rest := pem.Decode(first)
+		if block == nil || len(rest) != 0 || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			return nil, &ConfigError{"pve_ca"}
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !cert.IsCA || !cert.BasicConstraintsValid || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+			return nil, &ConfigError{"pve_ca"}
+		}
+		roots.AddCert(cert)
+		count++
+		ca = ca[end:]
+	}
+	if count == 0 {
+		return nil, &ConfigError{"pve_ca"}
+	}
+	return roots, nil
 }
 
 func parseWorkerHosts(data []byte, c *Config) (map[int]WorkerHost, error) {

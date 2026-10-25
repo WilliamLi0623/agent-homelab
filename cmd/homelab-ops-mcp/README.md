@@ -126,14 +126,20 @@ X1 supplies six required private paths: `HOMELAB_OPS_MCP_WORKER_HOSTS_FILE`,
 `HOMELAB_OPS_MCP_SSH_LOGIN_FILE`, `HOMELAB_OPS_MCP_PVE_CA_FILE` and
 `HOMELAB_OPS_MCP_CUSTODY_ROOT`. The [exact formats and validation rules](../../deploy/hermes/README.md#direct-ssh-enrollment-and-prepared-worker-paths)
 require private 0600 files, a disjoint 0700 custody directory, root/service-account
-ownership and no symlink traversal. `ConfigError` refusals contain no values and
+ownership throughout the ancestry and no symlink traversal. Writable ancestors
+require both trusted ownership and the sticky bit. SSH paths reject dollar, tilde
+and percent expansion. `ConfigError` refusals contain no values and
 occur before audit IO or stdio serving. This is source/fake configuration support,
 not deployment or enrollment acceptance.
 
 The production HTTP adapter receives the slot map and a private CA pool. Its
 transport ignores proxy environment variables and system TLS roots. ForcedSSH
 retains an unexported trust-options struct and applies pinned known_hosts,
-identity and login only to its existing observation commands. No new verb is
+identity and login only to its existing observation commands. It creates private
+copies at executor startup, supplies only their generated paths to OpenSSH, and
+rechecks source and copy identities/digests before every command. The production
+HTTP adapter also rechecks the original inputs before using its in-memory CA and
+binding snapshots. Normal executor shutdown removes its copies. No new verb is
 admitted. A configured custody root is not opened as a storage adapter and cannot
 settle a run. Bare destinations must pass `validWorkerHost`; `<user>@host` is
 rejected, and the separate login file supplies `-l`.

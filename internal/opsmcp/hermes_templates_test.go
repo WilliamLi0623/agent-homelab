@@ -199,7 +199,7 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[]}`)), Request: r}, nil
 		})}
 		pve := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: cfg.PVEBaseURL, Node: cfg.PVENode, Pool: cfg.Pool, Token: cfg.Token, Client: client})
-		ssh, err := NewSSHExecutor(cfg)
+		ssh, err := newFixtureSSHExecutor(t, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}

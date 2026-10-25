@@ -169,6 +169,7 @@ type Config struct {
 	PVERootCAs        *x509.CertPool
 	CustodyRoot       string
 	sshTrust          sshTrust
+	trust             *trustBundle
 	RunBudget         runcontract.Budget
 	StatePath         string
 	ClientGeneration  uint64
@@ -259,6 +260,9 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 	if !contains(cfg.SSHHosts, cfg.VM101Host) {
 		return Config{}, ErrInvalidArguments
+	}
+	if !literalTrustPath(cfg.SSHBinary) {
+		return Config{}, &ConfigError{"ssh_binary"}
 	}
 	parsed, err := url.Parse(cfg.PVEBaseURL)
 	// Match tools/provisioning/preflight.py's schema policy:

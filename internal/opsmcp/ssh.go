@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
@@ -20,8 +21,10 @@ import (
 // ForcedSSH observes the versioned native contract. Production mutations and
 // settlement stay fenced pending custody and cancellation acceptance.
 type ForcedSSH struct {
-	config Config
-	trust  sshTrust
+	config   Config
+	trust    sshTrust
+	mu       sync.RWMutex
+	snapshot *sshSnapshot
 }
 
 func NewSSHExecutor(c Config) (*ForcedSSH, error) {
@@ -31,7 +34,24 @@ func NewSSHExecutor(c Config) (*ForcedSSH, error) {
 	if c.sshTrust.knownHosts == "" || c.sshTrust.identity == "" || !sshLogin.MatchString(c.sshTrust.login) {
 		return nil, &ConfigError{"ssh_trust"}
 	}
-	return &ForcedSSH{config: c, trust: c.sshTrust}, nil
+	if err := c.trust.validate(); err != nil {
+		return nil, err
+	}
+	snapshot, err := newSSHSnapshot(c.sshTrust)
+	if err != nil {
+		return nil, err
+	}
+	return &ForcedSSH{config: c, trust: snapshot.trust, snapshot: snapshot}, nil
+}
+
+// Close removes the service-private SSH copies after all commands finish.
+// A closed executor cannot be reused. No source trust files are removed.
+func (s *ForcedSSH) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.snapshot.close()
+	s.snapshot = nil
+	return err
 }
 
 // RunIdentity binds the complete request to a stable platform run identifier.
@@ -133,23 +153,18 @@ func (s *ForcedSSH) command(ctx context.Context, r StartRunRequest, action strin
 	if s.trust.knownHosts == "" || s.trust.identity == "" || !sshLogin.MatchString(s.trust.login) {
 		return nil, &ConfigError{"ssh_trust"}
 	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.snapshot == nil {
+		return nil, &ConfigError{"ssh_snapshot"}
+	}
 	words := []string{action, "--protocol-version", "1", "--run-id", runIdentity(r)}
 	for i := range words {
 		words[i] = remoteQuote(words[i])
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	// Ignore ambient SSH configuration (including Match exec), multiplexed
-	// sessions, proxies and all forwarding. Host-key verification stays mandatory.
-	cmd := exec.CommandContext(ctx, s.config.SSHBinary,
-		"-F", os.DevNull, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-		"-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
-		"-o", "PermitLocalCommand=no", "-o", "ProxyCommand=none", "-o", "ProxyJump=none",
-		"-o", "UserKnownHostsFile="+s.trust.knownHosts, "-o", "GlobalKnownHostsFile="+os.DevNull,
-		"-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i", s.trust.identity, "-l", s.trust.login,
-		"-o", "CertificateFile=none", "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no", "-o", "UpdateHostKeys=no",
-		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
-		"--", r.Host, strings.Join(words, " "))
+	cmd := pinnedSSHCommand(ctx, s.config.SSHBinary, s.trust, r.Host, strings.Join(words, " "))
 	limit := 4096
 	if action == "tail" {
 		limit = p3MaxReply
@@ -157,15 +172,41 @@ func (s *ForcedSSH) command(ctx context.Context, r StartRunRequest, action strin
 	out := &boundedCapture{max: limit}
 	cmd.Stdout = out
 	cmd.Stderr = io.Discard
-	// No inherited provider credentials are sent to an arbitrary subprocess.
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C"}
-	// A descendant retaining stdout must not outlive the request indefinitely.
-	cmd.WaitDelay = time.Second
+	// Check original identities/digests and the copies immediately before use.
+	// OpenSSH reads only the copies in a directory inaccessible to other users;
+	// a replacement of a source after this check cannot redirect its reads.
+	if err := s.config.trust.validate(); err != nil {
+		return nil, err
+	}
+	if err := s.snapshot.pins.validate(); err != nil {
+		return nil, err
+	}
 	if err := cmd.Run(); err != nil {
 		return nil, ErrOutcomeUncertain
 	}
 	return out.buffer.Bytes(), nil
 }
+
+// This builder is shared with offline OpenSSH effective-configuration probes.
+func pinnedSSHCommand(ctx context.Context, binary string, trust sshTrust, host, remoteCommand string) *exec.Cmd {
+	// Ignore ambient SSH configuration (including Match exec), multiplexed
+	// sessions, proxies and all forwarding. Host-key verification stays mandatory.
+	cmd := exec.CommandContext(ctx, binary,
+		"-F", os.DevNull, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+		"-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+		"-o", "PermitLocalCommand=no", "-o", "ProxyCommand=none", "-o", "ProxyJump=none",
+		"-o", "UserKnownHostsFile="+trust.knownHosts, "-o", "GlobalKnownHostsFile="+os.DevNull,
+		"-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i", trust.identity, "-l", trust.login,
+		"-o", "CertificateFile=none", "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no", "-o", "UpdateHostKeys=no",
+		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
+		"--", host, remoteCommand)
+	// No inherited provider credentials are sent to an arbitrary subprocess.
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C"}
+	// A descendant retaining stdout must not outlive the request indefinitely.
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
 func decodePlatformRun(b []byte, r StartRunRequest) (RunRecord, error) {
 	if _, err := decodeP3Run(b, r); err != nil {
 		return RunRecord{}, err

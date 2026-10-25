@@ -18,18 +18,56 @@ func openTrustDirectory(path string) (*os.File, error) {
 	if err != nil {
 		return nil, ErrInvalidArguments
 	}
+	var parts []string
 	if path != "/" {
-		for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
-			next, e := syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-			syscall.Close(fd)
-			if e != nil {
-				return nil, ErrInvalidArguments
-			}
-			fd = next
-		}
+		parts = strings.Split(strings.TrimPrefix(path, "/"), "/")
 	}
-	return os.NewFile(uintptr(fd), path), nil
+	return walkTrustDirectory(fd, parts)
 }
+
+// Takes ownership of fd, including on failure. Production always starts at /;
+// testing this walker from an isolated directory needs no host ownership changes.
+func walkTrustDirectory(fd int, parts []string) (*os.File, error) {
+	for {
+		var st syscall.Stat_t
+		if syscall.Fstat(fd, &st) != nil || !trustedDirectoryStat(st) {
+			syscall.Close(fd)
+			return nil, ErrInvalidArguments
+		}
+		if len(parts) == 0 {
+			return os.NewFile(uintptr(fd), "trust-directory"), nil
+		}
+		part := parts[0]
+		parts = parts[1:]
+		if part == "" || part == "." || part == ".." || strings.Contains(part, "/") {
+			syscall.Close(fd)
+			return nil, ErrInvalidArguments
+		}
+		next, err := syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		syscall.Close(fd)
+		if err != nil {
+			return nil, ErrInvalidArguments
+		}
+		fd = next
+	}
+}
+
+func trustedDirectoryStat(st syscall.Stat_t) bool {
+	// Sticky directories permit traversal only when their owner is trusted.
+	// The next component must also have a trusted owner, so an untrusted user
+	// cannot rename it even in a shared temporary directory.
+	return st.Mode&syscall.S_IFMT == syscall.S_IFDIR &&
+		(st.Uid == 0 || st.Uid == uint32(os.Geteuid())) &&
+		(st.Mode&0022 == 0 || st.Mode&syscall.S_ISVTX != 0)
+}
+
+func sameTrustMetadata(a, b os.FileInfo) bool {
+	x, xok := a.Sys().(*syscall.Stat_t)
+	y, yok := b.Sys().(*syscall.Stat_t)
+	return xok && yok && os.SameFile(a, b) && x.Uid == y.Uid && x.Gid == y.Gid &&
+		x.Mode == y.Mode && x.Nlink == y.Nlink && x.Size == y.Size && x.Mtim == y.Mtim && x.Ctim == y.Ctim
+}
+
 func openTrustPath(path string, directory bool) (*os.File, error) {
 	if !literalTrustPath(path) {
 		return nil, ErrInvalidArguments

@@ -159,6 +159,16 @@ class OpsConfigurationTests(unittest.TestCase):
                 with self.subTest(field=name):
                     self.reject(inputs=data)
 
+    def test_all_ssh_and_trust_paths_reject_expansion_syntax(self):
+        for name in ('SSH_BINARY', 'WORKER_HOSTS_FILE', 'SSH_KNOWN_HOSTS_FILE',
+                     'SSH_IDENTITY_FILE', 'SSH_LOGIN_FILE', 'PVE_CA_FILE', 'CUSTODY_ROOT'):
+            for component in ('${LANG}', '$LANG', '~user', '%h', '%%'):
+                data = bindings()
+                for env in data.values():
+                    env['HOMELAB_OPS_MCP_' + name] = '/srv/private/trust/' + component
+                with self.subTest(field=name, component=component):
+                    self.reject(inputs=data)
+
     def test_cli_refuses_without_partial_output_or_secret_diagnostics(self):
         payload = {'templates': templates(), 'bindings': bindings()}
         payload['bindings']['runner'][SECRET] = SECRET
