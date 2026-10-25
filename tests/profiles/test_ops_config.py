@@ -32,6 +32,12 @@ def bindings():
         'STATE_PATH': '/srv/private/ops/journal.json',
         'AUDIT_PATH': '/srv/private/ops/audit.ndjson',
         'MAX_WORKERS': '2', 'MAX_LARGE': '1', 'CLIENT_GENERATION': '1',
+        'WORKER_HOSTS_FILE': '/srv/private/trust/worker_hosts_file',
+        'SSH_KNOWN_HOSTS_FILE': '/srv/private/trust/input-b',
+        'SSH_IDENTITY_FILE': '/srv/private/trust/input-c',
+        'SSH_LOGIN_FILE': '/srv/private/trust/input-d',
+        'PVE_CA_FILE': '/srv/private/trust/pve_ca_file',
+        'CUSTODY_ROOT': '/srv/private/trust/custody_root',
         'RUN_RUNTIME_SECONDS': '60', 'RUN_FILE_SIZE_BYTES': '1048576',
     }
     return {p: {'HOMELAB_OPS_MCP_' + k: v for k, v in values.items()}
@@ -136,7 +142,11 @@ class OpsConfigurationTests(unittest.TestCase):
                            '/srv/private/ops/audit.ndjson'],
             'AUDIT_PATH': ['/srv/private/ops/journal.json', '/srv/private/other/audit.ndjson'],
             'SSH_BINARY': ['ssh', '/usr/bin/../bin/ssh'],
-            'SSH_HOSTS': ['worker.example.invalid,,vm101.example.invalid', '-oProxyCommand=x'],
+            'SSH_HOSTS': ['worker.example.invalid,,vm101.example.invalid', '-oProxyCommand=x',
+                          'worker@' + 'worker.example.invalid,vm101.example.invalid',
+                          '*.example.invalid,vm101.example.invalid'],
+            'SSH_LOGIN_FILE': ['worker', '/srv/private/trust/user name', '/srv/private/%h'],
+            'CUSTODY_ROOT': ['/srv/private/ops', '/srv/private/ops/custody', '/srv/private'],
             'VM101_HOST': ['unlisted.example.invalid'],
             'CLIENT_GENERATION': ['0', '-1', '01', '18446744073709551616'],
             'MAX_WORKERS': ['-1', 'not-an-int'], 'MAX_LARGE': ['3'],
@@ -147,6 +157,16 @@ class OpsConfigurationTests(unittest.TestCase):
                 for env in data.values():
                     env['HOMELAB_OPS_MCP_' + name] = value
                 with self.subTest(field=name):
+                    self.reject(inputs=data)
+
+    def test_all_ssh_and_trust_paths_reject_expansion_syntax(self):
+        for name in ('SSH_BINARY', 'WORKER_HOSTS_FILE', 'SSH_KNOWN_HOSTS_FILE',
+                     'SSH_IDENTITY_FILE', 'SSH_LOGIN_FILE', 'PVE_CA_FILE', 'CUSTODY_ROOT'):
+            for component in ('${LANG}', '$LANG', '~user', '%h', '%%'):
+                data = bindings()
+                for env in data.values():
+                    env['HOMELAB_OPS_MCP_' + name] = '/srv/private/trust/' + component
+                with self.subTest(field=name, component=component):
                     self.reject(inputs=data)
 
     def test_cli_refuses_without_partial_output_or_secret_diagnostics(self):

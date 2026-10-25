@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parents[2]
 SCHEMA = json.loads((REPO / "artifacts/manifest.schema.json").read_text())
+# Includes X1 trust-file and custody-directory input names. This offline
+# declaration never reads private trust files; LoadConfig validates them locally.
 OPS_INPUTS = SCHEMA["properties"]["site"]["properties"]["ops_inputs"]["items"]["enum"]
 CONSUMERS = tuple(c for c in SCHEMA["$defs"]["artifact"]["properties"]["consumer"]["enum"]
                   if c != "dependency")

@@ -57,8 +57,9 @@ Standard and large clones use templates 3900 and 3901; allocation remains
 Creation persists an immutable VMID/template/card/attempt/profile and
 node/host/SSH-fingerprint binding before any write. `ProxmoxHTTPConfig.WorkerHosts`
 supplies trusted deployment bindings; none are inferred from tags, DNS or a
-tool argument. The command's environment wiring and actual key enrollment are
-still pending: without a binding, production creation refuses before submission.
+tool argument. X1 wires the loader-validated slot map into the command. Actual authenticated
+key/host-generation enrollment remains pending; an unbound slot refuses before
+submission.
 
 Clone, configuration and boot each have durable intent, original reply and
 readback records. Clone and boot require their exact node/type/source-or-target
@@ -120,15 +121,35 @@ the caller deadline and a 30-second maximum, plus a one-second pipe-drain bound;
 transport errors expose no raw stderr. None of this proves installed sshd
 forced-command enforcement or live authentication.
 
-Trust/authentication material must be enrolled separately for the actual Unix
-account in locations OpenSSH uses without ambient configuration or an agent.
-There is no key-file/known-hosts-path environment input in this loader; direct
-worker destinations must work with the fixed transport arguments. Repository
-source acquisition is also separate: `start_run.repo` denotes a prepared
-worker-side worktree, not a repository URL or the MCP process's local cwd.
-The [Hermes preparation notes](../../deploy/hermes/README.md#direct-ssh-enrollment-and-prepared-worker-paths)
-describe these still-open operator/W4 gates. VM101 remains disabled in the
-templates; no production start or settlement fence changes in this wiring slice.
+X1 supplies six required private paths: `HOMELAB_OPS_MCP_WORKER_HOSTS_FILE`,
+`HOMELAB_OPS_MCP_SSH_KNOWN_HOSTS_FILE`, `HOMELAB_OPS_MCP_SSH_IDENTITY_FILE`,
+`HOMELAB_OPS_MCP_SSH_LOGIN_FILE`, `HOMELAB_OPS_MCP_PVE_CA_FILE` and
+`HOMELAB_OPS_MCP_CUSTODY_ROOT`. The [exact formats and validation rules](../../deploy/hermes/README.md#direct-ssh-enrollment-and-prepared-worker-paths)
+require private 0600 files, a disjoint 0700 custody directory, root/service-account
+ownership throughout the ancestry and no symlink traversal. Writable ancestors
+require both trusted ownership and the sticky bit. SSH paths reject dollar, tilde
+and percent expansion. `ConfigError` refusals contain no values and
+occur before audit IO or stdio serving. This is source/fake configuration support,
+not deployment or enrollment acceptance.
+
+The production HTTP adapter receives the slot map and a private CA pool. Its
+transport ignores proxy environment variables and system TLS roots. ForcedSSH
+retains an unexported trust-options struct and applies pinned known_hosts,
+identity and login only to its existing observation commands. It creates private
+copies at executor startup, supplies only their generated paths to OpenSSH, and
+rechecks source and copy identities/digests before every command. The production
+HTTP adapter also rechecks the original inputs before using its in-memory CA and
+binding snapshots. Normal executor shutdown removes its copies. No new verb is
+admitted. A configured custody root is not opened as a storage adapter and cannot
+settle a run. Bare destinations must pass `validWorkerHost`; `<user>@host` is
+rejected, and the separate login file supplies `-l`.
+
+Repository source acquisition remains separate: `start_run.repo` denotes a
+prepared worker-side worktree, not a repository URL or the MCP process's local
+cwd. The Hermes preparation notes retain the operator/W4 gates. VM101 remains
+disabled in templates; production start, cancel, transfer and settlement stay
+closed. Neither successful file validation nor an identity file's presence proves
+that OpenSSH can authenticate with it or that sshd enforces the forced command.
 
 The remaining contract gaps are explicit:
 

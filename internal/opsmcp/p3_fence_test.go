@@ -19,7 +19,7 @@ func p3Client(t *testing.T, body string) (*ForcedSSH, StartRunRequest) {
 	if err := os.WriteFile(cfg.SSHBinary, []byte("#!/bin/sh\n"+body), 0700); err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewSSHExecutor(cfg)
+	s, err := newFixtureSSHExecutor(t, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

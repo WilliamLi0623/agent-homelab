@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -20,6 +23,7 @@ import (
 // from deployment configuration (env var name in Config.TokenEnvVar), never
 // from source.
 type ProxmoxHTTPConfig struct {
+	RootCAs     *x509.CertPool
 	BaseURL     string
 	Node        string
 	Pool        string
@@ -32,6 +36,7 @@ type ProxmoxHTTPConfig struct {
 // exists so the redirect-refusal and reply-framing policy is shared and
 // reviewed in one place.
 type ProxmoxHTTP struct {
+	trust       *trustBundle
 	baseURL     string
 	node        string
 	pool        string
@@ -40,13 +45,33 @@ type ProxmoxHTTP struct {
 	workerHosts map[int]WorkerHost
 }
 
+// NewProxmoxHTTPFromConfig retains the loader's input pins for the production
+// credential boundary. TLS and worker bindings are already in-memory snapshots.
+func NewProxmoxHTTPFromConfig(c Config) *ProxmoxHTTP {
+	p := NewProxmoxHTTP(ProxmoxHTTPConfig{BaseURL: c.PVEBaseURL, Node: c.PVENode, Pool: c.Pool, Token: c.Token, WorkerHosts: c.WorkerHosts, RootCAs: c.PVERootCAs})
+	p.trust = c.trust
+	if p.trust == nil {
+		p.trust = &trustBundle{} // A caller bypassing LoadConfig still fails closed.
+	}
+	return p
+}
+
 // NewProxmoxHTTP builds an HTTPS-only boundary with redirect refusal on the client.
 // Each request validates its URL before attaching credentials, even when the
 // caller bypasses LoadConfig. Plaintext loopback endpoints are also refused.
 func NewProxmoxHTTP(config ProxmoxHTTPConfig) *ProxmoxHTTP {
 	client := config.Client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		roots := x509.NewCertPool() // An absent pin trusts nothing, never system roots.
+		if config.RootCAs != nil {
+			roots = config.RootCAs.Clone()
+		}
+		client = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+			Proxy:               nil, // Ignore HTTP(S)_PROXY, ALL_PROXY and NO_PROXY.
+			DialContext:         (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
+			TLSClientConfig:     &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+			TLSHandshakeTimeout: 10 * time.Second,
+		}}
 	}
 	// Never follow redirects: a redirect on a mutating call keeps the outcome
 	// UNKNOWN (H4) instead of resubmitting credentials or bodies elsewhere.
@@ -108,6 +133,11 @@ func (p *ProxmoxHTTP) do(ctx context.Context, method, path string, form url.Valu
 			if record(method, path) != nil {
 				return nil, ErrOutcomeUncertain
 			}
+		}
+	}
+	if p.trust != nil {
+		if err := p.trust.validate(); err != nil {
+			return nil, err
 		}
 	}
 	response, err := p.client.Do(request)
