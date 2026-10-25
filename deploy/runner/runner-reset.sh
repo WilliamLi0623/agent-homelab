@@ -201,6 +201,8 @@ dirty_state() {
     result=$(timeout 30 pct exec "$VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-counter "$SNAPSHOT" 2>/dev/null) || result=unavailable
     case "$result" in
         0) printf clean ;;
+        1)
+            if admission_authorized; then printf authorized; else printf dirty; fi ;;
         baseline-mismatch) printf mismatch ;;
         observation-gap)
             log 'WARNING: witness unavailable (recorded observation gap); treating guest as DIRTY'
@@ -218,7 +220,7 @@ stop_runner() {
     # guest later finishes stopping; do not force-kill or retry it here.
     admission_hold
     service_state=$(timeout 30 pct exec "$VMID" -- systemctl show -p ActiveState --value -- "$GUEST_SERVICE" 2>/dev/null) || refuse 'service state unknown'
-    [[ $service_state == inactive ]] || refuse 'runner did not become inactive'
+    [[ $service_state == inactive || $service_state == failed ]] || refuse 'runner did not become inactive'
 }
 
 if [[ $mode == --reconcile-admission ]]; then
@@ -242,11 +244,23 @@ fi
 validate_target
 [[ $(guest_state) == running ]] || refuse 'container must already be running'
 dirty=$(dirty_state)
-if [[ $dirty != clean ]]; then admission_close; fi
+if [[ $dirty != clean && $dirty != authorized ]]; then admission_close; fi
 [[ $dirty != mismatch ]] || refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline'
 idle=yes
 for ((sample=0; sample<=IDLE_SECONDS; sample++)); do
-    if ! worker_absent; then idle=no; admission_close; break; fi
+    if ! worker_absent; then
+        # A fresh released zero may race the first witness scan. The matching
+        # host receipt permits that first job, too; monitor counts it shortly.
+        if [[ $dirty == clean || $dirty == authorized ]] && admission_authorized; then
+            log 'authorized job in flight; waiting for Worker exit before reset'
+            exit 0
+        fi
+        idle=no; admission_close; break
+    fi
+    if [[ $dirty == authorized ]]; then
+        dirty=dirty
+        admission_close
+    fi
     (( sample == IDLE_SECONDS )) || sleep 1
 done
 log "mode=$mode dirty=$dirty idle=$idle interval=$IDLE_SECONDS"

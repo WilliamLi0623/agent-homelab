@@ -39,6 +39,31 @@ admission_read_session() {
     [[ $session =~ ^[0-9a-f]{64}$ ]] || refuse 'admission session malformed'
     printf '%s' "$session"
 }
+admission_authorized() {
+    # Read-only exception for a single released job, bound to BOTH host
+    # receipts. A guest claim alone cannot defer closure. Uncertainty fails
+    # this predicate and follows the ordinary close-before-idle path.
+    local result session token generation receipt file status
+    [[ -z $admission_stop ]] || return 1
+    if result=$(admission_guest --status); then
+        :
+    else
+        status=$?
+        if [[ $status == 75 && $result == lock-busy:no-submission ]]; then
+            log 'admission lock busy; no operation submitted; observation deferred'
+            exit 75
+        fi
+        return 1
+    fi
+    [[ $result =~ ^(released|running):([0-9a-f]{64}):([0-9a-f]{64}):([1-9][0-9]{0,19})$ ]] || return 1
+    session=${BASH_REMATCH[2]} token=${BASH_REMATCH[3]} generation=${BASH_REMATCH[4]}
+    receipt="$admission_identity"$'\n'"session=$session"$'\n'"generation=$generation"$'\n'"release=$token"
+    for file in "$STATE_DIR/release-$token" "$STATE_DIR/completed-$token"; do
+        [[ -f $file && ! -L $file ]] || return 1
+        trusted_path "$file"
+        [[ $(stat -c '%a' -- "$file") == 600 && $(cat -- "$file") == "$receipt" ]] || return 1
+    done
+}
 admission_hold() {
     local result
     result=$(admission_guest --hold) || refuse 'runner stop outcome unknown'
@@ -47,7 +72,7 @@ admission_hold() {
 admission_confirm() {
     local result
     result=$(admission_guest --status) || refuse 'admission read-back unknown'
-    [[ $result == "held:$admission_session" ]] || refuse 'admission is not held for the stopped generation'
+    [[ $result == "held:$admission_session" || $result == "held-unreconciled:$admission_session" ]] || refuse 'admission is not held for the stopped generation'
     admission_stop=CLOSED
     admission_save
 }
