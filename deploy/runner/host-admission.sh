@@ -2,7 +2,7 @@
 # Sourced only by runner-reset.sh AFTER protected config and exclusive host lock.
 # No notification endpoint: the host polls fixed guest-root commands only.
 ADMISSION=$STATE_DIR/admission-veto
-admission_identity=$(printf 'vmid=%s\nsnapshot=%s\nhostname=%s\nservice=%s\nrunner_dir=%s' "$VMID" "$SNAPSHOT" "$EXPECT_HOSTNAME" "$GUEST_SERVICE" "$RUNNER_DIR")
+admission_identity=$(printf 'vmid=%s\nsnapshot=%s\nhostname=%s\nservice=%s\nrunner_dir=%s\nrunner_uid=%s' "$VMID" "$SNAPSHOT" "$EXPECT_HOSTNAME" "$GUEST_SERVICE" "$RUNNER_DIR" "$RUNNER_UID")
 admission_session=''
 admission_stop=''
 validated_rootfs=''
