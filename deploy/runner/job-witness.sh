@@ -115,6 +115,9 @@ def scan_workers(scan_start):
         attempt += 1
         try:
             return workers()
+        except identity_module.IdentityChanged:
+            # An observed layout/config change is not a transient proc exit.
+            raise
         except (OSError, ValueError) as error:
             print(f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
             if attempt >= 3 or time.monotonic_ns() - scan_start >= MAX_SCAN_NS:
@@ -302,7 +305,11 @@ try:
                     # The start of the previous scan bounds coverage: a slow
                     # scan must not advertise recent progress just by finishing.
                     scan_start = time.monotonic_ns()
-                    found = scan_workers(scan_start)
+                    try:
+                        found = scan_workers(scan_start)
+                    except identity_module.IdentityChanged:
+                        count = record_gap(count, generation)
+                        raise
                     if time.monotonic_ns() - last_scan > MAX_SCAN_NS:
                         count = record_gap(count, generation)
                     if number('observer-active') != generation:

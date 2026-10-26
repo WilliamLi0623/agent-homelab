@@ -43,10 +43,11 @@ def source_text(name):
 def identity_fixture(base):
     install = base / 'runner'
     (install / 'bin').mkdir(parents=True, exist_ok=True)
+    (install / 'externals').mkdir(exist_ok=True)
     for name in ('Runner.Worker', 'Runner.Listener'):
         shutil.copy2('/usr/bin/true', install / 'bin' / name)
     config = base / 'identity.conf'
-    config.write_text(f'RUNNER_DIR={install}\n')
+    config.write_text(f'RUNNER_DIR={install}\nRUNNER_UID={os.getuid() or 1001}\n')
     config.chmod(0o600)
     helper = base / 'worker_identity.py'
     body = source_text('worker_identity.py')
@@ -459,7 +460,7 @@ class ResetBehavior(unittest.TestCase):
             self.sources.get('host-admission.sh', source_text('host-admission.sh')))
         self.config = ("VMID=900001\nSNAPSHOT=clean-synthetic\nGUEST_SERVICE=runner-test.service\n"
                        "RUNNER_DIR=/opt/runner\nIDLE_SECONDS=1\nEXPECT_HOSTNAME=example.invalid\n"
-                       f"LOCKFILE={self.state}/reset.lock\n")
+                       f"RUNNER_UID={os.getuid() or 1001}\nLOCKFILE={self.state}/reset.lock\n")
         (self.base / "reset.conf").write_text(self.config)
         stubs = {"pct": FAKE_PCT, "timeout": FAKE_TIMEOUT,
                  "stat": "#!/bin/bash\nif [[ $2 == %a ]]; then /usr/bin/stat \"$@\"; else printf '0 700\\n'; fi\n",
@@ -1134,7 +1135,8 @@ exit 99
             pgrep = self.bin / 'python3'
             pgrep.write_text(f'#!/bin/sh\nexit {code}\n')
             pgrep.chmod(0o755)
-            result = subprocess.run(['bash', '-c', guest, '_', '/opt/runner'], capture_output=True, text=True)
+            result = subprocess.run(['bash', '-c', guest, '_', '/opt/runner', str(os.getuid() or 1001)],
+                                    capture_output=True, text=True)
             self.assertEqual(result.stdout, expected)
             self.assertEqual(result.returncode, 0 if code in (0, 10) else 2)
 
@@ -1147,6 +1149,7 @@ exit 99
             ("SNAPSHOT=clean-synthetic", "SNAPSHOT=current", "invalid snapshot"),
             ("GUEST_SERVICE=runner-test.service", "GUEST_SERVICE=--bad", "invalid guest service"),
             ("RUNNER_DIR=/opt/runner", "RUNNER_DIR=/opt/../runner", "invalid runner install"),
+            (f"RUNNER_UID={os.getuid() or 1001}", "RUNNER_UID=0", "invalid runner UID"),
             ("IDLE_SECONDS=1", "IDLE_SECONDS=0", "invalid idle interval"),
             ("IDLE_SECONDS=1", "IDLE_SECONDS=1\nDIRTY_BUSY_TICKS=0", "invalid dirty busy tick limit"),
             (f"LOCKFILE={self.state}/reset.lock", f"LOCKFILE={self.base}/reset.lock", "lock must be"),
@@ -1282,6 +1285,8 @@ args = sys.argv[1:]
 with (pathlib.Path(os.environ['RUNNER_CASE']) / 'install-calls').open('a') as f:
     f.write(name + ' ' + ' '.join(args) + '\n')
 if name == 'nft' and '-c' in args and os.environ.get('RUNNER_NFT_FAIL'): sys.exit(1)
+if name == 'id': print(os.getuid() or 1001); sys.exit(0)
+if name == 'systemctl' and args[:3] == ['show', '-p', 'User']: print('runner-fixture'); sys.exit(0)
 if name == 'systemctl' and args[0] == 'show': print(os.environ.get('RUNNER_SERVICE_STATE', 'inactive'))
 if name == 'install':
     clean = []
@@ -1291,7 +1296,7 @@ if name == 'install':
         else: clean.append(arg)
     os.execv('/usr/bin/install', ['install'] + clean)
 '''
-        for name in ("install", "nft", "systemctl", "chown"):
+        for name in ("install", "nft", "systemctl", "chown", "id"):
             (self.bin / name).write_text(stub)
             (self.bin / name).chmod(0o755)
 
@@ -1306,15 +1311,17 @@ if name == 'install':
     def test_validation_failure_prevents_install_and_service_changes(self):
         result, calls = self.run_install("--apply", RUNNER_NFT_FAIL="yes")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(len(calls), 1)
-        self.assertTrue(calls[0].startswith("nft -c -f "))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[:2], ["systemctl show -p User --value -- runner-test.service", "id -u -- runner-fixture"])
+        self.assertTrue(calls[2].startswith("nft -c -f "))
         self.assertFalse((self.base / "etc/homelab-runner/egress-applied.nft").exists())
 
     def test_dry_run_checks_without_installing(self):
         result, calls = self.run_install("--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(calls), 1)
-        self.assertTrue(calls[0].startswith("nft -c -f "))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[:2], ["systemctl show -p User --value -- runner-test.service", "id -u -- runner-fixture"])
+        self.assertTrue(calls[2].startswith("nft -c -f "))
 
     def test_active_runner_prevents_install(self):
         result, calls = self.run_install("--apply", RUNNER_SERVICE_STATE="active")
@@ -1324,7 +1331,7 @@ if name == 'install':
     def test_apply_requires_filter_before_runner_and_reads_back(self):
         result, calls = self.run_install("--apply")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(calls[0].startswith("nft -c -f "))
+        self.assertTrue(calls[2].startswith("nft -c -f "))
         installed = self.base / "etc/homelab-runner/egress-applied.nft"
         self.assertTrue(installed.is_file())
         self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
@@ -2293,7 +2300,7 @@ class GuardMutations(unittest.TestCase):
                 targets.append(('runner-reset.sh', index, 'if false; then' if stripped.startswith('if ! worker_absent;') else '' if stripped.startswith('baseline-mismatch)') else ': # removed guard', test))
             elif ('|| die ' in stripped or '|| refuse ' in stripped or stripped.startswith('trusted_path ')) and not stripped.startswith('#'):
                 # Multiline Worker transport guard is mapped explicitly below.
-                self.assertEqual(stripped, "fi' _ \"$RUNNER_DIR\" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }",
+                self.assertEqual(stripped, "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }",
                                  'unmapped guard: ' + stripped)
         for index, line in enumerate(common.splitlines()):
             if any(message in line for message in ('unsafe path', 'symlink in trusted path',
@@ -2302,7 +2309,7 @@ class GuardMutations(unittest.TestCase):
         special = [
             ('if [[ -e $PENDING || -L $PENDING ]]; then', 'if false; then',
              'test_unknown_rollback_cannot_be_retried_by_next_timer'),
-            ("fi' _ \"$RUNNER_DIR\" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }", "fi' _ \"$RUNNER_DIR\" 2>/dev/null) || true",
+            ("fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }", "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || true",
              'test_precondition_and_observation_errors_never_mutate'),
         ]
         for needle, replacement, test in special:
