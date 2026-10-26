@@ -349,7 +349,14 @@ func TestX5HostileBundles(t *testing.T) {
 					inner := durableGit(t, repo, []byte("100644 blob "+blob+"\t"+name+"\n"), "mktree")
 					tree = durableGit(t, repo, []byte("040000 tree "+inner+"\t.git\n"), "mktree")
 				}
-				tip := durableGit(t, repo, []byte("unrelated\n"), "commit-tree", tree)
+				args := []string{"commit-tree", tree}
+				if variant != "not-descendant" {
+					args = append(args, "-p", r.Result)
+				}
+				tip := durableGit(t, repo, []byte("hostile fixture\n"), args...)
+				if variant != "not-descendant" {
+					durableGit(t, repo, nil, "merge-base", "--is-ancestor", r.Base, tip)
+				}
 				durableGit(t, repo, nil, "update-ref", "refs/heads/hostile", tip)
 				durableGit(t, repo, nil, "bundle", "create", "hostile.bundle", "refs/heads/hostile", "refs/heads/result")
 				var err error
@@ -369,6 +376,65 @@ func TestX5HostileBundles(t *testing.T) {
 			}
 			if _, err := s.Read(context.Background(), receipt.Key); err == nil {
 				t.Fatal("hostile bundle granted receipt")
+			}
+		})
+	}
+}
+
+// Independently build single-ref, self-contained bundles with valid ancestry.
+// Neither missing objects, unrelated history nor a malformed ref can mask fsck.
+func TestX5DescendantGitObjects(t *testing.T) {
+	for _, kind := range []string{"config", "hooks", "benign"} {
+		t.Run(kind, func(t *testing.T) {
+			repo, receipt, _ := durableFixture(t)
+			blob := durableGit(t, repo, []byte("synthetic inert payload"), "hash-object", "-w", "--stdin")
+			var inner string
+			if kind == "hooks" {
+				hooks := durableGit(t, repo, []byte("100755 blob "+blob+"\tpre-commit\n"), "mktree")
+				inner = durableGit(t, repo, []byte("040000 tree "+hooks+"\thooks\n"), "mktree")
+			} else {
+				inner = durableGit(t, repo, []byte("100644 blob "+blob+"\tconfig\n"), "mktree")
+			}
+			name := ".git"
+			if kind == "benign" {
+				name = "safe"
+			}
+			tree := durableGit(t, repo, []byte("040000 tree "+inner+"\t"+name+"\n"), "mktree")
+			tip := durableGit(t, repo, []byte("descendant fixture\n"), "commit-tree", tree, "-p", receipt.Result)
+			durableGit(t, repo, nil, "update-ref", "refs/heads/descendant", tip)
+			durableGit(t, repo, nil, "bundle", "create", "descendant.bundle", "refs/heads/descendant")
+			bundle := filepath.Join(repo, "descendant.bundle")
+			data, err := os.ReadFile(bundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.Result = tip
+			receipt = reseal(receipt, data)
+			if err := validateBundleHeader(bundle, receipt); err != nil {
+				t.Fatal("fixture header", err)
+			}
+			imported := t.TempDir()
+			durableGit(t, imported, nil, "init", "--bare", "-q", "--template=")
+			durableGit(t, imported, nil, "bundle", "verify", bundle)
+			durableGit(t, imported, nil, "bundle", "unbundle", bundle)
+			durableGit(t, imported, nil, "cat-file", "-e", receipt.Base+"^{commit}")
+			durableGit(t, imported, nil, "merge-base", "--is-ancestor", receipt.Base, tip)
+			store := durableStore(t)
+			err = store.Put(context.Background(), receipt, bytes.NewReader(data))
+			if kind == "benign" {
+				if err != nil {
+					t.Fatal("benign descendant refused", err)
+				}
+				if got, err := store.Read(context.Background(), receipt.Key); err != nil || got != receipt {
+					t.Fatal("benign receipt", err)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("descendant hostile object accepted")
+				}
+				if _, err := store.Read(context.Background(), receipt.Key); err == nil {
+					t.Fatal("hostile object granted custody")
+				}
 			}
 		})
 	}

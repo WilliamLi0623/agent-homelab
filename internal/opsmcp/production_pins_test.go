@@ -43,6 +43,9 @@ func TestX5EveryPinRequired(t *testing.T) {
 	for _, change := range []func(*Config){func(c *Config) { c.WorkerHosts = nil }, func(c *Config) { c.sshTrust.knownHosts = "" }, func(c *Config) { c.sshTrust.identity = "" }, func(c *Config) { c.sshTrust.login = "" }, func(c *Config) { c.PVERootCAs = nil }, func(c *Config) { c.CustodyRoot = "" }} {
 		s.config = c
 		change(&s.config)
+		if err := s.validateStart(r); !errors.Is(err, ErrUnsupportedRunContract) {
+			t.Fatal("incomplete private production validation", err)
+		}
 		if _, err := s.StartRun(context.Background(), r); !errors.Is(err, ErrUnsupportedRunContract) {
 			t.Fatal("incomplete exported start", err)
 		}
@@ -52,7 +55,7 @@ func TestX5EveryPinRequired(t *testing.T) {
 		t.Fatal("direct start without creation proof", err)
 	}
 	r.Host = "unbound.example.invalid"
-	if s.ValidateStart(r) == nil {
+	if s.validateStart(r) == nil {
 		t.Fatal("wrong worker host accepted")
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {

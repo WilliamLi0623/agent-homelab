@@ -50,7 +50,7 @@ func TestP3NativeTailCannotInventAttempt(t *testing.T) {
 	if err := os.WriteFile(s.config.SSHBinary, []byte("#!/bin/sh\nprintf '%s' "+remoteQuote(b)), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.TailRun(context.Background(), runIdentity(r), 50); !errors.Is(err, ErrOutcomeUncertain) {
+	if _, err := s.tailRun(context.Background(), runIdentity(r), 50); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal("native telemetry silently lost or fabricated an attempt", err)
 	}
 }
@@ -110,7 +110,7 @@ func TestP3PinCorruptionDoesNotContactPeer(t *testing.T) {
 			if err := os.WriteFile(s.recordPath(runIdentity(r)), data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.ObserveRun(context.Background(), runIdentity(r)); !errors.Is(err, ErrOutcomeUncertain) {
+			if _, err := s.observeRun(context.Background(), runIdentity(r)); !errors.Is(err, ErrOutcomeUncertain) {
 				t.Fatal(err)
 			}
 		})

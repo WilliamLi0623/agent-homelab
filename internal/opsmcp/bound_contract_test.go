@@ -76,7 +76,7 @@ func TestW1NativeProjectionPreservesProvenanceAndBounds(t *testing.T) {
 			if err := os.WriteFile(s.config.SSHBinary, []byte("#!/bin/sh\nprintf '%s' "+remoteQuote(bad)), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.TailRun(context.Background(), runIdentity(r), 20); !errors.Is(err, ErrOutcomeUncertain) {
+			if _, err := s.tailRun(context.Background(), runIdentity(r), 20); !errors.Is(err, ErrOutcomeUncertain) {
 				t.Fatal("bad native stream accepted", err)
 			}
 		})

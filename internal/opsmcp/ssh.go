@@ -229,7 +229,7 @@ func decodePlatformRun(b []byte, r StartRunRequest) (RunRecord, error) {
 	return decodeNativeRun(b, r)
 }
 
-func (s *ForcedSSH) ValidateStart(r StartRunRequest) error {
+func (s *ForcedSSH) validateStart(r StartRunRequest) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.snapshot == nil || s.snapshot.pins.validate() != nil {
@@ -248,23 +248,21 @@ func (s *ForcedSSH) ValidateStart(r StartRunRequest) error {
 	return nil
 }
 
-type validatedStartContext struct{}
-
-func (s *ForcedSSH) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, error) {
-	if err := s.ValidateStart(r); err != nil {
-		return RunRecord{}, err
-	}
-	if pinned, ok := ctx.Value(validatedStartContext{}).(StartRunRequest); !ok || pinned != r {
+func (s *ForcedSSH) startRun(ctx context.Context, owner *Server, o *operation, r StartRunRequest) (RunRecord, error) {
+	if !s.submitted(owner, o, "start_run") || o.Start == nil || *o.Start != r || o.Key != r.IdempotencyKey {
 		return RunRecord{}, ErrUnsupportedRunContract
+	}
+	if err := s.validateStart(r); err != nil {
+		return RunRecord{}, err
 	}
 	return (&nativeSSH{ssh: s}).StartRun(ctx, r)
 }
-func (s *ForcedSSH) GetRun(ctx context.Context, id string) (RunRecord, error) {
+func (s *ForcedSSH) getRun(ctx context.Context, id string) (RunRecord, error) {
 	r, err := s.requestFor(id)
 	if err != nil {
 		return RunRecord{}, err
 	}
-	if err = s.ValidateStart(r); err != nil {
+	if err = s.validateStart(r); err != nil {
 		return RunRecord{}, err
 	}
 	// Independent custody remains authoritative after worker loss. Read verifies
@@ -278,21 +276,21 @@ func (s *ForcedSSH) GetRun(ctx context.Context, id string) (RunRecord, error) {
 	}
 	return (&nativeSSH{ssh: s}).GetRun(ctx, id)
 }
-func (s *ForcedSSH) FindRun(ctx context.Context, r StartRunRequest) (RunRecord, error) {
-	if err := s.ValidateStart(r); err != nil {
+func (s *ForcedSSH) findRun(ctx context.Context, r StartRunRequest) (RunRecord, error) {
+	if err := s.validateStart(r); err != nil {
 		return RunRecord{}, err
 	}
 	pinned, err := s.requestFor(runIdentity(r))
 	if err != nil || pinned != r {
 		return RunRecord{}, ErrOutcomeUncertain
 	}
-	return s.GetRun(ctx, runIdentity(r))
+	return s.getRun(ctx, runIdentity(r))
 }
-func (s *ForcedSSH) TailRun(ctx context.Context, id string, n int) ([]string, error) {
+func (s *ForcedSSH) tailRun(ctx context.Context, id string, n int) ([]string, error) {
 	if n < 1 {
 		return nil, ErrInvalidArguments
 	}
-	events, err := s.ObserveEvents(ctx, id)
+	events, err := s.observeEvents(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -332,42 +330,25 @@ func (s *ForcedSSH) TailRun(ctx context.Context, id string, n int) ([]string, er
 	}
 	return out, nil
 }
-func (s *ForcedSSH) CancelRun(ctx context.Context, id, key string) error {
+func (s *ForcedSSH) cancelRun(ctx context.Context, owner *Server, o *operation) error {
+	if !s.submitted(owner, o, "cancel_run") {
+		return ErrUnsupportedRunContract
+	}
+	id, key := o.RunID, o.Key
 	r, err := s.requestFor(id)
 	if err != nil {
 		return err
 	}
-	if err = s.ValidateStart(r); err != nil {
+	if err = s.validateStart(r); err != nil {
 		return err
 	}
 	return (&nativeSSH{ssh: s}).CancelRun(ctx, id, key)
 }
-func (s *ForcedSSH) ObserveCancellation(ctx context.Context, r StartRunRequest) (CancellationObservation, error) {
-	if err := s.ValidateStart(r); err != nil {
+func (s *ForcedSSH) observeCancellation(ctx context.Context, r StartRunRequest) (CancellationObservation, error) {
+	if err := s.validateStart(r); err != nil {
 		return CancellationObservation{}, err
 	}
 	return (&nativeSSH{ssh: s}).ObserveCancellation(ctx, r)
-}
-
-// CollectRun only reads independently retained bytes; native collect is private
-// to the journaled retain_run path.
-func (s *ForcedSSH) CollectRun(ctx context.Context, id, key string) (CollectResult, error) {
-	r, err := s.requestFor(id)
-	if err != nil {
-		return CollectResult{}, err
-	}
-	if err = s.ValidateStart(r); err != nil {
-		return CollectResult{}, err
-	}
-	if key != stepKey(r.CardID, int(nativeRequest(r).Attempt), "collect") {
-		return CollectResult{}, ErrInvalidArguments
-	}
-	receipt, err := s.storage.Read(ctx, key)
-	rec := RunRecord{RunID: id, CardID: r.CardID, Host: r.Host, Harness: r.Harness, Status: RunStatus(receipt.Status), ResultCommit: receipt.Result}
-	if err != nil || !validCustody(receipt, r, rec) {
-		return CollectResult{}, ErrAttemptUnsettled
-	}
-	return CollectResult{RunID: id, Status: rec.Status}, nil
 }
 
 var _ SSHExecutor = (*ForcedSSH)(nil)
@@ -535,7 +516,7 @@ func (n *nativeSSH) TailRun(ctx context.Context, id string, lines int) ([]string
 	}
 	ctx, cancel := context.WithTimeout(ctx, nativePollWait)
 	defer cancel()
-	return n.ssh.TailRun(ctx, id, lines)
+	return n.ssh.tailRun(ctx, id, lines)
 }
 func (n *nativeSSH) CancelRun(ctx context.Context, id, key string) error {
 	r, err := n.request(id)
@@ -577,7 +558,7 @@ func (n *nativeSSH) ObserveCancellation(ctx context.Context, r StartRunRequest) 
 		if ctx.Err() != nil {
 			return CancellationObservation{}, ErrOutcomeUncertain
 		}
-		p, err := n.ssh.ObserveRun(ctx, runIdentity(r))
+		p, err := n.ssh.observeRun(ctx, runIdentity(r))
 		if err != nil {
 			return CancellationObservation{}, ErrOutcomeUncertain
 		}

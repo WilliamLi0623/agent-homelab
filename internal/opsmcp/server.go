@@ -722,7 +722,7 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 	if !contains(s.config.SSHHosts, r.Host) || !validHarness(r.Harness, s.config.AllowedHarnesses) || r.Repo == "" || r.BaseRef == "" || r.ObjectiveFile == "" {
 		return RunRecord{}, ErrInvalidArguments
 	}
-	if validator, ok := s.ssh.(interface{ ValidateStart(StartRunRequest) error }); ok {
+	if validator, ok := s.observations().(interface{ ValidateStart(StartRunRequest) error }); ok {
 		if err := validator.ValidateStart(r); err != nil {
 			return RunRecord{}, err
 		}
@@ -732,7 +732,7 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 		return RunRecord{}, err
 	}
 	defer unlock()
-	ctx = context.WithValue(ctx, journalLockContext{}, s)
+	ctx = journalContext{ctx, s, s.lockFile}
 	if s.operations[r.IdempotencyKey] == nil {
 		attempt, err := parseStepKey(r.CardID, r.IdempotencyKey, "start")
 		if err != nil {
@@ -761,7 +761,13 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 		if err := s.submit(o); err != nil {
 			return nil, err
 		}
-		rec, err := s.ssh.StartRun(context.WithValue(ctx, validatedStartContext{}, r), r)
+		var rec RunRecord
+		var err error
+		if production, ok := s.ssh.(*ForcedSSH); ok {
+			rec, err = production.startRun(ctx, s, o, r)
+		} else {
+			rec, err = s.ssh.StartRun(ctx, r)
+		}
 		if err != nil {
 			return nil, ErrOutcomeUncertain
 		}
@@ -825,7 +831,7 @@ func (s *Server) getRun(ctx context.Context, id string) (RunRecord, error) {
 	if !identifier.MatchString(id) {
 		return RunRecord{}, ErrInvalidArguments
 	}
-	r, err := s.ssh.GetRun(ctx, id)
+	r, err := s.observations().GetRun(ctx, id)
 	if err != nil {
 		return RunRecord{}, err
 	}
@@ -850,7 +856,7 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) (TailResult,
 		return TailResult{}, err
 	}
 	defer unlock()
-	records, err := s.ssh.TailRun(ctx, id, lines)
+	records, err := s.observations().TailRun(ctx, id, lines)
 	if err != nil {
 		return TailResult{}, err
 	}
@@ -873,7 +879,7 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) (TailResult,
 	return result, nil
 }
 func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
-	if _, ok := s.ssh.(cancellationObserver); !ok {
+	if _, ok := s.observations().(cancellationObserver); !ok {
 		return ErrUnsupportedRunContract
 	}
 	_, err := s.mutate(ctx, "cancel_run", card, key, "cancel", map[string]string{"run_id": id}, func(ctx context.Context, o *operation) (any, error) {
@@ -888,7 +894,12 @@ func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
 		if err = s.submit(o); err != nil {
 			return nil, err
 		}
-		if err = s.ssh.CancelRun(ctx, id, key); err != nil {
+		if production, ok := s.ssh.(*ForcedSSH); ok {
+			err = production.cancelRun(ctx, s, o)
+		} else {
+			err = s.ssh.CancelRun(ctx, id, key)
+		}
+		if err != nil {
 			return nil, ErrOutcomeUncertain
 		}
 		return s.observe(ctx, o)
@@ -917,9 +928,14 @@ func (s *Server) retainRun(ctx context.Context, id, card, key string) (CollectRe
 	if _, ok := s.ssh.(*ForcedSSH); !ok {
 		return CollectResult{}, ErrUnsupportedRunContract
 	}
+	held, locked := ctx.(journalContext)
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	return s.collectRun(context.WithValue(ctx, retainContext{}, id), id, card, key, true)
+	if locked {
+		held.Context = ctx
+		ctx = held
+	}
+	return s.collectRun(ctx, id, card, key, true)
 }
 func (s *Server) collectRun(ctx context.Context, id, card, key string, transfer bool) (CollectResult, error) {
 	v, err := s.mutate(ctx, "collect_run", card, key, "collect", map[string]string{"run_id": id}, func(ctx context.Context, o *operation) (any, error) {
@@ -947,7 +963,11 @@ func (s *Server) collectRun(ctx context.Context, id, card, key string, transfer 
 		if err := s.submit(o); err != nil {
 			return nil, err
 		}
-		if collector, ok := s.ssh.(custodyCollector); ok && transfer {
+		if production, ok := s.ssh.(*ForcedSSH); ok && transfer {
+			if _, err := production.collectCustody(ctx, s, o, *start.Start, r); err != nil {
+				return nil, ErrOutcomeUncertain
+			}
+		} else if collector, ok := s.ssh.(custodyCollector); ok && transfer {
 			if _, err := collector.CollectCustody(ctx, *start.Start, r); err != nil {
 				return nil, ErrOutcomeUncertain
 			}
@@ -1371,7 +1391,6 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 		return nil, err
 	}
 	defer unlock()
-	ctx = context.WithValue(ctx, journalLockContext{}, s)
 	known := name == "reuse_worker" || name == "switch_harness"
 	for _, tool := range ToolTable() {
 		if tool.Name == name {
@@ -1497,5 +1516,5 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 	if s.hasToken(string(args)) {
 		return nil, ErrInvalidArguments
 	}
-	return s.callTool(ctx, name, args)
+	return s.callTool(journalContext{ctx, s, s.lockFile}, name, args)
 }

@@ -243,12 +243,7 @@ func (f *w9Fixture) restart() {
 		f.t.Fatal(err)
 	}
 	f.storage = &w9Storage{Storage: storage, f: f}
-	observer, err := opsmcp.NewSSHExecutor(f.cfg)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	f.t.Cleanup(func() { _ = observer.Close() })
-	f.native = &w9Native{f: f, observer: observer}
+	f.native = &w9Native{f: f}
 	f.custody = &opsmcp.FakeCustodyTransport{SSHExecutor: f.native, Source: f.native, Storage: f.storage}
 	f.server = opsmcp.NewServer(f.pve, f.custody, f.cfg, opsmcp.NewAuditLogger(&f.audit))
 }
@@ -302,11 +297,11 @@ func w9NativeRequest(r opsmcp.StartRunRequest) runcontract.Request {
 
 // Only this _test.go adapter supplies test settlement. It is deliberately NOT
 // an embedded ForcedSSH: production start/cancel/collect remain unreachable.
-// All observations still use ForcedSSH's strict native decoders and bindings.
+// W9 decodes its real runner fixture directly; X5 separately exercises the
+// production server adapter, whose exported ForcedSSH methods all refuse.
 type w9Native struct {
-	f        *w9Fixture
-	observer *opsmcp.ForcedSSH
-	lose     string
+	f    *w9Fixture
+	lose string
 }
 
 func (n *w9Native) ValidateStart(r opsmcp.StartRunRequest) error {
@@ -361,24 +356,11 @@ func (n *w9Native) GetRun(ctx context.Context, id string) (opsmcp.RunRecord, err
 	// until the actual bound record supplies a state; never invent a completion.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		obs, e := n.observer.ObserveRun(ctx, id)
-		if e == nil && !obs.OutcomeUncertain {
-			status := opsmcp.RunStatusUnknown
-			switch obs.State {
-			case "running":
-				status = opsmcp.RunStatusRunning
-			case "finished":
-				status = opsmcp.RunStatusDone
-				if obs.ExitCode != nil && *obs.ExitCode != 0 {
-					status = opsmcp.RunStatusFailed
-				}
-			case "cancelled":
-				status = opsmcp.RunStatusCanceled
-			case "failed":
-				status = opsmcp.RunStatusFailed
-			}
+		p, err := n.observeRun(ctx, r)
+		if err == nil && !p.OutcomeUncertain {
+			status := w9Status(p.State, p.ExitCode)
 			if status != opsmcp.RunStatusUnknown {
-				return opsmcp.RunRecord{RunID: id, Status: status, CardID: r.CardID, Host: r.Host, Harness: r.Harness, ResultCommit: obs.ResultCommit}, nil
+				return opsmcp.RunRecord{RunID: id, CardID: r.CardID, Host: r.Host, Harness: r.Harness, Status: status, ResultCommit: p.ResultCommit}, nil
 			}
 		}
 		if time.Now().After(deadline) {
@@ -390,8 +372,73 @@ func (n *w9Native) GetRun(ctx context.Context, id string) (opsmcp.RunRecord, err
 func (n *w9Native) FindRun(ctx context.Context, r opsmcp.StartRunRequest) (opsmcp.RunRecord, error) {
 	return n.GetRun(ctx, opsmcp.RunIdentity(r))
 }
+
+// These helpers consume only the synthetic real-runner fixture. Production's
+// stricter framing/duplicate-key tests remain in internal/opsmcp.
+func w9Status(state string, exit *int) opsmcp.RunStatus {
+	switch state {
+	case "running":
+		return opsmcp.RunStatusRunning
+	case "finished":
+		if exit != nil && *exit != 0 {
+			return opsmcp.RunStatusFailed
+		}
+		return opsmcp.RunStatusDone
+	case "failed":
+		return opsmcp.RunStatusFailed
+	case "cancelled":
+		return opsmcp.RunStatusCanceled
+	}
+	return opsmcp.RunStatusUnknown
+}
+func (n *w9Native) observeRun(ctx context.Context, r opsmcp.StartRunRequest) (opsmcp.P3RunObservation, error) {
+	b, err := n.invoke(ctx, "status --protocol-version 1 --run-id "+opsmcp.RunIdentity(r))
+	var p opsmcp.P3RunObservation
+	decoder := json.NewDecoder(bytes.NewReader(b))
+	decoder.DisallowUnknownFields()
+	if err != nil || decoder.Decode(&p) != nil || p.ProtocolVersion != 1 || p.RunID != opsmcp.RunIdentity(r) || p.RequestHash != w9NativeRequest(r).Hash() || p.Attempt != w9NativeRequest(r).Attempt || p.Harness != string(r.Harness) || p.Base != r.BaseRef {
+		return p, opsmcp.ErrOutcomeUncertain
+	}
+	if p.State == "finished" || p.State == "failed" || p.State == "cancelled" {
+		if !p.Quiescent || p.LiveProcesses != 0 {
+			return p, opsmcp.ErrOutcomeUncertain
+		}
+	}
+	return p, nil
+}
 func (n *w9Native) TailRun(ctx context.Context, id string, lines int) ([]string, error) {
-	return n.observer.TailRun(ctx, id, lines)
+	r, err := n.request(id)
+	if err != nil {
+		return nil, err
+	}
+	b, err := n.invoke(ctx, "tail --protocol-version 1 --run-id "+id)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	var previous uint64
+	for _, line := range bytes.Split(bytes.TrimSpace(b), []byte{'\n'}) {
+		var e opsmcp.P3EventObservation
+		if json.Unmarshal(line, &e) != nil || e.ProtocolVersion != 1 || e.RunID != id || e.RequestHash != w9NativeRequest(r).Hash() || e.Attempt != w9NativeRequest(r).Attempt || e.Sequence <= previous {
+			return nil, opsmcp.ErrOutcomeUncertain
+		}
+		previous = e.Sequence
+		event := opsmcp.StatusEvent{ProtocolVersion: e.ProtocolVersion, RequestHash: e.RequestHash, Sequence: e.Sequence, NativeKind: e.Kind, NativeState: e.State, Quiescent: e.Quiescent, LiveProcesses: e.LiveProcesses, Type: opsmcp.StatusEventStatus, RunID: e.RunID, Attempt: e.Attempt, State: w9Status(e.State, e.ExitCode), ExitStatus: e.ExitCode, ByteCount: int64(e.Bytes), LineCount: int64(e.Lines), Timestamp: e.Time, OutcomeUncertain: e.OutcomeUncertain, Truncated: e.Truncated}
+		switch e.Kind {
+		case "harness_output":
+			event.Type = opsmcp.StatusEventProgress
+		case "exit":
+			event.Type = opsmcp.StatusEventExit
+		}
+		if e.OutcomeUncertain {
+			event.State = opsmcp.RunStatusUnknown
+		}
+		out = append(out, string(w9JSON(n.f.t, event)))
+	}
+	if len(out) > lines {
+		out = out[len(out)-lines:]
+	}
+	return out, nil
 }
 func (n *w9Native) CancelRun(ctx context.Context, id, key string) error {
 	if op := w9Journal(n.f.t, n.f.cfg.StatePath).Operations[key]; op == nil || !op.Unknown || op.RunID != id {
@@ -405,9 +452,9 @@ func (n *w9Native) CancelRun(ctx context.Context, id, key string) error {
 	return err
 }
 func (n *w9Native) ObserveCancellation(ctx context.Context, r opsmcp.StartRunRequest) (opsmcp.CancellationObservation, error) {
-	p, err := n.observer.ObserveRun(ctx, opsmcp.RunIdentity(r))
-	if err != nil {
-		return opsmcp.CancellationObservation{}, err
+	p, err := n.observeRun(ctx, r)
+	if err != nil || p.State != "cancelled" || !p.CancelRequested || p.OutcomeUncertain {
+		return opsmcp.CancellationObservation{}, opsmcp.ErrOutcomeUncertain
 	}
 	return opsmcp.CancellationObservation{RunID: p.RunID, RequestHash: p.RequestHash, Receipt: p.CancelReceipt, Quiescent: p.Quiescent, LiveProcesses: p.LiveProcesses}, nil
 }

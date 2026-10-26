@@ -48,6 +48,31 @@ scheduler is introduced. Existing guarded worker cleanup and W5's fresh-worker
 rule still apply before attempt 2. A test using the fake platform's destroy path
 does not authorize a real destroy or establish cleanup acceptance.
 
+## X5 review correction
+
+The X5 fix closes the direct-library entry points: every exported `ForcedSSH`
+operation, including observations, validation and custody checks, returns
+`ErrUnsupportedRunContract` without native submission. `NewServer` is the
+production entry. It invokes private start/cancel/retention methods with its
+actual operation and lock state after durable intent; no request, run ID or
+caller-provided context value is accepted as authorization. Nested server calls
+use a private concrete context wrapper for the held lock, not `Context.Value`.
+The private observation adapter cannot submit start, cancel or retention.
+
+`TestX5ForgedContextRealRunner` reconstructs the review's two bypasses using the
+real run-agent and fake SSH. `TestX5ExportedProductionMethodsRefuse` tests every
+exported operation from an external package with forged requests, run IDs and
+contexts; `TestX5ForgedContextCannotClaimServerLock` covers journal admission.
+The existing X5 composition tests still exercise the authorized server path.
+
+The config/hook cases in `TestX5HostileBundles` now descend from the recorded
+base. `TestX5DescendantGitObjects` independently imports valid-ancestry bundles
+containing `.git/config` or `.git/hooks/pre-commit`, plus a benign control.
+`TestX5StrictObjectMutationGuard` removes strict Git object checking in a compiler
+overlay and requires all four hostile cases to fail while the benign case passes.
+The unrelated-history negative remains separate. F1–F7 remain source
+coverage only; this correction grants no deployment or live acceptance.
+
 ## Operator hold procedure
 
 On lost collect reply, missing/short/corrupt chunk, interrupted transfer, missing

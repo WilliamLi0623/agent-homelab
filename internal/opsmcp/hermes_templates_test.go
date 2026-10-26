@@ -222,7 +222,7 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := ssh.GetRun(context.Background(), runIdentity(r)); !errors.Is(err, ErrOutcomeUncertain) {
+		if _, err := ssh.getRun(context.Background(), runIdentity(r)); !errors.Is(err, ErrOutcomeUncertain) {
 			t.Fatal("fake SSH failure was not sanitized")
 		}
 		if _, err := s.StartRun(context.Background(), r); !errors.Is(err, ErrOutcomeUncertain) {

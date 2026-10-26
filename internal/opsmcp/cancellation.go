@@ -16,7 +16,7 @@ type cancellationObserver interface {
 
 func (s *Server) observeCancellation(ctx context.Context, o *operation) error {
 	start := s.operations[stepKey(o.Card, o.Attempt, "start")]
-	observer, ok := s.ssh.(cancellationObserver)
+	observer, ok := s.observations().(cancellationObserver)
 	if !ok || start == nil || start.Start == nil {
 		return ErrOutcomeUncertain
 	}

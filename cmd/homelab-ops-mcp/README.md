@@ -154,15 +154,21 @@ missing/foreign UPID or a 404 alone cannot release the allocation. Host generati
 enrollment, checkout preparation and live PVE compatibility remain later work.
 Journal-v2 files are refused by v3 admission; lifecycle receipts are never
 reconstructed from inventory; historical non-RUNNING create results are refused.
-The production start and settlement fences remain unchanged.
+Production start and settlement use the guarded X5 server path described below;
+lease release and live acceptance remain gated.
 
 ## P3 integration and production custody (X5)
 
-`ForcedSSH` now supplies production start, native observation, cancellation and
-independent settlement. Start requires every X1 trust pin, the exact slot/host
-binding, and the server's validated X2 create receipt for the same card/attempt.
+`Server` uses private `ForcedSSH` methods for production start, native
+observation, cancellation and independent settlement. Start requires every X1
+trust pin, the exact slot/host binding, and the server's validated X2 create receipt for the same card/attempt.
 An incomplete configuration still returns `ErrUnsupportedRunContract` before
-intent or SSH; the direct library start cannot bypass the server's creation check.
+intent or SSH. Every exported `ForcedSSH` operation refuses with
+`ErrUnsupportedRunContract` and no native submission, including observation,
+validation and custody methods. Pass the executor to `NewServer`; requests,
+run IDs and caller-supplied contexts confer no submission authority. The server
+calls private submission methods only after validation and durable intent under
+the journal lock. Native exclusive markers retain the one-submission boundary.
 Native terminal observations require quiescence and zero live processes, but do
 not establish settlement without verified independent custody.
 
@@ -174,8 +180,9 @@ and `reconcile_run` reads the original operation after uncertainty. The exported
 `Server.TransferRun` remains fake-only; production dispatch reaches a private
 retention method through the new tool.
 
-`ForcedSSH.ObserveRun` and `ObserveEvents` provide read-only library observations
-for already pinned v1 requests. They require the supported protocol version,
+`get_run` and `tail_run` use private native observation methods through the
+server for already pinned v1 requests. They require the supported protocol
+version,
 full request hash, recorded attempt, exact run/harness/base and closed native
 schemas. Missing fields, duplicate/unknown keys, nulls, invalid strings/counts,
 cross-request records and extra framing are refused. Status is capped at 4096

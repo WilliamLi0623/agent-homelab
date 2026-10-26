@@ -282,7 +282,7 @@ func TestX4NativeExitThreeNeverRelaunches(t *testing.T) {
 	if x4Count(t, calls, "start") != 1 {
 		t.Fatal("exit 3 replayed")
 	}
-	if p, err := s.ObserveRun(context.Background(), runIdentity(f.req)); err != nil || !p.OutcomeUncertain || p.Quiescent {
+	if p, err := s.observeRun(context.Background(), runIdentity(f.req)); err != nil || !p.OutcomeUncertain || p.Quiescent {
 		t.Fatal("absence invented", p, err)
 	}
 }
@@ -470,7 +470,7 @@ func TestX4ProductionFenceHasNoNativeEntry(t *testing.T) {
 	if _, err := s.CustodyReceipt(ctx, r, RunRecord{}); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(err)
 	}
-	if ok, err := s.Settled(ctx, r, RunRecord{}); ok || err != nil {
+	if ok, err := s.Settled(ctx, r, RunRecord{}); ok || !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(err)
 	}
 	if _, err := s.ObserveCancellation(ctx, r); !errors.Is(err, ErrUnsupportedRunContract) {

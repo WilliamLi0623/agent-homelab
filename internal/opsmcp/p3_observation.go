@@ -204,9 +204,9 @@ func decodeP3Events(b []byte, id string) ([]P3EventObservation, error) {
 	return events, nil
 }
 
-// ObserveRun reads native P3 telemetry for an already pinned request. It never
+// observeRun reads native P3 telemetry for an already pinned request. It never
 // supplies the custody evidence required by SSHExecutor.GetRun and the journal.
-func (s *ForcedSSH) ObserveRun(ctx context.Context, id string) (P3RunObservation, error) {
+func (s *ForcedSSH) observeRun(ctx context.Context, id string) (P3RunObservation, error) {
 	r, err := s.requestFor(id)
 	if err != nil {
 		return P3RunObservation{}, err
@@ -218,9 +218,9 @@ func (s *ForcedSSH) ObserveRun(ctx context.Context, id string) (P3RunObservation
 	return decodeP3Run(b, r)
 }
 
-// ObserveEvents verifies every event against the full pinned request. No journal
+// observeEvents verifies every event against the full pinned request. No journal
 // is changed and sequence/counter provenance is preserved.
-func (s *ForcedSSH) ObserveEvents(ctx context.Context, id string) ([]P3EventObservation, error) {
+func (s *ForcedSSH) observeEvents(ctx context.Context, id string) ([]P3EventObservation, error) {
 	r, err := s.requestFor(id)
 	if err != nil {
 		return nil, err

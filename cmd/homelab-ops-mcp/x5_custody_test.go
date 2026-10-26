@@ -35,7 +35,7 @@ func TestX5ProductionCustody(t *testing.T) {
 	binary := w9Build(t, t.TempDir(), "homelab-run-agent")
 	f := newW9Fixture(t, binary, filepath.Join(t.TempDir(), "case"), false)
 	f.prepare(f.create(1), 1)
-	ssh := x5Production(t, f)
+	x5Production(t, f)
 	f.call("start_run", w9StartArgs(f.req), "")
 	f.call("collect_run", f.runArgs("collect"), opsmcp.ErrAttemptUnsettled.Error())
 	a := w9KeyArgs("w9:attempt:2:create")
@@ -45,12 +45,12 @@ func TestX5ProductionCustody(t *testing.T) {
 	f.call("retain_run", f.runArgs("collect"), "")
 	f.call("collect_run", f.runArgs("collect"), "")
 	id := opsmcp.RunIdentity(f.req)
-	rec, err := ssh.GetRun(context.Background(), id)
+	rec, err := f.server.GetRun(context.Background(), id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if settled, err := ssh.Settled(context.Background(), f.req, rec); err != nil || !settled {
-		t.Fatal("not settled", err)
+	if rec.Status != opsmcp.RunStatusDone || w9Journal(t, f.cfg.StatePath).Operations[f.req.IdempotencyKey].Custody == nil {
+		t.Fatal("journaled custody did not settle completed run")
 	}
 	f.assertSecretAbsent()
 	if err := filepath.Walk(f.cfg.CustodyRoot, func(path string, info os.FileInfo, err error) error {
@@ -170,7 +170,7 @@ func TestX5ProductionCancellationAndBudget(t *testing.T) {
 			}
 			f.configureHarness(true)
 			f.prepare(f.create(1), 1)
-			ssh := x5Production(t, f)
+			x5Production(t, f)
 			f.call("start_run", w9StartArgs(f.req), "")
 			deadline := time.Now().Add(10 * time.Second)
 			for {
@@ -189,7 +189,7 @@ func TestX5ProductionCancellationAndBudget(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			for {
-				rec, err := ssh.GetRun(ctx, opsmcp.RunIdentity(f.req))
+				rec, err := f.server.GetRun(ctx, opsmcp.RunIdentity(f.req))
 				if err == nil && rec.Status == opsmcp.RunStatusCanceled {
 					break
 				}

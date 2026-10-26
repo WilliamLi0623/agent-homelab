@@ -39,10 +39,17 @@ type wireSubmission struct{ Method, Path string }
 type wireJournalContext struct{}
 type auditFenceContext struct{}
 type auditTargetContext struct{}
-type journalLockContext struct{}
+
+// Only our concrete wrapper can indicate nested use of an already-held lock.
+// A public context.Context implementation cannot forge it through Value.
+type journalContext struct {
+	context.Context
+	server *Server
+	lock   *os.File
+}
 
 func (s *Server) lockFor(ctx context.Context) (func(), error) {
-	if ctx.Value(journalLockContext{}) == s {
+	if held, ok := ctx.(journalContext); ok && held.server == s && held.lock != nil && held.lock == s.lockFile {
 		return func() {}, nil
 	}
 	return s.lock()
@@ -492,9 +499,9 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		var r RunRecord
 		var err error
 		if o.RunID == "" {
-			r, err = s.ssh.FindRun(ctx, *o.Start)
+			r, err = s.observations().FindRun(ctx, *o.Start)
 		} else {
-			r, err = s.ssh.GetRun(ctx, o.RunID)
+			r, err = s.observations().GetRun(ctx, o.RunID)
 		}
 		if err != nil || validateRun(r, o.RunID, o.Start) != nil {
 			return nil, ErrOutcomeUncertain
@@ -513,7 +520,7 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 		if o.Kind == "collect_run" && startOp != nil && startOp.Terminal != nil {
 			r = *startOp.Terminal
 		} else {
-			r, err = s.ssh.GetRun(ctx, o.RunID)
+			r, err = s.observations().GetRun(ctx, o.RunID)
 		}
 		if err != nil || validateRun(r, o.RunID, nil) != nil || r.CardID != o.Card || s.validateRunStep(r, o.Card, o.Key, operationStep(o.Kind)) != nil || !terminal(r.Status) {
 			return nil, ErrOutcomeUncertain

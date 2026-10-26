@@ -64,7 +64,7 @@ func TestForcedSSHUsesPinnedP3RecordAndBoundedRead(t *testing.T) {
 	if err = os.WriteFile(cfg.SSHBinary, []byte("#!/bin/sh\nhead -c 600000 /dev/zero\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.TailRun(context.Background(), id, 1000000); !errors.Is(err, ErrOutcomeUncertain) {
+	if _, err = s.tailRun(context.Background(), id, 1000000); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal("unbounded reply accepted", err)
 	}
 	if strings.Contains(remoteQuote("a';touch x;#"), "'a';touch") {

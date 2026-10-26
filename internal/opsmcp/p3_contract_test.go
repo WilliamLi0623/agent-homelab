@@ -109,11 +109,11 @@ func TestP3RealContractExchange(t *testing.T) {
 	f.start()
 	ctx := context.Background()
 	id := runIdentity(f.req)
-	p, err := f.client.ObserveRun(ctx, id)
+	p, err := f.client.observeRun(ctx, id)
 	if err != nil || p.RunID != id || p.Harness != "codex" || p.Base != f.req.BaseRef || !p.OutcomeUncertain {
 		t.Fatalf("native P3 observation: %+v, %v", p, err)
 	}
-	events, err := f.client.ObserveEvents(ctx, id)
+	events, err := f.client.observeEvents(ctx, id)
 	if err != nil || len(events) != 1 || events[0].Sequence != 1 || events[0].Kind != "started" {
 		t.Fatalf("native P3 events: %+v, %v", events, err)
 	}
@@ -123,7 +123,7 @@ func TestP3RealContractExchange(t *testing.T) {
 	if _, err := f.client.FindRun(ctx, f.req); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(err)
 	}
-	if lines, err := f.client.TailRun(ctx, id, 50); err != nil || len(lines) != 1 {
+	if lines, err := f.client.tailRun(ctx, id, 50); err != nil || len(lines) != 1 {
 		t.Fatal(err)
 	}
 
@@ -169,7 +169,7 @@ func TestP3RealContractExchange(t *testing.T) {
 		if err := os.WriteFile(f.recordPath(), b, 0600); err != nil {
 			t.Fatal(err)
 		}
-		obs, err := f.client.ObserveRun(ctx, id)
+		obs, err := f.client.observeRun(ctx, id)
 		if err != nil || obs.State != "finished" {
 			t.Fatal(obs, err)
 		}
@@ -396,11 +396,11 @@ func TestP3WorkerExitQuiescenceAndBundle(t *testing.T) {
 	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatal("descendant remained after worker exit", err)
 	}
-	obs, err := f.client.ObserveRun(context.Background(), runIdentity(f.req))
+	obs, err := f.client.observeRun(context.Background(), runIdentity(f.req))
 	if err != nil || obs.State != "finished" || !obs.Quiescent || obs.LiveProcesses != 0 || obs.ResultCommit == "" || obs.ResultCommit == f.req.BaseRef {
 		t.Fatal(obs, err)
 	}
-	events, err := f.client.ObserveEvents(context.Background(), runIdentity(f.req))
+	events, err := f.client.observeEvents(context.Background(), runIdentity(f.req))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,7 +460,7 @@ func TestP3EventSchemaBoundsAndDiagnostics(t *testing.T) {
 	if err := os.WriteFile(s.config.SSHBinary, []byte("#!/bin/sh\nprintf 'synthetic-private-value' >&2\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if obs, err := s.ObserveRun(context.Background(), runIdentity(r)); !errors.Is(err, ErrOutcomeUncertain) || obs.RunID != "" || strings.Contains(err.Error(), "synthetic-private-value") {
+	if obs, err := s.observeRun(context.Background(), runIdentity(r)); !errors.Is(err, ErrOutcomeUncertain) || obs.RunID != "" || strings.Contains(err.Error(), "synthetic-private-value") {
 		t.Fatal("diagnostic bytes escaped")
 	}
 }

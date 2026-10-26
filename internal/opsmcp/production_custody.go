@@ -53,8 +53,8 @@ func (s *ForcedSSH) productionPins() error {
 	return nil
 }
 
-func (s *ForcedSSH) CustodyReceipt(ctx context.Context, req StartRunRequest, rec RunRecord) (CustodyReceipt, error) {
-	if err := s.ValidateStart(req); err != nil {
+func (s *ForcedSSH) custodyReceipt(ctx context.Context, req StartRunRequest, rec RunRecord) (CustodyReceipt, error) {
+	if err := s.validateStart(req); err != nil {
 		return CustodyReceipt{}, err
 	}
 	if !terminal(rec.Status) || validateRun(rec, runIdentity(req), &req) != nil {
@@ -66,28 +66,26 @@ func (s *ForcedSSH) CustodyReceipt(ctx context.Context, req StartRunRequest, rec
 	}
 	return r, nil
 }
-func (s *ForcedSSH) Settled(ctx context.Context, req StartRunRequest, rec RunRecord) (bool, error) {
-	if s.ValidateStart(req) != nil {
+func (s *ForcedSSH) settled(ctx context.Context, req StartRunRequest, rec RunRecord) (bool, error) {
+	if s.validateStart(req) != nil {
 		return false, nil
 	}
-	_, err := s.CustodyReceipt(ctx, req, rec)
+	_, err := s.custodyReceipt(ctx, req, rec)
 	return err == nil, err
 }
-func (s *ForcedSSH) VerifyCustody(ctx context.Context, req StartRunRequest, rec RunRecord, want CustodyReceipt) error {
-	got, err := s.CustodyReceipt(ctx, req, rec)
+func (s *ForcedSSH) verifyCustody(ctx context.Context, req StartRunRequest, rec RunRecord, want CustodyReceipt) error {
+	got, err := s.custodyReceipt(ctx, req, rec)
 	if err != nil || got != want {
 		return ErrOutcomeUncertain
 	}
 	return nil
 }
 
-type retainContext struct{}
-
-// CollectCustody is inaccessible to unjournaled callers. The shared collect
+// collectCustody is inaccessible to unjournaled callers. The shared collect
 // identity spans retain, collect and reconciliation, so there is no fresh-key
 // retry path. A second call reads the original receipt only.
-func (s *ForcedSSH) CollectCustody(ctx context.Context, req StartRunRequest, rec RunRecord) (CustodyReceipt, error) {
-	if ctx.Value(retainContext{}) != runIdentity(req) || s.ValidateStart(req) != nil {
+func (s *ForcedSSH) collectCustody(ctx context.Context, owner *Server, o *operation, req StartRunRequest, rec RunRecord) (CustodyReceipt, error) {
+	if !s.submitted(owner, o, "collect_run") || o.RunID != runIdentity(req) || o.Key != stepKey(req.CardID, int(nativeRequest(req).Attempt), "collect") || s.validateStart(req) != nil {
 		return CustodyReceipt{}, ErrUnsupportedRunContract
 	}
 	if !terminal(rec.Status) || validateRun(rec, runIdentity(req), &req) != nil {
@@ -126,7 +124,7 @@ func (s *ForcedSSH) CollectCustody(ctx context.Context, req StartRunRequest, rec
 	if s.storage.Put(ctx, r, src) != nil {
 		return CustodyReceipt{}, ErrOutcomeUncertain
 	}
-	return s.CustodyReceipt(ctx, req, rec)
+	return s.custodyReceipt(ctx, req, rec)
 }
 
 var _ AttemptSettler = (*ForcedSSH)(nil)
