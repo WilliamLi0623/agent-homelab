@@ -125,29 +125,60 @@ func TestX4NativeLostStartRestartAndBundle(t *testing.T) {
 	f, n, calls := x4Fixture(t, "finish", "start")
 	ctx := x4Timeout(t, 20*time.Second)
 	var audit bytes.Buffer
-	server := NewServer(newFakeProxmox(), n, f.client.config, NewAuditLogger(&audit))
+	f.client.config.WorkerHosts = map[int]WorkerHost{f.req.WorkerID: x2Host(f.req.Host)}
+	platform := newFakeProxmox()
+	server := NewServer(platform, n, f.client.config, NewAuditLogger(&audit))
+	prepareBoundStart(t, server, f.req)
+	create := recoveryJournal(t, f.client.config.StatePath).Operations["c1:attempt:1:create"]
+	requireRetainedCreate(t, recoveryJournal(t, f.client.config.StatePath), create)
+	assertLostStart := func() {
+		t.Helper()
+		o := recoveryJournal(t, f.client.config.StatePath).Operations[f.req.IdempotencyKey]
+		if o == nil || o.Kind != "start_run" || o.Card != f.req.CardID || o.Attempt != 1 ||
+			o.Key != f.req.IdempotencyKey || o.Start == nil || *o.Start != f.req ||
+			!o.Unknown || o.Released || o.Completed != nil {
+			t.Fatal("lost reply lacks the original durable UNKNOWN start intent")
+		}
+		if x4Count(t, calls, "start") != 1 || string(recoveryRead(t, f.launches)) != "start\n" {
+			t.Fatal("lost reply must follow exactly one native submission and launch")
+		}
+		if string(recoveryRead(t, f.client.recordPath(runIdentity(f.req))+".start")) != nativeRequest(f.req).Hash() {
+			t.Fatal("lost reply lacks the native start intent")
+		}
+		if _, err := os.Stat(f.recordPath()); err != nil {
+			t.Fatal("lost reply has no native run record", err)
+		}
+	}
 	args := x4JSON(t, map[string]any{"host": f.req.Host, "worker_id": f.req.WorkerID, "harness": f.req.Harness, "repo": f.req.Repo, "base_ref": f.req.BaseRef, "objective_file": f.req.ObjectiveFile, "objective_sha256": f.req.ObjectiveSHA256, "card_id": f.req.CardID, "idempotency_key": f.req.IdempotencyKey})
 	if _, err := server.CallTool(ctx, "start_run", args); !errors.Is(err, ErrOutcomeUncertain) || ExitCodeFor(err) != 78 {
 		t.Fatal("lost start must be UNKNOWN", err)
 	}
+	assertLostStart()
 	restarted, err := newFixtureSSHExecutor(t, f.client.config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	n = &nativeSSH{ssh: restarted}
-	server = NewServer(newFakeProxmox(), n, f.client.config, NewAuditLogger(&audit))
+	server = NewServer(platform, n, f.client.config, NewAuditLogger(&audit))
 	// Requeue (including Hermes exit 75) cannot retry an UNKNOWN mutation.
 	if _, err := server.StartRun(ctx, f.req); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal("requeue escaped UNKNOWN", err)
 	}
+	assertLostStart()
+	reads := x4Count(t, calls, "reconcile")
 	value, err := server.reconcile(ctx, f.req.CardID, f.req.IdempotencyKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rec, ok := value.(RunRecord)
-	if !ok || rec.Status != RunStatusDone {
+	if !ok || rec.Status != RunStatusDone || rec.RunID != runIdentity(f.req) ||
+		rec.CardID != f.req.CardID || rec.Host != f.req.Host || rec.Harness != f.req.Harness {
 		t.Fatal("original record not reconciled")
 	}
+	if x4Count(t, calls, "reconcile") <= reads || x4Count(t, calls, "start") != 1 {
+		t.Fatal("reconciliation must read the original run without resubmitting start")
+	}
+	requireRetainedCreate(t, recoveryJournal(t, f.client.config.StatePath), create)
 	if _, err = n.StartRun(ctx, f.req); err != nil {
 		t.Fatal(err)
 	}
