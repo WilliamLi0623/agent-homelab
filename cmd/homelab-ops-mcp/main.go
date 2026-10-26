@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
@@ -39,20 +40,41 @@ type rpcError struct {
 }
 
 func main() {
-	// Local information probes must precede configuration, admission and audit IO.
-	if len(os.Args) > 1 && (os.Args[1] == "--help" || os.Args[1] == "--version") {
-		if len(os.Args) == 2 {
-			switch os.Args[1] {
-			case "--version":
-				fmt.Println("homelab-ops-mcp " + version)
-				return
-			case "--help":
-				fmt.Println("Usage: homelab-ops-mcp [--help | --version]\nWithout arguments, serves MCP over stdio using deployment configuration.")
-				return
-			}
+	// Explicit local commands precede configuration, admission and audit IO.
+	if len(os.Args) > 1 {
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "homelab-ops-mcp: unsupported arguments")
+			os.Exit(2)
 		}
-		fmt.Fprintln(os.Stderr, "homelab-ops-mcp: unsupported arguments")
-		os.Exit(2)
+		switch os.Args[1] {
+		case "--version":
+			fmt.Println("homelab-ops-mcp " + version)
+			return
+		case "--help":
+			fmt.Println("Usage: homelab-ops-mcp [--help | --version | initialize-journal]\nWithout arguments, serves MCP over stdio using deployment configuration.\ninitialize-journal uses HOMELAB_OPS_MCP_STATE_PATH in an empty service-owned 0700 directory.")
+			return
+		case "initialize-journal":
+			path := os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")
+			if !filepath.IsAbs(path) || filepath.Clean(path) != path || filepath.Base(path) != "journal.json" {
+				fmt.Fprintln(os.Stderr, "homelab-ops-mcp: invalid initialization path")
+				os.Exit(2)
+			}
+			if err := opsmcp.InitializeJournal(path); err != nil {
+				// Filesystem/parser errors can contain private deployment paths.
+				var refusal *opsmcp.AdmissionError
+				if errors.As(err, &refusal) {
+					fmt.Fprintln(os.Stderr, "homelab-ops-mcp: "+refusal.Error())
+				} else {
+					fmt.Fprintln(os.Stderr, "homelab-ops-mcp: journal initialization refused")
+				}
+				os.Exit(78)
+			}
+			fmt.Println("journal_initialized")
+			return
+		default:
+			fmt.Fprintln(os.Stderr, "homelab-ops-mcp: unsupported arguments")
+			os.Exit(2)
+		}
 	}
 	if err := run(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "homelab-ops-mcp: %v\n", err)

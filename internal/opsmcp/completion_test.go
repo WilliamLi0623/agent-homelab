@@ -23,6 +23,7 @@ func TestReviewNewDelayedDestroy(t *testing.T) {
 	if err := s.DestroyWorker(ctx, destroy); err != nil {
 		t.Fatal(err)
 	}
+	cfg.WorkerHosts[3000] = x2Host("worker-2")
 	next, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c2", "c2:attempt:1:create"})
 	if err != nil || next.VMID != worker.VMID {
 		t.Fatal("expected freed VMID to be reassigned", next, err)
@@ -61,6 +62,7 @@ func TestReviewNewDelayedCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(f.runs, old.RunID)
+	cfg.WorkerHosts[3000] = x2Host("worker-2")
 	if _, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:2:create"}); err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +83,7 @@ func TestReviewNewDelayedCancel(t *testing.T) {
 	}
 	next := attemptRequest("c1", 2, "worker-2")
 	next.Harness = HarnessOpencode
+	prepareBoundStart(t, s, next)
 	if _, err := s.StartRun(ctx, next); err != nil {
 		t.Errorf("historical cancel poisoned attempt 2: %v", err)
 	}
@@ -104,6 +107,7 @@ func TestCompletedOperationsSurviveLifecycle(t *testing.T) {
 				}
 				req := attemptRequest("c1", 1, "worker-1")
 				started := attemptStart(t, s, req)
+				worker = *s.operations[create.IdempotencyKey].Worker
 				f.custody[started.RunID] = true
 				if err := s.CancelRun(ctx, started.RunID, "c1", "c1:attempt:1:cancel"); err != nil {
 					t.Fatal(err)
@@ -118,6 +122,7 @@ func TestCompletedOperationsSurviveLifecycle(t *testing.T) {
 				}
 				delete(f.runs, started.RunID)
 				if boundary != "cleanup" {
+					cfg.WorkerHosts[3000] = x2Host("worker-2")
 					next, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:2:create"})
 					if err != nil || next.VMID != worker.VMID {
 						t.Fatal("VMID was not reassigned", next, err)
@@ -326,6 +331,7 @@ func TestCompletionLegacyMissingReceiptRefusesWithoutReopening(t *testing.T) {
 	if len(p.reads) != 0 || string(recoveryRead(t, cfg.StatePath)) != string(before) {
 		t.Fatal("missing legacy receipt reopened history")
 	}
+	cfg.WorkerHosts[3000] = x2Host("worker-2")
 	if _, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c2", "c2:attempt:1:create"}); err != nil {
 		t.Fatal("legacy completed destroy poisoned new admission", err)
 	}
@@ -338,6 +344,9 @@ func TestUnresolvedDestroyStillBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	spare := attemptRequest("c2", 1, "worker-2")
+	spare.WorkerID = 3001
+	prepareBoundStart(t, s, spare)
 	unitCustody(t, s)
 	p.destroyErr = io.EOF // Never observed complete; the guest remains.
 	destroy := DestroyWorkerParams{worker.VMID, "c1", "c1:attempt:1:destroy"}
@@ -352,14 +361,12 @@ func TestUnresolvedDestroyStillBlocks(t *testing.T) {
 		if _, err := s.reconcile(ctx, "c1", destroy.IdempotencyKey); !errors.Is(err, ErrOutcomeUncertain) {
 			t.Fatal("present guest settled an unresolved destroy", err)
 		}
-		if _, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c2", "c2:attempt:1:create"}); !errors.Is(err, ErrOutcomeUncertain) {
+		if _, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c3", "c3:attempt:1:create"}); !errors.Is(err, ErrOutcomeUncertain) {
 			t.Fatal("unresolved destroy allowed a new create", err)
 		}
-		if _, err := s.StartRun(ctx, attemptRequest("c2", 1, "worker-2")); !errors.Is(err, ErrOutcomeUncertain) {
-			t.Fatal("unresolved destroy allowed a new start", err)
-		}
+		requireBoundStartRefusal(t, s, spare, ErrOutcomeUncertain)
 	}
-	if len(p.destroyCalls) != 1 || p.createCalls != 1 || f.startCalls != 1 {
+	if len(p.destroyCalls) != 1 || p.createCalls != 2 || f.startCalls != 1 {
 		t.Fatal("UNKNOWN allowed a new submission")
 	}
 }

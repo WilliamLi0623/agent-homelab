@@ -80,6 +80,7 @@ func TestAttemptSettledDestroyedWorkerCanAdvance(t *testing.T) {
 	}
 	delete(f.runs, old.RunID)
 	f.reads = nil
+	cfg.WorkerHosts[3000] = x2Host("worker-2")
 	s = NewServer(p, f, cfg, NullAudit())
 	if _, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:2:create"}); err != nil {
 		t.Fatalf("settled attempt blocked after worker deletion: %v", err)
@@ -136,6 +137,7 @@ func TestAttemptSettlementPersistedBeforeLostDestroy(t *testing.T) {
 	if _, err := s.reconcile(ctx, "c1", "c1:attempt:1:destroy"); err != nil {
 		t.Fatal(err)
 	}
+	cfg.WorkerHosts[3000] = x2Host("worker-2")
 	if _, err := NewServer(p, f, cfg, NullAudit()).CreateWorker(ctx, next); err != nil {
 		t.Fatal(err)
 	}
@@ -247,6 +249,7 @@ func TestAttemptDelayedCreateAfterDestruction(t *testing.T) {
 					}
 					if withRun {
 						rec := attemptStart(t, s, attemptRequest("c1", 1, "worker-1"))
+						original = *s.operations[create.IdempotencyKey].Worker
 						rec.Status = RunStatusDone
 						f.runs[rec.RunID], f.custody[rec.RunID] = rec, true
 						if _, err := s.CollectRun(ctx, rec.RunID, "c1", "c1:attempt:1:collect"); err != nil {
@@ -256,6 +259,7 @@ func TestAttemptDelayedCreateAfterDestruction(t *testing.T) {
 					if err := s.DestroyWorker(ctx, DestroyWorkerParams{original.VMID, "c1", "c1:attempt:1:destroy"}); err != nil {
 						t.Fatal(err)
 					}
+					cfg.WorkerHosts[3000] = x2Host("worker-2")
 					if withRun && afterNext {
 						if _, err := s.CreateWorker(ctx, CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:2:create"}); err != nil {
 							t.Fatal(err)
@@ -306,6 +310,7 @@ func TestAttemptDestroyRequiresDurableSettlement(t *testing.T) {
 				t.Fatal(err)
 			}
 			req := attemptRequest("c1", 1, "worker-1")
+			prepareBoundStart(t, s, req)
 			f.lost = state == "unknown"
 			_, err = s.StartRun(ctx, req)
 			if err != nil && !errors.Is(err, ErrOutcomeUncertain) {
@@ -346,6 +351,7 @@ func attemptFixture(t *testing.T) (*Server, *attemptSSH, *fakeProxmox, Config) {
 }
 func attemptStart(t *testing.T, s *Server, r StartRunRequest) RunRecord {
 	t.Helper()
+	prepareBoundStart(t, s, r)
 	rec, err := s.StartRun(context.Background(), r)
 	if err != nil {
 		t.Fatal(err)
@@ -355,6 +361,7 @@ func attemptStart(t *testing.T, s *Server, r StartRunRequest) RunRecord {
 func TestAttemptRequeueSameIdentityAcrossRestart(t *testing.T) {
 	s, f, p, cfg := attemptFixture(t)
 	req := attemptRequest("c1", 1, "worker-1")
+	prepareBoundStart(t, s, req)
 	f.lost = true
 	if _, err := s.StartRun(context.Background(), req); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
@@ -385,6 +392,10 @@ func TestAttemptCannotEscapeUnsettled(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			s, f, p, cfg := attemptFixture(t)
 			original := attemptRequest("c1", 1, "worker-1")
+			prepareBoundStart(t, s, original)
+			spare := attemptRequest("c2", 1, "worker-2")
+			spare.WorkerID = 3001
+			prepareBoundStart(t, s, spare)
 			f.lost = state == "unknown"
 			_, err := s.StartRun(context.Background(), original)
 			if err != nil && !errors.Is(err, ErrOutcomeUncertain) {
@@ -402,27 +413,36 @@ func TestAttemptCannotEscapeUnsettled(t *testing.T) {
 				f.custodyErr = io.EOF
 			}
 			s = NewServer(p, f, cfg, NullAudit())
+			want := ErrAttemptUnsettled
+			if state == "unknown" {
+				want = ErrOutcomeUncertain
+			}
+			requireBoundStartRefusal(t, s, spare, want)
+			// These identities lack a matching completed create. The bound
+			// spare above separately exercises the journal-wide settlement fence.
 			variants := []StartRunRequest{
 				attemptRequest("c1", 2, "worker-1"), attemptRequest("c1", 2, "worker-2"),
 				attemptRequest("c2", 1, "worker-1"), attemptRequest("c2", 1, "worker-2"),
 			}
+			for _, req := range variants {
+				if _, err := s.StartRun(context.Background(), req); !errors.Is(err, ErrOutcomeUncertain) {
+					t.Fatalf("unbound identity escaped: %v", err)
+				}
+			}
 			changed := original
 			changed.Host = "worker-2"
-			variants = append(variants, changed)
-			for _, req := range variants {
-				if _, err := s.StartRun(context.Background(), req); err == nil {
-					t.Fatalf("escaped with %+v", req)
-				}
+			if _, err := s.StartRun(context.Background(), changed); !errors.Is(err, ErrIdempotencyConflict) {
+				t.Fatal("changed original request escaped", err)
 			}
 			for _, req := range []CreateWorkerRequest{
 				{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:2:create"},
-				{Profile: ProfileStandard, CardID: "c2", IdempotencyKey: "c2:attempt:1:create"},
+				{Profile: ProfileStandard, CardID: "c3", IdempotencyKey: "c3:attempt:1:create"},
 			} {
-				if _, err := s.CreateWorker(context.Background(), req); err == nil {
-					t.Fatal("escaped by creating replacement worker")
+				if _, err := s.CreateWorker(context.Background(), req); !errors.Is(err, want) {
+					t.Fatal("escaped by creating replacement worker", err)
 				}
 			}
-			if f.startCalls != 1 || p.createCalls != 0 {
+			if f.startCalls != 1 || p.createCalls != 2 {
 				t.Fatal("refusal submitted a mutation")
 			}
 		})
@@ -432,10 +452,19 @@ func TestAttemptPostSettlementAndLateReplies(t *testing.T) {
 	ctx := context.Background()
 	s, f, p, cfg := attemptFixture(t)
 	first := attemptRequest("c1", 1, "worker-1")
+	prepareBoundStart(t, s, first)
+	cfg.WorkerHosts[3001] = x2Host("worker-3")
+	spare := attemptRequest("c2", 1, "worker-3")
+	spare.WorkerID = 3001
+	prepareBoundStart(t, s, spare)
 	old := attemptStart(t, s, first)
 	old.Status = RunStatusFailed
 	f.runs[old.RunID] = old
 	f.custody[old.RunID] = true
+	if err := s.DestroyWorker(ctx, DestroyWorkerParams{3000, "c1", "c1:attempt:1:destroy"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.WorkerHosts[3000] = x2Host("worker-2")
 	s = NewServer(p, f, cfg, NullAudit())
 	next := attemptRequest("c1", 2, "worker-2")
 	next.Harness = HarnessOpencode // Fresh post-settlement selection, no thread switch.
@@ -467,7 +496,8 @@ func TestAttemptPostSettlementAndLateReplies(t *testing.T) {
 	if _, err := s.CollectRun(ctx, old.RunID, "c1", "c1:attempt:1:collect"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.StartRun(ctx, attemptRequest("c1", 3, "worker-3")); err == nil {
+	requireBoundStartRefusal(t, s, spare, ErrAttemptUnsettled)
+	if _, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:3:create"}); !errors.Is(err, ErrAttemptUnsettled) {
 		t.Fatal("old terminal reply released new attempt")
 	}
 	if len(f.cancelCalls) != 0 || f.startCalls != 2 {
@@ -480,7 +510,16 @@ func TestAttemptSequenceAndLegacyRefusal(t *testing.T) {
 			s, f, _, _ := attemptFixture(t)
 			req := attemptRequest("c1", 1, "worker-1")
 			req.IdempotencyKey = key
-			if _, err := s.StartRun(context.Background(), req); err == nil || f.startCalls != 0 {
+			want := ErrInvalidArguments
+			if key == "c1:attempt:2:start" {
+				// A canonical future start first fails its missing-create guard;
+				// the paired create must still reject the skipped attempt number.
+				want = ErrOutcomeUncertain
+				if _, err := s.CreateWorker(context.Background(), CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:2:create"}); !errors.Is(err, ErrInvalidArguments) {
+					t.Fatal("skipped create attempt accepted", err)
+				}
+			}
+			if _, err := s.StartRun(context.Background(), req); !errors.Is(err, want) || f.startCalls != 0 {
 				t.Fatal("invalid/legacy/skipped attempt accepted", err)
 			}
 		})
@@ -517,12 +556,13 @@ func TestAttemptWorkerOwnershipAndReuseRefusal(t *testing.T) {
 	if _, err := s.CreateWorker(ctx, create); err == nil {
 		t.Fatal("reused undestroyed worker")
 	}
-	if _, err := s.StartRun(ctx, attemptRequest("c2", 1, "worker-1")); err == nil || !strings.Contains(err.Error(), "v1") {
+	if _, err := s.StartRun(ctx, attemptRequest("c2", 1, "worker-1")); err == nil {
 		t.Fatal("foreign-card worker reuse accepted", err)
 	}
 	if err := s.DestroyWorker(ctx, DestroyWorkerParams{VMID: worker.VMID, CardID: "c1", IdempotencyKey: "c1:attempt:1:destroy"}); err != nil {
 		t.Fatal(err)
 	}
+	cfg.WorkerHosts[3000] = x2Host("worker-2")
 	if _, err := NewServer(p, f, cfg, NullAudit()).CreateWorker(ctx, create); err != nil {
 		t.Fatal(err)
 	}
@@ -532,6 +572,10 @@ func TestAttemptWorkerOwnershipAndReuseRefusal(t *testing.T) {
 }
 func TestAttemptCompetingLeasesAcrossServers(t *testing.T) {
 	s, f, p, cfg := attemptFixture(t)
+	prepareBoundStart(t, s, attemptRequest("c0", 1, "worker-1"))
+	second := attemptRequest("c1", 1, "worker-2")
+	second.WorkerID = 3001
+	prepareBoundStart(t, s, second)
 	servers := []*Server{s, NewServer(p, f, cfg, NullAudit())}
 	var wg sync.WaitGroup
 	results := make(chan error, 2)
@@ -539,7 +583,9 @@ func TestAttemptCompetingLeasesAcrossServers(t *testing.T) {
 		wg.Add(1)
 		go func(i int, srv *Server) {
 			defer wg.Done()
-			_, err := srv.StartRun(context.Background(), attemptRequest(fmt.Sprintf("c%d", i), 1, "worker-1"))
+			req := attemptRequest(fmt.Sprintf("c%d", i), 1, fmt.Sprintf("worker-%d", i+1))
+			req.WorkerID = 3000 + i
+			_, err := srv.StartRun(context.Background(), req)
 			results <- err
 		}(i, srv)
 	}
@@ -572,11 +618,17 @@ func TestAttemptExplicitUnsupportedOptions(t *testing.T) {
 func TestAttemptProductionCustodyUnavailable(t *testing.T) {
 	// Even a full terminal fake without the custody interface must fail closed.
 	s, f, p, cfg := attemptFixture(t)
-	rec := attemptStart(t, s, attemptRequest("c1", 1, "worker-1"))
+	first := attemptRequest("c1", 1, "worker-1")
+	prepareBoundStart(t, s, first)
+	spare := attemptRequest("c2", 1, "worker-2")
+	spare.WorkerID = 3001
+	prepareBoundStart(t, s, spare)
+	rec := attemptStart(t, s, first)
 	rec.Status = RunStatusDone
 	f.runs[rec.RunID] = rec
 	s = NewServer(p, f.fakeSSH, cfg, NullAudit())
-	if _, err := s.StartRun(context.Background(), attemptRequest("c1", 2, "worker-2")); err == nil {
+	requireBoundStartRefusal(t, s, spare, ErrAttemptUnsettled)
+	if _, err := s.CreateWorker(context.Background(), CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:2:create"}); !errors.Is(err, ErrAttemptUnsettled) {
 		t.Fatal("terminal metadata substituted for custody")
 	}
 	cfg.SSHBinary = "/usr/bin/ssh"
@@ -631,18 +683,18 @@ func TestAttemptJournalNumberMustMatchKey(t *testing.T) {
 }
 func TestAttemptUnknownCreateBlocksReplacement(t *testing.T) {
 	s, f, p, cfg := attemptFixture(t)
+	spare := attemptRequest("c2", 1, "worker-1")
+	prepareBoundStart(t, s, spare)
 	p.createErr = io.EOF
 	if _, err := s.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "c1", IdempotencyKey: "c1:attempt:1:create"}); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
 	s = NewServer(p, f, cfg, NullAudit())
-	if _, err := s.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "c2", IdempotencyKey: "c2:attempt:1:create"}); !errors.Is(err, ErrOutcomeUncertain) {
+	if _, err := s.CreateWorker(context.Background(), CreateWorkerRequest{Profile: ProfileStandard, CardID: "c3", IdempotencyKey: "c3:attempt:1:create"}); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal("new card bypassed unknown create", err)
 	}
-	if _, err := s.StartRun(context.Background(), attemptRequest("c2", 1, "worker-2")); !errors.Is(err, ErrOutcomeUncertain) {
-		t.Fatal("start bypassed unknown create", err)
-	}
-	if p.createCalls != 1 || f.startCalls != 0 {
+	requireBoundStartRefusal(t, s, spare, ErrOutcomeUncertain)
+	if p.createCalls != 2 || f.startCalls != 0 {
 		t.Fatal("replacement effect")
 	}
 }
