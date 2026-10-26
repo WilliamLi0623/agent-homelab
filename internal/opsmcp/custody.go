@@ -123,6 +123,6 @@ func (s *Server) verifiedSettlement(ctx context.Context, o *operation) bool {
 	if !persistedSettlement(o) {
 		return false
 	}
-	verifier, ok := s.ssh.(custodyVerifier)
+	verifier, ok := s.observations().(custodyVerifier)
 	return ok && verifier.VerifyCustody(ctx, *o.Start, *o.Terminal, *o.Custody) == nil
 }

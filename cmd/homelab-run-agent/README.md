@@ -90,10 +90,12 @@ Cancellation and worker budget expiry kill observed descendants while keeping
 the supervisor alive to complete that proof. Cleanup timeout or incomplete
 observations retain UNKNOWN with `quiescent=false`. If the supervisor disappears before
 proof, an empty process scan cannot establish termination of detached children;
-status remains UNKNOWN. Inherited output descriptors have bounded waits. Ops
-fake transports reconcile the original cancellation key and quiescence receipt
-after reply loss, with one submission. Production ForcedSSH cancellation and
-settlement remain unsupported. Every native lease stays held under W2, including
+status remains UNKNOWN. Inherited output descriptors have bounded waits. The X5
+ops server reconciles the original cancellation key and quiescence
+receipt after reply loss, with one submission through its private production
+adapter. Cancellation requires journaled intent and all X1 trust pins;
+settlement additionally requires independently verified durable custody. Every
+native lease stays held under W2, including
 cancelled and expired runs; cancellation alone never establishes SETTLED.
 
 
@@ -119,7 +121,11 @@ to the separately authorized custody boundary; they are not diagnostic logs.
 
 Finished and locally exported do not establish independent custody. Native
 worktree leases stay held; no release/acknowledgement verb is enabled. The
-source-only filesystem custody fake and ops receipt checks are documented in the
-[ops contract](../homelab-ops-mcp/README.md#w2-independent-custody-contract-source-and-fakes-only).
-Production SSH start/collection/settlement remains fenced. Storage/trust choice,
-installed binary confinement and whole-chain independent review remain open.
+[ops custody contract](../homelab-ops-mcp/README.md#independent-custody-and-retained-leases)
+describes X5's pinned Linux durable storage and verified receipts. Production
+start requires all X1 pins and the same-attempt X2 creation receipt. Only the
+journaled `retain_run` server path submits native collect and bounded bundle
+reads; `collect_run` verifies existing independent custody. Exported `ForcedSSH`
+methods refuse direct calls. Native leases remain held, including after verified
+custody. Installed authentication/confinement, live storage acceptance and
+whole-chain independent review remain open.

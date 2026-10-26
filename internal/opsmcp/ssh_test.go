@@ -39,19 +39,19 @@ func TestForcedSSHUsesPinnedP3RecordAndBoundedRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := runIdentity(req)
-	if _, err := s.GetRun(context.Background(), id); !errors.Is(err, ErrOutcomeUncertain) {
+	if _, err := s.GetRun(context.Background(), id); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(err)
 	}
 	restarted, _ := newFixtureSSHExecutor(t, cfg)
-	if _, err = restarted.FindRun(context.Background(), req); !errors.Is(err, ErrOutcomeUncertain) {
+	if _, err = restarted.FindRun(context.Background(), req); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(err)
 	}
-	if _, err = restarted.GetRun(context.Background(), id); !errors.Is(err, ErrOutcomeUncertain) {
+	if _, err = restarted.GetRun(context.Background(), id); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(err)
 	}
 	platform["ID"] = "wrong"
 	write(platform)
-	if _, err = s.GetRun(context.Background(), id); !errors.Is(err, ErrOutcomeUncertain) {
+	if _, err = s.GetRun(context.Background(), id); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal("foreign record accepted", err)
 	}
 	platform["ID"] = id
@@ -64,7 +64,7 @@ func TestForcedSSHUsesPinnedP3RecordAndBoundedRead(t *testing.T) {
 	if err = os.WriteFile(cfg.SSHBinary, []byte("#!/bin/sh\nhead -c 600000 /dev/zero\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.TailRun(context.Background(), id, 1000000); !errors.Is(err, ErrOutcomeUncertain) {
+	if _, err = s.tailRun(context.Background(), id, 1000000); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal("unbounded reply accepted", err)
 	}
 	if strings.Contains(remoteQuote("a';touch x;#"), "'a';touch") {

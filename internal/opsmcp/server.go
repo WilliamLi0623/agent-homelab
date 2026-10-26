@@ -722,7 +722,7 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 	if !contains(s.config.SSHHosts, r.Host) || !validHarness(r.Harness, s.config.AllowedHarnesses) || r.Repo == "" || r.BaseRef == "" || r.ObjectiveFile == "" {
 		return RunRecord{}, ErrInvalidArguments
 	}
-	if validator, ok := s.ssh.(interface{ ValidateStart(StartRunRequest) error }); ok {
+	if validator, ok := s.observations().(interface{ ValidateStart(StartRunRequest) error }); ok {
 		if err := validator.ValidateStart(r); err != nil {
 			return RunRecord{}, err
 		}
@@ -732,7 +732,7 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 		return RunRecord{}, err
 	}
 	defer unlock()
-	ctx = context.WithValue(ctx, journalLockContext{}, s)
+	ctx = journalContext{ctx, s, s.lockFile}
 	if s.operations[r.IdempotencyKey] == nil {
 		attempt, err := parseStepKey(r.CardID, r.IdempotencyKey, "start")
 		if err != nil {
@@ -761,7 +761,13 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 		if err := s.submit(o); err != nil {
 			return nil, err
 		}
-		rec, err := s.ssh.StartRun(ctx, r)
+		var rec RunRecord
+		var err error
+		if production, ok := s.ssh.(*ForcedSSH); ok {
+			rec, err = production.startRun(ctx, s, o, r)
+		} else {
+			rec, err = s.ssh.StartRun(ctx, r)
+		}
 		if err != nil {
 			return nil, ErrOutcomeUncertain
 		}
@@ -825,7 +831,7 @@ func (s *Server) getRun(ctx context.Context, id string) (RunRecord, error) {
 	if !identifier.MatchString(id) {
 		return RunRecord{}, ErrInvalidArguments
 	}
-	r, err := s.ssh.GetRun(ctx, id)
+	r, err := s.observations().GetRun(ctx, id)
 	if err != nil {
 		return RunRecord{}, err
 	}
@@ -850,7 +856,7 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) (TailResult,
 		return TailResult{}, err
 	}
 	defer unlock()
-	records, err := s.ssh.TailRun(ctx, id, lines)
+	records, err := s.observations().TailRun(ctx, id, lines)
 	if err != nil {
 		return TailResult{}, err
 	}
@@ -873,7 +879,7 @@ func (s *Server) TailRun(ctx context.Context, id string, lines int) (TailResult,
 	return result, nil
 }
 func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
-	if _, ok := s.ssh.(cancellationObserver); !ok {
+	if _, ok := s.observations().(cancellationObserver); !ok {
 		return ErrUnsupportedRunContract
 	}
 	_, err := s.mutate(ctx, "cancel_run", card, key, "cancel", map[string]string{"run_id": id}, func(ctx context.Context, o *operation) (any, error) {
@@ -888,7 +894,12 @@ func (s *Server) CancelRun(ctx context.Context, id, card, key string) error {
 		if err = s.submit(o); err != nil {
 			return nil, err
 		}
-		if err = s.ssh.CancelRun(ctx, id, key); err != nil {
+		if production, ok := s.ssh.(*ForcedSSH); ok {
+			err = production.cancelRun(ctx, s, o)
+		} else {
+			err = s.ssh.CancelRun(ctx, id, key)
+		}
+		if err != nil {
 			return nil, ErrOutcomeUncertain
 		}
 		return s.observe(ctx, o)
@@ -902,12 +913,27 @@ func (s *Server) CollectRun(ctx context.Context, id, card, key string) (CollectR
 	return s.collectRun(ctx, id, card, key, false)
 }
 
-// TransferRun is a source/fake-only composition entry, absent from the tool
-// table and production wiring. It submits one bounded transfer under the same
+// TransferRun is retained solely for W9 fake composition. It submits one bounded transfer under the same
 // collect key. UNKNOWN permits only readback, never another transfer.
 func (s *Server) TransferRun(ctx context.Context, id, card, key string) (CollectResult, error) {
 	if _, ok := s.ssh.(*FakeCustodyTransport); !ok {
 		return CollectResult{}, ErrUnsupportedRunContract
+	}
+	return s.collectRun(ctx, id, card, key, true)
+}
+
+// retainRun is reached only by the explicit MCP write tool. It retains W2's
+// original collect key and operation format; collect_run remains read-only.
+func (s *Server) retainRun(ctx context.Context, id, card, key string) (CollectResult, error) {
+	if _, ok := s.ssh.(*ForcedSSH); !ok {
+		return CollectResult{}, ErrUnsupportedRunContract
+	}
+	held, locked := ctx.(journalContext)
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if locked {
+		held.Context = ctx
+		ctx = held
 	}
 	return s.collectRun(ctx, id, card, key, true)
 }
@@ -928,13 +954,20 @@ func (s *Server) collectRun(ctx context.Context, id, card, key string, transfer 
 		if err := s.recordTerminal(ctx, start, r); err != nil {
 			return nil, err
 		}
+		if _, production := s.ssh.(*ForcedSSH); production && (r.Status == RunStatusCanceled || r.ResultCommit == "") {
+			return nil, ErrResultUnavailable
+		}
 		if !transfer && !s.verifiedSettlement(ctx, start) {
 			return nil, ErrAttemptUnsettled
 		}
 		if err := s.submit(o); err != nil {
 			return nil, err
 		}
-		if collector, ok := s.ssh.(custodyCollector); ok && transfer {
+		if production, ok := s.ssh.(*ForcedSSH); ok && transfer {
+			if _, err := production.collectCustody(ctx, s, o, *start.Start, r); err != nil {
+				return nil, ErrOutcomeUncertain
+			}
+		} else if collector, ok := s.ssh.(custodyCollector); ok && transfer {
 			if _, err := collector.CollectCustody(ctx, *start.Start, r); err != nil {
 				return nil, ErrOutcomeUncertain
 			}
@@ -1281,7 +1314,7 @@ func (s *Server) callTool(ctx context.Context, name string, arguments json.RawMe
 			return nil, err
 		}
 		return map[string]any{"run_id": runID, "canceled": true}, nil
-	case "collect_run":
+	case "collect_run", "retain_run":
 		id, err := callString(args, "run_id", true)
 		if err != nil {
 			return nil, err
@@ -1293,6 +1326,9 @@ func (s *Server) callTool(ctx context.Context, name string, arguments json.RawMe
 		key, err := callString(args, "idempotency_key", true)
 		if err != nil {
 			return nil, err
+		}
+		if name == "retain_run" {
+			return s.retainRun(ctx, id, card, key)
 		}
 		return s.CollectRun(ctx, id, card, key)
 	default:
@@ -1323,7 +1359,7 @@ func safeError(err error) error {
 	if errors.As(err, &admission) {
 		return admission
 	}
-	for _, known := range []error{ErrV1Unsupported, ErrAttemptUnsettled, ErrUnsupportedRunContract, ErrOutcomeUncertain, ErrInvalidArguments, ErrVMIDRefused, ErrPoolMismatch, ErrTagMismatch, ErrNotFound, ErrIdempotencyConflict, ErrLimitExceeded, ErrUnknownUnresolved} {
+	for _, known := range []error{ErrResultUnavailable, ErrV1Unsupported, ErrAttemptUnsettled, ErrUnsupportedRunContract, ErrOutcomeUncertain, ErrInvalidArguments, ErrVMIDRefused, ErrPoolMismatch, ErrTagMismatch, ErrNotFound, ErrIdempotencyConflict, ErrLimitExceeded, ErrUnknownUnresolved} {
 		if errors.Is(err, known) {
 			return known
 		}
@@ -1355,7 +1391,6 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 		return nil, err
 	}
 	defer unlock()
-	ctx = context.WithValue(ctx, journalLockContext{}, s)
 	known := name == "reuse_worker" || name == "switch_harness"
 	for _, tool := range ToolTable() {
 		if tool.Name == name {
@@ -1481,5 +1516,5 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 	if s.hasToken(string(args)) {
 		return nil, ErrInvalidArguments
 	}
-	return s.callTool(ctx, name, args)
+	return s.callTool(journalContext{ctx, s, s.lockFile}, name, args)
 }

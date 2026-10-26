@@ -642,7 +642,7 @@ func TestAttemptProductionCustodyUnavailable(t *testing.T) {
 	if !ok {
 		t.Fatal("production settlement predicate not wired")
 	}
-	if settled, err := checker.Settled(context.Background(), attemptRequest("c1", 1, "worker-1"), rec); settled || err != nil {
+	if settled, err := checker.Settled(context.Background(), attemptRequest("c1", 1, "worker-1"), rec); settled || !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal("production claimed custody")
 	}
 	// No pins or SSH command are created by the existing start fence.

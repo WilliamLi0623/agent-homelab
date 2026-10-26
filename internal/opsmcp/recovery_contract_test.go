@@ -424,7 +424,7 @@ func TestRecoveryContractNativeRunnerStaysUnknown(t *testing.T) {
 			case "new-wire-version":
 				// Native P3 is unversioned; reject any advertised version rather
 				// than treating the durable write counter as compatibility proof.
-				status, err := client.ObserveRun(ctx, runIdentity(f.req))
+				status, err := client.observeRun(ctx, runIdentity(f.req))
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -113,6 +113,12 @@ checksum cannot establish provenance by itself.
 
 ### Fence register: no activation by this procedure
 
+The table records the W12P input baseline. X5 subsequently supplies the guarded
+source start/cancel/custody implementation and `retain_run`; see the
+[X5 opening conditions and F1-F7 test mapping](x5-production-custody-2026-10-26.md).
+This source change does not close the independent review, deployment or live
+acceptance gates in this procedure.
+
 | Closed boundary in this source | What a separate opening would require |
 | --- | --- |
 | Worker allocation-to-host enrollment | X1 wires the trusted slot file into the command; X2 selects only bound free slots and requires the completed same-card/attempt create before start. Missing/occupied/reused bindings refuse before intent. Installed VMID/node/host-generation/fingerprint attestation, exact target approval, token scope and preparation evidence must still precede live create. Do not invoke a library fake or adopt an existing guest. |

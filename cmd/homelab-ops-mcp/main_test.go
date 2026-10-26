@@ -146,8 +146,8 @@ func TestStdioInitializeAndToolsList(t *testing.T) {
 	if err := json.Unmarshal(list.Result, &result); err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Tools) != 13 {
-		t.Fatalf("tool count = %d, want 13", len(result.Tools))
+	if len(result.Tools) != 14 {
+		t.Fatalf("tool count = %d, want 14", len(result.Tools))
 	}
 }
 

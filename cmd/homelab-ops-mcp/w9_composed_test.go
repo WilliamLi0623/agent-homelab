@@ -245,7 +245,9 @@ func TestW9Composed(t *testing.T) {
 		f := fixture(t)
 		w := f.create(1)
 		f.prepare(w, 1)
-		production, err := opsmcp.NewSSHExecutor(f.cfg)
+		incomplete := f.cfg
+		incomplete.CustodyRoot = "" // X5: one missing pin keeps every production mutation closed.
+		production, err := opsmcp.NewSSHExecutor(incomplete)
 		if err != nil {
 			t.Fatal(err)
 		}

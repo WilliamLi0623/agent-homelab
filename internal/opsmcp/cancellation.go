@@ -3,8 +3,7 @@ package opsmcp
 import "context"
 
 // CancellationObservation is authoritative readback, distinct from submission
-// success. Production ForcedSSH deliberately does not implement this interface.
-// Source-only fake transports may exercise it without opening that fence.
+// success. ForcedSSH reads the original W3 receipt and quiescence evidence.
 type CancellationObservation struct {
 	RunID, RequestHash, Receipt string
 	Quiescent                   bool
@@ -17,7 +16,7 @@ type cancellationObserver interface {
 
 func (s *Server) observeCancellation(ctx context.Context, o *operation) error {
 	start := s.operations[stepKey(o.Card, o.Attempt, "start")]
-	observer, ok := s.ssh.(cancellationObserver)
+	observer, ok := s.observations().(cancellationObserver)
 	if !ok || start == nil || start.Start == nil {
 		return ErrOutcomeUncertain
 	}

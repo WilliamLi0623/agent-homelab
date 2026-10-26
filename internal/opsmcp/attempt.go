@@ -17,7 +17,7 @@ var (
 // AttemptSettler is trusted adapter evidence, never a caller-supplied flag.
 // Settled must attest authoritative terminal state AND independent durable result
 // custody for the complete pinned request/run. The server also checks terminal
-// state and identity. Production returns false until custody is implemented.
+// state and identity. Production requires independently verified durable custody.
 type AttemptSettler interface {
 	Settled(context.Context, StartRunRequest, RunRecord) (bool, error)
 	CustodyReceipt(context.Context, StartRunRequest, RunRecord) (CustodyReceipt, error)
@@ -50,7 +50,7 @@ func (s *Server) recordTerminal(ctx context.Context, o *operation, rec RunRecord
 	if o.Custody != nil {
 		return nil
 	}
-	checker, ok := s.ssh.(AttemptSettler)
+	checker, ok := s.observations().(AttemptSettler)
 	if !ok {
 		return nil
 	}
@@ -59,7 +59,7 @@ func (s *Server) recordTerminal(ctx context.Context, o *operation, rec RunRecord
 		return nil
 	}
 	receipt, err := checker.CustodyReceipt(ctx, *o.Start, rec)
-	verifier, verified := s.ssh.(custodyVerifier)
+	verifier, verified := s.observations().(custodyVerifier)
 	if err != nil || !validCustody(receipt, *o.Start, rec) || s.hasToken(receipt.Reference) || !verified || verifier.VerifyCustody(ctx, *o.Start, rec, receipt) != nil {
 		return ErrOutcomeUncertain
 	}
@@ -132,7 +132,7 @@ func (s *Server) attemptSettled(ctx context.Context, o *operation) bool {
 		rec = *o.Terminal
 	} else {
 		var err error
-		rec, err = s.ssh.GetRun(ctx, o.RunID)
+		rec, err = s.observations().GetRun(ctx, o.RunID)
 		if err != nil {
 			return false
 		}

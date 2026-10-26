@@ -222,11 +222,11 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := ssh.GetRun(context.Background(), runIdentity(r)); !errors.Is(err, ErrOutcomeUncertain) {
+		if _, err := ssh.getRun(context.Background(), runIdentity(r)); !errors.Is(err, ErrOutcomeUncertain) {
 			t.Fatal("fake SSH failure was not sanitized")
 		}
-		if _, err := s.StartRun(context.Background(), r); !errors.Is(err, ErrUnsupportedRunContract) {
-			t.Fatal("start fence changed")
+		if _, err := s.StartRun(context.Background(), r); !errors.Is(err, ErrOutcomeUncertain) {
+			t.Fatal("X2 missing create receipt was not refused")
 		}
 		if len(recoveryJournal(t, cfg.StatePath).Operations) != 0 {
 			t.Fatal("refused start wrote an intent")

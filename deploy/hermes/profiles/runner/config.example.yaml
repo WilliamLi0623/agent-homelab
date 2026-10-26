@@ -124,6 +124,7 @@ mcp_servers:
         - "get_run"
         - "tail_run"
         - "cancel_run"
+        - "retain_run"
         - "collect_run"
         - "reconcile_worker"
         - "reconcile_run"

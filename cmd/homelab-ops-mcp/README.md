@@ -154,20 +154,35 @@ missing/foreign UPID or a 404 alone cannot release the allocation. Host generati
 enrollment, checkout preparation and live PVE compatibility remain later work.
 Journal-v2 files are refused by v3 admission; lifecycle receipts are never
 reconstructed from inventory; historical non-RUNNING create results are refused.
-The production start and settlement fences remain unchanged.
+Production start and settlement use the guarded X5 server path described below;
+lease release and live acceptance remain gated.
 
-## P3 integration and the start fence
+## P3 integration and production custody (X5)
 
-`cmd/homelab-run-agent` is present in this tree. The production SSH adapter keeps
-`ErrUnsupportedRunContract` before a start intent or transport submission. No
-start, cancel or collect command can pass its transport allowlist. Valid native
-status observations also cannot become authoritative `RunRecord` results: both
-`GetRun` and `FindRun` refuse settlement. Server reconciliation and collection require independent verified custody
-before releasing a journal reservation; terminal metadata is insufficient.
-A SHA, exit code or worker-local bundle path does not authorize cleanup.
+`Server` uses private `ForcedSSH` methods for production start, native
+observation, cancellation and independent settlement. Start requires every X1
+trust pin, the exact slot/host binding, and the server's validated X2 create receipt for the same card/attempt.
+An incomplete configuration still returns `ErrUnsupportedRunContract` before
+intent or SSH. Every exported `ForcedSSH` operation refuses with
+`ErrUnsupportedRunContract` and no native submission, including observation,
+validation and custody methods. Pass the executor to `NewServer`; requests,
+run IDs and caller-supplied contexts confer no submission authority. The server
+calls private submission methods only after validation and durable intent under
+the journal lock. Native exclusive markers retain the one-submission boundary.
+Native terminal observations require quiescence and zero live processes, but do
+not establish settlement without verified independent custody.
 
-`ForcedSSH.ObserveRun` and `ObserveEvents` provide read-only library observations
-for already pinned v1 requests. They require the supported protocol version,
+Only `retain_run(run_id, card_id, idempotency_key)` initiates production custody.
+Use the original `card:attempt:N:collect` key, never a new `retain` key. It shares
+W2's existing `collect_run` journal operation and receipt format; no journal
+migration or environment input was added. `collect_run` reads existing custody,
+and `reconcile_run` reads the original operation after uncertainty. The exported
+`Server.TransferRun` remains fake-only; production dispatch reaches a private
+retention method through the new tool.
+
+`get_run` and `tail_run` use private native observation methods through the
+server for already pinned v1 requests. They require the supported protocol
+version,
 full request hash, recorded attempt, exact run/harness/base and closed native
 schemas. Missing fields, duplicate/unknown keys, nulls, invalid strings/counts,
 cross-request records and extra framing are refused. Status is capped at 4096
@@ -179,7 +194,7 @@ The [native contract](../homelab-run-agent/README.md) specifies request encoding
 canonical hashing, exact-base/objective checks and deployment host/worker pins.
 `start_run` adds required `worker_id` and `objective_sha256` fields; the full
 request hash also binds the attempt parsed from the canonical W5 key. The
-production adapter still refuses before intent/SSH. VM101 starts are explicitly
+production adapter requires the X1 pins and X2 creation evidence before intent/SSH. VM101 starts are explicitly
 refused even with a fake executor; snapshot/rollback tools grant no start bypass.
 
 The SSH subprocess has only `PATH` and `LANG`. It ignores ambient SSH config,
@@ -204,20 +219,19 @@ not deployment or enrollment acceptance.
 The production HTTP adapter receives the slot map and a private CA pool. Its
 transport ignores proxy environment variables and system TLS roots. ForcedSSH
 retains an unexported trust-options struct and applies pinned known_hosts,
-identity and login only to its existing observation commands. It creates private
+identity and login to every native command. It creates private
 copies at executor startup, supplies only their generated paths to OpenSSH, and
 rechecks source and copy identities/digests before every command. The production
 HTTP adapter also rechecks the original inputs before using its in-memory CA and
-binding snapshots. Normal executor shutdown removes its copies. No new verb is
-admitted. A configured custody root is not opened as a storage adapter and cannot
-settle a run. Bare destinations must pass `validWorkerHost`; `<user>@host` is
+binding snapshots. Normal executor shutdown removes its copies. A fully configured custody root opens the Linux durable storage adapter. Its
+receipt, verified against the original native result, is required for settlement. Bare destinations must pass `validWorkerHost`; `<user>@host` is
 rejected, and the separate login file supplies `-l`.
 
 Repository source acquisition remains separate: `start_run.repo` denotes a
 prepared worker-side worktree, not a repository URL or the MCP process's local
 cwd. The Hermes preparation notes retain the operator/W4 gates. VM101 remains
-disabled in templates; production start, cancel, transfer and settlement stay
-closed. Neither successful file validation nor an identity file's presence proves
+disabled in templates. X5 opens only the source paths described here; installed
+authentication, service isolation and live acceptance remain unproven. Neither successful file validation nor an identity file's presence proves
 that OpenSSH can authenticate with it or that sshd enforces the forced command.
 
 The remaining contract gaps are explicit:
@@ -227,9 +241,9 @@ The remaining contract gaps are explicit:
 | Run/card/attempt/host/worker/worktree/harness/base/objective binding | Native v1 persists the complete immutable request and hash, verifies the configured worker/host, exact HEAD and objective bytes before launch, and supplies those bytes as the prompt. Installed preparation and authenticated platform enrollment remain open. |
 | Version compatibility | Every command and observation requires protocol v1. Old/incompatible peers refuse without launch. The private record `Version` remains a distinct optimistic write counter; no automatic migration is provided. |
 | Native events in MCP | Verified native attempt/hash/version and sequence are preserved. Kind/state map to MCP enums while `native_kind` and `native_state` retain the source values. Counter overflow, cross-request streams and terminal events without quiescence are refused. |
-| Lost reply and restart | A hermetic test-only submission persists shared ops intent before one real P3 start, drops its reply, and restarts both sides. Reconciliation reads the real record and retains UNKNOWN/reservation, including missing/corrupt/cross-run/terminal cases; exactly one fake tmux launch occurs. Successful authoritative settlement is still blocked by the custody/cancellation gates. No production bypass is enabled. |
-| Results and cleanup | Native collect seals a bounded self-contained bundle, including base objects, after validating the recorded branch. Repeated collection uses verified sealed bytes, independent of later source changes/loss. A bounded digest-pinned binary verb supports fake transfer. Native worktree leases remain held. The W2 filesystem fake verifies custody and journals a keyed receipt before ops release; production transfer, storage/trust selection and end-to-end cleanup acceptance remain gated. |
-| Quiescence, cancellation and limits | W3 binds deployment-owned wall and hard per-file write budgets into the request. Native cancellation has durable intent/readback; late workers cannot launch, and loss of supervisor proof retains UNKNOWN. Fake ops cancellation requires the bound receipt plus quiescence, with one submission across lost reply/restart. Native leases remain held. Production cancellation and settlement remain fenced; installed guest resource enforcement is unverified. |
+| Lost reply and restart | A hermetic test-only submission persists shared ops intent before one real P3 start, drops its reply, and restarts both sides. Reconciliation reads the real record and retains UNKNOWN/reservation, including missing/corrupt/cross-run/terminal cases; exactly one fake tmux launch occurs. X5 uses the guarded production adapter with the same one-submission contract; independent custody is required for settlement. |
+| Results and cleanup | Native collect seals a bounded self-contained bundle, including base objects, after validating the recorded branch. Repeated collection uses verified sealed bytes, independent of later source changes/loss. A bounded digest-pinned binary verb supplies production chunks. Native worktree leases remain held. X5 verifies custody in the separate durable root and journals its keyed receipt before ops reservation release; live storage and cleanup acceptance remain gated. |
+| Quiescence, cancellation and limits | W3 binds deployment-owned wall and hard per-file write budgets into the request. Native cancellation has durable intent/readback; late workers cannot launch, and loss of supervisor proof retains UNKNOWN. Production ops cancellation requires the bound receipt plus quiescence, with one submission across lost reply/restart. Native leases remain held. Cancellation without a collectable result remains unsettled; installed guest resource enforcement is unverified. |
 | Credentials and diagnostics | SSH receives no ambient provider secrets. P3 helper environments and public output have native tests; P3 intentionally passes selected provider credentials to its selected harness. This is not a claim that the entire worker environment is credential-free or that accounts are isolated. Harness text is discarded by P3 and only counters/status are exposed. |
 
 The comparison is against this tree's `runner.go`, `output.go` and
@@ -297,9 +311,8 @@ New create/start calls are blocked journal-wide while any operation is UNKNOWN o
 any run lacks authoritative terminal confirmation AND independent durable result
 custody. This conservative v1 policy prevents replacement-card/host bypass; it is
 not a scheduler or a maintenance gate. `AttemptSettler` supplies trusted custody
-evidence; production always returns false until custody exists. Terminal-only
-`Released` metadata never authorizes a second attempt. The start and native
-settlement fences above remain intact.
+evidence; production requires a verified durable receipt. Terminal-only
+`Released` metadata never authorizes a second attempt. The trust, creation, UNKNOWN and lease fences remain intact.
 
 V1 explicitly refuses `reuse_worker` / `switch_harness` tools and reuse/switching
 options. A new attempt may choose a different harness only after settlement, on a
@@ -309,36 +322,49 @@ binds the configured host and worker ID, and W4a carries the exact VMID/host/fin
 binding, while authenticated host-generation/enrollment proof remains pending.
 No idle timeout grants reuse or cleanup authority.
 
-## W2 independent custody contract (source and fakes only)
+## Independent custody and retained leases
 
-Finished, collected and authorized-to-release are separate evidence. `RunRecord`
-retains the authoritative result commit. `internal/resultcustody.Receipt` binds
-card, attempt, run, complete request hash, collection key, terminal status, exact
-base/result, SHA-256 and byte size. Its content-derived reference is not a signature.
-The ops journal saves terminal evidence before transfer, and the verified receipt
-before releasing a reservation. Admission and destruction recheck independent
-bytes even after the original worker disappears.
+Finished, collected and authorized-to-release remain separate evidence.
+`resultcustody.Receipt` binds card, attempt, run, request hash, collect key,
+terminal status, base, result, SHA-256 and byte length. Its reference is a digest,
+not a signature. Settlement revalidates independent bytes even after worker loss.
 
-`resultcustody.Storage` is the bounded adapter interface. `Filesystem` is a local
-fake in a separate temporary directory, not a production storage selection. It
-creates an exclusive durable intent per key, transfers at most 64 MiB, syncs bytes,
-verifies length/digest and imports into a fresh empty Git repository with no
-alternates. Base/result existence, ancestry and object integrity must pass before
-it syncs a receipt. Reads repeat verification. Lost replies reconcile by readback;
-interrupted/incomplete transfers remain UNKNOWN and held without replay. No
-automatic repair, new-key escape, deletion or production recovery is supplied.
+The production `DurableFilesystem` uses the X1-pinned, disjoint 0700 custody root.
+It opens components relative to directory descriptors without following symlinks,
+checks root identity and private member modes, and serializes writers using a
+root-directory flock. Each SHA-256 key directory durably reserves one transfer.
+Files are 0600; bundles are named by their SHA-256. Writes stage to exclusive
+`.pending` files, fsync bytes, atomically rename without overwrite, then fsync the
+directory. The receipt publishes last, after verification. Failed files and
+incomplete keys remain as evidence. The fixed 1 GiB reservation quota allows at
+most 16 keys, charging each attempted key 64 MiB including incomplete transfers;
+there is no automatic deletion, compaction or quota bypass.
 
-The library-only `Server.TransferRun` accepts `FakeCustodyTransport` and is absent
-from MCP tools, profile configuration and production constructors. It is the sole
-source-test transfer entry. Public `collect_run` keeps its read-only backend
-contract: it verifies already-retained bytes and refuses metadata-only completion.
-Neither the fake transport nor a synthetic receipt opens `ForcedSSH.ValidateStart`,
-`GetRun`, `FindRun`, `CollectRun` or production `Settled`. There is no frozen
-publisher invocation, live storage/SSH/PVE acceptance or release authorization.
+Native collect is submitted once. Bundle reads use at most 32 KiB per SSH call,
+a 64 MiB total byte cap, a 30-second per-call bound and a 30-second whole chunk
+transfer deadline. The full retention operation has a 60-second deadline. A
+self-contained bundle must include both base and result objects. Verification
+checks exact digest/size, one safe branch ref naming the result, no prerequisites,
+base/result commit existence, descendant ancestry and strict Git object integrity
+in an empty private bare repository. No checkout, remote fetch, peer configuration,
+template, hook or alternate is executed/imported. Reads repeat verification.
 
-Native worktree leases unconditionally remain held after success, pre-launch
-failure, cancellation and local collection. There is no production
-custody-acknowledgement/release verb in this slice; this source-only contract is
-not a completed production cleanup flow. W3 owns cancellation semantics.
-Independent review of the entire chain is still required before production
-settlement or destructive cleanup can be enabled.
+A durable `.retain` marker precedes collect and chunk reads. Lost collect replies,
+missing chunks, crashes or missing receipts stay UNKNOWN. A lost acknowledgement
+with a complete independent receipt is reconciled by reading it; transfer is never
+repeated. Preserve `.start`, `.cancel`, `.collect`, `.collection`, `.retain`, request
+pins, journal/witness and the entire custody root together during recovery.
+
+Cancelled runs, budget-expired runs and quiescent pre-launch failures with no
+result return `ErrResultUnavailable` from retain/collect. Their terminal evidence
+is journaled, capacity and native leases stay held, and every new create/start
+remains blocked. Ambiguous pre-launch outcomes remain UNKNOWN instead. Follow the
+[X5 operator hold procedure and failure matrix](../../docs/migration/x5-production-custody-2026-10-26.md).
+No empty result, synthetic receipt, new card or new key resolves this block.
+
+Native worktree lease release remains an unconditional no-op. X5 introduces no
+release/destroy tool, automatic cleanup, VM101 access, switching or W7 recovery
+bypass. Existing worker destruction still requires its original guarded custody
+and platform receipts plus separate operational authorization; W5 requires that
+cleanup before a subsequent attempt uses a fresh worker. Source/fake validation
+is not live storage, authentication, power-loss or release acceptance.

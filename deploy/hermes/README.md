@@ -18,9 +18,8 @@ WP-10 specifies [coordinated no-Controller recovery](../../docs/runbooks/noncont
 and tests synthetic snapshot identity, lost-reply reconciliation and refusal of
 incomplete evidence. C-10 remains partial: coordinated live snapshots, cross-system
 journal binding, full runner reconciliation/artifact custody, exit-75 requeue
-fencing and authorized disposable restore/upgrade/rollback/resume are OPEN. The
-production start fence stays closed; an offline contract pass is no activation
-or recovery-readiness claim.
+fencing and authorized disposable restore/upgrade/rollback/resume are OPEN. X5 adds guarded source start/cancel/custody wiring; an offline contract pass is
+no activation or recovery-readiness claim.
 
 Subject: Hermes Agent v0.21.6 (upstream `908e4a4b`, install stamp
 `818c13be`). Provenance: `P1b hermes-noncontroller-capability-2026-10-13.md`
@@ -59,7 +58,10 @@ the original create receipts and binding. It is excluded from planner and
 scheduler; the authorized runner continues the original operation. A planner
 returns instructions through the same-card `kanban_request_changes` handoff,
 preserving card, attempt and step key. `reconcile_run` observes run records and
-`collect_run` reads completion metadata without backend export. MCP annotations
+`collect_run` verifies existing independent custody without backend export. Only
+the runner includes `retain_run`, the explicit journaled custody write under the
+original `card:attempt:N:collect` key. Planner, scheduler and VM101 exclude it.
+UNKNOWN permits only original-key reconciliation, never another transfer. MCP annotations
 describe behavior; the profile include list controls tool reachability.
 
 Each profile declares its OWN `homelab-ops-mcp` entry (`mcp_servers` is read
@@ -217,7 +219,7 @@ During executor construction, the service creates a unique **0700** temporary
 directory and **0600** copies of the validated known_hosts and identity bytes.
 The temporary directory's entire ancestry must satisfy the same policy; configure
 the service's temporary location accordingly. OpenSSH receives only these generated
-literal paths. Before every observation command, the service reopens all original
+literal paths. Before every native command, the service reopens all original
 trust inputs without following symlinks and checks their inode identities, file
 metadata and SHA256 digests; it also checks the custody directory identity and
 permissions and the private copies. Any replacement or edit refuses. Copies
@@ -273,9 +275,9 @@ service runs; replacement/rotation requires stopping clients, revalidation and
 separate operator acceptance. File validation is not platform enrollment or
 proof of sshd confinement, account isolation or mount/ACL policy. In particular,
 X1 does not implement key generation/distribution, host-generation attestation,
-authentication acceptance, private-identity decryption checks or custody storage.
-The options are wired only into existing observation commands; start, cancel,
-collection transfer and settlement remain fenced.
+authentication acceptance or private-identity decryption checks. X5 wires these
+options into guarded native start/cancel/custody and uses the independent custody
+root as a durable Linux storage adapter; live acceptance remains open.
 
 A card's repository source (URL/bundle plus immutable revision) is preparation
 input, not `start_run.repo`. The latter must identify an **already prepared
@@ -283,7 +285,8 @@ worker-side worktree**, e.g. `/work/example`, with its branch/base and objective
 delivered and checked by the future preparation contract (W4). The MCP entry's
 local `cwd: /home/<user>` is neither that worker path nor a clone instruction.
 X1 carries the configured VMID/host/fingerprint binding; it implements no
-checkout, authenticated enrollment or objective delivery. Production run/start/settlement fences remain closed.
+checkout, authenticated enrollment or objective delivery. Production start requires X2 creation evidence; settlement requires verified
+independent custody. Native leases remain held.
 VM101 remains disabled: zero ops run limit, empty VM101 tool list and no
 VM101 dispatcher entry. A valid configuration is not authorization to run it.
 
@@ -459,8 +462,9 @@ worker or step key cannot authorize another submission.
 
 A subsequent attempt advances by one only after authoritative terminal confirmation
 AND independent durable result custody. `AttemptSettler` is trusted adapter evidence,
-not a tool argument. Production returns not-settled until the custody package lands;
-`ValidateStart` and native settlement remain fenced. New create/start admission is
+not a tool argument. Production returns not-settled until `retain_run` has produced independently
+verified custody. Cancelled or pre-launch-failed runs without results remain held;
+see the [operator procedure](../../docs/migration/x5-production-custody-2026-10-26.md). New create/start admission is
 conservatively serialized across unsettled runs in the shared journal, because a
 replacement card has no independently proven lineage. W7 also fences missing/restored journals and stale client generations; independent
 profile journal roots remain forbidden by the shared configuration contract.

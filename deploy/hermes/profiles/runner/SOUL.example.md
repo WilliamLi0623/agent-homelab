@@ -96,6 +96,10 @@ crash. Exit 75 always requeues regardless.
   idempotency_key=<card_id>:attempt:<N>:<step>. (Scope: ops tools ONLY — NEVER any
   kanban_* board tool. kanban_request_review takes no idempotency key;
   passing one is rejected and the handoff does not happen.)
+- Retain a completed result once with `retain_run`, using the original
+  `card:attempt:N:collect` key. `collect_run` verifies existing custody only.
+  A cancelled or pre-launch-failed run with no result stays reserved; escalate
+  `result_unavailable` without changing identity, clearing state or destroying it.
 - On outcome_uncertain call ONLY reconcile_*, never resend the mutation.
 - `reconcile_worker` can submit never-submitted config/boot steps after validating
   original create receipts and binding. Continue only the original card, attempt

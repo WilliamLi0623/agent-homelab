@@ -64,7 +64,7 @@ func ToolTable() []ToolDefinition {
 			[]string{"card_id", "idempotency_key", "snapshot", "confirm", "confirmation"},
 			map[string]any{"card_id": stringSchema(), "idempotency_key": stepKeySchema(), "snapshot": stringSchema(), "confirm": map[string]any{"type": "boolean"}, "confirmation": stringSchema()},
 		), Annotations: destructive},
-		{Name: "start_run", Description: "Start one immutable run per card attempt; subsequent attempts require terminal confirmation and durable custody. V1 refuses worker reuse and in-run switching; production start remains fenced.", InputSchema: objectSchema(
+		{Name: "start_run", Description: "Start one immutable run per card attempt; subsequent attempts require terminal confirmation and durable custody. V1 refuses worker reuse and in-run switching; production start requires every trust pin and a validated worker creation.", InputSchema: objectSchema(
 			[]string{"worker_id", "objective_sha256", "host", "harness", "repo", "base_ref", "objective_file", "card_id", "idempotency_key"},
 			map[string]any{"worker_id": map[string]any{"type": "integer", "minimum": 3000, "maximum": 3899}, "objective_sha256": map[string]any{"type": "string", "pattern": "^[0-9a-f]{64}$"}, "host": stringSchema(), "harness": stringSchema(), "repo": stringSchema(), "base_ref": stringSchema(), "objective_file": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: write},
@@ -78,6 +78,9 @@ func ToolTable() []ToolDefinition {
 			[]string{"run_id", "card_id", "idempotency_key"},
 			map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: destructive},
+		{Name: "retain_run", Description: "Retain one result in independent durable custody under the original collect key; UNKNOWN requires readback, never another transfer.", InputSchema: objectSchema(
+			[]string{"run_id", "card_id", "idempotency_key"}, map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
+		), Annotations: write},
 		{Name: "collect_run", Description: "Read and verify existing independent result custody (no transfer).", InputSchema: objectSchema(
 			[]string{"run_id", "card_id", "idempotency_key"}, map[string]any{"run_id": stringSchema(), "card_id": stringSchema(), "idempotency_key": stepKeySchema()},
 		), Annotations: readOnly},
