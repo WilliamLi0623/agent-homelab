@@ -530,7 +530,8 @@ RUNBOOK_STATEMENTS = {
         'Legacy completed `cancel_run`, `collect_run` and `destroy_worker` records without completion receipts intentionally refuse readback with `ErrOutcomeUncertain`, without reopening `Unknown` or resubmitting the operation.',
         'Current observations cannot reconstruct missing historical receipts; readback audit failures also leave completed history unchanged.',
         'UNKNOWN operations still require authoritative platform reconciliation and keep the global admission fence; never replay a submitted mutation.',
-        'Production custody is unavailable, so production reports not-settled and admits no second attempt; the existing start and native settlement fences remain intact.',
+        'X5 production custody requires all X1 pins, X2 creation evidence and independently verified retained bytes; terminal metadata alone never settles a run.',
+        'For X5 custody sidecars and no-result holds, follow the [X5 operator procedure](../migration/x5-production-custody-2026-10-26.md); no automatic repair or lease release is provided.',
         'Journal v3 refuses legacy keys and every other journal format, including v2, without migration.',
         'New create/start calls are blocked journal-wide by any UNKNOWN operation or unsettled run, including replacement cards, keys, hosts and workers.',
         'V1 refuses idle worker reuse and in-run switching explicitly; create per attempt, collect into durable custody, then use separately authorized worker cleanup.',
@@ -625,11 +626,11 @@ RUNBOOK_STATEMENTS = {
         '| Start | Exact pinned host and deterministic run ID; authoritative card, request '
         'base/objective/worktree/harness binding and native run record.',
         'Observe status/events without inventing identity fields or resubmitting start.',
-        'Native P3 evidence is insufficient today; keep UNKNOWN. |',
+        'X5 accepts strictly bound native observations; missing or ambiguous evidence stays UNKNOWN and never grants custody. |',
         '| Cancel | Exact run ID, card and original pinned request; authoritative cancelled '
         'terminal state, process quiescence and retained artifacts.',
         'Do not reissue cancel or equate failed/finished with cancelled.',
-        'Native P3 cannot supply the complete reconciliation contract today. |',
+        'X5 reads the original W3 cancellation receipt; cancelled runs without collectable results remain unsettled. |',
         '| Destroy | Exact original guest identity and destroy intent/UPID outcome, verified '
         'platform absence and retained artifacts.',
         'A denied/missing response is not absence.',
@@ -721,10 +722,10 @@ RUNBOOK_STATEMENTS = {
         'gateway/review/orphan/cron/hooks/plugins and independent stdio clients stay stopped; '
         'obtain native Kanban/worker consistency and recover private credentials separately. |',
         '| RC-2 missing/newer journal binding | OPEN | P2 ops owner with Hermes owner: source startup now rejects missing, incompatible or witness-disagreeing journals and stale client generations. Native multi-system capture, installed Kanban generation presentation and preservation of the independent lock evidence still need disposable operational proof; no live restore is established. |',
-        '| RC-3 full runner reconciliation | OPEN | P3 runner and P2 integration owners (WP-6): bound protocol-1 observations exist, but production start/cancel/collect and authoritative settlement remain fenced pending custody and cancellation acceptance.',
+        '| RC-3 full runner reconciliation | OPEN | P3 runner and P2 integration owners (WP-6): X5 implements guarded protocol-1 start, cancellation observation and independent custody at source level; installed acceptance remains open.',
         'Fake full-contract reconciliation is not live support.',
         'Missing/corrupt/cross-run worker evidence must stay UNKNOWN. |',
-        '| RC-4 artifact custody and destroy evidence | OPEN | P3/P2 owners: W2 source fakes implement independent artifact retention and keyed custody, but production storage/trust and transfer acceptance remain open; native collect metadata alone is insufficient.',
+        '| RC-4 artifact custody and destroy evidence | OPEN | P3/P2 owners: X5 supplies durable Linux storage and journaled retain_run transfer; live storage/trust acceptance remains open and native collect metadata alone is insufficient.',
         'P2 source destroy reconciliation requires the original successful UPID and custody receipt; installed behavior remains unverified.',
         'Keep destroy/reclaim and capacity release gated pending owner-approved proof. |',
         '| RC-5 version compatibility and upgrade/rollback | OPEN | Artifact/provisioning and '

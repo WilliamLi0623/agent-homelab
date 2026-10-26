@@ -17,16 +17,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
 	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
 )
 
-// ForcedSSH observes the versioned native contract. Production mutations and
-// settlement stay fenced pending custody and cancellation acceptance.
+// ForcedSSH binds native operations to pinned deployment trust and independent
+// custody. Start additionally requires the server's validated creation evidence.
 type ForcedSSH struct {
 	config   Config
 	trust    sshTrust
 	mu       sync.RWMutex
 	snapshot *sshSnapshot
+	storage  resultcustody.Storage
 }
 
 func NewSSHExecutor(c Config) (*ForcedSSH, error) {
@@ -43,7 +45,15 @@ func NewSSHExecutor(c Config) (*ForcedSSH, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ForcedSSH{config: c, trust: snapshot.trust, snapshot: snapshot}, nil
+	s := &ForcedSSH{config: c, trust: snapshot.trust, snapshot: snapshot}
+	if s.productionPins() == nil {
+		s.storage, err = resultcustody.NewDurableFilesystem(c.CustodyRoot)
+		if err != nil {
+			snapshot.close()
+			return nil, &ConfigError{"custody_root"}
+		}
+	}
+	return s, nil
 }
 
 // Close removes the service-private SSH copies after all commands finish.
@@ -216,49 +226,67 @@ func pinnedSSHCommand(ctx context.Context, binary string, trust sshTrust, host, 
 }
 
 func decodePlatformRun(b []byte, r StartRunRequest) (RunRecord, error) {
-	if _, err := decodeP3Run(b, r); err != nil {
-		return RunRecord{}, err
+	return decodeNativeRun(b, r)
+}
+
+func (s *ForcedSSH) ValidateStart(r StartRunRequest) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.snapshot == nil || s.snapshot.pins.validate() != nil {
+		return ErrUnsupportedRunContract
 	}
-	// Even a fully bound observation and terminal SHA do not prove
-	// independent artifact custody. In particular, server
-	// collection/reconciliation would release a slot on an accepted terminal run.
-	return RunRecord{}, ErrUnsupportedRunContract
+	if s.storage == nil || s.productionPins() != nil {
+		return ErrUnsupportedRunContract
+	}
+	if err := (&nativeSSH{ssh: s}).ValidateStart(r); err != nil {
+		return err
+	}
+	binding, ok := s.config.WorkerHosts[r.WorkerID]
+	if !ok || !validWorkerHost(binding) || binding.Host != r.Host {
+		return ErrUnsupportedRunContract
+	}
+	return nil
 }
 
-// ValidateStart fails before intent or SSH until independent custody and
-// cancellation contracts are accepted. Wire compatibility alone cannot open it.
-func (s *ForcedSSH) ValidateStart(StartRunRequest) error { return ErrUnsupportedRunContract }
-
-// Settled remains false even for terminal metadata. The source-only custody
-// fake is not a production storage/trust implementation or a fence bypass.
-func (s *ForcedSSH) Settled(context.Context, StartRunRequest, RunRecord) (bool, error) {
-	return false, nil
-}
-
-func (s *ForcedSSH) CustodyReceipt(context.Context, StartRunRequest, RunRecord) (CustodyReceipt, error) {
-	return CustodyReceipt{}, ErrUnsupportedRunContract
-}
+type validatedStartContext struct{}
 
 func (s *ForcedSSH) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, error) {
-	return RunRecord{}, s.ValidateStart(r)
+	if err := s.ValidateStart(r); err != nil {
+		return RunRecord{}, err
+	}
+	if pinned, ok := ctx.Value(validatedStartContext{}).(StartRunRequest); !ok || pinned != r {
+		return RunRecord{}, ErrUnsupportedRunContract
+	}
+	return (&nativeSSH{ssh: s}).StartRun(ctx, r)
 }
 func (s *ForcedSSH) GetRun(ctx context.Context, id string) (RunRecord, error) {
 	r, err := s.requestFor(id)
 	if err != nil {
 		return RunRecord{}, err
 	}
-	b, err := s.command(ctx, r, "status")
-	if err != nil {
+	if err = s.ValidateStart(r); err != nil {
 		return RunRecord{}, err
 	}
-	return decodePlatformRun(b, r)
+	// Independent custody remains authoritative after worker loss. Read verifies
+	// the original bytes and ancestry every time, without contacting that worker.
+	if receipt, err := s.storage.Read(ctx, stepKey(r.CardID, int(nativeRequest(r).Attempt), "collect")); err == nil {
+		rec := RunRecord{RunID: id, CardID: r.CardID, Host: r.Host, Harness: r.Harness, Status: RunStatus(receipt.Status), ResultCommit: receipt.Result}
+		if validCustody(receipt, r, rec) {
+			return rec, nil
+		}
+		return RunRecord{}, ErrOutcomeUncertain
+	}
+	return (&nativeSSH{ssh: s}).GetRun(ctx, id)
 }
 func (s *ForcedSSH) FindRun(ctx context.Context, r StartRunRequest) (RunRecord, error) {
-	b, err := s.command(ctx, r, "reconcile")
-	if err != nil {
+	if err := s.ValidateStart(r); err != nil {
 		return RunRecord{}, err
 	}
-	return decodePlatformRun(b, r)
+	pinned, err := s.requestFor(runIdentity(r))
+	if err != nil || pinned != r {
+		return RunRecord{}, ErrOutcomeUncertain
+	}
+	return s.GetRun(ctx, runIdentity(r))
 }
 func (s *ForcedSSH) TailRun(ctx context.Context, id string, n int) ([]string, error) {
 	if n < 1 {
@@ -309,25 +337,37 @@ func (s *ForcedSSH) CancelRun(ctx context.Context, id, key string) error {
 	if err != nil {
 		return err
 	}
-	attempt, _ := parseStepKey(r.CardID, r.IdempotencyKey, "start")
-	if key != stepKey(r.CardID, attempt, "cancel") {
-		return ErrInvalidArguments
+	if err = s.ValidateStart(r); err != nil {
+		return err
 	}
-	return ErrUnsupportedRunContract
+	return (&nativeSSH{ssh: s}).CancelRun(ctx, id, key)
+}
+func (s *ForcedSSH) ObserveCancellation(ctx context.Context, r StartRunRequest) (CancellationObservation, error) {
+	if err := s.ValidateStart(r); err != nil {
+		return CancellationObservation{}, err
+	}
+	return (&nativeSSH{ssh: s}).ObserveCancellation(ctx, r)
 }
 
-// CollectRun cannot authorize production cleanup: no production custody
-// transport is enabled. A worker-local bundle path or terminal SHA is insufficient.
+// CollectRun only reads independently retained bytes; native collect is private
+// to the journaled retain_run path.
 func (s *ForcedSSH) CollectRun(ctx context.Context, id, key string) (CollectResult, error) {
 	r, err := s.requestFor(id)
 	if err != nil {
 		return CollectResult{}, err
 	}
-	attempt, _ := parseStepKey(r.CardID, r.IdempotencyKey, "start")
-	if key != stepKey(r.CardID, attempt, "collect") {
+	if err = s.ValidateStart(r); err != nil {
+		return CollectResult{}, err
+	}
+	if key != stepKey(r.CardID, int(nativeRequest(r).Attempt), "collect") {
 		return CollectResult{}, ErrInvalidArguments
 	}
-	return CollectResult{}, ErrUnsupportedRunContract
+	receipt, err := s.storage.Read(ctx, key)
+	rec := RunRecord{RunID: id, CardID: r.CardID, Host: r.Host, Harness: r.Harness, Status: RunStatus(receipt.Status), ResultCommit: receipt.Result}
+	if err != nil || !validCustody(receipt, r, rec) {
+		return CollectResult{}, ErrAttemptUnsettled
+	}
+	return CollectResult{RunID: id, Status: rec.Status}, nil
 }
 
 var _ SSHExecutor = (*ForcedSSH)(nil)
@@ -340,10 +380,8 @@ func nativeRequest(r StartRunRequest) runcontract.Request {
 	return runcontract.Request{Budget: r.Budget, ProtocolVersion: runcontract.Version, RunID: runIdentity(r), CardID: r.CardID, Attempt: int64(attempt), Host: r.Host, WorkerID: r.WorkerID, Worktree: r.Repo, Base: r.BaseRef, ObjectiveFile: r.ObjectiveFile, ObjectiveSHA256: r.ObjectiveSHA256, Harness: string(r.Harness)}
 }
 
-// nativeSSH is the dormant W1/W3 wire implementation, deliberately not embedded
-// in ForcedSSH and never constructed by production code. X5 must supply reviewed
-// custody/admission wiring before exposing it. Native observations and bytes
-// cannot settle runs, release leases or enable another attempt.
+// nativeSSH is the private W1/W3 wire implementation. ForcedSSH guards its use
+// with X1/X2 and durable custody; native bytes alone never settle a run.
 type nativeSSH struct{ ssh *ForcedSSH }
 
 const nativePollWait = 10 * time.Second

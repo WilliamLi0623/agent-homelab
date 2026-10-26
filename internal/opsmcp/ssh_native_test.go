@@ -473,8 +473,8 @@ func TestX4ProductionFenceHasNoNativeEntry(t *testing.T) {
 	if ok, err := s.Settled(ctx, r, RunRecord{}); ok || err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := any(s).(cancellationObserver); ok {
-		t.Fatal("production cancellation fence opened")
+	if _, err := s.ObserveCancellation(ctx, r); !errors.Is(err, ErrUnsupportedRunContract) {
+		t.Fatal("unconfigured cancellation opened", err)
 	}
 	if _, ok := any(s).(BundleSource); ok {
 		t.Fatal("production bundle fence opened")
@@ -482,7 +482,7 @@ func TestX4ProductionFenceHasNoNativeEntry(t *testing.T) {
 	if err := (&FakeCustodyTransport{SSHExecutor: s}).ValidateStart(r); !errors.Is(err, ErrUnsupportedRunContract) {
 		t.Fatal(err)
 	}
-	testX4NoProductionNativeConstruction(t)
+	testX5NativeConstructionBoundaries(t)
 	typ := reflect.TypeOf(s).Elem()
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
@@ -725,16 +725,16 @@ func TestX4IntentBeforeSubmissionAndNoReplay(t *testing.T) {
 	}
 }
 
-func TestX4NoProductionNativeConstruction(t *testing.T) { testX4NoProductionNativeConstruction(t) }
-func testX4NoProductionNativeConstruction(t *testing.T) {
-	// No production constructor/reference instantiates the private transport;
-	// no exported function, method or struct field can hand it to a caller.
+func TestX5NativeConstructionBoundaries(t *testing.T) { testX5NativeConstructionBoundaries(t) }
+func testX5NativeConstructionBoundaries(t *testing.T) {
+	// Only the guarded ForcedSSH implementation constructs the private native
+	// transport. No unrelated production entry can acquire it.
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range files {
-		if strings.HasSuffix(path, "_test.go") {
+		if strings.HasSuffix(path, "_test.go") || path == "ssh.go" || path == "production_custody.go" {
 			continue
 		}
 		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)

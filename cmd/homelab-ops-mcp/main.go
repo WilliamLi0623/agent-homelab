@@ -285,6 +285,8 @@ func toolErrorText(err error) string {
 		return opsmcp.ErrV1Unsupported.Error()
 	case errors.Is(err, opsmcp.ErrAttemptUnsettled):
 		return opsmcp.ErrAttemptUnsettled.Error()
+	case errors.Is(err, opsmcp.ErrResultUnavailable):
+		return opsmcp.ErrResultUnavailable.Error()
 	case errors.Is(err, opsmcp.ErrInvalidArguments):
 		return "invalid tool arguments"
 	case errors.Is(err, opsmcp.ErrUnsupportedRunContract):

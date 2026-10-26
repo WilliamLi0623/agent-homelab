@@ -183,13 +183,13 @@ func TestX1PinnedSSHArgvAndFences(t *testing.T) {
 			t.Fatalf("fence %s: %v", verb, err)
 		}
 	}
-	if err := s.ValidateStart(r); !errors.Is(err, ErrUnsupportedRunContract) {
+	if err := s.ValidateStart(r); !errors.Is(err, ErrInvalidArguments) {
 		t.Fatal("start opened")
 	}
 	if settled, err := s.Settled(context.Background(), r, RunRecord{}); err != nil || settled {
 		t.Fatal("settlement opened")
 	}
-	if _, err := s.CustodyReceipt(context.Background(), r, RunRecord{}); !errors.Is(err, ErrUnsupportedRunContract) {
+	if _, err := s.CustodyReceipt(context.Background(), r, RunRecord{}); !errors.Is(err, ErrInvalidArguments) {
 		t.Fatal("custody opened")
 	}
 	if _, err := os.Stat(capture); !os.IsNotExist(err) {

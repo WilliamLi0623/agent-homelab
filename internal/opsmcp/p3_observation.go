@@ -269,8 +269,8 @@ func projectP3Event(e P3EventObservation) StatusEvent {
 	return p
 }
 
-// This projection is private to the dormant native path. decodePlatformRun
-// remains the exported transport's custody fence, even for valid terminal data.
+// A strictly bound terminal observation proves quiescence, not custody.
+// ForcedSSH settlement additionally verifies independent retained bytes.
 func decodeNativeRun(b []byte, r StartRunRequest) (RunRecord, error) {
 	p, err := decodeP3Run(b, r)
 	if err != nil {

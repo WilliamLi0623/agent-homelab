@@ -72,6 +72,7 @@ func TestW4ProfileToolsDoNotWriteBackends(t *testing.T) {
 		"get_worker":       `{"vmid":3000}`,
 		"get_run":          `{"run_id":"run-1"}`,
 		"tail_run":         `{"run_id":"run-1","lines":10}`,
+		"retain_run":       `{"run_id":"run-1","card_id":"c1","idempotency_key":"c1:attempt:1:collect"}`,
 		"collect_run":      `{"run_id":"run-1","card_id":"c1","idempotency_key":"c1:attempt:1:collect"}`,
 		"reconcile_run":    `{"card_id":"c1","idempotency_key":"c1:attempt:1:create"}`,
 		"reconcile_worker": `{"card_id":"c1","idempotency_key":"c1:attempt:1:create"}`,

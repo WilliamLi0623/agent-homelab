@@ -42,7 +42,7 @@ class UniqueLoader(yaml.SafeLoader):
 READ_TOOLS = ['list_workers', 'get_worker', 'get_run', 'tail_run', 'collect_run']
 RECONCILE_TOOLS = ['reconcile_worker', 'reconcile_run']
 RUN_TOOLS = ['create_worker', 'list_workers', 'get_worker', 'destroy_worker',
-             'start_run', 'get_run', 'tail_run', 'cancel_run', 'collect_run'] + RECONCILE_TOOLS
+             'start_run', 'get_run', 'tail_run', 'cancel_run', 'retain_run', 'collect_run'] + RECONCILE_TOOLS
 PROFILE_TOOLS = {
     # Worker reconciliation can submit config/boot; only runners may call it.
     # collect_run reads completion metadata, without a backend export.

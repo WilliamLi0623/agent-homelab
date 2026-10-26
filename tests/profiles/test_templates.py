@@ -71,6 +71,15 @@ class TemplateTests(unittest.TestCase):
                     d['mcp_servers']['homelab-ops-mcp']['tools']['include'].append(
                         'reconcile_worker'))
 
+    def test_only_runner_can_retain_results(self):
+        for profile in PROFILES:
+            filename = 'profiles/' + profile + '/config.example.yaml'
+            tools = yaml.safe_load((self.templates / filename).read_text())['mcp_servers']['homelab-ops-mcp']['tools']['include']
+            self.assertEqual('retain_run' in tools, profile == 'runner')
+            if profile != 'runner':
+                self.reject_mutation(filename, lambda d:
+                    d['mcp_servers']['homelab-ops-mcp']['tools']['include'].append('retain_run'))
+
     def test_runner_comments_disclose_mutating_worker_continuation(self):
         for profile in ('runner', 'vm101-runner'):
             with self.subTest(profile=profile):

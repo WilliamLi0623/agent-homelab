@@ -1,8 +1,9 @@
-// Package resultcustody specifies bounded independent result storage. Filesystem
-// is a local fake for contract tests, not a production storage/trust selection.
+// Package resultcustody implements bounded independent result verification.
+// DurableFilesystem is the production adapter; Filesystem is the W2 test fake.
 package resultcustody
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -199,33 +201,47 @@ func VerifyBundle(ctx context.Context, path string, r Receipt) error {
 	if err != nil || !st.Mode().IsRegular() || st.Size() != r.Size {
 		return ErrCustody
 	}
-	// Copy and hash the same bounded snapshot that Git will import. Verification
-	// never trusts a worker path or races Git against the original mutable file.
-	scratch, err := os.MkdirTemp("", "custody-verify-")
-	if err != nil {
-		return ErrCustody
-	}
-	defer os.RemoveAll(scratch)
 	f, err := os.Open(path)
 	if err != nil {
 		return ErrCustody
 	}
 	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(st, opened) {
+		return ErrCustody
+	}
+	return verifyReader(ctx, f, r)
+}
+
+// Verification uses only a private snapshot, never checkout, fetch, hooks,
+// repository configuration or refs supplied by a peer.
+func verifyReader(ctx context.Context, src io.Reader, r Receipt) error {
+	if r.Validate() != nil {
+		return ErrCustody
+	}
+	scratch, err := os.MkdirTemp("", "custody-verify-")
+	if err != nil {
+		return ErrCustody
+	}
+	defer os.RemoveAll(scratch)
 	dst, err := os.OpenFile(filepath.Join(scratch, "input.bundle"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return ErrCustody
 	}
 	h := sha256.New()
-	n, e := io.Copy(io.MultiWriter(dst, h), io.LimitReader(&contextReader{ctx, f}, r.Size+1))
+	n, e := io.Copy(io.MultiWriter(dst, h), io.LimitReader(&contextReader{ctx, src}, r.Size+1))
 	ce := dst.Close()
 	if e != nil || ce != nil || n != r.Size || hex.EncodeToString(h.Sum(nil)) != r.SHA256 {
+		return ErrCustody
+	}
+	if validateBundleHeader(filepath.Join(scratch, "input.bundle"), r) != nil {
 		return ErrCustody
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	repo := filepath.Join(scratch, "repo.git")
 	git := func(args ...string) error {
-		cmd := exec.CommandContext(ctx, "git", append([]string{"--git-dir=" + repo}, args...)...)
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull, "-c", "protocol.allow=never", "-c", "core.useReplaceRefs=false", "--git-dir=" + repo}, args...)...)
 		cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C", "HOME=" + scratch, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_SYSTEM=" + os.DevNull, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0"}
 		cmd.Stdout = io.Discard
 		cmd.Stderr = io.Discard
@@ -253,4 +269,60 @@ func VerifyBundle(ctx context.Context, path string, r Receipt) error {
 		}
 	}
 	return nil
+}
+
+// Native exports have exactly one branch tip and no prerequisites. Reject all
+// extra headers/refs before Git sees them, including traversal and configuration
+// namespace attempts. Base objects must be included, never fetched externally.
+func validateBundleHeader(path string, r Receipt) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return ErrCustody
+	}
+	defer f.Close()
+	scan := bufio.NewScanner(io.LimitReader(f, 8193))
+	scan.Buffer(make([]byte, 4096), 8192)
+	if !scan.Scan() {
+		return ErrCustody
+	}
+	version := scan.Text()
+	if version != "# v2 git bundle" && version != "# v3 git bundle" {
+		return ErrCustody
+	}
+	if !scan.Scan() {
+		return ErrCustody
+	}
+	line := scan.Text()
+	if version == "# v3 git bundle" {
+		format := "sha1"
+		if len(r.Base) == 64 {
+			format = "sha256"
+		}
+		if line != "@object-format="+format || !scan.Scan() {
+			return ErrCustody
+		}
+		line = scan.Text()
+	}
+	parts := strings.Split(line, " ")
+	if len(parts) != 2 || parts[0] != r.Result || !safeBundleRef(parts[1]) || !scan.Scan() || scan.Text() != "" {
+		return ErrCustody
+	}
+	return nil
+}
+func safeBundleRef(ref string) bool {
+	// W1 permits a 256-byte branch suffix, excluding the refs/heads/ prefix.
+	if !strings.HasPrefix(ref, "refs/heads/") || len(ref) > len("refs/heads/")+256 || strings.Contains(ref, "..") || strings.Contains(ref, "@{") || strings.HasSuffix(ref, ".") {
+		return false
+	}
+	for _, part := range strings.Split(ref, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+		for _, c := range part {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-_.", c)) {
+				return false
+			}
+		}
+	}
+	return true
 }
