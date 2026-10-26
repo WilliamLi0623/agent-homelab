@@ -596,8 +596,9 @@ PROC = Path(PROC)
         if fault == 'starttime':
             # Isolate the initial identity check on EVERY fresh scan, without
             # also changing the final read (which has a separate mutant).
-            body = body.replace('    worker, listener = identity(expected)',
-                                '    _fixture_reads.clear()\n    worker, listener = identity(expected)')
+            needle = '    worker, listener = identity(expected, expected_uid)'
+            self.assertIn(needle, body)
+            body = body.replace(needle, '    _fixture_reads.clear()\n' + needle)
         helper.write_text(body.replace('proc = PROC if proc is None else proc',
                                        'proc = PROC if proc is None else Path(proc)'))
 
@@ -730,10 +731,10 @@ PROC = Path(PROC)
         injection = """
 _original_workers, _original_identity = workers, identity
 _scan_number = 0
-def identity(expected=None):
+def identity(expected=None, expected_uid=None):
     with (Path(__file__).parent / 'identity-reads').open('a') as log:
         log.write('read\\n')
-    return _original_identity(expected)
+    return _original_identity(expected, expected_uid)
 def workers(expected=None, proc=None):
     global _scan_number
     _scan_number += 1
@@ -768,7 +769,7 @@ def workers(expected=None, proc=None):
                 self.assertIn(f'{type(error).__name__}: {error}', result.stderr)
                 self.assertEqual(witness.attempts(), ['1', '2'])
                 self.assertEqual((witness.base / 'identity-reads').read_text().splitlines(),
-                                 ['read', 'read'])
+                                 ['read', 'read', 'read'])  # Retry plus successful scan-end revalidation.
                 self.assertEqual((witness.state / 'jobs-seen').read_text(), '1\n')
                 self.assertEqual(witness.notifications(), ['READY=1', 'WATCHDOG=1'])
                 self.assertFalse((witness.state / 'gap').exists())
@@ -801,7 +802,7 @@ def workers(expected=None, proc=None):
                 for content in (environment_content, file_content):
                     self.assertNotIn(content, result.stdout + result.stderr)
 
-    def test_scan_does_not_spawn_and_validates_identity_once(self):
+    def test_scan_does_not_spawn_and_revalidates_identity(self):
         _, child = self.worker_pair()
         module = self.helper()
         with mock.patch.object(subprocess, 'Popen', side_effect=OSError('synthetic fork failure')), \
@@ -814,7 +815,7 @@ def workers(expected=None, proc=None):
             except OSError as error:
                 self.fail(f'scan depended on process creation: {error}')
             self.assertEqual(found, {child.name})
-            identity.assert_called_once_with(None)
+            self.assertEqual(identity.call_args_list, [mock.call(None, None), mock.call(None, None)])
             terminal.assert_not_called()
             clock.monotonic.assert_not_called()
             clock.sleep.assert_not_called()
@@ -842,7 +843,7 @@ def workers(expected=None, proc=None):
             '    protected_config(CONFIG)',
             "    raise OSError('synthetic identity failure')"))
         result = subprocess.run([sys.executable, '-I', '-S', str(helper),
-                                 '--probe', str(self.install)],
+                                 '--probe', str(self.install), str(os.getuid() or 1001)],
                                 capture_output=True, text=True, timeout=3)
         self.assertEqual(result.returncode, 2)
         self.assertIn('OSError: synthetic identity failure', result.stderr)
@@ -1081,7 +1082,7 @@ def workers(expected=None, proc=None):
         reset = (hardening.DEPLOY / 'runner-reset.sh').read_text()
         witness = (hardening.DEPLOY / 'job-witness.sh').read_text()
         self.assertIn('python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1"', reset)
-        self.assertIn("workers(sys.argv[2])", source.read_text())
+        self.assertIn("workers(sys.argv[2], expected_uid=sys.argv[3])", source.read_text())
         self.assertIn("proc = Path('/proc')", witness)
         self.assertIn('exec python3 -I -S - "$STATE_DIR" "$@"', witness)
 

@@ -5,7 +5,7 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/common.sh"
 require_root
 mode=${1:---dry-run}
-[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live || $mode == --reconcile-admission ) ) || ( $# == 2 && $mode == --clear-pending && $2 == --confirm-reconciled ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live|--reconcile-admission] | --clear-pending --confirm-reconciled'
+[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live || $mode == --reconcile-admission ) ) || ( $# == 2 && $mode == --clear-pending && $2 == --confirm-reconciled ) || ( $# == 3 && ( $mode == --record-baseline || $mode == --bootstrap-release ) && $2 == --confirm-baseline ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live|--reconcile-admission] | --clear-pending --confirm-reconciled | --record-baseline|--bootstrap-release --confirm-baseline SNAPSHOT'
 CONFIG=/etc/homelab-runner/reset.conf
 trusted_path "$CONFIG"
 [[ -f $CONFIG ]] || die 'config must be a regular file'
@@ -15,12 +15,13 @@ while IFS= read -r line || [[ -n $line ]]; do
     [[ -z $line || $line == \#* ]] && continue
     [[ $line == *=* ]] || die 'config must contain key=value lines'
     key=${line%%=*}; value=${line#*=}
-    case "$key" in VMID|SNAPSHOT|GUEST_SERVICE|RUNNER_DIR|IDLE_SECONDS|LOCKFILE|EXPECT_HOSTNAME|DIRTY_BUSY_TICKS) ;; *) die 'unknown config key' ;; esac
+    case "$key" in VMID|SNAPSHOT|GUEST_SERVICE|RUNNER_DIR|RUNNER_UID|IDLE_SECONDS|LOCKFILE|EXPECT_HOSTNAME|DIRTY_BUSY_TICKS) ;; *) die 'unknown config key' ;; esac
     [[ ! -v settings[$key] && -n $value ]] || die 'duplicate or empty config key'
     settings[$key]=$value
 done < "$CONFIG"
 VMID=${settings[VMID]:-}; SNAPSHOT=${settings[SNAPSHOT]:-}
 GUEST_SERVICE=${settings[GUEST_SERVICE]:-}; RUNNER_DIR=${settings[RUNNER_DIR]:-}
+RUNNER_UID=${settings[RUNNER_UID]:-}
 IDLE_SECONDS=${settings[IDLE_SECONDS]:-}; LOCKFILE=${settings[LOCKFILE]:-}
 EXPECT_HOSTNAME=${settings[EXPECT_HOSTNAME]:-}
 DIRTY_BUSY_TICKS=${settings[DIRTY_BUSY_TICKS]:-60}
@@ -31,6 +32,7 @@ DIRTY_BUSY_TICKS=${settings[DIRTY_BUSY_TICKS]:-60}
 [[ $SNAPSHOT =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,39}$ && $SNAPSHOT != current ]] || die 'invalid snapshot name'
 service_name "$GUEST_SERVICE" || die 'invalid guest service'
 [[ $RUNNER_DIR =~ ^/[a-zA-Z0-9_/-]+$ && $RUNNER_DIR != / && $RUNNER_DIR != */ ]] || die 'invalid runner install directory'
+[[ $RUNNER_UID =~ ^[1-9][0-9]{0,9}$ ]] && (( RUNNER_UID < 4294967295 )) || die 'invalid runner UID'
 [[ $IDLE_SECONDS =~ ^[1-9][0-9]{0,3}$ ]] && (( IDLE_SECONDS <= 3600 )) || die 'invalid idle interval'
 [[ $LOCKFILE =~ ^/var/lib/homelab-runner-reset/[a-zA-Z0-9_-]+\.lock$ ]] || die 'lock must be in the root-owned reset state directory'
 [[ $EXPECT_HOSTNAME =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || die 'invalid expected hostname'
@@ -60,7 +62,13 @@ intent() {
     sync -f "$STATE_DIR" || exit 1
     log "intent=$1"
 }
-refuse() { log "REFUSE: $1"; exit 1; }
+refuse() {
+    if [[ $1 == 'Worker probe unknown' ]]; then
+        log 'ALERT: Worker probe unknown; inspect witness and runner layout; reset remains refused'
+    fi
+    log "REFUSE: $1"
+    exit 1
+}
 trap 'log "failure; inspect pending latch and platform state before retry"' ERR
 
 pending_status() {
@@ -72,7 +80,7 @@ pending_status() {
         while IFS='=' read -r key value; do
             if [[ $key == step ]]; then
                 case "$value" in
-                    stuck-stop-runner|stop-runner|shutdown|rollback|start|release|start-runner) log "unconfirmed step=$value" ;;
+                    stuck-stop-runner|stop-runner|shutdown|rollback|start|bootstrap-release|release|start-runner) log "unconfirmed step=$value" ;;
                     *) log 'unconfirmed step=unrecognized; inspect the protected record locally' ;;
                 esac
             fi
@@ -90,6 +98,7 @@ fi
 
 trusted_path "$HERE/host-admission.sh"
 source "$HERE/host-admission.sh"
+admission_bootstrap_fence "${3:-}"
 admission_load
 
 # Host-only ticks survive reboot; neither date nor guest state can age them out.
@@ -174,6 +183,10 @@ validate_target() {
     snapshot_config=$(timeout 30 pct config "$VMID" --snapshot "$SNAPSHOT" 2>/dev/null) || refuse 'snapshot does not exist'
     validate_config "$snapshot_config" snapshot
     admission_storage_check
+    # Used only by the explicit baseline receipt; retain the complete observed
+    # configuration, not just the minimum reset identity fields.
+    current_config=$config
+    baseline_config=$snapshot_config
 }
 guest_state() {
     local state
@@ -186,13 +199,13 @@ worker_absent() {
     result=$(timeout 30 pct exec "$VMID" -- /bin/bash -p -c '
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1"; then
+if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1" "$2"; then
     printf busy
 else
     rc=$?
     [[ $rc == 10 ]] || exit 2
     printf absent
-fi' _ "$RUNNER_DIR" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }
+fi' _ "$RUNNER_DIR" "$RUNNER_UID" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }
     case "$result" in busy) return 1 ;; absent) return 0 ;; *) admission_close; refuse 'Worker probe unknown' ;; esac
 }
 dirty_state() {
@@ -201,6 +214,8 @@ dirty_state() {
     result=$(timeout 30 pct exec "$VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-counter "$SNAPSHOT" 2>/dev/null) || result=unavailable
     case "$result" in
         0) printf clean ;;
+        1)
+            if admission_authorized; then printf authorized; else printf dirty; fi ;;
         baseline-mismatch) printf mismatch ;;
         observation-gap)
             log 'WARNING: witness unavailable (recorded observation gap); treating guest as DIRTY'
@@ -218,7 +233,7 @@ stop_runner() {
     # guest later finishes stopping; do not force-kill or retry it here.
     admission_hold
     service_state=$(timeout 30 pct exec "$VMID" -- systemctl show -p ActiveState --value -- "$GUEST_SERVICE" 2>/dev/null) || refuse 'service state unknown'
-    [[ $service_state == inactive ]] || refuse 'runner did not become inactive'
+    [[ $service_state == inactive || $service_state == failed ]] || refuse 'runner did not become inactive'
 }
 
 if [[ $mode == --reconcile-admission ]]; then
@@ -239,14 +254,31 @@ if [[ $mode == --clear-pending ]]; then
     exit 0
 fi
 
+if [[ $mode == --record-baseline || $mode == --bootstrap-release ]]; then
+    admission_bootstrap
+    exit 0
+fi
+
 validate_target
 [[ $(guest_state) == running ]] || refuse 'container must already be running'
 dirty=$(dirty_state)
-if [[ $dirty != clean ]]; then admission_close; fi
+if [[ $dirty != clean && $dirty != authorized ]]; then admission_close; fi
 [[ $dirty != mismatch ]] || refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline'
 idle=yes
 for ((sample=0; sample<=IDLE_SECONDS; sample++)); do
-    if ! worker_absent; then idle=no; admission_close; break; fi
+    if ! worker_absent; then
+        # A fresh released zero may race the first witness scan. The matching
+        # host receipt permits that first job, too; monitor counts it shortly.
+        if [[ $dirty == clean || $dirty == authorized ]] && admission_authorized; then
+            log 'authorized job in flight; waiting for Worker exit before reset'
+            exit 0
+        fi
+        idle=no; admission_close; break
+    fi
+    if [[ $dirty == authorized ]]; then
+        dirty=dirty
+        admission_close
+    fi
     (( sample == IDLE_SECONDS )) || sleep 1
 done
 log "mode=$mode dirty=$dirty idle=$idle interval=$IDLE_SECONDS"

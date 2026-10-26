@@ -246,6 +246,8 @@ def cases(base):
         limits = ('0', '-1', '999999', '${{ 0 }}')
         if job == 'python-contracts':
             limits += ('10', '14', '26')
+        if job == 'race-packages':
+            limits += ('15', '24', '25', '29', '41', '1.5', 'true', '${{ 35 }}', None)
         for limit in limits:
             yield changed('timeout/{}/{}'.format(job, limit), ['jobs', job], 'timeout-minutes', limit)
         for key, value in (
@@ -320,6 +322,14 @@ def cases(base):
     for job in ('race', 'race-packages'):
         yield changed('race/disabled/' + job, ['jobs', job], 'if', jobs[job]['if'].replace('always()', 'false'))
     race_steps = jobs['race-packages']['steps']
+    race_command = race_steps[-1]['run']
+    timeout_flag = next(arg for arg in race_command.split() if arg.startswith('-timeout='))
+    for timeout in ('10m', '19m', '31m', '0', '-1m', '24h', '${{ 25 }}', None):
+        replacement = '' if timeout is None else ' -timeout=' + timeout
+        label = 'missing' if timeout is None else timeout
+        yield changed('race/test-timeout/' + label,
+                      ['jobs', 'race-packages', 'steps', len(race_steps) - 1],
+                      'run', race_command.replace(' ' + timeout_flag, replacement))
     for package in ('./internal/opsmcp', './cmd/homelab-ops-mcp', './internal/responsesbridge',
                     './cmd/responses-bridge', './internal/evalscore', './cmd/homelab-eval-score'):
         yield changed('race/missing-package/' + package, ['jobs', 'race-packages', 'steps', len(race_steps) - 1],

@@ -190,6 +190,15 @@ func newW9Fixture(t *testing.T, binary, root string, loopback bool) *w9Fixture {
 	}
 	f := &w9Fixture{t: t, root: root, binary: binary}
 	env := testfixture.TrustFiles(t, "worker-3000.example.invalid")
+	// Both fake slots use the same real synthetic key material in the loader
+	// and HTTP adapter; a separately invented fingerprint is no longer bound.
+	bindings, _ := json.Marshal([]map[string]any{
+		{"vmid": 3000, "host": "worker-3000.example.invalid", "public_key": testfixture.PublicKey(0)},
+		{"vmid": 3001, "host": "worker-3001.example.invalid", "public_key": testfixture.PublicKey(0)},
+	})
+	w9Write(t, env["HOMELAB_OPS_MCP_WORKER_HOSTS_FILE"], bindings, 0600)
+	w9Write(t, env["HOMELAB_OPS_MCP_SSH_KNOWN_HOSTS_FILE"], []byte("worker-3000.example.invalid "+testfixture.PublicKey(0)+"\nworker-3001.example.invalid "+testfixture.PublicKey(0)+"\n"), 0600)
+
 	for k, v := range map[string]string{
 		"STATE_PATH": filepath.Join(journalDir, "journal.json"), "AUDIT_PATH": filepath.Join(journalDir, "audit.ndjson"), "CLIENT_GENERATION": "1",
 		"SSH_BINARY": filepath.Join(root, "ssh"), "SSH_HOSTS": "worker-3000.example.invalid,worker-3001.example.invalid,vm101.example.invalid", "VM101_HOST": "vm101.example.invalid",
@@ -210,8 +219,7 @@ func newW9Fixture(t *testing.T, binary, root string, loopback bool) *w9Fixture {
 	f.platform = &w9Platform{t: t, guests: map[int]*w9Guest{}, tasks: map[string]map[string]any{}, statePath: f.cfg.StatePath}
 	base, client := f.platform.client(t, loopback)
 	f.baseURL = base
-	f.pve = opsmcp.NewProxmoxHTTP(opsmcp.ProxmoxHTTPConfig{BaseURL: base, Node: "pve-node", Pool: opsmcp.PoolCodexWorkers, Client: client, WorkerHosts: map[int]opsmcp.WorkerHost{
-		3000: {Host: "worker-3000.example.invalid", HostKey: w9HostKey}, 3001: {Host: "worker-3001.example.invalid", HostKey: w9HostKey}}})
+	f.pve = opsmcp.NewProxmoxHTTP(opsmcp.ProxmoxHTTPConfig{BaseURL: base, Node: "pve-node", Pool: opsmcp.PoolCodexWorkers, Client: client, WorkerHosts: f.cfg.WorkerHosts})
 	// The transport script executes only the real runner. Provider variables are
 	// absent; the fake harness is the only executable named codex in its PATH.
 	script := "#!/bin/sh\nset -eu\nfor command do :; done\nexport SSH_ORIGINAL_COMMAND=\"$command\"\n" +

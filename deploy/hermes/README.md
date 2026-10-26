@@ -149,8 +149,14 @@ fresh roots on reconnect/restart. The operator must verify the same underlying
 files/lock inode and mount namespace under the same dedicated Unix account,
 with private directory/file modes (0700/0600), safe ancestry and no symlinks.
 The offline path comparison cannot verify those filesystem facts. W7 startup
-requires an explicitly initialized v3 journal and its stable lock witness; a
-missing/restored/mismatched journal or stale client generation refuses before
+requires an explicitly initialized v3 journal and its stable lock witness. On a
+fresh installation, the service account runs `homelab-ops-mcp initialize-journal`
+with only `HOMELAB_OPS_MCP_STATE_PATH` set to `journal.json` in an empty service-owned
+0700 directory. This strict local command prints a value-free receipt, creates
+generation 1 with the active gate and zero operations, and refuses repeat calls,
+existing members, symlinks and wrong owner/mode. It does not create directories,
+repair state or perform recovery/resume. See the [command contract](../../cmd/homelab-ops-mcp/README.md#startup-and-maintenance-admission-w7-source-and-fakes).
+A missing/restored/mismatched journal or stale client generation refuses before
 backend access. Maintenance, recovery and captured states reject new stdio clients.
 Installed multi-system capture, owner resume authorization and recovery acceptance
 remain open; matching paths alone does not make recovery safe. No daemon is added.

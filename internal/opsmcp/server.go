@@ -483,13 +483,9 @@ func (s *Server) CreateWorker(ctx context.Context, r CreateWorkerRequest) (Worke
 			if g.IdempotencyKey != r.IdempotencyKey {
 				return nil, ErrV1Unsupported
 			}
-			// Inventory is not an issuance receipt. Never adopt an existing
-			// worker when this journal has no original create operation.
-			if _, staged := s.proxmox.(workerLifecycle); staged || g.Status != WorkerStatusRunning {
-				return nil, ErrOutcomeUncertain
-			}
-			o.VMID = g.VMID
-			return workerView(g), nil
+			// An occupied slot is never adopted without this journal's original
+			// completion receipt (handled by mutate before this callback).
+			return nil, ErrOutcomeUncertain
 		}
 		workers, err := s.proxmox.ListWorkers(ctx)
 		if err != nil {
@@ -521,7 +517,7 @@ func (s *Server) CreateWorker(ctx context.Context, r CreateWorkerRequest) (Worke
 			return nil, ErrLimitExceeded
 		}
 		for id := DynamicVMIDMin; id <= DynamicVMIDMax; id++ {
-			if !used[id] {
+			if _, bound := s.config.WorkerHosts[id]; bound && !used[id] {
 				o.VMID = id
 				break
 			}
@@ -529,13 +525,26 @@ func (s *Server) CreateWorker(ctx context.Context, r CreateWorkerRequest) (Worke
 		if o.VMID == 0 {
 			return nil, ErrLimitExceeded
 		}
+		binding := s.config.WorkerHosts[o.VMID]
+		if !validWorkerHost(binding) || !contains(s.config.SSHHosts, binding.Host) ||
+			hostIdentity(binding.Host) == hostIdentity(s.config.VM101Host) {
+			return nil, ErrInvalidArguments
+		}
+		// Refuse before persisting intent, including after worker deletion or
+		// reassignment of the same destination to a different configured VMID.
+		for _, prior := range s.operations {
+			if prior.Start != nil && hostIdentity(prior.Start.Host) == hostIdentity(binding.Host) {
+				return nil, ErrV1Unsupported
+			}
+		}
 		o.Profile = r.Profile
 		if lifecycle, ok := s.proxmox.(workerLifecycle); ok {
 			o.Creation, err = lifecycle.planCreate(ctx, r, o.VMID)
 			if err != nil {
 				return nil, err
 			}
-			if !contains(s.config.SSHHosts, o.Creation.Binding.Host) || o.Creation.Binding.Host == s.config.VM101Host {
+			if o.Creation == nil || validateCreation(o.Creation) != nil || o.Creation.VMID != o.VMID || o.Creation.Request != r ||
+				(WorkerHost{o.Creation.Binding.Host, o.Creation.Binding.HostKey}) != binding {
 				return nil, ErrInvalidArguments
 			}
 		}
@@ -651,6 +660,8 @@ func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error
 			o.Receipt = receipt
 			return s.save()
 		})
+		ctx, cancel := s.destructionContext(ctx, o)
+		defer cancel()
 		if err = s.proxmox.DestroyGuest(ctx, r.VMID, r.IdempotencyKey); err != nil {
 			return nil, ErrOutcomeUncertain
 		}
@@ -716,21 +727,22 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 			return RunRecord{}, err
 		}
 	}
+	unlock, err := s.lockFor(ctx)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	defer unlock()
+	ctx = context.WithValue(ctx, journalLockContext{}, s)
+	if s.operations[r.IdempotencyKey] == nil {
+		attempt, err := parseStepKey(r.CardID, r.IdempotencyKey, "start")
+		if err != nil {
+			return RunRecord{}, err
+		}
+		if err := s.validateStartWorker(ctx, r, attempt); err != nil {
+			return RunRecord{}, err
+		}
+	}
 	v, err := s.mutate(ctx, "start_run", r.CardID, r.IdempotencyKey, "start", r, func(ctx context.Context, o *operation) (any, error) {
-		for _, prior := range s.operations {
-			if prior.Creation != nil && prior.Creation.Binding.Host == r.Host && (prior.Card != r.CardID || prior.Attempt != o.Attempt) {
-				return nil, ErrV1Unsupported
-			}
-		}
-		if create := s.operations[stepKey(r.CardID, o.Attempt, "create")]; create != nil && create.Creation != nil {
-			if create.Unknown || create.Released || create.Worker == nil || r.Host != create.Creation.Binding.Host {
-				return nil, ErrOutcomeUncertain
-			}
-			guest, err := s.proxmox.GetGuest(ctx, create.VMID)
-			if err != nil || !creationMatchesGuest(create.Creation, guest) || guest.Status != WorkerStatusRunning {
-				return nil, ErrOutcomeUncertain
-			}
-		}
 		if err := s.admitHost(r); err != nil {
 			return nil, err
 		}
@@ -769,6 +781,33 @@ func (s *Server) StartRun(ctx context.Context, r StartRunRequest) (RunRecord, er
 	}
 	return v.(RunRecord), nil
 }
+
+// validateStartWorker runs under the shared journal lock, before new start
+// admission can record settlement or intent. Historical start replies continue
+// to use their immutable W6 receipts, even after worker removal.
+func (s *Server) validateStartWorker(ctx context.Context, r StartRunRequest, attempt int) error {
+	create := s.operations[stepKey(r.CardID, attempt, "create")]
+	if create == nil || create.Kind != "create_worker" || create.Card != r.CardID || create.Attempt != attempt ||
+		create.Unknown || create.Released || create.Worker == nil || create.Creation == nil ||
+		create.VMID != r.WorkerID || validateCreation(create.Creation) != nil {
+		return ErrOutcomeUncertain
+	}
+	if _, err := completionReply(create, s.operations); err != nil {
+		return ErrOutcomeUncertain
+	}
+	binding, bound := s.config.WorkerHosts[r.WorkerID]
+	if !bound || !validWorkerHost(binding) || binding.Host != r.Host ||
+		binding != (WorkerHost{create.Creation.Binding.Host, create.Creation.Binding.HostKey}) {
+		return ErrOutcomeUncertain
+	}
+	guest, err := s.proxmox.GetGuest(ctx, r.WorkerID)
+	if err != nil || validateGuest(guest, r.WorkerID, r.CardID, create.Profile) != nil ||
+		!creationMatchesGuest(create.Creation, guest) || guest.Status != WorkerStatusRunning {
+		return ErrOutcomeUncertain
+	}
+	return nil
+}
+
 func (s *Server) GetRun(ctx context.Context, id string) (RunRecord, error) {
 	if !identifier.MatchString(id) {
 		return RunRecord{}, ErrInvalidArguments

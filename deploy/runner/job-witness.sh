@@ -11,6 +11,7 @@ trusted_path /usr/local/lib/homelab-runner/worker_identity.py
 exec python3 -I -S - "$STATE_DIR" "$@" <<'PYTHON'
 import fcntl
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -46,7 +47,7 @@ def read(name):
     path = state / name
     protected(path, 0o600)
     with path.open() as stream:
-        value = stream.read(256)
+        value = stream.read(65536 if name == 'observation' else 256)
         if stream.read(1):
             fail('state too large')
     return value
@@ -114,6 +115,9 @@ def scan_workers(scan_start):
         attempt += 1
         try:
             return workers()
+        except identity_module.IdentityChanged:
+            # An observed layout/config change is not a transient proc exit.
+            raise
         except (OSError, ValueError) as error:
             print(f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
             if attempt >= 3 or time.monotonic_ns() - scan_start >= MAX_SCAN_NS:
@@ -169,7 +173,7 @@ def stop_requested(signum, frame):
 
 try:
     baseline_mode = len(args) == 4 and args[0] == '--set-clean-baseline' and args[3] == '--confirm-runner-stopped'
-    read_mode = len(args) == 2 and args[0] in ('--read-counter', '--read-admission')
+    read_mode = len(args) == 2 and args[0] in ('--read-counter', '--read-admission', '--read-observation')
     if args and not baseline_mode and not read_mode:
         fail('usage: [--read-counter SNAPSHOT | --set-clean-baseline SNAPSHOT RUNNER_SERVICE --confirm-runner-stopped]')
     if args and (not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_-]{0,39}', args[1]) or args[1] == 'current'):
@@ -185,6 +189,43 @@ try:
     if read_mode:
         if service_state('homelab-runner-witness.service') != 'active':
             fail('service not active')
+        if args[0] == '--read-observation':
+            # One atomic scan record, published AFTER counting every Worker.
+            # Never pair a new process probe with the preceding scan's zero.
+            deadline = time.monotonic() + .1
+            while True:
+                raw = read('observation')
+                sample = json.loads(raw)
+                if (not isinstance(sample, dict) or
+                        set(sample) != {'generation', 'count', 'workers', 'scanned'} or
+                        not isinstance(sample['generation'], str) or
+                        not re.fullmatch(r'[1-9][0-9]{0,19}', sample['generation']) or
+                        type(sample['count']) is not int or not 0 <= sample['count'] < 10**20 or
+                        type(sample['scanned']) is not int or
+                        not isinstance(sample['workers'], list) or
+                        any(not isinstance(pid, str) or not re.fullmatch(r'[1-9][0-9]*', pid)
+                            for pid in sample['workers']) or
+                        len(set(sample['workers'])) != len(sample['workers']) or
+                        len(sample['workers']) > sample['count']):
+                    fail('invalid scan observation')
+                age = time.monotonic_ns() - sample['scanned']
+                if age < 0 or age > MAX_SCAN_NS:
+                    fail('scan stalled; treating guest as DIRTY')
+                if (gap_present() or
+                        str(number('generation')) != sample['generation'] or
+                        str(number('observer-active')) != sample['generation'] or
+                        read('clean-baseline') != args[1] + '\n0\n'):
+                    fail('observation changed; treating guest as DIRTY')
+                if counter() != sample['count'] or read('observation') != raw:
+                    if time.monotonic() >= deadline:
+                        fail('observation publication stalled')
+                    time.sleep(.005)
+                    continue
+                if gap_present():
+                    fail('observation gap')
+                del sample['scanned']
+                print(json.dumps(sample, sort_keys=True))
+                sys.exit(0)
         count = counter()
         baseline = read('clean-baseline')
         if not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_-]{0,39}\n0\n', baseline):
@@ -236,6 +277,7 @@ try:
                 remove('gap')
                 remove('observer-active')
                 remove('scan-progress')
+                remove('observation')
                 write('generation', '0\n')
                 write('jobs-seen', '0\n')
                 write('clean-baseline', args[1] + '\n0\n')
@@ -263,16 +305,25 @@ try:
                     # The start of the previous scan bounds coverage: a slow
                     # scan must not advertise recent progress just by finishing.
                     scan_start = time.monotonic_ns()
-                    found = scan_workers(scan_start)
+                    try:
+                        found = scan_workers(scan_start)
+                    except identity_module.IdentityChanged:
+                        count = record_gap(count, generation)
+                        raise
                     if time.monotonic_ns() - last_scan > MAX_SCAN_NS:
                         count = record_gap(count, generation)
                     if number('observer-active') != generation:
                         fail('active marker changed')
+                    # A PID returning after observed absence is a new Worker,
+                    # not permission to reuse the first job's allowance.
+                    seen.intersection_update(found)
                     for pid in sorted(found - seen):
                         count = next_number(count)
                         write('jobs-seen', str(count) + '\n')
                         seen.add(pid)
                     write('scan-progress', str(generation) + '\n' + str(scan_start) + '\n')
+                    write('observation', json.dumps(dict(generation=str(generation), count=count,
+                                                        workers=sorted(found), scanned=scan_start)) + '\n')
                     last_scan = scan_start
                     if not ready:
                         notify('READY=1')

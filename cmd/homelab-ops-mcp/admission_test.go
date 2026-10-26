@@ -13,6 +13,7 @@ import (
 
 func TestAdmissionStdioChild(t *testing.T) {
 	if os.Getenv("W7_STDIO_CHILD") == "1" {
+		os.Args = os.Args[:1]
 		main()
 	}
 }

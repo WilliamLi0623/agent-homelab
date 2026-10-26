@@ -297,7 +297,7 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
  {'name': 'Run bounded ops, bridge and scorer race suite',
   'run': 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge '
          './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
-         '-timeout=10m',
+         '-timeout=25m',
   'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}],
  'race': [{'name': 'Require supported ops, bridge and scorer race suites to succeed',
            'env': {'RACE_RESULT': '${{ needs.race-packages.result }}'},
@@ -425,7 +425,7 @@ REVIEWED_STEPS.update({'profiles': [{'uses': 'actions/checkout@11d5960a326750d58
                    './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
                    '-timeout=10m',
             'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}]})
-TIMEOUTS = {"go": "20", "ui": "15", "secrets": "15", "race-packages": "15", "race": "2",
+TIMEOUTS = {"go": "20", "ui": "15", "secrets": "15", "race-packages": "35", "race": "2",
             "profiles": "10", "python-contracts": "20", "umask": "15"}
 JOB_ENVS = {job: {"GOFLAGS": "-mod=readonly"} for job in ("go", "race-packages", "umask")}
 NEEDS = {job: ["race-packages"] if job == "race" else [] for job in WORKERS}

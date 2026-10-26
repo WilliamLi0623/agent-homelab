@@ -455,6 +455,8 @@ func (s *Server) observe(ctx context.Context, o *operation) (any, error) {
 			if !validDestruction(o, s.operations[stepKey(o.Card, o.Attempt, "create")]) {
 				return nil, ErrOutcomeUncertain
 			}
+			ctx, cancel := s.destructionContext(ctx, o)
+			defer cancel()
 			if done, err := bound.observeDestruction(ctx, o.Destruction, o.Receipt); err != nil || !done {
 				return nil, ErrOutcomeUncertain
 			}

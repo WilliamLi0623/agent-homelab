@@ -47,7 +47,7 @@ func TestAdmissionProcessClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := admissionProcessPlatform{newFakeProxmox(), os.Getenv("W7_SYNTHETIC_EFFECTS")}
-	cfg := Config{StatePath: path, ClientGeneration: 1, Limits: Limits{MaxWorkers: 2, MaxLarge: 1}, Pool: PoolCodexWorkers}
+	cfg := Config{WorkerHosts: map[int]WorkerHost{3000: x2Host("worker-1")}, SSHHosts: []string{"worker-1"}, StatePath: path, ClientGeneration: 1, Limits: Limits{MaxWorkers: 2, MaxLarge: 1}, Pool: PoolCodexWorkers}
 	s := NewServer(p, nil, cfg, NullAudit())
 	_, err := s.CreateWorker(context.Background(), CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:1:create"})
 	if err != nil {

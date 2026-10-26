@@ -147,11 +147,14 @@ func (f *w9Fixture) assertCollectUnknown() {
 }
 func (f *w9Fixture) noUnknownEscape() {
 	f.t.Helper()
-	for _, key := range []string{"w9:attempt:2:create", "replacement:attempt:1:create"} {
+	before := w9Read(f.t, f.cfg.StatePath)
+	for _, key := range []string{"w9:attempt:2:create", "fresh:attempt:1:create"} {
 		args := w9KeyArgs(key)
 		args["profile"] = "standard"
 		f.call("create_worker", args, "outcome_uncertain")
 	}
+	// Unbound replacements fail the create prerequisite. In lost_start the
+	// final variant has a precreated, bound worker and reaches the UNKNOWN fence.
 	for _, change := range []func(*opsmcp.StartRunRequest){
 		func(r *opsmcp.StartRunRequest) { r.IdempotencyKey = "w9:attempt:2:start" },
 		func(r *opsmcp.StartRunRequest) {
@@ -168,6 +171,9 @@ func (f *w9Fixture) noUnknownEscape() {
 		r := f.req
 		change(&r)
 		f.call("start_run", w9StartArgs(r), "outcome_uncertain")
+	}
+	if !bytes.Equal(before, w9Read(f.t, f.cfg.StatePath)) {
+		f.t.Fatal("UNKNOWN escape attempt changed durable operations")
 	}
 }
 func (f *w9Fixture) assertSecretAbsent() {
@@ -309,8 +315,7 @@ func TestW9Composed(t *testing.T) {
 			want := "outcome_uncertain"
 			writes := []string{"clone"}
 			if step == "config" {
-				want = ""
-				writes = []string{"clone", "config", "boot"}
+				writes = []string{"clone", "config"}
 			} else if step == "boot" {
 				writes = []string{"clone", "config", "boot"}
 			}
@@ -320,7 +325,7 @@ func TestW9Composed(t *testing.T) {
 			}
 			op := w9Journal(t, f.cfg.StatePath).Operations["w9:attempt:1:create"]
 			if op == nil || op.Unknown != (want != "") {
-				t.Fatal("missing original UPID guessed or config readback lost")
+				t.Fatal("missing original receipt guessed")
 			}
 			f.assertEffects(writes, 0, 0, 0, 0, 0)
 		})
@@ -328,11 +333,22 @@ func TestW9Composed(t *testing.T) {
 	t.Run("lost_start", func(t *testing.T) {
 		f := fixture(t)
 		f.prepare(f.create(1), 1)
+		// Create the spare before losing the start reply. Otherwise every
+		// replacement start can fail solely because it has no create receipt.
+		args := w9KeyArgs("replacement:attempt:1:create")
+		args["profile"] = "standard"
+		var spare opsmcp.WorkerView
+		if err := json.Unmarshal([]byte(f.call("create_worker", args, "")), &spare); err != nil ||
+			spare.VMID != 3001 || spare.Host != "worker-3001.example.invalid" || spare.Status != opsmcp.WorkerStatusRunning {
+			t.Fatal("replacement worker is not bound and running", err)
+		}
 		f.native.lose = "start"
 		f.call("start_run", w9StartArgs(f.req), "outcome_uncertain")
 		f.assertReserved(true)
+		f.assertEffects([]string{"clone", "config", "boot", "clone", "config", "boot"}, 1, 0, 0, 1, 0)
 		f.restart()
 		f.noUnknownEscape()
+		f.assertEffects([]string{"clone", "config", "boot", "clone", "config", "boot"}, 1, 0, 0, 1, 0)
 		f.call("start_run", w9StartArgs(f.req), "outcome_uncertain")
 		for i := 0; i < 2; i++ {
 			f.call("reconcile_run", w9KeyArgs(f.req.IdempotencyKey), "")
@@ -340,7 +356,7 @@ func TestW9Composed(t *testing.T) {
 		}
 		f.assertReserved(false)
 		f.finish()
-		f.assertEffects([]string{"clone", "config", "boot", "destroy"}, 1, 0, 1, 1, 1)
+		f.assertEffects([]string{"clone", "config", "boot", "clone", "config", "boot", "destroy"}, 1, 0, 1, 1, 1)
 	})
 	t.Run("lost_cancel", func(t *testing.T) {
 		f := fixture(t)
