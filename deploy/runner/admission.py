@@ -3,7 +3,8 @@
 
 A fresh /run session is issued by the boot unit; disk snapshots cannot release
 it. The host alone supplies a one-use release after settling reset completion.
-All mutations share a guest lock. An uncertain stop is only read back, never
+Admission mutations share a guest lock; a safety request is published before
+waiting for it. An uncertain stop is only read back, never
 submitted again, even after process death. Service state is bounded evidence,
 not proof of absence of unmanaged Listeners or remote job assignment.
 """
@@ -26,6 +27,9 @@ CONFIG = Path('/etc/homelab-runner/admission.conf')
 WITNESS = '/usr/local/lib/homelab-runner/job-witness.sh'
 ROOT_UID = ROOT_GID = 0
 MAX_AGE_NS = 2_000_000_000
+LOCK_WAIT_SECONDS = 0.25  # Less than the monitor's 500 ms completion-relative period.
+HOLD_LOCK_WAIT_SECONDS = 2.0  # Safety holds outwait ordinary contention, but are bounded.
+CGROUP_ROOT = Path('/sys/fs/cgroup')
 TOKEN = re.compile(r'[0-9a-f]{64}')
 GENERATION = re.compile(r'[1-9][0-9]{0,19}')
 
@@ -107,9 +111,47 @@ def systemctl(*args):
                                    stderr=subprocess.DEVNULL)
 
 
+def unit_state(service):
+    properties = ('ActiveState', 'Job', 'MainPID', 'ControlPID', 'ControlGroup', 'UnitFileState', 'Result')
+    result = systemctl('show', *(arg for name in properties for arg in ('-p', name)), '--', service)
+    fields = {}
+    for line in result.splitlines():
+        key, separator, value = line.partition('=')
+        if not separator or key not in properties or key in fields:
+            raise ValueError('ambiguous unit read-back')
+        fields[key] = value
+    if set(fields) != set(properties):
+        raise ValueError('incomplete unit read-back')
+    return fields
+
+
+def stopped_state(fields):
+    if (fields['ActiveState'] not in ('inactive', 'failed') or fields['Job'] != '' or
+            fields['MainPID'] != '0' or fields['ControlPID'] != '0'):
+        return False
+    group = fields['ControlGroup']
+    if not group:
+        # systemd reports no allocated cgroup and no main/control process.
+        return True
+    if (not group.startswith('/') or group == '/' or
+            any(part in ('', '.', '..') for part in group[1:].split('/'))):
+        raise ValueError('invalid unit cgroup')
+    path = CGROUP_ROOT / group[1:]
+    if path.resolve(strict=True) != path:
+        raise ValueError('aliased unit cgroup')
+    # cgroup v2 populated includes ALL descendant groups, unlike cgroup.procs.
+    events = (path / 'cgroup.events').read_text().splitlines()
+    return sum(line.startswith('populated ') for line in events) == 1 and 'populated 0' in events
+
+
 def stopped(service):
-    result = systemctl('show', '-p', 'ActiveState', '-p', 'Job', '--', service)
-    return result in ('ActiveState=inactive\nJob=\n', 'Job=\nActiveState=inactive\n')
+    return stopped_state(unit_state(service))
+
+
+def releasable(fields):
+    # reset-failed is an explicit, intent-logged operator recovery step.
+    return (fields['UnitFileState'] == 'disabled' and fields['ActiveState'] == 'inactive' and
+            fields['Result'] == 'success' and stopped_state(fields))
 
 
 def witness(snapshot):
@@ -120,10 +162,24 @@ def witness(snapshot):
     return value[:-1]
 
 
+def observation(snapshot):
+    value = subprocess.check_output([WITNESS, '--read-observation', snapshot],
+                                    text=True, timeout=10, stderr=subprocess.DEVNULL)
+    sample = json.loads(value)
+    if (not isinstance(sample, dict) or set(sample) != {'generation', 'count', 'workers'} or
+            not isinstance(sample['generation'], str) or not GENERATION.fullmatch(sample['generation']) or
+            type(sample['count']) is not int or not 0 <= sample['count'] < 10**20 or
+            not isinstance(sample['workers'], list) or
+            any(not isinstance(pid, str) or not re.fullmatch(r'[1-9][0-9]*', pid) for pid in sample['workers']) or
+            len(set(sample['workers'])) != len(sample['workers']) or len(sample['workers']) > sample['count']):
+        raise ValueError('invalid witness observation')
+    return sample
+
+
 def record(*, require_session=True):
     data = read(STATE / 'admission.json')
     fields = {'session', 'phase', 'token', 'generation', 'stop'}
-    if (not isinstance(data, dict) or set(data) not in (fields, fields | {'stop_session'}) or
+    if (not isinstance(data, dict) or not fields <= set(data) or set(data) - fields - {'stop_session', 'job', 'revoke'} or
             not isinstance(data['session'], str) or not TOKEN.fullmatch(data['session']) or
             data['phase'] not in ('HELD', 'RELEASED', 'VETO') or
             data['stop'] not in ('NONE', 'UNKNOWN', 'CLOSED')):
@@ -131,6 +187,12 @@ def record(*, require_session=True):
     # Upgrade the original schema without discarding an outstanding intent.
     # Its session identified the stop before admission sessions could rotate.
     data.setdefault('stop_session', data['session'] if data['stop'] != 'NONE' else '')
+    data.setdefault('job', 0)
+    data.setdefault('revoke', '')
+    if not isinstance(data['revoke'], str) or (data['revoke'] and not TOKEN.fullmatch(data['revoke'])):
+        raise ValueError('invalid revocation fence')
+    if type(data['job']) is not int or data['job'] not in (0, 1):
+        raise ValueError('invalid authorized job record')
     if (not isinstance(data['stop_session'], str) or
             (data['stop'] == 'NONE' and data['stop_session'] != '') or
             (data['stop'] != 'NONE' and not TOKEN.fullmatch(data['stop_session']))):
@@ -138,6 +200,21 @@ def record(*, require_session=True):
     if require_session and read(RUNTIME / 'session') != data['session']:
         raise ValueError('boot session mismatch')
     return data
+
+
+def revoke_request():
+    protected(STATE, 0o700)
+    path = STATE / 'revoke-request'
+    if not path.exists() and not path.is_symlink():
+        return ''
+    value = read(path)
+    if not isinstance(value, str) or not TOKEN.fullmatch(value):
+        raise ValueError('invalid revocation request')
+    return value
+
+
+def revocation_pending(data):
+    return revoke_request() != data['revoke']
 
 
 def remove_marker():
@@ -165,20 +242,27 @@ def boot():
     # release may settle it. Corrupt retained records fail closed.
     path = STATE / 'admission.json'
     previous = record(require_session=False) if path.exists() or path.is_symlink() else {
-        'stop': 'NONE', 'stop_session': ''}
+        'stop': 'NONE', 'stop_session': '', 'revoke': ''}
+    # Only a NEW session after confirmed stop can nominate the current request
+    # for acknowledgement by host release. Restart before settlement preserves
+    # the pending fence, just like the original stop identity. Never unlink the
+    # request: a lock-free publisher could replace it while release is running.
+    revoke = revoke_request() if previous['stop'] == 'CLOSED' else previous['revoke']
     # No successful intermediate write grants authority. The release session
     # rotates, but the stop identity does not.
     session = secrets.token_hex(32)
     write(RUNTIME / 'session', session)
     write(STATE / 'admission.json', dict(session=session, phase='HELD',
                                       token='', generation='', stop=previous['stop'],
-                                      stop_session=previous['stop_session']))
+                                      stop_session=previous['stop_session'], job=0, revoke=revoke))
     remove_marker()
 
 
-def check():
-    _, snapshot = config()
+def checked_observation():
     data = record()
+    if revocation_pending(data):
+        raise ValueError('admission revocation pending')
+    _, snapshot = config()
     if data['phase'] != 'RELEASED':
         raise ValueError('admission HELD')
     marker = read(RUNTIME / 'admissible')
@@ -190,8 +274,24 @@ def check():
     age = time.monotonic_ns() - marker['issued']
     if age < 0 or age > MAX_AGE_NS:
         raise ValueError('admission marker stale')
-    if witness(snapshot) != data['generation']:
+    sample = observation(snapshot)
+    if sample['generation'] != data['generation']:
         raise ValueError('witness generation changed')
+    if sample['count'] >= 2 or (data['job'] == 1 and sample['count'] != 1):
+        raise ValueError('second Worker or counter regression')
+    if sample['count'] == 0 and sample['workers']:
+        raise ValueError('unrecorded Worker')
+    return data, marker, sample
+
+
+def check():
+    data, marker, sample = checked_observation()
+    # A consumed release can drain an existing Listener, never start another.
+    service, snapshot = config()
+    fields = unit_state(service)
+    if (data['job'] or sample['count'] != 0 or witness(snapshot) != data['generation'] or
+            fields['UnitFileState'] != 'disabled' or fields['Result'] != 'success'):
+        raise ValueError('release cannot authorize another start')
     return marker
 
 
@@ -207,7 +307,10 @@ def close(boot_hold=False):
     remove_marker()
     if submit:
         try:
-            systemctl('stop', '--', service)
+            fields = unit_state(service)
+            # Do not erase an ExecStartPre failure through an unnecessary stop.
+            if not (fields['ActiveState'] == 'failed' and stopped_state(fields)):
+                systemctl('stop', '--', service)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             # The unit/job read-back, never the submission return code, settles
             # this action. A later monitor can settle it without resubmission.
@@ -220,11 +323,20 @@ def close(boot_hold=False):
 
 def monitor():
     data = record()
+    pending = True
     try:
-        marker = check()
+        pending = revocation_pending(data)
+        data, marker, sample = checked_observation()
     except (ValueError, OSError, subprocess.SubprocessError):
-        close(boot_hold=data['phase'] == 'HELD')
+        close(boot_hold=data['phase'] == 'HELD' and not pending)
         return
+    if sample['count'] == 1:
+        if data['job'] == 0:
+            data['job'] = 1
+            write(STATE / 'admission.json', data)
+        if not sample['workers']:
+            close()  # Finished job; stop any Listener still polling, once.
+            return
     marker['issued'] = time.monotonic_ns()
     write(RUNTIME / 'admissible', marker)
 
@@ -236,26 +348,63 @@ def release(session, token, generation):
     data = record()
     if data['phase'] != 'HELD' or data['session'] != session or data['token']:
         raise ValueError('release stale, duplicate or vetoed')
-    if not stopped(service) or witness(snapshot) != generation:
+    if revocation_pending(data):
+        close()
+        raise ValueError('release cannot discard pending revocation')
+    if not releasable(unit_state(service)) or witness(snapshot) != generation:
         raise ValueError('release requires stopped runner and matching clean witness')
     # Consume FIRST. A crash loses availability, never renews a release. This
     # command never starts the runner; the host must read it back before the
     # separately journaled start. Lost delivery therefore leaves it inactive.
-    data.update(phase='RELEASED', token=token, generation=generation, stop='NONE', stop_session='')
+    data.update(phase='RELEASED', token=token, generation=generation, stop='NONE', stop_session='', job=0)
     write(STATE / 'admission.json', data)
     write(RUNTIME / 'admissible', dict(session=session, token=token,
                                      generation=generation, issued=time.monotonic_ns()))
 
 
+def bootstrap_status(service, snapshot):
+    """Read-only proof for operator bootstrap; ordinary status also covers VETO."""
+    if (service, snapshot) != config():
+        raise ValueError('host/guest bootstrap binding mismatch')
+    data = record()
+    if (data['phase'] != 'HELD' or data['token'] or data['job'] or
+            data['stop'] == 'UNKNOWN' or revocation_pending(data)):
+        raise ValueError('bootstrap requires an unused held session')
+    marker = RUNTIME / 'admissible'
+    if marker.exists() or marker.is_symlink():
+        raise ValueError('bootstrap marker must be absent')
+    if not releasable(unit_state(service)):
+        raise ValueError('bootstrap runner must be inactive and disabled')
+    generation = witness(snapshot)
+    sample = observation(snapshot)
+    if (sample != dict(generation=generation, count=0, workers=[]) or
+            witness(snapshot) != generation):
+        raise ValueError('bootstrap witness changed or is not clean')
+    print('held:' + data['session'] + ':' + generation)
+
+
+class LockBusy(BlockingIOError):
+    """No lock acquired; a safety hold has already published its request."""
+
+
 @contextlib.contextmanager
-def locked(*, wait=False):
+def locked(*, hold=False):
     protected(STATE, 0o700)
     path = STATE / 'lock'
     if path.exists() or path.is_symlink():
         protected(path, 0o600)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        deadline = time.monotonic() + (HOLD_LOCK_WAIT_SECONDS if hold else LOCK_WAIT_SECONDS)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LockBusy('admission lock busy') from None
+                time.sleep(min(.01, remaining))
         yield
     finally:
         os.close(fd)
@@ -271,13 +420,16 @@ def main(args):
         with locked():
             boot()
         return
-    if args not in (['--check'], ['--monitor'], ['--hold'], ['--status']) and not (len(args) == 3 and args[0] == '--session') and not (
+    if args not in (['--check'], ['--monitor'], ['--hold'], ['--status']) and not (len(args) == 3 and args[0] in ('--session', '--bootstrap-status')) and not (
             len(args) == 4 and args[0] == '--release'):
         raise ValueError('invalid admission operation')
-    # A failure-triggered hold must not disappear on a collision with release.
-    # Queue behind the existing transaction, then re-read its durable intent.
-    # The caller's service/transport timeout bounds waiting; timeout is UNKNOWN.
-    with locked(wait=args == ['--hold']):
+    if args == ['--hold']:
+        # Atomic, root-only and file+directory synced before any lock wait.
+        # A unique nonce fences even an in-progress release; only a later held
+        # session can acknowledge it. Process death/cap exhaustion cannot lose
+        # this request, and it is NOT evidence that a stop was submitted.
+        write(STATE / 'revoke-request', secrets.token_hex(32))
+    with locked(hold=args == ['--hold']):
         if args == ['--check']:
             try:
                 check()
@@ -295,6 +447,8 @@ def main(args):
         elif args == ['--hold']:
             close()
             print('closed')
+        elif args[0] == '--bootstrap-status':
+            bootstrap_status(*args[1:])
         elif args[0] == '--session':
             if tuple(args[1:]) != config():
                 raise ValueError('host/guest admission binding mismatch')
@@ -302,20 +456,52 @@ def main(args):
         elif args == ['--status']:
             data = record()
             if data['phase'] == 'RELEASED':
-                check()
-                print('released:' + data['session'] + ':' + data['token'] + ':' + data['generation'])
-            elif stopped(config()[0]):
-                print('held:' + data['session'])
+                data, _, sample = checked_observation()
+                fields = unit_state(config()[0])
+                if fields['UnitFileState'] != 'disabled' or fields['Result'] != 'success':
+                    raise ValueError('runner boot/failure state unreconciled')
+                phase = 'released' if sample['count'] == 0 else ('running' if sample['workers'] else 'finished')
+                print(phase + ':' + data['session'] + ':' + data['token'] + ':' + data['generation'])
             else:
-                print('unknown:' + data['session'])
+                fields = unit_state(config()[0])
+                phase = ('held' if releasable(fields) else 'held-unreconciled') if stopped_state(fields) else 'unknown'
+                print(phase + ':' + data['session'])
         else:
             release(*args[1:])
+
+
+def contention_status(args):
+    if args == ['--hold']:
+        return 1  # Request retained; closure unconfirmed, never non-submission.
+    if args == ['--monitor']:
+        try:
+            data = record()
+            if revocation_pending(data):
+                return 1
+            if data['phase'] == 'RELEASED':
+                marker = read(RUNTIME / 'admissible')
+                age = time.monotonic_ns() - marker['issued']
+                if (age < 0 or age > MAX_AGE_NS or
+                        not all(marker[key] == data[key] for key in ('session', 'token', 'generation'))):
+                    return 1  # Genuine safety alert; OnFailure must attempt hold.
+        except (OSError, ValueError, KeyError, TypeError):
+            return 1
+    return 75
 
 
 if __name__ == '__main__':
     os.umask(0o077)
     try:
         main(sys.argv[1:])
+    except LockBusy:
+        # Ordinary 75 proves non-submission, unlike a transport timeout. A
+        # safety hold already persisted its request and must report failure.
+        status = contention_status(sys.argv[1:])
+        if status == 75:
+            print('lock-busy:no-submission')
+        elif sys.argv[1:] == ['--hold']:
+            print('ALERT: revocation pending; stop unconfirmed', file=sys.stderr)
+        sys.exit(status)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         # No record, environment or transport contents in diagnostics.
         sys.exit('ALERT: admission HELD/UNKNOWN; inspect protected state and original systemd job')

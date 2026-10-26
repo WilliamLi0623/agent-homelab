@@ -82,7 +82,7 @@ launches are counted independently. No model, provider or real credential runs.
 | Production settlement refusal after test-only native execution | clone/config/boot once | 1/0/0 | 1 | 0 | Native terminal data cannot open production settlement |
 | Happy path, then second settled attempt | clone/config/boot/destroy twice | 2/0/2 | 2 | 2 | Independent result/base objects; distinct new run and worker |
 | Lost clone reply | clone once | 0/0/0 | 0 | 0 | Original UPID missing: UNKNOWN retained |
-| Lost config/tag reply | clone/config/boot once | 0/0/0 | 0 | 0 | Exact config readback allows only previously unissued boot |
+| Lost config/tag reply (X3 correction) | clone/config once | 0/0/0 | 0 | 0 | Original reply missing: UNKNOWN retained; visible config does not prove synchronous completion |
 | Lost boot reply | clone/config/boot once | 0/0/0 | 0 | 0 | Original UPID missing: UNKNOWN retained |
 | Lost start reply | clone/config/boot/destroy once | 1/0/1 | 1 | 1 | Restart reads original run; no second start |
 | Lost cancel reply | clone/config/boot once | 1/1/0 | 1 | 0 | Native cancellation/quiescence readback; no custody, cleanup refused |

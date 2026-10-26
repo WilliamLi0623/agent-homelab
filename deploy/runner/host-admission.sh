@@ -39,6 +39,31 @@ admission_read_session() {
     [[ $session =~ ^[0-9a-f]{64}$ ]] || refuse 'admission session malformed'
     printf '%s' "$session"
 }
+admission_authorized() {
+    # Read-only exception for a single released job, bound to BOTH host
+    # receipts. A guest claim alone cannot defer closure. Uncertainty fails
+    # this predicate and follows the ordinary close-before-idle path.
+    local result session token generation receipt file status
+    [[ -z $admission_stop ]] || return 1
+    if result=$(admission_guest --status); then
+        :
+    else
+        status=$?
+        if [[ $status == 75 && $result == lock-busy:no-submission ]]; then
+            log 'admission lock busy; no operation submitted; observation deferred'
+            exit 75
+        fi
+        return 1
+    fi
+    [[ $result =~ ^(released|running):([0-9a-f]{64}):([0-9a-f]{64}):([1-9][0-9]{0,19})$ ]] || return 1
+    session=${BASH_REMATCH[2]} token=${BASH_REMATCH[3]} generation=${BASH_REMATCH[4]}
+    receipt="$admission_identity"$'\n'"session=$session"$'\n'"generation=$generation"$'\n'"release=$token"
+    for file in "$STATE_DIR/release-$token" "$STATE_DIR/completed-$token"; do
+        [[ -f $file && ! -L $file ]] || return 1
+        trusted_path "$file"
+        [[ $(stat -c '%a' -- "$file") == 600 && $(cat -- "$file") == "$receipt" ]] || return 1
+    done
+}
 admission_hold() {
     local result
     result=$(admission_guest --hold) || refuse 'runner stop outcome unknown'
@@ -47,7 +72,7 @@ admission_hold() {
 admission_confirm() {
     local result
     result=$(admission_guest --status) || refuse 'admission read-back unknown'
-    [[ $result == "held:$admission_session" ]] || refuse 'admission is not held for the stopped generation'
+    [[ $result == "held:$admission_session" || $result == "held-unreconciled:$admission_session" ]] || refuse 'admission is not held for the stopped generation'
     admission_stop=CLOSED
     admission_save
 }
@@ -80,6 +105,78 @@ admission_storage_check() {
     [[ -z $validated_rootfs || $validated_rootfs == "$current_rootfs" ]] || refuse 'storage changed during observation'
     validated_rootfs=$current_rootfs
 }
+
+admission_bootstrap_fence() {
+    [[ $mode == --record-baseline || $mode == --bootstrap-release ]] || return 0
+    [[ $1 == "$SNAPSHOT" ]] || refuse 'baseline confirmation does not match configured snapshot'
+    local file
+    # A bootstrap is an installation transition, never recovery from a reset,
+    # veto, busy interval or previously attempted bootstrap. Refuse before PVE.
+    for file in "$STATE_DIR/pending" "$STATE_DIR/stuck" "$STATE_DIR/dirty-busy" \
+                "$ADMISSION" "$STATE_DIR/bootstrap-used" "$STATE_DIR"/completed-* "$STATE_DIR"/release-*; do
+        [[ ! -e $file && ! -L $file ]] || refuse 'bootstrap blocked by retained host evidence'
+    done
+}
+
+admission_immutable_record() {
+    local file=$1 value=$2 temporary
+    temporary=$(mktemp "$STATE_DIR/.baseline.XXXXXX") || exit 1
+    printf '%s\n' "$value" > "$temporary" || exit 1
+    sync -f "$temporary" || exit 1
+    # Hard-link publication is atomic and cannot replace an existing receipt,
+    # including a dangling symlink. A failed sync leaves evidence, not a retry.
+    ln -T -- "$temporary" "$file" || refuse 'immutable host receipt already exists or cannot be published'
+    sync -f "$STATE_DIR" || exit 1
+    rm -- "$temporary" || exit 1
+    sync -f "$STATE_DIR" || exit 1
+}
+
+admission_baseline_identity() {
+    local config_hash current_hash snapshot_hash
+    trusted_path "$CONFIG"
+    config_hash=$(sha256sum < "$CONFIG") || exit 1
+    current_hash=$(printf '%s\n' "$current_config" | sha256sum) || exit 1
+    snapshot_hash=$(printf '%s\n' "$baseline_config" | sha256sum) || exit 1
+    printf '%s\n' 'version=1' "$admission_identity" \
+        "config=${config_hash%% *}" "current=${current_hash%% *}" "snapshot_config=${snapshot_hash%% *}"
+}
+
+admission_bootstrap() {
+    local result session generation identity receipt checked
+    validate_target
+    [[ $(guest_state) == running ]] || refuse 'bootstrap guest must be running'
+    identity=$(admission_baseline_identity) || exit 1
+    result=$(admission_guest --bootstrap-status "$GUEST_SERVICE" "$SNAPSHOT") || refuse 'bootstrap guest proof unavailable'
+    [[ $result =~ ^held:([0-9a-f]{64}):([1-9][0-9]{0,19})$ ]] || refuse 'bootstrap guest proof malformed'
+    session=${BASH_REMATCH[1]} generation=${BASH_REMATCH[2]}
+    worker_absent || refuse 'bootstrap Worker present'
+    receipt="$identity"$'\n'"session=$session"$'\n'"generation=$generation"
+    if [[ $mode == --record-baseline ]]; then
+        admission_immutable_record "$STATE_DIR/baseline" "$receipt"
+        log 'baseline receipt recorded; admission remains HELD; no release or start'
+        return
+    fi
+    trusted_path "$STATE_DIR/baseline"
+    [[ -f $STATE_DIR/baseline && $(stat -c '%a' -- "$STATE_DIR/baseline") == 600 ]] || refuse 'baseline receipt must be root-only regular state'
+    [[ $(cat -- "$STATE_DIR/baseline") == "$receipt" ]] || refuse 'baseline receipt identity or held generation mismatch'
+    # Revalidate at the transition boundary under the same host lock. Guest
+    # release/check also revalidate, so late revocation never starts a runner.
+    validate_target
+    checked=$(admission_baseline_identity) || exit 1
+    [[ $checked == "$identity" ]] || refuse 'bootstrap configuration changed'
+    checked=$(admission_guest --bootstrap-status "$GUEST_SERVICE" "$SNAPSHOT") || refuse 'bootstrap guest revalidation unavailable'
+    [[ $checked == "$result" ]] || refuse 'bootstrap generation changed'
+    worker_absent || refuse 'bootstrap Worker appeared'
+    # Consume before intent/submission. Even manual pending-clear or guest boot
+    # cannot renew this installation authority; UNKNOWN is read-back-only.
+    admission_immutable_record "$STATE_DIR/bootstrap-used" "$receipt"
+    intent bootstrap-release
+    admission_session=$session
+    admission_stop=CLOSED
+    admission_save
+    admission_deliver "$session" "$generation"
+}
+
 admission_finish() {
     local session generation token result release_identity
     validate_target
@@ -89,6 +186,11 @@ admission_finish() {
     [[ $result == "held:$session" ]] || refuse 'restored runner is not held'
     generation=$(timeout 30 pct exec "$VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-admission "$SNAPSHOT" 2>/dev/null) || refuse 'restored admission witness unavailable'
     [[ $generation =~ ^[1-9][0-9]{0,19}$ ]] || refuse 'restored witness generation invalid'
+    admission_deliver "$session" "$generation"
+}
+
+admission_deliver() {
+    local session=$1 generation=$2 token result release_identity
     token=$(python3 -I -S -c 'import secrets; print(secrets.token_hex(32))')
     [[ $token =~ ^[0-9a-f]{64}$ ]] || refuse 'release generation unavailable'
     release_identity="$admission_identity"$'\n'"session=$session"$'\n'"generation=$generation"$'\n'"release=$token"
@@ -108,7 +210,7 @@ admission_finish() {
     intent start-runner
     timeout 90 pct exec "$VMID" -- systemctl start -- "$GUEST_SERVICE" >/dev/null 2>&1 || refuse 'runner start UNKNOWN; do not resend'
     timeout 10 pct exec "$VMID" -- systemctl is-active --quiet "$GUEST_SERVICE" >/dev/null 2>&1 || refuse 'released runner start not confirmed'
-    log 'reset complete; matching admission released and managed runner active (GitHub online state not established)'
+    log 'validated admission released and managed runner active (GitHub online state not established)'
     rm -- "$PENDING" "$ADMISSION" || exit 1
     sync -f "$STATE_DIR" || exit 1
 }

@@ -26,7 +26,7 @@ func TestForcedSSHUsesPinnedP3RecordAndBoundedRead(t *testing.T) {
 		}
 	}
 	write(platform)
-	s, err := NewSSHExecutor(cfg)
+	s, err := newFixtureSSHExecutor(t, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestForcedSSHUsesPinnedP3RecordAndBoundedRead(t *testing.T) {
 	if _, err := s.GetRun(context.Background(), id); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
-	restarted, _ := NewSSHExecutor(cfg)
+	restarted, _ := newFixtureSSHExecutor(t, cfg)
 	if _, err = restarted.FindRun(context.Background(), req); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}

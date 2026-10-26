@@ -14,195 +14,377 @@ the exact delivered commit and owner authorization precede installation.
 
 ## W11 source status and unperformed acceptance
 
-**2026-10-22: owner-selected B+C, source and fake fixtures only.** This is
-**bounded closure**, not strict per-job isolation. A job can start before
-detection/stop confirmation, and the first job may be interrupted. No live
-service enablement, PVE operation, network call or GitHub assignment was
-performed. **A01/C-01 remains OPEN.** The live order and STUCK discussion below
-record the earlier bundle and supplied operational history; their enabled-boot,
-wait-until-idle and active-runner-before-validation instructions are **not the
-W11 installation/recovery procedure**. Do not use that old image with W11.
+**W11b, 2026-10-25 — BOUNDED CLOSURE; source and offline fixtures ONLY.
+A01/C-01 remains OPEN.** The owner-selected B+C design now permits one
+observed job to drain per released generation. A normal first Worker no
+longer triggers a stop. This is not strict per-job isolation or a guarantee
+of one remote assignment. No live service, PVE, snapshot, registration,
+network or GitHub operation was performed. The historical live order and
+STUCK discussion below describe the earlier bundle; their enabled-boot,
+wait-until-idle and active-runner-before-validation instructions are **not
+the W11b installation or recovery procedure**.
 
-Current source behavior:
+### Generation and witness protocol
 
-- Guest `admission.py` accepts only fixed root operations, without a network
-  listener or job-callable host notification endpoint. `/etc/homelab-runner/admission.conf` is root:root 0600 data containing exactly `GUEST_SERVICE`
-  then `SNAPSHOT`, one `key=value` line each. The host session read verifies
-  both against its own protected configuration. There is no supplied target,
-  shell command or path evaluation. Malformed/unsupported notification or
-  release commands refuse; no job receives host credentials or execution.
-- `homelab-runner-admission.service` creates a fresh random session at boot
-  (also on explicit unit restart), with root:root 0700 state under
-  `/var/lib/homelab-runner-admission` and `/run/homelab-runner-admission`.
-  The latter must be volatile and excluded from disk snapshots. A persisted
-  clean marker or an old release cannot authorize the new session. A boot
-  session starts **HELD**, including while the host has pending intent.
-  Initialization preserves the durable stop state and its original
-  `stop_session`, including UNKNOWN, across same-boot unit restarts, recreated
-  runtime directories and interrupted initialization. Older records retain
-  their original session as the stop identity. This is conservative across
-  kernel boots too: boot never resets a retained stop intent. Only inactive,
-  no-job service read-back can settle it; a fresh matching host release checks
-  that evidence and the clean witness before authorizing another admission.
-- The reviewed `30-admission.conf` belongs only in the selected managed runner's
-  drop-in directory. It preserves witness/egress dependencies, binds the boot
-  gate and runs a fixed privileged `ExecStartPre` check. The Listener remains
-  unprivileged. Every service start/restart requires a root-owned regular
-  0600 marker, protected ancestry, the released session/token/witness generation
-  and fresh monotonic evidence. A marker alone cannot clear the durable veto.
-  The drop-in disables automatic restart and systemd's final SIGKILL escalation; effective stop hooks,
-  cgroups, restart and signal behavior still require installed inspection.
-- The independently scheduled `homelab-runner-admission-monitor.timer` invokes
-  its root service every 500 ms after completion, with 100 ms accuracy. A
-  stopped/stalled witness cannot refresh admission itself. The monitor checks
-  the coherent `job-witness.sh --read-admission` generation interface: zero,
-  no gap, progressing scan, matching baseline and revalidated surrounding
-  fields. Marker freshness is two seconds; witness freshness remains one
-  second. These are thresholds, **not measured maximum closure latency**;
-  scheduling, storage, probes and stop completion add delay.
-  The monitor explicitly sets `[Unit] StartLimitIntervalSec=0`: successful
-  timer starts otherwise consume the manager's ordinary start budget (commonly
-  five starts per ten seconds). Failed starts, including start-limit refusal,
-  activate `homelab-runner-admission-failure.service` through `OnFailure`.
-  That root oneshot runs the fixed `--hold` operation, persisting VETO and
-  revoking the marker even if the witness is still clean. Its own start limit
-  is also disabled. It neither initializes the boot gate nor releases or starts
-  the runner; repeated failure handling uses the original stop/read-back path.
-  Holds wait for the shared lock before reading state, so a concurrent release
-  cannot discard the veto through an immediate lock refusal. The unit/transport
-  timeout still bounds the caller; timeout remains UNKNOWN, never retry authority.
-  A successful monitor oneshot normally becomes inactive, so binding the
-  runner directly to that transient active state would stop every clean run.
-  Failure handling instead latches the existing admission gate closed.
-  Failure-handler/stop failure still requires an alert and authoritative
-  reconciliation; a failed unit alone never proves closure.
-- Revocation persists guest VETO plus stop UNKNOWN before removing the marker
-  and submitting the one managed-service stop. Read-back must show inactive
-  with no outstanding systemd job before CLOSED. Timeout, active service or
-  unavailable read-back remains UNKNOWN with a failed service/journal alert.
-  Subsequent monitor runs read back that action, never resubmit it. Recovery,
-  marker recreation and witness restart never issue a release. A fresh host
-  release is accepted once for a held boot session with a clean matching
-  witness and stopped service; any crash after consumption loses availability
-  rather than recreating the grant.
-- Host `runner-reset.sh` sources the protected `host-admission.sh` under the
-  existing exclusive lock. Live DIRTY, baseline mismatch or observation
-  uncertainty closes admission before idle waiting, regardless of forged busy.
-  The identity-bound `admission-veto` and `pending` stop intent are file- and
-  directory-synced before the guest-root hold. Managed-service stop confirmation
-  is separate from Worker absence. Idle and absence remain mandatory for
-  graceful shutdown and rollback; an unmanaged forged Worker can still prevent
-  cleanup. STUCK retains its owner-only recovery latch and never submits a
-  second stop. No force-stop or automatic force-kill is added.
-- Every ordinary invocation with pre-existing `pending` still refuses before
-  any PVE call. A crash after veto persistence but before stop submission leaves
-  UNKNOWN even if no command was sent. `--reconcile-admission` is a distinct
-  explicit, locked recovery operation: it revalidates the fixed target, requires
-  this stop's session and an inactive/no-job guest read-back, records CLOSED
-  and clears only a matching stop pending record. It never submits a stop or
-  release, clears STUCK, or reconciles shutdown/rollback/start/delivery for the
-  operator. `--clear-pending --confirm-reconciled` retains its manual attestation
-  contract and cannot clear an admission veto by itself.
-- After rollback/start, the runner stays held while witness readiness, zero,
-  target/config, new session and inactive admission are checked. The host
-  persists an immutable `completed-<release>` receipt, settles `pending`, then
-  persists the matching `release-<release>` authorization. Only then is the
-  release delivered once. A lost release reply leaves the runner inactive;
-  read-back failure never starts it. A successful matching read-back permits a
-  separately journaled `start-runner`. A lost start reply can mean a running
-  service: retain pending and reconcile it, never claim closure or replay start.
-  Completed/release receipts are root-only and retained; they do not authorize
-  a later boot, reset, alternate target or second delivery.
-- Status/default/dry-run remain observers: lock creation and journaling only,
-  with no admission-state changes or service/guest mutations. The reset service
-  remains shipped in dry-run mode. There is no source installation automation
-  or service enablement in this slice.
+`admission.py` accepts only fixed guest-root operations. Its root:root 0600
+`/etc/homelab-runner/admission.conf` contains exactly `GUEST_SERVICE` then
+`SNAPSHOT`, one `key=value` line each. Host `--session` checks both bindings.
+There is no job notification endpoint, arbitrary command or supplied target.
+State directories under `/var/lib/homelab-runner-admission` and
+`/run/homelab-runner-admission` are root:root 0700 with protected ancestry;
+records and markers are regular 0600 files. `/run` must be volatile.
 
-The new current/snapshot rootfs comparison and repeated-observation comparison
-refuse **observed** storage drift before hold/reset/release. They do not pin a
-volume to externally authenticated storage identity, audit mount topology, prove
-snapshot contents or close R3. **Audit R1/R2 repair and the storage-boundary
-disposition must be completed before relying on this reset path.** A4 provenance,
-unmanaged replacement Listeners, writable installation/self-update and remote
-assignment remain outside this mitigation. Guest root or host compromise is
-outside the threat model. Loss of the host transport can leave a runner active
-until local detection/stop succeeds; a veto file or alert is not a stopped runner.
+Boot issues a fresh session in **HELD**, removes any admissible marker and
+preserves any original stop identity and UNKNOWN outcome, including across
+same-boot gate restarts and interrupted initialization. A restored disk
+marker never grants boot authority. Only a host release following completed,
+validated reset, or the explicit installation bootstrap below, can consume
+that session once. `--read-admission` still
+requires a zero witness counter for release and startup. The separate
+`--read-observation` returns a coherent generation/counter/Worker sample for
+monitoring a released generation; it does not authorize a release.
 
-Installation is a separate owner-authorized operation. It must install and hash
-both host scripts and all guest admission/witness files; establish root ownership,
-non-writable ancestry and ACLs; include the boot unit, monitor service/timer,
-monitor failure service and
-managed runner drop-in in a **new held snapshot**; and ensure `/run` is volatile.
-The old snapshot that boots an enabled, ungated Listener is incompatible.
-No bootstrap release is inferred from a clean counter: initial/recovery admission
-also needs a completed, validated reset generation under the host protocol.
-Retain existing egress and no-sudo controls and the single runtime operator.
+The witness commits a root-owned atomic `observation` after each scan's
+counter writes, including its monotonic scan-start time and current Worker
+PID set. Reading requires a live witness, matching baseline, generation and
+observer marker, no gap, fresh progress (at most one second), and coherent
+surrounding state. A counter/sample publication collision waits up to 100 ms
+for a coherent record; a persistent mismatch refuses. Gaps, stale records and
+generation/baseline mismatch are never retried away. A PID that reappears after observed absence increments the counter again.
+Replacement wholly between scans remains a sampling limit. No new independent process probe is paired with an old
+zero counter. This is sampled executable/parent identity, not GitHub job
+identity or service provenance. The admission marker has a two-second age
+limit and must match session, release token and witness generation.
 
-The offline suite substitutes systemd/PVE/witness interfaces and uses synthetic
-state. It covers marker type/permission/freshness/session rejection, stop intent
-ordering and reconciliation, late Workers, independent stale-witness detection,
-held restored sessions, release crash boundaries, stale/duplicate release,
-non-mutating observers, lock overlap, rejected notification forms, protected IDs
-and observed storage drift. Mutation tests remove these protections and require
-behavioral assertion failures; syntax errors/timeouts are not accepted as kills.
-The scheduler fixture models the manager's start budget at the checked-in
-timer cadence, sustained clean/HELD activations and failure propagation through
-the real admission entrypoints. It is not an installed-systemd timing result.
-Those fixtures do not establish actual root/job isolation or durable power-loss
-behavior on the installed filesystems.
+| Released-generation observation | Action |
+| --- | --- |
+| Counter 0, no Worker, no job recorded | Await the first job; a clean start is permitted. |
+| Counter 0 -> 1, exactly one Worker | Consume the generation's sole job allowance durably (`job=1`); keep the running job alive and refresh the marker. |
+| Counter 1, no Worker | The allowance is consumed, including a short job missed between monitor ticks. VETO and close the managed Listener through durable stop intent and read-back. |
+| Counter >= 2 | Detectable second assignment: VETO and stop, even if a Worker is running. |
+| Counter returns to 0 after consumption, or Worker/count inconsistency | VETO and stop; never replenish the allowance. |
+| Gap, stale progress, dead witness, baseline/generation mismatch, missing/unsafe/mismatched/stale marker | VETO and stop regardless of a running job. |
 
-**NOT-RUN owner acceptance steps for this exact installed commit:**
+A consumed generation cannot pass a new start check. Witness recovery,
+marker recreation and duplicate release cannot reopen it. The independent
+monitor runs every 500 ms **after completion**, with 100 ms timer accuracy;
+these thresholds are not measured maximum closure latency. Scheduling,
+storage, transport and service shutdown add delay. The monitor and failure
+units have `StartLimitIntervalSec=0`. A genuine monitor launch/check failure
+activates the fixed root `--hold` failure service. A successful oneshot is
+normally inactive; the runner is bound to the persistent boot gate, not the
+transient monitor's active state.
 
-1. Inspect effective units, protected file/ancestor/ACL ownership, volatile
-   runtime state, stop hooks, KillMode, SendSIGKILL, restart policy and cgroups.
-   Try absent/stale/wrong-session/symlinked/job-writable markers and explicit
-   managed starts/restarts. Restore an old clean marker with host pending;
-   require HELD and an inactive managed runner throughout validation/release.
-2. Inject the existing three-second witness stall, SIGKILL and watchdog SIGSTOP;
-   delay the independent monitor under CPU/I/O pressure. Measure monotonic
-   detection-to-confirmed-stop time and inspect original systemd jobs. Recover
-   the witness and recreate a marker; require no reopening. Inject stop timeout:
-   require durable veto/alert and read-back-only reconciliation, without force kill.
-   Restart the admission boot unit in the **same kernel boot** while that stop
-   is UNKNOWN; record a new admission session, the unchanged original stop
-   identity and exactly one submission. Include runtime-directory removal and
-   interrupted initialization. Require inactive **and no pending job** before
-   settlement; neither witness recovery nor session rotation may reopen it.
-3. Queue two synthetic jobs continuously. Record assignment, execution,
-   interruption and remote outcomes, including any second job inside the closure
-   window. A second assignment disproves strict isolation; do not hide lost jobs
-   with automatic reruns. Try A4 forged busy and an unmanaged replacement Listener;
-   report those residuals independently of the managed unit's state.
-4. With exact host/guest/snapshot and fault-window approval, inject lost stop
-   response, host crash and lock overlap, then faults after guest start, before
-   restored-state validation, at pending settlement and at release delivery.
-   Verify no repeated submission, no pre-release managed start, matching durable
-   receipts and held generation through delivery failures. Separately test an
-   uncertain **post-release start**: reconcile its original outcome, which may
-   already be active. Never confuse it with a release-delivery failure.
-5. Run the existing no-sudo, egress, canary-erasure and required-check acceptance
-   on the exact installed version. Required-check absence, skip, failure and
-   cancellation remain separate gates. Archive sanitized evidence outside the
-   rollback guest. Exact live targets, snapshots and fault-injection windows,
-   installed-version acceptance and required-check acceptance each require the
-   owner's separate authorization. Leave all unperformed cells OPEN.
-6. **Sustained monitor and failure propagation — NOT RUN.** On the exact
-   installed systemd version, inspect the effective monitor/failure units,
-   `StartLimitIntervalUSec`, `StartLimitBurst`, `OnFailure`, timer cadence and
-   journal results. Observe at least 60 seconds each of a clean released
-   runner and a HELD runner: repeated successful activations must continue
-   beyond five starts with no start-limit refusal. Under a separately approved
-   fault window, force a monitor ExecStart failure and, separately, temporarily
-   restore a five-start/ten-second budget to induce a refused sixth start.
-   Verify the failure service actually runs, persists VETO, revokes the marker
-   and stops the managed runner before claiming closure. Repeat with DIRTY
-   immediately after refusal, a still-clean witness, stop timeout and an
-   outstanding stop job. Confirm one submission and read-back-only settlement,
-   including repeated failure events beyond the handler's former default
-   budget. Restoring the monitor must not reopen admission. Inspect handler
-   failures/lock overlap as well; missing veto or unconfirmed stop fails this
-   acceptance. Restore the reviewed units under recorded owner authorization
-   and reconcile the original outcomes before any host-authorized release.
+### Listener and stop semantics
+
+The managed runner drop-in clears the existing `ExecStart=` and replaces it
+with this exact command shape, substituting the audited absolute installation
+path at deployment:
+
+```ini
+ExecStart=
+ExecStart=/<runner-install>/bin/Runner.Listener run --once
+Restart=no
+```
+
+The Listener keeps the original unprivileged User/Group and working directory.
+`runsvc.sh` is bypassed because its service-host restart loop can launch another
+Listener; update/exit-code restarts are intentionally not handled. Updates and
+unexpected exits require operator reconciliation. Preserve witness/egress
+`BindsTo`/`After`, the fixed privileged precheck and `SendSIGKILL=no`.
+
+**`--once` has a known upstream race that can occasionally accept a second
+job.** The counter >= 2 path makes an observed second Worker visible as a
+latched VETO and stopped service. A job that already started in this race
+window is cancelled and must be rerun after reset; record its remote outcome
+and root witness/admission evidence. Do not automatically rerun it or claim
+that unobserved short-lived jobs cannot occur. For the normal first-job path,
+the Listener exits itself, or the monitor stops it after the Worker disappears.
+A stop with no Worker present cancels nothing at that observation; a new
+assignment can still race that observation and the stop.
+
+Closure records VETO (or boot HELD) and original stop UNKNOWN durably, removes
+the marker, makes at most one stop submission and reads back the unit.
+`stopped()` accepts `ActiveState=inactive` **or `failed`**, empty `Job=`, zero
+`MainPID` and `ControlPID`, and no unit child processes: either systemd reports
+no allocated `ControlGroup`, or the canonical cgroup v2 `cgroup.events` reports
+hierarchical `populated 0`. A missing/inaccessible/noncanonical cgroup, populated
+children, incomplete/duplicate properties or transitional unit state is UNKNOWN.
+This requires cgroup v2 on the installed guest. `failed` can mean ExecStartPre
+refused before launching any Listener; it is stopped evidence, not permission
+to release. Do not issue an unnecessary stop to erase that failed state.
+
+Timeout/lost reply never proves closure. Later ticks reconcile the original
+stop without resubmission. A failed command or a durable veto alone is not a
+stopped runner. No force-stop, automatic SIGKILL or cleanup of persistent
+Sessions is introduced.
+
+### Host draining, locking and recovery
+
+The host retains its exclusive reset lock, target/config/storage revalidation,
+immutable completion/release receipts and pending latch. DIRTY or observation
+uncertainty closes admission before idle waiting, regardless of forged busy.
+The only drain exception is a fresh guest release/running observation whose
+session, token, generation and full target binding match **both** protected
+host completion and release receipts. A released zero also covers the first
+Worker arriving just before the next witness scan. Busy alone grants nothing.
+The authorized job defers reset without a stop, pending latch or dirty/busy
+escalation; the host waits for Worker exit through subsequent observations.
+After exit, admission closes and the full existing idle interval and final
+Worker-absence check still precede shutdown/rollback. Unmanaged busy can still
+prevent cleanup and trigger STUCK, which remains owner-cleared only.
+
+Ordinary guest operations (monitor, check, session, status, release and boot)
+waits up to **250 ms** for the shared lock, less than the monitor's 500 ms
+interval budget, polling at most every 10 ms. An exhausted wait exits **75**
+before state mutation or command submission. This is a definite non-submission,
+not UNKNOWN from a transport timeout. The monitor unit treats 75 as a skipped
+observation and tries at its next scheduled tick, avoiding a spurious
+OnFailure -> hold -> VETO. Startup still refuses on 75. A host drain-status read returning 75 **and** the helper receipt
+`lock-busy:no-submission` defers
+that invocation before a veto or pending latch is created; it is not dirty
+evidence. A transport exit 75 without that exact helper receipt remains
+observation uncertainty and follows the closure path. Other host command failures remain closed; a pending mutation is retained for explicit reconciliation,
+not blindly resent. If contention finds a pending revocation or a stale,
+mismatched or unreadable released marker, the monitor exits 1 instead,
+activating the safety hold. Freshness guards remain mandatory.
+
+Safety `--hold` (including the failure unit's exact entrypoint) first publishes
+a fresh random nonce in `/var/lib/homelab-runner-admission/revoke-request`.
+The regular root:root 0600 file in the protected 0700 state directory uses
+atomic replacement, file fsync and directory fsync **without acquiring the
+admission lock**. Only then does hold wait up to **two seconds** for that lock,
+polling at most every 10 ms. This is the safety exception to ordinary contention:
+the request must survive handler death, lock exhaustion and `/run` loss. At
+the cap it exits **1**, alerts that stop is unconfirmed and leaves the request;
+it never returns the exit-75 non-submission receipt. A 400 ms collision is
+waited out normally. Stop intent is still written under the lock before any
+stop submission, and UNKNOWN still permits original read-back only.
+
+Before trusting witness/marker freshness, check/status and monitor compare
+the request nonce with the session's `revoke` fence. A mismatch denies startup
+and released status; the precheck only vetoes to avoid deadlocking its own
+systemd start transaction. Monitor forces VETO and performs the existing
+durable intent -> one stop -> read-back protocol. A held-session release with
+a mismatching nonce closes and refuses, even with a clean witness. The request
+alone never proves that stop was submitted or confirmed. A permanently stuck
+lock, failed persistence or unavailable systemd still requires alert and
+authoritative reconciliation; bounded waits do not promise bounded stop time.
+
+The nonce is deliberately retained rather than deleted. Boot preserves the
+older `revoke` fence while an original stop is unsettled, so restart cannot
+acknowledge a lost hold. After CLOSED read-back, a **new HELD session** captures
+the current nonce. Only a matching host release, after stopped/disabled/
+reconciled unit and clean witness validation, makes that acknowledgement usable.
+Boot alone grants nothing. If a pending request survived an unsettled restart,
+first reconcile closure; a subsequent new held session is required for release.
+This adds no automatic restart/release recovery. A concurrent hold always writes
+a new nonce; even if release already passed its checks, it cannot erase that
+nonce and the resulting grant fails the next check/status/monitor. Missing or
+malformed retained requests cannot match a previously acknowledged fence.
+
+`--status` remains read-only. A stopped unit that is enabled-for-boot or has an
+unreconciled failure reports `held-unreconciled`, not release-ready `held`.
+Release requires **UnitFileState=disabled**, inactive/no-job/no-process state
+and `Result=success`; enabled-runtime, static or unknown states also refuse.
+The host may use `held-unreconciled` to confirm closure, but refuses it during
+restored-state validation. An enabled runner whose boot precheck failed is
+therefore safely stopped, yet cannot waste a reset by being silently released.
+
+On a pre-existing host pending latch, automatic invocations still exit before
+PVE calls. `--reconcile-admission` reads back only the original matching stop
+and clears only that stop's pending record; it never resubmits, releases or
+clears STUCK. Pending shutdown/rollback/start/release requires its own original
+platform evidence. After restoration, the host validates the new HELD session,
+clean witness and stopped/disabled/reconciled unit, persists completion,
+settles pending, persists release authority, delivers once, reads back that
+binding and then journals/submits one start. UNKNOWN delivery/start is never
+retry authority. A delivered release alone does not start the runner.
+
+### Explicit first release from the clean baseline
+
+The normal timer deliberately does nothing to a clean HELD guest. Zero is
+necessary for release but is never host authorization. Initial installation
+uses two operator-invoked host modes, both requiring the exact configured
+snapshot confirmation, the existing exclusive host lock and protected config:
+
+```sh
+/usr/local/lib/homelab-runner/runner-reset.sh --record-baseline --confirm-baseline "$CLEAN_SNAPSHOT"
+/usr/local/lib/homelab-runner/runner-reset.sh --bootstrap-release --confirm-baseline "$CLEAN_SNAPSHOT"
+```
+
+These commands are separate installation steps; **never put either in the
+timer/service**. `--record-baseline` records the operator's completed capture
+attestation and validates the booted clean HELD guest; it does not release or
+start anything. The root-only `baseline` receipt contains VMID, hostname,
+snapshot, runner service/install directory, SHA-256 hashes of the protected
+host config and complete current/snapshot PVE config read-backs, and the
+current guest session and witness generation. Atomic hard-link publication
+refuses to replace any existing receipt (including a symlink), syncing the
+file and directory. Configuration hashes detect drift; they do not authenticate
+snapshot contents or storage identity. The owner must verify the captured
+disk and snapshot order in the installation step.
+
+Both commands refuse pending, STUCK, dirty-busy, admission-veto, prior
+completion/release receipts or a consumed bootstrap **before PVE calls**.
+The guest's locked, read-only `--bootstrap-status` checks the exact service
+and snapshot, an unused HELD session, no UNKNOWN stop or pending revocation,
+no admissible marker, inactive/disabled/reconciled and process-free unit,
+and a fresh coherent zero/Worker-free witness generation. The host also
+probes Worker absence independently. Bootstrap compares all these bindings
+to the immutable receipt and revalidates target/config, guest generation
+and Worker absence before consuming authority. Do not restart the guest,
+gate or witness, or change configuration, between recording and bootstrap:
+the receipt is bound to that current generation, never a replacement session.
+
+`bootstrap-used` is durably published once before any release submission.
+Then the host records `pending` with `step=bootstrap-release` and enters the
+**same** completion/release receipt and delivery path as normal reset:
+completed receipt -> pending settlement -> release receipt -> durable release
+intent -> one guest release -> matching authoritative guest status -> durable
+start-runner intent -> one start -> active read-back. Bootstrap does not
+shutdown, rollback, create a new generation or submit a stop. The guest also
+revalidates clean/disabled/stopped state on release and its precheck on start.
+
+Any crash or lost reply retains evidence; UNKNOWN requires reading back the
+original guest admission/session/token/generation and original systemd job.
+A lost release reply never triggers start. A lost start reply can mean an
+active runner. Disable the timer and preserve the receipts and pending
+record during owner reconciliation; use the existing confirmed pending-clear
+procedure only after settlement. Never rerun bootstrap to recover either
+outcome. Even clearing pending or rebooting cannot reuse `bootstrap-used`.
+A crash after consumption but before submission loses availability, not
+authority; further recovery is an exact owner decision. Do not delete or
+rewrite receipts to bypass refusal. Do not stop the witness to manufacture a
+dirty counter for first release.
+
+For a failed runner unit, preserve its original Result, ExecMainStatus, Job,
+cgroup/process read-back and admission records. With the owner-approved exact
+recovery target and the timer disabled, first settle any outstanding operation
+and establish stopped/Worker-absent state. Log durable intent for
+`systemctl reset-failed -- "$RUNNER_SERVICE"`, submit once, then read back
+ActiveState, Job, MainPID, ControlPID, ControlGroup, UnitFileState and Result.
+Record the result outside the rollback guest. `reset-failed` neither cleans the
+guest nor grants release; a new validated reset generation is still required.
+Never clear a VETO or pending record merely because reset-failed succeeded.
+
+### Deployment prerequisites and NOT-RUN acceptance
+
+Installation remains separately owner-authorized. Install/hash the exact host
+and guest bundle, root-owned units/configuration and all ancestry/ACLs. Audit
+R1/R2 repair and disposition the storage boundary before relying on reset.
+A4 forged busy, unmanaged Listeners, writable installation and storage identity
+are not fixed; all remain open with A01/C-01.
+
+Before creating the baseline, the runner unit must be **DISABLED for boot**
+(`systemctl is-enabled` reports `disabled`), stopped, and reconciled. Enable only
+the required witness/egress/boot-gate/monitor units as authorized. With both the
+runner and witness stopped and no Worker present, re-set the witness baseline
+using `--set-clean-baseline "$CLEAN_SNAPSHOT" "$RUNNER_SERVICE"
+--confirm-runner-stopped`, then start only the witness to verify zero. Keep
+admission held, shut down gracefully and verify stopped before the snapshot.
+The planned snapshot must be the **NEWEST** on the ZFS-backed rootfs or rollback
+is refused. Do not take an extra/intermediate snapshot before the planned
+capture, nor any newer snapshot afterward; reconcile the actual snapshot order
+before rollback. Retain existing backups. Set the host `SNAPSHOT=` in protected
+`reset.conf` and the guest `SNAPSHOT=` to this exact new label; an old enabled
+image is incompatible. Verify `systemctl show -p ActiveState -p Job --
+"$RUNNER_SERVICE"` output format on the installed systemd (key=value lines,
+empty Job for no pending job), plus the additional process/cgroup/Result/boot
+properties consumed by the gate. The offline parser is not installed proof.
+
+After the snapshot task succeeds, read back its exact target/config and
+NEWEST position. With the timer disabled, record durable intent for one guest
+boot, submit it once and read back running plus witness readiness. The runner
+must remain DISABLED/inactive/HELD, with counter 0 and no Worker. In this same
+installation step run `--record-baseline --confirm-baseline "$CLEAN_SNAPSHOT"`
+on the host and retain the protected receipt outside the rollback guest.
+Verify the receipt and its identity before the separately authorized
+`--bootstrap-release --confirm-baseline "$CLEAN_SNAPSHOT"`. Read back matching
+completed/release receipts, current RELEASED session and managed service
+activity with no pending latch. Only then resume the normal timer as authorized.
+Do not create an intermediate dirty generation or manually start the Listener.
+
+All of the following remain **NOT RUN** against a live installation:
+
+1. Restore the new baseline: require DISABLED, HELD, clean witness, no Worker,
+   no managed Listener, no old marker authority, and verified snapshot ordering.
+   Try absent/stale/wrong-generation/symlinked/job-writable markers and explicit
+   starts. Inject a refused ExecStartPre; verify failed-and-empty counts as
+   stopped, release refuses until the intent-logged reset-failed recovery, and
+   enabled-for-boot is rejected independently.
+2. From the actual captured baseline, alternate monitor and normal host ticks
+   three times: require HELD, counter 0, inactive runner and no host mutation.
+   Record the baseline receipt and perform the explicit bootstrap above. Under
+   the owner's exact authorization, dispatch a harmless acceptance workflow.
+   Observe boot HELD -> bootstrap -> release -> start -> first Worker -> job
+   exit -> Listener exit or confirmed monitor stop -> host reset -> new release.
+   Require that the **authorized job
+   completes** and **no job is cancelled** in the normal case. Correlate job
+   result, witness 0 -> 1, job=1, stop intent/read-back and fresh held session;
+   inspect no pending latch or spurious VETO during the running job.
+3. Deliberately queue a second harmless job without an idle interval. Confirm
+   normal --once exit leaves it queued for the next generation. If the upstream
+   race starts it, require counter >= 2 detection, VETO, one stop, and observable
+   cancellation/rerun evidence. Separately inject the detectable second-Worker
+   case in an approved fault window. A second assignment disproves strict
+   isolation; absence of the race in one run does not prove it impossible.
+4. Stall/kill the witness, inject stale progress/generation/baseline/marker
+   mismatches, delay the monitor under load and force monitor launch failure or
+   start-budget refusal. Test during the first job too: uncertainty must veto.
+   Measure detection/stop times, original job read-back and preserved UNKNOWN.
+   Restore witness/markers and restart the boot gate, including runtime loss;
+   require no reopening or repeated stop. Verify the monitor/failure units run
+   beyond five starts and continue for at least 60 seconds in each phase.
+5. Run concurrent monitor/start-time check/host session/status/release/hold at
+   the actual cadence. Require no spurious VETO, pending latch or second stop
+   for ordinary collisions. Exhaust the ordinary 250 ms wait separately: verify exit 75,
+   definite non-submission, startup refusal and retained host uncertainty where
+   applicable. A genuine launch/safety failure must still trigger hold. Hold
+   the real lock for 400 ms during the failure unit's exact `--hold` entrypoint:
+   require VETO and confirmed stop. Separately hold it past two seconds: require
+   exit 1 and a durable root-only revoke-request, then release the lock and run
+   a healthy monitor with fresh witness/marker evidence; require one stop and
+   VETO. Repeat across handler death, boot-gate restart and runtime loss. Test
+   same-session release refusal, new-session acknowledgement only after original
+   stop settlement and host validation, and another request racing release.
+6. Inject lost response, crash and lock overlap at stop, guest start, restored
+   validation, pending settlement, release delivery and managed start. Reconcile
+   original outcomes without resubmission. Include failed units with retained
+   main/child processes and queued systemd jobs; they remain UNKNOWN.
+   Include bootstrap receipt/claim durability, release delivery and start
+   fault windows. Verify missing/unsafe/changed receipts, wrong snapshot or
+   target/config, enabled boot, failed/active unit, Worker presence, stale/gap/
+   dead/incoherent witness, VETO/revocation, pending/STUCK/dirty-busy and repeat
+   bootstrap all refuse without release/start. Verify repetition remains
+   refused after guest reboot or reconciled pending-clear, and a zero witness
+   with a valid receipt still cannot make the normal timer bootstrap.
+7. Perform the existing no-sudo, egress, canary-erasure, required-check and A4/
+   unmanaged Listener acceptance separately. Retain sanitized evidence outside
+   the guest. Exact live targets/snapshots/fault windows, installed-version and
+   required-check acceptance each remain owner gates; unperformed cells stay OPEN.
+
+The executable offline timeline is
+`python3 -m unittest discover -s tests/ci -p test_runner_drain.py -v`.
+It uses the real admission CLI and host scripts with fake systemd, witness and
+PVE transport, begins at the captured clean HELD baseline and explicitly
+records/bootstrap-releases it without an injected dirty counter, then repeats
+the full host reset sequence for 12 generations alongside a
+500 ms monitor loop, and models natural Listener exit and post-job closure.
+It also detects/cancels a synthetic second assignment. Existing marker,
+UNKNOWN/restart, reset, identity and mutation suites remain required. Fixture
+success proves source behavior only, not live timing, power-loss durability,
+root/job isolation, binary integrity, remote assignment or readiness.
+
+`python3 -m unittest discover -s tests/ci -p test_runner_bootstrap.py -v`
+checks bootstrap preconditions, immutable receipts, one-use authority, intent
+ordering, UNKNOWN read-back/no replay and behavioral mutation guards. Platform
+commands and host syncs are faked; disk power-loss acceptance remains NOT RUN.
+
+The failure-hold regressions run with
+`python3 -m unittest discover -s tests/ci -p test_runner_revocation.py -v`.
+They use the real CLI/flock with fake systemd and include the 400 ms review
+scenario, cap exhaustion, restart recovery and a short-deadline mutation guard.
 
 ## W11c runner self-update layout and unknown-probe alerts
 

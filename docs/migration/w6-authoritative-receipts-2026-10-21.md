@@ -47,12 +47,20 @@ original successful destroy task, and explicit target absence from the complete
 census. Only then is the original create reservation released. This does not enable
 idle-worker reuse, host reuse, a new attempt before SETTLED, or any UNKNOWN bypass.
 
-Lost clone/boot/destroy replies without a durably saved UPID remain UNKNOWN even
-when a convenient matching guest or absence is visible. A lost synchronous config
-reply can settle through exact config readback. Restarts reread the original task
-and guest; they never resubmit an issued mutation. Worker reconciliation may issue
-a previously unissued config/boot successor only after its predecessor is proven,
-as already specified by W4. There is no new scheduler or repair command.
+X3 correction: lost clone/config/boot/destroy replies without a durably saved
+original receipt remain UNKNOWN even when a matching guest, tags or absence are
+visible. The former config readback shortcut assumed synchronous-only submission;
+the async-capable adapter does not establish that contract before submission.
+Only a received, saved null acknowledgement (`ack`) or the original successful
+`vzconfig` task plus exact config readback can authorize boot. Legacy `readback`
+markers cannot authorize a successor; observed markers fail journal validation.
+Restarts reread the original task and guest; they never resubmit an issued
+mutation. Worker reconciliation may issue a previously unissued config/boot
+successor only after its predecessor is proven, as already specified by W4.
+There is no new scheduler or repair command. Missing original task identities
+need owner recovery from authoritative submission evidence, never a VMID-only
+task guess; see the [current lifecycle contract](../../cmd/homelab-ops-mcp/README.md#lxc-lifecycle-contract-w4a-source-and-fakes)
+for bounded waits and the recovery boundary. No live recovery acceptance follows.
 
 The W6 tests exercise the actual adapter with recorder-backed HTTP and TLS
 `httptest` servers, including null acknowledgments, error bodies, duplicate fields,

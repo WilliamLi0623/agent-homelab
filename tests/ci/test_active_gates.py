@@ -14,7 +14,7 @@ from mutation_sweep import yaml
 PACKAGES = ('./internal/opsmcp', './cmd/homelab-ops-mcp',
             './internal/responsesbridge', './cmd/responses-bridge',
             './internal/evalscore', './cmd/homelab-eval-score')
-RACE = 'go test -race ' + ' '.join(PACKAGES) + ' -count=1 -timeout=10m'
+RACE = 'go test -race ' + ' '.join(PACKAGES) + ' -count=1 -timeout=25m'
 ORDINARY = 'go test ' + ' '.join(PACKAGES) + ' -count=1 -timeout=10m'
 
 

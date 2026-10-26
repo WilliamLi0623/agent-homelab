@@ -14,6 +14,9 @@ User=root
 Group=root
 UMask=0077
 ExecStart=/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py --monitor
+# Lock timeout proves this invocation did nothing. The next tick observes
+# again; do not turn normal contention into OnFailure -> VETO.
+SuccessExitStatus=75
 TimeoutStartSec=120
 NoNewPrivileges=yes
 ProtectSystem=strict

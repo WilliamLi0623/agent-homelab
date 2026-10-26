@@ -10,6 +10,7 @@ package opsmcp
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -164,6 +165,11 @@ type Limits struct {
 // Config carries deployment configuration. Real values come from env vars
 // or a config file; source/docs/tests use documentation values only.
 type Config struct {
+	WorkerHosts       map[int]WorkerHost
+	PVERootCAs        *x509.CertPool
+	CustodyRoot       string
+	sshTrust          sshTrust
+	trust             *trustBundle
 	RunBudget         runcontract.Budget
 	StatePath         string
 	ClientGeneration  uint64
@@ -244,20 +250,35 @@ func LoadConfig(env map[string]string) (Config, error) {
 	if !filepath.IsAbs(cfg.StatePath) || !filepath.IsAbs(cfg.AuditPath) || cfg.VM101Host == "" || cfg.SSHBinary == "" || cfg.Token == "" {
 		return Config{}, ErrInvalidArguments
 	}
+	seenHosts := map[string]bool{}
 	for i, host := range cfg.SSHHosts {
 		cfg.SSHHosts[i] = strings.TrimSpace(host)
-		if cfg.SSHHosts[i] == "" {
-			return Config{}, ErrInvalidArguments
+		if !validSSHHost(cfg.SSHHosts[i]) || seenHosts[hostIdentity(cfg.SSHHosts[i])] {
+			return Config{}, &ConfigError{"ssh_hosts"}
 		}
+		seenHosts[hostIdentity(cfg.SSHHosts[i])] = true
 	}
 	if !contains(cfg.SSHHosts, cfg.VM101Host) {
 		return Config{}, ErrInvalidArguments
+	}
+	if !literalTrustPath(cfg.SSHBinary) {
+		return Config{}, &ConfigError{"ssh_binary"}
 	}
 	parsed, err := url.Parse(cfg.PVEBaseURL)
 	// Match tools/provisioning/preflight.py's schema policy:
 	// site.network.pve_transport is HTTPS, with no loopback exception.
 	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || !identifier.MatchString(cfg.PVENode) || cfg.Limits.MaxLarge > cfg.Limits.MaxWorkers || cfg.Limits.VM101MaxRuns > 1 || !filepath.IsAbs(cfg.SSHBinary) {
 		return Config{}, ErrInvalidArguments
+	}
+	if err := loadTrust(&cfg, trustPaths{
+		workers:    env["HOMELAB_OPS_MCP_WORKER_HOSTS_FILE"],
+		knownHosts: env["HOMELAB_OPS_MCP_SSH_KNOWN_HOSTS_FILE"],
+		identity:   env["HOMELAB_OPS_MCP_SSH_IDENTITY_FILE"],
+		login:      env["HOMELAB_OPS_MCP_SSH_LOGIN_FILE"],
+		ca:         env["HOMELAB_OPS_MCP_PVE_CA_FILE"],
+		custody:    env["HOMELAB_OPS_MCP_CUSTODY_ROOT"],
+	}); err != nil {
+		return Config{}, err
 	}
 	return cfg, nil
 }
@@ -630,6 +651,8 @@ func (s *Server) DestroyWorker(ctx context.Context, r DestroyWorkerParams) error
 			o.Receipt = receipt
 			return s.save()
 		})
+		ctx, cancel := s.destructionContext(ctx, o)
+		defer cancel()
 		if err = s.proxmox.DestroyGuest(ctx, r.VMID, r.IdempotencyKey); err != nil {
 			return nil, ErrOutcomeUncertain
 		}

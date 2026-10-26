@@ -1,48 +1,103 @@
 # Runner admission while the guest is dirty
 
-**W11 slice 1 — B+C selected by the owner on 2026-10-22; source and
-synthetic fixtures only. A01/C-01 remains OPEN.** No live system, service,
-snapshot, registration or GitHub setting was accessed or changed. The original
-2026-10-19 option analysis below is retained as historical design context,
-including its original source base and recommendations; it is not a statement
-of the current installed version.
+**W11b — owner-selected B+C, 2026-10-25; source and synthetic fixtures only.
+BOUNDED CLOSURE. A01/C-01 remains OPEN.** The original 2026-10-19 option
+analysis below is historical context, not the current implementation or an
+installed-version claim. No live system, registration, snapshot or GitHub
+setting was accessed or changed.
 
-The selected meaning is **bounded closure**, with possible first-job
-interruption and a race before detection and confirmed stop. The source now
-includes a root precheck, boot-session hold, independent freshness monitor,
-latched guest stop, host admission veto before idle sampling, and a one-use
-host release after validated reset completion. A release delivery never starts
-the runner: the host first reads back the matching release, then records and
-submits a separate managed-service start. UNKNOWN stop/start/delivery is never
-permission to resubmit. A pre-existing pending latch still exits before PVE
-calls; explicit admission reconciliation reads back the original stop only.
+The merged W11 monitor incorrectly reused the zero-only release reader during
+execution, so every first Worker could trigger stop and cancel its job. W11b
+keeps clean-only release/start admission and adds an atomic witness observation
+for the released generation. Counter 0 with no Worker waits for the first job;
+the first 0 -> 1 observation consumes its one authorized job (`job=1`) without
+stopping that Worker. Counter 1 with no Worker closes admission, including when
+a short job finished between monitor ticks. Counter >= 2, counter regression,
+Worker/count inconsistency, witness gap/death/stale progress, baseline/generation
+mismatch or marker mismatch/staleness latches VETO and stops. The counter is a
+local sampled Worker observation, not authenticated GitHub job identity.
 
-The W11 review fixes preserve the original durable stop identity across
-admission-unit restarts and runtime-directory loss while issuing a fresh held
-session. Boot does not erase UNKNOWN, even across a kernel restart; release
-still requires matching host authority, a clean witness and inactive/no-job
-service read-back. The 500 ms monitor disables the manager's ordinary start
-limit and routes failed/refused starts to a fixed root failure unit that latches
-the existing gate with `--hold`. Offline start-budget and restart regressions
-exercise these paths; sustained installed-systemd activation and failure
-propagation remain **NOT RUN**. The scope is still **bounded closure** and
-**A01/C-01 remains OPEN**.
+The drop-in clears ExecStart and invokes
+`/<runner-install>/bin/Runner.Listener run --once` directly as the existing
+unprivileged service user. It bypasses runsvc.sh's restart loop and sets
+`Restart=no`; update/exit-code restarts are intentionally not handled.
+**--once has a known upstream race that can occasionally accept a second job.**
+An observed second Worker is stopped, its job is cancelled and must be rerun
+after reset, with the counter/VETO/remote outcome retained as evidence. A stop
+after the first Worker exits cancels nothing at that observation, but remains
+subject to a new assignment racing the stop. This is BOUNDED CLOSURE, not a
+server-enforced one-assignment limit or repair of unmanaged Listeners.
 
-[Offline admission fixtures](../../tests/ci/test_runner_admission.py) exercise
-these source contracts with fake systemd, witness and host transport. The
-[runbook W11 status](../runbooks/runner-reset-egress.md#w11-source-status-and-unperformed-acceptance)
-records the protocol, installation prerequisites and **NOT-RUN** live acceptance.
-Existing reset, identity, witness and mutation regressions remain required;
-the tests' earlier busy/no-stop expectations are updated for the selected B+C
-policy. Source success is not installed acceptance or an independent review.
+The host closes DIRTY/uncertain admission before idle waiting, except when a
+fresh guest observation matches both immutable host completion/release receipts
+for the single authorized job. It waits for that Worker to exit without a
+pending latch, stop or dirty/busy escalation, then closes and applies the full
+idle/absence/reset requirements. A released zero covers the first scan race;
+busy without this bound release does not grant drain authority. UNKNOWN stop,
+start or release delivery remains read-back-only, never permission to resubmit.
+A pre-existing pending latch still exits before PVE calls.
 
-Unmanaged Listeners, A4 forged-busy provenance, writable installation and
-storage identity remain unresolved. The new host comparison refuses observed
-rootfs disagreement/drift; it does not authenticate storage identity or replace
-the owner's storage-boundary disposition. **Audit R1/R2 repair and the storage
-boundary must be dispositioned before anyone relies on reset.** Installed-version
-and required-check acceptance, exact targets/snapshots and fault-injection
-windows remain separate owner authorizations. No A01/C-01 closure is claimed.
+The first clean HELD baseline has an explicit installation transition:
+`runner-reset.sh --record-baseline --confirm-baseline <snapshot>` creates an
+immutable host receipt after capture/boot verification; separately authorized
+`--bootstrap-release --confirm-baseline <snapshot>` consumes it for the current
+held session and coherent zero witness generation. Both require the exact
+target/config identity, inactive and DISABLED runner, no Worker, no unsafe
+guest admission state and no retained pending/STUCK/dirty-busy/veto/prior
+release evidence. The receipt binds complete host/current/snapshot config
+hashes and guest generation; bootstrap revalidates them under the host lock.
+An immutable `bootstrap-used` claim precedes the shared normal completion,
+release, read-back and once-only managed-start protocol. Lost replies are
+UNKNOWN, never permission to resubmit, even after pending-clear or guest boot.
+The timer remains dirty-only and never bootstraps from a zero witness. See the
+runbook for the exact capture/receipt ordering and owner recovery boundaries.
+
+Ordinary guest operations use a bounded 250 ms lock wait, shorter than the
+500 ms completion-relative monitor interval. Exit 75 means no state mutation
+or submission occurred; it refuses startup and skips that monitor tick without
+a spurious failure-handler VETO. Safety `--hold`, including OnFailure, instead
+publishes a root-only, atomic, file- and directory-synced `revoke-request` nonce
+in persistent state **before** waiting up to two seconds. Exhaustion exits 1,
+retains the request and leaves closure unconfirmed. The next monitor consumes
+the request through the existing VETO/intent -> one stop -> read-back protocol;
+start/status and release cannot authorize the revoked session even with a
+fresh clean witness. Restart and runtime loss preserve that fence.
+
+The nonce is retained, not unlinked: a concurrent publisher must never lose
+its request to release cleanup. After confirmed original-stop settlement, a
+new HELD session captures the nonce; only its validated host release makes
+that acknowledgement usable. An unsettled restart preserves the older fence
+and still vetoes. Each later hold publishes a fresh nonce, invalidating even
+an in-progress release without overwriting its admission record. Freshness
+remains mandatory, and a stuck lock or alert is not proof of stop. See the
+runbook for recovery and NOT-RUN live acceptance.
+
+Stopped read-back accepts inactive or failed only with no systemd job,
+main/control process or populated unit cgroup (including descendant groups).
+A failed ExecStartPre can leave a stopped unit. It cannot authorize release:
+release requires disabled-for-boot, inactive and reconciled Result=success.
+The host distinguishes held-unreconciled from release-ready held. Recovery
+includes separately intent-logged `systemctl reset-failed`, never automatic
+failure clearing. The baseline runner must be DISABLED, and the planned ZFS
+snapshot must be NEWEST; both services are stopped for witness baseline reset,
+and host/guest SNAPSHOT settings must match the new capture.
+
+[Offline drain model](../../tests/ci/test_runner_drain.py) executes the real
+host and guest protocol with platform fakes, starting from the captured clean
+HELD baseline through explicit bootstrap, then concurrent monitor and full
+host calls across repeated generations. Existing admission, identity,
+reset and mutation regressions remain required. The
+[runbook](../runbooks/runner-reset-egress.md#w11-source-status-and-unperformed-acceptance)
+defines precise state/read-back semantics, deployment ordering and NOT-RUN
+live acceptance (normal job completion, second-job detection and fault cases).
+Source success is neither installed acceptance nor independent review.
+
+Unmanaged Listeners, A4 forged busy, writable installation and storage identity
+remain unresolved. Observed rootfs equality does not authenticate storage.
+**Audit R1/R2 repair and the storage-boundary disposition must precede reliance
+on reset.** Installed-version and required-check acceptance, exact targets,
+snapshots and fault windows remain separate owner authorizations. No A01/C-01
+closure, deployment readiness or publication authority is claimed.
 
 Original proposal source base: `75e2a9f7a5a7dabe0a664cd4bbc9e55539192f94`.
 Scope remains the self-hosted CI runner, not Hermes scheduling or worker

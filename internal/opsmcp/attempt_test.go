@@ -580,7 +580,7 @@ func TestAttemptProductionCustodyUnavailable(t *testing.T) {
 		t.Fatal("terminal metadata substituted for custody")
 	}
 	cfg.SSHBinary = "/usr/bin/ssh"
-	production, err := NewSSHExecutor(cfg)
+	production, err := newFixtureSSHExecutor(t, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
