@@ -397,10 +397,37 @@ lock bounds and all safety holds are unchanged. Installed load acceptance in
 steps 4–5 above is still NOT RUN; offline scheduling experiments do not justify
 loosening those safety bounds or establish the cause of a particular hosted
 failure without its marker-age/monitor evidence.
-The counting, coherent-observation, readiness, graceful-shutdown and terminal
-identity fixtures likewise control freshness; scan/sample waits observe completion.
-fake proc entries are published complete
-so fixture construction cannot manufacture an observation gap. Separate
+All offline witness fixtures now share a controlled freshness clock, including
+baseline reset/startup and coherent-observation readers. The publication-order
+test delays a real synced write past 100 ms of host time while logical time stays
+within budget. A separate timeout oracle advances retry time to exactly 100 ms
+and requires refusal before a successor appears at 105 ms; mutations that remove
+the wait or its cap must both fail. Stalled-observer tests advance the shared
+clock while the real daemon is stopped, then wait for its own committed recovery
+records. Readiness waits for entry into the scan barrier, not an assumed sleep.
+
+In-process admission tests use a private clock instead of modifying Python's
+global time module. Lock-collision and failure-hold fixtures handshake with real
+flock attempts before advancing time across the 250 ms and two-second limits.
+Retry acknowledgements follow the positive-deadline decision, so an exiting
+child cannot masquerade as a waiter. Mutants with shortened ordinary waits and
+both shortened and extended safety holds must fail assertions, not watchdogs.
+Host transport-expiry fixtures signal submission before injecting expiry and
+terminating the fake command, so interpreter startup cannot consume their budget.
+Host idle sampling uses a stubbed sleep; the 500 ms completion-relative monitor
+cadence remains real, with state assertions waiting for durable records.
+Subprocess, socket, thread and polling timeouts remain test-harness watchdogs,
+not evidence of installed latency tolerance. No production clock seam, deadline
+change or exported test option is introduced.
+Fake-host invocations allow 60 seconds and test pools allow 600 seconds so
+paths with over sixty interpreter launches can reach their assertions under
+load. These watchdogs do not replace the controlled safety-bound oracles, and
+a timeout or other harness error never counts as a successful mutation kill.
+
+The counting, graceful-shutdown and terminal identity fixtures likewise control
+freshness; scan/sample waits observe completion. Fake proc entries are published
+complete and removed atomically before physical cleanup, so fixture construction
+or deletion cannot manufacture an observation gap. Separate
 stale-progress, scan-gap and PID-reappearance tests retain their safety oracles.
 The timeline also detects/cancels a synthetic second assignment. Existing marker,
 UNKNOWN/restart, reset, identity and mutation suites remain required. Fixture

@@ -188,7 +188,7 @@ class SafetyMutations(unittest.TestCase):
             with multiprocessing.get_context('spawn').Pool(
                     processes=4, initializer=hardening.mutation_worker_init,
                     initargs=(str(fixture.bin), sources)) as pool:
-                outcomes = pool.map_async(run_safety_mutant, targets, chunksize=1).get(timeout=90)
+                outcomes = pool.map_async(run_safety_mutant, targets, chunksize=1).get(timeout=hardening.POOL_TIMEOUT)
         finally:
             fixture.doCleanups()
         print(f'Executed {len(targets)} identity/streak safety mutants', flush=True)
