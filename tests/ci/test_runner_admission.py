@@ -46,6 +46,9 @@ class AdmissionGuest(unittest.TestCase):
         self.commands = []
         self.fail_stop = False
         self.pending_job = False
+        self.count = 0
+        self.workers = []
+        self.unit_overrides = {}
         clock_patch = mock.patch.object(self.gate.time, 'monotonic_ns', lambda: self.now)
         clock_patch.start()
         self.addCleanup(clock_patch.stop)
@@ -54,6 +57,10 @@ class AdmissionGuest(unittest.TestCase):
                 raise ValueError('synthetic dirty/stale/gap')
             return self.generation
         self.gate.witness = witness
+        def observation(snapshot):
+            witness(snapshot)
+            return dict(generation=self.generation, count=self.count, workers=self.workers)
+        self.gate.observation = observation
         def systemctl(*args):
             self.commands.append(args)
             if args[0] == 'stop':
@@ -65,7 +72,11 @@ class AdmissionGuest(unittest.TestCase):
                 self.active = False
                 return ''
             self.assertEqual(args[0], 'show')
-            return 'ActiveState=' + ('active' if self.active else 'inactive') + '\nJob=' + ('1' if self.pending_job else '') + '\n'
+            fields = dict(ActiveState='active' if self.active else 'inactive',
+                          Job='1' if self.pending_job else '', MainPID='0', ControlPID='0',
+                          ControlGroup='', UnitFileState='disabled', Result='success')
+            fields.update(self.unit_overrides)
+            return ''.join(key + '=' + fields[key] + '\n' for key in fields if key in args)
         self.gate.systemctl = systemctl
         self.gate.boot()
         self.session = self.record()['session']
@@ -109,7 +120,7 @@ class AdmissionGuest(unittest.TestCase):
                     self.marker.mkdir()
                 else: self.marker.chmod(0o622)
                 with self.assertRaises((ValueError, OSError)):
-                    self.gate.check()
+                    self.gate.checked_observation()
                 if self.marker.is_dir(): self.marker.rmdir()
 
     def test_recovery_and_marker_recreation_do_not_reopen(self):
@@ -301,7 +312,7 @@ class AdmissionGuest(unittest.TestCase):
                 mock.patch.object(self.gate, 'systemctl', systemctl):
             self.gate.monitor()
         stop = events.index('stop')
-        self.assertEqual(events[:stop], ['file', 'rename', 'directory', 'directory'])
+        self.assertEqual(events[:stop], ['file', 'rename', 'directory', 'directory', 'show'])
         self.assertEqual(events[-3:], ['file', 'rename', 'directory'])
 
 
@@ -464,12 +475,12 @@ class AdmissionMonitor(unittest.TestCase):
         with mock.patch.object(self.case.gate.fcntl, 'flock', flock):
             try:
                 with self.case.gate.locked():
-                    worker.start()
-                    self.assertTrue(attempting.wait(5), 'handler did not reach the lock')
-                    self.assertFalse(finished.wait(.1), 'handler abandoned its veto on lock overlap')
                     # An already-authorized release owns the lock first.
                     self.case.release()
                     self.case.active = True
+                    worker.start()
+                    self.assertTrue(attempting.wait(5), 'handler did not reach the lock')
+                    self.assertFalse(finished.wait(.4), 'handler abandoned its veto on lock overlap')
             finally:
                 # Always release the lock before joining, including red runs.
                 worker.join(5)
@@ -721,7 +732,7 @@ ADMISSION_MUTANTS = [
      'AdmissionGuest', 'test_unknown_stop_survives_boot_entrypoint_restart'),
     ('boot-stop-identity', 'admission.py', "stop_session=previous['stop_session']", "stop_session=(session if previous['stop_session'] else '')",
      'AdmissionGuest', 'test_unknown_stop_survives_boot_entrypoint_restart'),
-    ('release-stop-proof', 'admission.py', 'if not stopped(service) or witness(snapshot) != generation:',
+    ('release-stop-proof', 'admission.py', 'if not releasable(unit_state(service)) or witness(snapshot) != generation:',
      'if witness(snapshot) != generation:',
      'AdmissionGuest', 'test_restarted_release_requires_authoritative_stop_readback'),
     ('monitor-start-budget', 'homelab-runner-admission-monitor.service', 'StartLimitIntervalSec=0\n', '',
@@ -733,7 +744,7 @@ ADMISSION_MUTANTS = [
      'AdmissionMonitor', 'test_failed_monitor_launch_latches_and_never_replays_unknown'),
     ('failure-start-budget', 'homelab-runner-admission-failure.service', 'StartLimitIntervalSec=0\n', '',
      'AdmissionMonitor', 'test_failed_monitor_launch_latches_and_never_replays_unknown'),
-    ('failure-lock-overlap', 'admission.py', "with locked(wait=args == ['--hold']):", 'with locked():',
+    ('failure-lock-overlap', 'admission.py', 'HOLD_LOCK_WAIT_SECONDS = 2.0', 'HOLD_LOCK_WAIT_SECONDS = 0.25',
      'AdmissionMonitor', 'test_failed_monitor_waits_for_concurrent_release_before_veto'),
     ('veto-sync-in-conditional', 'host-admission.sh', '    sync -f "$file" || exit 1', '    sync -f "$file"',
      'AdmissionProtocol', 'test_unknown_worker_durability_failure_cannot_submit_stop'),
@@ -743,7 +754,7 @@ ADMISSION_MUTANTS = [
      'AdmissionGuest', 'test_absent_stale_wrong_generation_and_unsafe_markers_refuse'),
     ('marker-binding', 'admission.py', "any(marker[key] != data[key] for key in ('session', 'token', 'generation'))", 'False',
      'AdmissionGuest', 'test_absent_stale_wrong_generation_and_unsafe_markers_refuse'),
-    ('witness-generation', 'admission.py', "if witness(snapshot) != data['generation']:", 'if False:',
+    ('witness-generation', 'admission.py', "if sample['generation'] != data['generation']:", 'if False:',
      'AdmissionGuest', 'test_absent_stale_wrong_generation_and_unsafe_markers_refuse'),
     ('latched-veto', 'admission.py', "if data['phase'] != 'RELEASED':", 'if False:',
      'AdmissionGuest', 'test_recovery_and_marker_recreation_do_not_reopen'),
@@ -753,8 +764,7 @@ ADMISSION_MUTANTS = [
      'AdmissionGuest', 'test_stop_timeout_is_durable_unknown_and_readback_only'),
     ('stop-proof', 'admission.py', '    if not stopped(service):', '    if False:',
      'AdmissionGuest', 'test_stop_timeout_is_durable_unknown_and_readback_only'),
-    ('job-readback', 'admission.py', "return result in ('ActiveState=inactive\\nJob=\\n', 'Job=\\nActiveState=inactive\\n')",
-     "return 'ActiveState=inactive' in result", 'AdmissionGuest', 'test_stop_timeout_is_durable_unknown_and_readback_only'),
+    ('job-readback', 'admission.py', "or fields['Job'] != ''", 'or False', 'AdmissionGuest', 'test_stop_timeout_is_durable_unknown_and_readback_only'),
     ('root-owner', 'admission.py', 'info.st_uid != ROOT_UID or', '',
      'AdmissionTrust', 'test_original_protected_metadata_rejects_job_writes_and_aliases'),
     ('root-ancestry', 'admission.py', 'for item in (path, *path.parents):', 'for item in (path,):',
@@ -763,11 +773,11 @@ ADMISSION_MUTANTS = [
      'AdmissionTrust', 'test_original_protected_metadata_rejects_job_writes_and_aliases'),
     ('root-caller', 'admission.py', 'if os.geteuid() != 0:', 'if False:',
      'AdmissionGuest', 'test_guest_lock_overlap_and_malformed_release_never_mutate'),
-    ('guest-lock', 'admission.py', 'fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))', 'pass',
+    ('guest-lock', 'admission.py', 'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)', 'pass',
      'AdmissionGuest', 'test_guest_lock_overlap_and_malformed_release_never_mutate'),
     ('intent-durability', 'admission.py', '            os.fsync(stream.fileno())', '            pass',
      'AdmissionGuest', 'test_guest_veto_and_stop_receipt_fsync_before_external_command'),
-    ('early-close', 'runner-reset.sh', 'if [[ $dirty != clean ]]; then admission_close; fi', ':',
+    ('early-close', 'runner-reset.sh', 'if [[ $dirty != clean && $dirty != authorized ]]; then admission_close; fi', ':',
      'AdmissionHost', 'test_dirty_closes_before_idle_sampling'),
     ('hold-submission', 'runner-reset.sh', '    admission_hold', '    :',
      'AdmissionHost', 'test_dirty_closes_before_idle_sampling'),
@@ -863,7 +873,10 @@ class AdmissionComposition(unittest.TestCase):
         config.chmod(0o600)
         gate = guest / 'admission.py'
         witness = guest / 'witness'
-        witness.write_text('#!/bin/sh\n[ -f "' + str(base / 'restored') + '" ] || exit 2\nprintf "1\\n"\n')
+        witness.write_text('#!/bin/sh\n[ -f "' + str(base / 'restored') + '" ] || exit 2\n'
+                           'if [ "$1" = --read-observation ]; then\n'
+                           '  printf \'{"generation":"1","count":0,"workers":[]}\\n\'\n'
+                           'else printf "1\\n"; fi\n')
         witness.chmod(0o755)
         ctl = guest / 'systemctl'
         ctl.write_text('''#!/usr/bin/python3
@@ -875,7 +888,12 @@ active = base / 'active'
 if args[0] == 'stop': active.unlink(missing_ok=True)
 elif args[0] == 'show':
     state = 'active' if active.exists() else 'inactive'
-    print('ActiveState=' + state + '\\nJob=' if 'Job' in args else state)
+    fields = dict(ActiveState=state, Job='', MainPID='0', ControlPID='0',
+                  ControlGroup='', UnitFileState='disabled', Result='success')
+    if '--value' in args: print(state)
+    else:
+        for key, value in fields.items():
+            if key in args: print(key + '=' + value)
 elif args[0] == 'start':
     result = subprocess.run(['/usr/bin/python3', '-I', '-S', str(base / 'admission.py'), '--check'])
     if result.returncode: sys.exit(result.returncode)

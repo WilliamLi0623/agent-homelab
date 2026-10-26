@@ -2166,7 +2166,7 @@ class GuardMutations(unittest.TestCase):
                 test = 'test_failed_command_messages'
             elif stripped.startswith('[[ $dirty != mismatch ]]'):
                 test = 'test_precondition_and_observation_errors_never_mutate'
-            elif stripped.startswith('[[ $service_state == inactive ]]'):
+            elif stripped.startswith('[[ $service_state == inactive '):
                 test = 'test_inactive_service_is_required_after_stop'
             elif stripped.startswith('worker_absent ||'):
                 test = 'test_late_worker_keeps_latch_and_never_shutdown'
@@ -2182,7 +2182,7 @@ class GuardMutations(unittest.TestCase):
                 test = 'test_clear_pending_requires_confirmation_and_revalidates_identity'
             if test:
                 # Deletion as a no-op keeps function/branch bodies valid shell.
-                targets.append(('runner-reset.sh', index, '' if stripped.startswith('baseline-mismatch)') else ': # removed guard', test))
+                targets.append(('runner-reset.sh', index, 'if false; then' if stripped.startswith('if ! worker_absent;') else '' if stripped.startswith('baseline-mismatch)') else ': # removed guard', test))
             elif ('|| die ' in stripped or '|| refuse ' in stripped or stripped.startswith('trusted_path ')) and not stripped.startswith('#'):
                 # Multiline Worker transport guard is mapped explicitly below.
                 self.assertEqual(stripped, "fi' _ \"$RUNNER_DIR\" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }",

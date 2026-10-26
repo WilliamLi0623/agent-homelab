@@ -9,8 +9,8 @@ Type=oneshot
 User=root
 Group=root
 UMask=0077
-# --hold persists VETO before one stop; later invocations only reconcile it.
-# It waits for the shared lock so a concurrent release cannot discard the veto.
+# --hold durably publishes a revoke-request before its bounded 2 s lock wait.
+# Cap exhaustion retains the request; the next monitor closes/reconciles once.
 ExecStart=/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py --hold
 TimeoutStartSec=120
 NoNewPrivileges=yes

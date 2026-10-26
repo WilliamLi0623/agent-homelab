@@ -5,7 +5,7 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/common.sh"
 require_root
 mode=${1:---dry-run}
-[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live || $mode == --reconcile-admission ) ) || ( $# == 2 && $mode == --clear-pending && $2 == --confirm-reconciled ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live|--reconcile-admission] | --clear-pending --confirm-reconciled'
+[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live || $mode == --reconcile-admission ) ) || ( $# == 2 && $mode == --clear-pending && $2 == --confirm-reconciled ) || ( $# == 3 && ( $mode == --record-baseline || $mode == --bootstrap-release ) && $2 == --confirm-baseline ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live|--reconcile-admission] | --clear-pending --confirm-reconciled | --record-baseline|--bootstrap-release --confirm-baseline SNAPSHOT'
 CONFIG=/etc/homelab-runner/reset.conf
 trusted_path "$CONFIG"
 [[ -f $CONFIG ]] || die 'config must be a regular file'
@@ -72,7 +72,7 @@ pending_status() {
         while IFS='=' read -r key value; do
             if [[ $key == step ]]; then
                 case "$value" in
-                    stuck-stop-runner|stop-runner|shutdown|rollback|start|release|start-runner) log "unconfirmed step=$value" ;;
+                    stuck-stop-runner|stop-runner|shutdown|rollback|start|bootstrap-release|release|start-runner) log "unconfirmed step=$value" ;;
                     *) log 'unconfirmed step=unrecognized; inspect the protected record locally' ;;
                 esac
             fi
@@ -90,6 +90,7 @@ fi
 
 trusted_path "$HERE/host-admission.sh"
 source "$HERE/host-admission.sh"
+admission_bootstrap_fence "${3:-}"
 admission_load
 
 # Host-only ticks survive reboot; neither date nor guest state can age them out.
@@ -174,6 +175,10 @@ validate_target() {
     snapshot_config=$(timeout 30 pct config "$VMID" --snapshot "$SNAPSHOT" 2>/dev/null) || refuse 'snapshot does not exist'
     validate_config "$snapshot_config" snapshot
     admission_storage_check
+    # Used only by the explicit baseline receipt; retain the complete observed
+    # configuration, not just the minimum reset identity fields.
+    current_config=$config
+    baseline_config=$snapshot_config
 }
 guest_state() {
     local state
@@ -201,6 +206,8 @@ dirty_state() {
     result=$(timeout 30 pct exec "$VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-counter "$SNAPSHOT" 2>/dev/null) || result=unavailable
     case "$result" in
         0) printf clean ;;
+        1)
+            if admission_authorized; then printf authorized; else printf dirty; fi ;;
         baseline-mismatch) printf mismatch ;;
         observation-gap)
             log 'WARNING: witness unavailable (recorded observation gap); treating guest as DIRTY'
@@ -218,7 +225,7 @@ stop_runner() {
     # guest later finishes stopping; do not force-kill or retry it here.
     admission_hold
     service_state=$(timeout 30 pct exec "$VMID" -- systemctl show -p ActiveState --value -- "$GUEST_SERVICE" 2>/dev/null) || refuse 'service state unknown'
-    [[ $service_state == inactive ]] || refuse 'runner did not become inactive'
+    [[ $service_state == inactive || $service_state == failed ]] || refuse 'runner did not become inactive'
 }
 
 if [[ $mode == --reconcile-admission ]]; then
@@ -239,14 +246,31 @@ if [[ $mode == --clear-pending ]]; then
     exit 0
 fi
 
+if [[ $mode == --record-baseline || $mode == --bootstrap-release ]]; then
+    admission_bootstrap
+    exit 0
+fi
+
 validate_target
 [[ $(guest_state) == running ]] || refuse 'container must already be running'
 dirty=$(dirty_state)
-if [[ $dirty != clean ]]; then admission_close; fi
+if [[ $dirty != clean && $dirty != authorized ]]; then admission_close; fi
 [[ $dirty != mismatch ]] || refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline'
 idle=yes
 for ((sample=0; sample<=IDLE_SECONDS; sample++)); do
-    if ! worker_absent; then idle=no; admission_close; break; fi
+    if ! worker_absent; then
+        # A fresh released zero may race the first witness scan. The matching
+        # host receipt permits that first job, too; monitor counts it shortly.
+        if [[ $dirty == clean || $dirty == authorized ]] && admission_authorized; then
+            log 'authorized job in flight; waiting for Worker exit before reset'
+            exit 0
+        fi
+        idle=no; admission_close; break
+    fi
+    if [[ $dirty == authorized ]]; then
+        dirty=dirty
+        admission_close
+    fi
     (( sample == IDLE_SECONDS )) || sleep 1
 done
 log "mode=$mode dirty=$dirty idle=$idle interval=$IDLE_SECONDS"
