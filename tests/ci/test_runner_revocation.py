@@ -24,13 +24,29 @@ class FailureHold(unittest.TestCase):
         self.request = self.guest / 'state/revoke-request'
         self.active = self.guest / 'active'
         self.lock_attempt = self.guest / 'lock-attempt'
-        # Handshake at the actual flock, so 400 ms is contention time rather
-        # than interpreter startup time. The lock/deadline code is unchanged.
+        self.lock_times = self.guest / 'lock-times'
+        # Handshake at the real failed flock and record each deadline check.
+        # The shared clock advances only after the child reaches the lock.
         body = self.case.gate.read_text()
         needle = '                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)'
         self.assertEqual(body.count(needle), 1)
         self.case.gate.write_text(body.replace(needle,
             f'                Path({str(self.lock_attempt)!r}).touch()\n' + needle))
+        body = self.case.gate.read_text()
+        needle = '                remaining = deadline - time.monotonic()'
+        self.assertEqual(body.count(needle), 1)
+        body = body.replace(needle, '''
+                fixture_now = time.monotonic_ns()
+                remaining = deadline - fixture_now / 1_000_000_000''')
+        # Acknowledgement must follow the positive-deadline decision. Logging
+        # before it could let the parent confuse an about-to-exit child with
+        # proof that the hold was still waiting at the requested timestamp.
+        needle = '                time.sleep(min(.01, remaining))'
+        self.assertEqual(body.count(needle), 1)
+        self.case.gate.write_text(body.replace(needle, f'''
+                with Path({str(self.lock_times)!r}).open('a') as log:
+                    log.write(str(fixture_now) + '\\n')
+{needle}'''))
 
     def record(self):
         return json.loads(self.state.read_text())
@@ -46,33 +62,46 @@ class FailureHold(unittest.TestCase):
         command[3] = str(self.case.gate)
         return command
 
-    def start_hold(self):
+    def start_hold(self, command=None):
         self.lock_attempt.unlink(missing_ok=True)
-        process = subprocess.Popen(self.hold_command(), text=True,
+        self.lock_times.unlink(missing_ok=True)
+        self.started_ns = int(self.case.clock.read_text())
+        process = subprocess.Popen(command or self.hold_command(), text=True,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         def cleanup():
             if process.poll() is None:
                 process.kill()
             process.communicate(timeout=5)
         self.addCleanup(cleanup)
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 30
         while not self.lock_attempt.exists() and time.monotonic() < deadline:
             time.sleep(.005)
         self.assertTrue(self.lock_attempt.exists(), 'hold did not attempt the real flock')
         return process
+
+    def advance_waiter(self, process, elapsed_ns):
+        now = self.started_ns + elapsed_ns
+        self.case.set_admission_time(now)
+        deadline = time.monotonic() + 30
+        while process.poll() is None:
+            if self.lock_times.exists() and str(now) in self.lock_times.read_text().splitlines():
+                return True
+            self.assertLess(time.monotonic(), deadline, 'no deadline read after clock advance')
+            time.sleep(.005)
+        return False
 
     def exhaust_hold(self):
         before = self.state.read_bytes()
         with (self.guest / 'state/lock').open('r+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             process = self.start_hold()
-            started = time.monotonic()
-            stdout, stderr = process.communicate(timeout=4)
-            elapsed = time.monotonic() - started
+            self.assertTrue(self.advance_waiter(process, 1_999_999_999),
+                            'safety hold expired before two seconds')
+            self.assertFalse(self.advance_waiter(process, 2_000_000_001),
+                             'safety hold waited beyond two seconds')
+            stdout, stderr = process.communicate(timeout=30)
             self.assertEqual(process.returncode, 1, (stdout, stderr))
             self.assertNotIn('lock-busy:no-submission', stdout)
-            self.assertGreater(elapsed, 1.7, 'safety hold used the ordinary contention cap')
-            self.assertLess(elapsed, 3.5, 'safety hold was not bounded')
             self.assertEqual(self.state.read_bytes(), before, 'wrote admission without its lock')
             self.assertTrue(self.request.is_file(), 'exhausted hold lost its revocation')
             info = self.request.lstat()
@@ -84,7 +113,7 @@ class FailureHold(unittest.TestCase):
     def fresh_marker(self):
         marker = self.guest / 'runtime/admissible'
         value = json.loads(marker.read_text())
-        value['issued'] = time.monotonic_ns()
+        value['issued'] = int(self.case.clock.read_text())
         marker.write_text(json.dumps(value))
 
     def assert_closed_once(self):
@@ -101,9 +130,8 @@ class FailureHold(unittest.TestCase):
         with (self.guest / 'state/lock').open('r+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             process = self.start_hold()
-            time.sleep(.4)
-            waiting = process.poll() is None
-        stdout, stderr = process.communicate(timeout=4)
+            waiting = self.advance_waiter(process, 400_000_000)
+        stdout, stderr = process.communicate(timeout=30)
         self.case.invoke('--monitor')  # Healthy witness and still-fresh marker.
         self.assert_closed_once()
         self.assertTrue(waiting, 'failure hold abandoned the 400 ms collision')
@@ -176,7 +204,13 @@ class FailureHold(unittest.TestCase):
         self.fresh_marker()
         with (self.guest / 'state/lock').open('r+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.case.invoke('--monitor', allowed=(1,))
+            command = self.hold_command()
+            command[-1] = '--monitor'
+            process = self.start_hold(command)
+            self.assertFalse(self.advance_waiter(process, 250_000_001),
+                             'monitor waited beyond the ordinary lock bound')
+            stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 1, (stdout, stderr))
 
 
 class RevocationOrdering(unittest.TestCase):
@@ -275,6 +309,20 @@ class RevocationOrdering(unittest.TestCase):
 
 
 class RevocationMutations(unittest.TestCase):
+    def test_failure_hold_exact_bound_mutations(self):
+        original = hardening.source_text('admission.py')
+        needle = 'HOLD_LOCK_WAIT_SECONDS = 2.0'
+        self.assertEqual(original.count(needle), 1)
+        for bound in ('1.0', '3.0'):
+            with self.subTest(bound=bound):
+                changed = original.replace(needle, 'HOLD_LOCK_WAIT_SECONDS = ' + bound)
+                result = unittest.TestResult()
+                result.failfast = True
+                with mock.patch.dict(hardening.SOURCE_CACHE, {'admission.py': changed}):
+                    FailureHold('test_exhausted_hold_survives_next_healthy_monitor').run(result)
+                self.assertEqual(result.errors, [], 'harness errors do not kill mutants')
+                self.assertTrue(result.failures, 'incorrect hold bound survived')
+
     def test_failure_hold_cannot_regress_to_short_deadline(self):
         original = hardening.source_text('admission.py')
         needle = 'HOLD_LOCK_WAIT_SECONDS = 2.0'

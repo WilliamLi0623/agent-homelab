@@ -18,12 +18,20 @@ import time
 import unittest
 import unittest.mock
 
+from runner_test_clock import script_clock, set_time
+
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy/runner"
 # Process-local immutable templates are shared by behavior cases and mutants.
 # Every case still gets private mutable state, config, scripts and command logs.
 FIXTURE_STUBS = None
 SOURCE_CACHE = {}
+# Harness watchdogs, not safety bounds. Some reset paths launch over sixty
+# fake commands; interpreter/IO scheduling under CPU and dsync load must leave
+# enough time to reach the behavioral assertions. Production bounds stay in
+# the source and their dedicated controlled-clock/expiry oracles.
+COMMAND_TIMEOUT = 60
+POOL_TIMEOUT = 600
 
 
 def source_text(name):
@@ -329,9 +337,9 @@ elif command == 'exec':
             if scenario == 'stop-error': sys.exit(2)
             if scenario == 'stop-timeout': sys.exit(124)
             if scenario == 'stop-delay':
-                import time
-                time.sleep(5)
-                sys.exit(2)
+                import signal
+                (base / 'timeout-ready').touch()
+                while True: signal.pause()
             print('closed')
         else: sys.exit(99)
         sys.exit(0)
@@ -353,9 +361,9 @@ elif command == 'exec':
         if scenario == 'stop-error': sys.exit(2)
         if scenario == 'stop-timeout': sys.exit(124)
         if scenario == 'stop-delay':
-            import time
-            time.sleep(5)
-            sys.exit(2)
+            import signal
+            (base / 'timeout-ready').touch()
+            while True: signal.pause()
     elif sub[1] == 'show':
         if scenario == 'service-error': sys.exit(2)
         if scenario == 'service-garbage': print('unknown'); sys.exit(0)
@@ -365,10 +373,10 @@ elif command == 'exec':
     else: sys.exit(99)
 elif command == 'shutdown':
     if scenario == 'shutdown-delay':
-        import time
+        import signal
         (base / 'outstanding-task').touch()
-        time.sleep(5)
-        sys.exit(2)
+        (base / 'timeout-ready').touch()
+        while True: signal.pause()
     if scenario in ('shutdown-error', 'shutdown-timeout', 'shutdown-failed-stopped'):
         if scenario == 'shutdown-timeout': (base / 'outstanding-task').touch()
         if scenario == 'shutdown-failed-stopped': (base / 'state').write_text('stopped')
@@ -384,6 +392,41 @@ elif command == 'start':
     if scenario == 'start-error': sys.exit(2)
     (base / 'state').write_text('stopped' if scenario == 'start-stopped' else 'running')
 else: sys.exit(99)
+'''
+
+
+# Timeout is a transport boundary in these offline host tests. Expire it only
+# after the fake command has recorded submission; startup latency cannot turn
+# an intended UNKNOWN result into a command that never ran. Real process
+# termination and exit 124 are retained. Ordinary commands keep GNU timeout.
+FAKE_TIMEOUT = r'''#!/bin/bash
+scenario=${RUNNER_SCENARIO#stuck-}
+if [[ $scenario == shutdown-delay && $2 == pct && $3 == shutdown ]] ||
+   [[ $scenario == stop-delay && $2 == pct && $3 == exec && " $* " == *" --hold "* ]]; then
+    exec python3 - "$@" <<'PY'
+import os, pathlib, signal, subprocess, sys, time
+base = pathlib.Path(os.environ['RUNNER_CASE'])
+args = sys.argv[1:]
+ready = base / 'timeout-ready'
+ready.unlink(missing_ok=True)
+process = subprocess.Popen(args[1:], start_new_session=True)
+try:
+    deadline = time.monotonic() + 30
+    while not ready.exists():
+        if process.poll() is not None: sys.exit(process.returncode)
+        if time.monotonic() >= deadline: raise RuntimeError('no timeout submission handshake')
+        time.sleep(.005)
+    (base / 'timeout-expired').write_text(args[0] + '\n')
+    os.killpg(process.pid, signal.SIGTERM)
+    process.wait(timeout=30)
+finally:
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=30)
+sys.exit(124)
+PY
+fi
+exec /usr/bin/timeout "$@"
 '''
 
 
@@ -419,7 +462,8 @@ class ResetBehavior(unittest.TestCase):
                        "RUNNER_DIR=/opt/runner\nIDLE_SECONDS=1\nEXPECT_HOSTNAME=example.invalid\n"
                        f"RUNNER_UID={os.getuid() or 1001}\nLOCKFILE={self.state}/reset.lock\n")
         (self.base / "reset.conf").write_text(self.config)
-        stubs = {"pct": FAKE_PCT, "stat": "#!/bin/bash\nif [[ $2 == %a ]]; then /usr/bin/stat \"$@\"; else printf '0 700\\n'; fi\n",
+        stubs = {"pct": FAKE_PCT, "timeout": FAKE_TIMEOUT,
+                 "stat": "#!/bin/bash\nif [[ $2 == %a ]]; then /usr/bin/stat \"$@\"; else printf '0 700\\n'; fi\n",
                  "logger": '#!/bin/bash\nprintf "journal %s\\n" "$*" >> "$RUNNER_CASE/events"\n',
                  "sleep": "#!/bin/bash\nexit 0\n",
                  "sync": '#!/bin/bash\nprintf "sync %s\\n" "$*" >> "$RUNNER_CASE/events"\n'}
@@ -429,7 +473,7 @@ class ResetBehavior(unittest.TestCase):
                 path.write_text(body)
                 path.chmod(0o755)
 
-    def run_case(self, scenario="", mode="--live", confirmation=None):
+    def run_case(self, scenario="", mode="--live", confirmation=None, timeout=COMMAND_TIMEOUT):
         env = dict(os.environ, RUNNER_CASE=str(self.base), RUNNER_SCENARIO=scenario)
         args = ["bash", str(self.base / "runner-reset.sh")]
         if mode is not None:
@@ -437,7 +481,7 @@ class ResetBehavior(unittest.TestCase):
         if confirmation is not None:
             args.append(confirmation)
         result = subprocess.run(args, env=env,
-                                capture_output=True, text=True, timeout=15)
+                                capture_output=True, text=True, timeout=timeout)
         import json
         path = self.base / "calls"
         calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -578,10 +622,10 @@ exit 99
             with self.subTest(scenario=scenario):
                 self.fresh()
                 self.seed_busy_limit()
-                if scenario == 'stop-delay':
-                    (self.base / 'host-admission.sh').write_text(source_text('host-admission.sh').replace('timeout 100 pct exec', 'timeout 1 pct exec'))
                 result, calls = self.run_case('stuck-' + scenario)
                 self.assertNotEqual(result.returncode, 0)
+                if scenario == 'stop-delay':
+                    self.assertEqual((self.base / 'timeout-expired').read_text(), '100\n')
                 self.assertEqual(len(self.mutations(calls)), 1)
                 self.assertIn('step=stop-runner', (self.state / 'pending').read_text())
                 self.assertEqual((self.state / 'pending').stat().st_mode & 0o777, 0o600)
@@ -835,6 +879,18 @@ exit 99
         self.assertEqual(self.mutations(calls), [])
         self.assertFalse((self.state / "pending").exists())
 
+    def test_thirty_second_idle_window_uses_thirty_completed_sample_intervals(self):
+        (self.base / 'reset.conf').write_text(self.config.replace('IDLE_SECONDS=1', 'IDLE_SECONDS=30'))
+        (self.bin / 'sleep').write_text(
+            '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RUNNER_CASE/idle-intervals"\n')
+        result, calls = self.run_case()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.base / 'idle-intervals').read_text().splitlines(), ['1'] * 30)
+        # One further probe revalidates absence just before shutdown.
+        self.assertEqual(int((self.base / 'probes').read_text()), 32)
+        self.assertEqual([c[0] for c in self.mutations(calls)],
+                         ['exec', 'shutdown', 'rollback', 'start', 'exec', 'exec'])
+
     def test_early_shutdown_error_never_force_stops_or_rolls_back(self):
         result, calls = self.run_case("shutdown-error")
         self.assertNotEqual(result.returncode, 0)
@@ -873,13 +929,8 @@ exit 99
         for scenario in ("shutdown-error", "shutdown-timeout", "shutdown-failed-stopped", "shutdown-still-running", "shutdown-delay"):
             with self.subTest(scenario=scenario):
                 self.fresh()
-                # Each unique outcome once; the old started=$SECONDS substitution
-                # no longer changed the source. Exercise an actual timeout instead.
-                path = self.base / "runner-reset.sh"
-                script = self.initial_script
-                if scenario == "shutdown-delay":
-                    script = script.replace("timeout 75 pct shutdown", "timeout 1 pct shutdown")
-                path.write_text(script)
+                # Transport expiry is triggered after submission, independent
+                # of startup time. The configured production cap stays intact.
                 result, calls = self.run_case(scenario)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual([a[0] for a in self.mutations(calls)], ["exec", "shutdown"])
@@ -887,6 +938,8 @@ exit 99
                 self.assertIn("shutdown", result.stderr)
                 if scenario in ("shutdown-timeout", "shutdown-delay"):
                     self.assertTrue((self.base / "outstanding-task").exists())
+                if scenario == 'shutdown-delay':
+                    self.assertEqual((self.base / 'timeout-expired').read_text(), '75\n')
                 before = len(calls)
                 result, calls = self.run_case(mode="--status")
                 self.assertNotEqual(result.returncode, 0)
@@ -1441,6 +1494,10 @@ class WitnessBehavior(unittest.TestCase):
         body = body.replace("proc = Path('/proc')", f"proc = Path({str(self.proc)!r})")
         # Fail if a future implementation starts using wall-clock decisions.
         body = body.replace("state = Path(sys.argv[1])", "time.time = lambda: sys.exit('wall clock consulted')\nstate = Path(sys.argv[1])")
+        self.clock = self.base / 'clock'
+        self.set_progress_time(10_000_000_000)
+        body = script_clock(body, 'try:\n    baseline_mode', self.clock,
+                            advance_retry="args[:1] == ['--read-observation']")
         self.script = self.base / "witness.py"
         self.script.write_text(body)
         self.native_body = body
@@ -1474,6 +1531,14 @@ socket.socket = NotifySocket
         path = self.base / "notifications"
         return path.read_text().splitlines() if path.exists() else []
 
+    def fixed_progress_clock(self):
+        # Every witness fixture now starts controlled, including baseline/READY.
+        self.set_progress_time(10_000_000_000)
+
+    def set_progress_time(self, now):
+        self.now = now
+        set_time(self.clock, now)
+
     def await_condition(self, condition, message):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -1505,7 +1570,33 @@ socket.socket = NotifySocket
         return result
 
     def remove_worker(self, pid):
-        shutil.rmtree(self.proc / str(pid))
+        # Hide the entire process before slow physical cleanup. Otherwise a
+        # concurrent scan can legitimately refuse a half-deleted fake process.
+        exited = self.base / f'exited-worker-{pid}'
+        (self.proc / str(pid)).rename(exited)
+        shutil.rmtree(exited)
+
+    def test_worker_removal_is_atomic_to_concurrent_scans(self):
+        self.worker(301)
+        path = self.base / 'worker_identity.py'
+        spec = importlib.util.spec_from_file_location('exit_fixture', path)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        original = shutil.rmtree
+        def partial_delete(path):
+            # Pause physical deletion after one metadata file disappears.
+            # The real scanner must already see the process as wholly absent.
+            (path / 'stat').unlink()
+            try:
+                try:
+                    observed = helper.workers(proc=self.proc)
+                except (OSError, ValueError) as error:
+                    self.fail('fixture published a partial process exit: ' + str(error))
+                self.assertEqual(observed, set())
+            finally:
+                original(path)
+        with unittest.mock.patch.object(shutil, 'rmtree', partial_delete):
+            self.remove_worker(301)
 
     def scan_fixture(self, fault='', sleeps=1):
         # Deterministic monotonic time: exercise the real daemon loop, writes
@@ -1631,7 +1722,7 @@ FAULT
         daemon.kill()
         daemon.communicate(timeout=5)
         self.worker(301)
-        time.sleep(1.2)
+        self.set_progress_time(self.now + 1_200_000_000)
         self.remove_worker(301)
         self.start_ready()
         self.assert_dirty()
@@ -1643,14 +1734,17 @@ FAULT
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_ready_waits_for_validated_state_lock_marker_and_initial_scan(self):
+        self.fixed_progress_clock()
         # Delay the initial scan itself; READY cannot precede its completion.
         body = self.script.read_text().replace("def workers():", """def workers():
+    (state.parent / 'scan-entered').touch()
     while not (state.parent / 'release-scan').exists():
         time.sleep(.02)""")
         self.script.write_text(body)
         self.worker(302)
         self.start_daemon()
-        time.sleep(.2)
+        self.await_condition(lambda: (self.base / 'scan-entered').exists(),
+                             'initial scan did not enter its barrier')
         self.assertEqual(self.notifications(), [])
         self.assert_dirty()
         (self.base / "release-scan").touch()
@@ -1664,12 +1758,13 @@ FAULT
 
     def test_stalled_active_observer_sends_no_watchdog_and_recovers_dirty(self):
         daemon = self.start_ready()
-        self.assertEqual(self.run_witness("--read-counter", "clean-synthetic").stdout, "0\n")
+        result = self.run_witness("--read-counter", "clean-synthetic")
+        self.assertEqual((result.returncode, result.stdout), (0, "0\n"), result.stderr)
         daemon.send_signal(signal.SIGSTOP)
         os.waitpid(daemon.pid, os.WUNTRACED)
         before = self.notifications()
         self.worker(303)
-        time.sleep(1.2)
+        self.set_progress_time(self.now + 1_200_000_000)
         self.remove_worker(303)
         self.assertEqual(self.notifications(), before)
         self.assert_dirty()  # systemctl fixture still reports active
@@ -1688,11 +1783,11 @@ FAULT
         self.assertEqual((clean.returncode, clean.stdout), (0, '0\n'), clean.stderr)
         daemon.send_signal(signal.SIGSTOP)
         os.waitpid(daemon.pid, os.WUNTRACED)
-        time.sleep(1.2)
+        self.set_progress_time(self.now + 1_200_000_000)
         self.assertIn('scan stalled', self.assert_dirty().stderr)
         self.assertFalse((self.state / 'gap').exists())
         self.assertEqual((self.state / 'jobs-seen').read_text(), '0\n')
-        # Only schedule the reader: no fake clock or invented daemon writes.
+        # Advance time while stopped; only the production daemon writes recovery.
         # Pause AFTER gap_present has captured its first absent observation.
         barrier = '''
 if args[:1] == ['--read-counter']:
@@ -1704,11 +1799,11 @@ if args[:1] == ['--read-counter']:
         if not _paused:
             _paused = True
             (state.parent / 'reader-paused').touch()
-            deadline = time.monotonic() + 5
+            deadline = _host_time.monotonic() + 30
             while not (state.parent / 'release-reader').exists():
-                if time.monotonic() >= deadline:
+                if _host_time.monotonic() >= deadline:
                     raise RuntimeError('reader barrier timed out')
-                time.sleep(.01)
+                _host_time.sleep(.01)
         return value
 '''
         self.script.write_text(self.script.read_text().replace(
@@ -1789,7 +1884,7 @@ if args[:1] == ['--read-counter']:
                 self.put('generation', '1\n')
                 self.put('observer-active', '1\n')
                 self.put('clean-baseline', 'clean-synthetic\n0\n')
-                self.put('scan-progress', f'1\n{time.monotonic_ns()}\n')
+                self.put('scan-progress', f'1\n{self.now}\n')
                 # Change exactly one field after progress has been captured.
                 injection = f'''
 _original_read = read
@@ -1807,6 +1902,7 @@ def read(name):
                 self.assertIn('REFUSE: witness', result.stderr)
 
     def test_graceful_term_and_int_are_not_gaps_but_kill_is(self):
+        self.fixed_progress_clock()
         for stop_signal in (signal.SIGTERM, signal.SIGINT):
             daemon = self.start_ready()
             daemon.send_signal(stop_signal)
@@ -1894,7 +1990,8 @@ def read(name):
         self.assertFalse((self.state / "gap").exists())
         self.assertFalse((self.state / "observer-active").exists())
         self.start_ready()
-        self.assertEqual(self.run_witness("--read-counter", "clean-synthetic").stdout, "0\n")
+        result = self.run_witness("--read-counter", "clean-synthetic")
+        self.assertEqual((result.returncode, result.stdout), (0, "0\n"), result.stderr)
 
     def put(self, name, value):
         path = self.state / name
@@ -1917,19 +2014,28 @@ def read(name):
         self.fail("counter did not reach expected value")
 
     def worker(self, pid, comm="Runner.Worker"):
-        path = self.proc / str(pid)
+        # Publish complete synthetic proc entries. A live scanner must not
+        # mistake test-host descheduling between mkdir/stat/exe for a real
+        # unreadable process or witness gap.
+        path = self.base / f'worker-{pid}'
         path.mkdir()
         (path / "comm").write_text(comm + "\n")
         (path / 'exe').symlink_to(self.install / 'bin' / ('Runner.Worker' if comm == 'Runner.Worker' else 'Runner.Listener'))
         (path / 'stat').write_text(f'{pid} ({comm}) S 99 ' + '0 ' * 17 + '1\n')
         parent = self.proc / '99'
         if not parent.exists():
-            parent.mkdir()
-            (parent / 'exe').symlink_to(self.install / 'bin/Runner.Listener')
-            (parent / 'stat').write_text('99 (Runner.Listener) S 1 ' + '0 ' * 17 + '1\n')
+            staging = self.base / 'listener-99'
+            staging.mkdir()
+            (staging / 'exe').symlink_to(self.install / 'bin/Runner.Listener')
+            (staging / 'stat').write_text('99 (Runner.Listener) S 1 ' + '0 ' * 17 + '1\n')
+            staging.rename(parent)
+        path.rename(self.proc / str(pid))
 
     def test_new_worker_pids_increment_once_and_logs_clock_do_not_matter(self):
-        import time
+        # This oracle counts distinct Workers and ignores log mtimes. Host
+        # scheduling must not add a legitimate gap to that expected count.
+        # Scan stalls/freshness are covered by the separate gap regressions.
+        self.fixed_progress_clock()
         self.worker(101)
         self.worker(102, "Runner.WorkerX")
         daemon = subprocess.Popen(["python3", "-I", "-S", str(self.script), str(self.state)], env=self.env,
@@ -1938,7 +2044,9 @@ def read(name):
             self.wait_count(1)
             self.worker(103)
             self.wait_count(2)
-            time.sleep(1.1)
+            observed = len(self.notifications())
+            self.await_condition(lambda: len(self.notifications()) >= observed + 3,
+                                 'witness did not finish three more scans')
             self.assertEqual((self.state / "jobs-seen").read_text(), "2\n")
             log = self.base / "Worker_synthetic.log"
             log.write_text("synthetic completed job")
@@ -2072,7 +2180,7 @@ class ResetControlSuite(unittest.TestSuite):
                     processes=4, initializer=mutation_worker_init,
                     initargs=(str(fixture.bin), sources)) as pool:
                 outcomes = pool.map_async(run_reset_control,
-                    [case._testMethodName for case in cases], chunksize=1).get(timeout=150)
+                    [case._testMethodName for case in cases], chunksize=1).get(timeout=POOL_TIMEOUT)
         finally:
             fixture.doCleanups()
         if len(outcomes) != len(cases):
@@ -2220,7 +2328,7 @@ class GuardMutations(unittest.TestCase):
             with multiprocessing.get_context('spawn').Pool(
                     processes=4, initializer=mutation_worker_init,
                     initargs=(str(fixture.bin), {'runner-reset.sh': source, 'common.sh': common})) as pool:
-                outcomes = pool.map_async(run_guard_mutant, targets, chunksize=1).get(timeout=150)
+                outcomes = pool.map_async(run_guard_mutant, targets, chunksize=1).get(timeout=POOL_TIMEOUT)
         finally:
             fixture.doCleanups()
         # map preserves source order, so reports are deterministic across workers.

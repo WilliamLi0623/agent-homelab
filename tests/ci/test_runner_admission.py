@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 
 import test_runner_hardening as hardening
+from runner_test_clock import Clock, script_clock, set_time
 
 
 class AdmissionGuest(unittest.TestCase):
@@ -49,7 +50,7 @@ class AdmissionGuest(unittest.TestCase):
         self.count = 0
         self.workers = []
         self.unit_overrides = {}
-        clock_patch = mock.patch.object(self.gate.time, 'monotonic_ns', lambda: self.now)
+        clock_patch = mock.patch.object(self.gate, 'time', Clock(lambda: self.now))
         clock_patch.start()
         self.addCleanup(clock_patch.stop)
         def witness(snapshot):
@@ -277,9 +278,12 @@ class AdmissionGuest(unittest.TestCase):
 
     def test_guest_lock_overlap_and_malformed_release_never_mutate(self):
         before = self.record()
-        with self.gate.locked():
+        def advance(seconds):
+            self.now += round(seconds * 1_000_000_000)
+        with mock.patch.object(self.gate.time, 'sleep', advance), self.gate.locked():
             with self.assertRaises(BlockingIOError):
                 with self.gate.locked(): pass
+        self.assertEqual(self.now, 10_250_000_000)
         with mock.patch.object(self.gate.os, 'geteuid', return_value=0):
             for args in (['--dirty'], ['--release'], ['--notify', '900002'],
                          ['--release', self.session, '../target', '1'],
@@ -457,13 +461,21 @@ class AdmissionMonitor(unittest.TestCase):
     def test_failed_monitor_waits_for_concurrent_release_before_veto(self):
         scheduler = MonitorScheduler(self.case)
         attempting = threading.Event()
+        resume = threading.Event()
         finished = threading.Event()
         errors = []
-        original = self.case.gate.fcntl.flock
-        def flock(fd, operation):
-            if threading.current_thread() is worker:
-                attempting.set()
-            return original(fd, operation)
+        sleeps = 0
+        def sleep(seconds):
+            # The lock really failed. Hold it for 400 ms of logical time,
+            # then require another successful deadline check while still held.
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 1:
+                self.case.now += 400_000_000
+                return
+            attempting.set()
+            if not resume.wait(30):
+                raise AssertionError('release owner did not resume failure hold')
         def failed_start():
             try:
                 scheduler.tick(fail_launch=True)
@@ -472,18 +484,26 @@ class AdmissionMonitor(unittest.TestCase):
             finally:
                 finished.set()
         worker = threading.Thread(target=failed_start)
-        with mock.patch.object(self.case.gate.fcntl, 'flock', flock):
+        with mock.patch.object(self.case.gate.time, 'sleep', sleep):
             try:
                 with self.case.gate.locked():
                     # An already-authorized release owns the lock first.
                     self.case.release()
                     self.case.active = True
                     worker.start()
-                    self.assertTrue(attempting.wait(5), 'handler did not reach the lock')
-                    self.assertFalse(finished.wait(.4), 'handler abandoned its veto on lock overlap')
+                    # A shortened-deadline mutant finishes here; do not mistake
+                    # a harness barrier for proof that the handler kept waiting.
+                    import time
+                    deadline = time.monotonic() + 30
+                    while not attempting.is_set() and not finished.is_set():
+                        self.assertLess(time.monotonic(), deadline, 'handler did not reach retry')
+                        finished.wait(.01)
+                    self.assertTrue(attempting.is_set(), 'handler did not retry past 400 ms')
+                    self.assertFalse(finished.is_set(), 'handler abandoned its veto on lock overlap')
             finally:
                 # Always release the lock before joining, including red runs.
-                worker.join(5)
+                resume.set()
+                worker.join(30)
         self.assertFalse(worker.is_alive(), 'handler did not finish after lock release')
         self.assertEqual(errors, [])
         self.assertEqual(self.case.record()['phase'], 'VETO')
@@ -828,7 +848,7 @@ def admission_mutant(target):
 class AdmissionMutations(unittest.TestCase):
     def test_admission_safety_mutants(self):
         with multiprocessing.get_context('spawn').Pool(4) as pool:
-            results = pool.map_async(admission_mutant, ADMISSION_MUTANTS).get(timeout=150)
+            results = pool.map_async(admission_mutant, ADMISSION_MUTANTS).get(timeout=hardening.POOL_TIMEOUT)
         self.assertEqual(len(results), len(ADMISSION_MUTANTS))
         for name, syntax, failures, errors in results:
             with self.subTest(mutant=name):
@@ -843,7 +863,6 @@ class AdmissionWitness(unittest.TestCase):
         case = hardening.WitnessBehavior()
         case.setUp()
         self.addCleanup(case.doCleanups)
-        import time
         for damage in ('clean', 'dirty', 'gap', 'stale', 'generation', 'baseline'):
             with self.subTest(damage=damage):
                 (case.state / 'gap').unlink(missing_ok=True)
@@ -851,7 +870,7 @@ class AdmissionWitness(unittest.TestCase):
                 case.put('generation', '1\n')
                 case.put('observer-active', '2\n' if damage == 'generation' else '1\n')
                 case.put('clean-baseline', 'other\n0\n' if damage == 'baseline' else 'clean-synthetic\n0\n')
-                case.put('scan-progress', f'1\n{time.monotonic_ns() - (3_000_000_000 if damage == "stale" else 0)}\n')
+                case.put('scan-progress', f'1\n{case.now - (3_000_000_000 if damage == "stale" else 0)}\n')
                 if damage == 'gap': case.put('gap', '1\n')
                 result = case.run_witness('--read-admission', 'clean-synthetic')
                 self.assertEqual(result.returncode == 0, damage == 'clean', result.stderr)
@@ -913,7 +932,9 @@ else: sys.exit(99)
                                       ("['/usr/bin/systemctl', *args]", f'[{str(ctl)!r}, *args]')):
             self.assertIn(original, body)
             body = body.replace(original, replacement)
-        gate.write_text(body)
+        clock = guest / 'clock'
+        set_time(clock, 10_000_000_000)
+        gate.write_text(script_clock(body, 'TOKEN = re.compile', clock))
         def invoke(*args):
             result = subprocess.run(['/usr/bin/python3', '-I', '-S', str(gate), *args], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
