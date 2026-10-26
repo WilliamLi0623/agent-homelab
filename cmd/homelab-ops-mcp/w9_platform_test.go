@@ -3,6 +3,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,9 +19,15 @@ import (
 	"testing"
 
 	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
 )
 
-const w9HostKey = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+var w9HostKey = func() string {
+	_, encoded, _ := strings.Cut(testfixture.PublicKey(0), " ")
+	wire, _ := base64.StdEncoding.DecodeString(encoded)
+	digest := sha256.Sum256(wire)
+	return "SHA256:" + base64.RawStdEncoding.EncodeToString(digest[:])
+}()
 
 type w9Guest struct {
 	metadata        string

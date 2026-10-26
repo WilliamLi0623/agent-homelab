@@ -181,10 +181,18 @@ func uniqueJSON(r io.Reader) error {
 // existing member (including an orphan pin/intent/audit/lock) refuses bootstrap.
 // Partial initialization is retained and refuses further initialization.
 func InitializeJournal(path string) error {
-	if !filepath.IsAbs(path) {
+	if !literalTrustPath(path) {
 		return ErrInvalidArguments
 	}
-	entries, err := os.ReadDir(filepath.Dir(path))
+	dir, pinnedPath, err := openInitializationDirectory(path)
+	if err != nil {
+		return admissionRefused("initialization_requires_empty_directory")
+	}
+	defer dir.Close()
+	// All bootstrap IO uses the pinned directory descriptor, including the
+	// stable lock and save's witness/rename/fsync, never a re-resolved ancestor.
+	path = pinnedPath
+	entries, err := dir.ReadDir(-1)
 	if err != nil || len(entries) != 0 {
 		return admissionRefused("initialization_requires_empty_directory")
 	}

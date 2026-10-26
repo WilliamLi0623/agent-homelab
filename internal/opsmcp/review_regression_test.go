@@ -27,11 +27,10 @@ func TestReviewUnknownCannotReplay(t *testing.T) {
 }
 func TestReviewDestroyPinsParameters(t *testing.T) {
 	f := newFakeProxmox()
-	for _, id := range []int{3000, 3001} {
-		f.guests[id] = ProxmoxGuest{VMID: id, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-c1"}, CardID: "c1", IdempotencyKey: "c1:attempt:1:create", Profile: ProfileStandard, Status: WorkerStatusStopped}
-	}
+
 	s := NewServer(f, newFakeSSH(), testConfig(t), NullAudit())
 	unitCustody(t, s)
+	f.guests[3001] = ProxmoxGuest{VMID: 3001, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-c1"}, CardID: "c1", IdempotencyKey: "c1:attempt:1:create", Profile: ProfileStandard, Status: WorkerStatusStopped}
 	if err := s.DestroyWorker(context.Background(), DestroyWorkerParams{3000, "c1", "c1:attempt:1:destroy"}); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +49,12 @@ func TestReviewRejectsWrongWorkerIdentity(t *testing.T) {
 func TestReviewNonterminalCollectRetainsSlot(t *testing.T) {
 	f := newFakeSSH()
 	s := NewServer(newFakeProxmox(), f, testConfig(t), NullAudit())
-	r := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	r := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	prepareBoundStart(t, s, r)
+	second := attemptRequest("c2", 1, "worker-2")
+	second.WorkerID = 3001
+	prepareBoundStart(t, s, second)
+
 	first, err := s.StartRun(context.Background(), r)
 	if err != nil {
 		t.Fatal(err)
@@ -58,11 +62,14 @@ func TestReviewNonterminalCollectRetainsSlot(t *testing.T) {
 	// This fake incorrectly returns done from collect even while status is running.
 	_, _ = s.CollectRun(context.Background(), first.RunID, "c1", "c1:attempt:1:collect")
 	r.CardID = "c2"
+	r.Host = "worker-2"
+	r.WorkerID = 3001
 	r.IdempotencyKey = "c2:attempt:1:start"
 	if _, err = s.StartRun(context.Background(), r); !errors.Is(err, ErrAttemptUnsettled) {
 		t.Fatal("unproven terminal state released slot", err)
 	}
 }
+
 func TestReviewRequiredLimitsAndHostAllowlist(t *testing.T) {
 	_, err := LoadConfig(map[string]string{"HOMELAB_OPS_MCP_PVE_BASE_URL": "https://example.invalid", "HOMELAB_OPS_MCP_PVE_NODE": "pve-node", "HOMELAB_OPS_MCP_SSH_HOSTS": "<pve-ssh-alias>"})
 	if err == nil {
@@ -136,23 +143,23 @@ func TestReviewRestartFencesUnknownStart(t *testing.T) {
 
 	ssh := newFakeSSH()
 	ssh.startErr = io.EOF
-	req := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
-	s := NewServer(newFakeProxmox(), ssh, cfg, NullAudit())
+	req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	p := newFakeProxmox()
+	s := NewServer(p, ssh, cfg, NullAudit())
+	prepareBoundStart(t, s, req)
+	second := attemptRequest("c2", 1, "worker-2")
+	second.WorkerID = 3001
+	prepareBoundStart(t, s, second)
 	_, err := s.StartRun(context.Background(), req)
 	if !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal(err)
 	}
-	s = NewServer(newFakeProxmox(), ssh, cfg, NullAudit())
+	s = NewServer(p, ssh, cfg, NullAudit())
 	_, err = s.StartRun(context.Background(), req)
 	if !errors.Is(err, ErrOutcomeUncertain) || ssh.startCalls != 1 {
 		t.Fatal("unknown start replayed", err)
 	}
-	second := req
-	second.CardID = "c2"
-	second.IdempotencyKey = "c2:attempt:1:start"
-	if _, err = s.StartRun(context.Background(), second); !errors.Is(err, ErrOutcomeUncertain) {
-		t.Fatal("restart forgot reservation", err)
-	}
+	requireBoundStartRefusal(t, s, second, ErrOutcomeUncertain)
 	ssh.startErr = nil
 	ssh.runs[runIdentity(req)] = RunRecord{RunID: runIdentity(req), CardID: "c1", Host: req.Host, Harness: req.Harness, Status: RunStatusRunning}
 	if _, err = s.CallTool(context.Background(), "reconcile_run", json.RawMessage(`{"card_id":"c1","idempotency_key":"c1:attempt:1:start"}`)); err != nil {
@@ -162,6 +169,7 @@ func TestReviewRestartFencesUnknownStart(t *testing.T) {
 		t.Fatal("reconciliation resubmitted", err)
 	}
 }
+
 func TestReviewConcurrentLimitsAcrossServers(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Limits.MaxWorkers = 1
@@ -183,7 +191,7 @@ func TestReviewConcurrentLimitsAcrossServers(t *testing.T) {
 }
 func TestReviewWrongAndUnknownRunIdentity(t *testing.T) {
 	for _, status := range []RunStatus{RunStatusRunning, RunStatusUnknown, RunStatus("bogus")} {
-		req := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+		req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
 		rec := RunRecord{RunID: "wrong", CardID: req.CardID, Host: req.Host, Harness: req.Harness, Status: status}
 		if validateRun(rec, "", &req) == nil {
 			t.Fatal("wrong platform run accepted")
@@ -250,7 +258,6 @@ func TestReviewVM101MutationReconcileAndPin(t *testing.T) {
 }
 func TestReviewDestroyReconcileNoResubmission(t *testing.T) {
 	f := newFakeProxmox()
-	f.guests[3000] = ProxmoxGuest{VMID: 3000, Pool: PoolCodexWorkers, Tags: []string{TagWorker, "card-c1"}, CardID: "c1", IdempotencyKey: "c1:attempt:1:create", Profile: ProfileStandard, Status: WorkerStatusStopped}
 	f.destroyErr = io.EOF
 	cfg := testConfig(t)
 	s := NewServer(f, newFakeSSH(), cfg, NullAudit())
@@ -281,7 +288,12 @@ func TestReviewCancelTerminalReadbackStillRequiresCustody(t *testing.T) {
 	f := &uncertainCancel{fakeSSH: newFakeSSH()}
 	cfg := testConfig(t)
 	s := NewServer(newFakeProxmox(), f, cfg, NullAudit())
-	req := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	prepareBoundStart(t, s, req)
+	second := attemptRequest("c2", 1, "worker-2")
+	second.WorkerID = 3001
+	prepareBoundStart(t, s, second)
+
 	first, err := s.StartRun(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -296,6 +308,8 @@ func TestReviewCancelTerminalReadbackStillRequiresCustody(t *testing.T) {
 		t.Fatal("running cancel settled", err)
 	}
 	req.CardID = "c2"
+	req.Host = "worker-2"
+	req.WorkerID = 3001
 	req.IdempotencyKey = "c2:attempt:1:start"
 	if _, err = s.StartRun(context.Background(), req); !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatal("slot released early", err)
@@ -324,7 +338,8 @@ func TestReviewGuestOperationKeyIsProven(t *testing.T) {
 func TestReviewCollectCannotReleaseChangedHost(t *testing.T) {
 	f := newFakeSSH()
 	s := NewServer(newFakeProxmox(), f, testConfig(t), NullAudit())
-	req := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	prepareBoundStart(t, s, req)
 	r, err := s.StartRun(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)

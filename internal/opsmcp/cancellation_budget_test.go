@@ -37,6 +37,10 @@ func TestW3CancelLostReplyRestartOneSubmission(t *testing.T) {
 	p := newFakeProxmox()
 	s := NewServer(p, f, cfg, NullAudit())
 	req := attemptRequest("c1", 1, "worker-1")
+	prepareBoundStart(t, s, req)
+	spare := attemptRequest("c2", 1, "worker-2")
+	spare.WorkerID = 3001
+	prepareBoundStart(t, s, spare)
 	rec := attemptStart(t, s, req)
 	key := "c1:attempt:1:cancel"
 	if err := s.CancelRun(ctx, rec.RunID, "c1", key); !errors.Is(err, ErrOutcomeUncertain) {
@@ -62,9 +66,12 @@ func TestW3CancelLostReplyRestartOneSubmission(t *testing.T) {
 		j.Operations[req.IdempotencyKey].Released {
 		t.Fatal("cancellation replayed or bypassed custody")
 	}
-	next := attemptRequest("c1", 2, "worker-1")
-	if _, err := s.StartRun(ctx, next); err == nil {
+	requireBoundStartRefusal(t, s, spare, ErrAttemptUnsettled)
+	if _, err := s.CreateWorker(ctx, CreateWorkerRequest{ProfileStandard, "c1", "c1:attempt:2:create"}); !errors.Is(err, ErrAttemptUnsettled) {
 		t.Fatal("cancellation bypassed SETTLED")
+	}
+	if f.startCalls != 1 || p.createCalls != 2 {
+		t.Fatal("cancellation admitted another mutation")
 	}
 }
 

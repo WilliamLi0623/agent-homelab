@@ -75,7 +75,9 @@ func TestMalformedReplyNeverSettles(t *testing.T) {
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
 	ctx := context.Background()
-	rec, err := srv.StartRun(ctx, StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
+	req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	prepareBoundStart(t, srv, req)
+	rec, err := srv.StartRun(ctx, req)
 	if err != nil {
 		t.Fatalf("StartRun = %v", err)
 	}
@@ -167,7 +169,9 @@ func TestRunTimeoutUncertainExit78OnlyReconcileSettles(t *testing.T) {
 	ssh := newFakeSSH()
 	ssh.startErr = context.DeadlineExceeded
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
-	_, err := srv.StartRun(context.Background(), StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c9", IdempotencyKey: "c9:attempt:1:start"})
+	req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c9", IdempotencyKey: "c9:attempt:1:start"}
+	prepareBoundStart(t, srv, req)
+	_, err := srv.StartRun(context.Background(), req)
 	if !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatalf("timeout StartRun = %v, want ErrOutcomeUncertain", err)
 	}
@@ -273,7 +277,8 @@ func TestStartRunIdempotentRepeatReadsBack(t *testing.T) {
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
 	ctx := context.Background()
-	req := StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "obj.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	prepareBoundStart(t, srv, req)
 	first, err := srv.StartRun(ctx, req)
 	if err != nil {
 		t.Fatalf("StartRun first = %v", err)
@@ -295,7 +300,12 @@ func TestFinishedMetadataDoesNotAuthorizeAnotherAttempt(t *testing.T) {
 	ssh := newFakeSSH()
 	srv := NewServer(fake, ssh, testConfig(t), NullAudit())
 	ctx := context.Background()
-	first, err := srv.StartRun(ctx, StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"})
+	req := StartRunRequest{WorkerID: 3000, Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "a.md", CardID: "c1", IdempotencyKey: "c1:attempt:1:start"}
+	prepareBoundStart(t, srv, req)
+	second := attemptRequest("c2", 1, "worker-2")
+	second.WorkerID = 3001
+	prepareBoundStart(t, srv, second)
+	first, err := srv.StartRun(ctx, req)
 	if err != nil {
 		t.Fatalf("first standard worker StartRun = %v", err)
 	}
@@ -303,7 +313,7 @@ func TestFinishedMetadataDoesNotAuthorizeAnotherAttempt(t *testing.T) {
 	if _, err := srv.CollectRun(ctx, first.RunID, "c1", "c1:attempt:1:collect"); err == nil {
 		t.Fatal("metadata-only collection accepted")
 	}
-	if _, err := srv.StartRun(ctx, StartRunRequest{Budget: testBudget(), Host: "worker-1", Harness: HarnessCodex, Repo: "example", BaseRef: "main", ObjectiveFile: "b.md", CardID: "c2", IdempotencyKey: "c2:attempt:1:start"}); !errors.Is(err, ErrAttemptUnsettled) {
+	if _, err := srv.StartRun(ctx, second); !errors.Is(err, ErrAttemptUnsettled) {
 		t.Fatalf("second standard worker StartRun after metadata collect = %v, want unsettled", err)
 	}
 }

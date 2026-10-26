@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -165,6 +166,7 @@ func testBudget() runcontract.Budget {
 func testConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := Config{RunBudget: testBudget(),
+		WorkerHosts:       map[int]WorkerHost{3000: x2Host("worker-1"), 3001: x2Host("worker-2"), 3002: x2Host("worker-3")},
 		StatePath:         filepath.Join(t.TempDir(), "operations.json"),
 		ClientGeneration:  1,
 		VM101Host:         "vm101",
@@ -172,12 +174,15 @@ func testConfig(t *testing.T) Config {
 		PVENode:           "pve-node",
 		Pool:              PoolCodexWorkers,
 		Limits:            Limits{MaxWorkers: 10, MaxLarge: 2, VM101MaxRuns: 1},
-		SSHHosts:          []string{"<pve-ssh-alias>", "vm101", "worker-1"},
+		SSHHosts:          []string{"<pve-ssh-alias>", "vm101", "worker-1", "worker-2", "worker-3"},
 		AllowedHarnesses:  []string{"codex", "claude-code", "opencode"},
 		TokenEnvVar:       "HOMELAB_OPS_MCP_PVE_TOKEN",
 		AuditPath:         "",
 		TemplateVMIDLarge: 3901,
 		TemplateVMIDStd:   3900,
+	}
+	if err := os.Chmod(filepath.Dir(cfg.StatePath), 0700); err != nil {
+		t.Fatal(err)
 	}
 	if err := InitializeJournal(cfg.StatePath); err != nil {
 		t.Fatal(err)
