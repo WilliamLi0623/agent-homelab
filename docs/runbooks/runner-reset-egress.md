@@ -371,7 +371,38 @@ PVE transport, begins at the captured clean HELD baseline and explicitly
 records/bootstrap-releases it without an injected dirty counter, then repeats
 the full host reset sequence for 12 generations alongside a
 500 ms monitor loop, and models natural Listener exit and post-job closure.
-It also detects/cancels a synthetic second assignment. Existing marker,
+The composed timeline shares an injected admission clock across guest CLI
+processes: CPU scheduling and fake-command latency do not advance its marker
+or lock deadlines. The timer cadence, concurrent host calls, actual flock,
+file/directory syncs and stop-intent/read-back checks remain real. Worker and
+closure transitions wait for the corresponding durable record instead of
+assuming a fixed sleep was enough. This is an ordering/concurrency test, not
+a measurement of guest scheduling latency.
+
+Separate deadline regressions hold the real admission lock, wait for each
+CLI's first flock attempt, then advance the injected clock past 250 ms. They
+require exit 75, unchanged release/marker, no revocation request and no stop;
+the next unlocked monitor tick must retain the release. Advancing beyond the
+two-second marker limit instead requires a safety failure and eventual durable
+VETO -> stop -> CLOSED, with no stop resubmission. A delayed first observation
+also reproduces `job=0`, `phase=VETO`, `stop=CLOSED`, empty `revoke`: that state
+alone does not establish a lock-only failure. The witness stub is always fresh,
+unlike a real witness whose scan progress must be at most one second old.
+
+The earlier timeline combined that always-fresh stub with real deadlines and
+unconditional success assertions. Under CPU/I/O pressure or a starved monitor,
+legitimate lock refusal or marker expiry could fail those assertions. The
+controlled clock removes that test-timing dependency; production freshness,
+lock bounds and all safety holds are unchanged. Installed load acceptance in
+steps 4–5 above is still NOT RUN; offline scheduling experiments do not justify
+loosening those safety bounds or establish the cause of a particular hosted
+failure without its marker-age/monitor evidence.
+The counting, coherent-observation, readiness, graceful-shutdown and terminal
+identity fixtures likewise control freshness; scan/sample waits observe completion.
+fake proc entries are published complete
+so fixture construction cannot manufacture an observation gap. Separate
+stale-progress, scan-gap and PID-reappearance tests retain their safety oracles.
+The timeline also detects/cancels a synthetic second assignment. Existing marker,
 UNKNOWN/restart, reset, identity and mutation suites remain required. Fixture
 success proves source behavior only, not live timing, power-loss durability,
 root/job isolation, binary integrity, remote assignment or readiness.

@@ -428,7 +428,7 @@ class ResetBehavior(unittest.TestCase):
                 path.write_text(body)
                 path.chmod(0o755)
 
-    def run_case(self, scenario="", mode="--live", confirmation=None):
+    def run_case(self, scenario="", mode="--live", confirmation=None, timeout=15):
         env = dict(os.environ, RUNNER_CASE=str(self.base), RUNNER_SCENARIO=scenario)
         args = ["bash", str(self.base / "runner-reset.sh")]
         if mode is not None:
@@ -436,7 +436,7 @@ class ResetBehavior(unittest.TestCase):
         if confirmation is not None:
             args.append(confirmation)
         result = subprocess.run(args, env=env,
-                                capture_output=True, text=True, timeout=15)
+                                capture_output=True, text=True, timeout=timeout)
         import json
         path = self.base / "calls"
         calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -1467,6 +1467,15 @@ socket.socket = NotifySocket
         path = self.base / "notifications"
         return path.read_text().splitlines() if path.exists() else []
 
+    def fixed_progress_clock(self):
+        # Functional oracles must not also measure host scheduling.
+        # Gap, stale-progress and deadline tests keep their own clocks.
+        body = self.script.read_text()
+        needle = 'try:\n    baseline_mode'
+        self.assertEqual(body.count(needle), 1)
+        self.script.write_text(body.replace(needle,
+            'time.monotonic_ns = lambda: 10_000_000_000\n' + needle))
+
     def await_condition(self, condition, message):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -1636,6 +1645,7 @@ FAULT
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_ready_waits_for_validated_state_lock_marker_and_initial_scan(self):
+        self.fixed_progress_clock()
         # Delay the initial scan itself; READY cannot precede its completion.
         body = self.script.read_text().replace("def workers():", """def workers():
     while not (state.parent / 'release-scan').exists():
@@ -1800,6 +1810,7 @@ def read(name):
                 self.assertIn('REFUSE: witness', result.stderr)
 
     def test_graceful_term_and_int_are_not_gaps_but_kill_is(self):
+        self.fixed_progress_clock()
         for stop_signal in (signal.SIGTERM, signal.SIGINT):
             daemon = self.start_ready()
             daemon.send_signal(stop_signal)
@@ -1910,19 +1921,28 @@ def read(name):
         self.fail("counter did not reach expected value")
 
     def worker(self, pid, comm="Runner.Worker"):
-        path = self.proc / str(pid)
+        # Publish complete synthetic proc entries. A live scanner must not
+        # mistake test-host descheduling between mkdir/stat/exe for a real
+        # unreadable process or witness gap.
+        path = self.base / f'worker-{pid}'
         path.mkdir()
         (path / "comm").write_text(comm + "\n")
         (path / 'exe').symlink_to(self.install / 'bin' / ('Runner.Worker' if comm == 'Runner.Worker' else 'Runner.Listener'))
         (path / 'stat').write_text(f'{pid} ({comm}) S 99 ' + '0 ' * 17 + '1\n')
         parent = self.proc / '99'
         if not parent.exists():
-            parent.mkdir()
-            (parent / 'exe').symlink_to(self.install / 'bin/Runner.Listener')
-            (parent / 'stat').write_text('99 (Runner.Listener) S 1 ' + '0 ' * 17 + '1\n')
+            staging = self.base / 'listener-99'
+            staging.mkdir()
+            (staging / 'exe').symlink_to(self.install / 'bin/Runner.Listener')
+            (staging / 'stat').write_text('99 (Runner.Listener) S 1 ' + '0 ' * 17 + '1\n')
+            staging.rename(parent)
+        path.rename(self.proc / str(pid))
 
     def test_new_worker_pids_increment_once_and_logs_clock_do_not_matter(self):
-        import time
+        # This oracle counts distinct Workers and ignores log mtimes. Host
+        # scheduling must not add a legitimate gap to that expected count.
+        # Scan stalls/freshness are covered by the separate gap regressions.
+        self.fixed_progress_clock()
         self.worker(101)
         self.worker(102, "Runner.WorkerX")
         daemon = subprocess.Popen(["python3", "-I", "-S", str(self.script), str(self.state)], env=self.env,
@@ -1931,7 +1951,9 @@ def read(name):
             self.wait_count(1)
             self.worker(103)
             self.wait_count(2)
-            time.sleep(1.1)
+            observed = len(self.notifications())
+            self.await_condition(lambda: len(self.notifications()) >= observed + 3,
+                                 'witness did not finish three more scans')
             self.assertEqual((self.state / "jobs-seen").read_text(), "2\n")
             log = self.base / "Worker_synthetic.log"
             log.write_text("synthetic completed job")

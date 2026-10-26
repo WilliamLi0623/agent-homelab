@@ -198,19 +198,21 @@ class DrainWitness(unittest.TestCase):
 
     def test_observation_publishes_counter_and_worker_together(self):
         case = self.case
+        case.fixed_progress_clock()
         daemon = case.start_ready()
         result = case.run_witness('--read-observation', 'clean-synthetic')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), dict(generation='1', count=0, workers=[]))
         case.worker(301)
-        case.await_condition(lambda: (case.state / 'jobs-seen').read_text() == '1\n', 'job unobserved')
-        time.sleep(.05)
+        case.await_condition(lambda: json.loads((case.state / 'observation').read_text())['workers'] == ['301'],
+                             'Worker observation not committed')
         result = case.run_witness('--read-observation', 'clean-synthetic')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), dict(generation='1', count=1, workers=['301']))
         self.assertNotEqual(case.run_witness('--read-admission', 'clean-synthetic').returncode, 0)
         case.remove_worker(301)
-        time.sleep(.6)
+        case.await_condition(lambda: json.loads((case.state / 'observation').read_text())['workers'] == [],
+                             'Worker exit observation not committed')
         result = case.run_witness('--read-observation', 'clean-synthetic')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), dict(generation='1', count=1, workers=[]))
@@ -474,6 +476,49 @@ if command in ('shutdown', 'rollback', 'start'):
         temporary.write_text(json.dumps(dict(generation='1', count=count, workers=workers)))
         temporary.replace(self.guest / 'sample')
 
+    def admission_clock(self):
+        """Control admission deadlines, not subprocess/timer scheduling.
+
+        The composed timeline tests ordering, not a machine's ability to run
+        Python/fake systemctl within 250 ms or refresh a marker within 2 s.
+        All CLI processes share this clock; real flock and durable writes stay
+        in use. Dedicated deadline tests advance it while the lock is held.
+        """
+        self.clock = self.guest / 'clock'
+        self.set_admission_time(10_000_000_000)
+        body = self.gate.read_text()
+        needle = 'TOKEN = re.compile'
+        self.assertEqual(body.count(needle), 1)
+        body = body.replace(needle, f"""class FixtureClock:
+    sleep = staticmethod(time.sleep)
+
+    @staticmethod
+    def monotonic_ns():
+        return int(Path({str(self.clock)!r}).read_text())
+
+    @staticmethod
+    def monotonic():
+        return FixtureClock.monotonic_ns() / 1_000_000_000
+
+time = FixtureClock()
+{needle}""")
+        self.gate.write_text(body)
+
+    def set_admission_time(self, now):
+        temporary = self.guest / 'clock.next'
+        temporary.write_text(str(now))
+        temporary.replace(self.guest / 'clock')
+
+    def await_record(self, predicate, errors=()):
+        deadline = time.monotonic() + 30
+        while True:
+            record = json.loads((self.guest / 'state/admission.json').read_text())
+            self.assertFalse(errors, errors)
+            if predicate(record):
+                return record
+            self.assertLess(time.monotonic(), deadline, record)
+            time.sleep(.01)
+
     def invoke(self, *args, allowed=(0,)):
         with contextlib.ExitStack() as stack:
             if args == ('--monitor',):
@@ -483,12 +528,14 @@ if command in ('shutdown', 'rollback', 'start'):
                 if state.exists() and state.read_text() != 'running':
                     return subprocess.CompletedProcess(args, 0, '', '')
             result = subprocess.run(['/usr/bin/python3', '-I', '-S', str(self.gate), *args],
-                                    text=True, capture_output=True, timeout=5)
+                                    text=True, capture_output=True,
+                                    timeout=30 if hasattr(self, 'clock') else 5)
         self.assertIn(result.returncode, allowed, result.stderr)
         return result
 
     def host(self):
-        result, calls = self.case.run_case()
+        # This watchdog bounds the composed fake transport, not admission.
+        result, calls = self.case.run_case(timeout=60 if hasattr(self, 'clock') else 15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.case.state / 'pending').exists())
         return calls
@@ -497,7 +544,7 @@ if command in ('shutdown', 'rollback', 'start'):
         return subprocess.run(
             ['bash', str(self.base / 'runner-reset.sh'), mode, '--confirm-baseline', snapshot],
             env=dict(os.environ, RUNNER_CASE=str(self.base)),
-            text=True, capture_output=True, timeout=15)
+            text=True, capture_output=True, timeout=60 if hasattr(self, 'clock') else 15)
 
     def bootstrap(self):
         for mode in ('--record-baseline', '--bootstrap-release'):
@@ -522,6 +569,10 @@ if command in ('shutdown', 'rollback', 'start'):
         self.assertTrue((self.guest / 'active').exists())
 
     def test_whole_timeline_with_monitor_and_host_concurrently(self):
+        # Keep actual CLI/flock contention and the completion-relative timer,
+        # but do not confuse test-host starvation with a healthy observation.
+        # Real deadline exhaustion and stale-marker closure are tested below.
+        self.admission_clock()
         period = admission.seconds(admission.unit_config(
             'homelab-runner-admission-monitor.timer')['Timer']['OnUnitInactiveSec'])
         done = threading.Event()
@@ -547,21 +598,14 @@ if command in ('shutdown', 'rollback', 'start'):
                 self.invoke('--status')
                 self.invoke('--check')
                 self.sample(1, ['301'])
-                time.sleep(period + .1)
+                self.await_record(lambda data: data['job'] == 1, errors)
                 self.host()  # Busy authorized job must defer without a latch.
                 self.assertTrue((self.guest / 'active').exists(),
                                 (iteration, (self.guest / 'state/admission.json').read_text(), errors))
                 self.assertFalse((self.guest / 'cancelled').exists())
                 self.sample(1, [])
                 if iteration % 2: (self.guest / 'active').unlink()  # --once natural exit
-                time.sleep(period + .1)
-                # A concurrent close can outlast the short lock wait under
-                # test-host load. Exit 75 is the specified non-submission, not
-                # a monitor failure; wait for the ORIGINAL close to settle.
-                self.invoke('--monitor', allowed=(0, 75))
-                deadline = time.monotonic() + 3
-                while (self.guest / 'active').exists() and time.monotonic() < deadline:
-                    time.sleep(.01)
+                self.await_record(lambda data: data['phase'] == 'VETO' and data['stop'] == 'CLOSED', errors)
                 self.assertFalse((self.guest / 'active').exists())
                 commands = [json.loads(line) for line in (self.guest / 'calls').read_text().splitlines()]
                 stops = sum(c[0] == 'stop' for c in commands)
@@ -572,30 +616,99 @@ if command in ('shutdown', 'rollback', 'start'):
             self.host()
         finally:
             done.set()
-            thread.join(5)
+            thread.join(30)
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
         self.assertFalse((self.case.state / 'pending').exists())
 
     def test_lock_timeout_is_nonmutating_but_stale_monitor_alerts(self):
+        self.admission_clock()
+        attempt = self.guest / 'lock-attempt'
+        body = self.gate.read_text()
+        needle = '                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)'
+        self.assertEqual(body.count(needle), 1)
+        self.gate.write_text(body.replace(needle,
+            f'                Path({str(attempt)!r}).touch()\n' + needle))
+
+        def exhaust(args, now):
+            # Wait for the real flock attempt before advancing past its actual
+            # 250 ms deadline. Interpreter startup/CPU pressure consume none
+            # of the freshness budget in this oracle.
+            self.set_admission_time(now)
+            attempt.unlink(missing_ok=True)
+            process = subprocess.Popen(['/usr/bin/python3', '-I', '-S', str(self.gate), *args],
+                                       text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 10
+                while not attempt.exists():
+                    self.assertIsNone(process.poll(), 'CLI exited before attempting its lock')
+                    self.assertLess(time.monotonic(), deadline, 'no flock attempt')
+                    time.sleep(.005)
+                self.set_admission_time(now + 250_000_001)
+                stdout, stderr = process.communicate(timeout=10)
+                return process.returncode, stdout, stderr
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=10)
+
         session = json.loads((self.guest / 'state/admission.json').read_text())['session']
         self.invoke('--release', session, 'd' * 64, '1')
+        (self.guest / 'active').touch()
         before = (self.guest / 'state/admission.json').read_bytes()
+        marker = self.guest / 'runtime/admissible'
+        original_marker = marker.read_bytes()
         with (self.guest / 'state/lock').open('r+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             for args in (('--monitor',), ('--check',), ('--status',),
                          ('--session', 'runner-test.service', 'clean-synthetic'),
                          ('--release', session, 'd' * 64, '1')):
-                self.assertEqual(self.invoke(*args, allowed=(75,)).stdout, 'lock-busy:no-submission\n')
+                self.assertEqual(exhaust(args, 10_000_000_000), (75, 'lock-busy:no-submission\n', ''))
                 self.assertEqual((self.guest / 'state/admission.json').read_bytes(), before)
-            marker = self.guest / 'runtime/admissible'
-            data = json.loads(marker.read_text())
-            data['issued'] = 1
-            marker.write_text(json.dumps(data))
-            self.invoke('--monitor', allowed=(1,))
+                self.assertEqual(marker.read_bytes(), original_marker)
+                self.assertFalse((self.guest / 'state/revoke-request').exists())
+                self.assertTrue((self.guest / 'active').exists())
+        # The next tick retries successfully after ordinary contention; it
+        # neither consumes another release nor submits a stop.
+        self.invoke('--monitor')
+        self.assertEqual((self.guest / 'state/admission.json').read_bytes(), before)
+        self.assertTrue((self.guest / 'active').exists())
+        calls = [json.loads(line) for line in (self.guest / 'calls').read_text().splitlines()]
+        self.assertFalse(any(c[0] == 'stop' for c in calls))
+        with (self.guest / 'state/lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # Beyond two seconds, this is no longer lock-only contention.
+            # The failure handler must be requested, without mutating unlocked.
+            self.assertEqual(exhaust(('--monitor',), 13_000_000_000)[0], 1)
             self.assertEqual((self.guest / 'state/admission.json').read_bytes(), before)
+        self.invoke('--monitor')
+        record = json.loads((self.guest / 'state/admission.json').read_text())
+        self.assertEqual((record['phase'], record['stop'], record['job'], record['revoke']),
+                         ('VETO', 'CLOSED', 0, ''))
+        self.assertFalse((self.guest / 'active').exists())
+        self.assertFalse(marker.exists())
+        self.invoke('--monitor')
+        calls = [json.loads(line) for line in (self.guest / 'calls').read_text().splitlines()]
+        self.assertEqual(sum(c[0] == 'stop' for c in calls), 1, 'stale closure resubmitted stop')
         self.assertEqual(admission.unit_config('homelab-runner-admission-monitor.service')
                          ['Service']['SuccessExitStatus'], '75')
+
+    def test_delayed_monitor_reproduces_stale_veto_without_revocation(self):
+        # Reproduce the reported job=0/VETO/CLOSED/revoke='' state without a
+        # scheduler race: a three-second delay legitimately expires the marker
+        # even though this fixture's witness stub is always fresh.
+        self.admission_clock()
+        session = json.loads((self.guest / 'state/admission.json').read_text())['session']
+        self.invoke('--release', session, 'd' * 64, '1')
+        (self.guest / 'active').touch()
+        self.sample(1, ['301'])
+        self.set_admission_time(13_000_000_000)
+        self.invoke('--monitor')
+        record = json.loads((self.guest / 'state/admission.json').read_text())
+        self.assertEqual((record['phase'], record['stop'], record['job'], record['revoke']),
+                         ('VETO', 'CLOSED', 0, ''))
+        self.assertTrue((self.guest / 'cancelled').exists())
+        self.assertFalse((self.guest / 'active').exists())
 
     def test_detectable_second_assignment_is_cancelled_and_latched(self):
         self.bootstrap()
@@ -633,6 +746,10 @@ DRAIN_MUTANTS = [
      'DrainGuest', 'test_enabled_boot_and_failed_result_refuse_release'),
     ('no-lock-wait', 'admission.py', 'LOCK_WAIT_SECONDS = 0.25', 'LOCK_WAIT_SECONDS = 0',
      'DrainGuest', 'test_all_operations_wait_for_short_lock_collision'),
+    ('contention-veto', 'admission.py', '    return 75', '    return 1',
+     'DrainTimeline', 'test_lock_timeout_is_nonmutating_but_stale_monitor_alerts'),
+    ('stale-marker-renewal', 'admission.py', 'if age < 0 or age > MAX_AGE_NS:', 'if False:',
+     'DrainTimeline', 'test_delayed_monitor_reproduces_stale_veto_without_revocation'),
     ('host-cancels-first', 'runner-reset.sh', 'if admission_authorized; then printf authorized;', 'if false; then printf authorized;',
      'DrainHost', 'test_host_waits_for_bound_authorized_job_without_stop_or_pending'),
     ('host-exit-idle', 'runner-reset.sh',
