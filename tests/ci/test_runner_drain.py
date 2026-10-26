@@ -278,8 +278,10 @@ class DrainHost(unittest.TestCase):
     def authorize(self):
         case = self.case
         token, session, generation = 'c' * 64, 'a' * 64, '1'
+        # W11c binds drain authority to the runner account as well as its path.
         receipt = ('vmid=900001\nsnapshot=clean-synthetic\nhostname=example.invalid\n'
                    'service=runner-test.service\nrunner_dir=/opt/runner\n'
+                   f'runner_uid={os.getuid() or 1001}\n'
                    f'session={session}\ngeneration={generation}\nrelease={token}\n')
         for prefix in ('release-', 'completed-'):
             path = case.state / (prefix + token)
@@ -333,6 +335,25 @@ class DrainHost(unittest.TestCase):
         for path in self.case.state.glob('release-*'): path.unlink()
         result, calls = self.case.run_case('busy')
         self.assertTrue(self.case.mutations(calls), 'missing host authority was trusted')
+
+    def test_host_requires_runner_uid_in_both_receipts(self):
+        uid = os.getuid() or 1001
+        for prefix in ('release-', 'completed-'):
+            for replacement in ('', f'runner_uid={uid + 1}\n'):
+                with self.subTest(receipt=prefix, runner_uid=replacement):
+                    self.case.fresh()
+                    self.authorize()
+                    path, = self.case.state.glob(prefix + '*')
+                    receipt = path.read_text()
+                    self.assertIn(f'runner_uid={uid}\n', receipt)
+                    path.write_text(receipt.replace(f'runner_uid={uid}\n', replacement))
+                    result, calls = self.case.run_case('busy')
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(self.case.mutations(calls), [
+                        ['exec', '900001', '--', '/usr/bin/python3', '-I', '-S',
+                         '/usr/local/lib/homelab-runner/admission.py', '--hold']],
+                        'an unbound runner UID authorized draining')
+                    self.assertTrue((self.case.state / 'admission-veto').exists())
 
     def test_host_refuses_unreconciled_restored_unit(self):
         pct = self.case.bin / 'pct'
@@ -646,6 +667,8 @@ DRAIN_MUTANTS = [
     ('host-unbound-drain', 'host-admission.sh', '[[ -f $file && ! -L $file ]] || return 1',
      '[[ -f $file && ! -L $file ]] || return 0',
      'DrainHost', 'test_unbound_running_claim_does_not_bypass_closure'),
+    ('host-receipt-uid', 'host-admission.sh', ' && $(cat -- "$file") == "$receipt"', '',
+     'DrainHost', 'test_host_requires_runner_uid_in_both_receipts'),
     ('pid-reuse', 'job-witness.sh', '                    seen.intersection_update(found)\n', '',
      'DrainWitness', 'test_reappearing_worker_pid_consumes_another_observation'),
     ('publication-race', 'job-witness.sh', 'if time.monotonic() >= deadline:', 'if True:',
