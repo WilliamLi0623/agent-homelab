@@ -281,6 +281,7 @@ class WorkerIdentity(unittest.TestCase):
     def test_terminal_zombie_arriving_does_not_interrupt_observer(self):
         self.process('201', self.install / 'bin/Runner.Listener')
         witness = self.shared_witness()
+        witness.fixed_progress_clock()  # Identity oracle; scan-gap timing has separate tests.
         daemon = witness.start_ready()
         # Assemble off-tree so the fixture itself cannot expose partial writes.
         original_proc = self.proc
