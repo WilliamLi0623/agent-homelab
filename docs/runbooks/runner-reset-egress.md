@@ -1240,8 +1240,19 @@ The 10-second watchdog alone cannot detect a shorter stall that recovers in time
 As a conservative addition, the observer records `scan-progress` with generation
 and monotonic scan-start time. A gap exceeding one second between scans (including
 slow scans) is durably dirty; clean reads reject stale/missing/invalid progress.
-Waiting 0.2 seconds after each scan leaves scheduling margin; scan work and
-publication add to that interval. Slow I/O or scheduling can
+The scan performance criterion is **p99 scan time at 3,000 steady processes <=
+100 ms and at least 4x lower than the pre-change p99 measured in the same run**.
+The witness interval is scan + 0.2 s sleep + durable counter writes and must
+stay well under `MAX_SCAN_NS = 1 s`. The opt-in
+[`benchmark_runner_scan.py`](../../tests/ci/benchmark_runner_scan.py) reports
+p50/p90/p99 for before and after, source hashes and checked phase completeness.
+Run it serially with the actual pre-change identity and witness files supplied
+through `--before-identity` and `--before-witness`. It exits nonzero if the p99
+criterion fails, any phase fails (including witness or cleanup), measurements
+are incomplete, or the steady load is not 3,000 owned sleepers. Quantiles
+include failed scans; reported scan errors also prevent a successful overall
+result. Smaller runs are diagnostics only and cannot establish acceptance.
+Slow I/O or scheduling can
 produce extra resets, intentionally. Progress is written only after scan/counter
 updates; there is no wall-clock freshness decision. A stall that recovers before
 the next timer read still records a sticky gap. On graceful shutdown the same

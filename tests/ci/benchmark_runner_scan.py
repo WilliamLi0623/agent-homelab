@@ -8,6 +8,10 @@ Run serially, without test gates or other benchmark loads. JSON records source
 hashes, scan quantiles (including failures), error branches and idle CPU percent
 of one core. The idle witness executes the shipped daemon body with real clocks
 and state writes; only config/ownership and systemd notifications are fixtures.
+
+Acceptance: p99 scan time at 3,000 steady processes <= 100 ms and at least
+4x lower than the pre-change p99 measured in the same run. Every phase must
+complete successfully. Smaller smoke runs report NOT CHECKED and exit nonzero.
 """
 import argparse
 from collections import Counter
@@ -27,14 +31,92 @@ import traceback
 import test_runner_hardening as hardening
 
 
+TARGET = ('p99 scan time at 3,000 steady processes <= 100 ms and at least '
+          '4x lower than the pre-change p99 measured in the same run')
+PHASES = ('idle_scans', 'idle_witness_before', 'idle_witness_after', 'sleepers',
+          'sleepers_cleanup', 'fork_storm', 'storm_cleanup')
+
+
 def emit(**data):
     print(json.dumps(data, sort_keys=True), flush=True)
 
 
 def quantiles(values):
     ordered = sorted(values)
-    return {f'p{percent}': round(ordered[max(0, math.ceil(len(ordered) * percent / 100) - 1)], 3)
+    # Keep full precision: rounding before comparison could pass a p99 > 100 ms.
+    return {f'p{percent}': ordered[max(0, math.ceil(len(ordered) * percent / 100) - 1)]
             for percent in (50, 90, 99)} if ordered else {}
+
+
+def finite_number(value, minimum=0):
+    return type(value) in (int, float) and math.isfinite(value) and value >= minimum
+
+
+def scans_complete(results, count=None):
+    return (isinstance(results, dict) and set(results) == {'before', 'after'} and
+            all(isinstance(data, dict) and type(data.get('scans')) is int and
+                data['scans'] > 0 and (count is None or data['scans'] == count) and
+                data.get('errors') == {} and
+                all(isinstance(data.get(field), dict) and
+                    all(finite_number(data[field].get(q)) for q in ('p50', 'p90', 'p99'))
+                    for field in ('scan_ms', 'cpu_ms')) and
+                finite_number(data.get('pids_min'), 1) and
+                finite_number(data.get('pids_max'), data['pids_min'])
+                for data in results.values()))
+
+
+def witness_complete(result):
+    return (isinstance(result, dict) and result.get('exit_code') == 0 and
+            result.get('gap') is False and finite_number(result.get('scans'), 1) and
+            finite_number(result.get('wall_seconds'), .001) and
+            finite_number(result.get('cpu_seconds')) and
+            finite_number(result.get('cpu_percent_one_core')))
+
+
+def storm_complete(result):
+    return (isinstance(result, dict) and result.get('exit_code') == 0 and
+            isinstance(result.get('result'), dict) and
+            result['result'].get('failure', 'missing') is None and
+            finite_number(result['result'].get('spawned'), 1))
+
+
+class Report:
+    def __init__(self):
+        self.phases = {}
+        self.acceptance = dict(target=TARGET, status='not_checked', scan_ms={})
+
+    def record(self, phase, ok, **data):
+        self.phases[phase] = ok
+        emit(phase=phase, ok=ok, **data)
+
+    def run(self, phase, action, check):
+        try:
+            result = action()
+            self.record(phase, check(result), result=result)
+            return result
+        except Exception as error:
+            self.record(phase, False, error=type(error).__name__)
+            return None
+
+    def performance(self, results, sleepers):
+        self.acceptance['scan_ms'] = {name: data.get('scan_ms', {})
+                                      for name, data in (results or {}).items()}
+        if sleepers == 3000 and self.phases.get('sleepers'):
+            before = results['before']['scan_ms']['p99']
+            after = results['after']['scan_ms']['p99']
+            passed = 0 < after <= 100 and before >= 4 * after
+            self.acceptance.update(status='pass' if passed else 'fail',
+                                   speedup=before / after if after > 0 else None)
+        emit(phase='acceptance', **self.acceptance)
+
+    def finish(self):
+        missing = [phase for phase in PHASES if phase not in self.phases]
+        failed = [phase for phase, ok in self.phases.items() if not ok]
+        complete = not missing and not failed
+        passed = complete and self.acceptance['status'] == 'pass'
+        emit(phase='summary', complete=complete, missing=missing, failed=failed,
+             acceptance=self.acceptance, exit_code=0 if passed else 1)
+        return 0 if passed else 1
 
 
 def stop_children(children):
@@ -163,8 +245,18 @@ def main():
     parser.add_argument('--storm-seconds', type=float, default=20)
     parser.add_argument('--idle-seconds', type=float, default=10)
     args = parser.parse_args()
-    if min(args.sleepers, args.scans, args.storm_width, args.storm_seconds, args.idle_seconds) <= 0:
-        parser.error('all sizes and durations must be positive')
+    if not all(finite_number(value) and value > 0 for value in
+               (args.sleepers, args.scans, args.storm_width, args.storm_seconds, args.idle_seconds)):
+        parser.error('all sizes and durations must be positive and finite')
+    report = Report()
+    try:
+        benchmark(args, report)
+    except Exception as error:
+        report.record('benchmark', False, error=type(error).__name__)
+    return report.finish()
+
+
+def benchmark(args, report):
     identities = dict(before=args.before_identity.read_text(),
                       after=(hardening.DEPLOY / 'worker_identity.py').read_text())
     witnesses = dict(before=args.before_witness.read_text(),
@@ -178,10 +270,12 @@ def main():
         root = Path(temporary)
         fixtures = {name: fixture(root / name, source) for name, source in identities.items()}
         modules = {name: item[1] for name, item in fixtures.items()}
-        emit(phase='idle_scans', results=scans(modules, count=args.scans))
+        report.run('idle_scans', lambda: scans(modules, count=args.scans),
+                   lambda result: scans_complete(result, args.scans))
         for name, (helper, _) in fixtures.items():
-            emit(phase='idle_witness', version=name,
-                 result=idle_witness(root / name, helper, witnesses[name], args.idle_seconds))
+            report.run('idle_witness_' + name,
+                       lambda: idle_witness(root / name, helper, witnesses[name], args.idle_seconds),
+                       witness_complete)
         children = []
         try:
             for _ in range(args.sleepers):
@@ -193,14 +287,18 @@ def main():
                     if time.monotonic() > deadline:
                         raise RuntimeError('sleeper exec did not finish')
                     time.sleep(.001)
-            emit(phase='sleepers', requested=args.sleepers, started=len(children),
-                 results=scans(modules, count=args.scans))
-        except OSError as error:
-            emit(phase='sleepers_unavailable', requested=args.sleepers, started=len(children),
-                 error=f'{type(error).__name__}: errno={error.errno}')
-            return 1
+            results = scans(modules, count=args.scans)
+            # A load that exited during measurement is not steady evidence.
+            steady = all(child.poll() is None for child in children)
+            report.record('sleepers', steady and scans_complete(results, args.scans),
+                          requested=args.sleepers, started=len(children), steady=steady, results=results)
+            report.performance(results, args.sleepers)
+        except Exception as error:
+            report.record('sleepers', False, requested=args.sleepers, started=len(children),
+                          error=type(error).__name__)
+            return
         finally:
-            stop_children(children)
+            report.run('sleepers_cleanup', lambda: stop_children(children), lambda _: True)
         context = multiprocessing.get_context('spawn')
         stop = context.Event()
         reader, writer = context.Pipe(duplex=False)
@@ -209,17 +307,21 @@ def main():
         writer.close()
         try:
             time.sleep(.25)
-            emit(phase='fork_storm', width=args.storm_width,
-                 results=scans(modules, seconds=args.storm_seconds))
+            report.run('fork_storm', lambda: scans(modules, seconds=args.storm_seconds), scans_complete)
         finally:
-            stop.set()
-            churn.join(timeout=20)
-            if churn.is_alive():
-                raise RuntimeError('storm did not stop; inspect owned benchmark process')
-            emit(phase='storm_cleanup', exit_code=churn.exitcode,
-                 result=reader.recv() if reader.poll() else None)
-            reader.close()
-    return 0
+            def cleanup():
+                try:
+                    stop.set()
+                    churn.join(timeout=20)
+                    if churn.is_alive():
+                        churn.terminate()
+                        churn.join(timeout=5)
+                        raise RuntimeError('storm did not stop cooperatively')
+                    return dict(exit_code=churn.exitcode,
+                                result=reader.recv() if reader.poll() else None)
+                finally:
+                    reader.close()
+            report.run('storm_cleanup', cleanup, storm_complete)
 
 
 if __name__ == '__main__':

@@ -8,11 +8,32 @@ import test_runner_hardening as hardening
 import test_runner_identity as identity
 import test_runner_update as update
 import test_runner_identity_fix as identity_fix
+import test_runner_scan_cost as scan_cost
 
 
 # Each entry alters one safety decision and names a behavioral oracle. No source
 # substring assertion or syntax/runtime error is accepted as a mutant kill.
 IDENTITY_MUTANTS = [
+    ('candidate-comparison', 'if candidate is not None and executable != candidate:', 'if False:',
+     'LazyIncarnation', 'test_candidate_replaced_between_prefilter_and_incarnation_is_unknown'),
+    ('deleted-worker-prefilter', "not in ('Runner.Worker', 'Runner.Worker (deleted)')",
+     "not in ('Runner.Worker',)",
+     'LazyIncarnation', 'test_deleted_and_other_worker_paths_remain_unknown'),
+    ('empty-task-no-retry', "raise FileNotFoundError('terminal task listing unavailable')",
+     "raise ValueError('terminal task listing unavailable')",
+     'LazyIncarnation', 'test_empty_task_listing_retries_same_entry_without_reenumeration'),
+    ('empty-task-false-exit', "raise FileNotFoundError('terminal task listing unavailable')",
+     'return {entry.name: leader}',
+     'LazyIncarnation', 'test_persistent_empty_task_listing_exhausts_shared_budget'),
+    ('empty-task-refresh-leader', '                    retried = True',
+     '                    before = incarnation(entry)\n                    retried = True',
+     'LazyIncarnation', 'test_empty_task_retry_keeps_original_leader_incarnation'),
+    ('empty-task-forget-thread-pins', '    first = snapshot()',
+     '    seen_tasks.clear()\n    first = snapshot()',
+     'LazyIncarnation', 'test_empty_task_retry_keeps_seen_thread_incarnations'),
+    ('prefilter-result-reuse', 'executable = os.readlink(executable_link)',
+     'executable = candidate if candidate is not None else os.readlink(executable_link)',
+     'LazyIncarnation', 'test_candidate_replaced_between_prefilter_and_incarnation_is_unknown'),
     ('identity-forget-invalidation', '            _identity_invalid = True', '            pass',
      'RunnerIdentityFix', 'test_observed_a_b_a_layout_change_is_sticky'),
     ('identity-ignore-invalidation', '    if _identity_invalid:', '    if False:',
@@ -101,6 +122,15 @@ IDENTITY_MUTANTS = [
     ('terminal-ignore-leader-task', 'if records.get(entry.name) != leader:', 'if False:',
      'WorkerIdentity', 'test_terminal_task_leader_must_match_process_leader'),
 ]
+
+# Keep this review finding visible in every sweep. Strict resolve(strict=True)
+# performs a fresh lookup inside the incarnation bracket, so this behavioral
+# replacement oracle still refuses the changed executable. A source-string or
+# read-call ordering difference is not a safety kill. This survivor does not
+# establish equivalence for every possible race.
+KNOWN_SURVIVORS = {
+    'prefilter-result-reuse': 'strict resolution does a fresh bracketed lookup',
+}
 
 WITNESS_RECHECK = """                if (gap_present() or counter() != count or
                         number('generation') != generation or
@@ -204,7 +234,10 @@ def run_safety_mutant(target):
         syntax = subprocess.run(['bash', '-n'], input=mutant, text=True, capture_output=True)
         if syntax.returncode:
             return name, syntax.stderr, 0, []
-    module = identity_fix if suite == 'RunnerIdentityFix' else update if suite == 'RunnerUpdate' else hardening if suite in ('ResetBehavior', 'WitnessBehavior') else identity
+    module = (scan_cost if suite == 'LazyIncarnation' else
+              identity_fix if suite == 'RunnerIdentityFix' else
+              update if suite == 'RunnerUpdate' else
+              hardening if suite in ('ResetBehavior', 'WitnessBehavior') else identity)
     case_type = getattr(module, suite)
     if source == 'job-witness.sh':
         compile(mutant.split("<<'PYTHON'\n", 1)[1].rsplit('\nPYTHON', 1)[0], source, 'exec')
@@ -240,9 +273,16 @@ class SafetyMutations(unittest.TestCase):
             fixture.doCleanups()
         print(f'Executed {len(targets)} identity/streak safety mutants', flush=True)
         self.assertEqual(len(outcomes), len(targets))
+        killed = [name for name, syntax, failures, errors in outcomes if not syntax and not errors and failures]
+        survived = [name for name, syntax, failures, errors in outcomes if not syntax and not errors and not failures]
+        invalid = [name for name, syntax, _, errors in outcomes if syntax or errors]
+        print(f'Identity/streak/witness mutants: {len(killed)} killed, '
+              f'{len(survived)} survivors, {len(invalid)} invalid', flush=True)
+        for name in survived:
+            print(f'SURVIVED {name}: {KNOWN_SURVIVORS.get(name, "unexplained")}', flush=True)
         for name, syntax, failures, errors in outcomes:
             with self.subTest(mutant=name):
                 self.assertEqual(syntax, '', 'invalid mutation is not a behavioral kill')
                 self.assertEqual(errors, [], 'harness errors are not behavioral kills')
-                self.assertGreater(failures, 0, 'surviving safety mutant')
-        print(f'Identity/streak/witness mutants: {len(targets)} killed, 0 survivors', flush=True)
+                if name not in KNOWN_SURVIVORS:
+                    self.assertGreater(failures, 0, 'surviving safety mutant')

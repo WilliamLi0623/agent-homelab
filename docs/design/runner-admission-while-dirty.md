@@ -111,8 +111,12 @@ The [reset/egress runbook](../runbooks/runner-reset-egress.md),
 controls and their limits. Source inspection for this proposal found:
 
 - At the original proposal base, the root witness waited 0.5 seconds after
-  each process scan. WITFIX2 reduces that wait to 0.2 seconds; scan work adds
-  to the interval. It retains a job counter, observation gaps, generation
+  each process scan. WITFIX2 reduces that wait to 0.2 seconds. Its criterion is
+  **p99 scan time at 3,000 steady processes <= 100 ms and at least 4x lower than
+  the pre-change p99 measured in the same run**, with p50/p90/p99 reported.
+  Scan + 0.2 s sleep + durable counter writes must stay well under
+  `MAX_SCAN_NS = 1 s`; a median alone does not establish this margin.
+  It retains a job counter, observation gaps, generation
   and monotonic scan progress. A scan
   gap over one second is DIRTY; the service watchdog is ten seconds.
 - The runner depends on the witness and egress services through `BindsTo`
