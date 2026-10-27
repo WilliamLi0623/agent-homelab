@@ -161,7 +161,7 @@ git init --bare --template= "$SCRATCH/bundle-check.git"
 git -C "$SCRATCH/bundle-check.git" bundle verify \
   "$ARTIFACT_DIR/hermes-agent-v0.22.4.bundle"
 git -C "$SCRATCH/bundle-check.git" bundle list-heads \
-  "$ARTIFACT_DIR/hermes-agent-v0.22.4.bundle" refs/tags/v0.22.4
+  "$ARTIFACT_DIR/hermes-agent-v0.22.4.bundle" refs/tags/hermes-v0.22.4-pin
 
 # Extract only into fresh scratch subdirectories; no archived program is run.
 python3 - "$ARTIFACT_DIR" "$SCRATCH" <<'PY'
@@ -201,14 +201,43 @@ python3 tools/provisioning/preflight.py --offline \
   --artifact-dir "$ARTIFACT_DIR"
 ```
 
+## Observations from an isolated trial (2026-10-27, orchestrator-reported)
+
+These are operator-reported results of one trial in an isolated guest. They are
+not independently reverified here and are not acceptance evidence.
+
+- **Bundle:** inside a repository, `git bundle verify` passed (the output
+  said the bundle records a complete history) and the bundle lists exactly one ref,
+  `refs/tags/hermes-v0.22.4-pin` (not `refs/tags/v0.22.4`). Fetching that tag
+  into a new repository worked. A plain `git clone` of the bundle failed once in
+  that trial (cause not investigated); `fetch` of the tag worked. The `build.log` error above
+  is therefore consistent with running the check outside a repository; the
+  receipt-size discrepancy above is unchanged.
+- **Offline start:** the scratch tree (the extracted cache and tool tarballs and
+  the checkout of the fetched tag, as listed in the trial record) was
+  bind-mounted over the original absolute paths in a new network and mount
+  namespace. There `hermes --version` ran (it reported Python 3.14.4) and
+  `hermes config check` printed configuration version 51; the latter's exit status
+  (120) was taken from a command piped into `head`, so it is not used as pass
+  evidence. The network was confirmed blocked inside the namespace. Only start and
+  configuration reading were exercised.
+- **Kanban probe:** offline, one `hermes kanban dispatch` pass spawned a worker
+  for a task created with a loopback fake provider selected. The worker exited
+  with code 1 after logging "Kanban owner refused: Kanban execution unknown;
+  retained by owner", and the fake provider received no request. The cause of
+  that refusal was not investigated. Whether a correctly configured gateway and
+  owner path runs a worker against a provider is **not** established.
+
 ## Acceptance still open
 
 - Real bundle verification, archive extraction, full source revision and lockfile
   inspection, receipt reconciliation, dependency closure and reproducible rebuild.
 - A clean **offline re-install**, working owner-selected launcher, and target
   platform compatibility, using only reviewed local inputs with network disabled.
-- A behavioral Kanban test with a **fake provider**, covering the launcher and
-  ops/forced-command integration without real credentials or live mutations.
+- A behavioral Kanban test with a **fake provider** that reaches the model
+  call through a configured gateway and owner, covering the launcher and
+  ops/forced-command integration without real credentials or live mutations
+  (the 2026-10-27 probe above stopped at the owner refusal, cause not investigated).
 - Trusted **upstream signature** verification and complete dependency notices.
 - The owner’s **live upgrade decision**, deployment acceptance and release gates.
 
