@@ -36,6 +36,11 @@ statements about the live runner are superseded by this one.
 - **Status of W11:** the source of PRs #106-#117 stays on `main` but is not
   installed on the runner. Its live acceptance is incomplete and its design has
   an unresolved tension with heavy CI; no claim of closure is made.
+- **Still open after the rollback:** on the restored pre-W11 runner a heavy
+  Go job was again canceled by a runner shutdown signal (the older witness
+  exits under heavy CI and the runner is bound to it); the main-push CI went
+  green only after a rerun of the failed job. Rerunning a canceled job after the
+  whole run completes is the interim handling; no durable fix is chosen.
 - **Open:** the runner-reset STUCK/dirty-busy tolerance problem that W11
   was meant to fix is back (every PR CI plus its main-push CI exceeds the
   original busy tolerance; the temporary larger tolerance is in place). A
