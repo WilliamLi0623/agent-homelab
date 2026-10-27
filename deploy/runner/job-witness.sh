@@ -26,7 +26,7 @@ import time
 state = Path(sys.argv[1])
 args = sys.argv[2:]
 proc = Path('/proc')
-# Poll twice per second; a scan interval exceeding one second is uncertainty,
+# Wait 0.2 seconds between scans; an interval exceeding one second is uncertainty,
 # even if shorter than systemd's watchdog window. Only monotonic time is used.
 MAX_SCAN_NS = 1_000_000_000
 stopping = False
@@ -336,7 +336,7 @@ try:
                         notify('READY=1')
                         ready = True
                     notify('WATCHDOG=1')  # After durable authority and atomic liveness publication.
-                    time.sleep(.5)
+                    time.sleep(.2)
                 # Reached ONLY on graceful SIGTERM/SIGINT, never on error/exit.
                 if time.monotonic_ns() - last_scan > MAX_SCAN_NS:
                     count = record_gap(count, generation)

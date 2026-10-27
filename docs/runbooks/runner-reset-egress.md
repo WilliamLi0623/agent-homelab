@@ -1131,8 +1131,8 @@ but cannot make the remote assignment atomic with host shutdown.
 
 This periodic observer is **not a guarantee of a reset before every job**.
 Back-to-back jobs can start before the timer/idle window. Both the root
-witness (every half second) and resetter use the same `worker_identity.py`
-scanner. A Worker must have the configured canonical `/proc/PID/exe` and its
+witness (a 0.2-second wait after each scan) and resetter use the same
+`worker_identity.py` scanner. A Worker must have the configured canonical `/proc/PID/exe` and its
 immediate parent must have the configured Listener executable. PID starttime
 and parentage are re-read to reject an identity change during a matched scan.
 Process names are not authority: job-owned Python/sleep processes can call
@@ -1144,6 +1144,16 @@ exit. During initial observation the resetter refuses without shutdown,
 rollback or service stop; if uncertainty occurs in the read-back after a STUCK stop, it
 retains both STUCK and pending instead. Witness failure retains its uncertainty
 marker and cannot prepare a clean baseline.
+
+The scanner first reads the executable link to skip unrelated processes without
+opening their `stat` files. A possible Worker is then authenticated using a fresh
+executable read bracketed by incarnation checks; the prefilter result cannot
+supply identity or lineage. A changed candidate executable refuses the scan.
+Exec into a Worker after an unrelated executable was sampled is detected on a
+later scan, the same sampling limit as before. Reuse before the authentication
+window with the same Worker image must still pass the new process's Listener
+checks and reports busy; reuse during that window is uncertainty.
+
 An ENOENT is discarded after rechecking that the process entry itself is gone,
 or, for a missing executable link, proving the retained group terminal. That
 proof requires a leader in state `Z` or `X`, every task in state `Z`/`X` in two
@@ -1166,6 +1176,16 @@ or LXC behavior; those remain target-environment verification gates.
 Read/permission errors are unknown, not absent; detected replacement of
 a running configured binary is unknown. Proc sampling is not an atomic process
 snapshot and does not provide binary attestation or per-job isolation.
+
+The bounded missing-executable/task retries retain the same incarnation
+locally, including an empty task directory during final teardown. An empty
+listing alone is never exit proof: the process must vanish or a fresh complete
+group must pass the existing checks. An identity change, permission failure or
+incomplete enumeration still invalidates the whole observation: retrying just that entry
+with a new identity would discard uncertainty while retaining earlier PID
+observations. The witness discards the partial set, revalidates configuration
+and enumerates again, at most three attempts within the unchanged one-second
+budget. A pinned installation change remains terminal for that observer.
 
 The witness increments a durable counter once for each new authenticated PID
 observed during its process lifetime. Restart may double-count (safe dirty
@@ -1220,7 +1240,8 @@ The 10-second watchdog alone cannot detect a shorter stall that recovers in time
 As a conservative addition, the observer records `scan-progress` with generation
 and monotonic scan-start time. A gap exceeding one second between scans (including
 slow scans) is durably dirty; clean reads reject stale/missing/invalid progress.
-Polling twice per second leaves scheduling margin. Slow I/O or scheduling can
+Waiting 0.2 seconds after each scan leaves scheduling margin; scan work and
+publication add to that interval. Slow I/O or scheduling can
 produce extra resets, intentionally. Progress is written only after scan/counter
 updates; there is no wall-clock freshness decision. A stall that recovers before
 the next timer read still records a sticky gap. On graceful shutdown the same

@@ -110,8 +110,10 @@ The [reset/egress runbook](../runbooks/runner-reset-egress.md),
 [hardening checklist](../ci-runner-hardening.md) describe the current source
 controls and their limits. Source inspection for this proposal found:
 
-- The root witness samples processes twice per second. It retains a job
-  counter, observation gaps, generation and monotonic scan progress. A scan
+- At the original proposal base, the root witness waited 0.5 seconds after
+  each process scan. WITFIX2 reduces that wait to 0.2 seconds; scan work adds
+  to the interval. It retains a job counter, observation gaps, generation
+  and monotonic scan progress. A scan
   gap over one second is DIRTY; the service watchdog is ten seconds.
 - The runner depends on the witness and egress services through `BindsTo`
   and `After`. A recovered short witness stall can mark the guest DIRTY
