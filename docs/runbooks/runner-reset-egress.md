@@ -816,8 +816,11 @@ rolled back; they are not the durable reset evidence.
    exclusive lock, durable active marker and an initial proc scan. The runner
    must remain inadmissible while witness initialization is delayed. The
    watchdog is sent only by the progressing scan loop, never a separate thread.
-   On the real guest, observe READY and the first durable `scan-progress`
-   write, then confirm progress continues. Before enabling even the dry-run
+   On the real guest, observe READY and the first atomically published
+   `scan-progress` value, then confirm progress continues. The two liveness
+   files (`scan-progress`, `observation`) are ephemeral evidence written
+   without fsync; the durable authority is the generation, active marker,
+   jobs-seen counter, gap and clean-baseline state. Before enabling even the dry-run
    timer, run an authorized stress workload with short-lived processes under
    real CI load; record scan intervals, witness restarts, readiness and gap
    state. Normal scans must remain well below the one-second gap limit.
