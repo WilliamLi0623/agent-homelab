@@ -1,5 +1,47 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-10-27 (later), W11 B+C live deployment rolled back by owner decision
+
+Updated by the orchestrator at source `main` `9dfe719` on
+`agent/board10-20261027`. Facts come from the host intent log and fresh
+read-backs on 2026-10-27 (UTC) and are **not independently reverified in this
+documentation update**. This checkpoint grants no publication approval and
+closes no V3-ACC row. A01/C-01 stays **OPEN**. The checkpoint immediately
+below (W11 B+C deployed) is retained unchanged as historical evidence; its
+statements about the live runner are superseded by this one.
+
+- **Decision:** after the live findings below, the owner decided to return the
+  runner to its pre-W11 behaviour. The orchestrator did so without deleting
+  any snapshot: old host scripts (hash-verified against the pre-W11 backup),
+  old guest witness and identity files (hash-verified against the pre-W11
+  snapshot), the W11 units and drop-ins moved aside in the guest, the managed
+  runner service enabled again, a new baseline snapshot taken as the newest, the
+  host configuration pointed at it (idle window and busy-tick limit as before
+  W11). A verified pending latch (an unconfirmed managed stop with the runner
+  confirmed stopped and no Worker) was cleared before the rollback under the
+  owner's earlier authorization. W11 receipts and evidence are archived on the
+  host; the intermediate and W11 snapshots are retained for the owner to retire.
+- **Why:** under real CI (the Go build job: about 3,500 processes, load average
+  21-23 on 20 cores) the witness recorded observation gaps. Pre-W11 a gap only
+  marked the guest dirty; with W11 the admission monitor fails closed on the
+  same gap and stops the runner, canceling the in-flight job. Measured
+  contributing causes: the witness scan costs about 80 microseconds per
+  process; liveness-file fsync under heavy writeback (sandbox benchmark; real
+  CI IO pressure was low); CPU saturation delaying the multi-hop reader; and an
+  upstream `--once` race that can assign a queued job in the boundary second
+  after a job ends (the job is lost and later canceled). Source mitigations
+  (fsync-free liveness files, a cheaper scan, a lower-priority runner service)
+  were built and reviewed on side branches but are **not merged and not
+  deployed**; whether to merge them as source only is the owner's decision.
+- **Status of W11:** the source of PRs #106-#117 stays on `main` but is not
+  installed on the runner. Its live acceptance is incomplete and its design has
+  an unresolved tension with heavy CI; no claim of closure is made.
+- **Open:** the runner-reset STUCK/dirty-busy tolerance problem that W11
+  was meant to fix is back (every PR CI plus its main-push CI exceeds the
+  original busy tolerance; the temporary larger tolerance is in place). A
+  durable alternative (for example ephemeral runner registration, which needs
+  new credentials and an owner decision) is not chosen.
+
 ## Checkpoint: 2026-10-27, X1-X9 source merged, W11 B+C deployed on the runner
 
 Updated by the orchestrator at source `main` `f7aafb2` on
