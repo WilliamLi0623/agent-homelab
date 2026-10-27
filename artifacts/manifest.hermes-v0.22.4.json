@@ -1,0 +1,251 @@
+{
+  "manifest_revision": 1,
+  "site": {
+    "os": "ubuntu-24.04",
+    "architecture": "amd64",
+    "storage": "local-directory",
+    "network": {
+      "mode": "bridge",
+      "egress": "restricted",
+      "pve_transport": "https",
+      "ssh": "forced-command"
+    },
+    "worker_vmids": {
+      "first": 3000,
+      "last": 3099
+    },
+    "template_vmids": [
+      3900,
+      3901
+    ],
+    "ops_inputs": [
+      "HOMELAB_OPS_MCP_PVE_BASE_URL",
+      "HOMELAB_OPS_MCP_PVE_NODE",
+      "HOMELAB_OPS_MCP_SSH_HOSTS",
+      "HOMELAB_OPS_MCP_MAX_WORKERS",
+      "HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS",
+      "HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES",
+      "HOMELAB_OPS_MCP_MAX_LARGE",
+      "HOMELAB_OPS_MCP_VM101_MAX_RUNS",
+      "HOMELAB_OPS_MCP_STATE_PATH",
+      "HOMELAB_OPS_MCP_CLIENT_GENERATION",
+      "HOMELAB_OPS_MCP_AUDIT_PATH",
+      "HOMELAB_OPS_MCP_VM101_HOST",
+      "HOMELAB_OPS_MCP_SSH_BINARY",
+      "HOMELAB_OPS_MCP_PVE_TOKEN",
+      "HOMELAB_OPS_MCP_WORKER_HOSTS_FILE",
+      "HOMELAB_OPS_MCP_SSH_KNOWN_HOSTS_FILE",
+      "HOMELAB_OPS_MCP_SSH_IDENTITY_FILE",
+      "HOMELAB_OPS_MCP_SSH_LOGIN_FILE",
+      "HOMELAB_OPS_MCP_PVE_CA_FILE",
+      "HOMELAB_OPS_MCP_CUSTODY_ROOT"
+    ],
+    "limits": {
+      "max_workers": 2,
+      "max_large": 1,
+      "vm101_max_runs": 1
+    },
+    "private_state": {
+      "directory": "/var/lib/offline-records/ops",
+      "directory_mode": "0700",
+      "file_mode": "0600",
+      "owner": "service-account",
+      "state_path": "/var/lib/offline-records/ops/state.json",
+      "audit_path": "/var/lib/offline-records/ops/audit.jsonl"
+    }
+  },
+  "artifacts": [
+    {
+      "id": "hermes-environment",
+      "consumer": "hermes-environment",
+      "status": "unresolved",
+      "version": "0.22.4",
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "hermes-tools-v0.22.4-linux-amd64.tar.gz",
+      "sha256": "9dc9c7c0c7b8397ad818c510153129adc321b258a4110ca7388621d24d32ebe0",
+      "build_recipe": null,
+      "provenance": null,
+      "requires": [
+        "hermes-cache",
+        "hermes-source",
+        "hermes-uv-lock",
+        "hermes-package-lock",
+        "hermes-pm-lock",
+        "hermes-license",
+        "hermes-build-log"
+      ]
+    },
+    {
+      "id": "hermes-launcher",
+      "consumer": "hermes-launcher",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": [
+        "hermes-environment"
+      ]
+    },
+    {
+      "id": "homelab-ops-mcp",
+      "consumer": "homelab-ops-mcp",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "homelab-run-agent",
+      "consumer": "homelab-run-agent",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "worker-template-standard",
+      "consumer": "worker-template-standard",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "worker-template-large",
+      "consumer": "worker-template-large",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "hermes-cache",
+      "consumer": "dependency",
+      "status": "unresolved",
+      "version": "0.22.4",
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "hermes-cache-v0.22.4-linux-amd64.tar.gz",
+      "sha256": "9817012b144ab43e99d6682aeff4c0e9a0964cb2afd43ee836320b234bf97040",
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "hermes-source",
+      "consumer": "dependency",
+      "status": "unresolved",
+      "version": "0.22.4",
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "hermes-agent-v0.22.4.bundle",
+      "sha256": "ffc56b6fafb7d0f28e8abfe7be1f2e2405c9b875ddc74f210a186e7da2f87879",
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "hermes-uv-lock",
+      "consumer": "dependency",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "uv.lock",
+      "sha256": "97367c6bf21aa3711bae5aa0d0662d9a68585a03a2a9d11cd9b17393435c4f91",
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "hermes-package-lock",
+      "consumer": "dependency",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "package-lock.json",
+      "sha256": "df1b7642914e63e11c87cd22a7e48e6d99d84bff5642e07bf8bb9b08e86dc803",
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "hermes-pm-lock",
+      "consumer": "dependency",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "pm-lock.json",
+      "sha256": "172dbe11404b0305e81c2cea4597cb8d680e642ea7f0591a79d7a305af5a0661",
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "hermes-license",
+      "consumer": "dependency",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "LICENSE.hermes",
+      "sha256": "821556e6336796450ab852d375117b48a4887e71d255794fd6318d99982a5ab6",
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
+      "id": "hermes-build-log",
+      "consumer": "dependency",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "build.log",
+      "sha256": "f8d7069a2b55f54a354e3be0abd5c7c5238d0822274bb96fdfe16a9cc9e369da",
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    }
+  ]
+}
