@@ -1,5 +1,67 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-10-27, X1-X9 source merged, W11 B+C deployed on the runner
+
+Updated by the orchestrator at source `main` `f7aafb2` on
+`agent/board9-20261027`. Merge, review and CI facts are reported from Git,
+GitHub and the recorded reviews. The live operation facts are reported from
+the host intent log and fresh read-backs made on 2026-10-26/27 (UTC); they are
+**not independently reverified in this documentation update**. This checkpoint
+grants no publication approval and closes no V3-ACC row. A01/C-01 stays
+**OPEN** (W11 is the bounded B+C closure only). Every older checkpoint and
+everything below it is retained unchanged as historical evidence.
+
+### Reported merged PRs since #102
+
+#105 `0bb989e` Python contracts job budget; #106 X1 trust-input pins and
+identity latch; #107 X3 fenced native SSH run transport; #109 race job budget
+and X2 worker slots with journal bootstrap; #110 W11b drain-one-job admission
+and explicit baseline bootstrap; #112 X2 allocation; #113 W11c runner
+self-update layouts and ownership binding; #114 X4 native run lifecycle; #115
+W11 composed timeline; #116 X5 durable result custody and `retain_run`; #117 X9
+production composed regression (`f7aafb2`). PRs #108 and #111 were closed as
+superseded by #110 and #113. All merges are merge commits.
+
+### W11 B+C live deployment (owner-authorized, UTC 2026-10-26/27)
+
+- Host `runner-reset.sh` and `host-admission.sh` and the guest admission bundle
+  (`admission.py`, `job-witness.sh`, `worker_identity.py`, four admission
+  units, the runner drop-in, `admission.conf`, identity config with the runner
+  UID) were installed from `main` `f7aafb2` after SHA-256 verification.
+- The managed runner unit is **disabled for boot**. The witness baseline was
+  re-set for the new snapshot with runner and witness stopped. The first
+  W11 baseline snapshot was recorded and bootstrapped; the first acceptance job
+  was assigned while a spurious admission VETO (job 0) stopped the runner. The
+  first-release authority was therefore consumed. By the owner's delegated
+  decision the evidence was archived (not deleted), the bootstrap receipts were
+  moved aside, and a second W11 baseline snapshot was built with a **diagnostic** monitor
+  wrapper, then recorded and bootstrapped. One earlier intermediate snapshot is unused because its witness identity
+  config lacked the runner UID; its retirement is the owner's decision.
+- Acceptance observed on the second W11 baseline snapshot: three harmless acceptance jobs
+  each completed successfully with no cancellation; one generation per job;
+  the host reset and released a new generation between them; a deliberately
+  queued second job stayed queued and ran in the next generation. Host
+  `IDLE_SECONDS`/`DIRTY_BUSY_TICKS` are back to 30/60.
+- **Live finding under real CI:** the first real CI job (Go build, vet and
+  test) was canceled after the witness recorded an observation gap. Synthetic
+  stress in the guest reproduced a scan interval above the 1 s bound; the
+  orchestrator's hypothesis (four fsyncs per witness loop on a spinning-disk
+  ZFS dataset under writeback) is not yet measured. A source fix (liveness
+  files written without fsync, authority files unchanged) is in progress.
+- **Open:** the cause of the one spurious VETO at job assignment is not
+  established (witness scan interval is about 0.54 s against a 1 s bound under
+  idle, IO and CPU stress; it did not recur in three later cycles). A VETO with
+  a zero counter is not reset by the host and needs a source fix. NOT-RUN items
+  4-7 of the runbook list (witness stall and fault injection, concurrency
+  cadence, lost-reply windows, no-sudo/egress canary) remain open, as do
+  A4/unmanaged Listener and storage identity.
+
+**We are here:** X1-X9 are merged and W11 B+C is live on the second W11 baseline snapshot.
+Next: remove the diagnostic wrapper after the VETO cause is found, fix the
+zero-counter VETO recovery, then W12 live stages (new restricted Proxmox token
+requires the owner), and W10 manifest entries and Hermes upgrade decision.
+
+
 ## Checkpoint: 2026-10-21, COREGAP source packages W1-W9 merged
 
 Updated by BOARD8 using `BOARD8-TASK.md` at source main `1f72781`,
