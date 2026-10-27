@@ -29,16 +29,15 @@ superseded by #110 and #113. All merges are merge commits.
   units, the runner drop-in, `admission.conf`, identity config with the runner
   UID) were installed from `main` `f7aafb2` after SHA-256 verification.
 - The managed runner unit is **disabled for boot**. The witness baseline was
-  re-set for the new snapshot with runner and witness stopped. Snapshot
-  `runner-filtered-8` was recorded and bootstrapped; the first acceptance job
+  re-set for the new snapshot with runner and witness stopped. The first
+  W11 baseline snapshot was recorded and bootstrapped; the first acceptance job
   was assigned while a spurious admission VETO (job 0) stopped the runner. The
   first-release authority was therefore consumed. By the owner's delegated
   decision the evidence was archived (not deleted), the bootstrap receipts were
-  moved aside, and `runner-filtered-9` was built with a **diagnostic** monitor
-  wrapper, then recorded and bootstrapped. Snapshot `runner-filtered-7` is an
-  unused intermediate (its witness identity config lacked the runner UID);
+  moved aside, and a second W11 baseline snapshot was built with a **diagnostic** monitor
+  wrapper, then recorded and bootstrapped. An earlier unused intermediate snapshot ( (its witness identity config lacked the runner UID);
   retirement is the owner's decision.
-- Acceptance observed on `runner-filtered-9`: three harmless acceptance jobs
+- Acceptance observed on the second W11 baseline snapshot: three harmless acceptance jobs
   each completed successfully with no cancellation; one generation per job;
   the host reset and released a new generation between them; a deliberately
   queued second job stayed queued and ran in the next generation. Host
@@ -51,7 +50,7 @@ superseded by #110 and #113. All merges are merge commits.
   cadence, lost-reply windows, no-sudo/egress canary) remain open, as do
   A4/unmanaged Listener and storage identity.
 
-**We are here:** X1-X9 are merged and W11 B+C is live on `runner-filtered-9`.
+**We are here:** X1-X9 are merged and W11 B+C is live on the second W11 baseline snapshot.
 Next: remove the diagnostic wrapper after the VETO cause is found, fix the
 zero-counter VETO recovery, then W12 live stages (new restricted Proxmox token
 requires the owner), and W10 manifest entries and Hermes upgrade decision.
