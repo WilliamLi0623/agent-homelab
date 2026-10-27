@@ -35,13 +35,19 @@ superseded by #110 and #113. All merges are merge commits.
   first-release authority was therefore consumed. By the owner's delegated
   decision the evidence was archived (not deleted), the bootstrap receipts were
   moved aside, and a second W11 baseline snapshot was built with a **diagnostic** monitor
-  wrapper, then recorded and bootstrapped. An earlier unused intermediate snapshot ( (its witness identity config lacked the runner UID);
-  retirement is the owner's decision.
+  wrapper, then recorded and bootstrapped. One earlier intermediate snapshot is unused because its witness identity
+  config lacked the runner UID; its retirement is the owner's decision.
 - Acceptance observed on the second W11 baseline snapshot: three harmless acceptance jobs
   each completed successfully with no cancellation; one generation per job;
   the host reset and released a new generation between them; a deliberately
   queued second job stayed queued and ran in the next generation. Host
   `IDLE_SECONDS`/`DIRTY_BUSY_TICKS` are back to 30/60.
+- **Live finding under real CI:** the first real CI job (Go build, vet and
+  test) was canceled after the witness recorded an observation gap. Synthetic
+  stress in the guest reproduced a scan interval above the 1 s bound; the
+  orchestrator's hypothesis (four fsyncs per witness loop on a spinning-disk
+  ZFS dataset under writeback) is not yet measured. A source fix (liveness
+  files written without fsync, authority files unchanged) is in progress.
 - **Open:** the cause of the one spurious VETO at job assignment is not
   established (witness scan interval is about 0.54 s against a 1 s bound under
   idle, IO and CPU stress; it did not recur in three later cycles). A VETO with
