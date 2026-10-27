@@ -81,16 +81,21 @@ def remove(name):
 
 
 def write(name, value):
-    # Persist content before rename, then persist the directory entry.
+    # Liveness is ephemeral: readers require a fresh timestamp and the current
+    # durable generation. Avoid writeback stalls in the scan loop. Authority
+    # still persists content before rename, then persists the directory entry.
+    durable = name not in ('scan-progress', 'observation')
     fd, temporary = tempfile.mkstemp(prefix='.' + name + '-', dir=state)
     try:
         with os.fdopen(fd, 'w') as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(value)
             stream.flush()
-            os.fsync(stream.fileno())
+            if durable:
+                os.fsync(stream.fileno())
         os.replace(temporary, state / name)
-        sync_directory()
+        if durable:
+            sync_directory()
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -326,9 +331,11 @@ try:
                                                         workers=sorted(found), scanned=scan_start)) + '\n')
                     last_scan = scan_start
                     if not ready:
+                        # Replace both prior-boot liveness files under the new
+                        # durable generation before the service becomes active.
                         notify('READY=1')
                         ready = True
-                    notify('WATCHDOG=1')  # Only after a completed scan and durable writes.
+                    notify('WATCHDOG=1')  # After durable authority and atomic liveness publication.
                     time.sleep(.5)
                 # Reached ONLY on graceful SIGTERM/SIGINT, never on error/exit.
                 if time.monotonic_ns() - last_scan > MAX_SCAN_NS:
