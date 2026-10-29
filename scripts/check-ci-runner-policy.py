@@ -232,9 +232,12 @@ while IFS= read -r v; do
 done < <(compgen -e)
 export GIT_NO_REPLACE_OBJECTS=1
 [ "$inherited_grafts" != x ] || exit 1
-toplevel=$(git rev-parse --show-toplevel) || exit 1
-cwd_p=$(pwd -P) || exit 1
-ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P) || exit 1
+toplevel=$(git rev-parse --show-toplevel && printf x) || exit 1
+toplevel=${toplevel%x}
+cwd_p=$(pwd -P && printf x) || exit 1
+cwd_p=${cwd_p%x}
+ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P && printf x) || exit 1
+ws_p=${ws_p%x}
 [ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1
 grafts=$(git rev-parse --git-path info/grafts) || exit 1
 [ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1
@@ -471,9 +474,12 @@ while IFS= read -r v; do
 done < <(compgen -e)
 export GIT_NO_REPLACE_OBJECTS=1
 [ "$inherited_grafts" != x ] || exit 1
-toplevel=$(git rev-parse --show-toplevel) || exit 1
-cwd_p=$(pwd -P) || exit 1
-ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P) || exit 1
+toplevel=$(git rev-parse --show-toplevel && printf x) || exit 1
+toplevel=${toplevel%x}
+cwd_p=$(pwd -P && printf x) || exit 1
+cwd_p=${cwd_p%x}
+ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P && printf x) || exit 1
+ws_p=${ws_p%x}
 [ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1
 grafts=$(git rev-parse --git-path info/grafts) || exit 1
 [ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1

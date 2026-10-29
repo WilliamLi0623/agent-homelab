@@ -101,6 +101,10 @@ file or dangling symlink, at the path returned by `git rev-parse --git-path`.
 Failed path probes are refused. The scan, identity and scope guards resolve the
 current directory and `GITHUB_WORKSPACE` (falling back to `PWD`) to physical
 directories and require both to equal Git's physical repository toplevel.
+All three captures append a sentinel only after successful resolution and remove
+only that sentinel. This preserves trailing path newlines (and the common output
+newline) for byte-exact equality; ordinary command substitution would collapse
+distinct checkout names differing only by trailing newlines.
 Workspace or ancestor symlinks naming that same checkout are accepted; another
 checkout, a nested cwd, a missing/inaccessible workspace or any resolver failure
 is refused. Inherited repository selectors cannot redirect checks to another checkout.
@@ -355,7 +359,13 @@ use a job-local venv and `tests/requirements.txt` (`PyYAML==6.0.3`); the stdlib
 CI policy checks that exact pin before installation. The runner image must
 provide Python 3 with venv/pip support. Mutation tests use temporary copies
 and the actual validators; `python3 tests/ci/mutation_sweep.py` additionally
-removes every job guard, trust clause and aggregate dependency.
+removes every job guard, trust clause and aggregate dependency. Real-clone
+regressions cover distinct checkout names differing by one or multiple trailing
+newlines, directly and through symlinks in both directions, across all history
+events and scope decisions. Mismatches must stop before consumers or scope
+output; aliases of the same newline-suffixed checkout remain accepted. Mutations
+remove the sentinel append or strip from each capture independently in each of
+the three guards, and the policy checker must reject every variant.
 
 These are **schema/structure and synthetic artifact checks, NOT proof of an
 installed Hermes resolver or installation readiness**. The new source gates

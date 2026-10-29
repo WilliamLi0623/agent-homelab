@@ -365,6 +365,47 @@ class HistoryRangeTests(unittest.TestCase):
                         self.repo.env['GITHUB_WORKSPACE'] = str(workspace)
                     self.assert_workspace_steps(accepted=True)
 
+    def test_distinct_newline_workspaces_are_refused_before_consumers(self):
+        self.fresh_clone()
+        root = self.repo.root
+        for suffix in ('\n', '\n\n'):
+            self.repo.root = root
+            other = self.repo.clone(root.with_name(root.name + suffix))
+            other.git('update-ref', 'refs/remotes/origin/main', self.repo.base)
+            # Give the second real checkout a clean, docs-only range. Auditing
+            # it instead of the requested checkout must not yield a green result.
+            other.head(other.commit(other.tree('seed', self.repo.docs_path), [self.repo.base]))
+            (other.root / 'scripts').mkdir()
+            (other.root / 'scripts/check-commit-identity.sh').write_bytes(
+                (ROOT / 'scripts/check-commit-identity.sh').read_bytes())
+            alias = root.parent / ('newline alias ' + str(len(suffix)))
+            alias.symlink_to(other.root, target_is_directory=True)
+            self.assertFalse(root.samefile(other.root))
+            self.assertTrue(alias.samefile(other.root))
+            for cwd, workspace in ((root, other.root), (other.root, root),
+                                   (root, alias), (alias, root)):
+                with self.subTest(suffix=repr(suffix), cwd=cwd, workspace=workspace):
+                    self.repo.root = cwd
+                    self.repo.env.update(PWD=str(cwd), GITHUB_WORKSPACE=str(workspace))
+                    self.assert_workspace_steps(accepted=False)
+
+    def test_matching_newline_workspace_aliases_reach_consumers_and_scope(self):
+        self.fresh_clone()
+        root = self.repo.root.with_name(self.repo.root.name + '\n\n')
+        self.repo.root.rename(root)
+        alias = root.parent / 'newline alias'
+        alias.symlink_to(root, target_is_directory=True)
+        for cwd, workspace in ((root, root), (root, alias), (alias, root),
+                               (alias, alias), (root, None), (alias, None)):
+            with self.subTest(cwd=cwd, workspace=workspace):
+                self.repo.root = cwd
+                self.repo.env['PWD'] = str(cwd)
+                if workspace is None:
+                    self.repo.env.pop('GITHUB_WORKSPACE', None)
+                else:
+                    self.repo.env['GITHUB_WORKSPACE'] = str(workspace)
+                self.assert_workspace_steps(accepted=True)
+
     def test_wrong_or_unresolvable_workspace_is_refused(self):
         self.fresh_clone()
         root = self.repo.root
@@ -738,9 +779,13 @@ class HistoryRangeTests(unittest.TestCase):
                              'drop-toplevel-check', 'late-git-unset',
                              'literal-workspace-comparison', 'logical-cwd', 'logical-workspace',
                              'accept-cwd-resolution-failure', 'accept-workspace-resolution-failure',
-                             'accept-workspace-cd-failure'} <= seen)
+                             'accept-workspace-cd-failure'} | {
+                                 'drop-' + capture + '-sentinel' + suffix
+                                 for capture in ('toplevel', 'cwd', 'workspace')
+                                 for suffix in ('', '-strip')
+                             } <= seen)
             counts.append(len(seen))
-        self.assertEqual(counts, [34, 26])
+        self.assertEqual(counts, [40, 32])
 
     def test_native_counterexamples_for_abbreviated_and_narrowed_mutants(self):
         from mutation_sweep import history_script_mutations

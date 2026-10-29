@@ -173,28 +173,30 @@ def history_guard_mutations(script):
   case "$v" in GIT_*) unset "$v" ;; esac
 done < <(compgen -e)
 '''
-    cwd = 'cwd_p=$(pwd -P) || exit 1'
-    workspace = 'ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P) || exit 1'
+    top = ('toplevel=$(git rev-parse --show-toplevel && printf x) || exit 1\n'
+           'toplevel=${toplevel%x}')
+    cwd = 'cwd_p=$(pwd -P && printf x) || exit 1\ncwd_p=${cwd_p%x}'
+    workspace = ('ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P && printf x) || exit 1\n'
+                 'ws_p=${ws_p%x}')
     toplevel = '[ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1'
     graft_check = '[ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1'
     changes = (
         ('drop-git-unset', unset, ''),
         ('drop-toplevel-check', toplevel, ':'),
         ('literal-workspace-comparison', '\n'.join((cwd, workspace, toplevel)),
-         '[ "$toplevel" = "$PWD" ] && [ "$toplevel" = "${GITHUB_WORKSPACE:-$PWD}" ] || exit 1'),
-        ('logical-cwd', cwd, 'cwd_p=$PWD'),
-        ('logical-workspace', workspace, 'ws_p=${GITHUB_WORKSPACE:-$PWD}'),
-        ('accept-cwd-resolution-failure', cwd, cwd.replace('|| exit 1', '|| true')),
-        ('accept-workspace-resolution-failure', workspace, workspace.replace('|| exit 1', '|| true')),
-        ('accept-workspace-cd-failure', workspace, workspace.replace('&&', ';')),
+         r'''[ "$toplevel" = "$PWD"$'\n' ] && [ "$toplevel" = "${GITHUB_WORKSPACE:-$PWD}"$'\n' ] || exit 1'''),
+        # Keep the common output newline so only physical resolution is lost.
+        ('logical-cwd', cwd, r"cwd_p=$PWD$'\n'"),
+        ('logical-workspace', workspace, r"ws_p=${GITHUB_WORKSPACE:-$PWD}$'\n'"),
+        ('accept-cwd-resolution-failure', cwd, cwd.replace(' && printf x', '; printf x')),
+        ('accept-workspace-resolution-failure', workspace, workspace.replace(' && printf x', '; printf x')),
+        ('accept-workspace-cd-failure', workspace, workspace.replace('&&', ';', 1)),
         ('drop-graft-check', graft_check, ':'),
         ('drop-graft-environment-check', '[ "$inherited_grafts" != x ] || exit 1', ':'),
         ('accept-graft-probe-failure',
          'grafts=$(git rev-parse --git-path info/grafts) || exit 1',
          'grafts=$(git rev-parse --git-path info/grafts) || true'),
-        ('accept-toplevel-probe-failure',
-         'toplevel=$(git rev-parse --show-toplevel) || exit 1',
-         'toplevel=$(git rev-parse --show-toplevel) || true'),
+        ('accept-toplevel-probe-failure', top, top.replace(' && printf x', '; printf x')),
         ('drop-no-replace', 'export GIT_NO_REPLACE_OBJECTS=1\n', ''),
         ('unexport-no-replace', 'export GIT_NO_REPLACE_OBJECTS=1', 'GIT_NO_REPLACE_OBJECTS=1'),
         ('drop-shallow-check', '[ "$shallow" = false ] || exit 1', ':'),
@@ -205,7 +207,14 @@ done < <(compgen -e)
     for name, before, after in changes:
         assert before in script, 'missing history guard mutation anchor: ' + name
         yield name, script.replace(before, after, 1)
-    first_git = 'toplevel=$(git rev-parse --show-toplevel) || exit 1\n'
+    # Mutate just one capture in one guard at a time, leaving the other two
+    # byte-preserving captures intact. Both sentinel append and strip are pinned.
+    for name, block in (('toplevel', top), ('cwd', cwd), ('workspace', workspace)):
+        capture, strip = block.splitlines()
+        assert block in script, 'missing path capture mutation anchor: ' + name
+        yield f'drop-{name}-sentinel', script.replace(capture, capture.replace(' && printf x', ''), 1)
+        yield f'drop-{name}-sentinel-strip', script.replace(strip + '\n', '', 1)
+    first_git = top + '\n'
     assert first_git in script
     yield 'late-git-unset', script.replace(unset, '', 1).replace(first_git, first_git + unset, 1)
 
