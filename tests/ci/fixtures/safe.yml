@@ -17,7 +17,8 @@ concurrency:
 # require the same repository and OWNER association. Empty allowlist denies all.
 # Owner runner isolation/settings remain prerequisites: docs/ci-runner-hardening.md.
 jobs:
-  go:
+  # Hosted Git-only decision; the same actor/repository trust guard applies.
+  scope:
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
       contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
@@ -27,6 +28,92 @@ jobs:
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) }}
+    name: CI scope decision
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.decide.outputs.full }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide full or light suite
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: |
+          full=true
+          inert() {
+            case "$1" in
+              docs/evals/*|docs/runbooks/*|docs/provisioning/*) return 1 ;;
+              docs/*|README.md|AGENTS.md|CLAUDE.md|GEMINI.md|CONTRIBUTING.md|REVIEW.md|SECURITY.md|LICENSE) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+          # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
+          commit_id() {
+            local oid
+            oid=$(git show-ref --verify --hash -- "$1") || return 1
+            git rev-parse --verify --end-of-options "$oid^{commit}"
+          }
+          plain_branch() {
+            case "$1" in
+              ''|-*|refs/*|HEAD|@) return 1 ;;
+            esac
+            git check-ref-format "refs/heads/$1"
+          }
+          case "$EVENT_NAME" in
+            pull_request)
+              if plain_branch "$BASE_REF" &&
+                 base_ref=$(commit_id "refs/remotes/origin/$BASE_REF") &&
+                 head=$(commit_id HEAD) &&
+                 base=$(git merge-base "$base_ref" "$head"); then
+                full=false; n=0
+                # Wait for the producer: a failed or partial diff cannot authorize a skip.
+                exec 3< <(git diff --ignore-submodules=none --no-ext-diff --no-renames --name-only -z "$base" "$head" --)
+                diff_pid=$!
+                while IFS= read -r -d '' p; do
+                  n=$((n+1)); inert "$p" || full=true
+                done <&3
+                exec 3<&-
+                wait "$diff_pid" || full=true
+                [ "$n" -gt 0 ] || full=true
+              fi
+              ;;
+            push)
+              if head=$(commit_id HEAD) &&
+                 parent_line=$(git rev-list --parents -n 1 "$head" --) &&
+                 read -r -a parents <<< "$parent_line" &&
+                 [ "${#parents[@]}" -eq 3 ] &&
+                 git merge-base --is-ancestor "${parents[1]}" "${parents[2]}" &&
+                 head_tree=$(git rev-parse --verify --end-of-options "$head^{tree}") &&
+                 parent_tree=$(git rev-parse --verify --end-of-options "${parents[2]}^{tree}") &&
+                 [ "$head_tree" = "$parent_tree" ]; then
+                full=false
+              fi
+              ;;
+            workflow_dispatch) full=true ;;
+            *) exit 1 ;;
+          esac
+          printf 'full=%s\n' "$full" >> "$GITHUB_OUTPUT"
+
+  go:
+    needs: scope
+    if: >-
+      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+      ((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
     name: Go build, vet and test
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
@@ -113,6 +200,7 @@ jobs:
   # Retire the old Store/Session check name: it never covered those packages here.
   # That scope stays deferred/unsupported; enabling it needs a supported-platform decision.
   race-packages:
+    needs: scope
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
       contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
@@ -121,7 +209,7 @@ jobs:
       github.event.pull_request.base.repo.full_name == github.repository &&
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) }}
+      github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
     name: 'Go race detector packages (${{ matrix.scope }})'
     runs-on: [self-hosted, Linux, X64]
     # 25m gives 150% headroom over the observed 600s timeout; allow 10m for setup.
@@ -149,7 +237,7 @@ jobs:
           - scope: 'supported ops, bridge and scorer'
   race:
     name: 'Go race detector (ops, bridge and scorer packages)'
-    needs: 'race-packages'
+    needs: [scope, race-packages]
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
       contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
@@ -158,7 +246,7 @@ jobs:
       github.event.pull_request.base.repo.full_name == github.repository &&
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) }}
+      github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 2
     steps:
@@ -299,6 +387,7 @@ jobs:
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py'
   python-contracts:
+    needs: scope
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
       contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
@@ -307,7 +396,7 @@ jobs:
       github.event.pull_request.base.repo.full_name == github.repository &&
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) }}
+      github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
     name: 'Python and offline provisioning contracts'
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
@@ -342,6 +431,7 @@ jobs:
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: '"$RUNNER_TEMP/wp9-python/bin/python" tools/provisioning/preflight.py --offline --manifest tests/provisioning/fixtures/site-b.json --artifact-dir tests/provisioning/fixtures/artifacts-b'
   umask:
+    needs: scope
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
       contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
@@ -350,7 +440,7 @@ jobs:
       github.event.pull_request.base.repo.full_name == github.repository &&
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) }}
+      github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
     name: 'Supported Go packages (umask ${{ matrix.umask }})'
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
@@ -380,28 +470,39 @@ jobs:
           - '077'
 
   # Owner-approved hosted exception: status comparison only, no repository code.
-  # Add this new name to required checks; all existing names remain unchanged.
+  # Keep this exact required-check name and report even when workers skip.
   required:
     name: CI required result
     if: always()
-    needs: [go, ui, secrets, race-packages, race, profiles, python-contracts, umask]
+    needs: [scope, go, ui, secrets, race-packages, race, profiles, python-contracts, umask]
     runs-on: ubuntu-24.04
     permissions:
       contents: none
     timeout-minutes: 2
     steps:
       - name: Require all reviewed job results
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          FULL: ${{ needs.scope.outputs.full }}
+          GO: ${{ needs.go.result }}
+          UI: ${{ needs.ui.result }}
+          SECRETS: ${{ needs.secrets.result }}
+          RACE_PACKAGES: ${{ needs.race-packages.result }}
+          RACE: ${{ needs.race.result }}
+          PROFILES: ${{ needs.profiles.result }}
+          PYTHON: ${{ needs.python-contracts.result }}
+          UMASK: ${{ needs.umask.result }}
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
-          if [ '${{ needs.go.result }}' = success ] &&
-             [ '${{ needs.ui.result }}' = success ] &&
-             [ '${{ needs.secrets.result }}' = success ] &&
-             [ '${{ needs.race-packages.result }}' = success ] &&
-             [ '${{ needs.race.result }}' = success ] &&
-             [ '${{ needs.profiles.result }}' = success ] &&
-             [ '${{ needs.python-contracts.result }}' = success ] &&
-             [ '${{ needs.umask.result }}' = success ]; then
-            exit 0
-          fi
-          printf '%s\n' 'Required CI work did not succeed; every worker must report success.' >&2
-          exit 1
+          fail() {
+            printf '%s\n' 'Required CI work did not satisfy the scope/result contract.' >&2
+            exit 1
+          }
+          [ "$SCOPE_RESULT" = success ] || fail
+          case "$FULL" in true|false) ;; *) fail ;; esac
+          for r in "$SECRETS" "$UI" "$PROFILES"; do
+            [ "$r" = success ] || fail
+          done
+          for r in "$GO" "$RACE_PACKAGES" "$RACE" "$PYTHON" "$UMASK"; do
+            [ "$r" = success ] || { [ "$FULL" = false ] && [ "$r" = skipped ]; } || fail
+          done

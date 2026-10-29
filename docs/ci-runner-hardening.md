@@ -1,8 +1,9 @@
 # Self-hosted CI runner prerequisites
 
 The owner selected self-hosted CI on 2026-10-16 (WP1S, audit A01/C-01),
-then authorized one **status-only GitHub-hosted aggregate** in WP1SFIX. All
-other jobs retain the self-hosted runner selectors.
+then authorized a **status-only GitHub-hosted aggregate** in WP1SFIX and the
+**Git-only hosted scope decision** for the CI scope change. All other jobs
+retain the self-hosted runner selectors.
 The workflow's worker gates and offline policy tests are source controls only.
 **A01/C-01 end-to-end acceptance remains OPEN.** Reported live results below
 do not independently verify runner isolation or required-check enforcement.
@@ -72,14 +73,20 @@ policy. Unsupported YAML syntax is rejected, not interpreted optimistically.
 The checker pins every job's dependency set, timeout, step order, scripts, action
 inputs and environment mappings (keys **and values**). Active worker guards
 contain `always()` plus the full trust predicate; dependency failure/skip cannot
-silently add GitHub's implicit `success()` condition. Go, UI, secrets,
-race-packages, profiles, python-contracts and umask have no dependencies; race
-depends only on race-packages. WP-9 enables both race jobs for the supported
-ops/bridge/scorer scope below; no skipped job is accepted.
+silently add GitHub's implicit `success()` condition. The hosted `scope` job and
+light jobs (UI, secrets/hygiene/identity, profiles) have no dependencies. Heavy
+jobs (Go, race-packages, python-contracts and both umask variants) depend on
+`scope`; the heavy race summary depends on both `scope` and `race-packages`.
+Heavy guards append `needs.scope.outputs.full != 'false'`: only an explicit
+`false` skips them, so missing or malformed output still requests testing.
+Light jobs run on every admitted event, including covered pushes and docs-only
+PRs. The aggregate accepts a heavy skip only after a successful scope decision
+with `full=false`; it never accepts a skipped light job or scope job.
 
 No workflow environment is allowed. Job environments allow only the reviewed
 `GOFLAGS` value on Go/race-packages/umask. Step environments allow only the
-race result and scanner/identity inputs at their exact steps. Every
+race result, scanner/identity inputs, scope event/base inputs and aggregate
+results/output at their exact steps. Every
 other key is refused, including `SHELLOPTS`, `BASHOPTS`, `BASH_ENV`, `ENV`, `PS4`,
 `PROMPT_COMMAND`, `IFS`, `PATH`, `LD_PRELOAD` and `LD_LIBRARY_PATH`; case variants
 and quoted keys do not bypass the policy. Only UI's `working-directory: ui`
@@ -165,6 +172,14 @@ privilege restrictions.
   actors, missing/skipped/failed/cancelled workers and cancellation of the entire
   workflow; a cancelled or absent aggregate must block merging. Required-check
   enforcement is an owner setting, not established by adding YAML.
+- [ ] Read back the default-branch ruleset before relying on covered-push skips:
+  require **CI required result** from GitHub Actions, **no bypass actors**, and
+  protection against **non-fast-forward** updates. Record the settings and exact
+  candidate SHA. These are prerequisites, not settings changed by this patch.
+  If any is weakened, disable covered-push skipping before relying on it.
+  Verify native GitHub outcomes for docs-only PRs, covered merges, stale-base
+  merges, manual full runs and a failed/skipped scope job, including how skipped
+  matrix/needs jobs report to the aggregate. This read-back is **UNVERIFIED**.
 - [ ] Configure and verify `CI_TRUSTED_ACTORS`, including an empty-value negative
   and removal/revocation behavior. Keep runner registration credentials outside
   the repository and outside the job environment.
@@ -192,31 +207,87 @@ does not require an unregistered label. The checker also admits the intended
    remove a label still selected by an active workflow. For recovery, retain the
    old labels until the new route is proven; do not silently weaken admission.
 
-## Owner-approved hosted status exception
+## Owner-approved hosted scope and status exceptions
 
-`CI required result` always runs (`if: always()`) and depends on **every other
-job**. The checker computes that set from the workflow and requires exact
-coverage, with no duplicate dependencies. Unknown jobs also fail the job inventory
-check. The aggregate uses only a literal hosted label from the policy allowlist
-(`ubuntu-24.04` or `ubuntu-latest`), no matrix, group, self-hosted or custom label.
-Actual runner registration and shadow labels still require the owner read-back
-above; source validation cannot prove which registered machine GitHub selects.
+`scope` uses literal `ubuntu-24.04`, `contents: read`, a five-minute timeout and
+the same actor, rerun-actor, repository and event trust predicate as other jobs.
+It checks out the submitted PR head (or event SHA) with full history and
+`persist-credentials: false`. Its only inline script runs Git commands and Bash
+builtins; it does not execute checked-out scripts, install dependencies or build
+repository code. The checker pins its steps, `id: decide`, sole output mapping
+(`full: ${{ steps.decide.outputs.full }}`), shell and input environment.
+No other job may declare outputs or step IDs. Checkout still uses its read token;
+this exception is safe only within the trust/admission and hosted-runner assumptions
+above, not because the checked-out contents have been independently trusted.
 
-It has no checkout, actions, secrets, environment or action inputs, no token
-permissions, a two-minute timeout, and exactly one pinned inline shell script.
-That script compares only GitHub's bounded `needs.<job>.result` values, without
-outputs or arbitrary PR text. **The hosted job runs no repository code.** It
-requires literal `success` for every worker, including race-packages, race,
-profiles, python-contracts and umask; `failure`, `cancelled`, `skipped`, empty
-and unknown results fail with exit 1. There are no skip allowances.
+For PRs, it compares the checked-out commit with its merge base against the exact
+`refs/remotes/origin/<base_ref>` ref. Base input must be a literal branch name:
+invalid ref syntax, leading options, qualified `refs/` names, `HEAD` and `@` are
+refused. Valid nested names and shell punctuation are passed as quoted data.
+Both the base ref and actual `HEAD` are read with `git show-ref --verify --hash`
+before verifying their commit IDs. This avoids abbreviated-name collisions and
+revision lookup's fallback to tags when an exact ref (even `HEAD`) is missing.
+Merge-base, diff, parent discovery and tree lookups then use full object IDs;
+branch/tag names are never resolved again. Missing refs, invalid objects and
+failed Git commands request full testing, including valid output followed by
+a nonzero exit status.
+A **nonempty** diff skips heavy work only when every changed path is inert:
+`docs/**` except `docs/evals/**`, `docs/runbooks/**`, `docs/provisioning/**`, plus
+root `README.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CONTRIBUTING.md`,
+`REVIEW.md`, `SECURITY.md`, `LICENSE`. Everything else requests full testing.
+Deletion and both rename paths count; NUL-delimited paths preserve newlines and
+odd bytes. An empty diff requests full testing. The script waits for the diff
+producer so even a partial diff followed by a Git error cannot emit a skip.
+The diff explicitly uses `--ignore-submodules=none`, overriding `.gitmodules`
+and local submodule/diff ignore settings so changed gitlinks remain visible.
 
-The **hosted workflow text itself remains PR-controlled**. A PR that edits its
-workflow/checker can bypass source policy; this aggregate is not a security
-boundary against that PR. Runner-group restrictions, outside-collaborator
-approval, disabled fork workflows, branch protection with the new required
-check, and external admission/isolation still need end-to-end evidence despite
-the reported settings above. A01/C-01 is not closed end to end. This documentation
-refresh changes no repository setting or live runner and performs no live probe.
+For pushes, a **covered merge** skips heavy work only if HEAD has exactly two
+parents, the first is an ancestor of the second, and HEAD's tree equals the
+second parent's tree by object ID, independent of Git diff ignore settings.
+Parent discovery and both tree-ID lookups must exit successfully; even valid
+output followed by a command failure leaves `full=true`. Stale-base, octopus,
+single-parent and root commits run full testing. Manual dispatch always requests
+full testing; unknown events fail.
+The covered-merge argument depends on the required-check ruleset, no bypass
+actors and non-fast-forward protection: the already-tested PR head must contain
+the base and the merge must preserve its tree. The owner read-back above remains
+open. Skipping duplicate tests also loses a second opportunity to detect flaky
+or time-dependent failures; this change does not add a schedule or strict-base rule.
+
+Docs paths consumed by tests stay outside the inert set. The new
+`tests/ci/test_inert_paths.py` guard scans all Go tests, Go embed directives,
+Python tests, tools and scripts for inert path or prefix references, including
+simple literal joins. Tracked and untracked source files are scanned; generated
+`.pyc`/`.pyo` files and entries beneath `__pycache__`, `.pytest_cache`,
+`.mypy_cache` and `.ruff_cache` are excluded. A new dependency must shrink the
+inert set. Exact source lines and occurrence counts exempt only reviewed
+diagnostics/comments, policy and synthetic Git fixtures, and the artifact
+builder's supplied-source/toolchain notice handling (CI uses synthetic fixtures,
+not this checkout's license).
+No source file is exempt; new or duplicated references still fail. This is a
+conservative static tripwire: dynamically assembled paths can evade it, and
+changes to an exempt line or its surrounding data flow need reviewer scrutiny.
+
+`CI required result` keeps its name and `if: always()`, depending on **every other
+job**, including `scope`. The checker computes that set from the workflow and
+requires exact coverage without duplicate dependencies. The aggregate retains
+its literal hosted-label allowlist (`ubuntu-24.04` or `ubuntu-latest`), no checkout,
+actions, token permissions or job environment, and a two-minute timeout. Its
+single pinned inline script receives results through step environment variables,
+never interpolated into shell text. It requires scope `success`, FULL exactly
+`true` or `false`, and light results exactly `success`. Each heavy result must be
+`success`, or `skipped` **only when FULL=false**. Failure, cancellation, missing
+and unknown results fail. Skipping scope or a light job always fails, even when
+all heavy jobs skipped. Workflow-level path filters and schedules remain forbidden.
+
+Both hosted jobs' workflow text remains PR-controlled. A PR changing its workflow
+and checker can bypass source policy; these jobs are not an external security
+boundary. Runner-group restrictions, outside-collaborator approval, disabled fork
+workflows, required-check enforcement and external admission/isolation still need
+end-to-end evidence. Actual runner registration and shadow labels require the
+owner read-back above. A01/C-01 stays open. This source change performs no live
+probe or mutation, changes no repository setting, and does not establish GitHub's
+actual skipped-needs or matrix-result behavior.
 
 ## Supported source gates (WP-9, B18/C-09)
 
@@ -230,7 +301,7 @@ go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge
 
 The summary check is **Go race detector (ops, bridge and scorer packages)**
 and aggregates only the six packages above. The `race` and `race-packages` job
-IDs and the complete `CI required result` dependency list stay unchanged.
+IDs stay unchanged; `CI required result` additionally depends on `scope`.
 The policy pins the truthful summary name, all other job/step names and the
 matrix label alongside the exact executed command. It rejects the retired
 scope in any check name, including case/spacing variants.
@@ -241,7 +312,7 @@ Store/Session race scope remains deferred and unsupported; re-enabling it is
 future work requiring a supported-platform decision. No successful check
 represents that scope. The frozen P18 known-defect skips are untouched. Full
 `go build ./...`, `go vet ./...` and `go test ./... -count=1` remain compatibility
-gates. Runner integration/race expansion requires its separate acceptance.
+gates whenever full testing is requested. Runner integration/race expansion requires its separate acceptance.
 
 `profiles` checks all six Hermes YAML templates against closed structural
 contracts: required nesting, exact MCP lists, built-in exclusions and no
