@@ -288,6 +288,57 @@ def history_script_mutations(script):
         yield name, script.replace(before, after, 1)
 
 
+def speedup_cases(base):
+    """PR-B keeps both umasks covered and narrowly hosts only the race status."""
+    def changed(name, path, key, value=None, remove=False):
+        workflow = copy.deepcopy(base)
+        target = workflow
+        for segment in path:
+            target = target[segment]
+        if remove:
+            del target[key]
+        else:
+            target[key] = value
+        return 'speedup/' + name, workflow
+
+    for name, masks in (('restore-022', ['022', '077']), ('missing-077', []),
+                        ('replace-077', ['022'])):
+        yield changed('umask/' + name, ['jobs', 'umask', 'strategy', 'matrix'], 'umask', masks)
+    go_steps = base['jobs']['go']['steps']
+    for name, script in (
+        ('missing-022', 'go test ./... -count=1'),
+        ('wrong-umask', 'umask 077\ngo test ./... -count=1'),
+        ('late-umask', 'go test ./... -count=1\numask 022'),
+    ):
+        yield changed('go/' + name, ['jobs', 'go', 'steps', len(go_steps) - 1], 'run', script)
+    for job in ('go', 'race-packages', 'ui', 'secrets', 'profiles', 'python-contracts', 'umask'):
+        yield changed('hosted-worker/' + job, ['jobs', job], 'runs-on', 'ubuntu-24.04')
+    race = ['jobs', 'race']
+    for name, runner in (('latest', 'ubuntu-latest'), ('self-hosted', ['self-hosted', 'Linux', 'X64']),
+                         ('label-list', ['ubuntu-24.04'])):
+        yield changed('race/runner/' + name, race, 'runs-on', runner)
+    yield changed('race/missing-permissions', race, 'permissions', remove=True)
+    for name, permissions in (('read', {'contents': 'read'}), ('write', {'contents': 'write'}),
+                              ('token', {'contents': 'none', 'id-token': 'write'})):
+        yield changed('race/permissions/' + name, race, 'permissions', permissions)
+    steps = copy.deepcopy(base['jobs']['race']['steps'])
+    steps.insert(0, copy.deepcopy(go_steps[0]))
+    yield changed('race/checkout', race, 'steps', steps)
+    yield changed('race/secret', race + ['steps', 0], 'env', {
+        'RACE_RESULT': '${{ needs.race-packages.result }}',
+        'SYNTHETIC': '${{ secrets.SYNTHETIC_TOKEN }}'})
+    for name, needs in (('missing-scope', ['race-packages']), ('missing-packages', ['scope']),
+                        ('extra', ['scope', 'race-packages', 'go']),
+                        ('duplicate', ['scope', 'race-packages', 'scope'])):
+        yield changed('race/needs/' + name, race, 'needs', needs)
+    yield changed('race/missing-needs', race, 'needs', remove=True)
+    for name, script in (('accept-skipped', 'test "$RACE_RESULT" = skipped'),
+                         ('accept-cancelled', 'test "$RACE_RESULT" != failure')):
+        yield changed('race/result/' + name, race + ['steps', 0], 'run', script)
+    for name, result in (('constant', 'success'), ('other-job', '${{ needs.go.result }}')):
+        yield changed('race/result/' + name, race + ['steps', 0], 'env', {'RACE_RESULT': result})
+
+
 def cases(base):
     def changed(name, path, key, value=None, remove=False):
         workflow = copy.deepcopy(base)
@@ -301,6 +352,8 @@ def cases(base):
         return name, yaml(workflow)
 
     jobs = base['jobs']
+    for name, workflow in speedup_cases(base):
+        yield name, yaml(workflow)
     for index, step in enumerate(jobs['secrets']['steps']):
         if step.get('name') in ('Scan submitted commit range', 'Check pull request commit identity'):
             for name, script in history_script_mutations(step['run']):
@@ -494,9 +547,6 @@ def cases(base):
                       'run', race_steps[-1]['run'].replace(package + ' ', ''))
     yield changed('race/dropped-matrix-row', ['jobs', 'race-packages', 'strategy', 'matrix'],
                   'include', [])
-    for mask in ('022', '077'):
-        yield changed('umask/missing/' + mask, ['jobs', 'umask', 'strategy', 'matrix'],
-                      'umask', [m for m in ('022', '077') if m != mask])
     yield changed('new-job-not-in-needs', ['jobs'], 'unexpected', copy.deepcopy(jobs['go']))
     yield changed('missing-required', ['jobs'], 'required', remove=True)
     yield changed('policy/conditional-true', ['jobs', 'secrets', 'steps', 1], 'if', 'true')

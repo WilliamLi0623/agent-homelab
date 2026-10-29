@@ -212,7 +212,9 @@ jobs:
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: go vet ./...
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: go test ./... -count=1
+        run: |
+          umask 022
+          go test ./... -count=1
 
   # WP-9 replaces disabled legacy race scope with supported-package coverage.
   # Retire the old Store/Session check name: it never covered those packages here.
@@ -253,6 +255,7 @@ jobs:
       matrix:
         include:
           - scope: 'supported ops, bridge and scorer'
+  # Owner-approved hosted exception: status comparison only, no repository code.
   race:
     name: 'Go race detector (ops, bridge and scorer packages)'
     needs: [scope, race-packages]
@@ -265,7 +268,9 @@ jobs:
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: none
     timeout-minutes: 2
     steps:
       - name: 'Require supported ops, bridge and scorer race suites to succeed'
@@ -554,7 +559,6 @@ jobs:
       fail-fast: false
       matrix:
         umask:
-          - '022'
           - '077'
 
   # Owner-approved hosted exception: status comparison only, no repository code.
