@@ -225,6 +225,19 @@ RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"
 # Pin required commands, order, action inputs and environment VALUES as well as
 # keys: deleting a test or changing its scope must not leave a green policy check.
 SHELL = '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+HISTORY_REFS_SCRIPT = r'''# Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
+commit_id() {
+  local oid
+  oid=$(git show-ref --verify --hash -- "$1") || return 1
+  git rev-parse --verify --end-of-options "$oid^{commit}"
+}
+plain_branch() {
+  case "$1" in
+    ''|-*|refs/*|HEAD|@) return 1 ;;
+  esac
+  git check-ref-format "refs/heads/$1"
+}
+'''
 REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
          'with': {'persist-credentials': 'false'}},
         {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
@@ -334,29 +347,32 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
                       'PUSH_BEFORE': '${{ github.event.before }}',
                       'BASE_REF': '${{ github.base_ref }}'},
               'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-              'run': 'case "$EVENT_NAME" in\n'
-                     '  pull_request)\n'
-                     '    git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}"\n'
-                     '    range="origin/$BASE_REF..HEAD"\n'
-                     '    ;;\n'
-                     '  push)\n'
-                     '    if [[ "$PUSH_BEFORE" == 0000000000000000000000000000000000000000 ]]; '
-                     'then\n'
-                     "      # A first push has no predecessor: scan the branch's entire history.\n"
-                     '      range=HEAD\n'
-                     '    else\n'
-                     '      git rev-parse --verify "$PUSH_BEFORE^{commit}"\n'
-                     '      range="$PUSH_BEFORE..HEAD"\n'
-                     '    fi\n'
-                     '    ;;\n'
-                     '  workflow_dispatch)\n'
-                     '    # Manual runs audit all history reachable from the selected revision.\n'
-                     '    range=HEAD\n'
-                     '    ;;\n'
-                     '  *) exit 1 ;;\n'
-                     'esac\n'
-                     'gitleaks git --redact --no-banner --log-opts="$range" '
-                     '--gitleaks-ignore-path=.github/workflows/.gitleaksignore .'},
+              'run': HISTORY_REFS_SCRIPT + r'''head_id=$(commit_id HEAD) || exit 1
+case "$EVENT_NAME" in
+  pull_request)
+    plain_branch "$BASE_REF" || exit 1
+    base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
+    range="$base_id..$head_id"
+    ;;
+  push)
+    if [[ "$PUSH_BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+      # A first push has no predecessor: scan the branch's entire history.
+      range="$head_id"
+    else
+      [[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+      base_id=$(git rev-parse --verify --end-of-options "$PUSH_BEFORE^{commit}") || exit 1
+      # A missing object must not fall back to a tag named like its full ID.
+      [ "$base_id" = "$PUSH_BEFORE" ] || exit 1
+      range="$base_id..$head_id"
+    fi
+    ;;
+  workflow_dispatch)
+    # Manual runs audit all history reachable from the selected revision.
+    range="$head_id"
+    ;;
+  *) exit 1 ;;
+esac
+gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.github/workflows/.gitleaksignore .'''},
              {'name': 'Check repository public hygiene',
               'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
               'run': 'bash scripts/check-public-hygiene.sh'},
@@ -364,7 +380,11 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
               'if': "github.event_name == 'pull_request'",
               'env': {'BASE_REF': '${{ github.base_ref }}'},
               'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-              'run': 'bash scripts/check-commit-identity.sh "origin/$BASE_REF..HEAD"'}]}
+              'run': HISTORY_REFS_SCRIPT + r'''plain_branch "$BASE_REF" || exit 1
+base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
+head_id=$(commit_id HEAD) || exit 1
+range="$base_id..$head_id"
+bash scripts/check-commit-identity.sh "$range"'''}]}
 REVIEWED_STEPS.update({'profiles': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
                'with': {'persist-credentials': 'false'}},
               {'name': 'Check self-hosted runner trust policy',

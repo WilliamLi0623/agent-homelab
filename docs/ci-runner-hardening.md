@@ -83,6 +83,18 @@ Light jobs run on every admitted event, including covered pushes and docs-only
 PRs. The aggregate accepts a heavy skip only after a successful scope decision
 with `full=false`; it never accepts a skipped light job or scope job.
 
+The secret scan and PR identity check resolve the literal base branch through
+its exact `refs/remotes/origin/<base_ref>` ref and resolve actual `HEAD` with
+`git show-ref --verify --hash`, then verify commit IDs with `--end-of-options`.
+Both consumers receive only verified object IDs, so colliding tags/branches
+cannot narrow the range. Pushes require an existing full 40-hex before commit
+matching its resolved ID; an all-zero before and manual dispatch scan all
+history reachable from the verified HEAD ID. Invalid branch input, missing refs
+or any failed lookup stop the step before the consumer, including commands that
+print valid output before failing. Native synthetic Git tests cover these cases
+and identity rejection; scanner range coverage does not attest gitleaks rules
+or an actual GitHub run.
+
 No workflow environment is allowed. Job environments allow only the reviewed
 `GOFLAGS` value on Go/race-packages/umask. Step environments allow only the
 race result, scanner/identity inputs, scope event/base inputs and aggregate

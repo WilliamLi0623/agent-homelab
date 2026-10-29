@@ -199,6 +199,43 @@ def scope_script_mutations(script):
         yield name, script.replace(before, after, 1)
 
 
+def history_script_mutations(script):
+    """History range regressions, applied only in memory or scratch YAML."""
+    changes = [
+        ('abbreviated-range', 'range="$base_id..$head_id"', 'range="origin/$BASE_REF..HEAD"'),
+        ('narrow-range', 'range="$base_id..$head_id"', 'range="$head_id^..$head_id"'),
+        ('empty-range', 'range="$base_id..$head_id"', 'range="$head_id..$head_id"'),
+        ('dwim-ref-lookup', 'oid=$(git show-ref --verify --hash -- "$1")',
+         'oid=$(git rev-parse --verify --end-of-options "$1")'),
+        ('drop-ref-status', 'oid=$(git show-ref --verify --hash -- "$1") || return 1',
+         'oid=$(git show-ref --verify --hash -- "$1")'),
+        ('drop-commit-status', 'git rev-parse --verify --end-of-options "$oid^{commit}"',
+         'git rev-parse --verify --end-of-options "$oid^{commit}" || true'),
+        ('drop-base-validation', 'plain_branch "$BASE_REF" || exit 1', ':'),
+        ('drop-base-status', 'base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1',
+         'base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || true'),
+        ('drop-head-status', 'head_id=$(commit_id HEAD) || exit 1',
+         'head_id=$(commit_id HEAD) || true'),
+    ]
+    if 'gitleaks git ' in script:
+        changes += [
+            ('push-abbreviated-range', 'range="$base_id..$head_id"\n    fi',
+             'range="$PUSH_BEFORE..HEAD"\n    fi'),
+            ('push-drop-before-validation', '[[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] || exit 1', ':'),
+            ('push-drop-before-status',
+             'base_id=$(git rev-parse --verify --end-of-options "$PUSH_BEFORE^{commit}") || exit 1',
+             'base_id=$(git rev-parse --verify --end-of-options "$PUSH_BEFORE^{commit}") || true'),
+            ('push-drop-before-equality', '[ "$base_id" = "$PUSH_BEFORE" ] || exit 1', ':'),
+            ('first-push-narrow-range', 'range="$head_id"', 'range="$head_id^..$head_id"'),
+            ('dispatch-narrow-range', 'range="$head_id"\n    ;;', 'range="$head_id^..$head_id"\n    ;;'),
+            ('first-push-symbolic-head', 'range="$head_id"', 'range=HEAD'),
+            ('dispatch-symbolic-head', 'range="$head_id"\n    ;;', 'range=HEAD\n    ;;'),
+        ]
+    for name, before, after in changes:
+        assert before in script, 'missing history mutation anchor: ' + name
+        yield name, script.replace(before, after, 1)
+
+
 def cases(base):
     def changed(name, path, key, value=None, remove=False):
         workflow = copy.deepcopy(base)
@@ -212,6 +249,11 @@ def cases(base):
         return name, yaml(workflow)
 
     jobs = base['jobs']
+    for index, step in enumerate(jobs['secrets']['steps']):
+        if step.get('name') in ('Scan submitted commit range', 'Check pull request commit identity'):
+            for name, script in history_script_mutations(step['run']):
+                yield changed(f'history/{index}/{name}', ['jobs', 'secrets', 'steps', index],
+                              'run', script)
     for name, script in scope_script_mutations(jobs['scope']['steps'][1]['run']):
         yield changed('scope/' + name, ['jobs', 'scope', 'steps', 1], 'run', script)
     yield changed('scope/always-false', ['jobs', 'scope', 'steps', 1], 'run',

@@ -327,23 +327,40 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
+          # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
+          commit_id() {
+            local oid
+            oid=$(git show-ref --verify --hash -- "$1") || return 1
+            git rev-parse --verify --end-of-options "$oid^{commit}"
+          }
+          plain_branch() {
+            case "$1" in
+              ''|-*|refs/*|HEAD|@) return 1 ;;
+            esac
+            git check-ref-format "refs/heads/$1"
+          }
+          head_id=$(commit_id HEAD) || exit 1
           case "$EVENT_NAME" in
             pull_request)
-              git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}"
-              range="origin/$BASE_REF..HEAD"
+              plain_branch "$BASE_REF" || exit 1
+              base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
+              range="$base_id..$head_id"
               ;;
             push)
               if [[ "$PUSH_BEFORE" == 0000000000000000000000000000000000000000 ]]; then
                 # A first push has no predecessor: scan the branch's entire history.
-                range=HEAD
+                range="$head_id"
               else
-                git rev-parse --verify "$PUSH_BEFORE^{commit}"
-                range="$PUSH_BEFORE..HEAD"
+                [[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+                base_id=$(git rev-parse --verify --end-of-options "$PUSH_BEFORE^{commit}") || exit 1
+                # A missing object must not fall back to a tag named like its full ID.
+                [ "$base_id" = "$PUSH_BEFORE" ] || exit 1
+                range="$base_id..$head_id"
               fi
               ;;
             workflow_dispatch)
               # Manual runs audit all history reachable from the selected revision.
-              range=HEAD
+              range="$head_id"
               ;;
             *) exit 1 ;;
           esac
@@ -356,7 +373,24 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: bash scripts/check-commit-identity.sh "origin/$BASE_REF..HEAD"
+        run: |
+          # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
+          commit_id() {
+            local oid
+            oid=$(git show-ref --verify --hash -- "$1") || return 1
+            git rev-parse --verify --end-of-options "$oid^{commit}"
+          }
+          plain_branch() {
+            case "$1" in
+              ''|-*|refs/*|HEAD|@) return 1 ;;
+            esac
+            git check-ref-format "refs/heads/$1"
+          }
+          plain_branch "$BASE_REF" || exit 1
+          base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
+          head_id=$(commit_id HEAD) || exit 1
+          range="$base_id..$head_id"
+          bash scripts/check-commit-identity.sh "$range"
 
   profiles:
     if: >-
