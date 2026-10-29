@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
-	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
+	"github.com/WilliamLi0623/agent-homelab/internal/resultcustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/runcontract"
 )
 
 // ForcedSSH binds native operations to pinned deployment trust and independent

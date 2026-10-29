@@ -9,7 +9,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/evalscore"
+	"github.com/WilliamLi0623/agent-homelab/internal/evalscore"
 )
 
 func main() {

@@ -20,10 +20,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
-	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
-	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp/testfixture"
+	"github.com/WilliamLi0623/agent-homelab/internal/resultcustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/runcontract"
 )
 
 const w9Objective = "Create result.txt with the synthetic result.\n"

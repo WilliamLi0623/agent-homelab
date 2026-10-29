@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/resultcustody"
 )
 
 type CustodyReceipt = resultcustody.Receipt

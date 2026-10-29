@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 var errBootstrapTransportStage = errors.New("pinned Codex App Server transport could not be verified")

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/domain"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 )
 
 var ErrIdempotencyConflict = errors.New("idempotency key belongs to a different request")

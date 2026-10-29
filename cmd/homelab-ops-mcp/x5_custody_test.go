@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp"
 )
 
 // Reuse W9's real runner, fake SSH and validating LXC platform, but replace

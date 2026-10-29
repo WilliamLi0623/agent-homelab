@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/agentd"
+	"github.com/WilliamLi0623/agent-homelab/internal/agentd"
 )
 
 func TestHTTPHealthz(t *testing.T) {

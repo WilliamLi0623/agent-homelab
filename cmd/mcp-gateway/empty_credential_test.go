@@ -11,8 +11,8 @@ import (
 	"testing"
 	"unicode"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/mcp"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/mcp"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // blankCredentials are bearer values that are empty after strings.TrimSpace, the

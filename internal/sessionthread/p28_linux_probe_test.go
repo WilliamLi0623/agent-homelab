@@ -10,7 +10,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexsession"
 )
 
 func TestP28VerifyThreadRejectsPinMismatch(t *testing.T) {

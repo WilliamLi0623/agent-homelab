@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp/testfixture"
 )
 
 // These component tests need neither a trusted host / nor namespace privileges.

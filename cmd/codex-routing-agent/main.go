@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/codexrouting"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexrouting"
 )
 
 func main() {

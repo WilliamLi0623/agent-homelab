@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/mcp"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/mcp"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 const defaultListenAddress = "127.0.0.1:8090"

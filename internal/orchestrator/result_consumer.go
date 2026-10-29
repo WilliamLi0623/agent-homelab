@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/capacity"
-	"github.com/WilliamLi0623/codex-homelab/internal/executor/k3s"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 var (

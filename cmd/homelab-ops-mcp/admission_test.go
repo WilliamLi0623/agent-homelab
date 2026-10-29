@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp"
 )
 
 func TestAdmissionStdioChild(t *testing.T) {

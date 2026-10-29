@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 const (

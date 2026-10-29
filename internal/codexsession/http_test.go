@@ -14,7 +14,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/codexrouting"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexrouting"
 )
 
 type testRouteCoordinator struct {

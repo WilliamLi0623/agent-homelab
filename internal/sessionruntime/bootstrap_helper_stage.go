@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 var errBootstrapHelperStage = errors.New("generation-pinned bootstrap helper could not be verified")

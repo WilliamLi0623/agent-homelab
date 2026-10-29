@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 const bootstrapTestSHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

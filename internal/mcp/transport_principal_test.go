@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // principalAuthenticator maps a bearer token to a fixed principal.

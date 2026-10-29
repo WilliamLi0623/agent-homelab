@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionadmission"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // WorkspaceDir is the guest mount point of the Session workspace.

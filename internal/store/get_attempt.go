@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/domain"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 )
 
 // GetAttempt returns an attempt only when it belongs to taskID.

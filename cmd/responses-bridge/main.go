@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/responsesbridge"
+	"github.com/WilliamLi0623/agent-homelab/internal/responsesbridge"
 )
 
 func main() {

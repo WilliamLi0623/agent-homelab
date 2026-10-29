@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/api"
-	"github.com/WilliamLi0623/codex-homelab/internal/capacity"
-	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
+	"github.com/WilliamLi0623/agent-homelab/internal/api"
+	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
 )
 
 func TestNewHandlerServesControllerHealth(t *testing.T) {

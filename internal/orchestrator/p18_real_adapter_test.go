@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/capacity"
-	"github.com/WilliamLi0623/codex-homelab/internal/executor/k3s"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // p18RealCapacity builds the real CapacityAdapter with valid release

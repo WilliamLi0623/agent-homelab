@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // VerifyBootstrapIsolation proves the owned guest's configuration is fenced

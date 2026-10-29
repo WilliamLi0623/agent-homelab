@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionadmission"
 )
 
 type testEventRow struct {

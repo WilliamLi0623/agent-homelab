@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // A persisted occurrence marker (release_progress.updated_at) must satisfy the

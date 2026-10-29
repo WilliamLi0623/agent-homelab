@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // The Controller may reach a Session's App Server only on a READY generation,

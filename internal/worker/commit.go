@@ -6,7 +6,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/git"
+	"github.com/WilliamLi0623/agent-homelab/internal/git"
 )
 
 var ErrCommitConfiguration = errors.New("worker commit configuration is incomplete or invalid")

@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 func TestWorkerRoleMarkerMapsOnlyKnownLegacyProfiles(t *testing.T) {

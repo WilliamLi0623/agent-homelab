@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/domain"
-	"github.com/WilliamLi0623/codex-homelab/internal/executor/k3s"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
+	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 )
 
 // P18 cell (b) cancel racing complete: the task is cancelled while the worker

@@ -6,11 +6,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/capacity"
-	"github.com/WilliamLi0623/codex-homelab/internal/executor/k3s"
-	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
-	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
+	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
+	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionruntime"
 )
 
 const (

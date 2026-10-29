@@ -16,7 +16,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 var errBootstrapCodexInstall = errors.New("Codex artifact installation could not be verified")

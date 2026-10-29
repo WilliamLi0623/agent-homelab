@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionadmission"
 )
 
 // ownedStopRevocation is process-local provenance, never reconstructed from

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp/testfixture"
 )
 
 // The preflight schema requires site.network.pve_transport == "https";

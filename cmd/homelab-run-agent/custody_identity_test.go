@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/resultcustody"
 )
 
 func TestW2NativeCustodyIdentityDomain(t *testing.T) {

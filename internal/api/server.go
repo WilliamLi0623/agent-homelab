@@ -14,11 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/domain"
-	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
-	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
+	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionruntime"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 const workerCommitBoundary = "\n\nExecution contract: use the terminal tool to perform and verify the requested changes. Do not run git commit or git push; the worker wrapper validates the workspace and creates the local commit."

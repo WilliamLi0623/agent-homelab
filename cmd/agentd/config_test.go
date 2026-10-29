@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/muse"
+	"github.com/WilliamLi0623/agent-homelab/internal/muse"
 )
 
 func TestEnsureCodexConfigWritesNonSecretAttemptConfig(t *testing.T) {
