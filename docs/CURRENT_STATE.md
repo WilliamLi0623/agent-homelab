@@ -17,12 +17,16 @@ no publication approval, closes no V3-ACC row and leaves A01/C-01 **OPEN**.
   prefix used for capacity generations, host profile and configuration names,
   the frozen V2 bootstrap stages, the public-hygiene allowlist pair, historical
   records, branch names and absolute worktree paths.
-- **Still open, each needs a separate owner confirmation:** renaming the GitHub
-  repository (the self-hosted runner is expected to keep working through the
-  redirect, which must be confirmed by a green CI run afterwards and may need
-  re-registration with new credentials), the LICENSE contributor label, and
-  whether to rename the local checkout directory (not recommended: many
-  worktrees and host scripts hold absolute paths).
+- **Done after the code merge (owner confirmed each step):** the GitHub
+  repository was renamed to agent-homelab while the runner was idle after a
+  completed reset, the local remote was pointed at the new address, and the
+  LICENSE contributor label was changed. A read-back through the API showed the
+  runner online and idle after the rename; whether it still accepts jobs is
+  confirmed only by the CI of the follow-up pull request. If it does not, the
+  runner needs re-registration, which needs new credentials and a separate
+  owner approval.
+- **Still open:** renaming the local checkout directory is not recommended
+  (many worktrees and host scripts hold absolute paths) and is not planned.
 - **Merge-gate note:** on the author's host, `cmd/homelab-ops-mcp` and
   `internal/opsmcp` tests fail identically with and without this change
   (trust-input directory permissions under a group-writable umask), and
