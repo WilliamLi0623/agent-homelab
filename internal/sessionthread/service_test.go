@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionadmission"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 var testPin = store.SessionThreadPin{ModelProvider: "openai", Model: "model-a", Effort: "medium"}

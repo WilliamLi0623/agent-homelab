@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/api"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/api"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 func newControllerBackedBFF(t *testing.T, controllerURL string) http.Handler {

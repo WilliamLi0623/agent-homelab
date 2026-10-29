@@ -6,10 +6,10 @@ import (
 	"log"
 	"net/http"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionthread"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionadmission"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionruntime"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionthread"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // SessionThreadService creates and verifies a Session epoch's guest thread.

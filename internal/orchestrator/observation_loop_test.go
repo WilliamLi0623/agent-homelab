@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/executor/k3s"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 func TestObservationLoopSkipsRunningAndCompletesSucceededOnce(t *testing.T) {

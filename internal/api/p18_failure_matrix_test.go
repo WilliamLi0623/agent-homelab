@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // p18KnownDefect keeps a regression test that currently FAILS against

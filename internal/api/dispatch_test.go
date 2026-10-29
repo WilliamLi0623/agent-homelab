@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/executor/k3s"
-	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
-	"github.com/WilliamLi0623/codex-homelab/internal/orchestrator"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
+	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 type fakeDispatcher struct{ requests []orchestrator.Request }

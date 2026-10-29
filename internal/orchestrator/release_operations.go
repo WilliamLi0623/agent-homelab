@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
 )
 
 var ErrReleaseOperationsUnavailable = errors.New("release operations are not configured")

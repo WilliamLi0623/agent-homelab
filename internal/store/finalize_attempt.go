@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/domain"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 )
 
 var ErrAttemptFinalizationRejected = errors.New("attempt success finalization rejected")

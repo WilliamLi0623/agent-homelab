@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/capacity"
-	"github.com/WilliamLi0623/codex-homelab/internal/executor/k3s"
+	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 )
 
 // P18 cell (c) duplicate dispatch / lost dispatch response: the same attempt

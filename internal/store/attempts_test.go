@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/domain"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 )
 
 func TestReconcileUnknownAttemptRecordsTerminalOutcome(t *testing.T) {

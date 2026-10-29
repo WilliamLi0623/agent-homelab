@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
+	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionruntime"
 )
 
 func TestRoutingStateTokenFromEnvironmentFailsClosed(t *testing.T) {

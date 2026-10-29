@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // These tests corrupt one persisted recovery receipt field at a time with raw

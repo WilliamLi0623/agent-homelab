@@ -1,6 +1,6 @@
 # Security
 
-Codex Homelab is an experimental control plane, not a supported product. No release is
+Agent Homelab is an experimental control plane, not a supported product. No release is
 supported yet; only the tip of `main` receives fixes.
 
 ## Reporting a vulnerability

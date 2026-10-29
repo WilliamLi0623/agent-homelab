@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
+	"github.com/WilliamLi0623/agent-homelab/internal/runcontract"
 )
 
 func TestW2ReceiptIdentityDomain(t *testing.T) {

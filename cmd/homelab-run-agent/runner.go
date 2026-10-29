@@ -21,8 +21,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
-	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
+	"github.com/WilliamLi0623/agent-homelab/internal/resultcustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/runcontract"
 )
 
 const (

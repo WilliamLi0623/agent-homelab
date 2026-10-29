@@ -21,9 +21,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/agentd"
-	"github.com/WilliamLi0623/codex-homelab/internal/codexrouting"
-	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/agent-homelab/internal/agentd"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexrouting"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexsession"
 )
 
 const defaultSessionListenAddress = "127.0.0.1:8765"

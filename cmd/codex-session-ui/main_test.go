@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/agentd"
-	"github.com/WilliamLi0623/codex-homelab/internal/codexsession"
+	"github.com/WilliamLi0623/agent-homelab/internal/agentd"
+	"github.com/WilliamLi0623/agent-homelab/internal/codexsession"
 )
 
 func TestLoadSessionConfigRequiresProtectedRoutingInputsAndUsesLoopbackDefault(t *testing.T) {

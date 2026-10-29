@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/git"
+	"github.com/WilliamLi0623/agent-homelab/internal/git"
 )
 
 type fakeRunner struct {

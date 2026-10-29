@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/domain"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 )
 
 func TestFinalizeAttemptSuccessCatchesUpAndIsIdempotent(t *testing.T) {

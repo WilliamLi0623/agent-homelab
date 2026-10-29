@@ -3,7 +3,7 @@ package sessionruntime
 import (
 	"context"
 	"fmt"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // Requested continuation may claim only a new issuance proved never sent by

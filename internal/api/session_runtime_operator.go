@@ -12,9 +12,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionadmission"
-	"github.com/WilliamLi0623/codex-homelab/internal/sessionruntime"
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionadmission"
+	"github.com/WilliamLi0623/agent-homelab/internal/sessionruntime"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // sessionOperatorTimeout bounds one Controller-owned lifecycle operation,

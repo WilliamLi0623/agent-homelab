@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/domain"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 )
 
 func p18OpenIndependent(t *testing.T, path string, n int) []*Store {

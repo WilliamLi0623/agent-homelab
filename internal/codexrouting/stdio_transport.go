@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/agentd"
+	"github.com/WilliamLi0623/agent-homelab/internal/agentd"
 )
 
 // CodexAppServerTransport starts a separate App Server process for each quota

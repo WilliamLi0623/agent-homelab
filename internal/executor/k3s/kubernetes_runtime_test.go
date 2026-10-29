@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
 )
 
 func TestKubernetesRuntimeCreateJobIsDeterministicAndIdempotent(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/domain"
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 )
 
 var (

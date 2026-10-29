@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp"
 )
 
 func TestX9MissingPins(t *testing.T) {

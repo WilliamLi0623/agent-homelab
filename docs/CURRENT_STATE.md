@@ -1,5 +1,36 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-10-29, project renamed to agent-homelab (owner decision)
+
+Updated by the orchestrator on `agent/rename-20261028`. This checkpoint grants
+no publication approval, closes no V3-ACC row and leaves A01/C-01 **OPEN**.
+
+- **Decision:** the owner chose the name **agent-homelab** for the project
+  because it no longer depends on a single coding CLI. This supersedes the
+  older statement in the 2026-10-21 checkpoint that the `go.mod` module path is
+  kept; that checkpoint is retained unchanged as history.
+- **What this change does:** the Go module path and every import become
+  `github.com/WilliamLi0623/agent-homelab`, and the README and SECURITY titles
+  become Agent Homelab. Nothing else changes.
+- **Deliberately unchanged** because changing them alters runtime behaviour or
+  history: the Proxmox ownership tag value checked on workers, the hash domain
+  prefix used for capacity generations, host profile and configuration names,
+  the frozen V2 bootstrap stages, the public-hygiene allowlist pair, historical
+  records, branch names and absolute worktree paths.
+- **Still open, each needs a separate owner confirmation:** renaming the GitHub
+  repository (the self-hosted runner is expected to keep working through the
+  redirect, which must be confirmed by a green CI run afterwards and may need
+  re-registration with new credentials), the LICENSE contributor label, and
+  whether to rename the local checkout directory (not recommended: many
+  worktrees and host scripts hold absolute paths).
+- **Merge-gate note:** on the author's host, `cmd/homelab-ops-mcp` and
+  `internal/opsmcp` tests fail identically with and without this change
+  (trust-input directory permissions under a group-writable umask), and
+  `tests/profiles` fails for a missing exact parser pin. These are environment
+  effects; hosted CI is the authoritative gate for them.
+- **Open branches** that still import the old module path must be rebased and
+  have the same module-path replacement applied after this merges.
+
 ## Checkpoint: 2026-10-27 (later), W11 B+C live deployment rolled back by owner decision
 
 Updated by the orchestrator at source `main` `9dfe719` on

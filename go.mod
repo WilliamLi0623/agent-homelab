@@ -1,4 +1,4 @@
-module github.com/WilliamLi0623/codex-homelab
+module github.com/WilliamLi0623/agent-homelab
 
 go 1.22
 

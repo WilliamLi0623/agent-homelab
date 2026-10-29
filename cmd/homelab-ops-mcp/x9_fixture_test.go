@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp/testfixture"
 )
 
 // Reuse only W9's transport, Git/harness setup and framing helpers. Never call

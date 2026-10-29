@@ -15,8 +15,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
-	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/agent-homelab/internal/resultcustody"
 )
 
 var x9Created = []string{"clone", "config", "boot"}

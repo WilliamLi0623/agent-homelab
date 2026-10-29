@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
 )
 
 type releaseK3sFake struct{ calls []string }

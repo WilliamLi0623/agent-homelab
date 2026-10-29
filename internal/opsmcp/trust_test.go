@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp/testfixture"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp/testfixture"
 )
 
 func trustEnv(t *testing.T) map[string]string {

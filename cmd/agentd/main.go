@@ -22,11 +22,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/agentd"
-	"github.com/WilliamLi0623/codex-homelab/internal/git"
-	"github.com/WilliamLi0623/codex-homelab/internal/muse"
-	"github.com/WilliamLi0623/codex-homelab/internal/worker"
-	"github.com/WilliamLi0623/codex-homelab/internal/workspace"
+	"github.com/WilliamLi0623/agent-homelab/internal/agentd"
+	"github.com/WilliamLi0623/agent-homelab/internal/git"
+	"github.com/WilliamLi0623/agent-homelab/internal/muse"
+	"github.com/WilliamLi0623/agent-homelab/internal/worker"
+	"github.com/WilliamLi0623/agent-homelab/internal/workspace"
 )
 
 type request struct {

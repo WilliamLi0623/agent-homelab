@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 var errBootstrapGuestIdentityStage = errors.New("bootstrap guest identity stage could not be verified")

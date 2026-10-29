@@ -1,4 +1,4 @@
-# Codex Homelab
+# Agent Homelab
 
 An experimental homelab for isolated, headless coding tasks. The selected
 **no-Controller architecture** puts planning and scheduling in **Hermes Kanban**

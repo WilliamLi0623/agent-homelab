@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
+	"github.com/WilliamLi0623/agent-homelab/internal/runcontract"
 )
 
 // Exercise the actual wire parser; identity comes only from supplied request bytes.

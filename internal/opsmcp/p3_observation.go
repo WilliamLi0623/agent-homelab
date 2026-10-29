@@ -9,8 +9,8 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/resultcustody"
-	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
+	"github.com/WilliamLi0623/agent-homelab/internal/resultcustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/runcontract"
 )
 
 // Versioned native observations attest the request hash, not independent result

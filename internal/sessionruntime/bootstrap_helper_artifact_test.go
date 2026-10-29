@@ -9,7 +9,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // Helper cache verification requires protected ancestors even with umask 0002.

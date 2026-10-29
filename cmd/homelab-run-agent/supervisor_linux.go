@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/runcontract"
+	"github.com/WilliamLi0623/agent-homelab/internal/runcontract"
 )
 
 // The private supervisor is a subreaper so setsid/double-fork descendants remain

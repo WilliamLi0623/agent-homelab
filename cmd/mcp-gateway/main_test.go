@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/mcp"
+	"github.com/WilliamLi0623/agent-homelab/internal/mcp"
 )
 
 func TestNewGatewayHTTPServerUsesBoundedLongOperationTimeout(t *testing.T) {

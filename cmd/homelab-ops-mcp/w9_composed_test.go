@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/WilliamLi0623/codex-homelab/internal/evalscore"
-	"github.com/WilliamLi0623/codex-homelab/internal/opsmcp"
+	"github.com/WilliamLi0623/agent-homelab/internal/evalscore"
+	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp"
 )
 
 // Exercise the actual newline-framed stdio loop, including its exit-78 path.
