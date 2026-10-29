@@ -1545,5 +1545,168 @@ class GuestTests(unittest.TestCase):
             self.assertTrue(self.guest.stopped('synthetic.service'))
 
 
+class TmpfsMountTests(unittest.TestCase):
+    """Synthetic mountinfo only; mount IDs, not text order, establish custody."""
+    runtime = Path('/run/homelab-runner-jit')
+
+    @staticmethod
+    def mount(mid, parent, mount='/run', fs='tmpfs', root='/'):
+        def escape(path):
+            return (str(path).replace('\\', r'\134').replace(' ', r'\040')
+                    .replace('\t', r'\011').replace('\n', r'\012'))
+        return (f'{mid} {parent} 0:{mid} {escape(root)} {escape(mount)} rw shared:7 '
+                f'- {fs} synthetic rw\n')
+
+    def check_mounts(self, mounts, accepts, runtime=None):
+        guest = load('jit_guest')
+        guest.RUNTIME = self.runtime if runtime is None else runtime
+        with mock.patch.object(Path, 'read_text', return_value=mounts) as read:
+            if accepts:
+                guest.tmpfs()
+            else:
+                with self.assertRaises(ValueError):
+                    guest.tmpfs()
+            read.assert_called_once_with()
+
+    def check_orders(self, rows, accepts, runtime=None):
+        from itertools import permutations
+        for order in permutations(rows):
+            with self.subTest(order=[row.split()[0] for row in order]):
+                self.check_mounts(''.join(order), accepts, runtime)
+
+    def test_single_tmpfs_accepts(self):
+        for source in ('synthetic', '-'):
+            with self.subTest(source=source):
+                self.check_mounts(self.mount(11, 1).replace('synthetic', source), True)
+
+    def test_disk_over_tmpfs_refuses_both_line_orders(self):
+        # Exact R3-B3 reproduction, without optional mountinfo fields.
+        self.check_orders(('11 1 0:11 / /run rw - tmpfs tmpfs rw\n',
+                           '12 11 0:12 / /run rw - ext4 /dev/synthetic rw\n'), False)
+
+    def test_tmpfs_over_disk_accepts_only_the_visible_child(self):
+        # Smaller child ID: IDs can be reused, so numeric order is not authority.
+        self.check_orders((self.mount(42, 1, fs='ext4'), self.mount(11, 42)), True)
+
+    def test_three_mount_stack_uses_full_chain_in_every_order(self):
+        for fs, accepts in (('ext4', False), ('tmpfs', True)):
+            with self.subTest(visible_fs=fs):
+                self.check_orders((self.mount(42, 1), self.mount(11, 42, fs='ext4'),
+                                   self.mount(7, 11, fs=fs)), accepts)
+
+    def test_ambiguous_same_point_refuses_even_when_all_are_tmpfs(self):
+        cases = (
+            (self.mount(11, 1), self.mount(12, 1)),  # unrelated siblings
+            (self.mount(11, 1), self.mount(12, 99)),  # missing link
+            (self.mount(11, 1), self.mount(12, 11), self.mount(13, 11)),  # fork
+        )
+        for rows in cases:
+            self.check_orders(rows, False)
+
+    def test_cycles_and_disconnected_chain_refuse(self):
+        cases = (
+            (self.mount(11, 11),),
+            (self.mount(11, 12), self.mount(12, 11)),
+            # A unique apparent leaf is insufficient: a detached cycle remains.
+            (self.mount(11, 12), self.mount(12, 11), self.mount(13, 1)),
+        )
+        for rows in cases:
+            self.check_orders(rows, False)
+
+    def test_deeper_disk_bind_mount_refuses(self):
+        self.check_orders((self.mount(11, 1),
+                           self.mount(12, 11, self.runtime, fs='ext4', root='/bound subtree')), False)
+
+    def test_deeper_tmpfs_bind_mount_accepts(self):
+        self.check_orders((self.mount(11, 1, fs='ext4'),
+                           self.mount(12, 11, self.runtime, root='/bound subtree')), True)
+
+    def test_hidden_or_disconnected_deeper_tmpfs_refuses(self):
+        for parent in (11, 99):
+            with self.subTest(parent=parent):
+                self.check_orders((self.mount(11, 1), self.mount(12, 11, fs='ext4'),
+                                   self.mount(13, parent, self.runtime)), False)
+
+    def test_stack_under_visible_ancestor_accepts(self):
+        self.check_orders((self.mount(11, 1, mount='/', fs='ext4'),
+                           self.mount(12, 11, fs='ext4'), self.mount(13, 12)), True)
+
+    def test_parent_mount_must_cover_its_child(self):
+        for parent_mount in ('/elsewhere', str(self.runtime)):
+            with self.subTest(parent_mount=parent_mount):
+                self.check_orders((self.mount(11, 1, mount=parent_mount, fs='ext4'),
+                                   self.mount(12, 11)), False)
+
+    def test_escaped_mount_points_and_bind_roots(self):
+        # Include a literal backslash followed by 040: decoding is one pass.
+        for suffix in ('space name', 'tab\tname', 'line\nname', r'back\040name'):
+            runtime = Path('/run') / suffix / 'jit'
+            for fs, accepts in (('ext4', False), ('tmpfs', True)):
+                with self.subTest(suffix=suffix, fs=fs):
+                    self.check_orders((self.mount(11, 1), self.mount(
+                        12, 11, runtime.parent, fs=fs, root='/source ' + suffix)), accepts, runtime)
+
+    def test_noncovering_prefix_mount_is_ignored(self):
+        self.check_orders((self.mount(11, 1), self.mount(
+            12, 11, str(self.runtime) + '-other', fs='ext4')), True)
+
+    def test_no_covering_mount_refuses(self):
+        for mounts in ('', self.mount(11, 1, mount='/elsewhere')):
+            with self.subTest(mounts=mounts):
+                self.check_mounts(mounts, False)
+
+    def test_unreadable_mountinfo_refuses(self):
+        for error in (PermissionError(), FileNotFoundError(), OSError(),
+                      UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'synthetic')):
+            with self.subTest(error=type(error).__name__):
+                guest = load('jit_guest')
+                with mock.patch.object(Path, 'read_text', side_effect=error):
+                    with self.assertRaises(type(error)):
+                        guest.tmpfs()
+
+    def test_malformed_mountinfo_refuses(self):
+        valid = self.mount(11, 1)
+        cases = {
+            'missing-separator': valid.replace(' - ', ' '),
+            'repeated-separator': valid.rstrip('\n') + ' - tmpfs synthetic rw\n',
+            'missing-device': valid.replace('0:11 ', ''),
+            'invalid-device': valid.replace('0:11', 'device'),
+            'missing-options': valid.replace('/run rw', '/run'),
+            'missing-super-options': valid.replace('synthetic rw', 'synthetic'),
+            'extra-field': valid.replace('synthetic rw', 'synthetic rw extra'),
+            'nonnumeric-id': valid.replace('11 1 ', 'bad 1 ', 1),
+            'zero-id': valid.replace('11 1 ', '0 1 ', 1),
+            'nonnumeric-parent': valid.replace('11 1 ', '11 bad ', 1),
+            'negative-parent': valid.replace('11 1 ', '11 -1 ', 1),
+            'duplicate-id': valid + self.mount(11, 1, mount='/other'),
+            'relative-mount': valid.replace('/run', 'run'),
+            'relative-root': valid.replace(' / /run', ' relative /run'),
+            'dotdot-mount': valid.replace('/run', '/run/../run'),
+            'invalid-escape': valid.replace('/run', r'/run\999'),
+            'invalid-root-escape': valid.replace(' / /run', r' /bad\999 /run'),
+            'truncated-row': valid + '12 11\n',
+            'blank-row': valid + '\n',
+            'nul': valid.replace('/run', '/run\x00'),
+        }
+        for name, mounts in cases.items():
+            with self.subTest(case=name):
+                self.check_mounts(mounts, False)
+
+    def test_receive_refuses_disk_overlay_before_reading_or_writing_config(self):
+        guest = load('jit_guest')
+        guest.RUNTIME = self.runtime
+        stream = mock.Mock()
+        mounts = self.mount(11, 1) + self.mount(12, 11, fs='ext4')
+        with mock.patch.object(Path, 'read_text', return_value=mounts), \
+                mock.patch.object(guest, 'stopped') as stopped, \
+                mock.patch.object(guest, 'run', side_effect=ValueError), \
+                mock.patch.object(guest.os, 'open') as opened:
+            with self.assertRaises(ValueError):
+                guest.receive(settings(), '1', stream)
+        stopped.assert_not_called()
+        stream.read.assert_not_called()
+        opened.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

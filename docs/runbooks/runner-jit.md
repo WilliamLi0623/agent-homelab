@@ -62,6 +62,14 @@ not create guests or schedule jobs.
    delete once and read back absence. A 404 alone is not proof. Only then
    record COMPLETE. The invocation ends here; it never launches N+1 itself.
 
+The tmpfs check decodes mountinfo path escapes and follows mount ID/parent ID
+links through every covering mount, including bind mounts with a non-root
+filesystem root. It requires one complete chain with a single visible leaf;
+same-point tmpfs-over-disk is accepted only when tmpfs is that leaf, regardless
+of line order or numeric ID order. Deeper disk mounts, branches, cycles, missing
+links, hidden ancestor mounts and unreadable or malformed mountinfo refuse
+custody. Mounts must remain stable between this check and the config file open.
+
 Host records are root-only JSON in `/var/lib/homelab-runner-jit`, one file per
 generation, with retained phase/status events, runner id and reset boot
 identity. They contain no response bodies or secrets. Config identity is

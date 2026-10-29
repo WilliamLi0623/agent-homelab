@@ -53,15 +53,61 @@ def configuration():
 
 
 def tmpfs():
-    # Select the most specific covering mount, so a disk bind mount under /run
-    # cannot masquerade as tmpfs. Paths here contain no mountinfo escapes.
-    covering = []
-    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+    def mount_path(raw):
+        # Decode once: a literal backslash followed by 040 is not a space.
+        if re.search(r'\\(?!040|011|012|134)', raw):
+            raise ValueError()
+        decoded = re.sub(r'\\(040|011|012|134)', lambda m: chr(int(m[1], 8)), raw)
+        path = Path(decoded)
+        if (not path.is_absolute() or decoded.startswith('//') or '\x00' in decoded
+                or '..' in path.parts or str(path) != decoded):
+            raise ValueError()
+        return path
+
+    mounts, covering = {}, {}
+    lines = Path('/proc/self/mountinfo').read_text().split('\n')
+    if lines[-1] == '':
+        lines.pop()
+    for line in lines:
         left, right = line.split(' - ', 1)
-        mount = Path(left.split()[4])
+        fields, filesystem = left.split(' '), right.split(' ')
+        if (len(fields) < 6 or len(filesystem) != 3
+                or any(not field or re.search(r'\s|\x00', field) for field in fields + filesystem)
+                or not re.fullmatch(r'[1-9][0-9]*', fields[0])
+                or not re.fullmatch(r'[0-9]+', fields[1])
+                or not re.fullmatch(r'[0-9]+:[0-9]+', fields[2])
+                or not re.fullmatch(r'(rw|ro)(,[^,]+)*', fields[5])):
+            raise ValueError()
+        mid, parent = int(fields[0]), int(fields[1])
+        if mid in mounts:
+            raise ValueError()
+        # A bind mount's root need not be /. Its mount point controls coverage.
+        mount_path(fields[3])
+        mount = mount_path(fields[4])
+        mounts[mid] = (parent, mount, filesystem[0])
         if mount == RUNTIME or mount in RUNTIME.parents:
-            covering.append((len(mount.parts), right.split()[0]))
-    if not covering or max(covering)[1] != 'tmpfs':
+            covering[mid] = mounts[mid]
+
+    # Overmounts name the covered mount as parent, including at the same path.
+    # Demand one complete chain through ALL covering mounts. A unique leaf
+    # alone could conceal a detached cycle or a mount hidden by an ancestor.
+    leaves = set(covering) - {parent for parent, _, _ in covering.values()}
+    if len(leaves) != 1:
+        raise ValueError()
+    visible = current = leaves.pop()
+    seen = set()
+    while current in covering:
+        if current in seen:
+            raise ValueError()
+        seen.add(current)
+        parent, mount, _ = covering[current]
+        if parent in mounts:
+            parent_mount = mounts[parent][1]
+            if parent_mount != mount and parent_mount not in mount.parents:
+                raise ValueError()
+        current = parent
+    # Only the chain's bottom may have a parent outside the visible namespace.
+    if len(seen) != len(covering) or covering[visible][2] != 'tmpfs':
         raise ValueError()
 
 
