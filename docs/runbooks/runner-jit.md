@@ -20,6 +20,15 @@ not create guests or schedule jobs.
    and snapshot must be the expected unprivileged, non-template LXC with the
    same rootfs and no added mount points. Protected guests, workers and
    Sessions are rejected.
+   Both current and snapshot configurations use the identical grammar and
+   identity rules as `runner-reset.sh`'s `validate_config`: only empty lines
+   and lines starting with `#` are skipped; every other line must match
+   `^[a-zA-Z][a-zA-Z0-9_]*:[[:blank:]]*(.*)$`. Raw `lxc.*` directives,
+   including mounts, cgroups and hooks, are therefore refused as malformed,
+   and `mp<N>` keys are forbidden. Duplicate rootfs, unprivileged, hostname
+   or template fields are refused. Values retain trailing whitespace;
+   rootfs must be nonempty, unprivileged exactly `1`, hostname exact, and
+   template absent/empty or exactly `0`, as in the resetter.
 2. Before minting, require a running guest, clean witness counter **0**, no
    Worker, no running JIT instance and an inactive, disabled/masked persistent
    runner unit. The guest helper checks for registration filenames without
@@ -65,8 +74,13 @@ the controller has no automatic retry or latch-clear command.
 `cycle` action resumes observation/reconciliation or starts a fresh sequential
 generation; COMPLETE re-runs are no-ops. `stop-idle` is an explicit exceptional
 path: prove local Worker absence, **DELETE first**, read back remote absence,
-recheck Worker absence, then stop the Listener and reset. If assignment races
-DELETE, a busy/unknown probe refuses the stop. This conservative test behavior
+recheck Worker absence, then stop the Listener. Only authoritative exit
+readback (the recorded boot identity, exit receipt and stopped unit/cgroup)
+permits persisting `EXITED` and resetting. Command success alone leaves
+`STOP_UNCONFIRMED`: false, unavailable or boot-mismatched readback keeps this
+non-actionable state. Fresh `cycle` and `stop-idle` invocations refuse it;
+they do not repeat DELETE/stop, shut down, roll back or mint another generation.
+If assignment races DELETE, a busy/unknown probe refuses the stop. This conservative test behavior
 does not settle GitHub's real DELETE-vs-assignment semantics. Assignment after
 the final Worker-absence sample but before `systemctl stop` remains an
 **UNVERIFIED** boundary window; the local recheck cannot make those operations
@@ -119,6 +133,11 @@ Neither the private key, JWT nor installation token enters the guest. Rotation,
 uninstallation and configuration changes require a reconciled, owner-managed
 transition; they do not reset the generation counter.
 
+Path checks and subsequent config/key opens are not atomic. The root-owned,
+non-writable files and ancestor requirement is the trust boundary; it does
+not protect against a privileged process replacing a path between check and
+open. Deployment must keep these paths stable while the controller runs.
+
 The guest requires a root-owned 0644 `/etc/homelab-runner/jit-launch.json`,
 with exactly `runner_dir`, `runner_uid`, `persistent_service`, `argv`. These
 are non-secret settings. `argv` is the **single injectable launch template**;
@@ -164,6 +183,7 @@ persistent unit stays disabled in the future registration-free baseline.
 | 403 secondary/rate limit or permission denial; 429 | REJECTED; no retry storm; owner investigates permission/limit and reconciles |
 | Crash after id recorded, before start submission | Discard that generation's config, reset and remove orphan; never re-mint or start it |
 | Lost delivery/start/stop/reset reply | Pending phase retained; original platform operation must be reconciled, never resubmitted |
+| Stop command returned, but exit readback is false, unavailable or boot-mismatched | STOP_UNCONFIRMED; no automatic progression or replay, including after host restart; follow the operator procedure below |
 | DELETE reply lost, 404 or race | GET by name. Absence confirms removal; remaining entry retains DELETE_PENDING, no second DELETE; id mismatch or busy entry refuses |
 | Listener failure/cancellation | Exit receipt and stopped-unit proof trigger normal reset and orphan reconciliation |
 | Guest crash, boot identity change, unreadable witness, host killed mid-PVE operation | Fail closed for owner platform reconciliation; do not infer a completed rollback from a clean-looking guest |
@@ -176,6 +196,19 @@ assignment limits or queue expiry behavior. Operator reconciliation of an
 absent UNKNOWN POST or REJECTED generation is intentionally not automated in
 step 1; preserve evidence, settle remote outcomes and arrange a reviewed
 terminal receipt without reusing its number.
+
+For `STOP_UNCONFIRMED`, keep the driver stopped and preserve the generation
+record and its event history. The operator must read the exact runner name/id
+back from GitHub, and inspect the original guest boot identity, generation's
+root exit receipt, systemd unit/job/PIDs and cgroup, plus Worker absence.
+Missing evidence or a different boot does not establish that the original
+stop completed; retain the latch until the original outcome is settled.
+Do not repeat DELETE or stop to obtain a successful response. Once evidence
+settles the outcome, arrange an owner-reviewed reconciliation/terminal receipt
+and, if required, a separately authorized reset with clean-boot evidence before
+any next generation. Step 1 supplies no automatic reconciliation or latch-clear
+command; do not edit the phase to `EXITED`, erase the record or reuse its number
+to bypass this procedure.
 
 ## Rollout, rollback and unverified items
 

@@ -30,7 +30,8 @@ ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C'}
 PHASES = {'NEW', 'READY', 'POST_PENDING', 'REJECTED', 'REGISTERED', 'DELIVERY_PENDING',
           'DELIVERED', 'START_PENDING', 'RUNNING', 'EXITED', 'ORPHAN', 'SHUTDOWN_PENDING',
           'SHUTDOWN_DONE', 'ROLLBACK_PENDING', 'ROLLBACK_DONE', 'BOOT_PENDING', 'BOOT_DONE',
-          'CLEANUP', 'DELETE_PENDING', 'REMOTE_ABSENT', 'STOP_PENDING', 'COMPLETE', 'HALTED'}
+          'CLEANUP', 'DELETE_PENDING', 'REMOTE_ABSENT', 'STOP_PENDING', 'STOP_UNCONFIRMED',
+          'COMPLETE', 'HALTED'}
 
 
 class Refusal(Exception):
@@ -330,14 +331,23 @@ class Guest:
         for extra in ((), ('--snapshot', self.cfg['snapshot'])):
             raw = self.pct('config', *extra).decode()
             fields = {}
-            for line in raw.splitlines():
+            # Mirror runner-reset.sh validate_config, including its exact line
+            # grammar, blank handling and identity-only duplicate checks. Raw
+            # lxc.* directives can add storage/hooks outside rollback custody.
+            for line in raw.split('\n'):
                 if not line or line.startswith('#'):
                     continue
-                key, sep, value = line.partition(':')
-                if not sep or key in fields or re.fullmatch(r'mp[0-9]+', key):
+                match = re.fullmatch(r'([a-zA-Z][a-zA-Z0-9_]*):[ \t]*(.*)', line)
+                if not match:
                     raise Refusal('invalid guest or snapshot configuration')
-                fields[key] = value.strip()
-            if (fields.get('unprivileged') != '1' or fields.get('template', '0') != '0'
+                key, value = match.groups()
+                if re.fullmatch(r'mp[0-9]+', key):
+                    raise Refusal('invalid guest or snapshot configuration')
+                if key in ('rootfs', 'unprivileged', 'hostname', 'template'):
+                    if key in fields:
+                        raise Refusal('duplicate guest or snapshot identity field')
+                    fields[key] = value
+            if (fields.get('unprivileged') != '1' or (fields.get('template') or '0') != '0'
                     or fields.get('hostname') != self.cfg['hostname'] or not fields.get('rootfs')):
                 raise Refusal('guest or snapshot identity mismatch')
             roots.append(fields['rootfs'])
@@ -475,7 +485,7 @@ class Cycle:
         phase = r['phase']
         if phase == 'COMPLETE':
             return
-        if phase in ('HALTED', 'REJECTED'):
+        if phase in ('HALTED', 'REJECTED', 'STOP_UNCONFIRMED'):
             raise Refusal('generation latched; owner reconciliation required')
         if stop_idle and not (phase == 'RUNNING' or
                               (phase in ('DELETE_PENDING', 'REMOTE_ABSENT') and r.get('delete_for') == 'idle')):
@@ -552,10 +562,15 @@ class Cycle:
                 # Assignment can race DELETE. Recheck local Worker AFTER server
                 # absence; a busy/unknown probe refuses stop and reset.
                 self.guest.worker_absent()
-                self.mutation('STOP_PENDING', lambda: self.guest.stop(generation), 'EXITED')
+                self.j.save(phase='STOP_PENDING', status='UNKNOWN')
+                self.guest.stop(generation)
+                # Command completion alone grants no reset authority. Keep a
+                # non-actionable phase through false, failed or rebooted reads,
+                # including a host crash before the readback is persisted.
+                self.j.save(phase='STOP_UNCONFIRMED', status='UNKNOWN')
                 if not self.guest.exited(generation, r['boot']):
                     self.fail('stop-not-confirmed')
-                self.j.save(delete_for='cleanup')
+                self.j.save(phase='EXITED', status='confirmed', delete_for='cleanup')
                 self.reset('CLEANUP')
                 self.remove()
             self.j.save(phase='COMPLETE', status='reset-clean-and-remote-absent')

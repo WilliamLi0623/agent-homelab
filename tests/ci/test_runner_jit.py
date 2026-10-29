@@ -56,6 +56,56 @@ def settings():
                 runner_group_id=1, labels=['self-hosted', 'Linux', 'X64'])
 
 
+def jit_unit(generation):
+    return 'homelab-runner-jit@' + str(generation) + '.service'
+
+
+VALID_LXC_CONFIG = 'rootfs: pool:subvol-241-disk-0\nunprivileged: 1\nhostname: pve-node\n'
+
+
+def lxc_config_cases():
+    """Shared inputs for the real resetter validator and the JIT admission path."""
+    valid = VALID_LXC_CONFIG
+    cases = [
+        ('valid', valid, True),
+        ('comments-and-empty-lines', '# synthetic fixture\n\n' + valid, True),
+        ('blank-separators', valid.replace(': ', ':\t \t'), True),
+        ('no-separators', valid.replace(': ', ':'), True),
+        ('template-zero', valid + 'template: 0\n', True),
+        ('template-empty', valid + 'template:\n', True),
+        ('template-blank', valid + 'template: \t\n', True),
+        ('duplicate-nonidentity', valid + 'features: nesting=1\nfeatures: nesting=0\n', True),
+        ('ordinary-key', valid + 'Feature_1: synthetic:value\n', True),
+        ('rootfs-trailing-space', valid.replace('disk-0\n', 'disk-0 \n'), True),
+    ]
+    for key in ('lxc.mount.entry', 'lxc.cgroup2.devices.allow', 'lxc.cgroup.devices.allow',
+                'lxc.hook.pre-start', 'lxc.hook.post-stop', 'odd.key', 'odd-key',
+                'odd/key', '_key', '1key', 'key ', ' key', 'kéy', '', 'mp0', 'mp12'):
+        cases.append((key or 'empty-key', valid + key + ': /synthetic/shared shared none bind,create=dir 0 0\n', False))
+    for name, line in (('missing-colon', 'malformed'), ('whitespace-line', ' \t'),
+                       ('indented-comment', ' # comment'), ('odd-line-break', '\vhostname: pve-node')):
+        cases.append((name, valid + line + '\n', False))
+    for key, value in (('rootfs', 'pool:subvol-241-disk-0'), ('unprivileged', '1'),
+                       ('hostname', 'pve-node'), ('template', '0')):
+        text = valid + ('template: 0\n' if key == 'template' else '')
+        cases.append(('duplicate-' + key, text + key + ': ' + value + '\n', False))
+        if key != 'template':
+            cases.append(('missing-' + key, valid.replace(key + ': ' + value + '\n', ''), False))
+            cases.append(('empty-' + key, valid.replace(key + ': ' + value, key + ':'), False))
+    cases.extend([
+        ('privileged', valid.replace('unprivileged: 1', 'unprivileged: 0'), False),
+        ('unprivileged-trailing-space', valid.replace('unprivileged: 1', 'unprivileged: 1 '), False),
+        ('unprivileged-nonblank-separator', valid.replace('unprivileged: 1', 'unprivileged:\v1'), False),
+        ('template-one', valid + 'template: 1\n', False),
+        ('template-trailing-space', valid + 'template: 0 \n', False),
+        ('duplicate-empty-template', valid + 'template:\ntemplate: 0\n', False),
+        ('hostname-mismatch', valid.replace('hostname: pve-node', 'hostname: other-node'), False),
+        ('hostname-trailing-space', valid.replace('hostname: pve-node', 'hostname: pve-node '), False),
+        ('crlf', valid.replace('\n', '\r\n'), False),
+    ])
+    return cases
+
+
 class FakeAPI:
     """Injected HTTP transport; no sockets, credential reads or network."""
     now = 1800000000
@@ -117,6 +167,8 @@ class FakePct:
         self.running, self.worker, self.counter = True, False, '0'
         self.exit_ready, self.started, self.received = True, False, False
         self.bad_preflight, self.bad_config, self.fail = False, False, None
+        self.current_config = self.snapshot_config = VALID_LXC_CONFIG
+        self.stop_exit_ready = True
         self.boot_number = 1
         self.deliveries = []
         self.api = None
@@ -129,7 +181,7 @@ class FakePct:
         if self.fail == action:
             raise self.jit.Refusal('synthetic command failure')
         if action == 'config':
-            root = 'rootfs: pool:subvol-241-disk-0\nunprivileged: 1\nhostname: pve-node\n'
+            root = self.snapshot_config if '--snapshot' in argv else self.current_config
             return (root + ('mp0: synthetic\n' if self.bad_config else '')).encode()
         if action == 'status':
             return b'status: running\n' if self.running else b'status: stopped\n'
@@ -160,7 +212,7 @@ class FakePct:
                     raise self.jit.Refusal('unit start outcome unknown')
             elif argv[5] == 'stop':
                 assert self.api.runner is None, 'stop before DELETE read-back'
-                self.exit_ready = True
+                self.exit_ready = self.stop_exit_ready
             else:
                 raise AssertionError('unexpected systemctl command')
             return b''
@@ -180,6 +232,8 @@ class FakePct:
                 raise self.jit.Refusal('delivery outcome unknown')
             return b''
         if action == 'status':
+            if self.fail == 'exit-readback':
+                raise self.jit.Refusal('synthetic exit readback unavailable')
             return json.dumps(dict(boot_id=self.boot, exited=self.started and self.exit_ready)).encode()
         raise AssertionError('unexpected guest helper command')
 
@@ -352,6 +406,56 @@ class CycleTests(unittest.TestCase):
                 self.assert_no_mint()
                 self.assertFalse(any(c[1] in ('shutdown', 'rollback', 'start') for c in self.pct.calls))
 
+    def test_config_fence_refuses_invalid_current_and_snapshot_before_any_post(self):
+        for name, raw, accepted in lxc_config_cases():
+            if accepted:
+                continue
+            for side in ('current_config', 'snapshot_config'):
+                with self.subTest(case=name, side=side):
+                    self.setUp()
+                    setattr(self.pct, side, raw)
+                    with self.assertRaises(self.jit.Refusal):
+                        self.cycle.run(1)
+                    self.assertFalse(self.http.calls, 'config refusal must precede even the token POST')
+                    self.assertFalse(any(c[1] in ('shutdown', 'rollback', 'start') for c in self.pct.calls))
+
+    def test_config_fence_accepts_valid_controls(self):
+        for name, raw, accepted in lxc_config_cases():
+            if not accepted:
+                continue
+            with self.subTest(case=name):
+                self.setUp()
+                self.pct.current_config = self.pct.snapshot_config = raw
+                self.cycle.run(1)
+                self.assertEqual(self.journal.record['phase'], 'COMPLETE')
+                self.assertEqual(self.http.count('POST'), 1)
+
+    def test_config_validator_matches_real_reset_function(self):
+        source = (ROOT / 'deploy/runner/runner-reset.sh').read_text()
+        # Extract only this real function: sourcing the script would run its live
+        # entrypoint. Fixtures are arguments, never interpolated shell code.
+        start = source.index('validate_config() {\n')
+        end = source.index('\n}\n', start) + len('\n}\n')
+        harness = ('set -euo pipefail\nrefuse() { exit 1; }\nEXPECT_HOSTNAME=$1\n'
+                   + source[start:end] + '\nvalidate_config "$2" "$3"\n')
+        for name, raw, accepted in lxc_config_cases():
+            for label in ('current', 'snapshot'):
+                with self.subTest(case=name, label=label):
+                    result = subprocess.run(['bash', '-p', '-c', harness, 'config-parity',
+                                             self.cfg['hostname'], raw, label],
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            env={**os.environ, 'LC_ALL': 'C'}, timeout=5)
+                    self.assertIn(result.returncode, (0, 1), result.stderr.decode())
+                    self.assertEqual(result.returncode == 0, accepted, 'Bash fixture expectation')
+                    self.pct.current_config = self.pct.snapshot_config = raw
+                    try:
+                        self.guest.target()
+                    except self.jit.Refusal:
+                        python_accepted = False
+                    else:
+                        python_accepted = True
+                    self.assertEqual(python_accepted, result.returncode == 0, 'Python/Bash parity')
+
     def test_post_cleanup_delete_lost_reply_404_and_retained_entry(self):
         for lost, retained, status in ((True, False, 204), (False, False, 404), (True, True, 204), (False, True, 404)):
             with self.subTest(lost=lost, retained=retained, status=status):
@@ -412,6 +516,52 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(self.journal.record['phase'], 'COMPLETE')
         self.assertEqual(self.http.count('DELETE'), 1)
         self.assertTrue(any(c[4:6] == ['systemctl', 'stop'] for c in self.pct.calls))
+
+    def assert_unconfirmed_stop_is_latched(self, failure):
+        self.phase('RUNNING')
+        self.pct.started = True
+        self.http.runner = dict(id=123, name='homelab-runner-g1', busy=False)
+        if failure == 'false':
+            self.pct.stop_exit_ready = False
+        elif failure == 'unavailable':
+            self.pct.fail = 'exit-readback'
+        elif failure == 'reboot':
+            self.pct.boot = 'unexpected-boot'
+        else:
+            self.fail('unknown fixture')
+        with self.assertRaises(self.jit.Refusal):
+            self.cycle.run(1, stop_idle=True)
+        self.assertEqual(self.http.count('DELETE'), 1)
+        self.assertEqual(sum(c[4:6] == ['systemctl', 'stop'] for c in self.pct.calls), 1)
+        record_path = self.state / 'generation-1.json'
+        record = json.loads(record_path.read_bytes())
+        # Separate subtests keep the restart assertion running even if a mutant
+        # persists EXITED early: both the on-disk authority and its use are tested.
+        with self.subTest(evidence='first invocation'):
+            self.assertNotEqual(record['phase'], 'EXITED')
+            self.assertEqual(record['phase'], 'STOP_UNCONFIRMED')
+            self.assertNotIn('EXITED', [event['phase'] for event in record['events']])
+            self.assertFalse(any(c[1] in ('shutdown', 'rollback', 'start') for c in self.pct.calls))
+        # Even a later healthy-looking probe cannot silently clear the latch.
+        self.pct.fail = None
+        self.pct.exit_ready = True
+        before = list(self.http.calls), list(self.pct.calls), record_path.read_bytes()
+        for generation, stop_idle in ((1, False), (1, True), (2, False)):
+            with self.subTest(restart_generation=generation, stop_idle=stop_idle):
+                self.restart()
+                with self.assertRaises(self.jit.Refusal):
+                    self.cycle.run(generation, stop_idle=stop_idle)
+                self.assertEqual((self.http.calls, self.pct.calls, record_path.read_bytes()), before,
+                                 'fresh invocation must not progress, POST, DELETE, stop or reset')
+
+    def test_stop_idle_false_readback_latches_across_fresh_restart(self):
+        self.assert_unconfirmed_stop_is_latched('false')
+
+    def test_stop_idle_unavailable_readback_latches_across_fresh_restart(self):
+        self.assert_unconfirmed_stop_is_latched('unavailable')
+
+    def test_stop_idle_changed_boot_latches_across_fresh_restart(self):
+        self.assert_unconfirmed_stop_is_latched('reboot')
 
     def test_stop_idle_cannot_create_a_new_generation(self):
         with self.assertRaises(self.jit.Refusal):
@@ -977,22 +1127,68 @@ class GuestTests(unittest.TestCase):
             self.assertEqual(self.guest.main(['launch', '1']), 0)
             launch.assert_called_once_with(valid, '1')
 
-    def test_preflight_refuses_persistent_registration_and_enabled_or_active_service(self):
-        cfg = settings()
-        install = self.base / 'runner'
-        install.mkdir()
-        cfg['runner_dir'] = str(install)
-        with mock.patch.object(self.guest, 'tmpfs'), mock.patch.object(self.guest, 'stopped', return_value=True), \
-                mock.patch.object(self.guest, 'run', side_effect=['disabled\n', '']):
-            (install / '.credentials').touch()
+    def test_preflight_refuses_persistent_registration(self):
+        with self.preflight_fixture() as cfg:
+            marker = Path(cfg['runner_dir']) / '.credentials'
+            marker.touch()
             with self.assertRaises(ValueError):
                 self.guest.preflight(cfg, '1')
-        for enabled in ('enabled', 'static', ''):
-            with mock.patch.object(self.guest, 'tmpfs'), mock.patch.object(self.guest, 'stopped', return_value=True), \
-                    mock.patch.object(self.guest, 'run', return_value=enabled):
+            marker.unlink()
+            self.assertEqual(self.guest.preflight(cfg, '1')['boot_id'], 'synthetic-boot')
+
+    @contextlib.contextmanager
+    def preflight_fixture(self, *, enabled='disabled', active_unit=None, listed_units=()):
+        cfg = settings()
+        install = self.base / 'runner'
+        install.mkdir(exist_ok=True)
+        self.assertEqual(list(install.iterdir()), [], 'each service fixture must be registration-free')
+        cfg['runner_dir'] = str(install)
+        current_unit = jit_unit(1)
+        units = {cfg['persistent_service'], current_unit, *listed_units}
+        def stopped(unit, *, missing=False, failed=True):
+            self.assertIn(unit, units)
+            self.assertEqual(missing, unit == current_unit)
+            self.assertFalse(failed, 'preflight requires inactive, not failed')
+            return unit != active_unit
+        def run(argv):
+            if argv == ['systemctl', 'show', '--property=UnitFileState', '--value', '--', cfg['persistent_service']]:
+                return enabled + '\n'
+            if argv == ['systemctl', 'list-units', '--all', '--plain', '--no-legend', 'homelab-runner-jit@*.service']:
+                return ''.join(unit + ' loaded ' + ('active running' if unit == active_unit else 'inactive dead')
+                               + ' synthetic unit\n' for unit in listed_units)
+            self.fail('unexpected systemctl command: ' + repr(argv))
+        with mock.patch.object(self.guest, 'tmpfs'), \
+                mock.patch.object(self.guest, 'stopped', side_effect=stopped), \
+                mock.patch.object(self.guest, 'run', side_effect=run):
+            yield cfg
+
+    def test_preflight_accepts_inactive_disabled_or_masked_units(self):
+        for enabled in ('disabled', 'masked'):
+            with self.subTest(enabled=enabled), self.preflight_fixture(
+                    enabled=enabled, listed_units=(jit_unit(2),)) as cfg:
+                self.assertEqual(self.guest.preflight(cfg, '1'), {
+                    'boot_id': 'synthetic-boot', 'persistent_service': cfg['persistent_service'],
+                    'runner_dir': cfg['runner_dir'], 'runner_uid': cfg['runner_uid']})
+
+    def test_preflight_refuses_active_persistent_unit(self):
+        with self.preflight_fixture(active_unit=settings()['persistent_service']) as cfg:
+            with self.assertRaises(ValueError):
+                self.guest.preflight(cfg, '1')
+
+    def test_preflight_refuses_enabled_static_or_unknown_persistent_unit(self):
+        for enabled in ('enabled', 'static', 'unknown', ''):
+            with self.subTest(enabled=enabled), self.preflight_fixture(enabled=enabled) as cfg:
                 with self.assertRaises(ValueError):
                     self.guest.preflight(cfg, '1')
-        with mock.patch.object(self.guest, 'tmpfs'), mock.patch.object(self.guest, 'stopped', return_value=False):
+
+    def test_preflight_refuses_active_current_jit_instance(self):
+        with self.preflight_fixture(active_unit=jit_unit(1)) as cfg:
+            with self.assertRaises(ValueError):
+                self.guest.preflight(cfg, '1')
+
+    def test_preflight_refuses_another_active_generation(self):
+        other = jit_unit(2)
+        with self.preflight_fixture(active_unit=other, listed_units=(other,)) as cfg:
             with self.assertRaises(ValueError):
                 self.guest.preflight(cfg, '1')
 
