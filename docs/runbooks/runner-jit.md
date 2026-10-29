@@ -67,7 +67,11 @@ generation; COMPLETE re-runs are no-ops. `stop-idle` is an explicit exceptional
 path: prove local Worker absence, **DELETE first**, read back remote absence,
 recheck Worker absence, then stop the Listener and reset. If assignment races
 DELETE, a busy/unknown probe refuses the stop. This conservative test behavior
-does not settle GitHub's real DELETE-vs-assignment semantics.
+does not settle GitHub's real DELETE-vs-assignment semantics. Assignment after
+the final Worker-absence sample but before `systemctl stop` remains an
+**UNVERIFIED** boundary window; the local recheck cannot make those operations
+atomic. Both this window and the real DELETE/assignment semantics require
+separate throwaway acceptance.
 
 ## Configuration and credential custody (not applied)
 
@@ -86,7 +90,7 @@ parser is unchanged and rejects new keys. Required keys:
 | Keys | Deployment value |
 | --- | --- |
 | `app_id`, `installation_id` | Positive integer App and installation ids |
-| `private_key_file` | Absolute host-only PEM file path, root-owned 0600, trusted ancestors; never supply PEM content |
+| `private_key_file` | Absolute host-only PEM file path outside any repository, root-owned 0600, trusted ancestors; never supply PEM content |
 | `api_url`, `repository` | Direct HTTPS API origin (documentation example `https://example.invalid`); repository `<owner>/<repo>`; no redirects |
 | `vmid`, `snapshot`, `hostname` | Authorized CI guest id, registration-free baseline, expected guest hostname (documentation value `pve-node`) |
 | `runner_dir`, `runner_uid`, `persistent_service` | Exact guest installation directory, numeric non-root `runner` uid and old managed unit |
@@ -102,8 +106,12 @@ Install the App on **only this repository**, with **Administration: read &
 write** and implicit Metadata read, no extra permissions or webhooks. This
 permission can alter or delete the repository and its protections: host root
 is the custody boundary. No existing CLI login is used. The host signs a
-short-lived RS256 App JWT using `openssl dgst -sha256 -sign`, sends the signing
-input over stdin, and exchanges it for an installation token nominally valid
+short-lived RS256 App JWT using `openssl dgst -sha256 -sign`. After checking
+file trust and rejecting repository ancestry for both config and key, the host
+opens the key and passes only an inherited descriptor (`/dev/fd/N`) to openssl;
+the configured key path never enters child argv. The descriptor closes when
+signing finishes, including on failure, before the token request. Signing input
+goes over stdin. The host exchanges the JWT for an installation token nominally valid
 for **one hour**. It requests only this repository and `administration: write`,
 checks the returned expiry and refreshes only in memory before expiry. An auth
 or rate-limit rejection latches; there is no refresh/retry loop after 401/403.
@@ -199,7 +207,8 @@ terminal receipt without reusing its number.
 whether JIT writes registration files or diagnostics; repository default
 runner group and label behavior (both are explicit inputs, not assumed
 defaults); runner groups on personal accounts; self-update behavior and
-per-cycle downloads; DELETE-vs-assignment semantics; offline ephemeral
+per-cycle downloads; DELETE-vs-assignment semantics and assignment after the
+final absence sample but before `systemctl stop`; offline ephemeral
 auto-cleanup time; installation-token down-scoping behavior; baseline tool
 caches; per-job overhead and loss-of-contact timing; actual tmpfs/unit/PVE
 compatibility and durable power-loss recovery. The supplied evaluation also

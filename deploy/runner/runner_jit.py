@@ -118,16 +118,18 @@ def config(path):
             or not {'self-hosted', 'Linux', 'X64'}.issubset(labels)
             or len(set(labels)) != len(labels)):
         raise Refusal('explicit runner labels required')
+    if any((p / '.git').exists() for p in Path(data['private_key_file']).parents):
+        raise Refusal('private key must be outside the repository')
     trusted(data['private_key_file'], 0o600)
     return data
 
 
-def command(argv, payload=None, timeout=30):
+def command(argv, payload=None, timeout=30, *, pass_fds=()):
     # Child stderr (including openssl and pct diagnostics) is never journaled.
     try:
         result = subprocess.run(argv, input=payload, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=timeout, env=ENV,
-                                check=False)
+                                check=False, pass_fds=pass_fds)
     except (OSError, subprocess.TimeoutExpired):
         raise Refusal('command outcome unknown') from None
     if result.returncode or len(result.stdout) > LIMIT:
@@ -177,7 +179,15 @@ class GitHub:
         claims = b64(json.dumps({'iat': now - 60, 'exp': now + 540,
                                  'iss': str(self.cfg['app_id'])}).encode())
         signing = (header + '.' + claims).encode()
-        signature = self.signer(['openssl', 'dgst', '-sha256', '-sign', self.cfg['private_key_file']], signing)
+        # config() has checked trust and repository ancestry. The child gets
+        # only this descriptor; the deployment-owned key path stays in-process.
+        try:
+            with open(self.cfg['private_key_file'], 'rb') as key:
+                signature = self.signer(['openssl', 'dgst', '-sha256', '-sign',
+                                         '/dev/fd/' + str(key.fileno())], signing,
+                                        pass_fds=(key.fileno(),))
+        except OSError:
+            raise Refusal('private key unavailable') from None
         jwt = signing.decode() + '.' + b64(signature)
         status, data = self.transport('POST', '/app/installations/' + str(self.cfg['installation_id'])
                                       + '/access_tokens', jwt,

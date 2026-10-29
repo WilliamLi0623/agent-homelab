@@ -2,14 +2,18 @@
 import contextlib
 import base64
 import datetime
+import fcntl
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
+import time
+import select
 import unittest
 from unittest import mock
 
@@ -64,6 +68,7 @@ class FakeAPI:
         self.after_delete = lambda: None
         self.journal = None
         self.extra_list = None
+        self.find_unavailable = False
 
     def transport(self, method, path, auth, body):
         self.calls.append((method, path, body))
@@ -85,6 +90,8 @@ class FakeAPI:
                 raise self.jit.APIError(self.post_status)
             return 201, {'runner': self.runner.copy(), 'encoded_jit_config': self.secret}
         if method == 'GET':
+            if self.find_unavailable:
+                raise self.jit.APIError()
             if self.extra_list is not None:
                 return 200, self.extra_list
             runners = [self.runner.copy()] if self.runner else []
@@ -192,7 +199,11 @@ class CycleTests(unittest.TestCase):
         self.http = FakeAPI(self.jit)
         self.http.journal = self.journal
         self.signer = mock.Mock(return_value=b'synthetic-signature')
-        self.api = self.jit.GitHub(settings(), self.http.transport, self.signer, lambda: self.http.now)
+        self.cfg = settings()
+        key = self.base / 'synthetic-key'
+        key.write_bytes(b'synthetic-key-content')
+        self.cfg['private_key_file'] = str(key)
+        self.api = self.jit.GitHub(self.cfg, self.http.transport, self.signer, lambda: self.http.now)
         self.pct = FakePct(self.jit)
         self.pct.api = self.http
         self.guest = self.jit.Guest(settings(), self.pct.run, lambda _: None)
@@ -201,6 +212,16 @@ class CycleTests(unittest.TestCase):
     def phase(self, phase, **extra):
         self.journal.begin(1)
         self.journal.save(phase=phase, boot=self.pct.boot, runner_id=123, **extra)
+
+    def restart(self):
+        # Keep only the fake external platform and persisted files, not the old
+        # Journal record, Cycle, Guest adapter or installation-token cache.
+        self.journal = self.jit.Journal(self.state, 'synthetic-identity')
+        self.http.journal = self.journal
+        self.api = self.jit.GitHub(self.cfg, self.http.transport, self.signer, lambda: self.http.now)
+        self.guest = self.jit.Guest(self.cfg, self.pct.run, lambda _: None)
+        self.cycle = self.jit.Cycle(self.journal, self.api, self.guest, lambda _: None)
+        self.assertIsNone(self.journal.record)
 
     def assert_no_mint(self):
         self.assertEqual(self.http.count('POST'), 0)
@@ -244,11 +265,45 @@ class CycleTests(unittest.TestCase):
     def test_lost_post_absent_remains_unknown_across_restart_and_blocks_new_generation(self):
         self.phase('POST_PENDING')
         for n in (1, 1, 2):
+            self.restart()
             with self.assertRaises(self.jit.Refusal):
                 self.cycle.run(n)
-        self.assertEqual(self.journal.record['phase'], 'POST_PENDING')
+            self.assertEqual(json.loads((self.state / 'generation-1.json').read_bytes())['phase'], 'POST_PENDING')
         self.assert_no_mint()
         self.assertEqual(self.http.count('DELETE'), 0)
+
+    def test_fresh_restart_recovers_post_pending_orphan_without_minting(self):
+        self.phase('POST_PENDING')
+        self.http.runner = dict(id=123, name='homelab-runner-g1', busy=False)
+        self.restart()
+        self.cycle.run(1)
+        self.assertEqual(self.journal.record['phase'], 'COMPLETE')
+        self.assert_no_mint()
+        self.assertEqual(self.http.count('DELETE'), 1)
+
+    def test_crash_after_successful_post_before_id_persistence_never_remints(self):
+        class Crash(BaseException):
+            pass
+        save = self.journal.save
+        def crash_before_id(**fields):
+            if fields.get('phase') == 'REGISTERED':
+                raise Crash()
+            save(**fields)
+        with mock.patch.object(self.journal, 'save', side_effect=crash_before_id):
+            with self.assertRaises(Crash):
+                self.cycle.run(1)
+        record = json.loads((self.state / 'generation-1.json').read_bytes())
+        self.assertEqual(record['phase'], 'POST_PENDING')
+        self.assertNotIn('runner_id', record)
+        self.assertIsNotNone(self.http.runner)
+        self.assertEqual(self.http.count('POST'), 1)
+        for _ in range(2):
+            self.restart()
+            self.cycle.run(1)
+            self.assertEqual(self.journal.record['phase'], 'COMPLETE')
+        self.assertEqual(self.http.count('POST'), 1)
+        self.assertEqual(self.http.count('DELETE'), 1)
+        self.assertFalse(self.pct.deliveries)
 
     def test_401_403_409_429_are_latched_with_no_retry(self):
         for status in (401, 403, 409, 429):
@@ -323,6 +378,31 @@ class CycleTests(unittest.TestCase):
                 self.cycle.run(1)
             self.assertEqual(self.http.count('DELETE'), 0)
             self.assert_no_mint()
+
+    def test_delete_readback_failure_survives_restart_without_repeating_delete(self):
+        for lost in (False, True):
+            for retained in (False, True):
+                with self.subTest(lost=lost, retained=retained):
+                    self.setUp()
+                    self.http.delete_lost, self.http.delete_retained = lost, retained
+                    self.http.after_delete = lambda: setattr(self.http, 'find_unavailable', True)
+                    with self.assertRaises(self.jit.APIError):
+                        self.cycle.run(1)
+                    self.assertEqual(self.journal.record['phase'], 'DELETE_PENDING')
+                    self.restart()
+                    with self.assertRaises(self.jit.APIError):
+                        self.cycle.run(1)
+                    self.http.find_unavailable = False
+                    self.restart()
+                    if retained:
+                        with self.assertRaises(self.jit.Refusal):
+                            self.cycle.run(1)
+                        self.assertEqual(self.journal.record['phase'], 'DELETE_PENDING')
+                    else:
+                        self.cycle.run(1)
+                        self.assertEqual(self.journal.record['phase'], 'COMPLETE')
+                    self.assertEqual(self.http.count('DELETE'), 1)
+                    self.assertEqual(self.http.count('POST'), 1)
 
     def test_stop_idle_deletes_and_reads_absence_before_stop(self):
         self.phase('RUNNING')
@@ -409,6 +489,7 @@ class CycleTests(unittest.TestCase):
         observed += ''.join(p.read_text() for p in self.state.iterdir())
         self.assertNotIn(self.http.secret, observed)
         self.assertNotIn('synthetic-signature', observed)
+        self.assertNotIn(self.cfg['private_key_file'], observed)
         self.assertEqual(self.pct.deliveries, [self.http.secret.encode()])
 
     def test_jwt_is_signed_via_stdin_and_token_request_is_scoped(self):
@@ -454,6 +535,42 @@ class CycleTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.cycle.run(1)
         self.assert_no_mint()
+
+    def test_post_intent_sync_order_and_directory_sync_failure(self):
+        for fail_directory in (False, True):
+            with self.subTest(fail_directory=fail_directory):
+                self.setUp()
+                self.phase('READY')
+                events = []
+                fsync, replace, transport = self.jit.os.fsync, self.jit.os.replace, self.api.transport
+                def sync(fd):
+                    if self.journal.record['phase'] == 'POST_PENDING':
+                        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+                        events.append('directory-fsync' if directory else 'file-fsync')
+                        if directory and fail_directory:
+                            raise OSError('synthetic directory sync failure')
+                    fsync(fd)
+                def rename(source, destination):
+                    if self.journal.record['phase'] == 'POST_PENDING':
+                        events.append('replace')
+                    replace(source, destination)
+                def post(method, path, auth, body):
+                    if method == 'POST' and path.endswith('/generate-jitconfig'):
+                        events.append('POST')
+                        self.assertEqual(events, ['file-fsync', 'replace', 'directory-fsync', 'POST'])
+                    return transport(method, path, auth, body)
+                self.api.transport = post
+                with mock.patch.object(self.jit.os, 'fsync', side_effect=sync), \
+                        mock.patch.object(self.jit.os, 'replace', side_effect=rename):
+                    if fail_directory:
+                        with self.assertRaises(OSError):
+                            self.cycle.run(1)
+                        self.assert_no_mint()
+                        self.assertEqual(events, ['file-fsync', 'replace', 'directory-fsync'])
+                    else:
+                        self.cycle.run(1)
+                        self.assertEqual(self.http.count('POST'), 1)
+                        self.assertEqual(events, ['file-fsync', 'replace', 'directory-fsync', 'POST'])
 
     def test_damaged_generation_or_identity_cannot_renew_authority(self):
         for raw in ('{}', '{"generation":1}', '{"generation":1,"generation":1}'):
@@ -541,6 +658,219 @@ class CycleTests(unittest.TestCase):
             self.jit.trusted(link, 0o600)
 
 
+@unittest.skipUnless(hasattr(os, 'fork'), 'requires POSIX processes and flock')
+class CLILockTests(unittest.TestCase):
+    def setUp(self):
+        self.jit = load('runner_jit')
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.jit.STATE = self.base / 'state'
+        self.jit.STATE.mkdir()
+        self.jit.RESET_STATE = self.base / 'reset'
+        self.jit.RESET_STATE.mkdir()
+        self.cfg = settings()
+        self.cfg['reset_lockfile'] = str(self.jit.RESET_STATE / 'reset.lock')
+        key = self.base / 'synthetic-key'
+        key.write_bytes(b'synthetic-key-content')
+        self.cfg['private_key_file'] = str(key)
+        identity = self.jit.hashlib.sha256(json.dumps(self.cfg, sort_keys=True).encode()).hexdigest()
+        journal = self.jit.Journal(self.jit.STATE, identity)
+        journal.begin(1)
+        journal.save(phase='READY', boot='boot-1')
+        self.posts = self.base / 'posts'
+        self.posts.touch()
+        self.children = set()
+        self.addCleanup(self.reap_children)
+
+    def reap_children(self):
+        for pid in list(self.children):
+            self.wait_child(pid)
+
+    def wait_child(self, pid):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                self.children.remove(pid)
+                return os.waitstatus_to_exitcode(status)
+            time.sleep(0.01)
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        self.children.remove(pid)
+        self.fail('synthetic CLI child timed out')
+
+    def start_cli(self, ready=None, release=None):
+        pid = os.fork()
+        if pid:
+            self.children.add(pid)
+            return pid
+        jit = self.jit
+        try:
+            http, pct = FakeAPI(jit), FakePct(jit)
+            pct.api = http
+            api = jit.GitHub(self.cfg, http.transport, mock.Mock(return_value=b'synthetic-signature'), lambda: http.now)
+            def transport(method, path, auth, body):
+                result = http.transport(method, path, auth, body)
+                if method == 'POST' and path.endswith('/generate-jitconfig'):
+                    with self.posts.open('ab', buffering=0) as stream:
+                        stream.write(b'POST\n')
+                return result
+            api.transport = transport
+            guest = jit.Guest(self.cfg, pct.run, lambda _: None)
+            preconditions = guest.preconditions
+            def gate(generation):
+                nonlocal ready
+                if ready is not None:
+                    # Hold the first caller at READY, before POST_PENDING. With
+                    # neither flock, both callers can authorize the same POST.
+                    os.write(ready, b'1')
+                    os.read(release, 1)
+                    ready = None
+                return preconditions(generation)
+            guest.preconditions = gate
+            real_journal = jit.Journal
+            def journal(*args):
+                http.journal = real_journal(*args)
+                return http.journal
+            with mock.patch.object(jit, 'config', return_value=self.cfg), \
+                    mock.patch.object(jit, 'trusted'), \
+                    mock.patch.object(jit.os, 'geteuid', return_value=0), \
+                    mock.patch.object(jit, 'Journal', side_effect=journal), \
+                    mock.patch.object(jit, 'GitHub', return_value=api), \
+                    mock.patch.object(jit, 'Guest', return_value=guest), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                result = jit.main(['--config', '/synthetic-config', '--generation', '1', '--action', 'cycle'])
+            os._exit(result)
+        except BaseException:
+            os._exit(99)
+
+    def test_concurrent_cli_invocations_submit_one_registration(self):
+        ready_read, ready_write = os.pipe()
+        release_read, release_write = os.pipe()
+        try:
+            first = self.start_cli(ready_write, release_read)
+            try:
+                self.assertTrue(select.select([ready_read], [], [], 10)[0], 'first CLI did not reach READY')
+                self.assertEqual(os.read(ready_read, 1), b'1')
+                second_status = self.wait_child(self.start_cli())
+            finally:
+                os.write(release_write, b'1')
+                first_status = self.wait_child(first)
+            self.assertEqual(self.posts.read_text().splitlines(), ['POST'])
+            self.assertEqual((first_status, second_status), (0, 1))
+            record = json.loads((self.jit.STATE / 'generation-1.json').read_bytes())
+            self.assertEqual(record['phase'], 'COMPLETE')
+        finally:
+            for fd in (ready_read, ready_write, release_read, release_write):
+                os.close(fd)
+
+    def test_each_host_lock_refuses_a_contending_cli(self):
+        for lockpath in (Path(self.cfg['reset_lockfile']), self.jit.STATE / 'jit.lock'):
+            with self.subTest(lock=lockpath.name), lockpath.open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = self.wait_child(self.start_cli())
+                self.assertEqual(result, 1)
+                self.assertEqual(self.posts.read_bytes(), b'')
+                record = json.loads((self.jit.STATE / 'generation-1.json').read_bytes())
+                self.assertEqual(record['phase'], 'READY')
+
+
+class KeyCustodyTests(unittest.TestCase):
+    def test_authorize_passes_only_an_inherited_key_descriptor_to_child(self):
+        jit = load('runner_jit')
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = settings()
+            key = Path(directory) / 'SyntheticPrivateKeyPathSentinel'
+            key.write_bytes(b'synthetic-key-content')
+            cfg['private_key_file'] = str(key)
+            real_run = subprocess.run
+            for returncode in (0, 1):
+                with self.subTest(returncode=returncode):
+                    descriptors, arguments = [], []
+                    def child(argv, **kwargs):
+                        arguments.append(argv)
+                        self.assertNotIn(str(key), str(argv))
+                        fd, = kwargs['pass_fds']
+                        descriptors.append(fd)
+                        self.assertEqual(argv, ['openssl', 'dgst', '-sha256', '-sign', '/dev/fd/' + str(fd)])
+                        # A real synthetic child proves command() forwards pass_fds.
+                        script = ('import pathlib,sys; '
+                                  'assert pathlib.Path(sys.argv[1]).read_bytes() == b"synthetic-key-content"; '
+                                  'assert sys.stdin.buffer.read(); '
+                                  'sys.stdout.buffer.write(b"synthetic-signature"); '
+                                  'sys.exit(int(sys.argv[2]))')
+                        replacement = [sys.executable, '-c', script, argv[-1], str(returncode)]
+                        arguments.append(replacement)
+                        return real_run(replacement, **kwargs)
+                    http = FakeAPI(jit)
+                    api = jit.GitHub(cfg, http.transport, now=lambda: http.now)
+                    out, err = io.StringIO(), io.StringIO()
+                    with mock.patch.object(jit.subprocess, 'run', side_effect=child), \
+                            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        if returncode:
+                            with self.assertRaises(jit.Refusal) as caught:
+                                api.authorize()
+                            self.assertNotIn(str(key), str(caught.exception))
+                            self.assertFalse(http.calls)
+                        else:
+                            api.authorize()
+                            self.assertEqual(api.token, FakeAPI.secret)
+                    self.assertEqual(len(descriptors), 1)
+                    with self.assertRaises(OSError):
+                        os.fstat(descriptors[0])
+                    self.assertNotIn(str(key), str(arguments) + out.getvalue() + err.getvalue())
+
+    def test_authorize_key_open_error_does_not_expose_path(self):
+        jit = load('runner_jit')
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = settings()
+            cfg['private_key_file'] = str(Path(directory) / 'SyntheticMissingKeyPathSentinel')
+            with mock.patch.object(jit.subprocess, 'run') as child:
+                with self.assertRaises(jit.Refusal) as caught:
+                    jit.GitHub(cfg).authorize()
+                self.assertNotIn(cfg['private_key_file'], str(caught.exception))
+                child.assert_not_called()
+
+    def test_external_config_refuses_repository_key_before_signing(self):
+        jit = load('runner_jit')
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            target = base / 'jit.json'
+            cfg = settings()
+            real_exists = Path.exists
+            def fixture_exists(path):
+                # Some sandboxes place .git markers above every writable root.
+                # Hide only those ambient markers, never our real fixture marker.
+                if path.name == '.git' and base not in path.parents:
+                    return False
+                return real_exists(path)
+            for marker_kind in ('directory', 'file'):
+                with self.subTest(marker_kind=marker_kind):
+                    repo = base / ('repository-' + marker_kind)
+                    repo.mkdir()
+                    key = repo / 'synthetic-key'
+                    key.write_bytes(b'synthetic-key-content')
+                    key.chmod(0o600)
+                    cfg['private_key_file'] = str(key)
+                    target.write_text(json.dumps(cfg))
+                    target.chmod(0o600)
+                    marker = repo / '.git'
+                    if marker_kind == 'directory':
+                        marker.mkdir()
+                    else:
+                        marker.write_text('gitdir: synthetic-worktree')
+                    signer = mock.Mock(return_value=b'synthetic-signature')
+                    http = FakeAPI(jit)
+                    # Model root-owned trusted files, preserving the real ancestry check.
+                    with mock.patch.object(jit, 'trusted'), mock.patch.object(Path, 'exists', new=fixture_exists):
+                        with self.assertRaisesRegex(jit.Refusal, 'private key must be outside'):
+                            parsed = jit.config(target)
+                            jit.GitHub(parsed, http.transport, signer, lambda: http.now).authorize()
+                    signer.assert_not_called()
+                    self.assertFalse(http.calls)
+
+
 class GuestTests(unittest.TestCase):
     def setUp(self):
         self.guest = load('jit_guest')
@@ -553,17 +883,99 @@ class GuestTests(unittest.TestCase):
 
     def test_receive_is_exclusive_0400_and_runner_owned(self):
         cfg = settings()
-        cfg['runner_uid'] = os.getuid()
+        cfg['runner_uid'] = os.getuid() + 10001
+        runner_gid = os.getgid() + 10001
+        ownership = []
+        def chown(fd, uid, gid):
+            # Observe the real open descriptor without requiring chown privilege.
+            info = os.fstat(fd)
+            ownership.append((info.st_dev, info.st_ino, uid, gid))
+            self.assertEqual(info.st_size, len(FakeAPI.secret))
         patches = (mock.patch.object(self.guest, 'preflight'), mock.patch.object(self.guest, 'trusted'),
-                   mock.patch.object(self.guest.pwd, 'getpwnam', return_value=mock.Mock(pw_gid=os.getgid())))
-        with patches[0], patches[1], patches[2]:
+                   mock.patch.object(self.guest.pwd, 'getpwnam', return_value=mock.Mock(pw_gid=runner_gid)))
+        with patches[0], patches[1], patches[2], mock.patch.object(self.guest.os, 'fchown', side_effect=chown):
             self.guest.receive(cfg, '1', io.BytesIO(FakeAPI.secret.encode()))
             target = self.guest.RUNTIME / 'config-1'
             self.assertEqual(target.stat().st_mode & 0o777, 0o400)
-            self.assertEqual(target.stat().st_uid, os.getuid())
+            info = target.stat()
+            self.assertEqual(ownership, [(info.st_dev, info.st_ino, cfg['runner_uid'], runner_gid)])
             with self.assertRaises(FileExistsError):
                 self.guest.receive(cfg, '1', io.BytesIO(b'replacement'))
             self.assertEqual(target.read_bytes(), FakeAPI.secret.encode())
+
+    def test_real_trusted_guard_rejects_ownership_mode_symlink_and_ancestors(self):
+        parent = self.base / 'protected'
+        parent.mkdir(mode=0o755)
+        target = parent / 'launch.json'
+        target.write_text('{}')
+        target.chmod(0o644)
+        link = self.base / 'link'
+        link.symlink_to(target)
+        dirlink = self.base / 'dirlink'
+        dirlink.symlink_to(parent, target_is_directory=True)
+        real_lstat = Path.lstat
+        bad_owner = None
+        def root_owned(path):
+            fields = list(real_lstat(path))
+            fields[4] = 12345 if path == bad_owner else 0
+            # Model trusted deployment ancestors outside our isolated fixture.
+            if path != self.base and self.base not in path.parents:
+                fields[0] &= ~0o022
+            return os.stat_result(fields)
+        with mock.patch.object(Path, 'lstat', new=root_owned):
+            self.guest.trusted(target, 0o644)
+            self.guest.trusted(parent, 0o755, directory=True)
+            for bad_owner in (target, parent):
+                with self.subTest(owner=bad_owner.name), self.assertRaises(ValueError):
+                    self.guest.trusted(target, 0o644)
+            bad_owner = None
+            for mode in (0o600, 0o664, 0o646):
+                target.chmod(mode)
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    self.guest.trusted(target, 0o644)
+            target.chmod(0o644)
+            for mode in (0o775, 0o757):
+                parent.chmod(mode)
+                with self.subTest(ancestor_mode=mode), self.assertRaises(ValueError):
+                    self.guest.trusted(target, 0o644)
+            parent.chmod(0o755)
+            for path in (link, dirlink / target.name, parent, Path('relative'), parent / '..' / 'protected' / target.name):
+                with self.subTest(path=str(path)), self.assertRaises(ValueError):
+                    self.guest.trusted(path, 0o644)
+            with self.assertRaises(ValueError):
+                self.guest.trusted(target, directory=True)
+
+    def test_configuration_rejects_invalid_launch_templates_before_launch(self):
+        cfg = {key: settings()[key] for key in ('runner_dir', 'runner_uid', 'persistent_service')}
+        argv = [cfg['runner_dir'] + '/bin/Runner.Listener', 'run', '--jitconfig', '{jitconfig}']
+        valid = {**cfg, 'argv': argv}
+        self.guest.CONFIG = self.base / 'launch.json'
+        cases = {
+            'missing-config': None,
+            'missing-argv': cfg,
+            'empty-argv': {**cfg, 'argv': []},
+            'wrong-executable': {**cfg, 'argv': ['/synthetic-other', '{jitconfig}']},
+            'no-placeholder': {**cfg, 'argv': argv[:-1]},
+            'two-placeholders': {**cfg, 'argv': argv + ['{jitconfig}']},
+            'two-in-one-argument': {**cfg, 'argv': argv[:-1] + ['{jitconfig}{jitconfig}']},
+        }
+        with mock.patch.object(self.guest, 'trusted'), \
+                mock.patch.object(self.guest.pwd, 'getpwnam', return_value=mock.Mock(pw_uid=cfg['runner_uid'])), \
+                mock.patch.object(self.guest.os, 'umask'), \
+                mock.patch.object(self.guest, 'launch') as launch, \
+                contextlib.redirect_stderr(io.StringIO()):
+            for name, value in cases.items():
+                with self.subTest(case=name):
+                    if value is not None:
+                        self.guest.CONFIG.write_text(json.dumps(value))
+                    with self.assertRaises((ValueError, OSError)):
+                        self.guest.configuration()
+                    self.assertEqual(self.guest.main(['launch', '1']), 1)
+                    launch.assert_not_called()
+            self.guest.CONFIG.write_text(json.dumps(valid))
+            self.assertEqual(self.guest.configuration(), valid)
+            self.assertEqual(self.guest.main(['launch', '1']), 0)
+            launch.assert_called_once_with(valid, '1')
 
     def test_preflight_refuses_persistent_registration_and_enabled_or_active_service(self):
         cfg = settings()
