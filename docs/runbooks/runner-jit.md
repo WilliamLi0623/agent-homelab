@@ -52,8 +52,9 @@ not create guests or schedule jobs.
    that receipt **and** inactive/failed systemd state with no control process,
    pending job or populated cgroup. This is a two-second unit-exit observation,
    not an idle-window sampler. A witness gap does not stop an in-flight job.
-   After exit, require Worker absence; a visible counter >=2 latches an anomaly.
-   A read error remains UNKNOWN; it does not authorize a reset.
+   After exit, require Worker absence and a recognised witness result under
+   the table below. A counter >=2, baseline mismatch, malformed/empty output
+   or failed read durably halts the generation before any reset operation.
 6. Record intent before each shutdown, rollback and boot, submit once, then
    read back. After the new boot passes preconditions and clean-witness checks,
    read the GitHub runner **by exact name**. Normally it is absent. If an idle
@@ -86,6 +87,72 @@ the final Worker-absence sample but before `systemctl stop` remains an
 **UNVERIFIED** boundary window; the local recheck cannot make those operations
 atomic. Both this window and the real DELETE/assignment semantics require
 separate throwaway acceptance.
+
+## Witness protocol and refusal latch
+
+JIT uses only `job-witness.sh --read-counter SNAPSHOT`. Its complete successful
+response vocabulary is a canonical ASCII decimal in `0..99999999999999999999`,
+`observation-gap`, or `baseline-mismatch`. The script emits one trailing LF;
+the parser also accepts the same token without that LF. Extra lines, whitespace,
+CRLF, signs, leading zeros, non-ASCII digits, invalid bytes and out-of-range
+numbers are malformed. No `.strip()` or Unicode decimal conversion is used.
+An unsuccessful command (including timeout/transport refusal or oversized
+output) is unavailable regardless of its stdout, even if it printed `0`.
+
+This is the single action table implemented by `WITNESS_ACTIONS`. “Reset” means
+only that this witness check permits continuing after the other exit, Worker
+absence, target and latch checks; it is not independent reset authority.
+“Halt” atomically persists `phase=HALTED` with the listed constant status.
+
+| Response / outcome | Existing `runner-reset.sh` treatment | JIT before reset (exit, orphan, idle-stop, bootstrap) | JIT clean check (pre-mint and after boot) |
+| --- | --- | --- | --- |
+| `0` | `clean`; no dirty reset | Permit reset check | Permit clean check |
+| `1` | `authorized` with an admission receipt, otherwise `dirty` | Permit reset check | Halt: `witness-not-clean` |
+| Canonical decimal `2..99999999999999999999` | `dirty` | Halt: `witness-multiple-jobs` | Halt: `witness-multiple-jobs` |
+| `observation-gap` | Warn and treat as `dirty` | Permit reset check after exit/absence; never trigger an in-flight stop | Halt: `witness-not-clean` |
+| `baseline-mismatch` | `mismatch`; close admission and explicitly refuse reset | Halt: `witness-baseline-mismatch` | Halt: `witness-baseline-mismatch` |
+| Empty, unknown or malformed successful stdout | `dirty`; warn unless the result matches the resetter's unbounded positive-decimal regex | Halt: `witness-invalid-output` | Halt: `witness-invalid-output` |
+| Nonzero exit / command unavailable | Replace result with `unavailable`, warn and treat as `dirty` | Halt: `witness-unavailable` | Halt: `witness-unavailable` |
+
+The resetter uses shell command substitution, which removes trailing LFs; JIT
+deliberately validates the stricter wire format. The resetter's dirty handling
+is not JIT permission to reset malformed or unavailable evidence. After its
+own reset, the resetter requires `clean` as well. Other witness modes are not
+counter responses: `--read-admission` returns a positive generation only for
+clean evidence, `--read-observation` returns a validated JSON observation,
+and baseline preparation prints a confirmation. All are rejected as counter
+data unless indistinguishable from a legitimate count; JIT never calls those
+modes. Witness validation failures exit nonzero, with diagnostics on stderr.
+
+Every JIT witness read uses this table, including the first bootstrap reset,
+lost-POST orphan recovery and the post-boot readiness loop. Readiness can retry
+other preflight failures; it cannot retry a refused witness into a healthy
+result. Invalid evidence prevents all **subsequent** shutdown/rollback/boot
+submissions. A refusal after boot preserves that already-submitted reset in
+the event history and forbids COMPLETE or further work. On exceptional
+idle-stop, DELETE/absence and authoritative stop/exit still precede the witness
+read; a refusal does not undo those completed actions.
+
+`HALTED` survives new Journal/API/Guest/Cycle objects and host restart. Both
+`cycle` and `stop-idle` refuse the same generation, even if a later witness
+looks clean. The next generation is refused because the prior record is not
+COMPLETE. Records retain only the constant reason and existing identity/event
+fields, never raw witness stdout or stderr.
+
+For witness `HALTED` reconciliation, keep the driver stopped and preserve the
+generation record and event history. The operator must inspect the configured
+guest/snapshot/rootfs identity, the witness's protected baseline and observation
+records, the original boot/exit evidence and Worker absence, and read back the
+exact remote runner name/id. A clean-looking new probe does not settle earlier
+invalid evidence. Diagnose a mismatch against the selected snapshot; do not
+rewrite the baseline marker to make the check pass. Settle any original pending
+platform/API operation by its own records, without replay. Any repair, baseline
+preparation or reset needs separate exact owner authorization and verified
+registration-free clean-boot evidence. Arrange an owner-reviewed reconciliation
+and terminal receipt that preserves the halted generation's evidence before
+authorizing a successor. This source-only step supplies no latch-clear or
+terminal-receipt command: do not erase the record, change its phase to COMPLETE,
+reuse its number or start another journal to bypass reconciliation.
 
 ## Configuration and credential custody (not applied)
 
@@ -186,9 +253,10 @@ persistent unit stays disabled in the future registration-free baseline.
 | Stop command returned, but exit readback is false, unavailable or boot-mismatched | STOP_UNCONFIRMED; no automatic progression or replay, including after host restart; follow the operator procedure below |
 | DELETE reply lost, 404 or race | GET by name. Absence confirms removal; remaining entry retains DELETE_PENDING, no second DELETE; id mismatch or busy entry refuses |
 | Listener failure/cancellation | Exit receipt and stopped-unit proof trigger normal reset and orphan reconciliation |
-| Guest crash, boot identity change, unreadable witness, host killed mid-PVE operation | Fail closed for owner platform reconciliation; do not infer a completed rollback from a clean-looking guest |
+| Guest crash, boot identity change, host killed mid-PVE operation | Fail closed for owner platform reconciliation; do not infer a completed rollback from a clean-looking guest |
+| Witness baseline mismatch, malformed/empty output, failed read, or nonzero/gap at a clean check | HALTED with the table's constant reason; no reset after refusal, COMPLETE or successor, including after restart; follow witness reconciliation above |
 | Listener does not exit within 55 minutes | RUNNING with timeout status; no automatic stop. Explicit stop-idle follows DELETE-first; a job/unknown Worker vetoes it |
-| Counter >=2 after Listener exit | Anomaly latch; no new registration or automatic reset |
+| Counter >=2 at any witness read | HALTED/witness-multiple-jobs; no new registration or automatic reset |
 
 Queues wait while admission is closed. A still-running generation can finish
 its single server-assigned job; a source-only test is not proof of GitHub's

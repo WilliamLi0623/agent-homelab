@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import select
+import types
 import unittest
 from unittest import mock
 
@@ -58,6 +59,30 @@ def settings():
 
 def jit_unit(generation):
     return 'homelab-runner-jit@' + str(generation) + '.service'
+
+
+def invalid_witness_cases():
+    # Wire bytes, including successful-but-invalid responses and failed commands
+    # that happen to print a clean-looking value. No real secret is used.
+    return [
+        ('baseline-mismatch', b'baseline-mismatch\n', 0),
+        ('malformed', b'malformed-witness-output\n', 0),
+        ('empty', b'', 0),
+        ('nonzero-exit', b'0\n', 1),
+        ('blank-line', b'\n', 0),
+        ('extra-line', b'0\n\n', 0),
+        ('multiple-results', b'0\n1\n', 0),
+        ('leading-space', b' 0\n', 0),
+        ('trailing-space', b'0 \n', 0),
+        ('crlf', b'0\r\n', 0),
+        ('leading-zero', b'00\n', 0),
+        ('signed-zero', b'+0\n', 0),
+        ('negative', b'-1\n', 0),
+        ('unicode-decimal', '٠\n'.encode(), 0),
+        ('non-utf8', b'\xff\n', 0),
+        ('out-of-range', b'100000000000000000000\n', 0),
+        ('secret-output', b'SyntheticSecretSentinel\n', 0),
+    ]
 
 
 VALID_LXC_CONFIG = 'rootfs: pool:subvol-241-disk-0\nunprivileged: 1\nhostname: pve-node\n'
@@ -631,6 +656,115 @@ class CycleTests(unittest.TestCase):
         self.assertFalse(any(c[1] == 'shutdown' for c in self.pct.calls))
         self.assertEqual(self.journal.record['status'], 'witness-multiple-jobs')
 
+    def assert_witness_refusal_is_durable(self, stage, raw, returncode=0):
+        if stage not in ('normal-start', 'NEW', 'post-boot', 'bootstrap-reset'):
+            self.phase(stage if stage != 'idle' else 'RUNNING')
+            self.pct.started = stage in ('RUNNING', 'idle')
+            if stage in ('POST_PENDING', 'REGISTERED', 'DELIVERED', 'ORPHAN', 'idle'):
+                self.http.runner = dict(id=123, name='homelab-runner-g1', busy=False)
+        reads, observed = 0, []
+        def run(argv, payload=None, timeout=30):
+            nonlocal reads
+            if len(argv) > 4 and argv[4].endswith('/job-witness.sh'):
+                reads += 1
+                inject = (self.pct.started if stage == 'normal-start' else
+                          self.pct.boot_number > 1 if stage == 'post-boot' else
+                          reads == 2 if stage == 'bootstrap-reset' else True)
+                if inject:
+                    observed.append(len(self.pct.calls))
+                    self.pct.calls.append(argv)
+                    # Exercise command()'s actual exit-status check as well as
+                    # Guest's parser, without spawning pct or a real witness.
+                    result = subprocess.CompletedProcess(argv, returncode, raw)
+                    with mock.patch.object(self.jit.subprocess, 'run', return_value=result):
+                        return self.jit.command(argv, payload, timeout)
+            return self.pct.run(argv, payload, timeout)
+        self.guest.run = run
+        with self.assertRaises(self.jit.Refusal) as caught:
+            self.cycle.run(1, stop_idle=stage == 'idle')
+        self.assertEqual(len(observed), 1, 'invalid evidence must not be polled away')
+        record_path = self.state / 'generation-1.json'
+        record = json.loads(record_path.read_bytes())
+        self.assertEqual(record['phase'], 'HALTED')
+        expected = ('witness-unavailable' if returncode else
+                    'witness-baseline-mismatch' if raw == b'baseline-mismatch\n' else
+                    'witness-multiple-jobs' if raw in (b'2\n', b'99999999999999999999\n') else
+                    'witness-not-clean' if raw in (b'1\n', b'observation-gap\n') else
+                    'witness-invalid-output')
+        self.assertEqual(record['status'], expected)
+        self.assertNotIn('COMPLETE', [event['phase'] for event in record['events']])
+        for operation in ('shutdown', 'rollback', 'start'):
+            self.assertEqual(sum(c[1] == operation for c in self.pct.calls),
+                             int(stage in ('normal-start', 'post-boot')),
+                             'only the initial valid bootstrap may have reset before refusal')
+        self.assertFalse(any(c[1] in ('shutdown', 'rollback', 'start')
+                             for c in self.pct.calls[observed[0]:]))
+        self.assertEqual(self.http.count('POST'), int(stage == 'normal-start'))
+        if stage in ('NEW', 'READY', 'bootstrap-reset', 'post-boot'):
+            self.assertFalse(self.http.calls)
+        self.assertNotIn(FakeAPI.secret, record_path.read_text() + str(caught.exception))
+        # Discard every host object/cache; the platform now looks healthy. The
+        # retained refusal must still prohibit both reconciliation and N+1.
+        self.pct.counter = '0'
+        before = list(self.http.calls), list(self.pct.calls), record_path.read_bytes()
+        for generation, stop_idle in ((1, False), (1, True), (2, False)):
+            self.restart()
+            with self.assertRaises(self.jit.Refusal):
+                self.cycle.run(generation, stop_idle=stop_idle)
+            self.assertEqual((self.http.calls, self.pct.calls, record_path.read_bytes()), before)
+        self.assertFalse((self.state / 'generation-2.json').exists())
+
+    def check_invalid_witness_stages(self, *stages):
+        for stage in stages:
+            for name, raw, returncode in invalid_witness_cases():
+                with self.subTest(stage=stage, response=name):
+                    self.setUp()
+                    self.assert_witness_refusal_is_durable(stage, raw, returncode)
+
+    def test_invalid_witness_after_listener_exit_latches_across_restart(self):
+        self.check_invalid_witness_stages('normal-start', 'RUNNING', 'EXITED')
+
+    def test_invalid_witness_orphan_recovery_latches_across_restart(self):
+        self.check_invalid_witness_stages('POST_PENDING', 'REGISTERED', 'DELIVERED', 'ORPHAN')
+
+    def test_invalid_witness_idle_stop_latches_across_restart(self):
+        self.check_invalid_witness_stages('idle')
+
+    def test_invalid_witness_pre_mint_latches_across_restart(self):
+        self.check_invalid_witness_stages('NEW', 'READY')
+
+    def test_invalid_witness_bootstrap_reset_latches_across_restart(self):
+        self.check_invalid_witness_stages('bootstrap-reset')
+
+    def test_invalid_witness_after_boot_is_not_retried_or_completed(self):
+        self.check_invalid_witness_stages('post-boot')
+
+    def test_pre_mint_accepts_only_zero_and_latches_dirty_or_gap(self):
+        for stage in ('NEW', 'READY', 'post-boot'):
+            for raw in (b'1\n', b'2\n', b'99999999999999999999\n', b'observation-gap\n'):
+                with self.subTest(stage=stage, response=raw):
+                    self.setUp()
+                    self.assert_witness_refusal_is_durable(stage, raw)
+
+    def test_witness_reset_positive_controls_and_multiple_job_latch(self):
+        for stage in ('RUNNING', 'ORPHAN', 'idle'):
+            for value in ('0', '1', 'observation-gap', '2', '99999999999999999999'):
+                with self.subTest(stage=stage, response=value):
+                    self.setUp()
+                    if value in ('2', '99999999999999999999'):
+                        self.assert_witness_refusal_is_durable(stage, (value + '\n').encode())
+                        continue
+                    self.phase(stage if stage != 'idle' else 'RUNNING')
+                    self.pct.started = stage in ('RUNNING', 'idle')
+                    self.pct.counter = value + '\n'
+                    try:
+                        self.cycle.run(1, stop_idle=stage == 'idle')
+                    except self.jit.Refusal:
+                        self.fail('recognised reset result was refused')
+                    self.assertEqual(self.journal.record['phase'], 'COMPLETE')
+                    self.assertEqual(sum(c[1] == 'rollback' for c in self.pct.calls), 1)
+                    self.assert_no_mint()
+
     def test_no_secret_in_output_state_or_command_arguments(self):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -806,6 +940,154 @@ class CycleTests(unittest.TestCase):
         link.symlink_to(target)
         with self.assertRaises(self.jit.Refusal):
             self.jit.trusted(link, 0o600)
+
+
+class WitnessProtocolTests(unittest.TestCase):
+    def test_real_witness_and_resetter_result_parity(self):
+        import test_runner_hardening as hardening
+        jit = load('runner_jit')
+        fixture = hardening.WitnessBehavior()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        source = (ROOT / 'deploy/runner/runner-reset.sh').read_text()
+        start = source.index('dirty_state() {\n')
+        end = source.index('\n}\n', start) + len('\n}\n')
+        mismatch_guard = next(line for line in source.splitlines()
+                              if line.startswith('[[ $dirty != mismatch ]]'))
+        # Execute the real classifier AND its mismatch refusal. No live shell
+        # entrypoint is sourced; timeout/pct/log/admission are synthetic inputs.
+        harness = ('set -euo pipefail\nVMID=241\nSNAPSHOT=clean-synthetic\n'
+                   'wire=$1; rc=$2; authorized=$3\n'
+                   'timeout() { printf "%s" "$wire"; return "$rc"; }\n'
+                   'log() { :; }\nrefuse() { exit 1; }\n'
+                   'admission_authorized() { [[ $authorized == yes ]]; }\n'
+                   + source[start:end] + '\ndirty=$(dirty_state)\nprintf "%s" "$dirty"\n'
+                   + mismatch_guard + '\n')
+        # These fixtures execute the shipped witness Python body via the
+        # existing isolated state/clock/systemctl harness, not a duplicate model.
+        cases = [
+            ('zero', '0\n', 'clean-synthetic', None, 'zero', 'clean'),
+            ('one', '1\n', 'clean-synthetic', None, 'one', 'dirty'),
+            ('multiple', '2\n', 'clean-synthetic', None, 'multiple', 'dirty'),
+            ('maximum', '99999999999999999999\n', 'clean-synthetic', None, 'multiple', 'dirty'),
+            ('baseline-mismatch', '0\n', 'other-snapshot', None, 'baseline-mismatch', 'mismatch'),
+            ('gap', '1\n', 'clean-synthetic', '1\n', 'observation-gap', 'dirty'),
+            ('bad-counter', 'malformed\n', 'clean-synthetic', None, 'unavailable', 'dirty'),
+            ('empty-counter', '', 'clean-synthetic', None, 'unavailable', 'dirty'),
+        ]
+        results = []
+        for name, count, snapshot, gap, category, reset_state in cases:
+            fixture.put('jobs-seen', count)
+            fixture.put('generation', '1\n')
+            fixture.put('observer-active', '1\n')
+            fixture.put('scan-progress', '1\n10000000000\n')
+            if gap:
+                fixture.put('gap', gap)
+            else:
+                (fixture.state / 'gap').unlink(missing_ok=True)
+            result = fixture.run_witness('--read-counter', snapshot)
+            with self.subTest(witness=name):
+                self.assertEqual(result.returncode == 0, category != 'unavailable', result.stderr)
+                if category == 'baseline-mismatch':
+                    self.assertEqual(result.stdout, 'baseline-mismatch\n')
+                elif category == 'observation-gap':
+                    self.assertEqual(result.stdout, 'observation-gap\n')
+                elif category != 'unavailable':
+                    self.assertEqual(result.stdout, count)
+            results.append((name, result.stdout.encode(), result.returncode, category, reset_state))
+        # Malformed successful output cannot be emitted by a healthy witness;
+        # simulate transport/protocol corruption for the very same consumers.
+        results += [(name, raw, rc,
+                     'unavailable' if rc else 'baseline-mismatch' if name == 'baseline-mismatch' else 'invalid',
+                     'mismatch' if name == 'baseline-mismatch' else 'dirty')
+                    for name, raw, rc in invalid_witness_cases() if name in
+                    ('baseline-mismatch', 'malformed', 'empty', 'nonzero-exit')]
+        for name, raw, rc, category, reset_state in results:
+            for authorized in ('yes', 'no'):
+                with self.subTest(response=name, authorized=authorized):
+                    result = subprocess.run(['bash', '-p', '-c', harness, 'witness-parity',
+                                             raw.decode(), str(rc), authorized],
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+                    expected = 'authorized' if category == 'one' and authorized == 'yes' else reset_state
+                    self.assertEqual(result.stdout.decode(), expected, result.stderr.decode())
+                    self.assertEqual(result.returncode, int(category == 'baseline-mismatch'))
+                    if not rc:
+                        self.assertEqual(jit.witness_result(raw), category)
+                    for clean in (False, True):
+                        guest = jit.Guest(settings(), run=jit.command)
+                        completed = subprocess.CompletedProcess(['synthetic'], rc, raw)
+                        allowed = category == 'zero' or (not clean and category in ('one', 'observation-gap'))
+                        with mock.patch.object(jit.subprocess, 'run', return_value=completed):
+                            if allowed:
+                                self.assertEqual(guest.counter(clean=clean), category)
+                            else:
+                                with self.assertRaises(jit.Refusal):
+                                    guest.counter(clean=clean)
+
+
+class WitnessMutations(unittest.TestCase):
+    def test_witness_guards_reject_in_memory_mutants(self):
+        path = ROOT / 'deploy/runner/runner_jit.py'
+        source = path.read_text()
+        original_load = load
+        paths = {
+            'exit': 'test_invalid_witness_after_listener_exit_latches_across_restart',
+            'orphan': 'test_invalid_witness_orphan_recovery_latches_across_restart',
+            'idle': 'test_invalid_witness_idle_stop_latches_across_restart',
+            'mint': 'test_invalid_witness_pre_mint_latches_across_restart',
+            'boot': 'test_invalid_witness_after_boot_is_not_retried_or_completed',
+        }
+        mutations = []
+        for category, status in (('baseline-mismatch', 'witness-baseline-mismatch'),
+                                 ('invalid', 'witness-invalid-output'),
+                                 ('unavailable', 'witness-unavailable')):
+            needle = f"'{category}': ('{status}', '{status}')"
+            for stage, method in paths.items():
+                mutations.append((category + '-' + stage, needle, f"'{category}': (None, None)", method))
+        for stage in ('exit', 'orphan', 'idle'):
+            mutations.append(('omit-reset-read-' + stage, '        self.guest.counter()\n', '', paths[stage]))
+        mutations += [
+            ('loose-whitespace', "token = raw.removesuffix(b'\\n')", 'token = raw.strip()', paths['mint']),
+            ('loose-decimal', "rb'(0|[1-9][0-9]{0,19})'", "rb'[0-9]+'", paths['exit']),
+            ('unknown-is-zero', "}.get(token, 'invalid')", "}.get(token, 'zero')", paths['exit']),
+            ('ignore-command-exit', 'if result.returncode or len(result.stdout) > LIMIT:',
+             'if len(result.stdout) > LIMIT:', paths['mint']),
+            ('omit-clean-read', '        self.counter(clean=True)\n', '', paths['mint']),
+            ('nonzero-is-clean', '        self.counter(clean=True)', '        self.counter()',
+             'test_pre_mint_accepts_only_zero_and_latches_dirty_or_gap'),
+            ('omit-ready-preflight', "        if phase == 'READY':\n            boot = self.guest.preconditions(generation)",
+             "        if phase == 'READY':\n            boot = r['boot']", paths['mint']),
+            ('retry-invalid-boot', '            except WitnessRefusal:\n                # Readiness retries must never erase invalid witness evidence.\n                raise\n',
+             '', paths['boot']),
+            ('omit-durable-halt', "self.j.save(phase='HALTED', status=error.status)",
+             'self.j.save(status=error.status)', paths['exit']),
+            ('omit-halt-restart-fence', "if phase in ('HALTED', 'REJECTED', 'STOP_UNCONFIRMED'):",
+             "if phase in ('REJECTED', 'STOP_UNCONFIRMED'):", paths['exit']),
+            ('allow-next-generation', " or latest.get('phase') != 'COMPLETE':", ':', paths['exit']),
+            ('allow-multiple-jobs', "'multiple': ('witness-multiple-jobs', 'witness-multiple-jobs')",
+             "'multiple': (None, None)", 'test_witness_reset_positive_controls_and_multiple_job_latch'),
+            ('refuse-permitted-gap', "'observation-gap': (None, 'witness-not-clean')",
+             "'observation-gap': ('witness-not-clean', 'witness-not-clean')",
+             'test_witness_reset_positive_controls_and_multiple_job_latch'),
+        ]
+        for name, needle, replacement, method in mutations:
+            with self.subTest(mutant=name):
+                self.assertEqual(source.count(needle), 1, 'mutation must target one exact guard')
+                code = compile(source.replace(needle, replacement), str(path), 'exec')
+                def mutant_load(module_name):
+                    if module_name != 'runner_jit':
+                        return original_load(module_name)
+                    module = types.ModuleType(module_name)
+                    exec(code, module.__dict__)
+                    return module
+                result = unittest.TestResult()
+                result.failfast = True
+                with mock.patch.dict(globals(), load=mutant_load):
+                    CycleTests(method).run(result)
+                self.assertEqual(result.errors, [], 'runtime/harness errors are not mutation kills')
+                self.assertGreater(len(result.failures), 0, 'safety mutant survived')
+                print('Witness mutant killed: ' + name, flush=True)
+        self.assertEqual(path.read_text(), source, 'shipped source must remain untouched')
 
 
 @unittest.skipUnless(hasattr(os, 'fork'), 'requires POSIX processes and flock')

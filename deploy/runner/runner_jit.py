@@ -32,10 +32,37 @@ PHASES = {'NEW', 'READY', 'POST_PENDING', 'REJECTED', 'REGISTERED', 'DELIVERY_PE
           'SHUTDOWN_DONE', 'ROLLBACK_PENDING', 'ROLLBACK_DONE', 'BOOT_PENDING', 'BOOT_DONE',
           'CLEANUP', 'DELETE_PENDING', 'REMOTE_ABSENT', 'STOP_PENDING', 'STOP_UNCONFIRMED',
           'COMPLETE', 'HALTED'}
+# --read-counter protocol. Each row is (reset action, clean/pre-mint action):
+# None permits that check; a status durably halts the generation. Keep the
+# result/action table in the runbook in sync. A gap is distinct from bad data.
+WITNESS_ACTIONS = {
+    'zero': (None, None),
+    'one': (None, 'witness-not-clean'),
+    'multiple': ('witness-multiple-jobs', 'witness-multiple-jobs'),
+    'observation-gap': (None, 'witness-not-clean'),
+    'baseline-mismatch': ('witness-baseline-mismatch', 'witness-baseline-mismatch'),
+    'invalid': ('witness-invalid-output', 'witness-invalid-output'),
+    'unavailable': ('witness-unavailable', 'witness-unavailable'),
+}
 
 
 class Refusal(Exception):
     """Only constant, non-secret messages may cross the CLI boundary."""
+
+
+class WitnessRefusal(Refusal):
+    def __init__(self, status):
+        self.status = status
+        super().__init__('witness refused; owner reconciliation required')
+
+
+def witness_result(raw):
+    """Parse one ASCII protocol token, optionally followed by one line feed."""
+    token = raw.removesuffix(b'\n')
+    if re.fullmatch(rb'(0|[1-9][0-9]{0,19})', token):
+        return 'zero' if token == b'0' else 'one' if token == b'1' else 'multiple'
+    return {b'observation-gap': 'observation-gap',
+            b'baseline-mismatch': 'baseline-mismatch'}.get(token, 'invalid')
 
 
 class APIError(Refusal):
@@ -360,9 +387,18 @@ class Guest:
             raise Refusal('guest state unknown')
         return result.split(': ')[1]
 
-    def counter(self):
-        return self.pct('exec', '--', '/usr/local/lib/homelab-runner/job-witness.sh',
-                        '--read-counter', self.cfg['snapshot']).decode().strip()
+    def counter(self, clean=False):
+        try:
+            raw = self.pct('exec', '--', '/usr/local/lib/homelab-runner/job-witness.sh',
+                           '--read-counter', self.cfg['snapshot'])
+        except Refusal:
+            result = 'unavailable'
+        else:
+            result = witness_result(raw)
+        status = WITNESS_ACTIONS[result][int(clean)]
+        if status is not None:
+            raise WitnessRefusal(status)
+        return result
 
     def worker_absent(self):
         # Exit 10 is authenticated absence; pct exit 1/transport failure is not.
@@ -384,8 +420,7 @@ class Guest:
                 or result.get('runner_uid') != self.cfg['runner_uid']):
             raise Refusal('host and guest configuration differ')
         self.worker_absent()
-        if self.counter() != '0':
-            raise Refusal('witness must be clean')
+        self.counter(clean=True)
         return result['boot_id']
 
     def deliver(self, generation, encoded):
@@ -422,10 +457,7 @@ class Cycle:
         self.guest.latches()
         self.guest.target()
         self.guest.worker_absent()
-        count = self.guest.counter()
-        if count.isdecimal() and int(count) >= 2:
-            self.j.save(phase='HALTED')
-            self.fail('witness-multiple-jobs')
+        self.guest.counter()
         self.mutation('SHUTDOWN_PENDING', lambda: self.guest.pct(
             'shutdown', '--timeout', '60', '--forceStop', '0', timeout=75), 'SHUTDOWN_DONE')
         if self.guest.state() != 'stopped':
@@ -440,6 +472,9 @@ class Cycle:
             try:
                 boot = self.guest.preconditions(self.j.record['generation'])
                 break
+            except WitnessRefusal:
+                # Readiness retries must never erase invalid witness evidence.
+                raise
             except Refusal:
                 self.sleep(2)
         else:
@@ -470,6 +505,11 @@ class Cycle:
     def run(self, generation, stop_idle=False):
         try:
             return self._run(generation, stop_idle)
+        except WitnessRefusal as error:
+            # Persist the latch and its constant reason together, before any
+            # caller can return or a fresh process can resume this generation.
+            self.j.save(phase='HALTED', status=error.status)
+            raise
         except APIError as error:
             if self.j.record is not None:
                 if self.j.record['phase'] in ('NEW', 'READY') and error.status in (401, 403, 409, 429):
