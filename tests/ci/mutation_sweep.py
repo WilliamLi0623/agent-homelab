@@ -168,6 +168,20 @@ def openssh_script_mutations(script):
             yield 'character/' + str(index), script[:index] + ('Y' if char == 'X' else 'X') + script[index + 1:]
 
 
+def history_guard_mutations(script):
+    changes = (
+        ('drop-no-replace', 'export GIT_NO_REPLACE_OBJECTS=1\n', ''),
+        ('unexport-no-replace', 'export GIT_NO_REPLACE_OBJECTS=1', 'GIT_NO_REPLACE_OBJECTS=1'),
+        ('drop-shallow-check', '[ "$shallow" = false ] || exit 1', ':'),
+        ('accept-shallow-probe-failure',
+         'shallow=$(git rev-parse --is-shallow-repository) || exit 1',
+         'shallow=$(git rev-parse --is-shallow-repository) || true'),
+    )
+    for name, before, after in changes:
+        assert before in script, 'missing history guard mutation anchor: ' + name
+        yield name, script.replace(before, after, 1)
+
+
 def scope_script_mutations(script):
     changes = (
         ('inert-always-true', 'inert() {', 'inert() { return 0;'),
@@ -201,6 +215,7 @@ def scope_script_mutations(script):
 
 def history_script_mutations(script):
     """History range regressions, applied only in memory or scratch YAML."""
+    yield from history_guard_mutations(script)
     changes = [
         ('abbreviated-range', 'range="$base_id..$head_id"', 'range="origin/$BASE_REF..HEAD"'),
         ('narrow-range', 'range="$base_id..$head_id"', 'range="$head_id^..$head_id"'),
@@ -254,8 +269,11 @@ def cases(base):
             for name, script in history_script_mutations(step['run']):
                 yield changed(f'history/{index}/{name}', ['jobs', 'secrets', 'steps', index],
                               'run', script)
-    for name, script in scope_script_mutations(jobs['scope']['steps'][1]['run']):
-        yield changed('scope/' + name, ['jobs', 'scope', 'steps', 1], 'run', script)
+    # Keep the existing scope-decision mutant inventory stable. History guards
+    # have their own native counterexamples in test_history_ranges.py.
+    for mutations in (scope_script_mutations, history_guard_mutations):
+        for name, script in mutations(jobs['scope']['steps'][1]['run']):
+            yield changed('scope/' + name, ['jobs', 'scope', 'steps', 1], 'run', script)
     yield changed('scope/always-false', ['jobs', 'scope', 'steps', 1], 'run',
                   'printf "full=false\\n" >> "$GITHUB_OUTPUT"')
     for key, value in (('outputs', {'full': 'false'}), ('outputs', {}),

@@ -225,7 +225,10 @@ RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"
 # Pin required commands, order, action inputs and environment VALUES as well as
 # keys: deleting a test or changing its scope must not leave a green policy check.
 SHELL = '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-HISTORY_REFS_SCRIPT = r'''# Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
+HISTORY_REFS_SCRIPT = r'''export GIT_NO_REPLACE_OBJECTS=1
+shallow=$(git rev-parse --is-shallow-repository) || exit 1
+[ "$shallow" = false ] || exit 1
+# Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
 commit_id() {
   local oid
   oid=$(git show-ref --verify --hash -- "$1") || return 1
@@ -449,7 +452,10 @@ REVIEWED_STEPS.update({'profiles': [{'uses': 'actions/checkout@11d5960a326750d58
                    './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
                    '-timeout=10m',
             'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}]})
-SCOPE_SCRIPT = r'''full=true
+SCOPE_SCRIPT = r'''export GIT_NO_REPLACE_OBJECTS=1
+shallow=$(git rev-parse --is-shallow-repository) || exit 1
+[ "$shallow" = false ] || exit 1
+full=true
 inert() {
   case "$1" in
     docs/evals/*|docs/runbooks/*|docs/provisioning/*) return 1 ;;

@@ -91,7 +91,12 @@ cannot narrow the range. Pushes require an existing full 40-hex before commit
 matching its resolved ID; an all-zero before and manual dispatch scan all
 history reachable from the verified HEAD ID. Invalid branch input, missing refs
 or any failed lookup stop the step before the consumer, including commands that
-print valid output before failing. Native synthetic Git tests cover these cases
+print valid output before failing. Both steps export `GIT_NO_REPLACE_OBJECTS=1`
+before their first Git command, including for the scanner and identity
+subprocesses, so local replacement refs cannot reinterpret verified objects.
+They require a successful `git rev-parse --is-shallow-repository` result of
+exactly `false`; shallow history, probe failure and unexpected output are
+refused before selecting a range. Native synthetic Git tests cover these cases
 and identity rejection; scanner range coverage does not attest gitleaks rules
 or an actual GitHub run.
 
@@ -228,6 +233,9 @@ It checks out the submitted PR head (or event SHA) with full history and
 builtins; it does not execute checked-out scripts, install dependencies or build
 repository code. The checker pins its steps, `id: decide`, sole output mapping
 (`full: ${{ steps.decide.outputs.full }}`), shell and input environment.
+Like the history checks, the scope script disables replacement objects and
+refuses shallow or indeterminate history before making any decision. A failed
+precondition emits no scope output and cannot authorize a heavy-job skip.
 No other job may declare outputs or step IDs. Checkout still uses its read token;
 this exception is safe only within the trust/admission and hosted-runner assumptions
 above, not because the checked-out contents have been independently trusted.

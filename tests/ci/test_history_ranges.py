@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_scope_decision import SyntheticRepo
+from test_scope_decision import SyntheticRepo, decide
 from test_workflow_policy import POLICY, ROOT, parse
 
 
@@ -45,12 +45,15 @@ class HistoryRangeTests(unittest.TestCase):
         self.bin = self.repo.root / 'bin'
         self.bin.mkdir()
         self.output = self.repo.root / 'range-output'
+        self.scan_patches = self.repo.root / 'scan-patches'
         self.executable('gitleaks', '#!/bin/bash\n'
                         'for arg; do\n'
                         '  case "$arg" in --log-opts=*)\n'
-                        '    printf "%s\\n" "${arg#--log-opts=}" > "$RANGE_OUTPUT";;\n'
+                        '    range=${arg#--log-opts=};;\n'
                         '  esac\n'
-                        'done\n')
+                        'done\n'
+                        'printf "%s\\n" "$range" > "$RANGE_OUTPUT"\n'
+                        'git log --format= --patch "$range" -- > "$SCAN_PATCHES"\n')
         self.executable('bash', '#!/bin/bash\n'
                         'if [ "$1" = scripts/check-commit-identity.sh ]; then\n'
                         '  printf "%s\\n" "$2" > "$RANGE_OUTPUT"\n'
@@ -67,13 +70,14 @@ class HistoryRangeTests(unittest.TestCase):
 
     def run_step(self, name, event='pull_request', base='main', before=None, script=None):
         self.output.unlink(missing_ok=True)
+        self.scan_patches.unlink(missing_ok=True)
         step = self.steps[name]
         path = self.repo.root / 'step.sh'
         path.write_text(step['run'] if script is None else script)
         env = dict(self.repo.env, PATH=str(self.bin) + ':' + os.defpath,
                    EVENT_NAME=event, BASE_REF=base,
                    PUSH_BEFORE=self.repo.base if before is None else before,
-                   RANGE_OUTPUT=str(self.output))
+                   RANGE_OUTPUT=str(self.output), SCAN_PATCHES=str(self.scan_patches))
         result = subprocess.run(shlex.split(step['shell'])[:-1] + [str(path)],
                                 cwd=self.repo.root, env=env, capture_output=True, timeout=10)
         selected = self.output.read_text().strip() if self.output.exists() else None
@@ -102,6 +106,162 @@ class HistoryRangeTests(unittest.TestCase):
 
     def patches(self, selected):
         return self.repo.git('log', '--format=', '--patch', selected, '--')
+
+    def fresh_clone(self, shallow=False):
+        if shallow:
+            # A shallow root patch can still expose secrets present at HEAD.
+            # Remove the marker in C to prove loss of historical coverage.
+            self.head = self.repo.commit(self.repo.tree('seed', self.repo.docs_path), [self.active])
+            self.repo.head(self.head)
+        self.repo.git('update-ref', 'refs/heads/main', self.repo.base)
+        root = self.repo.root / 'clone'
+        self.repo.git('clone', '--quiet', '--no-local',
+                      *(['--depth=1'] if shallow else []), '--', str(self.repo.root), str(root))
+        self.repo = copy.copy(self.repo)
+        self.repo.root = root
+        if shallow:
+            self.repo.git('fetch', '--quiet', '--depth=1', 'origin',
+                          'refs/heads/main:refs/remotes/origin/main')
+        (root / 'scripts').mkdir()
+        (root / 'scripts/check-commit-identity.sh').write_bytes(
+            (ROOT / 'scripts/check-commit-identity.sh').read_bytes())
+
+    def history_cases(self):
+        return ((SCAN, 'pull_request', self.repo.base),
+                (IDENTITY, 'pull_request', self.repo.base),
+                (SCAN, 'push', self.repo.base), (SCAN, 'push', ZERO),
+                (SCAN, 'workflow_dispatch', self.repo.base))
+
+    def guard_variants(self, script, names):
+        from mutation_sweep import history_guard_mutations
+        # Removing this exact prelude reconstructs the supplied old script;
+        # named single-guard mutants are also exercised natively below.
+        old = script.replace('export GIT_NO_REPLACE_OBJECTS=1\n', '').replace(
+            'shallow=$(git rev-parse --is-shallow-repository) || exit 1\n', '').replace(
+            '[ "$shallow" = false ] || exit 1\n', '')
+        return [('old', old)] + [(name, changed) for name, changed in history_guard_mutations(script)
+                                if name in names]
+
+    def test_replacement_in_full_clone_cannot_hide_bad_commit(self):
+        self.fresh_clone()
+        self.assertEqual(self.repo.git('rev-parse', '--is-shallow-repository'), 'false')
+        # Endpoint IDs still verify, but replacement content and ancestry hide
+        # B. Only a docs patch remains under the replacement interpretation.
+        replacement = self.repo.commit(self.repo.tree('seed', self.repo.docs_path), [self.repo.base])
+        self.repo.git('replace', self.head, replacement)
+        for oid in (self.repo.base, self.head):
+            self.assertEqual(self.repo.git('rev-parse', '--verify', oid + '^{commit}'), oid)
+        self.assertIn(self.active, self.repo.git('--no-replace-objects', 'rev-list',
+                                                self.repo.base + '..' + self.head))
+        for step, event, before in self.history_cases():
+            with self.subTest(step=step, event=event, before=before):
+                for name, script in self.guard_variants(self.steps[step]['run'],
+                                                        ('drop-no-replace', 'unexport-no-replace')):
+                    with self.subTest(variant=name):
+                        result, selected = self.run_step(step, event=event, before=before, script=script)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertNotIn(self.active, self.repo.git('rev-list', selected).splitlines())
+                        self.assertNotIn(self.marker, self.patches(selected))
+                        if step == SCAN:
+                            self.assertNotIn(self.marker, self.scan_patches.read_text())
+                expected = (self.head if before == ZERO or event == 'workflow_dispatch'
+                            else self.repo.base + '..' + self.head)
+                self.assert_selected(step, expected, event=event, before=before)
+                if step == SCAN:
+                    # Read the patches from the consumer subprocess itself:
+                    # exporting the flag must protect gitleaks' Git child too.
+                    self.assertIn(self.marker, self.scan_patches.read_text())
+
+    def test_scope_disables_replacements_before_git(self):
+        step = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'][1]
+        docs_tree = self.repo.tree('seed', self.repo.docs_path)
+        docs = self.repo.commit(docs_tree, [self.repo.base])
+        covered = self.repo.commit(docs_tree, [self.repo.base, docs])
+        self.repo.git('replace', self.head, covered)
+        for event in ('pull_request', 'push'):
+            with self.subTest(event=event):
+                for name, script in self.guard_variants(step['run'],
+                                                        ('drop-no-replace', 'unexport-no-replace')):
+                    with self.subTest(variant=name):
+                        result, output = decide(self.repo, dict(step, run=script), event)
+                        self.assertEqual((result.returncode, output), (0, 'full=false\n'), result.stderr)
+                result, output = decide(self.repo, step, event)
+                self.assertEqual((result.returncode, output), (0, 'full=true\n'), result.stderr)
+
+    def test_shallow_clone_refuses_before_consumers_then_unshallow_restores_coverage(self):
+        self.fresh_clone(shallow=True)
+        self.assertEqual(self.repo.git('rev-parse', '--is-shallow-repository'), 'true')
+        for oid in (self.repo.base, self.head):
+            self.assertEqual(self.repo.git('rev-parse', '--verify', oid + '^{commit}'), oid)
+        for step, event, before in self.history_cases():
+            with self.subTest(step=step, event=event, before=before):
+                for name, script in self.guard_variants(self.steps[step]['run'], ('drop-shallow-check',)):
+                    with self.subTest(variant=name):
+                        result, selected = self.run_step(step, event=event, before=before, script=script)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(self.repo.git('rev-list', selected), self.head)
+                        self.assertNotIn(self.marker, self.patches(selected))
+                        if step == SCAN:
+                            self.assertNotIn(self.marker, self.scan_patches.read_text())
+                self.assert_refused(step, event=event, before=before)
+        # Only local file transport; no network, and the workflow never repairs
+        # history itself. This is a positive control for the fixture.
+        self.repo.git('fetch', '--quiet', '--unshallow', 'origin')
+        self.assertEqual(self.repo.git('rev-parse', '--is-shallow-repository'), 'false')
+        for step, event, before in self.history_cases():
+            with self.subTest(unshallow=True, step=step, event=event, before=before):
+                expected = (self.head if before == ZERO or event == 'workflow_dispatch'
+                            else self.repo.base + '..' + self.head)
+                self.assert_selected(step, expected, event=event, before=before)
+                if step == SCAN:
+                    self.assertIn(self.marker, self.scan_patches.read_text())
+
+    def test_scope_refuses_shallow_history_without_output(self):
+        self.fresh_clone(shallow=True)
+        step = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'][1]
+        for event in ('pull_request', 'push', 'workflow_dispatch'):
+            with self.subTest(event=event):
+                for name, script in self.guard_variants(step['run'], ('drop-shallow-check',)):
+                    with self.subTest(variant=name):
+                        result, output = decide(self.repo, dict(step, run=script), event)
+                        self.assertEqual((result.returncode, output), (0, 'full=true\n'), result.stderr)
+                result, output = decide(self.repo, step, event)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, '')
+
+    def test_shallow_probe_failure_or_unexpected_output_fails_closed(self):
+        scope = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'][1]
+        for output, status in (('false\n', 37), ('', 37), ('true\n', 0), ('', 0),
+                               ('FALSE\n', 0), (' false\n', 0), ('false true\n', 0),
+                               ('false\ntrue\n', 0)):
+            self.executable('git', '#!/bin/bash\n'
+                            'if [ "$*" = "rev-parse --is-shallow-repository" ]; then\n'
+                            '  printf %s ' + shlex.quote(output) + '\n'
+                            '  exit ' + str(status) + '\nfi\nexec /usr/bin/git "$@"\n')
+            for step, event, before in self.history_cases():
+                with self.subTest(output=output, status=status, step=step, event=event, before=before):
+                    self.assert_refused(step, event=event, before=before)
+                    if (output, status) == ('false\n', 37):
+                        for name, script in self.guard_variants(self.steps[step]['run'],
+                                                                ('accept-shallow-probe-failure',)):
+                            with self.subTest(variant=name):
+                                result, selected = self.run_step(step, event=event, before=before,
+                                                                 script=script)
+                                self.assertIsNotNone(selected, result.stderr)
+            for event in ('pull_request', 'push', 'workflow_dispatch'):
+                with self.subTest(output=output, status=status, step='scope', event=event):
+                    result, decision = decide(self.repo, scope, event,
+                                              path=str(self.bin) + ':' + os.defpath)
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(decision, '')
+                    if (output, status) == ('false\n', 37):
+                        for name, script in self.guard_variants(scope['run'],
+                                                                ('accept-shallow-probe-failure',)):
+                            with self.subTest(variant=name):
+                                result, decision = decide(self.repo, dict(scope, run=script), event,
+                                                          path=str(self.bin) + ':' + os.defpath)
+                                self.assertEqual((result.returncode, decision), (0, 'full=true\n'),
+                                                 result.stderr)
 
     def test_tag_collision_hides_bad_commit_only_in_old_range(self):
         self.repo.git('update-ref', 'refs/tags/origin/main', self.active)
@@ -265,9 +425,11 @@ class HistoryRangeTests(unittest.TestCase):
                     candidate['jobs']['secrets']['steps'][index]['run'] = script
                     with self.assertRaises(POLICY.PolicyError):
                         POLICY.check(parse(yaml(candidate)))
-            self.assertTrue({'abbreviated-range', 'drop-ref-status', 'narrow-range'} <= seen)
+            self.assertTrue({'abbreviated-range', 'drop-ref-status', 'narrow-range',
+                             'drop-no-replace', 'unexport-no-replace', 'drop-shallow-check',
+                             'accept-shallow-probe-failure'} <= seen)
             counts.append(len(seen))
-        self.assertEqual(counts, [17, 9])
+        self.assertEqual(counts, [21, 13])
 
     def test_native_counterexamples_for_abbreviated_and_narrowed_mutants(self):
         from mutation_sweep import history_script_mutations

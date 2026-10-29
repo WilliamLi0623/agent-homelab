@@ -48,6 +48,9 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
+          export GIT_NO_REPLACE_OBJECTS=1
+          shallow=$(git rev-parse --is-shallow-repository) || exit 1
+          [ "$shallow" = false ] || exit 1
           full=true
           inert() {
             case "$1" in
@@ -327,6 +330,9 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
+          export GIT_NO_REPLACE_OBJECTS=1
+          shallow=$(git rev-parse --is-shallow-repository) || exit 1
+          [ "$shallow" = false ] || exit 1
           # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
           commit_id() {
             local oid
@@ -374,6 +380,9 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
+          export GIT_NO_REPLACE_OBJECTS=1
+          shallow=$(git rev-parse --is-shallow-repository) || exit 1
+          [ "$shallow" = false ] || exit 1
           # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
           commit_id() {
             local oid
