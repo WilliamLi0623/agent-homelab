@@ -233,7 +233,9 @@ done < <(compgen -e)
 export GIT_NO_REPLACE_OBJECTS=1
 [ "$inherited_grafts" != x ] || exit 1
 toplevel=$(git rev-parse --show-toplevel) || exit 1
-[ "$toplevel" = "$PWD" ] && [ "$toplevel" = "${GITHUB_WORKSPACE:-$PWD}" ] || exit 1
+cwd_p=$(pwd -P) || exit 1
+ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P) || exit 1
+[ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1
 grafts=$(git rev-parse --git-path info/grafts) || exit 1
 [ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1
 shallow=$(git rev-parse --is-shallow-repository) || exit 1
@@ -470,7 +472,9 @@ done < <(compgen -e)
 export GIT_NO_REPLACE_OBJECTS=1
 [ "$inherited_grafts" != x ] || exit 1
 toplevel=$(git rev-parse --show-toplevel) || exit 1
-[ "$toplevel" = "$PWD" ] && [ "$toplevel" = "${GITHUB_WORKSPACE:-$PWD}" ] || exit 1
+cwd_p=$(pwd -P) || exit 1
+ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P) || exit 1
+[ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1
 grafts=$(git rev-parse --git-path info/grafts) || exit 1
 [ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1
 shallow=$(git rev-parse --is-shallow-repository) || exit 1

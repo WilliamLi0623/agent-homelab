@@ -173,11 +173,20 @@ def history_guard_mutations(script):
   case "$v" in GIT_*) unset "$v" ;; esac
 done < <(compgen -e)
 '''
-    toplevel = '[ "$toplevel" = "$PWD" ] && [ "$toplevel" = "${GITHUB_WORKSPACE:-$PWD}" ] || exit 1'
+    cwd = 'cwd_p=$(pwd -P) || exit 1'
+    workspace = 'ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P) || exit 1'
+    toplevel = '[ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1'
     graft_check = '[ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1'
     changes = (
         ('drop-git-unset', unset, ''),
         ('drop-toplevel-check', toplevel, ':'),
+        ('literal-workspace-comparison', '\n'.join((cwd, workspace, toplevel)),
+         '[ "$toplevel" = "$PWD" ] && [ "$toplevel" = "${GITHUB_WORKSPACE:-$PWD}" ] || exit 1'),
+        ('logical-cwd', cwd, 'cwd_p=$PWD'),
+        ('logical-workspace', workspace, 'ws_p=${GITHUB_WORKSPACE:-$PWD}'),
+        ('accept-cwd-resolution-failure', cwd, cwd.replace('|| exit 1', '|| true')),
+        ('accept-workspace-resolution-failure', workspace, workspace.replace('|| exit 1', '|| true')),
+        ('accept-workspace-cd-failure', workspace, workspace.replace('&&', ';')),
         ('drop-graft-check', graft_check, ':'),
         ('drop-graft-environment-check', '[ "$inherited_grafts" != x ] || exit 1', ':'),
         ('accept-graft-probe-failure',

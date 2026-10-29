@@ -317,6 +317,117 @@ class HistoryRangeTests(unittest.TestCase):
         result, output = decide(self.repo, self.scope_step(), 'pull_request')
         self.assertEqual((result.returncode, output), (0, 'full=true\n'), result.stderr)
 
+    def assert_workspace_steps(self, accepted, prefix='', mutant=None):
+        def script(text):
+            return prefix + (self.guard_mutant(text, mutant) if mutant else text)
+
+        for step, event, before in self.history_cases():
+            with self.subTest(step=step, event=event, before=before, mutant=mutant):
+                kwargs = dict(event=event, before=before, script=script(self.steps[step]['run']))
+                if accepted:
+                    expected = (self.head if before == ZERO or event == 'workflow_dispatch'
+                                else self.repo.base + '..' + self.head)
+                    self.assert_selected(step, expected, **kwargs)
+                    if step == SCAN:
+                        self.assertIn(self.marker, self.scan_patches.read_text())
+                else:
+                    self.assert_refused(step, **kwargs)
+        scope = self.scope_step()
+        for event in ('pull_request', 'push', 'workflow_dispatch'):
+            with self.subTest(step='scope', event=event, mutant=mutant):
+                result, output = decide(self.repo, dict(scope, run=script(scope['run'])), event,
+                                        path=str(self.bin) + ':' + os.defpath)
+                if accepted:
+                    self.assertEqual((result.returncode, output), (0, 'full=true\n'), result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output, '')
+
+    def workspace_aliases(self):
+        self.fresh_clone()
+        root = self.repo.root
+        alias = root.parent / 'workspace alias'
+        alias.symlink_to(root, target_is_directory=True)
+        ancestor = root.parent / 'ancestor alias'
+        ancestor.symlink_to(root.parent, target_is_directory=True)
+        return root, (alias, ancestor / root.name)
+
+    def test_workspace_aliases_reach_consumers_and_scope(self):
+        root, aliases = self.workspace_aliases()
+        for alias in aliases:
+            for cwd, workspace in ((alias, alias), (root, alias), (alias, root), (alias, None)):
+                with self.subTest(cwd=cwd, workspace=workspace):
+                    self.repo.root = cwd
+                    self.repo.env['PWD'] = str(cwd)
+                    if workspace is None:
+                        self.repo.env.pop('GITHUB_WORKSPACE', None)
+                    else:
+                        self.repo.env['GITHUB_WORKSPACE'] = str(workspace)
+                    self.assert_workspace_steps(accepted=True)
+
+    def test_wrong_or_unresolvable_workspace_is_refused(self):
+        self.fresh_clone()
+        root = self.repo.root
+        other = self.repo.clone(root.parent / 'other checkout')
+        alias = root.parent / 'other alias'
+        alias.symlink_to(other.root, target_is_directory=True)
+        nested = root / 'nested'
+        nested.mkdir()
+        missing = root.parent / 'missing'
+        dangling = root.parent / 'dangling alias'
+        dangling.symlink_to(missing, target_is_directory=True)
+        regular = root.parent / 'regular file'
+        regular.touch()
+        for cwd, workspace in ((root, other.root), (root, alias), (root, missing),
+                               (root, dangling), (root, regular), (root, nested),
+                               (nested, root), (nested, None)):
+            with self.subTest(cwd=cwd, workspace=workspace):
+                self.repo.root = cwd
+                self.repo.env['PWD'] = str(cwd)
+                if workspace is None:
+                    self.repo.env.pop('GITHUB_WORKSPACE', None)
+                else:
+                    self.repo.env['GITHUB_WORKSPACE'] = str(workspace)
+                self.assert_workspace_steps(accepted=False)
+        self.repo.root = root
+        self.repo.env.pop('GITHUB_WORKSPACE', None)
+        # Bash repairs an invalid inherited PWD at startup. Set it inside the
+        # scratch script to exercise a wrong fallback when the workspace is unset.
+        self.assert_workspace_steps(accepted=False, prefix='PWD=' + shlex.quote(str(other.root)) + '\n')
+
+    def test_workspace_resolver_failures_stop_before_consumers(self):
+        root, aliases = self.workspace_aliases()
+        self.repo.env.update(PWD=str(root), GITHUB_WORKSPACE=str(aliases[0]))
+        for side, comparison in (('cwd', '!='), ('workspace', '=')):
+            for output in ('', 'builtin pwd "$@"\n'):
+                with self.subTest(side=side, valid_output=bool(output)):
+                    # Fail only the selected builtin invocation, including the
+                    # harder case where it prints the right path before failing.
+                    prefix = ('pwd() {\n'
+                              f'  if [ "$PWD" {comparison} "$GITHUB_WORKSPACE" ]; then\n'
+                              + output + '    return 37\n  fi\n  builtin pwd "$@"\n}\n')
+                    self.assert_workspace_steps(accepted=False, prefix=prefix)
+                    if output:
+                        self.assert_workspace_steps(accepted=True, prefix=prefix,
+                                                    mutant=f'accept-{side}-resolution-failure')
+        self.repo.env['GITHUB_WORKSPACE'] = str(root)
+        # Deterministic inaccessible-directory probe, even when tests run as root.
+        self.assert_workspace_steps(accepted=False, prefix='cd() { return 37; }\n')
+        self.assert_workspace_steps(accepted=True, prefix='cd() { return 37; }\n',
+                                    mutant='accept-workspace-cd-failure')
+
+    def test_literal_or_partially_resolved_mutants_refuse_valid_aliases(self):
+        root, aliases = self.workspace_aliases()
+        for alias in aliases:
+            for mutant, cwd, workspace in (('literal-workspace-comparison', alias, alias),
+                                           ('logical-cwd', alias, root),
+                                           ('logical-workspace', root, alias)):
+                with self.subTest(alias=alias, mutant=mutant):
+                    self.repo.root = cwd
+                    self.repo.env.update(PWD=str(cwd), GITHUB_WORKSPACE=str(workspace))
+                    self.assert_workspace_steps(accepted=True)
+                    self.assert_workspace_steps(accepted=False, mutant=mutant)
+
     def test_graft_and_toplevel_probe_errors_fail_closed(self):
         for args, valid in (('rev-parse --git-path info/grafts', '.git/info/grafts\n'),
                             ('rev-parse --show-toplevel', str(self.repo.root) + '\n')):
@@ -624,9 +735,12 @@ class HistoryRangeTests(unittest.TestCase):
             self.assertTrue({'abbreviated-range', 'drop-ref-status', 'narrow-range',
                              'drop-no-replace', 'unexport-no-replace', 'drop-shallow-check',
                              'accept-shallow-probe-failure', 'drop-git-unset', 'drop-graft-check',
-                             'drop-toplevel-check', 'late-git-unset'} <= seen)
+                             'drop-toplevel-check', 'late-git-unset',
+                             'literal-workspace-comparison', 'logical-cwd', 'logical-workspace',
+                             'accept-cwd-resolution-failure', 'accept-workspace-resolution-failure',
+                             'accept-workspace-cd-failure'} <= seen)
             counts.append(len(seen))
-        self.assertEqual(counts, [28, 20])
+        self.assertEqual(counts, [34, 26])
 
     def test_native_counterexamples_for_abbreviated_and_narrowed_mutants(self):
         from mutation_sweep import history_script_mutations

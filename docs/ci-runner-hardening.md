@@ -98,9 +98,12 @@ cannot reinterpret verified objects. They record whether `GIT_GRAFT_FILE` was
 set before clearing it and reject that condition (even an empty value).
 They also reject any `info/grafts` entry, including an empty
 file or dangling symlink, at the path returned by `git rev-parse --git-path`.
-Failed path probes are refused. The repository toplevel must equal the current
-directory and, when supplied, `GITHUB_WORKSPACE`; inherited repository selectors
-cannot redirect the checks to a different checkout.
+Failed path probes are refused. The scan, identity and scope guards resolve the
+current directory and `GITHUB_WORKSPACE` (falling back to `PWD`) to physical
+directories and require both to equal Git's physical repository toplevel.
+Workspace or ancestor symlinks naming that same checkout are accepted; another
+checkout, a nested cwd, a missing/inaccessible workspace or any resolver failure
+is refused. Inherited repository selectors cannot redirect checks to another checkout.
 They require a successful `git rev-parse --is-shallow-repository` result of
 exactly `false`; shallow history, probe failure and unexpected output are
 refused before selecting a range. Native synthetic Git tests cover these cases
