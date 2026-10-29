@@ -132,11 +132,207 @@ class HistoryRangeTests(unittest.TestCase):
                 (SCAN, 'push', self.repo.base), (SCAN, 'push', ZERO),
                 (SCAN, 'workflow_dispatch', self.repo.base))
 
+    def scope_step(self):
+        return parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'][1]
+
+    def round_two_old_script(self, script):
+        # Preserve the supplied replacement/shallow guards and every range
+        # expression; remove only the new environment/repository preconditions.
+        return 'export GIT_NO_REPLACE_OBJECTS=1\n' + script[script.index('shallow='):]
+
+    def guard_mutant(self, script, name):
+        from mutation_sweep import history_guard_mutations
+        return dict(history_guard_mutations(script))[name]
+
+    def assert_all_refused(self):
+        for step, event, before in self.history_cases():
+            with self.subTest(step=step, event=event, before=before):
+                self.assert_refused(step, event=event, before=before)
+        for event in ('pull_request', 'push', 'workflow_dispatch'):
+            with self.subTest(step='scope', event=event):
+                result, output = decide(self.repo, self.scope_step(), event,
+                                        path=str(self.bin) + ':' + os.defpath)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, '')
+
+    def test_grafts_in_full_clone_hide_bad_commit_only_in_old_scripts(self):
+        # C removes B's marker, so even a full-history scan loses it under a
+        # graft. D is an independent docs-only child, yielding a covered merge.
+        self.head = self.repo.commit(self.repo.tree('seed', self.repo.docs_path), [self.active])
+        self.repo.head(self.head)
+        self.fresh_clone()
+        sibling = self.repo.commit(self.repo.tree('seed', self.repo.docs_path), [self.repo.base])
+        scope = self.scope_step()
+        for location in ('info/grafts', 'GIT_GRAFT_FILE'):
+            graft = (self.repo.root / '.git/info/grafts' if location == 'info/grafts'
+                     else self.repo.root / 'synthetic-grafts')
+            if location == 'GIT_GRAFT_FILE':
+                self.repo.env['GIT_GRAFT_FILE'] = str(graft)
+            for parents in (self.repo.base, self.repo.base + ' ' + sibling):
+                graft.write_text(self.head + ' ' + parents + '\n')
+                self.assertEqual(self.repo.git('rev-parse', '--is-shallow-repository'), 'false')
+                for oid in (self.repo.base, self.head):
+                    self.assertEqual(self.repo.git('rev-parse', '--verify', oid + '^{commit}'), oid)
+                for step, event, before in self.history_cases():
+                    with self.subTest(location=location, parents=parents, step=step,
+                                      event=event, before=before):
+                        old = self.round_two_old_script(self.steps[step]['run'])
+                        result, selected = self.run_step(step, event=event, before=before, script=old)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertNotIn(self.active, self.repo.git('rev-list', selected).splitlines())
+                        self.assertNotIn(self.marker, self.patches(selected))
+                        if step == SCAN:
+                            self.assertNotIn(self.marker, self.scan_patches.read_text())
+                        if location == 'info/grafts':
+                            mutant = self.guard_mutant(self.steps[step]['run'], 'drop-graft-check')
+                            result, selected = self.run_step(step, event=event, before=before, script=mutant)
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertNotIn(self.active, self.repo.git('rev-list', selected).splitlines())
+                        self.assert_refused(step, event=event, before=before)
+                for event in ('pull_request', 'push', 'workflow_dispatch'):
+                    with self.subTest(location=location, parents=parents, step='scope', event=event):
+                        old = dict(scope, run=self.round_two_old_script(scope['run']))
+                        result, output = decide(self.repo, old, event)
+                        full = event == 'workflow_dispatch' or (event == 'push' and parents == self.repo.base)
+                        self.assertEqual((result.returncode, output),
+                                         (0, 'full=' + str(full).lower() + '\n'), result.stderr)
+                        if location == 'info/grafts':
+                            mutant = self.guard_mutant(scope['run'], 'drop-graft-check')
+                            result, output = decide(self.repo, dict(scope, run=mutant), event)
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertNotEqual(output, '')
+                        result, output = decide(self.repo, scope, event)
+                        self.assertNotEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(output, '')
+            graft.unlink()
+            self.repo.env.pop('GIT_GRAFT_FILE', None)
+
+    def test_empty_grafts_and_set_even_empty_graft_environment_are_refused(self):
+        graft = self.repo.root / '.git/info/grafts'
+        graft.parent.mkdir(exist_ok=True)
+        graft.touch()
+        self.assert_all_refused()
+        graft.unlink()
+        # A dangling symlink is still a graft-file entry and must be refused.
+        graft.symlink_to(self.repo.root / 'missing')
+        self.assert_all_refused()
+        graft.unlink()
+        for value in ('', str(self.repo.root / 'missing')):
+            with self.subTest(value=value):
+                self.repo.env['GIT_GRAFT_FILE'] = value
+                self.assert_all_refused()
+
+    def test_repository_selectors_cannot_redirect_checks_to_clean_clone(self):
+        self.repo.head(self.active)
+        self.head = self.active
+        self.fresh_clone()
+        self.repo.git('update-ref', 'refs/heads/main', self.repo.base)
+        alternate = self.repo.clone(self.repo.root / 'alternate')
+        clean_tree = alternate.tree('seed', self.repo.docs_path)
+        clean = alternate.commit(clean_tree, [self.repo.base])
+        covered = alternate.commit(clean_tree, [self.repo.base, clean])
+        scope = self.scope_step()
+        for alternate_head in (clean, covered):
+            alternate.head(alternate_head)
+            self.repo.env.update(GIT_DIR=str(alternate.root / '.git'),
+                                 GIT_WORK_TREE=str(alternate.root))
+            for step, event, before in self.history_cases():
+                with self.subTest(alternate_head=alternate_head, step=step, event=event, before=before):
+                    old = self.round_two_old_script(self.steps[step]['run'])
+                    result, selected = self.run_step(step, event=event, before=before, script=old)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertNotIn(self.active, alternate.git('rev-list', selected).splitlines())
+                    if step == SCAN:
+                        self.assertNotIn(self.marker, self.scan_patches.read_text())
+                    expected = (self.head if before == ZERO or event == 'workflow_dispatch'
+                                else self.repo.base + '..' + self.head)
+                    self.assert_selected(step, expected, event=event, before=before)
+                    if step == SCAN:
+                        self.assertIn(self.marker, self.scan_patches.read_text())
+            for event in ('pull_request', 'push', 'workflow_dispatch'):
+                with self.subTest(alternate_head=alternate_head, step='scope', event=event):
+                    old = dict(scope, run=self.round_two_old_script(scope['run']))
+                    result, output = decide(self.repo, old, event)
+                    full = event == 'workflow_dispatch' or (event == 'push' and alternate_head == clean)
+                    self.assertEqual((result.returncode, output),
+                                     (0, 'full=' + str(full).lower() + '\n'), result.stderr)
+                    result, output = decide(self.repo, scope, event)
+                    self.assertEqual((result.returncode, output), (0, 'full=true\n'), result.stderr)
+
+    def test_every_inherited_git_variable_is_removed_before_first_git_call(self):
+        audit = self.repo.root / 'environment-audit'
+        self.repo.env.update(GIT_FUTURE_SYNTHETIC='synthetic', GIT_CONFIG_COUNT='1',
+                             GIT_CONFIG_KEY_0='core.abbrev', GIT_CONFIG_VALUE_0='12',
+                             GIT_NO_REPLACE_OBJECTS='0', ENV_AUDIT=str(audit))
+        self.executable('git', '#!/bin/bash\n'
+                        'for name in "${!GIT_@}"; do printf "%s\\n" "$name"; done >> "$ENV_AUDIT"\n'
+                        'exec /usr/bin/git "$@"\n')
+        for step, event, before in self.history_cases():
+            with self.subTest(step=step, event=event, before=before):
+                audit.write_text('')
+                self.run_step(step, event=event, before=before)
+                self.assertEqual(set(audit.read_text().splitlines()), {'GIT_NO_REPLACE_OBJECTS'})
+                for name in ('drop-git-unset', 'late-git-unset'):
+                    with self.subTest(mutant=name):
+                        audit.write_text('')
+                        mutant = self.guard_mutant(self.steps[step]['run'], name)
+                        self.run_step(step, event=event, before=before, script=mutant)
+                        self.assertIn('GIT_FUTURE_SYNTHETIC', audit.read_text().splitlines())
+        for event in ('pull_request', 'push', 'workflow_dispatch'):
+            with self.subTest(step='scope', event=event):
+                audit.write_text('')
+                decide(self.repo, self.scope_step(), event, path=str(self.bin) + ':' + os.defpath)
+                self.assertEqual(set(audit.read_text().splitlines()), {'GIT_NO_REPLACE_OBJECTS'})
+                for name in ('drop-git-unset', 'late-git-unset'):
+                    with self.subTest(mutant=name):
+                        audit.write_text('')
+                        step = self.scope_step()
+                        mutant = self.guard_mutant(step['run'], name)
+                        decide(self.repo, dict(step, run=mutant), event, path=str(self.bin) + ':' + os.defpath)
+                        self.assertIn('GIT_FUTURE_SYNTHETIC', audit.read_text().splitlines())
+
+    def test_repository_must_be_current_directory_and_workspace(self):
+        root = self.repo.root
+        nested = root / 'nested'
+        nested.mkdir()
+        self.repo.root = nested
+        self.assert_all_refused()
+        for step, event, before in self.history_cases():
+            with self.subTest(step=step, event=event, before=before, mutant='drop-toplevel-check'):
+                mutant = self.guard_mutant(self.steps[step]['run'], 'drop-toplevel-check')
+                _, selected = self.run_step(step, event=event, before=before, script=mutant)
+                self.assertIsNotNone(selected, 'mutant reaches consumer from a subdirectory')
+        for event in ('pull_request', 'push', 'workflow_dispatch'):
+            with self.subTest(step='scope', event=event, mutant='drop-toplevel-check'):
+                step = self.scope_step()
+                mutant = self.guard_mutant(step['run'], 'drop-toplevel-check')
+                result, output = decide(self.repo, dict(step, run=mutant), event)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotEqual(output, '')
+        self.repo.root = root
+        self.repo.env['GITHUB_WORKSPACE'] = str(nested)
+        self.assert_all_refused()
+        self.repo.env['GITHUB_WORKSPACE'] = str(root)
+        self.assert_pr_range()
+        result, output = decide(self.repo, self.scope_step(), 'pull_request')
+        self.assertEqual((result.returncode, output), (0, 'full=true\n'), result.stderr)
+
+    def test_graft_and_toplevel_probe_errors_fail_closed(self):
+        for args, valid in (('rev-parse --git-path info/grafts', '.git/info/grafts\n'),
+                            ('rev-parse --show-toplevel', str(self.repo.root) + '\n')):
+            for output, status in ((valid, 37), ('', 37), ('', 0)):
+                with self.subTest(args=args, output=output, status=status):
+                    self.executable('git', '#!/bin/bash\n'
+                                    'if [ "$*" = ' + shlex.quote(args) + ' ]; then\n'
+                                    '  printf %s ' + shlex.quote(output) + '\n'
+                                    '  exit ' + str(status) + '\nfi\nexec /usr/bin/git "$@"\n')
+                    self.assert_all_refused()
+
     def guard_variants(self, script, names):
         from mutation_sweep import history_guard_mutations
-        # Removing this exact prelude reconstructs the supplied old script;
+        # Reconstruct the earlier script before replacement/shallow guards;
         # named single-guard mutants are also exercised natively below.
-        old = script.replace('export GIT_NO_REPLACE_OBJECTS=1\n', '').replace(
+        old = self.round_two_old_script(script).replace('export GIT_NO_REPLACE_OBJECTS=1\n', '').replace(
             'shallow=$(git rev-parse --is-shallow-repository) || exit 1\n', '').replace(
             '[ "$shallow" = false ] || exit 1\n', '')
         return [('old', old)] + [(name, changed) for name, changed in history_guard_mutations(script)
@@ -427,9 +623,10 @@ class HistoryRangeTests(unittest.TestCase):
                         POLICY.check(parse(yaml(candidate)))
             self.assertTrue({'abbreviated-range', 'drop-ref-status', 'narrow-range',
                              'drop-no-replace', 'unexport-no-replace', 'drop-shallow-check',
-                             'accept-shallow-probe-failure'} <= seen)
+                             'accept-shallow-probe-failure', 'drop-git-unset', 'drop-graft-check',
+                             'drop-toplevel-check', 'late-git-unset'} <= seen)
             counts.append(len(seen))
-        self.assertEqual(counts, [21, 13])
+        self.assertEqual(counts, [28, 20])
 
     def test_native_counterexamples_for_abbreviated_and_narrowed_mutants(self):
         from mutation_sweep import history_script_mutations

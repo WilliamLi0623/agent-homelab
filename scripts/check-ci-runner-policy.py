@@ -225,7 +225,17 @@ RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"
 # Pin required commands, order, action inputs and environment VALUES as well as
 # keys: deleting a test or changing its scope must not leave a green policy check.
 SHELL = '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-HISTORY_REFS_SCRIPT = r'''export GIT_NO_REPLACE_OBJECTS=1
+HISTORY_REFS_SCRIPT = r'''# Remember graft overrides before clearing every inherited Git setting.
+inherited_grafts=${GIT_GRAFT_FILE+x}
+while IFS= read -r v; do
+  case "$v" in GIT_*) unset "$v" ;; esac
+done < <(compgen -e)
+export GIT_NO_REPLACE_OBJECTS=1
+[ "$inherited_grafts" != x ] || exit 1
+toplevel=$(git rev-parse --show-toplevel) || exit 1
+[ "$toplevel" = "$PWD" ] && [ "$toplevel" = "${GITHUB_WORKSPACE:-$PWD}" ] || exit 1
+grafts=$(git rev-parse --git-path info/grafts) || exit 1
+[ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1
 shallow=$(git rev-parse --is-shallow-repository) || exit 1
 [ "$shallow" = false ] || exit 1
 # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
@@ -452,7 +462,17 @@ REVIEWED_STEPS.update({'profiles': [{'uses': 'actions/checkout@11d5960a326750d58
                    './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
                    '-timeout=10m',
             'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}]})
-SCOPE_SCRIPT = r'''export GIT_NO_REPLACE_OBJECTS=1
+SCOPE_SCRIPT = r'''# Remember graft overrides before clearing every inherited Git setting.
+inherited_grafts=${GIT_GRAFT_FILE+x}
+while IFS= read -r v; do
+  case "$v" in GIT_*) unset "$v" ;; esac
+done < <(compgen -e)
+export GIT_NO_REPLACE_OBJECTS=1
+[ "$inherited_grafts" != x ] || exit 1
+toplevel=$(git rev-parse --show-toplevel) || exit 1
+[ "$toplevel" = "$PWD" ] && [ "$toplevel" = "${GITHUB_WORKSPACE:-$PWD}" ] || exit 1
+grafts=$(git rev-parse --git-path info/grafts) || exit 1
+[ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1
 shallow=$(git rev-parse --is-shallow-repository) || exit 1
 [ "$shallow" = false ] || exit 1
 full=true

@@ -169,7 +169,23 @@ def openssh_script_mutations(script):
 
 
 def history_guard_mutations(script):
+    unset = '''while IFS= read -r v; do
+  case "$v" in GIT_*) unset "$v" ;; esac
+done < <(compgen -e)
+'''
+    toplevel = '[ "$toplevel" = "$PWD" ] && [ "$toplevel" = "${GITHUB_WORKSPACE:-$PWD}" ] || exit 1'
+    graft_check = '[ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1'
     changes = (
+        ('drop-git-unset', unset, ''),
+        ('drop-toplevel-check', toplevel, ':'),
+        ('drop-graft-check', graft_check, ':'),
+        ('drop-graft-environment-check', '[ "$inherited_grafts" != x ] || exit 1', ':'),
+        ('accept-graft-probe-failure',
+         'grafts=$(git rev-parse --git-path info/grafts) || exit 1',
+         'grafts=$(git rev-parse --git-path info/grafts) || true'),
+        ('accept-toplevel-probe-failure',
+         'toplevel=$(git rev-parse --show-toplevel) || exit 1',
+         'toplevel=$(git rev-parse --show-toplevel) || true'),
         ('drop-no-replace', 'export GIT_NO_REPLACE_OBJECTS=1\n', ''),
         ('unexport-no-replace', 'export GIT_NO_REPLACE_OBJECTS=1', 'GIT_NO_REPLACE_OBJECTS=1'),
         ('drop-shallow-check', '[ "$shallow" = false ] || exit 1', ':'),
@@ -180,6 +196,9 @@ def history_guard_mutations(script):
     for name, before, after in changes:
         assert before in script, 'missing history guard mutation anchor: ' + name
         yield name, script.replace(before, after, 1)
+    first_git = 'toplevel=$(git rev-parse --show-toplevel) || exit 1\n'
+    assert first_git in script
+    yield 'late-git-unset', script.replace(unset, '', 1).replace(first_git, first_git + unset, 1)
 
 
 def scope_script_mutations(script):
