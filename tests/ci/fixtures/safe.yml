@@ -56,28 +56,44 @@ jobs:
               *) return 1 ;;
             esac
           }
+          # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
+          commit_id() {
+            local oid
+            oid=$(git show-ref --verify --hash -- "$1") || return 1
+            git rev-parse --verify --end-of-options "$oid^{commit}"
+          }
+          plain_branch() {
+            case "$1" in
+              ''|-*|refs/*|HEAD|@) return 1 ;;
+            esac
+            git check-ref-format "refs/heads/$1"
+          }
           case "$EVENT_NAME" in
             pull_request)
-              git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}" >/dev/null
-              base=$(git merge-base "origin/$BASE_REF" HEAD)
-              full=false; n=0
-              # Wait for the producer: a failed or partial diff cannot authorize a skip.
-              exec 3< <(git diff --ignore-submodules=none --no-ext-diff --no-renames --name-only -z "$base" HEAD)
-              diff_pid=$!
-              while IFS= read -r -d '' p; do
-                n=$((n+1)); inert "$p" || full=true
-              done <&3
-              exec 3<&-
-              wait "$diff_pid"
-              [ "$n" -gt 0 ] || full=true
+              if plain_branch "$BASE_REF" &&
+                 base_ref=$(commit_id "refs/remotes/origin/$BASE_REF") &&
+                 head=$(commit_id HEAD) &&
+                 base=$(git merge-base "$base_ref" "$head"); then
+                full=false; n=0
+                # Wait for the producer: a failed or partial diff cannot authorize a skip.
+                exec 3< <(git diff --ignore-submodules=none --no-ext-diff --no-renames --name-only -z "$base" "$head" --)
+                diff_pid=$!
+                while IFS= read -r -d '' p; do
+                  n=$((n+1)); inert "$p" || full=true
+                done <&3
+                exec 3<&-
+                wait "$diff_pid" || full=true
+                [ "$n" -gt 0 ] || full=true
+              fi
               ;;
             push)
-              if parent_line=$(git rev-list --parents -n 1 HEAD) &&
+              if head=$(commit_id HEAD) &&
+                 parent_line=$(git rev-list --parents -n 1 "$head" --) &&
                  read -r -a parents <<< "$parent_line" &&
                  [ "${#parents[@]}" -eq 3 ] &&
                  git merge-base --is-ancestor "${parents[1]}" "${parents[2]}" &&
-                 head_tree=$(git rev-parse 'HEAD^{tree}') &&
-                 parent_tree=$(git rev-parse "${parents[2]}^{tree}") &&
+                 head_tree=$(git rev-parse --verify --end-of-options "$head^{tree}") &&
+                 parent_tree=$(git rev-parse --verify --end-of-options "${parents[2]}^{tree}") &&
                  [ "$head_tree" = "$parent_tree" ]; then
                 full=false
               fi

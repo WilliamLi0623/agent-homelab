@@ -1,4 +1,5 @@
 """Execute the submitted scope script against real, synthetic Git histories."""
+import copy
 import os
 from pathlib import Path
 import shlex
@@ -10,6 +11,8 @@ from test_workflow_policy import ROOT, parse
 
 
 class SyntheticRepo:
+    docs_path = 'docs/probe.md'
+
     def __init__(self, root):
         self.root = root
         self.env = {'PATH': os.defpath, 'LC_ALL': 'C',
@@ -52,6 +55,18 @@ class SyntheticRepo:
     def head(self, commit):
         self.git('update-ref', 'HEAD', commit)
 
+    def active_then_docs(self):
+        active = self.commit(self.tree('seed', 'internal/active.go'), [self.base])
+        head = self.commit(self.tree('seed', 'internal/active.go', self.docs_path), [active])
+        self.head(head)
+        return active, head
+
+    def clone(self, root):
+        self.git('clone', '--quiet', '--no-local', '--', str(self.root), str(root))
+        clone = copy.copy(self)
+        clone.root = root
+        return clone
+
 
 def decide(repo, step, event, base_ref='main', path=None):
     output = repo.root / 'output'
@@ -81,10 +96,10 @@ class ScopeDecisionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output, 'full=' + full + '\n')
 
-    def assert_mutant_skips(self, name, event, path=None):
+    def assert_mutant_skips(self, name, event, path=None, base_ref='main'):
         from mutation_sweep import scope_script_mutations
         script = dict(scope_script_mutations(self.step['run']))[name]
-        result, output = decide(self.repo, dict(self.step, run=script), event, path=path)
+        result, output = decide(self.repo, dict(self.step, run=script), event, base_ref, path)
         self.assertEqual((result.returncode, output), (0, 'full=false\n'), result.stderr)
 
     def test_pr_inert_allowlist_and_deny_by_default(self):
@@ -116,12 +131,104 @@ class ScopeDecisionTests(unittest.TestCase):
         self.repo.head(self.repo.commit(tree, [self.repo.base]))
         self.assert_full('pull_request', 'true')
 
+    def test_pr_ref_collisions_cannot_hide_active_change(self):
+        active, head = self.repo.active_then_docs()
+        self.repo.git('update-ref', 'refs/heads/main', self.repo.base)
+        for ref in ('refs/tags/origin/main', 'refs/tags/refs/remotes/origin/main',
+                    'refs/heads/origin/main'):
+            with self.subTest(ref=ref):
+                self.repo.git('update-ref', ref, active)
+                self.assert_full('pull_request', 'true')
+                self.assert_mutant_skips('abbreviated-base', 'pull_request')
+        self.repo.git('pack-refs', '--all')
+        self.assert_full('pull_request', 'true')
+        clone = self.repo.clone(self.repo.root / 'clone')
+        self.assertEqual(clone.git('show-ref', '--verify', '--hash',
+                                   'refs/remotes/origin/main'), self.repo.base)
+        self.assertEqual(clone.git('show-ref', '--verify', '--hash',
+                                   'refs/tags/origin/main'), active)
+        self.assertEqual(clone.git('rev-parse', 'HEAD'), head)
+        result, output = decide(clone, self.step, 'pull_request')
+        self.assertEqual((result.returncode, output), (0, 'full=true\n'), result.stderr)
+
+    def test_pr_missing_exact_base_cannot_fall_back_to_full_ref_tag(self):
+        active, _ = self.repo.active_then_docs()
+        for ref in ('refs/tags/origin/absent', 'refs/tags/refs/remotes/origin/absent'):
+            self.repo.git('update-ref', ref, active)
+        self.assert_full('pull_request', 'true', base_ref='absent')
+        for mutant in ('dwim-base', 'dwim-ref-lookup'):
+            self.assert_mutant_skips(mutant, 'pull_request', base_ref='absent')
+
+    def test_head_named_branches_and_tags_cannot_hide_active_change(self):
+        _, head = self.repo.active_then_docs()
+        docs_only = self.repo.commit(self.repo.tree('seed', self.repo.docs_path), [self.repo.base])
+        covered = self.repo.commit(self.repo.tree('seed', self.repo.docs_path),
+                                   [self.repo.base, docs_only])
+        for namespace in ('heads', 'tags'):
+            with self.subTest(namespace=namespace):
+                self.repo.git('update-ref', 'refs/' + namespace + '/HEAD', covered)
+                self.assert_full('pull_request', 'true')
+                self.assert_full('push', 'true')
+        self.repo.git('update-ref', '--no-deref', 'HEAD', head)
+        self.assert_full('pull_request', 'true')
+        self.assert_full('push', 'true')
+        # A missing actual HEAD must not resolve to a covered merge under tags/HEAD.
+        self.repo.git('symbolic-ref', 'HEAD', 'refs/heads/unborn')
+        self.assert_full('pull_request', 'true')
+        self.assert_full('push', 'true')
+        self.assert_mutant_skips('dwim-ref-lookup', 'pull_request')
+        self.assert_mutant_skips('dwim-ref-lookup', 'push')
+
+    def test_pr_base_names_are_literal_branch_names(self):
+        _, head = self.repo.active_then_docs()
+        docs_only = self.repo.commit(self.repo.tree('seed', self.repo.docs_path), [self.repo.base])
+        for name in ('topic/nested', "topic'quote", 'topic"quote', 'topic;$value', 'topic-ü'):
+            with self.subTest(valid=name):
+                self.repo.git('update-ref', 'refs/remotes/origin/' + name, self.repo.base)
+                self.repo.head(head)
+                self.assert_full('pull_request', 'true', base_ref=name)
+                self.repo.head(docs_only)
+                self.assert_full('pull_request', 'false', base_ref=name)
+        for name in ('-main', 'refs/heads/main', 'HEAD', '@'):
+            self.repo.git('update-ref', 'refs/remotes/origin/' + name, self.repo.base)
+            self.assert_full('pull_request', 'true', base_ref=name)
+            self.assert_mutant_skips('drop-base-validation', 'pull_request', base_ref=name)
+        for name in ('', '-main', 'refs/heads/main', 'HEAD', '@', '@{-1}', 'main^',
+                     'main~1', 'main@{1}', 'main:other', 'main..other', 'main\nother',
+                     'main\\other', 'main other', '/main', 'main/', 'main.lock',
+                     'main//other', 'main?', 'main*', 'main[0]', '.main'):
+            with self.subTest(invalid=name):
+                self.assert_full('pull_request', 'true', base_ref=name)
+
+    def test_failed_ref_or_commit_lookup_after_valid_output_runs_full(self):
+        head = self.repo.commit(self.repo.tree('seed', self.repo.docs_path), [self.repo.base])
+        self.repo.head(head)
+        self.assert_full('pull_request', 'false')
+        shim = self.repo.root / 'bin'
+        shim.mkdir()
+        git = shim / 'git'
+        for command, revision in (('show-ref', 'refs/remotes/origin/main'),
+                                  ('show-ref', 'HEAD'),
+                                  ('rev-parse', self.repo.base + '^{commit}'),
+                                  ('rev-parse', head + '^{commit}'),
+                                  ('merge-base', head)):
+            with self.subTest(command=command, revision=revision):
+                git.write_text('#!/bin/bash\nif [ "$1" = ' + shlex.quote(command)
+                               + ' ] && [ "${@: -1}" = ' + shlex.quote(revision) + ' ]; then\n'
+                               '  /usr/bin/git "$@"\n  exit 37\nfi\n'
+                               'exec /usr/bin/git "$@"\n')
+                git.chmod(0o755)
+                path = str(shim) + ':' + os.defpath
+                self.assert_full('pull_request', 'true', path=path)
+                if command == 'show-ref':
+                    self.assert_mutant_skips('drop-ref-status', 'pull_request', path=path)
+
     def test_pr_ignored_submodule_and_docs_change_runs_full(self):
         old_link = self.repo.base
         new_link = self.repo.commit(self.repo.tree('submodule-change'), [old_link])
         base = self.repo.commit(self.repo.submodule_tree(old_link), [self.repo.base])
         self.repo.git('update-ref', 'refs/remotes/origin/main', base)
-        docs_path = 'docs/probe.md'
+        docs_path = self.repo.docs_path
         head = self.repo.commit(self.repo.submodule_tree(new_link, docs_path), [base])
         self.repo.head(head)
         for config in (None, 'diff.ignoreSubmodules', 'submodule.active.ignore'):
@@ -173,9 +280,10 @@ class ScopeDecisionTests(unittest.TestCase):
         shim = self.repo.root / 'bin'
         shim.mkdir()
         git = shim / 'git'
-        for revision in ('HEAD^{tree}', p2 + '^{tree}'):
+        head = self.repo.git('show-ref', '--verify', '--hash', 'HEAD')
+        for revision in (head + '^{tree}', p2 + '^{tree}'):
             with self.subTest(revision=revision):
-                git.write_text('#!/bin/bash\nif [ "$1" = rev-parse ] && [ "$2" = '
+                git.write_text('#!/bin/bash\nif [ "$1" = rev-parse ] && [ "${@: -1}" = '
                                + shlex.quote(revision) + ' ]; then\n'
                                '  /usr/bin/git "$@"\n  exit 37\nfi\n'
                                'exec /usr/bin/git "$@"\n')
@@ -249,6 +357,8 @@ class ScopeDecisionTests(unittest.TestCase):
                                        'drop-diff-status', 'drop-tree-equality', 'allow-octopus',
                                        'drop-submodule-override', 'diff-tree-equality',
                                        'drop-parent-status',
+                                       'abbreviated-base', 'dwim-base', 'dwim-ref-lookup',
+                                       'drop-base-validation', 'drop-ref-status',
                                        'drop-nul', 'dispatch-skip', 'unknown-allowed'})
         base_tree = self.repo.git('rev-parse', self.repo.base + '^{tree}')
         active_tree = self.repo.tree('seed', 'code.go')
@@ -285,9 +395,7 @@ class ScopeDecisionTests(unittest.TestCase):
         self.repo.git('update-ref', 'refs/remotes/origin/unrelated', unrelated)
         for base in ('absent', 'unrelated'):
             with self.subTest(base=base):
-                result, output = decide(self.repo, self.step, 'pull_request', base)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(output, '')
+                self.assert_full('pull_request', 'true', base_ref=base)
 
     def test_failed_diff_after_partial_output_cannot_skip(self):
         # A process substitution must not hide the producer's nonzero status.
@@ -299,8 +407,7 @@ class ScopeDecisionTests(unittest.TestCase):
                        'exec /usr/bin/git "$@"\n')
         git.chmod(0o755)
         result, output = decide(self.repo, self.step, 'pull_request', path=str(shim) + ':' + os.defpath)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(output, '')
+        self.assertEqual((result.returncode, output), (0, 'full=true\n'), result.stderr)
         from mutation_sweep import scope_script_mutations
         changed = dict(scope_script_mutations(self.step['run']))['drop-diff-status']
         result, output = decide(self.repo, dict(self.step, run=changed), 'pull_request',

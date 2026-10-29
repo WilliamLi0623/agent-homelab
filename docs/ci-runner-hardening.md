@@ -220,7 +220,17 @@ No other job may declare outputs or step IDs. Checkout still uses its read token
 this exception is safe only within the trust/admission and hosted-runner assumptions
 above, not because the checked-out contents have been independently trusted.
 
-For PRs, it compares HEAD with the merge base of `origin/<base_ref>` and HEAD.
+For PRs, it compares the checked-out commit with its merge base against the exact
+`refs/remotes/origin/<base_ref>` ref. Base input must be a literal branch name:
+invalid ref syntax, leading options, qualified `refs/` names, `HEAD` and `@` are
+refused. Valid nested names and shell punctuation are passed as quoted data.
+Both the base ref and actual `HEAD` are read with `git show-ref --verify --hash`
+before verifying their commit IDs. This avoids abbreviated-name collisions and
+revision lookup's fallback to tags when an exact ref (even `HEAD`) is missing.
+Merge-base, diff, parent discovery and tree lookups then use full object IDs;
+branch/tag names are never resolved again. Missing refs, invalid objects and
+failed Git commands request full testing, including valid output followed by
+a nonzero exit status.
 A **nonempty** diff skips heavy work only when every changed path is inert:
 `docs/**` except `docs/evals/**`, `docs/runbooks/**`, `docs/provisioning/**`, plus
 root `README.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CONTRIBUTING.md`,
