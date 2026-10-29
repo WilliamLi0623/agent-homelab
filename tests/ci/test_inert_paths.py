@@ -8,6 +8,7 @@ import ast
 from collections import Counter
 from pathlib import Path
 import posixpath
+import py_compile
 import re
 import subprocess
 import tempfile
@@ -47,7 +48,10 @@ NON_DEPENDENCIES = {'cmd/agentd/retirement_test.go': [('const refusal = "agentd 
  'tests/ci/mutation_sweep.py': [("value = dict(base['on'][event] or {}, **{key: ['docs/**']})",
                                  1,
                                  'Workflow mutation data; no document is read.')],
- 'tests/ci/test_scope_decision.py': [("inert = ['docs/guide.md', 'docs/nested/anything', 'README.md', "
+ 'tests/ci/test_scope_decision.py': [("docs_path = 'docs/probe.md'",
+                                      1,
+                                      'Synthetic Git tree/path data; no repository document is read.'),
+                                     ("inert = ['docs/guide.md', 'docs/nested/anything', 'README.md', "
                                       "'AGENTS.md',",
                                       1,
                                       'Synthetic Git tree/path data; no repository document is read.'),
@@ -195,6 +199,11 @@ def scan_references(root, paths, exceptions=None):
                          for line, count, reason in entries})
     failures = []
     for relative in paths:
+        # Bytecode and tool caches are generated artifacts, not source inputs.
+        if (relative.suffix in ('.pyc', '.pyo') or
+                any(part in {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
+                    for part in relative.parts)):
+            continue
         name = relative.as_posix()
         whole_file = (name.endswith('_test.go') or
                       (name.startswith('tests/') and name.endswith('.py')) or
@@ -266,6 +275,31 @@ class InertPathGuardTests(unittest.TestCase):
                 content = ('//go:embed ' if relative.endswith('embed.go') else 'read ') + reference + '\n'
                 with self.subTest(file=relative, reference=reference):
                     self.assertTrue(self.probe(relative, content))
+
+    def test_untracked_generated_caches_are_ignored_but_new_source_is_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(['git', 'init', '--quiet', '--template=', str(root)], check=True)
+            source = root / 'synthetic.py'
+            source.write_text(f'notice = "read {self.root_file}\\n"\n')
+            bytecode = root / 'tools/provisioning/__pycache__/build_binaries.cpython-synthetic.pyc'
+            bytecode.parent.mkdir(parents=True)
+            py_compile.compile(str(source), cfile=str(bytecode), doraise=True)
+            generated = [bytecode.relative_to(root)]
+            for name in ('tools/probe.pyc', 'scripts/probe.pyo',
+                         'tools/__pycache__/nested/data', 'scripts/.pytest_cache/data',
+                         'tools/.mypy_cache/data.json', 'tools/.ruff_cache/data'):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f'read {self.root_file}\n')
+                generated.append(Path(name))
+            paths = source_paths(root)
+            self.assertTrue(set(generated) <= set(paths), 'exercise untracked cache entries')
+            self.assertEqual(scan_references(root, paths), [])
+            new_source = root / 'tools/provisioning/new_reference.py'
+            new_source.write_text(f'open("{self.root_file}")\n')
+            self.assertEqual(scan_references(root, source_paths(root)),
+                             [(new_source.relative_to(root).as_posix(), 1)])
 
     def test_direct_joined_prefix_and_multiline_paths(self):
         prefix = self.doc_prefix.rstrip('/')

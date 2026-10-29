@@ -228,11 +228,16 @@ root `README.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CONTRIBUTING.md`,
 Deletion and both rename paths count; NUL-delimited paths preserve newlines and
 odd bytes. An empty diff requests full testing. The script waits for the diff
 producer so even a partial diff followed by a Git error cannot emit a skip.
+The diff explicitly uses `--ignore-submodules=none`, overriding `.gitmodules`
+and local submodule/diff ignore settings so changed gitlinks remain visible.
 
 For pushes, a **covered merge** skips heavy work only if HEAD has exactly two
 parents, the first is an ancestor of the second, and HEAD's tree equals the
-second parent's tree. Stale-base, octopus, single-parent and root commits run
-full testing. Manual dispatch always requests full testing; unknown events fail.
+second parent's tree by object ID, independent of Git diff ignore settings.
+Parent discovery and both tree-ID lookups must exit successfully; even valid
+output followed by a command failure leaves `full=true`. Stale-base, octopus,
+single-parent and root commits run full testing. Manual dispatch always requests
+full testing; unknown events fail.
 The covered-merge argument depends on the required-check ruleset, no bypass
 actors and non-fast-forward protection: the already-tested PR head must contain
 the base and the merge must preserve its tree. The owner read-back above remains
@@ -242,10 +247,13 @@ or time-dependent failures; this change does not add a schedule or strict-base r
 Docs paths consumed by tests stay outside the inert set. The new
 `tests/ci/test_inert_paths.py` guard scans all Go tests, Go embed directives,
 Python tests, tools and scripts for inert path or prefix references, including
-simple literal joins. A new dependency must shrink the inert set. Exact source
-lines and occurrence counts exempt only reviewed diagnostics/comments, policy
-and synthetic Git fixtures, and the artifact builder's supplied-source/toolchain
-notice handling (CI uses synthetic fixtures, not this checkout's license).
+simple literal joins. Tracked and untracked source files are scanned; generated
+`.pyc`/`.pyo` files and entries beneath `__pycache__`, `.pytest_cache`,
+`.mypy_cache` and `.ruff_cache` are excluded. A new dependency must shrink the
+inert set. Exact source lines and occurrence counts exempt only reviewed
+diagnostics/comments, policy and synthetic Git fixtures, and the artifact
+builder's supplied-source/toolchain notice handling (CI uses synthetic fixtures,
+not this checkout's license).
 No source file is exempt; new or duplicated references still fail. This is a
 conservative static tripwire: dynamically assembled paths can evade it, and
 changes to an exempt line or its surrounding data flow need reviewer scrutiny.

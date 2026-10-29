@@ -443,7 +443,7 @@ case "$EVENT_NAME" in
     base=$(git merge-base "origin/$BASE_REF" HEAD)
     full=false; n=0
     # Wait for the producer: a failed or partial diff cannot authorize a skip.
-    exec 3< <(git diff --no-ext-diff --no-renames --name-only -z "$base" HEAD)
+    exec 3< <(git diff --ignore-submodules=none --no-ext-diff --no-renames --name-only -z "$base" HEAD)
     diff_pid=$!
     while IFS= read -r -d '' p; do
       n=$((n+1)); inert "$p" || full=true
@@ -453,10 +453,13 @@ case "$EVENT_NAME" in
     [ "$n" -gt 0 ] || full=true
     ;;
   push)
-    read -r -a parents < <(git rev-list --parents -n 1 HEAD)
-    if [ "${#parents[@]}" -eq 3 ] &&
+    if parent_line=$(git rev-list --parents -n 1 HEAD) &&
+       read -r -a parents <<< "$parent_line" &&
+       [ "${#parents[@]}" -eq 3 ] &&
        git merge-base --is-ancestor "${parents[1]}" "${parents[2]}" &&
-       git diff --quiet --no-ext-diff "${parents[2]}" HEAD; then
+       head_tree=$(git rev-parse 'HEAD^{tree}') &&
+       parent_tree=$(git rev-parse "${parents[2]}^{tree}") &&
+       [ "$head_tree" = "$parent_tree" ]; then
       full=false
     fi
     ;;

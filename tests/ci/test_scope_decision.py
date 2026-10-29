@@ -39,6 +39,16 @@ class SyntheticRepo:
         return self.git('commit-tree', tree, *[x for p in parents for x in ('-p', p)],
                         '-m', 'synthetic')
 
+    def submodule_tree(self, gitlink, *paths):
+        self.tree('seed', *paths)
+        modules = self.root / '.gitmodules'
+        modules.write_text('[submodule "active"]\n\tpath = internal/active\n'
+                           '\turl = https://example.invalid/synthetic\n\tignore = all\n')
+        blob = self.git('hash-object', '-w', '--', '.gitmodules')
+        self.git('update-index', '--add', '--cacheinfo', '100644', blob, '.gitmodules')
+        self.git('update-index', '--add', '--cacheinfo', '160000', gitlink, 'internal/active')
+        return self.git('write-tree')
+
     def head(self, commit):
         self.git('update-ref', 'HEAD', commit)
 
@@ -71,6 +81,12 @@ class ScopeDecisionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output, 'full=' + full + '\n')
 
+    def assert_mutant_skips(self, name, event, path=None):
+        from mutation_sweep import scope_script_mutations
+        script = dict(scope_script_mutations(self.step['run']))[name]
+        result, output = decide(self.repo, dict(self.step, run=script), event, path=path)
+        self.assertEqual((result.returncode, output), (0, 'full=false\n'), result.stderr)
+
     def test_pr_inert_allowlist_and_deny_by_default(self):
         inert = ['docs/guide.md', 'docs/nested/anything', 'README.md', 'AGENTS.md',
                  'CLAUDE.md', 'GEMINI.md', 'CONTRIBUTING.md', 'REVIEW.md',
@@ -99,6 +115,72 @@ class ScopeDecisionTests(unittest.TestCase):
         tree = self.repo.git('rev-parse', 'HEAD^{tree}')
         self.repo.head(self.repo.commit(tree, [self.repo.base]))
         self.assert_full('pull_request', 'true')
+
+    def test_pr_ignored_submodule_and_docs_change_runs_full(self):
+        old_link = self.repo.base
+        new_link = self.repo.commit(self.repo.tree('submodule-change'), [old_link])
+        base = self.repo.commit(self.repo.submodule_tree(old_link), [self.repo.base])
+        self.repo.git('update-ref', 'refs/remotes/origin/main', base)
+        docs_path = 'docs/probe.md'
+        head = self.repo.commit(self.repo.submodule_tree(new_link, docs_path), [base])
+        self.repo.head(head)
+        for config in (None, 'diff.ignoreSubmodules', 'submodule.active.ignore'):
+            with self.subTest(config=config):
+                if config:
+                    self.repo.git('config', config, 'all')
+                self.assertEqual(self.repo.git('diff', '--name-only', base, head), docs_path)
+                self.assertEqual(self.repo.git('diff', '--ignore-submodules=none',
+                                               '--name-only', base, head).splitlines(),
+                                 [docs_path, 'internal/active'])
+                self.assert_full('pull_request', 'true')
+                self.assert_mutant_skips('drop-submodule-override', 'pull_request')
+
+    def test_push_ignored_submodule_tree_difference_runs_full(self):
+        old_link = self.repo.base
+        new_link = self.repo.commit(self.repo.tree('submodule-change'), [old_link])
+        old_tree = self.repo.submodule_tree(old_link)
+        p1 = self.repo.commit(old_tree, [self.repo.base])
+        new_tree = self.repo.submodule_tree(new_link)
+        p2 = self.repo.commit(new_tree, [p1])
+        self.repo.head(self.repo.commit(old_tree, [p1, p2]))
+        self.assertNotEqual(self.repo.git('rev-parse', 'HEAD^{tree}'),
+                            self.repo.git('rev-parse', p2 + '^{tree}'))
+        self.repo.git('merge-base', '--is-ancestor', p1, p2)
+        self.repo.git('diff', '--quiet', '--no-ext-diff', p2, 'HEAD')
+        self.assert_full('push', 'true')
+        self.assert_mutant_skips('diff-tree-equality', 'push')
+
+    def test_failed_parent_discovery_after_valid_output_runs_full(self):
+        p2 = self.repo.commit(self.repo.tree('seed', 'code.go'), [self.repo.base])
+        tree = self.repo.git('rev-parse', p2 + '^{tree}')
+        self.repo.head(self.repo.commit(tree, [self.repo.base, p2]))
+        self.assert_full('push', 'false')
+        shim = self.repo.root / 'bin'
+        shim.mkdir()
+        git = shim / 'git'
+        git.write_text('#!/bin/bash\nif [ "$1" = rev-list ]; then\n'
+                       '  /usr/bin/git "$@"\n  exit 37\nfi\n'
+                       'exec /usr/bin/git "$@"\n')
+        git.chmod(0o755)
+        self.assert_full('push', 'true', path=str(shim) + ':' + os.defpath)
+        self.assert_mutant_skips('drop-parent-status', 'push', path=str(shim) + ':' + os.defpath)
+
+    def test_failed_tree_lookup_after_valid_output_runs_full(self):
+        p2 = self.repo.commit(self.repo.tree('seed', 'code.go'), [self.repo.base])
+        tree = self.repo.git('rev-parse', p2 + '^{tree}')
+        self.repo.head(self.repo.commit(tree, [self.repo.base, p2]))
+        self.assert_full('push', 'false')
+        shim = self.repo.root / 'bin'
+        shim.mkdir()
+        git = shim / 'git'
+        for revision in ('HEAD^{tree}', p2 + '^{tree}'):
+            with self.subTest(revision=revision):
+                git.write_text('#!/bin/bash\nif [ "$1" = rev-parse ] && [ "$2" = '
+                               + shlex.quote(revision) + ' ]; then\n'
+                               '  /usr/bin/git "$@"\n  exit 37\nfi\n'
+                               'exec /usr/bin/git "$@"\n')
+                git.chmod(0o755)
+                self.assert_full('push', 'true', path=str(shim) + ':' + os.defpath)
 
     def test_pr_uses_merge_base_not_base_tip(self):
         base_tip = self.repo.commit(self.repo.tree('seed', 'new-base.go'), [self.repo.base])
@@ -165,6 +247,8 @@ class ScopeDecisionTests(unittest.TestCase):
         mutants = dict(scope_script_mutations(self.step['run']))
         self.assertEqual(set(mutants), {'inert-always-true', 'drop-ancestor', 'drop-nonempty',
                                        'drop-diff-status', 'drop-tree-equality', 'allow-octopus',
+                                       'drop-submodule-override', 'diff-tree-equality',
+                                       'drop-parent-status',
                                        'drop-nul', 'dispatch-skip', 'unknown-allowed'})
         base_tree = self.repo.git('rev-parse', self.repo.base + '^{tree}')
         active_tree = self.repo.tree('seed', 'code.go')
