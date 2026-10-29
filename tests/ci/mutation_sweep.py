@@ -168,6 +168,57 @@ def openssh_script_mutations(script):
             yield 'character/' + str(index), script[:index] + ('Y' if char == 'X' else 'X') + script[index + 1:]
 
 
+def history_guard_mutations(script):
+    unset = '''while IFS= read -r v; do
+  case "$v" in GIT_*) unset "$v" ;; esac
+done < <(compgen -e)
+'''
+    top = ('toplevel=$(git rev-parse --show-toplevel && printf x) || exit 1\n'
+           'toplevel=${toplevel%x}')
+    cwd = 'cwd_p=$(pwd -P && printf x) || exit 1\ncwd_p=${cwd_p%x}'
+    workspace = ('ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P && printf x) || exit 1\n'
+                 'ws_p=${ws_p%x}')
+    toplevel = '[ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1'
+    graft_check = '[ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1'
+    changes = (
+        ('drop-git-unset', unset, ''),
+        ('drop-toplevel-check', toplevel, ':'),
+        ('literal-workspace-comparison', '\n'.join((cwd, workspace, toplevel)),
+         r'''[ "$toplevel" = "$PWD"$'\n' ] && [ "$toplevel" = "${GITHUB_WORKSPACE:-$PWD}"$'\n' ] || exit 1'''),
+        # Keep the common output newline so only physical resolution is lost.
+        ('logical-cwd', cwd, r"cwd_p=$PWD$'\n'"),
+        ('logical-workspace', workspace, r"ws_p=${GITHUB_WORKSPACE:-$PWD}$'\n'"),
+        ('accept-cwd-resolution-failure', cwd, cwd.replace(' && printf x', '; printf x')),
+        ('accept-workspace-resolution-failure', workspace, workspace.replace(' && printf x', '; printf x')),
+        ('accept-workspace-cd-failure', workspace, workspace.replace('&&', ';', 1)),
+        ('drop-graft-check', graft_check, ':'),
+        ('drop-graft-environment-check', '[ "$inherited_grafts" != x ] || exit 1', ':'),
+        ('accept-graft-probe-failure',
+         'grafts=$(git rev-parse --git-path info/grafts) || exit 1',
+         'grafts=$(git rev-parse --git-path info/grafts) || true'),
+        ('accept-toplevel-probe-failure', top, top.replace(' && printf x', '; printf x')),
+        ('drop-no-replace', 'export GIT_NO_REPLACE_OBJECTS=1\n', ''),
+        ('unexport-no-replace', 'export GIT_NO_REPLACE_OBJECTS=1', 'GIT_NO_REPLACE_OBJECTS=1'),
+        ('drop-shallow-check', '[ "$shallow" = false ] || exit 1', ':'),
+        ('accept-shallow-probe-failure',
+         'shallow=$(git rev-parse --is-shallow-repository) || exit 1',
+         'shallow=$(git rev-parse --is-shallow-repository) || true'),
+    )
+    for name, before, after in changes:
+        assert before in script, 'missing history guard mutation anchor: ' + name
+        yield name, script.replace(before, after, 1)
+    # Mutate just one capture in one guard at a time, leaving the other two
+    # byte-preserving captures intact. Both sentinel append and strip are pinned.
+    for name, block in (('toplevel', top), ('cwd', cwd), ('workspace', workspace)):
+        capture, strip = block.splitlines()
+        assert block in script, 'missing path capture mutation anchor: ' + name
+        yield f'drop-{name}-sentinel', script.replace(capture, capture.replace(' && printf x', ''), 1)
+        yield f'drop-{name}-sentinel-strip', script.replace(strip + '\n', '', 1)
+    first_git = top + '\n'
+    assert first_git in script
+    yield 'late-git-unset', script.replace(unset, '', 1).replace(first_git, first_git + unset, 1)
+
+
 def scope_script_mutations(script):
     changes = (
         ('inert-always-true', 'inert() {', 'inert() { return 0;'),
@@ -199,6 +250,44 @@ def scope_script_mutations(script):
         yield name, script.replace(before, after, 1)
 
 
+def history_script_mutations(script):
+    """History range regressions, applied only in memory or scratch YAML."""
+    yield from history_guard_mutations(script)
+    changes = [
+        ('abbreviated-range', 'range="$base_id..$head_id"', 'range="origin/$BASE_REF..HEAD"'),
+        ('narrow-range', 'range="$base_id..$head_id"', 'range="$head_id^..$head_id"'),
+        ('empty-range', 'range="$base_id..$head_id"', 'range="$head_id..$head_id"'),
+        ('dwim-ref-lookup', 'oid=$(git show-ref --verify --hash -- "$1")',
+         'oid=$(git rev-parse --verify --end-of-options "$1")'),
+        ('drop-ref-status', 'oid=$(git show-ref --verify --hash -- "$1") || return 1',
+         'oid=$(git show-ref --verify --hash -- "$1")'),
+        ('drop-commit-status', 'git rev-parse --verify --end-of-options "$oid^{commit}"',
+         'git rev-parse --verify --end-of-options "$oid^{commit}" || true'),
+        ('drop-base-validation', 'plain_branch "$BASE_REF" || exit 1', ':'),
+        ('drop-base-status', 'base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1',
+         'base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || true'),
+        ('drop-head-status', 'head_id=$(commit_id HEAD) || exit 1',
+         'head_id=$(commit_id HEAD) || true'),
+    ]
+    if 'gitleaks git ' in script:
+        changes += [
+            ('push-abbreviated-range', 'range="$base_id..$head_id"\n    fi',
+             'range="$PUSH_BEFORE..HEAD"\n    fi'),
+            ('push-drop-before-validation', '[[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] || exit 1', ':'),
+            ('push-drop-before-status',
+             'base_id=$(git rev-parse --verify --end-of-options "$PUSH_BEFORE^{commit}") || exit 1',
+             'base_id=$(git rev-parse --verify --end-of-options "$PUSH_BEFORE^{commit}") || true'),
+            ('push-drop-before-equality', '[ "$base_id" = "$PUSH_BEFORE" ] || exit 1', ':'),
+            ('first-push-narrow-range', 'range="$head_id"', 'range="$head_id^..$head_id"'),
+            ('dispatch-narrow-range', 'range="$head_id"\n    ;;', 'range="$head_id^..$head_id"\n    ;;'),
+            ('first-push-symbolic-head', 'range="$head_id"', 'range=HEAD'),
+            ('dispatch-symbolic-head', 'range="$head_id"\n    ;;', 'range=HEAD\n    ;;'),
+        ]
+    for name, before, after in changes:
+        assert before in script, 'missing history mutation anchor: ' + name
+        yield name, script.replace(before, after, 1)
+
+
 def cases(base):
     def changed(name, path, key, value=None, remove=False):
         workflow = copy.deepcopy(base)
@@ -212,8 +301,16 @@ def cases(base):
         return name, yaml(workflow)
 
     jobs = base['jobs']
-    for name, script in scope_script_mutations(jobs['scope']['steps'][1]['run']):
-        yield changed('scope/' + name, ['jobs', 'scope', 'steps', 1], 'run', script)
+    for index, step in enumerate(jobs['secrets']['steps']):
+        if step.get('name') in ('Scan submitted commit range', 'Check pull request commit identity'):
+            for name, script in history_script_mutations(step['run']):
+                yield changed(f'history/{index}/{name}', ['jobs', 'secrets', 'steps', index],
+                              'run', script)
+    # Keep the existing scope-decision mutant inventory stable. History guards
+    # have their own native counterexamples in test_history_ranges.py.
+    for mutations in (scope_script_mutations, history_guard_mutations):
+        for name, script in mutations(jobs['scope']['steps'][1]['run']):
+            yield changed('scope/' + name, ['jobs', 'scope', 'steps', 1], 'run', script)
     yield changed('scope/always-false', ['jobs', 'scope', 'steps', 1], 'run',
                   'printf "full=false\\n" >> "$GITHUB_OUTPUT"')
     for key, value in (('outputs', {'full': 'false'}), ('outputs', {}),

@@ -83,6 +83,37 @@ Light jobs run on every admitted event, including covered pushes and docs-only
 PRs. The aggregate accepts a heavy skip only after a successful scope decision
 with `full=false`; it never accepts a skipped light job or scope job.
 
+The secret scan and PR identity check resolve the literal base branch through
+its exact `refs/remotes/origin/<base_ref>` ref and resolve actual `HEAD` with
+`git show-ref --verify --hash`, then verify commit IDs with `--end-of-options`.
+Both consumers receive only verified object IDs, so colliding tags/branches
+cannot narrow the range. Pushes require an existing full 40-hex before commit
+matching its resolved ID; an all-zero before and manual dispatch scan all
+history reachable from the verified HEAD ID. Invalid branch input, missing refs
+or any failed lookup stop the step before the consumer, including commands that
+print valid output before failing. Both steps clear every inherited `GIT_*`
+variable, then export `GIT_NO_REPLACE_OBJECTS=1` before their first Git command,
+including for the scanner and identity subprocesses, so local replacement refs
+cannot reinterpret verified objects. They record whether `GIT_GRAFT_FILE` was
+set before clearing it and reject that condition (even an empty value).
+They also reject any `info/grafts` entry, including an empty
+file or dangling symlink, at the path returned by `git rev-parse --git-path`.
+Failed path probes are refused. The scan, identity and scope guards resolve the
+current directory and `GITHUB_WORKSPACE` (falling back to `PWD`) to physical
+directories and require both to equal Git's physical repository toplevel.
+All three captures append a sentinel only after successful resolution and remove
+only that sentinel. This preserves trailing path newlines (and the common output
+newline) for byte-exact equality; ordinary command substitution would collapse
+distinct checkout names differing only by trailing newlines.
+Workspace or ancestor symlinks naming that same checkout are accepted; another
+checkout, a nested cwd, a missing/inaccessible workspace or any resolver failure
+is refused. Inherited repository selectors cannot redirect checks to another checkout.
+They require a successful `git rev-parse --is-shallow-repository` result of
+exactly `false`; shallow history, probe failure and unexpected output are
+refused before selecting a range. Native synthetic Git tests cover these cases
+and identity rejection; scanner range coverage does not attest gitleaks rules
+or an actual GitHub run.
+
 No workflow environment is allowed. Job environments allow only the reviewed
 `GOFLAGS` value on Go/race-packages/umask. Step environments allow only the
 race result, scanner/identity inputs, scope event/base inputs and aggregate
@@ -216,6 +247,10 @@ It checks out the submitted PR head (or event SHA) with full history and
 builtins; it does not execute checked-out scripts, install dependencies or build
 repository code. The checker pins its steps, `id: decide`, sole output mapping
 (`full: ${{ steps.decide.outputs.full }}`), shell and input environment.
+Like the history checks, the scope script clears inherited Git settings,
+checks the repository location, disables replacement objects and refuses grafts,
+shallow or indeterminate history before making any decision. A failed
+precondition emits no scope output and cannot authorize a heavy-job skip.
 No other job may declare outputs or step IDs. Checkout still uses its read token;
 this exception is safe only within the trust/admission and hosted-runner assumptions
 above, not because the checked-out contents have been independently trusted.
@@ -324,7 +359,13 @@ use a job-local venv and `tests/requirements.txt` (`PyYAML==6.0.3`); the stdlib
 CI policy checks that exact pin before installation. The runner image must
 provide Python 3 with venv/pip support. Mutation tests use temporary copies
 and the actual validators; `python3 tests/ci/mutation_sweep.py` additionally
-removes every job guard, trust clause and aggregate dependency.
+removes every job guard, trust clause and aggregate dependency. Real-clone
+regressions cover distinct checkout names differing by one or multiple trailing
+newlines, directly and through symlinks in both directions, across all history
+events and scope decisions. Mismatches must stop before consumers or scope
+output; aliases of the same newline-suffixed checkout remain accepted. Mutations
+remove the sentinel append or strip from each capture independently in each of
+the three guards, and the policy checker must reject every variant.
 
 These are **schema/structure and synthetic artifact checks, NOT proof of an
 installed Hermes resolver or installation readiness**. The new source gates
