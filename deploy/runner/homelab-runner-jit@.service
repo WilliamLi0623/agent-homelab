@@ -1,0 +1,23 @@
+[Unit]
+Description=One-job JIT Listener generation %i (launch interface UNVERIFIED)
+BindsTo=homelab-runner-egress.service
+After=homelab-runner-egress.service
+
+[Service]
+# Long-running foreground process, one invocation; not runsvc.sh or a daemon.
+Type=exec
+User=runner
+Group=runner
+UMask=0077
+Restart=no
+KillMode=control-group
+TimeoutStopSec=60
+LimitCORE=0
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/jit_guest.py launch %i
+ExecStopPost=+/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/jit_guest.py exited %i
+# Never forward Listener diagnostics/JIT values to the journal.
+StandardOutput=null
+StandardError=null
+
+# Deliberately no [Install]: only the host explicitly starts an instance.
