@@ -168,6 +168,23 @@ def openssh_script_mutations(script):
             yield 'character/' + str(index), script[:index] + ('Y' if char == 'X' else 'X') + script[index + 1:]
 
 
+def scope_script_mutations(script):
+    changes = (
+        ('inert-always-true', 'inert() {', 'inert() { return 0;'),
+        ('drop-ancestor', 'git merge-base --is-ancestor "${parents[1]}" "${parents[2]}"', 'true'),
+        ('drop-nonempty', '[ "$n" -gt 0 ] || full=true', ':'),
+        ('drop-diff-status', 'wait "$diff_pid"', ':'),
+        ('drop-tree-equality', 'git diff --quiet --no-ext-diff "${parents[2]}" HEAD', 'true'),
+        ('allow-octopus', '[ "${#parents[@]}" -eq 3 ]', '[ "${#parents[@]}" -ge 3 ]'),
+        ('drop-nul', "read -r -d '' p", 'read -r p'),
+        ('dispatch-skip', 'workflow_dispatch) full=true', 'workflow_dispatch) full=false'),
+        ('unknown-allowed', '*) exit 1 ;;', '*) full=false ;;'),
+    )
+    for name, before, after in changes:
+        assert before in script, 'missing scope mutation anchor: ' + name
+        yield name, script.replace(before, after, 1)
+
+
 def cases(base):
     def changed(name, path, key, value=None, remove=False):
         workflow = copy.deepcopy(base)
@@ -181,6 +198,36 @@ def cases(base):
         return name, yaml(workflow)
 
     jobs = base['jobs']
+    for name, script in scope_script_mutations(jobs['scope']['steps'][1]['run']):
+        yield changed('scope/' + name, ['jobs', 'scope', 'steps', 1], 'run', script)
+    yield changed('scope/always-false', ['jobs', 'scope', 'steps', 1], 'run',
+                  'printf "full=false\\n" >> "$GITHUB_OUTPUT"')
+    for key, value in (('outputs', {'full': 'false'}), ('outputs', {}),
+                       ('runs-on', 'ubuntu-latest'), ('runs-on', ['self-hosted', 'Linux', 'X64'])):
+        yield changed('scope/' + key + '/' + str(value), ['jobs', 'scope'], key, value)
+    aggregate = jobs['required']['steps'][0]['run']
+    for name, before, after in (
+        ('scope-optional', '[ "$SCOPE_RESULT" = success ] || fail', ':'),
+        ('full-optional', 'case "$FULL" in true|false) ;; *) fail ;; esac', ':'),
+        ('light-skipped', '[ "$r" = success ] || fail', '[ "$r" = success ] || [ "$r" = skipped ] || fail'),
+        ('heavy-unconditional-skip', '[ "$FULL" = false ] && ', ''),
+    ):
+        assert before in aggregate, 'missing aggregate mutation anchor: ' + name
+        yield changed('aggregate/' + name, ['jobs', 'required', 'steps', 0],
+                      'run', aggregate.replace(before, after, 1))
+    for key in jobs['required']['steps'][0]['env']:
+        yield changed('aggregate/missing-env/' + key, ['jobs', 'required', 'steps', 0, 'env'], key, remove=True)
+        yield changed('aggregate/constant-env/' + key, ['jobs', 'required', 'steps', 0, 'env'], key, 'success')
+    for job in ('go', 'race-packages', 'race', 'python-contracts', 'umask'):
+        guard = jobs[job]['if']
+        for name, condition in (('missing', ''), ('true-only', " && needs.scope.outputs.full == 'true'")):
+            yield changed('scope/heavy-guard/' + job + '/' + name, ['jobs', job], 'if',
+                          guard.replace(" && needs.scope.outputs.full != 'false'", condition))
+    for event in ('push', 'pull_request'):
+        for key in ('paths', 'paths-ignore'):
+            value = dict(base['on'][event] or {}, **{key: ['docs/**']})
+            yield changed('trigger/' + event + '/' + key, ['on'], event, value)
+    yield changed('trigger/schedule', ['on'], 'schedule', [{'cron': '0 0 * * *'}])
     for name, script in openssh_script_mutations(jobs['go']['steps'][2]['run']):
         yield changed('openssh/' + name, ['jobs', 'go', 'steps', 2], 'run', script)
     for job, fields in jobs.items():

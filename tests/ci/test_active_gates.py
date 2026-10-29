@@ -291,7 +291,7 @@ class ActiveGates(unittest.TestCase):
         jobs = self.workflow['jobs']
         self.assertEqual(jobs['race']['name'],
                          'Go race detector (ops, bridge and scorer packages)')
-        self.assertEqual(jobs['race']['needs'], 'race-packages')
+        self.assertEqual(jobs['race']['needs'], ['scope', 'race-packages'])
         self.assertEqual(jobs['race-packages']['strategy']['matrix']['include'],
                          [{'scope': 'supported ops, bridge and scorer'}])
         self.assertIn(RACE, [s.get('run', '').strip()
@@ -330,7 +330,7 @@ class ActiveGates(unittest.TestCase):
                           'tests/provisioning/fixtures/artifacts-' + site, scripts)
 
     def test_new_jobs_cannot_lose_trust_or_required_results(self):
-        for job in ('profiles', 'python-contracts', 'umask'):
+        for job in ('scope', 'profiles', 'python-contracts', 'umask'):
             self.assertIn(job, self.workflow['jobs'])
             for mutation in ('guard', 'needs', 'step'):
                 with self.subTest(job=job, mutation=mutation), tempfile.TemporaryDirectory() as tmp:

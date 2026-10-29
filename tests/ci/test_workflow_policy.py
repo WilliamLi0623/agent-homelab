@@ -170,7 +170,7 @@ def evaluate(text, context):
     text = text.strip()
     if text.startswith('${{'):
         text = text[3:-2].strip()
-    pattern = re.compile(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|[(),])")
+    pattern = re.compile(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|!=|[(),])")
     tokens = []
     while text:
         match = pattern.match(text)
@@ -215,10 +215,11 @@ def evaluate(text, context):
     def equality():
         nonlocal position
         result = atom()
-        while position < len(tokens) and tokens[position] == '==':
+        while position < len(tokens) and tokens[position] in ('==', '!='):
+            operator = tokens[position]
             position += 1
             other = atom()
-            result = str(result).lower() == str(other).lower()
+            result = (str(result).lower() == str(other).lower()) == (operator == '==')
         return result
 
     def logical_and():
@@ -297,57 +298,80 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.reject(w)
 
     def test_required_aggregate_contract_and_native_results(self):
-        import copy
         import itertools
         import os
-        import re
+        import shlex
         import subprocess
         jobs = self.workflow['jobs']
-        self.assertIn('required', jobs)
         aggregate = jobs['required']
+        self.assertEqual(aggregate['name'], 'CI required result')
         self.assertEqual(set(aggregate['needs']), set(jobs) - {'required'})
         self.assertEqual(aggregate['if'], 'always()')
         self.assertEqual(aggregate['permissions'], {'contents': 'none'})
         self.assertIn(aggregate['runs-on'], ('ubuntu-latest', 'ubuntu-24.04'))
         self.assertEqual(len(aggregate['steps']), 1)
-        script = aggregate['steps'][0]['run']
-        expected = dict.fromkeys(('go', 'ui', 'secrets', 'race', 'race-packages',
-                                  'profiles', 'python-contracts', 'umask'), 'success')
+        step = aggregate['steps'][0]
+        self.assertEqual(step['env'], {
+            'SCOPE_RESULT': '${{ needs.scope.result }}',
+            'FULL': '${{ needs.scope.outputs.full }}',
+            'GO': '${{ needs.go.result }}', 'UI': '${{ needs.ui.result }}',
+            'SECRETS': '${{ needs.secrets.result }}',
+            'RACE_PACKAGES': '${{ needs.race-packages.result }}',
+            'RACE': '${{ needs.race.result }}', 'PROFILES': '${{ needs.profiles.result }}',
+            'PYTHON': '${{ needs.python-contracts.result }}', 'UMASK': '${{ needs.umask.result }}',
+        })
+        self.assertNotIn('${{', step['run'])
+        heavy = ('GO', 'RACE_PACKAGES', 'RACE', 'PYTHON', 'UMASK')
+        expected = dict.fromkeys(('SCOPE_RESULT', 'UI', 'SECRETS', 'PROFILES', *heavy), 'success')
+
         def execute(results):
-            command = re.sub(r"\$\{\{ needs\.([a-z-]+)\.result \}\}",
-                             lambda m: results.get(m[1], ''), script)
-            self.assertNotIn('${{', command)
-            return subprocess.run(['/bin/bash', '--noprofile', '--norc', '-p', '-e',
-                                   '-o', 'pipefail', '-c', command],
-                                  env={'PATH': os.defpath}, capture_output=True).returncode
-        self.assertEqual(execute(expected), 0)
-        for job in expected:
-            for result in ('success', 'skipped', 'failure', 'cancelled', '', 'unknown'):
-                results = dict(expected, **{job: result})
-                with self.subTest(job=job, result=result):
-                    self.assertEqual(execute(results) == 0, result == expected[job])
-            results = dict(expected)
-            del results[job]
-            self.assertNotEqual(execute(results), 0)
-        for pair in itertools.combinations(expected, 2):
-            self.assertNotEqual(execute(dict(expected, **{j: 'failure' for j in pair})), 0)
-        for name in ('race', 'race-packages'):
-            w = copy.deepcopy(self.workflow)
-            w['jobs'][name]['if'] = w['jobs'][name]['if'].replace('always()', 'false')
-            self.reject(w)
+            return subprocess.run(shlex.split(step['shell'])[:-1] + ['-c', step['run']],
+                                  env={'PATH': os.defpath, **results},
+                                  capture_output=True, timeout=5).returncode
+
+        for full in ('true', 'false'):
+            baseline = dict(expected, FULL=full)
+            self.assertEqual(execute(baseline), 0)
+            for job in expected:
+                for result in ('success', 'skipped', 'failure', 'cancelled', '', 'unknown',
+                               "success'; exit 0 #", '$(exit 0)'):
+                    accepted = result == 'success' or (job in heavy and full == 'false' and result == 'skipped')
+                    with self.subTest(full=full, job=job, result=result):
+                        self.assertEqual(execute(dict(baseline, **{job: result})) == 0, accepted)
+                missing = dict(baseline)
+                del missing[job]
+                self.assertNotEqual(execute(missing), 0)
+            # Every combination of heavy success/skip, plus a bad light/scope
+            # result while *all* heavy workers were skipped.
+            for skipped in itertools.product(('success', 'skipped'), repeat=len(heavy)):
+                results = dict(baseline, **dict(zip(heavy, skipped)))
+                self.assertEqual(execute(results) == 0, full == 'false' or 'skipped' not in skipped)
+            for light in ('SCOPE_RESULT', 'UI', 'SECRETS', 'PROFILES'):
+                self.assertNotEqual(execute(dict(baseline, **dict.fromkeys(heavy, 'skipped'),
+                                                 **{light: 'skipped'})), 0)
+        for full in ('', 'garbage', 'FALSE', 'True', 'false\n', '0', 'true; exit 0'):
+            with self.subTest(full=full):
+                self.assertNotEqual(execute(dict(expected, FULL=full)), 0)
+        self.assertNotEqual(execute(expected), 0)
 
     def test_every_worker_has_pinned_dag_and_status_condition(self):
         import copy
-        expected = {'go': [], 'ui': [], 'secrets': [], 'race-packages': [],
-                    'race': 'race-packages', 'profiles': [], 'python-contracts': [], 'umask': []}
+        expected = {'scope': [], 'go': 'scope', 'ui': [], 'secrets': [],
+                    'race-packages': 'scope', 'race': ['scope', 'race-packages'],
+                    'profiles': [], 'python-contracts': 'scope', 'umask': 'scope'}
+        heavy = {'go', 'race-packages', 'race', 'python-contracts', 'umask'}
         for job, needs in expected.items():
             fields = self.workflow['jobs'][job]
             self.assertEqual(fields.get('needs', []), needs)
             self.assertIn('always()', fields['if'])
-            for dependency_result in ('failure', 'cancelled', 'skipped', ''):
-                with self.subTest(job=job, dependency_result=dependency_result):
-                    self.assertEqual(evaluate(fields['if'], event_context(**{
-                        'needs.race.result': dependency_result})), True)
+            for full in ('true', 'false', '', 'unknown'):
+                for dependency_result in ('success', 'failure', 'cancelled', 'skipped', ''):
+                    with self.subTest(job=job, full=full, dependency_result=dependency_result):
+                        self.assertEqual(evaluate(fields['if'], event_context(**{
+                            'needs.scope.outputs.full': full,
+                            'needs.scope.result': dependency_result,
+                            'needs.race-packages.result': dependency_result})),
+                            not (job in heavy and full == 'false'))
             for dependency in self.workflow['jobs']:
                 if dependency == needs:
                     continue
@@ -355,6 +379,45 @@ class WorkflowPolicyTests(unittest.TestCase):
                 w['jobs'][job]['needs'] = dependency
                 with self.subTest(job=job, dependency=dependency):
                     self.reject(w)
+
+    def test_scope_contract_and_scope_only_keys(self):
+        import copy
+        scope = self.workflow['jobs']['scope']
+        self.assertEqual(scope['name'], 'CI scope decision')
+        self.assertEqual(scope['runs-on'], 'ubuntu-24.04')
+        self.assertEqual(scope['permissions'], {'contents': 'read'})
+        self.assertEqual(scope['timeout-minutes'], '5')
+        self.assertEqual(scope['outputs'], {'full': '${{ steps.decide.outputs.full }}'})
+        self.assertEqual(len(scope['steps']), 2)
+        self.assertEqual(scope['steps'][0]['with'], {
+            'ref': '${{ github.event.pull_request.head.sha || github.sha }}',
+            'fetch-depth': '0', 'persist-credentials': 'false'})
+        self.assertEqual(scope['steps'][1]['id'], 'decide')
+        self.assertEqual(scope['steps'][1]['env'], {
+            'EVENT_NAME': '${{ github.event_name }}', 'BASE_REF': '${{ github.base_ref }}'})
+        for job in self.workflow['jobs']:
+            for key, value in (('outputs', {'full': 'false'}),
+                               ('outputs', {'full': '${{ steps.decide.outputs.full }}', 'extra': 'true'})):
+                w = copy.deepcopy(self.workflow)
+                w['jobs'][job][key] = value
+                with self.subTest(job=job, key=key):
+                    self.reject(w)
+            for i in range(len(self.workflow['jobs'][job]['steps'])):
+                w = copy.deepcopy(self.workflow)
+                w['jobs'][job]['steps'][i]['id'] = 'unreviewed'
+                with self.subTest(job=job, step=i):
+                    self.reject(w)
+        for key, values in (('outputs', ({}, {'full': 'false'}, None)),
+                            ('runs-on', ('ubuntu-latest', ['self-hosted', 'Linux', 'X64'],
+                                         '${{ matrix.runner }}')),
+                            ('permissions', ({'contents': 'none'},)),
+                            ('timeout-minutes', ('2', '10'))):
+            for value in values:
+                w = copy.deepcopy(self.workflow)
+                w['jobs']['scope'][key] = value
+                self.reject(w)
+        self.assertEqual((ROOT / 'tests/ci/fixtures/safe.yml').read_bytes(),
+                         (ROOT / '.github/workflows/ci.yml').read_bytes())
 
     def test_policy_first_validation_unconditional_and_shell_pinned(self):
         import copy
@@ -590,6 +653,10 @@ class WorkflowPolicyTests(unittest.TestCase):
             ('chaining', lambda w: w['on'].update(workflow_run=None)),
             ('workflow_call', lambda w: w['on'].update(workflow_call=None)),
             ('path skip', lambda w: w['on'].update(pull_request={'paths': ['docs/**']})),
+            ('path ignore', lambda w: w['on'].update(pull_request={'paths-ignore': ['docs/**']})),
+            ('push path skip', lambda w: w['on']['push'].update(paths=['docs/**'])),
+            ('push path ignore', lambda w: w['on']['push'].update({'paths-ignore': ['docs/**']})),
+            ('schedule', lambda w: w['on'].update(schedule=[{'cron': '0 0 * * *'}])),
             ('new job', lambda w: w['jobs'].update(extra=copy.deepcopy(w['jobs']['go']))),
             ('missing job', lambda w: w['jobs'].pop('ui')),
             ('job write permission', lambda w: w['jobs']['go'].update(permissions={'contents': 'write'})),
@@ -760,7 +827,7 @@ class ResetAcceptanceTests(unittest.TestCase):
         # Keep exactly the existing trust condition, with additional manual/ref
         # restrictions; never silently relax CI's actor or rerun-actor checks.
         original = parse((ROOT / '.github/workflows/ci.yml').read_text())
-        guard = POLICY.expression(original['jobs']['go']['if'])
+        guard = POLICY.expression(original['jobs']['scope']['if'])
         self.assertEqual(POLICY.expression(job['if'])[:len(guard)], guard)
 
     def test_manual_authorization(self):

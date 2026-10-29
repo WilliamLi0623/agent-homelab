@@ -176,6 +176,7 @@ github.event.pull_request.author_association == 'OWNER') ||
 (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
 github.event_name == 'workflow_dispatch')"""
 ACTIVE_GUARD = "always() && (" + TRUST_GUARD + ")"
+HEAVY_GUARD = ACTIVE_GUARD + " && needs.scope.outputs.full != 'false'"
 MANUAL_NAME = "Runner reset acceptance"
 MANUAL_FILE = "runner-reset-acceptance.yml"
 WORKFLOW_NAMES = {"ci.yml": "CI", MANUAL_FILE: MANUAL_NAME}
@@ -204,6 +205,7 @@ JOB_KEYS = {"name", "needs", "if", "runs-on", "permissions", "env", "defaults",
 # No case/spacing variant of the retired Store/Session claim is allowed: adding
 # that scope requires a supported-platform decision and a new reviewed contract.
 JOB_NAMES = {
+    "scope": "CI scope decision",
     "go": "Go build, vet and test",
     "ui": "UI test and build",
     "secrets": "Secret scan and public hygiene",
@@ -214,6 +216,8 @@ JOB_NAMES = {
     'umask': 'Supported Go packages (umask ${{ matrix.umask }})',
 }
 WORKERS = set(JOB_NAMES)
+HEAVY = frozenset({"go", "race-packages", "race", "python-contracts", "umask"})
+SCOPE_OUTPUTS = {"full": "${{ steps.decide.outputs.full }}"}
 RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"])
 
 
@@ -425,27 +429,79 @@ REVIEWED_STEPS.update({'profiles': [{'uses': 'actions/checkout@11d5960a326750d58
                    './cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 '
                    '-timeout=10m',
             'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}]})
-TIMEOUTS = {"go": "20", "ui": "15", "secrets": "15", "race-packages": "35", "race": "2",
+SCOPE_SCRIPT = r'''full=true
+inert() {
+  case "$1" in
+    docs/evals/*|docs/runbooks/*|docs/provisioning/*) return 1 ;;
+    docs/*|README.md|AGENTS.md|CLAUDE.md|GEMINI.md|CONTRIBUTING.md|REVIEW.md|SECURITY.md|LICENSE) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+case "$EVENT_NAME" in
+  pull_request)
+    git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}" >/dev/null
+    base=$(git merge-base "origin/$BASE_REF" HEAD)
+    full=false; n=0
+    # Wait for the producer: a failed or partial diff cannot authorize a skip.
+    exec 3< <(git diff --no-ext-diff --no-renames --name-only -z "$base" HEAD)
+    diff_pid=$!
+    while IFS= read -r -d '' p; do
+      n=$((n+1)); inert "$p" || full=true
+    done <&3
+    exec 3<&-
+    wait "$diff_pid"
+    [ "$n" -gt 0 ] || full=true
+    ;;
+  push)
+    read -r -a parents < <(git rev-list --parents -n 1 HEAD)
+    if [ "${#parents[@]}" -eq 3 ] &&
+       git merge-base --is-ancestor "${parents[1]}" "${parents[2]}" &&
+       git diff --quiet --no-ext-diff "${parents[2]}" HEAD; then
+      full=false
+    fi
+    ;;
+  workflow_dispatch) full=true ;;
+  *) exit 1 ;;
+esac
+printf 'full=%s\n' "$full" >> "$GITHUB_OUTPUT"'''
+REVIEWED_STEPS["scope"] = [
+    {"uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+     "with": {"ref": "${{ github.event.pull_request.head.sha || github.sha }}",
+              "fetch-depth": "0", "persist-credentials": "false"}},
+    {"name": "Decide full or light suite", "id": "decide",
+     "env": {"EVENT_NAME": "${{ github.event_name }}", "BASE_REF": "${{ github.base_ref }}"},
+     "shell": SHELL, "run": SCOPE_SCRIPT},
+]
+TIMEOUTS = {"scope": "5", "go": "20", "ui": "15", "secrets": "15", "race-packages": "35", "race": "2",
             "profiles": "10", "python-contracts": "20", "umask": "15"}
 JOB_ENVS = {job: {"GOFLAGS": "-mod=readonly"} for job in ("go", "race-packages", "umask")}
-NEEDS = {job: ["race-packages"] if job == "race" else [] for job in WORKERS}
+NEEDS = {job: (["scope", "race-packages"] if job == "race" else
+               ["scope"] if job in HEAVY else []) for job in WORKERS}
 RACE_STRATEGY = {'fail-fast': 'false',
                  'matrix': {'include': [{'scope': 'supported ops, bridge and scorer'}]}}
 UMASK_STRATEGY = {'fail-fast': 'false', 'matrix': {'umask': ['022', '077']}}
 HOSTED_LABELS = frozenset({"ubuntu-latest", "ubuntu-24.04"})
-REQUIRED_SCRIPT = """if [ '${{ needs.go.result }}' = success ] &&
-   [ '${{ needs.ui.result }}' = success ] &&
-   [ '${{ needs.secrets.result }}' = success ] &&
-   [ '${{ needs.race-packages.result }}' = success ] &&
-   [ '${{ needs.race.result }}' = success ] &&
-   [ '${{ needs.profiles.result }}' = success ] &&
-   [ '${{ needs.python-contracts.result }}' = success ] &&
-   [ '${{ needs.umask.result }}' = success ]; then
-  exit 0
-fi
-printf '%s\\n' 'Required CI work did not succeed; every worker must report success.' >&2
-exit 1"""
-REQUIRED_STEP = {"name": "Require all reviewed job results", "shell": SHELL, "run": REQUIRED_SCRIPT}
+REQUIRED_SCRIPT = r'''fail() {
+  printf '%s\n' 'Required CI work did not satisfy the scope/result contract.' >&2
+  exit 1
+}
+[ "$SCOPE_RESULT" = success ] || fail
+case "$FULL" in true|false) ;; *) fail ;; esac
+for r in "$SECRETS" "$UI" "$PROFILES"; do
+  [ "$r" = success ] || fail
+done
+for r in "$GO" "$RACE_PACKAGES" "$RACE" "$PYTHON" "$UMASK"; do
+  [ "$r" = success ] || { [ "$FULL" = false ] && [ "$r" = skipped ]; } || fail
+done'''
+REQUIRED_ENV = {
+    'SCOPE_RESULT': '${{ needs.scope.result }}', 'FULL': '${{ needs.scope.outputs.full }}',
+    'GO': '${{ needs.go.result }}', 'UI': '${{ needs.ui.result }}',
+    'SECRETS': '${{ needs.secrets.result }}', 'RACE_PACKAGES': '${{ needs.race-packages.result }}',
+    'RACE': '${{ needs.race.result }}', 'PROFILES': '${{ needs.profiles.result }}',
+    'PYTHON': '${{ needs.python-contracts.result }}', 'UMASK': '${{ needs.umask.result }}',
+}
+REQUIRED_STEP = {"name": "Require all reviewed job results", "shell": SHELL,
+                 "env": REQUIRED_ENV, "run": REQUIRED_SCRIPT}
 UNSAFE_ENV = frozenset({"SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "PS4",
                         "PROMPT_COMMAND", "IFS", "LD_PRELOAD", "LD_LIBRARY_PATH"})
 
@@ -504,15 +560,15 @@ def expression(value):
         value = value[3:-2].strip()
     tokens = []
     while value:
-        match = re.match(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|[(),])", value)
+        match = re.match(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|!=|[(),])", value)
         require(match is not None, "unsupported expression syntax")
         tokens.append(match[1])
         value = value[match.end():].lstrip()
     return tokens
 
 
-def guarded(value):
-    return expression(value) == expression(ACTIVE_GUARD)
+def guarded(value, job):
+    return expression(value) == expression(HEAVY_GUARD if job in HEAVY else ACTIVE_GUARD)
 
 
 def strings(value):
@@ -615,7 +671,8 @@ def check_ci(workflow):
     require(events == {"push": {"branches": ["main"]}, "pull_request": None, "workflow_dispatch": None},
             "triggers must be main push, pull_request and workflow_dispatch only; no filters or chaining")
     approved_expressions = [expression(value) for value in (
-        ACTIVE_GUARD, "always()", "github.workflow", "github.ref",
+        ACTIVE_GUARD, HEAVY_GUARD, "steps.decide.outputs.full",
+        "needs.scope.outputs.full", "needs.scope.result", "always()", "github.workflow", "github.ref",
         "github.event_name", "github.event.before", "github.base_ref",
         "github.event.pull_request.head.sha || github.sha", "matrix.scope",
         "matrix.umask", "matrix.runner", "needs.race-packages.result",
@@ -635,9 +692,11 @@ def check_ci(workflow):
     for job, fields in jobs.items():
         if job == "required":
             continue
-        require(isinstance(fields, dict) and not set(fields) - JOB_KEYS, "unsupported job mapping or fields")
+        allowed_keys = JOB_KEYS | {"outputs"} if job == "scope" else JOB_KEYS
+        require(isinstance(fields, dict) and not set(fields) - allowed_keys,
+                "unsupported job mapping or fields")
         require(fields.get("permissions", {"contents": "read"}) == {"contents": "read"}, "job permissions must be contents: read")
-        require(guarded(fields.get("if")),
+        require(guarded(fields.get("if"), job),
                 "job {}: missing exact trusted actor, rerun actor, same-repo OWNER and event guards".format(job))
         require(fields.get("name") == JOB_NAMES[job], "job name must match the reviewed execution scope")
         require(set(needs_list(fields.get("needs", []))) == set(NEEDS[job]),
@@ -660,7 +719,12 @@ def check_ci(workflow):
                     isinstance(matrix["include"], list) and
                     all(isinstance(row, dict) and set(row) == {"runner"} for row in matrix["include"])),
                     "only a runner-only matrix may vary worker execution")
-        runner_choices(fields)
+        if job == "scope":
+            require(fields.get("outputs") == SCOPE_OUTPUTS, "scope outputs must match the exact contract")
+            require(fields.get("permissions") == {"contents": "read"}, "scope needs explicit contents: read")
+            require(fields.get("runs-on") == "ubuntu-24.04", "scope requires literal ubuntu-24.04")
+        else:
+            runner_choices(fields)
         check_steps(job, fields)
 
 
