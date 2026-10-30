@@ -258,13 +258,33 @@ class LazyIncarnation(unittest.TestCase):
         _, child = case.worker_pair()
         case.terminal_group(child)
         module = case.helper()
-        _, clock = case.retry_clock(module, lambda: self.reuse(child))
-        with mock.patch.object(Path, 'iterdir', autospec=True,
-                               side_effect=lambda path: iter(()) if path == child / 'task'
-                               else iter((child,))):
-            with self.assertRaisesRegex(ValueError, 'terminal process identity changed'):
+
+        def replace_group():
+            # Replace both records with a coherent terminal incarnation. A
+            # retry that refreshes its leader pin would accept this new group
+            # as ABSENT instead of preserving the original scan's uncertainty.
+            self.reuse(child)
+            (child / 'task' / child.name / 'stat').write_text((child / 'stat').read_text())
+
+        _, clock = case.retry_clock(module, replace_group)
+        iterdir = Path.iterdir
+        task_reads = 0
+
+        def listing(path):
+            nonlocal task_reads
+            if path == child / 'task':
+                task_reads += 1
+                if task_reads == 1:
+                    return iter(())
+            return iterdir(path)
+
+        with mock.patch.object(Path, 'iterdir', listing):
+            # Any ValueError is UNKNOWN; changed wording must not kill a mutant.
+            with self.assertRaises(ValueError):
                 module.workers()
         self.assertEqual(clock.sleep.call_count, 1)
+        # Complete replacement records permit absence in a NEW scan only.
+        self.assertEqual(module.workers(), set())
 
     def test_persistent_empty_task_listing_exhausts_shared_budget(self):
         case = self.case

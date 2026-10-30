@@ -25,6 +25,7 @@ IDENTITY_MUTANTS = [
     ('empty-task-false-exit', "raise FileNotFoundError('terminal task listing unavailable')",
      'return {entry.name: leader}',
      'LazyIncarnation', 'test_persistent_empty_task_listing_exhausts_shared_budget'),
+    # Complete leader/task replacement changes UNKNOWN to ABSENT, not error wording.
     ('empty-task-refresh-leader', '                    retried = True',
      '                    before = incarnation(entry)\n                    retried = True',
      'LazyIncarnation', 'test_empty_task_retry_keeps_original_leader_incarnation'),

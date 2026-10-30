@@ -1,8 +1,17 @@
 # Runner snapshot reset and guest egress
 
+> **NOT INSTALLED — source only.** Following the owner's 2026-10-27 rollback
+> decision, the live runner runs the pre-W11 witness. These reviewed witness
+> liveness and scan-cost changes are merged as source for a possible future
+> deployment; no installation or measurement of these changes on the live runner
+> has happened. Benchmark acceptance (**p99 scan time at 3,000 steady processes
+> <= 100 ms and at least 4x lower than the pre-change p99 measured in the same
+> run**) is **NOT demonstrated live**. Behavior below describes source contracts
+> and future acceptance procedures; dated operational reports are historical.
+
 This runbook covers the owner's 2026-10-17 reset/egress decisions and the
-2026-10-20 STUCK-stop policy below. The earlier live reset is deployed, with
-scoped four-run step 8 acceptance reported by the supplied DOCSREF task on
+2026-10-20 STUCK-stop policy below. The earlier live reset was reported deployed,
+with scoped four-run step 8 acceptance reported by the supplied DOCSREF task on
 2026-10-20; the board records execution on 2026-10-19. The newer STUCK-stop
 policy is a source change only; its deployment and live acceptance remain
 separate owner-run steps.
@@ -817,8 +826,8 @@ rolled back; they are not the durable reset evidence.
    must remain inadmissible while witness initialization is delayed. The
    watchdog is sent only by the progressing scan loop, never a separate thread.
    On the real guest, observe READY and the first atomically published
-   `scan-progress` value, then confirm progress continues. The two liveness
-   files (`scan-progress`, `observation`) are ephemeral evidence written
+   `scan-progress` value, then confirm progress continues. In the uninstalled
+   source, the two liveness files (`scan-progress`, `observation`) are ephemeral evidence written
    without fsync; the durable authority is the generation, active marker,
    jobs-seen counter, gap and clean-baseline state. Before enabling even the dry-run
    timer, run an authorized stress workload with short-lived processes under
@@ -1130,9 +1139,9 @@ the listener gracefully and re-checking Worker absence minimizes the window
 but cannot make the remote assignment atomic with host shutdown.
 
 This periodic observer is **not a guarantee of a reset before every job**.
-Back-to-back jobs can start before the timer/idle window. Both the root
-witness (a 0.2-second wait after each scan) and resetter use the same
-`worker_identity.py` scanner. A Worker must have the configured canonical `/proc/PID/exe` and its
+Back-to-back jobs can start before the timer/idle window. In the uninstalled
+source, both the root witness (a 0.2-second wait after each scan) and resetter
+use the same `worker_identity.py` scanner. A Worker must have the configured canonical `/proc/PID/exe` and its
 immediate parent must have the configured Listener executable. PID starttime
 and parentage are re-read to reject an identity change during a matched scan.
 Process names are not authority: job-owned Python/sleep processes can call
@@ -1145,8 +1154,8 @@ rollback or service stop; if uncertainty occurs in the read-back after a STUCK s
 retains both STUCK and pending instead. Witness failure retains its uncertainty
 marker and cannot prepare a clean baseline.
 
-The scanner first reads the executable link to skip unrelated processes without
-opening their `stat` files. A possible Worker is then authenticated using a fresh
+The source scanner first reads the executable link to skip unrelated processes
+without opening their `stat` files. A possible Worker is then authenticated using a fresh
 executable read bracketed by incarnation checks; the prefilter result cannot
 supply identity or lineage. A changed candidate executable refuses the scan.
 Exec into a Worker after an unrelated executable was sampled is detected on a
@@ -1240,10 +1249,12 @@ The 10-second watchdog alone cannot detect a shorter stall that recovers in time
 As a conservative addition, the observer records `scan-progress` with generation
 and monotonic scan-start time. A gap exceeding one second between scans (including
 slow scans) is durably dirty; clean reads reject stale/missing/invalid progress.
-The scan performance criterion is **p99 scan time at 3,000 steady processes <=
-100 ms and at least 4x lower than the pre-change p99 measured in the same run**.
-The witness interval is scan + 0.2 s sleep + durable counter writes and must
-stay well under `MAX_SCAN_NS = 1 s`. The opt-in
+The uninstalled source's scan performance criterion is **p99 scan time at 3,000
+steady processes <= 100 ms and at least 4x lower than the pre-change p99 measured
+in the same run**.
+This criterion is **NOT demonstrated live**; no live measurement of these
+changes has happened. The source witness interval is scan + 0.2 s sleep + durable
+counter writes and must stay well under `MAX_SCAN_NS = 1 s`. The opt-in
 [`benchmark_runner_scan.py`](../../tests/ci/benchmark_runner_scan.py) reports
 p50/p90/p99 for before and after, source hashes and checked phase completeness.
 Run it serially with the actual pre-change identity and witness files supplied
@@ -1257,7 +1268,8 @@ produce extra resets, intentionally. Progress is written only after scan/counter
 updates; there is no wall-clock freshness decision. A stall that recovers before
 the next timer read still records a sticky gap. On graceful shutdown the same
 interval check runs before marker removal. These source protocols do not prove
-the target systemd dependency or watchdog behavior; the live probes above do.
+the target systemd dependency or watchdog behavior; establishing that requires
+the separately authorized live probes above.
 
 A missing, unreadable, malformed or incorrectly owned counter, missing
 baseline record, missing active marker, malformed generation/progress, gap record
