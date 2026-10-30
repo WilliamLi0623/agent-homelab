@@ -1,5 +1,6 @@
 """Real subprocess oracles for bounded, fail-closed contract sharding."""
 import contextlib
+import ctypes
 import importlib.util
 import io
 import json
@@ -9,10 +10,342 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def wait_for(predicate, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(.01)
+    raise AssertionError('native subprocess handshake timed out')
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'Linux subreaper and /proc contract')
+class NativeContainment(unittest.TestCase):
+    """The test is a backup subreaper so RED probes cannot leave orphan zombies."""
+    def setUp(self):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.previous = ctypes.c_int()
+        self.assertEqual(self.libc.prctl(37, ctypes.byref(self.previous), 0, 0, 0), 0)
+        self.assertEqual(self.libc.prctl(36, 1, 0, 0, 0), 0)
+        self.addCleanup(self.libc.prctl, 36, self.previous.value, 0, 0, 0)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.launcher = None
+        self.addCleanup(self.contain_red_probe)
+
+    def contain_red_probe(self):
+        if self.launcher is not None and self.launcher.poll() is None:
+            self.launcher.kill()
+            self.launcher.wait(timeout=10)
+        # Independent emergency oracle: walk kernel child lists, including
+        # adopted double forks. Only this test's children can be under self.
+        # Production assertions above run BEFORE this emergency containment.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            pending = [os.getpid()]
+            descendants = []
+            while pending:
+                parent = pending.pop()
+                try:
+                    children = Path(f'/proc/{parent}/task/{parent}/children').read_text().split()
+                except FileNotFoundError:
+                    continue
+                descendants.extend(map(int, children))
+                pending.extend(map(int, children))
+            for pid in reversed(descendants):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                time.sleep(.01)
+        self.fail('test containment did not reap all probe children')
+
+    def launch(self, body, *, mode='', tasks=1):
+        child = self.directory / 'shard.py'
+        child.write_text(body)
+        wrapper = self.directory / 'launcher.py'
+        wrapper.write_text('''import importlib.util, os, signal, subprocess, sys, time
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('contracts_runner', sys.argv[1])
+run = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(run)
+directory = Path(sys.argv[2])
+mode = sys.argv[3]
+count = int(sys.argv[4])
+run.contract_tasks = lambda: [(f'probe-{i}', [sys.executable, '-B', str(directory / 'shard.py'), str(directory), str(i)], 1) for i in range(count)]
+real_popen = subprocess.Popen
+def spawn(*args, **kwargs):
+    process = real_popen(*args, **kwargs)
+    (directory / 'spawned.pid').write_text(str(process.pid))
+    if mode == 'spawn-signal':
+        os.kill(os.getpid(), signal.SIGTERM)
+    if mode == 'spawn-interrupted':
+        raise InterruptedError('synthetic interrupted spawn')
+    if mode == 'exception':
+        raise RuntimeError('synthetic post-spawn exception')
+    return process
+if mode in ('spawn-signal', 'spawn-interrupted', 'exception'):
+    run.subprocess.Popen = spawn
+if mode == 'subreaper-failure':
+    import ctypes
+    from unittest.mock import Mock
+    ctypes.CDLL = Mock(return_value=Mock(prctl=Mock(return_value=-1)))
+if mode == 'timeout':
+    run.TASK_TIMEOUT_SECONDS = .3
+sys.argv = [str(directory / 'launcher.py')]
+try:
+    status = run.main()
+except BaseException as error:
+    print(type(error).__name__ + ': ' + str(error), flush=True)
+    sys.exit(1)
+sys.exit(status)
+''')
+        self.log = self.directory / 'launcher.log'
+        with self.log.open('w') as log:
+            self.launcher = subprocess.Popen(
+                [sys.executable, '-B', str(wrapper), str(ROOT / 'scripts/run-python-contracts.py'),
+                 str(self.directory), mode, str(tasks)], stdout=log, stderr=subprocess.STDOUT)
+        return self.launcher
+
+    def assert_reaped(self, *names):
+        self.launcher.wait(timeout=15)
+        output = self.log.read_text()
+        self.assertNotEqual(self.launcher.returncode, 0, output)
+        for name in names:
+            pid = int((self.directory / name).read_text())
+            self.assertFalse(Path(f'/proc/{pid}').exists(),
+                             f'{name} still exists (alive OR zombie) after launcher exit: {output}')
+        return output
+
+    def detached_body(self, ending='time.sleep(60)', *, double_fork=False):
+        payload = '''import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if sys.argv[3] == 'double':
+    if os.fork(): os._exit(0)
+    os.setsid()
+    if os.fork(): os._exit(0)
+Path(sys.argv[1], sys.argv[2] + '.pid').write_text(str(os.getpid()))
+time.sleep(60)
+'''
+        return f'''import subprocess, sys, time
+from pathlib import Path
+directory = Path(sys.argv[1])
+index = sys.argv[2]
+child = subprocess.Popen([sys.executable, '-B', '-c', {payload!r}, str(directory), index,
+                          {'double' if double_fork else 'single'!r}], start_new_session=True)
+deadline = time.monotonic() + 10
+while not (directory / (index + '.pid')).exists():
+    if time.monotonic() > deadline: raise RuntimeError('descendant not ready')
+    time.sleep(.01)
+{ending}
+'''
+
+    def test_sigterm_reaps_detached_descendant(self):
+        self.launch(self.detached_body())
+        wait_for(lambda: (self.directory / '0.pid').exists())
+        self.launcher.send_signal(signal.SIGTERM)
+        output = self.assert_reaped('0.pid')
+        self.assertIn('cancel', output.lower())
+
+    def test_sigint_reaps_double_forked_descendant(self):
+        self.launch(self.detached_body(double_fork=True))
+        wait_for(lambda: (self.directory / '0.pid').exists())
+        self.launcher.send_signal(signal.SIGINT)
+        output = self.assert_reaped('0.pid')
+        self.assertIn('cancel', output.lower())
+
+    def test_normal_exit_reports_and_reaps_leaked_descendant(self):
+        self.launch(self.detached_body('raise SystemExit(0)'))
+        wait_for(lambda: (self.directory / '0.pid').exists())
+        output = self.assert_reaped('0.pid')
+        self.assertIn('leak', output.lower())
+
+    def test_two_failing_shards_reap_both_detached_descendants(self):
+        self.launch(self.detached_body('raise SystemExit(7)'), tasks=2)
+        wait_for(lambda: all((self.directory / f'{i}.pid').exists() for i in range(2)))
+        output = self.assert_reaped('0.pid', '1.pid')
+        for i in range(2):
+            self.assertIn(f'FAIL probe-{i}: exit=7', output)
+
+    def test_real_reset_acceptance_cancel_first_fixture_is_contained(self):
+        self.launch(f'''import sys, time
+from pathlib import Path
+sys.path.insert(0, {str(ROOT / 'tests/ci')!r})
+from test_workflow_policy import ResetAcceptanceTests
+case = ResetAcceptanceTests()
+case.setUp()
+root = Path(sys.argv[1])
+workspace, cache, summary = root / 'workspace', root / 'cache', root / 'summary'
+workspace.mkdir()
+cache.mkdir()
+child = case.execute(workspace, cache, summary, 'cancel-first', background=True)
+(root / 'bash.pid').write_text(str(child.pid))
+while not summary.exists(): time.sleep(.01)
+(root / 'ready').touch()
+child.wait()
+''')
+        wait_for(lambda: (self.directory / 'ready').exists())
+        self.launcher.terminate()
+        self.assert_reaped('bash.pid')
+
+    def test_real_signal_between_spawn_and_handle_return_is_cancellation(self):
+        self.launch('import time; time.sleep(60)', mode='spawn-signal')
+        output = self.assert_reaped('spawned.pid')
+        self.assertIn('cancel', output.lower())
+        self.assertNotIn('Could not start suite', output)
+
+    def test_interrupted_spawn_is_not_an_executable_launch_error(self):
+        self.launch('import time; time.sleep(60)', mode='spawn-interrupted')
+        output = self.assert_reaped('spawned.pid')
+        self.assertIn('interrupted', output.lower())
+        self.assertNotIn('Could not start suite', output)
+
+    def test_exception_after_spawn_still_reaps_child(self):
+        self.launch('import time; time.sleep(60)', mode='exception')
+        self.assert_reaped('spawned.pid')
+
+    def test_subreaper_failure_aborts_before_spawning(self):
+        self.launch("from pathlib import Path; import sys; Path(sys.argv[1], 'ran').touch()",
+                    mode='subreaper-failure')
+        output = self.assert_reaped()
+        self.assertIn('subreaper', output.lower())
+        self.assertFalse((self.directory / 'ran').exists())
+
+    def test_watchdog_reaps_detached_descendant(self):
+        self.launch(self.detached_body(), mode='timeout')
+        wait_for(lambda: (self.directory / '0.pid').exists())
+        output = self.assert_reaped('0.pid')
+        self.assertIn('timeout', output.lower())
+
+    def test_terminated_orphans_are_reaped_without_a_live_leak_failure(self):
+        self.launch('''import os, subprocess, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+child = subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True)
+(root / 'exited.pid').write_text(str(child.pid))
+while Path(f'/proc/{child.pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z':
+    time.sleep(.01)
+os._exit(0)
+''')
+        self.launcher.wait(timeout=15)
+        self.assertEqual(self.launcher.returncode, 0, self.log.read_text())
+        pid = int((self.directory / 'exited.pid').read_text())
+        self.assertFalse(Path(f'/proc/{pid}').exists(), 'adopted zombie was not reaped')
+
+    def test_cleanup_rescans_a_child_forked_during_termination(self):
+        child = '''import os, signal, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+def fork_on_term(signum, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if os.fork() == 0:
+        os.setsid()
+        (root / 'late.pid').write_text(str(os.getpid()))
+signal.signal(signal.SIGTERM, fork_on_term)
+(root / 'early.pid').write_text(str(os.getpid()))
+time.sleep(60)
+'''
+        self.launch(f'''import subprocess, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+subprocess.Popen([sys.executable, '-B', '-c', {child!r}, str(root)], start_new_session=True)
+while not (root / 'early.pid').exists(): time.sleep(.01)
+''')
+        self.assert_reaped('early.pid', 'late.pid')
+
+
+class RecursiveInventory(unittest.TestCase):
+    def test_loaded_and_executed_test_inventory_cannot_omit_duplicate_or_substitute(self):
+        for kind in ('duplicate', 'omit', 'foreign'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                directory = root / 'tests/ci'
+                directory.mkdir(parents=True)
+                (directory / 'foreign.py').write_text('import unittest\nclass Foreign(unittest.TestCase):\n'
+                                                     '    def test_foreign(self): pass\n')
+                body = '''import unittest
+class Probe(unittest.TestCase):
+    def test_one(self): pass
+    def test_two(self): pass
+'''
+                body += {
+                    'duplicate': '''def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([Probe('test_one'), Probe('test_one')])
+''',
+                    'omit': '''class Dropped(unittest.TestSuite):
+    def run(self, result, debug=False):
+        list(self)[0].run(result)
+        return result
+def load_tests(loader, tests, pattern):
+    return Dropped([Probe('test_one'), Probe('test_two')])
+''',
+                    'foreign': '''from foreign import Foreign
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([Foreign('test_foreign')])
+''',
+                }[kind]
+                (directory / 'test_probe.py').write_text(body)
+                wrapper = '''import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('contracts_runner', sys.argv[1])
+run = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(run)
+run.ROOT = Path(sys.argv[2])
+run.CI_SHARDS = (('test_probe',),)
+sys.exit(run.run_ci_shard(0))
+'''
+                process = subprocess.run([sys.executable, '-B', '-c', wrapper,
+                                          str(ROOT / 'scripts/run-python-contracts.py'), str(root)],
+                                         capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(process.returncode, 0, process.stdout + process.stderr)
+
+    def test_nested_unassigned_module_in_every_suite_fails_real_launcher(self):
+        import shutil
+        for directory in ('ci', 'profiles', 'provisioning', 'contracts'):
+            with self.subTest(directory=directory), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'scripts').mkdir()
+                script = root / 'scripts/run-python-contracts.py'
+                shutil.copyfile(ROOT / 'scripts/run-python-contracts.py', script)
+                for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
+                    for module in (ROOT / 'tests' / suite).rglob('test*.py'):
+                        path = root / module.relative_to(ROOT)
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text('import unittest\nclass Synthetic(unittest.TestCase):\n'
+                                        '    def test_pass(self): pass\n')
+                nested = root / 'tests' / directory / 'nested/test_unassigned.py'
+                nested.parent.mkdir()
+                nested.write_text('import unittest\nclass Unassigned(unittest.TestCase):\n'
+                                  '    def test_fail(self): self.fail("nested test was executed")\n')
+                label = {'ci': 'Test ci contracts (shard 1)', 'profiles': 'Test profiles contracts',
+                         'provisioning': 'Test provisioning contracts', 'contracts': 'Test recovery contracts'}[directory]
+                wrapper = '''import importlib.util, sys
+spec = importlib.util.spec_from_file_location('contracts_runner', sys.argv[1])
+run = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(run)
+tasks = run.contract_tasks()
+label = sys.argv[2]
+run.contract_tasks = lambda: [task for task in tasks if task[0] == label]
+sys.argv = [sys.argv[1]]
+sys.exit(run.main())
+'''
+                process = subprocess.run([sys.executable, '-B', '-c', wrapper, str(script), label],
+                                         capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(process.returncode, 0, process.stdout + process.stderr)
 
 
 def runner():
@@ -40,6 +373,11 @@ class ContractShards(unittest.TestCase):
             for group in run.CI_SHARDS:
                 for name in group:
                     (directory / (name + '.py')).touch()
+            for suite, modules in run.SUITE_MODULES.items():
+                other = root / 'tests' / suite
+                other.mkdir()
+                for name in modules:
+                    (other / (name + '.py')).touch()
             run.validate_partition(root)
             original = run.CI_SHARDS
             for groups in (original[:-1], original + (original[0],),
@@ -159,6 +497,7 @@ change(-1)
         run = runner()
         processes = []
         popen = subprocess.Popen
+        real_sleep = time.sleep
 
         def capture(*args, **kwargs):
             process = popen(*args, **kwargs)
@@ -166,9 +505,17 @@ change(-1)
             return process
 
         tasks = [('sleep', [sys.executable, '-c', 'import time; time.sleep(30)'], 1)]
+        sleeps = []
+
+        def interrupt_once(seconds):
+            if not sleeps:
+                sleeps.append(seconds)
+                raise InterruptedError('synthetic interruption')
+            real_sleep(seconds)
+
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
                 mock.patch.object(run.subprocess, 'Popen', side_effect=capture), \
-                mock.patch.object(run.time, 'sleep', side_effect=InterruptedError('synthetic interruption')):
+                mock.patch.object(run.time, 'sleep', side_effect=interrupt_once):
             with self.assertRaises(InterruptedError):
                 run.run_tasks(tasks, ROOT, Path(tmp))
         self.assertEqual(len(processes), 1)

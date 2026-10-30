@@ -644,7 +644,7 @@ def python_contract_mutations(source):
                           ('empty-shard', ((),) + groups[1:])):
         yield name, ''.join(lines[:partition.lineno - 1]) + 'CI_SHARDS = ' + repr(changed) + '\n' + ''.join(lines[partition.end_lineno:])
     edits = (
-        ('drop-exit-status-check', "return int(any(result['exit_code'] != 0 for result in ordered))", 'return 0'),
+        ('drop-exit-status-check', "return int(leaked or any(result['exit_code'] != 0 for result in ordered))", 'return 0'),
         ('ignore-crash', 'status = process.poll()', 'status = process.poll()\n                if status is not None and status < 0: status = 0'),
         ('unbounded-parallelism', 'MAX_PROCESSES = 6', 'MAX_PROCESSES = 1000000'),
         ('drop-slot-check', 'if slots > available:', 'if False:'),
@@ -656,6 +656,16 @@ def python_contract_mutations(source):
         ('drop-offline-b', "('a', 'b')", "('a',)"),
         ('drop-runtime-inventory-check', '    validate_partition(ROOT)\n', ''),
         ('drop-temp-isolation', 'TMPDIR=str(directory)', "TMPDIR='/tmp'"),
+        ('remove-subreaper', '        subreaper = set_subreaper()', '        subreaper = None'),
+        ('kill-only-process-group', '            signal_descendant(pid, started, signum)',
+         '            os.killpg(pid, signum)'),
+        ('swallow-interrupted-spawn', '                    except InterruptedError:\n                        raise\n', ''),
+        ('drop-post-exit-descendant-sweep', '                leaked = stop_children(active)', '                leaked = False'),
+        ('skip-nested-inventory', "directory.rglob('test*.py')", "directory.glob('test*.py')"),
+        ('skip-one-suite-inventory', '    for suite, names in inventories.items():',
+         "    for suite, names in inventories.items():\n        if suite == 'profiles': continue"),
+        ('drop-executed-inventory', 'if result.executed != selected:', 'if False:'),
+        ('drop-watchdog', 'if time.monotonic() - start >= TASK_TIMEOUT_SECONDS:', 'if False:'),
     )
     for name, before, after in edits:
         assert before in source, 'missing contract mutation anchor: ' + name
@@ -672,12 +682,13 @@ def python_contract_results():
         root = Path(tmp)
         path = root / 'scripts/run-python-contracts.py'
         path.parent.mkdir()
-        directory = root / 'tests/ci'
-        directory.mkdir(parents=True)
-        for module in (ROOT / 'tests/ci').rglob('test*.py'):
-            destination = directory / module.relative_to(ROOT / 'tests/ci')
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.touch()
+        for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
+            directory = root / 'tests' / suite
+            directory.mkdir(parents=True)
+            for module in (ROOT / 'tests' / suite).rglob('test*.py'):
+                destination = directory / module.relative_to(ROOT / 'tests' / suite)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.touch()
         path.write_text(source)
         POLICY.check_python_contracts(root)
         for name, changed in python_contract_mutations(source):
@@ -690,27 +701,31 @@ def python_contract_results():
                 rejected = False
             results.append({'case': 'python-contracts/helper/' + name, 'rejected': rejected})
         path.write_text(source)
-        for name in ('test_new_unassigned.py', 'testunassigned.py', 'nested/test_unassigned.py'):
-            added = directory / name
-            added.parent.mkdir(exist_ok=True)
-            added.touch()
+        for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
+            directory = root / 'tests' / suite
+            for name in ('test_new_unassigned.py', 'testunassigned.py', 'nested/test_unassigned.py'):
+                added = directory / name
+                added.parent.mkdir(exist_ok=True)
+                added.touch()
+                try:
+                    POLICY.check_python_contracts(root)
+                except POLICY.PolicyError:
+                    rejected = True
+                else:
+                    rejected = False
+                results.append({'case': 'python-contracts/unassigned-module/' + suite + '/' + name,
+                                'rejected': rejected})
+                added.unlink()
+            removed = next(directory.glob('test*.py'))
+            removed.unlink()
             try:
                 POLICY.check_python_contracts(root)
             except POLICY.PolicyError:
                 rejected = True
             else:
                 rejected = False
-            results.append({'case': 'python-contracts/unassigned-module/' + name, 'rejected': rejected})
-            added.unlink()
-        removed = next(directory.glob('test*.py'))
-        removed.unlink()
-        try:
-            POLICY.check_python_contracts(root)
-        except POLICY.PolicyError:
-            rejected = True
-        else:
-            rejected = False
-        results.append({'case': 'python-contracts/missing-module', 'rejected': rejected})
+            results.append({'case': 'python-contracts/missing-module/' + suite, 'rejected': rejected})
+            removed.touch()
     return results
 
 

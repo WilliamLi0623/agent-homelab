@@ -2,6 +2,7 @@
 """Bounded in-job contract runner. Keep the partition and policy pin in lockstep."""
 import argparse
 from collections import Counter
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -36,16 +37,28 @@ CI_SHARDS = (
 # Hardening reserves two executing workers; the other fixture pools use one
 # worker in shard mode. Protocol fixture subprocesses are not additional suites.
 CI_SLOTS = (1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+SUITE_MODULES = {
+    'provisioning': ('test_dual_site_cli', 'test_hermes_artifacts', 'test_preflight', 'test_reproducible'),
+    'profiles': ('test_ops_config', 'test_templates'),
+    'contracts': ('test_recovery_manifest',),
+}
+TASK_TIMEOUT_SECONDS = 20 * 60
+TERMINATE_GRACE_SECONDS = .5
 
 
 def validate_partition(root):
-    directory = root / 'tests/ci'
-    discovered = {str(p.relative_to(directory)) for p in directory.rglob('test*.py')}
-    modules = [name + '.py' for group in CI_SHARDS for name in group]
-    if (not discovered or not CI_SHARDS or any(not group for group in CI_SHARDS)
-            or any(count != 1 for count in Counter(modules).values())
-            or set(modules) != discovered):
-        raise ValueError('CI partition must cover every test module exactly once')
+    if not CI_SHARDS or any(not group for group in CI_SHARDS):
+        raise ValueError('CI partition must contain nonempty shards')
+    inventories = {'ci': tuple(name for group in CI_SHARDS for name in group), **SUITE_MODULES}
+    if set(inventories) != {'ci', 'profiles', 'provisioning', 'contracts'}:
+        raise ValueError('contract suite inventory is incomplete')
+    for suite, names in inventories.items():
+        directory = root / 'tests' / suite
+        discovered = {str(p.relative_to(directory)) for p in directory.rglob('test*.py')}
+        modules = [name.replace('.', '/') + '.py' for name in names]
+        if (not discovered or any(count != 1 for count in Counter(modules).values())
+                or set(modules) != discovered):
+            raise ValueError(f'{suite} inventory must cover every test module exactly once')
     if len(CI_SHARDS) != len(CI_SLOTS) or any(n not in (1, 2) for n in CI_SLOTS):
         raise ValueError('CI shard slot inventory is invalid')
 
@@ -56,7 +69,7 @@ def contract_tasks():
               [python, '-B', str(Path(__file__).resolve()), '--ci-shard', str(i + 1)], slots)
              for i, slots in enumerate(CI_SLOTS)]
     tasks += [(f'Test {label} contracts',
-               [python, '-B', '-m', 'unittest', 'discover', '-v', '-s', 'tests/' + directory], 1)
+               [python, '-B', str(Path(__file__).resolve()), '--suite', directory], 1)
               for label, directory in (('provisioning', 'provisioning'),
                                        ('profiles', 'profiles'), ('recovery', 'contracts'))]
     tasks += [(f'Offline synthetic site {site}',
@@ -75,16 +88,109 @@ def child_environment(directory):
     return env
 
 
-def stop_children(active):
-    # Every child owns a process group, including its protocol fixture children.
-    # Cancel/exception paths must not leave background suites using the workspace.
-    for process, *_ in active:
+def set_subreaper():
+    # Linux orphan adoption is essential: setsid and double-fork are ordinary
+    # fixture behavior, so process groups alone cannot establish containment.
+    if (sys.platform != 'linux' or not hasattr(os, 'pidfd_open')
+            or not hasattr(signal, 'pidfd_send_signal')):
+        raise RuntimeError('contract subreaper requires Linux /proc and pidfd support')
+    libc = ctypes.CDLL(None, use_errno=True)
+    previous = ctypes.c_int()
+    if (libc.prctl(37, ctypes.byref(previous), 0, 0, 0) != 0
+            or libc.prctl(36, 1, 0, 0, 0) != 0):
+        raise OSError(ctypes.get_errno(), 'cannot enable contract child subreaper')
+    return libc, previous.value
+
+
+def process_record(pid):
+    # comm can contain spaces and parentheses. Fields after its final ')' begin
+    # with state; retain starttime to reject reuse before opening/signalling.
+    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    return int(fields[1]), int(fields[19])
+
+
+def descendants():
+    records = {}
+    for path in Path('/proc').iterdir():
+        if not path.name.isdecimal():
+            continue
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            records[int(path.name)] = process_record(int(path.name))
         except ProcessLookupError:
             pass
-    for process, *_ in active:
-        process.wait()
+        except FileNotFoundError:
+            pass  # A process exited during this snapshot; adoption is rescanned.
+    children = {}
+    for pid, (parent, started) in records.items():
+        children.setdefault(parent, []).append((pid, started))
+    found = {}
+    pending = [os.getpid()]
+    while pending:
+        for pid, started in children.get(pending.pop(), ()):
+            if pid not in found:
+                found[pid] = started
+                pending.append(pid)
+    return found
+
+
+def signal_descendant(pid, started, signum):
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        # The pidfd pins the identity across the final check and signal.
+        if process_record(pid)[1] == started:
+            signal.pidfd_send_signal(fd, signum)
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    finally:
+        os.close(fd)
+
+
+def has_live_threads(pid):
+    # Already terminated orphans only need reaping. A zombie group leader can
+    # still have live threads, so its own stat alone cannot establish exit.
+    try:
+        for task in Path(f'/proc/{pid}/task').iterdir():
+            try:
+                state = (task / 'stat').read_text().rsplit(')', 1)[1].split()[0]
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if state not in ('Z', 'X', 'x'):
+                return True
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    return False
+
+
+def stop_children(active):
+    """Drain the entire descendant tree, including adopted children and zombies."""
+    leaked = False
+    deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
+    while True:
+        remaining = descendants()
+        leaked = leaked or any(has_live_threads(pid) for pid in remaining)
+        signum = signal.SIGTERM if time.monotonic() < deadline else signal.SIGKILL
+        for pid, started in remaining.items():
+            signal_descendant(pid, started, signum)
+        for process, *_ in active:
+            process.poll()
+        # Popen only knows direct children. Reap every orphan adopted by prctl.
+        no_children = False
+        while True:
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                no_children = True
+                break
+            if pid == 0:
+                break
+        if not remaining and no_children:
+            return leaked
+        # Repeat after reparenting/forks, even when the first snapshot was empty.
+        # Do not return with an unkillable child and falsely claim containment.
+        time.sleep(.02)
 
 
 def run_tasks(tasks, root, output):
@@ -97,8 +203,28 @@ def run_tasks(tasks, root, output):
     results = {}
     started = time.monotonic()
     old_umask = os.umask(0o022)
+    cancelled = []
+
+    def interrupted(signum, frame):
+        # Defer raising until Popen's handle has been registered. In particular,
+        # never raise an OSError subclass inside the ordinary launch-error arm.
+        if not cancelled:
+            cancelled.append(signum)
+
+    def check_cancellation():
+        if cancelled:
+            raise InterruptedError('contract runner cancelled by ' + signal.Signals(cancelled[0]).name)
+
+    handlers = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGINT)}
+    subreaper = None
+    leaked = False
     try:
+        subreaper = set_subreaper()
+        descendants()  # Refuse an inaccessible /proc before starting any work.
+        fd = os.pidfd_open(os.getpid())
+        os.close(fd)  # Refuse kernels/sandboxes without usable pidfds before spawn.
         while pending or active:
+            check_cancellation()
             available = MAX_PROCESSES - sum(item[3] for item in active)
             for index, (name, command, slots) in list(pending):
                 if slots > available:
@@ -114,6 +240,8 @@ def run_tasks(tasks, root, output):
                     try:
                         process = subprocess.Popen(command, cwd=root, env=child_environment(temporary),
                                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                    except InterruptedError:
+                        raise
                     except OSError as error:
                         log.write(f'Could not start suite: {type(error).__name__}\n'.encode())
                         process = None
@@ -122,24 +250,37 @@ def run_tasks(tasks, root, output):
                 else:
                     active.append((process, index, name, slots, start, log_path))
                     available -= slots
+                check_cancellation()
             for item in active[:]:
                 process, index, name, slots, start, log_path = item
                 status = process.poll()
                 if status is None:
+                    if time.monotonic() - start >= TASK_TIMEOUT_SECONDS:
+                        raise TimeoutError(f'contract task timeout: {name}')
                     continue
-                stop_children([item])
                 results[index] = report_result(name, status, start, started, log_path)
                 active.remove(item)
             if active:
                 time.sleep(0.05)
     finally:
-        stop_children(active)
-        os.umask(old_umask)
+        try:
+            if subreaper is not None:
+                leaked = stop_children(active)
+                libc, previous = subreaper
+                if libc.prctl(36, previous, 0, 0, 0) != 0:
+                    raise OSError(ctypes.get_errno(), 'cannot restore child subreaper state')
+        finally:
+            os.umask(old_umask)
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+    check_cancellation()
+    if leaked:
+        print('FAIL: leaked descendants at task exit; terminated and reaped', flush=True)
     ordered = [results[index] for index in range(len(tasks))]
-    report = {'seconds': time.monotonic() - started, 'tasks': ordered}
+    report = {'seconds': time.monotonic() - started, 'tasks': ordered, 'leaked_descendants': leaked}
     (output / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
     print(f'Contract results: {output / "results.json"}', flush=True)
-    return int(any(result['exit_code'] != 0 for result in ordered))
+    return int(leaked or any(result['exit_code'] != 0 for result in ordered))
 
 
 def report_result(name, status, start, origin, log_path):
@@ -158,30 +299,67 @@ def report_result(name, status, start, origin, log_path):
 
 
 def run_ci_shard(index):
-    sys.path.insert(0, str(ROOT / 'tests/ci'))
+    return run_suite('ci', CI_SHARDS[index])
+
+
+def test_key(test):
+    module = sys.modules[type(test).__module__]
+    return str(Path(module.__file__).resolve()), test.id()
+
+
+def test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from test_cases(test)
+        else:
+            yield test
+
+
+class InventoryResult(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.executed = Counter()
+
+    def startTest(self, test):
+        self.executed[test_key(test)] += 1
+        super().startTest(test)
+
+
+def run_suite(directory, modules):
+    path = ROOT / 'tests' / directory
+    sys.path.insert(0, str(path))
     suite = unittest.TestSuite()
-    for module in CI_SHARDS[index]:
+    expected_files = {str((path / (name.replace('.', '/') + '.py')).resolve()) for name in modules}
+    for module in modules:
         tests = unittest.defaultTestLoader.loadTestsFromName(module)
         if tests.countTestCases() == 0:
-            print('FAIL: empty CI test module: ' + module, file=sys.stderr)
+            print('FAIL: empty contract test module: ' + module, file=sys.stderr)
             return 1
-        suite.addTests(tests)
-    return int(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
-
-
-def interrupted(signum, frame):
-    raise InterruptedError('contract runner interrupted')
+        suite.addTest(tests)
+    selected = Counter(test_key(test) for test in test_cases(suite))
+    if (len(modules) != len(set(modules)) or {key[0] for key in selected} != expected_files
+            or any(count != 1 for count in selected.values())):
+        print('FAIL: selected test inventory contains missing, foreign or duplicate tests', file=sys.stderr)
+        return 1
+    result = unittest.TextTestRunner(verbosity=2, resultclass=InventoryResult).run(suite)
+    if result.executed != selected:
+        print('FAIL: executed test inventory differs from selected tests', file=sys.stderr)
+        return 1
+    print(f'Inventory {directory}: {len(modules)} modules, {result.testsRun} tests', flush=True)
+    return int(not result.wasSuccessful())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--ci-shard', type=int, choices=range(1, len(CI_SHARDS) + 1))
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--ci-shard', type=int, choices=range(1, len(CI_SHARDS) + 1))
+    selection.add_argument('--suite', choices=tuple(SUITE_MODULES))
     args = parser.parse_args()
     validate_partition(ROOT)
     if args.ci_shard is not None:
         return run_ci_shard(args.ci_shard - 1)
-    signal.signal(signal.SIGTERM, interrupted)
-    signal.signal(signal.SIGINT, interrupted)
+    if args.suite is not None:
+        return run_suite(args.suite, SUITE_MODULES[args.suite])
     output = Path(tempfile.mkdtemp(prefix='python-contracts-'))
     print(f'Contract logs: {output}', flush=True)
     return run_tasks(contract_tasks(), ROOT, output)

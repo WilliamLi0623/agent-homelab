@@ -854,7 +854,7 @@ def check_file(path):
 
 # Hash pins the complete launcher: selection, concurrency, environment, waiting
 # and failure propagation require the same review as the workflow's inline text.
-PYTHON_CONTRACTS_SHA256 = '2e41de0f49a0bc6eec22e7a037ffb6c0b7226bf413f3557c54f4e299b46c9a4f'
+PYTHON_CONTRACTS_SHA256 = 'e31b41bcc30d51fe00750594d5856f084f6d87babe5f244203ceb7f20c3af0b9'
 
 
 def check_python_contracts(root):
@@ -866,16 +866,22 @@ def check_python_contracts(root):
     require(hashlib.sha256(source).hexdigest() == PYTHON_CONTRACTS_SHA256,
             'contract runner must match the reviewed execution contract')
     # Parse literal data only; never execute submitted helper code in the checker.
-    groups = next(ast.literal_eval(node.value) for node in ast.parse(source).body
-                  if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
-                     and target.id == 'CI_SHARDS' for target in node.targets))
-    modules = [name + '.py' for group in groups for name in group]
-    directory = root / 'tests/ci'
-    discovered = {str(p.relative_to(directory)) for p in directory.rglob('test*.py')}
-    require(bool(groups) and all(groups) and bool(discovered)
-            and all(count == 1 for count in Counter(modules).values())
-            and set(modules) == discovered,
-            'CI partition must cover every test module exactly once')
+    literals = {node.targets[0].id: ast.literal_eval(node.value)
+                for node in ast.parse(source).body if isinstance(node, ast.Assign)
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in ('CI_SHARDS', 'SUITE_MODULES')}
+    groups = literals['CI_SHARDS']
+    inventories = {'ci': tuple(name for group in groups for name in group), **literals['SUITE_MODULES']}
+    require(set(inventories) == {'ci', 'profiles', 'provisioning', 'contracts'},
+            'contract suite inventory is incomplete')
+    require(bool(groups) and all(groups), 'CI partition must contain nonempty shards')
+    for suite, names in inventories.items():
+        modules = [name.replace('.', '/') + '.py' for name in names]
+        directory = root / 'tests' / suite
+        discovered = {str(p.relative_to(directory)) for p in directory.rglob('test*.py')}
+        require(bool(discovered) and all(count == 1 for count in Counter(modules).values())
+                and set(modules) == discovered,
+                f'{suite} inventory must cover every test module exactly once')
 
 
 def check_path(path):

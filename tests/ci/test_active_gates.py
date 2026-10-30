@@ -346,7 +346,7 @@ class ActiveGates(unittest.TestCase):
         for label, directory in (('profiles', 'profiles'), ('provisioning', 'provisioning'),
                                  ('recovery', 'contracts')):
             self.assertEqual(tasks['Test ' + label + ' contracts'],
-                             ['-B', '-m', 'unittest', 'discover', '-v', '-s', 'tests/' + directory])
+                             ['-B', str(ROOT / 'scripts/run-python-contracts.py'), '--suite', directory])
         self.assertIn('tests/profiles/validate_templates.py',
                       '\n'.join(s.get('run', '') for s in jobs['profiles']['steps']))
         for site in ('a', 'b'):
