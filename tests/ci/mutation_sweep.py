@@ -311,7 +311,7 @@ def speedup_cases(base):
         ('late-umask', 'go test ./... -count=1\numask 022'),
     ):
         yield changed('go/' + name, ['jobs', 'go', 'steps', len(go_steps) - 1], 'run', script)
-    for job in ('go', 'race-packages', 'ui', 'secrets', 'profiles', 'python-contracts', 'umask'):
+    for job in ('go', 'race-packages', 'python-contracts', 'umask'):
         yield changed('hosted-worker/' + job, ['jobs', job], 'runs-on', 'ubuntu-24.04')
     race = ['jobs', 'race']
     for name, runner in (('latest', 'ubuntu-latest'), ('self-hosted', ['self-hosted', 'Linux', 'X64']),
@@ -339,6 +339,71 @@ def speedup_cases(base):
         yield changed('race/result/' + name, race + ['steps', 0], 'env', {'RACE_RESULT': result})
 
 
+def hosted_light_cases(base):
+    """PR-C hosts exactly three light workers without widening their authority."""
+    def changed(name, path, key, value=None, remove=False):
+        workflow = copy.deepcopy(base)
+        target = workflow
+        for segment in path:
+            target = target[segment]
+        if remove:
+            del target[key]
+        else:
+            target[key] = value
+        return 'hosted-light/' + name, workflow
+
+    trust_step = {
+        'name': 'Check self-hosted runner trust policy',
+        'shell': POLICY.SHELL, 'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'}
+    for job in ('scope', 'required', 'race', 'ui', 'secrets', 'profiles'):
+        path = ['jobs', job]
+        contents = 'none' if job in ('required', 'race') else 'read'
+        for name, value in (
+            ('write', {'contents': 'write'}),
+            ('extra-write', {'contents': contents, 'actions': 'write'}),
+            ('extra-read', {'contents': contents, 'checks': 'read'}),
+        ):
+            yield changed(job + '/permissions/' + name, path, 'permissions', value)
+        yield changed(job + '/environment', path, 'environment', 'synthetic')
+        for name, value in (('secret', '${{ secrets.SYNTHETIC_TOKEN }}'),
+                            ('bracket-secret', "${{ secrets['SYNTHETIC_TOKEN'] }}"),
+                            ('token', '${{ github.token }}')):
+            yield changed(job + '/' + name, path, 'env', {'SYNTHETIC': value})
+        steps = copy.deepcopy(base['jobs'][job]['steps'])
+        action = next((step for step in steps if 'uses' in step), None)
+        if action is None:
+            steps.append({'uses': 'actions/checkout@v4'})
+        else:
+            action['uses'] = 'actions/checkout@v4'
+        yield changed(job + '/unpinned-action', path, 'steps', steps)
+        yield changed(job + '/self-hosted-step', path, 'steps',
+                      copy.deepcopy(base['jobs'][job]['steps']) + [trust_step])
+        yield changed(job + '/self-hosted-label', path, 'runs-on', ['self-hosted', 'Linux', 'X64'])
+
+    for job in ('ui', 'secrets', 'profiles'):
+        path = ['jobs', job]
+        for name, runner in (('latest', 'ubuntu-latest'), ('label-list', ['ubuntu-24.04']),
+                             ('mixed-labels', ['self-hosted', 'ubuntu-24.04']),
+                             ('dynamic', '${{ matrix.runner }}')):
+            yield changed(job + '/runner/' + name, path, 'runs-on', runner)
+        yield changed(job + '/missing-permissions', path, 'permissions', remove=True)
+        for name, value in (('persist-credentials', 'true'), ('token', 'synthetic')):
+            yield changed(job + '/checkout/' + name, path + ['steps', 0, 'with'], name, value)
+        yield changed(job + '/checkout/missing-persist-credentials', path + ['steps', 0, 'with'],
+                      'persist-credentials', remove=True)
+        yield changed(job + '/changed-action-pin', path + ['steps', 0], 'uses',
+                      'actions/checkout@' + 'a' * 40)
+
+    for job in ('go', 'race-packages', 'python-contracts', 'umask'):
+        steps = [step for step in base['jobs'][job]['steps']
+                 if step.get('name') != trust_step['name']]
+        yield changed(job + '/missing-trust-step', ['jobs', job], 'steps', steps)
+    checkout = ['jobs', 'secrets', 'steps', 0, 'with']
+    for key, value in (('fetch-depth', '1'), ('ref', 'refs/pull/1/merge')):
+        yield changed('secrets/checkout/missing-' + key, checkout, key, remove=True)
+        yield changed('secrets/checkout/changed-' + key, checkout, key, value)
+
+
 def cases(base):
     def changed(name, path, key, value=None, remove=False):
         workflow = copy.deepcopy(base)
@@ -353,6 +418,8 @@ def cases(base):
 
     jobs = base['jobs']
     for name, workflow in speedup_cases(base):
+        yield name, yaml(workflow)
+    for name, workflow in hosted_light_cases(base):
         yield name, yaml(workflow)
     for index, step in enumerate(jobs['secrets']['steps']):
         if step.get('name') in ('Scan submitted commit range', 'Check pull request commit identity'):
@@ -392,8 +459,8 @@ def cases(base):
             value = dict(base['on'][event] or {}, **{key: ['docs/**']})
             yield changed('trigger/' + event + '/' + key, ['on'], event, value)
     yield changed('trigger/schedule', ['on'], 'schedule', [{'cron': '0 0 * * *'}])
-    for name, script in openssh_script_mutations(jobs['go']['steps'][2]['run']):
-        yield changed('openssh/' + name, ['jobs', 'go', 'steps', 2], 'run', script)
+    for name, script in openssh_script_mutations(jobs['go']['steps'][3]['run']):
+        yield changed('openssh/' + name, ['jobs', 'go', 'steps', 3], 'run', script)
     for job, fields in jobs.items():
         for index, step in enumerate(fields['steps']):
             if 'run' not in step:
@@ -405,7 +472,7 @@ def cases(base):
         restored.append({'name': 'Install OpenSSH test dependency',
                          'shell': POLICY.SHELL, 'run': OLD_OPENSSH_SCRIPT})
         yield changed('no-sudo/old-step/' + job, ['jobs', job], 'steps', restored)
-    yield changed('no-sudo/restore-old-go-step', ['jobs', 'go', 'steps'], 2,
+    yield changed('no-sudo/restore-old-go-step', ['jobs', 'go', 'steps'], 3,
                   {'name': 'Install OpenSSH test dependency',
                    'shell': POLICY.SHELL, 'run': OLD_OPENSSH_SCRIPT})
     # Reject coverage claims for unexecuted packages in every display surface,
@@ -549,8 +616,8 @@ def cases(base):
                   'include', [])
     yield changed('new-job-not-in-needs', ['jobs'], 'unexpected', copy.deepcopy(jobs['go']))
     yield changed('missing-required', ['jobs'], 'required', remove=True)
-    yield changed('policy/conditional-true', ['jobs', 'secrets', 'steps', 1], 'if', 'true')
-    yield changed('policy/unprotected-parent-bash', ['jobs', 'secrets', 'steps', 1],
+    yield changed('policy/conditional-true', ['jobs', 'go', 'steps', 1], 'if', 'true')
+    yield changed('policy/unprotected-parent-bash', ['jobs', 'go', 'steps', 1],
                   'run', 'bash scripts/check-ci-runner-policy.sh')
     text = yaml(base)
     # YAML folded scripts have different semantics from literal shell blocks.

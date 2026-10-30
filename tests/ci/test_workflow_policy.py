@@ -24,7 +24,7 @@ class PolicyRegressionTests(unittest.TestCase):
         import copy
         from mutation_sweep import openssh_script_mutations, yaml
         workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
-        script = workflow['jobs']['go']['steps'][2]['run']
+        script = workflow['jobs']['go']['steps'][3]['run']
         seen = set()
         for name, changed in openssh_script_mutations(script):
             self.assertNotIn(name, seen)
@@ -32,7 +32,7 @@ class PolicyRegressionTests(unittest.TestCase):
             with self.subTest(mutation=name):
                 self.assertNotEqual(script.strip(), changed.strip())
                 candidate = copy.deepcopy(workflow)
-                candidate['jobs']['go']['steps'][2]['run'] = changed
+                candidate['jobs']['go']['steps'][3]['run'] = changed
                 with self.assertRaises(POLICY.PolicyError):
                     POLICY.check(parse(yaml(candidate)))
         # Prevent accidental loss of the R1/R2 mutation families even when the
@@ -52,7 +52,7 @@ class PolicyRegressionTests(unittest.TestCase):
 
     def test_path_based_openssh_check_is_rejected(self):
         workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
-        workflow['jobs']['go']['steps'][2]['run'] = (
+        workflow['jobs']['go']['steps'][3]['run'] = (
             'for tool in ssh ssh-keygen; do\n'
             '  if ! command -v "$tool" >/dev/null 2>&1; then\n'
             "    printf 'Missing required test dependency: %s is not in PATH; "
@@ -66,7 +66,7 @@ class PolicyRegressionTests(unittest.TestCase):
     def test_old_openssh_installation_is_rejected(self):
         from mutation_sweep import OLD_OPENSSH_SCRIPT
         workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
-        workflow['jobs']['go']['steps'][2] = {
+        workflow['jobs']['go']['steps'][3] = {
             'name': 'Install OpenSSH test dependency',
             'shell': POLICY.SHELL, 'run': OLD_OPENSSH_SCRIPT}
         with self.assertRaisesRegex(POLICY.PolicyError, 'privilege escalation or system package'):
@@ -286,7 +286,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             mutations['noexec_job_' + job] = noexec
         for key, value in (('SHELLOPTS', 'noexec'), ('BASH_ENV', './synthetic-skip.sh')):
             def environment(w, key=key, value=value):
-                step = next(s for s in w['jobs']['secrets']['steps']
+                step = next(s for s in w['jobs']['go']['steps']
                             if 'check-ci-runner-policy.sh' in s.get('run', ''))
                 step.setdefault('env', {})[key] = value
             mutations['policy_step_' + ('shellopts' if key == 'SHELLOPTS' else 'bash_env')] = environment
@@ -421,14 +421,14 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_policy_first_validation_unconditional_and_shell_pinned(self):
         import copy
-        steps = self.workflow['jobs']['secrets']['steps']
+        steps = self.workflow['jobs']['go']['steps']
         self.assertTrue(steps[0]['uses'].startswith('actions/checkout@'))
         self.assertIn('check-ci-runner-policy.sh', steps[1].get('run', ''))
         self.assertNotIn('if', steps[1])
         self.assertIn(' -p ', steps[1]['shell'])
         for condition in ('always()', 'false', 'true'):
             w = copy.deepcopy(self.workflow)
-            w['jobs']['secrets']['steps'][1]['if'] = condition
+            w['jobs']['go']['steps'][1]['if'] = condition
             self.reject(w)
 
     def test_native_wrapper_refuses_inherited_shell_environment(self):
@@ -667,7 +667,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             ('token context', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ github.token }}'})),
             ('parenthesized context dump', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ toJSON((github)) }}'})),
             ('inherited shell', lambda w: w['jobs']['go'].update(defaults={'run': {'shell': 'python'}})),
-            ('removed policy', lambda w: w['jobs']['secrets'].update(steps=[step for step in w['jobs']['secrets']['steps'] if 'check-ci-runner-policy.sh' not in step.get('run', '')])),
+            ('removed policy', lambda w: w['jobs']['go'].update(steps=[step for step in w['jobs']['go']['steps'] if 'check-ci-runner-policy.sh' not in step.get('run', '')])),
             ('context dump', lambda w: w['jobs']['go'].update(env={'SYNTHETIC': '${{ toJSON(github) }}'})),
             ('environment secrets', lambda w: w['jobs']['go'].update(environment='synthetic')),
             ('reusable local', lambda w: w['jobs']['go'].update(uses='./.github/workflows/worker.yml')),
@@ -743,6 +743,43 @@ class WorkflowPolicyTests(unittest.TestCase):
             'run': 'test "$RACE_RESULT" = success',
         }])
         POLICY.check(self.workflow)
+
+    def test_hosted_light_jobs_match_approved_route(self):
+        jobs = self.workflow['jobs']
+        hosted = {'scope', 'required', 'race', 'ui', 'secrets', 'profiles'}
+        self.assertEqual({job for job, fields in jobs.items()
+                          if fields['runs-on'] == 'ubuntu-24.04'}, hosted)
+        for job in ('ui', 'secrets', 'profiles'):
+            with self.subTest(job=job):
+                fields = jobs[job]
+                self.assertEqual(fields['permissions'], {'contents': 'read'})
+                self.assertNotIn('environment', fields)
+                self.assertNotIn('needs', fields)
+                self.assertNotIn('check-ci-runner-policy.sh',
+                                 '\n'.join(s.get('run', '') for s in fields['steps']))
+                self.assertEqual(fields['steps'][0]['with']['persist-credentials'], 'false')
+                for step in fields['steps']:
+                    if 'uses' in step:
+                        self.assertRegex(step['uses'], r'^actions/[a-z-]+@[0-9a-f]{40}$')
+        self.assertEqual(jobs['secrets']['steps'][0]['with'], {
+            'ref': '${{ github.event.pull_request.head.sha || github.sha }}',
+            'fetch-depth': '0', 'persist-credentials': 'false'})
+        POLICY.check(self.workflow)
+
+    def test_hosted_light_mutations_are_effective_and_rejected(self):
+        from mutation_sweep import hosted_light_cases, yaml
+        fixture = parse((ROOT / 'tests/ci/fixtures/safe.yml').read_text())
+        for source in (self.workflow, fixture):
+            POLICY.check(source)
+            seen = set()
+            for name, workflow in hosted_light_cases(source):
+                with self.subTest(mutation=name):
+                    self.assertNotIn(name, seen)
+                    seen.add(name)
+                    candidate = parse(yaml(workflow))
+                    self.assertNotEqual(candidate, source)
+                    self.reject(candidate)
+            self.assertGreaterEqual(len(seen), 80)
 
     def test_speedup_mutations_are_effective_and_rejected(self):
         from mutation_sweep import speedup_cases, yaml

@@ -141,6 +141,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Check self-hosted runner trust policy
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           # go.mod requires 1.22; the last Linux pass used the 1.24 line (1.24.7).
@@ -290,7 +293,9 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) }}
     name: UI test and build
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 15
     defaults:
       run:
@@ -322,7 +327,9 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) }}
     name: Secret scan and public hygiene
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -332,9 +339,6 @@ jobs:
           # Fetch all branch refs, including origin/<base_ref>, and complete history.
           fetch-depth: 0
           persist-credentials: false
-      - name: Check self-hosted runner trust policy
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           # Match the deliberately selected Go toolchain in the build job above.
@@ -462,15 +466,14 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) }}
     name: 'Hermes profile structure'
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 10
     steps:
       - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
         with:
           persist-credentials: false
-      - name: 'Check self-hosted runner trust policy'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
       - name: 'Install pinned test parser'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
