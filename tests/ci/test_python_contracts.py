@@ -85,6 +85,46 @@ spec.loader.exec_module(run)
 directory = Path(sys.argv[2])
 mode = sys.argv[3]
 count = int(sys.argv[4])
+real_record = run.process_record
+real_signal = signal.pidfd_send_signal
+def audited_signal(fd, signum, *args):
+    fields = dict(line.split(':', 1) for line in Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines())
+    pid = int(fields['Pid'])
+    parent, started = real_record(pid)
+    with (directory / 'signals').open('a') as log:
+        log.write(f'{pid} {parent} {int(signum)}\\n')
+    return real_signal(fd, signum, *args)
+run.signal.pidfd_send_signal = audited_signal
+if mode == 'stale-ancestor':
+    # Deterministic mixed-generation record: D has already been reaped by P
+    # and its numeric PID reused by an unrelated parent of the bystander U.
+    unrelated = int((directory / 'unrelated.pid').read_text())
+    def stale_record(pid):
+        record = real_record(pid)
+        if (pid == unrelated and (directory / 'parent.pid').exists()
+                and not (directory / 'injected').exists()):
+            (directory / 'injected').touch()
+            return int((directory / 'parent.pid').read_text()), record[1] - 1
+        return record
+    run.process_record = stale_record
+if mode == 'deadline':
+    run.CLEANUP_TIMEOUT_SECONDS = .2
+    # Real child remains alive, modeling a kernel/signal path unable to drain.
+    run.signal.pidfd_send_signal = lambda *args: None
+if mode == 'pass-limit':
+    run.MAX_CLEANUP_PASSES = 2
+    run.signal.pidfd_send_signal = lambda *args: None
+if mode == 'empty-first-list':
+    real_children = getattr(run, 'direct_children', run.__dict__.get('descendants'))
+    def empty_first_list():
+        if (directory / 'ready').exists() and not (directory / 'empty-list').exists():
+            (directory / 'empty-list').touch()
+            return {}
+        return real_children()
+    if hasattr(run, 'direct_children'):
+        run.direct_children = empty_first_list
+    else:
+        run.descendants = empty_first_list
 run.contract_tasks = lambda: [(f'probe-{i}', [sys.executable, '-B', str(directory / 'shard.py'), str(directory), str(i)], 1) for i in range(count)]
 real_popen = subprocess.Popen
 def spawn(*args, **kwargs):
@@ -124,11 +164,174 @@ sys.exit(status)
         self.launcher.wait(timeout=15)
         output = self.log.read_text()
         self.assertNotEqual(self.launcher.returncode, 0, output)
+        self.assert_direct_signals()
         for name in names:
             pid = int((self.directory / name).read_text())
             self.assertFalse(Path(f'/proc/{pid}').exists(),
                              f'{name} still exists (alive OR zombie) after launcher exit: {output}')
         return output
+
+    def assert_direct_signals(self):
+        path = self.directory / 'signals'
+        if path.exists():
+            for line in path.read_text().splitlines():
+                pid, parent, signum = map(int, line.split())
+                self.assertEqual(parent, self.launcher.pid,
+                                 f'signal {signum} sent to non-direct child {pid}')
+
+    def bystander(self):
+        """An unrelated D -> U tree; U records TERM and stays alive."""
+        leaf = '''import os, signal, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+signal.signal(signal.SIGTERM, lambda *_: (root / 'bystander-signalled').touch())
+(root / 'bystander.pid').write_text(str(os.getpid()))
+time.sleep(60)
+'''
+        parent = '''import os, subprocess, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+(root / 'unrelated.pid').write_text(str(os.getpid()))
+subprocess.Popen([sys.executable, '-B', '-c', sys.argv[2], str(root)])
+time.sleep(60)
+'''
+        process = subprocess.Popen([sys.executable, '-B', '-c', parent, str(self.directory), leaf])
+        self.addCleanup(process.wait, timeout=10)
+        self.addCleanup(process.kill)
+        wait_for(lambda: (self.directory / 'bystander.pid').exists())
+        return process
+
+    def assert_bystander_untouched(self, parent):
+        self.assertIsNone(parent.poll(), 'unrelated parent was killed')
+        pid = int((self.directory / 'bystander.pid').read_text())
+        stat = Path(f'/proc/{pid}/stat')
+        self.assertTrue(stat.exists(), 'unrelated child disappeared')
+        self.assertNotIn(stat.read_text().rsplit(')', 1)[1].split()[0], ('Z', 'X', 'x'))
+        self.assertFalse((self.directory / 'bystander-signalled').exists(),
+                         'unrelated child received SIGTERM')
+
+    def test_stale_ancestor_record_never_signals_a_bystander(self):
+        unrelated = self.bystander()
+        self.launch('''import os, sys, time
+from pathlib import Path
+Path(sys.argv[1], 'parent.pid').write_text(str(os.getpid()))
+time.sleep(60)
+''', mode='stale-ancestor')
+        wait_for(lambda: (self.directory / 'parent.pid').exists())
+        self.launcher.terminate()
+        self.launcher.wait(timeout=10)
+        # Check the victim before the independent backup subreaper cleans up.
+        self.assert_bystander_untouched(unrelated)
+        self.assertFalse((self.directory / 'injected').exists(),
+                         'cleanup read unrelated ancestor records')
+        self.assert_reaped('parent.pid')
+
+    def test_signalling_rechecks_start_time_and_direct_parent_with_real_pidfds(self):
+        unrelated = self.bystander()
+        run = runner()
+        send = getattr(run, 'signal_child', run.__dict__.get('signal_descendant'))
+        pid = int((self.directory / 'bystander.pid').read_text())
+        parent, started = run.process_record(pid)
+        self.assertNotEqual(parent, os.getpid())
+        with mock.patch.object(run.signal, 'pidfd_send_signal', wraps=signal.pidfd_send_signal) as called:
+            send(pid, started, signal.SIGTERM)
+            called.assert_not_called()
+        self.assert_bystander_untouched(unrelated)
+        # D is our real direct child but the snapshot has the wrong generation.
+        _, started = run.process_record(unrelated.pid)
+        with mock.patch.object(run.signal, 'pidfd_send_signal', wraps=signal.pidfd_send_signal) as called:
+            send(unrelated.pid, started - 1, signal.SIGTERM)
+            called.assert_not_called()
+        # Move the observed parent at the pidfd boundary. Verification must be
+        # after pidfd_open, not only during candidate selection.
+        real_open = os.pidfd_open
+        def changed_parent(pid):
+            fd = real_open(pid)
+            run.process_record = lambda _: (os.getppid(), started)
+            return fd
+        with mock.patch.object(run.os, 'pidfd_open', side_effect=changed_parent), \
+                mock.patch.object(run.signal, 'pidfd_send_signal', wraps=signal.pidfd_send_signal) as called:
+            send(unrelated.pid, started, signal.SIGTERM)
+            called.assert_not_called()
+        self.assert_bystander_untouched(unrelated)
+
+    def test_multilevel_chain_with_middle_exits_is_dead_and_reaped(self):
+        self.launch('''import os, signal, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+for depth in range(7):
+    (root / f'chain-{depth}.pid').write_text(str(os.getpid()))
+    signal.signal(signal.SIGTERM, signal.SIG_IGN if depth in (0, 2, 4, 6) else signal.SIG_DFL)
+    if depth == 6 or os.fork(): break
+    os.setsid()
+if depth == 6: (root / 'ready').touch()
+while not (root / 'ready').exists(): time.sleep(.01)
+if depth in (1, 3, 5): os._exit(0)
+time.sleep(60)
+''')
+        wait_for(lambda: (self.directory / 'ready').exists())
+        def middle_exited(depth):
+            pid = int((self.directory / f'chain-{depth}.pid').read_text())
+            path = Path(f'/proc/{pid}/stat')
+            return not path.exists() or path.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+        wait_for(lambda: all(middle_exited(depth) for depth in (1, 3, 5)))
+        self.launcher.terminate()
+        self.assert_reaped(*(f'chain-{i}.pid' for i in range(7)))
+
+    def test_continuous_forker_is_bounded_and_reaped(self):
+        self.launch('''import os, signal, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+(root / 'forker.pid').write_text(str(os.getpid()))
+while True:
+    if os.fork() == 0:
+        os.setsid()
+        (root / f'fork-{os.getpid()}.pid').write_text(str(os.getpid()))
+        time.sleep(60)
+        os._exit(0)
+    (root / 'ready').touch()
+    time.sleep(.02)  # Rate-limited fixture, not an exponential fork bomb.
+''')
+        wait_for(lambda: len(list(self.directory.glob('fork-*.pid'))) >= 2)
+        started = time.monotonic()
+        self.launcher.terminate()
+        self.launcher.wait(timeout=8)
+        self.assertLess(time.monotonic() - started, 8)
+        self.assert_reaped('forker.pid', *(p.name for p in self.directory.glob('fork-*.pid')))
+
+    def test_cleanup_requires_echild_even_if_child_listing_is_empty(self):
+        self.launch("from pathlib import Path; import sys, time; Path(sys.argv[1], 'ready').touch(); time.sleep(60)",
+                    mode='empty-first-list')
+        wait_for(lambda: (self.directory / 'ready').exists())
+        self.launcher.terminate()
+        self.launcher.wait(timeout=10)
+        self.assertTrue((self.directory / 'empty-list').exists())
+        self.assert_direct_signals()
+        self.assertTrue((self.directory / 'signals').exists(), 'empty listing bypassed live child')
+        self.assertNotIn('cleanup incomplete', self.log.read_text().lower())
+
+    def test_cleanup_deadline_fails_closed_instead_of_waiting_forever(self):
+        self.launch("from pathlib import Path; import sys, time; Path(sys.argv[1], 'ready').touch(); time.sleep(60)",
+                    mode='deadline')
+        wait_for(lambda: (self.directory / 'ready').exists())
+        self.launcher.terminate()
+        self.launcher.wait(timeout=3)
+        self.assertNotEqual(self.launcher.returncode, 0)
+        output = self.log.read_text().lower()
+        self.assertIn('cleanup incomplete', output)
+        self.assertIn('deadline', output)
+        self.assertNotIn('contract results:', output)
+
+    def test_cleanup_pass_limit_fails_closed(self):
+        self.launch("from pathlib import Path; import sys, time; Path(sys.argv[1], 'ready').touch(); time.sleep(60)",
+                    mode='pass-limit')
+        wait_for(lambda: (self.directory / 'ready').exists())
+        self.launcher.terminate()
+        self.launcher.wait(timeout=3)
+        self.assertNotEqual(self.launcher.returncode, 0)
+        self.assertIn('cleanup incomplete', self.log.read_text().lower())
+        self.assertIn('pass limit', self.log.read_text().lower())
 
     def detached_body(self, ending='time.sleep(60)', *, double_fork=False):
         payload = '''import os, signal, sys, time

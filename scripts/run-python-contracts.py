@@ -44,6 +44,8 @@ SUITE_MODULES = {
 }
 TASK_TIMEOUT_SECONDS = 20 * 60
 TERMINATE_GRACE_SECONDS = .5
+CLEANUP_TIMEOUT_SECONDS = 10
+MAX_CLEANUP_PASSES = 256
 
 
 def validate_partition(root):
@@ -109,38 +111,34 @@ def process_record(pid):
     return int(fields[1]), int(fields[19])
 
 
-def descendants():
-    records = {}
-    for path in Path('/proc').iterdir():
-        if not path.name.isdecimal():
-            continue
-        try:
-            records[int(path.name)] = process_record(int(path.name))
-        except ProcessLookupError:
-            pass
-        except FileNotFoundError:
-            pass  # A process exited during this snapshot; adoption is rescanned.
-    children = {}
-    for pid, (parent, started) in records.items():
-        children.setdefault(parent, []).append((pid, started))
+def direct_children():
+    # Never join separately sampled parent PIDs into an ancestry graph: an
+    # intermediate PID can be reused by an unrelated tree during that scan.
+    # The single-threaded launcher alone reaps its children, so a direct child
+    # cannot be reused between this read and signalling. Recheck nevertheless.
     found = {}
-    pending = [os.getpid()]
-    while pending:
-        for pid, started in children.get(pending.pop(), ()):
-            if pid not in found:
+    parent = os.getpid()
+    for task in Path(f'/proc/{parent}/task').iterdir():
+        for value in (task / 'children').read_text().split():
+            pid = int(value)
+            try:
+                ppid, started = process_record(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if ppid == parent:
                 found[pid] = started
-                pending.append(pid)
     return found
 
 
-def signal_descendant(pid, started, signum):
+def signal_child(pid, started, signum):
     try:
         fd = os.pidfd_open(pid)
     except ProcessLookupError:
         return
     try:
-        # The pidfd pins the identity across the final check and signal.
-        if process_record(pid)[1] == started:
+        # Pin identity, then verify BOTH generation and current direct parent
+        # immediately before signalling. No reaping occurs in this interval.
+        if process_record(pid) == (os.getpid(), started):
             signal.pidfd_send_signal(fd, signum)
     except (FileNotFoundError, ProcessLookupError):
         pass
@@ -165,20 +163,35 @@ def has_live_threads(pid):
 
 
 def stop_children(active):
-    """Drain the entire descendant tree, including adopted children and zombies."""
+    """Drain successive direct-child generations, bounded even if forks continue."""
     leaked = False
-    deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
-    while True:
-        remaining = descendants()
+    deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
+
+    def check_deadline():
+        if time.monotonic() >= deadline:
+            raise TimeoutError('contract cleanup incomplete: deadline expired; children may remain')
+
+    for _ in range(MAX_CLEANUP_PASSES):
+        check_deadline()
+        remaining = direct_children()
         leaked = leaked or any(has_live_threads(pid) for pid in remaining)
-        signum = signal.SIGTERM if time.monotonic() < deadline else signal.SIGKILL
         for pid, started in remaining.items():
-            signal_descendant(pid, started, signum)
+            check_deadline()
+            signal_child(pid, started, signal.SIGTERM)
+        grace = min(deadline, time.monotonic() + TERMINATE_GRACE_SECONDS)
+        while time.monotonic() < grace and any(has_live_threads(pid) for pid in remaining):
+            time.sleep(.02)
+        for pid, started in remaining.items():
+            check_deadline()
+            signal_child(pid, started, signal.SIGKILL)
         for process, *_ in active:
+            check_deadline()
             process.poll()
-        # Popen only knows direct children. Reap every orphan adopted by prctl.
+        # Grandchildren become our direct children on their parents' exit.
+        # Only the kernel's ECHILD plus an empty listing establishes exhaustion.
         no_children = False
         while True:
+            check_deadline()
             try:
                 pid, _ = os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
@@ -188,9 +201,8 @@ def stop_children(active):
                 break
         if not remaining and no_children:
             return leaked
-        # Repeat after reparenting/forks, even when the first snapshot was empty.
-        # Do not return with an unkillable child and falsely claim containment.
         time.sleep(.02)
+    raise TimeoutError('contract cleanup incomplete: pass limit exceeded; children may remain')
 
 
 def run_tasks(tasks, root, output):
@@ -220,7 +232,7 @@ def run_tasks(tasks, root, output):
     leaked = False
     try:
         subreaper = set_subreaper()
-        descendants()  # Refuse an inaccessible /proc before starting any work.
+        direct_children()  # Refuse an inaccessible /proc before starting any work.
         fd = os.pidfd_open(os.getpid())
         os.close(fd)  # Refuse kernels/sandboxes without usable pidfds before spawn.
         while pending or active:

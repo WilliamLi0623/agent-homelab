@@ -3,13 +3,17 @@
 Run after unit tests: python3 tests/ci/mutation_sweep.py [report.json]
 Every case here must be rejected. The positive control is checked separately.
 Mutated YAML is parsed again; no workflow commands/actions are executed.
+Launcher containment mutants also run bounded native probes in scratch copies.
 """
 import copy
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -657,8 +661,8 @@ def python_contract_mutations(source):
         ('drop-runtime-inventory-check', '    validate_partition(ROOT)\n', ''),
         ('drop-temp-isolation', 'TMPDIR=str(directory)', "TMPDIR='/tmp'"),
         ('remove-subreaper', '        subreaper = set_subreaper()', '        subreaper = None'),
-        ('kill-only-process-group', '            signal_descendant(pid, started, signum)',
-         '            os.killpg(pid, signum)'),
+        ('kill-only-process-group', '            signal_child(pid, started, signal.SIGTERM)',
+         '            os.killpg(pid, signal.SIGTERM)'),
         ('swallow-interrupted-spawn', '                    except InterruptedError:\n                        raise\n', ''),
         ('drop-post-exit-descendant-sweep', '                leaked = stop_children(active)', '                leaked = False'),
         ('skip-nested-inventory', "directory.rglob('test*.py')", "directory.glob('test*.py')"),
@@ -666,12 +670,97 @@ def python_contract_mutations(source):
          "    for suite, names in inventories.items():\n        if suite == 'profiles': continue"),
         ('drop-executed-inventory', 'if result.executed != selected:', 'if False:'),
         ('drop-watchdog', 'if time.monotonic() - start >= TASK_TIMEOUT_SECONDS:', 'if False:'),
+        ('signal-non-direct-child', '            signal.pidfd_send_signal(fd, signum)',
+         '            signal.pidfd_send_signal(fd, signum)\n        else:\n            signal.pidfd_send_signal(fd, signum)'),
+        ('skip-child-verification', 'if process_record(pid) == (os.getpid(), started):', 'if True:'),
+        ('skip-start-time-verification', 'if process_record(pid) == (os.getpid(), started):',
+         'if process_record(pid)[0] == os.getpid():'),
+        ('skip-ppid-verification', 'if process_record(pid) == (os.getpid(), started):',
+         'if process_record(pid)[1] == started:'),
+        ('drop-loop-until-echild', 'if not remaining and no_children:', 'if not remaining:'),
+        ('no-cleanup-deadline', 'if time.monotonic() >= deadline:', 'if False:'),
+        ('no-cleanup-pass-limit', 'for _ in range(MAX_CLEANUP_PASSES):', 'while True:'),
     )
     for name, before, after in edits:
         assert before in source, 'missing contract mutation anchor: ' + name
         changed = source.replace(before, after, 1)
         compile(changed, 'synthetic-contract-runner', 'exec')
         yield name, changed
+    selection = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name == 'direct_children')
+    legacy_join = '''def direct_children():
+    records = {}
+    for path in Path('/proc').iterdir():
+        if path.name.isdecimal():
+            try:
+                records[int(path.name)] = process_record(int(path.name))
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+    children = {}
+    for pid, (parent, started) in records.items():
+        children.setdefault(parent, []).append((pid, started))
+    found = {}
+    pending = [os.getpid()]
+    while pending:
+        for pid, started in children.get(pending.pop(), ()):
+            if pid not in found:
+                found[pid] = started
+                pending.append(pid)
+    return found
+'''
+    changed = ''.join(lines[:selection.lineno - 1]) + legacy_join + ''.join(lines[selection.end_lineno:])
+    compile(changed, 'synthetic-contract-runner', 'exec')
+    yield 'restore-proc-join', changed
+
+
+def python_contract_behavior_results():
+    """Prove containment rejection without consulting the policy hash pin."""
+    probes = {
+        'signal-non-direct-child': 'signalling_rechecks_start_time_and_direct_parent_with_real_pidfds',
+        'skip-child-verification': 'signalling_rechecks_start_time_and_direct_parent_with_real_pidfds',
+        'skip-start-time-verification': 'signalling_rechecks_start_time_and_direct_parent_with_real_pidfds',
+        'skip-ppid-verification': 'signalling_rechecks_start_time_and_direct_parent_with_real_pidfds',
+        'drop-loop-until-echild': 'cleanup_requires_echild_even_if_child_listing_is_empty',
+        'no-cleanup-deadline': 'cleanup_deadline_fails_closed_instead_of_waiting_forever',
+        'no-cleanup-pass-limit': 'cleanup_pass_limit_fails_closed',
+        'restore-proc-join': 'stale_ancestor_record_never_signals_a_bystander',
+    }
+    source = (ROOT / 'scripts/run-python-contracts.py').read_text()
+    mutants = dict(python_contract_mutations(source))
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / 'scripts/run-python-contracts.py'
+        path.parent.mkdir()
+        # Only these native tests are selected; the other empty module files
+        # preserve the launcher's exact inventory preflight in the scratch root.
+        for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
+            for module in (ROOT / 'tests' / suite).rglob('test*.py'):
+                destination = root / module.relative_to(ROOT)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.touch()
+        shutil.copyfile(ROOT / 'tests/ci/test_python_contracts.py', root / 'tests/ci/test_python_contracts.py')
+        for name, probe in probes.items():
+            command = [sys.executable, '-B', '-m', 'unittest',
+                       'test_python_contracts.NativeContainment.test_' + probe, '-v']
+            # Each probe must pass on the actual source before its mutant fails;
+            # missing imports or a broken fixture cannot count as a rejection.
+            path.write_text(source)
+            control = subprocess.run(command, cwd=root / 'tests/ci', capture_output=True,
+                                     text=True, timeout=30)
+            if control.returncode != 0:
+                raise AssertionError('native positive control failed: ' + name + '\n' + control.stdout + control.stderr)
+            path.write_text(mutants[name])
+            start = time.monotonic()
+            process = subprocess.run(command, cwd=root / 'tests/ci', capture_output=True,
+                                     text=True, timeout=30)
+            output = process.stdout + process.stderr
+            results.append({'case': 'python-contracts/native/' + name,
+                            'rejected': process.returncode == 1 and 'Ran 1 test' in output
+                                        and 'FAILED (' in output,
+                            'control_exit': control.returncode, 'mutant_exit': process.returncode,
+                            'seconds': time.monotonic() - start, 'command': command, 'output': output})
+    return results
 
 
 def python_contract_results():
@@ -734,7 +823,7 @@ def run():
     base = parse(source)
     POLICY.check(base)
     POLICY.check(parse(yaml(base)))
-    results = python_contract_results()
+    results = python_contract_results() + python_contract_behavior_results()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'workflow.yml'
         for name, text in cases(base):

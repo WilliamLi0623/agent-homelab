@@ -48,7 +48,10 @@ class PolicyRegressionTests(unittest.TestCase):
         results = python_contract_results()
         cases = {result['case'] for result in results}
         for name in ('remove-subreaper', 'kill-only-process-group', 'swallow-interrupted-spawn',
-                     'drop-post-exit-descendant-sweep', 'skip-nested-inventory', 'skip-one-suite-inventory'):
+                     'drop-post-exit-descendant-sweep', 'skip-nested-inventory', 'skip-one-suite-inventory',
+                     'signal-non-direct-child', 'skip-child-verification', 'skip-start-time-verification',
+                     'skip-ppid-verification', 'drop-loop-until-echild', 'no-cleanup-deadline',
+                     'no-cleanup-pass-limit', 'restore-proc-join'):
             self.assertIn('python-contracts/helper/' + name, cases)
         for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
             self.assertIn('python-contracts/unassigned-module/' + suite + '/nested/test_unassigned.py', cases)

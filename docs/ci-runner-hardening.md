@@ -444,7 +444,7 @@ fails with the task's name. Cancellation or an exception also aborts the queue;
 an aborted queue has retained logs but does not claim a complete result report.
 No retry or ignored failure is part of this contract.
 
-The supervising launcher requires **Linux**, a readable `/proc` process tree,
+The supervising launcher requires **Linux**, readable `/proc` child lists and process records,
 `prctl(PR_SET_CHILD_SUBREAPER)` and Python/kernel pidfd support. It enables child
 subreaping before spawning any task and aborts before work if that setup fails;
 there is no process-group fallback and no additional privilege. Signals latch
@@ -453,11 +453,28 @@ cannot be swallowed as an ordinary executable launch error. Children do not
 inherit blocked cancellation signals.
 
 On every supervisor exit path (including success, failed tasks, watchdog expiry,
-SIGTERM/SIGINT and exceptions), cleanup walks the `/proc` parent chains and
-signals descendants by pidfd, independent of process groups. Orphans from
-`setsid`, `setpgrp` and double forks are adopted by the subreaper. Cleanup sends
-SIGTERM, escalates to SIGKILL after a half-second grace, repeatedly scans for
-new/reparented descendants, and reaps with `waitpid` until no children remain.
+SIGTERM/SIGINT and exceptions), cleanup reads only the launcher's own
+`/proc/<pid>/task/*/children` lists. It selects **direct children only** and
+signals through pidfds, independent of process groups. After opening each pidfd,
+it rechecks both the start time and current parent PID immediately before the
+signal. There is no join of separately sampled numeric ancestry records: a
+reused intermediate PID cannot connect an unrelated tree to the launcher.
+The launcher is single-threaded, its cancellation handlers only latch a flag,
+and it does not reap between selection and signalling. A direct child's PID
+cannot be reused until this launcher reaps it; the pidfd pins the signal target
+across the final identity check. These properties, together with the parent
+recheck, prevent selection of an unrelated bystander.
+
+Each cleanup pass sends SIGTERM to direct children, allows up to a half-second
+grace, then sends SIGKILL to that pass's verified children. Orphans from
+`setsid`, `setpgrp` and double forks are adopted by the subreaper; grandchildren
+become direct children when their parents exit and are handled on the next
+pass. Cleanup reaps with `waitpid(WNOHANG)` and succeeds only when a pass finds
+**no direct children and `waitpid` returns `ECHILD`**. An empty list alone is
+insufficient. A **10-second overall deadline and 256-pass limit** bound draining,
+including continuous forking. Deadline checks also cover the signal and reap
+loops. Exhaustion raises an explicit `cleanup incomplete` error and fails the
+job without claiming a complete results report.
 A successful shard that leaves a live background child makes the whole queue fail
 with an explicit leak diagnostic and `leaked_descendants: true` in the report.
 Already terminated orphans are reaped without a live-leak failure; a zombie
@@ -466,7 +483,11 @@ as reaped or a missing Popen handle as proof of exit.
 
 This is same-user fixture containment, not a sandbox for hostile privileged
 code. Kernel-uninterruptible or inaccessible children cannot be claimed cleaned;
-cleanup errors fail the job, and an unkillable child can keep the drain waiting.
+cleanup errors or bound exhaustion fail the job and may leave children behind.
+The deadline bounds the polling algorithm; it cannot interrupt a blocked kernel
+operation or guarantee CPU scheduling. Containment assumes the standalone
+single-threaded launcher owns child reaping with normal SIGCHLD disposition;
+it is not an embeddable supervisor with competing reapers.
 **SIGKILL of the launcher itself cannot run cleanup.** GitHub's own runner
 process cleanup and the job's 25-minute ceiling are separate mechanisms, not
 evidence that this launcher drained its children. No live runner or reset
@@ -556,6 +577,50 @@ Go build and vet passed. Full Go tests remain incomplete in the sandbox:
 listener denials and trust-input/SSH-material failures reproduced on the
 unchanged imported baseline. None is claimed as passing acceptance. No
 production deployment, GitHub change or release gate is closed by this evidence.
+
+### Direct-child cleanup fix-round validation (B3)
+
+On 2026-10-30 the stale-ancestor regression first reproduced an unrelated
+bystander receiving SIGTERM on the original launcher. The replacement direct-child
+algorithm passes all **31 native/inventory launcher regressions**, including the
+previous cancellation and reset-acceptance fixture cases. New probes cover the
+bystander, pidfd-boundary generation and parent checks, a seven-level chain whose
+middle processes exit first, continuous forking, empty-list/ECHILD reconciliation,
+and both cleanup bounds. Bound-exhaustion probes keep real children alive through
+an injected unavailable signal path and verify a nonzero incomplete-cleanup error;
+the test's separate backup subreaper then contains the probe.
+
+The permanent script gate rejects **8,899/8,899** mutations with no survivors.
+Eight new containment mutations are rejected both by policy and by native
+behavioral probes in scratch copies, with passing unmodified controls: signalling
+non-direct children, skipping both identity checks or either check individually,
+omitting ECHILD, removing the deadline or pass limit, and restoring the ancestry
+join. The behavioral probes do not use the full-file hash pin as their oracle.
+
+Five fresh sequential invocations of the parallel queue passed all 21 tasks
+on the same Linux sandbox/toolchain: **519 CI tests, 639 total unittest cases**,
+both offline preflights, the same single AF_UNIX sandbox skip and no reported
+live descendant leaks. All tracked source hashes stayed fixed through every run;
+this documentation timing insertion followed the frozen series.
+
+| Run | CI completion (seconds) | Whole queue (seconds) | Slowest shard (seconds) |
+| --- | ---: | ---: | ---: |
+| 1 | 240.85 | 364.06 | 231.12 |
+| 2 | 288.62 | 406.21 | 288.62 |
+| 3 | 292.38 | 411.53 | 292.38 |
+| 4 | 292.59 | 411.08 | 292.58 |
+| 5 | 292.11 | 411.11 | 292.10 |
+
+The runner-hardening shard was slowest in every run. The first two runs overlapped
+some script/Go validation. These local timings include queue wait and final cleanup
+but exclude checkout, parser installation and GitHub scheduling; actual whole-job
+performance and live cancellation acceptance remain unverified.
+
+Go build/vet and hygiene passed. Full Go tests returned the same 30 failing tests
+in the same 15 packages on this candidate and an untouched clone of the imported
+baseline (20 packages passed; two had no tests). Socket denials and trust-input/SSH
+failures remain environment limitations, not newly demonstrated product failures
+or passing acceptance. No live change or release gate is established here.
 
 ## Supported source gates (WP-9, B18/C-09)
 
