@@ -818,12 +818,102 @@ def python_contract_results():
     return results
 
 
+def backup_reaper_mutations(source):
+    """Mutate only the emergency oracle, independently of the launcher/pin."""
+    edits = (
+        ('skip-ppid', 'if self.child_record(pid) == (os.getpid(), started):',
+         'if self.child_record(pid)[1] == started:', 'backup_rechecks_parent_after_pidfd_open'),
+        ('skip-start-time', 'if self.child_record(pid) == (os.getpid(), started):',
+         'if self.child_record(pid)[0] == os.getpid():', 'backup_rechecks_start_time_after_pidfd_open'),
+        ('drop-subreaper', '        self.assertEqual(self.libc.prctl(36, 1, 0, 0, 0), 0)',
+         '        pass', 'backup_stale_direct_record_never_signals_bystander'),
+        ('ignore-subreaper-failure', '        self.assertEqual(self.libc.prctl(36, 1, 0, 0, 0), 0)',
+         '        self.libc.prctl(36, 1, 0, 0, 0)', 'backup_subreaper_failure_prevents_spawn'),
+        ('drop-echild', 'if not children and no_children:', 'if not children:',
+         'backup_requires_echild_after_empty_list'),
+        ('drop-deadline', 'if time.monotonic() >= deadline:', 'if False:',
+         'backup_deadline_fails_closed'),
+        ('drop-pass-limit', 'for _ in range(self.cleanup_passes):', 'while True:',
+         'backup_pass_limit_fails_closed'),
+    )
+    for name, before, after, probe in edits:
+        assert before in source, 'missing backup mutation anchor: ' + name
+        changed = source.replace(before, after, 1)
+        compile(changed, 'synthetic-backup-reaper', 'exec')
+        yield name, changed, probe
+    import ast
+    tree = ast.parse(source)
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+               and node.name == 'NativeContainment')
+    cleanup = next(node for node in cls.body if isinstance(node, ast.FunctionDef)
+                   and node.name == 'contain_red_probe')
+    # Deliberately unsafe negative control, run ONLY in the native probe's
+    # scratch helper. Its injected bystander belongs to the outer probe.
+    legacy = '''    def contain_red_probe(self):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            pending, descendants = [os.getpid()], []
+            while pending:
+                parent = pending.pop()
+                try:
+                    children = Path(f'/proc/{parent}/task/{parent}/children').read_text().split()
+                except FileNotFoundError:
+                    continue
+                descendants.extend(map(int, children))
+                pending.extend(map(int, children))
+            for pid in reversed(descendants):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                time.sleep(.01)
+        raise TimeoutError('backup cleanup incomplete')
+'''
+    lines = source.splitlines(keepends=True)
+    changed = ''.join(lines[:cleanup.lineno - 1]) + legacy + ''.join(lines[cleanup.end_lineno:])
+    compile(changed, 'synthetic-backup-reaper', 'exec')
+    yield 'restore-numeric-recursion', changed, 'backup_stale_intermediate_record_never_signals_bystander'
+
+
+def backup_reaper_behavior_results():
+    source = (ROOT / 'tests/ci/test_python_contracts.py').read_text()
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        # No production launcher is even present: containment must stand alone.
+        directory = Path(tmp) / 'tests/ci'
+        directory.mkdir(parents=True)
+        path = directory / 'test_python_contracts.py'
+        for name, changed, probe in backup_reaper_mutations(source):
+            command = [sys.executable, '-B', '-m', 'unittest',
+                       'test_python_contracts.NativeContainment.test_' + probe, '-v']
+            path.write_text(source)
+            control = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=30)
+            if control.returncode != 0:
+                raise AssertionError('backup positive control failed: ' + name + '\n' + control.stdout + control.stderr)
+            path.write_text(changed)
+            start = time.monotonic()
+            process = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=30)
+            output = process.stdout + process.stderr
+            results.append({'case': 'python-contracts/backup/' + name,
+                            'rejected': process.returncode == 1 and 'Ran 1 test' in output
+                                        and 'FAILED (' in output,
+                            'control_exit': control.returncode, 'mutant_exit': process.returncode,
+                            'seconds': time.monotonic() - start, 'command': command, 'output': output})
+    return results
+
+
 def run():
     source = (ROOT / '.github/workflows/ci.yml').read_text()
     base = parse(source)
     POLICY.check(base)
     POLICY.check(parse(yaml(base)))
-    results = python_contract_results() + python_contract_behavior_results()
+    results = (python_contract_results() + python_contract_behavior_results()
+               + backup_reaper_behavior_results())
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'workflow.yml'
         for name, text in cases(base):

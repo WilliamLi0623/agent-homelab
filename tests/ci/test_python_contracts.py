@@ -29,6 +29,9 @@ def wait_for(predicate, timeout=10):
 @unittest.skipUnless(sys.platform == 'linux', 'Linux subreaper and /proc contract')
 class NativeContainment(unittest.TestCase):
     """The test is a backup subreaper so RED probes cannot leave orphan zombies."""
+    cleanup_timeout = 10
+    cleanup_passes = 256
+
     def setUp(self):
         self.libc = ctypes.CDLL(None, use_errno=True)
         self.previous = ctypes.c_int()
@@ -41,37 +44,69 @@ class NativeContainment(unittest.TestCase):
         self.launcher = None
         self.addCleanup(self.contain_red_probe)
 
+    def child_record(self, pid):
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return int(fields[1]), int(fields[19])
+
+    def kill_child(self, pid, started):
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return
+        try:
+            # No reaping between sampling and signalling. Pin the target, then
+            # recheck its generation AND current parent immediately before kill.
+            if self.child_record(pid) == (os.getpid(), started):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        finally:
+            os.close(fd)
+
     def contain_red_probe(self):
-        if self.launcher is not None and self.launcher.poll() is None:
-            self.launcher.kill()
-            self.launcher.wait(timeout=10)
-        # Independent emergency oracle: walk kernel child lists, including
-        # adopted double forks. Only this test's children can be under self.
-        # Production assertions above run BEFORE this emergency containment.
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            pending = [os.getpid()]
-            descendants = []
-            while pending:
-                parent = pending.pop()
+        # Independent of the launcher, which may be broken under mutation.
+        # Never follow a numeric child into another process's child lists.
+        # setUp must enable subreaping before any probe children are spawned.
+        deadline = time.monotonic() + self.cleanup_timeout
+
+        def check_deadline():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('backup cleanup incomplete: deadline expired')
+
+        for _ in range(self.cleanup_passes):
+            check_deadline()
+            children = {}
+            parent = os.getpid()
+            for task in Path(f'/proc/{parent}/task').iterdir():
+                check_deadline()
+                for value in (task / 'children').read_text().split():
+                    check_deadline()
+                    pid = int(value)
+                    try:
+                        ppid, started = self.child_record(pid)
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    if ppid == parent:
+                        children[pid] = started
+            for pid, started in children.items():
+                check_deadline()
+                self.kill_child(pid, started)
+            no_children = False
+            while True:
+                check_deadline()
                 try:
-                    children = Path(f'/proc/{parent}/task/{parent}/children').read_text().split()
-                except FileNotFoundError:
-                    continue
-                descendants.extend(map(int, children))
-                pending.extend(map(int, children))
-            for pid in reversed(descendants):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            try:
-                pid, _ = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    no_children = True
+                    break
+                if pid == 0:
+                    break
+            if not children and no_children:
+                if self.launcher is not None:
+                    self.launcher.poll()  # Synchronize the already reaped handle.
                 return
-            if pid == 0:
-                time.sleep(.01)
-        self.fail('test containment did not reap all probe children')
+            time.sleep(.01)
+        raise TimeoutError('backup cleanup incomplete: pass limit exceeded')
 
     def launch(self, body, *, mode='', tasks=1):
         child = self.directory / 'shard.py'
@@ -209,6 +244,160 @@ time.sleep(60)
         self.assertNotIn(stat.read_text().rsplit(')', 1)[1].split()[0], ('Z', 'X', 'x'))
         self.assertFalse((self.directory / 'bystander-signalled').exists(),
                          'unrelated child received SIGTERM')
+
+    def backup_probe(self, mode):
+        # The outer oracle must adopt leftovers even when the inner helper's
+        # subreaper setup is under mutation. It owns the unrelated bystander.
+        self.assertEqual(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0), 0)
+        unrelated = self.bystander()
+        wrapper = r'''import ctypes, os, signal, sys, time
+from pathlib import Path
+from unittest import mock
+import test_python_contracts as tests
+root, mode, unrelated = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+case = tests.NativeContainment()
+if mode == 'subreaper-failure':
+    refused = mock.Mock(prctl=mock.Mock(side_effect=lambda op, *args: 0 if op == 37 else -1))
+    with mock.patch.object(tests.ctypes, 'CDLL', return_value=refused):
+        case.setUp()
+    (root / 'spawned').touch()
+    raise AssertionError('backup accepted failed subreaper setup')
+case.setUp()
+if os.fork() == 0:
+    for depth in range(3):
+        (root / f'backup-{depth}.pid').write_text(str(os.getpid()))
+        if depth == 2 or os.fork(): break
+        os.setsid()
+    time.sleep(60)
+    os._exit(0)
+tests.wait_for(lambda: (root / 'backup-2.pid').exists())
+first = int((root / 'backup-0.pid').read_text())
+real_read, real_open, real_send = Path.read_text, os.pidfd_open, signal.pidfd_send_signal
+boundary = boundary_read = False
+def opened(pid, *args):
+    global boundary, boundary_read
+    fd = real_open(pid, *args)
+    boundary = (pid == first and mode in ('parent', 'start')
+                and not (root / 'boundary').exists())
+    boundary_read = boundary
+    if boundary: (root / 'boundary').touch()
+    return fd
+def read(path, *args, **kwargs):
+    global boundary_read
+    value = real_read(path, *args, **kwargs)
+    if path.name == 'children' and str(path).startswith('/proc/'):
+        parent = int(path.parts[2])
+        if parent != os.getpid(): (root / 'recursive-read').touch()
+        target = os.getpid() if mode == 'stale-direct' else first
+        if mode in ('stale-direct', 'stale-intermediate') and parent == target:
+            (root / 'injected').touch()
+            return value + f' {unrelated}'
+        if mode == 'empty-first-list' and not (root / 'injected').exists():
+            (root / 'injected').touch()
+            return ''
+    if boundary_read and path == Path(f'/proc/{first}/stat'):
+        boundary_read = False
+        prefix, fields = value.rsplit(')', 1)
+        fields = fields.split()
+        index = 1 if mode == 'parent' else 19
+        fields[index] = str(int(fields[index]) + 1)
+        return prefix + ') ' + ' '.join(fields)
+    return value
+def sent(fd, signum, *args):
+    fields = dict(line.split(':', 1) for line in real_read(Path(f'/proc/self/fdinfo/{fd}')).splitlines())
+    pid = int(fields['Pid'])
+    with (root / 'backup-signals').open('a') as log:
+        log.write(f'{pid} {int(signum)}\n')
+    if boundary: (root / 'invalid-send').touch()
+    if mode not in ('deadline', 'pass-limit'): return real_send(fd, signum, *args)
+case.cleanup_timeout = .15 if mode == 'deadline' else 10
+case.cleanup_passes = 2 if mode == 'pass-limit' else 256
+try:
+    with mock.patch.object(Path, 'read_text', read), \
+            mock.patch.object(os, 'pidfd_open', opened), \
+            mock.patch.object(signal, 'pidfd_send_signal', sent):
+        try:
+            case.contain_red_probe()
+        except TimeoutError as error:
+            (root / 'incomplete').write_text(str(error))
+        else:
+            # Check before the unpatched final cleanup can hide an early return.
+            for depth in range(3):
+                pid = int((root / f'backup-{depth}.pid').read_text())
+                assert not Path(f'/proc/{pid}').exists(), 'backup returned with a live or unreaped child'
+            try:
+                os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                pass
+            else:
+                raise AssertionError('backup returned before ECHILD')
+            (root / 'complete').touch()
+finally:
+    # Remove all injected observations before the probe's own final cleanup.
+    case.cleanup_timeout, case.cleanup_passes = 10, 256
+    case.doCleanups()
+'''
+        log = self.directory / 'backup.log'
+        with log.open('w') as output:
+            self.launcher = subprocess.Popen(
+                [sys.executable, '-B', '-c', wrapper, str(self.directory), mode, str(unrelated.pid)],
+                cwd=ROOT / 'tests/ci', stdout=output, stderr=subprocess.STDOUT)
+        self.launcher.wait(timeout=5)
+        # These assertions precede the outer oracle's cleanup, including on RED.
+        self.assert_bystander_untouched(unrelated)
+        self.assertFalse((self.directory / 'invalid-send').exists(),
+                         'backup signalled after a changed identity at pidfd_open')
+        if mode == 'subreaper-failure':
+            self.assertNotEqual(self.launcher.returncode, 0, log.read_text())
+            self.assertFalse((self.directory / 'spawned').exists())
+            return
+        self.assertEqual(self.launcher.returncode, 0, log.read_text())
+        if mode in ('deadline', 'pass-limit'):
+            self.assertFalse((self.directory / 'complete').exists())
+            error = (self.directory / 'incomplete').read_text()
+            self.assertIn('cleanup incomplete', error)
+            self.assertIn(mode.replace('-', ' '), error)
+        else:
+            self.assertTrue((self.directory / 'complete').exists())
+        self.assertFalse((self.directory / 'recursive-read').exists(),
+                         'backup read a descendant child list')
+        if mode in ('parent', 'start'):
+            self.assertTrue((self.directory / 'boundary').exists())
+        if mode in ('stale-direct', 'empty-first-list'):
+            self.assertTrue((self.directory / 'injected').exists())
+        signals = (self.directory / 'backup-signals').read_text().splitlines()
+        children = {int((self.directory / f'backup-{depth}.pid').read_text()) for depth in range(3)}
+        self.assertTrue(signals)
+        for line in signals:
+            pid, signum = map(int, line.split())
+            self.assertIn(pid, children, 'backup signalled a bystander')
+            self.assertEqual(signum, signal.SIGKILL)
+        for pid in children:
+            self.assertFalse(Path(f'/proc/{pid}').exists(), 'backup child remains alive or unreaped')
+
+    def test_backup_stale_direct_record_never_signals_bystander(self):
+        self.backup_probe('stale-direct')
+
+    def test_backup_stale_intermediate_record_never_signals_bystander(self):
+        self.backup_probe('stale-intermediate')
+
+    def test_backup_rechecks_parent_after_pidfd_open(self):
+        self.backup_probe('parent')
+
+    def test_backup_rechecks_start_time_after_pidfd_open(self):
+        self.backup_probe('start')
+
+    def test_backup_subreaper_failure_prevents_spawn(self):
+        self.backup_probe('subreaper-failure')
+
+    def test_backup_requires_echild_after_empty_list(self):
+        self.backup_probe('empty-first-list')
+
+    def test_backup_deadline_fails_closed(self):
+        self.backup_probe('deadline')
+
+    def test_backup_pass_limit_fails_closed(self):
+        self.backup_probe('pass-limit')
 
     def test_stale_ancestor_record_never_signals_a_bystander(self):
         unrelated = self.bystander()

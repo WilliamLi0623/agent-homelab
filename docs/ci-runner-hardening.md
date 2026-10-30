@@ -488,6 +488,14 @@ The deadline bounds the polling algorithm; it cannot interrupt a blocked kernel
 operation or guarantee CPU scheduling. Containment assumes the standalone
 single-threaded launcher owns child reaping with normal SIGCHLD disposition;
 it is not an embeddable supervisor with competing reapers.
+
+The native probes' emergency reaper is independent of the launcher under test.
+It requires successful subreaper setup before spawning, reads only its own direct
+children, and sends SIGKILL through pidfds after rechecking both parent and start
+time. Success requires an empty child list plus `ECHILD`; a 10-second deadline
+and 256-pass limit raise on incomplete cleanup. Native stale-record and identity
+boundary probes run before outer cleanup, and scratch mutations exercise numeric
+recursion, missing identity/subreaper checks and missing drain bounds.
 **SIGKILL of the launcher itself cannot run cleanup.** GitHub's own runner
 process cleanup and the job's 25-minute ceiling are separate mechanisms, not
 evidence that this launcher drained its children. No live runner or reset
