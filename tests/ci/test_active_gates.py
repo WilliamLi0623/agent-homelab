@@ -23,7 +23,7 @@ class ActiveGates(unittest.TestCase):
         self.workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
 
     def run_openssh_check(self, root, trusted, workspace, path, resolver=None):
-        step = self.workflow['jobs']['go']['steps'][2]
+        step = self.workflow['jobs']['go']['steps'][3]
         self.assertEqual(step['name'], 'Check OpenSSH test dependencies')
         self.assertEqual(step['shell'], '/bin/bash --noprofile --norc -p -e -o pipefail {0}')
         self.assertEqual(self.workflow['jobs']['go']['timeout-minutes'], '20')
@@ -278,12 +278,12 @@ class ActiveGates(unittest.TestCase):
                               process.stderr)
 
     def test_openssh_step_name_and_script_are_pinned(self):
-        step = self.workflow['jobs']['go']['steps'][2]
+        step = self.workflow['jobs']['go']['steps'][3]
         for key, value in (('name', 'Install OpenSSH test dependency'),
                            ('run', 'true'), ('run', step['run'].replace('ssh-keygen', 'ssh'))):
             with self.subTest(key=key, value=value):
                 candidate = copy.deepcopy(self.workflow)
-                candidate['jobs']['go']['steps'][2][key] = value
+                candidate['jobs']['go']['steps'][3][key] = value
                 with self.assertRaises(POLICY.PolicyError):
                     POLICY.check(candidate)
 
@@ -346,6 +346,20 @@ class ActiveGates(unittest.TestCase):
             self.assertIn('tools/provisioning/preflight.py --offline --manifest '
                           'tests/provisioning/fixtures/site-' + site + '.json --artifact-dir '
                           'tests/provisioning/fixtures/artifacts-' + site, scripts)
+
+    def test_self_hosted_jobs_keep_first_trust_check(self):
+        jobs = self.workflow['jobs']
+        expected = {'go', 'race-packages', 'python-contracts', 'umask'}
+        self.assertEqual({job for job, fields in jobs.items()
+                          if fields['runs-on'] == ['self-hosted', 'Linux', 'X64']}, expected)
+        for job in sorted(expected):
+            with self.subTest(job=job):
+                steps = jobs[job]['steps']
+                self.assertTrue(steps[0]['uses'].startswith('actions/checkout@'))
+                self.assertEqual(steps[1], {
+                    'name': 'Check self-hosted runner trust policy',
+                    'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+                    'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'})
 
     def test_new_jobs_cannot_lose_trust_or_required_results(self):
         for job in ('scope', 'profiles', 'python-contracts', 'umask'):

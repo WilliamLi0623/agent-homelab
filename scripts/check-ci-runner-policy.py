@@ -217,6 +217,7 @@ JOB_NAMES = {
 }
 WORKERS = set(JOB_NAMES)
 HEAVY = frozenset({"go", "race-packages", "race", "python-contracts", "umask"})
+HOSTED_JOBS = frozenset({"scope", "required", "race", "ui", "secrets", "profiles"})
 SCOPE_OUTPUTS = {"full": "${{ steps.decide.outputs.full }}"}
 RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"])
 
@@ -258,6 +259,9 @@ plain_branch() {
 '''
 REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
          'with': {'persist-credentials': 'false'}},
+        {'name': 'Check self-hosted runner trust policy',
+         'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+         'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'},
         {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
          'with': {'go-version': '1.24.11', 'cache': 'true'}},
         {'name': 'Check OpenSSH test dependencies',
@@ -352,9 +356,6 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
               'with': {'ref': '${{ github.event.pull_request.head.sha || github.sha }}',
                        'fetch-depth': '0',
                        'persist-credentials': 'false'}},
-             {'name': 'Check self-hosted runner trust policy',
-              'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-              'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'},
              {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
               'with': {'go-version': '1.24.11', 'cache': 'false'}},
              {'name': 'Install pinned secret scanner',
@@ -405,9 +406,6 @@ range="$base_id..$head_id"
 bash scripts/check-commit-identity.sh "$range"'''}]}
 REVIEWED_STEPS.update({'profiles': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
                'with': {'persist-credentials': 'false'}},
-              {'name': 'Check self-hosted runner trust policy',
-               'run': '/bin/bash -p scripts/check-ci-runner-policy.sh',
-               'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
               {'name': 'Install pinned test parser',
                'run': 'python3 -m venv "$RUNNER_TEMP/wp9-python"\n'
                       '"$RUNNER_TEMP/wp9-python/bin/python" -m pip install '
@@ -801,10 +799,11 @@ def check_ci(workflow):
                     "only a runner-only matrix may vary worker execution")
         if job == "scope":
             require(fields.get("outputs") == SCOPE_OUTPUTS, "scope outputs must match the exact contract")
-            require(fields.get("permissions") == {"contents": "read"}, "scope needs explicit contents: read")
-            require(fields.get("runs-on") == "ubuntu-24.04", "scope requires literal ubuntu-24.04")
-        elif job == "race":
-            require(fields.get("runs-on") == "ubuntu-24.04", "race status job requires literal ubuntu-24.04")
+        if job in HOSTED_JOBS:
+            require(fields.get("runs-on") == "ubuntu-24.04", "hosted job requires literal ubuntu-24.04")
+            if job != "race":
+                require(fields.get("permissions") == {"contents": "read"},
+                        "hosted code job needs explicit contents: read")
         else:
             runner_choices(fields)
         check_steps(job, fields)

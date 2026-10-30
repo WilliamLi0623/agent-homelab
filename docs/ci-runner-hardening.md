@@ -3,8 +3,10 @@
 The owner selected self-hosted CI on 2026-10-16 (WP1S, audit A01/C-01),
 then authorized a **status-only GitHub-hosted aggregate** in WP1SFIX, the
 **Git-only hosted scope decision** for the CI scope change and the
-**status-only hosted race summary** for PR-B. All other jobs retain the
-self-hosted runner selectors.
+**status-only hosted race summary** for PR-B. The owner-approved PR-C exception
+moves exactly `ui`, `secrets` and `profiles` to GitHub-hosted runners.
+Go build/tests, race packages, Python/offline contracts and umask tests retain
+the self-hosted runner selectors.
 The workflow's worker gates and offline policy tests are source controls only.
 **A01/C-01 end-to-end acceptance remains OPEN.** Reported live results below
 do not independently verify runner isolation or required-check enforcement.
@@ -126,10 +128,15 @@ and quoted keys do not bypass the policy. Only UI's `working-directory: ui`
 default is allowed. Shell overrides, skipped steps, changed tests, continued
 errors, changed timeouts and unreviewed strategies fail closed.
 
-In jobs that invoke it, the policy is the **first validation step, immediately after the mandatory
+In every self-hosted CI job (`go`, `race-packages`, `python-contracts`, `umask`),
+the policy is the **first validation step, immediately after the mandatory
 pinned checkout**, with no step-level `if`, environment or working-directory
 override. It precedes setup actions and all other run steps. Checkout must come
 first to load the submitted checker instead of executing a stale workspace.
+The Go job now includes this step too. Hosted jobs omit this self-hosted-only
+check; their routing, trust guards and execution contracts remain pinned by the
+same checker and offline tests. The separate manual reset-acceptance workflow
+retains its reviewed inline probe without a checkout or repository scripts.
 This ordering is not an external admission gate for parallel workers.
 
 All run steps pin `/bin/bash --noprofile --norc -p -e -o pipefail {0}`. The
@@ -223,8 +230,8 @@ privilege restrictions.
 
 ## Label migration order
 
-The checked-in worker selector remains `[self-hosted, Linux, X64]` so this patch
-does not require an unregistered label. The checker also admits the intended
+The remaining self-hosted worker selector is `[self-hosted, Linux, X64]` so this
+patch does not require an unregistered label. The checker also admits the intended
 `[self-hosted, homelab-selfhosted]` selector; no deployed label is inferred.
 
 1. Prepare and verify the isolated replacement runners and repository-restricted
@@ -232,7 +239,7 @@ does not require an unregistered label. The checker also admits the intended
    the allowlist empty and PR execution disabled.
 2. Register `homelab-selfhosted` on those runners, retaining their existing labels.
    Verify matching capacity and isolation before changing workflow routing.
-3. In a reviewed follow-up, change every worker selector to
+3. In a reviewed follow-up, change every self-hosted worker selector to
    `[self-hosted, homelab-selfhosted]`, rerun the policy tests and verify an
    authorized exact-SHA job reaches the intended runner.
 4. Only after successful routing read-back, retire legacy/shadow labels and
@@ -240,7 +247,7 @@ does not require an unregistered label. The checker also admits the intended
    remove a label still selected by an active workflow. For recovery, retain the
    old labels until the new route is proven; do not silently weaken admission.
 
-## Owner-approved hosted scope and status exceptions
+## Owner-approved hosted scope, status and light-job exceptions
 
 `scope` uses literal `ubuntu-24.04`, `contents: read`, a five-minute timeout and
 the same actor, rerun-actor, repository and event trust predicate as other jobs.
@@ -324,12 +331,60 @@ and the full heavy-job trust/scope condition. It has no checkout, actions,
 secrets or repository-code execution: its single pinned shell step receives
 `needs.race-packages.result` through `RACE_RESULT` and requires exactly `success`.
 The checker rejects changes to its permissions, dependencies, result comparison
-and runner, and keeps all other code-running jobs self-hosted. Estimated added
-hosted runtime is about **0.5 minute per run**, well below the free quota at the
-design's observed run volume; actual hosted usage and account quota remain
-unverified. This removes a self-hosted job boundary without moving race tests.
+and runner. This removes a self-hosted job boundary without moving race tests.
+The earlier estimate of about **0.5 minute of runtime** for the status job is
+not a billed-minute estimate; include per-job rounding when budgeting below.
 
-All three hosted jobs' workflow text remains PR-controlled. A PR changing its workflow
+PR-C adds exactly **UI test and build** (`ui`), **Secret scan and public hygiene**
+(`secrets`) and **Hermes profile structure** (`profiles`) on literal
+`ubuntu-24.04`. Together with `scope`, `required` and `race`, these are the
+complete hosted-job allowlist. Every other CI job stays self-hosted and must
+run its trust-policy check. The three light jobs keep their names, job IDs,
+timeouts, dependency-free execution and full actor/rerun-actor/repository/event
+trust guards. Each declares only `permissions: contents: read`, has no deployment
+`environment` or secret references, and checks out with `persist-credentials:
+false`. All action commit pins, UI commands, the pinned gitleaks install and the
+pinned profile parser install stay unchanged. `secrets` retains `fetch-depth: 0`
+and the submitted PR head/event SHA; both history-range scripts remain byte-identical.
+The real-clone tests exercise their physical workspace/toplevel checks on full
+clones, including symlink aliases and refusal of unrelated or shallow checkouts.
+
+This exception relies on GitHub-hosted ephemeral VMs, the read-only checkout
+token, unchanged trust admission and no supplied repository secrets. The light
+jobs need public dependencies rather than a private-network connection. They
+no longer execute `Check self-hosted runner trust policy`, which is reserved
+for the self-hosted jobs. Exact step contracts also forbid adding that step or
+self-hosted labels back to hosted jobs, extra permissions, deployment environments,
+secret/token expressions and unpinned actions. The two hosted status jobs retain
+`contents: none`; they do not acquire checkout permissions.
+
+**Hosted-minute budget (estimate, not a measured hosted run):** using the supplied
+2026-10-29 design's timings and whole-minute per-job rounding for standard Linux,
+budget the following billed minutes per admitted run:
+
+| Jobs | Estimated hosted minutes |
+| --- | --- |
+| `secrets` | 2-3 |
+| `ui` | 1-2 |
+| `profiles` | 1 |
+| `scope` + `required` | 2 |
+| `race` (full suite only) | 1 |
+| Total, full suite / light suite | **7-9 / 6-8** |
+
+The newly moved jobs add **4-6 minutes per run**. Python/offline contracts and
+all Go test execution remain self-hosted to avoid their much larger hosted
+cost. For the owner's **2,000 minutes/month** private-repository budget, planning
+for 150 full-suite-equivalent runs uses about **1,050-1,350 minutes**, leaving
+650-950 for reruns, cold installs and other workflows. This is a planning envelope,
+not a workflow-enforced limit. The design's historical volume of about 305 runs
+per month would consume roughly **1,830-2,745 minutes**, depending on scope and
+duration, and cannot be claimed to stay well below 2,000. Confirm actual usage,
+account allowance and spending limits before relying on the quota headroom;
+none is verified here. Cold dependency installs or reruns can increase usage.
+Quota exhaustion or hosted outages can block the required check and therefore
+merges. This patch neither changes billing settings nor adds automatic fallback.
+
+All six hosted jobs' workflow text remains PR-controlled. A PR changing its workflow
 and checker can bypass source policy; these jobs are not an external security
 boundary. Runner-group restrictions, outside-collaborator approval, disabled fork
 workflows, required-check enforcement and external admission/isolation still need
