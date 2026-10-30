@@ -166,8 +166,13 @@ def terminal_group(entry, before, seen_tasks):
 
     def snapshot():
         tasks = list((entry / 'task').iterdir())
-        if (not tasks or any(not re.fullmatch(r'[1-9][0-9]*', task.name)
-                             for task in tasks)):
+        if not tasks:
+            # Proc can expose an empty task directory during final teardown.
+            # This is incomplete evidence, not terminal proof. Use the existing
+            # bounded per-entry retry with the original leader/seen-task pins;
+            # only a vanished entry or a fresh complete group can settle it.
+            raise FileNotFoundError('terminal task listing unavailable')
+        if any(not re.fullmatch(r'[1-9][0-9]*', task.name) for task in tasks):
             raise ValueError('invalid terminal task listing')
         records = {task.name: terminal_record(task) for task in tasks}
         if records.get(entry.name) != leader:
@@ -211,6 +216,20 @@ def workers(expected=None, proc=None, expected_uid=None):
         if not entry.name.isdecimal():
             continue
         try:
+            # One kernel-link read is enough to ignore an unrelated executable;
+            # do not open/parse stat for every build subprocess. This is only a
+            # prefilter, never the executable used to authenticate a Worker.
+            try:
+                candidate = os.readlink(str(entry) + '/exe')
+            except (FileNotFoundError, ProcessLookupError):
+                candidate = None  # Still requires the full exit/group proof.
+            if (candidate is not None and candidate.rsplit('/', 1)[-1]
+                    not in ('Runner.Worker', 'Runner.Worker (deleted)')):
+                continue
+            # Bracket a NEW readlink with incarnation reads. Reusing the
+            # prefilter result here could splice a prior PID's executable onto
+            # a replacement process's PPID/starttime. Exec after an unrelated
+            # sample is observed on the next scan, as with the old single read.
             before = incarnation(entry)
             # /proc/PID/exe is a kernel link, not a comm supplied by job code.
             retried = False
@@ -229,6 +248,8 @@ def workers(expected=None, proc=None, expected_uid=None):
                             executable_link = thread / 'exe'
                     if retried and before != incarnation(entry):
                         raise ValueError('process identity changed during scan')
+                    if candidate is not None and executable != candidate:
+                        raise ValueError('candidate executable changed during scan')
                     break
                 except (FileNotFoundError, ProcessLookupError):
                     # A vanished process needs no further thread retries. Let

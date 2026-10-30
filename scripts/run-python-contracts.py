@@ -31,12 +31,15 @@ CI_SHARDS = (
     ('test_active_gates',),
     ('test_runner_identity_fix',),
     ('test_scope_decision',),
+    ('test_runner_witness_liveness',),
+    ('test_runner_scan_cost',),
+    ('test_runner_scan_benchmark',),
     ('test_inert_paths',),
     ('test_python_contracts',),
 )
 # Hardening reserves two executing workers; the other fixture pools use one
 # worker in shard mode. Protocol fixture subprocesses are not additional suites.
-CI_SLOTS = (1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+CI_SLOTS = (1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
 SUITE_MODULES = {
     'provisioning': ('test_dual_site_cli', 'test_hermes_artifacts', 'test_preflight', 'test_reproducible'),
     'profiles': ('test_ops_config', 'test_templates'),

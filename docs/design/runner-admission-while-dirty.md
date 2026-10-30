@@ -1,5 +1,14 @@
 # Runner admission while the guest is dirty
 
+> **NOT INSTALLED — source only.** Following the owner's 2026-10-27 rollback
+> decision, the live runner runs the pre-W11 witness. These reviewed witness
+> liveness and scan-cost changes are merged as source for a possible future
+> deployment; no installation or measurement of these changes on the live runner
+> has happened. Benchmark acceptance (**p99 scan time at 3,000 steady processes
+> <= 100 ms and at least 4x lower than the pre-change p99 measured in the same
+> run**) is **NOT demonstrated live**. Behavior below describes source contracts
+> and future acceptance procedures; dated operational reports are historical.
+
 **W11b — owner-selected B+C, 2026-10-25; source and synthetic fixtures only.
 BOUNDED CLOSURE. A01/C-01 remains OPEN.** The original 2026-10-19 option
 analysis below is historical context, not the current implementation or an
@@ -110,8 +119,17 @@ The [reset/egress runbook](../runbooks/runner-reset-egress.md),
 [hardening checklist](../ci-runner-hardening.md) describe the current source
 controls and their limits. Source inspection for this proposal found:
 
-- The root witness samples processes twice per second. It retains a job
-  counter, observation gaps, generation and monotonic scan progress. A scan
+- At the original proposal base, the root witness waited 0.5 seconds after
+  each process scan. The uninstalled WITFIX2 source reduces that wait to 0.2
+  seconds. Its criterion is
+  **p99 scan time at 3,000 steady processes <= 100 ms and at least 4x lower than
+  the pre-change p99 measured in the same run**, with p50/p90/p99 reported.
+  This criterion is **NOT demonstrated live**; these changes have not been
+  measured on the live runner.
+  Scan + 0.2 s sleep + durable counter writes must stay well under
+  `MAX_SCAN_NS = 1 s`; a median alone does not establish this margin.
+  It retains a job counter, observation gaps, generation
+  and monotonic scan progress. A scan
   gap over one second is DIRTY; the service watchdog is ten seconds.
 - The runner depends on the witness and egress services through `BindsTo`
   and `After`. A recovered short witness stall can mark the guest DIRTY
