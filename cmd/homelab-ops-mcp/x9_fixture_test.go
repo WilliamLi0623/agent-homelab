@@ -38,6 +38,7 @@ type x9HTTP struct {
 	keys     map[string]string
 	lose     string
 	deny     string
+	onPoll   func(kind string, poll int)
 }
 
 func (h *x9HTTP) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -61,6 +62,9 @@ func (h *x9HTTP) RoundTrip(r *http.Request) (*http.Response, error) {
 			p.t.Fatal("poll preceded durable original task receipt")
 		}
 		h.polls[path]++
+		if h.onPoll != nil {
+			h.onPoll(task["type"].(string), h.polls[path])
+		}
 		if task["type"] == h.deny {
 			rec.WriteHeader(http.StatusForbidden)
 			_, _ = rec.Write([]byte(`{"data":null}`))
@@ -189,7 +193,13 @@ func (f *x9Fixture) restartProduction() {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	f.pve = opsmcp.NewProxmoxHTTP(opsmcp.ProxmoxHTTPConfig{BaseURL: f.cfg.PVEBaseURL, Node: f.cfg.PVENode, Pool: f.cfg.Pool, Token: f.cfg.Token, RootCAs: f.cfg.PVERootCAs, WorkerHosts: f.cfg.WorkerHosts, Client: &http.Client{Transport: f.http}, TaskWaitTimeout: time.Second, TaskPollInterval: 10 * time.Millisecond})
+	// The fake completes each task on its second poll, after checking durable
+	// receipt ordering. This is a protocol test, not a one-second performance
+	// test: create shares one budget across clone/config/boot and journal fsyncs.
+	// Use the adapter's largest supported budget so scheduler/IO delays do not
+	// manufacture UNKNOWN. Lost/denied replies still fail closed immediately;
+	// production deadline/clock behavior is covered in opsmcp's task-wait tests.
+	f.pve = opsmcp.NewProxmoxHTTP(opsmcp.ProxmoxHTTPConfig{BaseURL: f.cfg.PVEBaseURL, Node: f.cfg.PVENode, Pool: f.cfg.Pool, Token: f.cfg.Token, RootCAs: f.cfg.PVERootCAs, WorkerHosts: f.cfg.WorkerHosts, Client: &http.Client{Transport: f.http}, TaskWaitTimeout: 10 * time.Minute, TaskPollInterval: 10 * time.Millisecond})
 	f.server = opsmcp.NewServer(f.pve, f.ssh, f.cfg, opsmcp.NewAuditLogger(&f.audit))
 }
 
