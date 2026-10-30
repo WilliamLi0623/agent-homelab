@@ -616,6 +616,13 @@ def cases(base):
                   'include', [])
     yield changed('new-job-not-in-needs', ['jobs'], 'unexpected', copy.deepcopy(jobs['go']))
     yield changed('missing-required', ['jobs'], 'required', remove=True)
+    for timeout in ('20', '9', '0', None):
+        yield changed('python-contracts/timeout/' + str(timeout), ['jobs', 'python-contracts'],
+                      'timeout-minutes', timeout, remove=timeout is None)
+    for suffix in (' || true', ' &\nwait', '\nexit 0'):
+        yield changed('python-contracts/masked-status/' + repr(suffix),
+                      ['jobs', 'python-contracts', 'steps', 3], 'run',
+                      jobs['python-contracts']['steps'][3]['run'].strip() + suffix)
     yield changed('policy/conditional-true', ['jobs', 'go', 'steps', 1], 'if', 'true')
     yield changed('policy/unprotected-parent-bash', ['jobs', 'go', 'steps', 1],
                   'run', 'bash scripts/check-ci-runner-policy.sh')
@@ -624,12 +631,95 @@ def cases(base):
     yield 'yaml/folded-scripts', text.replace('run: |', 'run: >')
 
 
+def python_contract_mutations(source):
+    """Mutate the executable launcher, not just its pinned workflow invocation."""
+    import ast
+    tree = ast.parse(source)
+    partition = next(node for node in tree.body if isinstance(node, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == 'CI_SHARDS' for t in node.targets))
+    groups = ast.literal_eval(partition.value)
+    lines = source.splitlines(keepends=True)
+    for name, changed in (('drop-shard', groups[:-1]),
+                          ('duplicate-module', groups + (groups[0],)),
+                          ('empty-shard', ((),) + groups[1:])):
+        yield name, ''.join(lines[:partition.lineno - 1]) + 'CI_SHARDS = ' + repr(changed) + '\n' + ''.join(lines[partition.end_lineno:])
+    edits = (
+        ('drop-exit-status-check', "return int(any(result['exit_code'] != 0 for result in ordered))", 'return 0'),
+        ('ignore-crash', 'status = process.poll()', 'status = process.poll()\n                if status is not None and status < 0: status = 0'),
+        ('unbounded-parallelism', 'MAX_PROCESSES = 6', 'MAX_PROCESSES = 1000000'),
+        ('drop-slot-check', 'if slots > available:', 'if False:'),
+        ('drop-pool-budget', "HOMELAB_CI_SHARD='1'", "HOMELAB_CI_SHARD='0'"),
+        ('drop-profiles', "('profiles', 'profiles'), ", ''),
+        ('drop-provisioning', "('provisioning', 'provisioning'),", ''),
+        ('drop-recovery', ", ('recovery', 'contracts')", ''),
+        ('drop-offline-a', "('a', 'b')", "('b',)"),
+        ('drop-offline-b', "('a', 'b')", "('a',)"),
+        ('drop-runtime-inventory-check', '    validate_partition(ROOT)\n', ''),
+        ('drop-temp-isolation', 'TMPDIR=str(directory)', "TMPDIR='/tmp'"),
+    )
+    for name, before, after in edits:
+        assert before in source, 'missing contract mutation anchor: ' + name
+        changed = source.replace(before, after, 1)
+        compile(changed, 'synthetic-contract-runner', 'exec')
+        yield name, changed
+
+
+def python_contract_results():
+    source = (ROOT / 'scripts/run-python-contracts.py').read_text()
+    POLICY.check_python_contracts(ROOT)
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / 'scripts/run-python-contracts.py'
+        path.parent.mkdir()
+        directory = root / 'tests/ci'
+        directory.mkdir(parents=True)
+        for module in (ROOT / 'tests/ci').rglob('test*.py'):
+            destination = directory / module.relative_to(ROOT / 'tests/ci')
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.touch()
+        path.write_text(source)
+        POLICY.check_python_contracts(root)
+        for name, changed in python_contract_mutations(source):
+            path.write_text(changed)
+            try:
+                POLICY.check_python_contracts(root)
+            except POLICY.PolicyError:
+                rejected = True
+            else:
+                rejected = False
+            results.append({'case': 'python-contracts/helper/' + name, 'rejected': rejected})
+        path.write_text(source)
+        for name in ('test_new_unassigned.py', 'testunassigned.py', 'nested/test_unassigned.py'):
+            added = directory / name
+            added.parent.mkdir(exist_ok=True)
+            added.touch()
+            try:
+                POLICY.check_python_contracts(root)
+            except POLICY.PolicyError:
+                rejected = True
+            else:
+                rejected = False
+            results.append({'case': 'python-contracts/unassigned-module/' + name, 'rejected': rejected})
+            added.unlink()
+        removed = next(directory.glob('test*.py'))
+        removed.unlink()
+        try:
+            POLICY.check_python_contracts(root)
+        except POLICY.PolicyError:
+            rejected = True
+        else:
+            rejected = False
+        results.append({'case': 'python-contracts/missing-module', 'rejected': rejected})
+    return results
+
+
 def run():
     source = (ROOT / '.github/workflows/ci.yml').read_text()
     base = parse(source)
     POLICY.check(base)
     POLICY.check(parse(yaml(base)))
-    results = []
+    results = python_contract_results()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'workflow.yml'
         for name, text in cases(base):

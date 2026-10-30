@@ -336,16 +336,28 @@ class ActiveGates(unittest.TestCase):
                     self.assertEqual(result.stdout.splitlines(), ['0022', 'test', './...', '-count=1'])
 
     def test_all_python_suites_and_dual_site_preflight_are_required(self):
+        from test_python_contracts import runner
         jobs = self.workflow['jobs']
-        scripts = '\n'.join(s.get('run', '') for s in jobs['python-contracts']['steps'])
-        for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
-            self.assertIn('-m unittest discover -s tests/' + suite, scripts)
+        self.assertEqual(jobs['python-contracts']['steps'][-1]['run'].strip(),
+                         '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py')
+        run = runner()
+        tasks = {name: command[1:] for name, command, _ in run.contract_tasks()}
+        self.assertEqual(len(tasks), len(run.CI_SHARDS) + 5)
+        for label, directory in (('profiles', 'profiles'), ('provisioning', 'provisioning'),
+                                 ('recovery', 'contracts')):
+            self.assertEqual(tasks['Test ' + label + ' contracts'],
+                             ['-B', '-m', 'unittest', 'discover', '-v', '-s', 'tests/' + directory])
         self.assertIn('tests/profiles/validate_templates.py',
                       '\n'.join(s.get('run', '') for s in jobs['profiles']['steps']))
         for site in ('a', 'b'):
-            self.assertIn('tools/provisioning/preflight.py --offline --manifest '
-                          'tests/provisioning/fixtures/site-' + site + '.json --artifact-dir '
-                          'tests/provisioning/fixtures/artifacts-' + site, scripts)
+            self.assertEqual(tasks['Offline synthetic site ' + site],
+                             ['-B', 'tools/provisioning/preflight.py', '--offline', '--manifest',
+                              'tests/provisioning/fixtures/site-' + site + '.json', '--artifact-dir',
+                              'tests/provisioning/fixtures/artifacts-' + site])
+        for index in range(len(run.CI_SHARDS)):
+            command = tasks[f'Test ci contracts (shard {index + 1})']
+            self.assertEqual(command, ['-B', str(ROOT / 'scripts/run-python-contracts.py'),
+                                       '--ci-shard', str(index + 1)])
 
     def test_self_hosted_jobs_keep_first_trust_check(self):
         jobs = self.workflow['jobs']

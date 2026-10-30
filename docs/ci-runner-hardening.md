@@ -393,6 +393,96 @@ owner read-back above. A01/C-01 stays open. This source change performs no live
 probe or mutation, changes no repository setting, and does not establish GitHub's
 actual skipped-needs or matrix-result behavior.
 
+## In-job Python contract shards (PR-D)
+
+`python-contracts` retains its job ID, name, self-hosted labels, dependency,
+trust guard, permissions, checkout/action pins and first trust-policy check.
+The hosted jobs, scope decision, history-range scripts and result aggregator
+are unchanged. After installing the same pinned parser in the same venv,
+`Test ci contracts` invokes `scripts/run-python-contracts.py` once. GitHub steps
+are sequential, so the three other suites and two offline preflights now appear
+under their original names in the launcher's START/PASS/FAIL log records.
+They share that step and its failure result.
+
+The helper's explicit `CI_SHARDS` table lists every CI test module once, in a
+measured order. Each module is a separate shard; the bounded queue fills slots
+as earlier modules finish. This avoids making a long module wait behind another
+long module in a fixed multi-module group. The same queue includes profiles,
+provisioning, recovery and both offline sites. At most **six execution slots**
+are occupied: hardening reserves two, and every other task reserves one.
+The existing hardening fixture pools use two workers during a sharded run;
+admission and identity-mutation pools use one. Their blocked coordinators do
+not run additional tests. Standalone discovery retains its four-worker pools.
+Native protocol subprocesses and Go compiler children still exist; six is the
+suite/test-worker budget, not a claim that the OS sees only six processes.
+The short concurrency regression also starts bounded synthetic subprocesses.
+
+Both the checker and the launcher compare the literal partition with all
+`tests/ci/**/test*.py` paths, including untracked additions. Duplicates, empty
+shards, missing files and new unassigned modules fail closed. Nested test
+modules require an explicit supported partition change; they are never ignored.
+A selected module that imports unsuccessfully or has no tests fails its shard.
+The checker hashes the entire launcher before parsing its literal partition
+without executing it. Changing selection, concurrency, waiting or error handling
+requires updating that reviewed hash as well as the tests. The workflow command
+and **25-minute timeout** are pinned. Local policy remains PR-controlled and is
+not an external security boundary.
+
+Every process's exit status is collected individually. Nonzero statuses,
+signals and launch errors fail the step; other tasks still finish and each
+failed task's complete log is printed. A missing result cannot become success.
+The launcher prints the retained log directory and writes per-task exit codes,
+start offsets and elapsed seconds to `results.json`. A cancelled or interrupted
+launcher terminates and reaps its active process groups. No retry or ignored
+failure is part of this contract.
+
+Isolation audit: mutable scripts, fake host/guest state, Git clones, mutation
+fixtures, command logs and Unix notification sockets already live in unique
+`TemporaryDirectory` trees. Shared fixture source caches and their scoped mocks
+are process-local. The provisioning cwd change is restored within its process;
+no suite writes a shared source fixture. Each task now receives a distinct
+`TMPDIR`/`TMP`/`TEMP`, a fixed repository cwd and umask `022`. Inherited `GIT_*`
+settings are removed, global/system Git configuration is disabled, and bytecode
+writes are disabled. The stdlib-only fake platform command uses isolated Python
+startup (`-IS`); a native regression proves ambient `sitecustomize` is not run.
+This also removes repeated site initialization from its protocol calls. Synthetic Git tests supply their own identities/config.
+Go's existing module/build caches remain shared using Go's cache synchronization;
+offline validation uses prepared caches with network module lookup disabled. No fixed
+TCP port is introduced. The native Unix-datagram probe skips when the sandbox
+denies sockets; that skip is not live notification acceptance.
+
+The task supplied three prior cancellations at the old 20-minute limit and
+reported 954 seconds for CI contracts plus 221 seconds for the other test
+suites/preflights (about 19.6 minutes before setup). The 25-minute limit provides
+margin for setup, cold caches and host contention; it is a cancellation ceiling,
+not the performance target. Targets remain **five minutes for CI shards** and
+**nine minutes for the whole job**. Offline measurements exclude checkout,
+venv installation and hosted/runner scheduling. Actual self-hosted job timing
+and end-to-end acceptance require an authorized run.
+
+Local validation on 2026-10-30 used Linux, Python 3.14.4, PyYAML 6.0.3,
+Go 1.24.11 and 10 visible CPUs. Profiling ran each original CI module separately;
+all 15 passed, with one sandbox Unix-socket skip. Largest modules were bootstrap
+(233.45 s), drain (213.87 s), hardening (139.98 s), identity (129.45 s), admission
+(99.60 s) and workflow policy (89.11 s). Repeated synthetic subprocesses and
+mutation oracles dominate; history-range tests also perform real local Git clones.
+
+| Measurement | Before (component sums, seconds) | After (five frozen runs, seconds) |
+| --- | ---: | ---: |
+| CI contracts | 1086.24 | 284.46-292.17 |
+| All contract tests and both sites | 1288.45 | 402.55-411.11 |
+
+After timings include queue wait and were measured end to end by the helper;
+before totals sum the per-component profiling measurements. Neither includes
+checkout or parser installation. The first frozen run overlapped the script
+regression/mutation gates. All five runs returned zero for all 21 tasks, with
+identical counts: 498 CI tests, 618 total unittest cases, both preflights and the
+same single Unix-socket skip. Recorded occupancy never exceeded six slots.
+Source hashes stayed fixed across the five runs. The workflow/helper mutation
+sweep rejected all 8,863 cases, including each new sharding failure family.
+The CI-shard target was met locally; complete queues took under seven minutes.
+The actual whole-job nine-minute target remains unverified until runner read-back.
+
 ## Supported source gates (WP-9, B18/C-09)
 
 The required Linux race command is explicitly bounded and names all six

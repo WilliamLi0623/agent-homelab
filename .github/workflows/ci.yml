@@ -495,7 +495,7 @@ jobs:
       github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
     name: 'Python and offline provisioning contracts'
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
         with:
@@ -510,22 +510,7 @@ jobs:
           "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check -r tests/requirements.txt
       - name: 'Test ci contracts'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s tests/ci'
-      - name: 'Test profiles contracts'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s tests/profiles'
-      - name: 'Test provisioning contracts'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s tests/provisioning'
-      - name: 'Test recovery contracts'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s tests/contracts'
-      - name: 'Offline synthetic site a'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" tools/provisioning/preflight.py --offline --manifest tests/provisioning/fixtures/site-a.json --artifact-dir tests/provisioning/fixtures/artifacts-a'
-      - name: 'Offline synthetic site b'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" tools/provisioning/preflight.py --offline --manifest tests/provisioning/fixtures/site-b.json --artifact-dir tests/provisioning/fixtures/artifacts-b'
+        run: '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py'
   umask:
     needs: scope
     if: >-

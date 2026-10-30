@@ -233,7 +233,7 @@ class SafetyMutations(unittest.TestCase):
             sources = {name: hardening.source_text(name) for name in
                        ('worker_identity.py', 'job-witness.sh', 'runner-reset.sh', 'host-admission.sh', 'common.sh')}
             with multiprocessing.get_context('spawn').Pool(
-                    processes=4, initializer=hardening.mutation_worker_init,
+                    processes=hardening.contract_pool_size(1), initializer=hardening.mutation_worker_init,
                     initargs=(str(fixture.bin), sources)) as pool:
                 outcomes = pool.map_async(run_safety_mutant, targets, chunksize=1).get(timeout=hardening.POOL_TIMEOUT)
         finally:

@@ -34,6 +34,12 @@ COMMAND_TIMEOUT = 60
 POOL_TIMEOUT = 600
 
 
+def contract_pool_size(sharded=2):
+    # The launcher reserves two slots for hardening and one for the other
+    # pool-bearing modules. Standalone discovery keeps its four-worker pools.
+    return sharded if os.environ.get('HOMELAB_CI_SHARD') == '1' else 4
+
+
 def source_text(name):
     if name not in SOURCE_CACHE:
         SOURCE_CACHE[name] = (DEPLOY / name).read_text()
@@ -279,7 +285,9 @@ class RunnerArtifacts(unittest.TestCase):
 # copies substitute root checks/path ownership to run unprivileged; production
 # files have no test bypass. Host sync/journal/sleep are stubbed protocol calls;
 # no real pct/systemctl/nft is invoked. Witness fsync is exercised separately.
-FAKE_PCT = r'''#!/usr/bin/python3
+# This fake uses only the stdlib. Isolated startup avoids ambient site hooks
+# and their repeated interpreter cost across thousands of protocol calls.
+FAKE_PCT = r'''#!/usr/bin/python3 -IS
 import json, os, pathlib, sys
 base = pathlib.Path(os.environ['RUNNER_CASE'])
 scenario = os.environ.get('RUNNER_SCENARIO', '')
@@ -2177,7 +2185,7 @@ class ResetControlSuite(unittest.TestSuite):
         try:
             sources = {name: source_text(name) for name in ('runner-reset.sh', 'host-admission.sh', 'common.sh')}
             with multiprocessing.get_context('spawn').Pool(
-                    processes=4, initializer=mutation_worker_init,
+                    processes=contract_pool_size(), initializer=mutation_worker_init,
                     initargs=(str(fixture.bin), sources)) as pool:
                 outcomes = pool.map_async(run_reset_control,
                     [case._testMethodName for case in cases], chunksize=1).get(timeout=POOL_TIMEOUT)
@@ -2326,7 +2334,7 @@ class GuardMutations(unittest.TestCase):
         fixture.setUp()
         try:
             with multiprocessing.get_context('spawn').Pool(
-                    processes=4, initializer=mutation_worker_init,
+                    processes=contract_pool_size(), initializer=mutation_worker_init,
                     initargs=(str(fixture.bin), {'runner-reset.sh': source, 'common.sh': common})) as pool:
                 outcomes = pool.map_async(run_guard_mutant, targets, chunksize=1).get(timeout=POOL_TIMEOUT)
         finally:
