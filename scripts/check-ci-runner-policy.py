@@ -321,7 +321,7 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go build ./...'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go vet ./...'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-         'run': 'go test ./... -count=1'}],
+         'run': 'umask 022\ngo test ./... -count=1'}],
  'race-packages': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
   'with': {'persist-credentials': 'false'}},
  {'name': 'Check self-hosted runner trust policy',
@@ -554,7 +554,7 @@ NEEDS = {job: (["scope", "race-packages"] if job == "race" else
                ["scope"] if job in HEAVY else []) for job in WORKERS}
 RACE_STRATEGY = {'fail-fast': 'false',
                  'matrix': {'include': [{'scope': 'supported ops, bridge and scorer'}]}}
-UMASK_STRATEGY = {'fail-fast': 'false', 'matrix': {'umask': ['022', '077']}}
+UMASK_STRATEGY = {'fail-fast': 'false', 'matrix': {'umask': ['077']}}
 HOSTED_LABELS = frozenset({"ubuntu-latest", "ubuntu-24.04"})
 REQUIRED_SCRIPT = r'''fail() {
   printf '%s\n' 'Required CI work did not satisfy the scope/result contract.' >&2
@@ -770,7 +770,12 @@ def check_ci(workflow):
         allowed_keys = JOB_KEYS | {"outputs"} if job == "scope" else JOB_KEYS
         require(isinstance(fields, dict) and not set(fields) - allowed_keys,
                 "unsupported job mapping or fields")
-        require(fields.get("permissions", {"contents": "read"}) == {"contents": "read"}, "job permissions must be contents: read")
+        if job == "race":
+            require(fields.get("permissions") == {"contents": "none"},
+                    "race status job needs explicit contents: none")
+        else:
+            require(fields.get("permissions", {"contents": "read"}) == {"contents": "read"},
+                    "job permissions must be contents: read")
         require(guarded(fields.get("if"), job),
                 "job {}: missing exact trusted actor, rerun actor, same-repo OWNER and event guards".format(job))
         require(fields.get("name") == JOB_NAMES[job], "job name must match the reviewed execution scope")
@@ -782,7 +787,7 @@ def check_ci(workflow):
         if job == "race-packages":
             require(strategy == RACE_STRATEGY, "supported race scope and fail-fast contract changed")
         elif job == "umask":
-            require(strategy == UMASK_STRATEGY, "both reviewed umasks are required")
+            require(strategy == UMASK_STRATEGY, "only umask 077 belongs in the matrix; go tests pin umask 022")
         elif strategy is not None:
             require(isinstance(strategy, dict), "strategy must be a mapping")
             require(job == "go" and fields.get("runs-on") == "${{ matrix.runner }}",
@@ -798,6 +803,8 @@ def check_ci(workflow):
             require(fields.get("outputs") == SCOPE_OUTPUTS, "scope outputs must match the exact contract")
             require(fields.get("permissions") == {"contents": "read"}, "scope needs explicit contents: read")
             require(fields.get("runs-on") == "ubuntu-24.04", "scope requires literal ubuntu-24.04")
+        elif job == "race":
+            require(fields.get("runs-on") == "ubuntu-24.04", "race status job requires literal ubuntu-24.04")
         else:
             runner_choices(fields)
         check_steps(job, fields)

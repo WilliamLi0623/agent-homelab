@@ -1,9 +1,10 @@
 # Self-hosted CI runner prerequisites
 
 The owner selected self-hosted CI on 2026-10-16 (WP1S, audit A01/C-01),
-then authorized a **status-only GitHub-hosted aggregate** in WP1SFIX and the
-**Git-only hosted scope decision** for the CI scope change. All other jobs
-retain the self-hosted runner selectors.
+then authorized a **status-only GitHub-hosted aggregate** in WP1SFIX, the
+**Git-only hosted scope decision** for the CI scope change and the
+**status-only hosted race summary** for PR-B. All other jobs retain the
+self-hosted runner selectors.
 The workflow's worker gates and offline policy tests are source controls only.
 **A01/C-01 end-to-end acceptance remains OPEN.** Reported live results below
 do not independently verify runner isolation or required-check enforcement.
@@ -50,7 +51,8 @@ Pushes are limited to `main` by the trigger and job condition. Allowlisted manua
 runs can select a revision; review that revision before dispatching it.
 
 Every code checkout uses `persist-credentials: false`. Workflow/job permissions
-are limited to `contents: read` for workers; the hosted aggregate sets
+are limited to `contents: read` for code-running workers; the hosted aggregate
+and race summary set
 `contents: none` (all other permissions also become none). No explicit secrets or token expressions are
 admitted. Checkout still needs its short-lived read token; these settings do not
 make the runner credential-free or remove its ambient filesystem/network access.
@@ -75,7 +77,7 @@ inputs and environment mappings (keys **and values**). Active worker guards
 contain `always()` plus the full trust predicate; dependency failure/skip cannot
 silently add GitHub's implicit `success()` condition. The hosted `scope` job and
 light jobs (UI, secrets/hygiene/identity, profiles) have no dependencies. Heavy
-jobs (Go, race-packages, python-contracts and both umask variants) depend on
+jobs (Go, race-packages, python-contracts and umask `077`) depend on
 `scope`; the heavy race summary depends on both `scope` and `race-packages`.
 Heavy guards append `needs.scope.outputs.full != 'false'`: only an explicit
 `false` skips them, so missing or malformed output still requests testing.
@@ -315,7 +317,19 @@ never interpolated into shell text. It requires scope `success`, FULL exactly
 and unknown results fail. Skipping scope or a light job always fails, even when
 all heavy jobs skipped. Workflow-level path filters and schedules remain forbidden.
 
-Both hosted jobs' workflow text remains PR-controlled. A PR changing its workflow
+The owner-approved PR-B exception moves **Go race detector (ops, bridge and
+scorer packages)** (`race`) to literal `ubuntu-24.04` with explicit
+`contents: none` and a two-minute timeout. It retains `needs: [scope, race-packages]`
+and the full heavy-job trust/scope condition. It has no checkout, actions,
+secrets or repository-code execution: its single pinned shell step receives
+`needs.race-packages.result` through `RACE_RESULT` and requires exactly `success`.
+The checker rejects changes to its permissions, dependencies, result comparison
+and runner, and keeps all other code-running jobs self-hosted. Estimated added
+hosted runtime is about **0.5 minute per run**, well below the free quota at the
+design's observed run volume; actual hosted usage and account quota remain
+unverified. This removes a self-hosted job boundary without moving race tests.
+
+All three hosted jobs' workflow text remains PR-controlled. A PR changing its workflow
 and checker can bypass source policy; these jobs are not an external security
 boundary. Runner-group restrictions, outside-collaborator approval, disabled fork
 workflows, required-check enforcement and external admission/isolation still need
@@ -327,8 +341,13 @@ actual skipped-needs or matrix-result behavior.
 ## Supported source gates (WP-9, B18/C-09)
 
 The required Linux race command is explicitly bounded and names all six
-packages; a missing package is an error. The same list runs without the race
-detector under each of umask `022` and `077` (matrix fail-fast is disabled):
+packages; a missing package is an error. The full Go job's test step explicitly
+sets `umask 022` before `go test ./... -count=1`, covering these packages too;
+its build and vet steps are unchanged. The separate `umask` job runs the same six
+packages without the race detector under `077` only (matrix fail-fast is
+disabled), displayed as **Supported Go packages (umask 077)**. Removing the
+duplicate `022` matrix entry preserves both umask variants. The checker pins
+the explicit Go test umask and the sole `077` matrix entry.
 
 ```sh
 go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=10m

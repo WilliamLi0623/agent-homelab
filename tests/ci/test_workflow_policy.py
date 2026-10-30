@@ -727,6 +727,31 @@ class WorkflowPolicyTests(unittest.TestCase):
                     env={'PATH': os.defpath, 'RACE_RESULT': result}, capture_output=True)
                 self.assertEqual(process.returncode == 0, result == 'success')
 
+    def test_hosted_race_status_contract(self):
+        race = self.workflow['jobs']['race']
+        self.assertEqual(set(race), {'name', 'needs', 'if', 'runs-on', 'permissions',
+                                    'timeout-minutes', 'steps'})
+        self.assertEqual(race['name'], 'Go race detector (ops, bridge and scorer packages)')
+        self.assertEqual(race['runs-on'], 'ubuntu-24.04')
+        self.assertEqual(race['permissions'], {'contents': 'none'})
+        self.assertEqual(race['needs'], ['scope', 'race-packages'])
+        self.assertEqual(race['timeout-minutes'], '2')
+        self.assertEqual(race['steps'], [{
+            'name': 'Require supported ops, bridge and scorer race suites to succeed',
+            'env': {'RACE_RESULT': '${{ needs.race-packages.result }}'},
+            'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
+            'run': 'test "$RACE_RESULT" = success',
+        }])
+        POLICY.check(self.workflow)
+
+    def test_speedup_mutations_are_effective_and_rejected(self):
+        from mutation_sweep import speedup_cases, yaml
+        for name, workflow in speedup_cases(self.workflow):
+            with self.subTest(mutation=name):
+                candidate = parse(yaml(workflow))
+                self.assertNotEqual(candidate, self.workflow)
+                self.reject(candidate)
+
     def test_yaml_matrix_and_each_routing_branch(self):
         import tempfile
         replacement = """    runs-on: ${{ matrix.runner }}
