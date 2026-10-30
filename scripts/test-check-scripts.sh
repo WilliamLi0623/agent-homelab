@@ -1281,6 +1281,13 @@ if [ "$rc" -ne 0 ]; then
   printf '%s\n' "$out"
 fi
 
+# The sharded runner also needs native subprocess/failure/isolation oracles.
+out=$(python3 -B -m unittest discover -s "$here/../tests/ci" -p test_python_contracts.py 2>&1); rc=$?
+assert "Python contract runner subprocess regressions" '[ "$rc" -eq 0 ]'
+if [ "$rc" -ne 0 ]; then
+  printf '%s\n' "$out"
+fi
+
 # Broader permanent sweep: dependency pairs, environments at every level,
 # execution suppression, hosted result restrictions and YAML shell semantics.
 out=$(python3 "$here/../tests/ci/mutation_sweep.py" 2>&1); rc=$?

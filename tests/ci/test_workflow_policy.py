@@ -20,6 +20,43 @@ def parse(text):
 
 
 class PolicyRegressionTests(unittest.TestCase):
+    def test_python_sharding_timeout_and_failure_bypasses_are_rejected(self):
+        import copy
+        workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
+        job = workflow['jobs']['python-contracts']
+        self.assertEqual(job['timeout-minutes'], '25')
+        self.assertEqual(job['steps'][-1]['name'], 'Test ci contracts')
+        self.assertEqual(job['steps'][-1]['run'].strip(),
+                         '\"$RUNNER_TEMP/wp9-python/bin/python\" scripts/run-python-contracts.py')
+        for timeout in ('20', '9', '0', '${{ 25 }}', None):
+            candidate = copy.deepcopy(workflow)
+            fields = candidate['jobs']['python-contracts']
+            if timeout is None:
+                del fields['timeout-minutes']
+            else:
+                fields['timeout-minutes'] = timeout
+            with self.subTest(timeout=timeout), self.assertRaises(POLICY.PolicyError):
+                POLICY.check(candidate)
+        for suffix in (' || true', ' &\nwait', '\nexit 0'):
+            candidate = copy.deepcopy(workflow)
+            candidate['jobs']['python-contracts']['steps'][-1]['run'] += suffix
+            with self.subTest(suffix=suffix), self.assertRaises(POLICY.PolicyError):
+                POLICY.check(candidate)
+
+    def test_python_helper_mutants_and_unassigned_modules_are_rejected(self):
+        from mutation_sweep import python_contract_results
+        results = python_contract_results()
+        cases = {result['case'] for result in results}
+        for name in ('remove-subreaper', 'kill-only-process-group', 'swallow-interrupted-spawn',
+                     'drop-post-exit-descendant-sweep', 'skip-nested-inventory', 'skip-one-suite-inventory',
+                     'signal-non-direct-child', 'skip-child-verification', 'skip-start-time-verification',
+                     'skip-ppid-verification', 'drop-loop-until-echild', 'no-cleanup-deadline',
+                     'no-cleanup-pass-limit', 'restore-proc-join'):
+            self.assertIn('python-contracts/helper/' + name, cases)
+        for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
+            self.assertIn('python-contracts/unassigned-module/' + suite + '/nested/test_unassigned.py', cases)
+        self.assertTrue(all(result['rejected'] for result in results), results)
+
     def test_openssh_script_mutations_are_effective_and_rejected(self):
         import copy
         from mutation_sweep import openssh_script_mutations, yaml
@@ -1052,11 +1089,18 @@ class ResetAcceptanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ('scripts/check-ci-runner-policy.sh', 'scripts/check-ci-runner-policy.py',
-                         'tests/requirements.txt', '.github/workflows/ci.yml',
+                         'scripts/run-python-contracts.py', 'tests/requirements.txt', '.github/workflows/ci.yml',
                          '.github/workflows/runner-reset-acceptance.yml'):
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / name, target)
+            for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
+                directory = root / 'tests' / suite
+                directory.mkdir(parents=True)
+                for module in (ROOT / 'tests' / suite).rglob('test*.py'):
+                    target = directory / module.relative_to(ROOT / 'tests' / suite)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.touch()
             wrapper = root / 'scripts/check-ci-runner-policy.sh'
             workflows = root / '.github/workflows'
             main, manual = workflows / 'ci.yml', workflows / self.path.name

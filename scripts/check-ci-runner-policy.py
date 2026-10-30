@@ -425,32 +425,7 @@ REVIEWED_STEPS.update({'profiles': [{'uses': 'actions/checkout@11d5960a326750d58
                               '--disable-pip-version-check -r tests/requirements.txt',
                        'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
                       {'name': 'Test ci contracts',
-                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s '
-                              'tests/ci',
-                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
-                      {'name': 'Test profiles contracts',
-                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s '
-                              'tests/profiles',
-                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
-                      {'name': 'Test provisioning contracts',
-                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s '
-                              'tests/provisioning',
-                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
-                      {'name': 'Test recovery contracts',
-                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" -m unittest discover -s '
-                              'tests/contracts',
-                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
-                      {'name': 'Offline synthetic site a',
-                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" '
-                              'tools/provisioning/preflight.py --offline --manifest '
-                              'tests/provisioning/fixtures/site-a.json --artifact-dir '
-                              'tests/provisioning/fixtures/artifacts-a',
-                       'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'},
-                      {'name': 'Offline synthetic site b',
-                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" '
-                              'tools/provisioning/preflight.py --offline --manifest '
-                              'tests/provisioning/fixtures/site-b.json --artifact-dir '
-                              'tests/provisioning/fixtures/artifacts-b',
+                       'run': '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py',
                        'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}],
  'umask': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
             'with': {'persist-credentials': 'false'}},
@@ -546,7 +521,7 @@ REVIEWED_STEPS["scope"] = [
      "shell": SHELL, "run": SCOPE_SCRIPT},
 ]
 TIMEOUTS = {"scope": "5", "go": "20", "ui": "15", "secrets": "15", "race-packages": "35", "race": "2",
-            "profiles": "10", "python-contracts": "20", "umask": "15"}
+            "profiles": "10", "python-contracts": "25", "umask": "15"}
 JOB_ENVS = {job: {"GOFLAGS": "-mod=readonly"} for job in ("go", "race-packages", "umask")}
 NEEDS = {job: (["scope", "race-packages"] if job == "race" else
                ["scope"] if job in HEAVY else []) for job in WORKERS}
@@ -877,10 +852,43 @@ def check_file(path):
     check(workflow)
 
 
+# Hash pins the complete launcher: selection, concurrency, environment, waiting
+# and failure propagation require the same review as the workflow's inline text.
+PYTHON_CONTRACTS_SHA256 = 'ad7dc00d8ab3f8a3a9e41883eeecc8be61c542f687a84be59821138880102d93'
+
+
+def check_python_contracts(root):
+    import ast
+    from collections import Counter
+    path = root / 'scripts/run-python-contracts.py'
+    require(stat.S_ISREG(path.lstat().st_mode), 'contract runner must be a regular file')
+    source = path.read_bytes()
+    require(hashlib.sha256(source).hexdigest() == PYTHON_CONTRACTS_SHA256,
+            'contract runner must match the reviewed execution contract')
+    # Parse literal data only; never execute submitted helper code in the checker.
+    literals = {node.targets[0].id: ast.literal_eval(node.value)
+                for node in ast.parse(source).body if isinstance(node, ast.Assign)
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in ('CI_SHARDS', 'SUITE_MODULES')}
+    groups = literals['CI_SHARDS']
+    inventories = {'ci': tuple(name for group in groups for name in group), **literals['SUITE_MODULES']}
+    require(set(inventories) == {'ci', 'profiles', 'provisioning', 'contracts'},
+            'contract suite inventory is incomplete')
+    require(bool(groups) and all(groups), 'CI partition must contain nonempty shards')
+    for suite, names in inventories.items():
+        modules = [name.replace('.', '/') + '.py' for name in names]
+        directory = root / 'tests' / suite
+        discovered = {str(p.relative_to(directory)) for p in directory.rglob('test*.py')}
+        require(bool(discovered) and all(count == 1 for count in Counter(modules).values())
+                and set(modules) == discovered,
+                f'{suite} inventory must cover every test module exactly once')
+
+
 def check_path(path):
     check_requirements(Path(__file__).resolve().parents[1] / "tests/requirements.txt")
     path = Path(path)
     check_file(path)
+    check_python_contracts(Path(__file__).resolve().parents[1])
     if path.parent.name == "workflows":
         require(not path.parent.is_symlink(), "workflow directory symlinks are unsupported")
         require(not (path.parent.parent.name == ".github" and path.parent.parent.is_symlink()),

@@ -3,13 +3,17 @@
 Run after unit tests: python3 tests/ci/mutation_sweep.py [report.json]
 Every case here must be rejected. The positive control is checked separately.
 Mutated YAML is parsed again; no workflow commands/actions are executed.
+Launcher containment mutants also run bounded native probes in scratch copies.
 """
 import copy
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -616,6 +620,13 @@ def cases(base):
                   'include', [])
     yield changed('new-job-not-in-needs', ['jobs'], 'unexpected', copy.deepcopy(jobs['go']))
     yield changed('missing-required', ['jobs'], 'required', remove=True)
+    for timeout in ('20', '9', '0', None):
+        yield changed('python-contracts/timeout/' + str(timeout), ['jobs', 'python-contracts'],
+                      'timeout-minutes', timeout, remove=timeout is None)
+    for suffix in (' || true', ' &\nwait', '\nexit 0'):
+        yield changed('python-contracts/masked-status/' + repr(suffix),
+                      ['jobs', 'python-contracts', 'steps', 3], 'run',
+                      jobs['python-contracts']['steps'][3]['run'].strip() + suffix)
     yield changed('policy/conditional-true', ['jobs', 'go', 'steps', 1], 'if', 'true')
     yield changed('policy/unprotected-parent-bash', ['jobs', 'go', 'steps', 1],
                   'run', 'bash scripts/check-ci-runner-policy.sh')
@@ -624,12 +635,285 @@ def cases(base):
     yield 'yaml/folded-scripts', text.replace('run: |', 'run: >')
 
 
+def python_contract_mutations(source):
+    """Mutate the executable launcher, not just its pinned workflow invocation."""
+    import ast
+    tree = ast.parse(source)
+    partition = next(node for node in tree.body if isinstance(node, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == 'CI_SHARDS' for t in node.targets))
+    groups = ast.literal_eval(partition.value)
+    lines = source.splitlines(keepends=True)
+    for name, changed in (('drop-shard', groups[:-1]),
+                          ('duplicate-module', groups + (groups[0],)),
+                          ('empty-shard', ((),) + groups[1:])):
+        yield name, ''.join(lines[:partition.lineno - 1]) + 'CI_SHARDS = ' + repr(changed) + '\n' + ''.join(lines[partition.end_lineno:])
+    edits = (
+        ('drop-exit-status-check', "return int(leaked or any(result['exit_code'] != 0 for result in ordered))", 'return 0'),
+        ('ignore-crash', 'status = process.poll()', 'status = process.poll()\n                if status is not None and status < 0: status = 0'),
+        ('unbounded-parallelism', 'MAX_PROCESSES = 6', 'MAX_PROCESSES = 1000000'),
+        ('drop-slot-check', 'if slots > available:', 'if False:'),
+        ('drop-pool-budget', "HOMELAB_CI_SHARD='1'", "HOMELAB_CI_SHARD='0'"),
+        ('drop-profiles', "('profiles', 'profiles'), ", ''),
+        ('drop-provisioning', "('provisioning', 'provisioning'),", ''),
+        ('drop-recovery', ", ('recovery', 'contracts')", ''),
+        ('drop-offline-a', "('a', 'b')", "('b',)"),
+        ('drop-offline-b', "('a', 'b')", "('a',)"),
+        ('drop-runtime-inventory-check', '    validate_partition(ROOT)\n', ''),
+        ('drop-temp-isolation', 'TMPDIR=str(directory)', "TMPDIR='/tmp'"),
+        ('remove-subreaper', '        subreaper = set_subreaper()', '        subreaper = None'),
+        ('kill-only-process-group', '            signal_child(pid, started, signal.SIGTERM)',
+         '            os.killpg(pid, signal.SIGTERM)'),
+        ('swallow-interrupted-spawn', '                    except InterruptedError:\n                        raise\n', ''),
+        ('drop-post-exit-descendant-sweep', '                leaked = stop_children(active)', '                leaked = False'),
+        ('skip-nested-inventory', "directory.rglob('test*.py')", "directory.glob('test*.py')"),
+        ('skip-one-suite-inventory', '    for suite, names in inventories.items():',
+         "    for suite, names in inventories.items():\n        if suite == 'profiles': continue"),
+        ('drop-executed-inventory', 'if result.executed != selected:', 'if False:'),
+        ('drop-watchdog', 'if time.monotonic() - start >= TASK_TIMEOUT_SECONDS:', 'if False:'),
+        ('signal-non-direct-child', '            signal.pidfd_send_signal(fd, signum)',
+         '            signal.pidfd_send_signal(fd, signum)\n        else:\n            signal.pidfd_send_signal(fd, signum)'),
+        ('skip-child-verification', 'if process_record(pid) == (os.getpid(), started):', 'if True:'),
+        ('skip-start-time-verification', 'if process_record(pid) == (os.getpid(), started):',
+         'if process_record(pid)[0] == os.getpid():'),
+        ('skip-ppid-verification', 'if process_record(pid) == (os.getpid(), started):',
+         'if process_record(pid)[1] == started:'),
+        ('drop-loop-until-echild', 'if not remaining and no_children:', 'if not remaining:'),
+        ('no-cleanup-deadline', 'if time.monotonic() >= deadline:', 'if False:'),
+        ('no-cleanup-pass-limit', 'for _ in range(MAX_CLEANUP_PASSES):', 'while True:'),
+    )
+    for name, before, after in edits:
+        assert before in source, 'missing contract mutation anchor: ' + name
+        changed = source.replace(before, after, 1)
+        compile(changed, 'synthetic-contract-runner', 'exec')
+        yield name, changed
+    selection = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name == 'direct_children')
+    legacy_join = '''def direct_children():
+    records = {}
+    for path in Path('/proc').iterdir():
+        if path.name.isdecimal():
+            try:
+                records[int(path.name)] = process_record(int(path.name))
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+    children = {}
+    for pid, (parent, started) in records.items():
+        children.setdefault(parent, []).append((pid, started))
+    found = {}
+    pending = [os.getpid()]
+    while pending:
+        for pid, started in children.get(pending.pop(), ()):
+            if pid not in found:
+                found[pid] = started
+                pending.append(pid)
+    return found
+'''
+    changed = ''.join(lines[:selection.lineno - 1]) + legacy_join + ''.join(lines[selection.end_lineno:])
+    compile(changed, 'synthetic-contract-runner', 'exec')
+    yield 'restore-proc-join', changed
+
+
+def python_contract_behavior_results():
+    """Prove containment rejection without consulting the policy hash pin."""
+    probes = {
+        'signal-non-direct-child': 'signalling_rechecks_start_time_and_direct_parent_with_real_pidfds',
+        'skip-child-verification': 'signalling_rechecks_start_time_and_direct_parent_with_real_pidfds',
+        'skip-start-time-verification': 'signalling_rechecks_start_time_and_direct_parent_with_real_pidfds',
+        'skip-ppid-verification': 'signalling_rechecks_start_time_and_direct_parent_with_real_pidfds',
+        'drop-loop-until-echild': 'cleanup_requires_echild_even_if_child_listing_is_empty',
+        'no-cleanup-deadline': 'cleanup_deadline_fails_closed_instead_of_waiting_forever',
+        'no-cleanup-pass-limit': 'cleanup_pass_limit_fails_closed',
+        'restore-proc-join': 'stale_ancestor_record_never_signals_a_bystander',
+    }
+    source = (ROOT / 'scripts/run-python-contracts.py').read_text()
+    mutants = dict(python_contract_mutations(source))
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / 'scripts/run-python-contracts.py'
+        path.parent.mkdir()
+        # Only these native tests are selected; the other empty module files
+        # preserve the launcher's exact inventory preflight in the scratch root.
+        for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
+            for module in (ROOT / 'tests' / suite).rglob('test*.py'):
+                destination = root / module.relative_to(ROOT)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.touch()
+        shutil.copyfile(ROOT / 'tests/ci/test_python_contracts.py', root / 'tests/ci/test_python_contracts.py')
+        for name, probe in probes.items():
+            command = [sys.executable, '-B', '-m', 'unittest',
+                       'test_python_contracts.NativeContainment.test_' + probe, '-v']
+            # Each probe must pass on the actual source before its mutant fails;
+            # missing imports or a broken fixture cannot count as a rejection.
+            path.write_text(source)
+            control = subprocess.run(command, cwd=root / 'tests/ci', capture_output=True,
+                                     text=True, timeout=30)
+            if control.returncode != 0:
+                raise AssertionError('native positive control failed: ' + name + '\n' + control.stdout + control.stderr)
+            path.write_text(mutants[name])
+            start = time.monotonic()
+            process = subprocess.run(command, cwd=root / 'tests/ci', capture_output=True,
+                                     text=True, timeout=30)
+            output = process.stdout + process.stderr
+            results.append({'case': 'python-contracts/native/' + name,
+                            'rejected': process.returncode == 1 and 'Ran 1 test' in output
+                                        and 'FAILED (' in output,
+                            'control_exit': control.returncode, 'mutant_exit': process.returncode,
+                            'seconds': time.monotonic() - start, 'command': command, 'output': output})
+    return results
+
+
+def python_contract_results():
+    source = (ROOT / 'scripts/run-python-contracts.py').read_text()
+    POLICY.check_python_contracts(ROOT)
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / 'scripts/run-python-contracts.py'
+        path.parent.mkdir()
+        for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
+            directory = root / 'tests' / suite
+            directory.mkdir(parents=True)
+            for module in (ROOT / 'tests' / suite).rglob('test*.py'):
+                destination = directory / module.relative_to(ROOT / 'tests' / suite)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.touch()
+        path.write_text(source)
+        POLICY.check_python_contracts(root)
+        for name, changed in python_contract_mutations(source):
+            path.write_text(changed)
+            try:
+                POLICY.check_python_contracts(root)
+            except POLICY.PolicyError:
+                rejected = True
+            else:
+                rejected = False
+            results.append({'case': 'python-contracts/helper/' + name, 'rejected': rejected})
+        path.write_text(source)
+        for suite in ('ci', 'profiles', 'provisioning', 'contracts'):
+            directory = root / 'tests' / suite
+            for name in ('test_new_unassigned.py', 'testunassigned.py', 'nested/test_unassigned.py'):
+                added = directory / name
+                added.parent.mkdir(exist_ok=True)
+                added.touch()
+                try:
+                    POLICY.check_python_contracts(root)
+                except POLICY.PolicyError:
+                    rejected = True
+                else:
+                    rejected = False
+                results.append({'case': 'python-contracts/unassigned-module/' + suite + '/' + name,
+                                'rejected': rejected})
+                added.unlink()
+            removed = next(directory.glob('test*.py'))
+            removed.unlink()
+            try:
+                POLICY.check_python_contracts(root)
+            except POLICY.PolicyError:
+                rejected = True
+            else:
+                rejected = False
+            results.append({'case': 'python-contracts/missing-module/' + suite, 'rejected': rejected})
+            removed.touch()
+    return results
+
+
+def backup_reaper_mutations(source):
+    """Mutate only the emergency oracle, independently of the launcher/pin."""
+    edits = (
+        ('skip-ppid', 'if self.child_record(pid) == (os.getpid(), started):',
+         'if self.child_record(pid)[1] == started:', 'backup_rechecks_parent_after_pidfd_open'),
+        ('skip-start-time', 'if self.child_record(pid) == (os.getpid(), started):',
+         'if self.child_record(pid)[0] == os.getpid():', 'backup_rechecks_start_time_after_pidfd_open'),
+        ('drop-subreaper', '        self.assertEqual(self.libc.prctl(36, 1, 0, 0, 0), 0)',
+         '        pass', 'backup_stale_direct_record_never_signals_bystander'),
+        ('ignore-subreaper-failure', '        self.assertEqual(self.libc.prctl(36, 1, 0, 0, 0), 0)',
+         '        self.libc.prctl(36, 1, 0, 0, 0)', 'backup_subreaper_failure_prevents_spawn'),
+        ('drop-echild', 'if not children and no_children:', 'if not children:',
+         'backup_requires_echild_after_empty_list'),
+        ('drop-deadline', 'if time.monotonic() >= deadline:', 'if False:',
+         'backup_deadline_fails_closed'),
+        ('drop-pass-limit', 'for _ in range(self.cleanup_passes):', 'while True:',
+         'backup_pass_limit_fails_closed'),
+    )
+    for name, before, after, probe in edits:
+        assert before in source, 'missing backup mutation anchor: ' + name
+        changed = source.replace(before, after, 1)
+        compile(changed, 'synthetic-backup-reaper', 'exec')
+        yield name, changed, probe
+    import ast
+    tree = ast.parse(source)
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+               and node.name == 'NativeContainment')
+    cleanup = next(node for node in cls.body if isinstance(node, ast.FunctionDef)
+                   and node.name == 'contain_red_probe')
+    # Deliberately unsafe negative control, run ONLY in the native probe's
+    # scratch helper. Its injected bystander belongs to the outer probe.
+    legacy = '''    def contain_red_probe(self):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            pending, descendants = [os.getpid()], []
+            while pending:
+                parent = pending.pop()
+                try:
+                    children = Path(f'/proc/{parent}/task/{parent}/children').read_text().split()
+                except FileNotFoundError:
+                    continue
+                descendants.extend(map(int, children))
+                pending.extend(map(int, children))
+            for pid in reversed(descendants):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                time.sleep(.01)
+        raise TimeoutError('backup cleanup incomplete')
+'''
+    lines = source.splitlines(keepends=True)
+    changed = ''.join(lines[:cleanup.lineno - 1]) + legacy + ''.join(lines[cleanup.end_lineno:])
+    compile(changed, 'synthetic-backup-reaper', 'exec')
+    yield 'restore-numeric-recursion', changed, 'backup_stale_intermediate_record_never_signals_bystander'
+
+
+def backup_reaper_behavior_results():
+    source = (ROOT / 'tests/ci/test_python_contracts.py').read_text()
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        # No production launcher is even present: containment must stand alone.
+        directory = Path(tmp) / 'tests/ci'
+        directory.mkdir(parents=True)
+        path = directory / 'test_python_contracts.py'
+        for name, changed, probe in backup_reaper_mutations(source):
+            command = [sys.executable, '-B', '-m', 'unittest',
+                       'test_python_contracts.NativeContainment.test_' + probe, '-v']
+            path.write_text(source)
+            control = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=30)
+            if control.returncode != 0:
+                raise AssertionError('backup positive control failed: ' + name + '\n' + control.stdout + control.stderr)
+            path.write_text(changed)
+            start = time.monotonic()
+            process = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=30)
+            output = process.stdout + process.stderr
+            results.append({'case': 'python-contracts/backup/' + name,
+                            'rejected': process.returncode == 1 and 'Ran 1 test' in output
+                                        and 'FAILED (' in output,
+                            'control_exit': control.returncode, 'mutant_exit': process.returncode,
+                            'seconds': time.monotonic() - start, 'command': command, 'output': output})
+    return results
+
+
 def run():
     source = (ROOT / '.github/workflows/ci.yml').read_text()
     base = parse(source)
     POLICY.check(base)
     POLICY.check(parse(yaml(base)))
-    results = []
+    results = (python_contract_results() + python_contract_behavior_results()
+               + backup_reaper_behavior_results())
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'workflow.yml'
         for name, text in cases(base):

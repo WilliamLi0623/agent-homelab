@@ -847,7 +847,7 @@ def admission_mutant(target):
 
 class AdmissionMutations(unittest.TestCase):
     def test_admission_safety_mutants(self):
-        with multiprocessing.get_context('spawn').Pool(4) as pool:
+        with multiprocessing.get_context('spawn').Pool(hardening.contract_pool_size(1)) as pool:
             results = pool.map_async(admission_mutant, ADMISSION_MUTANTS).get(timeout=hardening.POOL_TIMEOUT)
         self.assertEqual(len(results), len(ADMISSION_MUTANTS))
         for name, syntax, failures, errors in results:

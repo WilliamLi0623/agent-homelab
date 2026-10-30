@@ -393,6 +393,243 @@ owner read-back above. A01/C-01 stays open. This source change performs no live
 probe or mutation, changes no repository setting, and does not establish GitHub's
 actual skipped-needs or matrix-result behavior.
 
+## In-job Python contract shards (PR-D)
+
+`python-contracts` retains its job ID, name, self-hosted labels, dependency,
+trust guard, permissions, checkout/action pins and first trust-policy check.
+The hosted jobs, scope decision, history-range scripts and result aggregator
+are unchanged. After installing the same pinned parser in the same venv,
+`Test ci contracts` invokes `scripts/run-python-contracts.py` once. GitHub steps
+are sequential, so the three other suites and two offline preflights now appear
+under their original names in the launcher's START/PASS/FAIL log records.
+They share that step and its failure result.
+
+The helper's explicit `CI_SHARDS` table lists every CI test module once, in a
+measured order. Each module is a separate shard; the bounded queue fills slots
+as earlier modules finish. This avoids making a long module wait behind another
+long module in a fixed multi-module group. The same queue includes profiles,
+provisioning, recovery and both offline sites. At most **six execution slots**
+are occupied: hardening reserves two, and every other task reserves one.
+The existing hardening fixture pools use two workers during a sharded run;
+admission and identity-mutation pools use one. Their blocked coordinators do
+not run additional tests. Standalone discovery retains its four-worker pools.
+Native protocol subprocesses and Go compiler children still exist; six is the
+suite/test-worker budget, not a claim that the OS sees only six processes.
+The short concurrency regression also starts bounded synthetic subprocesses.
+
+Both the checker and the launcher recursively compare the literal `CI_SHARDS`
+and `SUITE_MODULES` inventories with every `test*.py` file under **all four**
+directories: `tests/ci`, `tests/profiles`, `tests/provisioning` and
+`tests/contracts`, including untracked additions and nested non-package
+directories. Duplicates, empty shards, missing files and new unassigned modules
+fail closed. A nested module needs an explicit supported inventory change; it
+cannot silently disappear through `unittest discover`. The internal shard and
+suite modes load only the declared modules. Empty or unimportable modules fail.
+The runner also checks the source files of selected test cases, unique test IDs,
+and the exact selected/executed test counters, including results replayed by the
+fixture pools. Foreign, duplicated or omitted cases fail the shard.
+The checker hashes the entire launcher before parsing its literal inventories
+without executing it. Changing selection, concurrency, waiting or error handling
+requires updating that reviewed hash as well as the tests. The workflow command
+and **25-minute timeout** are pinned. Local policy remains PR-controlled and is
+not an external security boundary.
+
+Every process's exit status is collected individually. Nonzero statuses,
+signals and launch errors fail the step; other tasks still finish and each
+failed task's complete log is printed. A missing result cannot become success.
+The launcher prints the retained log directory and writes per-task exit codes,
+start offsets and elapsed seconds to `results.json` for a completed queue.
+Each task has a **20-minute wall-clock watchdog**; expiry aborts the queue and
+fails with the task's name. Cancellation or an exception also aborts the queue;
+an aborted queue has retained logs but does not claim a complete result report.
+No retry or ignored failure is part of this contract.
+
+The supervising launcher requires **Linux**, readable `/proc` child lists and process records,
+`prctl(PR_SET_CHILD_SUBREAPER)` and Python/kernel pidfd support. It enables child
+subreaping before spawning any task and aborts before work if that setup fails;
+there is no process-group fallback and no additional privilege. Signals latch
+cancellation until the newly spawned handle is registered, so SIGTERM/SIGINT
+cannot be swallowed as an ordinary executable launch error. Children do not
+inherit blocked cancellation signals.
+
+On every supervisor exit path (including success, failed tasks, watchdog expiry,
+SIGTERM/SIGINT and exceptions), cleanup reads only the launcher's own
+`/proc/<pid>/task/*/children` lists. It selects **direct children only** and
+signals through pidfds, independent of process groups. After opening each pidfd,
+it rechecks both the start time and current parent PID immediately before the
+signal. There is no join of separately sampled numeric ancestry records: a
+reused intermediate PID cannot connect an unrelated tree to the launcher.
+The launcher is single-threaded, its cancellation handlers only latch a flag,
+and it does not reap between selection and signalling. A direct child's PID
+cannot be reused until this launcher reaps it; the pidfd pins the signal target
+across the final identity check. These properties, together with the parent
+recheck, prevent selection of an unrelated bystander.
+
+Each cleanup pass sends SIGTERM to direct children, allows up to a half-second
+grace, then sends SIGKILL to that pass's verified children. Orphans from
+`setsid`, `setpgrp` and double forks are adopted by the subreaper; grandchildren
+become direct children when their parents exit and are handled on the next
+pass. Cleanup reaps with `waitpid(WNOHANG)` and succeeds only when a pass finds
+**no direct children and `waitpid` returns `ECHILD`**. An empty list alone is
+insufficient. A **10-second overall deadline and 256-pass limit** bound draining,
+including continuous forking. Deadline checks also cover the signal and reap
+loops. Exhaustion raises an explicit `cleanup incomplete` error and fails the
+job without claiming a complete results report.
+A successful shard that leaves a live background child makes the whole queue fail
+with an explicit leak diagnostic and `leaked_descendants: true` in the report.
+Already terminated orphans are reaped without a live-leak failure; a zombie
+leader with live threads still counts as live. Cleanup never treats a zombie
+as reaped or a missing Popen handle as proof of exit.
+
+This is same-user fixture containment, not a sandbox for hostile privileged
+code. Kernel-uninterruptible or inaccessible children cannot be claimed cleaned;
+cleanup errors or bound exhaustion fail the job and may leave children behind.
+The deadline bounds the polling algorithm; it cannot interrupt a blocked kernel
+operation or guarantee CPU scheduling. Containment assumes the standalone
+single-threaded launcher owns child reaping with normal SIGCHLD disposition;
+it is not an embeddable supervisor with competing reapers.
+
+The native probes' emergency reaper is independent of the launcher under test.
+It requires successful subreaper setup before spawning, reads only its own direct
+children, and sends SIGKILL through pidfds after rechecking both parent and start
+time. Success requires an empty child list plus `ECHILD`; a 10-second deadline
+and 256-pass limit raise on incomplete cleanup. Native stale-record and identity
+boundary probes run before outer cleanup, and scratch mutations exercise numeric
+recursion, missing identity/subreaper checks and missing drain bounds.
+**SIGKILL of the launcher itself cannot run cleanup.** GitHub's own runner
+process cleanup and the job's 25-minute ceiling are separate mechanisms, not
+evidence that this launcher drained its children. No live runner or reset
+acceptance follows from these source tests.
+
+Isolation audit: mutable scripts, fake host/guest state, Git clones, mutation
+fixtures, command logs and Unix notification sockets already live in unique
+`TemporaryDirectory` trees. Shared fixture source caches and their scoped mocks
+are process-local. The provisioning cwd change is restored within its process;
+no suite writes a shared source fixture. Each task now receives a distinct
+`TMPDIR`/`TMP`/`TEMP`, a fixed repository cwd and umask `022`. Inherited `GIT_*`
+settings are removed, global/system Git configuration is disabled, and bytecode
+writes are disabled. The stdlib-only fake platform command uses isolated Python
+startup (`-IS`); a native regression proves ambient `sitecustomize` is not run.
+This also removes repeated site initialization from its protocol calls. Synthetic Git tests supply their own identities/config.
+Go's existing module/build caches remain shared using Go's cache synchronization;
+offline validation uses prepared caches with network module lookup disabled. No fixed
+TCP port is introduced. The native Unix-datagram probe skips when the sandbox
+denies sockets; that skip is not live notification acceptance.
+
+The task supplied three prior cancellations at the old 20-minute limit and
+reported 954 seconds for CI contracts plus 221 seconds for the other test
+suites/preflights (about 19.6 minutes before setup). The 25-minute limit provides
+margin for setup, cold caches and host contention; it is a cancellation ceiling,
+not the performance target. Targets remain **five minutes for CI shards** and
+**nine minutes for the whole job**. Offline measurements exclude checkout,
+venv installation and hosted/runner scheduling. Actual self-hosted job timing
+and end-to-end acceptance require an authorized run.
+
+The original PR-D validation (before the descendant/inventory fix round) on
+2026-10-30 used Linux, Python 3.14.4, PyYAML 6.0.3,
+Go 1.24.11 and 10 visible CPUs. Profiling ran each original CI module separately;
+all 15 passed, with one sandbox Unix-socket skip. Largest modules were bootstrap
+(233.45 s), drain (213.87 s), hardening (139.98 s), identity (129.45 s), admission
+(99.60 s) and workflow policy (89.11 s). Repeated synthetic subprocesses and
+mutation oracles dominate; history-range tests also perform real local Git clones.
+
+| Measurement | Before (component sums, seconds) | After (five frozen runs, seconds) |
+| --- | ---: | ---: |
+| CI contracts | 1086.24 | 284.46-292.17 |
+| All contract tests and both sites | 1288.45 | 402.55-411.11 |
+
+After timings include queue wait and were measured end to end by the helper;
+before totals sum the per-component profiling measurements. Neither includes
+checkout or parser installation. The first frozen run overlapped the script
+regression/mutation gates. All five runs returned zero for all 21 tasks, with
+identical counts: 498 CI tests, 618 total unittest cases, both preflights and the
+same single Unix-socket skip. Recorded occupancy never exceeded six slots.
+Source hashes stayed fixed across the five runs. The workflow/helper mutation
+sweep rejected all 8,863 cases, including each new sharding failure family.
+The CI-shard target was met locally; complete queues took under seven minutes.
+The actual whole-job nine-minute target remains unverified until runner read-back.
+
+### Descendant and inventory fix-round validation
+
+The follow-up used the same Linux sandbox/toolchain and five fresh invocations
+of the parallel queue, with sequential invocations as in the original timing
+protocol. All 21 tasks passed in every run: **512 CI tests, 632 total unittest
+cases**, both preflights and the same single AF_UNIX sandbox skip. Every run
+reported no live descendant leaks. Hashes of the launcher, checker, workflows
+and relevant tests stayed fixed throughout the five runs.
+
+| Run | CI completion (seconds) | Whole queue (seconds) | Slowest task (seconds) |
+| --- | ---: | ---: | ---: |
+| 1 | 265.24 | 384.22 | 265.23 |
+| 2 | 291.66 | 410.81 | 291.65 |
+| 3 | 292.27 | 409.34 | 292.26 |
+| 4 | 291.33 | 410.26 | 291.32 |
+| 5 | 292.02 | 410.85 | 292.01 |
+
+The slowest task in each run was the runner-hardening shard. Whole-queue timing
+includes queue wait and final descendant draining; checkout, parser installation
+and GitHub scheduling are excluded. The first run overlapped the end of
+preliminary validation. These measurements do not establish actual self-hosted
+job timing or live cancellation acceptance.
+
+All **24 launcher regressions** passed, including real SIGTERM/SIGINT, the actual
+reset-acceptance cancel-first fixture, double forks, an interrupt immediately
+after OS spawn, exceptions, watchdog expiry, two failing shards, terminated
+orphan reaping and a child forked during cleanup. Recursive inventory probes
+cover all four suite directories and reject omitted, duplicated or foreign
+execution. The final script gate rejected **8,883/8,883** policy mutations; all
+six required descendant/cancellation/inventory mutants were also caught by
+native behavioral probes in separate scratch copies.
+
+Go build and vet passed. Full Go tests remain incomplete in the sandbox:
+listener denials and trust-input/SSH-material failures reproduced on the
+unchanged imported baseline. None is claimed as passing acceptance. No
+production deployment, GitHub change or release gate is closed by this evidence.
+
+### Direct-child cleanup fix-round validation (B3)
+
+On 2026-10-30 the stale-ancestor regression first reproduced an unrelated
+bystander receiving SIGTERM on the original launcher. The replacement direct-child
+algorithm passes all **31 native/inventory launcher regressions**, including the
+previous cancellation and reset-acceptance fixture cases. New probes cover the
+bystander, pidfd-boundary generation and parent checks, a seven-level chain whose
+middle processes exit first, continuous forking, empty-list/ECHILD reconciliation,
+and both cleanup bounds. Bound-exhaustion probes keep real children alive through
+an injected unavailable signal path and verify a nonzero incomplete-cleanup error;
+the test's separate backup subreaper then contains the probe.
+
+The permanent script gate rejects **8,899/8,899** mutations with no survivors.
+Eight new containment mutations are rejected both by policy and by native
+behavioral probes in scratch copies, with passing unmodified controls: signalling
+non-direct children, skipping both identity checks or either check individually,
+omitting ECHILD, removing the deadline or pass limit, and restoring the ancestry
+join. The behavioral probes do not use the full-file hash pin as their oracle.
+
+Five fresh sequential invocations of the parallel queue passed all 21 tasks
+on the same Linux sandbox/toolchain: **519 CI tests, 639 total unittest cases**,
+both offline preflights, the same single AF_UNIX sandbox skip and no reported
+live descendant leaks. All tracked source hashes stayed fixed through every run;
+this documentation timing insertion followed the frozen series.
+
+| Run | CI completion (seconds) | Whole queue (seconds) | Slowest shard (seconds) |
+| --- | ---: | ---: | ---: |
+| 1 | 240.85 | 364.06 | 231.12 |
+| 2 | 288.62 | 406.21 | 288.62 |
+| 3 | 292.38 | 411.53 | 292.38 |
+| 4 | 292.59 | 411.08 | 292.58 |
+| 5 | 292.11 | 411.11 | 292.10 |
+
+The runner-hardening shard was slowest in every run. The first two runs overlapped
+some script/Go validation. These local timings include queue wait and final cleanup
+but exclude checkout, parser installation and GitHub scheduling; actual whole-job
+performance and live cancellation acceptance remain unverified.
+
+Go build/vet and hygiene passed. Full Go tests returned the same 30 failing tests
+in the same 15 packages on this candidate and an untouched clone of the imported
+baseline (20 packages passed; two had no tests). Socket denials and trust-input/SSH
+failures remain environment limitations, not newly demonstrated product failures
+or passing acceptance. No live change or release gate is established here.
+
 ## Supported source gates (WP-9, B18/C-09)
 
 The required Linux race command is explicitly bounded and names all six
