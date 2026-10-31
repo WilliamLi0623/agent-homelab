@@ -56,7 +56,7 @@ DISABLED = ['terminal', 'browser', 'code_execution', 'delegation',
 
 
 def server(tools):
-    return {'command': '/usr/local/bin/homelab-ops-mcp', 'args': ['stdio'],
+    return {'command': '/usr/local/bin/homelab-ops-mcp', 'args': [],
             'cwd': '/home/<user>', 'connect_timeout': 60, 'timeout': 300,
             'env': dict(ops_config.ENVIRONMENT),
             'tools': {'include': tools, 'exclude': []}}

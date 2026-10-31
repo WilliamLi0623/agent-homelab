@@ -76,7 +76,7 @@ toolsets: ["kanban"] # profile-wide opt-in, fallback only
 mcp_servers:
   homelab-ops-mcp:
     command: "/usr/local/bin/homelab-ops-mcp" # placeholder; confirm live (OPEN)
-    args: ["stdio"] # operator-defined; confirm against the probe server (OPEN)
+    args: [] # homelab-ops-mcp serves MCP over stdio with no arguments.
     cwd: "/home/<user>" # documentation value; set live to the Hermes home
     connect_timeout: 60 # PROVEN default, seconds.
     timeout: 300 # PROVEN accepted per-server key (mcp_tool_common.py:44-57).

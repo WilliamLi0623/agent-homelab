@@ -346,10 +346,11 @@ Provenance: approved probe `hermes-escalation-probe-2026-10-13.md` @
    (`providers.<name>.key_cmd`, `cli-config.yaml.example:223-255`,
    `runtime_provider_custom.py:567-573`; contract: print ONLY the token).
    The live helper command + entry wiring remain OPEN.
-4. `homelab-ops-mcp` executable, argv, and the `idempotency_key` (+
+4. Installed `homelab-ops-mcp` executable and the `idempotency_key` (+
    rollback-confirmation) parameter spellings on mutating tools (surface
    design; confirm against the probe server). Tool NAMES use the P2-assigned
-   surface (`P2-TASK.md:8-10`).
+   surface (`P2-TASK.md:8-10`). The server takes no arguments to serve MCP
+   over stdio; the shared entry and all profile templates use `args: []`.
 5. Actual run budgets remain a P6 decision. W3 requires the two deployment
    inputs above; the Kanban card runtime is the selected run wall budget plus
    300 seconds for readback. Renew the 900-second claim at most every 60 seconds.

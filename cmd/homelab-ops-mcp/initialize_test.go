@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp"
@@ -166,8 +167,28 @@ func TestX2InitializeRefusals(t *testing.T) {
 	}
 }
 
+func TestCommandServingArguments(t *testing.T) {
+	t.Setenv("HOMELAB_OPS_MCP_PVE_BASE_URL", "")
+	path := filepath.Join(t.TempDir(), "journal.json")
+	// No arguments must reach serving configuration, rather than argv refusal.
+	// Missing configuration keeps this check independent of deployment trust IO.
+	code, out, errOut := x2Command(t, path)
+	wantErr := "homelab-ops-mcp: " + opsmcp.ErrInvalidArguments.Error() + ": PVE base URL, node and SSH hosts are required\n"
+	if code != 1 || out != "" || errOut != wantErr {
+		t.Fatalf("serving configuration: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	code, out, errOut = x2Command(t, path, "--help")
+	if code != 0 || !strings.Contains(out, "Without arguments, serves MCP over stdio") || errOut != "" {
+		t.Fatalf("help: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	code, out, errOut = x2Command(t, path, "--version")
+	if code != 0 || out != "homelab-ops-mcp "+version+"\n" || errOut != "" {
+		t.Fatalf("version: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+}
+
 func TestX2CommandStrictArguments(t *testing.T) {
-	for _, args := range [][]string{{"initialize-journal", "extra"}, {"initialize-journal", "--path", "synthetic-private-value"}, {"unknown"}, {"--version", "extra"}, {"--help", "extra"}} {
+	for _, args := range [][]string{{"stdio"}, {"initialize-journal", "extra"}, {"initialize-journal", "--path", "synthetic-private-value"}, {"unknown"}, {"--version", "extra"}, {"--help", "extra"}} {
 		dir := t.TempDir()
 		code, out, errOut := x2Command(t, filepath.Join(dir, "journal.json"), args...)
 		if code != 2 || out != "" || errOut != "homelab-ops-mcp: unsupported arguments\n" {

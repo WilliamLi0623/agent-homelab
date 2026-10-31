@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 import yaml
-from validate_templates import validate_bundle, TemplateError
+from validate_templates import contracts, validate_bundle, TemplateError
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILES = ('planner', 'scheduler', 'runner', 'vm101-runner')
@@ -47,6 +47,23 @@ class TemplateTests(unittest.TestCase):
 
     def test_all_six_actual_templates_and_both_artifact_sets(self):
         self.assertEqual(self.validate(), 6)
+
+    def test_mcp_serves_without_arguments(self):
+        # main.go serves MCP with no arguments; named commands do not serve.
+        # Check the templates and validator independently so they cannot drift
+        # together back to the rejected "stdio" argument.
+        expected = contracts()
+        for filename in FILES[1:]:
+            document = yaml.safe_load((self.templates / filename).read_text())
+            for source, config in (('template', document), ('validator', expected[filename])):
+                with self.subTest(file=filename, source=source):
+                    self.assertEqual(config['mcp_servers']['homelab-ops-mcp']['args'], [])
+
+    def test_mcp_rejects_stdio_argument_in_every_template(self):
+        for filename in FILES[1:]:
+            with self.subTest(file=filename):
+                self.reject_mutation(filename, lambda d:
+                    d['mcp_servers']['homelab-ops-mcp'].update(args=['stdio']))
 
     def test_claim_heartbeat_contract_cannot_drift(self):
         path = self.templates / 'kanban.example.yaml'

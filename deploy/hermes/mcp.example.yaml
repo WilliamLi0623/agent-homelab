@@ -28,13 +28,13 @@
 # separate branch that respawns and retries ONCE). Settle uncertain
 # mutations ONLY with the reconcile_* tools, never by resending.
 # OPEN (confirm against the non-mutating probe server before any
-# Proxmox-mutating tool is wired): the exact executable, its argv, and every
+# Proxmox-mutating tool is wired): the installed executable and every
 # tool name + the idempotency_key parameter spelling on mutating tools.
 
 mcp_servers:
   homelab-ops-mcp:
     command: "/usr/local/bin/homelab-ops-mcp" # placeholder; confirm live (OPEN)
-    args: ["stdio"] # operator-defined; confirm against probe server (OPEN)
+    args: [] # homelab-ops-mcp serves MCP over stdio with no arguments.
     cwd: "/home/<user>" # documentation value; set live to the Hermes home
     connect_timeout: 60 # PROVEN default, seconds.
     timeout: 300 # PROVEN accepted per-server key (mcp_tool_common.py:44-57).
