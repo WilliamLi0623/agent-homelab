@@ -6,6 +6,8 @@
 > `gpt-6.1-sol` review in separate sessions. The task assignment selects the writer;
 > the retained launcher descriptions do not prove updated configuration or authorize
 > identity fallback. Helpers remain deployment-local; no new review is claimed here.
+> The routing authority is now the policy section of [AGENTS.md](../../AGENTS.md); see the
+> [handoff decision record](handoff-decisions-20261031.md).
 
 This page records deployment-specific routing, not a prerequisite for a public
 source build. See [CONTRIBUTING.md](../../CONTRIBUTING.md) for generic roles and

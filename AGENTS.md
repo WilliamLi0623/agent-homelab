@@ -37,16 +37,25 @@ orchestrator chooses the next task and changes dependencies.
 
 ## Current implementation and reviewer policy
 
-Latest owner instruction (2026-10-08): OpenCode Muse is the temporary primary
-implementation coder until both Codex accounts recover. Use Muse Spark 1.3
-Contributor at the configured max effort. The fixed independent reviewer is
-codex-b, GPT-6.1-Sol, reasoning effort high. Invoke
-`/usr/local/bin/homelab-codex-batch` with no arguments. This entry is B-only;
-do not try codex-a, another model, or a lower effort after quota/auth/network
-failure. Record a pending review gate instead of inventing an approval.
+Routing as practised since the 2026-10-19 board checkpoint (recovered quotas;
+the 2026-10-08 Muse-primary instruction is superseded, not restored):
+
+- **Implementation:** the deployment's implementation guest (`<impl-guest>`, a
+  deployment-local name), model `gpt-6-astra`, reasoning effort `xhigh`. It has
+  no GitHub credentials; it returns a patch that the
+  orchestrator imports as a signed commit. Keep exactly one implementation
+  writer per write surface.
+- **Review, always a non-author session on an exact frozen SHA:** a separate
+  `<impl-guest>` session with `gpt-6.1-sol` at `high`, and, for non-trivial code changes, also codex-b
+  `gpt-6.1-sol` at `high` through `/usr/local/bin/homelab-codex-batch` with no
+  arguments. A documentation-only change needs one approving `<impl-guest>` review.
+- **The codex-b entry is B-only;** do not try codex-a, another model, or a lower
+  effort after quota/auth/network failure. Record a pending review gate instead
+  of inventing an approval. No reviewer substitute is adopted
+  ([decision record](docs/development/handoff-decisions-20261031.md)).
 Read the current `docs/development/codex-reviewer-profiles.md` before use.
 
-This supersedes the previous Claude-primary/A-first development policy.
+This supersedes the previous Claude-primary/A-first and Muse-primary development policies.
 Configured logins are not proof of quota recovery; do not silently restore old
 routing. All four harnesses still run as `<agent-user>` with unrestricted passwordless
 sudo and the owner-approved Full access/Danger Mode. Separate profile homes
