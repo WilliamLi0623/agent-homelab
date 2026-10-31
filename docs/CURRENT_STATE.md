@@ -1,5 +1,62 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-10-31, CI speed-up A-D, JIT source step, witness source merge
+
+Updated by the orchestrator at source `main` `309c625` on
+`agent/board-20261031`. Facts come from merged pull requests, their review
+records and fresh CI read-backs on 2026-10-29 to 2026-10-31 (UTC); runtime
+figures are the author's measurements and are **not independently reverified
+in this documentation update**. This checkpoint grants no publication
+approval, closes no V3-ACC row and leaves A01/C-01 **OPEN**.
+
+- **Merged since the rename checkpoint (all source-only unless stated):**
+  #124 one-job (JIT) runner registration design and source, phase 1 only
+  (nothing installed, no credential created); #125 CI `scope` job (pull requests that touch only allowlisted inert
+  documentation, and covered merge pushes, skip the heavy jobs; operator
+  documentation under runbooks, provisioning and evals still runs the full suite); #126 history
+  range hardening for the secret scan, identity check and scope job (verified
+  commit IDs, replacement interpretation disabled, grafts and shallow clones
+  refused,
+  inherited Git variables cleared, byte-exact physical workspace comparison);
+  #127 duplicate umask-022 job removed and the status-only race job moved to a
+  hosted runner; #128 the light jobs (UI, secret scan, profile structure) moved
+  to hosted runners with read-only tokens; #129 the Python contract tests
+  sharded inside the job with a bounded, fail-closed queue that reaps every
+  descendant process; #130 the reviewed witness liveness and scan-cost source
+  merged as **source only, not installed** (the live runner still runs the
+  pre-W11 witness; the touched documents say so); #131 the X9 composed tests no
+  longer depend on a one-second wall-clock budget.
+- **Measured effect:** the Python contract job went from about 19.9 minutes
+  (it had been cancelled three times by its 20-minute timeout) to about 395
+  seconds on the real runner. Whole-run time and hosted-minute use are not yet
+  measured; the documented estimate is 7-9 hosted minutes for a full suite and
+  6-8 for a light suite, and the monthly total may approach the 2,000 minute
+  private-repository allowance. **Owner
+  action:** check the account's Actions usage and spending limit. The
+  orchestrator cannot read billing without an additional token scope, which it
+  did not request.
+- **Operations done at the owner's request:** the live Hermes was upgraded to
+  the latest release, the `<rehearsal-guest>` copy was deleted, the agent CLIs on
+  the two coding guests were upgraded, and the intermediate snapshots of the
+  runner guest were retired (the retained baseline snapshot and one older
+  recovery snapshot are kept).
+- **Known flakes and environment effects:** a heavy job is sometimes cancelled
+  by the old witness shutdown signal; the rule is to rerun the failed jobs
+  after the whole run completes. The X9 tests that failed with
+  `outcome_uncertain` under load are fixed by #131 (deterministic
+  delay-injection reproduction; a plain CPU-contention run did not reproduce it,
+  so no failure-rate claim is made). On the author's host
+  `cmd/homelab-ops-mcp` fails three tests and `tests/profiles` one, identically
+  with and without these changes (trust-input directory permissions and a
+  missing parser pin).
+- **Still open, owner-gated:** JIT phase 2 needs the owner to create a GitHub
+  App limited to a scratch test repository (the orchestrator creates no
+  credential); production cutover is a separate approval. The PR-E idea
+  (pre-warmed Go caches in the baseline snapshot) is postponed. The
+  quota-handoff rule proposals and open decisions, the Kanban "owner refused"
+  finding, and the W12 restricted Proxmox token remain with the owner. The
+  host root filesystem was at 97% use when last read.
+
 ## Checkpoint: 2026-10-29, project renamed to agent-homelab (owner decision)
 
 Updated by the orchestrator on `agent/rename-20261028`. This checkpoint grants
