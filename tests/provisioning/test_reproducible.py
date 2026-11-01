@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,8 +21,24 @@ import zipfile
 from test_preflight import preflight, ROOT, FIXTURES
 
 
-NAMES = ("homelab-ops-mcp", "homelab-run-agent")
+NAMES = ("homelab-ops-launch", "homelab-ops-mcp", "homelab-run-agent")
 REVISION = "1234567890abcdef" * 2 + "12345678"
+
+
+def synthetic_elf(program_type=1, section_type=None):
+    """Minimal ELF64/amd64 metadata, not an executable program."""
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    program_types = [1] if program_type == 1 else [1, program_type]
+    end = 64 + 56 * len(program_types)
+    header = struct.pack("<16sHHIQQQIHHHHHH", ident, 2, 62, 1, 0, 64,
+                         end if section_type is not None else 0, 0,
+                         64, 56, len(program_types), 64 if section_type is not None else 0,
+                         1 if section_type is not None else 0, 0)
+    program = b"".join(struct.pack("<IIQQQQQQ", kind, 5, 0, 0, 0, end, end, 4096)
+                       for kind in program_types)
+    section = (struct.pack("<IIQQQQIIQQ", 0, section_type, 0, 0, 0, 0, 0, 0, 0, 0)
+               if section_type is not None else b"")
+    return header + program + section
 
 
 def builder_module():
@@ -62,11 +79,12 @@ class ArtifactContractTests(unittest.TestCase):
                 artifact["provenance"]["upstream"] = upstream
                 self.assertEqual(preflight.evaluate(manifest, FIXTURES / "artifacts-a")["status"], "invalid")
 
-    def test_documentation_example_keeps_all_six_unresolved(self):
+    def test_documentation_example_keeps_all_seven_unresolved(self):
         manifest = json.loads((ROOT / "artifacts/manifest.example.json").read_text())
         result = preflight.evaluate(manifest, FIXTURES / "artifacts-a")
         self.assertEqual(result["status"], "blocked")
-        self.assertEqual(len(result["plan"]), 6)
+        self.assertEqual(len(result["plan"]), 7)
+        self.assertIn("homelab-ops-launch", [p["consumer"] for p in result["plan"]])
         self.assertTrue(all(p["status"] == "unresolved" for p in result["plan"]))
 
 
@@ -86,7 +104,11 @@ class ReproductionTests(unittest.TestCase):
                 calls.append(src)
                 out.mkdir()
                 for name in NAMES:
-                    (out / name).write_bytes(b"synthetic build " + str(len(calls)).encode())
+                    # Only the launcher varies; the other artifacts agree.
+                    payload = b"synthetic build"
+                    if name == "homelab-ops-launch":
+                        payload += str(len(calls)).encode()
+                    (out / name).write_bytes(payload)
 
             with self.assertRaisesRegex(build.BuildError, "non_reproducible"):
                 build.double_build(source, root / "work", REVISION, "unused", root, builder=fixture)
@@ -123,13 +145,39 @@ class ReproductionTests(unittest.TestCase):
                 (left / name).write_bytes(b"aaa")
                 (right / name).write_bytes(b"aaa")
             self.assertEqual([r["name"] for r in build.compare_outputs(left, right)], list(NAMES))
-            for payload in (b"aab", b"aa", b"aaaa"):
-                (right / NAMES[0]).write_bytes(payload)
-                with self.assertRaises(build.BuildError):
+            for name in NAMES:
+                for payload in (b"aab", b"aa", b"aaaa"):
+                    (right / name).write_bytes(payload)
+                    with self.assertRaisesRegex(build.BuildError, "non_reproducible"):
+                        build.compare_outputs(left, right)
+                (right / name).unlink()
+                with self.assertRaisesRegex(build.BuildError, "artifact_missing_or_unsafe"):
                     build.compare_outputs(left, right)
-            (right / NAMES[0]).unlink()
-            with self.assertRaises(build.BuildError):
-                build.compare_outputs(left, right)
+                (right / name).write_bytes(b"aaa")
+
+    def test_static_elf_refuses_dynamic_and_malformed_metadata(self):
+        build = builder_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "synthetic-launcher"
+            path.write_bytes(synthetic_elf())
+            build.verify_static_elf(path)
+            payloads = [synthetic_elf(program_type=3),  # PT_INTERP
+                        synthetic_elf(program_type=2),  # PT_DYNAMIC
+                        synthetic_elf(section_type=6),  # SHT_DYNAMIC
+                        b"synthetic non-ELF", synthetic_elf()[:63], synthetic_elf()[:-1]]
+            # Wrong class, byte order, machine, table offsets, entry sizes/counts.
+            for offset, fmt, value in ((4, "B", 1), (5, "B", 2), (18, "H", 183),
+                                       (32, "Q", 2**64 - 1), (54, "H", 0),
+                                       (56, "H", 0), (56, "H", 65535),
+                                       (40, "Q", 2**64 - 1), (60, "H", 1)):
+                data = bytearray(synthetic_elf())
+                struct.pack_into("<" + fmt, data, offset, value)
+                payloads.append(bytes(data))
+            for payload in payloads:
+                with self.subTest(payload=payload[:16]):
+                    path.write_bytes(payload)
+                    with self.assertRaisesRegex(build.BuildError, "^launcher_not_static_elf$"):
+                        build.verify_static_elf(path)
 
     def test_records_stable_sorted_schema_valid_and_only_four_still_blocked(self):
         build = builder_module()
@@ -283,6 +331,7 @@ class OfflineCLITests(unittest.TestCase):
         self.go = self.toolchain / "go"
         self.go.write_text("#!" + sys.executable + "\n" + '''
 import json
+import os
 from pathlib import Path
 import sys
 root = Path(__file__).parent
@@ -297,15 +346,21 @@ elif args == ["mod", "verify"]:
     pass
 elif args[0] == "build":
     output = Path(args[args.index("-o") + 1])
-    output.write_bytes(b"synthetic binary " + output.name.encode())
+    if output.name == "homelab-ops-launch":
+        output.write_bytes(SYNTHETIC_ELF)
+        if (root / "dynamic-launcher").exists():
+            output.write_bytes(DYNAMIC_ELF)
+    else:
+        output.write_bytes(b"synthetic binary " + output.name.encode())
     with (root / "builds.jsonl").open("a") as log:
-        log.write(json.dumps({"source": str(Path.cwd()), "output": str(output)}) + "\\n")
-    if (root / "fail-second").exists() and len((root / "builds.jsonl").read_text().splitlines()) == 3:
+        log.write(json.dumps({"source": str(Path.cwd()), "output": str(output),
+                              "args": args, "cgo": os.environ.get("CGO_ENABLED")}) + "\\n")
+    if (root / "fail-second").exists() and len((root / "builds.jsonl").read_text().splitlines()) == 4:
         print("synthetic private failure", file=sys.stderr)
         sys.exit(17)
 else:
     sys.exit(19)
-''')
+'''.replace("SYNTHETIC_ELF", repr(synthetic_elf())).replace("DYNAMIC_ELF", repr(synthetic_elf(3))))
         self.go.chmod(0o755)
 
     def git(self, *args):
@@ -871,9 +926,10 @@ while True:
         self.assertEqual(json.loads(result.stdout), {"status": "failed", "category": "command_failed"})
         self.assertEqual(result.stderr, "")
         calls = [json.loads(line) for line in (self.toolchain / "builds.jsonl").read_text().splitlines()]
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertEqual(calls[0]["source"], calls[1]["source"])
-        self.assertNotEqual(calls[1]["source"], calls[2]["source"])
+        self.assertEqual(calls[1]["source"], calls[2]["source"])
+        self.assertNotEqual(calls[2]["source"], calls[3]["source"])
         self.assertFalse(output.exists())
         self.assertEqual(list(self.root.glob("w10a-*")), [])
         self.assertTrue(all(not Path(call["output"]).exists() for call in calls))
@@ -889,9 +945,32 @@ while True:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)["status"], "reproduced")
         self.assertTrue((actual / "public/artifacts.json").is_file())
-        self.assertEqual(len((self.toolchain / "builds.jsonl").read_text().splitlines()), 4)
+        calls = [json.loads(line) for line in (self.toolchain / "builds.jsonl").read_text().splitlines()]
+        self.assertEqual([Path(c["output"]).name for c in calls], list(NAMES) * 2)
+        records = json.loads((output / "artifacts.json").read_text())
+        self.assertEqual([r["consumer"] for r in records], list(NAMES))
+        revision = self.git("rev-parse", "HEAD").decode().strip()
+        for call in calls:
+            self.assertEqual(call["cgo"], "0")
+            self.assertEqual(call["args"], [
+                "build", "-trimpath", "-buildvcs=false", "-pgo=off",
+                "-ldflags=-buildid= -X main.version=0.0.0+git." + revision,
+                "-o", call["output"], "./cmd/" + Path(call["output"]).name])
         self.assertEqual(self.git("status", "--porcelain"), b"")
         self.assertEqual(list(actual.glob("w10a-*")), [])
+
+    def test_cli_dynamic_launcher_refuses_without_publishing_in_both_modes(self):
+        (self.toolchain / "dynamic-launcher").touch()
+        for mode in ("build", "reproduce"):
+            with self.subTest(mode=mode):
+                output = self.root / mode
+                result = self.cli(output, mode)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout),
+                                 {"status": "failed", "category": "launcher_not_static_elf"})
+                self.assertEqual(result.stderr, "")
+                self.assertFalse(output.exists())
+                self.assertEqual(list(self.root.glob("w10a-*")), [])
 
 
 class BinaryProbeTests(unittest.TestCase):
@@ -901,13 +980,14 @@ class BinaryProbeTests(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         cls.root = Path(cls.temp.name)
         cls.version = "0.0.0+git." + REVISION
-        for name in NAMES:
+        # The ops launcher deliberately exposes neither information flag.
+        for name in ("homelab-ops-mcp", "homelab-run-agent"):
             subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-X main.version=" + cls.version,
                             "-o", str(cls.root / name), "./cmd/" + name], cwd=ROOT, check=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def test_version_and_help_exit_before_runtime_state_or_configuration(self):
-        for name in NAMES:
+        for name in ("homelab-ops-mcp", "homelab-run-agent"):
             for flag in ("--version", "--help"):
                 with self.subTest(name=name, flag=flag):
                     state = self.root / "must-not-exist"

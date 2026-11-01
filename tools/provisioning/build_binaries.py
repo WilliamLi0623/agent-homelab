@@ -15,12 +15,13 @@ import shutil
 import subprocess
 import sys
 import stat
+import struct
 import tempfile
 import unicodedata
 import zipfile
 
 
-NAMES = ("homelab-ops-mcp", "homelab-run-agent")
+NAMES = ("homelab-ops-launch", "homelab-ops-mcp", "homelab-run-agent")
 PINNED_GO = "go1.24.11"  # Existing Linux toolchain policy; go.mod minimum is 1.22.
 FIXED_ENV = {
     "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64", "GOAMD64": "v1",
@@ -97,6 +98,43 @@ def check_toolchain(go, source, env):
     return module
 
 
+def verify_static_elf(path):
+    """Require ELF64 little-endian amd64 without interpreter/dynamic metadata.
+
+    The recipe emits ordinary executables, not extended-numbering ELF files.
+    Validate table bounds before inspecting entries; malformed output refuses
+    with the same value-free category as dynamic linkage. Never execute it.
+    """
+    def refuse():
+        raise BuildError("launcher_not_static_elf")
+
+    if path.is_symlink() or not path.is_file():
+        refuse()
+    data = path.read_bytes()
+    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01":
+        refuse()
+    (_, kind, machine, version, _, phoff, shoff, _, ehsize,
+     phsize, phnum, shsize, shnum, _) = struct.unpack_from("<16sHHIQQQIHHHHHH", data)
+    if (kind != 2 or machine != 62 or version != 1 or ehsize != 64
+            or phsize != 56 or not 0 < phnum < 65535
+            or phoff < 64 or phoff + phsize * phnum > len(data)):
+        refuse()
+    program_types = [struct.unpack_from("<I", data, phoff + i * phsize)[0]
+                     for i in range(phnum)]
+    if 1 not in program_types or any(kind in (2, 3) for kind in program_types):
+        refuse()  # Require PT_LOAD; forbid PT_DYNAMIC and PT_INTERP.
+    if shoff == 0:
+        if shnum != 0:
+            refuse()
+    else:
+        if (shoff < 64 or shsize != 64 or shnum == 0
+                or shoff + shsize * shnum > len(data)):
+            refuse()
+        for i in range(shnum):
+            if struct.unpack_from("<I", data, shoff + i * shsize + 4)[0] == 6:
+                refuse()  # SHT_DYNAMIC, even without a PT_DYNAMIC segment.
+
+
 def build_once(source, output, revision, go, module_cache):
     env = build_environment(output.parent / "environment", module_cache)
     check_toolchain(go, source, env)
@@ -104,6 +142,8 @@ def build_once(source, output, revision, go, module_cache):
     before = {name: (source / name).read_bytes() for name in ("go.mod", "go.sum")}
     for name in NAMES:
         command([go, "build", *build_flags(revision), "-o", str(output / name), "./cmd/" + name], source, env)
+        if name == "homelab-ops-launch":
+            verify_static_elf(output / name)
     if any((source / name).read_bytes() != data for name, data in before.items()):
         raise BuildError("module_files_changed")
 

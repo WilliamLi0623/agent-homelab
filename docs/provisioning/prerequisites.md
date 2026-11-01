@@ -108,8 +108,20 @@ short commits, branches, and malformed digests are rejected. Required consumers:
 | `hermes-launcher` | Launcher for that environment, declaring its dependency on the environment. |
 | `homelab-ops-mcp` | Build and compare the exact source using the [offline binary recipe](reproducible-binaries.md); review the generated records. |
 | `homelab-run-agent` | Build and compare the exact source using the same offline recipe; absence still blocks. |
+| `homelab-ops-launch` | Build the static launcher with the same offline recipe and compare its bytes; review its generated records. |
 | `worker-template-standard` | Exact standard template artifact and recipe, associated with template 3900. |
 | `worker-template-large` | Exact large template artifact and recipe, associated with template 3901. |
+
+For `homelab-ops-launch`, `ready` covers only the declared local artifact,
+recipe and notice bytes matching their digests. Preflight does not inspect ELF
+linkage, install or run the launcher, authenticate its provenance, or establish
+authenticated tool use; the recipe checks static linkage separately. A missing
+launcher entry reports `consumer_absent`; incomplete metadata reports
+`unresolved_metadata`, just as for `homelab-ops-mcp`.
+
+The closed revision-1 consumer set now requires these seven entries; older
+manifests without the ops launcher are blocked. Worker tools and the enrollment
+helper remain pending later D15 revisions and are not accepted consumers here.
 
 One entry per required consumer is allowed. Additional entries use consumer
 `dependency` and must be reachable from a required consumer's `requires` graph;
@@ -128,7 +140,7 @@ For a resolved artifact, the artifact bytes, recipe bytes and notice bytes are
 all verified against SHA-256 digests. `build_recipe` is `{file, sha256}` for an
 owner-reviewed build/retrieval recipe, including exact tools and instructions.
 `provenance` is `{upstream, notice: {file, sha256}}`: `upstream` must be HTTPS
-without user info, query or fragment. For the two in-repository binary consumers
+without user info, query or fragment. For the three in-repository binary consumers
 only, `upstream` may instead be `git:` followed by the full source commit, exactly
 matching `revision`. This local identity contains no locator and makes no
 authenticity claim. `notice` carries upstream/license attribution. Neither recipe nor artifact is executed or unpacked. The artifact

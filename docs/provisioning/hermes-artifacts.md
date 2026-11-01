@@ -79,14 +79,17 @@ contains no locator, so `provenance` remains null. The project and licence
 attribution above and the separate hashed licence dependency retain what is
 known without inventing provenance fields or changing validation semantics.
 
-The records contain **no launcher**. `hermes-launcher` retains null file, digest,
+The records contain **no Hermes launcher bytes**. `hermes-launcher` retains null file, digest,
 version, revision, recipe and provenance, and requires `hermes-environment`.
-The other four required consumers also remain unresolved. The site block is
+The other five required consumers also remain unresolved, including the newly
+declared `homelab-ops-launch`. The [binary recipe](reproducible-binaries.md) now
+builds that separate ops launcher; this receipt manifest invents no bytes or
+provenance for it. The site block is
 synthetic schema scaffolding with documentation ranges and a fictional private
 state path, not live inventory or configuration to apply. Ubuntu 24.04/amd64 is
 the schema's target assumption; actual archive compatibility is unverified.
 The [example manifest](../../artifacts/manifest.example.json) remains synthetic
-and unchanged.
+and unresolved, including the ops launcher.
 
 The schema has **no size field** and rejects additional properties. Exact byte
 counts from `sizes.txt` therefore live in the accompanying

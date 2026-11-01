@@ -122,6 +122,20 @@
       "requires": []
     },
     {
+      "id": "homelab-ops-launch",
+      "consumer": "homelab-ops-launch",
+      "status": "unresolved",
+      "version": null,
+      "revision": null,
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": null,
+      "sha256": null,
+      "build_recipe": null,
+      "provenance": null,
+      "requires": []
+    },
+    {
       "id": "worker-template-standard",
       "consumer": "worker-template-standard",
       "status": "unresolved",

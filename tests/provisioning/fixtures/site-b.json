@@ -150,6 +150,29 @@
       "requires": []
     },
     {
+      "id": "homelab-ops-launch",
+      "consumer": "homelab-ops-launch",
+      "status": "resolved",
+      "version": "1.0.0",
+      "revision": "1111111111111111111111111111111111111111",
+      "os": "ubuntu-24.04",
+      "architecture": "amd64",
+      "file": "homelab-ops-launch.txt",
+      "sha256": "d3ca8053f3399911b7e59671017c1e540cd0c2c93c8b6c54a05e2736f0eb85b3",
+      "build_recipe": {
+        "file": "recipe.txt",
+        "sha256": "b96bf41f44cc29b3efd48024e7d692127d3e61f5f8a80cacf6d65f0298646c15"
+      },
+      "provenance": {
+        "upstream": "https://example.invalid/source",
+        "notice": {
+          "file": "NOTICE.txt",
+          "sha256": "995c820efc0a286b993a4c923dd8254b3d26c56150930f3ba535e86a7a050fe9"
+        }
+      },
+      "requires": []
+    },
+    {
       "id": "worker-template-standard",
       "consumer": "worker-template-standard",
       "status": "resolved",

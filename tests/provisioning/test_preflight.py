@@ -47,14 +47,17 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(first["status"], "ready", first)
             self.assertEqual(first, self.check(manifest, FIXTURES / f"artifacts-{site}"))
             self.assertEqual(first["diagnostics"], [])
-            self.assertEqual(len(first["plan"]), 6)
+            self.assertEqual({p["consumer"] for p in first["plan"]}, {
+                "hermes-environment", "hermes-launcher", "homelab-ops-launch",
+                "homelab-ops-mcp", "homelab-run-agent", "worker-template-standard",
+                "worker-template-large"})
             locations = [p["location"] for p in first["plan"]]
             self.assertLess(locations.index("/artifacts/0"), locations.index("/artifacts/1"))
             self.assertTrue(all(p["status"] == "verified" for p in first["plan"]))
         self.manifest["artifacts"].reverse()
         result = self.check()
         locations = [p["location"] for p in result["plan"]]
-        self.assertLess(locations.index("/artifacts/5"), locations.index("/artifacts/4"))
+        self.assertLess(locations.index("/artifacts/6"), locations.index("/artifacts/5"))
 
     def test_unknown_fields_at_every_object_boundary_are_redacted(self):
         paths = [(), ("site",), ("site", "network"), ("site", "limits"),
@@ -142,6 +145,56 @@ class PreflightTests(unittest.TestCase):
             self.category(category, result, "blocked")
             self.assertNotEqual(result["plan"][0]["status"], "verified")
         self.category("runner_absent", result, "blocked")
+
+    def test_each_binary_missing_duplicate_and_unresolved_entries(self):
+        for name in ("homelab-ops-launch", "homelab-ops-mcp", "homelab-run-agent"):
+            with self.subTest(consumer=name):
+                original = next(a for a in self.manifest["artifacts"] if a["consumer"] == name)
+                manifest = copy.deepcopy(self.manifest)
+                manifest["artifacts"] = [a for a in manifest["artifacts"] if a["consumer"] != name]
+                self.category("runner_absent" if name == "homelab-run-agent" else "consumer_absent",
+                              self.check(manifest), "blocked")
+                for duplicate_id in (True, False):
+                    manifest = copy.deepcopy(self.manifest)
+                    duplicate = copy.deepcopy(original)
+                    if not duplicate_id:
+                        duplicate["id"] = "synthetic-duplicate"
+                    manifest["artifacts"].append(duplicate)
+                    self.category("duplicate_artifact" if duplicate_id else "duplicate_consumer",
+                                  self.check(manifest))
+                for key in ("status", "version", "revision", "file", "sha256", "build_recipe", "provenance"):
+                    manifest = copy.deepcopy(self.manifest)
+                    artifact = next(a for a in manifest["artifacts"] if a["consumer"] == name)
+                    artifact[key] = "unresolved" if key == "status" else None
+                    result = self.check(manifest)
+                    self.category("unresolved_metadata", result, "blocked")
+                    self.assertEqual(next(p["status"] for p in result["plan"]
+                                          if p["consumer"] == name), "unresolved")
+
+    def test_ops_launcher_unknown_fields_and_duplicate_json_keys_are_redacted(self):
+        original = next(a for a in self.manifest["artifacts"] if a["consumer"] == "homelab-ops-launch")
+        for path in ((), ("build_recipe",), ("provenance",), ("provenance", "notice")):
+            manifest = copy.deepcopy(self.manifest)
+            obj = next(a for a in manifest["artifacts"] if a["consumer"] == original["consumer"])
+            for key in path:
+                obj = obj[key]
+            obj["synthetic-sensitive-key"] = "synthetic-sensitive-value"
+            result = self.check(manifest)
+            self.category("unknown_field", result)
+            self.assertNotIn("synthetic-sensitive", json.dumps(result))
+        payload = json.dumps(self.manifest).replace(
+            '"consumer": "homelab-ops-launch"',
+            '"consumer": "homelab-ops-launch", "consumer": "synthetic-sensitive-value"')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text(payload)
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = preflight.main(["--offline", "--manifest", str(path),
+                                       "--artifact-dir", str(self.artifact_dir)])
+            self.assertEqual(code, 2)
+            self.category("manifest_input", json.loads(stdout.getvalue()))
+            self.assertNotIn("synthetic-sensitive", stdout.getvalue())
 
     def test_exact_revision_version_digest_and_provenance(self):
         for key, value in [("revision", "main"), ("revision", "123abcd"),

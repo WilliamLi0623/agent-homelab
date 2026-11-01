@@ -25,10 +25,24 @@ class DualSiteCLI(unittest.TestCase):
                 first = self.probe(site, FIXTURES / ('artifacts-' + site))
                 self.assertEqual(first[0], 0)
                 self.assertEqual(first[1]['status'], 'ready')
+                self.assertIn({'location': '/artifacts/4', 'consumer': 'homelab-ops-launch',
+                               'status': 'verified'}, first[1]['plan'])
                 self.assertEqual(first, self.probe(site, FIXTURES / ('artifacts-' + site)))
                 code, result = self.probe(site, FIXTURES / ('artifacts-' + other))
                 self.assertEqual(code, 3)
                 self.assertEqual(result['status'], 'blocked')
+
+    def test_each_site_rejects_only_the_other_sites_launcher(self):
+        for site, other in (('a', 'b'), ('b', 'a')):
+            with self.subTest(site=site), tempfile.TemporaryDirectory() as tmp:
+                artifacts = Path(tmp) / 'artifacts'
+                shutil.copytree(FIXTURES / ('artifacts-' + site), artifacts)
+                filename = 'homelab-ops-launch.txt'
+                shutil.copyfile(FIXTURES / ('artifacts-' + other) / filename, artifacts / filename)
+                code, result = self.probe(site, artifacts)
+                self.assertEqual(code, 3)
+                self.assertEqual(result['diagnostics'], [
+                    {'location': '/artifacts/4', 'category': 'digest_mismatch'}])
 
     def test_each_site_rejects_every_corrupt_or_missing_artifact(self):
         for site in ('a', 'b'):
