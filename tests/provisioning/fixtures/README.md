@@ -9,8 +9,13 @@ exact text bytes. No fixture supplies a real Hermes dependency environment.
 - `site-b.json` / `artifacts-b`: workers 3200–3299, limit 4, large limit 2.
 - `missing.json` / `artifacts-a`: declared environment file is absent.
 - `mismatched.json` / `artifacts-a`: declared environment digest is deliberately wrong.
-- `unresolved.json` / `artifacts-a`: environment and launcher are unresolved,
+- `unresolved.json` / `artifacts-a`: environment, Hermes launcher and ops launcher are unresolved,
   and the runner entry is absent.
+
+Both sites include distinct synthetic `homelab-ops-launch.txt` bytes with the
+same artifact/recipe/notice structure as the ops server and run agent. The
+launcher missing, mismatched, duplicate and unresolved cases are also derived
+in the tests; cross-site launcher substitution alone must block readiness.
 
 The first two yield exit 0; the last three yield exit 3. Other negative cases are
 derived in memory by `test_preflight.py`, including private-state paths that are

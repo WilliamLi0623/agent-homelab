@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,8 +21,95 @@ import zipfile
 from test_preflight import preflight, ROOT, FIXTURES
 
 
-NAMES = ("homelab-ops-mcp", "homelab-run-agent")
+NAMES = ("homelab-ops-launch", "homelab-ops-mcp", "homelab-run-agent")
 REVISION = "1234567890abcdef" * 2 + "12345678"
+
+
+def synthetic_elf(program_type=1, section_type=None):
+    """Minimal ELF64/amd64 metadata, not an executable program."""
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    program_types = [1] if program_type == 1 else [1, program_type]
+    end = 64 + 56 * len(program_types)
+    header = struct.pack("<16sHHIQQQIHHHHHH", ident, 2, 62, 1, 0, 64,
+                         end if section_type is not None else 0, 0,
+                         64, 56, len(program_types), 64 if section_type is not None else 0,
+                         1 if section_type is not None else 0, 0)
+    program = b"".join(struct.pack("<IIQQQQQQ", kind, 5, 0, 0, 0, end, end, 4096)
+                       for kind in program_types)
+    section = (struct.pack("<IIQQQQIIQQ", 0, section_type, 0, 0, 0, 0, 0, 0, 0, 0)
+               if section_type is not None else b"")
+    return header + program + section
+
+
+def elf_range_cases():
+    """Range failures with complete tables; keep unrelated fields valid."""
+    def changed(payload, *fields):
+        data = bytearray(payload)
+        for offset, value in fields:
+            struct.pack_into("<Q", data, offset, value)
+        return bytes(data)
+
+    plain = synthetic_elf()
+    section = synthetic_elf(section_type=1)
+    maximum = 2**64 - 1
+    return {
+        "missing-payload": changed(section, (96, len(section) + 32),
+                                   (104, len(section) + 32)),
+        "segment-offset": changed(plain, (72, maximum), (112, 1)),
+        "segment-size": changed(plain, (96, maximum), (104, maximum)),
+        "segment-wrap": changed(plain, (72, maximum), (96, maximum),
+                                (104, maximum), (112, 1)),
+        "load-memory-size": changed(plain, (104, 0)),
+        "load-alignment-power": changed(plain, (112, 3)),
+        "load-alignment-congruence": changed(plain, (80, 1)),
+        # Check every entry, including file-backed segments other than PT_LOAD.
+        "note-range": changed(synthetic_elf(program_type=4), (128, maximum)),
+        "later-load-memory-size": changed(synthetic_elf(program_type=4),
+                                          (120, 1), (160, 0)),
+        "section-offset": changed(section, (144, maximum), (152, 1)),
+        "section-end": changed(section, (144, len(section) - 1), (152, 2)),
+        "section-wrap": changed(section, (144, maximum), (152, maximum)),
+    }
+
+
+def valid_elf_ranges():
+    plain = synthetic_elf()
+    cases = {"original": plain}
+    for alignment in (0, 1):
+        data = bytearray(plain)
+        struct.pack_into("<Q", data, 80, 1)  # No congruence requirement.
+        struct.pack_into("<Q", data, 112, alignment)
+        cases["alignment-" + str(alignment)] = bytes(data)
+    data = bytearray(plain)
+    struct.pack_into("<Q", data, 72, 2**64 - 1)
+    struct.pack_into("<QQQ", data, 96, 0, 32, 1)
+    cases["empty-segment"] = bytes(data)
+    for kind in (1, 8):  # SHT_PROGBITS at EOF; SHT_NOBITS has no file payload.
+        data = bytearray(synthetic_elf(section_type=kind))
+        offset, size = (len(data) - 1, 1) if kind == 1 else (2**64 - 1, 2**64 - 1)
+        struct.pack_into("<QQ", data, 144, offset, size)
+        cases["section-" + str(kind)] = bytes(data)
+    return cases
+
+
+def real_launcher_ranges(directory):
+    """Build but never execute a real launcher; retain tables when truncating."""
+    path = directory / "real-launcher"
+    subprocess.run(["go", "build", *builder_module().build_flags(REVISION),
+                    "-o", str(path), "./cmd/homelab-ops-launch"], cwd=ROOT,
+                   env=dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOARCH="amd64"),
+                   check=True, capture_output=True, timeout=600)
+    payload = path.read_bytes()
+    phoff, shoff = struct.unpack_from("<QQ", payload, 32)
+    phsize, phnum, shsize, shnum = struct.unpack_from("<HHHH", payload, 54)
+    program_end = phoff + phsize * phnum
+    table_end = max(program_end, shoff + shsize * shnum)
+    assert table_end < len(payload)
+    no_sections = bytearray(payload[:program_end])
+    struct.pack_into("<Q", no_sections, 40, 0)
+    struct.pack_into("<HHH", no_sections, 58, 0, 0, 0)
+    return payload, {"complete-tables": payload[:table_end],
+                     "omitted-sections": bytes(no_sections)}
 
 
 def builder_module():
@@ -62,11 +150,12 @@ class ArtifactContractTests(unittest.TestCase):
                 artifact["provenance"]["upstream"] = upstream
                 self.assertEqual(preflight.evaluate(manifest, FIXTURES / "artifacts-a")["status"], "invalid")
 
-    def test_documentation_example_keeps_all_six_unresolved(self):
+    def test_documentation_example_keeps_all_seven_unresolved(self):
         manifest = json.loads((ROOT / "artifacts/manifest.example.json").read_text())
         result = preflight.evaluate(manifest, FIXTURES / "artifacts-a")
         self.assertEqual(result["status"], "blocked")
-        self.assertEqual(len(result["plan"]), 6)
+        self.assertEqual(len(result["plan"]), 7)
+        self.assertIn("homelab-ops-launch", [p["consumer"] for p in result["plan"]])
         self.assertTrue(all(p["status"] == "unresolved" for p in result["plan"]))
 
 
@@ -86,7 +175,11 @@ class ReproductionTests(unittest.TestCase):
                 calls.append(src)
                 out.mkdir()
                 for name in NAMES:
-                    (out / name).write_bytes(b"synthetic build " + str(len(calls)).encode())
+                    # Only the launcher varies; the other artifacts agree.
+                    payload = b"synthetic build"
+                    if name == "homelab-ops-launch":
+                        payload += str(len(calls)).encode()
+                    (out / name).write_bytes(payload)
 
             with self.assertRaisesRegex(build.BuildError, "non_reproducible"):
                 build.double_build(source, root / "work", REVISION, "unused", root, builder=fixture)
@@ -123,13 +216,68 @@ class ReproductionTests(unittest.TestCase):
                 (left / name).write_bytes(b"aaa")
                 (right / name).write_bytes(b"aaa")
             self.assertEqual([r["name"] for r in build.compare_outputs(left, right)], list(NAMES))
-            for payload in (b"aab", b"aa", b"aaaa"):
-                (right / NAMES[0]).write_bytes(payload)
-                with self.assertRaises(build.BuildError):
+            for name in NAMES:
+                for payload in (b"aab", b"aa", b"aaaa"):
+                    (right / name).write_bytes(payload)
+                    with self.assertRaisesRegex(build.BuildError, "non_reproducible"):
+                        build.compare_outputs(left, right)
+                (right / name).unlink()
+                with self.assertRaisesRegex(build.BuildError, "artifact_missing_or_unsafe"):
                     build.compare_outputs(left, right)
-            (right / NAMES[0]).unlink()
-            with self.assertRaises(build.BuildError):
-                build.compare_outputs(left, right)
+                (right / name).write_bytes(b"aaa")
+
+    def test_static_elf_refuses_dynamic_and_malformed_metadata(self):
+        build = builder_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "synthetic-launcher"
+            path.write_bytes(synthetic_elf())
+            build.verify_static_elf(path)
+            payloads = [synthetic_elf(program_type=3),  # PT_INTERP
+                        synthetic_elf(program_type=2),  # PT_DYNAMIC
+                        synthetic_elf(section_type=6),  # SHT_DYNAMIC
+                        b"synthetic non-ELF", synthetic_elf()[:63], synthetic_elf()[:-1]]
+            # Wrong class, byte order, machine, table offsets, entry sizes/counts.
+            for offset, fmt, value in ((4, "B", 1), (5, "B", 2), (18, "H", 183),
+                                       (32, "Q", 2**64 - 1), (54, "H", 0),
+                                       (56, "H", 0), (56, "H", 65535),
+                                       (40, "Q", 2**64 - 1), (60, "H", 1)):
+                data = bytearray(synthetic_elf())
+                struct.pack_into("<" + fmt, data, offset, value)
+                payloads.append(bytes(data))
+            for payload in payloads:
+                with self.subTest(payload=payload[:16]):
+                    path.write_bytes(payload)
+                    with self.assertRaisesRegex(build.BuildError, "^launcher_not_static_elf$"):
+                        build.verify_static_elf(path)
+
+    def test_static_elf_segment_and_section_ranges(self):
+        build = builder_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "synthetic-launcher"
+            for name, payload in valid_elf_ranges().items():
+                with self.subTest(valid=name):
+                    path.write_bytes(payload)
+                    build.verify_static_elf(path)
+            for name, payload in elf_range_cases().items():
+                with self.subTest(invalid=name):
+                    path.write_bytes(payload)
+                    with self.assertRaisesRegex(build.BuildError, "^launcher_not_static_elf$"):
+                        build.verify_static_elf(path)
+
+    @unittest.skipUnless(shutil.which("go"), "local Go toolchain unavailable")
+    def test_static_elf_real_launcher_and_payload_truncation(self):
+        build = builder_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            complete, truncated = real_launcher_ranges(root)
+            path = root / "launcher-input"
+            path.write_bytes(complete)
+            build.verify_static_elf(path)
+            for name, payload in truncated.items():
+                with self.subTest(truncation=name, size=len(payload)):
+                    path.write_bytes(payload)
+                    with self.assertRaisesRegex(build.BuildError, "^launcher_not_static_elf$"):
+                        build.verify_static_elf(path)
 
     def test_records_stable_sorted_schema_valid_and_only_four_still_blocked(self):
         build = builder_module()
@@ -283,6 +431,7 @@ class OfflineCLITests(unittest.TestCase):
         self.go = self.toolchain / "go"
         self.go.write_text("#!" + sys.executable + "\n" + '''
 import json
+import os
 from pathlib import Path
 import sys
 root = Path(__file__).parent
@@ -297,15 +446,21 @@ elif args == ["mod", "verify"]:
     pass
 elif args[0] == "build":
     output = Path(args[args.index("-o") + 1])
-    output.write_bytes(b"synthetic binary " + output.name.encode())
+    if output.name == "homelab-ops-launch":
+        output.write_bytes(SYNTHETIC_ELF)
+        if (root / "dynamic-launcher").exists():
+            output.write_bytes(DYNAMIC_ELF)
+    else:
+        output.write_bytes(b"synthetic binary " + output.name.encode())
     with (root / "builds.jsonl").open("a") as log:
-        log.write(json.dumps({"source": str(Path.cwd()), "output": str(output)}) + "\\n")
-    if (root / "fail-second").exists() and len((root / "builds.jsonl").read_text().splitlines()) == 3:
+        log.write(json.dumps({"source": str(Path.cwd()), "output": str(output),
+                              "args": args, "cgo": os.environ.get("CGO_ENABLED")}) + "\\n")
+    if (root / "fail-second").exists() and len((root / "builds.jsonl").read_text().splitlines()) == 4:
         print("synthetic private failure", file=sys.stderr)
         sys.exit(17)
 else:
     sys.exit(19)
-''')
+'''.replace("SYNTHETIC_ELF", repr(synthetic_elf())).replace("DYNAMIC_ELF", repr(synthetic_elf(3))))
         self.go.chmod(0o755)
 
     def git(self, *args):
@@ -871,9 +1026,10 @@ while True:
         self.assertEqual(json.loads(result.stdout), {"status": "failed", "category": "command_failed"})
         self.assertEqual(result.stderr, "")
         calls = [json.loads(line) for line in (self.toolchain / "builds.jsonl").read_text().splitlines()]
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertEqual(calls[0]["source"], calls[1]["source"])
-        self.assertNotEqual(calls[1]["source"], calls[2]["source"])
+        self.assertEqual(calls[1]["source"], calls[2]["source"])
+        self.assertNotEqual(calls[2]["source"], calls[3]["source"])
         self.assertFalse(output.exists())
         self.assertEqual(list(self.root.glob("w10a-*")), [])
         self.assertTrue(all(not Path(call["output"]).exists() for call in calls))
@@ -889,9 +1045,66 @@ while True:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)["status"], "reproduced")
         self.assertTrue((actual / "public/artifacts.json").is_file())
-        self.assertEqual(len((self.toolchain / "builds.jsonl").read_text().splitlines()), 4)
+        calls = [json.loads(line) for line in (self.toolchain / "builds.jsonl").read_text().splitlines()]
+        self.assertEqual([Path(c["output"]).name for c in calls], list(NAMES) * 2)
+        records = json.loads((output / "artifacts.json").read_text())
+        self.assertEqual([r["consumer"] for r in records], list(NAMES))
+        revision = self.git("rev-parse", "HEAD").decode().strip()
+        for call in calls:
+            self.assertEqual(call["cgo"], "0")
+            self.assertEqual(call["args"], [
+                "build", "-trimpath", "-buildvcs=false", "-pgo=off",
+                "-ldflags=-buildid= -X main.version=0.0.0+git." + revision,
+                "-o", call["output"], "./cmd/" + Path(call["output"]).name])
         self.assertEqual(self.git("status", "--porcelain"), b"")
         self.assertEqual(list(actual.glob("w10a-*")), [])
+
+    def test_cli_dynamic_launcher_refuses_without_publishing_in_both_modes(self):
+        (self.toolchain / "dynamic-launcher").touch()
+        for mode in ("build", "reproduce"):
+            with self.subTest(mode=mode):
+                output = self.root / mode
+                result = self.cli(output, mode)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(json.loads(result.stdout),
+                                 {"status": "failed", "category": "launcher_not_static_elf"})
+                self.assertEqual(result.stderr, "")
+                self.assertFalse(output.exists())
+                self.assertEqual(list(self.root.glob("w10a-*")), [])
+
+    def check_launcher_payloads(self, cases, accepted=False):
+        compiler = self.go.read_text()
+        for name, payload in cases.items():
+            self.go.write_text(compiler.replace(repr(synthetic_elf()), repr(payload)))
+            for mode in ("build", "reproduce"):
+                with self.subTest(case=name, mode=mode):
+                    output = self.root / (name + "-" + mode)
+                    result = self.cli(output, mode)
+                    self.assertEqual(result.returncode, 0 if accepted else 1,
+                                     result.stdout + result.stderr)
+                    if accepted:
+                        self.assertEqual(json.loads(result.stdout)["status"],
+                                         "built" if mode == "build" else "reproduced")
+                        self.assertEqual((output / "homelab-ops-launch").read_bytes(), payload)
+                    else:
+                        self.assertEqual(json.loads(result.stdout),
+                                         {"status": "failed", "category": "launcher_not_static_elf"})
+                        self.assertFalse(output.exists())
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(list(self.root.glob("w10a-*")), [])
+        self.go.write_text(compiler)
+
+    def test_cli_launcher_ranges_refuse_before_publication_in_both_modes(self):
+        self.check_launcher_payloads(elf_range_cases())
+
+    def test_cli_valid_launcher_ranges_in_both_modes(self):
+        self.check_launcher_payloads(valid_elf_ranges(), accepted=True)
+
+    @unittest.skipUnless(shutil.which("go"), "local Go toolchain unavailable")
+    def test_cli_real_launcher_payload_truncation_in_both_modes(self):
+        complete, truncated = real_launcher_ranges(self.root)
+        self.check_launcher_payloads({"real-launcher": complete}, accepted=True)
+        self.check_launcher_payloads(truncated)
 
 
 class BinaryProbeTests(unittest.TestCase):
@@ -901,13 +1114,14 @@ class BinaryProbeTests(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         cls.root = Path(cls.temp.name)
         cls.version = "0.0.0+git." + REVISION
-        for name in NAMES:
+        # The ops launcher deliberately exposes neither information flag.
+        for name in ("homelab-ops-mcp", "homelab-run-agent"):
             subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-X main.version=" + cls.version,
                             "-o", str(cls.root / name), "./cmd/" + name], cwd=ROOT, check=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def test_version_and_help_exit_before_runtime_state_or_configuration(self):
-        for name in NAMES:
+        for name in ("homelab-ops-mcp", "homelab-run-agent"):
             for flag in ("--version", "--help"):
                 with self.subTest(name=name, flag=flag):
                     state = self.root / "must-not-exist"

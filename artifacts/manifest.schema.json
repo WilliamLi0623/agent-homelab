@@ -221,6 +221,7 @@
             "hermes-launcher",
             "homelab-ops-mcp",
             "homelab-run-agent",
+            "homelab-ops-launch",
             "worker-template-standard",
             "worker-template-large",
             "dependency"

@@ -124,10 +124,10 @@ def _local_path(path):
 
 
 def _upstream(reference, artifact):
-    # Local source identity for the two in-repo binaries only. This is neither
+    # Local source identity for the three in-repo binaries only. This is neither
     # a remote locator nor proof of authenticity; the exact revision must agree.
     if reference.startswith("git:"):
-        return (artifact["consumer"] in ("homelab-ops-mcp", "homelab-run-agent")
+        return (artifact["consumer"] in ("homelab-ops-launch", "homelab-ops-mcp", "homelab-run-agent")
                 and re.fullmatch(r"git:(?:[a-f0-9]{40}|[a-f0-9]{64})", reference) is not None
                 and reference[4:] == artifact["revision"])
     try:

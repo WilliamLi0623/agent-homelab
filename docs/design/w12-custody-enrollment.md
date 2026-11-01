@@ -372,8 +372,9 @@ the ACLs and the source fences. What the attacker can no longer do is read the
 token or the SSH identity and use them off-box. Ops settings are identical by
 construction.
 
-**Costs.** The W8 contract changes (PR-D2), and the manifest needs a revision
-(D15). If D1 is rejected, keep W8 and record the T1 and T6 residual risk.
+**Costs.** The W8 contract changes (PR-D2); the launcher is now included in the
+W10A recipe and prerequisite manifest (D15), with worker tools and the helper
+still pending. If D1 is rejected, keep W8 and record the T1 and T6 residual risk.
 
 ### 4.4 Restricted PVE token (R2, D2)
 
@@ -580,10 +581,10 @@ host. Before its first invocation (step L0b), the owner verifies on the host:
   pinned runtime;
 - FH-1 ancestry of `<enroll-root>`.
 
-Every event records the helper digest and the policy digest. D15 proposes adding
-the helper (and the two Go binaries) to a revised prerequisite manifest. Until
-that revision is accepted, the helper is pinned by the separate reviewed digest
-sheet; no manifest readiness is fabricated.
+Every event records the helper digest and the policy digest; D15 now includes
+`homelab-ops-launch` in the recipe and manifest, while worker tools and the helper
+remain pending. Until the helper revision is accepted, the helper is pinned by
+the separate reviewed digest sheet; no manifest readiness is fabricated.
 
 ### 5.3 Enrollment helper: effect model, states and subcommands
 
@@ -831,7 +832,7 @@ The helper never edits tags or description and never uses the token.
 
 | Step | Preconditions | Action | Readback | Rollback | Owner supplies or confirms |
 | --- | --- | --- | --- | --- | --- |
-| L0 Freeze | reviewed SHA plus CI; W10 artifacts `ready`; W11 receipt | none | pin sheet (W12 `:84-112`) | n/a | approves the pins |
+| L0 Freeze | reviewed SHA plus CI; W10 artifacts (now including `homelab-ops-launch` declared bytes) `ready`; W11 receipt | none | pin sheet (W12 `:84-112`) | n/a | approves the pins |
 | L0b Helper pin | L0 | install the helper and policy under FH-1 | 5.2 digests, runtime, ancestry | owner removal | the digest sheet |
 | R0 Rehearsal | D14; a fresh guest (the old copy was deleted, board `:38-39`) | section 6, S0-R | S0-R evidence | owner disposal (exact confirmation) | **D14** |
 | L1 PVE identity | I1–I5 clean | user, role, ACLs, token: each one effect | per-path permissions equal the sheet; privsep; expiry | owner removal | D2; exact confirmation |
@@ -1100,7 +1101,7 @@ private; receipts record only whether they matched.
 | D12 | `destroy-key` as a separate confirmed effect after `verified` | yes | after E4 |
 | D13 | Budgets: 1800 s, 64 MiB | yes | L4 |
 | D14 | Rehearsal contract of section 6: an isolated non-worker guest, primitives by hand, no helper effects, guards proven closed | yes | R0 |
-| D15 | Revise the closed prerequisite manifest to add `homelab-ops-launch`, `homelab-worker-tools` and the helper (with its runtime pin). This is a proposal, not permission to fabricate readiness. | yes | PR-D1, PR-F1, PR-G1 |
+| D15 | `homelab-ops-launch` is now in the W10A recipe and closed prerequisite manifest. `homelab-worker-tools` and the helper (with its runtime pin) remain pending PR-F1/PR-G1; no install readiness is claimed. | yes | PR-D1, PR-F1, PR-G1 |
 | D16 | Emergency worker containment (firewall drop or guest stop) as a separately reviewed procedure. OPEN. | Write it before production. For W12, the owner must **explicitly accept** the residual of relying only on token revocation, stopping issuers and provider revocation; otherwise W12 stays blocked. | S3 (acceptance), production (procedure) |
 
 ---
@@ -1123,7 +1124,7 @@ Routing per `AGENTS.md:40-55`:
 | PR-A | This design (`docs/design/w12-custody-enrollment.md`) | `<impl-guest>` (codex-b recommended) |
 | PR-B | Set `args: []` in five templates and `validate_templates.py:59`, with Python template regressions and Go command tests for `main.go` | both |
 | PR-C | `homelab-ops-mcp check-config`: value-free local readiness, with no serve, no network and no new inputs | both |
-| PR-D1 | `internal/execenv` and `cmd/homelab-ops-launch` with `check`. Unit tests: FH, parser refusals, environment construction, argv cleanliness, exec through a fake. The privilege drop and `execveat` are accepted in S0-R with a root-installed synthetic child. Also the W10A recipe and the D15 manifest proposal. | both |
+| PR-D1 | `internal/execenv` and `cmd/homelab-ops-launch` with `check`. Unit tests: FH, parser refusals, environment construction, argv cleanliness, exec through a fake. The privilege drop and `execveat` are accepted in S0-R with a root-installed synthetic child. The launcher is now in the W10A recipe and D15 manifest; worker tools and the helper remain pending PR-F1/PR-G1. | both |
 | PR-D2 | Hermes entries switched to the launcher; validator for the single `ops.env` with value-free output; runbook text for the stopped-issuer change contract | both |
 | PR-E | ACL sheet and an offline `pveum` JSON checker | both |
 | PR-F1 | `cmd/homelab-worker-tools`: `exec`; the `install` and `check` kinds of 4.2 with the framed stdin (single-LF header), compiled-in destinations, and the provisioner lock used for mutual exclusion only; the guest subreaper with two-`ECHILD` exhaustion and the `not-exhausted` result; the `sshd-activate` predicates for service-only activation (Service: `MainPID` non-zero; Socket: masked, inactive, no job; never `MainPID` on the socket); the closed kind set including the `worktree` control kind; `prepare` and `check` for `worktree` and `objective` running as `<run-account>` with `gc.auto=0` and `--no-optional-locks`; and the per-kind readback inventory, where file metadata applies to file kinds only. Tests: a delayed `setsid` descendant; a lock taken after exit; truncated or extra frame bytes; unknown kind, mismatched kind, and a non-zero control-kind length; a successful `worktree` prepare followed by `check`; secret `check` with correct, wrong-same-length-same-mode and truncated expected bytes, and an inaccessible destination; output never carrying a secret, its digest or its length; every `check` read-only. | both |

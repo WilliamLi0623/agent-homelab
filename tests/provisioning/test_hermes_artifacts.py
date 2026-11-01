@@ -54,6 +54,7 @@ class HermesArtifactTests(unittest.TestCase):
         self.assertIn("hermes_environment_unresolved", categories)
         self.assertIn("hermes_launcher_unresolved", categories)
         self.assertTrue(all(p["status"] == "unresolved" for p in result["plan"]))
+        self.assertIn("homelab-ops-launch", [p["consumer"] for p in result["plan"]])
 
     def test_exact_recorded_digests_and_positive_sizes(self):
         records = [a for a in self.manifest()["artifacts"] if a["file"] is not None]
@@ -103,7 +104,8 @@ class HermesArtifactTests(unittest.TestCase):
 
     def test_example_stays_synthetic_and_unresolved(self):
         example = json.loads((ROOT / "artifacts/manifest.example.json").read_text())
-        self.assertEqual(len(example["artifacts"]), 6)
+        self.assertEqual(len(example["artifacts"]), 7)
+        self.assertIn("homelab-ops-launch", [a["consumer"] for a in example["artifacts"]])
         for record in example["artifacts"]:
             self.assertEqual(record["status"], "unresolved")
             self.assertIsNone(record["file"])

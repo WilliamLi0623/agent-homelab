@@ -1,7 +1,8 @@
 # Offline binary artifacts (W10A)
 
-This source-only recipe builds `homelab-ops-mcp` and `homelab-run-agent` for
-Linux/amd64 from a **clean, committed checkout**. It supplies neither an installer
+This source-only recipe builds `homelab-ops-mcp`, `homelab-run-agent` and
+`homelab-ops-launch` for Linux/amd64 from a **clean, committed checkout**.
+It supplies neither an installer
 nor a Hermes environment. Nothing here enables production fences or runs the
 binaries as services. The [prerequisite contract](prerequisites.md) still applies:
 `ready` means matching declared local bytes, **not install readiness**, upstream
@@ -85,14 +86,14 @@ the source-integrity proof: only the verified object snapshot is ever built.
 
 Outputs are published into the new directory only on success; failures return
 exit 1 with a fixed category and no raw input or subprocess diagnostics. CLI
-syntax errors return exit 2. Single-build mode emits only the two binaries and
+syntax errors return exit 2. Single-build mode emits only the three binaries and
 does **not** claim reproducibility. Reproduce mode copies the verified tree twice,
 preserving symlinks, and verifies each copy's tree hash before compilation. Each
 build uses independent empty Go build caches and temporary directories. The tool
 compares **both SHA-256 and byte size**, refusing mismatches or missing files.
-It never executes either built binary.
+It never executes any built binary.
 
-Each build runs the equivalent of the following for both command packages, with
+Each build runs the equivalent of the following for all three command packages, with
 `REVISION` replaced internally by the full captured commit:
 
 ```text
@@ -101,10 +102,34 @@ go build -trimpath -buildvcs=false -pgo=off \
   -o OUTPUT ./cmd/NAME
 ```
 
-The injected version is `0.0.0+git.<full-commit>`. The fixed empty linker build ID,
+Per-binary settings (the flags above are identical for each):
+
+| Binary | `CGO_ENABLED` | Build/link flags | Output validation |
+| --- | --- | --- | --- |
+| `homelab-ops-mcp` | `0` (unchanged) | Command above, unchanged | SHA-256 and byte size in reproduce mode |
+| `homelab-run-agent` | `0` (unchanged) | Command above, unchanged | SHA-256 and byte size in reproduce mode |
+| `homelab-ops-launch` | `0` | Same command | Static ELF check in both modes; SHA-256 and byte size in reproduce mode |
+
+After each launcher build, the recipe parses its ELF64 little-endian amd64
+headers using Python's standard library. It requires an executable with a load
+segment and refuses `PT_INTERP`, `PT_DYNAMIC` or `SHT_DYNAMIC`, as well as
+malformed/unsupported headers or out-of-bounds tables, with the fixed category
+`launcher_not_static_elf` (exit 1). It also validates nonempty segment and
+file-backed section ranges against the file size (exempting `SHT_NOBITS`),
+requires `PT_LOAD` file size not to exceed memory size, and checks power-of-two
+alignment and matching file/virtual-address alignment when `p_align` exceeds 1.
+Nothing is published after that refusal.
+The existing binaries retain their environment and flags; their byte output at
+the same source revision and toolchain is unchanged.
+
+The record version is `0.0.0+git.<full-commit>`; it is also injected into
+`main.version` for the ops server and run agent. The launcher has no version
+variable or information flags; its version is recorded only in the manifest and
+recipe, bound to its digest. The fixed empty linker build ID,
 trimmed paths, disabled automatic VCS stamping and PGO, fixed baseline amd64 ISA,
 and disabled cgo exclude location/time/VCS/profile-dependent build inputs.
-A normal development build reports `0.0.0+development` instead.
+Normal development builds of the ops server and run agent report
+`0.0.0+development` instead.
 
 The recipe constructs the subprocess environment instead of inheriting it:
 
@@ -133,23 +158,23 @@ trusted provisioning of the toolchain/cache, independent review, or signatures.
 
 ## Records and licence notices
 
-Reproduce mode writes the two binaries, `artifacts.json`, two `*.recipe.json`
+Reproduce mode writes the three binaries, `artifacts.json`, three `*.recipe.json`
 files and `notices.json`. No generated digests or executable bytes are committed
 as examples. `artifacts.json` is a sorted array of **exact revision-1 artifact
-objects**, suitable for replacing the two matching entries in an operator's
+objects**, suitable for replacing the three matching entries in an operator's
 private manifest copy. It is not a complete site manifest. The committed
-`manifest.example.json` intentionally retains all six unresolved entries.
+`manifest.example.json` intentionally retains all seven unresolved entries.
 
 The closed schema has no top-level `name`, `size` or environment fields. The
 artifact's `id`/`consumer` carry its name; its hashed `build_recipe` sidecar carries
 name, size, digest, version, environment, exact source identity and rebuild
 instructions. `provenance.notice` hashes the shared notices file. The only
 preflight semantic addition is the local `git:<revision>` provenance form,
-accepted only for these two consumers and only when it equals `revision`.
+accepted only for these three consumers and only when it equals `revision`.
 HTTPS provenance validation for other consumers is unchanged.
 
 Notices cover **all direct and indirect requirements in `go.mod`**, including
-requirements unused by these two binaries. Cached zip contents must match their
+requirements unused by these three binaries. Cached zip contents must match their
 full `h1` checksum in `go.sum`, and missing licence notices block generation.
 Every matching LICENSE, LICENCE, COPYING, NOTICE, PATENTS, AUTHORS and COPYRIGHT
 file, including nested copies, is retained, along with the project and Go licence.
@@ -180,8 +205,9 @@ or prove dependency completeness for Hermes or the worker templates.
 Only after review of the exact commit and generated records, an operator may
 choose to run these read-only probes on a disposable Linux/amd64 machine. There
 is no apply command, enabled service, CI job or automatic probe. Keep runtime
-credentials absent and do not invoke either executable without an information
-flag. Hashing and probes do not close any live deployment or clean-guest gate.
+credentials absent. Only the ops server and run agent have information
+flags; the launcher is checked by its bytes and ELF metadata here, never run.
+Hashing and probes do not close any live deployment or clean-guest gate.
 
 1. With `ARTIFACT_DIR` set to the generated local directory, compare each
    executable's byte size and SHA-256 with its recipe, and compare the recipe
@@ -194,7 +220,7 @@ flag. Hashing and probes do not close any live deployment or clean-guest gate.
    import hashlib, json, pathlib, sys
    root = pathlib.Path(sys.argv[1])
    records = json.loads((root / 'artifacts.json').read_text())
-   assert [r['consumer'] for r in records] == ['homelab-ops-mcp', 'homelab-run-agent']
+   assert [r['consumer'] for r in records] == ['homelab-ops-launch', 'homelab-ops-mcp', 'homelab-run-agent']
    for r in records:
        for item in (r, r['build_recipe'], r['provenance']['notice']):
            assert hashlib.sha256((root / item['file']).read_bytes()).hexdigest() == item['sha256']
@@ -207,9 +233,9 @@ flag. Hashing and probes do not close any live deployment or clean-guest gate.
    PY
    ```
 
-2. Only if the byte checks and review succeed, run explicit information flags
-   with an empty environment. Expect exit 0, no stderr and the commit-derived
-   version (or usage text). These flags return before configuration, journal,
+2. Only if the byte checks and review succeed, run the ops server and run
+   agent information flags with an empty environment. Expect exit 0, no stderr
+   and the commit-derived version (or usage text). These flags return before configuration, journal,
    audit, SSH command, Store or transport initialization:
 
    ```sh
@@ -219,7 +245,7 @@ flag. Hashing and probes do not close any live deployment or clean-guest gate.
    env -i "$ARTIFACT_DIR/homelab-run-agent" --help
    ```
 
-3. Replace only the two entries in a private copy of the manifest, preserving
+3. Replace only the three entries in a private copy of the manifest, preserving
    site policy and other unresolved entries, then run the existing preflight:
 
    ```sh
@@ -231,13 +257,13 @@ flag. Hashing and probes do not close any live deployment or clean-guest gate.
    Preflight hashes the binaries and sidecars; it does not interpret build
    recipes, validate binary compatibility or execute probes.
 
-Of the six required consumers, the two in-repository binaries can now have local
+Of the seven required consumers, the three in-repository binaries can now have local
 reproducibility evidence. `hermes-environment` still needs upstream source and
 complete transitive pins/offline inputs; `hermes-launcher` needs its selected
 source and that environment; `worker-template-standard` and
 `worker-template-large` need owner-selected upstream inputs, target decisions
 and exact template bytes/recipes. None is fabricated here. Their four entries
-stay blocked even when generated binary records verify. All six entries in the
-committed example stay unresolved; actual acceptance of the two generated
+stay blocked even when generated binary records verify. All seven entries in the
+committed example stay unresolved; actual acceptance of the three generated
 records, clean-guest validation, signing and production/release gates remain
 separate.
