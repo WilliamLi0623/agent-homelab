@@ -170,6 +170,15 @@ fields. Objective content and arbitrary child output never reach stdout or
 stderr. An existing objective or exclude file refuses; interrupted files
 remain for the enrollment hold, never repair or replay.
 
+Both objective operations require the existing P2 lock and apply the same
+canonical worktree, repository linkage, top-level and `core.worktree` checks
+as P2 readback before writing or reading the objective. Location/config probes
+pin the linked gitdir while inspecting Git's own worktree view. Every later
+state/objective probe explicitly binds both `--git-dir` and `--work-tree` to
+that validated location; no production Git command relies on `-C` discovery
+alone. A redirected objective operation returns `refused worktree`; prepare
+writes neither the objective nor its exclusion, and check remains read-only.
+
 Fresh F1b tests exercise absolute fake systemctl/git executables in temporary
 directories, the fixed argv/envp, predicate failures, unsafe bundles, strict
 frames, objective refusal/leak cases and read-only snapshots. An isolated
@@ -177,7 +186,8 @@ real orphan created by a systemctl stand-in proves `not-exhausted` precedes
 any next command. Synthetic real-Git tests also verify SHA-1 and SHA-256 import,
 branched worktree creation, objective exclusion, format mismatch refusal before
 creation, and rejection of redirected working directories and linkage when Git
-is available.
+is available. Objective prepare/check regressions use a dirty policy worktree
+and a clean redirected directory and check both refusal and unchanged trees.
 These tests do not establish installed real-Git behavior on the template,
 real systemd/sshd activation, container PID-namespace reaping, live listener
 binding, power-loss durability or guest readiness. Those remain S0-R; the

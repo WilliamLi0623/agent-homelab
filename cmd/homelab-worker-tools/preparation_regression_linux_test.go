@@ -158,6 +158,68 @@ func TestRealGitCanonicalWorktreeRedirection(t *testing.T) {
 	}
 }
 
+func TestRealGitObjectiveRejectsRedirectedWorktree(t *testing.T) {
+	for _, op := range []string{"prepare", "check"} {
+		t.Run(op, func(t *testing.T) {
+			cfg, d, args, invoke := realPreparationFixture(t, "sha1")
+			code, out := call(cfg, d, args, frame("worktree", nil))
+			if code != 0 {
+				t.Fatalf("prepare worktree: %d %q", code, out)
+			}
+			marker := []byte("synthetic redirected objective marker\n")
+			if op == "check" {
+				code, out = call(cfg, d, []string{"prepare", "objective"}, frame("objective", marker))
+				if code != 0 {
+					t.Fatalf("prepare objective: %d %q", code, out)
+				}
+			}
+			repo := filepath.Join(cfg.roots, repositoryName)
+			wt := filepath.Join(cfg.roots, worktreeName)
+			outside := t.TempDir()
+			must(t, os.WriteFile(filepath.Join(outside, "README"), []byte("synthetic source\n"), 0600))
+			invoke("--git-dir="+repo, "config", "core.worktree", outside)
+			invoke("--git-dir="+repo, "config", "core.bare", "false")
+			must(t, os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+repo+"\n"), 0600))
+			invoke("--git-dir="+repo, "symbolic-ref", "HEAD", args[7])
+			invoke("--git-dir="+repo, "read-tree", args[5])
+			must(t, os.WriteFile(filepath.Join(wt, "README"), []byte("synthetic dirty policy worktree\n"), 0600))
+			if got := invoke("-C", wt, "rev-parse", "--show-toplevel"); string(got) != outside+"\n" {
+				t.Fatal("fixture did not redirect Git")
+			}
+			if got := invoke("-C", wt, "--no-optional-locks", "status", "--porcelain"); len(got) != 0 {
+				t.Fatal("fixture external copy is dirty")
+			}
+			if got := invoke("--git-dir="+repo, "--work-tree="+wt, "--no-optional-locks", "status", "--porcelain", "--", "README"); !bytes.Contains(got, []byte("README")) {
+				t.Fatal("fixture policy worktree is not dirty")
+			}
+			before := snapshot(t, cfg.roots) + snapshot(t, outside)
+			args[0] = "check"
+			code, out = call(cfg, d, args, frame("worktree", nil))
+			if code != 1 || out != "refused worktree\n" {
+				t.Fatalf("redirected worktree accepted: %d %q", code, out)
+			}
+			input := marker
+			if op == "check" {
+				input = nil
+			}
+			code, out = call(cfg, d, []string{op, "objective"}, frame("objective", input))
+			if op == "prepare" {
+				for _, path := range []string{filepath.Join(wt, objectiveName), filepath.Join(repo, "info", "exclude"), filepath.Join(outside, objectiveName)} {
+					if _, err := os.Lstat(path); !os.IsNotExist(err) {
+						t.Error("refused preparation wrote an objective or exclusion")
+					}
+				}
+			}
+			if before != snapshot(t, cfg.roots)+snapshot(t, outside) {
+				t.Error("redirected objective operation wrote")
+			}
+			if code != 1 || out != "refused worktree\n" {
+				t.Fatalf("redirected objective %s accepted: %d %q", op, code, out)
+			}
+		})
+	}
+}
+
 func TestBundleObjectFormatHeaders(t *testing.T) {
 	for _, tc := range []struct {
 		header, format string
@@ -251,6 +313,100 @@ func TestWorktreeLocationEvidence(t *testing.T) {
 	for _, c := range *calls {
 		if slices.Contains(c.args, "status") && (!slices.Contains(c.args, "--git-dir="+filepath.Join(cfg.roots, repositoryName, "worktrees", worktreeName)) || !slices.Contains(c.args, "--work-tree="+filepath.Join(cfg.roots, worktreeName))) {
 			t.Fatal("status lacks explicit repository/worktree")
+		}
+	}
+}
+
+func TestObjectiveLocationEvidence(t *testing.T) {
+	for _, op := range []string{"prepare", "check"} {
+		for _, probe := range []string{"--show-toplevel", "--absolute-git-dir", "--git-common-dir", "core.worktree"} {
+			t.Run(op+"/"+probe, func(t *testing.T) {
+				cfg, d, _, _ := preparationFixture(t)
+				prepareWorktree(t, cfg, d)
+				original := d.child
+				d.child = func(c childCommand) ([]byte, error) {
+					if slices.Contains(c.args, probe) {
+						return []byte("/synthetic-other\n"), nil
+					}
+					return original(c)
+				}
+				input := []byte("synthetic objective marker\n")
+				if op == "check" {
+					input = nil
+				}
+				before := snapshot(t, cfg.roots)
+				code, out := call(cfg, d, []string{op, "objective"}, frame("objective", input))
+				if code != 1 || out != "refused worktree\n" {
+					t.Fatalf("bad location evidence accepted or objective accessed first: %d %q", code, out)
+				}
+				if before != snapshot(t, cfg.roots) {
+					t.Fatal("invalid objective location wrote")
+				}
+			})
+		}
+	}
+}
+
+func TestObjectiveRequiresPreparedLock(t *testing.T) {
+	for _, op := range []string{"prepare", "check"} {
+		t.Run(op, func(t *testing.T) {
+			cfg, d, _, calls := preparationFixture(t)
+			prepareWorktree(t, cfg, d)
+			must(t, os.Remove(filepath.Join(cfg.roots, ".prepare.lock")))
+			input := []byte("synthetic objective marker\n")
+			if op == "check" {
+				input = nil
+			}
+			before := snapshot(t, cfg.roots)
+			count := len(*calls)
+			code, out := call(cfg, d, []string{op, "objective"}, frame("objective", input))
+			if code != 1 || out != "refused destination\n" || len(*calls) != count || before != snapshot(t, cfg.roots) {
+				t.Fatalf("objective operation repaired missing P2 lock: %d %q", code, out)
+			}
+		})
+	}
+}
+
+func TestPreparationGitLocationBinding(t *testing.T) {
+	cfg, d, _, calls := preparationFixture(t)
+	prepareWorktree(t, cfg, d)
+	code, out := call(cfg, d, worktreeArgs("check"), frame("worktree", nil))
+	if code != 0 {
+		t.Fatalf("check worktree: %d %q", code, out)
+	}
+	for _, op := range []string{"prepare", "check"} {
+		input := []byte("synthetic objective marker\n")
+		if op == "check" {
+			input = nil
+		}
+		code, out = call(cfg, d, []string{op, "objective"}, frame("objective", input))
+		if code != 0 {
+			t.Fatalf("%s objective: %d %q", op, code, out)
+		}
+	}
+	repo := filepath.Join(cfg.roots, repositoryName)
+	wt := filepath.Join(cfg.roots, worktreeName)
+	gitdir := filepath.Join(repo, "worktrees", worktreeName)
+	for _, c := range *calls {
+		switch {
+		case slices.Contains(c.args, "init"):
+			if c.args[len(c.args)-1] != repo {
+				t.Fatal("initialization lacks explicit destination")
+			}
+		case slices.Contains(c.args, "bundle"), slices.Contains(c.args, "fetch"), slices.Contains(c.args, "add"):
+			if !slices.Contains(c.args, "--git-dir="+repo) {
+				t.Fatal("preparation lacks explicit repository")
+			}
+		default:
+			if !slices.Contains(c.args, "--git-dir="+gitdir) {
+				t.Fatal("readback relies on repository discovery")
+			}
+			// Only the canonical location/config probes deliberately leave the
+			// worktree unset, to inspect Git's own view before accepting it.
+			locationProbe := slices.Contains(c.args, "--show-toplevel") || slices.Contains(c.args, "--absolute-git-dir") || slices.Contains(c.args, "--git-common-dir") || slices.Contains(c.args, "core.worktree")
+			if !locationProbe && !slices.Contains(c.args, "--work-tree="+wt) {
+				t.Fatal("state/objective readback lacks explicit worktree")
+			}
 		}
 	}
 }

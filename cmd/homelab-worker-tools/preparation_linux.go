@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -139,7 +140,9 @@ func prepareKind(cfg config, d dependencies, op, name string, args []string, dat
 	}
 	// Preparation cannot open root's 0600 provisioner lock. Its separate lock
 	// is run-owned in the compiled roots and never requires root traversal.
-	lock, err := tree.Lock("/.prepare.lock", uint32(cfg.runUID), uint32(cfg.runGID), op == "prepare")
+	// P3 requires P2's existing lock, so it cannot create or repair anything
+	// before validating the worktree it is about to use.
+	lock, err := tree.Lock("/.prepare.lock", uint32(cfg.runUID), uint32(cfg.runGID), op == "prepare" && name == "worktree")
 	if err != nil {
 		return "refused destination", 1
 	}
@@ -241,23 +244,42 @@ func gitLinkEquals(path, expected string) bool {
 	return err == nil && string(data) == expected
 }
 
-func checkWorktree(cfg config, d dependencies, base, branch string) (string, int) {
+var errWorktree = errors.New("worktree")
+
+type worktreeLocation struct {
+	path, gitdir string
+}
+
+func (w worktreeLocation) argv(args ...string) []string {
+	return append([]string{"-C", w.path, "--git-dir=" + w.gitdir, "--work-tree=" + w.path}, args...)
+}
+
+func worktreeFailure(err error) (string, int) {
+	if errors.Is(err, errWorktree) {
+		return "refused worktree", 1
+	}
+	return childFailure(err)
+}
+
+// Both P2 readback and P3 must establish this boundary before inspecting Git
+// state or touching the objective. Return only the validated policy location.
+func validateWorktree(cfg config, d dependencies) (worktreeLocation, error) {
 	wt := filepath.Join(cfg.roots, worktreeName)
 	repo := filepath.Join(cfg.roots, repositoryName)
 	gitdir := filepath.Join(repo, "worktrees", worktreeName)
 	for _, dir := range []string{filepath.Dir(gitdir), gitdir} {
 		st, err := os.Lstat(dir)
 		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-			return "refused worktree", 1
+			return worktreeLocation{}, errWorktree
 		}
 	}
 	if !gitLinkEquals(filepath.Join(wt, ".git"), "gitdir: "+gitdir+"\n") ||
 		!gitLinkEquals(filepath.Join(gitdir, "commondir"), "../..\n") ||
 		!gitLinkEquals(filepath.Join(gitdir, "gitdir"), filepath.Join(wt, ".git")+"\n") {
-		return "refused worktree", 1
+		return worktreeLocation{}, errWorktree
 	}
-	// First discover Git's actual view without overriding its worktree. Merely
-	// using -C does not prevent repository-local core.worktree redirection.
+	// Pin the linked gitdir even for location/config probes; never rely on -C
+	// discovery alone. Leave the worktree unset here to check Git's own view.
 	for _, probe := range []struct {
 		args     []string
 		expected string
@@ -266,20 +288,28 @@ func checkWorktree(cfg config, d dependencies, base, branch string) (string, int
 		{[]string{"rev-parse", "--absolute-git-dir"}, gitdir + "\n"},
 		{[]string{"rev-parse", "--path-format=absolute", "--git-common-dir"}, repo + "\n"},
 	} {
-		out, err := gitCommand(cfg, d, true, nil, append([]string{"-C", wt}, probe.args...)...)
+		out, err := gitCommand(cfg, d, true, nil, append([]string{"-C", wt, "--git-dir=" + gitdir}, probe.args...)...)
 		if err != nil {
-			return childFailure(err)
+			return worktreeLocation{}, err
 		}
 		if string(out) != probe.expected {
-			return "refused worktree", 1
+			return worktreeLocation{}, errWorktree
 		}
 	}
-	out, err := gitCommand(cfg, d, true, nil, "-C", wt, "config", "--get", "--default", "", "core.worktree")
+	out, err := gitCommand(cfg, d, true, nil, "-C", wt, "--git-dir="+gitdir, "config", "--get", "--default", "", "core.worktree")
 	if err != nil {
-		return childFailure(err)
+		return worktreeLocation{}, err
 	}
 	if string(out) != "\n" && string(out) != wt+"\n" {
-		return "refused worktree", 1
+		return worktreeLocation{}, errWorktree
+	}
+	return worktreeLocation{path: wt, gitdir: gitdir}, nil
+}
+
+func checkWorktree(cfg config, d dependencies, base, branch string) (string, int) {
+	w, err := validateWorktree(cfg, d)
+	if err != nil {
+		return worktreeFailure(err)
 	}
 	for _, probe := range []struct {
 		args     []string
@@ -290,8 +320,7 @@ func checkWorktree(cfg config, d dependencies, base, branch string) (string, int
 		{[]string{"rev-parse", "HEAD"}, base + "\n"},
 		{[]string{"status", "--porcelain"}, ""},
 	} {
-		argv := append([]string{"-C", wt, "--git-dir=" + gitdir, "--work-tree=" + wt}, probe.args...)
-		out, err := gitCommand(cfg, d, true, nil, argv...)
+		out, err := gitCommand(cfg, d, true, nil, w.argv(probe.args...)...)
 		if err != nil {
 			return childFailure(err)
 		}
@@ -302,6 +331,10 @@ func checkWorktree(cfg config, d dependencies, base, branch string) (string, int
 	return "ok canonical=true head_match=true branch_match=true clean=true hooks_absent=true", 0
 }
 func objective(cfg config, d dependencies, tree *execenv.Tree, root *os.File, op string, data []byte) (string, int) {
+	w, err := validateWorktree(cfg, d)
+	if err != nil {
+		return worktreeFailure(err)
+	}
 	wt, err := runFile(root, worktreeName, syscall.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return "refused destination", 1
@@ -356,7 +389,6 @@ func objective(cfg config, d dependencies, tree *execenv.Tree, root *os.File, op
 	if !validatePayload("objective", stored) || (op == "prepare" && !bytes.Equal(stored, data)) {
 		return "refused objective", 1
 	}
-	wtPath := filepath.Join(cfg.roots, worktreeName)
 	// --no-index proves ignore policy even if a tracked file has the same name;
 	// ls-files separately proves the objective is not tracked.
 	for _, probe := range []struct {
@@ -367,7 +399,7 @@ func objective(cfg config, d dependencies, tree *execenv.Tree, root *os.File, op
 		{[]string{"ls-files", "--", objectiveName}, ""},
 		{[]string{"status", "--porcelain"}, ""},
 	} {
-		out, err := gitCommand(cfg, d, true, nil, append([]string{"-C", wtPath}, probe.args...)...)
+		out, err := gitCommand(cfg, d, true, nil, w.argv(probe.args...)...)
 		if err != nil {
 			return childFailure(err)
 		}
