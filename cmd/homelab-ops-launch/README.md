@@ -48,6 +48,10 @@ one checked descriptor, followed by a second fstat of that same handle comparing
 dev, ino, size, mode, uid, gid, nlink, mtime and ctime, and retained-ancestor
 revalidation. The leaf is never reopened by name; bytes and the binary descriptor
 retained until `execveat` come from the original handle.
+The second fstat detects any change visible in the compared fields; a same-size
+rewrite within one kernel timestamp tick is invisible to metadata if those fields
+stay unchanged. This limitation is accepted because the files are root-owned in
+a root-only trusted tree and the bytes/exec descriptor come from the original handle.
 
 Where FH-4 is silent, parsing refuses empty values and leading whitespace.
 One terminal LF is optional; blank lines are not. Values may contain literal

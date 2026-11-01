@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func fixture(t *testing.T) (*Tree, string, FilePolicy) {
@@ -120,10 +121,16 @@ func TestFileChangedDuringRead(t *testing.T) {
 	for _, kind := range []string{"replace", "modify", "mode", "unlink", "grow"} {
 		t.Run(kind, func(t *testing.T) {
 			tree, dir, p := fixture(t)
+			leaf := filepath.Join(dir, "trusted", "input")
+			before := time.Unix(946684800, 0)
+			if kind == "modify" {
+				if err := os.Chtimes(leaf, before, before); err != nil {
+					t.Fatal(err)
+				}
+			}
 			calls := 0
 			tree.afterRead = func() {
 				calls++
-				leaf := filepath.Join(dir, "trusted", "input")
 				var err error
 				switch kind {
 				case "replace":
@@ -132,7 +139,13 @@ func TestFileChangedDuringRead(t *testing.T) {
 						err = os.WriteFile(leaf, []byte("substitute"), 0600)
 					}
 				case "modify":
-					err = os.WriteFile(leaf, []byte("different"), 0600)
+					// Change size and mtime explicitly: a same-size rewrite can
+					// leave both timestamps unchanged within one kernel tick.
+					err = os.WriteFile(leaf, []byte("different size"), 0600)
+					if err == nil {
+						after := before.Add(24 * time.Hour)
+						err = os.Chtimes(leaf, after, after)
+					}
 				case "mode":
 					err = os.Chmod(leaf, 0644)
 				case "unlink":

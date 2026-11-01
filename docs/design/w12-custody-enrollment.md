@@ -198,7 +198,11 @@ there is no service-owned ancestor and no sticky-directory exception.
 - **FH-3 One handle for check and read.** `fstat` the handle: it must be a
   regular file with `nlink == 1`, the exact owner and mode, no setuid, setgid or
   sticky bit, and a size within the bound. Read from that same handle, then
-  `fstat` again. Any change refuses; the read is not retried.
+  `fstat` again: any change visible in dev, ino, size, mode, uid, gid, nlink,
+  mtime or ctime refuses, without retrying the read. A same-size rewrite within
+  one kernel timestamp tick is invisible to metadata if those fields stay
+  unchanged; this limitation is accepted because the files are root-owned in a
+  root-only trusted tree and the bytes/exec descriptor come from the original handle.
 - **FH-4 Env-format parser (env files only).** UTF-8, LF line endings, no CR,
   NUL or other control bytes. Every line is `NAME=VALUE` with an exact allowlist
   of names, each appearing exactly once. Values are literal printable ASCII: no
