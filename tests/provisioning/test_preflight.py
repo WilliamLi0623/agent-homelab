@@ -415,5 +415,510 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(all(a["sha256"] is None for a in manifest["artifacts"]))
 
 
+class PVEACLTests(unittest.TestCase):
+    """PR-E lives in the registered preflight partition; all inputs are synthetic."""
+
+    # Independent output contract: never derive these names from the checker.
+    RECEIPT_CHECKS = {
+        "input_files", "sheet", "binding", "token_identity", "privsep", "token_expiry",
+        "user_identity", "user_enabled", "user_expiry", "no_password_hint", "no_group_hint",
+        "census", "worker_pool", "standard_template", "worker_storage", "other_guests",
+        "bridge_disabled", "effective_exact", "acl_equal", "acl_exact",
+    }
+    RECEIPT_CATEGORIES = {
+        "usage", "unsupported_platform", "input_file", "input_size", "input_changed",
+        "json", "duplicate_key", "shape", "sheet", "binding", "bridge_unverified",
+        "user_realm", "token_identity", "privsep", "token_expiry", "user_identity",
+        "user_disabled", "user_expiry", "user_groups", "never_granted", "owner_review_required",
+        "effective_path", "effective_mismatch", "protected_scope", "acl_path", "acl_equality",
+        "acl_mismatch", "duplicate_record", "role_reference", "internal",
+    }
+    TOKEN_EXPIRE = 1807654321
+    USER_EXPIRE = 1809876543
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "check_pve_acl", ROOT / "tools/provisioning/check_pve_acl.py")
+        cls.checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.checker)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="synthetic-acl-")
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.now = 1800000123
+        self.user = "synthetic-user@pve"
+        self.token = "synthetic-token"
+        self.permissions = {
+            "/vms": {"VM.Audit": 1},
+            "/pool/synthetic-pool": {"VM.Allocate": 1, "VM.Config.Options": 1,
+                                     "VM.PowerMgmt": 1, "VM.Audit": 1},
+            "/vms/3900": {"VM.Clone": 1, "VM.Audit": 1},
+            "/storage/synthetic-storage": {"Datastore.AllocateSpace": 1},
+        }
+        self.data = {
+            "sheet": json.loads((ROOT / "artifacts/pve-token-acl.sheet.json").read_text()),
+            "binding": {"schema_version": 1, "user_id": self.user, "token_id": self.token,
+                        "placeholders": {"<worker-pool>": "synthetic-pool",
+                                         "<standard-template>": "3900",
+                                         "<worker-storage>": "synthetic-storage",
+                                         "<bridge>": None}},
+            "permissions": self.permissions,
+            "tokens": [{"tokenid": self.token, "privsep": 1,
+                        "expire": self.TOKEN_EXPIRE}],
+            "users": [{"userid": self.user, "enable": 1, "expire": self.USER_EXPIRE}],
+            "acls": [], "roles": [],
+        }
+        for i, (path, privileges) in enumerate(self.permissions.items()):
+            role = "synthetic-role-" + str(i)
+            self.data["roles"].append({"roleid": role, "privs": ",".join(privileges)})
+            for kind, identity in (("user", self.user), ("token", self.user + "!" + self.token)):
+                self.data["acls"].append({"path": path, "propagate": 1, "roleid": role,
+                                          "type": kind, "ugid": identity})
+
+    def args(self):
+        args = []
+        for name, value in self.data.items():
+            path = self.directory / (name + ".json")
+            path.write_text(json.dumps(value))
+            args.extend(["--" + name, str(path)])
+        return args + ["--now", str(self.now)]
+
+    def assert_receipt(self, output, stderr, category=None, code=1):
+        self.assertEqual(stderr, "")
+        timestamps = {self.now, self.TOKEN_EXPIRE, self.USER_EXPIRE}
+        for name in ("tokens", "users"):
+            for row in self.data[name] if type(self.data[name]) is list else []:
+                if type(row) is dict and type(row.get("expire")) is int and row["expire"] > 1:
+                    timestamps.add(row["expire"])
+        for marker in ("synthetic", *(str(value) for value in timestamps),
+                       "3900", "4000", str(self.directory),
+                       "/vms", "/pool", "/storage", "VM.Audit", "VM.Clone", "@pve"):
+            self.assertNotIn(marker, output + stderr)
+        receipt = json.loads(output)
+        self.assertEqual(set(receipt), {"alias", "ok", "categories", "checks", "counts"})
+        self.assertEqual(receipt["alias"], "PVE-TOKEN-A")
+        self.assertIs(type(receipt["ok"]), bool)
+        self.assertEqual(receipt["ok"], code == 0)
+        self.assertIs(type(receipt["categories"]), list)
+        self.assertTrue(all(type(value) is str and value in self.RECEIPT_CATEGORIES
+                            for value in receipt["categories"]))
+        self.assertEqual(receipt["categories"], [] if category is None else [category])
+        self.assertIs(type(receipt["checks"]), dict)
+        self.assertEqual(set(receipt["checks"]), self.RECEIPT_CHECKS)
+        self.assertTrue(all(type(v) is bool for v in receipt["checks"].values()))
+        self.assertTrue(all(value == (code == 0) for name, value in receipt["checks"].items()
+                            if name != "input_files"))
+        self.assertIs(type(receipt["counts"]), dict)
+        self.assertEqual(set(receipt["counts"]), {"effective_paths", "unrelated_users"})
+        self.assertTrue(all(type(v) is int for v in receipt["counts"].values()))
+        self.assertEqual(receipt["counts"], {
+            "effective_paths": len(self.data["permissions"]) if code == 0 else 0,
+            "unrelated_users": len(self.data["users"]) - 1 if code == 0 else 0,
+        })
+        return receipt
+
+    def invoke(self, args=None, category=None, code=1):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = self.checker.main(self.args() if args is None else args)
+        self.assertEqual(result, code)
+        return self.assert_receipt(stdout.getvalue(), stderr.getvalue(), category, code)
+
+    def test_exact_candidate_passes_offline_without_writes(self):
+        args = self.args()
+        before = {p: p.read_bytes() for p in self.directory.iterdir()}
+        real_open = os.open
+
+        def readonly(path, flags, *rest, **kwargs):
+            self.assertFalse(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
+            return real_open(path, flags, *rest, **kwargs)
+
+        with mock.patch.object(self.checker.os, "open", side_effect=readonly), \
+                mock.patch.object(socket, "socket", side_effect=AssertionError("network")), \
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("process")):
+            receipt = self.invoke(args, code=0)
+        self.assertTrue(all(receipt["checks"].values()))
+        self.assertEqual(receipt["counts"]["effective_paths"], 4)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.directory.iterdir()})
+
+    def test_missing_extra_privilege_and_propagation(self):
+        for change in ("missing", "extra", "propagation"):
+            with self.subTest(change=change):
+                saved = copy.deepcopy(self.permissions)
+                privileges = self.permissions["/pool/synthetic-pool"]
+                if change == "missing":
+                    del privileges["VM.Allocate"]
+                elif change == "extra":
+                    privileges["VM.Migrate"] = 1
+                else:
+                    privileges["VM.Allocate"] = 0
+                self.invoke(category="effective_mismatch")
+                self.permissions.clear()
+                self.permissions.update(saved)
+
+    def test_never_granted_on_every_path_even_zero(self):
+        never = ["Permissions.Modify", "VM.Config.Disk", "VM.Config.Network", "VM.Config.CPU",
+                 "VM.Config.Memory", "VM.Config.HWType", "VM.Console", "VM.Monitor",
+                 "VM.Snapshot", "VM.Snapshot.Rollback", "VM.Snapshot.synthetic-future",
+                 "Datastore.Allocate"]
+        for path in list(self.permissions) + ["/vms/4000", "/sdn/zones/synthetic-bridge", "/"]:
+            for privilege in never:
+                for flag in (0, 1):
+                    with self.subTest(path=path, privilege=privilege, flag=flag):
+                        permissions = copy.deepcopy(self.permissions)
+                        self.data["permissions"] = permissions
+                        permissions.setdefault(path, {})[privilege] = flag
+                        self.invoke(category="never_granted")
+        self.data["permissions"] = self.permissions
+
+    def test_conditional_privileges_need_new_review(self):
+        for privilege in ("Pool.Allocate", "Sys.Audit", "Sys.Modify", "Sys.synthetic-future"):
+            self.permissions["/pool/synthetic-pool"][privilege] = 1
+            self.invoke(category="owner_review_required")
+            del self.permissions["/pool/synthetic-pool"][privilege]
+
+    def test_extra_and_protected_paths(self):
+        for path in ("/", "/nodes", "/nodes/synthetic-node", "/sdn", "/access",
+                     "/access/synthetic-scope", "/pool/synthetic-other", "/vms/3900/child"):
+            with self.subTest(path=path):
+                self.permissions[path] = {"VM.Audit": 1}
+                self.invoke(category="effective_path")
+                del self.permissions[path]
+        del self.permissions["/vms"]
+        self.invoke(category="effective_mismatch")
+
+    def test_other_guests_are_audit_only(self):
+        for vmid in ("101", "210", "3000", "3901", "3902", "3990", "4000", "4999"):
+            path = "/vms/" + vmid
+            self.permissions[path] = {"VM.Audit": 1}
+            self.invoke(code=0)
+            self.permissions[path]["VM.PowerMgmt"] = 1
+            self.invoke(category="protected_scope")
+            del self.permissions[path]
+
+    def test_token_metadata(self):
+        original = copy.deepcopy(self.data["tokens"])
+        self.data["tokens"][0]["expire"] = self.now + 90 * 86400
+        self.invoke(code=0)
+        for field, value, category in (
+                ("privsep", 0, "privsep"), ("privsep", None, "shape"),
+                ("expire", 0, "token_expiry"), ("expire", self.now, "token_expiry"),
+                ("expire", self.now - 1, "token_expiry"),
+                ("expire", self.now + 90 * 86400 + 1, "token_expiry"),
+                ("tokenid", "synthetic-wrong", "token_identity")):
+            self.data["tokens"] = copy.deepcopy(original)
+            self.data["tokens"][0][field] = value
+            self.invoke(category=category)
+        for field in ("expire", "privsep"):
+            self.data["tokens"] = copy.deepcopy(original)
+            del self.data["tokens"][0][field]
+            self.invoke(category="shape")
+        for rows in ([], original * 2, original + [dict(original[0], tokenid="synthetic-other")]):
+            self.data["tokens"] = rows
+            self.invoke(category="token_identity")
+
+    def test_user_policy_and_no_password_hint(self):
+        original = copy.deepcopy(self.data["users"])
+        self.data["users"][0]["expire"] = 0
+        self.invoke(code=0)
+        for field, value, category in (
+                ("enable", 0, "user_disabled"), ("expire", self.now, "user_expiry"),
+                ("expire", self.now + 1, "user_expiry"), ("groups", "synthetic-group", "user_groups"),
+                ("password", "synthetic-secret", "shape"),
+                ("password_login", True, "shape")):
+            self.data["users"] = copy.deepcopy(original)
+            self.data["users"][0][field] = value
+            self.invoke(category=category)
+        for rows in ([], original * 2):
+            self.data["users"] = rows
+            self.invoke(category="user_identity")
+        unrelated = {"userid": "synthetic-other@pve", "enable": 0, "expire": 0}
+        self.data["users"] = original + [unrelated, unrelated]
+        self.invoke(category="user_identity")
+        self.data["users"] = original
+        self.data["binding"]["user_id"] = "synthetic-user@pam"
+        self.invoke(category="user_realm")
+
+    def test_acl_equality_and_exact_grants(self):
+        original = copy.deepcopy(self.data["acls"])
+        self.data["acls"].pop()
+        self.invoke(category="acl_equality")
+        self.data["acls"] = original
+        self.data["roles"][0]["privs"] += ",VM.Migrate"
+        self.invoke(category="acl_mismatch")
+
+    def test_acl_grants_cannot_hide_behind_effective_intersection(self):
+        original = copy.deepcopy(self.data["acls"])
+        for path in ("/", "/nodes", "/sdn", "/access", "/vms/4000", "/pool/synthetic-other"):
+            for kind, identity in (("token", self.user + "!" + self.token), ("user", self.user)):
+                self.data["acls"] = original + [{"path": path, "propagate": 1,
+                    "roleid": "synthetic-role-1", "type": kind, "ugid": identity}]
+                self.invoke(category="protected_scope" if path == "/vms/4000" else "acl_path")
+        self.data["acls"] = original
+        for privilege, category in (("VM.Console", "never_granted"), ("Sys.Audit", "owner_review_required")):
+            self.data["roles"][0]["privs"] = privilege
+            self.invoke(category=category)
+
+    def test_acl_required_paths_propagation_roles_and_duplicates(self):
+        original = copy.deepcopy(self.data["acls"])
+        self.data["acls"] = original[2:]
+        self.invoke(category="acl_mismatch")
+        self.data["acls"] = copy.deepcopy(original)
+        for row in self.data["acls"][:2]:
+            row["propagate"] = 0
+        self.invoke(category="acl_mismatch")
+        self.data["acls"] = [dict(row, propagate=0) for row in original[:2]] + original
+        self.invoke(category="acl_mismatch")
+        self.data["acls"] = original + [original[0]]
+        self.invoke(category="duplicate_record")
+        self.data["acls"] = copy.deepcopy(original)
+        self.data["acls"][0]["roleid"] = "synthetic-unknown"
+        self.invoke(category="role_reference")
+        self.data["acls"] = original
+        self.data["roles"].append(copy.deepcopy(self.data["roles"][0]))
+        self.invoke(category="duplicate_record")
+
+    def test_wrong_shapes_types_and_extra_fields(self):
+        original = copy.deepcopy(self.data)
+        for name in self.data:
+            for value in (None, True, 1, "synthetic-secret"):
+                with self.subTest(name=name, value=value):
+                    self.data = copy.deepcopy(original)
+                    self.data[name] = value
+                    self.invoke(category="sheet" if name == "sheet" else "shape")
+        for name in ("binding", "tokens", "users", "acls", "roles"):
+            self.data = copy.deepcopy(original)
+            row = self.data[name][0] if isinstance(self.data[name], list) else self.data[name]
+            row["synthetic-unknown"] = "synthetic-secret"
+            self.invoke(category="shape")
+        for name, field in (("tokens", "expire"), ("tokens", "privsep"), ("users", "enable"),
+                            ("users", "expire"), ("acls", "propagate")):
+            for value in (True, "1", 1.0, None):
+                self.data = copy.deepcopy(original)
+                self.data[name][0][field] = value
+                self.invoke(category="shape")
+        for value in (True, "1", 1.0, None, 2, -1):
+            self.data = copy.deepcopy(original)
+            self.data["permissions"]["/vms"]["VM.Audit"] = value
+            self.invoke(category="shape")
+        for value in ([], None, True, 1, "synthetic-secret"):
+            self.data = copy.deepcopy(original)
+            self.data["permissions"]["/vms"] = value
+            self.invoke(category="shape")
+
+    def test_binding_closed_and_cannot_retarget_template(self):
+        original = copy.deepcopy(self.data["binding"])
+        for placeholder in original["placeholders"]:
+            self.data["binding"] = copy.deepcopy(original)
+            del self.data["binding"]["placeholders"][placeholder]
+            self.invoke(category="binding")
+        for placeholder, value in (("<unknown>", "synthetic-secret"),
+                                   ("<standard-template>", "4000"),
+                                   ("<worker-pool>", "../synthetic-secret"),
+                                   ("<worker-storage>", "synthetic/path"),
+                                   ("<bridge>", "synthetic-bridge")):
+            self.data["binding"] = copy.deepcopy(original)
+            self.data["binding"]["placeholders"][placeholder] = value
+            self.invoke(category="binding" if placeholder != "<bridge>" else "bridge_unverified")
+
+    def test_sheet_is_pinned_including_limits_and_conditional_rules(self):
+        original = copy.deepcopy(self.data["sheet"])
+        for key in original:
+            self.data["sheet"] = copy.deepcopy(original)
+            del self.data["sheet"][key]
+            self.invoke(category="sheet")
+        self.data["sheet"] = copy.deepcopy(original)
+        self.data["sheet"]["limits"]["MAX_LARGE"] = 1
+        self.invoke(category="sheet")
+        self.data["sheet"] = copy.deepcopy(original)
+        self.data["sheet"]["schema_version"] = True
+        self.invoke(category="sheet")
+
+    def test_strict_json_and_duplicate_keys_for_every_input(self):
+        for name in self.data:
+            for payload, category in (
+                    ('{"synthetic-secret":1,"synthetic-secret":2}', "duplicate_key"),
+                    ('{"nested":{"synthetic-secret":1,"synthetic-secret":2}}', "duplicate_key"),
+                    ('{"synthetic-secret":NaN}', "json"),
+                    ('{"synthetic-secret":Infinity}', "json"),
+                    ('{"synthetic-secret":', "json"), ('{} {}', "json"),
+                    ('[' * 2000, "json")):
+                args = self.args()
+                (self.directory / (name + ".json")).write_text(payload)
+                self.invoke(args, category=category)
+        args = self.args()
+        (self.directory / "binding.json").write_bytes(b"\xffsynthetic-secret")
+        self.invoke(args, category="json")
+
+    def test_symlinks_hardlinks_special_files_missing_and_oversized(self):
+        for name in self.data:
+            args = self.args()
+            path = self.directory / (name + ".json")
+            link = self.directory / "synthetic-link"
+            link.symlink_to(path)
+            args[args.index("--" + name) + 1] = str(link)
+            self.invoke(args, category="input_file")
+            link.unlink()
+            os.link(path, link)
+            args[args.index("--" + name) + 1] = str(path)
+            self.invoke(args, category="input_file")
+            link.unlink()
+            path.write_bytes(b" " * (1024 * 1024 + 1))
+            self.invoke(args, category="input_size")
+        args = self.args()
+        link = self.directory / "synthetic-parent"
+        link.symlink_to(self.directory, target_is_directory=True)
+        args[1] = str(link / "sheet.json")
+        self.invoke(args, category="input_file")
+        args[1] = str(self.directory / "synthetic-missing")
+        self.invoke(args, category="input_file")
+        fifo = self.directory / "synthetic-fifo"
+        os.mkfifo(fifo)
+        args[1] = str(fifo)
+        self.invoke(args, category="input_file")
+        args[1] = str(self.directory)
+        self.invoke(args, category="input_file")
+
+    def test_same_handle_metadata_changes_and_size_growth_refuse(self):
+        real_read = os.read
+        args = self.args()
+        changed = False
+
+        def change(fd, size):
+            nonlocal changed
+            data = real_read(fd, size)
+            if not changed:
+                changed = True
+                os.chmod(self.directory / "sheet.json", 0o400)
+            return data
+
+        with mock.patch.object(self.checker.os, "read", side_effect=change):
+            self.invoke(args, category="input_changed")
+        os.chmod(self.directory / "sheet.json", 0o600)
+        args = self.args()
+        with mock.patch.object(self.checker.os, "read", side_effect=[b" " * (1024 * 1024 + 1), b""]):
+            self.invoke(args, category="input_size")
+
+    def test_well_formed_unrelated_users_and_their_acls_are_accepted(self):
+        self.data["roles"].append({"roleid": "synthetic-empty-role", "privs": ""})
+        self.data["users"].append({"userid": "synthetic-other@pam", "enable": 0, "expire": 0})
+        self.data["acls"].append({"path": "/", "propagate": 1, "roleid": "synthetic-role-1",
+                                  "type": "user", "ugid": "synthetic-other@pam"})
+        self.invoke(code=0)
+        self.data["acls"][0]["roleid"] = "synthetic-empty-role"
+        self.data["acls"][1]["roleid"] = "synthetic-empty-role"
+        self.invoke(category="acl_mismatch")
+
+    def test_malformed_additional_users_refuse(self):
+        original = copy.deepcopy(self.data["users"])
+        for row, category in (
+                ({"userid": "synthetic-other@pve", "enable": True, "expire": 0}, "shape"),
+                ({"userid": "synthetic-other@pam", "enable": 1, "expire": 0,
+                  "synthetic-extra": "synthetic-secret"}, "shape"),
+                (copy.deepcopy(original[0]), "user_identity")):
+            with self.subTest(category=category, row=row):
+                self.data["users"] = original + [row]
+                self.invoke(category=category)
+
+    def test_unrelated_users_do_not_change_selected_identity_checks_or_grant_counts(self):
+        before = self.invoke(code=0)
+        original = copy.deepcopy(self.data["users"])
+        for identity, enabled in (("synthetic-other@pve", 0), ("synthetic-other@pve", 1),
+                                  ("synthetic-other@pam", 1)):
+            with self.subTest(identity=identity, enabled=enabled):
+                self.data["users"] = original + [
+                    {"userid": identity, "enable": enabled, "expire": self.USER_EXPIRE + 123}]
+                after = self.invoke(code=0)
+                self.assertEqual(after["checks"], before["checks"])
+                self.assertEqual(after["counts"]["effective_paths"], before["counts"]["effective_paths"])
+                # Only the informational unrelated-row count changes; it grants no authority.
+                self.assertEqual(after["counts"]["unrelated_users"], 1)
+                self.assertEqual(before["counts"]["unrelated_users"], 0)
+
+    def test_bounds_and_string_schemas(self):
+        original = copy.deepcopy(self.data)
+        cases = [
+            ("binding", None, "schema_version", 2),
+            ("binding", None, "token_id", "synthetic!wrong"),
+            ("binding", None, "user_id", "synthetic/wrong@pve"),
+            ("tokens", 0, "tokenid", []),
+            ("tokens", 0, "comment", {}),
+            ("tokens", 0, "expire", -1),
+            ("tokens", 0, "expire", 2**53),
+            ("users", 0, "groups", []),
+            ("users", 0, "enable", 2),
+            ("acls", 0, "type", "synthetic-wrong"),
+            ("acls", 0, "ugid", []),
+            ("acls", 0, "path", "synthetic-relative"),
+            ("roles", 0, "privs", []),
+            ("roles", 0, "privs", "VM.Audit,synthetic invalid"),
+        ]
+        for name, index, key, value in cases:
+            self.data = copy.deepcopy(original)
+            row = self.data[name] if index is None else self.data[name][index]
+            row[key] = value
+            self.invoke(category="shape")
+        self.data = copy.deepcopy(original)
+        self.data["roles"][0]["privs"] = "VM.Audit,VM.Audit"
+        self.invoke(category="duplicate_record")
+
+    def test_literal_paths_size_precheck_and_platform(self):
+        args = self.args()
+        for path in ("", "/synthetic/../sheet.json", "/synthetic/./sheet.json",
+                     "//synthetic/sheet.json", "/synthetic//sheet.json", "/synthetic/\\sheet.json",
+                     "/synthetic/\nsheet.json", str(self.directory) + "/./sheet.json",
+                     str(self.directory) + "/../" + self.directory.name + "/sheet.json"):
+            args[1] = path
+            self.invoke(args, category="input_file")
+        args = self.args()
+        (self.directory / "sheet.json").write_bytes(b" " * (1024 * 1024 + 1))
+        with mock.patch.object(self.checker.os, "read", side_effect=AssertionError("must not read")):
+            self.invoke(args, category="input_size")
+        with mock.patch.object(self.checker.sys, "platform", "synthetic-platform"):
+            self.invoke(args, category="unsupported_platform")
+
+    def test_same_descriptor_and_unexpected_errors_are_value_free(self):
+        args = self.args()
+        real_read, real_stat = os.read, os.fstat
+        fds = []
+        reads = []
+
+        def checked(fd):
+            fds.append(fd)
+            return real_stat(fd)
+
+        def read(fd, size):
+            reads.append(fd)
+            self.assertEqual(fd, fds[-1])
+            return real_read(fd, size)
+
+        with mock.patch.object(self.checker.os, "fstat", side_effect=checked), \
+                mock.patch.object(self.checker.os, "read", side_effect=read):
+            self.invoke(args, code=0)
+        self.assertEqual(len(fds), 14)
+        self.assertTrue(reads)
+        with mock.patch.object(self.checker, "read_json", side_effect=RuntimeError("synthetic-secret")):
+            self.invoke(args, category="internal")
+
+    def test_usage_is_value_free_and_clock_is_explicit(self):
+        for args in ([], ["--synthetic-secret"], self.args()[:-2],
+                     self.args()[:-1] + ["synthetic-secret"],
+                     self.args() + ["--now", str(self.now)], self.args() + ["--synthetic-secret"]):
+            self.invoke(args, category="usage", code=2)
+
+    def test_cli_process(self):
+        for code, category in ((0, None), (1, "privsep"), (2, "usage")):
+            with self.subTest(code=code):
+                self.data["tokens"][0]["privsep"] = 1 if code == 0 else 0
+                args = self.args() if code != 2 else ["--synthetic-secret"]
+                result = subprocess.run([
+                    sys.executable, "-B", str(ROOT / "tools/provisioning/check_pve_acl.py"), *args],
+                    capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assert_receipt(result.stdout, result.stderr, category, code)
+
+
 if __name__ == "__main__":
     unittest.main()
