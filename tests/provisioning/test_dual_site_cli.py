@@ -16,6 +16,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import re
 import stat
 from unittest import mock
 
@@ -802,7 +803,7 @@ FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 # These are executable fakes, not mocks of the process or event boundary.
 # Their only paths come from this harness, embedded in a private script.
 FAKE_ENROLL_COMMAND = r'''
-import base64, hashlib, json, os, pathlib, re, sys, time
+import base64, hashlib, ipaddress, json, os, pathlib, re, sys, time
 args = sys.argv[1:]
 raw = sys.stdin.buffer.read()
 s = json.loads(STATE.read_text())
@@ -852,6 +853,35 @@ if (len(header)+1 > 64 or not sep or len(parts) != 3 or parts[0] != b'HWT1'
         or not re.fullmatch(rb'0|[1-9][0-9]*',parts[2])): fail()
 length = int(parts[2])
 if length != len(data) or length > bounds[kind]: fail()
+# Independent port of the guest's ParseEnv and validate.go, deliberately not
+# imported from the enrollment helper (the fake must expose preflight drift).
+def guest_env(payload, names):
+    try: text = payload.decode('ascii')
+    except UnicodeError: fail()
+    values = {}
+    for line in text.removesuffix('\n').split('\n'):
+        name, sep, value = line.partition('=')
+        if (not sep or name not in names or name in values or not value
+                or value.strip() != value
+                or any(ord(c) < 32 or ord(c) > 126 or c in "\"'\\$`#" for c in value)): fail()
+        values[name] = value
+    if set(values) != set(names): fail()
+    return values
+if kind == 'harness-credential':
+    names = [name for name in ('OPENAI_API_KEY', 'CODEX_API_KEY')
+             if any(line.startswith(name.encode() + b'=') for line in data.split(b'\n'))]
+    if not names: fail()
+    guest_env(data, names)
+elif kind == 'run-agent-pins' and op == 'install':
+    pins = guest_env(data, ('HOMELAB_RUN_AGENT_HOST', 'HOMELAB_RUN_AGENT_WORKER_ID'))
+    host = pins['HOMELAB_RUN_AGENT_HOST']
+    try:
+        ipaddress.ip_address(host)
+        valid = '%' not in host
+    except ValueError:
+        valid = len(host) <= 253 and all(re.fullmatch(
+            r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label) for label in host.split('.'))
+    if not valid or not re.fullmatch(r'3[0-8][0-9]{2}', pins['HOMELAB_RUN_AGENT_WORKER_ID']): fail()
 mode = s.get('mode')
 if op == 'install':
     if mode in ('escaped', 'late-lock'):
@@ -1256,6 +1286,126 @@ class EnrollLiveContracts(EnrollFixture):
         link = path.with_name('linked-credential'); os.link(path, link)
         self.assert_guard('enroll'); link.unlink()
         path.unlink(); path.symlink_to(self.fake_state); self.assert_guard('enroll')
+
+    def test_guest_credential_grammar_refuses_before_intent(self):
+        self.through('E2d')
+        path = self.root / 'slots' / self.serial / 'harness-credential'
+        invalid = [b'OPENAI_API_KEY=synthetic#marker\n',
+                   b'OPENAI_API_KEY= synthetic-marker\n',
+                   b'OPENAI_API_KEY=synthetic-marker \n',
+                   b'export OPENAI_API_KEY=synthetic-marker\n',
+                   b'OPENAI_API_KEY=synthetic\n\n']
+        invalid += [b'OPENAI_API_KEY=synthetic' + bytes([c]) + b'marker\n'
+                    for c in (0, 9, 13, 31, 34, 39, 36, 92, 96, 127, 128, 255)]
+        for data in invalid:
+            with self.subTest(case=invalid.index(data)):
+                self.write(path, data)
+                before = self.snapshot()
+                count = len(self.records())
+                self.assertEqual(self.call('enroll'), (2, 'refused input\n'))
+                self.assertEqual(self.snapshot(), before)
+                self.assertFalse(any('install' in row['argv'] for row in self.records()[count:]))
+        self.write(path, b'OPENAI_API_KEY=' + b'x' * 16384)
+        before = self.snapshot()
+        self.assertEqual(self.call('enroll'), (2, 'refused file\n'))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_env_parser_matches_shared_go_corpus_and_guest_constants(self):
+        # The Go test reads this same byte corpus. No documentation is an oracle.
+        corpus = json.loads((ROOT / 'tests/profiles/fixtures/ops-env-cases.json').read_text())
+        self.assertGreaterEqual(len(corpus['cases']), 30)
+        for case in corpus['cases']:
+            with self.subTest(case=case['id']):
+                data = case['bytes'].encode('latin1')
+                if case['accept']:
+                    self.e.env_payload(data, corpus['names'], 16384)
+                else:
+                    with self.assertRaises(self.e.Refused):
+                        self.e.env_payload(data, corpus['names'], 16384)
+        source = (ROOT / 'cmd/homelab-worker-tools/validate.go').read_text()
+        allowlist = re.search(r'credentialAllowlist = "([^"]+)"', source).group(1).split(',')
+        self.assertEqual(set(self.e.CREDENTIAL_NAMES), set(allowlist))
+        for constant, expected in (('hostPin', self.e.HOST_PIN), ('workerPin', self.e.WORKER_PIN)):
+            self.assertEqual(re.search(constant + r'\s*= "([^"]+)"', source).group(1), expected)
+        kinds = (ROOT / 'cmd/homelab-worker-tools/main.go').read_text()
+        for kind in ('harness-credential', 'run-agent-pins'):
+            match = re.search(r'\{"' + kind + r'", \d+, \d+, (\d+) << (\d+),', kinds)
+            self.assertEqual(self.e.FRAME_BOUNDS[kind], int(match[1]) << int(match[2]))
+            with self.assertRaises(self.e.Refused):
+                self.e.env_payload(b'FIRST=' + b'x' * self.e.FRAME_BOUNDS[kind], ['FIRST'],
+                                   self.e.FRAME_BOUNDS[kind])
+        for data in (b'CODEX_API_KEY=two words', b'OPENAI_API_KEY=literal==value\n',
+                     b'CODEX_API_KEY=export literal\nOPENAI_API_KEY=synthetic\n'):
+            self.e.credential_payload(data)
+        for names in (['BAD-NAME'], ['FIRST', 'FIRST'], ['first'], ['1FIRST']):
+            with self.assertRaises(self.e.Refused):
+                self.e.env_payload(b'FIRST=synthetic', names, 16384)
+
+    def test_fake_guest_validates_env_payloads_independently(self):
+        self.through('E2d')
+        self.append(self.serial, 'intent', **self.intent(self.serial, 'E2e'))
+        corpus = json.loads((ROOT / 'tests/profiles/fixtures/ops-env-cases.json').read_text())
+        for case in corpus['cases']:
+            data = case['bytes'].replace('FIRST', 'OPENAI_API_KEY').replace('SECOND', 'CODEX_API_KEY').encode('latin1')
+            # Both credential names are optional in the guest, so missing SECOND
+            # is legal even though the generic ParseEnv corpus requires it.
+            accept = case['accept'] or case['id'] == 'missing'
+            with self.subTest(case=case['id']):
+                before = self.fake_state.read_bytes()
+                result = subprocess.run([self.e.PCT_PATH, 'exec', '3000', '--',
+                    self.policy['worker_tools'], 'install', 'harness-credential'],
+                    input=self.e.frame('harness-credential', data), capture_output=True, env=self.e.CHILD_ENV)
+                self.assertEqual(result.stderr, b'')
+                self.assertEqual(result.returncode, 0 if accept else 1)
+                if not accept:
+                    self.assertEqual(result.stdout, b'refused input\n')
+                    self.assertEqual(self.fake_state.read_bytes(), before)
+        for data in (b'HOMELAB_RUN_AGENT_HOST=192.0.2.10\nHOMELAB_RUN_AGENT_WORKER_ID=3000\n',
+                     b'HOMELAB_RUN_AGENT_HOST=Guest.example.invalid\nHOMELAB_RUN_AGENT_WORKER_ID=3899',
+                     b'HOMELAB_RUN_AGENT_HOST=::1\nHOMELAB_RUN_AGENT_WORKER_ID=3000'):
+            self.e.pins_payload(data)
+        for data in (b'HOMELAB_RUN_AGENT_HOST= guest.example.invalid\nHOMELAB_RUN_AGENT_WORKER_ID=3000',
+                     b'HOMELAB_RUN_AGENT_HOST=guest#bad\nHOMELAB_RUN_AGENT_WORKER_ID=3000',
+                     b'HOMELAB_RUN_AGENT_HOST=-guest\nHOMELAB_RUN_AGENT_WORKER_ID=3000',
+                     b'HOMELAB_RUN_AGENT_HOST=guest\nHOMELAB_RUN_AGENT_WORKER_ID=03000',
+                     b'HOMELAB_RUN_AGENT_HOST=guest\nHOMELAB_RUN_AGENT_WORKER_ID=3900'):
+            with self.assertRaises(self.e.Refused):
+                self.e.pins_payload(data)
+            before = self.fake_state.read_bytes()
+            result = subprocess.run([self.e.PCT_PATH, 'exec', '3000', '--', self.policy['worker_tools'],
+                'install', 'run-agent-pins'], input=self.e.frame('run-agent-pins', data),
+                capture_output=True, env=self.e.CHILD_ENV)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b'refused input\n', b''))
+            self.assertEqual(self.fake_state.read_bytes(), before)
+
+    def test_surrogate_observations_refuse_before_events_on_every_identity_path(self):
+        good = self.platform['config']['description']
+        for command in ('observe', 'enroll', 'verify', 'destroy-key'):
+            if command == 'enroll':
+                self.observe()
+            elif command == 'verify':
+                for _ in self.e.ENROLL_STEPS:
+                    self.assertEqual(self.call('enroll')[0], 0)
+            elif command == 'destroy-key':
+                self.assertEqual(self.call('verify')[0], 0)
+            for value in ('synthetic-observation-marker' + chr(0xd800), chr(0xdfff)):
+                with self.subTest(command=command, surrogate=ord(value[-1])):
+                    self.load_platform()
+                    self.platform['config']['description'] = value
+                    self.save_platform()
+                    before = self.snapshot()
+                    self.assertEqual(self.call(command), (2, 'refused schema\n'))
+                    self.assertEqual(self.snapshot(), before)
+            self.platform['config']['description'] = good
+            self.save_platform()
+
+    def test_unexpected_exception_is_a_fixed_value_free_refusal(self):
+        before = self.snapshot()
+        for error in (RuntimeError('synthetic-exception-marker'), UnicodeEncodeError(
+                'utf-8', chr(0xd800), 0, 1, 'synthetic-exception-marker')):
+            with mock.patch.object(self.e.Live, 'identity', side_effect=error):
+                self.assertEqual(self.call('observe'), (2, 'refused internal\n'))
+            self.assertEqual(self.snapshot(), before)
 
     def test_destroy_key_changed_boot_id_and_local_fsync_absence(self):
         self.through('E3a'); self.assertEqual(self.call('verify')[0], 0)

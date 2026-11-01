@@ -167,6 +167,10 @@ def closed_json(payload):
     def constant(_):
         raise Refused('schema')
     try:
+        # PVE descriptions are JSON strings containing another JSON document.
+        # Keep their str-to-bytes conversion inside the same refusal boundary.
+        if type(payload) is str:
+            payload = payload.encode('utf-8')
         return json.loads(payload.decode('utf-8'), object_pairs_hook=pairs, parse_constant=constant)
     except (UnicodeError, ValueError, RecursionError):
         raise Refused('schema') from None
@@ -744,6 +748,9 @@ FRAME_BOUNDS = {'host-key': 4096, 'host-key-pub': 1024, 'authorized-key': 1024,
                 'sshd-activate': 0, 'worktree': 0, 'workload-bundle': 64 << 20,
                 'objective': 16384}
 SECRET_KINDS = frozenset(('host-key', 'harness-credential'))
+CREDENTIAL_NAMES = ('OPENAI_API_KEY', 'CODEX_API_KEY')
+HOST_PIN = 'HOMELAB_RUN_AGENT_HOST'
+WORKER_PIN = 'HOMELAB_RUN_AGENT_WORKER_ID'
 CHILD_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_CTYPE': 'C.UTF-8'}
 CREATE_KEY = r'[A-Za-z0-9][A-Za-z0-9_-]{0,95}:attempt:1:create'
 
@@ -912,19 +919,48 @@ def private_payload(data):
             and data.endswith(b'-----END OPENSSH ' + b'PRIVATE KEY-----\n'), 'input')
 
 
-def credential_payload(data):
+def env_payload(data, names, bound):
+    # Port of execenv.ParseEnv: one optional final LF, exact names, literal
+    # printable ASCII values, no comments/quotes/expansion or edge whitespace.
+    require(type(data) is bytes and 0 < len(data) <= bound
+            and len(set(names)) == len(names)
+            and all(matches(r'[A-Z_][A-Z0-9_]*', name) for name in names), 'input')
     try:
         text = data.decode('ascii')
     except UnicodeError:
         raise Refused('input') from None
-    require(0 < len(data) <= 16384 and text.endswith('\n'), 'input')
-    names = set()
-    for line in text[:-1].split('\n'):
+    values = {}
+    for line in text.removesuffix('\n').split('\n'):
         name, sep, value = line.partition('=')
-        require(sep and name in ('OPENAI_API_KEY', 'CODEX_API_KEY') and name not in names
-                and bool(value) and value[-1] != ' '
-                and all(32 <= ord(c) < 127 and c not in "\"'`$\\" for c in value), 'input')
-        names.add(name)
+        require(sep and name in names and name not in values
+                and bool(value) and value.strip() == value
+                and all(32 <= ord(c) < 127 and c not in "\"'\\$`#" for c in value), 'input')
+        values[name] = value
+    require(set(values) == set(names), 'input')
+    return values
+
+
+def credential_payload(data):
+    # validate.go permits either or both compiled harness credential names.
+    names = [name for name in CREDENTIAL_NAMES
+             if any(line.startswith(name.encode('ascii') + b'=') for line in data.split(b'\n'))]
+    require(bool(names), 'input')
+    return env_payload(data, names, FRAME_BOUNDS['harness-credential'])
+
+
+def pins_payload(data):
+    values = env_payload(data, (HOST_PIN, WORKER_PIN), FRAME_BOUNDS['run-agent-pins'])
+    host = values[HOST_PIN]
+    try:
+        # net.ParseIP accepts IPv4 and IPv6 literals, without a zone suffix.
+        ipaddress.ip_address(host)
+        valid = '%' not in host
+    except ValueError:
+        valid = (len(host) <= 253 and all(matches(
+            r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label)
+            for label in host.split('.')))
+    require(valid and matches(r'3[0-8][0-9]{2}', values[WORKER_PIN]), 'input')
+    return values
 
 
 def sshd_predicate(value):
@@ -980,7 +1016,7 @@ class Live:
         require(len(tags) == len(set(tags)) and 'codex-worker' in tags
                 and [t for t in tags if t.startswith('card-')] == ['card-' + card]
                 and all(matches(r'[A-Za-z0-9][A-Za-z0-9_-]{0,100}', t) for t in tags), 'identity')
-        metadata = closed_json(config['description'].encode('utf-8'))
+        metadata = closed_json(config['description'])
         exact(metadata, ('CardID', 'Profile', 'Key', 'VMID', 'Template', 'Binding'))
         exact(metadata['Binding'], ('Kind', 'Node', 'Host', 'HostKey'))
         require(metadata['CardID'] == card and metadata['Key'] == key
@@ -1020,6 +1056,7 @@ class Live:
                 args = dict(host=minted['host'], worker_id=minted['vmid'])
                 data = ('HOMELAB_RUN_AGENT_HOST=' + minted['host'] + '\n'
                         'HOMELAB_RUN_AGENT_WORKER_ID=' + str(minted['vmid']) + '\n').encode('ascii')
+                pins_payload(data)
             elif step == 'E2e':
                 data = read_at(fd, 'harness-credential', 0o600, 16384)
                 credential_payload(data)
@@ -1353,6 +1390,10 @@ def main(argv=None):
         return 2
     except OSError:
         print('refused filesystem')
+        return 2
+    except Exception:
+        # Never expose external values via exception messages or tracebacks.
+        print('refused internal')
         return 2
     finally:
         if previous_umask is not None:

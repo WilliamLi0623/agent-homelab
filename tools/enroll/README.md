@@ -56,6 +56,10 @@ inputs: `authorized-key` (one `restrict ssh-ed25519 <base64>` line) and
 read through FH-3 with bounds 1 KiB and 16 KiB. This helper supplies no command
 for importing credentials. Public key, authorized-key, and pin payloads are
 validated; the guest also validates private-key envelopes before publication.
+Env payload preflight follows the guest's literal ASCII grammar, including
+its optional final LF and refusal of comments and leading/trailing whitespace.
+The helper and executable fake are checked against the Go parser's shared
+byte corpus; malformed description encodings return a fixed refusal before intent.
 Secret input bytes travel only on child stdin, never argv, environment, events,
 output, exception messages, digests or length fields in records.
 
