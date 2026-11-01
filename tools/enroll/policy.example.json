@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "worker_range": [3000, 3899],
+  "denylist": [101, 210, 3900, 3901, 3902, 3990],
+  "pool": "codex-workers",
+  "tags": ["codex-worker", "card-<id>"],
+  "attempt_limit": 1,
+  "bridge": "vmbr0",
+  "address_block": "192.0.2.0/24",
+  "gateway": "192.0.2.1",
+  "firewall_group": "codex-workers",
+  "node": "pve-node",
+  "vm101_host": "vm101.example.invalid",
+  "worker_tools": "/usr/local/libexec/homelab-worker-tools",
+  "run_account": "worker"
+}
