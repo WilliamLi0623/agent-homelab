@@ -20,6 +20,11 @@ pinned PVE. The checker makes no network calls and needs no credential.
    list --output-format json`. The placeholders are the dedicated identity and
    token name, never the token secret. Capture command failures privately;
    incomplete or failed exports are not evidence. Keep the raw JSON unchanged.
+   The cluster-wide user list may include unrelated well-formed users. The
+   checker validates every row and requires the bound user exactly once;
+   malformed additional rows and duplicate IDs refuse. Unrelated users do not
+   contribute grants to this check. The owner reviews their grants separately
+   for I3; the receipt may record only their count, never their IDs.
 3. For I3, use `pvesh usage <api-path> -v` for the source calls listed in the
    contract: census, clone-with-pool, tags/description config, start, destroy,
    pool readback and task status. Reading usage for a mutation endpoint does
@@ -64,6 +69,9 @@ pinned PVE. The checker makes no network calls and needs no credential.
    stay in private notes; the public receipt carries only the expiry-window
    boolean. Do not hash private evidence into a receipt. Keep all live cells
    OPEN until the real I3/I4/L1 evidence is accepted.
+   On a successful checker receipt, `unrelated_users` counts validated rows
+   other than the bound user. Both it and `effective_paths` stay zero on any
+   refusal; those zeros do not establish absence or a completed grant review.
 
 For routine rotation, design 4.8 triggers 14 days before expiry or on a
 privilege change. Its separately authorized owner sequence requires zero ops

@@ -82,6 +82,16 @@ fields, boolean/string flags, wrappers, duplicate keys/records and non-finite
 JSON numbers refuse. Do not strip fields or reformat an incompatible export
 to force acceptance: retain it privately and request a reviewed schema change.
 
+The raw cluster-wide user list may contain unrelated well-formed users,
+including users in other realms or with different enabled/expiry/group values.
+Every row must satisfy the same closed schema and every user ID must be
+unique; the bound user must occur exactly once. Malformed additional rows and
+duplicates refuse; no rows are silently filtered before validation. Unrelated
+users never contribute grants to the bound identity. Their grants are outside
+this check's scope and must be reviewed separately by the owner for the I3
+receipt. That receipt may record only the **count** of unrelated users, never
+their IDs.
+
 The effective map's integer is treated as a **propagation flag**: a privilege
 with value `0` is still granted, not denied. This interpretation is also OPEN
 at I3. Required paths, privilege sets and flags must exactly equal the sheet.
@@ -123,8 +133,15 @@ files in trusted private custody. Metadata checks cannot detect every same-tick
 rewrite or prove a consistent snapshot across seven independently read files.
 No writes, subprocesses, network, hashes, implicit files or retries occur.
 
-Stdout is one JSON receipt: alias `PVE-TOKEN-A`, `ok`, fixed check booleans,
-an effective-path count and fixed refusal categories. Stderr is empty for
+Stdout is one JSON receipt with exactly `alias`, `ok`, `checks`, `counts` and
+`categories`: alias `PVE-TOKEN-A`, a boolean `ok`, fixed check booleans,
+fixed counts and fixed refusal categories. `counts` has exactly
+`effective_paths` (the number of entries in the supplied effective-permissions
+map) and `unrelated_users` (the number of validated user rows other than the
+bound identity). Both counts remain zero on every refusal, usage error or
+unexpected exception; zero then does not assert that unrelated users are absent.
+On success, unrelated users affect only `unrelated_users`; check booleans and
+the effective-path count are unchanged. Stderr is empty for
 handled failures, including usage; no input values or exception details are
 printed. Exit `0` means this candidate comparison passed, `1` means refusal,
 and `2` means usage error. All eight flags are mandatory and unique. Refusal

@@ -202,6 +202,8 @@ def check_identity(binding, tokens, users, now):
     require(now < token["expire"] <= now + MAX_AGE, "token_expiry")
     selected = []
     seen = set()
+    # Raw cluster-wide exports may contain unrelated users. Validate every
+    # row before selecting the bound identity; no other user's grants apply.
     for user in records(users):
         fields(user, ("userid", "enable", "expire"), ("groups",))
         text(user["userid"])
@@ -312,7 +314,8 @@ class Once(argparse.Action):
 
 def main(argv=None):
     receipt = {"alias": "PVE-TOKEN-A", "ok": False, "categories": [],
-               "checks": dict.fromkeys(CHECKS, False), "counts": {"effective_paths": 0}}
+               "checks": dict.fromkeys(CHECKS, False),
+               "counts": {"effective_paths": 0, "unrelated_users": 0}}
     code = 1
     try:
         parser = Parser(prog="check-pve-acl", add_help=False, allow_abbrev=False)
@@ -331,6 +334,7 @@ def main(argv=None):
         check_acls(inputs["binding"], inputs["acls"], inputs["roles"], expected)
         receipt["checks"] = dict.fromkeys(CHECKS, True)
         receipt["counts"]["effective_paths"] = len(inputs["permissions"])
+        receipt["counts"]["unrelated_users"] = len(inputs["users"]) - 1
         receipt["ok"] = True
         code = 0
     except Refusal as exc:

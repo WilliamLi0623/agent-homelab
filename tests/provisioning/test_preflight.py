@@ -418,6 +418,24 @@ class PreflightTests(unittest.TestCase):
 class PVEACLTests(unittest.TestCase):
     """PR-E lives in the registered preflight partition; all inputs are synthetic."""
 
+    # Independent output contract: never derive these names from the checker.
+    RECEIPT_CHECKS = {
+        "input_files", "sheet", "binding", "token_identity", "privsep", "token_expiry",
+        "user_identity", "user_enabled", "user_expiry", "no_password_hint", "no_group_hint",
+        "census", "worker_pool", "standard_template", "worker_storage", "other_guests",
+        "bridge_disabled", "effective_exact", "acl_equal", "acl_exact",
+    }
+    RECEIPT_CATEGORIES = {
+        "usage", "unsupported_platform", "input_file", "input_size", "input_changed",
+        "json", "duplicate_key", "shape", "sheet", "binding", "bridge_unverified",
+        "user_realm", "token_identity", "privsep", "token_expiry", "user_identity",
+        "user_disabled", "user_expiry", "user_groups", "never_granted", "owner_review_required",
+        "effective_path", "effective_mismatch", "protected_scope", "acl_path", "acl_equality",
+        "acl_mismatch", "duplicate_record", "role_reference", "internal",
+    }
+    TOKEN_EXPIRE = 1807654321
+    USER_EXPIRE = 1809876543
+
     @classmethod
     def setUpClass(cls):
         spec = importlib.util.spec_from_file_location(
@@ -429,7 +447,7 @@ class PVEACLTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="synthetic-acl-")
         self.addCleanup(self.tmp.cleanup)
         self.directory = Path(self.tmp.name)
-        self.now = 1800000000
+        self.now = 1800000123
         self.user = "synthetic-user@pve"
         self.token = "synthetic-token"
         self.permissions = {
@@ -448,8 +466,8 @@ class PVEACLTests(unittest.TestCase):
                                          "<bridge>": None}},
             "permissions": self.permissions,
             "tokens": [{"tokenid": self.token, "privsep": 1,
-                        "expire": self.now + 90 * 86400}],
-            "users": [{"userid": self.user, "enable": 1, "expire": 0}],
+                        "expire": self.TOKEN_EXPIRE}],
+            "users": [{"userid": self.user, "enable": 1, "expire": self.USER_EXPIRE}],
             "acls": [], "roles": [],
         }
         for i, (path, privileges) in enumerate(self.permissions.items()):
@@ -467,23 +485,46 @@ class PVEACLTests(unittest.TestCase):
             args.extend(["--" + name, str(path)])
         return args + ["--now", str(self.now)]
 
+    def assert_receipt(self, output, stderr, category=None, code=1):
+        self.assertEqual(stderr, "")
+        timestamps = {self.now, self.TOKEN_EXPIRE, self.USER_EXPIRE}
+        for name in ("tokens", "users"):
+            for row in self.data[name] if type(self.data[name]) is list else []:
+                if type(row) is dict and type(row.get("expire")) is int and row["expire"] > 1:
+                    timestamps.add(row["expire"])
+        for marker in ("synthetic", *(str(value) for value in timestamps),
+                       "3900", "4000", str(self.directory),
+                       "/vms", "/pool", "/storage", "VM.Audit", "VM.Clone", "@pve"):
+            self.assertNotIn(marker, output + stderr)
+        receipt = json.loads(output)
+        self.assertEqual(set(receipt), {"alias", "ok", "categories", "checks", "counts"})
+        self.assertEqual(receipt["alias"], "PVE-TOKEN-A")
+        self.assertIs(type(receipt["ok"]), bool)
+        self.assertEqual(receipt["ok"], code == 0)
+        self.assertIs(type(receipt["categories"]), list)
+        self.assertTrue(all(type(value) is str and value in self.RECEIPT_CATEGORIES
+                            for value in receipt["categories"]))
+        self.assertEqual(receipt["categories"], [] if category is None else [category])
+        self.assertIs(type(receipt["checks"]), dict)
+        self.assertEqual(set(receipt["checks"]), self.RECEIPT_CHECKS)
+        self.assertTrue(all(type(v) is bool for v in receipt["checks"].values()))
+        self.assertTrue(all(value == (code == 0) for name, value in receipt["checks"].items()
+                            if name != "input_files"))
+        self.assertIs(type(receipt["counts"]), dict)
+        self.assertEqual(set(receipt["counts"]), {"effective_paths", "unrelated_users"})
+        self.assertTrue(all(type(v) is int for v in receipt["counts"].values()))
+        self.assertEqual(receipt["counts"], {
+            "effective_paths": len(self.data["permissions"]) if code == 0 else 0,
+            "unrelated_users": len(self.data["users"]) - 1 if code == 0 else 0,
+        })
+        return receipt
+
     def invoke(self, args=None, category=None, code=1):
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             result = self.checker.main(self.args() if args is None else args)
-        output = stdout.getvalue()
-        self.assertEqual(stderr.getvalue(), "")
-        for marker in ("synthetic", str(self.now), "3900", "4000", str(self.directory),
-                       "/vms", "/pool", "/storage", "VM.Audit", "VM.Clone", "@pve"):
-            self.assertNotIn(marker, output)
         self.assertEqual(result, code)
-        receipt = json.loads(output)
-        self.assertEqual(receipt["alias"], "PVE-TOKEN-A")
-        self.assertEqual(receipt["ok"], code == 0)
-        self.assertEqual(receipt["categories"], [] if category is None else [category])
-        self.assertTrue(all(type(v) is bool for v in receipt["checks"].values()))
-        self.assertTrue(all(type(v) is int for v in receipt["counts"].values()))
-        return receipt
+        return self.assert_receipt(stdout.getvalue(), stderr.getvalue(), category, code)
 
     def test_exact_candidate_passes_offline_without_writes(self):
         args = self.args()
@@ -559,6 +600,8 @@ class PVEACLTests(unittest.TestCase):
 
     def test_token_metadata(self):
         original = copy.deepcopy(self.data["tokens"])
+        self.data["tokens"][0]["expire"] = self.now + 90 * 86400
+        self.invoke(code=0)
         for field, value, category in (
                 ("privsep", 0, "privsep"), ("privsep", None, "shape"),
                 ("expire", 0, "token_expiry"), ("expire", self.now, "token_expiry"),
@@ -578,6 +621,8 @@ class PVEACLTests(unittest.TestCase):
 
     def test_user_policy_and_no_password_hint(self):
         original = copy.deepcopy(self.data["users"])
+        self.data["users"][0]["expire"] = 0
+        self.invoke(code=0)
         for field, value, category in (
                 ("enable", 0, "user_disabled"), ("expire", self.now, "user_expiry"),
                 ("expire", self.now + 1, "user_expiry"), ("groups", "synthetic-group", "user_groups"),
@@ -756,7 +801,7 @@ class PVEACLTests(unittest.TestCase):
         with mock.patch.object(self.checker.os, "read", side_effect=[b" " * (1024 * 1024 + 1), b""]):
             self.invoke(args, category="input_size")
 
-    def test_known_empty_roles_and_unrelated_records(self):
+    def test_well_formed_unrelated_users_and_their_acls_are_accepted(self):
         self.data["roles"].append({"roleid": "synthetic-empty-role", "privs": ""})
         self.data["users"].append({"userid": "synthetic-other@pam", "enable": 0, "expire": 0})
         self.data["acls"].append({"path": "/", "propagate": 1, "roleid": "synthetic-role-1",
@@ -765,6 +810,32 @@ class PVEACLTests(unittest.TestCase):
         self.data["acls"][0]["roleid"] = "synthetic-empty-role"
         self.data["acls"][1]["roleid"] = "synthetic-empty-role"
         self.invoke(category="acl_mismatch")
+
+    def test_malformed_additional_users_refuse(self):
+        original = copy.deepcopy(self.data["users"])
+        for row, category in (
+                ({"userid": "synthetic-other@pve", "enable": True, "expire": 0}, "shape"),
+                ({"userid": "synthetic-other@pam", "enable": 1, "expire": 0,
+                  "synthetic-extra": "synthetic-secret"}, "shape"),
+                (copy.deepcopy(original[0]), "user_identity")):
+            with self.subTest(category=category, row=row):
+                self.data["users"] = original + [row]
+                self.invoke(category=category)
+
+    def test_unrelated_users_do_not_change_selected_identity_checks_or_grant_counts(self):
+        before = self.invoke(code=0)
+        original = copy.deepcopy(self.data["users"])
+        for identity, enabled in (("synthetic-other@pve", 0), ("synthetic-other@pve", 1),
+                                  ("synthetic-other@pam", 1)):
+            with self.subTest(identity=identity, enabled=enabled):
+                self.data["users"] = original + [
+                    {"userid": identity, "enable": enabled, "expire": self.USER_EXPIRE + 123}]
+                after = self.invoke(code=0)
+                self.assertEqual(after["checks"], before["checks"])
+                self.assertEqual(after["counts"]["effective_paths"], before["counts"]["effective_paths"])
+                # Only the informational unrelated-row count changes; it grants no authority.
+                self.assertEqual(after["counts"]["unrelated_users"], 1)
+                self.assertEqual(before["counts"]["unrelated_users"], 0)
 
     def test_bounds_and_string_schemas(self):
         original = copy.deepcopy(self.data)
@@ -838,13 +909,15 @@ class PVEACLTests(unittest.TestCase):
             self.invoke(args, category="usage", code=2)
 
     def test_cli_process(self):
-        args = self.args()
-        result = subprocess.run([sys.executable, "-B", str(ROOT / "tools/provisioning/check_pve_acl.py"),
-                                 *args], capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, "")
-        self.assertNotIn("synthetic", result.stdout)
-        self.assertTrue(json.loads(result.stdout)["ok"])
+        for code, category in ((0, None), (1, "privsep"), (2, "usage")):
+            with self.subTest(code=code):
+                self.data["tokens"][0]["privsep"] = 1 if code == 0 else 0
+                args = self.args() if code != 2 else ["--synthetic-secret"]
+                result = subprocess.run([
+                    sys.executable, "-B", str(ROOT / "tools/provisioning/check_pve_acl.py"), *args],
+                    capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assert_receipt(result.stdout, result.stderr, category, code)
 
 
 if __name__ == "__main__":
