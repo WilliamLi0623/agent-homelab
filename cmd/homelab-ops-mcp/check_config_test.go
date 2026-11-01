@@ -3,11 +3,14 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -234,6 +237,95 @@ func TestCheckConfigCommand(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.check(t, code, category)
+		})
+	}
+}
+
+func TestCheckConfigPinRevalidation(t *testing.T) {
+	for _, name := range []string{"ready", "source-digest", "source-replacement", "source-changed-replacement"} {
+		t.Run(name, func(t *testing.T) {
+			if os.Getenv("X2_COMMAND_CHILD") == "1" {
+				// Exercise the real command orchestration with a per-call hook.
+				// Only this test binary supplies a hook; production passes nil.
+				env := processEnvironment()
+				changed := false
+				var afterLoad func()
+				if name != "ready" {
+					afterLoad = func() {
+						path := env["HOMELAB_OPS_MCP_SSH_IDENTITY_FILE"]
+						before, err := os.Stat(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						data := []byte("synthetic-check-changed-identity")
+						if name == "source-replacement" {
+							data, err = os.ReadFile(path)
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+						target := path
+						if name != "source-digest" {
+							target += "-replacement"
+						}
+						if err := os.WriteFile(target, data, 0600); err != nil {
+							t.Fatal(err)
+						}
+						if target != path {
+							if err := os.Rename(target, path); err != nil {
+								t.Fatal(err)
+							}
+						}
+						after, err := os.Stat(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if os.SameFile(before, after) != (name == "source-digest") {
+							t.Fatal("fixture did not preserve/replace the expected inode")
+						}
+						changed = true
+					}
+				}
+				err := checkConfigWithEnvironment(env, afterLoad)
+				if name != "ready" && !changed {
+					t.Fatal("trust change did not run after successful LoadConfig")
+				}
+				// Mirror main's output branch using the real refusal classifier;
+				// TestCheckConfigCommand separately exercises main itself.
+				if err != nil {
+					category, code := checkConfigRefusal(err)
+					fmt.Fprintln(os.Stderr, "check-config: refused "+category)
+					os.Exit(code)
+				}
+				fmt.Print(checkConfigOK)
+				os.Exit(0)
+			}
+
+			f := newConfigFixture(t)
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCheckConfigPinRevalidation$/^"+name+"$")
+			cmd.Env = append(os.Environ(), "X2_COMMAND_CHILD=1")
+			var out, errOut bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &errOut
+			code := 0
+			if err := cmd.Run(); err != nil {
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) {
+					t.Fatal(err)
+				}
+				code = exit.ExitCode()
+			}
+			for _, marker := range f.markers {
+				if strings.Contains(out.String()+errOut.String(), marker) {
+					t.Fatal("deployment value escaped command output")
+				}
+			}
+			wantCode, wantOut, wantErr := 1, "", "check-config: refused production_pins\n"
+			if name == "ready" {
+				wantCode, wantOut, wantErr = 0, checkConfigOK, ""
+			}
+			if code != wantCode || out.String() != wantOut || errOut.String() != wantErr {
+				t.Errorf("code=%d stdout=%q stderr=%q; want code=%d stdout=%q stderr=%q", code, out.String(), errOut.String(), wantCode, wantOut, wantErr)
+			}
 		})
 	}
 }

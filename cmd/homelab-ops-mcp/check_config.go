@@ -8,11 +8,19 @@ import (
 )
 
 func checkConfig() error {
+	return checkConfigWithEnvironment(processEnvironment(), nil)
+}
+
+// afterLoad is a per-call test seam; production always passes nil.
+func checkConfigWithEnvironment(env map[string]string, afterLoad func()) error {
 	// LoadConfig includes X1's six trust inputs, their digests and custody
 	// separation. All of these checks read existing files only.
-	config, err := opsmcp.LoadConfig(processEnvironment())
+	config, err := opsmcp.LoadConfig(env)
 	if err != nil {
 		return err
+	}
+	if afterLoad != nil {
+		afterLoad()
 	}
 	if err := config.CheckProductionPins(); err != nil {
 		return err

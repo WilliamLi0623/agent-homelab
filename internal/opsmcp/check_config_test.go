@@ -9,7 +9,7 @@ import (
 )
 
 func TestCheckProductionPins(t *testing.T) {
-	for _, name := range []string{"ready", "missing-bundle", "missing-ca", "binding-mismatch", "identity-mismatch", "custody-mismatch", "source-digest", "source-replacement"} {
+	for _, name := range []string{"ready", "missing-bundle", "partial-bundle", "duplicate-input", "unknown-input", "missing-ca", "binding-mismatch", "known-hosts-mismatch", "identity-mismatch", "custody-mismatch", "source-digest", "source-replacement"} {
 		t.Run(name, func(t *testing.T) {
 			cfg, err := LoadConfig(trustEnv(t))
 			if err != nil {
@@ -18,12 +18,21 @@ func TestCheckProductionPins(t *testing.T) {
 			switch name {
 			case "missing-bundle":
 				cfg.trust = nil
+			case "partial-bundle":
+				cfg.trust.inputs = cfg.trust.inputs[:5]
+			case "duplicate-input":
+				// Retain six valid pins so only the duplicate-category guard refuses.
+				cfg.trust.inputs[5] = cfg.trust.inputs[0]
+			case "unknown-input":
+				cfg.trust.inputs[5].input = "synthetic-unknown-input"
 			case "missing-ca":
 				cfg.PVERootCAs = nil
 			case "binding-mismatch":
 				host := cfg.WorkerHosts[3000]
 				host.HostKey = "SHA256:synthetic-check-mismatched-fingerprint"
 				cfg.WorkerHosts[3000] = host
+			case "known-hosts-mismatch":
+				cfg.sshTrust.knownHosts += "-synthetic-mismatch"
 			case "identity-mismatch":
 				cfg.sshTrust.identity += "-synthetic-mismatch"
 			case "custody-mismatch":
@@ -52,7 +61,7 @@ func TestCheckProductionPins(t *testing.T) {
 			}
 			var refusal *ConfigError
 			if !errors.As(err, &refusal) || refusal.Input != "production_pins" || !errors.Is(err, ErrInvalidArguments) {
-				t.Fatal("production mismatch did not give a typed value-free refusal", err)
+				t.Error("production mismatch did not give a typed value-free refusal", err)
 			}
 			// The existing production path keeps its original refusal contract.
 			if !errors.Is((&ForcedSSH{config: cfg}).productionPins(), ErrUnsupportedRunContract) {
