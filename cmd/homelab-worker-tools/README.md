@@ -144,15 +144,20 @@ P2 reads the named root-owned 0644 bundle with FH-1..3 and passes its retained
 descriptor to Git, revalidating it after each child. It creates fresh
 `repository.git`, `empty-template` and `worktree` directories under the roots.
 Existing or partial preparation is refused and retained, without retry or
-cleanup.
+cleanup. Before creating the lock or preparation directories, P2 compares the
+bundle header object format with the validated base width (40 digits for SHA-1,
+64 for SHA-256). The single `git init` explicitly selects that format.
 
 Git uses a new bare repository, an explicitly empty template, no system or
 global config, no inherited alternates or Git environment, disabled hooks and
 fsmonitor, `gc.auto=0`, `maintenance.auto=false`, and file transport only.
 P2 verifies/imports the bundle and adds the requested branch at the base.
-Readback checks the exact common repository, HEAD, branch and clean porcelain
-status with `--no-optional-locks`. Hook directories and alternate databases
-are refused. Its output consists of boolean match fields, never Git output.
+Readback checks the actual Git top-level, the linked worktree gitdir and its
+forward/back links to the expected common repository. `core.worktree` must be
+unset or equal to the policy worktree path. HEAD, branch and clean porcelain
+status are checked with explicit `--git-dir`/`--work-tree` and
+`--no-optional-locks`; redirection returns `refused worktree`. Hook directories
+and alternate databases are refused. Its output consists of boolean match fields, never Git output.
 
 P3 accepts nonempty UTF-8 without NUL. It writes `.homelab-objective` with
 `O_EXCL|O_NOFOLLOW`, mode 0600, fsyncs it and the directory, and exclusively
@@ -169,8 +174,10 @@ Fresh F1b tests exercise absolute fake systemctl/git executables in temporary
 directories, the fixed argv/envp, predicate failures, unsafe bundles, strict
 frames, objective refusal/leak cases and read-only snapshots. An isolated
 real orphan created by a systemctl stand-in proves `not-exhausted` precedes
-any next command. A synthetic real-Git test also verifies import, branched
-worktree creation and objective exclusion locally when Git is available.
+any next command. Synthetic real-Git tests also verify SHA-1 and SHA-256 import,
+branched worktree creation, objective exclusion, format mismatch refusal before
+creation, and rejection of redirected working directories and linkage when Git
+is available.
 These tests do not establish installed real-Git behavior on the template,
 real systemd/sshd activation, container PID-namespace reaping, live listener
 binding, power-loss durability or guest readiness. Those remain S0-R; the

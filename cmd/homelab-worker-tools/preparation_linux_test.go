@@ -198,7 +198,15 @@ func preparationFixture(t *testing.T) (config, dependencies, string, *[]childCom
 				must(t, os.MkdirAll(filepath.Join(cfg.roots, rel), 0700))
 			}
 		}
-		for _, probe := range []string{"symbolic-ref", "rev-parse", "status", "check-ignore", "ls-files"} {
+		if slices.Contains(a, "worktree") && slices.Contains(a, "add") {
+			gitdir := filepath.Join(cfg.roots, repositoryName, "worktrees", worktreeName)
+			wt := filepath.Join(cfg.roots, worktreeName)
+			must(t, os.MkdirAll(gitdir, 0700))
+			must(t, os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+gitdir+"\n"), 0600))
+			must(t, os.WriteFile(filepath.Join(gitdir, "commondir"), []byte("../..\n"), 0600))
+			must(t, os.WriteFile(filepath.Join(gitdir, "gitdir"), []byte(filepath.Join(wt, ".git")+"\n"), 0600))
+		}
+		for _, probe := range []string{"config", "symbolic-ref", "rev-parse", "status", "check-ignore", "ls-files"} {
 			if !slices.Contains(a, probe) {
 				continue
 			}
@@ -206,9 +214,17 @@ func preparationFixture(t *testing.T) (config, dependencies, string, *[]childCom
 				t.Fatal("readback can write index")
 			}
 			switch probe {
+			case "config":
+				return []byte("\n"), nil
 			case "symbolic-ref":
 				return []byte("refs/heads/task\n"), nil
 			case "rev-parse":
+				if slices.Contains(a, "--show-toplevel") {
+					return []byte(filepath.Join(cfg.roots, worktreeName) + "\n"), nil
+				}
+				if slices.Contains(a, "--absolute-git-dir") {
+					return []byte(filepath.Join(cfg.roots, repositoryName, "worktrees", worktreeName) + "\n"), nil
+				}
 				if slices.Contains(a, "--git-common-dir") {
 					return []byte(filepath.Join(cfg.roots, repositoryName) + "\n"), nil
 				}

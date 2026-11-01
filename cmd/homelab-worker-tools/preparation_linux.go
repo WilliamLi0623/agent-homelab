@@ -76,6 +76,35 @@ func gitCommand(cfg config, d dependencies, readOnly bool, files []*os.File, arg
 	}
 	return child(cfg, d, childCommand{path: cfg.gitPath, args: append(fixed, args...), env: gitEnvironment(), dir: cfg.roots, files: files, bound: 64 << 10})
 }
+
+// v2 always uses SHA-1; v3 defaults to SHA-1 unless its capability
+// declares SHA-256. Git still verifies the full bundle after initialization.
+func bundleFormatMatches(data []byte, expected string) bool {
+	header, _, ok := bytes.Cut(data, []byte("\n\n"))
+	if !ok {
+		return false
+	}
+	lines := bytes.Split(header, []byte("\n"))
+	if string(lines[0]) != "# v2 git bundle" && string(lines[0]) != "# v3 git bundle" {
+		return false
+	}
+	format, declared := "sha1", false
+	for _, line := range lines[1:] {
+		if !bytes.HasPrefix(line, []byte("@object-format=")) {
+			continue
+		}
+		if declared || string(lines[0]) != "# v3 git bundle" {
+			return false
+		}
+		format = string(bytes.TrimPrefix(line, []byte("@object-format=")))
+		if format != "sha1" && format != "sha256" {
+			return false
+		}
+		declared = true
+	}
+	return format == expected
+}
+
 func prepareKind(cfg config, d dependencies, op, name string, args []string, data []byte) (string, int) {
 	root, err := d.openPreparationRoot(cfg.roots, uint32(cfg.runUID))
 	if err != nil {
@@ -87,6 +116,27 @@ func prepareKind(cfg config, d dependencies, op, name string, args []string, dat
 		return "refused destination", 1
 	}
 	defer tree.Close()
+	var bundle *execenv.File
+	objectFormat := "sha1"
+	if name == "worktree" && op == "prepare" {
+		inbox, err := d.openRoot(cfg.ownerUID)
+		if err != nil {
+			return "refused destination", 1
+		}
+		defer inbox.Close()
+		var contents []byte
+		bundle, contents, err = inbox.OpenFile(cfg.inbox+"/"+args[3]+".bundle", execenv.FilePolicy{UID: cfg.ownerUID, GID: cfg.ownerGID, Mode: 0644, MaxBytes: 64 << 20})
+		if err != nil {
+			return "refused bundle", 1
+		}
+		defer bundle.Close()
+		if len(args[5]) == 64 {
+			objectFormat = "sha256"
+		}
+		if !bundleFormatMatches(contents, objectFormat) {
+			return "refused bundle", 1
+		}
+	}
 	// Preparation cannot open root's 0600 provisioner lock. Its separate lock
 	// is run-owned in the compiled roots and never requires root traversal.
 	lock, err := tree.Lock("/.prepare.lock", uint32(cfg.runUID), uint32(cfg.runGID), op == "prepare")
@@ -95,16 +145,6 @@ func prepareKind(cfg config, d dependencies, op, name string, args []string, dat
 	}
 	defer lock.Close()
 	if name == "worktree" && op == "prepare" {
-		inbox, err := d.openRoot(cfg.ownerUID)
-		if err != nil {
-			return "refused destination", 1
-		}
-		defer inbox.Close()
-		bundle, _, err := inbox.OpenFile(cfg.inbox+"/"+args[3]+".bundle", execenv.FilePolicy{UID: cfg.ownerUID, GID: cfg.ownerGID, Mode: 0644, MaxBytes: 64 << 20})
-		if err != nil {
-			return "refused bundle", 1
-		}
-		defer bundle.Close()
 		// O_EXCL directory creation: failed/partial preparation is retained. No
 		// invocation retries, overwrites or cleans up an uncertain repository.
 		for _, dir := range []string{repositoryName, templateName, worktreeName} {
@@ -130,7 +170,7 @@ func prepareKind(cfg config, d dependencies, op, name string, args []string, dat
 		defer input.Close()
 		repo := filepath.Join(cfg.roots, repositoryName)
 		for _, argv := range [][]string{
-			{"init", "--bare", "--template=" + filepath.Join(cfg.roots, templateName), repo},
+			{"init", "--bare", "--object-format=" + objectFormat, "--template=" + filepath.Join(cfg.roots, templateName), repo},
 			{"--git-dir=" + repo, "bundle", "verify", "/proc/self/fd/3"},
 			{"--git-dir=" + repo, "fetch", "--no-tags", "--no-write-fetch-head", "/proc/self/fd/3", args[5]},
 			{"--git-dir=" + repo, "worktree", "add", "-b", strings.TrimPrefix(args[7], "refs/heads/"), "--", filepath.Join(cfg.roots, worktreeName), args[5]},
@@ -183,8 +223,64 @@ func safeRepository(cfg config) bool {
 	}
 	return true
 }
+
+// These small linkage files must be regular, bounded and never symlinks.
+// Only the fresh linked-worktree layout created above is accepted.
+func gitLinkEquals(path, expected string) bool {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	f := os.NewFile(uintptr(fd), "git-link")
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() != int64(len(expected)) {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(len(expected))+1))
+	return err == nil && string(data) == expected
+}
+
 func checkWorktree(cfg config, d dependencies, base, branch string) (string, int) {
 	wt := filepath.Join(cfg.roots, worktreeName)
+	repo := filepath.Join(cfg.roots, repositoryName)
+	gitdir := filepath.Join(repo, "worktrees", worktreeName)
+	for _, dir := range []string{filepath.Dir(gitdir), gitdir} {
+		st, err := os.Lstat(dir)
+		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			return "refused worktree", 1
+		}
+	}
+	if !gitLinkEquals(filepath.Join(wt, ".git"), "gitdir: "+gitdir+"\n") ||
+		!gitLinkEquals(filepath.Join(gitdir, "commondir"), "../..\n") ||
+		!gitLinkEquals(filepath.Join(gitdir, "gitdir"), filepath.Join(wt, ".git")+"\n") {
+		return "refused worktree", 1
+	}
+	// First discover Git's actual view without overriding its worktree. Merely
+	// using -C does not prevent repository-local core.worktree redirection.
+	for _, probe := range []struct {
+		args     []string
+		expected string
+	}{
+		{[]string{"rev-parse", "--show-toplevel"}, wt + "\n"},
+		{[]string{"rev-parse", "--absolute-git-dir"}, gitdir + "\n"},
+		{[]string{"rev-parse", "--path-format=absolute", "--git-common-dir"}, repo + "\n"},
+	} {
+		out, err := gitCommand(cfg, d, true, nil, append([]string{"-C", wt}, probe.args...)...)
+		if err != nil {
+			return childFailure(err)
+		}
+		if string(out) != probe.expected {
+			return "refused worktree", 1
+		}
+	}
+	out, err := gitCommand(cfg, d, true, nil, "-C", wt, "config", "--get", "--default", "", "core.worktree")
+	if err != nil {
+		return childFailure(err)
+	}
+	if string(out) != "\n" && string(out) != wt+"\n" {
+		return "refused worktree", 1
+	}
 	for _, probe := range []struct {
 		args     []string
 		expected string
@@ -194,7 +290,7 @@ func checkWorktree(cfg config, d dependencies, base, branch string) (string, int
 		{[]string{"rev-parse", "HEAD"}, base + "\n"},
 		{[]string{"status", "--porcelain"}, ""},
 	} {
-		argv := append([]string{"-C", wt}, probe.args...)
+		argv := append([]string{"-C", wt, "--git-dir=" + gitdir, "--work-tree=" + wt}, probe.args...)
 		out, err := gitCommand(cfg, d, true, nil, argv...)
 		if err != nil {
 			return childFailure(err)
