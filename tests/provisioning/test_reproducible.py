@@ -41,6 +41,77 @@ def synthetic_elf(program_type=1, section_type=None):
     return header + program + section
 
 
+def elf_range_cases():
+    """Range failures with complete tables; keep unrelated fields valid."""
+    def changed(payload, *fields):
+        data = bytearray(payload)
+        for offset, value in fields:
+            struct.pack_into("<Q", data, offset, value)
+        return bytes(data)
+
+    plain = synthetic_elf()
+    section = synthetic_elf(section_type=1)
+    maximum = 2**64 - 1
+    return {
+        "missing-payload": changed(section, (96, len(section) + 32),
+                                   (104, len(section) + 32)),
+        "segment-offset": changed(plain, (72, maximum), (112, 1)),
+        "segment-size": changed(plain, (96, maximum), (104, maximum)),
+        "segment-wrap": changed(plain, (72, maximum), (96, maximum),
+                                (104, maximum), (112, 1)),
+        "load-memory-size": changed(plain, (104, 0)),
+        "load-alignment-power": changed(plain, (112, 3)),
+        "load-alignment-congruence": changed(plain, (80, 1)),
+        # Check every entry, including file-backed segments other than PT_LOAD.
+        "note-range": changed(synthetic_elf(program_type=4), (128, maximum)),
+        "later-load-memory-size": changed(synthetic_elf(program_type=4),
+                                          (120, 1), (160, 0)),
+        "section-offset": changed(section, (144, maximum), (152, 1)),
+        "section-end": changed(section, (144, len(section) - 1), (152, 2)),
+        "section-wrap": changed(section, (144, maximum), (152, maximum)),
+    }
+
+
+def valid_elf_ranges():
+    plain = synthetic_elf()
+    cases = {"original": plain}
+    for alignment in (0, 1):
+        data = bytearray(plain)
+        struct.pack_into("<Q", data, 80, 1)  # No congruence requirement.
+        struct.pack_into("<Q", data, 112, alignment)
+        cases["alignment-" + str(alignment)] = bytes(data)
+    data = bytearray(plain)
+    struct.pack_into("<Q", data, 72, 2**64 - 1)
+    struct.pack_into("<QQQ", data, 96, 0, 32, 1)
+    cases["empty-segment"] = bytes(data)
+    for kind in (1, 8):  # SHT_PROGBITS at EOF; SHT_NOBITS has no file payload.
+        data = bytearray(synthetic_elf(section_type=kind))
+        offset, size = (len(data) - 1, 1) if kind == 1 else (2**64 - 1, 2**64 - 1)
+        struct.pack_into("<QQ", data, 144, offset, size)
+        cases["section-" + str(kind)] = bytes(data)
+    return cases
+
+
+def real_launcher_ranges(directory):
+    """Build but never execute a real launcher; retain tables when truncating."""
+    path = directory / "real-launcher"
+    subprocess.run(["go", "build", *builder_module().build_flags(REVISION),
+                    "-o", str(path), "./cmd/homelab-ops-launch"], cwd=ROOT,
+                   env=dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOARCH="amd64"),
+                   check=True, capture_output=True, timeout=600)
+    payload = path.read_bytes()
+    phoff, shoff = struct.unpack_from("<QQ", payload, 32)
+    phsize, phnum, shsize, shnum = struct.unpack_from("<HHHH", payload, 54)
+    program_end = phoff + phsize * phnum
+    table_end = max(program_end, shoff + shsize * shnum)
+    assert table_end < len(payload)
+    no_sections = bytearray(payload[:program_end])
+    struct.pack_into("<Q", no_sections, 40, 0)
+    struct.pack_into("<HHH", no_sections, 58, 0, 0, 0)
+    return payload, {"complete-tables": payload[:table_end],
+                     "omitted-sections": bytes(no_sections)}
+
+
 def builder_module():
     spec = importlib.util.spec_from_file_location(
         "build_binaries", ROOT / "tools/provisioning/build_binaries.py")
@@ -175,6 +246,35 @@ class ReproductionTests(unittest.TestCase):
                 payloads.append(bytes(data))
             for payload in payloads:
                 with self.subTest(payload=payload[:16]):
+                    path.write_bytes(payload)
+                    with self.assertRaisesRegex(build.BuildError, "^launcher_not_static_elf$"):
+                        build.verify_static_elf(path)
+
+    def test_static_elf_segment_and_section_ranges(self):
+        build = builder_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "synthetic-launcher"
+            for name, payload in valid_elf_ranges().items():
+                with self.subTest(valid=name):
+                    path.write_bytes(payload)
+                    build.verify_static_elf(path)
+            for name, payload in elf_range_cases().items():
+                with self.subTest(invalid=name):
+                    path.write_bytes(payload)
+                    with self.assertRaisesRegex(build.BuildError, "^launcher_not_static_elf$"):
+                        build.verify_static_elf(path)
+
+    @unittest.skipUnless(shutil.which("go"), "local Go toolchain unavailable")
+    def test_static_elf_real_launcher_and_payload_truncation(self):
+        build = builder_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            complete, truncated = real_launcher_ranges(root)
+            path = root / "launcher-input"
+            path.write_bytes(complete)
+            build.verify_static_elf(path)
+            for name, payload in truncated.items():
+                with self.subTest(truncation=name, size=len(payload)):
                     path.write_bytes(payload)
                     with self.assertRaisesRegex(build.BuildError, "^launcher_not_static_elf$"):
                         build.verify_static_elf(path)
@@ -971,6 +1071,40 @@ while True:
                 self.assertEqual(result.stderr, "")
                 self.assertFalse(output.exists())
                 self.assertEqual(list(self.root.glob("w10a-*")), [])
+
+    def check_launcher_payloads(self, cases, accepted=False):
+        compiler = self.go.read_text()
+        for name, payload in cases.items():
+            self.go.write_text(compiler.replace(repr(synthetic_elf()), repr(payload)))
+            for mode in ("build", "reproduce"):
+                with self.subTest(case=name, mode=mode):
+                    output = self.root / (name + "-" + mode)
+                    result = self.cli(output, mode)
+                    self.assertEqual(result.returncode, 0 if accepted else 1,
+                                     result.stdout + result.stderr)
+                    if accepted:
+                        self.assertEqual(json.loads(result.stdout)["status"],
+                                         "built" if mode == "build" else "reproduced")
+                        self.assertEqual((output / "homelab-ops-launch").read_bytes(), payload)
+                    else:
+                        self.assertEqual(json.loads(result.stdout),
+                                         {"status": "failed", "category": "launcher_not_static_elf"})
+                        self.assertFalse(output.exists())
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(list(self.root.glob("w10a-*")), [])
+        self.go.write_text(compiler)
+
+    def test_cli_launcher_ranges_refuse_before_publication_in_both_modes(self):
+        self.check_launcher_payloads(elf_range_cases())
+
+    def test_cli_valid_launcher_ranges_in_both_modes(self):
+        self.check_launcher_payloads(valid_elf_ranges(), accepted=True)
+
+    @unittest.skipUnless(shutil.which("go"), "local Go toolchain unavailable")
+    def test_cli_real_launcher_payload_truncation_in_both_modes(self):
+        complete, truncated = real_launcher_ranges(self.root)
+        self.check_launcher_payloads({"real-launcher": complete}, accepted=True)
+        self.check_launcher_payloads(truncated)
 
 
 class BinaryProbeTests(unittest.TestCase):

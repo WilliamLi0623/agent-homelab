@@ -114,7 +114,11 @@ After each launcher build, the recipe parses its ELF64 little-endian amd64
 headers using Python's standard library. It requires an executable with a load
 segment and refuses `PT_INTERP`, `PT_DYNAMIC` or `SHT_DYNAMIC`, as well as
 malformed/unsupported headers or out-of-bounds tables, with the fixed category
-`launcher_not_static_elf` (exit 1). Nothing is published after that refusal.
+`launcher_not_static_elf` (exit 1). It also validates nonempty segment and
+file-backed section ranges against the file size (exempting `SHT_NOBITS`),
+requires `PT_LOAD` file size not to exceed memory size, and checks power-of-two
+alignment and matching file/virtual-address alignment when `p_align` exceeds 1.
+Nothing is published after that refusal.
 The existing binaries retain their environment and flags; their byte output at
 the same source revision and toolchain is unchanged.
 

@@ -119,8 +119,19 @@ def verify_static_elf(path):
             or phsize != 56 or not 0 < phnum < 65535
             or phoff < 64 or phoff + phsize * phnum > len(data)):
         refuse()
-    program_types = [struct.unpack_from("<I", data, phoff + i * phsize)[0]
-                     for i in range(phnum)]
+    program_types = []
+    for i in range(phnum):
+        (kind, flags, offset, vaddr, paddr, filesz, memsz, align) = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + i * phsize)
+        program_types.append(kind)
+        # Python sums cannot wrap: this also rejects overflowing ELF64 ranges.
+        if filesz and offset + filesz > len(data):
+            refuse()
+        if kind == 1:  # PT_LOAD file bytes must fit its memory image.
+            if filesz > memsz:
+                refuse()
+            if align > 1 and (align & (align - 1) or vaddr % align != offset % align):
+                refuse()
     if 1 not in program_types or any(kind in (2, 3) for kind in program_types):
         refuse()  # Require PT_LOAD; forbid PT_DYNAMIC and PT_INTERP.
     if shoff == 0:
@@ -131,8 +142,12 @@ def verify_static_elf(path):
                 or shoff + shsize * shnum > len(data)):
             refuse()
         for i in range(shnum):
-            if struct.unpack_from("<I", data, shoff + i * shsize + 4)[0] == 6:
+            (_, kind, _, _, offset, size, _, _, _, _) = struct.unpack_from(
+                "<IIQQQQIIQQ", data, shoff + i * shsize)
+            if kind == 6:
                 refuse()  # SHT_DYNAMIC, even without a PT_DYNAMIC segment.
+            if kind != 8 and size and offset + size > len(data):
+                refuse()  # SHT_NOBITS has no bytes in the file.
 
 
 def build_once(source, output, revision, go, module_cache):
