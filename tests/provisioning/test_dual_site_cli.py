@@ -154,9 +154,9 @@ class EnrollFixture(unittest.TestCase):
             'E2c': dict(public_key=minted['public_key']),
             'E2d': dict(host=minted['host'], worker_id=minted['vmid']), 'E2e': {},
             'E3a': {}, 'verify': {}, 'destroy-key': {},
-            'P1': dict(bundle_digest='d' * 64),
+            'P1': dict(bundle_digest='d' * 64, bundle_length=20),
             'P2': dict(bundle_effect=serial + '-P1', base='e' * 40, branch='refs/heads/result'),
-            'P3': dict(objective_digest='f' * 64),
+            'P3': dict(objective_digest='f' * 64, objective_length=12),
         }[step]
         return dict(effect_id=serial + '-' + step, substep=step, vmid=minted['vmid'],
                     boot_id='1' * 32, kind=self.e.KINDS[step], arguments=args,
@@ -221,11 +221,11 @@ class EnrollContracts(EnrollFixture):
                     self.assertEqual(code, 2)
                     self.assertIn(output, ('refused arguments\n', 'refused subcommand\n'))
 
-    def test_prepare_is_fixed_refusal_even_without_store(self):
+    def test_prepare_incomplete_grammar_refuses_even_without_store(self):
         with mock.patch.object(self.e, 'context', side_effect=AssertionError('live IO')):
             for command in ('prepare',):
                 for args in ([], ['--serial', 'a' * 32], ['--anything', 'secret-marker']):
-                    self.assertEqual(self.cli(command, *args), (2, 'refused not-implemented\n'))
+                    self.assertEqual(self.cli(command, *args), (2, 'refused arguments\n'))
 
     def test_policy_closed_schema_and_semantics(self):
         self.e.validate_policy(self.policy)
@@ -841,8 +841,23 @@ if TOOL == 'pvesh':
     if s.get('mode') == 'rule-mismatch': s['rules'].append(dict(type='group',action='other',enable=1))
     if s.get('mode') == 'option-mismatch': s['options']['enable'] = True
     save(); emit(None); sys.exit(0)
-if TOOL != 'pct' or args[:1] != ['exec'] or args[2:3] != ['--'] or len(args) != 6: fail()
-op, kind = args[4:]
+if TOOL != 'pct' or args[:1] != ['exec'] or args[2:3] != ['--'] or args[1] != '3000': fail()
+command = args[3:]
+as_worker = command[:4] == ['runuser', '-u', 'worker', '--']
+if as_worker: command = command[4:]
+if len(command) < 3 or command[0] != '/usr/local/libexec/homelab-worker-tools': fail()
+op, kind = command[1:3]
+extra = command[3:]
+if kind in ('worktree', 'objective') and not as_worker: fail()
+if kind == 'worktree':
+    if (op not in ('prepare', 'check') or len(extra) != 6
+            or extra[::2] != ['--bundle-effect', '--base', '--branch']
+            or not re.fullmatch(r'[0-9a-f]{32}-P1', extra[1])
+            or extra[1] != EVENTS.parent.name + '-P1'
+            or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', extra[3])
+            or not re.fullmatch(r'refs/heads/[a-zA-Z0-9][a-zA-Z0-9_./-]{0,255}', extra[5])): fail()
+elif extra or (kind == 'objective' and op not in ('prepare', 'check')): fail()
+elif kind not in ('worktree', 'objective') and (as_worker or op not in ('install', 'check')): fail()
 bounds = {'host-key':4096, 'host-key-pub':1024, 'authorized-key':1024,
           'run-agent-pins':4096, 'harness-credential':16384, 'sshd-activate':0,
           'worktree':0, 'workload-bundle':67108864, 'objective':16384}
@@ -853,6 +868,11 @@ if (len(header)+1 > 64 or not sep or len(parts) != 3 or parts[0] != b'HWT1'
         or not re.fullmatch(rb'0|[1-9][0-9]*',parts[2])): fail()
 length = int(parts[2])
 if length != len(data) or length > bounds[kind]: fail()
+if op != 'check' and kind == 'workload-bundle' and not data.startswith((b'# v2 git bundle\n', b'# v3 git bundle\n')): fail()
+if op == 'prepare' and kind == 'objective':
+    try: data.decode('utf-8')
+    except UnicodeError: fail()
+    if not data or b'\0' in data: fail()
 # Independent port of the guest's ParseEnv and validate.go, deliberately not
 # imported from the enrollment helper (the fake must expose preflight drift).
 def guest_env(payload, names):
@@ -883,7 +903,7 @@ elif kind == 'run-agent-pins' and op == 'install':
             r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label) for label in host.split('.'))
     if not valid or not re.fullmatch(r'3[0-8][0-9]{2}', pins['HOMELAB_RUN_AGENT_WORKER_ID']): fail()
 mode = s.get('mode')
-if op == 'install':
+if op in ('install', 'prepare'):
     if mode in ('escaped', 'late-lock'):
         pid = os.fork()
         if pid == 0:
@@ -905,26 +925,54 @@ if op == 'install':
         # An actually killed sender is separately tested against this parser.
         fail()
     s.setdefault('installed', {})[kind] = data.hex()
+    if kind == 'worktree':
+        if 'workload-bundle' not in s['installed']: fail()
+        s['worktree'] = dict(path='/var/lib/homelab-worker/worktrees/task-one', canonical=True,
+                             head=extra[3], branch=extra[5], status='')
+    if kind == 'objective' and 'worktree' not in s: fail()
     if mode == 'wrong-secret' and data: s['installed'][kind] = bytes([data[0]^1]).hex()+data[1:].hex()
     save()
     if kind == 'sshd-activate': print('ok '+json.dumps(s['sshd'],separators=(',',':')))
-    else: print('ok stored' if kind in ('host-key','harness-credential') else 'ok '+hashlib.sha256(data).hexdigest())
+    else: print('ok stored' if kind in ('host-key','harness-credential','worktree') else 'ok '+hashlib.sha256(data).hexdigest())
 elif op == 'check':
     if mode == 'check-not-exhausted': print('not-exhausted'); sys.exit(1)
     if mode == 'check-refused': print('refused destination'); sys.exit(1)
+    if mode == 'check-lost': sys.exit(0)
     if kind == 'sshd-activate': print('ok '+json.dumps(s['sshd'],separators=(',',':')))
+    elif kind == 'worktree':
+        if data or 'worktree' not in s: fail()
+        value = s['worktree'].copy()
+        changes = {'worktree-path': ('path', '/var/lib/homelab-worker/worktrees-other/task-one'),
+                   'worktree-canonical': ('canonical', False), 'worktree-head': ('head', '0'*40),
+                   'worktree-branch': ('branch', 'refs/heads/wrong'), 'worktree-status': ('status', '?? objective'),
+                   'worktree-extra': ('unexpected', True)}
+        if mode in changes: value[changes[mode][0]] = changes[mode][1]
+        print('ok '+json.dumps(value,separators=(',',':')))
+    elif kind == 'objective':
+        if data or kind not in s.get('installed', {}): fail()
+        payload = bytes.fromhex(s['installed'][kind])
+        value = dict(size=len(payload), sha256=hashlib.sha256(payload).hexdigest(),
+                     untracked=True, excluded=True, status='')
+        changes = {'objective-digest': ('sha256', '0'*64), 'objective-size': ('size', len(payload)+1),
+                   'objective-size-bool': ('size', True), 'objective-tracked': ('untracked', False),
+                   'objective-excluded': ('excluded', False), 'objective-status': ('status', ' M tracked')}
+        if mode in changes: value[changes[mode][0]] = changes[mode][1]
+        print('ok '+json.dumps(value,separators=(',',':')))
     elif kind in ('host-key','harness-credential'):
         match = s.get('installed',{}).get(kind) == data.hex()
         print('match' if match else 'mismatch'); sys.exit(0 if match else 1)
     else:
         if data or kind not in s.get('installed',{}): fail()
         payload = bytes.fromhex(s['installed'][kind])
-        print('ok uid=0 gid=0 mode=0644 nlink=1 size='+str(len(payload))+' sha256='+hashlib.sha256(payload).hexdigest())
+        size = len(payload) + (1 if mode == 'bundle-size' else 0)
+        digest = '0'*64 if mode == 'bundle-digest' else hashlib.sha256(payload).hexdigest()
+        perm = '0600' if mode == 'bundle-mode' else '0644'
+        print('ok uid=0 gid=0 mode='+perm+' nlink=1 size='+str(size)+' sha256='+digest)
 else: fail()
 '''
 
 
-class EnrollLiveContracts(EnrollFixture):
+class EnrollExecutableFixture(EnrollFixture):
     def setUp(self):
         super().setUp()
         self.fake_state = Path(self.tmp.name) / 'platform.json'
@@ -992,6 +1040,8 @@ class EnrollLiveContracts(EnrollFixture):
     def records(self):
         return [json.loads(line) for line in self.trace.read_text().splitlines()]
 
+
+class EnrollLiveContracts(EnrollExecutableFixture):
     def test_observe_and_each_substep_success_stdin_argv_env_and_intent_order(self):
         self.through('E3a')
         self.assertEqual(self.store().state(self.serial)['state'],'enrolled')
@@ -1436,6 +1486,329 @@ class EnrollLiveContracts(EnrollFixture):
                 f.assert_guard('enroll')
             finally:
                 f.doCleanups()
+
+
+class EnrollPrepareContracts(EnrollExecutableFixture):
+    """G3 effects use actual fake processes; predecessor history is synthetic.
+
+    The composed success test separately traverses G2 through its executables.
+    """
+    def setUp(self):
+        super().setUp()
+        self.base = 'e' * 40
+        self.branch = 'refs/heads/result'
+        self.bundle_bytes = b'# v2 git bundle\nsynthetic-bundle-marker-g3\n'
+        self.objective_bytes = 'synthetic-objective-marker-g3 \u03bb\n'.encode()
+        self.bundle = self.root / 'input.bundle'
+        self.objective = self.root / 'input.objective'
+        self.write(self.bundle, self.bundle_bytes)
+        self.write(self.objective, self.objective_bytes)
+
+    def probed(self):
+        minted = self.histories(self.serial)[0]
+        self.append(self.serial, 'observed', vmid=3000, host=minted['host'],
+                    public_key=minted['public_key'], boot_id='1' * 32,
+                    create_key='card-one:attempt:1:create')
+        for step in (*self.e.ENROLL_STEPS, 'verify'):
+            self.effect(self.serial, step)
+        self.assertEqual(self.cli('record-probe', '--serial', self.serial,
+                                 '--receipt', 'ok:' + 'c' * 64)[0], 0)
+
+    def prepare_args(self):
+        return ['prepare', '--serial', self.serial, '--vmid', '3000',
+                '--base', self.base, '--branch', self.branch,
+                '--bundle', str(self.bundle), '--objective', str(self.objective)]
+
+    def prepare(self):
+        return self.cli(*self.prepare_args())
+
+    def before_step(self, step):
+        self.probed()
+        for earlier in self.e.PREPARE_STEPS[:self.e.PREPARE_STEPS.index(step)]:
+            self.assertEqual(self.prepare(), (0, 'ok prepare state=preparing\n'))
+        self.load_platform()
+        self.trace.write_text('')
+
+    def refused_prepare(self, args=None):
+        before = self.snapshot()
+        self.assertEqual(self.cli(*(args or self.prepare_args()))[0], 2)
+        self.assertEqual(self.snapshot(), before)
+
+    def effect_rows(self, step):
+        return [e for e in self.histories(self.serial) if e.get('effect_id') == self.serial + '-' + step]
+
+    def test_prepare_grammar_all_refusals_precede_io(self):
+        good = self.prepare_args()
+        bad = [good[:-2], good + ['--extra', 'value'], good + good[1:3],
+               [*good[:1], '--serial=' + self.serial, *good[3:]]]
+        for flag, values in {
+                '--serial': ('A' * 32, 'a' * 31, 'a' * 32 + '\n'),
+                '--vmid': ('2999', '3900', '4000', '03000', '3000\n'),
+                '--base': ('A' * 40, 'a' * 39, 'a' * 41, 'a' * 63, 'g' * 64, 'a' * 64 + '\n'),
+                '--branch': ('main', 'refs/tags/a', 'refs/heads/-bad', 'refs/heads/',
+                             'refs/heads/' + 'a' * 257, 'refs/heads/a\n', 'refs/heads/a b'),
+                '--bundle': ('relative', str(self.root) + '/../input.bundle', str(self.bundle) + '\n'),
+                '--objective': ('relative', str(self.root) + '//input.objective', str(self.objective) + '\0'),
+                }.items():
+            for value in values:
+                args = good.copy(); args[args.index(flag) + 1] = value; bad.append(args)
+        before = self.snapshot()
+        with mock.patch.object(self.e, 'context', side_effect=AssertionError('IO before grammar')):
+            for args in bad:
+                with self.subTest(case=bad.index(args)):
+                    self.assertEqual(self.cli(*args), (2, 'refused arguments\n'))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_branch_grammar_matches_run_agent_source(self):
+        source = (ROOT / 'cmd/homelab-run-agent/output.go').read_text()
+        pattern = re.search(r'branchPattern\s*= regexp.MustCompile\(`([^`]+)`\)', source)[1]
+        self.assertEqual(self.e.BRANCH, pattern)
+        for branch in ('refs/heads/a', 'refs/heads/A_1/sub-branch', 'refs/heads/' + 'a' * 256):
+            args = self.prepare_args(); args[args.index('--branch') + 1] = branch
+            self.assertEqual(self.e.parse(args)[1]['--branch'], branch)
+
+    def test_prepare_intent_argument_schema_and_control_frame_guards(self):
+        minted = self.histories(self.serial)[0]
+        for step, changes in {
+                'P1': ({'bundle_digest': 'A' * 64}, {'bundle_length': True},
+                       {'bundle_length': 0}, {'bundle_length': (64 << 20) + 1}),
+                'P2': ({'bundle_effect': self.serial + '-P2'}, {'bundle_effect': 'A' * 32 + '-P1'},
+                       {'bundle_effect': '0' * 32 + '-P1'}, {'base': 'a' * 41}, {'branch': 'main'}),
+                'P3': ({'objective_digest': 'bad'}, {'objective_length': True},
+                       {'objective_length': 0}, {'objective_length': 16385}),
+                }.items():
+            for change in changes:
+                candidate = self.raw_event(self.serial, 'intent', **self.intent(self.serial, step))
+                candidate['arguments'].update(change)
+                with self.assertRaises(self.e.Refused):
+                    self.e.effect_arguments(candidate, minted, self.policy)
+        self.assertEqual(self.e.frame('worktree', b''), b'HWT1 worktree 0\n')
+        for kind, payload in (('unknown', b''), ('worktree', b'x')):
+            with self.assertRaises(self.e.Refused): self.e.frame(kind, payload)
+
+    def test_prepare_boot_change_at_each_substep_refuses_before_intent(self):
+        for step in self.e.PREPARE_STEPS:
+            with self.subTest(step=step):
+                f = EnrollPrepareContracts('runTest'); f.setUp()
+                try:
+                    f.before_step(step)
+                    f.platform['status']['boot_id'] = '2' * 32; f.save_platform()
+                    f.refused_prepare()
+                    self.assertFalse(any(r['tool'] == 'pct' for r in f.records()))
+                finally: f.doCleanups()
+
+    def test_prepare_full_chain_exact_commands_frames_digests_and_no_content_leak(self):
+        self.through('E3a')
+        self.assertEqual(self.call('verify'), (0, 'ok verify state=verified\n'))
+        self.assertEqual(self.cli('record-probe', '--serial', self.serial,
+                                 '--receipt', 'ok:' + 'c' * 64)[0], 0)
+        self.trace.write_text('')
+        for step in self.e.PREPARE_STEPS:
+            expected = 'prepared' if step == 'P3' else 'preparing'
+            self.assertEqual(self.prepare(), (0, 'ok prepare state=' + expected + '\n'))
+            events = self.effect_rows(step)
+            self.assertEqual([e['type'] for e in events], ['intent', 'exited', 'readback', 'settled'])
+            self.assertEqual(events[-1]['result'], 'succeeded')
+            self.assertEqual(events[0]['boot_id'], '1' * 32)
+        prefix = ['exec', '3000', '--']
+        tool = self.policy['worker_tools']
+        user = ['runuser', '-u', self.policy['run_account'], '--', tool]
+        work_args = ['--bundle-effect', self.serial + '-P1', '--base', self.base, '--branch', self.branch]
+        expected_argv = [prefix + [tool, 'install', 'workload-bundle'],
+                         prefix + [tool, 'check', 'workload-bundle'],
+                         prefix + user + ['prepare', 'worktree'] + work_args,
+                         prefix + user + ['check', 'worktree'] + work_args,
+                         prefix + user + ['prepare', 'objective'],
+                         prefix + user + ['check', 'objective']]
+        calls = self.records()
+        guest = [r for r in calls if r['tool'] == 'pct']
+        self.assertEqual([r['argv'] for r in guest], expected_argv)
+        self.assertEqual([bytes.fromhex(r['stdin']) for r in guest], [
+            b'HWT1 workload-bundle ' + str(len(self.bundle_bytes)).encode() + b'\n' + self.bundle_bytes,
+            b'HWT1 workload-bundle 0\n', b'HWT1 worktree 0\n', b'HWT1 worktree 0\n',
+            b'HWT1 objective ' + str(len(self.objective_bytes)).encode() + b'\n' + self.objective_bytes,
+            b'HWT1 objective 0\n'])
+        self.assertEqual(sum('/status/current' in r['argv'][1] for r in calls if r['tool'] == 'pvesh'), 3)
+        intents = [self.effect_rows(step)[0]['arguments'] for step in self.e.PREPARE_STEPS]
+        self.assertEqual(intents, [dict(bundle_digest=hashlib.sha256(self.bundle_bytes).hexdigest(),
+                                       bundle_length=len(self.bundle_bytes)),
+            dict(bundle_effect=self.serial + '-P1', base=self.base, branch=self.branch),
+            dict(objective_digest=hashlib.sha256(self.objective_bytes).hexdigest(),
+                 objective_length=len(self.objective_bytes))])
+        public = json.dumps(self.histories(self.serial)).encode()
+        for row in calls:
+            self.assertEqual(row['env'], self.e.CHILD_ENV)
+            public += json.dumps(dict(argv=row['argv'], env=row['env'])).encode()
+        for marker in (b'synthetic-objective-marker-g3', self.bundle_bytes):
+            self.assertNotIn(marker.splitlines()[-1], public)
+        before = self.snapshot(); count = len(calls)
+        self.refused_prepare()
+        self.assertEqual(self.snapshot(), before); self.assertEqual(len(self.records()), count)
+
+    def test_prepare_fh_and_content_guards_before_any_event(self):
+        self.probed()
+        for path, invalid in ((self.bundle, (b'', b'# v1 git bundle\n', b'# v2 git bundle\r\n')),
+                              (self.objective, (b'', b'\xff', b'x\0y', b'x' * 16385))):
+            original = path.read_bytes()
+            for data in invalid:
+                self.write(path, data); self.refused_prepare()
+            self.write(path, original)
+            for mode in (0o644, 0o620, 0o4600):
+                path.chmod(mode); self.refused_prepare()
+            path.chmod(0o600)
+            link = path.with_name('hardlink'); os.link(path, link)
+            self.refused_prepare(); link.unlink()
+            saved = path.with_name('saved'); path.rename(saved)
+            path.symlink_to(saved); self.refused_prepare(); path.unlink()
+            path.mkdir(mode=0o600); self.refused_prepare(); path.rmdir()
+            os.mkfifo(path, 0o600); self.refused_prepare(); path.unlink()
+            saved.rename(path)
+        # Sparse size check refuses before reading a large file into memory.
+        with self.bundle.open('wb') as f: f.truncate((64 << 20) + 1)
+        self.refused_prepare(); self.write(self.bundle, self.bundle_bytes)
+        with mock.patch.object(self.e, 'OWNER_UID', os.getuid() + 1): self.refused_prepare()
+        real_read = self.e.os.read
+        changed = False
+        def changing(fd, count):
+            nonlocal changed
+            data = real_read(fd, count)
+            if not changed and os.fstat(fd).st_ino == self.objective.stat().st_ino:
+                changed = True; self.objective.write_bytes(b'z' * len(self.objective_bytes))
+            return data
+        history = self.histories(self.serial)
+        with mock.patch.object(self.e.os, 'read', side_effect=changing):
+            self.assertEqual(self.prepare()[0], 2)
+        self.assertEqual(self.histories(self.serial), history)
+        self.assertTrue(changed)
+        self.assertEqual(self.records(), [])
+
+    def test_prepare_state_vmid_boot_and_successor_guards(self):
+        self.refused_prepare()  # bound
+        self.probed()
+        args = self.prepare_args(); args[args.index('--vmid') + 1] = '3001'
+        self.refused_prepare(args)
+        for step in ('P2', 'P3'):
+            before = self.snapshot()
+            with self.assertRaises(self.e.Refused): self.append(self.serial, 'intent', **self.intent(self.serial, step))
+            self.assertEqual(self.snapshot(), before)
+        self.platform['status']['boot_id'] = '2' * 32; self.save_platform()
+        self.refused_prepare()
+        self.platform['status']['boot_id'] = '1' * 32; self.save_platform()
+        self.assertEqual(self.prepare(), (0, 'ok prepare state=preparing\n'))
+        before = self.snapshot()
+        with self.assertRaises(self.e.Refused): self.append(self.serial, 'intent', **self.intent(self.serial, 'P3'))
+        self.assertEqual(self.snapshot(), before)
+        # The selected inbox must still be the one named by the P1 intent.
+        self.write(self.bundle, b'# v3 git bundle\nchanged\n'); self.refused_prepare()
+        self.write(self.bundle, self.bundle_bytes)
+        self.assertEqual(self.prepare(), (0, 'ok prepare state=preparing\n'))
+        self.base = 'd' * 64; self.refused_prepare()
+        self.base = 'e' * 40
+        self.branch = 'refs/heads/changed'; self.refused_prepare()
+
+    def test_prepare_file_bounds_and_v3_sha256_success(self):
+        self.probed(); self.base = 'e' * 64
+        self.bundle_bytes = b'# v3 git bundle\n' + b'b' * ((64 << 20) - 16)
+        self.assertEqual(len(self.bundle_bytes), 64 << 20)
+        self.objective_bytes = b'o' * 16384
+        self.write(self.bundle, self.bundle_bytes); self.write(self.objective, self.objective_bytes)
+        for step in self.e.PREPARE_STEPS:
+            self.assertEqual(self.prepare()[0], 0)
+            self.assertEqual(self.effect_rows(step)[-1]['result'], 'succeeded')
+        self.assertEqual(self.store().state(self.serial)['state'], 'prepared')
+
+    def test_prepare_each_step_failed_missing_guest_and_readback_evidence_holds(self):
+        for step in self.e.PREPARE_STEPS:
+            for mode in ('nonzero', 'lost', 'ambiguous', 'guest-not-exhausted',
+                         'check-not-exhausted', 'check-refused', 'check-lost'):
+                with self.subTest(step=step, mode=mode):
+                    f = EnrollPrepareContracts('runTest'); f.setUp()
+                    try:
+                        f.before_step(step); f.platform['mode'] = mode; f.save_platform()
+                        self.assertEqual(f.prepare(), (0, 'ok prepare state=held\n'))
+                        self.assertEqual(f.effect_rows(step)[-1]['result'], 'failed')
+                        if mode in ('nonzero', 'lost', 'ambiguous', 'guest-not-exhausted'):
+                            self.assertFalse(any('check' in r['argv'] for r in f.records()))
+                        count = len(f.records()); f.refused_prepare()
+                        self.assertEqual(len(f.records()), count)
+                    finally: f.doCleanups()
+
+    def test_prepare_typed_readback_mismatches_hold(self):
+        cases = [('P1', 'bundle-digest'), ('P1', 'bundle-size'), ('P1', 'bundle-mode'),
+                 ('P2', 'worktree-path'), ('P2', 'worktree-canonical'), ('P2', 'worktree-head'),
+                 ('P2', 'worktree-branch'), ('P2', 'worktree-status'), ('P2', 'worktree-extra'),
+                 ('P3', 'objective-digest'), ('P3', 'objective-size'), ('P3', 'objective-size-bool'),
+                 ('P3', 'objective-tracked'), ('P3', 'objective-excluded'), ('P3', 'objective-status')]
+        for step, mode in cases:
+            with self.subTest(step=step, mode=mode):
+                f = EnrollPrepareContracts('runTest'); f.setUp()
+                try:
+                    f.before_step(step); f.platform['mode'] = mode; f.save_platform()
+                    self.assertEqual(f.prepare(), (0, 'ok prepare state=held\n'))
+                    self.assertEqual(f.effect_rows(step)[-2]['result'], 'mismatch')
+                finally: f.doCleanups()
+
+    def test_prepare_each_step_killed_sender_and_reboot_prefix_hold(self):
+        import signal
+        for step in self.e.PREPARE_STEPS:
+            for outcome in ('kill', 'reboot'):
+                with self.subTest(step=step, outcome=outcome):
+                    f = EnrollPrepareContracts('runTest'); f.setUp()
+                    try:
+                        f.before_step(step)
+                        if outcome == 'kill':
+                            pid = os.fork()
+                            if pid == 0:
+                                f.e.Live.submit = lambda *a: os.kill(os.getpid(), signal.SIGKILL)
+                                f.prepare(); os._exit(99)
+                            _, status = os.waitpid(pid, 0)
+                            self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                        else:
+                            self.assertEqual(f.prepare()[0], 0)
+                            seq = f.effect_rows(step)[0]['seq']
+                            for path in f.events_dir.glob('*.json'):
+                                if int(path.name[:6]) > seq: path.unlink()  # Test-owned prefix only.
+                        self.assertEqual(f.histories(f.serial)[-1]['type'], 'intent')
+                        self.assertTrue(f.store().state(f.serial)['interrupted'])
+                        f.refused_prepare()
+                    finally: f.doCleanups()
+
+    def test_prepare_each_step_escaped_descendant_holds_before_readback(self):
+        import time
+        for step in self.e.PREPARE_STEPS:
+            with self.subTest(step=step):
+                f = EnrollPrepareContracts('runTest'); f.setUp()
+                try:
+                    f.before_step(step); f.platform['mode'] = 'late-lock'; f.save_platform()
+                    self.assertEqual(f.prepare(), (0, 'ok prepare state=held\n'))
+                    self.assertEqual(f.effect_rows(step)[1]['host'], 'not-exhausted')
+                    self.assertFalse(any('check' in r['argv'] for r in f.records()))
+                    time.sleep(.55)
+                    while True:
+                        try: os.waitpid(-1, 0)
+                        except ChildProcessError: break
+                    self.assertTrue((f.fake_state.parent / 'late-lock').exists())
+                    f.refused_prepare()
+                finally: f.doCleanups()
+
+    def test_prepare_guest_refuses_hand_built_frames_and_helper_holds(self):
+        for step in self.e.PREPARE_STEPS:
+            kind = self.e.KINDS[step]
+            frames = [b'HWT1 ' + kind.encode() + b' 2\nx',
+                      b'HWT1 ' + kind.encode() + b' 0\nextra', b'HWT1 unknown 0\n',
+                      b'HWT1 host-key-pub 0\n']
+            if step == 'P2': frames.append(b'HWT1 worktree 1\nx')
+            for raw in frames:
+                with self.subTest(step=step, frame=raw.split(b'\n')[0]):
+                    f = EnrollPrepareContracts('runTest'); f.setUp()
+                    try:
+                        f.before_step(step); before = f.fake_state.read_bytes()
+                        with mock.patch.object(f.e, 'frame', return_value=raw):
+                            self.assertEqual(f.prepare(), (0, 'ok prepare state=held\n'))
+                        self.assertEqual(f.fake_state.read_bytes(), before)
+                        self.assertEqual(f.effect_rows(step)[1]['provisioner'], 'refused input')
+                        self.assertFalse(any('check' in r['argv'] for r in f.records()))
+                    finally: f.doCleanups()
 
 
 class DualSiteCLI(unittest.TestCase):

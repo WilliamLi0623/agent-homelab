@@ -1,4 +1,4 @@
-# Worker enrollment custody (W12 G1/G2, source only)
+# Worker enrollment custody (W12 G1/G2/G3, source only)
 
 The helper uses Python's standard library. Run a reviewed, pinned revision with
 `python3 -I`. This revision is tested only against temporary fake executables;
@@ -7,17 +7,16 @@ The production `PCT_PATH` and `PVESH_PATH` are deliberately unset. There is no
 argv, environment, PATH-search or rehearsal override: tests inject absolute
 executable paths in memory. Real PVE transport is disabled.
 
-The S0-R stdin/EOF forwarding and secret logging checks are a **pre-merge gate
-for G2**, and must pass before this helper is used live. This source-only
-candidate does not close that gate. The real `pct set` task behavior, host and
-guest subreapers, secret readback, and SSH activation model also require S0-R
+The design's **S0-R merge gate for the helper (G2/G3) remains OPEN**. The
+stdin/EOF forwarding and secret logging checks must pass before merge or live
+use. This source-only candidate does not close that gate. The real `pct set`
+task behavior, host and guest subreapers, secret readback, and SSH activation model also require S0-R
 rehearsal. No token is read or used; tags and description are never edited.
 
 Commands accept an exact flag set in any order. Duplicate, extra, positional
 and `--flag=value` arguments refuse before store IO. Refusals exit 2 and print
 only `refused <fixed-category>`. Completed invocations exit 0 and print a state;
 a reported `state=held` is a failed effect, never permission to continue.
-`prepare`, with any arguments, remains `refused not-implemented` (G3).
 `reconcile` does not exist.
 
 | Command | Arguments | Result |
@@ -29,6 +28,7 @@ a reported `state=held` is a failed effect, never permission to continue.
 | `enroll` | `--serial S --vmid V` | Exactly one next step E1a–E3a |
 | `verify` | `--serial S --vmid V` | Read-only helper E4 checks, `verified` or `held` |
 | `record-probe` | `--serial S --receipt R` | Owner's E5 record, `probed` or `held` |
+| `prepare` | `--serial S --vmid V --base SHA --branch B --bundle F --objective O` | One next substep P1–P3; `preparing`, then `prepared`, or `held` |
 | `record-consumed` | `--serial S --run-alias A` | Local start-run readback reference |
 | `retire` | `--serial S --reason R` | Append retirement; preserve history |
 | `destroy-key` | `--serial S` | Separate owner-confirmed key-removal effect |
@@ -88,6 +88,33 @@ VMID, running LXC, pool, node, worker/card tags, the ops description's Key and
 Binding, and the boot ID. Every subsequent guest-associated effect rechecks
 these facts and requires that same boot ID before writing intent. No alternate
 create key, new effect label, or retry can escape a held history.
+
+`prepare` admits only `probed` or `preparing` slots with every earlier effect
+succeeded. Each invocation rechecks identity and the pinned boot ID. Before any
+intent, both input paths are canonical, traversed under FH-1–3 and read through
+one checked descriptor: root:root `0600`, regular, one link, unchanged metadata,
+no symlinks. The bundle is at most 64 MiB with a v2/v3 Git bundle header; the
+objective is nonempty UTF-8, at most 16 KiB, without NUL. Base is 40 or 64
+lowercase hexadecimal digits; branch uses the exact run-agent `output.go`
+grammar, with a test that checks drift against that source. Invalid input or
+state refuses before an event. A different bundle after P1, or changed base or
+branch after P2, also refuses before intent.
+
+P1 sends `install workload-bundle` as root. P2 sends `prepare worktree` through
+`runuser -u <run-account> --`, with only the slot's P1 effect id, base and branch
+as additional argv. Its `worktree` frame has length zero. P3 sends `prepare
+objective` through the same account boundary. Bundle and objective bytes travel
+only on stdin; their digests and lengths may appear in intent, but objective
+content never appears in events or helper output. Worker-tools and run-account
+come from the pinned policy. Root never opens the worker's worktree.
+
+Every substep uses the same H/G exhaustion and separate readback discipline.
+P1 checks exact root:root `0644` file metadata, length and digest. P2 checks the
+attested canonical path under the fixed guest worktree root, HEAD, branch and
+empty status. P3 checks objective length/digest, untracked/excluded booleans and
+empty status. The `check` frames all have length zero. Only P3 success produces
+`prepared`; failures, missing evidence or an interrupted intent hold the slot.
+No preparation invocation starts a run or removes the D9 sticky block.
 
 E1a rebuilds current `net0`, preserving name, bridge, MAC and type, and changing
 only policy/slot-derived ip, gw and firewall. Unknown or duplicate keys refuse.
@@ -154,6 +181,18 @@ JSON schemas are not established here**. A real read-only boot-ID adapter and
 reviewed schema compatibility are prerequisites to enabling real transport.
 No uptime sample is substituted for a boot ID.
 
+G3 extends that fixture contract for the future guest preparation/check path.
+P2 completion is `ok stored`; P3 completion is `ok <sha256>`. The readback for
+P2 is one `ok <JSON>` line with exactly `path`, `canonical` (true), `head`,
+`branch`, and `status` (empty). P3 readback has exactly integer `size`, `sha256`,
+`untracked` (true), `excluded` (true), and `status` (empty). Neither response
+returns objective content. The fake validates account/argv/frame shape and
+models these typed results; it does not run Git or prove guest filesystem
+canonicalization, safe objective publication, the fixed Git environment or
+guest subreaper behavior. The current F1a guest tool refuses preparation, and
+its fixed bundle destination is not the design's per-effect inbox yet. Real
+F1b compatibility and the R4-B1 frame/account checks remain S0-R/OPEN.
+
 The existing guest tool is F1a; `sshd-activate` remains refused there. The fake
 models its future result as one `ok <JSON>` line with closed `service`,
 `socket`, `listener_main_pid` and `foreign_listener` fields. F1a's exact
@@ -172,10 +211,17 @@ same-metadata rewrite limitation remains. Power-loss durability, real target
 runtime pins, renameat2 support, account mapping and all S0-R live gates remain
 unverified. Source/fake tests close no W12 live acceptance cell.
 
+The fake tests cover the composed G2→G3 path, each preparation substep's four
+outcome classes, escaped descendants, lost completion/readback evidence,
+digest and typed-field mismatches, guest-side frame refusals and held-slot
+successor refusals. They prove helper behavior against executables, not real
+PVE stdin/logging, guest Git behavior or installed-runtime readiness.
+
 The tests stay in the already registered `test_dual_site_cli` module, so neither
 the launcher inventory nor its hash pin changes:
 
 ```sh
+python3 -B -m unittest tests.provisioning.test_dual_site_cli.EnrollPrepareContracts
 python3 -B -m unittest discover -s tests/provisioning -p test_dual_site_cli.py -k Enroll
 python3 -B -m unittest discover -s tests/provisioning
 bash scripts/test-check-scripts.sh
