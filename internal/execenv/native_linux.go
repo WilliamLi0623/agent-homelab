@@ -3,8 +3,10 @@
 package execenv
 
 import (
+	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"syscall"
 	"unsafe"
 )
@@ -83,13 +85,57 @@ func (NativeSystem) Execveat(fd int, argv, env []string) error {
 	return ErrExec
 }
 
+// Mark, rather than close, descriptors: Go may already own an epoll/eventfd
+// pair when inherited stdio is nonblocking. Nothing above stderr survives exec.
+func markInheritedDescriptors(closeRange func(uintptr, uintptr, uintptr) syscall.Errno, readDir func(string) ([]os.DirEntry, error)) error {
+	const closeRangeCloexec = 4
+	e := closeRange(3, uintptr(^uint32(0)), closeRangeCloexec)
+	if e == 0 {
+		return nil
+	}
+	if e != syscall.ENOSYS && e != syscall.EINVAL {
+		return ErrProcess
+	}
+	// Old kernels may lack the syscall or its CLOEXEC flag. Enumerate the
+	// actual open set, independent of RLIMIT_NOFILE; never close a live fd.
+	entries, err := readDir("/proc/self/fd")
+	if err != nil {
+		return ErrProcess
+	}
+	for _, entry := range entries {
+		fd, err := strconv.ParseUint(entry.Name(), 10, 32)
+		if err != nil {
+			return ErrProcess
+		}
+		if fd < 3 {
+			continue
+		}
+		_, _, e := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, syscall.FD_CLOEXEC)
+		// ReadDir's own descriptor, or a runtime descriptor, may have closed.
+		// The launcher starts no goroutines; new Go runtime fds use CLOEXEC.
+		if e != 0 && e != syscall.EBADF {
+			return ErrProcess
+		}
+	}
+	return nil
+}
+
 // PrepareProcess is only called in the standalone launcher, after argument
 // classification. Never call it inside a hosting service or a unit-test runner.
-// close_range requires Linux >= 5.9; unsupported kernels refuse without a
-// partial fd scan or a resource-limit-dependent fallback.
 func PrepareProcess() error {
-	const closeRange = 436
-	_, _, e := syscall.RawSyscall(closeRange, 3, uintptr(^uint32(0)), 0)
+	if markInheritedDescriptors(func(first, last, flags uintptr) syscall.Errno {
+		const closeRange = 436
+		_, _, e := syscall.RawSyscall(closeRange, first, last, flags)
+		return e
+	}, os.ReadDir) != nil {
+		return ErrProcess
+	}
+	// Disable core dumps before any configuration (including the token) is read.
+	if syscall.Setrlimit(syscall.RLIMIT_CORE, &syscall.Rlimit{Cur: 0, Max: 0}) != nil {
+		return ErrProcess
+	}
+	const prSetDumpable = 4
+	_, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetDumpable, 0, 0, 0, 0, 0)
 	if e != 0 {
 		return ErrProcess
 	}

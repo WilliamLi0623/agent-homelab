@@ -121,7 +121,7 @@ func TestFileChangedDuringRead(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			tree, dir, p := fixture(t)
 			calls := 0
-			tree.beforeRead = func() {
+			tree.afterRead = func() {
 				calls++
 				leaf := filepath.Join(dir, "trusted", "input")
 				var err error

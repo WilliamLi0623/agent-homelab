@@ -18,8 +18,8 @@ func TestPrepareProcessSubprocess(t *testing.T) {
 		if PrepareProcess() != nil {
 			os.Exit(10)
 		}
-		_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, 200, syscall.F_GETFD, 0)
-		if errno != syscall.EBADF {
+		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, 200, syscall.F_GETFD, 0)
+		if errno != 0 || flags&syscall.FD_CLOEXEC == 0 {
 			os.Exit(11)
 		}
 		if syscall.Umask(0077) != 0077 {

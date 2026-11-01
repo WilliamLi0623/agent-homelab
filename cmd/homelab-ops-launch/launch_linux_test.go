@@ -164,6 +164,18 @@ func assertLaunch(t *testing.T, cfg config, d dependencies, r *recorder, out, er
 			t.Fatal("missing W8 name")
 		}
 	}
+	wantEnv := make([]string, 0, 23)
+	for _, key := range opsNames {
+		value := "synthetic-value"
+		if key == tokenName {
+			value = marker
+		}
+		wantEnv = append(wantEnv, key+"="+value)
+	}
+	wantEnv = append(wantEnv, "HOMELAB_OPS_MCP_VM101_MAX_RUNS=0", "PATH=/usr/bin:/bin", "LANG=C", "TMPDIR="+cfg.tmpPath)
+	if !reflect.DeepEqual(r.env, wantEnv) {
+		t.Fatal("child envp differs")
+	}
 }
 func TestWholeLaunch(t *testing.T) {
 	cfg, d, r, out, errout, _ := launchFixture(t)
@@ -173,12 +185,23 @@ func TestWholeLaunch(t *testing.T) {
 	assertLaunch(t, cfg, d, r, out, errout)
 }
 func TestWholeLaunchRefusals(t *testing.T) {
-	for _, kind := range []string{"prepare", "root", "parse", "user", "binary_key", "tmp_key", "binary_mode", "tmp_mode", "caps"} {
+	for _, kind := range []string{"arguments", "prepare", "identity", "root", "parse", "user", "binary_key", "tmp_key", "binary_mode", "tmp_mode", "output", "caps"} {
 		t.Run(kind, func(t *testing.T) {
 			cfg, d, r, out, errout, dir := launchFixture(t)
+			var args []string
+			wantCode := 1
+			want := map[string]string{"arguments": "arguments", "prepare": "process", "identity": "identity", "root": "file", "parse": "environment", "user": "launcher_keys", "binary_key": "launcher_keys", "tmp_key": "launcher_keys", "binary_mode": "binary", "tmp_mode": "tmpdir", "output": "output", "caps": "privilege"}[kind]
 			switch kind {
+			case "arguments":
+				args, wantCode = []string{"unknown"}, 2
 			case "prepare":
 				d.prepare = func() error { return errors.New(marker) }
+				d.openRoot = func(uint32) (*execenv.Tree, error) {
+					t.Fatal("read attempted after process preparation refusal")
+					return nil, execenv.ErrFile
+				}
+			case "identity":
+				cfg.uid = 0
 			case "root":
 				d.openRoot = func(uint32) (*execenv.Tree, error) { return nil, errors.New(marker) }
 			case "parse":
@@ -201,8 +224,11 @@ func TestWholeLaunchRefusals(t *testing.T) {
 				}
 			case "caps":
 				r.nonemptyCaps = true
+			case "output":
+				args = []string{"check"}
+				d.stdout = failingOutput{}
 			}
-			if run(cfg, nil, d) != 1 || r.argv != nil || out.Len() != 0 || strings.Contains(errout.String(), marker) {
+			if run(cfg, args, d) != wantCode || r.argv != nil || out.Len() != 0 || errout.String() != want+"\n" {
 				t.Fatal("unsafe refusal")
 			}
 			if kind != "caps" && len(r.calls) != 0 {
@@ -211,6 +237,10 @@ func TestWholeLaunchRefusals(t *testing.T) {
 		})
 	}
 }
+
+type failingOutput struct{}
+
+func (failingOutput) Write([]byte) (int, error) { return 0, errors.New(marker) }
 func TestCheckMode(t *testing.T) {
 	cfg, d, r, out, errout, _ := launchFixture(t)
 	if run(cfg, []string{"check"}, d) != 0 || len(r.calls) != 0 || errout.Len() != 0 {
@@ -281,5 +311,72 @@ func TestBuiltLauncherArgumentBoundary(t *testing.T) {
 		if !ok || exit.ExitCode() != 2 || string(output) != "arguments\n" {
 			t.Fatal("built launcher accepted non-root check")
 		}
+	}
+}
+
+func TestBuiltHostileEnvironment(t *testing.T) {
+	production := filepath.Join(t.TempDir(), "launcher")
+	fixture := filepath.Join(t.TempDir(), "launcher-fixture.test")
+	for _, args := range [][]string{{"build", "-o", production, "."}, {"test", "-c", "-o", fixture, "."}} {
+		build := exec.Command("go", args...)
+		build.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if output, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("static test build failed: %s", output)
+		}
+	}
+	base := []string{"PATH=/usr/bin:/bin", "LANG=C", "TMPDIR=" + os.TempDir()}
+	hostile := []string{
+		"GODEBUG=asyncpreemptoff=1,panicnil=1", "GOGC=1", "GOTRACEBACK=crash",
+		"GOMEMLIMIT=64MiB", "GOMAXPROCS=2", "LD_PRELOAD=/synthetic-missing.so",
+		"LD_LIBRARY_PATH=/synthetic-missing", "LD_AUDIT=/synthetic-missing.so", "LD_DEBUG=all",
+		"INHERITED_SYNTHETIC=" + marker, tokenName + "=synthetic-wrong-token",
+		"HOMELAB_OPS_MCP_VM101_MAX_RUNS=99", launchBinary + "=/synthetic-wrong-binary",
+	}
+	for _, noisy := range []bool{false, true} {
+		t.Run(map[bool]string{false: "quiet-runtime", true: "pre-main-diagnostics-limitation"}[noisy], func(t *testing.T) {
+			env := append(append([]string(nil), base...), hostile...)
+			if noisy {
+				env = append(env, "GODEBUG=inittrace=1") // exec.Cmd keeps the last value.
+			}
+			for _, path := range []string{production, fixture} {
+				args, wantCode, wantOut, wantErr := []string{"unknown"}, 2, "", "arguments\n"
+				if path == fixture {
+					// The test executable exercises the real policy/file/parser path,
+					// every refusal category, and exact child envp with fake drop/exec.
+					args = []string{"-test.run=^(TestWholeLaunch|TestWholeLaunchRefusals)$"}
+					wantCode, wantOut, wantErr = 0, "PASS\n", ""
+				}
+				cmd := exec.Command(path, args...)
+				cmd.Env = env
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &stdout, &stderr
+				err := cmd.Run()
+				code := 0
+				if err != nil {
+					exit, ok := err.(*exec.ExitError)
+					if !ok {
+						t.Fatal("built executable did not run")
+					}
+					code = exit.ExitCode()
+				}
+				if code != wantCode || stdout.String() != wantOut || strings.Contains(stderr.String(), marker) {
+					t.Fatal("hostile environment changed application behavior")
+				}
+				if noisy {
+					if !strings.HasPrefix(stderr.String(), "init ") || !strings.HasSuffix(stderr.String(), wantErr) || stderr.Len() <= len(wantErr) {
+						t.Fatal("expected pre-main runtime diagnostics limitation was not observed")
+					}
+					diagnostics := strings.TrimSuffix(stderr.String(), wantErr)
+					for _, line := range strings.Split(strings.TrimSuffix(diagnostics, "\n"), "\n") {
+						if !strings.HasPrefix(line, "init ") {
+							t.Fatal("stderr contained more than pre-main diagnostics and the fixed refusal")
+						}
+					}
+					t.Log("pre-main Go diagnostics observed; this is not sudo environment acceptance")
+				} else if stderr.String() != wantErr {
+					t.Fatal("hostile environment changed refusal text")
+				}
+			}
+		})
 	}
 }

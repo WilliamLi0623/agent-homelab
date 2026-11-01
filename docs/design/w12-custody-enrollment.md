@@ -290,15 +290,27 @@ line per start, and its argv carries no secret.
 **`homelab-ops-launch`.** A static Go binary (`CGO_ENABLED=0`, built by the
 W10A recipe). On each start it:
 
-1. Classifies its arguments **before doing anything else**, and ignores its
-   inherited environment:
+1. Classifies its arguments **before any other launcher logic**, and ignores its
+   inherited environment for its own logic and for the child envp. Go runtime
+   variables are applied before `main` and cannot be suppressed in-process
+   (for example, `GODEBUG=inittrace=1` emits pre-main diagnostics on a direct
+   invocation). The sudo rule's `env_reset`/`!setenv` is the required startup
+   environment boundary and must be verified in S0-R. Argument forms are:
    - no arguments: the launch path below (the only form the sudo rule permits);
    - exactly the single argument `check`, with real **and** effective uid 0:
      the check mode below, which never execs;
    - anything else, including `check` under any other uid, `check` with extra
      arguments, or any other word: refusal with a fixed category.
-2. Closes every file descriptor except 0–2, sets umask `077`, resets signal
-   dispositions and changes directory to `/`.
+2. Marks every descriptor above 2 close-on-exec so none survives exec, keeping
+   Go's runtime descriptors usable until then. Uses
+   `close_range(CLOSE_RANGE_CLOEXEC)`, falling back to `/proc/self/fd` enumeration
+   and `F_SETFD FD_CLOEXEC` only if the syscall/flag is unsupported; failure
+   refuses with a fixed category. All later file opens also use close-on-exec.
+   Before reading `ops.env`, sets soft and hard `RLIMIT_CORE` to 0 and
+   `PR_SET_DUMPABLE` to 0, refusing on failure. Sets umask `077`, restores ignored
+   signal dispositions and changes directory to `/`. Go's caught runtime
+   handlers remain until exec, when the kernel resets them; the calling
+   thread's signal mask is cleared immediately before exec.
 3. Reads `<ops-etc>/ops.env` (compiled-in path, root:root, `0600`, at most
    64 KiB) under FH-1 to FH-4. The allowlist is the nineteen W8 names plus
    `HOMELAB_OPS_LAUNCH_{USER,BINARY,TMPDIR}`. The three launcher keys are not
@@ -315,8 +327,9 @@ W10A recipe). On each start it:
    Stdio and the exit code (1 for a configuration refusal, 78 for an admission
    or uncertain refusal) pass through `sudo` unchanged.
 
-Before step 7, a refusal produces a fixed category and a fixed code, and never a
-value.
+Before step 7, a launcher-controlled refusal produces a fixed category and a
+fixed code, and never a value. This does not suppress Go runtime diagnostics,
+including those emitted before `main`.
 
 **Check mode.** The owner runs `homelab-ops-launch check` directly as root. It
 performs steps 2 to 4, then prints a value-free summary: which names are
@@ -893,6 +906,11 @@ capacity slot.
   - Installed hashes equal the manifest or digest sheet.
   - FH booleans hold for every path.
   - `sudo -l` shows one entry.
+  - An owner-controlled `sudo -n env` rehearsal probe under an equivalent
+    command-scoped `env_reset`/`!setenv` policy shows no inherited `GO*`/`LD_*`
+    variable. Verify the effective launcher policy, including any `env_keep`
+    settings. The production rule still permits only the no-argument launcher;
+    it does not authorize Hermes to run `env`.
   - In `/proc` for ops: `Uid` is `<ops-svc>`, `NoNewPrivs` is 1, and
     `CapEff`/`CapPrm`/`CapAmb` are 0.
 - **Launcher refusals.** Each of the following gives a fixed category: a symlinked

@@ -22,9 +22,9 @@ type FilePolicy struct {
 // Privileged production callers MUST use OpenRoot (the actual /). NewTree is
 // also useful to test the identical walker in an isolated, unprivileged tree.
 type Tree struct {
-	root       *os.File
-	owner      uint32
-	beforeRead func()
+	root      *os.File
+	owner     uint32
+	afterRead func()
 }
 
 func OpenRoot(owner uint32) (*Tree, error) {
@@ -36,7 +36,7 @@ func OpenRoot(owner uint32) (*Tree, error) {
 }
 
 // NewTree takes ownership of root, including on failure. The hook remains
-// unexported and nil in production; tests use it between fstat and read.
+// unexported and nil in production; tests use it between read and second fstat.
 func NewTree(root *os.File, owner uint32) (*Tree, error) {
 	if root == nil {
 		return nil, ErrFile
@@ -65,9 +65,10 @@ func trustedDir(st syscall.Stat_t, owner uint32) bool {
 	return st.Mode&syscall.S_IFMT == syscall.S_IFDIR && st.Uid == owner && st.Mode&0022 == 0 && st.Mode&07000 == 0
 }
 func same(a, b syscall.Stat_t) bool {
-	// Reading may update atime; that is deliberately excluded.
-	a.Atim = b.Atim
-	return a == b
+	// Compare the FH-3 fields explicitly; reading may update atime.
+	return (a).Dev == (b).Dev && a.Ino == b.Ino && a.Size == b.Size &&
+		a.Mode == b.Mode && a.Uid == b.Uid && a.Gid == b.Gid &&
+		a.Nlink == b.Nlink && a.Mtim == b.Mtim && a.Ctim == b.Ctim
 }
 
 // Every retained ancestor is revalidated after use, including rename/metadata
@@ -163,23 +164,11 @@ func (t *Tree) OpenFile(p string, policy FilePolicy) (*File, []byte, error) {
 	if syscall.Fstat(fd, st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || st.Uid != policy.UID || st.Gid != policy.GID || st.Mode&07777 != policy.Mode || st.Size < 0 || st.Size > policy.MaxBytes {
 		return nil, nil, ErrFile
 	}
-	if t.beforeRead != nil {
-		t.beforeRead()
-	}
 	data, err := io.ReadAll(io.LimitReader(f.file, policy.MaxBytes+1))
+	if t.afterRead != nil {
+		t.afterRead()
+	}
 	if err != nil || int64(len(data)) != st.Size || f.Revalidate() != nil || !a.unchanged() {
-		return nil, nil, ErrFile
-	}
-	// Also check that the directory entry still names this inode. This is a
-	// metadata check only; all bytes came from the original descriptor.
-	current, err := syscall.Openat(parent, leaf, flags, 0)
-	if err != nil {
-		return nil, nil, ErrFile
-	}
-	var now syscall.Stat_t
-	statErr := syscall.Fstat(current, &now)
-	closeErr := syscall.Close(current)
-	if statErr != nil || closeErr != nil || !same(*st, now) {
 		return nil, nil, ErrFile
 	}
 	success = true
