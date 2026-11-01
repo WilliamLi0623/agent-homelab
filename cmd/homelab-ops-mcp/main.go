@@ -51,7 +51,15 @@ func main() {
 			fmt.Println("homelab-ops-mcp " + version)
 			return
 		case "--help":
-			fmt.Println("Usage: homelab-ops-mcp [--help | --version | initialize-journal]\nWithout arguments, serves MCP over stdio using deployment configuration.\ninitialize-journal uses HOMELAB_OPS_MCP_STATE_PATH in an empty service-owned 0700 directory.")
+			fmt.Println("Usage: homelab-ops-mcp [--help | --version | initialize-journal | check-config]\nWithout arguments, serves MCP over stdio using deployment configuration.\ninitialize-journal uses HOMELAB_OPS_MCP_STATE_PATH in an empty service-owned 0700 directory.\ncheck-config validates local configuration, trust, custody, production pins and admission without serving, network or writes.")
+			return
+		case "check-config":
+			if err := checkConfig(); err != nil {
+				category, code := checkConfigRefusal(err)
+				fmt.Fprintln(os.Stderr, "check-config: refused "+category)
+				os.Exit(code)
+			}
+			fmt.Println("check-config: ok config=true trust=true custody=true pins=true admission=true")
 			return
 		case "initialize-journal":
 			path := os.Getenv("HOMELAB_OPS_MCP_STATE_PATH")
@@ -86,9 +94,7 @@ func main() {
 	}
 }
 
-func run(stdin io.Reader, stdout io.Writer) error {
-	// Configuration only through env vars or a config file. Real values are
-	// deployment configuration; this binary never embeds them.
+func processEnvironment() map[string]string {
 	env := map[string]string{}
 	for _, entry := range os.Environ() {
 		name, value, ok := strings.Cut(entry, "=")
@@ -96,7 +102,13 @@ func run(stdin io.Reader, stdout io.Writer) error {
 			env[name] = value
 		}
 	}
-	config, err := opsmcp.LoadConfig(env)
+	return env
+}
+
+func run(stdin io.Reader, stdout io.Writer) error {
+	// Configuration only through env vars or a config file. Real values are
+	// deployment configuration; this binary never embeds them.
+	config, err := opsmcp.LoadConfig(processEnvironment())
 	if err != nil {
 		return err
 	}

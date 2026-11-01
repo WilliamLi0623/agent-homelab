@@ -13,17 +13,27 @@ var ErrResultUnavailable = errors.New("result_unavailable: terminal run has no c
 // All six X1 pins must still describe the loaded configuration. A partially
 // constructed Config can observe telemetry but never enable native mutations.
 func (s *ForcedSSH) productionPins() error {
-	c := s.config
-	if c.trust == nil || len(c.trust.inputs) != 6 || c.PVERootCAs == nil || len(c.PVERootCAs.Subjects()) == 0 || c.CustodyRoot == "" || len(c.WorkerHosts) == 0 || c.sshTrust.knownHosts == "" || c.sshTrust.identity == "" || !sshLogin.MatchString(c.sshTrust.login) {
+	if err := s.config.CheckProductionPins(); err != nil {
 		return ErrUnsupportedRunContract
 	}
+	return nil
+}
+
+// CheckProductionPins revalidates the loaded production configuration without
+// constructing an executor, creating SSH snapshots or opening custody storage.
+// It reads the original trust inputs; it never writes or contacts a backend.
+func (c Config) CheckProductionPins() error {
+	refused := &ConfigError{"production_pins"}
+	if c.trust == nil || len(c.trust.inputs) != 6 || c.PVERootCAs == nil || len(c.PVERootCAs.Subjects()) == 0 || c.CustodyRoot == "" || len(c.WorkerHosts) == 0 || c.sshTrust.knownHosts == "" || c.sshTrust.identity == "" || !sshLogin.MatchString(c.sshTrust.login) {
+		return refused
+	}
 	if c.trust.validate() != nil {
-		return ErrUnsupportedRunContract
+		return refused
 	}
 	seen := map[string]bool{}
 	for _, pin := range c.trust.inputs {
 		if seen[pin.input] {
-			return ErrUnsupportedRunContract
+			return refused
 		}
 		seen[pin.input] = true
 		switch pin.input {
@@ -31,23 +41,23 @@ func (s *ForcedSSH) productionPins() error {
 			data, _, err := readTrustInput(pin.path, pin.input, false)
 			hosts, e := parseWorkerHosts(data, &c)
 			if err != nil || e != nil || !reflect.DeepEqual(hosts, c.WorkerHosts) {
-				return ErrUnsupportedRunContract
+				return refused
 			}
 		case "known_hosts":
 			if pin.path != c.sshTrust.knownHosts {
-				return ErrUnsupportedRunContract
+				return refused
 			}
 		case "ssh_identity":
 			if pin.path != c.sshTrust.identity {
-				return ErrUnsupportedRunContract
+				return refused
 			}
 		case "custody_root":
 			if pin.path != c.CustodyRoot {
-				return ErrUnsupportedRunContract
+				return refused
 			}
 		case "ssh_login", "pve_ca":
 		default:
-			return ErrUnsupportedRunContract
+			return refused
 		}
 	}
 	return nil
