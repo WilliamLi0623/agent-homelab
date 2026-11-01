@@ -56,9 +56,10 @@ DISABLED = ['terminal', 'browser', 'code_execution', 'delegation',
 
 
 def server(tools):
-    return {'command': '/usr/local/bin/homelab-ops-mcp', 'args': [],
+    return {'command': '/usr/bin/sudo',
+            'args': ['-n', '/usr/local/libexec/homelab-ops-launch'],
             'cwd': '/home/<user>', 'connect_timeout': 60, 'timeout': 300,
-            'env': dict(ops_config.ENVIRONMENT),
+            'env': {},
             'tools': {'include': tools, 'exclude': []}}
 
 
@@ -103,19 +104,8 @@ def validate_ops_consumer(source):
     except IndexError:
         raise TemplateError('ops loader shape changed; review the template contract') from None
     names = set(re.findall(r'"(HOMELAB_OPS_MCP_[A-Z0-9_]+)"', loader))
-    if names != set(ops_config.ENVIRONMENT):
+    if names != set(ops_config.INPUTS) | {'HOMELAB_OPS_MCP_VM101_MAX_RUNS'}:
         raise TemplateError('ops loader input names differ from the template contract')
-
-
-def template_environments(template_dir):
-    result = {}
-    for profile in ops_config.PROFILES:
-        name = 'mcp.example.yaml' if profile == 'shared' else (
-            'profiles/' + profile + '/config.example.yaml')
-        document = yaml.load((Path(template_dir) / name).read_text(encoding='utf-8'),
-                             Loader=UniqueLoader)
-        result[profile] = document['mcp_servers']['homelab-ops-mcp']['env']
-    return result
 
 
 def validate_bundle(template_dir, fixtures_dir):
@@ -139,7 +129,10 @@ def validate_bundle(template_dir, fixtures_dir):
             path = template_dir / name
             if path.is_symlink():
                 raise TemplateError('template symlinks are unsupported')
-            document = yaml.load(path.read_text(encoding='utf-8'), Loader=UniqueLoader)
+            text = path.read_text(encoding='utf-8')
+            if re.search(r'\$\{(?:env:)?HOMELAB_OPS_MCP_', text):
+                raise TemplateError('profile ops bindings are forbidden')
+            document = yaml.load(text, Loader=UniqueLoader)
             # JSON comparison distinguishes bool from int and null from empty;
             # parsed mapping order/comments do not affect structural acceptance.
             if json.dumps(document, sort_keys=True) != json.dumps(contract, sort_keys=True):
@@ -160,19 +153,12 @@ def validate_bundle(template_dir, fixtures_dir):
 
 def main():
     try:
-        if sys.argv[1:] not in ([], ['--check-ops-inputs']):
+        if sys.argv[1:]:
             raise TemplateError('unsupported validation arguments')
         validate_bundle(ROOT / 'deploy/hermes', ROOT / 'tests/provisioning/fixtures')
-        if sys.argv[1:]:
-            # No environment fallback and no launch/output of resolved values.
-            ops_config.render(template_environments(ROOT / 'deploy/hermes'),
-                              ops_config.read_json(sys.stdin))
     except (TemplateError, ops_config.ConfigError) as error:
         print('FAIL: ' + str(error), file=sys.stderr)
         return 1
-    if sys.argv[1:]:
-        print('Ops inputs: OK (offline only; no launch or installed resolver)')
-        return 0
     print('Six Hermes templates and two synthetic artifact sets: OK (structure only; no installed resolver)')
     return 0
 

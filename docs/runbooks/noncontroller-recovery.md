@@ -75,7 +75,7 @@ live inventory is complete. No automatic account/provider substitution is allowe
 
 ## Enforced journal admission
 
-W7 source admission uses one journal as the sole generation authority and one logical ops service. All Hermes profiles must resolve the same journal, stable lock and audit configuration; W8 refuses independent per-profile journals. `HOMELAB_OPS_MCP_CLIENT_GENERATION` is the generation witnessed by the client or Kanban snapshot, never a value automatically refreshed from a newer journal to bypass refusal.
+W7 source admission uses one journal as the sole generation authority and one logical ops service. All Hermes profiles use the root launcher and its single ops.env bundle for the same journal, stable lock and audit configuration; profiles carry no ops bindings. `HOMELAB_OPS_MCP_CLIENT_GENERATION` is the generation witnessed by the client or Kanban snapshot, never a value automatically refreshed from a newer journal to bypass refusal.
 
 `InitializeJournal` is an explicit fresh-install library primitive requiring an empty private directory. Startup never invokes it. Missing state, orphan evidence or a partial initialization refuses without creating or replacing a journal or lock. There is no initializer, maintenance or resume MCP tool and no live backup command in this package.
 

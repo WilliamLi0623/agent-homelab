@@ -1,8 +1,8 @@
 # homelab-ops-launch
 
 Source-only W12 PR-D1a implementation of design sections 4.2 and 4.3. Nothing
-is installed by this package. Templates, sudoers, manifests and build recipes
-remain separate slices. The only production arguments are no arguments (launch)
+is installed by this package. The Hermes templates and sudoers example are source-only PR-D2;
+manifests and build recipes are separate slices. The only production arguments are no arguments (launch)
 and `check` (both real and effective UID zero). Other arguments exit 2 with
 `arguments`; every launcher-controlled pre-exec refusal exits 1 with a fixed
 category. A successful exec replaces the launcher, preserving the child's exit
@@ -21,6 +21,11 @@ operations support Linux amd64 and arm64. Descriptor preparation uses
 `close_range(CLOSE_RANGE_CLOEXEC)` or, if the syscall/flag is unsupported,
 enumerates `/proc/self/fd` and sets `FD_CLOEXEC`; failure refuses with `process`.
 Other platforms build and refuse. No dependency was added.
+
+The fixed root-owned launcher installation path used by the Hermes templates is
+`/usr/local/libexec/homelab-ops-launch`, alongside the ops executable. The
+[placeholder sudoers example](../../deploy/hermes/ops-launch.sudoers.example)
+permits only this launcher with no arguments; it is not installed.
 
 The constants in `main.go` define the entire installation policy: config at
 `/etc/homelab-ops/ops.env`, binary at `/usr/local/libexec/homelab-ops-mcp`, private
@@ -57,7 +62,10 @@ Where FH-4 is silent, parsing refuses empty values and leading whitespace.
 One terminal LF is optional; blank lines are not. Values may contain literal
 `=` and internal spaces, but no quotes, backslashes, dollar signs, backquotes,
 comments, controls or non-ASCII bytes. Values are never evaluated. Semantic W8
-validation remains the ops server's responsibility.
+validation remains the ops server's responsibility; the offline
+[ops.env validator](../../tests/profiles/validate_ops_env.py) reuses the existing
+Python value checks before an owner-authorized launch. It does not replace the
+launcher's trusted-ancestry, compiled-policy or privilege checks.
 
 The child receives exactly the nineteen inputs, `HOMELAB_OPS_MCP_VM101_MAX_RUNS=0`,
 `PATH=/usr/bin:/bin`, `LANG=C` and the compiled `TMPDIR`. Its only argv element

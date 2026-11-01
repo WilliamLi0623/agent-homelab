@@ -122,6 +122,16 @@ python3 -m venv "<test-venv>"
 "<test-venv>/bin/python" tests/profiles/validate_templates.py
 ```
 
+The five ops entries carry no ops secret: they invoke the root launcher through
+sudo with an empty environment mapping. The single private `ops.env` file is
+checked separately using `python3 -B tests/profiles/validate_ops_env.py <ops-env-file>`
+(standard library only). Output is a fixed result with no values or paths;
+ownership is checked only as root, otherwise record it as skipped. The profile
+suite tests this file validator and a shared Go/Python parser corpus. See the
+[ops contract](../../deploy/hermes/README.md#single-opsenv-bundle-w12-pr-d2-source-only)
+and [stopped-issuer runbook](../runbooks/hermes-ops-env.md). No installation,
+sudo acceptance or live change is implied.
+
 Profile validation includes both synthetic sites' offline preflights. It checks
 structure and declared fixture bytes, not installed Hermes resolution or live
 enforcement. Use a real Git checkout for the shell regression suite. Following

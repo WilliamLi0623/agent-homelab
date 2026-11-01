@@ -1,0 +1,4 @@
+# EXAMPLE only; not installed. Each live installation needs owner confirmation.
+# Substitute the Hermes identity and the fixed root-owned launcher from its README.
+<hermes-user> ALL=(root) NOPASSWD: <launcher> ""
+Defaults!<launcher> env_reset, !use_pty, !setenv

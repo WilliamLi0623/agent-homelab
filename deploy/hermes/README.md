@@ -110,16 +110,27 @@ fires a script). Exception: the approved GLM credential helper
 minting, not task execution — it stays. Re-run this inventory after every
 config change.
 
-## Checked ops configuration (W8, offline only)
+## Single ops.env bundle (W12 PR-D2, source only)
 
-The shared entry and all four profile entries now declare the complete input
-contract of `internal/opsmcp.LoadConfig`. `PROXMOX_API_URL` and
-`PROXMOX_SSH_TARGET` are not consumed by this server. There is no Proxmox SSH
-connection: Proxmox uses the HTTPS API; SSH targets the worker run agent.
-The nineteen private bindings below must resolve in **every** profile's effective
-secret scope. The twentieth loader input, `HOMELAB_OPS_MCP_VM101_MAX_RUNS`, is
-the literal string `"0"` in every template and is not an operator binding.
-Missing values are not defaults, and provider credentials are not ops inputs.
+The shared entry and all four profiles use `/usr/bin/sudo` with `-n` and the
+fixed root-owned launcher from the [launcher README](../../cmd/homelab-ops-launch/README.md),
+and `env: {}`. Profiles carry no ops secret or ops environment references.
+Provider credentials retain their separate profile scope. The placeholder
+[no-argument sudoers example](ops-launch.sudoers.example) is not installed.
+Nothing in this source change establishes live installation or acceptance.
+
+The launcher reads one root:root `0600` `/etc/homelab-ops/ops.env` bundle,
+at most 64 KiB, with exactly the nineteen W8 inputs below plus
+`HOMELAB_OPS_LAUNCH_USER`, `HOMELAB_OPS_LAUNCH_BINARY` and
+`HOMELAB_OPS_LAUNCH_TMPDIR`. Those three are assertions of the compiled service
+identity, executable and temporary directory, not runtime selectors; see the
+launcher README for their fixed policy. They are not forwarded to ops.
+`HOMELAB_OPS_MCP_VM101_MAX_RUNS=0` is supplied by the launcher and must not
+appear in the file. No ambient ops environment fallback is used.
+
+`PROXMOX_API_URL` and `PROXMOX_SSH_TARGET` are not consumed. Proxmox uses the
+HTTPS API; SSH targets the worker run agent. Missing values are not defaults,
+and provider credentials are not ops inputs.
 
 | Input | Required meaning / documentation example |
 | --- | --- |
@@ -140,17 +151,17 @@ Missing values are not defaults, and provider credentials are not ops inputs.
 | `HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES` | Required inherited hard per-file write limit, 1048576–1073741824 bytes; no default. |
 | `HOMELAB_OPS_MCP_MAX_LARGE` | Explicit nonnegative integer no greater than MAX_WORKERS. |
 | `HOMELAB_OPS_MCP_STATE_PATH` | Canonical absolute path ending in `journal.json`, e.g. `/srv/private/ops/journal.json`. |
-| `HOMELAB_OPS_MCP_CLIENT_GENERATION` | Canonical positive decimal uint64 from the client/Kanban witnessed generation; identical in every profile. Never auto-refresh it from a newer journal. |
+| `HOMELAB_OPS_MCP_CLIENT_GENERATION` | Canonical positive decimal uint64 from the client/Kanban witnessed generation; shared by every launch. Never auto-refresh it from a newer journal. |
 | `HOMELAB_OPS_MCP_AUDIT_PATH` | Canonical absolute path ending in `audit.ndjson` in the **same directory**, e.g. `/srv/private/ops/audit.ndjson`. |
 
 Each active profile may spawn a separate stdio process. They represent one
-logical ops service and must use identical ops settings, including the token,
+logical ops service and receive identical ops settings from the one file, including the token,
 limits and **exact same journal and audit paths**. Keep `journal.json.lock`
 and `journal.json.run-*` beside the journal; do not make per-profile copies or
 fresh roots on reconnect/restart. The operator must verify the same underlying
 files/lock inode and mount namespace under the same dedicated Unix account,
 with private directory/file modes (0700/0600), safe ancestry and no symlinks.
-The offline path comparison cannot verify those filesystem facts. W7 startup
+The offline file validator cannot verify those filesystem facts. W7 startup
 requires an explicitly initialized v3 journal and its stable lock witness. On a
 fresh installation, the service account runs `homelab-ops-mcp initialize-journal`
 with only `HOMELAB_OPS_MCP_STATE_PATH` set to `journal.json` in an empty service-owned
@@ -163,37 +174,53 @@ backend access. Maintenance, recovery and captured states reject new stdio clien
 Installed multi-system capture, owner resume authorization and recovery acceptance
 remain open; matching paths alone does not make recovery safe. No daemon is added.
 
-Before any owner-authorized launch, check the complete binding bundle using
-the pinned parser in `tests/requirements.txt`, from the repository root:
+Before any owner-authorized launch, check the single file from the repository
+root (standard-library Python only; run as root to check root:root ownership):
 
 ```sh
-python3 tests/profiles/validate_templates.py --check-ops-inputs < "$OPS_INPUT_BUNDLE"
+python3 -B tests/profiles/validate_ops_env.py /etc/homelab-ops/ops.env
 ```
 
-`OPS_INPUT_BUNDLE` is a private operator-owned JSON input file, outside the
-repository. Its only top-level keys are `shared`, `planner`, `scheduler`,
-`runner` and `vm101-runner`; each maps the nineteen variable names in the table to
-resolved string values. `shared` is the canonical deployment binding, and
-the other four maps must represent each profile's effective ops scope and
-match it exactly. Include the dormant profile to detect drift before any
-future activation. Do not include provider variables, the fixed VM101 limit,
-or unused legacy names. No ambient environment fallback occurs in this check.
-Missing/blank/unresolved/unused inputs, duplicate JSON keys, malformed values,
-non-origin URLs and differing profile paths/settings refuse the **whole**
-bundle before any launch. Output is a result only, with no values or raw
-parser diagnostics. Protect the file and stdin; do not record its contents.
+It opens the leaf with `O_NOFOLLOW`, checks the same descriptor for a regular
+file, one link, exact `0600` mode and the size bound, and performs a bounded
+read with metadata revalidation. The owner check is **skipped when non-root**;
+record that skip in verification evidence. The library returns `checked` or
+`skipped` for this check; the CLI keeps its fixed output contract. It prints
+only `ops.env: ok` (exit 0) or `ops.env: refused <fixed category>` (exit 1),
+never values, paths or raw parser errors. Categories are `arguments`, `file`,
+`type`, `mode`, `nlink`, `owner`, `size`, `parser`, `values` and `launcher`.
+It creates or modifies no files. It is an offline check, not automatic runtime
+admission, trusted-ancestry validation, or proof of installed policy.
 
-This is an offline prelaunch check, not an installed launcher or automatic
-runtime admission control. The operator must stop on refusal and verify that
-the actual Hermes resolver supplies those same values before serving. A bare
-`LoadConfig` rejects missing required keys but ignores unrelated environment
-variables and cannot compare other processes' paths. Native tests feed the
-checked synthetic template output to that actual loader and fake HTTP/SSH;
-the CI structure gate also compares names against the loader's source. Neither
-proves live secret resolution, filesystem enrollment, authentication or readiness.
-The standard-library `tests/profiles/ops_config.py` CLI is a private test bridge
-that returns rendered values on stdout; use the value-free check above for
-operator diagnostics. Do not log or install test-bridge output.
+FH-4 permits UTF-8 containing only printable ASCII values, `NAME=VALUE` lines
+and one optional final LF. Empty values, leading/trailing whitespace, blank
+lines, CR/NUL/control bytes, quotes, escapes, dollar signs, backquotes,
+`export` prefixes and comments refuse. Names must appear exactly once. Literal
+`=` and internal spaces are allowed. The file is never sourced or evaluated.
+The nineteen values reuse `ops_config.validate_values`; launcher USER uses
+`[a-z_][a-z0-9_-]{0,31}`, and BINARY/TMPDIR must be canonical absolute paths,
+not `/`. The launcher itself additionally requires equality with compiled policy.
+A shared parser corpus is consumed by Python and Go tests. Native tests pass
+validated synthetic bytes to the actual loader and fake HTTP/SSH; no values
+are rendered to stdout by a test bridge.
+
+**Stopped-issuer change contract (design 4.3):** `ops.env` changes only when
+**zero ops processes exist**, shown by a process census and the sudo log, and
+every issuer is stopped. Each change is accepted independently by the owner
+plus the verifier, comparing the launcher's root-only `check` summary with the
+approved change sheet. No integrity mechanism exists across launches; adding
+one requires a separate reviewed proposal. A running ops process cannot notice
+an `ops.env` replacement and keeps its old token, limits and paths until exit.
+The next start accepts a valid replacement. FH-3 only refuses changes visible
+during the launcher's own read; only X1 trust files are pinned while ops runs.
+See the [change runbook](../../docs/runbooks/hermes-ops-env.md) for rotation.
+
+**S0-R remains open.** Sudo `env_reset`/`!setenv` is the required startup
+boundary: Go runtime variables act before `main`. Rehearsal must verify the
+effective command policy, including `env_keep`, removes inherited `GO*`/`LD_*`
+variables. The production rule allows no launcher arguments, so Hermes cannot
+run `check`; the owner runs it directly as root. Source tests do not establish
+sudo enforcement, privilege changes, secret isolation or deployment readiness.
 
 ## Direct SSH enrollment and prepared worker paths
 
@@ -388,7 +415,7 @@ Provenance: approved probe `hermes-escalation-probe-2026-10-13.md` @
 
 1. **Non-mutating stdio probe server.** Stand up a `homelab-ops-mcp` probe
    exposing ONLY read-only tools, wire one profile entry against it,
-   confirm: stdio launch, `${VAR}` secret-scope resolution, `include`
+   confirm: stdio launch through sudo and the root launcher, `env: {}`, `include`
    allowlist behavior, `connect_timeout`/`timeout` handling, pre-dispatch
    respawn-and-retry-once vs mid-call outcome_uncertain-no-replay
    (`mcp_tool_handlers.py:43-50,272-304`), and `agent.disabled_toolsets`
@@ -419,7 +446,7 @@ Provenance: approved probe `hermes-escalation-probe-2026-10-13.md` @
   message. `timeout` (not `tool_timeout`) verified as the accepted
   per-server key against pinned source (`mcp_tool_common.py:44-57`).
 - `bash scripts/check-public-hygiene.sh` clean (working tree and `--cached`).
-- W8 source checks: `python3 tests/profiles/validate_templates.py`,
+- W12 source checks: `python3 tests/profiles/validate_templates.py`,
   `python3 -m unittest discover -s tests/profiles -p 'test_*.py'` and
   `go test ./internal/opsmcp -run '^TestHermes' -count=1`. Go template tests
   require Python 3 (standard library only); the full YAML gate uses pinned

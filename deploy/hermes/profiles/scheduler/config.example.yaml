@@ -86,34 +86,12 @@ toolsets: ["kanban"] # profile-wide opt-in, fallback only (a saved
 
 mcp_servers:
   homelab-ops-mcp:
-    command: "/usr/local/bin/homelab-ops-mcp" # placeholder; confirm live (OPEN)
-    args: [] # homelab-ops-mcp serves MCP over stdio with no arguments.
+    command: /usr/bin/sudo
+    args: ["-n", "/usr/local/libexec/homelab-ops-launch"]
     cwd: "/home/<user>" # documentation value; set live to the Hermes home
     connect_timeout: 60 # PROVEN default, seconds.
     timeout: 300 # PROVEN accepted per-server key (mcp_tool_common.py:44-57).
-    env:
-      # Same complete ops configuration in every profile; see README.
-      # Private values are resolved by name; VM101 stays disabled.
-      HOMELAB_OPS_MCP_PVE_BASE_URL: "${HOMELAB_OPS_MCP_PVE_BASE_URL}"
-      HOMELAB_OPS_MCP_PVE_NODE: "${HOMELAB_OPS_MCP_PVE_NODE}"
-      HOMELAB_OPS_MCP_PVE_TOKEN: "${HOMELAB_OPS_MCP_PVE_TOKEN}"
-      HOMELAB_OPS_MCP_SSH_HOSTS: "${HOMELAB_OPS_MCP_SSH_HOSTS}"
-      HOMELAB_OPS_MCP_VM101_HOST: "${HOMELAB_OPS_MCP_VM101_HOST}"
-      HOMELAB_OPS_MCP_SSH_BINARY: "${HOMELAB_OPS_MCP_SSH_BINARY}"
-      HOMELAB_OPS_MCP_WORKER_HOSTS_FILE: "${HOMELAB_OPS_MCP_WORKER_HOSTS_FILE}"
-      HOMELAB_OPS_MCP_SSH_KNOWN_HOSTS_FILE: "${HOMELAB_OPS_MCP_SSH_KNOWN_HOSTS_FILE}"
-      HOMELAB_OPS_MCP_SSH_IDENTITY_FILE: "${HOMELAB_OPS_MCP_SSH_IDENTITY_FILE}"
-      HOMELAB_OPS_MCP_SSH_LOGIN_FILE: "${HOMELAB_OPS_MCP_SSH_LOGIN_FILE}"
-      HOMELAB_OPS_MCP_PVE_CA_FILE: "${HOMELAB_OPS_MCP_PVE_CA_FILE}"
-      HOMELAB_OPS_MCP_CUSTODY_ROOT: "${HOMELAB_OPS_MCP_CUSTODY_ROOT}"
-      HOMELAB_OPS_MCP_STATE_PATH: "${HOMELAB_OPS_MCP_STATE_PATH}"
-      HOMELAB_OPS_MCP_CLIENT_GENERATION: "${HOMELAB_OPS_MCP_CLIENT_GENERATION}"
-      HOMELAB_OPS_MCP_AUDIT_PATH: "${HOMELAB_OPS_MCP_AUDIT_PATH}"
-      HOMELAB_OPS_MCP_MAX_WORKERS: "${HOMELAB_OPS_MCP_MAX_WORKERS}"
-      HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS: "${HOMELAB_OPS_MCP_RUN_RUNTIME_SECONDS}"
-      HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES: "${HOMELAB_OPS_MCP_RUN_FILE_SIZE_BYTES}"
-      HOMELAB_OPS_MCP_MAX_LARGE: "${HOMELAB_OPS_MCP_MAX_LARGE}"
-      HOMELAB_OPS_MCP_VM101_MAX_RUNS: "0"
+    env: {}
     tools:
       # Scheduler reads only; it never creates/destroys instances or starts
       # runs. Ops-side kanban_* in this filter does NOT enable Hermes Kanban

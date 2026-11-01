@@ -1,0 +1,169 @@
+{
+  "encoding": "Each JSON code point is one byte (Latin-1), including invalid UTF-8 probes. Parser layer only.",
+  "names": [
+    "FIRST",
+    "SECOND"
+  ],
+  "cases": [
+    {
+      "id": "literal",
+      "bytes": "FIRST=literal==value\nSECOND=two words\n",
+      "accept": true
+    },
+    {
+      "id": "no-final-lf",
+      "bytes": "FIRST=one\nSECOND=two",
+      "accept": true
+    },
+    {
+      "id": "reordered",
+      "bytes": "SECOND=export literal\nFIRST=one\n",
+      "accept": true
+    },
+    {
+      "id": "cr",
+      "bytes": "FIRST=marker\r\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "nul",
+      "bytes": "FIRST=marker\u0000\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "tab",
+      "bytes": "FIRST=mark\ter\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "del",
+      "bytes": "FIRST=marker\u007f\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "control",
+      "bytes": "FIRST=marker\u0001\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "double-quote",
+      "bytes": "FIRST=\"marker\"\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "single-quote",
+      "bytes": "FIRST='marker'\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "escape",
+      "bytes": "FIRST=mark\\er\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "dollar",
+      "bytes": "FIRST=$marker\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "backquote",
+      "bytes": "FIRST=`marker`\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "comment",
+      "bytes": "FIRST=marker#comment\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "trailing-space",
+      "bytes": "FIRST=marker \nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "leading-space",
+      "bytes": "FIRST= marker\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "empty-value",
+      "bytes": "FIRST=\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "non-ascii",
+      "bytes": "FIRST=marqu\u00c3\u00a9\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "invalid-utf8",
+      "bytes": "FIRST=marker\u00ff\nSECOND=two\n",
+      "accept": false
+    },
+    {
+      "id": "duplicate",
+      "bytes": "FIRST=one\nFIRST=again\nSECOND=two",
+      "accept": false
+    },
+    {
+      "id": "unknown",
+      "bytes": "FIRST=one\nSECOND=two\nUNKNOWN_MARKER=value",
+      "accept": false
+    },
+    {
+      "id": "missing",
+      "bytes": "FIRST=one",
+      "accept": false
+    },
+    {
+      "id": "empty-file",
+      "bytes": "",
+      "accept": false
+    },
+    {
+      "id": "missing-equals",
+      "bytes": "FIRSTmarker\nSECOND=two",
+      "accept": false
+    },
+    {
+      "id": "export",
+      "bytes": "export FIRST=one\nSECOND=two",
+      "accept": false
+    },
+    {
+      "id": "comment-line",
+      "bytes": "#marker\nFIRST=one\nSECOND=two",
+      "accept": false
+    },
+    {
+      "id": "blank-line",
+      "bytes": "FIRST=one\n\nSECOND=two",
+      "accept": false
+    },
+    {
+      "id": "two-final-lfs",
+      "bytes": "FIRST=one\nSECOND=two\n\n",
+      "accept": false
+    },
+    {
+      "id": "name-space",
+      "bytes": "FIRST =one\nSECOND=two",
+      "accept": false
+    },
+    {
+      "id": "name-control",
+      "bytes": "FIRST\t=one\nSECOND=two",
+      "accept": false
+    },
+    {
+      "id": "bom",
+      "bytes": "\u00ef\u00bb\u00bfFIRST=one\nSECOND=two",
+      "accept": false
+    },
+    {
+      "id": "lowercase-name",
+      "bytes": "first=one\nSECOND=two",
+      "accept": false
+    }
+  ]
+}

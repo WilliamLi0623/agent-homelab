@@ -10,21 +10,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"sort"
 	"strings"
 	"testing"
 
+	"github.com/WilliamLi0623/agent-homelab/internal/execenv"
 	"github.com/WilliamLi0623/agent-homelab/internal/opsmcp/testfixture"
 )
 
 var hermesProfiles = []string{"shared", "planner", "scheduler", "runner", "vm101-runner"}
 
-// Read only the templates' deliberately simple env mapping: double-quoted
-// string scalars, one per line. The Python CI gate parses the complete YAML
-// with its pinned parser and rejects any other structure. No YAML Go dependency.
-func hermesTemplateEnvs(t *testing.T) map[string]map[string]string {
-	t.Helper()
-	out := map[string]map[string]string{}
+// Pin the simple launcher scalars without adding a Go YAML dependency. Python
+// separately parses the full closed YAML structure and all tool allowlists.
+func TestHermesTemplateLauncherEntries(t *testing.T) {
 	for _, profile := range hermesProfiles {
 		path := "../../deploy/hermes/mcp.example.yaml"
 		if profile != "shared" {
@@ -34,37 +32,19 @@ func hermesTemplateEnvs(t *testing.T) map[string]map[string]string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		env, inside, found := map[string]string{}, false, false
-		for _, line := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(line, "    env:") {
-				if found {
-					t.Fatal("duplicate template env mapping")
-				}
-				found, inside = true, true
-				continue
+		for _, line := range []string{
+			"    command: /usr/bin/sudo\n",
+			"    args: [\"-n\", \"/usr/local/libexec/homelab-ops-launch\"]\n",
+			"    env: {}\n",
+		} {
+			if strings.Count(string(data), line) != 1 {
+				t.Fatal("template launcher entry differs")
 			}
-			trimmed := strings.TrimSpace(line)
-			if !inside || trimmed == "" || strings.HasPrefix(trimmed, "#") {
-				continue
-			}
-			if !strings.HasPrefix(line, "      ") {
-				inside = false
-				continue
-			}
-			name, raw, ok := strings.Cut(trimmed, ":")
-			raw, _, _ = strings.Cut(raw, " #")
-			value, err := strconv.Unquote(strings.TrimSpace(raw))
-			if _, exists := env[name]; !ok || err != nil || exists {
-				t.Fatal("unsupported template env syntax")
-			}
-			env[name] = value
 		}
-		if !found {
-			t.Fatal("missing template env mapping")
+		if bytes.Contains(data, []byte("HOMELAB_OPS_MCP_")) {
+			t.Fatal("profile carries an ops binding")
 		}
-		out[profile] = env
 	}
-	return out
 }
 
 func hermesBindings(dir, ssh string) map[string]string {
@@ -85,74 +65,91 @@ func hermesBindings(dir, ssh string) map[string]string {
 	}
 }
 
-func TestHermesTemplatesReachActualLoadConfig(t *testing.T) {
-	bindings := hermesBindings(t.TempDir(), "/usr/bin/ssh")
+func TestHermesOpsEnvReachesActualLoadConfig(t *testing.T) {
+	values := hermesBindings(t.TempDir(), "/usr/bin/ssh")
 	for k, v := range testfixture.TrustFiles(t, "worker.example.invalid") {
-		bindings[k] = v
+		values[k] = v
 	}
-	for profile, template := range hermesTemplateEnvs(t) {
-		t.Run(profile, func(t *testing.T) {
-			env := map[string]string{}
-			for key, value := range template {
-				if strings.HasPrefix(value, "${") {
-					value = bindings[strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}")]
-				}
-				env[key] = value
-			}
-			cfg, err := LoadConfig(env)
-			if err != nil {
-				t.Fatalf("template does not reach actual LoadConfig: %v", err)
-			}
-			if cfg.Limits.VM101MaxRuns != 0 {
-				t.Fatal("VM101 must remain disabled")
-			}
-			// Every loader input, including fixed VM101=0, is mandatory.
-			for key, value := range env {
-				delete(env, key)
-				_, err := LoadConfig(env)
-				env[key] = value
-				if !errors.Is(err, ErrInvalidArguments) {
-					t.Fatalf("missing %s was accepted", key)
-				}
-				if strings.Contains(err.Error(), cfg.Token) {
-					t.Fatal("configuration error exposed synthetic secret")
-				}
-			}
-		})
+	env, err := validateHermesOpsEnv(t, values)
+	if err != nil {
+		t.Fatal("valid ops.env refused")
+	}
+	cfg, err := LoadConfig(env)
+	if err != nil {
+		t.Fatalf("ops.env does not reach actual LoadConfig: %v", err)
+	}
+	if cfg.Limits.VM101MaxRuns != 0 {
+		t.Fatal("VM101 must remain disabled")
+	}
+	for key, value := range env {
+		delete(env, key)
+		_, err := LoadConfig(env)
+		env[key] = value
+		if !errors.Is(err, ErrInvalidArguments) {
+			t.Fatalf("missing %s accepted", key)
+		}
+		if strings.Contains(err.Error(), cfg.Token) {
+			t.Fatal("configuration error exposed synthetic secret")
+		}
 	}
 }
 
-// Exercise the SAME offline renderer used by the Python structure/prelaunch
-// gate, then the actual Go loader and transports. Python's standard library is
-// sufficient here; the full YAML validation separately uses pinned PyYAML.
-func renderHermes(t *testing.T, templates, bindings map[string]map[string]string) (map[string]map[string]string, error) {
+// The real Python CLI emits only a fixed verdict. After success, parse the same
+// synthetic bytes with the Go launcher parser and construct the ops input map.
+// No resolved values cross stdout, and no test-only renderer remains.
+func validateHermesOpsEnv(t *testing.T, values map[string]string) (map[string]string, error) {
 	t.Helper()
-	input, err := json.Marshal(map[string]any{"templates": templates, "bindings": bindings})
-	if err != nil {
+	bundle := map[string]string{
+		"HOMELAB_OPS_LAUNCH_USER":   "homelab-ops",
+		"HOMELAB_OPS_LAUNCH_BINARY": "/usr/local/libexec/homelab-ops-mcp",
+		"HOMELAB_OPS_LAUNCH_TMPDIR": "/var/lib/homelab-ops/tmp",
+	}
+	for k, v := range values {
+		bundle[k] = v
+	}
+	var names []string
+	for k := range bundle {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var data strings.Builder
+	for _, k := range names {
+		data.WriteString(k + "=" + bundle[k] + "\n")
+	}
+	path := filepath.Join(t.TempDir(), "ops.env")
+	if err := os.WriteFile(path, []byte(data.String()), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("python3", "../../tests/profiles/ops_config.py")
-	cmd.Stdin = bytes.NewReader(input)
+	cmd := exec.Command("python3", "-B", "../../tests/profiles/validate_ops_env.py", path)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err = cmd.Run()
-	if strings.Contains(stderr.String(), "synthetic-w8-secret") {
-		t.Fatal("renderer diagnostic exposed synthetic secret")
+	err := cmd.Run()
+	if stderr.Len() != 0 {
+		t.Fatal("validator emitted unexpected diagnostics")
 	}
 	if err != nil {
-		if stdout.Len() != 0 || stderr.String() != "invalid ops configuration\n" {
-			t.Fatal("renderer must refuse without partial output or raw diagnostics")
+		if stdout.String() != "ops.env: refused parser\n" && stdout.String() != "ops.env: refused values\n" {
+			t.Fatal("validator refusal was not a fixed category")
 		}
 		return nil, err
 	}
-	var result map[string]map[string]string
-	if json.Unmarshal(stdout.Bytes(), &result) != nil || len(result) != len(hermesProfiles) {
-		t.Fatal("invalid rendered bundle")
+	if stdout.String() != "ops.env: ok\n" {
+		t.Fatal("validator success was not value-free")
 	}
-	return result, nil
+	parsed, err := execenv.ParseEnv([]byte(data.String()), names)
+	if err != nil {
+		t.Fatal("Python-accepted ops.env refused by Go parser")
+	}
+	env := map[string]string{"HOMELAB_OPS_MCP_VM101_MAX_RUNS": "0"}
+	for k, v := range parsed {
+		if strings.HasPrefix(k, "HOMELAB_OPS_MCP_") {
+			env[k] = v
+		}
+	}
+	return env, nil
 }
 
-func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
+func TestHermesOpsEnvTransportsAndSharedState(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -173,21 +170,17 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 	if err := os.WriteFile(sshPath, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	bindings := map[string]map[string]string{}
-	trust := testfixture.TrustFiles(t, "worker.example.invalid")
-	for _, profile := range hermesProfiles {
-		bindings[profile] = hermesBindings(dir, sshPath)
-		for k, v := range trust {
-			bindings[profile][k] = v
-		}
+	values := hermesBindings(dir, sshPath)
+	for k, v := range testfixture.TrustFiles(t, "worker.example.invalid") {
+		values[k] = v
 	}
-	rendered, err := renderHermes(t, hermesTemplateEnvs(t), bindings)
+	env, err := validateHermesOpsEnv(t, values)
 	if err != nil {
-		t.Fatal("valid template bundle refused")
+		t.Fatal("valid ops.env refused")
 	}
 	httpCalls := 0
 	for _, profile := range hermesProfiles {
-		cfg, err := LoadConfig(rendered[profile])
+		cfg, err := LoadConfig(env)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -251,7 +244,7 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 	req := CreateWorkerRequest{Profile: ProfileStandard, CardID: "w8", IdempotencyKey: "w8:attempt:1:create"}
 	params, _ := json.Marshal(req)
 	for _, profile := range hermesProfiles {
-		cfg, err := LoadConfig(rendered[profile])
+		cfg, err := LoadConfig(env)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,44 +268,29 @@ func TestHermesRenderedConfigTransportsAndSharedState(t *testing.T) {
 }
 
 func TestHermesConfigRefusalBeforeLaunch(t *testing.T) {
-	dir := t.TempDir()
-	for _, profile := range hermesProfiles {
-		for _, mutation := range []string{"missing", "unused", "state", "audit", "url", "secret", "template"} {
-			t.Run(profile+"/"+mutation, func(t *testing.T) {
-				templates := hermesTemplateEnvs(t)
-				bindings := map[string]map[string]string{}
-				trust := testfixture.TrustFiles(t, "worker.example.invalid")
-				for _, p := range hermesProfiles {
-					bindings[p] = hermesBindings(dir, "/usr/bin/ssh")
-					for k, v := range trust {
-						bindings[p][k] = v
-					}
-				}
-				env := bindings[profile]
-				switch mutation {
-				case "missing":
-					delete(env, "HOMELAB_OPS_MCP_PVE_TOKEN")
-				case "unused":
-					env["PROXMOX_SSH_TARGET"] = "synthetic-w8-secret"
-				case "state":
-					env["HOMELAB_OPS_MCP_STATE_PATH"] = filepath.Join(dir, profile, "journal.json")
-				case "audit":
-					env["HOMELAB_OPS_MCP_AUDIT_PATH"] = filepath.Join(dir, profile, "audit.ndjson")
-				case "url":
-					for _, e := range bindings {
-						e["HOMELAB_OPS_MCP_PVE_BASE_URL"] += "/api2/json"
-					}
-				case "secret":
-					env["synthetic-w8-secret"] = "synthetic-w8-secret"
-				case "template":
-					templates[profile]["PROXMOX_API_URL"] = "${HOMELAB_OPS_MCP_PVE_BASE_URL}"
-				}
-				// No config can reach LoadConfig or either transport unless the
-				// whole bundle is returned. Rejection emits no partial env maps.
-				if configs, err := renderHermes(t, templates, bindings); err == nil || configs != nil {
-					t.Fatal("invalid bundle crossed the prelaunch configuration boundary")
-				}
-			})
-		}
+	for _, mutation := range []string{"missing", "unused", "state", "audit", "url", "secret"} {
+		t.Run(mutation, func(t *testing.T) {
+			env := hermesBindings(t.TempDir(), "/usr/bin/ssh")
+			for k, v := range testfixture.TrustFiles(t, "worker.example.invalid") {
+				env[k] = v
+			}
+			switch mutation {
+			case "missing":
+				delete(env, "HOMELAB_OPS_MCP_PVE_TOKEN")
+			case "unused":
+				env["PROXMOX_SSH_TARGET"] = "synthetic-w8-secret"
+			case "state":
+				env["HOMELAB_OPS_MCP_STATE_PATH"] = "/srv/private/other/journal.json"
+			case "audit":
+				env["HOMELAB_OPS_MCP_AUDIT_PATH"] = "/srv/private/other/audit.ndjson"
+			case "url":
+				env["HOMELAB_OPS_MCP_PVE_BASE_URL"] += "/api2/json"
+			case "secret":
+				env["synthetic-w8-secret"] = "synthetic-w8-secret"
+			}
+			if configs, err := validateHermesOpsEnv(t, env); err == nil || configs != nil {
+				t.Fatal("invalid bundle crossed the offline validation boundary")
+			}
+		})
 	}
 }
