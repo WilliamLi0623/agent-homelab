@@ -48,22 +48,50 @@ class TemplateTests(unittest.TestCase):
     def test_all_six_actual_templates_and_both_artifact_sets(self):
         self.assertEqual(self.validate(), 6)
 
-    def test_mcp_serves_without_arguments(self):
-        # main.go serves MCP with no arguments; named commands do not serve.
-        # Check the templates and validator independently so they cannot drift
-        # together back to the rejected "stdio" argument.
+    def test_mcp_uses_only_no_argument_root_launcher(self):
         expected = contracts()
         for filename in FILES[1:]:
             document = yaml.safe_load((self.templates / filename).read_text())
             for source, config in (('template', document), ('validator', expected[filename])):
                 with self.subTest(file=filename, source=source):
-                    self.assertEqual(config['mcp_servers']['homelab-ops-mcp']['args'], [])
+                    entry = config['mcp_servers']['homelab-ops-mcp']
+                    self.assertEqual(entry['command'], '/usr/bin/sudo')
+                    self.assertEqual(entry['args'], ['-n', '/usr/local/libexec/homelab-ops-launch'])
+                    self.assertEqual(entry['env'], {})
+            self.assertNotIn('${HOMELAB_OPS_MCP_', (self.templates / filename).read_text())
 
-    def test_mcp_rejects_stdio_argument_in_every_template(self):
+    def test_mcp_launcher_mutations_in_every_template(self):
         for filename in FILES[1:]:
-            with self.subTest(file=filename):
-                self.reject_mutation(filename, lambda d:
-                    d['mcp_servers']['homelab-ops-mcp'].update(args=['stdio']))
+            for mutation in (
+                    {'command': '/usr/local/bin/homelab-ops-mcp'},
+                    {'command': '/bin/sudo'},
+                    {'args': ['-n', '/usr/local/libexec/homelab-ops-launch', 'check']},
+                    {'args': ['/usr/local/libexec/homelab-ops-launch']},
+                    {'args': []}, {'args': ['stdio']},
+                    {'env': {'UNUSED': 'synthetic-marker'}},
+                    {'env': {'HOMELAB_OPS_MCP_PVE_TOKEN': '${HOMELAB_OPS_MCP_PVE_TOKEN}'}}):
+                with self.subTest(file=filename, mutation=mutation):
+                    self.reject_mutation(filename, lambda d:
+                        d['mcp_servers']['homelab-ops-mcp'].update(mutation))
+            # Even a comment must not suggest restoring profile secret bindings.
+            path = self.templates / filename
+            original = path.read_text()
+            path.write_text(original + '\n# ${HOMELAB_OPS_MCP_PVE_TOKEN}\n')
+            try:
+                with self.assertRaises(TemplateError):
+                    self.validate()
+            finally:
+                path.write_text(original)
+
+    def test_sudoers_matches_design_no_argument_rule(self):
+        expected = ['<hermes-user> ALL=(root) NOPASSWD: <launcher> ""',
+                    'Defaults!<launcher> env_reset, !use_pty, !setenv']
+        text = (self.templates / 'ops-launch.sudoers.example').read_text()
+        self.assertIn('EXAMPLE', text)
+        self.assertIn('not installed', text)
+        self.assertEqual([line for line in text.splitlines()
+                          if line.strip() and not line.startswith('#')], expected)
+        # Design text equality is human-reviewed, not machine-checked, because docs are inert.
 
     def test_claim_heartbeat_contract_cannot_drift(self):
         path = self.templates / 'kanban.example.yaml'

@@ -1,37 +1,24 @@
-"""Strict offline Hermes-to-ops rendering contract (standard library only).
+"""Nineteen W8 input names and semantic value checks, shared by offline gates.
 
-No environment fallback, filesystem enrollment, model, network or launch. The
-CLI is a test bridge: JSON in/out may contain resolved values and must stay on
-private pipes. Use validate_templates.py --check-ops-inputs for a value-free
-prelaunch check. Neither command installs a runtime admission gate.
+No environment fallback, filesystem enrollment, network, rendering or launch.
 """
 import ipaddress
-import json
 from pathlib import PurePosixPath
 import re
-import sys
 from urllib.parse import urlsplit
 
-PROFILES = ('shared', 'planner', 'scheduler', 'runner', 'vm101-runner')
 INPUTS = tuple('HOMELAB_OPS_MCP_' + name for name in (
     'PVE_BASE_URL', 'PVE_NODE', 'PVE_TOKEN', 'SSH_HOSTS', 'VM101_HOST',
     'SSH_BINARY', 'WORKER_HOSTS_FILE', 'SSH_KNOWN_HOSTS_FILE',
     'SSH_IDENTITY_FILE', 'SSH_LOGIN_FILE', 'PVE_CA_FILE', 'CUSTODY_ROOT',
     'STATE_PATH', 'CLIENT_GENERATION', 'AUDIT_PATH', 'MAX_WORKERS', 'MAX_LARGE',
     'RUN_RUNTIME_SECONDS', 'RUN_FILE_SIZE_BYTES'))
-ENVIRONMENT = {name: '${' + name + '}' for name in INPUTS}
-ENVIRONMENT['HOMELAB_OPS_MCP_VM101_MAX_RUNS'] = '0'
 
 
 class ConfigError(ValueError):
     def __init__(self):
         # Even unknown keys, YAML/parser errors and paths may contain secrets.
         super().__init__('invalid ops configuration')
-
-
-def exact_keys(value, keys):
-    if type(value) is not dict or set(value) != set(keys):
-        raise ConfigError()
 
 
 def unique_object(pairs):
@@ -41,16 +28,6 @@ def unique_object(pairs):
             raise ConfigError()
         result[key] = value
     return result
-
-
-def read_json(stream):
-    try:
-        text = stream.read(1_048_577)
-        if len(text) > 1_048_576:
-            raise ConfigError()
-        return json.loads(text, object_pairs_hook=unique_object)
-    except (ValueError, RecursionError, UnicodeError, OSError):
-        raise ConfigError() from None
 
 
 def absolute_path(value):
@@ -125,45 +102,3 @@ def validate_values(env):
     custody = absolute_path(get('CUSTODY_ROOT'))
     if custody == state.parent or custody in state.parents or state.parent in custody.parents:
         raise ConfigError()
-
-
-def render(templates, bindings):
-    """Return the complete bundle only after every profile passes.
-
-    Inputs are the effective ops-only secret-scope bindings for each profile,
-    plus 'shared' as the canonical deployment values. Provider credentials do
-    not belong in these maps. One logical service requires identical values.
-    """
-    exact_keys(templates, PROFILES)
-    exact_keys(bindings, PROFILES)
-    rendered = {}
-    for profile in PROFILES:
-        template, values = templates[profile], bindings[profile]
-        exact_keys(template, ENVIRONMENT)
-        if template != ENVIRONMENT:
-            raise ConfigError()
-        exact_keys(values, INPUTS)
-        env = {key: values[key] if key in INPUTS else value
-               for key, value in template.items()}
-        validate_values(env)
-        rendered[profile] = env
-        if env != rendered['shared']:
-            raise ConfigError()
-    return rendered
-
-
-def main():
-    try:
-        payload = read_json(sys.stdin)
-        exact_keys(payload, ('templates', 'bindings'))
-        result = render(payload['templates'], payload['bindings'])
-    except ConfigError:
-        print('invalid ops configuration', file=sys.stderr)
-        return 1
-    # Private test bridge output, never diagnostics or a deployment log.
-    json.dump(result, sys.stdout)
-    return 0
-
-
-if __name__ == '__main__':
-    sys.exit(main())
