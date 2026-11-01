@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "alias": "PVE-TOKEN-A",
+  "status": "candidate-until-pinned-PVE-I3-I4",
+  "paths": [
+    {
+      "path": "/vms",
+      "propagate": 1,
+      "privileges": [
+        "VM.Audit"
+      ]
+    },
+    {
+      "path": "/pool/<worker-pool>",
+      "propagate": 1,
+      "privileges": [
+        "VM.Allocate",
+        "VM.Config.Options",
+        "VM.PowerMgmt",
+        "VM.Audit"
+      ]
+    },
+    {
+      "path": "/vms/<standard-template>",
+      "propagate": 1,
+      "privileges": [
+        "VM.Clone",
+        "VM.Audit"
+      ]
+    },
+    {
+      "path": "/storage/<worker-storage>",
+      "propagate": 1,
+      "privileges": [
+        "Datastore.AllocateSpace"
+      ]
+    }
+  ],
+  "optional_paths": [
+    {
+      "path": "<bridge>",
+      "propagate": 1,
+      "privileges": [
+        "SDN.Use"
+      ],
+      "status": "to-verify",
+      "enabled": false
+    }
+  ],
+  "never_granted": [
+    "Permissions.Modify",
+    "VM.Config.Disk",
+    "VM.Config.Network",
+    "VM.Config.CPU",
+    "VM.Config.Memory",
+    "VM.Config.HWType",
+    "VM.Console",
+    "VM.Monitor",
+    "VM.Snapshot*",
+    "Datastore.Allocate"
+  ],
+  "conditional_privileges": [
+    {
+      "privilege": "Pool.Allocate",
+      "condition": "I3-proof-and-owner-sign-off",
+      "enabled": false
+    },
+    {
+      "privilege": "Sys.*",
+      "condition": "I3-own-task-read-only-and-owner-sign-off",
+      "enabled": false
+    }
+  ],
+  "identity": {
+    "realm": "pve",
+    "enable": 1,
+    "privsep": 1,
+    "password_login": false,
+    "user_acls_equal_token_acls": true,
+    "max_expiry_days": 90
+  },
+  "limits": {
+    "MAX_LARGE": 0
+  },
+  "other_guest_permissions": [
+    "VM.Audit"
+  ],
+  "forbidden_acl_roots": [
+    "/",
+    "/nodes",
+    "/sdn",
+    "/access"
+  ]
+}
