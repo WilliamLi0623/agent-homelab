@@ -131,6 +131,9 @@ type File struct {
 
 func (f *File) Fd() uintptr  { return f.file.Fd() }
 func (f *File) Close() error { return f.file.Close() }
+func (f *File) Metadata() Metadata {
+	return Metadata{UID: f.stat.Uid, GID: f.stat.Gid, Mode: f.stat.Mode & 07777, Nlink: uint64(f.stat.Nlink), Size: f.stat.Size}
+}
 func (f *File) Revalidate() error {
 	var st syscall.Stat_t
 	if syscall.Fstat(int(f.Fd()), &st) != nil || !same(f.stat, st) {

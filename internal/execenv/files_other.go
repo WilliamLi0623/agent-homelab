@@ -25,3 +25,4 @@ func (*Tree) CheckDirectory(string, uint32, uint32, uint32) error { return ErrFi
 func (*File) Fd() uintptr                                         { return ^uintptr(0) }
 func (*File) Close() error                                        { return nil }
 func (*File) Revalidate() error                                   { return ErrFile }
+func (*File) Metadata() Metadata                                  { return Metadata{} }
