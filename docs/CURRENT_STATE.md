@@ -1,5 +1,67 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-11-01, W12 design approved, source slices PR-C to PR-H merged
+
+Updated by the orchestrator at source `main` `9125f6c` on `agent/board-20261101`.
+Facts come from merged pull requests, their review records and fresh CI
+read-backs on 2026-10-31 to 2026-11-01 (UTC). **Nothing in this checkpoint is a
+live change:** no token was minted, no template was rebuilt, no host or guest
+setting was changed, no enrollment ran. This checkpoint grants no publication
+approval, closes no V3-ACC row and leaves A01/C-01 **OPEN**.
+
+- **Design and decisions:** #134 the W12 production-custody and host-enrollment
+  design (revision with decisions D1-D16); #136 the record of the owner's
+  design-level approval of D1-D16 and of the later delegations (D8 and D11
+  chosen by the orchestrator, D14 rehearsal guest creation authorized). The
+  approval is design-level only: every live or destructive action still needs the
+  owner's immediate exact confirmation. #132 and #133 were the previous board
+  checkpoint and the routing reconciliation; #135 dropped the rejected stdio
+  argument from the Hermes MCP launch templates.
+- **Merged source slices (all source-only, nothing installed or run):**
+  #137 `homelab-ops-mcp check-config` (value-free local readiness, no serving,
+  no network, no writes); #138 the static `homelab-ops-launch` launcher and the
+  root file-handling primitives in `internal/execenv`; #139 the launcher in the
+  offline recipe and artifact manifest (entries unresolved); #140 the Hermes
+  templates switched to the launcher and the single `ops.env` validator;
+  #141 the PVE token ACL sheet and the offline `pveum` JSON checker (JSON shapes
+  and privilege names are candidates until the owner's read-only I3/I4 run);
+  #142 the worker template sshd skeleton and offline sanitation checker;
+  #143 and #145 `homelab-worker-tools` (exec, HWT1 frame, install and check for
+  the file kinds, the guest subreaper, sshd-activate, worktree and objective);
+  #144 the offline `homelab-worker-enroll` store, state machine and digest pin;
+  #146 the operator runbook, receipt templates and the gate table
+  (`docs/runbooks/w12-*.md`).
+- **Review practice:** every code slice was reviewed on an exact commit by a
+  separate guest session and by codex-b, with mutation checks; fix rounds
+  closed real defects (for example SHA-256 object-format preparation, a
+  redirected `core.worktree` certifying the wrong directory, a launcher crash
+  with non-blocking stdio, credential grammar drift between helper and guest).
+- **Built and approved but not merged (held on purpose):** the helper's live
+  subcommands `observe`, `enroll`, `verify`, `destroy-key` (G2, branch
+  `agent/enrollg2-20261101`) and `prepare` (G3, branch
+  `agent/enrollg3-20261101`, based on G2). Both have two approvals on exact
+  commits and use only fake `pct`/`pvesh` executables. The design makes their
+  merge depend on S0-R evidence (stdin and EOF forwarding without secret
+  logging, the `pct set` task rule, subreapers, secret readback, the SSH service
+  activation model), which needs the owner.
+- **Operations done at the owner's request (2026-11-01):** the coding agents
+  on the two coding guests were upgraded to current releases; the S0-R
+  rehearsal guest and its private evidence directory were created under the
+  D14 delegation (creation only: it has no network interface, was not started
+  and has had nothing run on it).
+- **Still open, owner-gated:** the S0-R rehearsal itself (start, network
+  interface, primitives, disposal); host or cluster firewall enablement; the
+  template 3900 backup and rebuild (D4); minting and using the restricted
+  Proxmox token (D2); S0-L and S3; the worker containment procedure (D16,
+  accepted residual: none exists); JIT phase 2 (a GitHub App for a scratch
+  repository); the Kanban "owner refused" finding; the Actions-billing check.
+  The host root filesystem was last read between 88% and 97% use.
+- **Known flakes and environment effects:** a heavy CI job is sometimes cancelled
+  by the old witness shutdown signal; the rule is to rerun the failed jobs after
+  the whole run completes. On the author's host `cmd/homelab-ops-mcp` fails three
+  tests and `tests/profiles` one, identically with and without these changes
+  (trust-input directory permissions and a missing parser pin).
+
 ## Checkpoint: 2026-10-31, CI speed-up A-D, JIT source step, witness source merge
 
 Updated by the orchestrator at source `main` `309c625` on
