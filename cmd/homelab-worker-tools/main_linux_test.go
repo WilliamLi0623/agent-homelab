@@ -226,25 +226,42 @@ func TestFrameRefusalsWriteNothing(t *testing.T) {
 }
 
 func TestFrameClosedKinds(t *testing.T) {
-	for _, kind := range []string{"sshd-activate", "worktree", "objective"} {
+	for _, name := range []string{"sshd-activate", "worktree", "objective"} {
 		for _, op := range []string{"install", "check"} {
 			cfg, d, dir, _ := fixture(t)
-			// Unsupported F1b commands have the fixed kind category even
-			// when invoked as the future run-account preparation identity.
 			d.ids = func() (int, int) { return cfg.runUID + 1, cfg.runUID + 1 }
+			args := []string{op, name}
+			if name == "worktree" {
+				if op == "install" {
+					args = worktreeArgs("prepare")
+				} else {
+					args = worktreeArgs(op)
+				}
+			}
+			if name == "objective" && op == "install" {
+				args[0] = "prepare"
+			}
+			data := []byte(nil)
+			if args[0] == "prepare" && name == "objective" {
+				data = []byte("synthetic-objective")
+			}
 			before := snapshot(t, dir)
-			code, out := call(cfg, d, []string{op, kind}, frame(kind, nil))
-			if code == 0 || out != "refused kind\n" {
-				t.Fatalf("%s %s: %d %q", op, kind, code, out)
+			code, out := call(cfg, d, args, frame(name, data))
+			if code == 0 || out != "refused identity\n" {
+				t.Fatalf("%s %s: %d %q", op, name, code, out)
 			}
 			if before != snapshot(t, dir) {
-				t.Fatal("F1b refusal wrote")
+				t.Fatal("identity refusal wrote")
 			}
 		}
 	}
-	for _, kind := range []string{"sshd-activate", "worktree"} {
+	for _, name := range []string{"sshd-activate", "worktree"} {
 		cfg, d, _, _ := fixture(t)
-		code, out := call(cfg, d, []string{"install", kind}, frame(kind, []byte("x")))
+		args := []string{"install", name}
+		if name == "worktree" {
+			args = worktreeArgs("prepare")
+		}
+		code, out := call(cfg, d, args, frame(name, []byte("x")))
 		if code == 0 || out != "refused input\n" {
 			t.Fatal("nonzero control frame accepted")
 		}
