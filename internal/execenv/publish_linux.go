@@ -28,6 +28,31 @@ func existsAt(parent int, name string) (bool, error) {
 // process is refused, never removed or reused. Only this invocation's own
 // unpublished stage is cleaned on an ordinary error return.
 func (t *Tree) Publish(p, stage string, data []byte, policy FilePolicy) error {
+	return t.publish(p, stage, data, policy, nil)
+}
+
+// publishHooks is passed only by package tests. The exported Publish path
+// always passes nil; no environment, argument or file can enable these seams.
+type publishHooks struct {
+	write        func(*os.File, []byte) (int, error)
+	sync         func(*os.File) error
+	rename       func(parent int, old, new *byte) syscall.Errno
+	beforeRename func()
+}
+
+func (t *Tree) publish(p, stage string, data []byte, policy FilePolicy, hooks *publishHooks) error {
+	write, sync, rename := (*os.File).Write, (*os.File).Sync, renameNoReplaceAt
+	if hooks != nil {
+		if hooks.write != nil {
+			write = hooks.write
+		}
+		if hooks.sync != nil {
+			sync = hooks.sync
+		}
+		if hooks.rename != nil {
+			rename = hooks.rename
+		}
+	}
 	if policy.MaxBytes <= 0 || int64(len(data)) > policy.MaxBytes || policy.Mode & ^uint32(0777) != 0 ||
 		!strings.HasPrefix(stage, ".stage-") || strings.ContainsRune(stage, '/') || strings.ContainsRune(stage, '\\') || strings.ContainsRune(stage, 0) || !literal("/"+stage) {
 		return ErrFile
@@ -65,10 +90,10 @@ func (t *Tree) Publish(p, stage string, data []byte, policy FilePolicy) error {
 	if syscall.Fchown(fd, int(policy.UID), int(policy.GID)) != nil || syscall.Fchmod(fd, policy.Mode) != nil {
 		return ErrFile
 	}
-	if n, err := f.Write(data); err != nil || n != len(data) {
+	if n, err := write(f, data); err != nil || n != len(data) {
 		return ErrFile
 	}
-	if f.Sync() != nil {
+	if sync(f) != nil {
 		return ErrFile
 	}
 	var st syscall.Stat_t
@@ -88,9 +113,10 @@ func (t *Tree) Publish(p, stage string, data []byte, policy FilePolicy) error {
 	if err1 != nil || err2 != nil {
 		return ErrFile
 	}
-	const renameNoReplace = 1
-	_, _, errno := syscall.Syscall6(renameat2Number, uintptr(parent), uintptr(unsafe.Pointer(old)), uintptr(parent), uintptr(unsafe.Pointer(new)), renameNoReplace, 0)
-	if errno != 0 {
+	if hooks != nil && hooks.beforeRename != nil {
+		hooks.beforeRename()
+	}
+	if rename(parent, old, new) != 0 {
 		return ErrFile
 	}
 	published = true
@@ -108,6 +134,12 @@ func (t *Tree) Publish(p, stage string, data []byte, policy FilePolicy) error {
 		return ErrFile
 	}
 	return nil
+}
+
+func renameNoReplaceAt(parent int, old, new *byte) syscall.Errno {
+	const renameNoReplace = 1
+	_, _, errno := syscall.Syscall6(renameat2Number, uintptr(parent), uintptr(unsafe.Pointer(old)), uintptr(parent), uintptr(unsafe.Pointer(new)), renameNoReplace, 0)
+	return errno
 }
 
 // Lock is mutual exclusion only. Check callers pass create=false, so a check
