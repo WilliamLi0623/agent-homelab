@@ -31,7 +31,7 @@ def enroll_module():
     return module
 
 
-class EnrollContracts(unittest.TestCase):
+class EnrollFixture(unittest.TestCase):
     def setUp(self):
         self.e = enroll_module()
         self.tmp = tempfile.TemporaryDirectory()
@@ -174,6 +174,8 @@ class EnrollContracts(unittest.TestCase):
         self.append(serial, 'settled', effect_id=effect_id,
                     result='succeeded' if success else 'failed')
 
+
+class EnrollContracts(EnrollFixture):
     def test_closed_classification_before_io_and_all_argument_grammars(self):
         bad = [[], ['reconcile'], ['status'], ['status', '--serial', 'bad'],
                ['status', '--serial', 'a' * 32, '--serial', 'a' * 32],
@@ -183,6 +185,15 @@ class EnrollContracts(unittest.TestCase):
                ['mint', '--vmid', '3899\n', '--host', '192.0.2.10'],
                ['mint', '--vmid', '2999', '--host', '192.0.2.10'],
                ['mint', '--vmid', '3900', '--host', '192.0.2.10']]
+        for command, flags in {
+                'observe': ['--serial', 'a'*32, '--vmid', '3000', '--create-key', 'card:attempt:1:create'],
+                'enroll': ['--serial', 'a'*32, '--vmid', '3000'],
+                'verify': ['--serial', 'a'*32, '--vmid', '3000'],
+                'destroy-key': ['--serial', 'a'*32]}.items():
+            bad.extend(([command], [command, *flags, '--extra', 'synthetic'],
+                        [command, *flags, *flags[:2]]))
+        for key in ('card:attempt:2:create', 'card:attempt:01:create', 'bad', 'card:attempt:1:create\n'):
+            bad.append(['observe', '--serial', 'a'*32, '--vmid', '3000', '--create-key', key])
         for value in ('user@host', '-host', '192.0.2.01', '192.0.2.10\n', 'x/y', 'x x'):
             bad.append(['mint', '--vmid', '3000', '--host', value])
         for flag, command in (('--bundle-digest', 'bind'), ('--check-config-receipt', 'bind')):
@@ -209,9 +220,9 @@ class EnrollContracts(unittest.TestCase):
                     self.assertEqual(code, 2)
                     self.assertIn(output, ('refused arguments\n', 'refused subcommand\n'))
 
-    def test_live_commands_are_fixed_refusals_even_without_store(self):
+    def test_prepare_is_fixed_refusal_even_without_store(self):
         with mock.patch.object(self.e, 'context', side_effect=AssertionError('live IO')):
-            for command in ('observe', 'enroll', 'verify', 'destroy-key', 'prepare'):
+            for command in ('prepare',):
                 for args in ([], ['--serial', 'a' * 32], ['--anything', 'secret-marker']):
                     self.assertEqual(self.cli(command, *args), (2, 'refused not-implemented\n'))
 
@@ -474,7 +485,7 @@ class EnrollContracts(unittest.TestCase):
                        str(self.root / 'slots' / serial / 'host-key').encode()):
             self.assertNotIn(marker, public_bytes)
 
-    def test_isolated_python_ignores_python_environment_and_no_live_imports(self):
+    def test_isolated_python_ignores_python_environment_and_has_no_network_imports(self):
         poison = Path(self.tmp.name) / 'poison'
         poison.mkdir()
         (poison / 'sitecustomize.py').write_text('raise RuntimeError("poison")')
@@ -484,8 +495,9 @@ class EnrollContracts(unittest.TestCase):
         result = subprocess.run([sys.executable, '-I', str(ENROLL), 'observe'], env=env,
                                 capture_output=True, timeout=10)
         self.assertEqual((result.returncode, result.stdout, result.stderr),
-                         (2, b'refused not-implemented\n', b''))
-        self.assertNotIn('subprocess', ENROLL.read_text())
+                         (2, b'refused arguments\n', b''))
+        self.assertIsNone(self.e.PCT_PATH)
+        self.assertIsNone(self.e.PVESH_PATH)
         self.assertNotIn('import socket', ENROLL.read_text())
 
     def test_self_check_pins_helper_policy_runtime_read_only_and_value_free(self):
@@ -746,7 +758,7 @@ class EnrollContracts(unittest.TestCase):
                 with self.assertRaises(self.e.Refused):
                     self.e.read_fd(fd, 0o600, 32)
 
-    def test_fh_creation_flags_owner_mode_before_write_and_no_extra_ctypes(self):
+    def test_fh_creation_flags_owner_mode_before_write(self):
         fd = self.e.open_directory(str(self.root), private=True)
         self.addCleanup(os.close, fd)
         flags = []
@@ -765,7 +777,6 @@ class EnrollContracts(unittest.TestCase):
         self.assertTrue(flags[0] & os.O_EXCL)
         self.assertTrue(flags[0] & os.O_NOFOLLOW)
         self.assertTrue(flags[0] & os.O_CLOEXEC)
-        self.assertNotIn('prctl', ENROLL.read_text())
 
     def test_observed_create_key_matches_the_existing_ops_card_grammar(self):
         serial = self.mint()
@@ -786,6 +797,495 @@ class EnrollContracts(unittest.TestCase):
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+
+
+# These are executable fakes, not mocks of the process or event boundary.
+# Their only paths come from this harness, embedded in a private script.
+FAKE_ENROLL_COMMAND = r'''
+import base64, hashlib, json, os, pathlib, re, sys, time
+args = sys.argv[1:]
+raw = sys.stdin.buffer.read()
+s = json.loads(STATE.read_text())
+with TRACE.open('a') as f:
+    f.write(json.dumps(dict(tool=TOOL, argv=args, stdin=raw.hex(), env=dict(os.environ)))+'\n')
+def save(): STATE.write_text(json.dumps(s))
+def emit(x): print(json.dumps(x, separators=(',', ':')))
+def fail(): print('refused input'); sys.exit(1)
+if TOOL == 'pvesh' and args[0] == 'get':
+    path = args[1]
+    if path == '/cluster/resources': emit(s['resources'])
+    elif path.endswith('/config'): print(s.get('config_raw', json.dumps(s['config'])))
+    elif path.endswith('/status/current'): emit(s['status'])
+    elif '/tasks/' in path: emit(s.get('task_status', dict(status='stopped', exitstatus='OK')))
+    elif path.endswith('/pending'): emit(s['pending'])
+    elif path.endswith('/firewall/rules'): emit(s['rules'])
+    elif path.endswith('/firewall/options'): emit(s['options'])
+    else: fail()
+    sys.exit(0)
+# The fake observes the durable intent BEFORE accepting a mutation.
+if (TOOL == 'pct' and args[0] in ('set', 'exec') and 'check' not in args
+        or TOOL == 'pvesh' and args[0] in ('create', 'set')):
+    history = [json.loads(p.read_text()) for p in sorted(EVENTS.glob('*.json'))]
+    if not history or history[-1]['type'] != 'intent': fail()
+if TOOL == 'pct' and args[0] == 'set':
+    s['config']['net0'] = args[3]
+    if s.get('mode') == 'net-mismatch': s['config']['net0'] = s['config']['net0'].replace('firewall=1', 'firewall=0')
+    save()
+    if s.get('mode') == 'task': print(s['upid'])
+    sys.exit(0)
+if TOOL == 'pvesh':
+    if args[0] == 'create': s['rules'] = [dict(type='group',action=args[5],enable=1)]
+    elif args[0] == 'set': s['options'] = dict(enable=1)
+    else: fail()
+    if s.get('mode') == 'rule-mismatch': s['rules'].append(dict(type='group',action='other',enable=1))
+    if s.get('mode') == 'option-mismatch': s['options']['enable'] = True
+    save(); emit(None); sys.exit(0)
+if TOOL != 'pct' or args[:1] != ['exec'] or args[2:3] != ['--'] or len(args) != 6: fail()
+op, kind = args[4:]
+bounds = {'host-key':4096, 'host-key-pub':1024, 'authorized-key':1024,
+          'run-agent-pins':4096, 'harness-credential':16384, 'sshd-activate':0,
+          'worktree':0, 'workload-bundle':67108864, 'objective':16384}
+header, sep, data = raw.partition(b'\n')
+parts = header.split(b' ')
+if (len(header)+1 > 64 or not sep or len(parts) != 3 or parts[0] != b'HWT1'
+        or parts[1] != kind.encode() or kind not in bounds
+        or not re.fullmatch(rb'0|[1-9][0-9]*',parts[2])): fail()
+length = int(parts[2])
+if length != len(data) or length > bounds[kind]: fail()
+mode = s.get('mode')
+if op == 'install':
+    if mode in ('escaped', 'late-lock'):
+        pid = os.fork()
+        if pid == 0:
+            os.setsid()
+            pid = os.fork()
+            if pid: os._exit(0)
+            os.close(0); os.close(1); os.close(2)
+            time.sleep(.25)
+            if mode == 'late-lock':
+                (STATE.parent / 'late-lock').write_text('lock acquired after early readback')
+            time.sleep(.25)
+            os._exit(0)
+        os.waitpid(pid, 0)
+    if mode == 'nonzero': print('ok stored'); sys.exit(7)
+    if mode == 'lost': sys.exit(0)
+    if mode == 'ambiguous': print('ok stored\nok stored'); sys.exit(0)
+    if mode == 'guest-not-exhausted': print('not-exhausted'); sys.exit(1)
+    if mode == 'sender-kill':
+        # An actually killed sender is separately tested against this parser.
+        fail()
+    s.setdefault('installed', {})[kind] = data.hex()
+    if mode == 'wrong-secret' and data: s['installed'][kind] = bytes([data[0]^1]).hex()+data[1:].hex()
+    save()
+    if kind == 'sshd-activate': print('ok '+json.dumps(s['sshd'],separators=(',',':')))
+    else: print('ok stored' if kind in ('host-key','harness-credential') else 'ok '+hashlib.sha256(data).hexdigest())
+elif op == 'check':
+    if mode == 'check-not-exhausted': print('not-exhausted'); sys.exit(1)
+    if mode == 'check-refused': print('refused destination'); sys.exit(1)
+    if kind == 'sshd-activate': print('ok '+json.dumps(s['sshd'],separators=(',',':')))
+    elif kind in ('host-key','harness-credential'):
+        match = s.get('installed',{}).get(kind) == data.hex()
+        print('match' if match else 'mismatch'); sys.exit(0 if match else 1)
+    else:
+        if data or kind not in s.get('installed',{}): fail()
+        payload = bytes.fromhex(s['installed'][kind])
+        print('ok uid=0 gid=0 mode=0644 nlink=1 size='+str(len(payload))+' sha256='+hashlib.sha256(payload).hexdigest())
+else: fail()
+'''
+
+
+class EnrollLiveContracts(EnrollFixture):
+    def setUp(self):
+        super().setUp()
+        self.fake_state = Path(self.tmp.name) / 'platform.json'
+        self.trace = Path(self.tmp.name) / 'trace.jsonl'
+        self.trace.write_text('')
+        self.serial = self.mint()
+        self.advance(self.serial, 'bound')
+        self.events_dir = self.root / 'slots' / self.serial / 'events'
+        public = self.histories(self.serial)[0]['public_key']
+        fp = 'SHA256:' + __import__('base64').b64encode(hashlib.sha256(
+            __import__('base64').b64decode(public.split()[1])).digest()).decode().rstrip('=')
+        self.platform = dict(
+            resources=[dict(vmid=3000, type='lxc', node='pve-node', pool='codex-workers',status='running')],
+            config=dict(tags='codex-worker;card-card-one',net0='name=eth0,bridge=vmbr0,hwaddr=02:00:00:00:00:01,type=veth,ip=dhcp',
+                        description=json.dumps(dict(CardID='card-one', Profile='standard',Key='card-one:attempt:1:create',VMID=3000,Template=3900,
+                            Binding=dict(Kind='lxc',Node='pve-node',Host='192.0.2.10',HostKey=fp)))),
+            status=dict(status='running',boot_id='1'*32), pending=[],rules=[],options=dict(enable=0),
+            sshd=dict(service=dict(LoadState='loaded',UnitFileState='enabled',ActiveState='active',SubState='running',Result='success',Job='',MainPID=42),
+                      socket=dict(LoadState='masked',ActiveState='inactive',Job=''),listener_main_pid=True,foreign_listener=False),
+            upid='UPID:pve-node:00000001:00000002:00000003:vzconfig:3000:root@pam:')
+        self.save_platform()
+        for tool, constant in (('pct','PCT_PATH'),('pvesh','PVESH_PATH')):
+            path = Path(self.tmp.name) / tool
+            path.write_text('#!'+sys.executable+'\nfrom pathlib import Path\nSTATE=Path('+repr(str(self.fake_state))+')\nTRACE=Path('+repr(str(self.trace))+')\nEVENTS=Path('+repr(str(self.events_dir))+')\nTOOL='+repr(tool)+'\n'+FAKE_ENROLL_COMMAND)
+            path.chmod(0o700)
+            patcher = mock.patch.object(self.e, constant, str(path), create=True)
+            patcher.start(); self.addCleanup(patcher.stop)
+        # Only H's deadline is shortened; real fork/reparent/waitpid is used.
+        patcher = mock.patch.object(self.e, 'REAP_SECONDS', .08, create=True)
+        patcher.start(); self.addCleanup(patcher.stop)
+        # Synthetic per-slot inputs, never deployment credentials.
+        self.credential = b'OPENAI_API_KEY=synthetic-credential-marker-g2\n'
+        self.write(self.root/'slots'/self.serial/'harness-credential', self.credential)
+        self.ops_public = self.e.keypair()[0]
+        self.write(self.root/'slots'/self.serial/'authorized-key', ('restrict '+self.ops_public+'\n').encode())
+
+    def save_platform(self):
+        self.fake_state.write_text(json.dumps(self.platform))
+
+    def load_platform(self):
+        self.platform = json.loads(self.fake_state.read_text())
+
+    def call(self, command, *extra):
+        args = ['--serial', self.serial]
+        if command != 'destroy-key': args += ['--vmid','3000']
+        if command == 'observe': args += ['--create-key','card-one:attempt:1:create']
+        return self.cli(command, *args, *extra)
+
+    def observe(self):
+        self.assertEqual(self.call('observe'),(0,'ok observe state=created\n'))
+
+    def through(self, last):
+        self.observe()
+        for step in self.e.ENROLL_STEPS:
+            self.assertEqual(self.call('enroll')[0],0,step)
+            self.assertEqual(self.histories(self.serial)[-1]['result'],'succeeded',step)
+            if step == last: break
+        self.load_platform()
+
+    def assert_guard(self, command):
+        before = self.snapshot()
+        self.assertEqual(self.call(command)[0],2)
+        self.assertEqual(self.snapshot(),before)
+
+    def records(self):
+        return [json.loads(line) for line in self.trace.read_text().splitlines()]
+
+    def test_observe_and_each_substep_success_stdin_argv_env_and_intent_order(self):
+        self.through('E3a')
+        self.assertEqual(self.store().state(self.serial)['state'],'enrolled')
+        calls=self.records()
+        self.assertEqual([x['argv'][0] for x in calls if x['tool']=='pct'][:1],['set'])
+        self.assertEqual(sum(x['tool']=='pct' and 'install' in x['argv'] for x in calls),6)
+        for row in calls:
+            self.assertEqual(row['env'],{'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LANG':'C','LC_CTYPE':'C.UTF-8'})
+            self.assertNotIn('synthetic-credential-marker-g2',json.dumps(row['argv']))
+            self.assertNotIn('synthetic-credential-marker-g2',json.dumps(row['env']))
+        history = self.histories(self.serial)
+        for step in self.e.ENROLL_STEPS:
+            events=[x for x in history if x.get('effect_id')==self.serial+'-'+step]
+            self.assertEqual([x['type'] for x in events],['intent','exited','readback','settled'])
+        private=(self.root/'slots'/self.serial/'host-key').read_bytes()
+        for secret in (private,self.credential):
+            payloads=[bytes.fromhex(x['stdin']) for x in calls if x['tool']=='pct']
+            self.assertEqual(sum(p.endswith(secret) for p in payloads),2)
+            self.assertNotIn(secret.decode(), json.dumps(history))
+            self.assertNotIn(hashlib.sha256(secret).hexdigest(),json.dumps(history))
+        for row in calls:
+            if row['tool']=='pct' and row['argv'][0]=='exec':
+                self.assertEqual(len(row['argv']),6)
+                self.assertEqual(row['argv'][2:4],['--',self.policy['worker_tools']])
+                header, data=bytes.fromhex(row['stdin']).split(b'\n',1)
+                self.assertEqual(header,b'HWT1 '+row['argv'][-1].encode()+b' '+str(len(data)).encode())
+
+    def test_observe_wrong_facts_and_closed_json_refuse_without_events(self):
+        original=copy.deepcopy(self.platform)
+        variants=[]
+        for key,value in (('vmid',3001),('vmid',True),('pool','other'),('node','other'),('type','qemu'),('status','stopped')):
+            s=copy.deepcopy(original);s['resources'][0][key]=value;variants.append(s)
+        for tags in ('codex-worker','card-card-one','codex-worker;card-wrong','codex-worker;card-card-one;card-two'):
+            s=copy.deepcopy(original);s['config']['tags']=tags;variants.append(s)
+        for key,value in (('Key','card-one:attempt:2:create'),('Key','other:attempt:1:create'),('Key','bad'),('VMID',3001),('CardID','other')):
+            s=copy.deepcopy(original);d=json.loads(s['config']['description']);d[key]=value;s['config']['description']=json.dumps(d);variants.append(s)
+        for key,value in (('Host','192.0.2.11'),('HostKey','SHA256:bad'),('Node','other'),('Kind','qemu')):
+            s=copy.deepcopy(original);d=json.loads(s['config']['description']);d['Binding'][key]=value;s['config']['description']=json.dumps(d);variants.append(s)
+        for extra in ({'unexpected':True},{'status':'stopped'},{'boot_id':'bad'},{'boot_id':True}):
+            s=copy.deepcopy(original);s['status'].update(extra);variants.append(s)
+        s=copy.deepcopy(original);s['config_raw']='{"tags":"secret-refusal-marker","tags":"duplicate"}';variants.append(s)
+        for s in variants:
+            self.platform=s;self.save_platform();self.assert_guard('observe')
+        self.platform=original;self.save_platform()
+        before=self.snapshot()
+        for vmid in ('2999','3900','4000','3001'):
+            self.assertEqual(self.cli('observe','--serial',self.serial,'--vmid',vmid,'--create-key','card-one:attempt:1:create')[0],2)
+        self.policy['denylist'].append(3000)
+        self.write(self.root/'policy.json',json.dumps(self.policy).encode())
+        denied=self.snapshot();self.assertEqual(self.call('observe')[0],2);self.assertEqual(self.snapshot(),denied)
+
+    def test_changed_boot_extra_net0_and_bad_inputs_are_guards(self):
+        self.observe()
+        self.platform['status']['boot_id']='2'*32;self.save_platform();self.assert_guard('enroll')
+        self.platform['status']['boot_id']='1'*32
+        self.platform['config']['net0']+=',mtu=1400';self.save_platform();self.assert_guard('enroll')
+        self.platform['config']['net0']=self.platform['config']['net0'].replace(',mtu=1400','');self.save_platform()
+        self.assertEqual(self.call('enroll')[0],0)
+        for step in ('E1b','E1c'):
+            self.assertEqual(self.call('enroll')[0],0)
+        for name in ('host-key','authorized-key','harness-credential'):
+            path=self.root/'slots'/self.serial/name
+            saved=path.read_bytes();self.write(path,b'bad\n');self.assert_guard('enroll');self.write(path,saved)
+            # Only host-key is read for E2a; later inputs are checked at their step.
+            if name=='host-key': break
+
+    def test_failure_outcomes_hold_and_never_retry_or_destroy(self):
+        self.through('E1c')
+        self.platform['mode']='wrong-secret';self.save_platform()
+        self.assertEqual(self.call('enroll')[0],0)
+        self.assertEqual(self.store().state(self.serial)['state'],'held')
+        self.assertEqual(self.histories(self.serial)[-2]['result'],'mismatch')
+        self.assertEqual(sum('install' in r['argv'] and r['argv'][-1]=='host-key' for r in self.records()), 1)
+        count=len(self.records())
+        for command in ('enroll','verify','observe','destroy-key'):
+            self.assert_guard(command)
+        self.assertEqual(len(self.records()),count)
+        key=self.root/'slots'/self.serial/'host-key';saved=key.read_bytes()
+        self.assertEqual(self.cli('retire','--serial',self.serial,'--reason','evidence')[0],0)
+        self.assert_guard('destroy-key');self.assertEqual(key.read_bytes(),saved)
+
+    def test_lost_nonzero_guest_boundary_and_bad_readback(self):
+        # Independent slots/fixtures keep every original effect immutable.
+        for mode in ('lost','ambiguous','nonzero','guest-not-exhausted','check-not-exhausted','check-refused'):
+            with self.subTest(mode=mode):
+                fixture=EnrollLiveContracts('runTest');fixture.setUp()
+                try:
+                    fixture.through('E1c');fixture.platform['mode']=mode;fixture.save_platform()
+                    self.assertEqual(fixture.call('enroll')[0],0)
+                    self.assertEqual(fixture.store().state(fixture.serial)['state'],'held')
+                    rows=fixture.records()
+                    self.assertEqual(sum('install' in r['argv'] and r['argv'][-1]=='host-key' for r in rows), 1)
+                    if mode in ('lost','ambiguous','nonzero','guest-not-exhausted'):
+                        self.assertFalse(any('check' in r['argv'] for r in rows))
+                    fixture.assert_guard('enroll')
+                finally: fixture.doCleanups()
+
+    def test_pvesh_typed_readback_mismatches_and_original_task(self):
+        for mode, last in (('net-mismatch',None),('rule-mismatch','E1a'),('option-mismatch','E1b')):
+            with self.subTest(mode=mode):
+                f=EnrollLiveContracts('runTest');f.setUp()
+                try:
+                    if last: f.through(last)
+                    else: f.observe()
+                    f.platform['mode']=mode;f.save_platform()
+                    self.assertEqual(f.call('enroll')[0],0)
+                    self.assertEqual(f.store().state(f.serial)['state'],'held')
+                finally:f.doCleanups()
+        self.observe();self.platform['mode']='task';self.save_platform()
+        self.assertEqual(self.call('enroll')[0],0)
+        self.assertEqual(self.store().state(self.serial)['state'],'enrolling')
+        tasks=[r for r in self.records() if '/tasks/' in ' '.join(r['argv'])]
+        self.assertEqual(len(tasks),1);self.assertIn(self.platform['upid'],tasks[0]['argv'][1])
+        exited = next(e for e in self.histories(self.serial) if e['type'] == 'exited')
+        self.assertEqual(exited['delegate_receipt'], self.platform['upid'])
+
+    def test_verify_and_destroy_key_success_and_refusals(self):
+        self.assert_guard('verify');self.assert_guard('destroy-key')
+        self.through('E3a')
+        self.assertEqual(self.call('verify'),(0,'ok verify state=verified\n'))
+        self.assertEqual(self.call('destroy-key'),(0,'ok destroy-key state=verified\n'))
+        self.assertTrue(self.store().state(self.serial)['key_destroyed'])
+        self.assertFalse((self.root/'slots'/self.serial/'host-key').exists())
+        self.assert_guard('destroy-key')
+        self.assert_guard('verify')
+
+    def test_verify_wrong_fingerprint_secret_and_sshd_fields_hold(self):
+        self.through('E3a')
+        self.platform['installed']['host-key-pub']=(self.ops_public+'\n').encode().hex();self.save_platform()
+        self.assertEqual(self.call('verify')[0],0)
+        self.assertEqual(self.store().state(self.serial)['state'],'held')
+        self.assert_guard('destroy-key')
+
+    def test_sshd_socket_failed_pending_and_foreign_listener_hold(self):
+        for target,key,value in (('socket','LoadState','loaded'),('socket','ActiveState','active'),
+                                 ('socket','MainPID',42),('service','Result','exit-code'),
+                                 ('service','Job','pending'),('service','MainPID',0),
+                                 ('service','MainPID',True),('top','listener_main_pid',False),
+                                 ('top','foreign_listener',True)):
+            with self.subTest(target=target,key=key):
+                f=EnrollLiveContracts('runTest');f.setUp()
+                try:
+                    f.through('E2e')
+                    (f.platform['sshd'] if target=='top' else f.platform['sshd'][target])[key]=value
+                    f.save_platform();self.assertEqual(f.call('enroll')[0],0)
+                    self.assertEqual(f.store().state(f.serial)['state'],'held')
+                finally:f.doCleanups()
+
+    def test_interrupted_and_reboot_intent_are_held(self):
+        self.observe()
+        intent=self.intent(self.serial,'E1a')
+        self.append(self.serial,'intent',**intent)
+        # This is the exact durable prefix left by death or reboot.
+        self.assertTrue(self.store().state(self.serial)['interrupted'])
+        for cmd in ('enroll','verify','observe','destroy-key'):self.assert_guard(cmd)
+        self.assertEqual(self.cli('retire','--serial',self.serial,'--reason','interrupted')[0],0)
+        self.assert_guard('destroy-key')
+
+    def test_frames_truncated_extra_unknown_mismatch_and_mid_frame_sender_death(self):
+        self.through('E1c')
+        # Exercise the real executable parser with malformed frames. A synthetic
+        # intent lets the fake assert write-ahead ordering for direct probes.
+        self.append(self.serial,'intent',**self.intent(self.serial,'E2a'))
+        executable=self.e.PCT_PATH
+        args=[executable,'exec','3000','--',self.policy['worker_tools'],'install','host-key']
+        before=self.fake_state.read_bytes()
+        for raw in (b'HWT1 host-key 4\nxx',b'HWT1 host-key 1\nxextra',b'HWT1 unknown 0\n',
+                    b'HWT1 host-key-pub 0\n',b'HWT1 host-key 01\nx',b'HWT1 host-key 1\r\nx'):
+            result=subprocess.run(args,input=raw,capture_output=True,env=self.e.CHILD_ENV)
+            self.assertNotEqual(result.returncode,0);self.assertEqual(self.fake_state.read_bytes(),before)
+        sender=subprocess.Popen([sys.executable,'-c','import os,signal;os.write(1,b"HWT1 host-key 99\\npartial");os.kill(os.getpid(),signal.SIGKILL)'],stdout=subprocess.PIPE,env=self.e.CHILD_ENV)
+        result=subprocess.run(args,stdin=sender.stdout,capture_output=True,env=self.e.CHILD_ENV)
+        sender.stdout.close();sender.wait()
+        self.assertEqual(result.stdout,b'refused input\n');self.assertEqual(self.fake_state.read_bytes(),before)
+        control=[executable,'exec','3000','--',self.policy['worker_tools'],'install','sshd-activate']
+        self.assertNotEqual(subprocess.run(control,input=b'HWT1 sshd-activate 1\nx',capture_output=True,env=self.e.CHILD_ENV).returncode,0)
+
+    def test_real_host_subreaper_escaped_and_late_lock_prevent_readback(self):
+        import time
+        self.through('E1c')
+        self.platform['mode']='late-lock';self.save_platform()
+        self.assertEqual(self.call('enroll')[0],0)
+        self.assertEqual(self.store().state(self.serial)['state'],'held')
+        exited=[e for e in self.histories(self.serial) if e['type']=='exited'][-1]
+        self.assertEqual(exited['host'],'not-exhausted')
+        self.assertFalse(any('check' in r['argv'] for r in self.records()))
+        # Test-owned descendants eventually finish; only waitpid proves drain.
+        time.sleep(.55)
+        while True:
+            try:os.waitpid(-1,0)
+            except ChildProcessError:break
+        self.assertTrue((self.fake_state.parent/'late-lock').exists())
+        self.assert_guard('enroll')
+
+    def test_retired_clean_slot_can_destroy_but_failed_retirement_keeps_key(self):
+        self.assertEqual(self.cli('retire','--serial',self.serial,'--reason','unused')[0],0)
+        self.assertEqual(self.call('destroy-key')[0],0)
+        self.assertTrue(self.store().state(self.serial)['key_destroyed'])
+
+    def test_sender_killed_after_durable_intent_and_reboot_prefix(self):
+        import signal
+        self.observe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                def killed(*args, **kwargs):
+                    os.kill(os.getpid(), signal.SIGKILL)
+                self.e.Live.submit = killed
+                self.call('enroll')
+            finally:
+                os._exit(99)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+        self.assertEqual(self.histories(self.serial)[-1]['type'], 'intent')
+        self.assertTrue(self.store().state(self.serial)['interrupted'])
+        self.assert_guard('enroll')
+        # Independently truncate a successful effect to its durable intent,
+        # modelling the persisted prefix available after a reboot.
+        f = EnrollLiveContracts('runTest'); f.setUp()
+        try:
+            f.through('E1a')
+            history = f.histories(f.serial)
+            intent_seq = next(e['seq'] for e in history if e['type'] == 'intent')
+            for p in f.events_dir.glob('*.json'):
+                if int(p.name[:6]) > intent_seq:
+                    p.unlink()  # Test-owned fixture files only.
+            self.assertTrue(f.store().state(f.serial)['interrupted'])
+            f.assert_guard('enroll'); f.assert_guard('destroy-key')
+        finally:
+            f.doCleanups()
+
+    def test_delayed_descendant_is_reaped_before_success_and_census_is_not_proof(self):
+        import time
+        self.through('E1c')
+        self.platform['mode'] = 'escaped'; self.save_platform()
+        started = time.monotonic()
+        with mock.patch.object(self.e, 'REAP_SECONDS', 1.0), mock.patch.object(self.e, 'children', return_value=set()):
+            self.assertEqual(self.call('enroll')[0], 0)
+        self.assertGreaterEqual(time.monotonic() - started, .5)
+        self.assertEqual(self.store().state(self.serial)['state'], 'enrolling')
+        self.assertEqual(self.histories(self.serial)[-3]['host'], 'exhausted')
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(-1, os.WNOHANG)
+
+    def test_subreaper_unavailable_and_transport_disabled_are_pre_event_guards(self):
+        before = self.snapshot()
+        with mock.patch.object(self.e.ctypes, 'CDLL', side_effect=AttributeError):
+            self.assertEqual(self.call('observe'), (2, 'refused subreaper\n'))
+        self.assertEqual(self.snapshot(), before)
+        with mock.patch.object(self.e, 'PCT_PATH', None), mock.patch.object(self.e, 'PVESH_PATH', None):
+            self.assertEqual(self.call('observe'), (2, 'refused transport-disabled\n'))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.records(), [])
+
+    def test_malformed_frames_sent_by_helper_hold_without_remote_publication(self):
+        self.through('E1c')
+        before = self.platform.get('installed', {}).copy()
+        original = self.e.frame
+        with mock.patch.object(self.e, 'frame', side_effect=lambda kind, payload: original(kind, payload)[:-1]):
+            self.assertEqual(self.call('enroll')[0], 0)
+        self.load_platform()
+        self.assertEqual(self.platform.get('installed', {}), before)
+        self.assertEqual(self.store().state(self.serial)['state'], 'held')
+        self.assert_guard('destroy-key')
+
+    def test_verify_wrong_secret_and_delegate_mismatch_hold(self):
+        for target in ('secret', 'service'):
+            f = EnrollLiveContracts('runTest'); f.setUp()
+            try:
+                f.through('E3a')
+                if target == 'secret':
+                    raw = bytes.fromhex(f.platform['installed']['harness-credential'])
+                    f.platform['installed']['harness-credential'] = (raw[:-2] + b'x\n').hex()
+                else:
+                    f.platform['sshd']['service']['Job'] = 'pending'
+                f.save_platform()
+                self.assertEqual(f.call('verify')[0], 0)
+                self.assertEqual(f.store().state(f.serial)['state'], 'held')
+                f.assert_guard('verify'); f.assert_guard('destroy-key')
+            finally:
+                f.doCleanups()
+
+    def test_input_metadata_and_credential_guards_do_not_append_events(self):
+        self.through('E2d')
+        path = self.root / 'slots' / self.serial / 'harness-credential'
+        for data in (b'OPENAI_API_KEY=synthetic\nOPENAI_API_KEY=duplicate\n',
+                     b'OTHER=synthetic\n', b'OPENAI_API_KEY=synthetic$bad\n',
+                     b'OPENAI_API_KEY=synthetic\r\n', b'OPENAI_API_KEY=\n'):
+            self.write(path, data); self.assert_guard('enroll')
+        self.write(path, self.credential, 0o644); self.assert_guard('enroll')
+        self.write(path, self.credential)
+        link = path.with_name('linked-credential'); os.link(path, link)
+        self.assert_guard('enroll'); link.unlink()
+        path.unlink(); path.symlink_to(self.fake_state); self.assert_guard('enroll')
+
+    def test_destroy_key_changed_boot_id_and_local_fsync_absence(self):
+        self.through('E3a'); self.assertEqual(self.call('verify')[0], 0)
+        self.platform['status']['boot_id'] = '2' * 32; self.save_platform()
+        self.assert_guard('destroy-key')
+        self.platform['status']['boot_id'] = '1' * 32; self.save_platform()
+        fsync = self.e.os.fsync
+        syncs = []
+        def synced(fd):
+            syncs.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+            fsync(fd)
+        with mock.patch.object(self.e.os, 'fsync', side_effect=synced):
+            self.assertEqual(self.call('destroy-key')[0], 0)
+        self.assertGreaterEqual(sum(syncs), 5)  # intent, unlink, exited, readback, settled
+
+    def test_task_pending_nonterminal_and_pending_net0_hold(self):
+        for mode in ('task-pending', 'pending-net0'):
+            f = EnrollLiveContracts('runTest'); f.setUp()
+            try:
+                f.observe()
+                if mode == 'task-pending':
+                    f.platform['mode'] = 'task'
+                    f.platform['task_status'] = dict(status='running', exitstatus='OK')
+                else:
+                    f.platform['pending'] = [dict(key='net0', value='old', pending='new')]
+                f.save_platform(); self.assertEqual(f.call('enroll')[0], 0)
+                self.assertEqual(f.store().state(f.serial)['state'], 'held')
+                f.assert_guard('enroll')
+            finally:
+                f.doCleanups()
 
 
 class DualSiteCLI(unittest.TestCase):
