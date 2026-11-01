@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/execenv"
 )
@@ -65,6 +66,8 @@ func parsePins(data []byte) (map[string]string, error) {
 
 func validatePayload(name string, data []byte) bool {
 	switch name {
+	case "objective":
+		return len(data) > 0 && len(data) <= 16<<10 && utf8.Valid(data) && !bytes.ContainsRune(data, 0)
 	case "host-key":
 		return validPrivateKey(data)
 	case "host-key-pub":
