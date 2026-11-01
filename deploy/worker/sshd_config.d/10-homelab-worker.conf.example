@@ -1,0 +1,31 @@
+# W12 PR-F2 reviewed skeleton; source only, not an installation recipe.
+# Substitute only <run-account> and <worker-tools> from the private binding.
+# No AcceptEnv or SetEnv directive is permitted in the effective policy.
+# /etc/ssh/sshrc must be absent; the run account home must be empty.
+# Systemd expectations (data only):
+# ssh.socket: /etc/systemd/system/ssh.socket -> /dev/null, permanently.
+# ssh.service: /etc/systemd/system/ssh.service -> /dev/null, until E3a.
+# No *.wants directory may want ssh.socket. E3a uses service activation only.
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+HostbasedAuthentication no
+GSSAPIAuthentication no
+KerberosAuthentication no
+PermitEmptyPasswords no
+UsePAM no
+PermitUserEnvironment no
+PermitUserRC no
+AuthorizedKeysFile /etc/homelab-worker/authorized_keys
+AuthorizedKeysCommand none
+AuthorizedPrincipalsFile none
+AuthorizedPrincipalsCommand none
+TrustedUserCAKeys none
+PermitTTY no
+DisableForwarding yes
+PermitTunnel no
+ExposeAuthInfo no
+StrictModes yes
+Match User <run-account>
+    ForceCommand <worker-tools> exec

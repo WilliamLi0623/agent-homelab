@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -918,6 +919,619 @@ class PVEACLTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assert_receipt(result.stdout, result.stderr, category, code)
+
+
+class WorkerTemplateTests(unittest.TestCase):
+    """PR-F2 stays in the registered partition; no privileged fixture setup."""
+
+    POLICY = {
+        "authenticationmethods": "publickey", "pubkeyauthentication": "yes",
+        "passwordauthentication": "no", "kbdinteractiveauthentication": "no",
+        "hostbasedauthentication": "no", "gssapiauthentication": "no",
+        "kerberosauthentication": "no", "permitemptypasswords": "no", "usepam": "no",
+        "permituserenvironment": "no", "permituserrc": "no",
+        "authorizedkeysfile": "/etc/homelab-worker/authorized_keys",
+        "authorizedkeyscommand": "none", "authorizedprincipalsfile": "none",
+        "authorizedprincipalscommand": "none", "trustedusercakeys": "none",
+        "permittty": "no", "disableforwarding": "yes", "permittunnel": "no",
+        "exposeauthinfo": "no", "strictmodes": "yes",
+        "forcecommand": "/opt/synthetic/bin/homelab-worker-tools exec",
+    }
+    CATEGORIES = {
+        "usage", "unsupported_platform", "input_file", "input_size", "input_changed",
+        "binding", "skeleton", "tree_file", "tree_changed", "tree_limit",
+        "socket_mask", "service_mask", "socket_wants", "host_key", "authorized_keys",
+        "credential", "tools", "account", "home", "sshrc", "dropin",
+        "capture_shape", "capture_policy", "internal",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "check_worker_template", ROOT / "tools/provisioning/check_worker_template.py")
+        cls.checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.checker)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="synthetic-template-")
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.tree = self.directory / "rootfs"
+        self.tree.mkdir(mode=0o755)
+        for name in ("etc/ssh/sshd_config.d", "etc/systemd/system",
+                     "etc/homelab-worker", "home/synthetic-run", "opt/synthetic/bin"):
+            (self.tree / name).mkdir(parents=True, exist_ok=True)
+        for path in self.tree.rglob("*"):
+            path.chmod(0o755)
+        self.tools = self.tree / "opt/synthetic/bin/homelab-worker-tools"
+        self.tools.write_bytes(b"synthetic binary; never execute\n")
+        self.tools.chmod(0o755)
+        self.passwd = self.tree / "etc/passwd"
+        self.passwd.write_text("root:x:0:0::/root:/bin/sh\n"
+                               "synthetic-run:x:1001:1001::/home/synthetic-run:/bin/sh\n")
+        self.passwd.chmod(0o644)
+        self.dropin = self.tree / "etc/ssh/sshd_config.d/10-homelab-worker.conf"
+        self.skeleton = (ROOT / "deploy/worker/sshd_config.d/10-homelab-worker.conf.example")
+        self.rendered = self.skeleton.read_text().replace("<run-account>", "synthetic-run").replace(
+            "<worker-tools>", "/opt/synthetic/bin/homelab-worker-tools")
+        self.dropin.write_text(self.rendered)
+        self.dropin.chmod(0o644)
+        for unit in ("ssh.socket", "ssh.service"):
+            (self.tree / "etc/systemd/system" / unit).symlink_to("/dev/null")
+        self.binding = self.directory / "binding.json"
+        self.bound = {"schema_version": 1, "placeholders": {
+            "<run-account>": "synthetic-run",
+            "<worker-tools>": "/opt/synthetic/bin/homelab-worker-tools"}}
+        self.write_binding()
+        self.capture = self.directory / "sshd.txt"
+        self.write_capture(self.POLICY)
+        self.nonroot = set()
+
+    def write_binding(self):
+        self.binding.write_text(json.dumps(self.bound))
+        self.binding.chmod(0o600)
+
+    def write_capture(self, policy):
+        self.capture.write_text("".join(k + " " + v + "\n" for k, v in policy.items()))
+
+    def args(self):
+        return ["--rootfs", str(self.tree), "--binding", str(self.binding),
+                "--sshd-capture", str(self.capture)]
+
+    @contextlib.contextmanager
+    def root_metadata(self):
+        # Only inode ownership is simulated. Modes, links, content and traversal
+        # are real. Production always requires uid 0; it has no owner override.
+        inodes = {(p.lstat().st_dev, p.lstat().st_ino) for p in
+                  [self.tree, *self.tree.rglob("*")]}
+        nonroot = {(p.lstat().st_dev, p.lstat().st_ino) for p in self.nonroot}
+        real_fstat, real_stat = os.fstat, os.stat
+
+        def metadata(info):
+            key = (info.st_dev, info.st_ino)
+            if key not in inodes:
+                return info
+            values = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+            values["st_uid"] = 1001 if key in nonroot else 0
+            return SimpleNamespace(**values)
+
+        with mock.patch.object(self.checker.os, "fstat", side_effect=lambda fd: metadata(real_fstat(fd))), \
+                mock.patch.object(self.checker.os, "stat", side_effect=lambda *a, **kw: metadata(real_stat(*a, **kw))):
+            yield
+
+    def invoke(self, category=None, args=None, code=None):
+        if code is None:
+            code = 0 if category is None else 1
+        out, err = io.StringIO(), io.StringIO()
+        with self.root_metadata(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = self.checker.main(self.args() if args is None else args)
+        self.assertEqual(result, code, out.getvalue())
+        self.assertEqual(err.getvalue(), "")
+        receipt = json.loads(out.getvalue())
+        self.assertEqual(receipt, {"alias": "WORKER-TEMPLATE-A", "ok": code == 0,
+                                  "categories": [] if category is None else [category]})
+        self.assertTrue(set(receipt["categories"]) <= self.CATEGORIES)
+        self.assertNotIn("synthetic", out.getvalue())
+        return out.getvalue()
+
+    def test_exact_tree_and_skeleton_policy(self):
+        directives = [line for line in self.rendered.splitlines() if line and not line.startswith("#")]
+        self.assertEqual(directives[-2:], ["Match User synthetic-run",
+                                          "    ForceCommand /opt/synthetic/bin/homelab-worker-tools exec"])
+        global_policy = dict(line.lower().split(" ", 1) for line in directives[:-2])
+        self.assertEqual(global_policy, {k: v.lower() for k, v in self.POLICY.items() if k != "forcecommand"})
+        self.assertEqual(self.invoke(), self.invoke())
+
+    def test_both_masks_must_be_null_symlinks(self):
+        for unit, category in (("ssh.socket", "socket_mask"), ("ssh.service", "service_mask")):
+            path = self.tree / "etc/systemd/system" / unit
+            for shape in ("missing", "regular", "wrong_target"):
+                with self.subTest(unit=unit, shape=shape):
+                    path.unlink()
+                    if shape == "regular":
+                        path.write_text("/dev/null\n")
+                    elif shape == "wrong_target":
+                        path.symlink_to("/synthetic-marker")
+                    self.invoke(category)
+                    if path.exists() or path.is_symlink():
+                        path.unlink()
+                    path.symlink_to("/dev/null")
+
+    def test_socket_wants_everywhere_and_aliases(self):
+        for base in ("etc/systemd/system", "usr/lib/systemd/system", "run/systemd/system", "synthetic"):
+            wants = self.tree / base / "synthetic.target.wants"
+            wants.mkdir(parents=True, exist_ok=True)
+            for name, target in (("ssh.socket", "/usr/lib/systemd/system/ssh.socket"),
+                                 ("synthetic-alias.socket", "/usr/lib/systemd/system/ssh.socket")):
+                link = wants / name
+                link.symlink_to(target)
+                self.invoke("socket_wants")
+                link.unlink()
+            wants.rmdir()
+            wants.symlink_to("/synthetic-marker")
+            self.invoke("socket_wants")
+            wants.unlink()
+
+    def test_forbidden_files_without_reading_their_values(self):
+        for path, category in (("etc/ssh/ssh_host_synthetic_key", "host_key"),
+                               ("etc/ssh/ssh_host_synthetic_key.pub", "host_key"),
+                               ("home/synthetic-run/authorized_keys", "authorized_keys"),
+                               ("home/synthetic-run/.ssh/authorized_keys", "authorized_keys"),
+                               ("home/synthetic-run/.ssh/authorized_keys2", "authorized_keys"),
+                               ("etc/homelab-worker/authorized_keys", "authorized_keys"),
+                               ("etc/homelab-worker/credential.env", "credential"),
+                               ("etc/homelab-worker/pins.env", "credential"),
+                               ("etc/ssh/sshrc", "sshrc")):
+            with self.subTest(path=path):
+                leaf = self.tree / path
+                leaf.parent.mkdir(parents=True, exist_ok=True)
+                leaf.write_text("synthetic-marker-secret")
+                self.invoke(category)
+                leaf.unlink()
+                leaf.symlink_to("/synthetic-marker-secret")
+                self.invoke(category)
+                leaf.unlink()
+                if leaf.parent.name == ".ssh":
+                    leaf.parent.rmdir()
+
+    def test_tools_owner_mode_ancestry_and_symlinks(self):
+        self.nonroot.add(self.tools)
+        self.invoke("tools")
+        self.nonroot.clear()
+        for mode in (0o644, 0o775, 0o4755, 0o2755):
+            self.tools.chmod(mode)
+            self.invoke("tools")
+        self.tools.chmod(0o755)
+        for ancestor in (self.tree, self.tools.parent, self.tree / "opt"):
+            ancestor.chmod(0o775)
+            self.invoke("tools")
+            ancestor.chmod(0o755)
+            self.nonroot.add(ancestor)
+            self.invoke("tools")
+            self.nonroot.clear()
+        self.tools.unlink()
+        self.tools.symlink_to("/synthetic-marker")
+        self.invoke("tools")
+
+    def test_account_shell_home_and_ambiguity(self):
+        good = self.passwd.read_text()
+        for bad in (good.replace("/bin/sh", "/bin/bash"), good + good.splitlines()[1] + "\n",
+                    good.replace(":1001:1001:", ":0:1001:"),
+                    good.replace("/home/synthetic-run", "/home/../synthetic-marker")):
+            self.passwd.write_text(bad)
+            self.invoke("account")
+        self.passwd.write_text(good)
+        home = self.tree / "home/synthetic-run"
+        self.nonroot.add(home)
+        self.invoke("home")
+        self.nonroot.clear()
+        (home / "synthetic-marker").write_text("synthetic-marker-secret")
+        self.invoke("home")
+
+    def test_dropin_byte_drift_extra_and_missing_match(self):
+        for content in (self.rendered.replace("PermitTTY no", "PermitTTY yes"),
+                        self.rendered + "SetEnv SYNTHETIC=synthetic-marker-secret\n",
+                        self.rendered.replace("Match User synthetic-run\n", "")):
+            self.dropin.write_text(content)
+            self.invoke("dropin")
+
+    def test_tree_configuration_owner_and_mode(self):
+        for path, category in ((self.dropin, "dropin"), (self.passwd, "account")):
+            self.nonroot = {path}
+            self.invoke(category)
+            self.nonroot.clear()
+            path.chmod(0o600)
+            self.invoke(category)
+            path.chmod(0o644)
+
+    def test_every_capture_rule_missing_or_wrong(self):
+        for key in self.POLICY:
+            with self.subTest(key=key):
+                policy = dict(self.POLICY)
+                del policy[key]
+                self.write_capture(policy)
+                self.invoke("capture_policy")
+                policy[key] = "synthetic-marker-secret"
+                self.write_capture(policy)
+                self.invoke("capture_policy")
+
+    def test_capture_closed_shapes_and_environment(self):
+        original = self.capture.read_text()
+        for suffix, category in (("synthetic-marker-secret yes\n", "capture_shape"),
+                                 ("not a keyword line\n", "capture_shape"),
+                                 ("permittty no\n", "capture_shape"),
+                                 ("permittty\n", "capture_shape"),
+                                 ("\n", "capture_shape"),
+                                 ("port synthetic-marker\n", "capture_shape"),
+                                 ("acceptenv LANG\n", "capture_policy"),
+                                 ("setenv SYNTHETIC=synthetic-marker-secret\n", "capture_policy")):
+            self.capture.write_text(original + suffix)
+            self.invoke(category)
+        for bad in (original.replace("\n", "\r\n"), original + "\x00synthetic-marker", ""):
+            self.capture.write_text(bad)
+            self.invoke("capture_shape")
+        self.capture.write_bytes(b"\xffsynthetic-marker")
+        self.invoke("capture_shape")
+
+    def test_full_capture_known_optional_fields(self):
+        with self.capture.open("a") as stream:
+            stream.write("port 22\naddressfamily any\nhostkey /etc/ssh/ssh_host_ed25519_key\n"
+                         "hostkey /etc/ssh/ssh_host_rsa_key\nlistenaddress [::]:22\n"
+                         "listenaddress 0.0.0.0:22\nciphers synthetic-cipher\n"
+                         "subsystem sftp internal-sftp\nlogverbose none\n")
+        self.invoke()
+
+    def test_binding_closed_unknown_missing_and_injection(self):
+        original = copy.deepcopy(self.bound)
+        for key in original["placeholders"]:
+            self.bound = copy.deepcopy(original)
+            del self.bound["placeholders"][key]
+            self.write_binding()
+            self.invoke("binding")
+        for field, value in (("<unknown>", "synthetic-marker-secret"),
+                             ("<run-account>", "root"), ("<run-account>", "synthetic\nMatch All"),
+                             ("<worker-tools>", "/opt/../synthetic-marker"),
+                             ("<worker-tools>", "/opt/synthetic-marker exec"),
+                             ("<worker-tools>", "/opt/synthetic-marker")):
+            self.bound = copy.deepcopy(original)
+            self.bound["placeholders"][field] = value
+            self.write_binding()
+            self.invoke("binding")
+        for payload in ('{"schema_version":1,"schema_version":1}', '{"x":NaN}',
+                        '{"synthetic-marker":', '[' * 2000):
+            self.binding.write_text(payload)
+            self.invoke("binding")
+
+    def test_symlinked_external_inputs_and_components(self):
+        for index, target in ((1, self.tree), (3, self.binding), (5, self.capture)):
+            args = self.args()
+            link = self.directory / "synthetic-link"
+            link.symlink_to(target)
+            args[index] = str(link)
+            self.invoke("input_file", args)
+            link.unlink()
+        link = self.directory / "synthetic-parent"
+        link.symlink_to(self.directory)
+        args = self.args()
+        args[5] = str(link / self.capture.name)
+        self.invoke("input_file", args)
+        args[5] = str(link / ".." / self.capture.name)
+        self.invoke("input_file", args)
+
+    def test_unrelated_external_parent_changes_do_not_change_evidence(self):
+        original = self.checker.check_tree
+
+        def check(*args):
+            original(*args)
+            (self.directory / "synthetic-unrelated-sibling").write_text("synthetic-marker")
+
+        with mock.patch.object(self.checker, "check_tree", side_effect=check):
+            self.invoke()
+
+    def test_oversized_hardlinked_special_and_changed_inputs(self):
+        self.capture.write_bytes(b"x" * (1024 * 1024 + 1))
+        self.invoke("input_size")
+        self.write_capture(self.POLICY)
+        link = self.directory / "synthetic-hardlink"
+        os.link(self.capture, link)
+        self.invoke("input_file")
+        link.unlink()
+        fifo = self.directory / "synthetic-fifo"
+        os.mkfifo(fifo)
+        args = self.args()
+        args[5] = str(fifo)
+        self.invoke("input_file", args)
+        real_read = os.read
+        changed = False
+
+        def read(fd, size):
+            nonlocal changed
+            data = real_read(fd, size)
+            if not changed:
+                changed = True
+                self.binding.chmod(0o400)
+            return data
+
+        with mock.patch.object(self.checker.os, "read", side_effect=read):
+            self.invoke("input_changed")
+
+    def test_tree_symlink_ancestor(self):
+        ssh = self.tree / "etc/ssh"
+        ssh.rename(self.tree / "synthetic-ssh")
+        ssh.symlink_to("../synthetic-ssh")
+        self.invoke("dropin")
+
+    def test_directory_mutation_during_census_and_scan_bounds(self):
+        real_scandir = os.scandir
+        changed = False
+
+        def scan(fd):
+            nonlocal changed
+            result = real_scandir(fd)
+            if not changed and isinstance(fd, int):
+                changed = True
+                (self.tree / "synthetic-marker").mkdir()
+            return result
+
+        with mock.patch.object(self.checker.os, "scandir", side_effect=scan):
+            self.invoke("tree_changed")
+        with mock.patch.object(self.checker, "MAX_ENTRIES", 1):
+            self.invoke("tree_limit")
+        with mock.patch.object(self.checker, "MAX_DEPTH", 1):
+            self.invoke("tree_limit")
+
+    def test_changed_tree_file_and_oversized_tree_input(self):
+        real_read = os.read
+        changed = False
+        dropin_inode = self.dropin.stat().st_ino
+
+        def read(fd, size):
+            nonlocal changed
+            data = real_read(fd, size)
+            if not changed and os.fstat(fd).st_ino == dropin_inode:
+                changed = True
+                self.dropin.chmod(0o600)
+            return data
+
+        with mock.patch.object(self.checker.os, "read", side_effect=read):
+            self.invoke("tree_changed")
+        self.dropin.chmod(0o644)
+        self.dropin.write_bytes(b"x" * (1024 * 1024 + 1))
+        self.invoke("input_size")
+
+    def test_tools_special_hardlink_and_large_binary(self):
+        # Real static Go tools need not fit the configuration-file size bound.
+        self.tools.write_bytes(b"x" * (1024 * 1024 + 1))
+        self.invoke()
+        other = self.tree / "opt/synthetic/bin/synthetic-hardlink"
+        os.link(self.tools, other)
+        self.invoke("tools")
+        other.unlink()
+        self.tools.unlink()
+        os.mkfifo(self.tools, mode=0o755)
+        self.invoke("tools")
+
+    def test_tree_critical_parent_symlink_and_missing_home(self):
+        home = self.tree / "home/synthetic-run"
+        home.rmdir()
+        self.invoke("home")
+        home.symlink_to("/synthetic-marker")
+        self.invoke("home")
+
+    def test_no_follow_flags_no_writes_no_execution_or_network(self):
+        real_open = os.open
+        opens = []
+
+        def checked(path, flags, *args, **kwargs):
+            opens.append(flags)
+            self.assertTrue(flags & os.O_NOFOLLOW)
+            self.assertTrue(flags & os.O_CLOEXEC)
+            self.assertFalse(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
+            if not flags & os.O_DIRECTORY:
+                self.assertTrue(flags & os.O_NONBLOCK)
+            return real_open(path, flags, *args, **kwargs)
+
+        def fail(*args, **kwargs):
+            raise AssertionError("synthetic-marker forbidden effect")
+
+        with mock.patch.object(self.checker.os, "open", side_effect=checked), \
+                mock.patch.object(self.checker.os, "write", side_effect=fail), \
+                mock.patch.object(subprocess, "Popen", side_effect=fail), \
+                mock.patch.object(socket, "socket", side_effect=fail), \
+                mock.patch.object(self.checker.os, "execve", side_effect=fail):
+            self.invoke()
+        self.assertTrue(opens)
+
+    def test_skeleton_pin_and_opaque_unrelated_symlinks(self):
+        (self.tree / "synthetic-opaque-link").symlink_to("/synthetic-marker")
+        self.invoke()
+        with mock.patch.object(self.checker, "SKELETON_SHA256", "0" * 64):
+            self.invoke("skeleton")
+
+    def test_real_nonroot_tree_is_not_accepted(self):
+        if os.getuid() == 0:
+            self.skipTest("requires ordinary fixture owner")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = self.checker.main(self.args())
+        self.assertEqual(result, 1)
+        self.assertEqual(json.loads(out.getvalue())["categories"], ["tools"])
+
+    def test_binding_top_level_types_version_and_valid_duplicate(self):
+        original = copy.deepcopy(self.bound)
+        for value in (dict(original, schema_version=True), dict(original, schema_version=2),
+                      dict(original, synthetic_marker="synthetic-marker-secret"),
+                      {"placeholders": original["placeholders"]}, [], None):
+            self.binding.write_text(json.dumps(value))
+            self.invoke("binding")
+        self.binding.write_text('{"schema_version":1,' + json.dumps(original)[1:])
+        self.invoke("binding")
+
+    def test_passwd_encoding_rows_and_missing_account(self):
+        original = self.passwd.read_bytes()
+        for value in (original.rstrip(b"\n"), original.replace(b"root:x", b"ro\tot:x"),
+                      original.splitlines(keepends=True)[0],
+                      original.replace(b"root:x:0:0", b"root:x:bad:0"),
+                      original + b"synthetic-malformed\n", b"\xffsynthetic-marker"):
+            self.passwd.write_bytes(value)
+            self.invoke("account")
+
+    def test_mask_ownership_and_regular_wanted_unit(self):
+        for unit, category in (("ssh.socket", "socket_mask"), ("ssh.service", "service_mask")):
+            self.nonroot = {self.tree / "etc/systemd/system" / unit}
+            self.invoke(category)
+        self.nonroot.clear()
+        wants = self.tree / "etc/systemd/system/synthetic.target.wants"
+        wants.mkdir()
+        (wants / "ssh.socket").write_text("synthetic-marker-secret")
+        self.invoke("socket_wants")
+
+    def test_mask_link_change_during_readback(self):
+        fd = os.open(self.tree, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        with self.root_metadata():
+            real_stat = os.stat
+            count = 0
+
+            def changed(name, *args, **kwargs):
+                nonlocal count
+                info = real_stat(name, *args, **kwargs)
+                if name == "ssh.socket":
+                    count += 1
+                    if count == 2:
+                        return self.changed_stat(info, st_ctime_ns=info.st_ctime_ns + 1)
+                return info
+
+            with mock.patch.object(self.checker.os, "stat", side_effect=changed):
+                self.assert_refusal("tree_changed", lambda: self.checker.mask(fd, "ssh.socket", "socket_mask"))
+
+    def assert_refusal(self, category, action):
+        with self.assertRaises(self.checker.Refusal) as caught:
+            action()
+        self.assertEqual(caught.exception.category, category)
+
+    @staticmethod
+    def changed_stat(info, **changes):
+        values = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+        return SimpleNamespace(**dict(values, **changes))
+
+    def test_input_size_precheck_and_growth_are_independent(self):
+        self.capture.write_bytes(b"x" * (1024 * 1024 + 1))
+        with mock.patch.object(self.checker.os, "read", side_effect=AssertionError("must not read")):
+            self.assert_refusal("input_size", lambda: self.checker.read_external(str(self.capture)))
+        self.write_capture(self.POLICY)
+        with mock.patch.object(self.checker.os, "read", side_effect=[b"x" * (1024 * 1024 + 1), b""]):
+            self.assert_refusal("input_size", lambda: self.checker.read_external(str(self.capture)))
+
+    def test_directory_type_and_exit_snapshot(self):
+        fd = os.open(self.tree, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        real_fstat = os.fstat
+
+        def enter():
+            with self.checker.directory(fd, [], "tree_file"):
+                pass
+
+        with mock.patch.object(self.checker.os, "fstat", side_effect=lambda handle:
+                               self.changed_stat(real_fstat(handle), st_mode=0o100644)):
+            self.assert_refusal("tree_file", enter)
+
+        def changed():
+            with self.checker.directory(fd, [], "tree_file"):
+                self.tree.chmod(0o700)
+
+        self.assert_refusal("tree_changed", changed)
+
+    def test_tool_descriptor_changes(self):
+        real_fstat = os.fstat
+        inode = self.tools.stat().st_ino
+        count = 0
+
+        def fstat(fd):
+            nonlocal count
+            info = real_fstat(fd)
+            if info.st_ino == inode:
+                count += 1
+                if count == 2:
+                    return self.changed_stat(info, st_mtime_ns=info.st_mtime_ns + 1)
+            return info
+
+        with mock.patch.object(self.checker.os, "fstat", side_effect=fstat):
+            self.invoke("tree_changed")
+
+    def test_census_root_change_without_outer_path_guard(self):
+        fd = os.open(self.tree, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        real_scandir = os.scandir
+
+        def scandir(handle):
+            if handle == fd:
+                self.tree.chmod(0o700)
+            return real_scandir(handle)
+
+        with mock.patch.object(self.checker.os, "scandir", side_effect=scandir):
+            self.assert_refusal("tree_changed", lambda: self.checker.scan_tree(fd, "/home/synthetic-run"))
+
+    def test_census_entry_change_and_child_identity_and_device(self):
+        child = self.tree / "synthetic-dir"
+        child.mkdir()
+        data = self.tree / "synthetic-data"
+        data.write_text("synthetic-marker")
+        fd = os.open(self.tree, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        real_fstat, real_stat = os.fstat, os.stat
+        child_inode, data_inode = child.stat().st_ino, data.stat().st_ino
+        count = 0
+
+        def changed_entry(*args, **kwargs):
+            nonlocal count
+            info = real_stat(*args, **kwargs)
+            if info.st_ino == data_inode:
+                count += 1
+                if count == 2:
+                    return self.changed_stat(info, st_ctime_ns=info.st_ctime_ns + 1)
+            return info
+
+        with mock.patch.object(self.checker.os, "stat", side_effect=changed_entry):
+            self.assert_refusal("tree_changed", lambda: self.checker.scan_tree(fd, "/home/synthetic-run"))
+        def changed_child(handle):
+            info = real_fstat(handle)
+            if info.st_ino == child_inode:
+                # A substituted directory descriptor stays internally stable;
+                # only its identity disagrees with the original directory entry.
+                return self.changed_stat(info, st_ino=info.st_ino + 1)
+            return info
+
+        with mock.patch.object(self.checker.os, "fstat", side_effect=changed_child):
+            self.assert_refusal("tree_changed", lambda: self.checker.scan_tree(fd, "/home/synthetic-run"))
+
+        def another_device(info):
+            if info.st_ino == child_inode:
+                return self.changed_stat(info, st_dev=info.st_dev + 1)
+            return info
+
+        with mock.patch.object(self.checker.os, "stat", side_effect=lambda *a, **kw: another_device(real_stat(*a, **kw))), \
+                mock.patch.object(self.checker.os, "fstat", side_effect=lambda handle: another_device(real_fstat(handle))):
+            self.assert_refusal("tree_file", lambda: self.checker.scan_tree(fd, "/home/synthetic-run"))
+
+    def test_usage_platform_and_unexpected_exception_are_value_free(self):
+        for args in ([], ["--synthetic-marker-secret"], self.args()[:-1],
+                     self.args() + ["--binding", str(self.binding)]):
+            self.invoke("usage", args, code=2)
+        with mock.patch.object(self.checker.sys, "platform", "synthetic-platform"):
+            self.invoke("unsupported_platform")
+        with mock.patch.object(self.checker.os, "O_NOFOLLOW", 0):
+            self.invoke("unsupported_platform")
+        with mock.patch.object(self.checker, "check_tree", side_effect=RuntimeError("synthetic-marker-secret")):
+            self.invoke("internal")
+
+    def test_cli_usage_receipt(self):
+        result = subprocess.run([sys.executable, "-B", str(ROOT / "tools/provisioning/check_worker_template.py"),
+                                 "--synthetic-marker-secret"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(json.loads(result.stdout), {"alias": "WORKER-TEMPLATE-A", "ok": False,
+                                                    "categories": ["usage"]})
 
 
 if __name__ == "__main__":
