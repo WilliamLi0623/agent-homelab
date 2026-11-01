@@ -21,6 +21,48 @@ deployment token, including when called without `LoadConfig`. All redirects
 are refused; mutating redirect responses retain UNKNOWN and must be reconciled.
 Tests use synthetic tokens and fake transports or trusted test TLS servers.
 
+## Local configuration check
+
+Run `homelab-ops-mcp check-config` as the ops service account with the existing
+deployment environment after changing `ops.env` or the trust bundle. The command
+reads the process environment; it does not parse `ops.env` itself or add any
+environment inputs. It accepts exactly that one argument. Extra arguments,
+whitespace in the command name and unknown commands (including `stdio`) exit 2
+before configuration. No-argument serving and `initialize-journal` are unchanged.
+
+The check stops at the first refusal, in this order: `LoadConfig` (including
+X1's six trust inputs, owner/mode/ancestry and digest checks, and custody-root
+separation from journal/audit directories), production-pin revalidation, then
+the same `CheckAdmission` used by startup and dispatch. Admission takes the
+existing journal lock, so it can wait for its current holder; it never creates
+or replaces the lock, journal or witness. The command does not serve, read stdin,
+construct HTTP/SSH adapters, open the audit sink, create SSH snapshots, write
+files or contact any network endpoint.
+
+Success exits 0 and prints exactly one line to stdout, with empty stderr:
+
+```text
+check-config: ok config=true trust=true custody=true pins=true admission=true
+```
+
+A refusal prints only `check-config: refused <category>` to stderr, with empty
+stdout. Configuration/trust/pin refusals exit 1: categories are the fixed
+`ConfigError` input names (for example `ssh_identity`, `custody_root` or
+`production_pins`), or `config` for untyped configuration errors. Admission
+refusals exit 78 with the existing `AdmissionError` category (for example
+`client_generation` or `lock_evidence`); an otherwise unclassified uncertain
+outcome uses `outcome_uncertain` and also exits 78. No supplied values, paths,
+hostnames, keys, fingerprints or underlying filesystem/parser errors are printed.
+
+This is a local, point-in-time check. It does not test audit creation/appending,
+temporary-directory readiness or SSH snapshot creation, custody writes/fsync,
+free space or remaining custody quota. Those write-dependent operations are
+not attempted. It does not check SSH binary execution, private-key usability,
+authentication, network reachability, server certificate identity, token ACLs
+or installed forced commands. A successful check does not guarantee later
+startup or tool execution: evidence can change after the lock is released, and
+per-operation UNKNOWN fences still apply. It never repairs or reconciles state.
+
 ## Startup and maintenance admission (W7, source and fakes)
 
 Startup requires an existing v3 journal, its original stable lock inode and

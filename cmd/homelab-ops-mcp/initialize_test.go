@@ -178,8 +178,12 @@ func TestCommandServingArguments(t *testing.T) {
 		t.Fatalf("serving configuration: code=%d stdout=%q stderr=%q", code, out, errOut)
 	}
 	code, out, errOut = x2Command(t, path, "--help")
-	if code != 0 || !strings.Contains(out, "Without arguments, serves MCP over stdio") || errOut != "" {
+	if code != 0 || !strings.Contains(out, "Without arguments, serves MCP over stdio") || !strings.Contains(out, "check-config") || errOut != "" {
 		t.Fatalf("help: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	code, out, errOut = x2Command(t, path, "check-config")
+	if code != 1 || out != "" || errOut != "check-config: refused config\n" {
+		t.Fatalf("check-config configuration: code=%d stdout=%q stderr=%q", code, out, errOut)
 	}
 	code, out, errOut = x2Command(t, path, "--version")
 	if code != 0 || out != "homelab-ops-mcp "+version+"\n" || errOut != "" {
@@ -188,7 +192,7 @@ func TestCommandServingArguments(t *testing.T) {
 }
 
 func TestX2CommandStrictArguments(t *testing.T) {
-	for _, args := range [][]string{{"stdio"}, {"initialize-journal", "extra"}, {"initialize-journal", "--path", "synthetic-private-value"}, {"unknown"}, {"--version", "extra"}, {"--help", "extra"}} {
+	for _, args := range [][]string{{"stdio"}, {"check-config", "extra"}, {"check-config", ""}, {"check-config "}, {" check-config"}, {"initialize-journal", "extra"}, {"initialize-journal", "--path", "synthetic-private-value"}, {"unknown"}, {"--version", "extra"}, {"--help", "extra"}} {
 		dir := t.TempDir()
 		code, out, errOut := x2Command(t, filepath.Join(dir, "journal.json"), args...)
 		if code != 2 || out != "" || errOut != "homelab-ops-mcp: unsupported arguments\n" {
