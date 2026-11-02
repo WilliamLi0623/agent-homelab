@@ -93,6 +93,8 @@ behavior needs a Linux run. Source checks do not prove deployment acceptance.
 | Provisioning and recovery contracts | `tools/provisioning`, `tests/contracts`, [prerequisites](docs/provisioning/prerequisites.md), [recovery](docs/runbooks/noncontroller-recovery.md) |
 | CI policy and runner hardening | `.github/workflows/ci.yml`, `scripts/check-ci-runner-policy.sh`, `deploy/runner`, `tests/ci` |
 
+[W12 operator runbook](docs/runbooks/w12-operator-runbook.md), [receipt templates](docs/runbooks/w12-receipt-templates.md) and [gates and OPEN items](docs/runbooks/w12-gates-and-open-items.md) describe the owner-gated procedure; they authorize no live action.
+
 For independent review, immutable artifacts and installation evidence, use the
 [release checklist](docs/release-checklist.md). No release or production use is
 established by this overview.

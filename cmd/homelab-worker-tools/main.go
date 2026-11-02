@@ -1,4 +1,4 @@
-// homelab-worker-tools is the source-only W12 F1a guest boundary.
+// homelab-worker-tools is the source-only W12 guest boundary.
 package main
 
 import (
@@ -19,8 +19,8 @@ const (
 	statePath = "/var/lib/homelab-worker/state"
 	rootsPath = "/var/lib/homelab-worker/worktrees"
 	tmuxPath  = "/usr/bin/tmux"
-	runUID    = 992
-	runGID    = 992
+	runUID    = 4992
+	runGID    = 4992
 )
 
 type kind struct {
@@ -38,10 +38,10 @@ func lookupKind(name string) (kind, bool) {
 		{"authorized-key", 2, 0644, 1 << 10, false, false, true},
 		{"run-agent-pins", 3, 0644, 4 << 10, false, false, true},
 		{"harness-credential", 4, 0640, 16 << 10, true, false, true},
-		{"workload-bundle", 5, 0644, 64 << 20, false, false, true},
-		{"sshd-activate", -1, 0, 0, false, true, false},
-		{"worktree", -1, 0, 0, false, true, false},
-		{"objective", -1, 0600, 16 << 10, false, false, false},
+		{"workload-bundle", -1, 0644, 64 << 20, false, false, true},
+		{"sshd-activate", -1, 0, 0, false, true, true},
+		{"worktree", -1, 0, 0, false, true, true},
+		{"objective", -1, 0600, 16 << 10, false, false, true},
 	} {
 		if k.name == name {
 			return k, true
@@ -51,32 +51,37 @@ func lookupKind(name string) (kind, bool) {
 }
 
 type config struct {
-	paths                             []string
-	lockPath, binaryPath              string
-	ownerUID, ownerGID, credentialGID uint32
-	runUID, runGID                    int
-	frameTimeout, reapTimeout         time.Duration
+	paths                                []string
+	lockPath, binaryPath                 string
+	ownerUID, ownerGID, credentialGID    uint32
+	runUID, runGID                       int
+	frameTimeout, reapTimeout            time.Duration
+	systemctlPath, gitPath, roots, inbox string
 }
 
 func productionConfig() config {
 	return config{
-		paths:    []string{"/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ed25519_key.pub", "/etc/homelab-worker/authorized_keys", "/etc/homelab-worker/pins.env", "/etc/homelab-worker/credential.env", "/var/lib/homelab-worker/inbox/workload.bundle"},
+		paths:    []string{"/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ed25519_key.pub", "/etc/homelab-worker/authorized_keys", "/etc/homelab-worker/pins.env", "/etc/homelab-worker/credential.env"},
 		lockPath: "/etc/homelab-worker/provisioner.lock", binaryPath: "/usr/local/libexec/homelab-run-agent",
 		ownerUID: 0, ownerGID: 0, credentialGID: runGID, runUID: runUID, runGID: runGID,
 		frameTimeout: 30 * time.Second, reapTimeout: 5 * time.Second,
+		systemctlPath: "/usr/bin/systemctl", gitPath: "/usr/bin/git", roots: rootsPath,
+		inbox: "/var/lib/homelab-worker/inbox",
 	}
 }
 
 type dependencies struct {
-	ids                func() (int, int)
-	prepare, subreaper func() error
-	openRoot           func(uint32) (*execenv.Tree, error)
-	wait               func() (bool, error)
-	now                func() time.Time
-	sleep              func(time.Duration)
-	timer              func(time.Duration) (<-chan time.Time, func())
-	originalCommand    func() string
-	system             execenv.System
+	ids                 func() (int, int)
+	prepare, subreaper  func() error
+	openRoot            func(uint32) (*execenv.Tree, error)
+	wait                func() (bool, error)
+	now                 func() time.Time
+	sleep               func(time.Duration)
+	timer               func(time.Duration) (<-chan time.Time, func())
+	originalCommand     func() string
+	system              execenv.System
+	child               func(childCommand) ([]byte, error)
+	openPreparationRoot func(string, uint32) (*os.File, error)
 }
 
 func productionDependencies() dependencies {
@@ -89,16 +94,31 @@ func productionDependencies() dependencies {
 			return t.C, func() { t.Stop() }
 		},
 		originalCommand: func() string { return os.Getenv("SSH_ORIGINAL_COMMAND") }, system: execenv.NativeSystem{},
+		child: nativeChild, openPreparationRoot: openPreparationRoot,
 	}
 }
 func classify(args []string) (op string, k kind, ok bool) {
 	if len(args) == 1 && args[0] == "exec" {
 		return "exec", kind{}, true
 	}
-	if len(args) != 2 || (args[0] != "install" && args[0] != "check") {
+	if len(args) < 2 || (args[0] != "install" && args[0] != "check" && args[0] != "prepare") {
 		return "", kind{}, false
 	}
 	k, ok = lookupKind(args[1])
+	if !ok {
+		return "", kind{}, false
+	}
+	if k.name == "worktree" {
+		if args[0] == "install" || !validWorktreeArgs(args) {
+			return "", kind{}, false
+		}
+	} else if k.name == "workload-bundle" {
+		if args[0] == "prepare" || len(args) != 4 || args[2] != "--bundle-effect" || !effectPattern.MatchString(args[3]) {
+			return "", kind{}, false
+		}
+	} else if len(args) != 2 || (args[0] == "prepare" && k.name != "objective") || (args[0] == "install" && k.name == "objective") {
+		return "", kind{}, false
+	}
 	return args[0], k, ok
 }
 
@@ -143,10 +163,20 @@ func run(cfg config, args []string, stdin io.Reader, stdout io.Writer, d depende
 		return finish("refused kind", 1)
 	}
 	uid, euid := d.ids()
+	if k.name == "worktree" || k.name == "objective" {
+		if euid != cfg.runUID {
+			return finish("refused identity", 1)
+		}
+		if (op == "check" && len(data) != 0) || (op == "prepare" && k.name == "objective" && !validatePayload(k.name, data)) {
+			return finish("refused input", 1)
+		}
+		line, code := prepareKind(cfg, d, op, k.name, args, data)
+		return finish(line, code)
+	}
 	if uid != int(cfg.ownerUID) || euid != int(cfg.ownerUID) {
 		return finish("refused identity", 1)
 	}
-	if (op == "check" && !k.secret && len(data) != 0) || (op == "install" && !validatePayload(k.name, data)) {
+	if (op == "check" && !k.secret && len(data) != 0) || (op == "install" && !k.control && !validatePayload(k.name, data)) {
 		return finish("refused input", 1)
 	}
 	tree, err := d.openRoot(cfg.ownerUID)
@@ -159,12 +189,24 @@ func run(cfg config, args []string, stdin io.Reader, stdout io.Writer, d depende
 		return finish("refused destination", 1)
 	}
 	defer lock.Close()
+	if k.name == "sshd-activate" {
+		line, code := sshdActivate(cfg, d, op)
+		return finish(line, code)
+	}
 	policy := execenv.FilePolicy{UID: cfg.ownerUID, GID: cfg.ownerGID, Mode: k.mode, MaxBytes: k.bound}
 	if k.name == "harness-credential" {
 		policy.GID = cfg.credentialGID
 	}
+	var destination string
+	if k.name == "workload-bundle" {
+		destination = cfg.bundlePath(args[3])
+	} else {
+		destination = cfg.paths[k.index]
+	}
 	if op == "install" {
-		if tree.Publish(cfg.paths[k.index], ".stage-"+k.name, data, policy) != nil {
+		// The provisioner lock serializes all effect IDs, so the per-kind
+		// stage name cannot race another bundle publication.
+		if tree.Publish(destination, ".stage-"+k.name, data, policy) != nil {
 			return finish("refused destination", 1)
 		}
 		if k.secret {
@@ -172,7 +214,7 @@ func run(cfg config, args []string, stdin io.Reader, stdout io.Writer, d depende
 		}
 		return finish(fmt.Sprintf("ok %x", sha256.Sum256(data)), 0)
 	}
-	f, stored, err := tree.OpenFile(cfg.paths[k.index], policy)
+	f, stored, err := tree.OpenFile(destination, policy)
 	if err != nil {
 		return finish("refused destination", 1)
 	}
