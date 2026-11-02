@@ -80,6 +80,12 @@ func childFailure(err error) (string, int) {
 var effectPattern = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 var basePattern = regexp.MustCompile("^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
+// Both P1 and P2 call this only after classifying the effect ID with
+// effectPattern. The caller cannot supply a path or escape the compiled inbox.
+func (cfg config) bundlePath(effectID string) string {
+	return cfg.inbox + "/" + effectID + ".bundle"
+}
+
 // Kept byte-for-byte equal to output.go's unexported branchPattern; drift test.
 var preparationBranchPattern = regexp.MustCompile("^refs/heads/[a-zA-Z0-9][a-zA-Z0-9_./-]{0,255}$")
 

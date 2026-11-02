@@ -38,7 +38,7 @@ func lookupKind(name string) (kind, bool) {
 		{"authorized-key", 2, 0644, 1 << 10, false, false, true},
 		{"run-agent-pins", 3, 0644, 4 << 10, false, false, true},
 		{"harness-credential", 4, 0640, 16 << 10, true, false, true},
-		{"workload-bundle", 5, 0644, 64 << 20, false, false, true},
+		{"workload-bundle", -1, 0644, 64 << 20, false, false, true},
 		{"sshd-activate", -1, 0, 0, false, true, true},
 		{"worktree", -1, 0, 0, false, true, true},
 		{"objective", -1, 0600, 16 << 10, false, false, true},
@@ -61,7 +61,7 @@ type config struct {
 
 func productionConfig() config {
 	return config{
-		paths:    []string{"/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ed25519_key.pub", "/etc/homelab-worker/authorized_keys", "/etc/homelab-worker/pins.env", "/etc/homelab-worker/credential.env", "/var/lib/homelab-worker/inbox/workload.bundle"},
+		paths:    []string{"/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ed25519_key.pub", "/etc/homelab-worker/authorized_keys", "/etc/homelab-worker/pins.env", "/etc/homelab-worker/credential.env"},
 		lockPath: "/etc/homelab-worker/provisioner.lock", binaryPath: "/usr/local/libexec/homelab-run-agent",
 		ownerUID: 0, ownerGID: 0, credentialGID: runGID, runUID: runUID, runGID: runGID,
 		frameTimeout: 30 * time.Second, reapTimeout: 5 * time.Second,
@@ -110,6 +110,10 @@ func classify(args []string) (op string, k kind, ok bool) {
 	}
 	if k.name == "worktree" {
 		if args[0] == "install" || !validWorktreeArgs(args) {
+			return "", kind{}, false
+		}
+	} else if k.name == "workload-bundle" {
+		if args[0] == "prepare" || len(args) != 4 || args[2] != "--bundle-effect" || !effectPattern.MatchString(args[3]) {
 			return "", kind{}, false
 		}
 	} else if len(args) != 2 || (args[0] == "prepare" && k.name != "objective") || (args[0] == "install" && k.name == "objective") {
@@ -193,8 +197,16 @@ func run(cfg config, args []string, stdin io.Reader, stdout io.Writer, d depende
 	if k.name == "harness-credential" {
 		policy.GID = cfg.credentialGID
 	}
+	var destination string
+	if k.name == "workload-bundle" {
+		destination = cfg.bundlePath(args[3])
+	} else {
+		destination = cfg.paths[k.index]
+	}
 	if op == "install" {
-		if tree.Publish(cfg.paths[k.index], ".stage-"+k.name, data, policy) != nil {
+		// The provisioner lock serializes all effect IDs, so the per-kind
+		// stage name cannot race another bundle publication.
+		if tree.Publish(destination, ".stage-"+k.name, data, policy) != nil {
 			return finish("refused destination", 1)
 		}
 		if k.secret {
@@ -202,7 +214,7 @@ func run(cfg config, args []string, stdin io.Reader, stdout io.Writer, d depende
 		}
 		return finish(fmt.Sprintf("ok %x", sha256.Sum256(data)), 0)
 	}
-	f, stored, err := tree.OpenFile(cfg.paths[k.index], policy)
+	f, stored, err := tree.OpenFile(destination, policy)
 	if err != nil {
 		return finish("refused destination", 1)
 	}
