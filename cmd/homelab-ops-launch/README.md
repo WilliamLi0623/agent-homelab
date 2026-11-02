@@ -30,9 +30,13 @@ permits only this launcher with no arguments; it is not installed.
 The constants in `main.go` define the entire installation policy: config at
 `/etc/homelab-ops/ops.env`, binary at `/usr/local/libexec/homelab-ops-mcp`, private
 temporary directory at `/var/lib/homelab-ops/tmp`, and dedicated `homelab-ops`
-UID/GID 991. These are source defaults, not evidence that an account or layout
-exists or is approved on a target. Installation must verify that this numeric
-identity belongs exclusively to the dedicated service account, with no shell,
+UID/GID 4991, distinct from the worker run account's 4992. S0-R measured stock
+Ubuntu 24.04 collisions with `systemd-resolve` at UID/GID 992 and `crontab` at
+GID 991. The new IDs avoid the stock system range and the default first-user
+ID while fitting within a 16-bit unprivileged-container map. These are source
+defaults, not evidence that an account or layout exists or is approved on a
+target. Installation must verify that this numeric identity belongs exclusively
+to the dedicated service account, with no shell,
 sudo or supplementary groups. A different layout or identity requires a reviewed
 source build; there is no runtime override or account lookup.
 
