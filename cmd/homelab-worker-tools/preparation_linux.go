@@ -126,7 +126,7 @@ func prepareKind(cfg config, d dependencies, op, name string, args []string, dat
 		}
 		defer inbox.Close()
 		var contents []byte
-		bundle, contents, err = inbox.OpenFile(cfg.inbox+"/"+args[3]+".bundle", execenv.FilePolicy{UID: cfg.ownerUID, GID: cfg.ownerGID, Mode: 0644, MaxBytes: 64 << 20})
+		bundle, contents, err = inbox.OpenFile(cfg.bundlePath(args[3]), execenv.FilePolicy{UID: cfg.ownerUID, GID: cfg.ownerGID, Mode: 0644, MaxBytes: 64 << 20})
 		if err != nil {
 			return "refused bundle", 1
 		}

@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -90,6 +92,37 @@ func TestRealGitObjectFormatsAndObjective(t *testing.T) {
 			}
 			if len(invoke("-C", filepath.Join(cfg.roots, worktreeName), "--no-optional-locks", "status", "--porcelain")) != 0 {
 				t.Fatal("objective visible in status")
+			}
+		})
+	}
+}
+
+func TestRealGitInstalledBundleHandoff(t *testing.T) {
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			cfg, d, args, _ := realPreparationFixture(t, format)
+			// Consume the synthetic real bundle as P1 input, leaving no bundle
+			// in the inbox for P2 unless install publishes it correctly.
+			bundle := filepath.Join(filepath.Dir(cfg.roots), "inbox", "slot-P1.bundle")
+			data, err := os.ReadFile(bundle)
+			must(t, err)
+			must(t, os.Remove(bundle))
+			d.ids = func() (int, int) { return int(cfg.ownerUID), int(cfg.ownerUID) }
+			code, out := call(cfg, d, []string{"install", "workload-bundle", "--bundle-effect", args[3]}, frame("workload-bundle", data))
+			if code != 0 || out != fmt.Sprintf("ok %x\n", sha256.Sum256(data)) {
+				t.Fatalf("install: %d %q", code, out)
+			}
+			d.ids = func() (int, int) { return cfg.runUID, cfg.runUID }
+			code, out = call(cfg, d, args, frame("worktree", nil))
+			const want = "ok canonical=true head_match=true branch_match=true clean=true hooks_absent=true\n"
+			if code != 0 || out != want {
+				t.Fatalf("prepare installed bundle: %d %q", code, out)
+			}
+			args[0] = "check"
+			before := snapshot(t, filepath.Dir(cfg.roots))
+			code, out = call(cfg, d, args, frame("worktree", nil))
+			if code != 0 || out != want || before != snapshot(t, filepath.Dir(cfg.roots)) {
+				t.Fatalf("check installed worktree: %d %q", code, out)
 			}
 		})
 	}

@@ -66,6 +66,7 @@ func fixture(t *testing.T) (config, dependencies, string, *fakeSystem) {
 	for _, p := range append(append([]string(nil), cfg.paths...), cfg.lockPath, cfg.binaryPath) {
 		must(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0755))
 	}
+	must(t, os.MkdirAll(filepath.Join(dir, cfg.inbox), 0755))
 	must(t, os.WriteFile(filepath.Join(dir, cfg.lockPath), nil, 0600))
 	system := &fakeSystem{uid: cfg.runUID, gid: cfg.runGID}
 	d := productionDependencies()
@@ -178,6 +179,82 @@ func payload(kind string) []byte {
 }
 
 var fileKinds = []string{"host-key", "host-key-pub", "authorized-key", "run-agent-pins", "harness-credential", "workload-bundle"}
+
+func fileArgs(op, kind string) []string {
+	args := []string{op, kind}
+	if kind == "workload-bundle" {
+		args = append(args, "--bundle-effect", "slot-P1")
+	}
+	return args
+}
+
+func filePath(cfg config, name string) string {
+	if name == "workload-bundle" {
+		return filepath.Join(cfg.inbox, "slot-P1.bundle")
+	}
+	k, _ := lookupKind(name)
+	return cfg.paths[k.index]
+}
+
+func TestWorkloadBundleArgumentsBeforeIO(t *testing.T) {
+	for _, op := range []string{"install", "check"} {
+		for i, extra := range [][]string{
+			nil, {"--bundle-effect"}, {"--effect", "slot-P1"},
+			{"--bundle-effect", ".."}, {"--bundle-effect", "a/b"},
+			{"--bundle-effect", ""}, {"--bundle-effect", strings.Repeat("a", 65)},
+			{"--bundle-effect", "-a"}, {"--bundle-effect", "a.b"},
+			{"--bundle-effect", "slot-P1", "extra"},
+			{"--bundle-effect", "slot-P1", "--bundle-effect", "other"},
+		} {
+			t.Run(fmt.Sprintf("%s/%d", op, i), func(t *testing.T) {
+				d := dependencies{subreaper: func() error { t.Fatal("side effect before argument refusal"); return nil }}
+				code, out := call(config{}, d, append([]string{op, "workload-bundle"}, extra...), nil)
+				if code != 2 || out != "refused arguments\n" {
+					t.Fatalf("got %d %q", code, out)
+				}
+			})
+		}
+	}
+	for _, kind := range append(append([]string(nil), fileKinds...), "sshd-activate", "objective") {
+		for _, op := range []string{"install", "check", "prepare"} {
+			if kind == "workload-bundle" && op != "prepare" {
+				continue
+			}
+			d := dependencies{subreaper: func() error { t.Fatal("extra arguments reached side effects"); return nil }}
+			code, out := call(config{}, d, []string{op, kind, "--bundle-effect", "slot-P1"}, nil)
+			if code != 2 || out != "refused arguments\n" {
+				t.Fatalf("%s %s accepted extra arguments: %d %q", op, kind, code, out)
+			}
+		}
+	}
+}
+
+func TestWorkloadBundleEffectPaths(t *testing.T) {
+	cfg, d, dir, _ := fixture(t)
+	for _, id := range []string{"a", "slot-P1_2", strings.Repeat("a", 64)} {
+		data := append(payload("workload-bundle"), []byte(id)...)
+		code, out := call(cfg, d, []string{"install", "workload-bundle", "--bundle-effect", id}, frame("workload-bundle", data))
+		if code != 0 || out != fmt.Sprintf("ok %x\n", sha256.Sum256(data)) {
+			t.Fatalf("install %s: %d %q", id, code, out)
+		}
+		stored, err := os.ReadFile(filepath.Join(dir, cfg.inbox, id+".bundle"))
+		must(t, err)
+		if !bytes.Equal(stored, data) {
+			t.Fatal("effect bundle content differs")
+		}
+		before := snapshot(t, dir)
+		code, out = call(cfg, d, []string{"check", "workload-bundle", "--bundle-effect", id}, frame("workload-bundle", nil))
+		want := fmt.Sprintf("ok uid=%d gid=%d mode=0644 nlink=1 size=%d sha256=%x\n", cfg.ownerUID, cfg.ownerGID, len(data), sha256.Sum256(data))
+		if code != 0 || out != want || before != snapshot(t, dir) {
+			t.Fatalf("check %s: %d %q", id, code, out)
+		}
+	}
+	before := snapshot(t, dir)
+	code, out := call(cfg, d, []string{"check", "workload-bundle", "--bundle-effect", "absent"}, frame("workload-bundle", nil))
+	if code != 1 || out != "refused destination\n" || before != snapshot(t, dir) {
+		t.Fatalf("check used another effect's bundle: %d %q", code, out)
+	}
+}
 
 func TestPrivateKeyBlockAlignedComment(t *testing.T) {
 	cfg, d, _, _ := fixture(t)
@@ -309,7 +386,7 @@ func TestInstallAndCheckFileKinds(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			cfg, d, dir, _ := fixture(t)
 			data := payload(kind)
-			code, out := call(cfg, d, []string{"install", kind}, frame(kind, data))
+			code, out := call(cfg, d, fileArgs("install", kind), frame(kind, data))
 			k, _ := lookupKind(kind)
 			want := fmt.Sprintf("ok %x\n", sha256.Sum256(data))
 			if k.secret {
@@ -318,7 +395,7 @@ func TestInstallAndCheckFileKinds(t *testing.T) {
 			if code != 0 || out != want {
 				t.Fatalf("install got %d %q", code, out)
 			}
-			p := filepath.Join(dir, cfg.paths[k.index])
+			p := filepath.Join(dir, filePath(cfg, kind))
 			stored, err := os.ReadFile(p)
 			must(t, err)
 			info, err := os.Stat(p)
@@ -332,7 +409,7 @@ func TestInstallAndCheckFileKinds(t *testing.T) {
 				t.Fatal("publication metadata/content differ")
 			}
 			before := snapshot(t, dir)
-			code, out = call(cfg, d, []string{"install", kind}, frame(kind, data))
+			code, out = call(cfg, d, fileArgs("install", kind), frame(kind, data))
 			if code == 0 || out != "refused destination\n" || before != snapshot(t, dir) {
 				t.Fatal("existing destination replaced or stage left")
 			}
@@ -340,7 +417,7 @@ func TestInstallAndCheckFileKinds(t *testing.T) {
 			if k.secret {
 				expected = data
 			}
-			code, out = call(cfg, d, []string{"check", kind}, frame(kind, expected))
+			code, out = call(cfg, d, fileArgs("check", kind), frame(kind, expected))
 			if k.secret {
 				want = "match\n"
 			} else {
@@ -355,17 +432,17 @@ func TestInstallAndCheckFileKinds(t *testing.T) {
 			if k.secret {
 				wrong := bytes.Clone(data)
 				wrong[len(wrong)/2] ^= 1
-				code, out = call(cfg, d, []string{"check", kind}, frame(kind, wrong))
+				code, out = call(cfg, d, fileArgs("check", kind), frame(kind, wrong))
 				if code == 0 || out != "mismatch\n" {
 					t.Fatalf("same-length wrong secret: %d %q", code, out)
 				}
 				assertSecretOutput(t, out, data)
-				code, out = call(cfg, d, []string{"check", kind}, frame(kind, data)[:len(frame(kind, data))-1])
+				code, out = call(cfg, d, fileArgs("check", kind), frame(kind, data)[:len(frame(kind, data))-1])
 				if code == 0 || out != "refused input\n" {
 					t.Fatal("truncated expectation accepted")
 				}
 			} else {
-				code, out = call(cfg, d, []string{"check", kind}, frame(kind, data))
+				code, out = call(cfg, d, fileArgs("check", kind), frame(kind, data))
 				if code == 0 || out != "refused input\n" {
 					t.Fatal("nonempty nonsecret check frame accepted")
 				}
@@ -419,7 +496,7 @@ func TestInstallValidationRefusals(t *testing.T) {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			cfg, d, dir, _ := fixture(t)
 			before := snapshot(t, dir)
-			code, out := call(cfg, d, []string{"install", c.kind}, frame(c.kind, c.data))
+			code, out := call(cfg, d, fileArgs("install", c.kind), frame(c.kind, c.data))
 			if code == 0 || out != "refused input\n" || before != snapshot(t, dir) {
 				t.Fatalf("validation got %d %q", code, out)
 			}
@@ -433,9 +510,9 @@ func TestCheckDestinationRefusals(t *testing.T) {
 			t.Run(kind+"/"+problem, func(t *testing.T) {
 				cfg, d, dir, _ := fixture(t)
 				k, _ := lookupKind(kind)
-				p := filepath.Join(dir, cfg.paths[k.index])
+				p := filepath.Join(dir, filePath(cfg, kind))
 				if problem != "missing" {
-					code, out := call(cfg, d, []string{"install", kind}, frame(kind, payload(kind)))
+					code, out := call(cfg, d, fileArgs("install", kind), frame(kind, payload(kind)))
 					if code != 0 {
 						t.Fatal(out)
 					}
@@ -468,7 +545,7 @@ func TestCheckDestinationRefusals(t *testing.T) {
 				if k.secret {
 					data = payload(kind)
 				}
-				code, out := call(cfg, d, []string{"check", kind}, frame(kind, data))
+				code, out := call(cfg, d, fileArgs("check", kind), frame(kind, data))
 				if code == 0 || out != "refused destination\n" {
 					t.Fatalf("got %d %q", code, out)
 				}

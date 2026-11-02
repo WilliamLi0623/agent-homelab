@@ -757,7 +757,7 @@ reported **only for actual file kinds**.
 | E1b | `pvesh get /nodes/<node>/lxc/<V>/firewall/rules --output-format json` | Exactly one rule: `type=group`, `action=<group>`, `enable=1`. |
 | E1c | `pvesh get /nodes/<node>/lxc/<V>/firewall/options --output-format json` | `enable=1` |
 | E2a, E2e (secret) | `check host-key`, `check harness-credential`, with the expected-byte frame | Owner, mode, `nlink` and type (no size, by rule 7), plus a `match` or `mismatch` boolean only. |
-| E2b–E2d, P1 (non-secret files) | `check <kind>`, zero-length frame | File metadata and a SHA-256 digest of the non-secret content. |
+| E2b–E2d, P1 (non-secret files) | `check <kind>` for E2b–E2d; `check workload-bundle --bundle-effect <id>` for P1, zero-length frame | File metadata and a SHA-256 digest of the non-secret content. |
 | E3a | `check sshd-activate`, zero-length frame | The `ssh.service` and `ssh.socket` predicate fields from the D rule, as typed values (no file metadata), plus a boolean that the port-22 listener belongs to `MainPID`. |
 | P2 | `pct exec <V> -- runuser -u <run-account> -- <worker-tools> check worktree --bundle-effect <id> --base <sha> --branch <ref>`, zero-length frame, run as `<run-account>` | The worktree is canonical under the roots. `git symbolic-ref --quiet HEAD` equals `<ref>`. `git rev-parse HEAD` equals `<sha>`. `git --no-optional-locks status --porcelain` is empty. Git runs with the fixed preparation environment, and the option keeps status from writing the index. |
 | P3 | `... runuser -u <run-account> -- <worker-tools> check objective`, zero-length frame, run as `<run-account>` | The objective, read with `O_NOFOLLOW` at its policy path: length and SHA-256 digest (the objective is not secret). It is untracked and excluded, and `git --no-optional-locks status --porcelain` is still empty. |
@@ -789,7 +789,7 @@ is validated before the `intent` event and recorded in it.
 | E1c | `pvesh set /nodes/<node>/lxc/<V>/firewall/options --enable 1` | `<node>`; `<V>` | none | H; config readback |
 | E2a–E2e | `pct exec <V> -- <worker-tools> install <kind>` | `<V>`; `<kind>` from the five E2 kinds | that kind, with its 4.2 bound | H, G |
 | E3a | `pct exec <V> -- <worker-tools> install sshd-activate` | `<V>` | `sshd-activate`, 0 | H, G, D (systemd) |
-| P1 | `pct exec <V> -- <worker-tools> install workload-bundle` | `<V>` | `workload-bundle`, 64 MiB | H, G |
+| P1 | `pct exec <V> -- <worker-tools> install workload-bundle --bundle-effect <id>` | `<V>`; `<id>` is the P1 effect id (same helper grammar as P2: `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`) | `workload-bundle`, 64 MiB | H, G |
 | P2 | `pct exec <V> -- runuser -u <run-account> -- <worker-tools> prepare worktree --bundle-effect <id> --base <sha> --branch <ref>` | `<V>`; `<id>` is the P1 effect id (helper grammar); `<sha>` is 40 or 64 lowercase hex digits; `<ref>` matches `output.go:19` | `worktree`, 0 | H, G |
 | P3 | `pct exec <V> -- runuser -u <run-account> -- <worker-tools> prepare objective` | `<V>` | `objective`, 16 KiB | H, G |
 | readbacks | as listed in the readback inventory above; `check` takes the same validated arguments as its `install` or `prepare` counterpart | the same arguments | secret kinds carry the expected bytes; every other kind carries a zero-length frame | H for host reads; H and G for `check` |

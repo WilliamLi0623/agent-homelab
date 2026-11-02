@@ -3,32 +3,33 @@
 The static guest boundary receives enrollment bytes on stdin and starts the
 verified run-agent from an sshd forced command. Nothing in this slice installs
 the tool, provisions a template, updates a manifest or sudoers, or performs a
-live operation. No configuration, flags, environment inputs or payload can
-select a destination, owner, implementation or deadline. The sole inherited
+live operation. Destinations, owners, implementations and deadlines are compiled
+policy; no path argument is accepted. The sole inherited
 application input is `SSH_ORIGINAL_COMMAND` for `exec`.
 
 Accepted commands are `exec`, `install <file-kind|sshd-activate>`,
 `prepare <worktree|objective>` and `check <kind>`. Invalid arguments exit 2
 with `refused arguments`. Worktree prepare/check require exactly
-`--bundle-effect <id> --base <sha> --branch <ref>` in that order. No other
-operation accepts additional arguments. The closed kinds are:
+`--bundle-effect <id> --base <sha> --branch <ref>` in that order.
+`install workload-bundle` and `check workload-bundle` require exactly
+`--bundle-effect <id>`. Missing, malformed or extra arguments are refused
+before any I/O. No other operation accepts additional arguments. The closed kinds are:
 
-| Kind | Fixed destination | Owner / mode | Bound |
+| Kind | Destination | Owner / mode | Bound |
 | --- | --- | --- | --- |
 | host-key (secret) | `/etc/ssh/ssh_host_ed25519_key` | root:root 0600 | 4 KiB |
 | host-key-pub | `/etc/ssh/ssh_host_ed25519_key.pub` | root:root 0644 | 1 KiB |
 | authorized-key | `/etc/homelab-worker/authorized_keys` | root:root 0644 | 1 KiB |
 | run-agent-pins | `/etc/homelab-worker/pins.env` | root:root 0644 | 4 KiB |
 | harness-credential (secret) | `/etc/homelab-worker/credential.env` | root:4992 0640 | 16 KiB |
-| workload-bundle | `/var/lib/homelab-worker/inbox/workload.bundle` | root:root 0644 | 64 MiB |
+| workload-bundle | `/var/lib/homelab-worker/inbox/<effect-id>.bundle` | root:root 0644 | 64 MiB |
 | sshd-activate | service-only systemd activation | root | 0 |
 | worktree | `/var/lib/homelab-worker/worktrees/worktree` | 4992:4992 | 0 |
 | objective | `.homelab-objective` inside that worktree | 4992:4992 0600 | 16 KiB |
 
-The F1a bundle installer retains its fixed `workload.bundle` slot. P2 reads
-`/var/lib/homelab-worker/inbox/<effect-id>.bundle`, supplied by the enrollment
-boundary; mapping P1's fixed slot to that named inbox remains helper integration
-work. This slice does not add a P1 path argument or alter F1a publication.
+P1 publishes the bundle at the inbox filename derived only from the validated
+effect ID. Its check reads that same path under FH-3 and reports metadata and
+SHA-256. P2 consumes that bundle using the same `--bundle-effect <id>`.
 Parent directories must already exist with trusted FH-1 ancestry.
 
 Every install/prepare/check reads exactly one frame: `HWT1 <kind> <length>` followed
@@ -55,7 +56,9 @@ Publication uses trusted descriptor traversal, `.stage-<kind>` with
 `O_EXCL|O_NOFOLLOW`, initial mode 0600, process umask 077, final ownership and
 mode before writing, file fsync, `renameat2(RENAME_NOREPLACE)`, directory
 fsync and FH-3 readback. Existing destinations and interrupted stages are
-refused. Ordinary errors clean only the unpublished stage created by that
+refused. The provisioner lock serializes publications across effect IDs, so
+the shared `.stage-workload-bundle` name cannot race another install.
+Ordinary errors clean only the unpublished stage created by that
 invocation; an interrupted process leaves its stage intact. A post-rename
 failure returns refusal without undo or retry: the helper must hold the slot.
 
