@@ -279,26 +279,47 @@ func TestClassificationBeforeIO(t *testing.T) {
 }
 
 func TestFrameRefusalsWriteNothing(t *testing.T) {
-	cases := []string{
-		"BAD1 host-key-pub 0\n", "HWT1 unknown 0\n", "HWT1 authorized-key 0\n", "HWT1 host-key-pub +1\nx", "HWT1 host-key-pub 01\nx", "HWT1 host-key-pub -0\n", "HWT1 host-key-pub 184467440737095516160\n", "HWT1 host-key-pub 1025\n", "HWT1 host-key-pub 0\r\n", "HWT1\thost-key-pub 0\n", "HWT1 host-key-pub 0\x00\n", "HWT1 host-key-pub 0", "HWT1 host-key-pub 3\nab", "HWT1 host-key-pub 0\nx", "HWT1  host-key-pub 0\n", "HWT1 host-key-pub  0\n", "HWT1 host-key-pub " + strings.Repeat("1", 64) + "\n",
-	}
-	// A valid payload followed by an extra byte isolates the EOF guard.
-	cases = append(cases, string(append(frame("host-key-pub", payload("host-key-pub")), 'x')))
-	// Keep the payload valid for argv so dropping only kind equality cannot
-	// be hidden by an unrelated content-validation refusal.
-	cases = append(cases, string(frame("authorized-key", payload("host-key-pub"))))
-	for i, input := range cases {
-		t.Run(fmt.Sprint(i), func(t *testing.T) {
-			cfg, d, dir, _ := fixture(t)
-			before := snapshot(t, dir)
-			code, out := call(cfg, d, []string{"install", "host-key-pub"}, []byte(input))
-			if code == 0 || out != "refused input\n" {
-				t.Fatalf("got %d %q", code, out)
+	for _, name := range []string{"host-key-pub", "workload-bundle"} {
+		t.Run(name, func(t *testing.T) {
+			k, _ := lookupKind(name)
+			cases := []string{
+				"BAD1 KIND 0\n", "HWT1 unknown 0\n", "HWT1 authorized-key 0\n", "HWT1 KIND +1\nx", "HWT1 KIND 01\nx", "HWT1 KIND -0\n", "HWT1 KIND 184467440737095516160\n", fmt.Sprintf("HWT1 KIND %d\n", k.bound+1), "HWT1 KIND 0\r\n", "HWT1\tKIND 0\n", "HWT1 KIND 0\x00\n", "HWT1 KIND 0", "HWT1 KIND 3\nab", "HWT1 KIND 0\nx", "HWT1  KIND 0\n", "HWT1 KIND  0\n", "HWT1 KIND " + strings.Repeat("1", 64) + "\n",
 			}
-			if before != snapshot(t, dir) {
-				t.Fatal("refused frame changed tree")
+			for i, input := range cases {
+				t.Run(fmt.Sprint(i), func(t *testing.T) {
+					assertFrameRefusalWritesNothing(t, name, []byte(strings.ReplaceAll(input, "KIND", name)))
+				})
+			}
+			data := payload(name)
+			complete := frame(name, data)
+			for _, tc := range []struct {
+				name  string
+				input []byte
+			}{
+				// Valid payloads isolate framing from content validation.
+				{"trailing-byte", append(bytes.Clone(complete), 'x')},
+				{"truncated-payload", complete[:len(complete)-1]},
+				{"wrong-kind", frame("authorized-key", data)},
+				{"nonzero-control-kind", frame("sshd-activate", data)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					assertFrameRefusalWritesNothing(t, name, tc.input)
+				})
 			}
 		})
+	}
+}
+
+func assertFrameRefusalWritesNothing(t *testing.T, name string, input []byte) {
+	t.Helper()
+	cfg, d, dir, _ := fixture(t)
+	before := snapshot(t, dir)
+	code, out := call(cfg, d, fileArgs("install", name), input)
+	// Compare the whole tree, including the destination, stage and lock,
+	// even if an unexpected success would also fail the result assertion.
+	unchanged := before == snapshot(t, dir)
+	if code != 1 || out != "refused input\n" || !unchanged {
+		t.Fatalf("got %d %q; tree unchanged=%t", code, out, unchanged)
 	}
 }
 
@@ -378,6 +399,50 @@ func TestFrameBlockedProducerDeadline(t *testing.T) {
 	code := run(cfg, []string{"install", "host-key"}, r, &out, d)
 	if code == 0 || out.String() != "refused input\n" || before != snapshot(t, dir) {
 		t.Fatal("blocked producer did not time out")
+	}
+}
+
+// Signal the injected deadline only when the parser asks for EOF after the
+// complete declared frame. A parser that returns early never arms the tick,
+// so it cannot accidentally pass by racing an already-expired timer.
+type eofDeadlineReader struct {
+	r         io.Reader
+	remaining int
+	tick      chan<- time.Time
+}
+
+func (r *eofDeadlineReader) Read(p []byte) (int, error) {
+	if r.remaining == 0 {
+		r.tick <- time.Unix(1, 0)
+	}
+	n, err := r.r.Read(p)
+	r.remaining -= n
+	return n, err
+}
+
+func TestWorkloadBundleMissingEOFWritesNothing(t *testing.T) {
+	cfg, d, dir, _ := fixture(t)
+	input := frame("workload-bundle", payload("workload-bundle"))
+	r, w := io.Pipe()
+	defer r.Close()
+	defer w.Close()
+	written := make(chan error, 1)
+	go func() {
+		_, err := w.Write(input)
+		written <- err
+		// Leave the writer open until run returns: payload completion is
+		// not EOF, and no real-time sleep or timeout drives this test.
+	}()
+	tick := make(chan time.Time, 1)
+	d.now = func() time.Time { return time.Unix(1, 0) }
+	d.timer = func(time.Duration) (<-chan time.Time, func()) { return tick, func() {} }
+	before := snapshot(t, dir)
+	var out bytes.Buffer
+	code := run(cfg, fileArgs("install", "workload-bundle"), &eofDeadlineReader{r, len(input), tick}, &out, d)
+	must(t, <-written)
+	unchanged := before == snapshot(t, dir)
+	if code != 1 || out.String() != "refused input\n" || !unchanged {
+		t.Fatalf("got %d %q; tree unchanged=%t", code, out.String(), unchanged)
 	}
 }
 
