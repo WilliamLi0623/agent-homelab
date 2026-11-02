@@ -118,6 +118,8 @@ reviewed skeleton. Its pass does not resolve either template artifact entry or
 establish install readiness; pinned sshd and systemd acceptance remains OPEN for
 the owner's S0-R rehearsal.
 
+See the [S0-R rehearsal results and open findings (2026-11-02)](s0r-rehearsal-20261102.md).
+
 For `homelab-ops-launch`, `ready` covers only the declared local artifact,
 recipe and notice bytes matching their digests. Preflight does not inspect ELF
 linkage, install or run the launcher, authenticate its provenance, or establish
