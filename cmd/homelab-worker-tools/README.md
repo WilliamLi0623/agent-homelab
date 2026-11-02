@@ -19,11 +19,11 @@ operation accepts additional arguments. The closed kinds are:
 | host-key-pub | `/etc/ssh/ssh_host_ed25519_key.pub` | root:root 0644 | 1 KiB |
 | authorized-key | `/etc/homelab-worker/authorized_keys` | root:root 0644 | 1 KiB |
 | run-agent-pins | `/etc/homelab-worker/pins.env` | root:root 0644 | 4 KiB |
-| harness-credential (secret) | `/etc/homelab-worker/credential.env` | root:992 0640 | 16 KiB |
+| harness-credential (secret) | `/etc/homelab-worker/credential.env` | root:4992 0640 | 16 KiB |
 | workload-bundle | `/var/lib/homelab-worker/inbox/workload.bundle` | root:root 0644 | 64 MiB |
 | sshd-activate | service-only systemd activation | root | 0 |
-| worktree | `/var/lib/homelab-worker/worktrees/worktree` | 992:992 | 0 |
-| objective | `.homelab-objective` inside that worktree | 992:992 0600 | 16 KiB |
+| worktree | `/var/lib/homelab-worker/worktrees/worktree` | 4992:4992 | 0 |
+| objective | `.homelab-objective` inside that worktree | 4992:4992 0600 | 16 KiB |
 
 The F1a bundle installer retains its fixed `workload.bundle` slot. P2 reads
 `/var/lib/homelab-worker/inbox/<effect-id>.bundle`, supplied by the enrollment
@@ -90,7 +90,15 @@ Every check is read-only. FH-2/FH-3 refuse missing, inaccessible, changed,
 wrong-type, wrong-owner/mode or multiply linked destinations. Read-only
 filesystem access can update atime; check never writes content or metadata.
 
-`exec` requires the compiled run identity UID/GID 992. It reads pins and
+The compiled run identity is UID/GID 4992, distinct from the ops service's 4991.
+S0-R measured stock Ubuntu 24.04 collisions with `systemd-resolve` at UID/GID
+992 and `crontab` at GID 991. The new IDs avoid the stock system range and the
+default first-user ID while fitting within a 16-bit unprivileged-container map.
+Installation must still verify that the numeric identity belongs exclusively
+to the dedicated run account. A different identity requires a reviewed source
+build; there is no runtime override or account lookup.
+
+`exec` requires the compiled run identity UID/GID 4992. It reads pins and
 credentials through FH-1..4, keeps a verified descriptor for
 `/usr/local/libexec/homelab-run-agent`, enables no-new-privileges, requires
 empty capability sets, and calls the shared execveat interface with argv
@@ -126,7 +134,7 @@ retain E4/I7 as a separate acceptance gate. A foreign listener is an E4/I7
 failure, not something these unit predicates prove absent. Real systemd/sshd
 activation and this listener gate remain OPEN until S0-R.
 
-P2 and P3 require effective UID 992, before any filesystem or child operation.
+P2 and P3 require effective UID 4992, before any filesystem or child operation.
 The run-owned compiled roots must already exist, with root-owned trusted
 ancestors, and preparation uses a separate run-owned `.prepare.lock` there
 (root's 0600 provisioner lock is inaccessible to the run account). Checks

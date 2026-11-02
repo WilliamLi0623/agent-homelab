@@ -20,8 +20,8 @@ const (
 	binaryPath   = "/usr/local/libexec/homelab-ops-mcp"
 	tmpPath      = "/var/lib/homelab-ops/tmp"
 	serviceUser  = "homelab-ops"
-	serviceUID   = 991
-	serviceGID   = 991
+	serviceUID   = 4991
+	serviceGID   = 4991
 	expectedUID  = 0
 	expectedGID  = 0
 	launchUser   = "HOMELAB_OPS_LAUNCH_USER"

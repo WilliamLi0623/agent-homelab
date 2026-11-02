@@ -19,8 +19,8 @@ const (
 	statePath = "/var/lib/homelab-worker/state"
 	rootsPath = "/var/lib/homelab-worker/worktrees"
 	tmuxPath  = "/usr/bin/tmux"
-	runUID    = 992
-	runGID    = 992
+	runUID    = 4992
+	runGID    = 4992
 )
 
 type kind struct {
