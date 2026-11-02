@@ -100,16 +100,22 @@ grammar, with a test that checks drift against that source. Invalid input or
 state refuses before an event. A different bundle after P1, or changed base or
 branch after P2, also refuses before intent.
 
-P1 sends `install workload-bundle` as root. P2 sends `prepare worktree` through
-`runuser -u <run-account> --`, with only the slot's P1 effect id, base and branch
-as additional argv. Its `worktree` frame has length zero. P3 sends `prepare
+P1 sends `pct exec <V> -- <worker-tools> install workload-bundle --bundle-effect <id>`
+as root, using the P1 intent's effect id (`<serial>-P1`) to publish
+`inbox/<id>.bundle`. The id must match the worker-tools grammar
+`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$` before any event is written; a test checks
+drift against the Go source. P2 sends `prepare worktree` through
+`runuser -u <run-account> --`, with `--bundle-effect <id> --base <sha> --branch <ref>`.
+Its bundle id comes from the recorded P1 intent; a different id refuses before
+any event. Its `worktree` frame has length zero. P3 sends `prepare
 objective` through the same account boundary. Bundle and objective bytes travel
 only on stdin; their digests and lengths may appear in intent, but objective
 content never appears in events or helper output. Worker-tools and run-account
 come from the pinned policy. Root never opens the worker's worktree.
 
 Every substep uses the same H/G exhaustion and separate readback discipline.
-P1 checks exact root:root `0644` file metadata, length and digest. P2 checks the
+P1 reads back with `check workload-bundle --bundle-effect <id>` using the same
+P1 intent id, and checks exact root:root `0644` file metadata, length and digest. P2 checks the
 attested canonical path under the fixed guest worktree root, HEAD, branch and
 empty status. P3 checks objective length/digest, untracked/excluded booleans and
 empty status. The `check` frames all have length zero. Only P3 success produces
@@ -189,9 +195,9 @@ P2 is one `ok <JSON>` line with exactly `path`, `canonical` (true), `head`,
 returns objective content. The fake validates account/argv/frame shape and
 models these typed results; it does not run Git or prove guest filesystem
 canonicalization, safe objective publication, the fixed Git environment or
-guest subreaper behavior. The current F1a guest tool refuses preparation, and
-its fixed bundle destination is not the design's per-effect inbox yet. Real
-F1b compatibility and the R4-B1 frame/account checks remain S0-R/OPEN.
+guest subreaper behavior. The source guest tool requires the per-effect bundle
+id for both P1 commands and for P2. Installed-tool compatibility and the
+R4-B1 frame/account checks remain S0-R/OPEN.
 
 The existing guest tool is F1a; `sshd-activate` remains refused there. The fake
 models its future result as one `ok <JSON>` line with closed `service`,

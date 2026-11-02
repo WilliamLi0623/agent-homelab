@@ -34,6 +34,8 @@ HEX = r'[0-9a-f]{64}'
 # Exact run-agent output.go grammar; the contract test detects source drift.
 BASE = r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
 BRANCH = r'^refs/heads/[a-zA-Z0-9][a-zA-Z0-9_./-]{0,255}$'
+# Exact worker-tools commands.go effectPattern; checked for source drift.
+BUNDLE_EFFECT = r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$'
 SERIAL = r'[0-9a-f]{32}'
 IDENTIFIER = r'[a-z][a-z0-9-]{0,63}'
 REASON = r'[A-Za-z0-9][A-Za-z0-9 .,:_-]{0,159}'
@@ -443,6 +445,8 @@ def validate_event(e):
         require(type(e['substep']) is str and e['substep'] in KINDS
                 and e['kind'] == KINDS[e['substep']] and e['claim'] == CLAIMS[e['substep']]
                 and type(e['arguments']) is dict, 'schema')
+        if e['substep'] == 'P1':
+            require(matches(BUNDLE_EFFECT, e['effect_id']), 'arguments')
     if e['type'] == 'exited':
         if 'delegate_receipt' in e:
             require(matches(r'UPID:' + IDENTIFIER + r':[0-9A-F]{8}:[0-9A-F]{8}:[0-9A-F]{8}:vzconfig:3[0-8][0-9]{2}:[a-z][a-z0-9-]*@(?:pam|pve):', e['delegate_receipt']), 'schema')
@@ -499,7 +503,7 @@ def effect_arguments(e, minted, policy):
         require(matches(HEX, args['bundle_digest']) and type(args['bundle_length']) is int
                 and 0 < args['bundle_length'] <= FRAME_BOUNDS['workload-bundle'], 'schema')
     elif step == 'P2':
-        require(matches(SERIAL + r'-P1', args['bundle_effect'])
+        require(matches(BUNDLE_EFFECT, args['bundle_effect'])
                 and args['bundle_effect'] == minted['serial'] + '-P1'
                 and matches(BASE, args['base']) and matches(BRANCH, args['branch']), 'schema')
     elif step == 'P3':
@@ -914,10 +918,14 @@ def preparation_inputs(options, history, serial, step):
         raise Refused('input') from None
     require(bool(objective) and b'\0' not in objective, 'input')
     bundle_args = dict(bundle_digest=hashlib.sha256(bundle).hexdigest(), bundle_length=len(bundle))
-    work_args = dict(bundle_effect=serial + '-P1', base=options['--base'], branch=options['--branch'])
+    # P2 selects the inbox published by the original P1 intent, never a new id.
+    bundle_effect = None
     for previous in history:
         if previous['type'] == 'intent' and previous['substep'] == 'P1':
             require(previous['arguments'] == bundle_args, 'input-binding')
+            bundle_effect = previous['effect_id']
+    work_args = dict(bundle_effect=bundle_effect, base=options['--base'], branch=options['--branch'])
+    for previous in history:
         if previous['type'] == 'intent' and previous['substep'] == 'P2':
             require(previous['arguments'] == work_args, 'input-binding')
     if step == 'P1':
@@ -1118,11 +1126,13 @@ class Live:
                 data = b''
         return args, data
 
-    def pct(self, vmid, op, kind, payload, arguments=None):
+    def pct(self, vmid, op, kind, payload, arguments=None, bundle_effect=None):
         argv = [PCT_PATH, 'exec', str(vmid), '--']
         if kind in ('worktree', 'objective'):
             argv += ['runuser', '-u', self.policy['run_account'], '--']
         argv += [self.policy['worker_tools'], op, kind]
+        if kind == 'workload-bundle':
+            argv += ['--bundle-effect', bundle_effect]
         if kind == 'worktree':
             argv += ['--bundle-effect', arguments['bundle_effect'], '--base', arguments['base'],
                      '--branch', arguments['branch']]
@@ -1187,9 +1197,9 @@ class Live:
                 answer.update(result='match' if good else 'mismatch', guest='exhausted')
         return answer
 
-    def preparation_check(self, step, minted, args):
+    def preparation_check(self, step, minted, args, effect_id):
         kind = KINDS[step]
-        result = self.pct(minted['vmid'], 'check', kind, b'', args)
+        result = self.pct(minted['vmid'], 'check', kind, b'', args, bundle_effect=effect_id)
         answer = dict(result='mismatch', host=result['host'], guest='not-exhausted')
         if not result['clean']:
             return answer
@@ -1239,11 +1249,12 @@ class Live:
             require(type(options['enable']) is int and options['enable'] == 1, 'readback')
         return dict(result='match', host='exhausted', guest='na')
 
-    def submit(self, serial, step, minted, args, data):
+    def submit(self, effect_id, step, minted, args, data):
         path = self.guest_path(minted['vmid'])
         if step in PREPARE_STEPS:
             return self.install_result(self.pct(minted['vmid'],
-                'install' if step == 'P1' else 'prepare', KINDS[step], data, args), KINDS[step], data)
+                'install' if step == 'P1' else 'prepare', KINDS[step], data, args,
+                bundle_effect=effect_id), KINDS[step], data)
         if step not in ('E1a', 'E1b', 'E1c'):
             return self.install_result(self.pct(minted['vmid'], 'install', KINDS[step], data), KINDS[step], data)
         if step == 'E1a':
@@ -1406,9 +1417,9 @@ class Live:
                 # Separate read-only readback after the aggregate exited record.
                 readback = lambda: self.check(serial, 'E3a', minted)
             else:
-                exited = self.submit(serial, step, minted, args, data)
+                exited = self.submit(effect_id, step, minted, args, data)
                 if step in PREPARE_STEPS:
-                    readback = lambda: self.preparation_check(step, minted, args)
+                    readback = lambda: self.preparation_check(step, minted, args, effect_id)
                 else:
                     readback = (lambda: self.config_readback(step, minted, args)) if step in ('E1a','E1b','E1c') else (
                         lambda: self.check(serial, step, minted))

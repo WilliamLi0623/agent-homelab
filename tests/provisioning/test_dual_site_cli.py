@@ -812,6 +812,7 @@ with TRACE.open('a') as f:
 def save(): STATE.write_text(json.dumps(s))
 def emit(x): print(json.dumps(x, separators=(',', ':')))
 def fail(): print('refused input'); sys.exit(1)
+def arguments_fail(): print('refused arguments'); sys.exit(1)
 if TOOL == 'pvesh' and args[0] == 'get':
     path = args[1]
     if path == '/cluster/resources': emit(s['resources'])
@@ -824,7 +825,7 @@ if TOOL == 'pvesh' and args[0] == 'get':
     else: fail()
     sys.exit(0)
 # The fake observes the durable intent BEFORE accepting a mutation.
-if (TOOL == 'pct' and args[0] in ('set', 'exec') and 'check' not in args
+if (TOOL == 'pct' and args[0] == 'set'
         or TOOL == 'pvesh' and args[0] in ('create', 'set')):
     history = [json.loads(p.read_text()) for p in sorted(EVENTS.glob('*.json'))]
     if not history or history[-1]['type'] != 'intent': fail()
@@ -849,15 +850,21 @@ if len(command) < 3 or command[0] != '/usr/local/libexec/homelab-worker-tools': 
 op, kind = command[1:3]
 extra = command[3:]
 if kind in ('worktree', 'objective') and not as_worker: fail()
-if kind == 'worktree':
+if kind == 'workload-bundle':
+    if (as_worker or op not in ('install', 'check') or len(extra) != 2
+            or extra[0] != '--bundle-effect'
+            or not re.fullmatch(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$', extra[1])): arguments_fail()
+elif kind == 'worktree':
     if (op not in ('prepare', 'check') or len(extra) != 6
             or extra[::2] != ['--bundle-effect', '--base', '--branch']
-            or not re.fullmatch(r'[0-9a-f]{32}-P1', extra[1])
-            or extra[1] != EVENTS.parent.name + '-P1'
+            or not re.fullmatch(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$', extra[1])
             or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', extra[3])
             or not re.fullmatch(r'refs/heads/[a-zA-Z0-9][a-zA-Z0-9_./-]{0,255}', extra[5])): fail()
 elif extra or (kind == 'objective' and op not in ('prepare', 'check')): fail()
 elif kind not in ('worktree', 'objective') and (as_worker or op not in ('install', 'check')): fail()
+if op in ('install', 'prepare'):
+    history = [json.loads(p.read_text()) for p in sorted(EVENTS.glob('*.json'))]
+    if not history or history[-1]['type'] != 'intent': fail()
 bounds = {'host-key':4096, 'host-key-pub':1024, 'authorized-key':1024,
           'run-agent-pins':4096, 'harness-credential':16384, 'sshd-activate':0,
           'worktree':0, 'workload-bundle':67108864, 'objective':16384}
@@ -924,9 +931,12 @@ if op in ('install', 'prepare'):
     if mode == 'sender-kill':
         # An actually killed sender is separately tested against this parser.
         fail()
-    s.setdefault('installed', {})[kind] = data.hex()
+    if kind == 'workload-bundle':
+        s.setdefault('bundles', {})[extra[1]] = data.hex()
+    else:
+        s.setdefault('installed', {})[kind] = data.hex()
     if kind == 'worktree':
-        if 'workload-bundle' not in s['installed']: fail()
+        if extra[1] not in s.get('bundles', {}): fail()
         s['worktree'] = dict(path='/var/lib/homelab-worker/worktrees/task-one', canonical=True,
                              head=extra[3], branch=extra[5], status='')
     if kind == 'objective' and 'worktree' not in s: fail()
@@ -962,8 +972,10 @@ elif op == 'check':
         match = s.get('installed',{}).get(kind) == data.hex()
         print('match' if match else 'mismatch'); sys.exit(0 if match else 1)
     else:
-        if data or kind not in s.get('installed',{}): fail()
-        payload = bytes.fromhex(s['installed'][kind])
+        installed = s.get('bundles', {}) if kind == 'workload-bundle' else s.get('installed', {})
+        key = extra[1] if kind == 'workload-bundle' else kind
+        if data or key not in installed: fail()
+        payload = bytes.fromhex(installed[key])
         size = len(payload) + (1 if mode == 'bundle-size' else 0)
         digest = '0'*64 if mode == 'bundle-digest' else hashlib.sha256(payload).hexdigest()
         perm = '0600' if mode == 'bundle-mode' else '0644'
@@ -1567,6 +1579,87 @@ class EnrollPrepareContracts(EnrollExecutableFixture):
             args = self.prepare_args(); args[args.index('--branch') + 1] = branch
             self.assertEqual(self.e.parse(args)[1]['--branch'], branch)
 
+    def test_bundle_effect_grammar_matches_worker_tools_source(self):
+        source = (ROOT / 'cmd/homelab-worker-tools/commands.go').read_text()
+        pattern = re.search(r'effectPattern\s*= regexp.MustCompile\("([^"]+)"\)', source)[1]
+        self.assertEqual(self.e.BUNDLE_EFFECT, pattern)
+        fake_patterns = re.findall(r"re.fullmatch\(r'(\^\[a-zA-Z0-9\][^']+)'", FAKE_ENROLL_COMMAND)
+        self.assertEqual(fake_patterns, [pattern, pattern])
+
+    def test_prepare_malformed_p1_effect_refuses_before_any_event(self):
+        self.probed()
+        original = self.e.event
+        for effect_id in ('', '-bad', '../bundle', 'a' * 65, 'bundle\n', 'bundl\u00e9'):
+            def malformed(*args, **kwargs):
+                candidate = original(*args, **kwargs)
+                if candidate['type'] == 'intent' and candidate['substep'] == 'P1':
+                    candidate['effect_id'] = effect_id
+                return candidate
+            with self.subTest(effect_id=effect_id), mock.patch.object(self.e, 'event', side_effect=malformed):
+                self.refused_prepare()
+        self.assertEqual(self.records(), [])
+
+    def test_prepare_p1_checks_bundle_effect_grammar_before_any_event(self):
+        self.probed()
+        with mock.patch.object(self.e, 'BUNDLE_EFFECT', r'^different$'):
+            self.refused_prepare()
+        self.assertEqual(self.records(), [])
+
+    def test_prepare_p2_different_bundle_effect_refuses_before_any_event(self):
+        self.before_step('P2')
+        original = self.e.preparation_inputs
+        def different(*args):
+            arguments, data = original(*args)
+            return dict(arguments, bundle_effect=self.serial + '-P2'), data
+        with mock.patch.object(self.e, 'preparation_inputs', side_effect=different):
+            self.refused_prepare()
+        self.assertEqual(self.records(), [])
+
+    def test_prepare_p1_p2_share_recorded_bundle_effect(self):
+        self.probed()
+        self.assertEqual(self.prepare(), (0, 'ok prepare state=preparing\n'))
+        effect_id = self.effect_rows('P1')[0]['effect_id']
+        self.assertNotEqual(effect_id, 'workload')
+        self.load_platform()
+        self.assertEqual(self.platform['bundles'], {effect_id: self.bundle_bytes.hex()})
+        self.assertEqual(self.prepare(), (0, 'ok prepare state=preparing\n'))
+        self.assertEqual(self.effect_rows('P2')[0]['arguments']['bundle_effect'], effect_id)
+        guest = [r['argv'] for r in self.records() if r['tool'] == 'pct']
+        self.assertEqual(len(guest), 4)
+        for argv, operation, kind in zip(guest, ('install', 'check', 'prepare', 'check'),
+                                        ('workload-bundle', 'workload-bundle', 'worktree', 'worktree')):
+            start = argv.index(self.policy['worker_tools'])
+            expected = [operation, kind, '--bundle-effect', effect_id]
+            if kind == 'worktree': expected += ['--base', self.base, '--branch', self.branch]
+            self.assertEqual(argv[start + 1:], expected)
+
+    def test_fake_bundle_arguments_and_per_effect_storage(self):
+        self.probed()
+        prefix = [self.e.PCT_PATH, 'exec', '3000', '--', self.policy['worker_tools']]
+        def guest(operation, extra, payload=b''):
+            return subprocess.run(prefix + [operation, 'workload-bundle'] + extra,
+                input=self.e.frame('workload-bundle', payload), capture_output=True, timeout=10)
+        for operation in ('install', 'check'):
+            for extra in ([], ['--bundle-effect'], ['--wrong', 'A_1'],
+                          ['--bundle-effect', 'A_1', '--extra', 'x'],
+                          *(['--bundle-effect', value] for value in
+                            ('', '-bad', '../bundle', 'a' * 65, 'bundle\n', 'bundl\u00e9'))):
+                before = self.fake_state.read_bytes()
+                result = guest(operation, extra, self.bundle_bytes if operation == 'install' else b'')
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (1, b'refused arguments\n', b''))
+                self.assertEqual(self.fake_state.read_bytes(), before)
+        self.append(self.serial, 'intent', **self.intent(self.serial, 'P1'))
+        for effect_id in ('A_1-other', '9' * 64):
+            self.assertEqual(guest('install', ['--bundle-effect', effect_id], self.bundle_bytes).returncode, 0)
+            self.assertEqual(guest('check', ['--bundle-effect', effect_id]).returncode, 0)
+        before = self.fake_state.read_bytes()
+        self.assertNotEqual(guest('check', ['--bundle-effect', 'missing']).returncode, 0)
+        self.assertEqual(self.fake_state.read_bytes(), before)
+        self.load_platform()
+        self.assertEqual(self.platform['bundles'], {
+            'A_1-other': self.bundle_bytes.hex(), '9' * 64: self.bundle_bytes.hex()})
+
     def test_prepare_intent_argument_schema_and_control_frame_guards(self):
         minted = self.histories(self.serial)[0]
         for step, changes in {
@@ -1614,8 +1707,9 @@ class EnrollPrepareContracts(EnrollExecutableFixture):
         tool = self.policy['worker_tools']
         user = ['runuser', '-u', self.policy['run_account'], '--', tool]
         work_args = ['--bundle-effect', self.serial + '-P1', '--base', self.base, '--branch', self.branch]
-        expected_argv = [prefix + [tool, 'install', 'workload-bundle'],
-                         prefix + [tool, 'check', 'workload-bundle'],
+        bundle_args = ['--bundle-effect', self.effect_rows('P1')[0]['effect_id']]
+        expected_argv = [prefix + [tool, 'install', 'workload-bundle'] + bundle_args,
+                         prefix + [tool, 'check', 'workload-bundle'] + bundle_args,
                          prefix + user + ['prepare', 'worktree'] + work_args,
                          prefix + user + ['check', 'worktree'] + work_args,
                          prefix + user + ['prepare', 'objective'],
