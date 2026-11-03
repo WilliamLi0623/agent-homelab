@@ -21,7 +21,7 @@ Mask expectations are data in the skeleton comments, not install commands:
 
 | Unit | Sanitary template state | Enrollment state |
 | --- | --- | --- |
-| `ssh.socket` | `/etc/systemd/system/ssh.socket` is a root-owned symlink with literal target `/dev/null`; no `*.wants` directory wants it. | Remains masked permanently. |
+| `ssh.socket` | `/etc/systemd/system/ssh.socket` is a root-owned symlink with literal target `/dev/null`; no `*.wants`, `*.requires` or `*.upholds` directory references it. | Remains masked permanently. |
 | `ssh.service` | `/etc/systemd/system/ssh.service` is a root-owned symlink with literal target `/dev/null`. | Remains masked until E3a, which uses service activation only. |
 
 The checker never unmasks, enables or starts either unit. Offline links do not
@@ -95,9 +95,10 @@ The tree is untrusted data. The census uses descriptor-relative no-follow
 traversal, checks directory and entry metadata for changes, and refuses more
 than 200,000 entries, more than 128 directory levels, unreadable directories,
 or traversal onto another device. Ordinary unrelated symlinks are opaque
-leaves; they never authorize traversal outside the rootfs. A symlink named
-`*.wants` refuses because its contents cannot be inspected safely. Masks and
-wants-link targets are read as link text only; `/dev/null` is never opened.
+leaves; they never authorize traversal outside the rootfs. Entries named
+`*.wants`, `*.requires` or `*.upholds` must be physical directories; symlinks
+refuse because their contents cannot be inspected safely. Masks and dependency
+link targets are read as link text only; `/dev/null` is never opened.
 These metadata checks do not establish an atomic snapshot or protect against
 every same-timestamp rewrite or mount alias; the owner must supply immutable,
 unmounted offline evidence.
@@ -111,9 +112,13 @@ The checker requires all of the following:
   `Match User` and `ForceCommand <worker-tools> exec`. The file is root-owned,
   singly linked and `0644`, with root-owned ancestry that has no group/other
   write permission or special mode bits. Even one extra directive refuses.
-- Both masks described above. The census checks every physical `*.wants`
-  directory in the supplied tree for an entry named `ssh.socket` or a symlink
-  whose target basename is `ssh.socket`, including aliases.
+- Both masks described above. The census checks every physical `*.wants`,
+  `*.requires` and `*.upholds` directory in the supplied tree for an entry named
+  `ssh.socket` or a symlink whose target basename is `ssh.socket`, including
+  aliases. All three use the existing `socket_wants` refusal category. The stock
+  Ubuntu 24.04 image ships `/etc/systemd/system/ssh.service.requires/ssh.socket`;
+  the template recipe must remove this link so that the permanently masked
+  socket does not prevent service-only activation at E3a.
 - No entry of any type named `/etc/ssh/ssh_host_*`, no `authorized_keys` or
   `authorized_keys2` anywhere under the run home, and no entry at the compiled
   authorization destination. No `credential.env` or `pins.env` under

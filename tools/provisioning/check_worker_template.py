@@ -3,7 +3,7 @@
 
 Explicit inputs only. Never execute rootfs content, invoke sshd/systemd, read
 ambient configuration, follow links, write files, or contact a network service.
-The only links interpreted as policy data are masks and wants entries.
+The only links interpreted as policy data are masks and wants/requires/upholds entries.
 """
 import argparse
 from contextlib import contextmanager
@@ -295,9 +295,9 @@ def scan_tree(root, home):
             require(path not in ("/etc/homelab-worker/credential.env", "/etc/homelab-worker/pins.env"),
                     "credential")
             require(path != "/etc/ssh/sshrc", "sshrc")
-            if name.endswith(".wants"):
+            if name.endswith((".wants", ".requires", ".upholds")):
                 require(stat.S_ISDIR(info.st_mode), "socket_wants")
-            if parts and parts[-1].endswith(".wants"):
+            if parts and parts[-1].endswith((".wants", ".requires", ".upholds")):
                 require(name != "ssh.socket", "socket_wants")
                 if stat.S_ISLNK(info.st_mode):
                     target = os.readlink(name, dir_fd=fd)
