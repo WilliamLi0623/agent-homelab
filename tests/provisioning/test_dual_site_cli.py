@@ -800,6 +800,203 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 
 
+class EnrollWorkerResultContracts(EnrollFixture):
+    # S0R-REAL-FORMATS.txt, supplied by the independent rehearsal verifier.
+    # Keep these literals independent of both the helper and executable fakes.
+    SSHD = ('ok service_load=loaded service_file=enabled service_active=active '
+            'service_sub=running service_result=success service_job=false '
+            'service_main_pid=<int> socket_load=masked socket_active=inactive socket_job=false')
+    WORKTREE = 'ok canonical=true head_match=true branch_match=true clean=true hooks_absent=true'
+    OBJECTIVE = 'ok sha256=<64hex> length=<int> untracked=true excluded=true clean=true'
+
+    def setUp(self):
+        super().setUp()
+        self.live = self.e.Live(self.store())
+        self.objective = 'synthetic-objective-conformance λ\n'.encode()
+        self.digest = hashlib.sha256(self.objective).hexdigest()
+        self.cases = {
+            'E3a': (self.SSHD.replace('<int>', '42').encode() + b'\n', b'', {}),
+            'P2': (self.WORKTREE.encode() + b'\n', b'',
+                   dict(bundle_effect='a' * 32 + '-P1', base='e' * 40, branch='refs/heads/result')),
+            'P3': (self.OBJECTIVE.replace('<64hex>', self.digest).replace(
+                   '<int>', str(len(self.objective))).encode() + b'\n', self.objective,
+                   dict(objective_digest=self.digest, objective_length=len(self.objective))),
+        }
+
+    def result(self, output, **changes):
+        return dict(dict(output=output, status=0, host='exhausted', clean=True), **changes)
+
+    def readback(self, step, result, data, args):
+        with mock.patch.object(self.live, 'pct', return_value=result), \
+                mock.patch.object(self.live, 'payload', return_value=({}, data)):
+            if step in self.e.PREPARE_STEPS:
+                return self.live.preparation_check(step, dict(vmid=3000), args, 'a' * 32 + '-P1')
+            return self.live.check('a' * 32, step, dict(vmid=3000))
+
+    def assert_success(self, step, line, data, args):
+        exited = self.live.install_result(self.result(line), self.e.KINDS[step], data)
+        self.assertTrue(self.e.boundary_ok(exited, self.e.BOUNDARIES[step]), exited)
+        self.assertEqual(exited['guest'], 'exhausted')
+        if step == 'E3a':
+            self.assertEqual(exited['delegate'], 'terminal')
+        self.assertEqual(self.readback(step, self.result(line), data, args),
+                         dict(result='match', host='exhausted', guest='exhausted'))
+        self.e.validate_event(self.e.event('exited', 'a' * 32, 1, self.live.store.digests,
+                                         effect_id='a' * 32 + '-' + step, **exited))
+
+    def test_rehearsal_success_lines_on_submission_and_readback(self):
+        for step, (line, data, args) in self.cases.items():
+            with self.subTest(step=step):
+                self.assert_success(step, line, data, args)
+        for pid in ('1', '4294967295'):
+            self.assert_success('E3a', self.SSHD.replace('<int>', pid).encode() + b'\n', b'', {})
+
+    def test_go_format_literals_match_rehearsal_and_parsers(self):
+        sources = ROOT / 'cmd/homelab-worker-tools'
+        sshd = re.findall(r'fmt\.Sprintf\("(ok [^"\n]+)"', (sources / 'sshd.go').read_text())
+        prep = (sources / 'preparation_linux.go').read_text()
+        worktree = re.findall(r'return "(ok [^"\n]+)", 0', prep)
+        objective = re.findall(r'fmt\.Sprintf\("(ok [^"\n]+)"', prep)
+        self.assertEqual(sshd, [self.SSHD.replace('<int>', '%d')])
+        self.assertEqual(worktree, [self.WORKTREE])
+        self.assertEqual(objective, [self.OBJECTIVE.replace('<64hex>', '%x').replace('<int>', '%d')])
+        lines = (sshd[0].replace('%d', '42'), worktree[0],
+                 objective[0].replace('%x', self.digest).replace('%d', str(len(self.objective))))
+        for step, line in zip(self.cases, lines):
+            _, data, args = self.cases[step]
+            self.assert_success(step, line.encode() + b'\n', data, args)
+
+    def deviations(self, line):
+        fields = line[:-1].split(b' ')
+        for index, field in enumerate(fields[1:], 1):
+            key, value = field.split(b'=')
+            for wrong in (b'wrong', b'', b'false' if value == b'true' else b'true'):
+                yield key.decode() + '-value-' + wrong.decode(), b' '.join(
+                    fields[:index] + [key + b'=' + wrong] + fields[index + 1:]) + b'\n'
+            yield key.decode() + '-missing', b' '.join(fields[:index] + fields[index + 1:]) + b'\n'
+            yield key.decode() + '-duplicate', b' '.join(fields + [field]) + b'\n'
+            if index < len(fields) - 1:
+                swapped = fields.copy()
+                swapped[index], swapped[index + 1] = swapped[index + 1], swapped[index]
+                yield key.decode() + '-reordered', b' '.join(swapped) + b'\n'
+            if value in (b'true', b'false'):
+                for wrong in (value.title(), value.upper(), b'1', b'0'):
+                    yield key.decode() + '-bool-' + wrong.decode(), line.replace(field, key + b'=' + wrong)
+        for label, changed in (
+                ('extra', line[:-1] + b' unexpected=true\n'),
+                ('listener', line[:-1] + b' listener_main_pid=true\n'),
+                ('crlf', line[:-1] + b'\r\n'), ('trailing-text', line[:-1] + b' trailing\n'),
+                ('two-lines', line * 2), ('empty-line', line + b'\n'),
+                ('no-lf', line[:-1]), ('leading-space', b' ' + line),
+                ('trailing-space', line[:-1] + b' \n'), ('double-space', line.replace(b' ', b'  ', 1)),
+                ('tab', line.replace(b' ', b'\t', 1)), ('non-ascii', line[:-1] + b'\xff\n')):
+            yield label, changed
+
+    def assert_rejected(self, step, line, data, args):
+        exited = self.live.install_result(self.result(line), self.e.KINDS[step], data)
+        self.assertFalse(self.e.boundary_ok(exited, self.e.BOUNDARIES[step]), exited)
+        self.assertEqual(exited['guest'], 'not-exhausted')
+        observed = self.readback(step, self.result(line), data, args)
+        self.assertEqual(observed, dict(result='mismatch', host='exhausted', guest='not-exhausted'))
+        # Exercise settlement too: an invalid completion cannot start readback;
+        # an invalid separate readback cannot settle a successful submission.
+        with mock.patch.object(self.live.store, 'record') as record:
+            readback = mock.Mock(side_effect=AssertionError('readback after failed boundary'))
+            self.live.finish('a' * 32, 'a' * 32 + '-' + step, step, exited, readback)
+            readback.assert_not_called()
+            self.assertEqual(record.call_args.kwargs['result'], 'failed')
+            good = self.live.install_result(self.result(self.cases[step][0]), self.e.KINDS[step], data)
+            self.live.finish('a' * 32, 'a' * 32 + '-' + step, step, good, lambda: observed)
+            self.assertEqual(record.call_args.kwargs['result'], 'failed')
+
+    def test_each_field_and_line_deviation_fails_closed(self):
+        for step, (line, data, args) in self.cases.items():
+            for label, changed in self.deviations(line):
+                with self.subTest(step=step, deviation=label):
+                    self.assert_rejected(step, changed, data, args)
+
+    def test_numeric_digest_and_obsolete_format_deviations(self):
+        for step, key, good, bad in (
+                ('E3a', b'service_main_pid', b'42', (b'0', b'-1', b'+42', b'042', b'4.2', b'True', '４２'.encode())),
+                ('P3', b'length', str(len(self.objective)).encode(),
+                 (b'0', b'-1', b'+1', b'01', b'1.0', b'True', str(len(self.objective) + 1).encode())),
+                ('P3', b'sha256', self.digest.encode(),
+                 (b'0' * 64, self.digest.upper().encode(), b'a' * 63, b'a' * 65, b'g' * 64))):
+            line, data, args = self.cases[step]
+            for wrong in bad:
+                with self.subTest(step=step, field=key, wrong=wrong):
+                    self.assert_rejected(step, line.replace(key + b'=' + good, key + b'=' + wrong), data, args)
+        legacy = {
+            'E3a': dict(service=dict(LoadState='loaded', UnitFileState='enabled', ActiveState='active',
+                         SubState='running', Result='success', Job='', MainPID=42),
+                        socket=dict(LoadState='masked', ActiveState='inactive', Job=''),
+                        listener_main_pid=True, foreign_listener=False),
+            'P2': dict(path='/var/lib/homelab-worker/worktrees/task-one', canonical=True,
+                       head='e' * 40, branch='refs/heads/result', status=''),
+            'P3': dict(size=len(self.objective), sha256=self.digest, untracked=True, excluded=True, status=''),
+        }
+        for step, (_, data, args) in self.cases.items():
+            for line in (b'ok stored\n', b'ok ' + hashlib.sha256(data).hexdigest().encode() + b'\n',
+                         b'ok ' + json.dumps(legacy[step]).encode() + b'\n'):
+                with self.subTest(step=step, obsolete=line):
+                    self.assert_rejected(step, line, data, args)
+
+    def test_success_line_does_not_override_process_evidence(self):
+        for step, (line, data, args) in self.cases.items():
+            for changes in (dict(status=7), dict(host='not-exhausted'), dict(clean=False)):
+                with self.subTest(step=step, changes=changes):
+                    result = self.result(line, **changes)
+                    exited = self.live.install_result(result, self.e.KINDS[step], data)
+                    self.assertFalse(self.e.boundary_ok(exited, self.e.BOUNDARIES[step]))
+                    observed = self.readback(step, result, data, args)
+                    self.assertFalse(observed['result'] == 'match' and observed['host'] == 'exhausted')
+
+    def test_refusal_vocabulary_comes_from_worker_source_and_always_fails(self):
+        refusals = {line for path in (ROOT / 'cmd/homelab-worker-tools').glob('*.go')
+                    if not path.name.endswith('_test.go')
+                    for line in re.findall(r'"(refused [a-z-]+)"', path.read_text())}
+        self.assertTrue(refusals)
+        self.assertEqual(set(self.e.WORKER_REFUSALS), refusals)
+        for step in (*self.cases, 'E2a', 'E2b', 'P1'):
+            _, data, args = self.cases.get(step, (b'', b'synthetic-payload', {}))
+            for refusal in sorted(refusals):
+                for status in (0, 1, 2):
+                    with self.subTest(step=step, refusal=refusal, status=status):
+                        result = self.result(refusal.encode() + b'\n', status=status)
+                        exited = self.live.install_result(result, self.e.KINDS[step], data)
+                        self.assertEqual(exited['provisioner'], refusal)
+                        self.assertEqual(exited['guest'], 'exhausted')
+                        self.assertFalse(self.e.boundary_ok(exited, self.e.BOUNDARIES[step]))
+                        self.e.validate_event(self.e.event('exited', 'a' * 32, 1, self.live.store.digests,
+                                                         effect_id='a' * 32 + '-' + step, **exited))
+                        observed = self.readback(step, result, data, args)
+                        self.assertEqual(observed['guest'], 'exhausted')
+                        self.assertEqual(observed['result'], {
+                            'refused input': 'refused-input', 'refused destination': 'refused-destination'
+                        }.get(refusal, 'mismatch'))
+            for line in (b'refused unknown\n', b'refused delegate\n', b'refused input extra\n',
+                         b'refused predicate\r\n', b'refused child\nrefused child\n'):
+                exited = self.live.install_result(self.result(line), self.e.KINDS[step], data)
+                self.assertEqual(exited['guest'], 'not-exhausted')
+                self.assertEqual(self.readback(step, self.result(line), data, args)['guest'], 'not-exhausted')
+
+    def test_file_kind_protocols_remain_unchanged(self):
+        data = b'synthetic-file-payload\n'
+        digest = hashlib.sha256(data).hexdigest().encode()
+        for step in ('E2a', 'E2e', 'E2b', 'E2c', 'E2d', 'P1'):
+            kind = self.e.KINDS[step]
+            secret = kind in self.e.SECRET_KINDS
+            line = b'ok stored\n' if secret else b'ok ' + digest + b'\n'
+            exited = self.live.install_result(self.result(line), kind, data)
+            self.assertTrue(self.e.boundary_ok(exited, self.e.BOUNDARIES[step]))
+            check = b'match\n' if secret else (
+                b'ok uid=0 gid=0 mode=0644 nlink=1 size=' + str(len(data)).encode() + b' sha256=' + digest + b'\n')
+            args = dict(bundle_length=len(data), bundle_digest=digest.decode())
+            self.assertEqual(self.readback(step, self.result(check), data, args)['result'], 'match')
+            if secret:
+                self.assertEqual(self.readback(step, self.result(b'mismatch\n'), data, args)['result'], 'mismatch')
+
+
 # These are executable fakes, not mocks of the process or event boundary.
 # Their only paths come from this harness, embedded in a private script.
 FAKE_ENROLL_COMMAND = r'''
@@ -811,6 +1008,15 @@ with TRACE.open('a') as f:
     f.write(json.dumps(dict(tool=TOOL, argv=args, stdin=raw.hex(), env=dict(os.environ)))+'\n')
 def save(): STATE.write_text(json.dumps(s))
 def emit(x): print(json.dumps(x, separators=(',', ':')))
+def result_line(fields):
+    def text(value): return str(value).lower() if type(value) is bool else str(value)
+    return 'ok ' + ' '.join(key + '=' + text(value) for key, value in fields.items())
+def completion(kind, data):
+    if kind == 'sshd-activate': return result_line(s['sshd'])
+    if kind == 'worktree': return 'ok canonical=true head_match=true branch_match=true clean=true hooks_absent=true'
+    if kind == 'objective':
+        return 'ok sha256='+hashlib.sha256(data).hexdigest()+' length='+str(len(data))+' untracked=true excluded=true clean=true'
+    return 'ok stored' if kind in ('host-key', 'harness-credential') else 'ok '+hashlib.sha256(data).hexdigest()
 def fail(): print('refused input'); sys.exit(1)
 def arguments_fail(): print('refused arguments'); sys.exit(1)
 if TOOL == 'pvesh' and args[0] == 'get':
@@ -924,9 +1130,9 @@ if op in ('install', 'prepare'):
             time.sleep(.25)
             os._exit(0)
         os.waitpid(pid, 0)
-    if mode == 'nonzero': print('ok stored'); sys.exit(7)
+    if mode == 'nonzero': print(completion(kind, data)); sys.exit(7)
     if mode == 'lost': sys.exit(0)
-    if mode == 'ambiguous': print('ok stored\nok stored'); sys.exit(0)
+    if mode == 'ambiguous': print(completion(kind, data)+'\n'+completion(kind, data)); sys.exit(0)
     if mode == 'guest-not-exhausted': print('not-exhausted'); sys.exit(1)
     if mode == 'sender-kill':
         # An actually killed sender is separately tested against this parser.
@@ -937,37 +1143,36 @@ if op in ('install', 'prepare'):
         s.setdefault('installed', {})[kind] = data.hex()
     if kind == 'worktree':
         if extra[1] not in s.get('bundles', {}): fail()
-        s['worktree'] = dict(path='/var/lib/homelab-worker/worktrees/task-one', canonical=True,
-                             head=extra[3], branch=extra[5], status='')
+        s['worktree'] = dict(head=extra[3], branch=extra[5])
     if kind == 'objective' and 'worktree' not in s: fail()
     if mode == 'wrong-secret' and data: s['installed'][kind] = bytes([data[0]^1]).hex()+data[1:].hex()
     save()
-    if kind == 'sshd-activate': print('ok '+json.dumps(s['sshd'],separators=(',',':')))
-    else: print('ok stored' if kind in ('host-key','harness-credential','worktree') else 'ok '+hashlib.sha256(data).hexdigest())
+    print(completion(kind, data))
 elif op == 'check':
     if mode == 'check-not-exhausted': print('not-exhausted'); sys.exit(1)
     if mode == 'check-refused': print('refused destination'); sys.exit(1)
     if mode == 'check-lost': sys.exit(0)
-    if kind == 'sshd-activate': print('ok '+json.dumps(s['sshd'],separators=(',',':')))
+    if kind == 'sshd-activate': print(result_line(s['sshd']))
     elif kind == 'worktree':
         if data or 'worktree' not in s: fail()
-        value = s['worktree'].copy()
-        changes = {'worktree-path': ('path', '/var/lib/homelab-worker/worktrees-other/task-one'),
-                   'worktree-canonical': ('canonical', False), 'worktree-head': ('head', '0'*40),
-                   'worktree-branch': ('branch', 'refs/heads/wrong'), 'worktree-status': ('status', '?? objective'),
+        value = dict(canonical=True, head_match=s['worktree']['head'] == extra[3],
+                     branch_match=s['worktree']['branch'] == extra[5], clean=True, hooks_absent=True)
+        changes = {'worktree-hooks': ('hooks_absent', False),
+                   'worktree-canonical': ('canonical', False), 'worktree-head': ('head_match', False),
+                   'worktree-branch': ('branch_match', False), 'worktree-status': ('clean', False),
                    'worktree-extra': ('unexpected', True)}
         if mode in changes: value[changes[mode][0]] = changes[mode][1]
-        print('ok '+json.dumps(value,separators=(',',':')))
+        print(result_line(value))
     elif kind == 'objective':
         if data or kind not in s.get('installed', {}): fail()
         payload = bytes.fromhex(s['installed'][kind])
-        value = dict(size=len(payload), sha256=hashlib.sha256(payload).hexdigest(),
-                     untracked=True, excluded=True, status='')
-        changes = {'objective-digest': ('sha256', '0'*64), 'objective-size': ('size', len(payload)+1),
-                   'objective-size-bool': ('size', True), 'objective-tracked': ('untracked', False),
-                   'objective-excluded': ('excluded', False), 'objective-status': ('status', ' M tracked')}
+        value = dict(sha256=hashlib.sha256(payload).hexdigest(), length=len(payload),
+                     untracked=True, excluded=True, clean=True)
+        changes = {'objective-digest': ('sha256', '0'*64), 'objective-length': ('length', len(payload)+1),
+                   'objective-length-bool': ('length', True), 'objective-tracked': ('untracked', False),
+                   'objective-excluded': ('excluded', False), 'objective-status': ('clean', False)}
         if mode in changes: value[changes[mode][0]] = changes[mode][1]
-        print('ok '+json.dumps(value,separators=(',',':')))
+        print(result_line(value))
     elif kind in ('host-key','harness-credential'):
         match = s.get('installed',{}).get(kind) == data.hex()
         print('match' if match else 'mismatch'); sys.exit(0 if match else 1)
@@ -1002,8 +1207,9 @@ class EnrollExecutableFixture(EnrollFixture):
                         description=json.dumps(dict(CardID='card-one', Profile='standard',Key='card-one:attempt:1:create',VMID=3000,Template=3900,
                             Binding=dict(Kind='lxc',Node='pve-node',Host='192.0.2.10',HostKey=fp)))),
             status=dict(status='running',boot_id='1'*32), pending=[],rules=[],options=dict(enable=0),
-            sshd=dict(service=dict(LoadState='loaded',UnitFileState='enabled',ActiveState='active',SubState='running',Result='success',Job='',MainPID=42),
-                      socket=dict(LoadState='masked',ActiveState='inactive',Job=''),listener_main_pid=True,foreign_listener=False),
+            sshd=dict(service_load='loaded', service_file='enabled', service_active='active',
+                      service_sub='running', service_result='success', service_job=False, service_main_pid=42,
+                      socket_load='masked', socket_active='inactive', socket_job=False),
             upid='UPID:pve-node:00000001:00000002:00000003:vzconfig:3000:root@pam:')
         self.save_platform()
         for tool, constant in (('pct','PCT_PATH'),('pvesh','PVESH_PATH')):
@@ -1187,17 +1393,17 @@ class EnrollLiveContracts(EnrollExecutableFixture):
         self.assertEqual(self.store().state(self.serial)['state'],'held')
         self.assert_guard('destroy-key')
 
-    def test_sshd_socket_failed_pending_and_foreign_listener_hold(self):
-        for target,key,value in (('socket','LoadState','loaded'),('socket','ActiveState','active'),
-                                 ('socket','MainPID',42),('service','Result','exit-code'),
-                                 ('service','Job','pending'),('service','MainPID',0),
-                                 ('service','MainPID',True),('top','listener_main_pid',False),
-                                 ('top','foreign_listener',True)):
-            with self.subTest(target=target,key=key):
+    def test_sshd_socket_failed_pending_and_unexpected_fields_hold(self):
+        for key,value in (('socket_load','loaded'),('socket_active','active'),
+                          ('socket_main_pid',42),('service_result','exit-code'),
+                          ('service_job',True),('service_main_pid',0),
+                          ('service_main_pid',True),('listener_main_pid',True),
+                          ('foreign_listener',False)):
+            with self.subTest(key=key):
                 f=EnrollLiveContracts('runTest');f.setUp()
                 try:
                     f.through('E2e')
-                    (f.platform['sshd'] if target=='top' else f.platform['sshd'][target])[key]=value
+                    f.platform['sshd'][key]=value
                     f.save_platform();self.assertEqual(f.call('enroll')[0],0)
                     self.assertEqual(f.store().state(f.serial)['state'],'held')
                 finally:f.doCleanups()
@@ -1328,7 +1534,7 @@ class EnrollLiveContracts(EnrollExecutableFixture):
                     raw = bytes.fromhex(f.platform['installed']['harness-credential'])
                     f.platform['installed']['harness-credential'] = (raw[:-2] + b'x\n').hex()
                 else:
-                    f.platform['sshd']['service']['Job'] = 'pending'
+                    f.platform['sshd']['service_job'] = True
                 f.save_platform()
                 self.assertEqual(f.call('verify')[0], 0)
                 self.assertEqual(f.store().state(f.serial)['state'], 'held')
@@ -1829,9 +2035,9 @@ class EnrollPrepareContracts(EnrollExecutableFixture):
 
     def test_prepare_typed_readback_mismatches_hold(self):
         cases = [('P1', 'bundle-digest'), ('P1', 'bundle-size'), ('P1', 'bundle-mode'),
-                 ('P2', 'worktree-path'), ('P2', 'worktree-canonical'), ('P2', 'worktree-head'),
+                 ('P2', 'worktree-hooks'), ('P2', 'worktree-canonical'), ('P2', 'worktree-head'),
                  ('P2', 'worktree-branch'), ('P2', 'worktree-status'), ('P2', 'worktree-extra'),
-                 ('P3', 'objective-digest'), ('P3', 'objective-size'), ('P3', 'objective-size-bool'),
+                 ('P3', 'objective-digest'), ('P3', 'objective-length'), ('P3', 'objective-length-bool'),
                  ('P3', 'objective-tracked'), ('P3', 'objective-excluded'), ('P3', 'objective-status')]
         for step, mode in cases:
             with self.subTest(step=step, mode=mode):

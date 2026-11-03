@@ -115,10 +115,11 @@ come from the pinned policy. Root never opens the worker's worktree.
 
 Every substep uses the same H/G exhaustion and separate readback discipline.
 P1 reads back with `check workload-bundle --bundle-effect <id>` using the same
-P1 intent id, and checks exact root:root `0644` file metadata, length and digest. P2 checks the
-attested canonical path under the fixed guest worktree root, HEAD, branch and
-empty status. P3 checks objective length/digest, untracked/excluded booleans and
-empty status. The `check` frames all have length zero. Only P3 success produces
+P1 intent id, and checks exact root:root `0644` file metadata, length and digest.
+P2 requires the guest's canonical-worktree, HEAD-match, branch-match, clean and
+hooks-absent attestations. P3 compares objective length/digest with the helper's
+own bytes and requires untracked/excluded/clean attestations. The `check`
+frames all have length zero. Only P3 success produces
 `prepared`; failures, missing evidence or an interrupted intent hold the slot.
 No preparation invocation starts a run or removes the D9 sticky block.
 
@@ -169,13 +170,14 @@ back absence. Key destruction always requires separate exact owner approval.
 public-key digest; checks both secret payloads, authorized key, pins and the
 E3a typed predicates. The service must be loaded/enabled, active/running,
 successful, job-free, with a nonzero integer MainPID. The socket must be
-masked/inactive/job-free; MainPID is never accepted on the socket. Foreign
-listeners or a false listener/MainPID binding refuse. The owner/verifier must
-still independently prove I7's effective `sshd -T` and listener-to-policy
+masked/inactive/job-free; MainPID is never accepted on the socket. Worker-tools
+does not report listener binding or foreign listeners. Listener binding stays
+an E4/I7 evidence item outside the guest result protocol. The owner/verifier must
+independently prove I7's effective `sshd -T` and listener-to-policy
 binding, E5 authentication, and firewall enforcement. Helper checks alone do
 not establish those live facts or remove the D9 create-to-start sticky block.
 
-## Fake protocol and remaining integration gates
+## Worker result protocol and remaining integration gates
 
 The fakes model closed JSON for cluster resources (`vmid`, `type`, `node`,
 `pool`, `status`), config (`tags`, `description`, `net0`), current status
@@ -187,25 +189,51 @@ JSON schemas are not established here**. A real read-only boot-ID adapter and
 reviewed schema compatibility are prerequisites to enabling real transport.
 No uptime sample is substituted for a boot ID.
 
-G3 extends that fixture contract for the future guest preparation/check path.
-P2 completion is `ok stored`; P3 completion is `ok <sha256>`. The readback for
-P2 is one `ok <JSON>` line with exactly `path`, `canonical` (true), `head`,
-`branch`, and `status` (empty). P3 readback has exactly integer `size`, `sha256`,
-`untracked` (true), `excluded` (true), and `status` (empty). Neither response
-returns objective content. The fake validates account/argv/frame shape and
-models these typed results; it does not run Git or prove guest filesystem
-canonicalization, safe objective publication, the fixed Git environment or
-guest subreaper behavior. The source guest tool requires the per-effect bundle
-id for both P1 commands and for P2. Installed-tool compatibility and the
-R4-B1 frame/account checks remain S0-R/OPEN.
+The shipped Go worker-tools implements SSH activation and preparation. The
+helper and executable fakes consume its real text protocol, checked against
+the S0-R rehearsal literals and format strings extracted from the Go source.
+Every result is exactly one LF-terminated line, with single spaces and the
+fields in the order shown. Missing, extra, duplicate or reordered fields,
+changed predicate values, CRLF, trailing text and multiple lines fail closed.
 
-The existing guest tool is F1a; `sshd-activate` remains refused there. The fake
-models its future result as one `ok <JSON>` line with closed `service`,
-`socket`, `listener_main_pid` and `foreign_listener` fields. F1a's exact
-`ok stored`, `match`/`mismatch` and non-secret metadata lines are used for file
-kinds. Recognized provisioner output attests G by that tool's contract; missing,
-multiple or ambiguous lines fail closed. This does not prove an actual guest
-subreaper or an installed F1b-compatible implementation.
+`install sshd-activate` and `check sshd-activate` both return:
+
+```text
+ok service_load=loaded service_file=enabled service_active=active service_sub=running service_result=success service_job=false service_main_pid=<positive-decimal> socket_load=masked socket_active=inactive socket_job=false
+```
+
+The PID must be a positive canonical decimal integer. There is no listener
+field; E4/I7 listener evidence remains separate. `prepare worktree` and
+`check worktree` both return:
+
+```text
+ok canonical=true head_match=true branch_match=true clean=true hooks_absent=true
+```
+
+`prepare objective` and `check objective` both return:
+
+```text
+ok sha256=<64-lowercase-hex> length=<decimal> untracked=true excluded=true clean=true
+```
+
+Both objective results must match the helper's own SHA-256 and byte length.
+No result returns objective content. Secret file installation still returns
+`ok stored`, and secret checks return `match` or `mismatch`. Non-secret file
+installation returns `ok <sha256>` and its check returns
+`ok uid=0 gid=0 mode=0644 nlink=1 size=<decimal> sha256=<64-lowercase-hex>`.
+The closed `refused <category>` vocabulary is derived from the worker Go
+source, with a drift test; every refusal fails the effect even at exit 0.
+Unknown output supplies no guest-exhaustion evidence. Normalized exited events
+retain `ok sshd-activate`, `ok worktree`, or `ok <sha256>` for these successes;
+raw predicate lines are not persisted.
+
+The fake validates account/argv/frame shape and models these results; it does
+not run Git or prove guest filesystem canonicalization, safe objective
+publication, the fixed Git environment or guest subreaper behavior. The guest
+tool requires the per-effect bundle id for both P1 commands and for P2.
+Recognized provisioner output attests G by that tool's contract; it does not
+prove installed-tool compatibility or an actual guest subreaper. The R4-B1
+frame/account checks and S0-R live gates remain OPEN here.
 
 FH traversal, one-handle before/after metadata checks, `O_EXCL|O_NOFOLLOW`
 staging, owner/mode before writing, file fsync, `renameat2(RENAME_NOREPLACE)`

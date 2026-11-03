@@ -39,6 +39,25 @@ BUNDLE_EFFECT = r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$'
 SERIAL = r'[0-9a-f]{32}'
 IDENTIFIER = r'[a-z][a-z0-9-]{0,63}'
 REASON = r'[A-Za-z0-9][A-Za-z0-9 .,:_-]{0,159}'
+# Generated from refusal literals in cmd/homelab-worker-tools/*.go (excluding tests).
+# The source-conformance test pins this closed set; no Go sources are needed at runtime.
+WORKER_REFUSALS = frozenset((
+    'refused arguments',
+    'refused bundle',
+    'refused child',
+    'refused destination',
+    'refused exec',
+    'refused identity',
+    'refused input',
+    'refused kind',
+    'refused objective',
+    'refused predicate',
+    'refused privilege',
+    'refused process',
+    'refused repository',
+    'refused worktree',
+))
+WORKER_REFUSAL_LINES = frozenset((line + "\n").encode("ascii") for line in WORKER_REFUSALS)
 LIVE = frozenset(('observe', 'enroll', 'verify', 'destroy-key', 'prepare'))
 GRAMMARS = {
     'mint': ('--vmid', '--host'), 'render': ('--serials', '--out'),
@@ -451,11 +470,10 @@ def validate_event(e):
         if 'delegate_receipt' in e:
             require(matches(r'UPID:' + IDENTIFIER + r':[0-9A-F]{8}:[0-9A-F]{8}:[0-9A-F]{8}:vzconfig:3[0-8][0-9]{2}:[a-z][a-z0-9-]*@(?:pam|pve):', e['delegate_receipt']), 'schema')
         if 'provisioner' in e:
-            require(e['provisioner'] in ('na', 'missing', 'not-exhausted', 'ok stored',
-                'ok sshd-activate', 'ok verification', 'refused verification', 'refused delegate',
-                'refused input', 'refused destination', 'refused identity', 'refused process',
-                'refused privilege', 'refused exec', 'refused kind')
-                or matches(r'ok ' + HEX, e['provisioner']), 'schema')
+            require(type(e['provisioner']) is str and (e['provisioner'] in ('na', 'missing', 'not-exhausted', 'ok stored',
+                'ok sshd-activate', 'ok worktree', 'ok verification', 'refused verification', 'refused delegate')
+                or e['provisioner'] in WORKER_REFUSALS
+                or matches(r'ok ' + HEX, e['provisioner'])), 'schema')
         require(type(e['status']) is int and -255 <= e['status'] <= 255
                 and e['host'] in ('exhausted', 'not-exhausted')
                 and e['guest'] in ('exhausted', 'not-exhausted', 'na')
@@ -763,8 +781,6 @@ SECRET_KINDS = frozenset(('host-key', 'harness-credential'))
 CREDENTIAL_NAMES = ('OPENAI_API_KEY', 'CODEX_API_KEY')
 HOST_PIN = 'HOMELAB_RUN_AGENT_HOST'
 WORKER_PIN = 'HOMELAB_RUN_AGENT_WORKER_ID'
-# Guest source pin, used lexically on attested paths; root never opens this tree.
-WORKTREE_ROOT = '/var/lib/homelab-worker/worktrees'
 CHILD_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_CTYPE': 'C.UTF-8'}
 CREATE_KEY = r'[A-Za-z0-9][A-Za-z0-9_-]{0,95}:attempt:1:create'
 
@@ -938,15 +954,13 @@ def preparation_inputs(options, history, serial, step):
 
 def preparation_predicate(kind, value, args):
     if kind == 'worktree':
-        exact(value, ('path', 'canonical', 'head', 'branch', 'status'))
-        require(canonical(value['path']) and PurePosixPath(WORKTREE_ROOT) in PurePosixPath(value['path']).parents
-                and value['canonical'] is True and value['head'] == args['base']
-                and value['branch'] == args['branch'] and value['status'] == '', 'readback')
+        # The guest compares HEAD/branch with the arguments sent to pct.
+        require(value == b'ok canonical=true head_match=true branch_match=true clean=true hooks_absent=true\n',
+                'readback')
     else:
-        exact(value, ('size', 'sha256', 'untracked', 'excluded', 'status'))
-        require(type(value['size']) is int and value['size'] == args['objective_length']
-                and value['sha256'] == args['objective_digest'] and value['untracked'] is True
-                and value['excluded'] is True and value['status'] == '', 'readback')
+        expected = ('ok sha256=' + args['objective_digest'] + ' length=' + str(args['objective_length'])
+                    + ' untracked=true excluded=true clean=true\n').encode('ascii')
+        require(kind == 'objective' and value == expected, 'readback')
 
 
 def net0(value, policy, minted=None):
@@ -1026,15 +1040,13 @@ def pins_payload(data):
 
 
 def sshd_predicate(value):
-    exact(value, ('service', 'socket', 'listener_main_pid', 'foreign_listener'))
-    service, socket = value['service'], value['socket']
-    exact(service, ('LoadState', 'UnitFileState', 'ActiveState', 'SubState', 'Result', 'Job', 'MainPID'))
-    exact(socket, ('LoadState', 'ActiveState', 'Job'))
-    require(service == dict(LoadState='loaded', UnitFileState='enabled', ActiveState='active',
-                            SubState='running', Result='success', Job='', MainPID=service['MainPID'])
-            and type(service['MainPID']) is int and service['MainPID'] > 0
-            and socket == dict(LoadState='masked', ActiveState='inactive', Job='')
-            and value['listener_main_pid'] is True and value['foreign_listener'] is False, 'delegate')
+    # The guest attests only the service/socket predicates. Listener binding
+    # remains independent E4/I7 evidence, not a field in this protocol.
+    require(re.fullmatch(
+        rb'ok service_load=loaded service_file=enabled service_active=active '
+        rb'service_sub=running service_result=success service_job=false '
+        rb'service_main_pid=[1-9][0-9]* socket_load=masked socket_active=inactive socket_job=false\n',
+        value) is not None, 'delegate')
 
 
 class Live:
@@ -1147,18 +1159,24 @@ class Live:
             raw = result['output'][:-1]
             if raw == b'not-exhausted':
                 line = 'not-exhausted'
-            elif raw in (b'refused input', b'refused destination', b'refused identity',
-                         b'refused process', b'refused privilege', b'refused exec', b'refused kind'):
+            elif result['output'] in WORKER_REFUSAL_LINES:
                 guest, line = 'exhausted', raw.decode('ascii')
                 if result['status'] == 0:
                     result = dict(result, status=1)
             elif kind in SECRET_KINDS and raw == b'ok stored':
                 guest, line = 'exhausted', 'ok stored'
-            elif kind == 'worktree' and raw == b'ok stored':
-                guest, line = 'exhausted', 'ok stored'
+            elif kind in ('worktree', 'objective'):
+                args = dict(objective_digest=hashlib.sha256(data).hexdigest(), objective_length=len(data))
+                try:
+                    preparation_predicate(kind, result['output'], args)
+                except Refused:
+                    pass
+                else:
+                    guest = 'exhausted'
+                    line = 'ok worktree' if kind == 'worktree' else 'ok ' + args['objective_digest']
             elif kind == 'sshd-activate' and raw.startswith(b'ok '):
                 try:
-                    sshd_predicate(closed_json(raw[3:]))
+                    sshd_predicate(result['output'])
                 except Refused:
                     line = 'refused delegate'
                 else:
@@ -1178,13 +1196,15 @@ class Live:
         raw = result['output']
         if raw == b'not-exhausted\n':
             answer['result'] = 'not-exhausted'
-        elif raw in (b'refused input\n', b'refused destination\n'):
-            answer.update(result='refused-input' if raw == b'refused input\n' else 'refused-destination', guest='exhausted')
+        elif raw in WORKER_REFUSAL_LINES:
+            answer.update(result={b'refused input\n': 'refused-input',
+                                  b'refused destination\n': 'refused-destination'}.get(raw, 'mismatch'),
+                          guest='exhausted')
         elif raw in (b'match\n', b'mismatch\n') and kind in SECRET_KINDS:
             answer.update(result='match' if raw == b'match\n' and result['status'] == 0 else 'mismatch', guest='exhausted')
         elif kind == 'sshd-activate' and raw.startswith(b'ok ') and raw.endswith(b'\n') and raw.count(b'\n') == 1:
             try:
-                sshd_predicate(closed_json(raw[3:]))
+                sshd_predicate(raw)
             except Refused:
                 pass
             else:
@@ -1206,8 +1226,9 @@ class Live:
         raw = result['output']
         if raw == b'not-exhausted\n':
             answer['result'] = 'not-exhausted'
-        elif raw in (b'refused input\n', b'refused destination\n'):
-            answer.update(result='refused-input' if raw == b'refused input\n' else 'refused-destination',
+        elif raw in WORKER_REFUSAL_LINES:
+            answer.update(result={b'refused input\n': 'refused-input',
+                                  b'refused destination\n': 'refused-destination'}.get(raw, 'mismatch'),
                           guest='exhausted')
         elif step == 'P1':
             match = re.fullmatch(rb'ok uid=0 gid=0 mode=0644 nlink=1 size=([0-9]+) sha256=([0-9a-f]{64})\n', raw)
@@ -1217,7 +1238,7 @@ class Live:
                 answer.update(result='match' if good else 'mismatch', guest='exhausted')
         elif raw.startswith(b'ok ') and raw.endswith(b'\n') and raw.count(b'\n') == 1:
             try:
-                preparation_predicate(kind, closed_json(raw[3:]), args)
+                preparation_predicate(kind, raw, args)
             except Refused:
                 pass
             else:
