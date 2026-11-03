@@ -58,6 +58,9 @@ WORKER_REFUSALS = frozenset((
     'refused worktree',
 ))
 WORKER_REFUSAL_LINES = frozenset((line + "\n").encode("ascii") for line in WORKER_REFUSALS)
+# The worker tool prints this one before it becomes a child subreaper (main.go argument
+# classification), so the line proves nothing about guest process exhaustion.
+PRE_SUBREAPER_REFUSALS = frozenset((b'refused arguments',))
 LIVE = frozenset(('observe', 'enroll', 'verify', 'destroy-key', 'prepare'))
 GRAMMARS = {
     'mint': ('--vmid', '--host'), 'render': ('--serials', '--out'),
@@ -1160,7 +1163,8 @@ class Live:
             if raw == b'not-exhausted':
                 line = 'not-exhausted'
             elif result['output'] in WORKER_REFUSAL_LINES:
-                guest, line = 'exhausted', raw.decode('ascii')
+                guest = 'not-exhausted' if raw in PRE_SUBREAPER_REFUSALS else 'exhausted'
+                line = raw.decode('ascii')
                 if result['status'] == 0:
                     result = dict(result, status=1)
             elif kind in SECRET_KINDS and raw == b'ok stored':
@@ -1199,7 +1203,7 @@ class Live:
         elif raw in WORKER_REFUSAL_LINES:
             answer.update(result={b'refused input\n': 'refused-input',
                                   b'refused destination\n': 'refused-destination'}.get(raw, 'mismatch'),
-                          guest='exhausted')
+                          guest='not-exhausted' if raw[:-1] in PRE_SUBREAPER_REFUSALS else 'exhausted')
         elif raw in (b'match\n', b'mismatch\n') and kind in SECRET_KINDS:
             answer.update(result='match' if raw == b'match\n' and result['status'] == 0 else 'mismatch', guest='exhausted')
         elif kind == 'sshd-activate' and raw.startswith(b'ok ') and raw.endswith(b'\n') and raw.count(b'\n') == 1:
@@ -1229,7 +1233,7 @@ class Live:
         elif raw in WORKER_REFUSAL_LINES:
             answer.update(result={b'refused input\n': 'refused-input',
                                   b'refused destination\n': 'refused-destination'}.get(raw, 'mismatch'),
-                          guest='exhausted')
+                          guest='not-exhausted' if raw[:-1] in PRE_SUBREAPER_REFUSALS else 'exhausted')
         elif step == 'P1':
             match = re.fullmatch(rb'ok uid=0 gid=0 mode=0644 nlink=1 size=([0-9]+) sha256=([0-9a-f]{64})\n', raw)
             if match:

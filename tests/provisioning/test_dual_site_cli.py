@@ -965,12 +965,14 @@ class EnrollWorkerResultContracts(EnrollFixture):
                         result = self.result(refusal.encode() + b'\n', status=status)
                         exited = self.live.install_result(result, self.e.KINDS[step], data)
                         self.assertEqual(exited['provisioner'], refusal)
-                        self.assertEqual(exited['guest'], 'exhausted')
+                        # refused arguments is printed before the subreaper starts: G stays unproved.
+                        proved = 'not-exhausted' if refusal == 'refused arguments' else 'exhausted'
+                        self.assertEqual(exited['guest'], proved)
                         self.assertFalse(self.e.boundary_ok(exited, self.e.BOUNDARIES[step]))
                         self.e.validate_event(self.e.event('exited', 'a' * 32, 1, self.live.store.digests,
                                                          effect_id='a' * 32 + '-' + step, **exited))
                         observed = self.readback(step, result, data, args)
-                        self.assertEqual(observed['guest'], 'exhausted')
+                        self.assertEqual(observed['guest'], proved)
                         self.assertEqual(observed['result'], {
                             'refused input': 'refused-input', 'refused destination': 'refused-destination'
                         }.get(refusal, 'mismatch'))
