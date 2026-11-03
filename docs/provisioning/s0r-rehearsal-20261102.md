@@ -116,7 +116,7 @@ The successful P1–P2 path is limited by F4 below.
 | F3 | The stock image generates SSH host keys at first boot. | The template must ship no host keys; installation correctly refuses existing destinations. |
 | F4 | `install workload-bundle` publishes to fixed `inbox/workload.bundle`, while `prepare worktree` reads `inbox/<bundle-effect>.bundle`. | P1 to P2 works only when the effect id is exactly `workload`. A source decision and separate change are needed. |
 | F5 | Operator shell git as root reports dubious ownership in the run-account worktree. | Root shell inspection encounters the ownership refusal; this finding concerns inspection only. |
-| F6 | Git packages built for a newer libc cannot be installed into the Ubuntu 24.04 guest. | The template must take git from its own release. |
+| F6 | Git packages built for a newer libc were installed into the Ubuntu 24.04 guest: core git (init, commit, bundle) worked, but `liberror-perl` was left unconfigured. | The template must take git from its own release. |
 
 ## Still open after this rehearsal
 
