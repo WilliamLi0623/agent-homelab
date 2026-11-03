@@ -129,8 +129,9 @@ evidence.
 
 ### Secret readback destinations
 
-These cases used the `host-key` kind only; the same matrix was not run for
-`harness-credential`. `check` never creates `provisioner.lock`: with the lock
+These cases used the `host-key` kind only. The credential kind has its own
+mode, group and missing-file results below; the host-key lock and owner cases were
+not repeated for it. `check` never creates `provisioner.lock`: with the lock
 missing every host-key check returned `refused destination`; the lock appears at
 the first successful install. With the lock present: missing destination, wrong
 mode and wrong owner each returned `refused destination` (exit 1); correct
@@ -153,8 +154,44 @@ port 22 held on `[::]` by another unit the service failed to start and
 **Open discrepancy:** the tool output carries `service_main_pid` but no
 boolean that the port-22 listener belongs to that process, while the design's
 E3a inventory lists one (`sshd.go` assigns listener binding to E4/I7 outside
-the guest). Round 2 therefore provides no listener-ownership readback; the
-source/design discrepancy and that proof remain open.
+the guest). In the sanitized stock image the external observation was positive:
+the process listening on port 22 was the `ssh.service` `MainPID`. That does not
+resolve the typed-output discrepancy or establish the E4/I7 policy binding, which
+remain open.
+
+### Credential and non-secret readbacks
+
+For `harness-credential`: correct bytes `match`, same-length wrong bytes
+`mismatch`, a truncated expected frame `refused input`; mode `0600`, group `root`
+and a missing file each `refused destination`; zero marker hits in the output.
+`authorized-key`, `host-key-pub` and `run-agent-pins` `check` take a zero-length
+frame (a payload frame is refused) and print uid, gid, mode, link count, size and
+SHA-256, equal to the install digest and to the SHA-256 of the source bytes;
+two consecutive checks left mtime and ctime unchanged.
+
+### P1–P3 with same-release git
+
+Git 2.43.0 from the same release (resolved in a host chroot of the stock template;
+the package index was not signature-verified, rehearsal guest only) installed
+cleanly with `liberror-perl` configured, so F6 is resolved for same-release git.
+P1 installed a bundle under the effect id `effect-A9_x` (not `workload`) at
+`inbox/effect-A9_x.bundle`; P2 `prepare worktree` and `check worktree` with that id,
+a base and a branch ran as the run account with a zero-length frame and reported
+`canonical`, `head_match`, `branch_match`, `clean` and `hooks_absent` true;
+a wrong base or wrong branch returned `refused worktree`. `check worktree` with
+a different effect id still reports ok: the check verifies the worktree state
+and the id is a syntactic argument. P3 `prepare objective` and `check objective`
+reported the digest, length, untracked, excluded and clean state.
+
+### Real process semantics inside the guest
+
+Compiled Go test binaries run inside the unprivileged guest: the worker tool's
+real orphaned-`setsid`-descendant test passed in the container PID namespace, and
+the file-changed-during-read cases (replace, modify, mode, unlink, grow) passed
+with real files. Other cases of the same test binaries failed in the guest only
+because they rebuild binaries or read repository files that the guest does not
+contain (environment effects, not product failures). The launcher's live replacement-during-read race through sudo
+was not exercised.
 
 ### Launcher, round 2
 
@@ -185,8 +222,34 @@ source/design discrepancy and that proof remain open.
   by descriptor and returns the `exec` category. This is a rehearsal constraint.
 - The real `homelab-ops-mcp` started through the launcher with the synthetic
   `ops.env` refused with `invalid tool arguments`: its configuration needs
-  production-shaped trust inputs, so the MCP `initialize`/`tools/list` digest
-  and `check-config` were not obtained.
+  production-shaped trust inputs, so in that initial attempt (before the trust
+  fixture described below) the MCP `initialize`/`tools/list` digest and
+  `check-config` were not obtained; the next section records the later successes.
+
+### Installed artifacts and launcher refusals, additions
+
+For `homelab-worker-tools` and `homelab-ops-launch`, the recorded SHA-256 prefixes
+of the installed files matched the binaries built on the host (a prefix
+comparison, not an artifact-pin acceptance). The launcher, ops env, service tree and worker
+tree paths were root-owned with the expected modes, link count 1 and a `4991`
+`0700` service temporary directory. Root `check` made no call in the traced
+privilege-changing system-call set (setuid, setgid, setresuid, setresgid,
+setgroups, capset, prctl). An `ops.env` missing one required name exited 1 with
+`environment` through sudo.
+
+### Real ops server with production-shaped synthetic trust inputs
+
+Using synthetic CA, identity, host-key, binding, login and custody files owned by
+the ops service uid (generated with the repository test fixture; no real
+credential): `check-config` returned `ok config=true trust=true custody=true
+pins=true admission=true`. With a mismatching client generation, `check-config`
+returned `refused client_generation` (exit 78) and the real server started through
+the sudo launcher refused with `admission_refused: client_generation`, exit 78
+passed through sudo. With the matching generation the server answered MCP
+`initialize` and `tools/list` (14 tools) through the launcher; the sorted
+tool-name set has the same SHA-256 as the source tool table. Direct
+`initialize-journal` as the ops account (not through sudo) succeeded once and the
+repeat returned exit 78.
 
 ### Worker `exec`
 
@@ -196,7 +259,10 @@ gid `4992`, working directory `/`, one argv element and exactly the pin names,
 `LANG`, `PATH`, the credential name and `SSH_ORIGINAL_COMMAND`, preserving shell
 syntax byte for byte. The credential marker appeared only in the final
 `execveat` envp: zero argv hits, zero in output, guest logs and host journal.
-Root and a missing credential file each refused. `sshd -T` on the skeleton
+Sampling `/proc` command lines during a three-second exec, and reading the
+environments of the processes visible to an unrelated user, found zero marker
+hits. Root and
+a missing credential file each refused. `sshd -T` on the skeleton
 policy with the run account substituted exited 0, showed
 `forcecommand <worker-tools> exec`, public-key-only authentication and no PAM,
 and contained zero marker hits.
@@ -208,19 +274,19 @@ and contained zero marker hits.
 | F1 | Stock image uid/gid 992 belongs to `systemd-resolve` and collides with the old compiled run account. | Resolved in source (run account `4992`) and confirmed on the stock image in round 2. |
 | F2 | Stock gid 991 belongs to `crontab` and collided with the old compiled ops service id. | Resolved in source (ops service `4991`) and confirmed on the stock image in round 2; the control guest image remains to be checked at L3. |
 | F3 | The stock image generates SSH host keys at first boot. | The template must ship no host keys; installation correctly refuses existing destinations. |
-| F4 | `install workload-bundle` published to fixed `inbox/workload.bundle`, while `prepare worktree` reads `inbox/<bundle-effect>.bundle`. | Resolved in source: P1 now takes `--bundle-effect <id>` and publishes `inbox/<id>.bundle`. Not re-run live with an arbitrary effect id in round 2. |
+| F4 | `install workload-bundle` published to fixed `inbox/workload.bundle`, while `prepare worktree` reads `inbox/<bundle-effect>.bundle`. | Resolved in source: P1 now takes `--bundle-effect <id>` and publishes `inbox/<id>.bundle`. Round 2 confirmed it live with a non-default effect id (`effect-A9_x`) for P1, P2 and `check worktree`; live G2/G3 helper verification and gate acceptance remain open. |
 | F5 | Operator shell git as root reports dubious ownership in the run-account worktree. | Root shell inspection encounters the ownership refusal; this finding concerns inspection only. |
 | F7 | The stock image ships `/etc/systemd/system/ssh.service.requires/ssh.socket`, so with `ssh.socket` masked `ssh.service` cannot start and `install sshd-activate` returns `refused child`. | Template sanitation now also refuses `*.requires` and `*.upholds` entries naming `ssh.socket`; the template recipe must remove the stock link. |
-| F6 | Git packages built for a newer libc were installed into the Ubuntu 24.04 guest: core git (init, commit, bundle) worked, but `liberror-perl` was left unconfigured. | The template must take git from its own release. |
+| F6 | Git packages built for a newer libc were installed into the Ubuntu 24.04 guest: core git (init, commit, bundle) worked, but `liberror-perl` was left unconfigured. | The template must take git from its own release. Round 2 installed same-release git cleanly. |
 
 ## Still open after this rehearsal
 
 - Host/cluster firewall behaviour without `host.fw enable=0`, and enforcement of
   the named firewall group.
-- `check-config` with real trust inputs.
-- MCP `initialize` and the `tools/list` digest.
-- A live ops.env replacement-during-read race (covered by hermetic tests only).
-- Secret-check destination matrix for `harness-credential`.
+- `check-config` and MCP with the real production trust inputs (the rehearsal used
+  production-shaped synthetic files).
+- A live launcher `ops.env` replacement-during-read race through sudo (hermetic
+  tests and the guest-run file tests cover the file layer).
 - Listener-ownership readback for E3a (see the discrepancy above).
 - Hermetic G2/G3 receipts: host and guest subreaper exhaustion, lost or
   ambiguous `pct exec` results, the four outcomes, G2 typed readbacks and
