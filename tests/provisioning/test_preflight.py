@@ -1072,6 +1072,68 @@ class WorkerTemplateTests(unittest.TestCase):
             self.invoke("socket_wants")
             wants.unlink()
 
+    def test_socket_requires_and_upholds_regular_entries_without_reading_contents(self):
+        real_open = os.open
+
+        def checked(path, flags, *args, **kwargs):
+            self.assertNotEqual(Path(path).name, "ssh.socket", "must not open forbidden contents")
+            return real_open(path, flags, *args, **kwargs)
+
+        for suffix in ("requires", "upholds"):
+            with self.subTest(suffix=suffix):
+                dependency = self.tree / "etc/systemd/system" / ("synthetic.service." + suffix)
+                dependency.mkdir()
+                leaf = dependency / "ssh.socket"
+                leaf.write_text("synthetic-marker-secret")
+                try:
+                    with mock.patch.object(self.checker.os, "open", side_effect=checked):
+                        self.invoke("socket_wants")
+                finally:
+                    leaf.unlink()
+                    dependency.rmdir()
+
+    def test_socket_requires_and_upholds_everywhere_and_aliases(self):
+        for suffix in ("requires", "upholds"):
+            for base in ("etc/systemd/system", "usr/lib/systemd/system",
+                         "run/systemd/system", "synthetic/nested"):
+                dependency = self.tree / base / ("synthetic.service." + suffix)
+                dependency.mkdir(parents=True, exist_ok=True)
+                self.invoke()
+                safe_link = dependency / "synthetic-safe.service"
+                safe_link.symlink_to("/usr/lib/systemd/system/ssh.service")
+                self.invoke()
+                for name, target in (("ssh.socket", "/usr/lib/systemd/system/ssh.socket"),
+                                     ("synthetic-alias.socket", "/usr/lib/systemd/system/ssh.socket"),
+                                     ("synthetic-relative.socket", "../ssh.socket"),
+                                     ("synthetic-local.socket", "ssh.socket")):
+                    with self.subTest(suffix=suffix, base=base, name=name):
+                        link = dependency / name
+                        link.symlink_to(target)
+                        try:
+                            self.invoke("socket_wants")
+                        finally:
+                            link.unlink()
+                safe_link.unlink()
+                dependency.rmdir()
+
+    def test_socket_requires_and_upholds_must_be_directories(self):
+        target = self.directory / "synthetic-target"
+        target.mkdir()
+        for suffix in ("requires", "upholds"):
+            for shape in ("regular", "symlink", "fifo"):
+                with self.subTest(suffix=suffix, shape=shape):
+                    dependency = self.tree / "etc/systemd/system" / ("synthetic.service." + suffix)
+                    if shape == "regular":
+                        dependency.write_text("synthetic-marker-secret")
+                    elif shape == "symlink":
+                        dependency.symlink_to(target)
+                    else:
+                        os.mkfifo(dependency)
+                    try:
+                        self.invoke("socket_wants")
+                    finally:
+                        dependency.unlink()
+
     def test_forbidden_files_without_reading_their_values(self):
         for path, category in (("etc/ssh/ssh_host_synthetic_key", "host_key"),
                                ("etc/ssh/ssh_host_synthetic_key.pub", "host_key"),
