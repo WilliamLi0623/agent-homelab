@@ -295,3 +295,7 @@ and contained zero marker hits.
 - S0-R gate acceptance by the verifier.
 
 These results leave the gate open. The verifier has not accepted this page.
+The owner's later decision to carry the open cells forward and merge the helper
+source is recorded separately in
+[the owner decision](s0r-owner-risk-acceptance-20261104.md); it does not change
+this page's status.
