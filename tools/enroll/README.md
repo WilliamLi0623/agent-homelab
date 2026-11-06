@@ -1,171 +1,263 @@
-# Offline worker enrollment (W12 PR-G1)
+# Worker enrollment custody (W12 G1/G2/G3, source only)
 
-This is source and hermetic tests only. Nothing is installed. No PVE command,
-network call, guest operation, harness invocation or credential lookup exists in
-this helper. Run the reviewed file using `python3 -I`.
+The helper uses Python's standard library. Run a reviewed, pinned revision with
+`python3 -I`. This revision is tested only against temporary fake executables;
+it installs nothing and authorizes no enrollment, token use or live operation.
+The production `PCT_PATH` and `PVESH_PATH` are deliberately unset. There is no
+argv, environment, PATH-search or rehearsal override: tests inject absolute
+executable paths in memory. Real PVE transport is disabled.
 
-Implemented commands have an exact, closed flag set. Flags may be reordered;
-duplicates, positional arguments, `--flag=value` and extra flags refuse with
-exit 2. Success exits 0. Refusals print only `refused <fixed-category>`.
+The design's **S0-R merge gate for the helper (G2/G3) remains OPEN**. The
+stdin/EOF forwarding and secret logging checks must pass before merge or live
+use. This source-only candidate does not close that gate. The real `pct set`
+task behavior, host and guest subreapers, secret readback, and SSH activation model also require S0-R
+rehearsal. No token is read or used; tags and description are never edited.
+
+Commands accept an exact flag set in any order. Duplicate, extra, positional
+and `--flag=value` arguments refuse before store IO. Refusals exit 2 and print
+only `refused <fixed-category>`. Completed invocations exit 0 and print a state;
+a reported `state=held` is a failed effect, never permission to continue.
+`reconcile` does not exist.
 
 | Command | Arguments | Result |
 | --- | --- | --- |
-| `mint` | `--vmid V --host H` | New generation, local Ed25519 host keypair, `minted` event |
-| `render` | `--serials S[,S2] --out DIR` | New public output directory and `rendered` events |
-| `bind` | `--serial S --bundle-digest D --check-config-receipt R` | Local record, `bound` |
-| `record-probe` | `--serial S --receipt R` | Local E5 record, `probed` or `held` |
-| `record-consumed` | `--serial S --run-alias A` | Local start-run readback reference, `consumed` |
-| `retire` | `--serial S --reason R` | Append `retired`; retain every file and key |
-| `status` | `--serial S` | Read-only state and boolean flags |
-| `self-check` | `--digest-sheet FILE` | Read-only helper, policy and interpreter pin check |
+| `mint` | `--vmid V --host H` | New generation and local Ed25519 host keypair |
+| `render` | `--serials S[,S2] --out DIR` | Public trust artifacts, `rendered` events |
+| `bind` | `--serial S --bundle-digest D --check-config-receipt R` | Owner's local binding record |
+| `observe` | `--serial S --vmid V --create-key K` | Read-only identity checks, boot pin, `created` |
+| `enroll` | `--serial S --vmid V` | Exactly one next step E1a–E3a |
+| `verify` | `--serial S --vmid V` | Read-only helper E4 checks, `verified` or `held` |
+| `record-probe` | `--serial S --receipt R` | Owner's E5 record, `probed` or `held` |
+| `prepare` | `--serial S --vmid V --base SHA --branch B --bundle F --objective O` | One next substep P1–P3; `preparing`, then `prepared`, or `held` |
+| `record-consumed` | `--serial S --run-alias A` | Local start-run readback reference |
+| `retire` | `--serial S --reason R` | Append retirement; preserve history |
+| `destroy-key` | `--serial S` | Separate owner-confirmed key-removal effect |
+| `status` | `--serial S` | Read-only folded state and boolean flags |
+| `self-check` | `--digest-sheet FILE` | Read-only helper, policy and interpreter pin checks |
 
-`observe`, `enroll`, `verify`, `destroy-key` and `prepare` are classified before
-any file IO and always return `refused not-implemented` (exit 2). This includes
-calls with missing or extra flags. These commands belong to G2/G3. `reconcile`
-is absent. No G1 command writes an effect event or deletes a key.
+## Deployment pins and local files
 
-## Grammars and pinned deployment inputs
+`ENROLL_ROOT`, `HELPER_PATH`, `POLICY_PATH`, and any eventual command paths are
+reviewed source pins. The executing helper must be at `HELPER_PATH`. There are
+no deployment overrides. A source change requires a new reviewed digest sheet.
+The [runtime-pin procedure](../../docs/provisioning/enroll-digest-sheet.md)
+remains the pin; no prerequisite-manifest readiness is claimed.
 
-The compiled `ENROLL_ROOT`, `HELPER_PATH` and `POLICY_PATH` literals are the only
-store and policy locations. A deployment-literal change requires a reviewed
-helper and a new digest sheet. There is no environment, argv or rehearsal
-override. The executing helper must be at `HELPER_PATH`.
+The owner separately provisions the custody root, `slots`, and an empty `.lock`:
+directories root:root `0700`, lock and policy root:root `0600`, helper root:root
+`0700`. Every ancestor must be root-owned, without group/other write or special
+mode bits. The checkout is not a custody root. The example policy contains only
+synthetic documentation values and is not an installed policy.
 
-The owner must separately provision the root, its `slots` directory and an empty
-`.lock` file: directories root:root `0700`, lock root:root `0600`. The helper is
-root:root `0700`, policy root:root `0600`. Every ancestor must be root-owned,
-without group/other write permissions or special mode bits. This document does
-not authorize provisioning. The repository checkout is not a custody root.
+A slot has its minted `host-key`, immutable `events`, and two owner-supplied
+inputs: `authorized-key` (one `restrict ssh-ed25519 <base64>` line) and
+`harness-credential` (strict env format, the compiled Codex names
+`OPENAI_API_KEY` and/or `CODEX_API_KEY`). Both inputs are root:root `0600`,
+read through FH-3 with bounds 1 KiB and 16 KiB. This helper supplies no command
+for importing credentials. Public key, authorized-key, and pin payloads are
+validated; the guest also validates private-key envelopes before publication.
+Env payload preflight follows the guest's literal ASCII grammar, including
+its optional final LF and refusal of comments and leading/trailing whitespace.
+The helper and executable fake are checked against the Go parser's shared
+byte corpus; malformed description encodings return a fixed refusal before intent.
+Secret input bytes travel only on child stdin, never argv, environment, events,
+output, exception messages, digests or length fields in records.
 
-`policy.example.json` is a documentation-only policy with synthetic topology.
-It is not an installed policy or an installation claim. Its closed schema
-contains the fixed worker range 3000–3899, denylist (including protected
-guests/templates), pool, tag requirements, attempt limit 1, bridge, IPv4 block,
-gateway, firewall group, node, VM101 identity and compiled worker-tools/account
-inputs. Unknown fields, duplicate keys, incorrect types and policy exceptions
-refuse. The tag `card-<id>` denotes the required per-card tag pattern, not a
-literal guest tag. G1 makes no claims about actual guest tags.
+The closed policy pins worker range 3000–3899, the protected denylist, pool,
+tags, attempt limit 1, bridge, IPv4 block, gateway, firewall group, node,
+VM101 host, worker-tools path and run account. Unknown fields, duplicate keys,
+wrong types and policy exceptions refuse. Slot addresses exclude network,
+broadcast, gateway and VM101. Serials are 32 lowercase hex digits; digests are
+64. Create keys follow the existing ops card grammar with `:attempt:1:create`.
+A run alias is `[a-z][a-z0-9-]{0,63}`; retirement reasons are bounded sanitized
+printable text. Bind/probe receipts are owner assertions, not authenticated
+receipts or evidence that a probe ran.
 
-- VMIDs are canonical four-digit decimal in the pinned range, outside the
-  policy denylist. Hosts are canonical IPv4 literals inside the policy block,
-  excluding network, broadcast, gateway and VM101 identities (D5).
-- Serials are 32 lowercase hex digits from the operating system RNG. They are
-  custody-directory identities, not printed in command output. The owner can
-  inspect directory names privately. Digests are 64 lowercase hex digits.
-- The bind receipt is the SHA-256 reference of a separately retained successful
-  `check-config` receipt. A probe receipt is `ok:<digest>` or `failed:<digest>`;
-  the latter holds the slot. G1 records the owner's assertion; it does not
-  authenticate receipts, perform the probe, or run `check-config`.
-- Run aliases match `[a-z][a-z0-9-]{0,63}`. Reasons are 1–160 printable ASCII
-  characters, starting alphanumeric, with only alphanumerics, spaces and
-  `.,:_-` afterwards. These are public record fields: supply sanitized text.
-- `DIR` must be a new, canonical absolute direct child of `ENROLL_ROOT`, named
-  `[a-z][a-z0-9-]{0,95}`, excluding reserved `slots` and helper names. Nested
-  destinations are deliberately refused. It is the only write path argument.
-  `FILE` on `self-check` is the separate read-only digest-sheet path; it also
-  requires canonical spelling and FH ancestry/metadata.
+`render` publishes `worker-hosts.json`, `known_hosts`, and `SSH_HOSTS` into a new
+canonical direct child of the root, with a bounded identifier name. It records
+SHA-256 of the filename-sorted concatenation of length-prefixed filenames and
+contents. Private material is excluded. Offline key generation uses OS entropy,
+RFC 8032 integer arithmetic and an OpenSSH envelope. Python arithmetic is not
+constant time; this is not a signing service. Existing independent RFC vectors
+and OpenSSH key derivation tests remain.
 
-## Files, publication and interruption
+## Effects and completion
 
-Each slot has a root-only `host-key` and
-`events/000001-minted.json`, `events/000002-rendered.json`, etc. The first event
-contains only VMID, host and public key. Every event includes schema version,
-serial, sequence, type, helper SHA-256 and policy SHA-256. Event bytes are bounded
-to 32 KiB, with at most 4096 events per slot. All event types have closed field
-sets, including the nested per-effect argument inventories. JSON duplicate keys
-and non-finite numbers refuse. Filenames and event sequences must agree, start
-at 1, and have no gaps or duplicate sequence numbers. A slot remains bound to
-the original helper and policy digests.
+`observe` uses read-only `pvesh get` calls. It validates range/denylist, exact
+VMID, running LXC, pool, node, worker/card tags, the ops description's Key and
+Binding, and the boot ID. Every subsequent guest-associated effect rechecks
+these facts and requires that same boot ID before writing intent. No alternate
+create key, new effect label, or retry can escape a held history.
 
-Traversal uses directory descriptors from `/` and `O_NOFOLLOW`. Reads check
-regular-file type, exact uid/gid/mode, single link, size and before/after
-metadata on the same descriptor. A changing read refuses without retry. The
-FH-3 same-timestamp/same-metadata rewrite limitation from the design remains.
+`prepare` admits only `probed` or `preparing` slots with every earlier effect
+succeeded. Each invocation rechecks identity and the pinned boot ID. Before any
+intent, both input paths are canonical, traversed under FH-1–3 and read through
+one checked descriptor: root:root `0600`, regular, one link, unchanged metadata,
+no symlinks. The bundle is at most 64 MiB with a v2/v3 Git bundle header; the
+objective is nonempty UTF-8, at most 16 KiB, without NUL. Base is 40 or 64
+lowercase hexadecimal digits; branch uses the exact run-agent `output.go`
+grammar, with a test that checks drift against that source. Invalid input or
+state refuses before an event. A different bundle after P1, or changed base or
+branch after P2, also refuses before intent.
 
-Files are created under umask `077` with private exclusive, no-follow staging
-files. Ownership/mode are set before writing. Publication orders file fsync,
-`renameat2(RENAME_NOREPLACE)`, directory fsync. The only `ctypes` operation is
-libc `renameat2`, with explicit argument types and flag 1. The fallback for a
-missing symbol, unsupported syscall/filesystem or any error is refusal; there
-is no `rename`, hard-link or overwrite fallback. Existing targets survive.
-Directory creation is exclusive, mode `0700`, followed by parent fsync.
+P1 sends `pct exec <V> -- <worker-tools> install workload-bundle --bundle-effect <id>`
+as root, using the P1 intent's effect id (`<serial>-P1`) to publish
+`inbox/<id>.bundle`. The id must match the worker-tools grammar
+`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$` before any event is written; a test checks
+drift against the Go source. P2 sends `prepare worktree` through
+`runuser -u <run-account> --`, with `--bundle-effect <id> --base <sha> --branch <ref>`.
+Its bundle id comes from the recorded P1 intent; a different id refuses before
+any event. Its `worktree` frame has length zero. P3 sends `prepare
+objective` through the same account boundary. Bundle and objective bytes travel
+only on stdin; their digests and lengths may appear in intent, but objective
+content never appears in events or helper output. Worker-tools and run-account
+come from the pinned policy. Root never opens the worker's worktree.
 
-An existing root-only lock provides mutual exclusion. It proves no effect
-completion. All candidate events and all members of a render batch are
-validated before staging anything. An IO failure can still leave a partial
-mint or render batch: operations across multiple files/slots are not atomic.
-Stages and partial directories remain evidence and are never reused, erased,
-or automatically repaired. Unexpected/staged event filenames make the store
-refuse as corrupt; their removal requires a separate owner procedure. A
-published, unfinished effect folds to `held` and can be retired while retaining
-its history and key.
+Every substep uses the same H/G exhaustion and separate readback discipline.
+P1 reads back with `check workload-bundle --bundle-effect <id>` using the same
+P1 intent id, and checks exact root:root `0644` file metadata, length and digest.
+P2 requires the guest's canonical-worktree, HEAD-match, branch-match, clean and
+hooks-absent attestations. P3 compares objective length/digest with the helper's
+own bytes and requires untracked/excluded/clean attestations. The `check`
+frames all have length zero. Only P3 success produces
+`prepared`; failures, missing evidence or an interrupted intent hold the slot.
+No preparation invocation starts a run or removes the D9 sticky block.
 
-`render` writes only `worker-hosts.json` (exact `vmid`, `host`, `public_key`
-rows), `known_hosts` (`host type base64`) and `SSH_HOSTS` (worker hosts followed
-by the policy VM101 host). Files are `0600`, directory `0700`. Each rendered
-event records one aggregate public-artifact digest: concatenate, in filename
-sort order, each filename and its bytes, each prefixed by a four-byte big-endian
-length, then SHA-256. No private key, private-key digest or private binding path
-is printed or placed in an event/public artifact.
+E1a rebuilds current `net0`, preserving name, bridge, MAC and type, and changing
+only policy/slot-derived ip, gw and firewall. Unknown or duplicate keys refuse.
+E1b creates the sole firewall group rule; E1c enables guest firewall options.
+Their separate typed readbacks require exact values, including integer enable
+fields (booleans refuse), and no pending net0 change. An E1a UPID must come
+from that submission's output and is retained in the exited event; only that
+task's `stopped`/`OK` status is
+accepted. Empty output models inline completion. No task listing is used.
+Whether real `pct set` behaves this way remains OPEN.
 
-`mint` implements offline RFC 8032 Ed25519 key generation using OS entropy,
-stdlib SHA-512 and integer arithmetic, and encodes an unencrypted OpenSSH key.
-There is no external executable dependency. Python integer arithmetic is not
-constant time; this is a root-only, offline key generator, not a signing
-service. Tests use published RFC 8032 vectors and OpenSSH as an independent
-container/keypair oracle. This does not replace independent security review of
-the helper/runtime before accepting the pin.
+E2a–E2e install host-key, host-key-pub, authorized-key, run-agent-pins and
+harness-credential. E3a installs the zero-payload `sshd-activate` control kind.
+Every `pct exec` uses the fixed worker-tools command and one stdin frame:
+`HWT1 <kind> <canonical-length>`, a single LF, exact bytes, then EOF. Bounds,
+kind matching, truncation, excess bytes and zero-payload controls follow design
+5.3. Secret checks reread the expected bytes under FH-3 and send them in a new
+frame. Other checks send zero bytes and compare exact non-secret digest and
+file metadata. No check repairs a destination.
 
-## Fold for future G2/G3 events
+Before spawning any child the helper enables `PR_SET_CHILD_SUBREAPER` through
+ctypes, refusing unsupported platforms, ignored/custom SIGCHLD, unavailable
+`/proc`, and multithreaded execution. It runs one child at a time with fixed
+`PATH`, `LANG` and `LC_CTYPE`, closed inherited descriptors, no shell and bounded
+in-memory output. After direct-child exit, two consecutive kernel ECHILD
+results, each preceded by a fresh empty direct-child census, are required.
+A census, empty process group or lock is never completion proof. A delayed
+setsid/double-fork descendant keeps the host boundary open. After the deadline,
+H is `not-exhausted`; the slot is held and no readback starts. The helper does
+not kill escaped work to manufacture success.
 
-The fold supports `observed`, `intent`, `exited`, `readback` and `settled` even
-though G1 cannot emit them. Synthetic fixtures cover the complete state table.
-`observed` binds the minted identity, attempt-1 create key and boot ID. It does
-not itself prove a live observation. Future G2 must collect the pool, tags,
-running/node, Key and Binding evidence required by design 5.3 before emitting it.
+Each effect publishes fsynced `intent`, then submits once, records `exited`
+(status, H, G/D and a validated value-free provisioner result), performs a
+separate read-only readback only after the boundary holds, and writes
+`settled`. Success requires exit 0, H exhaustion, guest exhaustion for every
+pct exec, terminal delegate evidence when applicable, and matching exhausted
+readback. Every other fully observed outcome fails. Death or reboot after an
+intent leaves an interrupted effect. Both fold to `held`; only retirement is
+available afterward. Key removal follows the same successor rule and cannot
+delete a held or failed-history key, even after retirement. A clean retired
+pre-create slot needs no guest observation; observed slots retain their boot
+pin. Removal revalidates FH, unlinks the key, fsyncs its directory and reads
+back absence. Key destruction always requires separate exact owner approval.
 
-Effect IDs are `<serial>-<substep>` with closed substeps E1a–E3a, `verify`,
-P1–P3 and `destroy-key`. Each intent has the matching kind, typed arguments,
-VMID, boot ID and closed claim. Arguments cannot carry secret bytes or a secret
-file path. For a retired pre-create slot's store-only key removal, boot ID is
-JSON `null`, since no guest was observed. Other effects require the observed
-boot ID. P2 refs follow `cmd/homelab-run-agent/output.go:19`.
+`verify` compares the minted key, description Binding fingerprint and installed
+public-key digest; checks both secret payloads, authorized key, pins and the
+E3a typed predicates. The service must be loaded/enabled, active/running,
+successful, job-free, with a nonzero integer MainPID. The socket must be
+masked/inactive/job-free; MainPID is never accepted on the socket. Worker-tools
+does not report listener binding or foreign listeners. Listener binding stays
+an E4/I7 evidence item outside the guest result protocol. The owner/verifier must
+independently prove I7's effective `sshd -T` and listener-to-policy
+binding, E5 authentication, and firewall enforcement. Helper checks alone do
+not establish those live facts or remove the D9 create-to-start sticky block.
 
-Only the next enrollment/preparation step is admitted. Every earlier effect
-must have succeeded and each effect ID can have only one intent. `destroy-key`
-obeys that rule too, including in retired histories. Exit status, H/G
-exhaustion and applicable D terminal evidence must precede a separate readback.
-Success requires every applicable proof plus a matching, exhausted readback.
-A fully observed failure holds the slot. An intent missing `settled` is
-interrupted and holds the slot. Held slots admit only status or retirement;
-there is no retry, reconciliation or relabelled copy. Synthetic successful
-`destroy-key` events set the flag in fold tests but perform no deletion.
+## Worker result protocol and remaining integration gates
 
-A VMID can acquire another generation only after a clean consumed/retired
-generation, with a fresh unused host. Historical hosts and tainted/held VMIDs
-remain reserved. This local rule does not prove the client-stopped binding
-maintenance required by design 5.5. Removing/rebinding the ops binding still
-requires that separate stopped-client procedure.
+The fakes model closed JSON for cluster resources (`vmid`, `type`, `node`,
+`pool`, `status`), config (`tags`, `description`, `net0`), current status
+(`status`, `boot_id`), pending config, firewall rules/options, and task status.
+The description uses the existing ops `recordMetadata`/`WorkerBinding` field
+names. Duplicate or unexpected fields and types refuse without echoing values.
+This is an explicit fixture contract: **PVE boot-ID availability and its actual
+JSON schemas are not established here**. A real read-only boot-ID adapter and
+reviewed schema compatibility are prerequisites to enabling real transport.
+No uptime sample is substituted for a boot ID.
 
-## Validation and open gates
+The shipped Go worker-tools implements SSH activation and preparation. The
+helper and executable fakes consume its real text protocol, checked against
+the S0-R rehearsal literals and format strings extracted from the Go source.
+Every result is exactly one LF-terminated line, with single spaces and the
+fields in the order shown. Missing, extra, duplicate or reordered fields,
+changed predicate values, CRLF, trailing text and multiple lines fail closed.
 
-The tests extend the already registered `test_dual_site_cli` provisioning
-module, so the launcher inventory and its hash pin remain unchanged:
+`install sshd-activate` and `check sshd-activate` both return:
 
-```sh
-python3 -B -m unittest discover -s tests/provisioning -p test_dual_site_cli.py -k EnrollContracts
-python3 -B -m unittest discover -s tests/provisioning
+```text
+ok service_load=loaded service_file=enabled service_active=active service_sub=running service_result=success service_job=false service_main_pid=<positive-decimal> socket_load=masked socket_active=inactive socket_job=false
 ```
 
-Sandbox tests use real temporary files and test-only in-memory uid/gid and
-external-ancestor shims. Production has no trust bypass. Owner/mode/race faults
-that the unprivileged harness cannot create are injected at the metadata
-boundary. Publication tests exercise the sandbox kernel, not the PVE host
-kernel. Real `renameat2` support on the target host is **not proven**. No live
-effect, authenticated tool use, host/guest subreaper boundary, secret transport,
-firewall enforcement, target-runtime pin or S0-R acceptance is established.
-S0-R is pending and G2/G3 remain unimplemented. D9's sticky block is unchanged.
+The PID must be a positive canonical decimal integer. There is no listener
+field; E4/I7 listener evidence remains separate. `prepare worktree` and
+`check worktree` both return:
 
-The [digest sheet and runtime-pin procedure](../../docs/provisioning/enroll-digest-sheet.md)
-is the pin until this helper revision is accepted. No manifest readiness or
-live gate is claimed.
+```text
+ok canonical=true head_match=true branch_match=true clean=true hooks_absent=true
+```
+
+`prepare objective` and `check objective` both return:
+
+```text
+ok sha256=<64-lowercase-hex> length=<decimal> untracked=true excluded=true clean=true
+```
+
+Both objective results must match the helper's own SHA-256 and byte length.
+No result returns objective content. Secret file installation still returns
+`ok stored`, and secret checks return `match` or `mismatch`. Non-secret file
+installation returns `ok <sha256>` and its check returns
+`ok uid=0 gid=0 mode=0644 nlink=1 size=<decimal> sha256=<64-lowercase-hex>`.
+The closed `refused <category>` vocabulary is derived from the worker Go
+source, with a drift test; every refusal fails the effect even at exit 0.
+Unknown output supplies no guest-exhaustion evidence. Normalized exited events
+retain `ok sshd-activate`, `ok worktree`, or `ok <sha256>` for these successes;
+raw predicate lines are not persisted.
+
+The fake validates account/argv/frame shape and models these results; it does
+not run Git or prove guest filesystem canonicalization, safe objective
+publication, the fixed Git environment or guest subreaper behavior. The guest
+tool requires the per-effect bundle id for both P1 commands and for P2.
+Recognized provisioner output attests G by that tool's contract; it does not
+prove installed-tool compatibility or an actual guest subreaper. The R4-B1
+frame/account checks and S0-R live gates remain OPEN here.
+
+FH traversal, one-handle before/after metadata checks, `O_EXCL|O_NOFOLLOW`
+staging, owner/mode before writing, file fsync, `renameat2(RENAME_NOREPLACE)`
+and directory fsync remain in use. No replacement or retry fallback exists.
+Stages and partial operations remain evidence. Events are closed, bounded,
+contiguous and digest-pinned; the normalized provisioner field extends the
+G1 exited schema while retained G1 records remain readable. The accepted FH-3
+same-metadata rewrite limitation remains. Power-loss durability, real target
+runtime pins, renameat2 support, account mapping and all S0-R live gates remain
+unverified. Source/fake tests close no W12 live acceptance cell.
+
+The fake tests cover the composed G2→G3 path, each preparation substep's four
+outcome classes, escaped descendants, lost completion/readback evidence,
+digest and typed-field mismatches, guest-side frame refusals and held-slot
+successor refusals. They prove helper behavior against executables, not real
+PVE stdin/logging, guest Git behavior or installed-runtime readiness.
+
+The tests stay in the already registered `test_dual_site_cli` module, so neither
+the launcher inventory nor its hash pin changes:
+
+```sh
+python3 -B -m unittest tests.provisioning.test_dual_site_cli.EnrollPrepareContracts
+python3 -B -m unittest discover -s tests/provisioning -p test_dual_site_cli.py -k Enroll
+python3 -B -m unittest discover -s tests/provisioning
+bash scripts/test-check-scripts.sh
+python3 scripts/check-ci-runner-policy.py .github/workflows/ci.yml
+```

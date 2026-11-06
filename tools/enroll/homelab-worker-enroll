@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""W12 PR-G1: offline, append-only enrollment custody. Invoke with python3 -I.
+"""W12 G1/G2/G3: append-only custody; live transport disabled. Invoke with python3 -I.
 
 Deployment literals are source pins, never environment/argument overrides.
 All refusal output is from a closed vocabulary; exception text is private.
@@ -12,12 +12,16 @@ import hashlib
 import ipaddress
 import json
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import stat
 import struct
 import sys
+import selectors
+import signal
+import subprocess
+import time
 
 
 ENROLL_ROOT = '/var/lib/homelab-worker-enroll'
@@ -27,9 +31,36 @@ OWNER_UID, OWNER_GID = 0, 0
 EVENT_BOUND = 32768
 MAX_EVENTS = 4096
 HEX = r'[0-9a-f]{64}'
+# Exact run-agent output.go grammar; the contract test detects source drift.
+BASE = r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
+BRANCH = r'^refs/heads/[a-zA-Z0-9][a-zA-Z0-9_./-]{0,255}$'
+# Exact worker-tools commands.go effectPattern; checked for source drift.
+BUNDLE_EFFECT = r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$'
 SERIAL = r'[0-9a-f]{32}'
 IDENTIFIER = r'[a-z][a-z0-9-]{0,63}'
 REASON = r'[A-Za-z0-9][A-Za-z0-9 .,:_-]{0,159}'
+# Generated from refusal literals in cmd/homelab-worker-tools/*.go (excluding tests).
+# The source-conformance test pins this closed set; no Go sources are needed at runtime.
+WORKER_REFUSALS = frozenset((
+    'refused arguments',
+    'refused bundle',
+    'refused child',
+    'refused destination',
+    'refused exec',
+    'refused identity',
+    'refused input',
+    'refused kind',
+    'refused objective',
+    'refused predicate',
+    'refused privilege',
+    'refused process',
+    'refused repository',
+    'refused worktree',
+))
+WORKER_REFUSAL_LINES = frozenset((line + "\n").encode("ascii") for line in WORKER_REFUSALS)
+# The worker tool prints this one before it becomes a child subreaper (main.go argument
+# classification), so the line proves nothing about guest process exhaustion.
+PRE_SUBREAPER_REFUSALS = frozenset((b'refused arguments',))
 LIVE = frozenset(('observe', 'enroll', 'verify', 'destroy-key', 'prepare'))
 GRAMMARS = {
     'mint': ('--vmid', '--host'), 'render': ('--serials', '--out'),
@@ -38,6 +69,10 @@ GRAMMARS = {
     'record-consumed': ('--serial', '--run-alias'),
     'retire': ('--serial', '--reason'), 'status': ('--serial',),
     'self-check': ('--digest-sheet',),
+    'observe': ('--serial', '--vmid', '--create-key'),
+    'enroll': ('--serial', '--vmid'), 'verify': ('--serial', '--vmid'),
+    'destroy-key': ('--serial',),
+    'prepare': ('--serial', '--vmid', '--base', '--branch', '--bundle', '--objective'),
 }
 ENROLL_STEPS = ('E1a', 'E1b', 'E1c', 'E2a', 'E2b', 'E2c', 'E2d', 'E2e', 'E3a')
 PREPARE_STEPS = ('P1', 'P2', 'P3')
@@ -112,8 +147,6 @@ def output_path(path):
 def parse(argv):
     require(bool(argv) and argv[0] in set(GRAMMARS) | LIVE, 'subcommand')
     command = argv[0]
-    if command in LIVE:
-        raise Refused('not-implemented')
     names = GRAMMARS[command]
     require(len(argv) == 1 + 2 * len(names), 'arguments')
     args = {}
@@ -124,6 +157,8 @@ def parse(argv):
         valid = False
         if name == '--vmid':
             valid = matches(r'3[0-8][0-9]{2}', value)
+        elif name == '--create-key':
+            valid = matches(CREATE_KEY, value)
         elif name == '--host':
             valid = ipv4(value)  # D5: W12 uses IPv4 literals, no DNS allocation.
         elif name == '--serial':
@@ -142,7 +177,11 @@ def parse(argv):
             valid = matches(REASON, value)
         elif name == '--out':
             valid = output_path(value)
-        elif name == '--digest-sheet':
+        elif name == '--base':
+            valid = matches(BASE, value)
+        elif name == '--branch':
+            valid = matches(BRANCH, value)
+        elif name in ('--digest-sheet', '--bundle', '--objective'):
             valid = canonical(value)
         require(valid, 'arguments')
     return command, args
@@ -158,6 +197,10 @@ def closed_json(payload):
     def constant(_):
         raise Refused('schema')
     try:
+        # PVE descriptions are JSON strings containing another JSON document.
+        # Keep their str-to-bytes conversion inside the same refusal boundary.
+        if type(payload) is str:
+            payload = payload.encode('utf-8')
         return json.loads(payload.decode('utf-8'), object_pairs_hook=pairs, parse_constant=constant)
     except (UnicodeError, ValueError, RecursionError):
         raise Refused('schema') from None
@@ -403,7 +446,9 @@ def event(event_type, serial, seq, digests, **data):
 
 def validate_event(e):
     require(type(e) is dict and type(e.get('type')) is str and e['type'] in FIELDS, 'schema')
-    exact(e, HEADER | FIELDS[e['type']])
+    keys = HEADER | FIELDS[e['type']]
+    optional = {'provisioner', 'delegate_receipt'} if e['type'] == 'exited' else set()
+    exact(e, keys | (optional & set(e)))
     require(type(e['schema']) is int and e['schema'] == 1
             and type(e['seq']) is int and 1 <= e['seq'] <= MAX_EVENTS
             and matches(SERIAL, e['serial']) and matches(HEX, e['helper_sha256'])
@@ -422,7 +467,16 @@ def validate_event(e):
         require(type(e['substep']) is str and e['substep'] in KINDS
                 and e['kind'] == KINDS[e['substep']] and e['claim'] == CLAIMS[e['substep']]
                 and type(e['arguments']) is dict, 'schema')
+        if e['substep'] == 'P1':
+            require(matches(BUNDLE_EFFECT, e['effect_id']), 'arguments')
     if e['type'] == 'exited':
+        if 'delegate_receipt' in e:
+            require(matches(r'UPID:' + IDENTIFIER + r':[0-9A-F]{8}:[0-9A-F]{8}:[0-9A-F]{8}:vzconfig:3[0-8][0-9]{2}:[a-z][a-z0-9-]*@(?:pam|pve):', e['delegate_receipt']), 'schema')
+        if 'provisioner' in e:
+            require(type(e['provisioner']) is str and (e['provisioner'] in ('na', 'missing', 'not-exhausted', 'ok stored',
+                'ok sshd-activate', 'ok worktree', 'ok verification', 'refused verification', 'refused delegate')
+                or e['provisioner'] in WORKER_REFUSALS
+                or matches(r'ok ' + HEX, e['provisioner'])), 'schema')
         require(type(e['status']) is int and -255 <= e['status'] <= 255
                 and e['host'] in ('exhausted', 'not-exhausted')
                 and e['guest'] in ('exhausted', 'not-exhausted', 'na')
@@ -446,8 +500,8 @@ def effect_arguments(e, minted, policy):
     keys = {'E1a': ('name', 'bridge', 'hwaddr', 'type', 'ip', 'gw', 'firewall'),
             'E1b': ('group',), 'E1c': ('enable',), 'E2b': ('public_key',),
             'E2c': ('public_key',), 'E2d': ('host', 'worker_id'),
-            'P1': ('bundle_digest',), 'P2': ('bundle_effect', 'base', 'branch'),
-            'P3': ('objective_digest',)}.get(step, ())
+            'P1': ('bundle_digest', 'bundle_length'), 'P2': ('bundle_effect', 'base', 'branch'),
+            'P3': ('objective_digest', 'objective_length')}.get(step, ())
     exact(args, keys)
     if step == 'E1a':
         prefix = ipaddress.IPv4Network(policy['address_block']).prefixlen
@@ -467,13 +521,15 @@ def effect_arguments(e, minted, policy):
         require(args['host'] == minted['host'] and type(args['worker_id']) is int
                 and args['worker_id'] == minted['vmid'], 'identity')
     elif step == 'P1':
-        require(matches(HEX, args['bundle_digest']), 'schema')
+        require(matches(HEX, args['bundle_digest']) and type(args['bundle_length']) is int
+                and 0 < args['bundle_length'] <= FRAME_BOUNDS['workload-bundle'], 'schema')
     elif step == 'P2':
-        require(args['bundle_effect'] == minted['serial'] + '-P1'
-                and matches(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', args['base'])
-                and matches(r'refs/heads/[a-zA-Z0-9][a-zA-Z0-9_./-]{0,255}', args['branch']), 'schema')
+        require(matches(BUNDLE_EFFECT, args['bundle_effect'])
+                and args['bundle_effect'] == minted['serial'] + '-P1'
+                and matches(BASE, args['base']) and matches(BRANCH, args['branch']), 'schema')
     elif step == 'P3':
-        require(matches(HEX, args['objective_digest']), 'schema')
+        require(matches(HEX, args['objective_digest']) and type(args['objective_length']) is int
+                and 0 < args['objective_length'] <= FRAME_BOUNDS['objective'], 'schema')
 
 
 def boundary_ok(e, boundary):
@@ -536,6 +592,9 @@ def fold(events, policy, serial):
             step = pending['intent']['substep']
             boundary = BOUNDARIES[step]
             if kind == 'exited':
+                if 'delegate_receipt' in e:
+                    require(step == 'E1a' and e['delegate_receipt'].split(':')[1] == policy['node']
+                            and e['delegate_receipt'].split(':')[6] == str(minted['vmid']), 'schema')
                 require(pending['exited'] is None and pending['readback'] is None, 'transition')
                 require(e['guest'] == 'na' if 'G' not in boundary else e['guest'] != 'na', 'schema')
                 require(e['delegate'] == 'na' if 'D' not in boundary else e['delegate'] != 'na', 'schema')
@@ -710,6 +769,689 @@ class Store:
             self.record(serial, 'rendered', artifacts_digest=digest)
 
 
+# No installed transport is selected in this source-only revision. Tests inject
+# absolute executable paths in memory; argv and the environment have no override.
+PCT_PATH = None
+PVESH_PATH = None
+REAP_SECONDS = 5.0
+COMMAND_SECONDS = 30.0
+OUTPUT_BOUND = 65536
+FRAME_BOUNDS = {'host-key': 4096, 'host-key-pub': 1024, 'authorized-key': 1024,
+                'run-agent-pins': 4096, 'harness-credential': 16384,
+                'sshd-activate': 0, 'worktree': 0, 'workload-bundle': 64 << 20,
+                'objective': 16384}
+SECRET_KINDS = frozenset(('host-key', 'harness-credential'))
+CREDENTIAL_NAMES = ('OPENAI_API_KEY', 'CODEX_API_KEY')
+HOST_PIN = 'HOMELAB_RUN_AGENT_HOST'
+WORKER_PIN = 'HOMELAB_RUN_AGENT_WORKER_ID'
+CHILD_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_CTYPE': 'C.UTF-8'}
+CREATE_KEY = r'[A-Za-z0-9][A-Za-z0-9_-]{0,95}:attempt:1:create'
+
+
+def children():
+    # Direct children only, across all tasks. No sampled ancestry graph is used.
+    result = set()
+    for task in Path('/proc/self/task').iterdir():
+        result.update(int(pid) for pid in (task / 'children').read_text().split())
+    return result
+
+
+class Host:
+    """Single-flight Linux subreaper. Census alone is NEVER completion proof."""
+    def __init__(self, transport=True):
+        require(sys.platform == 'linux' and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+                and len(list(Path('/proc/self/task').iterdir())) == 1, 'subreaper')
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                                   ctypes.c_ulong, ctypes.c_ulong)
+            libc.prctl.restype = ctypes.c_int
+            require(libc.prctl(36, 1, 0, 0, 0) == 0, 'subreaper')
+        except (AttributeError, OSError):
+            raise Refused('subreaper') from None
+        require(self.exhaust() == 'exhausted', 'subreaper')
+        if transport:
+            require(canonical(PCT_PATH) and canonical(PVESH_PATH), 'transport-disabled')
+
+    def exhaust(self):
+        deadline, passes = time.monotonic() + REAP_SECONDS, 0
+        while time.monotonic() < deadline:
+            census = children()  # Fresh census BEFORE each waitpid(-1) pass.
+            empty = False
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                empty = True  # Kernel ECHILD is necessary, not just the census.
+            else:
+                if pid:
+                    passes = 0
+                    continue
+            passes = passes + 1 if empty and not census else 0
+            if passes == 2:
+                return 'exhausted'
+            time.sleep(.005)
+        return 'not-exhausted'
+
+    def run(self, argv, payload=b''):
+        require(type(argv) is list and argv and argv[0] in (PCT_PATH, PVESH_PATH)
+                and all(type(arg) is str and '\x00' not in arg for arg in argv), 'command')
+        # No shell, inherited environment, inherited fd, terminal or temp log.
+        # Never place subprocess exception text or unvalidated output in events.
+        try:
+            process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, env=CHILD_ENV, cwd='/', close_fds=True)
+        except OSError:
+            return dict(status=127, host=self.exhaust(), output=b'', clean=False)
+        output = bytearray()
+        clean, offset, timed_out = True, 0, False
+        deadline = time.monotonic() + COMMAND_SECONDS
+        with selectors.DefaultSelector() as selector:
+            for stream in (process.stdout, process.stderr):
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ)
+            os.set_blocking(process.stdin.fileno(), False)
+            if payload:
+                selector.register(process.stdin, selectors.EVENT_WRITE)
+            else:
+                process.stdin.close()  # EOF is part of the protocol, even at zero length.
+            try:
+                while process.poll() is None:
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        process.kill()
+                        process.wait()
+                        break
+                    for key, _ in selector.select(.01):
+                        stream = key.fileobj
+                        if stream is process.stdin:
+                            try:
+                                count = os.write(stream.fileno(), payload[offset:offset+65536])
+                                offset += count
+                            except BrokenPipeError:
+                                clean = False
+                                offset = len(payload)
+                            if offset == len(payload):
+                                selector.unregister(stream)
+                                stream.close()
+                        else:
+                            block = os.read(stream.fileno(), 8192)
+                            if not block:
+                                selector.unregister(stream)
+                            elif stream is process.stderr:
+                                clean = False
+                            elif len(output) + len(block) <= OUTPUT_BOUND:
+                                output.extend(block)
+                            else:
+                                clean = False
+                if not process.stdin.closed:
+                    process.stdin.close()
+                # Do not let an escaped child retaining stdout block exhaustion.
+                host = self.exhaust()
+                for stream in (process.stdout, process.stderr):
+                    while True:
+                        try:
+                            block = os.read(stream.fileno(), 8192)
+                        except BlockingIOError:
+                            break
+                        if not block:
+                            break
+                        if stream is process.stderr or len(output) + len(block) > OUTPUT_BOUND:
+                            clean = False
+                            break
+                        output.extend(block)
+            finally:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close()
+        return dict(status=process.returncode, host=host, output=bytes(output),
+                    clean=clean and not timed_out and offset == len(payload))
+
+
+def fingerprint(public):
+    public_key(public)
+    return 'SHA256:' + base64.b64encode(hashlib.sha256(
+        base64.b64decode(public.split(' ')[1])).digest()).decode('ascii').rstrip('=')
+
+
+def frame(kind, payload):
+    require(kind in FRAME_BOUNDS and type(payload) is bytes
+            and len(payload) <= FRAME_BOUNDS[kind], 'input')
+    header = b'HWT1 ' + kind.encode('ascii') + b' ' + str(len(payload)).encode('ascii') + b'\n'
+    require(len(header) <= 64, 'input')
+    return header + payload
+
+
+def preparation_inputs(options, history, serial, step):
+    """FH-1..3 preflight of BOTH inputs, before intent, retaining original bytes.
+
+    Local inputs are root-owned 0600. Their paths and objective content never
+    enter events. Only P1/P3 non-secret digests and lengths are recorded.
+    """
+    require(type(options) is dict and matches(BASE, options.get('--base'))
+            and matches(BRANCH, options.get('--branch')), 'arguments')
+    bundle = read_path(options['--bundle'], 0o600, FRAME_BOUNDS['workload-bundle'])
+    require(bundle.startswith((b'# v2 git bundle\n', b'# v3 git bundle\n')), 'input')
+    objective = read_path(options['--objective'], 0o600, FRAME_BOUNDS['objective'])
+    try:
+        objective.decode('utf-8')
+    except UnicodeError:
+        raise Refused('input') from None
+    require(bool(objective) and b'\0' not in objective, 'input')
+    bundle_args = dict(bundle_digest=hashlib.sha256(bundle).hexdigest(), bundle_length=len(bundle))
+    # P2 selects the inbox published by the original P1 intent, never a new id.
+    bundle_effect = None
+    for previous in history:
+        if previous['type'] == 'intent' and previous['substep'] == 'P1':
+            require(previous['arguments'] == bundle_args, 'input-binding')
+            bundle_effect = previous['effect_id']
+    work_args = dict(bundle_effect=bundle_effect, base=options['--base'], branch=options['--branch'])
+    for previous in history:
+        if previous['type'] == 'intent' and previous['substep'] == 'P2':
+            require(previous['arguments'] == work_args, 'input-binding')
+    if step == 'P1':
+        return bundle_args, bundle
+    if step == 'P2':
+        return work_args, b''
+    return dict(objective_digest=hashlib.sha256(objective).hexdigest(),
+                objective_length=len(objective)), objective
+
+
+def preparation_predicate(kind, value, args):
+    if kind == 'worktree':
+        # The guest compares HEAD/branch with the arguments sent to pct.
+        require(value == b'ok canonical=true head_match=true branch_match=true clean=true hooks_absent=true\n',
+                'readback')
+    else:
+        expected = ('ok sha256=' + args['objective_digest'] + ' length=' + str(args['objective_length'])
+                    + ' untracked=true excluded=true clean=true\n').encode('ascii')
+        require(kind == 'objective' and value == expected, 'readback')
+
+
+def net0(value, policy, minted=None):
+    require(type(value) is str and len(value) <= 1024, 'net0')
+    fields = {}
+    for field in value.split(','):
+        pair = field.split('=')
+        require(len(pair) == 2 and pair[0] not in fields, 'net0')
+        fields[pair[0]] = pair[1]
+    require({'name', 'bridge', 'hwaddr', 'type'} <= set(fields)
+            <= {'name', 'bridge', 'hwaddr', 'type', 'ip', 'gw', 'firewall'}, 'net0')
+    require(matches(IDENTIFIER, fields['name']) and fields['bridge'] == policy['bridge']
+            and matches(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', fields['hwaddr'])
+            and fields['type'] == 'veth', 'net0')
+    if 'ip' in fields:
+        try:
+            require(fields['ip'] in ('dhcp', 'manual') or
+                    str(ipaddress.IPv4Interface(fields['ip'])) == fields['ip'], 'net0')
+        except ValueError:
+            raise Refused('net0') from None
+    require('gw' not in fields or ipv4(fields['gw']), 'net0')
+    require('firewall' not in fields or fields['firewall'] in ('0', '1'), 'net0')
+    if minted is not None:
+        prefix = ipaddress.IPv4Network(policy['address_block']).prefixlen
+        fields.update(ip=minted['host'] + '/' + str(prefix), gw=policy['gateway'], firewall='1')
+    return fields
+
+
+def private_payload(data):
+    # The guest performs the full envelope validation before publication.
+    require(0 < len(data) <= 4096 and data.startswith(b'-----BEGIN OPENSSH ' + b'PRIVATE KEY-----\n')
+            and data.endswith(b'-----END OPENSSH ' + b'PRIVATE KEY-----\n'), 'input')
+
+
+def env_payload(data, names, bound):
+    # Port of execenv.ParseEnv: one optional final LF, exact names, literal
+    # printable ASCII values, no comments/quotes/expansion or edge whitespace.
+    require(type(data) is bytes and 0 < len(data) <= bound
+            and len(set(names)) == len(names)
+            and all(matches(r'[A-Z_][A-Z0-9_]*', name) for name in names), 'input')
+    try:
+        text = data.decode('ascii')
+    except UnicodeError:
+        raise Refused('input') from None
+    values = {}
+    for line in text.removesuffix('\n').split('\n'):
+        name, sep, value = line.partition('=')
+        require(sep and name in names and name not in values
+                and bool(value) and value.strip() == value
+                and all(32 <= ord(c) < 127 and c not in "\"'\\$`#" for c in value), 'input')
+        values[name] = value
+    require(set(values) == set(names), 'input')
+    return values
+
+
+def credential_payload(data):
+    # validate.go permits either or both compiled harness credential names.
+    names = [name for name in CREDENTIAL_NAMES
+             if any(line.startswith(name.encode('ascii') + b'=') for line in data.split(b'\n'))]
+    require(bool(names), 'input')
+    return env_payload(data, names, FRAME_BOUNDS['harness-credential'])
+
+
+def pins_payload(data):
+    values = env_payload(data, (HOST_PIN, WORKER_PIN), FRAME_BOUNDS['run-agent-pins'])
+    host = values[HOST_PIN]
+    try:
+        # net.ParseIP accepts IPv4 and IPv6 literals, without a zone suffix.
+        ipaddress.ip_address(host)
+        valid = '%' not in host
+    except ValueError:
+        valid = (len(host) <= 253 and all(matches(
+            r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label)
+            for label in host.split('.')))
+    require(valid and matches(r'3[0-8][0-9]{2}', values[WORKER_PIN]), 'input')
+    return values
+
+
+def sshd_predicate(value):
+    # The guest attests only the service/socket predicates. Listener binding
+    # remains independent E4/I7 evidence, not a field in this protocol.
+    require(re.fullmatch(
+        rb'ok service_load=loaded service_file=enabled service_active=active '
+        rb'service_sub=running service_result=success service_job=false '
+        rb'service_main_pid=[1-9][0-9]* socket_load=masked socket_active=inactive socket_job=false\n',
+        value) is not None, 'delegate')
+
+
+class Live:
+    def __init__(self, store):
+        self.store = store
+        self.policy = store.policy
+        self.host = None
+
+    def get(self, path, *extra):
+        result = self.host.run([PVESH_PATH, 'get', path, *extra, '--output-format', 'json'])
+        require(result['status'] == 0 and result['host'] == 'exhausted' and result['clean'], 'observation')
+        return closed_json(result['output'])
+
+    def guest_path(self, vmid):
+        return '/nodes/' + self.policy['node'] + '/lxc/' + str(vmid)
+
+    def identity(self, minted, key, boot=None):
+        vmid = minted['vmid']
+        slot_identity(vmid, minted['host'], self.policy)
+        require(matches(CREATE_KEY, key), 'identity')
+        card = key.split(':')[0]
+        resources = self.get('/cluster/resources', '--type', 'vm')
+        require(type(resources) is list and len(resources) <= 10000, 'observation')
+        ids = set()
+        target = None
+        for row in resources:
+            exact(row, ('vmid', 'type', 'node', 'pool', 'status'))
+            require(type(row['vmid']) is int and row['vmid'] > 0 and row['vmid'] not in ids
+                    and all(type(row[k]) is str for k in ('type', 'node', 'pool', 'status')), 'observation')
+            ids.add(row['vmid'])
+            if row['vmid'] == vmid:
+                target = row
+        require(target == dict(vmid=vmid, type='lxc', node=self.policy['node'],
+                               pool=self.policy['pool'], status='running'), 'identity')
+        path = self.guest_path(vmid)
+        config = self.get(path + '/config')
+        exact(config, ('tags', 'description', 'net0'))
+        require(type(config['tags']) is str and type(config['description']) is str
+                and type(config['net0']) is str, 'observation')
+        tags = config['tags'].split(';')
+        require(len(tags) == len(set(tags)) and 'codex-worker' in tags
+                and [t for t in tags if t.startswith('card-')] == ['card-' + card]
+                and all(matches(r'[A-Za-z0-9][A-Za-z0-9_-]{0,100}', t) for t in tags), 'identity')
+        metadata = closed_json(config['description'])
+        exact(metadata, ('CardID', 'Profile', 'Key', 'VMID', 'Template', 'Binding'))
+        exact(metadata['Binding'], ('Kind', 'Node', 'Host', 'HostKey'))
+        require(metadata['CardID'] == card and metadata['Key'] == key
+                and type(metadata['VMID']) is int and metadata['VMID'] == vmid
+                and type(metadata['Template']) is int and metadata['Template'] in (3900, 3901)
+                and metadata['Profile'] in ('standard', 'large')
+                and metadata['Binding'] == dict(Kind='lxc', Node=self.policy['node'],
+                    Host=minted['host'], HostKey=fingerprint(minted['public_key'])), 'identity')
+        status = self.get(path + '/status/current')
+        # This strict fake contract is NOT a claim that PVE supplies boot_id.
+        # Production transport remains disabled pending a reviewed real adapter.
+        exact(status, ('status', 'boot_id'))
+        require(status['status'] == 'running' and matches(SERIAL, status['boot_id']), 'observation')
+        require(boot is None or status['boot_id'] == boot, 'boot-id')
+        return config, status['boot_id']
+
+    def payload(self, serial, step, minted):
+        kind = KINDS[step]
+        args = {}
+        with self.store.directory(serial) as fd:
+            if step == 'E2a':
+                data = read_at(fd, 'host-key', 0o600, 4096)
+                private_payload(data)
+            elif step == 'E2b':
+                args = dict(public_key=minted['public_key'])
+                data = (minted['public_key'] + '\n').encode('ascii')
+            elif step == 'E2c':
+                data = read_at(fd, 'authorized-key', 0o600, 1024)
+                try:
+                    text = data.decode('ascii')
+                except UnicodeError:
+                    raise Refused('input') from None
+                require(text.startswith('restrict ') and text.endswith('\n'), 'input')
+                public_key(text[9:-1])
+                args = dict(public_key=text[9:-1])
+            elif step == 'E2d':
+                args = dict(host=minted['host'], worker_id=minted['vmid'])
+                data = ('HOMELAB_RUN_AGENT_HOST=' + minted['host'] + '\n'
+                        'HOMELAB_RUN_AGENT_WORKER_ID=' + str(minted['vmid']) + '\n').encode('ascii')
+                pins_payload(data)
+            elif step == 'E2e':
+                data = read_at(fd, 'harness-credential', 0o600, 16384)
+                credential_payload(data)
+            else:
+                data = b''
+        return args, data
+
+    def pct(self, vmid, op, kind, payload, arguments=None, bundle_effect=None):
+        argv = [PCT_PATH, 'exec', str(vmid), '--']
+        if kind in ('worktree', 'objective'):
+            argv += ['runuser', '-u', self.policy['run_account'], '--']
+        argv += [self.policy['worker_tools'], op, kind]
+        if kind == 'workload-bundle':
+            argv += ['--bundle-effect', bundle_effect]
+        if kind == 'worktree':
+            argv += ['--bundle-effect', arguments['bundle_effect'], '--base', arguments['base'],
+                     '--branch', arguments['branch']]
+        return self.host.run(argv, frame(kind, payload))
+
+    def install_result(self, result, kind, data):
+        # G is attested only by one exact provisioner result, not by H/locks.
+        guest, delegate, line = 'not-exhausted', 'na', 'missing'
+        if kind == 'sshd-activate':
+            delegate = 'not-terminal'
+        if result['clean'] and result['output'].endswith(b'\n') and result['output'].count(b'\n') == 1:
+            raw = result['output'][:-1]
+            if raw == b'not-exhausted':
+                line = 'not-exhausted'
+            elif result['output'] in WORKER_REFUSAL_LINES:
+                guest = 'not-exhausted' if raw in PRE_SUBREAPER_REFUSALS else 'exhausted'
+                line = raw.decode('ascii')
+                if result['status'] == 0:
+                    result = dict(result, status=1)
+            elif kind in SECRET_KINDS and raw == b'ok stored':
+                guest, line = 'exhausted', 'ok stored'
+            elif kind in ('worktree', 'objective'):
+                args = dict(objective_digest=hashlib.sha256(data).hexdigest(), objective_length=len(data))
+                try:
+                    preparation_predicate(kind, result['output'], args)
+                except Refused:
+                    pass
+                else:
+                    guest = 'exhausted'
+                    line = 'ok worktree' if kind == 'worktree' else 'ok ' + args['objective_digest']
+            elif kind == 'sshd-activate' and raw.startswith(b'ok '):
+                try:
+                    sshd_predicate(result['output'])
+                except Refused:
+                    line = 'refused delegate'
+                else:
+                    guest, delegate, line = 'exhausted', 'terminal', 'ok sshd-activate'
+            elif kind not in SECRET_KINDS and raw == b'ok ' + hashlib.sha256(data).hexdigest().encode():
+                guest, line = 'exhausted', raw.decode('ascii')
+        return dict(status=result['status'], host=result['host'], guest=guest,
+                    delegate=delegate, provisioner=line)
+
+    def check(self, serial, step, minted):
+        kind = KINDS[step]
+        _, expected = self.payload(serial, step, minted)
+        result = self.pct(minted['vmid'], 'check', kind, expected if kind in SECRET_KINDS else b'')
+        answer = dict(result='mismatch', host=result['host'], guest='not-exhausted')
+        if not result['clean']:
+            return answer
+        raw = result['output']
+        if raw == b'not-exhausted\n':
+            answer['result'] = 'not-exhausted'
+        elif raw in WORKER_REFUSAL_LINES:
+            answer.update(result={b'refused input\n': 'refused-input',
+                                  b'refused destination\n': 'refused-destination'}.get(raw, 'mismatch'),
+                          guest='not-exhausted' if raw[:-1] in PRE_SUBREAPER_REFUSALS else 'exhausted')
+        elif raw in (b'match\n', b'mismatch\n') and kind in SECRET_KINDS:
+            answer.update(result='match' if raw == b'match\n' and result['status'] == 0 else 'mismatch', guest='exhausted')
+        elif kind == 'sshd-activate' and raw.startswith(b'ok ') and raw.endswith(b'\n') and raw.count(b'\n') == 1:
+            try:
+                sshd_predicate(raw)
+            except Refused:
+                pass
+            else:
+                answer.update(result='match' if result['status'] == 0 else 'mismatch', guest='exhausted')
+        elif kind not in SECRET_KINDS:
+            match = re.fullmatch(rb'ok uid=0 gid=0 mode=0644 nlink=1 size=([0-9]+) sha256=([0-9a-f]{64})\n', raw)
+            if match:
+                good = (result['status'] == 0 and match[1] == str(len(expected)).encode()
+                        and match[2] == hashlib.sha256(expected).hexdigest().encode())
+                answer.update(result='match' if good else 'mismatch', guest='exhausted')
+        return answer
+
+    def preparation_check(self, step, minted, args, effect_id):
+        kind = KINDS[step]
+        result = self.pct(minted['vmid'], 'check', kind, b'', args, bundle_effect=effect_id)
+        answer = dict(result='mismatch', host=result['host'], guest='not-exhausted')
+        if not result['clean']:
+            return answer
+        raw = result['output']
+        if raw == b'not-exhausted\n':
+            answer['result'] = 'not-exhausted'
+        elif raw in WORKER_REFUSAL_LINES:
+            answer.update(result={b'refused input\n': 'refused-input',
+                                  b'refused destination\n': 'refused-destination'}.get(raw, 'mismatch'),
+                          guest='not-exhausted' if raw[:-1] in PRE_SUBREAPER_REFUSALS else 'exhausted')
+        elif step == 'P1':
+            match = re.fullmatch(rb'ok uid=0 gid=0 mode=0644 nlink=1 size=([0-9]+) sha256=([0-9a-f]{64})\n', raw)
+            if match:
+                good = (result['status'] == 0 and match[1] == str(args['bundle_length']).encode()
+                        and match[2] == args['bundle_digest'].encode())
+                answer.update(result='match' if good else 'mismatch', guest='exhausted')
+        elif raw.startswith(b'ok ') and raw.endswith(b'\n') and raw.count(b'\n') == 1:
+            try:
+                preparation_predicate(kind, raw, args)
+            except Refused:
+                pass
+            else:
+                answer.update(result='match' if result['status'] == 0 else 'mismatch', guest='exhausted')
+        return answer
+
+    def config_readback(self, step, minted, args):
+        path = self.guest_path(minted['vmid'])
+        if step == 'E1a':
+            config = self.get(path + '/config')
+            exact(config, ('tags', 'description', 'net0'))
+            actual = net0(config['net0'], self.policy)
+            wanted = dict(args, firewall='1')
+            require(actual == wanted, 'readback')
+            pending = self.get(path + '/pending')
+            require(type(pending) is list and len(pending) <= 1024, 'readback')
+            for row in pending:
+                exact(row, ('key', 'value', 'pending'))
+                require(type(row['key']) is str and row['key'] != 'net0', 'readback')
+        elif step == 'E1b':
+            rules = self.get(path + '/firewall/rules')
+            require(type(rules) is list and len(rules) == 1, 'readback')
+            exact(rules[0], ('type', 'action', 'enable'))
+            require(type(rules[0]['enable']) is int and rules[0] ==
+                    dict(type='group', action=self.policy['firewall_group'], enable=1), 'readback')
+        else:
+            options = self.get(path + '/firewall/options')
+            exact(options, ('enable',))
+            require(type(options['enable']) is int and options['enable'] == 1, 'readback')
+        return dict(result='match', host='exhausted', guest='na')
+
+    def submit(self, effect_id, step, minted, args, data):
+        path = self.guest_path(minted['vmid'])
+        if step in PREPARE_STEPS:
+            return self.install_result(self.pct(minted['vmid'],
+                'install' if step == 'P1' else 'prepare', KINDS[step], data, args,
+                bundle_effect=effect_id), KINDS[step], data)
+        if step not in ('E1a', 'E1b', 'E1c'):
+            return self.install_result(self.pct(minted['vmid'], 'install', KINDS[step], data), KINDS[step], data)
+        if step == 'E1a':
+            value = ','.join(k + '=' + ('1' if v is True else v) for k, v in args.items())
+            result = self.host.run([PCT_PATH, 'set', str(minted['vmid']), '--net0', value])
+        elif step == 'E1b':
+            result = self.host.run([PVESH_PATH, 'create', path + '/firewall/rules',
+                                    '--type', 'group', '--action', args['group'], '--enable', '1'])
+        else:
+            result = self.host.run([PVESH_PATH, 'set', path + '/firewall/options', '--enable', '1'])
+        receipt = None
+        terminal = result['status'] == 0 and result['host'] == 'exhausted' and result['clean']
+        if terminal and step == 'E1a':
+            raw = result['output']
+            if raw:
+                try:
+                    upid = raw.decode('ascii').removesuffix('\n')
+                    require(matches(r'UPID:' + re.escape(self.policy['node'])
+                        + r':[0-9A-F]{8}:[0-9A-F]{8}:[0-9A-F]{8}:vzconfig:'
+                        + str(minted['vmid']) + r':[a-z][a-z0-9-]*@(?:pam|pve):', upid), 'delegate')
+                    receipt = upid
+                    task = self.get('/nodes/' + self.policy['node'] + '/tasks/' + upid + '/status')
+                    exact(task, ('status', 'exitstatus'))
+                    require(task == dict(status='stopped', exitstatus='OK'), 'delegate')
+                except (Refused, UnicodeError):
+                    terminal = False
+            # Empty output models inline completion. Real behavior is S0-R OPEN.
+        elif terminal:
+            try:
+                require(closed_json(result['output']) is None, 'delegate')
+            except Refused:
+                terminal = False
+        exited = dict(status=result['status'], host=result['host'], guest='na',
+                      delegate='terminal' if terminal else 'not-terminal', provisioner='na')
+        if receipt is not None:
+            exited['delegate_receipt'] = receipt
+        return exited
+
+    def finish(self, serial, effect_id, step, exited, readback):
+        self.store.record(serial, 'exited', effect_id=effect_id, **exited)
+        boundary = BOUNDARIES[step]
+        good = boundary_ok(exited, boundary)
+        if good:
+            try:
+                observed = readback()
+            except (Refused, OSError):
+                observed = dict(result='refused-destination', host='not-exhausted',
+                                guest='not-exhausted' if 'G' in boundary else 'na')
+            self.store.record(serial, 'readback', effect_id=effect_id, **observed)
+            good = (observed['result'] == 'match' and observed['host'] == 'exhausted'
+                    and observed['guest'] == ('exhausted' if 'G' in boundary else 'na'))
+        self.store.record(serial, 'settled', effect_id=effect_id, result='succeeded' if good else 'failed')
+
+    def run(self, command, serial, vmid=None, key=None, preparation=None):
+        history = self.store.history(serial)
+        state = fold(history, self.policy, serial)
+        minted = state['minted']
+        require(vmid is None or vmid == minted['vmid'], 'identity')
+        if command == 'observe':
+            require(state['state'] == 'bound', 'transition')
+            self.host = Host()
+            _, boot = self.identity(minted, key)
+            self.store.record(serial, 'observed', vmid=minted['vmid'], host=minted['host'],
+                              public_key=minted['public_key'], boot_id=boot, create_key=key)
+        else:
+            if command == 'enroll':
+                require(state['state'] in ('created', 'enrolling'), 'transition')
+                done = {e['substep'] for e in history if e['type'] == 'intent'}
+                step = next(s for s in ENROLL_STEPS if s not in done)
+            elif command == 'verify':
+                require(state['state'] == 'enrolled', 'transition')
+                step = 'verify'
+            elif command == 'prepare':
+                require(state['state'] in ('probed', 'preparing'), 'transition')
+                done = {e['substep'] for e in history if e['type'] == 'intent'}
+                step = next(s for s in PREPARE_STEPS if s not in done)
+            else:
+                require(command == 'destroy-key', 'subcommand')
+                step = 'destroy-key'
+            observed = next((e for e in history if e['type'] == 'observed'), None)
+            boot = observed['boot_id'] if observed else None
+            data, args = b'', {}
+            if command == 'prepare':
+                args, data = preparation_inputs(preparation, history, serial, step)
+            # State/history are checked before local input reads. Pure candidate
+            # validation enforces predecessors and uniqueness before observation
+            # or event writing; preparation inputs are already retained above.
+            candidate = event('intent', serial, len(history)+1, self.store.digests,
+                effect_id=serial+'-'+step, substep=step, vmid=minted['vmid'], boot_id=boot,
+                kind=KINDS[step], arguments=args, claim=CLAIMS[step])
+            # E1/E2 public args are filled after validation of the input/config.
+            if step not in ('E1a', 'E1b', 'E1c', 'E2b', 'E2c', 'E2d'):
+                fold(history + [candidate], self.policy, serial)
+            self.host = Host(transport=step != 'destroy-key' or observed is not None)
+            config = None
+            if observed:
+                config, _ = self.identity(minted, observed['create_key'], boot)
+            elif step != 'destroy-key':
+                raise Refused('identity')
+            if step == 'E1a':
+                args = net0(config['net0'], self.policy, minted)
+                args['firewall'] = True
+            elif step == 'E1b':
+                args = dict(group=self.policy['firewall_group'])
+            elif step == 'E1c':
+                args = dict(enable=True)
+            elif step in ENROLL_STEPS:
+                args, data = self.payload(serial, step, minted)
+            elif step == 'verify':
+                # Preflight FH inputs before the verification intent as well.
+                for part in ('E2a', 'E2b', 'E2c', 'E2d', 'E2e'):
+                    self.payload(serial, part, minted)
+            elif step in PREPARE_STEPS:
+                pass  # Inputs already validated and retained, before observation.
+            else:
+                with self.store.directory(serial) as fd:
+                    read_at(fd, 'host-key', 0o600, 4096)
+            candidate['arguments'] = args
+            fold(history + [candidate], self.policy, serial)
+            self.store.append(serial, candidate)  # FH fsync BEFORE submit, never retried.
+            effect_id = candidate['effect_id']
+            if step == 'destroy-key':
+                # Store-only retirement may predate create. No guest is contacted
+                # for that case; FH and H still apply to the local removal.
+                status = 0
+                try:
+                    with self.store.directory(serial) as fd:
+                        # Revalidate the descriptor metadata immediately before unlink.
+                        read_at(fd, 'host-key', 0o600, 4096)
+                        os.unlink('host-key', dir_fd=fd)
+                        os.fsync(fd)
+                except (OSError, Refused):
+                    status = 1
+                exited = dict(status=status, host=self.host.exhaust(), guest='na', delegate='na', provisioner='na')
+                def absence():
+                    with self.store.directory(serial) as fd:
+                        try:
+                            os.stat('host-key', dir_fd=fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            return dict(result='match', host=self.host.exhaust(), guest='na')
+                    return dict(result='mismatch', host=self.host.exhaust(), guest='na')
+                readback = absence
+            elif step == 'verify':
+                # Read-only E4: minted public key == Binding (identity above) ==
+                # installed public digest, plus private-byte comparison and pins.
+                checks = []
+                for part in ('E2a', 'E2b', 'E2c', 'E2d', 'E2e', 'E3a'):
+                    try:
+                        check = self.check(serial, part, minted)
+                    except (Refused, OSError):
+                        check = dict(result='refused-destination', host='not-exhausted', guest='not-exhausted')
+                    checks.append(check)
+                    if check != dict(result='match', host='exhausted', guest='exhausted'):
+                        break
+                good = all(r == dict(result='match',host='exhausted',guest='exhausted') for r in checks)
+                exited = dict(status=0 if good else 1, host='exhausted' if all(
+                    r['host']=='exhausted' for r in checks) else 'not-exhausted',
+                    guest='exhausted' if all(r['guest']=='exhausted' for r in checks) else 'not-exhausted',
+                    delegate='na', provisioner='ok verification' if good else 'refused verification')
+                # Separate read-only readback after the aggregate exited record.
+                readback = lambda: self.check(serial, 'E3a', minted)
+            else:
+                exited = self.submit(effect_id, step, minted, args, data)
+                if step in PREPARE_STEPS:
+                    readback = lambda: self.preparation_check(step, minted, args, effect_id)
+                else:
+                    readback = (lambda: self.config_readback(step, minted, args)) if step in ('E1a','E1b','E1c') else (
+                        lambda: self.check(serial, step, minted))
+            self.finish(serial, effect_id, step, exited, readback)
+        return self.store.state(serial)['state']
+
+
 def context():
     require(os.path.abspath(__file__) == HELPER_PATH, 'helper-pin')
     policy_bytes = read_path(POLICY_PATH, 0o600, 16384)
@@ -758,7 +1500,10 @@ def main(argv=None):
                       + ' key_destroyed=' + str(state['key_destroyed']).lower()
                       + ' interrupted=' + str(state['interrupted']).lower())
             else:
-                if command == 'mint':
+                if command in ('observe', 'enroll', 'verify', 'destroy-key', 'prepare'):
+                    state = Live(ctx).run(command, serial, int(args['--vmid']) if '--vmid' in args else None,
+                                          args.get('--create-key'), args if command == 'prepare' else None)
+                elif command == 'mint':
                     ctx.mint(int(args['--vmid']), args['--host'])
                     state = 'minted'
                 elif command == 'render':
@@ -785,6 +1530,10 @@ def main(argv=None):
         return 2
     except OSError:
         print('refused filesystem')
+        return 2
+    except Exception:
+        # Never expose external values via exception messages or tracebacks.
+        print('refused internal')
         return 2
     finally:
         if previous_umask is not None:
