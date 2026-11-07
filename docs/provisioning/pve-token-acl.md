@@ -68,12 +68,19 @@ The remaining inputs are raw JSON exports, with no wrapper or transformation:
 | --- | --- | --- |
 | `--permissions` | `pveum user token permissions <user> <token> --output-format json` | Object mapping each ACL path to an object mapping privilege name to integer `0` or `1` |
 | `--tokens` | `pveum user token list <user> --output-format json` | Array of `{tokenid: string, privsep: integer 0 or 1, expire: nonnegative integer}`; optional `comment: string`; exactly one token, matching the binding |
-| `--users` | `pveum user list --output-format json` | Array of `{userid: string, enable: integer 0 or 1, expire: nonnegative integer}`; optional `groups: string` |
+| `--users` | `pveum user list --output-format json` | Array of `{userid: string, enable: integer 0 or 1, expire: nonnegative integer}`; optional `groups: string`, `comment: string`, `email: string`, `realm-type: string` |
 | `--acls` | `pveum acl list --output-format json` | Array of `{path: string, propagate: integer 0 or 1, roleid: string, type: "user" or "token" or "group", ugid: string}` |
 | `--roles` | `pveum role list --output-format json` | Array of `{roleid: string, privs: "comma,separated"}`; empty string means no privileges |
 
-These are deliberately narrow, closed schemas. **The exact token-permissions,
-token-list and user-list shapes and field semantics are OPEN assumptions**,
+These are deliberately narrow, closed schemas. The supplied value-free PVE 9.2
+user-list observation reports `comment`, `email`, `enable`, `expire`,
+`realm-type` and `userid`; no `groups` field appeared. The export is validated,
+not stripped. `comment` and `email` are checked only for string type, without
+content parsing; none of these metadata values is printed or hashed.
+If present, the bound user's `realm-type` must be exactly `pve` or the checker
+refuses with `user_realm`. Unrelated users may have other string realm types,
+including `pam` and `openid`. Optional `groups` remains supported as before.
+**The exact token-permissions and token-list shapes and field semantics are OPEN assumptions**,
 not observations from the pinned PVE. The effective-permissions map is the
 upstream-documented shape supplied by the task contract; it was not fetched
 or live-verified here. The ACL/role shapes are supplied contract knowledge,
@@ -160,7 +167,7 @@ Fixed categories: `usage`, `unsupported_platform`, `input_file`, `input_size`,
 `duplicate_record`, `role_reference`, `internal`.
 
 Still OPEN: clone-with-pool rights, `SDN.Use` and its path, tag policy, task
-visibility across old/new tokens, all JSON/propagation assumptions, installed
+visibility across old/new tokens, the remaining JSON/propagation assumptions, installed
 limits, no-password evidence and actual I3/I4/L1 acceptance. A passing receipt
 cannot guarantee that a future mutation avoids UNKNOWN. Never broaden a role
 to make a probe pass. Conditional rights need a new owner-approved, reviewed

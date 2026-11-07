@@ -205,18 +205,20 @@ def check_identity(binding, tokens, users, now):
     # Raw cluster-wide exports may contain unrelated users. Validate every
     # row before selecting the bound identity; no other user's grants apply.
     for user in records(users):
-        fields(user, ("userid", "enable", "expire"), ("groups",))
+        fields(user, ("userid", "enable", "expire"), ("groups", "comment", "email", "realm-type"))
         text(user["userid"])
         integer(user["enable"], 0, 1)
         integer(user["expire"])
-        if "groups" in user:
-            require(type(user["groups"]) is str, "shape")
+        for field in ("groups", "comment", "email", "realm-type"):
+            if field in user:
+                require(type(user[field]) is str, "shape")
         require(user["userid"] not in seen, "user_identity")
         seen.add(user["userid"])
         if user["userid"] == binding["user_id"]:
             selected.append(user)
     require(len(selected) == 1, "user_identity")
     user = selected[0]
+    require(user.get("realm-type", "pve") == "pve", "user_realm")
     require(user["enable"] == 1, "user_disabled")
     require(user["expire"] == 0 or user["expire"] >= token["expire"], "user_expiry")
     require(user.get("groups", "") == "", "user_groups")
