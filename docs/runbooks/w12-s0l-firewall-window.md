@@ -23,8 +23,8 @@ requires successful reads establishing:
   exactly one resource record, an LXC on this node in no pool;
 - the exact tag set `{w12-rehearsal}`, no `netN` interface of any index, a
   running guest and a non-loopback tcp/22 listener;
-- `vmbrs0r` is a bridge, with a readable empty port directory, no addresses,
-  and no route for `192.0.2.0/24` in any routing table;
+- `vmbrs0r` is a bridge, with a readable empty port directory, no IPv4 or
+  non-link-local IPv6 addresses, and no route for `192.0.2.0/24` in any routing table;
 - disabled firewall status, no PVEFW or target guest chains in either
   `iptables-save` or `ip6tables-save`, a readable empty firewall directory,
   and no local `host.fw`, including dangling symlinks;
@@ -32,11 +32,12 @@ requires successful reads establishing:
   timer/service and guest listener unit explicitly absent; writable intent
   location. Inactive loaded units are conservatively refused too.
 
-The bridge's original administrative state and firewall daemon's running or
-stopped state are recorded. **Existing IPv6 link-local addresses are also
-refused:** removing an unowned address to achieve an address-free final state
-would not restore the baseline. IPv6 link-local addresses created during this
-window are removed during rollback. Use an initially address-free bridge.
+The bridge's original administrative state, IPv6 link-local addresses and
+firewall daemon's running or stopped state are recorded. Existing link-local
+addresses are preserved, including their prefixes; missing baseline addresses
+prevent verified cleanup. Only addresses added during this window are removed.
+Thus an initially address-free bridge must end address-free; a bridge admitted
+with link-local addresses must end with exactly that recorded baseline.
 Unreadable, malformed or unsuccessful observations are errors, never absence.
 
 All invocations share an exclusive `flock` on the existing `/run/lock`
@@ -80,10 +81,20 @@ that directory does not bypass the host lock or the systemd unit checks.
    frozen Python recovery copy, plan and ownership records before arming.
 2. Submit a **one-shot** 300-second systemd timer and read back its active,
    waiting state and the service's stopped state. The forward budget is 180
-   seconds; the complete window, including cleanup, is bounded to 240 seconds.
-   Commands have a maximum five-second timeout; synchronous rollback has up to
-   50 seconds within the remaining window. A real-time alarm also fences work
-   outside command calls. No healthy run should overlap the timer.
+   seconds; the complete window has a 240-second budget including cleanup.
+   Commands have a maximum five-second execution timeout; synchronous rollback
+   has up to 50 seconds within the remaining window. The Linux command runner
+   uses a new session/process group and subreaper adoption. On timeout or
+   interruption it kills the whole group even if the leader already exited,
+   reaps its members and scans `/proc` until none remain. Adopted descendants
+   that changed session/group are also killed and reaped, without touching
+   pre-existing child processes. This drain has a one-second
+   quiescence deadline. A failed scan, failed kill or remaining member is
+   UNKNOWN, not a handled timeout: recovery cannot certify clean or disarm.
+   The drain also runs on command success and decoding errors. A real-time
+   alarm fences work outside commands; one second of the 240-second window
+   is reserved for the final drain. No healthy run should overlap the timer. This local
+   boundary does not establish completion of work delegated to PVE or systemd.
 3. Attach the exact `net0` configuration and read it back, including the
    generated local MAC address and the expected bridge port. Add the host
    address and raise the bridge, verifying both. Start a transient tcp/2222
@@ -113,22 +124,50 @@ that directory does not bypass the host lock or the systemd unit checks.
 6. Check the rollback service is explicitly stopped before synchronous cleanup.
    Execute the frozen recovery program with the already-held lock descriptor;
    standalone timer recovery acquires that same lock before acting. Check the
-   recovery program's own exit status, even on the failure path. Remove only
+   recovery program's own exit status, even on the failure path. First settle
+   every journaled original operation as described below. Remove only
    journaled files with matching identities and known bytes, restore network
    and daemon state, and verify all of the following with successful reads:
    disabled firewall, empty firewall directory and absent host file, no PVEFW
    or target guest chains in either IP family, no `net0`, empty bridge ports,
-   no IPv4/IPv6 addresses, original bridge administrative state, and an
+   exactly the baseline addresses, original bridge administrative state, and an
    explicitly stopped/absent guest listener unit.
 7. Recheck the rollback service, retire the owned active marker and verify its
    absence, then durably record clean state and disarm intent. Only then stop
-   the timer/service and require both units to be absent. The frozen recovery
+   the timer/service and require both units to be absent. Recheck the operation
+   journal and clean state after cancellation too. The frozen recovery
    code, plan and ownership records remain in private evidence, so a timer is
    still executable if retirement or disarming fails. Subsequent recovery
    reconciles current state and does not replay already-completed teardown.
 
-There is one submission per forward mutation. Failed or partial submissions
-are reconciled against config, bridge, unit, file and kernel-rule readbacks.
+Every forward and undo mutation gets a durable pending operation record before
+its single submission. A successful synchronous command reply completes that
+record only after local group quiescence. If the original reply includes a PVE
+UPID, the tool stores that exact ID and reads its task status until terminal,
+within a two-second wait budget and the remaining window budget. It never
+selects a replacement task from a listing. Successful forward work requires
+`stopped`/`OK`; a terminal failed task permits rollback, not forward success.
+The installed PVE task-response shape and synchronous CLI semantics still need
+owner-side validation.
+
+A timeout, interruption, nonzero status or unreadable/lost reply without an
+identifiable terminal task leaves the operation unresolved. **One clean config
+snapshot, repeated unchanged snapshots or an empty local group do not prove a
+platform delegate is exhausted.** This version conservatively leaves UNKNOWN
+and the armed timer intact instead of inferring completion. Even a delayed
+effect that appears during cleanup cannot clear that hold. Frozen recovery
+reads the same durable journal, so neither a second rollback nor timer expiry
+can bypass it. Local quiescence failures are also held durably. Such holds need
+owner reconciliation using authoritative platform evidence; the tool provides
+no automatic journal-clear or retry command. A one-shot timer that encounters
+an unresolved operation may exit UNKNOWN without restoring the host.
+
+Completed listener stops are not resubmitted: both absent and
+loaded/inactive/dead/success states are accepted. Only a loaded active/running
+successful unit authorizes a stop; activating, deactivating, reloading, failed
+or unreadable states hold recovery. A lost stop reply stays unresolved even
+if a later observation shows inactive; it never authorizes another stop.
+
 A failure after arming starts the cleanup path; it never resumes forward work.
 SIGINT, SIGTERM and SIGHUP use that path. Further termination signals are ignored
 while bounded cleanup is running.
@@ -170,14 +209,17 @@ They contain no raw command output, command arguments, free-form errors or
 identifiers. `DISARM` records intent, not proof of cancellation. If persistence
 itself fails, even an UNKNOWN record cannot be guaranteed. Separate private
 `plan.json` and `ownership.json` are operational recovery material: they contain
-target identity/configuration, paths, inode identities and expected file bytes.
+target identity/configuration, baseline addresses, paths, inode identities,
+expected file bytes, operation state and original task IDs when available.
 Do not publish those files as a redacted acceptance receipt.
 
 ## Offline validation
 
 ```sh
 python3 -B -m unittest tests.provisioning.test_s0l_firewall_window
-python3 -B -m unittest discover -s tests/provisioning -p 'test_*.py'
+python3 scripts/run-python-contracts.py --suite provisioning
+bash scripts/test-check-scripts.sh
+python3 scripts/check-ci-runner-policy.py .github/workflows/ci.yml
 ```
 
 The stateful fake requires no PVE, root or network. It verifies source behavior,

@@ -1,5 +1,6 @@
 """Offline S0-L safety regressions: no PVE, sockets, credentials or root needed."""
 import copy
+import functools
 import importlib.util
 import io
 import json
@@ -10,6 +11,7 @@ import tempfile
 import subprocess
 import sys
 import time
+import traceback
 import unittest
 from unittest import mock
 
@@ -55,6 +57,9 @@ class FakePVE:
         self.now = 0.0
         self.hook = None
         self.recovery = False
+        self.task_id = "UPID:pve-node:00000001:00000002:00000003:vzconfig:900:user@realm:"
+        self.task_state = "stopped"
+        self.task_exit = "OK"
 
     def snapshot(self):
         return copy.deepcopy((self.config, self.running, self.ssh, self.listener,
@@ -79,6 +84,8 @@ class FakePVE:
             "inactive": ("loaded", "inactive", "dead", "success"),
             "active": ("loaded", "active", "waiting" if timer else "running", "success"),
             "activating": ("loaded", "activating", "start", "success"),
+            "deactivating": ("loaded", "deactivating", "stop", "success"),
+            "reloading": ("loaded", "reloading", "reload", "success"),
             "failed": ("loaded", "failed", "failed", "exit-code"),
         }[state]
         return f"LoadState={load}\nActiveState={active}\nSubState={sub}\nResult={result}\n"
@@ -86,7 +93,7 @@ class FakePVE:
     def classify(self, a):
         if a[0] == "hostname": return "hostname"
         if a[0] == "pveversion": return "version"
-        if a[0] == "pvesh": return "resources"
+        if a[0] == "pvesh": return "task_status" if "/tasks/" in a[2] else "resources"
         if a[:2] == ["pct", "config"]: return "config"
         if a[:2] == ["pct", "status"]: return "guest_status"
         if a[:2] == ["pct", "set"]: return "detach" if "--delete" in a else "attach"
@@ -132,6 +139,9 @@ class FakePVE:
         if label == "hostname": return 0, "pve-node\n", ""
         if label == "version": return 0, "pve-manager/9.2.0/synthetic\n", ""
         if label == "backend": return 0, "iptables v1.8.11 (nf_tables)\n", ""
+        if label == "task_status":
+            return 0, json.dumps(dict(upid=self.task_id, status=self.task_state,
+                                      exitstatus=self.task_exit)), ""
         if label == "resources": return 0, json.dumps(self.resources), ""
         if label == "config":
             return 0, "".join(f"{k}: {v}\n" for k, v in self.config.items()), ""
@@ -208,6 +218,37 @@ class FakePVE:
                 self.recovery = False
         else: raise AssertionError(label)
         return 0, "", ""
+
+
+def isolated_runner_test(method):
+    """Give the real single-command CLI boundary its own process, as in use.
+
+    Other provisioning fixtures may retain children in the suite process. Do
+    not reap or signal those children just to prepare a test. Fork also retains
+    in-memory source mutations, unlike re-importing the unmodified module.
+    """
+    @functools.wraps(method)
+    def isolated(self):
+        pid = os.fork()
+        if pid == 0:
+            try:
+                method(self)
+            except BaseException:
+                traceback.print_exc()
+                os._exit(1)
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, "isolated runner regression failed")
+    return isolated
+
+
+def descendant_command(marker, delay=0.5):
+    # The leader exits immediately; its child holds the captured pipes open.
+    return [sys.executable, "-I", "-c",
+            "import os,time; from pathlib import Path; "
+            "pid=os.fork(); "
+            "os._exit(0) if pid else None; "
+            f"time.sleep({delay}); Path({str(marker)!r}).write_text('late writer')"]
 
 
 class WindowTests(unittest.TestCase):
@@ -392,14 +433,17 @@ class WindowTests(unittest.TestCase):
                             fired.append(True)
                             raise fw.Failure("command")
                     self.fake.hook = hook
-                    self.assertEqual(self.execute(), 3)
-                    self.assertEqual(self.fake.snapshot(), before)
+                    self.assertEqual(self.execute(), 3 if label == "probe" else 4)
+                    if label != "probe":
+                        self.assertNotIn("disarm", self.fake.mutations)
+                    if label == "probe":
+                        self.assertEqual(self.fake.snapshot(), before)
 
     def test_partial_attach_reconciled_without_replay(self):
         original = self.fake.run
         def partial(argv, timeout):
             result = original(argv, timeout)
-            if self.fake.classify(list(argv)) == "attach": return 1, "", "synthetic"
+            if self.fake.classify(list(argv)) == "attach": return 1, self.fake.task_id, "synthetic"
             return result
         window = fw.Window("900", self.fake.paths, partial, uid=lambda: 0)
         self.assertEqual(window.execute(), 3)
@@ -517,7 +561,7 @@ class WindowTests(unittest.TestCase):
                 self.fake = FakePVE(Path(tmp))
                 fired = []
                 def hook(label, argv):
-                    if label == "restart" and not fired:
+                    if label == "probe" and not fired:
                         fired.append(True)
                         os.kill(os.getpid(), sig)
                 self.fake.hook = hook
@@ -581,9 +625,14 @@ class WindowTests(unittest.TestCase):
         self.assertIn("exit=PASS", text)
 
 
-    def test_ipv6_link_local_baseline_is_conservatively_refused(self):
+    def test_missing_baseline_link_local_cannot_certify_clean(self):
         self.fake.addrs = [{"family": "inet6", "local": "fe80::1", "prefixlen": 64}]
-        self.refuse()
+        def hook(label, argv):
+            if label == "rollback":
+                self.fake.addrs = [v for v in self.fake.addrs if v["family"] != "inet6"]
+        self.fake.hook = hook
+        self.assertEqual(self.execute(), 4)
+        self.assertEqual(self.fake.timer, "active")
 
     def test_link_local_side_effect_is_removed(self):
         def hook(label, argv):
@@ -687,7 +736,7 @@ class WindowTests(unittest.TestCase):
         original = self.fake.run
         def partial(argv, timeout):
             result = original(argv, timeout)
-            if self.fake.classify(list(argv)) == "address_add": return 1, "", "synthetic"
+            if self.fake.classify(list(argv)) == "address_add": return 1, self.fake.task_id, "synthetic"
             return result
         window = fw.Window("900", self.fake.paths, partial, uid=lambda: 0)
         self.assertEqual(window.execute(), 3)
@@ -718,7 +767,7 @@ class WindowTests(unittest.TestCase):
 
     def test_internal_exception_is_termination_clean(self):
         def hook(label, argv):
-            if label == "restart" and not self.fake.recovery: raise RuntimeError("synthetic-sensitive")
+            if label == "probe" and not self.fake.recovery: raise RuntimeError("synthetic-sensitive")
         self.fake.hook = hook
         self.assertEqual(self.execute(), 5)
         self.assertEqual(self.fake.timer, "absent")
@@ -736,6 +785,7 @@ class WindowTests(unittest.TestCase):
         self.assertIn(f"--on-active={fw.TIMER_SECONDS}s", arm)
         self.assertGreater(fw.TIMER_SECONDS, fw.WINDOW_SECONDS + 30)
         self.assertLessEqual(fw.WINDOW_SECONDS, 240)
+        self.assertLessEqual(self.window_instance.end + fw.QUIESCE_SECONDS, fw.WINDOW_SECONDS)
         self.assertFalse(any("OnUnitActiveSec" in a or "OnCalendar" in a for a in arm))
         self.assertTrue(all(0 < timeout <= fw.RECOVERY_SECONDS for _, _, timeout in self.fake.calls))
 
@@ -851,7 +901,7 @@ class WindowTests(unittest.TestCase):
     def test_real_alarm_fences_non_command_work(self):
         fired = []
         def hook(label, argv):
-            if label == "restart" and not fired:
+            if label == "probe" and not fired:
                 fired.append(True)
                 signal.raise_signal(signal.SIGALRM)
         self.fake.hook = hook
@@ -878,7 +928,290 @@ class WindowTests(unittest.TestCase):
         self.assertNotIn("disarm", self.fake.mutations)
 
 
+
+    def test_listener_socket_without_active_unit_fails(self):
+        def hook(label, argv):
+            if label == "listener_status" and self.fake.listener:
+                self.fake.listener_state = "inactive"
+        self.fake.hook = hook
+        self.assertEqual(self.execute(), 3)
+        self.assertFalse(self.window_instance.result["A33_named_group_enforced"])
+
+    def test_guest_replacement_after_baseline_is_retained(self):
+        def hook(label, argv):
+            if label == "config" and len(self.fake.probes) >= 2:
+                self.fake.config["rootfs"] = "synthetic:replacement"
+        self.fake.hook = hook
+        self.assertEqual(self.execute(), 4)
+        self.assertEqual(self.fake.config["rootfs"], "synthetic:replacement")
+        self.assertEqual(self.fake.timer, "active")
+
+    def test_foreign_file_before_source_update_is_not_overwritten(self):
+        original = fw.Window.event
+        target = self.fake.paths.firewall / "cluster.fw"
+        def event(window, token):
+            original(window, token)
+            if token == "SOURCE":
+                target.write_bytes(b"foreign replacement\n")
+        with mock.patch.object(fw.Window, "event", event):
+            self.assertEqual(self.execute(), 4)
+        self.assertEqual(target.read_bytes(), b"foreign replacement\n")
+        self.assertEqual(self.fake.timer, "active")
+
+    def test_foreign_marker_before_retirement_is_not_deleted(self):
+        original = fw.Window.retire
+        def retire(window):
+            window.paths.marker.write_bytes(b"foreign marker\n")
+            original(window)
+        with mock.patch.object(fw.Window, "retire", retire):
+            self.assertEqual(self.execute(), 4)
+        self.assertEqual(self.fake.paths.marker.read_bytes(), b"foreign marker\n")
+        self.assertEqual(self.fake.timer, "active")
+
+    def test_delayed_originals_keep_recovery_across_cleanup_and_disarm(self):
+        for operation in ("attach", "address_add", "listener_start", "restart"):
+            for boundary in ("rollback", "disarm"):
+                with self.subTest(operation=operation, boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                    self.fake = FakePVE(Path(tmp))
+                    original = self.fake.run
+                    pending = []
+                    def delayed(argv, timeout):
+                        label = self.fake.classify(list(argv))
+                        if label == operation and not pending:
+                            pending.append(list(argv))
+                            raise TimeoutError("synthetic lost original reply")
+                        if label == boundary and pending:
+                            original(pending[0], timeout)
+                        return original(argv, timeout)
+                    window = fw.Window("900", self.fake.paths, delayed, uid=lambda: 0)
+                    self.assertEqual(window.execute(), 4)
+                    self.assertFalse(window.result["cleanup_ok"])
+                    self.assertEqual(self.fake.timer, "active")
+                    self.assertTrue(self.fake.paths.marker.exists())
+                    self.assertNotIn("disarm", self.fake.mutations)
+                    # The same pending operation can finish after the parent exits.
+                    # Frozen recovery must still refuse to certify/replay it.
+                    original(pending[0], fw.COMMAND_TIMEOUT)
+                    count = self.fake.mutations.count(operation)
+                    self.assertEqual(fw.rollback(self.fake.paths.evidence / "plan.json", original), 4)
+                    self.assertEqual(self.fake.mutations.count(operation), count)
+
+    def test_stopped_loaded_listener_is_not_stopped_again(self):
+        for lost_reply in (False, True):
+            with self.subTest(lost_reply=lost_reply), tempfile.TemporaryDirectory() as tmp:
+                self.fake = FakePVE(Path(tmp))
+                original = self.fake.run
+                def loaded(argv, timeout):
+                    result = original(argv, timeout)
+                    if self.fake.classify(list(argv)) == "listener_stop":
+                        self.fake.listener_state = "inactive"
+                        if lost_reply:
+                            raise TimeoutError("synthetic lost stop reply")
+                    return result
+                self.fake.run = loaded
+                window = self.window()
+                self.assertEqual(window.execute(), 4 if lost_reply else 0)
+                for _ in range(2):  # Explicit second rollback, then the timer path.
+                    fw.rollback(self.fake.paths.evidence / "plan.json", loaded)
+                    self.assertEqual(self.fake.mutations.count("listener_stop"), 1)
+
+    def test_listener_transitions_do_not_authorize_stop(self):
+        for state in ("activating", "deactivating", "reloading"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
+                self.fake = FakePVE(Path(tmp))
+                def hook(label, argv):
+                    if label == "rollback": self.fake.listener_state = state
+                self.fake.hook = hook
+                self.assertEqual(self.execute(), 4)
+                self.assertNotIn("listener_stop", self.fake.mutations)
+                self.assertEqual(self.fake.timer, "active")
+
+    @isolated_runner_test
+    def test_exited_leader_cannot_write_after_clean_disarm(self):
+        original = self.fake.run
+        marker = self.fake.paths.firewall / "cluster.fw"
+        def escaped(argv, timeout):
+            if "--probe" in argv:
+                return fw.run(descendant_command(marker), 0.1)
+            return original(argv, timeout)
+        window = fw.Window("900", self.fake.paths, escaped, uid=lambda: 0)
+        code = window.execute()
+        time.sleep(0.6)
+        self.assertEqual(code, 3)
+        self.assertTrue(window.result["cleanup_ok"])
+        self.assertEqual(self.fake.timer, "absent")
+        self.assertFalse(marker.exists(), "writer survived verified cleanup")
+
+    def test_link_local_baseline_is_preserved(self):
+        self.fake.addrs = [{"family": "inet6", "local": "fe80::1", "prefixlen": 64}]
+        before = self.fake.snapshot()
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.fake.snapshot(), before)
+
+
+
+    def test_pending_task_is_joined_before_undo(self):
+        original = self.fake.run
+        pending = []
+        observations = []
+        def delayed(argv, timeout):
+            label = self.fake.classify(list(argv))
+            if label == "attach":
+                pending.append(list(argv))
+                raise subprocess.TimeoutExpired(argv, timeout, output=self.fake.task_id.encode())
+            if label == "task_status":
+                observations.append(True)
+                if len(observations) == 1:
+                    self.fake.task_state = "running"
+                else:
+                    original(pending[0], timeout)
+                    self.fake.task_state = "stopped"
+            return original(argv, timeout)
+        window = fw.Window("900", self.fake.paths, delayed, uid=lambda: 0)
+        # Recovery must use the same delegated-task fake, as a separate process would.
+        self.fake.run = delayed
+        self.assertEqual(window.execute(), 3)
+        self.assertGreaterEqual(len(observations), 2)
+        self.assertEqual(self.fake.mutations.count("attach"), 1)
+        self.assertEqual(self.fake.mutations.count("detach"), 1)
+        self.assertNotIn("net0", self.fake.config)
+        self.assertEqual(self.fake.timer, "absent")
+
+    def test_unresolved_or_unreadable_task_never_disarms(self):
+        for observation in ("running", "unknown", "wrong_id", "read_error"):
+            with self.subTest(observation=observation), tempfile.TemporaryDirectory() as tmp:
+                self.fake = FakePVE(Path(tmp))
+                original = self.fake.run
+                def pending(argv, timeout):
+                    label = self.fake.classify(list(argv))
+                    if label == "attach":
+                        return 0, self.fake.task_id, ""
+                    if label == "task_status":
+                        if observation == "read_error": raise TimeoutError("synthetic")
+                        return 0, json.dumps(dict(upid="wrong" if observation == "wrong_id" else self.fake.task_id,
+                                                  status=observation)), ""
+                    return original(argv, timeout)
+                self.fake.run = pending
+                with mock.patch.object(fw, "TASK_WAIT_SECONDS", 0.06):
+                    self.assertEqual(self.execute(), 4)
+                self.assertEqual(self.fake.timer, "active")
+                self.assertNotIn("disarm", self.fake.mutations)
+
+    @isolated_runner_test
+    def test_unquiesced_command_keeps_timer_and_durable_hold(self):
+        original = self.fake.run
+        popen = fw.subprocess.Popen
+        processes = []
+        def track(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            processes.append(process)
+            return process
+        def escaped(argv, timeout):
+            if "--probe" in argv:
+                return fw.run(descendant_command(self.fake.paths.firewall / "cluster.fw", 30), 0.1)
+            return original(argv, timeout)
+        window = fw.Window("900", self.fake.paths, escaped, uid=lambda: 0)
+        try:
+            with mock.patch.object(fw.subprocess, "Popen", side_effect=track), \
+                    mock.patch.object(fw.os, "killpg", return_value=None), \
+                    mock.patch.object(fw.signal, "pidfd_send_signal", return_value=None), \
+                    mock.patch.object(fw, "QUIESCE_SECONDS", 0.05):
+                self.assertEqual(window.execute(), 4)
+            self.assertFalse(window.result["cleanup_ok"])
+            self.assertEqual(self.fake.timer, "active")
+            self.assertTrue(self.fake.paths.marker.exists())
+            self.assertEqual(fw.rollback(self.fake.paths.evidence / "plan.json", original), 4)
+            self.assertNotIn("disarm", self.fake.mutations)
+        finally:
+            for process in processes:
+                fw.quiesce(process)
+
+    def test_signal_during_original_mutation_is_unknown(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig), tempfile.TemporaryDirectory() as tmp:
+                self.fake = FakePVE(Path(tmp))
+                def hook(label, argv):
+                    if label == "attach": signal.raise_signal(sig)
+                self.fake.hook = hook
+                self.assertEqual(self.execute(), 4)
+                self.assertEqual(self.fake.timer, "active")
+                self.assertNotIn("disarm", self.fake.mutations)
+
+
 class LocalBoundaryTests(unittest.TestCase):
+    @isolated_runner_test
+    def test_preexisting_child_is_refused_without_signalling_it(self):
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"])
+        try:
+            with self.assertRaisesRegex(fw.Failure, "command_child_baseline"):
+                fw.run([sys.executable, "-I", "-c", "pass"], 1)
+            self.assertIsNone(child.poll())
+        finally:
+            child.kill()
+            child.wait()
+
+    @isolated_runner_test
+    def test_interruption_between_spawn_and_handle_return_quiesces(self):
+        popen = fw.subprocess.Popen
+        spawned = []
+        def interrupted(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            process.s0l_prior_children = {}
+            spawned.append(process)
+            raise fw.Terminated()
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "late"
+            try:
+                with mock.patch.object(fw.subprocess, "Popen", side_effect=interrupted):
+                    with self.assertRaises(fw.Terminated):
+                        fw.run(descendant_command(marker), 2)
+                time.sleep(0.7)
+                self.assertFalse(marker.exists())
+            finally:
+                for process in spawned:
+                    fw.quiesce(process)
+                    process.stdout.close()
+                    process.stderr.close()
+
+    @isolated_runner_test
+    def test_detached_descendant_is_also_reaped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "late"
+            argv = descendant_command(marker)
+            argv[-1] = argv[-1].replace("time.sleep(0.5)", "os.setsid(); time.sleep(0.5)")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                fw.run(argv, 0.1)
+            time.sleep(0.6)
+            self.assertFalse(marker.exists())
+
+    @isolated_runner_test
+    def test_interruption_after_leader_exit_reaps_descendant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "late"
+            argv = descendant_command(marker)
+            argv[-1] = argv[-1].replace("time.sleep(0.5)",
+                f"time.sleep(0.1); os.kill({os.getpid()}, {int(signal.SIGTERM)}); time.sleep(0.5)")
+            def terminate(signum, frame):
+                raise fw.Terminated()
+            previous = signal.signal(signal.SIGTERM, terminate)
+            try:
+                with self.assertRaises(fw.Terminated):
+                    fw.run(argv, 2)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+            time.sleep(0.6)
+            self.assertFalse(marker.exists())
+
+    @isolated_runner_test
+    def test_exited_leader_timeout_kills_delayed_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "late"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                fw.run(descendant_command(marker), 0.1)
+            time.sleep(0.6)
+            self.assertFalse(marker.exists())
+
+    @isolated_runner_test
     def test_runner_hard_timeout_and_decode_error(self):
         started = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired):

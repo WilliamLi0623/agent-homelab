@@ -6,6 +6,7 @@ unprivileged offline tests. Recovery uses a frozen copy of this file and a
 private plan, and shares the writer's flock (inherited for synchronous cleanup).
 """
 import argparse
+import ctypes
 import fcntl
 import ipaddress
 import json
@@ -32,6 +33,8 @@ FORWARD_SECONDS = 180.0
 WINDOW_SECONDS = 240.0
 RECOVERY_SECONDS = 50.0
 TIMER_SECONDS = 300
+QUIESCE_SECONDS = 1.0
+TASK_WAIT_SECONDS = 2.0
 EVENTS = frozenset("INTENT ARM ATTACH ADDRESS LINK LISTENER FILE ENABLE PROBE SOURCE RESTORE CLEANUP RETIRED CLEAN DISARM FAILED UNKNOWN".split())
 MEANINGS = ("PASS", "NOT_ENFORCED_CLEAN", "REFUSED", "FAILED_CLEAN", "UNKNOWN", "TERMINATED_CLEAN")
 HOST_RULES = b"[OPTIONS]\nenable: 0\n"
@@ -51,9 +54,91 @@ class Terminated(BaseException):
     pass
 
 
+class Unquiesced(Failure):
+    """The local command may still have a writer; recovery must stay held."""
+
+
 def require(condition, reason):
     if not condition:
         raise Failure(reason)
+
+
+def group_members(pgid):
+    """Successful /proc scan, including zombies; unreadability is not empty."""
+    members = []
+    for path in Path('/proc').iterdir():
+        if not path.name.isdecimal():
+            continue
+        try:
+            fields = (path / 'stat').read_text().rsplit(')', 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if int(fields[2]) == pgid:
+            members.append(int(path.name))
+    return members
+
+
+def child_identity(pid):
+    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    return int(fields[1]), int(fields[19])
+
+
+def direct_children():
+    """Subreaper children with generation pins, without following sampled ancestry."""
+    found = {}
+    for task in Path('/proc/self/task').iterdir():
+        for value in (task / 'children').read_text().split():
+            pid = int(value)
+            try:
+                parent, start = child_identity(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if parent == os.getpid():
+                found[pid] = start
+    return found
+
+
+def command_children(prior_children):
+    return {pid: start for pid, start in direct_children().items()
+            if prior_children.get(pid) != start}
+
+
+def quiesce(process, prior_children=None):
+    # Never condition killpg on the leader's poll(): pipes and descendants can
+    # outlive that leader. Subreaper adoption lets us reap orphaned group members.
+    if prior_children is None:
+        prior_children = process.s0l_prior_children
+    deadline = time.monotonic() + QUIESCE_SECONDS
+    if process is not None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    while True:
+        if process is not None:
+            process.poll()
+        # A child can setsid/setpgid before the leader dies. Adopt and kill each
+        # successive generation too. Never signal/reap pre-existing children.
+        for pid, start in command_children(prior_children).items():
+            try:
+                fd = os.pidfd_open(pid)
+                try:
+                    if child_identity(pid) == (os.getpid(), start):
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                finally:
+                    os.close(fd)
+                if process is None or pid != process.pid:
+                    os.waitpid(pid, os.WNOHANG)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        if process is not None:
+            process.poll()
+        if ((process is None or not group_members(process.pid)) and
+                not command_children(prior_children)):
+            return
+        if time.monotonic() >= deadline:
+            raise Unquiesced('command_group_live')
+        time.sleep(0.01)
 
 
 def run(argv, timeout):
@@ -64,27 +149,45 @@ def run(argv, timeout):
     is an observation; a timeout of this runner is always an execution failure.
     """
     require(0 < timeout <= RECOVERY_SECONDS, "timeout_bound")
+    require(sys.platform == 'linux' and hasattr(os, 'pidfd_open') and
+            hasattr(signal, 'pidfd_send_signal'), 'linux_process_boundary')
     inherited = ()
     if "--lock-fd" in argv:
         inherited = (int(argv[argv.index("--lock-fd") + 1]),)
-    process = subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, start_new_session=True, pass_fds=inherited,
-        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
-    )
+    libc = ctypes.CDLL(None, use_errno=True)
+    previous = ctypes.c_int()
+    require(libc.prctl(37, ctypes.byref(previous), 0, 0, 0) == 0 and
+            libc.prctl(36, 1, 0, 0, 0) == 0, 'subreaper')
+    process = None
     try:
-        out, err = process.communicate(timeout=timeout)
-        return process.returncode, out.decode("utf-8", "strict"), err.decode("utf-8", "strict")
-    finally:
-        # Also reap on Python signal exceptions, decoding errors and timeout.
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
+        prior_children = direct_children()
+        # This CLI is a single writer with one external command at a time.
+        # Refuse unrelated children rather than risk adopting their descendants.
+        require(not prior_children, 'command_child_baseline')
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, start_new_session=True, pass_fds=inherited,
+                env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+            )
+            process.s0l_prior_children = prior_children
+            out, err = process.communicate(timeout=timeout)
+            require(not group_members(process.pid) and not command_children(prior_children), 'command_descendants')
+            return process.returncode, out.decode("utf-8", "strict"), err.decode("utf-8", "strict")
+        finally:
             try:
-                process.communicate(timeout=1)
-            except subprocess.TimeoutExpired:
-                process.stdout.close()
-                process.stderr.close()
-                process.wait(timeout=1)
+                # Also drain when an interruption occurs inside Popen before
+                # Python can assign the handle: subreaper children still belong
+                # to this command, and no pre-existing child was admitted.
+                quiesce(process, prior_children)
+            except BaseException as exc:
+                raise Unquiesced('command_quiescence_unknown') from exc
+    finally:
+        if process is not None:
+            process.stdout.close()
+            process.stderr.close()
+        if libc.prctl(36, previous.value, 0, 0, 0) != 0:
+            raise Unquiesced('subreaper_restore')
 
 
 def entries(path):
@@ -242,29 +345,98 @@ class Window:
         self.run, self.uid, self.clock = runner, uid, clock
         self.started = False
         self.plan = {}
-        self.owned = {"files": {}, "listener": False, "firewall": False}
-        self.end = clock() + WINDOW_SECONDS
-        self.limit = self.end - (WINDOW_SECONDS - FORWARD_SECONDS)
+        self.owned = {"files": {}, "listener": False, "firewall": False,
+                      "operations": [], "quiescence_unknown": False}
+        started = clock()
+        # Leave the final local process drain inside the overall window budget.
+        self.end = started + WINDOW_SECONDS - QUIESCE_SECONDS
+        self.limit = started + FORWARD_SECONDS
         self.lock = None
         self.result = {name: False for name in (
             "baseline_open", "group_allows_host_source", "other_port_blocked",
             "other_source_group_blocks", "restored_source_allows", "cleanup_ok",
             "A33_named_group_enforced")}
 
-    def command(self, argv, maximum=COMMAND_TIMEOUT):
+    def capture_task(self, record, *outputs):
+        """Only an ID from the original reply can identify delegated work."""
+        for output in outputs:
+            if isinstance(output, bytes):
+                output = output.decode('utf-8', 'strict')
+            if not isinstance(output, str) or 'UPID:' not in output:
+                continue
+            ids = re.findall(r'(?<!\S)(UPID:[A-Za-z0-9_.-]+:[0-9A-Fa-f]+:'
+                             r'[0-9A-Fa-f]+:[0-9A-Fa-f]+:[A-Za-z0-9_-]+:'
+                             r'[A-Za-z0-9_-]*:[A-Za-z0-9_.@!-]+:)(?!\S)', output)
+            require(len(ids) == output.count('UPID:') == 1, 'task_reply')
+            require(ids[0].split(':')[1] == self.plan['node'], 'task_node')
+            require(record['upid'] in (None, ids[0]), 'task_identity')
+            record['upid'] = ids[0]
+            self.save_owned()
+
+    def join_task(self, record):
+        require(record['upid'] is not None, 'original_operation_unresolved')
+        end = min(self.limit - self.clock(), TASK_WAIT_SECONDS) + time.monotonic()
+        while time.monotonic() < end:
+            upid = record['upid']
+            value = json.loads(self.command([
+                'pvesh', 'get', f"/nodes/{self.plan['node']}/tasks/{upid}/status",
+                '--output-format', 'json']))
+            require(isinstance(value, dict) and value.get('upid') == upid, 'task_identity')
+            if value.get('status') == 'stopped':
+                require(isinstance(value.get('exitstatus'), str) and value['exitstatus'], 'task_terminal')
+                record['state'] = 'complete'
+                self.save_owned()
+                return value['exitstatus'] == 'OK'
+            require(value.get('status') == 'running', 'task_state')
+            time.sleep(0.05)
+        raise Failure('original_operation_unresolved')
+
+    def settle_originals(self):
+        # Reload the journal written by synchronous recovery. A clean config
+        # snapshot, or even an empty local process group, cannot exhaust an
+        # unidentified platform delegate. Such records remain held for the owner.
+        require(not self.owned['quiescence_unknown'], 'command_quiescence_unknown')
+        self.owned = json.loads(read_bytes(self.paths.evidence / 'ownership.json'))
+        require(not self.owned['quiescence_unknown'], 'command_quiescence_unknown')
+        for record in self.owned['operations']:
+            require(record['state'] in ('pending', 'complete'), 'operation_state')
+            if record['state'] == 'pending':
+                self.join_task(record)
+
+    def command(self, argv, maximum=COMMAND_TIMEOUT, operation=None):
         remaining = self.limit - self.clock()
         require(remaining > 0, "deadline")
+        record = None
+        if operation is not None:
+            self.settle_originals()
+            record = dict(operation=operation, state='pending', upid=None)
+            self.owned['operations'].append(record)
+            self.save_owned()  # Durable intent BEFORE submission, including undo.
         try:
             rc, out, err = self.run(list(argv), min(maximum, remaining))
+        except Unquiesced:
+            self.owned['quiescence_unknown'] = True
+            if self.paths.evidence.exists():
+                self.save_owned()
+            raise
         except (OSError, TimeoutError, subprocess.SubprocessError, UnicodeError) as exc:
+            if record is not None and isinstance(exc, subprocess.TimeoutExpired):
+                self.capture_task(record, exc.output, exc.stderr)
             raise Failure("command") from exc
-        require(rc == 0, "command_rc")
         require(isinstance(out, str) and isinstance(err, str), "command_output")
+        if record is not None:
+            self.capture_task(record, out, err)
+            if record['upid'] is not None:
+                require(self.join_task(record), 'task_failed')
+            elif rc == 0:
+                record['state'] = 'complete'
+                self.save_owned()
+        require(rc == 0, "command_rc")
         require(self.clock() < self.limit, "deadline")
         return out
 
-    def guest(self, *argv):
-        return self.command(["pct", "exec", self.vmid, "--", *argv])
+    def guest(self, *argv, operation=None):
+        return self.command(["pct", "exec", self.vmid, "--", *argv], operation=operation)
 
     def config(self):
         return parse_config(self.command(["pct", "config", self.vmid]))
@@ -382,9 +554,8 @@ class Window:
         require(entries(self.brif) == [], "bridge_empty")
         link = self.link()
         addresses = self.addresses()
-        # A pre-existing link-local address is not owned by this window. Refuse
-        # rather than remove it to meet the final address-free acceptance cell.
-        require(not addresses, "address_free_baseline")
+        require(all(family == 'inet6' and ipaddress.ip_address(address).is_link_local
+                    for family, address, _ in addresses), 'address_free_baseline')
         routes = json.loads(self.command(["ip", "-j", "route", "show", "table", "all", "exact", SUBNET]))
         require(routes == [], "no_route")
         enabled, daemon = self.firewall_status()
@@ -400,7 +571,7 @@ class Window:
         require(self.absent(self.unit(LISTENER + ".service", guest=True)), "listener_unit_absent")
         require(writable(self.paths.intent) and writable(self.paths.evidence), "intent_writable")
         self.plan.update(vmid=self.vmid, paths=self.paths.export(), config=config,
-                         link=link, daemon=daemon)
+                         link=link, daemon=daemon, addresses=addresses)
         # Explicit hardware address makes pct's normalized readback comparable.
         mac = "02:" + ":".join(f"{b:02x}" for b in uuid.uuid4().bytes[:5])
         self.plan["net"] = dict(name="eth0", bridge=BRIDGE, ip=GUEST + "/24", gw=GATEWAY,
@@ -440,7 +611,7 @@ class Window:
                       f"--on-active={TIMER_SECONDS}s", "--timer-property=AccuracySec=1s",
                       "--property=Type=oneshot", "--property=TimeoutStartSec=60s",
                       "python3", "-I", str(self.paths.evidence / "recovery.py"),
-                      "--rollback", str(self.paths.evidence / "plan.json")])
+                      "--rollback", str(self.paths.evidence / "plan.json")], operation='arm')
         timer = self.unit(UNIT + ".timer")
         require(timer["LoadState"] == "loaded" and timer["ActiveState"] == "active"
                 and timer["SubState"] == "waiting" and timer["Result"] == "success", "timer_armed")
@@ -466,20 +637,20 @@ class Window:
         self.event("ATTACH")
         self.check_target()
         value = ",".join(k + "=" + v for k, v in self.plan["net"].items())
-        self.command(["pct", "set", self.vmid, "--net0", value])
+        self.command(["pct", "set", self.vmid, "--net0", value], operation='attach')
         require("net0" in self.check_target(), "net_attached")
         require(self.bridge_attached(), "bridge_attachment")
         self.event("ADDRESS")
-        self.command(["ip", "addr", "add", GATEWAY + "/24", "dev", BRIDGE])
+        self.command(["ip", "addr", "add", GATEWAY + "/24", "dev", BRIDGE], operation='address_add')
         require(["inet", GATEWAY, 24] in self.addresses(), "address_added")
         self.event("LINK")
-        self.command(["ip", "link", "set", BRIDGE, "up"])
+        self.command(["ip", "link", "set", BRIDGE, "up"], operation='link_up')
         require(self.link()["up"], "link_up")
         self.event("LISTENER")
         self.owned["listener"] = True
         self.save_owned()
         self.guest("systemd-run", "--quiet", "--collect", "--service-type=exec", "--unit=" + LISTENER,
-                   "python3", "-I", "-c", LISTENER_CODE)
+                   "python3", "-I", "-c", LISTENER_CODE, operation='listener_start')
         self.health()
 
     def write_firewall(self, path, payload):
@@ -511,7 +682,7 @@ class Window:
 
     def enable(self):
         self.event("ENABLE")
-        self.command(["pve-firewall", "restart"])
+        self.command(["pve-firewall", "restart"], operation='restart')
         require(self.firewall_status() == ("enabled", "running"), "firewall_enabled")
         self.rules(True)
 
@@ -558,11 +729,12 @@ class Window:
         self.rules(False)
         require("net0" not in self.check_target(), "clean_net")
         require(entries(self.brif) == [], "clean_bridge")
-        require(self.addresses() == [], "clean_addresses")
+        require(self.addresses() == self.plan["addresses"], "clean_addresses")
         require(self.link() == self.plan["link"], "clean_link")
         require(self.stopped(self.unit(LISTENER + ".service", guest=True)), "clean_listener")
 
     def undo(self):
+        self.settle_originals()
         self.check_target()
         removed = False
         for name, record in self.owned["files"].items():
@@ -585,25 +757,29 @@ class Window:
                         raise
                     needs_restart = True
             if needs_restart:
-                self.command(["pve-firewall", "restart"])
+                self.command(["pve-firewall", "restart"], operation='cleanup_restart')
                 require(self.firewall_status()[0] == "disabled", "cleanup_disabled")
                 self.rules(False)
             if self.plan["daemon"] == "stopped" and self.firewall_status()[1] != "stopped":
-                self.command(["pve-firewall", "stop"])
+                self.command(["pve-firewall", "stop"], operation='firewall_stop')
         if self.owned["listener"]:
             state = self.unit(LISTENER + ".service", guest=True)
-            if not self.absent(state):
-                self.guest("systemctl", "stop", LISTENER + ".service")
+            if not self.stopped(state):
+                require(state == dict(LoadState='loaded', ActiveState='active',
+                                      SubState='running', Result='success'), 'listener_transition')
+                self.guest("systemctl", "stop", LISTENER + ".service", operation='listener_stop')
             require(self.stopped(self.unit(LISTENER + ".service", guest=True)), "listener_stopped")
         if "net0" in self.check_target():
-            self.command(["pct", "set", self.vmid, "--delete", "net0"])
+            self.command(["pct", "set", self.vmid, "--delete", "net0"], operation='detach')
             require("net0" not in self.config(), "net_removed")
         for family, address, prefix in self.addresses():
+            if [family, address, prefix] in self.plan['addresses']:
+                continue
             require((family, address, prefix) == ("inet", GATEWAY, 24) or
                     (family == "inet6" and ipaddress.ip_address(address).is_link_local), "address_owned")
-            self.command(["ip", "addr", "del", f"{address}/{prefix}", "dev", BRIDGE])
+            self.command(["ip", "addr", "del", f"{address}/{prefix}", "dev", BRIDGE], operation='address_del')
         if self.link()["up"] != self.plan["link"]["up"]:
-            self.command(["ip", "link", "set", BRIDGE, "up" if self.plan["link"]["up"] else "down"])
+            self.command(["ip", "link", "set", BRIDGE, "up" if self.plan["link"]["up"] else "down"], operation='link_restore')
         self.verify_clean()
 
     def retire(self):
@@ -635,6 +811,7 @@ class Window:
         self.command(["python3", "-I", str(self.paths.evidence / "recovery.py"),
                       "--rollback", str(self.paths.evidence / "plan.json"),
                       "--lock-fd", str(self.lock.fd)], maximum=RECOVERY_SECONDS)
+        self.settle_originals()
         self.verify_clean()
         require(logging_ok, "cleanup_evidence")
         require(self.stopped(self.unit(UNIT + ".service")), "cleanup_service_joined")
@@ -642,9 +819,11 @@ class Window:
         self.event("CLEAN")
         self.event("DISARM")
         if not self.absent(timer):
-            self.command(["systemctl", "stop", UNIT + ".timer", UNIT + ".service"])
+            self.command(["systemctl", "stop", UNIT + ".timer", UNIT + ".service"], operation='disarm')
         require(self.absent(self.unit(UNIT + ".timer")) and
                 self.absent(self.unit(UNIT + ".service")), "timer_gone")
+        self.settle_originals()
+        self.verify_clean()
         self.result["cleanup_ok"] = True
 
     def execute(self):

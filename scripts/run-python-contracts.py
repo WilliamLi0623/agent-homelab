@@ -41,7 +41,7 @@ CI_SHARDS = (
 # worker in shard mode. Protocol fixture subprocesses are not additional suites.
 CI_SLOTS = (1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
 SUITE_MODULES = {
-    'provisioning': ('test_dual_site_cli', 'test_hermes_artifacts', 'test_preflight', 'test_reproducible'),
+    'provisioning': ('test_dual_site_cli', 'test_hermes_artifacts', 'test_preflight', 'test_reproducible', 'test_s0l_firewall_window'),
     'profiles': ('test_ops_config', 'test_templates'),
     'contracts': ('test_recovery_manifest',),
 }
