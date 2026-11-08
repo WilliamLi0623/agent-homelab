@@ -501,6 +501,11 @@ class PVEACLTests(unittest.TestCase):
                             metadata.add(value)
         for value in metadata:
             self.assertNotIn(json.dumps(value), output + stderr)
+        for role in self.data["roles"] if type(self.data["roles"]) is list else []:
+            if type(role) is dict:
+                for value in role.values():
+                    if type(value) is str and value:
+                        self.assertNotIn(json.dumps(value), output + stderr)
         for marker in ("synthetic", *(str(value) for value in timestamps),
                        "3900", "4000", str(self.directory),
                        "/vms", "/pool", "/storage", "VM.Audit", "VM.Clone", "@pve"):
@@ -724,6 +729,85 @@ class PVEACLTests(unittest.TestCase):
             self.assertEqual(self.invoke(code=0), before)
         self.data["users"][0]["enable"] = 0
         self.invoke(category="user_disabled")
+
+    def test_pve_role_list_special_is_optional_and_accepts_integer_flags(self):
+        before = self.invoke(code=0)
+        self.data["roles"].extend([
+            {"roleid": "Administrator", "privs": "Permissions.Modify,Sys.Modify,VM.Console"},
+            {"roleid": "PVEAuditor", "privs": "VM.Audit,Sys.Audit"},
+            {"roleid": "NoAccess", "privs": ""},
+        ])
+        self.assertEqual(self.invoke(code=0), before)
+        for special in (0, 1):
+            with self.subTest(special=special):
+                for role in self.data["roles"]:
+                    role["special"] = special
+                self.assertEqual(self.invoke(code=0), before)
+
+    def test_pve_role_list_special_requires_integer_zero_or_one(self):
+        self.data["roles"].append({"roleid": "Administrator", "privs": "Sys.Modify"})
+        for index in (0, -1):
+            role = self.data["roles"][index]
+            for invalid in ("0", "1", True, False, None, 2, -1, 0.0, 1.0, [], {}):
+                with self.subTest(index=index, invalid=invalid):
+                    role["special"] = 1
+                    self.invoke(code=0)
+                    role["special"] = invalid
+                    self.invoke(category="shape")
+            del role["special"]
+
+    def test_pve_role_list_unknown_fields_still_refuse(self):
+        self.data["roles"].append({"roleid": "NoAccess", "privs": ""})
+        for role in self.data["roles"]:
+            role["special"] = 1
+        self.invoke(code=0)
+        for index in (0, -1):
+            role = self.data["roles"][index]
+            for field in ("comment", "builtin", "synthetic-unknown"):
+                with self.subTest(index=index, field=field):
+                    role[field] = "synthetic-secret"
+                    self.invoke(category="shape")
+                    del role[field]
+            for field in ("roleid", "privs"):
+                with self.subTest(index=index, missing=field):
+                    value = role.pop(field)
+                    self.invoke(category="shape")
+                    role[field] = value
+
+    def test_pve_role_list_special_does_not_change_grants(self):
+        role = self.data["roles"][0]
+        for privileges, category in (
+                ("VM.Audit", None), ("", "acl_mismatch"),
+                ("VM.Migrate", "acl_mismatch"), ("VM.Audit,VM.Migrate", "acl_mismatch"),
+                ("VM.Console", "never_granted"), ("Sys.Audit", "owner_review_required")):
+            role["privs"] = privileges
+            code = 0 if category is None else 1
+            before = self.invoke(category=category, code=code)
+            for special in (0, 1):
+                with self.subTest(privileges=privileges, special=special):
+                    role["special"] = special
+                    self.assertEqual(self.invoke(category=category, code=code), before)
+            del role["special"]
+
+    def test_pve_role_list_receipts_are_value_free(self):
+        before = self.invoke(code=0)
+        for version in (0, 1):
+            for index, role in enumerate(self.data["roles"]):
+                old_id = role["roleid"]
+                role["roleid"] = f"private-role-marker-{version}-{index}"
+                role["special"] = version
+                for acl in self.data["acls"]:
+                    if acl["roleid"] == old_id:
+                        acl["roleid"] = role["roleid"]
+            self.data["roles"].append({
+                "roleid": f"private-unbound-role-marker-{version}",
+                "privs": f"Private.PrivilegeMarker{version}", "special": version})
+            self.assertEqual(self.invoke(code=0), before)
+        self.data["roles"][-1]["special"] = "private-special-marker"
+        self.invoke(category="shape")
+        self.data["roles"][-1]["special"] = 1
+        self.data["roles"][0]["privs"] = "Private.RefusedPrivilegeMarker"
+        self.invoke(category="acl_mismatch")
 
     def test_acl_equality_and_exact_grants(self):
         original = copy.deepcopy(self.data["acls"])

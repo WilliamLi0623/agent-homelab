@@ -70,7 +70,7 @@ The remaining inputs are raw JSON exports, with no wrapper or transformation:
 | `--tokens` | `pveum user token list <user> --output-format json` | Array of `{tokenid: string, privsep: integer 0 or 1, expire: nonnegative integer}`; optional `comment: string`; exactly one token, matching the binding |
 | `--users` | `pveum user list --output-format json` | Array of `{userid: string, enable: integer 0 or 1, expire: nonnegative integer}`; optional `groups: string`, `comment: string`, `email: string`, `realm-type: string` |
 | `--acls` | `pveum acl list --output-format json` | Array of `{path: string, propagate: integer 0 or 1, roleid: string, type: "user" or "token" or "group", ugid: string}` |
-| `--roles` | `pveum role list --output-format json` | Array of `{roleid: string, privs: "comma,separated"}`; empty string means no privileges |
+| `--roles` | `pveum role list --output-format json` | Array of `{roleid: string, privs: "comma,separated"}`; optional `special: integer 0 or 1`; empty `privs` string means no privileges |
 
 These are deliberately narrow, closed schemas. The supplied value-free PVE 9.2
 user-list observation reports `comment`, `email`, `enable`, `expire`,
@@ -80,14 +80,21 @@ content parsing; none of these metadata values is printed or hashed.
 If present, the bound user's `realm-type` must be exactly `pve` or the checker
 refuses with `user_realm`. Unrelated users may have other string realm types,
 including `pam` and `openid`. Optional `groups` remains supported as before.
+The supplied value-free PVE 9.2 role-list observation reports exactly `privs`
+(string), `roleid` (string) and `special` (integer `0` or `1`). Optional
+`special` is validated on every role row, including built-in and bound-identity
+roles, not stripped. It does not affect privilege expansion or grant comparison
+and is never included in receipts; no role-row values are printed or hashed.
 **The exact token-permissions and token-list shapes and field semantics are OPEN assumptions**,
 not observations from the pinned PVE. The effective-permissions map is the
 upstream-documented shape supplied by the task contract; it was not fetched
-or live-verified here. The ACL/role shapes are supplied contract knowledge,
-also awaiting pinned-version readback. Additional fields, omitted required
-fields, boolean/string flags, wrappers, duplicate keys/records and non-finite
-JSON numbers refuse. Do not strip fields or reformat an incompatible export
-to force acceptance: retain it privately and request a reviewed schema change.
+or live-verified here. The ACL shape is supplied contract knowledge,
+also awaiting pinned-version readback; the role-list observation above is
+supplied evidence, not a fresh live probe by this source change. Additional
+fields, omitted required fields, boolean/string flags, wrappers, duplicate
+keys/records and non-finite JSON numbers refuse. Do not strip fields or reformat
+an incompatible export to force acceptance: retain it privately and request a
+reviewed schema change.
 
 The raw cluster-wide user list may contain unrelated well-formed users,
 including users in other realms or with different enabled/expiry/group values.
