@@ -261,7 +261,9 @@ def check_effective(permissions, expected):
 def check_acls(binding, acls, roles, expected):
     role_map = {}
     for role in records(roles):
-        fields(role, ("roleid", "privs"))
+        fields(role, ("roleid", "privs"), ("special",))
+        if "special" in role:
+            integer(role["special"], 0, 1)
         text(role["roleid"])
         require(type(role["privs"]) is str, "shape")
         privileges = role["privs"].split(",") if role["privs"] else []
