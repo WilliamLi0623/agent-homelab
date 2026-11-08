@@ -489,10 +489,18 @@ class PVEACLTests(unittest.TestCase):
     def assert_receipt(self, output, stderr, category=None, code=1):
         self.assertEqual(stderr, "")
         timestamps = {self.now, self.TOKEN_EXPIRE, self.USER_EXPIRE}
+        metadata = set()
         for name in ("tokens", "users"):
             for row in self.data[name] if type(self.data[name]) is list else []:
                 if type(row) is dict and type(row.get("expire")) is int and row["expire"] > 1:
                     timestamps.add(row["expire"])
+                if type(row) is dict:
+                    for field in ("comment", "email", "realm-type"):
+                        value = row.get(field)
+                        if type(value) is str and value:
+                            metadata.add(value)
+        for value in metadata:
+            self.assertNotIn(json.dumps(value), output + stderr)
         for marker in ("synthetic", *(str(value) for value in timestamps),
                        "3900", "4000", str(self.directory),
                        "/vms", "/pool", "/storage", "VM.Audit", "VM.Clone", "@pve"):
@@ -641,6 +649,81 @@ class PVEACLTests(unittest.TestCase):
         self.data["users"] = original
         self.data["binding"]["user_id"] = "synthetic-user@pam"
         self.invoke(category="user_realm")
+
+    def test_pve_user_list_optional_fields_are_accepted(self):
+        original = copy.deepcopy(self.data["users"])
+        for metadata in (
+                {"comment": "synthetic-comment"},
+                {"email": "synthetic@example.invalid"},
+                {"realm-type": "pve"},
+                {"comment": "synthetic-comment", "email": "synthetic@example.invalid",
+                 "realm-type": "pve"},
+                {"comment": "", "email": "synthetic arbitrary text\n", "realm-type": "pve"}):
+            for bound in (True, False):
+                with self.subTest(metadata=metadata, bound=bound):
+                    self.data["users"] = copy.deepcopy(original)
+                    if not bound:
+                        self.data["users"].append({
+                            "userid": "synthetic-other@pve", "enable": 0, "expire": 0})
+                    self.data["users"][-1].update(metadata)
+                    self.invoke(code=0)
+
+    def test_pve_user_list_optional_fields_require_strings(self):
+        original = copy.deepcopy(self.data["users"])
+        for field, valid in (("comment", "synthetic-comment"),
+                             ("email", "synthetic@example.invalid"), ("realm-type", "pve")):
+            for bound in (True, False):
+                with self.subTest(field=field, bound=bound):
+                    self.data["users"] = copy.deepcopy(original)
+                    if not bound:
+                        self.data["users"].append({
+                            "userid": "synthetic-other@pve", "enable": 0, "expire": 0})
+                    user = self.data["users"][-1]
+                    user[field] = valid
+                    self.invoke(code=0)
+                    for invalid in (1, None, [], True, {}):
+                        with self.subTest(invalid=invalid):
+                            user[field] = invalid
+                            self.invoke(category="shape")
+
+    def test_pve_user_list_realm_type_is_bound_user_only(self):
+        self.data["users"][0]["realm-type"] = "pve"
+        for index, realm in enumerate(("pve", "pam", "openid", "synthetic-realm", "")):
+            self.data["users"].append({
+                "userid": f"synthetic-other-{index}@{realm or 'pve'}", "enable": 0, "expire": 0,
+                "realm-type": realm})
+        self.invoke(code=0)
+        for realm in ("pam", "openid", "synthetic-realm", "", "PVE"):
+            with self.subTest(realm=realm):
+                self.data["users"][0]["realm-type"] = realm
+                self.invoke(category="user_realm")
+
+    def test_pve_user_list_unknown_fields_still_refuse(self):
+        self.data["users"].append({
+            "userid": "synthetic-other@pam", "enable": 0, "expire": 0})
+        for user in self.data["users"]:
+            user.update({"comment": "synthetic-comment", "email": "synthetic@example.invalid",
+                         "realm-type": "pve" if user["userid"] == self.user else "pam"})
+        self.invoke(code=0)
+        for index, user in enumerate(self.data["users"]):
+            for field in ("password", "keys", "tokens", "firstname"):
+                with self.subTest(index=index, field=field):
+                    user[field] = "synthetic-secret"
+                    self.invoke(category="shape")
+                    del user[field]
+
+    def test_pve_user_list_metadata_is_value_free(self):
+        self.data["users"].append({
+            "userid": "synthetic-other@openid", "enable": 0, "expire": 0})
+        before = self.invoke(code=0)
+        for version in (1, 2):
+            for index, user in enumerate(self.data["users"]):
+                user.update({"comment": f"private-comment-marker-{version}-{index}",
+                             "email": f"private-email-marker-{version}-{index}@example.invalid",
+                             "realm-type": "pve" if user["userid"] == self.user else "openid"})
+            self.assertEqual(self.invoke(code=0), before)
+        self.data["users"][0]["enable"] = 0
+        self.invoke(category="user_disabled")
 
     def test_acl_equality_and_exact_grants(self):
         original = copy.deepcopy(self.data["acls"])
