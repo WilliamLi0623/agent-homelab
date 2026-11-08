@@ -1,71 +1,187 @@
 # S0-L A33 — named firewall group window (owner-run)
 
-**Source procedure only.** Running it needs the owner's exact confirmation for
-the window; this page authorizes nothing. It closes the rehearsal cell "attached
-named firewall group actually enforced" (A33) that the earlier rehearsal left
-partial: that round measured direct per-guest rules, not a named group. It does
-not test the production worker policy (C02).
+**Candidate source procedure; A33 remains OPEN.** This tool replaces the bash
+window. Offline tests do not establish firewall enforcement, PVE compatibility
+or recovery on a host. Running it requires the owner's exact confirmation of the
+single-node cluster firewall window and independent console recovery access.
+It does not test the production worker policy (C02), authorize deployment, or
+close any acceptance cell.
 
-## Scope and impact — read first
+## Scope and admission
 
-The script turns on the **cluster** firewall option for the duration of the
-window. That option is cluster-wide, not scoped to the rehearsal guest. The host
-file written on this node (`enable: 0`) exempts only this node's host filtering.
-The script therefore refuses unless all of these hold, and the owner must also
-have out-of-band console access to the host before the window:
+[`s0l_firewall_window.py`](../../tools/provisioning/s0l_firewall_window.py) uses
+Python 3's standard library, in isolated mode. It temporarily enables the
+**cluster** firewall option. A local `host.fw` with `enable: 0` expresses only
+this node's host exemption; it is not a guest-scoped cluster switch.
 
-- the host is a single-node cluster (more than one node directory is a refusal);
-- the firewall is disabled and the firewall directory is empty, so no other
-  guest has any firewall policy that the cluster option could activate;
-- the target is a non-worker guest outside the reserved ranges, carrying exactly
-  the rehearsal tag, in no pool, with no network interface and tcp/22 listening;
-- the isolated bridge exists, is a bridge, has no ports, no address and no route
-  for the test subnet.
+Before writing intent, creating evidence or submitting a live change, it
+requires successful reads establishing:
 
-## What it does
+- root, a private operator directory, PVE 9.2 and the iptables-nft backend for
+  both IP families; exactly one node directory, matching `hostname`;
+- a canonical decimal VMID of 3–9 digits, excluding 101, 210 and 3000–4999;
+  exactly one resource record, an LXC on this node in no pool;
+- the exact tag set `{w12-rehearsal}`, no `netN` interface of any index, a
+  running guest and a non-loopback tcp/22 listener;
+- `vmbrs0r` is a bridge, with a readable empty port directory, no addresses,
+  and no route for `192.0.2.0/24` in any routing table;
+- disabled firewall status, no PVEFW or target guest chains in either
+  `iptables-save` or `ip6tables-save`, a readable empty firewall directory,
+  and no local `host.fw`, including dangling symlinks;
+- no stale active recovery marker or existing evidence directory; rollback
+  timer/service and guest listener unit explicitly absent; writable intent
+  location. Inactive loaded units are conservatively refused too.
 
-[`tools/provisioning/s0l-firewall-window.sh`](../../tools/provisioning/s0l-firewall-window.sh),
-run as root on the PVE host:
+The bridge's original administrative state and firewall daemon's running or
+stopped state are recorded. **Existing IPv6 link-local addresses are also
+refused:** removing an unowned address to achieve an address-free final state
+would not restore the baseline. IPv6 link-local addresses created during this
+window are removed during rollback. Use an initially address-free bridge.
+Unreadable, malformed or unsuccessful observations are errors, never absence.
 
-1. Reads every precondition and refuses on any observation it cannot read,
-   before any change and before the evidence directory exists.
-2. Writes a rollback script, arms a five-minute rollback timer and installs an
-   exit hook that rolls back on any abnormal exit.
-3. Attaches the interface, gives the bridge a documentation address and starts a
-   second listener (tcp/2222) in the guest; checks that both listeners answer
-   **before** the firewall is enabled.
-4. Writes and reads back the host file (`enable: 0`), the cluster file (enabled,
-   one group that allows only the host source on tcp/22) and the guest file
-   (`policy_in: DROP`, whose only rule is `GROUP <name>`), restarts the firewall
-   and confirms it reports enabled.
-5. Probes from the host: tcp/22 must answer (the group allows it); tcp/2222 must
-   be blocked (no rule). It then changes the group's source to another address,
-   restarts the firewall and tcp/22 must be blocked, so the group, not a direct
-   rule, is the enforcer.
-6. Runs the rollback and verifies by readback that the firewall is disabled, the
-   directory is empty, the interface and the bridge address are gone and the
-   listener is stopped. The timer is stopped only after that verification; if it
-   fails the timer stays armed.
+All invocations share an exclusive `flock` on the existing `/run/lock`
+directory inode. No lock file is created during preflight. The owner must not
+replace that directory or change the target, bridge, firewall files or named
+units concurrently. This is coordination for this tool, not exclusion of other
+administrators or PVE itself.
 
-Only documentation addresses are used. Output on screen and in the private
-evidence file is booleans only.
+## Before approving a live window
 
-## Run
+Use the installed PVE 9.2 documentation and parser/compiler to check the three
+candidate file forms, host exemption semantics, named-group expansion and the
+actual veth/firewall-bridge path. Confirm that classic `pve-firewall` owns the
+iptables-nft rules; unrelated nft tables must remain untouched. This tool never
+flushes nft tables or conntrack. Version strings, service status and the offline
+fake are not substitutes for that owner-side validation.
+
+PVE's parser, systemd garbage collection, bridge port naming, IPv6 address
+regeneration, asynchronous rule application and the actual ingress path have
+**not been verified live** by this source change. A readback that has not yet
+reached the required state fails closed. Preserve a verifier-signed receipt
+with the exact reviewed commit and artifact hashes before considering A33.
+
+## Run and sequence
+
+Run from a trusted checkout as root on the confirmed PVE host:
 
 ```sh
-set +H
-bash tools/provisioning/s0l-firewall-window.sh <rehearsal-vmid>
+python3 -I tools/provisioning/s0l_firewall_window.py <rehearsal-vmid>
 ```
 
-Exit codes: `0` verified pass; `1` the probes did not show enforcement (the host
-is verified clean); `2` refused before any change; `3` a failure was rolled back
-and verified clean; `4` UNKNOWN — rollback could not be verified, the timer stays
-armed, inspect the host (firewall status, the firewall directory, the guest
-network interface, the bridge address) and do not re-run until reconciled.
+The operator directory defaults to `$HOME`; `--home <private-directory>` selects
+another existing, private directory. It contains `intent-w12-token.log`, a new
+`w12-evidence-s0l` directory, and the active `s0l-fw-rollback.json` marker. Existing
+evidence is retained and never overwritten; archive or select a new private
+operator directory under the owner's procedure before a later window. Changing
+that directory does not bypass the host lock or the systemd unit checks.
 
-## What it does not prove
+1. Append `INTENT`, fsync the file and its parent directory, and read the exact
+   bytes back. Do the same for the private evidence log. Write and verify a
+   frozen Python recovery copy, plan and ownership records before arming.
+2. Submit a **one-shot** 300-second systemd timer and read back its active,
+   waiting state and the service's stopped state. The forward budget is 180
+   seconds; the complete window, including cleanup, is bounded to 240 seconds.
+   Commands have a maximum five-second timeout; synchronous rollback has up to
+   50 seconds within the remaining window. A real-time alarm also fences work
+   outside command calls. No healthy run should overlap the timer.
+3. Attach the exact `net0` configuration and read it back, including the
+   generated local MAC address and the expected bridge port. Add the host
+   address and raise the bridge, verifying both. Start a transient tcp/2222
+   listener inside the guest and read back its service and listening socket.
+4. Establish the two positive baseline probes. Only then write and compare the
+   **complete bytes, including trailing newlines**, of the host exemption,
+   guest DROP policy with `GROUP s0l-test`, and cluster group allowing tcp/22
+   from `192.0.2.1`. After each restart, require enabled/running status and both
+   PVEFW and target `veth<vmid>i0-IN` chains in both saved rulesets.
+5. Require this exact probe sequence:
 
-- Enforcement on real workers, ops-source allow and other-source deny, or
-  approved egress (C02).
-- Behaviour on a multi-node cluster or with the host filter enabled.
-- Anything about a different PVE version.
+   | Configuration | tcp/22 | tcp/2222 |
+   | --- | --- | --- |
+   | Before enabling | open | open |
+   | Group allows host source | open | dropped |
+   | Group source changed to `192.0.2.99` | dropped | — |
+   | Original source restored | open | — |
+
+   Each probe creates a new socket in a new process, binds to the bridge and
+   host source address, and uses a distinct local port. No established socket
+   is reused across policies. Only a **connect timeout** means `dropped`;
+   connection refusal is `refused`, and bind, routing, command and runner
+   timeout failures are `error`. An occupied source port fails the window;
+   there is no conntrack flush or reuse fallback. Guest state, target identity,
+   network attachment and both listeners are checked around the probes. These
+   controls still require live packet-path validation.
+6. Check the rollback service is explicitly stopped before synchronous cleanup.
+   Execute the frozen recovery program with the already-held lock descriptor;
+   standalone timer recovery acquires that same lock before acting. Check the
+   recovery program's own exit status, even on the failure path. Remove only
+   journaled files with matching identities and known bytes, restore network
+   and daemon state, and verify all of the following with successful reads:
+   disabled firewall, empty firewall directory and absent host file, no PVEFW
+   or target guest chains in either IP family, no `net0`, empty bridge ports,
+   no IPv4/IPv6 addresses, original bridge administrative state, and an
+   explicitly stopped/absent guest listener unit.
+7. Recheck the rollback service, retire the owned active marker and verify its
+   absence, then durably record clean state and disarm intent. Only then stop
+   the timer/service and require both units to be absent. The frozen recovery
+   code, plan and ownership records remain in private evidence, so a timer is
+   still executable if retirement or disarming fails. Subsequent recovery
+   reconciles current state and does not replay already-completed teardown.
+
+There is one submission per forward mutation. Failed or partial submissions
+are reconciled against config, bridge, unit, file and kernel-rule readbacks.
+A failure after arming starts the cleanup path; it never resumes forward work.
+SIGINT, SIGTERM and SIGHUP use that path. Further termination signals are ignored
+while bounded cleanup is running.
+
+## Results and recovery limits
+
+Stdout has only seven fixed booleans and a fixed exit meaning:
+`baseline_open`, `group_allows_host_source`, `other_port_blocked`,
+`other_source_group_blocks`, `restored_source_allows`, `cleanup_ok` and
+`A33_named_group_enforced`. The last boolean is true only for exit 0.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Exact probe sequence and verified clean final state; `PASS` |
+| 1 | Probes did not establish enforcement; verified clean; `NOT_ENFORCED_CLEAN` |
+| 2 | Refused before a live submission; `REFUSED` |
+| 3 | Failure followed by successful, verified rollback; `FAILED_CLEAN` |
+| 4 | State or recovery outcome unverified; `UNKNOWN` |
+| 5 | Internal exception or handled signal followed by successful, verified rollback; `TERMINATED_CLEAN` |
+
+All precondition refusals precede evidence/intent creation. A later local
+persistence failure can leave partial private records while still returning 2;
+it does not permit a live submission. Any logging failure after mutation
+triggers recovery; a continuing logging failure prevents clean completion.
+
+On UNKNOWN the tool does not intentionally disarm an armed timer while host
+cleanup is unverified. **Do not assume recovery coverage from exit 4:** timer
+submission/cancellation can itself be ambiguous, a timer may already have fired,
+or systemd may be unavailable. Failed cancellation is not retried. An elapsed
+one-shot timer is not still armed. Inspect the exact unit and platform state
+through the independent console, retain the evidence, and reconcile before any
+new window. The timer is a fallback, not a five-minute restoration guarantee.
+SIGKILL, host reboot, an unresponsive kernel/mount or failed systemd recovery can
+prevent restoration. This procedure does not install reboot recovery.
+
+The private `events.log` and intent log contain one fixed event token per line
+(for example `INTENT`, `PROBE`, `CLEAN`, `DISARM`, `UNKNOWN`), **not booleans only**.
+They contain no raw command output, command arguments, free-form errors or
+identifiers. `DISARM` records intent, not proof of cancellation. If persistence
+itself fails, even an UNKNOWN record cannot be guaranteed. Separate private
+`plan.json` and `ownership.json` are operational recovery material: they contain
+target identity/configuration, paths, inode identities and expected file bytes.
+Do not publish those files as a redacted acceptance receipt.
+
+## Offline validation
+
+```sh
+python3 -B -m unittest tests.provisioning.test_s0l_firewall_window
+python3 -B -m unittest discover -s tests/provisioning -p 'test_*.py'
+```
+
+The stateful fake requires no PVE, root or network. It verifies source behavior,
+including read/write failures, probe controls, signals, deadlines, locks and
+rollback. It cannot establish live rule semantics or other-guest isolation.
+C02, enabled host filtering, multi-node clusters and other PVE versions remain
+outside this window's scope.
