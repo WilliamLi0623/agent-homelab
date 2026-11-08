@@ -996,6 +996,32 @@ class WindowTests(unittest.TestCase):
                     self.assertEqual(fw.rollback(self.fake.paths.evidence / "plan.json", original), 4)
                     self.assertEqual(self.fake.mutations.count(operation), count)
 
+    def test_stale_attachment_inside_disarm_prevents_clean_claim(self):
+        original = self.fake.run
+        attachment = []
+        cancellation_states = []
+        def stale_during_disarm(argv, timeout):
+            label = self.fake.classify(list(argv))
+            if label == "attach":
+                attachment.append(list(argv))
+            if label == "disarm":
+                cancellation_states.append(("net0" in self.fake.config, self.fake.timer))
+                # Challenge an already-completed attachment with a stale effect
+                # inside cancellation, after cleanup allowed disarm to start.
+                original(attachment[0], timeout)
+            return original(argv, timeout)
+        self.fake.run = stale_during_disarm
+        code = self.execute()
+        self.assertEqual(cancellation_states, [(False, "active")])
+        self.assertEqual(self.fake.mutations.count("disarm"), 1)
+        self.assertEqual(self.fake.mutations.count("attach"), 2)
+        self.assertEqual(self.fake.config["net0"], attachment[0][-1])
+        self.assertEqual(self.fake.timer, "absent")
+        self.assertEqual(self.fake.service, "absent")
+        self.assertEqual(code, 4)
+        self.assertFalse(self.window_instance.result["cleanup_ok"])
+        self.assertFalse(self.window_instance.result["A33_named_group_enforced"])
+
     def test_stopped_loaded_listener_is_not_stopped_again(self):
         for lost_reply in (False, True):
             with self.subTest(lost_reply=lost_reply), tempfile.TemporaryDirectory() as tmp:
@@ -1076,6 +1102,46 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.fake.mutations.count("detach"), 1)
         self.assertNotIn("net0", self.fake.config)
         self.assertEqual(self.fake.timer, "absent")
+
+    def test_different_terminal_task_cannot_settle_pending_attachment(self):
+        original = self.fake.run
+        pending = []
+        observations = []
+        other_task = "UPID:pve-node:00000004:00000005:00000006:vzconfig:900:user@realm:"
+        self.fake.task_state = "running"
+        def wrong_terminal_task(argv, timeout):
+            label = self.fake.classify(list(argv))
+            if label == "attach":
+                pending.append(list(argv))
+                raise subprocess.TimeoutExpired(argv, timeout, output=self.fake.task_id.encode())
+            if label == "task_status":
+                observations.append(argv[2])
+                return 0, json.dumps(dict(upid=other_task, status="stopped", exitstatus="OK")), ""
+            return original(argv, timeout)
+        # Recovery reads the same wrong-but-terminal reply as the forward path.
+        self.fake.run = wrong_terminal_task
+        code = self.execute()
+        self.assertEqual(len(pending), 1)
+        self.assertTrue(observations)
+        self.assertEqual(set(observations), {f"/nodes/pve-node/tasks/{self.fake.task_id}/status"})
+        self.assertNotIn("net0", self.fake.config)
+        self.assertEqual(code, 4)
+        self.assertFalse(self.window_instance.result["cleanup_ok"])
+        self.assertEqual(self.fake.timer, "active")
+        self.assertTrue(self.fake.paths.marker.exists())
+        self.assertNotIn("disarm", self.fake.mutations)
+
+        # The original can still complete after return. Its late attachment
+        # must remain visible and unresolved by another task's successful reply.
+        original(pending[0], fw.COMMAND_TIMEOUT)
+        self.fake.task_state = "stopped"
+        self.assertEqual(self.fake.config["net0"], pending[0][-1])
+        self.assertEqual(fw.rollback(self.fake.paths.evidence / "plan.json", self.fake.run), 4)
+        self.assertEqual(self.fake.config["net0"], pending[0][-1])
+        self.assertEqual(self.fake.mutations.count("attach"), 1)
+        self.assertNotIn("detach", self.fake.mutations)
+        self.assertEqual(self.fake.timer, "active")
+        self.assertTrue(self.fake.paths.marker.exists())
 
     def test_unresolved_or_unreadable_task_never_disarms(self):
         for observation in ("running", "unknown", "wrong_id", "read_error"):
