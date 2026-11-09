@@ -25,24 +25,38 @@ needs new, reviewed source.
   README lists reviewed real schemas and a read-only boot-ID adapter as
   prerequisites to enabling any real transport.
 
-## Option 1: a refusal-only probe without a transport (preferred first step)
+## Option 1: a refusal-only probe without a transport (established offline)
 
-A05's criterion is that the candidate refuses an `observe` aimed at the
-rehearsal guest before any event. The guard that does this does not need PVE:
-`observe --vmid <rehearsal-vmid>` is compared with the slot's minted VMID and
-the policy range. The first work item is an **offline test** that establishes
-the exact order of checks in the dispatch (which refusal a call aimed at an
-out-of-range VMID reaches, and whether it precedes transport selection). If the
-order lets the identity or range refusal come first, A05 can be shown with the
-original target by: minting, rendering and binding a slot for an in-range VMID
-(local effects only), running `observe` against the rehearsal VMID, and recording
-the fixed refusal category plus an unchanged-events readback. The record must
-distinguish this refusal from a transport, schema or transition refusal. If the
-order does not allow it, the helper's check order is a finding for the owner; the
-range check and the worker range must not be weakened to obtain a pass. An
-in-range absent-VMID check may be recorded only as additional evidence, not as a
-replacement for A05's criterion; changing the criterion needs an explicit owner
-decision.
+A05's criterion is that the candidate refuses an `observe` aimed at the rehearsal
+guest before any event. An offline test (class `EnrollTargetGuardContracts` in
+`tests/provisioning/test_dual_site_cli.py`, with recording transports, mutation
+checked) establishes the actual order of checks:
+
+1. **Command-line grammar.** `--vmid` is accepted only in the worker range
+   (3000–3899). The rehearsal guest, 101, 210, the template range, the Session
+   range and malformed spellings are `refused arguments` — before the custody
+   store is opened, before any slot is read and before the transport is chosen.
+   No slot is needed: the same refusal occurs for any serial.
+2. **Identity.** A worker-range VMID that is not the slot's minted VMID is
+   `refused identity` — before the state check (`bound`), before the transport and
+   before any event, in the minted, rendered and bound states alike.
+3. Only then the state check and the transport. With the slot's own VMID neither
+   of the two refusals above occurs (the control case).
+
+Every case leaves the custody tree byte-identical, appends no event and calls
+neither `pct` nor `pvesh`. The ordering itself is pinned separately: for a grammar
+refusal the custody store is never opened (`context()` is replaced by a tripwire,
+including for a valid-looking nonexistent serial) and for an identity refusal the
+transport object is never built (`Host` is replaced by a tripwire); inserting
+either call earlier makes the tests fail. `mint` refuses the same out-of-range VMIDs, so no slot
+can be created for the rehearsal guest, and no bypass exists or may be added.
+
+What this does and does not give A05: the guard is a property of the reviewed
+helper bytes, so the refusal can be shown without installing anything. The cell's
+formal receipt still asks for the pinned candidate run by the owner on the host,
+recording the fixed category (`refused arguments` for the rehearsal VMID,
+`refused identity` for an in-range other VMID) and an unchanged-events readback.
+That installed-helper run, and Option 2 below, remain owner-gated and open.
 
 ## Option 2: a real read-only `observe` (a separate, larger design)
 
