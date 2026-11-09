@@ -2113,6 +2113,127 @@ class EnrollPrepareContracts(EnrollExecutableFixture):
                     finally: f.doCleanups()
 
 
+class EnrollTargetGuardContracts(EnrollFixture):
+    """S0-L A05: a live command aimed at a guest that is not the slot's worker (for example the
+    isolated rehearsal guest) is refused before the transport is chosen, before any local effect
+    and before any event. Two distinct guards, in this order: (1) the command-line grammar only
+    accepts a worker-range VMID (3000-3899), so any other VMID is `refused arguments` before the
+    custody store is touched; (2) a worker-range VMID that is not the slot's minted VMID is
+    `refused identity` before the state check and before the transport. Transports are recording
+    executables here, so any call to either would be visible; none may happen."""
+
+    OUT_OF_RANGE = ('5101', '101', '210', '3900', '3990', '4000', '4999', '2999', '0', '05101')
+    IN_RANGE_OTHER = ('3001', '3899', '3500')
+    KEY = 'card-one:attempt:1:create'
+    # One slot per early state; distinct VMIDs and hosts because mint refuses reuse.
+    SLOTS = (('minted', '3000', '192.0.2.10'), ('rendered', '3010', '192.0.2.11'),
+             ('bound', '3020', '192.0.2.12'))
+
+    def setUp(self):
+        super().setUp()
+        self.trace = Path(self.tmp.name) / 'transport-trace.txt'
+        self.trace.write_text('')
+        for tool, constant in (('pct', 'PCT_PATH'), ('pvesh', 'PVESH_PATH')):
+            path = Path(self.tmp.name) / tool
+            path.write_text('#!' + sys.executable + '\nimport sys\nopen(' + repr(str(self.trace))
+                            + ', "a").write(sys.argv[0] + " " + " ".join(sys.argv[1:]) + "\\n")\nsys.exit(1)\n')
+            path.chmod(0o700)
+            patcher = mock.patch.object(self.e, constant, str(path), create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def attempt(self, command, serial, vmid, *extra):
+        args = [command, '--serial', serial, '--vmid', vmid]
+        if command == 'observe':
+            args += ['--create-key', self.KEY]
+        before = self.snapshot()
+        code, output = self.cli(*args, *extra)
+        return code, output, before
+
+    def assert_untouched(self, serial, before):
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.trace.read_text(), '')
+        self.assertNotIn('observed', [e['type'] for e in self.histories(serial)])
+
+    def test_observe_aimed_outside_the_worker_range_is_refused_by_the_grammar(self):
+        for state, vmid, host in self.SLOTS:
+            serial = self.mint(vmid=vmid, host=host)
+            self.advance(serial, state)
+            for target in self.OUT_OF_RANGE:
+                with self.subTest(state=state, target=target):
+                    code, output, before = self.attempt('observe', serial, target)
+                    self.assertEqual((code, output), (2, 'refused arguments\n'))
+                    self.assert_untouched(serial, before)
+
+    def test_observe_aimed_at_another_worker_range_vmid_is_refused_as_identity(self):
+        for state, vmid, host in self.SLOTS:
+            serial = self.mint(vmid=vmid, host=host)
+            self.advance(serial, state)
+            for target in self.IN_RANGE_OTHER:
+                with self.subTest(state=state, target=target):
+                    code, output, before = self.attempt('observe', serial, target)
+                    self.assertEqual((code, output), (2, 'refused identity\n'))
+                    self.assert_untouched(serial, before)
+
+    def test_grammar_refusal_happens_before_the_custody_store_is_opened(self):
+        # A syntactically valid but nonexistent serial: if the store were opened first the
+        # call would fail differently (or read the tree). context() must never be reached.
+        absent = 'f' * 32
+        for command in ('observe', 'enroll', 'verify'):
+            for target in self.OUT_OF_RANGE:
+                with self.subTest(command=command, target=target):
+                    args = [command, '--serial', absent, '--vmid', target]
+                    if command == 'observe':
+                        args += ['--create-key', self.KEY]
+                    with mock.patch.object(self.e, 'context', side_effect=AssertionError('store opened')):
+                        self.assertEqual(self.cli(*args), (2, 'refused arguments\n'))
+
+    def test_identity_refusal_happens_before_the_transport_object_is_built(self):
+        serial = self.mint(vmid='3000')
+        self.advance(serial, 'bound')
+        for command in ('observe', 'enroll', 'verify'):
+            for target in self.IN_RANGE_OTHER:
+                with self.subTest(command=command, target=target):
+                    args = [command, '--serial', serial, '--vmid', target]
+                    if command == 'observe':
+                        args += ['--create-key', self.KEY]
+                    with mock.patch.object(self.e, 'Host', side_effect=AssertionError('transport built')) as host:
+                        self.assertEqual(self.cli(*args), (2, 'refused identity\n'))
+                    host.assert_not_called()
+
+    def test_the_other_vmid_carrying_live_commands_are_guarded_the_same_way(self):
+        serial = self.mint(vmid='3000')
+        self.advance(serial, 'bound')
+        prepare = ('--base', 'a' * 40, '--branch', 'refs/heads/main',
+                   '--bundle', str(self.root / 'none'), '--objective', str(self.root / 'none'))
+        for command, extra in (('enroll', ()), ('verify', ()), ('prepare', prepare)):
+            for target, expected in (('5101', 'refused arguments\n'), ('3001', 'refused identity\n')):
+                with self.subTest(command=command, target=target):
+                    args = [command, '--serial', serial, '--vmid', target] + (
+                        ['--base', 'a' * 40, '--branch', 'refs/heads/main', '--bundle',
+                         str(self.root / 'none'), '--objective', str(self.root / 'none')]
+                        if command == 'prepare' else [])
+                    before = self.snapshot()
+                    self.assertEqual(self.cli(*args), (2, expected))
+                    self.assert_untouched(serial, before)
+
+    def test_mint_still_refuses_the_rehearsal_vmid_and_no_slot_is_created(self):
+        before = self.snapshot()
+        for vmid in ('5101', '101', '210', '3900', '4000'):
+            with self.subTest(vmid=vmid):
+                code, output = self.cli('mint', '--vmid', vmid, '--host', '192.0.2.10')
+                self.assertEqual((code, output), (2, 'refused arguments\n'))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_control_the_minted_vmid_is_not_refused_by_either_guard(self):
+        # The same call with the slot's own VMID passes both guards, so the refusals above are
+        # exactly those guards, not a generic failure of the call shape.
+        serial = self.mint(vmid='3000')
+        self.advance(serial, 'bound')
+        code, output, _ = self.attempt('observe', serial, '3000')
+        self.assertNotIn(output, ('refused arguments\n', 'refused identity\n'))
+
+
 class DualSiteCLI(unittest.TestCase):
     def probe(self, site, artifacts):
         result = subprocess.run([sys.executable, str(ROOT / 'tools/provisioning/preflight.py'),
