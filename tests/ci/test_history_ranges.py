@@ -133,7 +133,7 @@ class HistoryRangeTests(unittest.TestCase):
                 (SCAN, 'workflow_dispatch', self.repo.base))
 
     def scope_step(self):
-        return parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'][1]
+        return next(step for step in parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'] if step.get('id') == 'decide')
 
     def round_two_old_script(self, script):
         # Preserve the supplied replacement/shallow guards and every range
@@ -521,7 +521,7 @@ class HistoryRangeTests(unittest.TestCase):
                     self.assertIn(self.marker, self.scan_patches.read_text())
 
     def test_scope_disables_replacements_before_git(self):
-        step = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'][1]
+        step = next(step for step in parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'] if step.get('id') == 'decide')
         docs_tree = self.repo.tree('seed', self.repo.docs_path)
         docs = self.repo.commit(docs_tree, [self.repo.base])
         covered = self.repo.commit(docs_tree, [self.repo.base, docs])
@@ -566,7 +566,7 @@ class HistoryRangeTests(unittest.TestCase):
 
     def test_scope_refuses_shallow_history_without_output(self):
         self.fresh_clone(shallow=True)
-        step = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'][1]
+        step = next(step for step in parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'] if step.get('id') == 'decide')
         for event in ('pull_request', 'push', 'workflow_dispatch'):
             with self.subTest(event=event):
                 for name, script in self.guard_variants(step['run'], ('drop-shallow-check',)):
@@ -578,7 +578,7 @@ class HistoryRangeTests(unittest.TestCase):
                 self.assertEqual(output, '')
 
     def test_shallow_probe_failure_or_unexpected_output_fails_closed(self):
-        scope = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'][1]
+        scope = next(step for step in parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'] if step.get('id') == 'decide')
         for output, status in (('false\n', 37), ('', 37), ('true\n', 0), ('', 0),
                                ('FALSE\n', 0), (' false\n', 0), ('false true\n', 0),
                                ('false\ntrue\n', 0)):
