@@ -1,0 +1,26 @@
+name: Probe start (hosted)
+
+# Diagnostic only, never merged: does a minimal workflow start at all while
+# every CI run ends in startup_failure? Same actor and repository guard as CI.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: >-
+      ${{ contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER' }}
+    name: Probe start (hosted)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: none
+    timeout-minutes: 2
+    steps:
+      - name: Start only
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: 'true'
