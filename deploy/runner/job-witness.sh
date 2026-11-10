@@ -118,13 +118,16 @@ def scan_workers(scan_start):
     attempt = 0
     while True:
         attempt += 1
+        attempt_start = time.monotonic_ns()
         try:
             return workers()
         except identity_module.IdentityChanged:
             # An observed layout/config change is not a transient proc exit.
             raise
         except (OSError, ValueError) as error:
-            print(f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
+            duration_ms = (time.monotonic_ns() - attempt_start) / 1_000_000
+            print(f'{type(error).__name__}: {error}'
+                  f' attempt={attempt} duration_ms={duration_ms:.3f}', file=sys.stderr, flush=True)
             if attempt >= 3 or time.monotonic_ns() - scan_start >= MAX_SCAN_NS:
                 raise
 

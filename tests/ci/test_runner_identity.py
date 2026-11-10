@@ -615,6 +615,14 @@ PROC = Path(PROC)
         self.inject_terminal_fault('starttime')
         self.assert_unknown_callers()
 
+    def test_terminal_changed_leader_with_live_unrelated_thread_is_unknown(self):
+        # The all-terminal path also checks the leader pin at completion.
+        # An unrelated live executable must still honor the initial pin before
+        # the scanner can skip it without Worker-lineage authentication.
+        self.live_thread_group(self.binary)
+        self.inject_terminal_fault('starttime')
+        self.assert_unknown_callers()
+
     def test_terminal_transient_leader_change_allows_complete_rescan(self):
         _, child = self.worker_pair()
         self.terminal_group(child)
@@ -794,10 +802,11 @@ def workers(expected=None, proc=None):
                 self.assertEqual((witness.base / 'identity-reads').read_text().splitlines(),
                                  ['read'] * 3)
                 self.assertEqual((witness.state / 'observer-active').read_text(), '1\n')
-                # Three failed attempts and the final refusal diagnose only
-                # the exception, never process environment or file contents.
+                # Three failed attempts add only numeric timing/attempt fields;
+                # the final exception/refusal and nondisclosure stay exact.
                 self.assertEqual(result.stderr.splitlines(),
-                                 [f'{type(error).__name__}: {error}'] * 4 +
+                                 [f'{type(error).__name__}: {error} attempt={attempt} duration_ms=200.000'
+                                  for attempt in (1, 2, 3)] + [f'{type(error).__name__}: {error}'] +
                                  ['REFUSE: witness unavailable; preserve state and inspect service journal'])
                 self.assertEqual(result.stdout, '')
                 for content in (environment_content, file_content):
@@ -968,6 +977,276 @@ def workers(expected=None, proc=None):
         patch.start()
         self.addCleanup(patch.stop)
         return elapsed, clock
+
+    def teardown_fixture(self):
+        _, child = self.worker_pair()
+        self.terminal_group(child, thread_state='Z')
+        module = self.helper()
+        elapsed, clock = self.retry_clock(module)
+        return child, module, elapsed, clock
+
+    def teardown_listing(self, child, sequence):
+        original = Path.iterdir
+        reads = []
+        def listing(path):
+            if path == child / 'task':
+                index = len(reads)
+                names = sequence(index) if callable(sequence) else sequence[min(index, len(sequence) - 1)]
+                reads.append(tuple(names))
+                return iter(path / name for name in names)
+            return original(path)
+        patch = mock.patch.object(Path, 'iterdir', listing)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return reads
+
+    def teardown_record(self, entry, state='Z', parent='201', start='100'):
+        (entry / 'stat').write_text(
+            f'{entry.name} (synthetic) {state} {parent} ' + '0 ' * 17 + start + '\n')
+
+    def test_teardown_shrink_recovers_with_original_pins(self):
+        child, module, elapsed, clock = self.teardown_fixture()
+        reads = self.teardown_listing(child, [('202', '303'), ('202',), ('202',), ('202',)])
+        original = module.terminal_group
+        pins = []
+        def group(entry, before, seen):
+            pins.append((before, seen, dict(seen)))
+            return original(entry, before, seen)
+        with mock.patch.object(module, 'terminal_group', group):
+            self.assert_scan(module, set())
+        self.assertEqual(len(reads), 4, 'shrinking evidence alone cannot prove exit')
+        self.assertEqual(clock.sleep.call_count, 1)
+        self.assertAlmostEqual(elapsed[0], 0.01)
+        self.assertEqual([pin[0] for pin in pins], [('201', '100')] * 2)
+        self.assertIs(pins[0][1], pins[1][1])
+        self.assertEqual(pins[1][2], {'202': ('201', '100'), '303': ('201', '101')})
+
+    def test_teardown_reappearing_thread_keeps_original_pin(self):
+        child, module, _, clock = self.teardown_fixture()
+        def sequence(index):
+            if index == 1:
+                return ('202',)
+            if index >= 2:
+                self.teardown_record(child / 'task/303', start='999')
+            return ('202', '303')
+        self.teardown_listing(child, sequence)
+        with self.assertRaisesRegex(ValueError, 'thread identity changed'):
+            module.workers()
+        self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_teardown_terminal_state_changes_require_fresh_equal_snapshots(self):
+        child, module, _, clock = self.teardown_fixture()
+        for target in (child / 'task/303', child / 'task/202', child):
+            with self.subTest(target=target.relative_to(child)):
+                self.teardown_record(child)
+                self.teardown_record(child / 'task/202')
+                self.teardown_record(child / 'task/303', start='101')
+                def sequence(index):
+                    if index >= 1:
+                        self.teardown_record(target, state='X', start='101' if target.name == '303' else '100')
+                        if target == child / 'task/202':
+                            self.teardown_record(child, state='X')
+                        if index >= 2 and target.name != '303':
+                            self.teardown_record(child, state='X')
+                            self.teardown_record(child / 'task/202', state='X')
+                    return ('202', '303')
+                reads = self.teardown_listing(child, sequence)
+                clock.sleep.reset_mock()
+                self.assert_scan(module, set())
+                self.assertEqual(len(reads), 4)
+                self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_teardown_missing_leader_retries_in_either_snapshot(self):
+        child, module, _, clock = self.teardown_fixture()
+        for missing_at in (0, 1):
+            with self.subTest(missing_at=missing_at):
+                sequence = [('202', '303')] * missing_at + [('303',), ('202', '303'), ('202', '303')]
+                reads = self.teardown_listing(child, sequence)
+                clock.sleep.reset_mock()
+                self.assert_scan(module, set())
+                self.assertEqual(len(reads), missing_at + 3)
+                self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_teardown_missing_leader_keeps_seen_thread_pin(self):
+        child, module, _, clock = self.teardown_fixture()
+        def sequence(index):
+            if index == 0:
+                return ('303',)
+            self.teardown_record(child / 'task/303', start='999')
+            return ('202', '303')
+        self.teardown_listing(child, sequence)
+        with self.assertRaisesRegex(ValueError, 'thread identity changed'):
+            module.workers()
+        self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_teardown_leader_pin_or_live_state_changes_refuse_without_retry(self):
+        child, module, _, clock = self.teardown_fixture()
+        for listing in (('202',), ('303',)):
+            for field, value in (('parent', '999'), ('start', '999'), ('state', 'S')):
+                with self.subTest(listing=listing, field=field):
+                    self.teardown_record(child)
+                    def sequence(index):
+                        if index == 1:
+                            self.teardown_record(child, **{field: value})
+                            return listing
+                        return ('202', '303')
+                    self.teardown_listing(child, sequence)
+                    clock.sleep.reset_mock()
+                    with self.assertRaisesRegex(ValueError, 'terminal (process group|task leader).*changed'):
+                        module.workers()
+                    clock.sleep.assert_not_called()
+
+    def test_teardown_changed_task_leader_pin_refuses(self):
+        child, module, _, clock = self.teardown_fixture()
+        for field in ('parent', 'start'):
+            with self.subTest(field=field):
+                self.teardown_record(child / 'task/202', **{field: '999'})
+                with self.assertRaisesRegex(ValueError, 'terminal task leader missing or changed'):
+                    module.workers()
+                clock.sleep.assert_not_called()
+
+    def test_teardown_new_task_refuses_even_when_leader_is_missing(self):
+        child, module, _, clock = self.teardown_fixture()
+        added = child / 'task/304'
+        added.mkdir()
+        self.teardown_record(added, start='102')
+        for second in (('202', '303', '304'), ('303', '304')):
+            with self.subTest(second=second):
+                self.teardown_listing(child, [('202', '303'), second])
+                with self.assertRaisesRegex(ValueError, 'terminal (process group|task leader).*changed'):
+                    module.workers()
+                clock.sleep.assert_not_called()
+
+    def test_teardown_live_task_refuses_even_when_leader_is_missing(self):
+        child, module, _, clock = self.teardown_fixture()
+        for second in (('202', '303'), ('303',)):
+            with self.subTest(second=second):
+                self.teardown_record(child / 'task/303', start='101')
+                def sequence(index):
+                    if index == 1:
+                        self.teardown_record(child / 'task/303', state='S', start='101')
+                        return second
+                    return ('202', '303')
+                self.teardown_listing(child, sequence)
+                with self.assertRaisesRegex(ValueError, 'terminal (process group|task leader).*changed'):
+                    module.workers()
+                clock.sleep.assert_not_called()
+
+    def test_teardown_missing_leader_after_live_snapshot_is_not_benign(self):
+        child, module, _, clock = self.teardown_fixture()
+        thread = child / 'task/303'
+        self.teardown_record(thread, state='S', start='101')
+        (thread / 'exe').symlink_to(self.install / 'bin/Runner.Worker')
+        def sequence(index):
+            if index == 1:
+                self.teardown_record(thread, start='101')
+                return ('303',)
+            return ('202', '303')
+        self.teardown_listing(child, sequence)
+        with self.assertRaisesRegex(ValueError, 'terminal task leader missing or changed'):
+            module.workers()
+        clock.sleep.assert_not_called()
+
+    def test_teardown_invalid_snapshot_is_not_masked_by_missing_leader_stat(self):
+        child, module, _, clock = self.teardown_fixture()
+        added = child / 'task/304'
+        added.mkdir()
+        self.teardown_record(added, start='102')
+        original = Path.read_text
+        for fault in ('new', 'live'):
+            for missing in (False, True):
+                with self.subTest(fault=fault, missing=missing):
+                    self.teardown_record(child / 'task/303', start='101')
+                    def sequence(index):
+                        if index == 0:
+                            return ('202', '303')
+                        if fault == 'live':
+                            self.teardown_record(child / 'task/303', state='S', start='101')
+                        names = ('303', '304') if fault == 'new' else ('303',)
+                        return names if missing else ('202', *names)
+                    reads = self.teardown_listing(child, sequence)
+                    def read(path, *args, **kwargs):
+                        if path == child / 'stat' and len(reads) >= 2:
+                            raise FileNotFoundError('synthetic vanished leader stat')
+                        return original(path, *args, **kwargs)
+                    clock.sleep.reset_mock()
+                    with mock.patch.object(Path, 'read_text', read):
+                        with self.assertRaisesRegex(ValueError, 'terminal (process group|task leader).*changed'):
+                            module.workers()
+                    clock.sleep.assert_not_called()
+
+    def test_teardown_shrinking_groups_share_one_exit_budget(self):
+        child, module, elapsed, clock = self.teardown_fixture()
+        entries = [child]
+        for pid in ('402', '502'):
+            entry = self.process(pid, self.binary, parent='201')
+            self.terminal_group(entry, thread_state='Z')
+            entries.append(entry)
+        original = Path.iterdir
+        reads = {entry: 0 for entry in entries}
+        visited = []
+        def listing(path):
+            if path == self.proc:
+                return iter(entries)
+            if path.name == 'task' and path.parent in reads:
+                entry = path.parent
+                reads[entry] += 1
+                if not visited or visited[-1] != entry:
+                    visited.append(entry)
+                # The first two PIDs settle after spending 0.2 s each. The
+                # last cannot settle within the budget. Its late settlement
+                # also makes a renewed-budget mutant fail without hanging.
+                settled = (entry != entries[-1] and reads[entry] > 40) or elapsed[0] >= 0.7
+                names = (entry.name,) if settled or reads[entry] % 2 == 0 else (entry.name, '303')
+                return iter(path / name for name in names)
+            return original(path)
+        with mock.patch.object(Path, 'iterdir', listing):
+            with self.assertRaisesRegex(ValueError, 'process still present after incomplete scan; reconcile'):
+                module.workers()
+        self.assertEqual(visited, entries)
+        self.assertAlmostEqual(elapsed[0], 0.5)
+        self.assertGreater(clock.sleep.call_count, 40)
+
+    def test_teardown_recovery_returns_every_live_worker(self):
+        child, module, _, clock = self.teardown_fixture()
+        live = self.process('402', self.install / 'bin/Runner.Worker', parent='201')
+        zombie = self.process('502', self.install / 'bin/Runner.Worker', parent='201')
+        self.terminal_group(zombie, thread_state='S')
+        (zombie / 'task/303/exe').symlink_to(self.install / 'bin/Runner.Worker')
+        for order in ((live, child, zombie), (zombie, child, live), (child, live, zombie)):
+            with self.subTest(order=[entry.name for entry in order]):
+                self.teardown_listing(child, [('202', '303'), ('202',), ('202',), ('202',)])
+                original = Path.iterdir
+                def listing(path):
+                    return iter(order) if path == self.proc else original(path)
+                clock.sleep.reset_mock()
+                with mock.patch.object(Path, 'iterdir', listing):
+                    self.assert_scan(module, {'402', '502'})
+                self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_teardown_malformed_or_denied_evidence_never_retries(self):
+        child, module, _, clock = self.teardown_fixture()
+        original = Path.read_text
+        for fault in ('name', 'stat', 'task-denied', 'stat-denied'):
+            with self.subTest(fault=fault):
+                def sequence(index):
+                    if index == 1:
+                        if fault == 'task-denied':
+                            raise PermissionError(errno.EACCES, 'synthetic task denial')
+                        return ('303', 'invalid') if fault == 'name' else ('303',)
+                    return ('202', '303')
+                reads = self.teardown_listing(child, sequence)
+                def read(path, *args, **kwargs):
+                    if path == child / 'task/303/stat' and len(reads) == 2:
+                        if fault == 'stat':
+                            return 'malformed synthetic record'
+                        if fault == 'stat-denied':
+                            raise PermissionError(errno.EACCES, 'synthetic stat denial')
+                    return original(path, *args, **kwargs)
+                error = PermissionError if fault.endswith('denied') else ValueError
+                with mock.patch.object(Path, 'read_text', read), self.assertRaises(error):
+                    module.workers()
+                clock.sleep.assert_not_called()
 
     def test_mid_exit_process_rechecks_until_terminal_or_vanished(self):
         module = self.helper()

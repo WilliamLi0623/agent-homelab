@@ -61,6 +61,22 @@ write, os.fsync, os.replace, notify = traced_write, traced_fsync, traced_replace
     def events(self):
         return [json.loads(line) for line in (self.case.base / 'io-trace').read_text().splitlines()]
 
+    def test_scan_failure_logs_attempt_and_attempt_duration_only(self):
+        case = self.case
+        case.scan_fixture("""    if _fixture_attempts in (1, 2, 4):
+        _fixture_ns += {1: 12_345_000, 2: 25_500_000, 4: 7_000_000}[_fixture_attempts]
+        raise ValueError('synthetic transient')""", sleeps=2)
+        result = case.run_witness(WITNESS_SYNTHETIC_SECRET='synthetic-private-value')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines(), [
+            'ValueError: synthetic transient attempt=1 duration_ms=12.345',
+            'ValueError: synthetic transient attempt=2 duration_ms=25.500',
+            'ValueError: synthetic transient attempt=1 duration_ms=7.000',
+        ])
+        self.assertEqual(case.attempts(), ['1', '2', '3', '4', '5'])
+        self.assertEqual(case.notifications(), ['READY=1', 'WATCHDOG=1', 'WATCHDOG=1'])
+        self.assertFalse((case.state / 'gap').exists())
+
     def assert_writes(self, names, expected):
         events = self.events()
         for name in names:
