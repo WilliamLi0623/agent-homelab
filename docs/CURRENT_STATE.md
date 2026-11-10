@@ -2,7 +2,9 @@
 
 ## Checkpoint: 2026-11-10, CI accepting runs again after a five-day outage, S0-L partial, plan re-sequenced
 
-Updated by the orchestrator at source `main` `74ae5a3` on `agent/board-20261110`.
+Updated by the orchestrator at source `main` `74ae5a3` on `agent/board-20261110`;
+the merges, the ruleset finding and the witness section were brought up to
+`main` `6fad4fa` at 20:45Z on 2026-11-10.
 Facts come from merged pull requests, their review records, GitHub API
 read-backs and read-only host read-backs on 2026-11-10 (UTC). This checkpoint
 authorizes nothing, grants no publication approval, closes no V3-ACC row and
@@ -72,9 +74,10 @@ of that day on the legacy Controller are in
   The orchestrator had said it would watch that usage and did not; it cannot
   read billing. The change that routes every job to the self-hosted runner,
   with job ids and names unchanged so that the required check keeps its
-  context, is candidate `3496ae6` (two commits on `74ae5a3`), approved by
-  both reviewers on that commit and not yet a pull request. It claims no
-  measured saving and lengthens each run on the single runner.
+  context, was approved by both reviewers on `3496ae6` and merged as #167
+  (`022544e`) on 2026-11-10. The sentence above describes `main` before that
+  merge. The change claims no measured saving and lengthens each run on the
+  single runner.
 - **Merged without any CI result (2026-11-07 to 2026-11-09):** #157, #160 and
   #161 (documentation only); #158 and #159 (token ACL checker); #162 (firewall
   window tool and two one-line script changes); #163 (tests). Each was reviewed
@@ -110,14 +113,16 @@ of that day on the legacy Controller are in
     2026-11-07. The offline ACL check passed after #158 and #159. The
     [receipt](provisioning/s0l-l1-receipt-20261108.md) is blocked: eight items
     are unknown, and separately it has no verifier sign-off.
-  - **A05:** only the refusal probe ran. The partial receipt is #164 (open).
+  - **A05:** only the refusal probe ran. The partial receipt is #164 (merged,
+    `6fad4fa`).
     The installed-helper run and the verifier gate are outstanding.
   - **A33 (named firewall group window on the rehearsal guest):** four owner
     runs, none enforced. Three were refused before any change: the host's
     `iptables` alternative was the legacy backend (the documents had assumed
     nf_tables; the owner switched it and logged the intent), and then the
     nf_tables backend printed nothing for an empty rule set, which the tool
-    read as malformed (fixed in #165, open, approved by both reviewers). The
+    read as malformed (fixed in #165, approved by both reviewers, merged as
+    `d7cdb8d`). The
     fourth run ended **UNKNOWN**: the tool compares the bridge's hardware
     address, which changes when the first port attaches, so its identity check
     failed after the attach; the rollback and the fallback timer use the same
@@ -140,16 +145,64 @@ of that day on the legacy Controller are in
   head commit `5dd9ca4` the dispatched run 42777206890 succeeded in every job,
   `CI required result` included, and the merge was still refused as against
   the base branch policy. That commit also carries the older check of the
-  same name from the refused run 42770922983. Why the ruleset did not accept
-  the dispatched result is not established. The orchestrator closed and
+  same name from the refused run 42770922983. The orchestrator closed and
   reopened #165 at 16:12Z to obtain a run of the `pull_request` event
-  (42852206634), which was running when this was written. No bypass was used.
-- **Open pull requests:** #164 and #165 (above), both waiting for a result the
-  ruleset accepts on their head commit; #67 (draft, shelved since
-  2026-10-15). The bridge
-  identity fix and the preflight-only mode are one candidate commit
-  (`af1b06e`) stacked on #165, approved by both reviewers and not yet a pull
-  request.
+  (42852206634). That run succeeded and the merge was then accepted; #167 and
+  #164 were merged the same way. Observed rule, three cases: the ruleset
+  accepts the result of a `pull_request` run on the head commit and did not
+  accept a dispatched one. GitHub's reason is not established. A pull request
+  therefore gets its run by being opened, or closed and reopened; no bypass
+  was used.
+- **Merged on 2026-11-10 after the recovery:** #165 (`d7cdb8d`), #167
+  (`022544e`) and #164 (`6fad4fa`), each on a successful `pull_request` run
+  on its exact head commit, one at a time.
+- **Open pull requests:** #67 only (draft, shelved since 2026-10-15). Not yet
+  pull requests: this checkpoint; the bridge identity fix with the
+  preflight-only mode (`af1b06e`, approved by both reviewers; its base #165
+  is now on `main`); the witness change below (`f8f7ef8`).
+- **The runner's job witness cut a running job four times on 2026-11-10.**
+  Each time the step running the Go tests of the job `Go build, vet and test`
+  ended as cancelled, not failed: run 42762705028 at 05:35Z, run 42862037406
+  (#167) at 17:22Z, run 42875791663 (the push run of `022544e`) at 19:09Z and
+  run 42875890675 (#164) at 19:28Z, the last three about four minutes into
+  the step. In each case the host's journal shows the resetter reporting the
+  witness as unavailable with a recorded observation gap and treating the
+  guest as dirty. That report does not mark the cut by itself: in the fourth
+  case it was already present before the job started, and the resetter read
+  the witness as inactive or stalled 13 seconds before the step ended as
+  cancelled. The witness's own log lines exist
+  for the first case only (supplied to the analysis below); for the other
+  three the guest's journal was lost with the rollback, so their attribution
+  to the same scan error is by likeness, not read. The resetter restored the
+  guest each time, and a rerun of only the cancelled job succeeded for the
+  dispatched run and the two pull request runs; the push run of `022544e`
+  has not been rerun and shows a failure that is not a test failure. Between
+  17:22Z and 20:33Z that job was cut in three of five attempts. Why the rate
+  rose is not established; the job ran on the self-hosted runner before #167
+  as well.
+  - **Analysis** (a read-only session on the implementation guest, against
+    the installed files supplied by hash): the installed witness is
+    `worker_identity.py` as of `3e8cd8c` and `job-witness.sh` as of `1faf05a`,
+    older than `main`. Its scan raises on ordinary process teardown (an empty
+    or shrinking task listing, a task leader gone from the listing); three
+    failed scans, or one second, end the witness, and the runner is bound to
+    it. `main` already retries the empty listing and still stops on the other
+    two observations. The analysis reproduced those with real process churn.
+    It studied the first incident only and could not establish what ended it.
+  - **Source change:** `f8f7ef8` on `agent/wittear-20261110` (base `022544e`)
+    retries a change that is demonstrably teardown (every task terminal, pins
+    unchanged, no new task, the leader's own record still pinned) inside the
+    existing 0.5 s budget and keeps every other refusal; the failed-scan log
+    line gains the attempt number and duration. Both non-author reviews
+    approve that commit, with one optional remark on how the mutation count
+    is worded. It is source only and it does not show that the incidents
+    would have been avoided.
+  - **Not decided (owner):** how a changed witness reaches the runner. `main`
+    is not a drop-in for the installed files, and the fuller W11 behaviour was
+    rolled back on 2026-10-27 because it cancelled jobs. Any path ends in a
+    new owner-confirmed baseline. Until then the rule stands: wait for the
+    reset and a clear latch, rerun only the cancelled job, and never read a
+    cancelled step as a test failure.
 - **Housekeeping on 2026-11-10:** host root filesystem 90% used, review guest
   root 81%. The owner approved one retirement batch under the criteria of the
   decision record. It removed 101 clean worktrees whose branches were merged,
@@ -249,9 +302,10 @@ path, none of it authorized by this list:
 **P0, restore the foundation.**
 
 1. CI on `main` first, because seven merges were unverified: done on
-   2026-11-10 (above). Then #165, then #164, then this checkpoint, one at a
-   time on the single runner. A merge needs a successful run on its exact
-   head commit.
+   2026-11-10 (above). #165, #167 and #164 are merged; then this checkpoint,
+   the bridge fix and the witness change, one at a time on the single
+   runner. A merge needs a successful `pull_request` run on its exact head
+   commit.
 2. Done on 2026-11-10: the owner removed the residue `net0` and the
    read-back is clean (above). The attached-state observations are kept in a
    private directory, and sanitized copies are test input for P1.
@@ -272,7 +326,9 @@ needed).**
    for A05, the A31 observation.
 5. Diagnose the witness scan failure that cancelled the first job after
    recovery, with a regression test before any fix; a changed witness reaches
-   the runner only through a new owner-confirmed baseline.
+   the runner only through a new owner-confirmed baseline. Diagnosed, and a
+   source change is approved by both reviewers (`f8f7ef8`, above); the path
+   to the runner is in the owner queue.
 
 **P2, the critical path to the first live path (owner-gated; on hold since
 D40).** The runbook
@@ -330,6 +386,12 @@ with the owner:
    and enters through Hermes.
 5. The implementation guest's root filesystem is 97% used. Removing finished
    job directories there is a deletion and waits for the owner's approval.
+6. How the witness change reaches the runner. Options put to the owner at
+   19:35Z: (A) port the narrow retry, with the empty-listing retry, onto the
+   installed versions and build a new baseline from that; (B) install the
+   coherent runner files of `main`, which include the behaviour rolled back
+   on 2026-10-27; (C) change nothing and keep rerunning. The orchestrator
+   recommends (A). Every live step needs the owner's exact confirmation.
 
 ## Checkpoint: 2026-11-01, W12 design approved, source slices PR-C to PR-H merged
 
@@ -1858,6 +1920,7 @@ note grants no publication, visibility-change or release-tag authority.
 | Antigravity | A2 non-author review (owner-designated); runtime / future B13-ADJ | A2 review DONE: three rounds, APPROVE at `b248125`; runtime work still BLOCKED B11 (headless cannot run commands) | read-only; no runtime lease | `_inputs/agy-a2-review{,2,3}/` (sequences and results); historical WP-03V `6680442` |
 | codex-a | GOV-SYNC cleanup, adoption, main/v3 publication | DONE; handed back 16:52 | former board carrier | `9abbef9`; publication `06c57bf` read back by Claude 16:54 |
 | Codex CLI session on the implementation guest (started by the owner, 2026-11-10) | Legacy Controller revival, slices R1 to R5 (D39, D40); runtime operator of LXC210 | ACTIVE: uncommitted source candidate, R1 to R3 CHANGES_REQUESTED by codex-b on tree `573283a`; nothing deployed | implementation guest only; base `f7a636a`; no worktree or branch in this repository | none delivered |
+| Session on the implementation guest (`gpt-6-astra`, dispatched by the orchestrator, 2026-11-10) | WITTEAR: narrow teardown retry in the runner witness, source only | DONE: patch imported as signed `f8f7ef8`; both non-author reviews APPROVE on that commit; not pushed; no deployment | `.worktrees/wittear-20261110` / `agent/wittear-20261110`, base `022544e` | `f8f7ef8` |
 | Claude orchestrator | board, integration; A2 author | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8`; `wp01a-a2-20261005` / `claude/wp01a-a2-20261005` | board PR #2; GOV-CI PR #3; negative controls PR #4; A2 `b4982ce` |
 
 Task files for the dispatched runs are in the ignored `.worktrees/_inputs/<task>/TASK.md`.
