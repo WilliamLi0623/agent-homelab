@@ -361,17 +361,37 @@ class ActiveGates(unittest.TestCase):
 
     def test_self_hosted_jobs_keep_first_trust_check(self):
         jobs = self.workflow['jobs']
-        expected = {'go', 'race-packages', 'python-contracts', 'umask'}
+        expected = {'scope', 'go', 'race-packages', 'race', 'ui', 'secrets',
+                    'profiles', 'python-contracts', 'umask', 'required'}
         self.assertEqual({job for job, fields in jobs.items()
                           if fields['runs-on'] == ['self-hosted', 'Linux', 'X64']}, expected)
-        for job in sorted(expected):
+        for job in sorted(expected - {'race', 'required'}):
             with self.subTest(job=job):
                 steps = jobs[job]['steps']
                 self.assertTrue(steps[0]['uses'].startswith('actions/checkout@'))
-                self.assertEqual(steps[1], {
+                trust_step = {
                     'name': 'Check self-hosted runner trust policy',
                     'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-                    'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'})
+                    'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'}
+                if job == 'ui':
+                    trust_step['working-directory'] = '.'
+                self.assertEqual(steps[1], trust_step)
+
+    def test_ui_trust_check_runs_from_repository_root(self):
+        step = self.workflow['jobs']['ui']['steps'][1]
+        self.assertEqual(step['name'], 'Check self-hosted runner trust policy')
+        self.assertEqual(step['working-directory'], '.')
+        self.assertEqual(self.workflow['jobs']['ui']['defaults'],
+                         {'run': {'working-directory': 'ui'}})
+        for directory in (None, 'ui', '/tmp'):
+            candidate = copy.deepcopy(self.workflow)
+            trust = candidate['jobs']['ui']['steps'][1]
+            if directory is None:
+                del trust['working-directory']
+            else:
+                trust['working-directory'] = directory
+            with self.subTest(directory=directory), self.assertRaises(POLICY.PolicyError):
+                POLICY.check(candidate)
 
     def test_new_jobs_cannot_lose_trust_or_required_results(self):
         for job in ('scope', 'profiles', 'python-contracts', 'umask'):

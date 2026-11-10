@@ -293,7 +293,7 @@ def history_script_mutations(script):
 
 
 def speedup_cases(base):
-    """PR-B keeps both umasks covered and narrowly hosts only the race status."""
+    """Keep both umasks covered and the race summary status-only."""
     def changed(name, path, key, value=None, remove=False):
         workflow = copy.deepcopy(base)
         target = workflow
@@ -318,7 +318,7 @@ def speedup_cases(base):
     for job in ('go', 'race-packages', 'python-contracts', 'umask'):
         yield changed('hosted-worker/' + job, ['jobs', job], 'runs-on', 'ubuntu-24.04')
     race = ['jobs', 'race']
-    for name, runner in (('latest', 'ubuntu-latest'), ('self-hosted', ['self-hosted', 'Linux', 'X64']),
+    for name, runner in (('latest', 'ubuntu-latest'), ('ubuntu', 'ubuntu-24.04'),
                          ('label-list', ['ubuntu-24.04'])):
         yield changed('race/runner/' + name, race, 'runs-on', runner)
     yield changed('race/missing-permissions', race, 'permissions', remove=True)
@@ -343,8 +343,8 @@ def speedup_cases(base):
         yield changed('race/result/' + name, race + ['steps', 0], 'env', {'RACE_RESULT': result})
 
 
-def hosted_light_cases(base):
-    """PR-C hosts exactly three light workers without widening their authority."""
+def runner_policy_cases(base):
+    """All jobs require literal self-hosted labels and retain their exact authority."""
     def changed(name, path, key, value=None, remove=False):
         workflow = copy.deepcopy(base)
         target = workflow
@@ -354,12 +354,12 @@ def hosted_light_cases(base):
             del target[key]
         else:
             target[key] = value
-        return 'hosted-light/' + name, workflow
+        return 'runner-policy/' + name, workflow
 
     trust_step = {
         'name': 'Check self-hosted runner trust policy',
         'shell': POLICY.SHELL, 'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'}
-    for job in ('scope', 'required', 'race', 'ui', 'secrets', 'profiles'):
+    for job in base['jobs']:
         path = ['jobs', job]
         contents = 'none' if job in ('required', 'race') else 'read'
         for name, value in (
@@ -380,16 +380,36 @@ def hosted_light_cases(base):
         else:
             action['uses'] = 'actions/checkout@v4'
         yield changed(job + '/unpinned-action', path, 'steps', steps)
-        yield changed(job + '/self-hosted-step', path, 'steps',
-                      copy.deepcopy(base['jobs'][job]['steps']) + [trust_step])
-        yield changed(job + '/self-hosted-label', path, 'runs-on', ['self-hosted', 'Linux', 'X64'])
-
-    for job in ('ui', 'secrets', 'profiles'):
-        path = ['jobs', job]
-        for name, runner in (('latest', 'ubuntu-latest'), ('label-list', ['ubuntu-24.04']),
-                             ('mixed-labels', ['self-hosted', 'ubuntu-24.04']),
-                             ('dynamic', '${{ matrix.runner }}')):
+        for name, runner in (
+            ('ubuntu', 'ubuntu-24.04'), ('latest', 'ubuntu-latest'), ('older-ubuntu', 'ubuntu-22.04'),
+            ('windows', 'windows-latest'), ('macos', 'macos-latest'),
+            ('string', 'self-hosted'), ('label-list', ['ubuntu-24.04']),
+            ('mixed-labels', ['self-hosted', 'Linux', 'X64', 'ubuntu-24.04']),
+            ('dynamic', '${{ matrix.runner }}'), ('expression', '${{ github.ref }}'),
+        ):
             yield changed(job + '/runner/' + name, path, 'runs-on', runner)
+        if job in ('race', 'required'):
+            for name, action in (('checkout', 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'),
+                                 ('setup-action', 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff')):
+                yield changed(job + '/' + name, path, 'steps',
+                              [{'uses': action}] + copy.deepcopy(base['jobs'][job]['steps']))
+            yield changed(job + '/repository-code', path, 'steps',
+                          copy.deepcopy(base['jobs'][job]['steps']) + [trust_step])
+            yield changed(job + '/missing-permissions', path, 'permissions', remove=True)
+            yield changed(job + '/read-permission', path, 'permissions', {'contents': 'read'})
+        else:
+            steps = copy.deepcopy(base['jobs'][job]['steps'])
+            trust_index = next(i for i, step in enumerate(steps) if step.get('name') == trust_step['name'])
+            trust = steps.pop(trust_index)
+            yield changed(job + '/missing-trust-step', path, 'steps', copy.deepcopy(steps))
+            for name, index in (('before-checkout', 0), ('late', 2)):
+                reordered = copy.deepcopy(steps)
+                reordered.insert(index, trust)
+                yield changed(job + '/trust-step/' + name, path, 'steps', reordered)
+
+
+    for job in ('scope', 'ui', 'secrets', 'profiles'):
+        path = ['jobs', job]
         yield changed(job + '/missing-permissions', path, 'permissions', remove=True)
         for name, value in (('persist-credentials', 'true'), ('token', 'synthetic')):
             yield changed(job + '/checkout/' + name, path + ['steps', 0, 'with'], name, value)
@@ -398,10 +418,18 @@ def hosted_light_cases(base):
         yield changed(job + '/changed-action-pin', path + ['steps', 0], 'uses',
                       'actions/checkout@' + 'a' * 40)
 
-    for job in ('go', 'race-packages', 'python-contracts', 'umask'):
-        steps = [step for step in base['jobs'][job]['steps']
-                 if step.get('name') != trust_step['name']]
-        yield changed(job + '/missing-trust-step', ['jobs', job], 'steps', steps)
+    yield changed('ui/trust-step/missing-root', ['jobs', 'ui', 'steps', 1],
+                  'working-directory', remove=True)
+    for directory in ('ui', '/tmp'):
+        yield changed('ui/trust-step/wrong-root/' + directory, ['jobs', 'ui', 'steps', 1],
+                      'working-directory', directory)
+    workflow = copy.deepcopy(base)
+    workflow['jobs']['go']['runs-on'] = '${{ matrix.runner }}'
+    workflow['jobs']['go']['strategy'] = {
+        'fail-fast': 'false',
+        'matrix': {'include': [{'runner': ['self-hosted', 'homelab-selfhosted']}]}}
+    yield 'runner-policy/go/matrix/include', workflow
+
     checkout = ['jobs', 'secrets', 'steps', 0, 'with']
     for key, value in (('fetch-depth', '1'), ('ref', 'refs/pull/1/merge')):
         yield changed('secrets/checkout/missing-' + key, checkout, key, remove=True)
@@ -423,7 +451,7 @@ def cases(base):
     jobs = base['jobs']
     for name, workflow in speedup_cases(base):
         yield name, yaml(workflow)
-    for name, workflow in hosted_light_cases(base):
+    for name, workflow in runner_policy_cases(base):
         yield name, yaml(workflow)
     for index, step in enumerate(jobs['secrets']['steps']):
         if step.get('name') in ('Scan submitted commit range', 'Check pull request commit identity'):
@@ -432,13 +460,14 @@ def cases(base):
                               'run', script)
     # Keep the existing scope-decision mutant inventory stable. History guards
     # have their own native counterexamples in test_history_ranges.py.
+    decide = next(i for i, step in enumerate(jobs['scope']['steps']) if step.get('id') == 'decide')
     for mutations in (scope_script_mutations, history_guard_mutations):
-        for name, script in mutations(jobs['scope']['steps'][1]['run']):
-            yield changed('scope/' + name, ['jobs', 'scope', 'steps', 1], 'run', script)
-    yield changed('scope/always-false', ['jobs', 'scope', 'steps', 1], 'run',
+        for name, script in mutations(jobs['scope']['steps'][decide]['run']):
+            yield changed('scope/' + name, ['jobs', 'scope', 'steps', decide], 'run', script)
+    yield changed('scope/always-false', ['jobs', 'scope', 'steps', decide], 'run',
                   'printf "full=false\\n" >> "$GITHUB_OUTPUT"')
     for key, value in (('outputs', {'full': 'false'}), ('outputs', {}),
-                       ('runs-on', 'ubuntu-latest'), ('runs-on', ['self-hosted', 'Linux', 'X64'])):
+                       ('runs-on', 'ubuntu-latest'), ('runs-on', 'ubuntu-24.04')):
         yield changed('scope/' + key + '/' + str(value), ['jobs', 'scope'], key, value)
     aggregate = jobs['required']['steps'][0]['run']
     for name, before, after in (
@@ -910,6 +939,8 @@ def backup_reaper_behavior_results():
 def run():
     source = (ROOT / '.github/workflows/ci.yml').read_text()
     base = parse(source)
+    assert all(fields['runs-on'] == ['self-hosted', 'Linux', 'X64']
+               for fields in base['jobs'].values()), 'baseline must route every job to self-hosted'
     POLICY.check(base)
     POLICY.check(parse(yaml(base)))
     results = (python_contract_results() + python_contract_behavior_results()

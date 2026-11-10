@@ -345,7 +345,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(set(aggregate['needs']), set(jobs) - {'required'})
         self.assertEqual(aggregate['if'], 'always()')
         self.assertEqual(aggregate['permissions'], {'contents': 'none'})
-        self.assertIn(aggregate['runs-on'], ('ubuntu-latest', 'ubuntu-24.04'))
+        self.assertEqual(aggregate['runs-on'], ['self-hosted', 'Linux', 'X64'])
         self.assertEqual(len(aggregate['steps']), 1)
         step = aggregate['steps'][0]
         self.assertEqual(step['env'], {
@@ -421,16 +421,16 @@ class WorkflowPolicyTests(unittest.TestCase):
         import copy
         scope = self.workflow['jobs']['scope']
         self.assertEqual(scope['name'], 'CI scope decision')
-        self.assertEqual(scope['runs-on'], 'ubuntu-24.04')
+        self.assertEqual(scope['runs-on'], ['self-hosted', 'Linux', 'X64'])
         self.assertEqual(scope['permissions'], {'contents': 'read'})
         self.assertEqual(scope['timeout-minutes'], '5')
         self.assertEqual(scope['outputs'], {'full': '${{ steps.decide.outputs.full }}'})
-        self.assertEqual(len(scope['steps']), 2)
+        self.assertEqual(len(scope['steps']), 3)
         self.assertEqual(scope['steps'][0]['with'], {
             'ref': '${{ github.event.pull_request.head.sha || github.sha }}',
             'fetch-depth': '0', 'persist-credentials': 'false'})
-        self.assertEqual(scope['steps'][1]['id'], 'decide')
-        self.assertEqual(scope['steps'][1]['env'], {
+        self.assertEqual(scope['steps'][2]['id'], 'decide')
+        self.assertEqual(scope['steps'][2]['env'], {
             'EVENT_NAME': '${{ github.event_name }}', 'BASE_REF': '${{ github.base_ref }}'})
         for job in self.workflow['jobs']:
             for key, value in (('outputs', {'full': 'false'}),
@@ -445,7 +445,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 with self.subTest(job=job, step=i):
                     self.reject(w)
         for key, values in (('outputs', ({}, {'full': 'false'}, None)),
-                            ('runs-on', ('ubuntu-latest', ['self-hosted', 'Linux', 'X64'],
+                            ('runs-on', ('ubuntu-latest', 'ubuntu-24.04',
                                          '${{ matrix.runner }}')),
                             ('permissions', ({'contents': 'none'},)),
                             ('timeout-minutes', ('2', '10'))):
@@ -736,7 +736,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                     mutate(workflow)
                     self.reject(workflow)
 
-    def test_runner_matrix_enumeration(self):
+    def test_runner_matrix_routing_is_refused(self):
         import copy
         for rows in [
             {'runner': [['self-hosted', 'Linux', 'X64'], ['self-hosted', 'homelab-selfhosted']]},
@@ -746,7 +746,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             go = workflow['jobs']['go']
             go['runs-on'] = '${{ matrix.runner }}'
             go['strategy'] = {'fail-fast': 'false', 'matrix': rows}
-            POLICY.check(workflow)
+            self.reject(workflow)
             for bad in ('ubuntu-latest', ['self-hosted', 'unreviewed'], '${{ inputs.runner }}'):
                 if 'include' in rows:
                     rows['include'][-1]['runner'] = bad
@@ -764,12 +764,12 @@ class WorkflowPolicyTests(unittest.TestCase):
                     env={'PATH': os.defpath, 'RACE_RESULT': result}, capture_output=True)
                 self.assertEqual(process.returncode == 0, result == 'success')
 
-    def test_hosted_race_status_contract(self):
+    def test_self_hosted_race_status_contract(self):
         race = self.workflow['jobs']['race']
         self.assertEqual(set(race), {'name', 'needs', 'if', 'runs-on', 'permissions',
                                     'timeout-minutes', 'steps'})
         self.assertEqual(race['name'], 'Go race detector (ops, bridge and scorer packages)')
-        self.assertEqual(race['runs-on'], 'ubuntu-24.04')
+        self.assertEqual(race['runs-on'], ['self-hosted', 'Linux', 'X64'])
         self.assertEqual(race['permissions'], {'contents': 'none'})
         self.assertEqual(race['needs'], ['scope', 'race-packages'])
         self.assertEqual(race['timeout-minutes'], '2')
@@ -781,19 +781,20 @@ class WorkflowPolicyTests(unittest.TestCase):
         }])
         POLICY.check(self.workflow)
 
-    def test_hosted_light_jobs_match_approved_route(self):
+    def test_all_jobs_match_self_hosted_route(self):
         jobs = self.workflow['jobs']
-        hosted = {'scope', 'required', 'race', 'ui', 'secrets', 'profiles'}
-        self.assertEqual({job for job, fields in jobs.items()
-                          if fields['runs-on'] == 'ubuntu-24.04'}, hosted)
+        self.assertEqual(len(jobs), 10)
+        for job, fields in jobs.items():
+            with self.subTest(job=job):
+                self.assertEqual(fields['runs-on'], ['self-hosted', 'Linux', 'X64'])
         for job in ('ui', 'secrets', 'profiles'):
             with self.subTest(job=job):
                 fields = jobs[job]
                 self.assertEqual(fields['permissions'], {'contents': 'read'})
                 self.assertNotIn('environment', fields)
                 self.assertNotIn('needs', fields)
-                self.assertNotIn('check-ci-runner-policy.sh',
-                                 '\n'.join(s.get('run', '') for s in fields['steps']))
+                self.assertEqual(fields['steps'][1]['run'],
+                                 '/bin/bash -p scripts/check-ci-runner-policy.sh')
                 self.assertEqual(fields['steps'][0]['with']['persist-credentials'], 'false')
                 for step in fields['steps']:
                     if 'uses' in step:
@@ -803,13 +804,13 @@ class WorkflowPolicyTests(unittest.TestCase):
             'fetch-depth': '0', 'persist-credentials': 'false'})
         POLICY.check(self.workflow)
 
-    def test_hosted_light_mutations_are_effective_and_rejected(self):
-        from mutation_sweep import hosted_light_cases, yaml
+    def test_runner_policy_mutations_are_effective_and_rejected(self):
+        from mutation_sweep import runner_policy_cases, yaml
         fixture = parse((ROOT / 'tests/ci/fixtures/safe.yml').read_text())
         for source in (self.workflow, fixture):
             POLICY.check(source)
             seen = set()
-            for name, workflow in hosted_light_cases(source):
+            for name, workflow in runner_policy_cases(source):
                 with self.subTest(mutation=name):
                     self.assertNotIn(name, seen)
                     seen.add(name)
@@ -836,13 +837,78 @@ class WorkflowPolicyTests(unittest.TestCase):
           - [self-hosted, Linux, X64]
           - [self-hosted, homelab-selfhosted]"""
         text = self.source.replace('    runs-on: [self-hosted, Linux, X64]', replacement, 1)
-        POLICY.check(parse(text))
+        self.reject(parse(text))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'workflow.yml'
             for runner in ('ubuntu-latest', 'self-hosted', '${{ inputs.runner }}'):
                 path.write_text(text.replace('- [self-hosted, homelab-selfhosted]', '- ' + runner, 1))
                 with self.subTest(runner=runner), self.assertRaises(POLICY.PolicyError):
                     POLICY.check_path(path)
+
+    def test_only_literal_self_hosted_selectors_are_admitted(self):
+        import copy
+        sources = (self.workflow, parse((ROOT / '.github/workflows/runner-reset-acceptance.yml').read_text()))
+        for source in sources:
+            POLICY.check(source)
+            for job in source['jobs']:
+                for labels in (['self-hosted', 'Linux', 'X64'], ['self-hosted', 'homelab-selfhosted']):
+                    candidate = copy.deepcopy(source)
+                    candidate['jobs'][job]['runs-on'] = labels
+                    with self.subTest(job=job, labels=labels):
+                        POLICY.check(candidate)
+                for runner in ('ubuntu-24.04', 'ubuntu-latest', 'ubuntu-22.04',
+                               'windows-latest', 'windows-2025', 'macos-latest', 'macos-15',
+                               'self-hosted', '${{ matrix.runner }}', '${{ github.ref }}',
+                               ['ubuntu-latest'], ['self-hosted', 'Linux', 'X64', 'ubuntu-latest'],
+                               ['self-hosted', 'homelab-selfhosted', 'windows-latest']):
+                    candidate = copy.deepcopy(source)
+                    candidate['jobs'][job]['runs-on'] = runner
+                    with self.subTest(job=job, runner=runner):
+                        self.reject(candidate)
+
+    def test_formerly_hosted_jobs_cannot_return_to_hosted(self):
+        import copy
+        for job in ('scope', 'race', 'ui', 'secrets', 'profiles', 'required'):
+            for runner in ('ubuntu-24.04', 'ubuntu-latest'):
+                candidate = copy.deepcopy(self.workflow)
+                candidate['jobs'][job]['runs-on'] = runner
+                with self.subTest(job=job, runner=runner):
+                    self.reject(candidate)
+
+    def test_checkout_jobs_require_trust_immediately_after_checkout(self):
+        import copy
+        for job, fields in self.workflow['jobs'].items():
+            if job in ('race', 'required'):
+                continue
+            self.assertEqual(fields['steps'][1]['name'], 'Check self-hosted runner trust policy')
+            for mutation in ('missing', 'before-checkout', 'late'):
+                candidate = copy.deepcopy(self.workflow)
+                steps = candidate['jobs'][job]['steps']
+                trust = steps.pop(1)
+                if mutation != 'missing':
+                    steps.insert(0 if mutation == 'before-checkout' else 2, trust)
+                with self.subTest(job=job, mutation=mutation):
+                    self.reject(candidate)
+
+    def test_status_jobs_cannot_gain_checkout_actions_or_permissions(self):
+        import copy
+        for job in ('race', 'required'):
+            for action in ('actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+                           'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff'):
+                candidate = copy.deepcopy(self.workflow)
+                candidate['jobs'][job]['steps'].insert(0, {'uses': action})
+                with self.subTest(job=job, action=action):
+                    self.reject(candidate)
+            for permissions in ({'contents': 'read'}, {'contents': 'write'},
+                                {'contents': 'none', 'checks': 'read'},
+                                {'contents': 'none', 'id-token': 'write'}, None):
+                candidate = copy.deepcopy(self.workflow)
+                if permissions is None:
+                    del candidate['jobs'][job]['permissions']
+                else:
+                    candidate['jobs'][job]['permissions'] = permissions
+                with self.subTest(job=job, permissions=permissions):
+                    self.reject(candidate)
 
     def test_unknown_routing_fails_closed(self):
         import copy

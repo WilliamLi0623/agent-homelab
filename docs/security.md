@@ -7,12 +7,15 @@
 > establish security acceptance of the no-Controller path.
 
 Current CI policy and the unverified owner prerequisites are documented in
-[Self-hosted CI runner prerequisites](ci-runner-hardening.md). On 2026-10-16
-the owner approved a status-only GitHub-hosted aggregate, **CI required result**;
-all other jobs remain self-hosted. Its pinned inline script runs no repository
-code and fails unless all active workers succeed, with explicit skipped-only
-allowances for the two literally disabled race jobs (WP-9). The owner must add
-the new check to branch protection. Workflow text remains PR-controlled, so
+[Self-hosted CI runner prerequisites](ci-runner-hardening.md). On 2026-11-10
+the owner withdrew all earlier hosted exceptions: every job now uses a
+self-hosted runner, including **CI required result**. Its pinned inline script
+runs no repository code and requires every light job and scope to succeed;
+heavy jobs may skip only after a successful `full=false` scope decision.
+The aggregate shares the workers' runner and cannot report while it is offline
+or held. An absent or queued required result is not a pass and must block
+merging; required-check enforcement remains **UNVERIFIED**. Workflow text
+remains PR-controlled, so
 this is not an external security boundary. Runner-group restrictions, outside-
 collaborator approval, disabled fork workflows, runner isolation and required-
 check enforcement remain unverified owner steps. A01/C-01 remains open end to end.

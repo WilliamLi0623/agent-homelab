@@ -17,7 +17,7 @@ concurrency:
 # require the same repository and OWNER association. Empty allowlist denies all.
 # Owner runner isolation/settings remain prerequisites: docs/ci-runner-hardening.md.
 jobs:
-  # Hosted Git-only decision; the same actor/repository trust guard applies.
+  # Git-only decision after the pinned trust-policy check; the same trust guard applies.
   scope:
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
@@ -29,7 +29,7 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) }}
     name: CI scope decision
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     permissions:
       contents: read
     timeout-minutes: 5
@@ -41,6 +41,9 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Check self-hosted runner trust policy
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - name: Decide full or light suite
         id: decide
         env:
@@ -258,7 +261,7 @@ jobs:
       matrix:
         include:
           - scope: 'supported ops, bridge and scorer'
-  # Owner-approved hosted exception: status comparison only, no repository code.
+  # Status comparison only on the shared runner; no repository code.
   race:
     name: 'Go race detector (ops, bridge and scorer packages)'
     needs: [scope, race-packages]
@@ -271,7 +274,7 @@ jobs:
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     permissions:
       contents: none
     timeout-minutes: 2
@@ -293,7 +296,7 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) }}
     name: UI test and build
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     permissions:
       contents: read
     timeout-minutes: 15
@@ -304,6 +307,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Check self-hosted runner trust policy
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: /bin/bash -p scripts/check-ci-runner-policy.sh
+        working-directory: .
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -327,7 +334,7 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) }}
     name: Secret scan and public hygiene
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     permissions:
       contents: read
     timeout-minutes: 15
@@ -339,6 +346,9 @@ jobs:
           # Fetch all branch refs, including origin/<base_ref>, and complete history.
           fetch-depth: 0
           persist-credentials: false
+      - name: Check self-hosted runner trust policy
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           # Match the deliberately selected Go toolchain in the build job above.
@@ -466,7 +476,7 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) }}
     name: 'Hermes profile structure'
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     permissions:
       contents: read
     timeout-minutes: 10
@@ -474,6 +484,9 @@ jobs:
       - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
         with:
           persist-credentials: false
+      - name: Check self-hosted runner trust policy
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - name: 'Install pinned test parser'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
@@ -549,13 +562,13 @@ jobs:
         umask:
           - '077'
 
-  # Owner-approved hosted exception: status comparison only, no repository code.
+  # Status comparison only on the shared runner; no repository code.
   # Keep this exact required-check name and report even when workers skip.
   required:
     name: CI required result
     if: always()
     needs: [scope, go, ui, secrets, race-packages, race, profiles, python-contracts, umask]
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     permissions:
       contents: none
     timeout-minutes: 2

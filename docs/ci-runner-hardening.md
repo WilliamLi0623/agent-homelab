@@ -1,15 +1,18 @@
 # Self-hosted CI runner prerequisites
 
-The owner selected self-hosted CI on 2026-10-16 (WP1S, audit A01/C-01),
-then authorized a **status-only GitHub-hosted aggregate** in WP1SFIX, the
-**Git-only hosted scope decision** for the CI scope change and the
-**status-only hosted race summary** for PR-B. The owner-approved PR-C exception
-moves exactly `ui`, `secrets` and `profiles` to GitHub-hosted runners.
-Go build/tests, race packages, Python/offline contracts and umask tests retain
-the self-hosted runner selectors.
-The workflow's worker gates and offline policy tests are source controls only.
-**A01/C-01 end-to-end acceptance remains OPEN.** Reported live results below
-do not independently verify runner isolation or required-check enforcement.
+On **2026-11-10**, the owner decided that **every job in every repository
+workflow must run on a self-hosted runner**. The repository is private and the
+account was billed: hosted usage rounds each job up to a whole minute, and six
+hosted jobs ran on each of about 320 runs in October. All earlier hosted
+exceptions are withdrawn, including WP1SFIX's aggregate, the Git-only scope
+decision, PR-B's race summary and PR-C's light jobs.
+
+All ten CI jobs use `[self-hosted, Linux, X64]`; the manual reset-acceptance
+workflow also remains self-hosted. These workflow and offline policy changes
+are source controls only. **A01/C-01 end-to-end acceptance remains OPEN.**
+Nothing here is a live result or a measured hosted-minute saving. Reported live
+results below do not independently verify runner isolation or required-check
+enforcement; owner read-backs remain **UNVERIFIED**.
 
 ## Reported operational status
 
@@ -53,7 +56,7 @@ Pushes are limited to `main` by the trigger and job condition. Allowlisted manua
 runs can select a revision; review that revision before dispatching it.
 
 Every code checkout uses `persist-credentials: false`. Workflow/job permissions
-are limited to `contents: read` for code-running workers; the hosted aggregate
+are limited to `contents: read` for code-running workers; the aggregate
 and race summary set
 `contents: none` (all other permissions also become none). No explicit secrets or token expressions are
 admitted. Checkout still needs its short-lived read token; these settings do not
@@ -62,13 +65,17 @@ Build/test/package-install commands retain their existing behavior, including
 public dependency downloads. Network isolation must be enforced outside the job.
 
 The shared checker accepts a narrow YAML subset with `on` as a string key.
-It enumerates the complete job inventory and finite matrix runner choices and
-compares guards as tokens, preserving quoted string contents. Unknown jobs,
+It enumerates the complete job inventory, requires literal admitted self-hosted
+label lists and compares guards as tokens, preserving quoted string contents.
+Hosted labels, string selectors and expression/matrix routing are refused,
+including on the aggregate and the manual workflow. The fixed race-scope and
+umask matrices remain unchanged; neither selects a runner. Unknown jobs,
 triggers, conditions, expressions, permissions and action inputs fail closed.
 Only the three existing pinned checkout/setup actions are admitted. Local actions,
 composites, reusable workflows, containers and services are refused; none is an
 unscanned exception. Adding such a path requires explicit policy review and tests.
-All workflow YAML files are inventoried; a second workflow is refused. The shell
+All workflow YAML files are inventoried; only CI and the reviewed manual
+reset-acceptance workflow are admitted. The shell
 regression harness invokes the same Python tests rather than a weaker fork-only
 policy. Unsupported YAML syntax is rejected, not interpreted optimistically.
 
@@ -77,7 +84,7 @@ policy. Unsupported YAML syntax is rejected, not interpreted optimistically.
 The checker pins every job's dependency set, timeout, step order, scripts, action
 inputs and environment mappings (keys **and values**). Active worker guards
 contain `always()` plus the full trust predicate; dependency failure/skip cannot
-silently add GitHub's implicit `success()` condition. The hosted `scope` job and
+silently add GitHub's implicit `success()` condition. The `scope` job and
 light jobs (UI, secrets/hygiene/identity, profiles) have no dependencies. Heavy
 jobs (Go, race-packages, python-contracts and umask `077`) depend on
 `scope`; the heavy race summary depends on both `scope` and `race-packages`.
@@ -125,19 +132,22 @@ results/output at their exact steps. Every
 other key is refused, including `SHELLOPTS`, `BASHOPTS`, `BASH_ENV`, `ENV`, `PS4`,
 `PROMPT_COMMAND`, `IFS`, `PATH`, `LD_PRELOAD` and `LD_LIBRARY_PATH`; case variants
 and quoted keys do not bypass the policy. Only UI's `working-directory: ui`
-default is allowed. Shell overrides, skipped steps, changed tests, continued
-errors, changed timeouts and unreviewed strategies fail closed.
+default is allowed, with its trust-policy step pinned to `working-directory: .`
+to run the root checker before UI commands. Shell overrides, skipped steps,
+changed tests, continued errors, changed timeouts and unreviewed strategies
+fail closed.
 
-In every self-hosted CI job (`go`, `race-packages`, `python-contracts`, `umask`),
-the policy is the **first validation step, immediately after the mandatory
-pinned checkout**, with no step-level `if`, environment or working-directory
-override. It precedes setup actions and all other run steps. Checkout must come
-first to load the submitted checker instead of executing a stale workspace.
-The Go job now includes this step too. Hosted jobs omit this self-hosted-only
-check; their routing, trust guards and execution contracts remain pinned by the
-same checker and offline tests. The separate manual reset-acceptance workflow
-retains its reviewed inline probe without a checkout or repository scripts.
-This ordering is not an external admission gate for parallel workers.
+In every checkout job (`scope`, `go`, `race-packages`, `ui`, `secrets`,
+`profiles`, `python-contracts`, `umask`), the policy is the **first validation
+step, immediately after the mandatory pinned checkout**, with no step-level
+`if` or environment. Only UI's trust step has a working-directory override,
+fixed to `.` because the job defaults to `ui`. It precedes setup actions and all
+other run steps. Checkout must come first to load the submitted checker instead
+of executing a stale workspace. The checker pins this order and the exact step.
+`race` and `required` stay status-only: no checkout, actions or repository code.
+The separate manual reset-acceptance workflow retains its reviewed inline probe
+without a checkout or repository scripts. This ordering is not an external
+admission gate.
 
 All run steps pin `/bin/bash --noprofile --norc -p -e -o pipefail {0}`. The
 executable checker wrapper uses `#!/bin/bash -p`; explicit callers handling an
@@ -230,7 +240,7 @@ privilege restrictions.
 
 ## Label migration order
 
-The remaining self-hosted worker selector is `[self-hosted, Linux, X64]` so this
+The selector for every CI job is `[self-hosted, Linux, X64]` so this
 patch does not require an unregistered label. The checker also admits the intended
 `[self-hosted, homelab-selfhosted]` selector; no deployed label is inferred.
 
@@ -247,22 +257,24 @@ patch does not require an unregistered label. The checker also admits the intend
    remove a label still selected by an active workflow. For recovery, retain the
    old labels until the new route is proven; do not silently weaken admission.
 
-## Owner-approved hosted scope, status and light-job exceptions
+## All jobs on the self-hosted runner
 
-`scope` uses literal `ubuntu-24.04`, `contents: read`, a five-minute timeout and
+`scope` uses `[self-hosted, Linux, X64]`, `contents: read`, a five-minute timeout and
 the same actor, rerun-actor, repository and event trust predicate as other jobs.
 It checks out the submitted PR head (or event SHA) with full history and
-`persist-credentials: false`. Its only inline script runs Git commands and Bash
-builtins; it does not execute checked-out scripts, install dependencies or build
-repository code. The checker pins its steps, `id: decide`, sole output mapping
+`persist-credentials: false`. Its decision script still runs only Git commands
+and Bash builtins; it executes no other checked-out file, installs no dependencies and
+builds no repository code. The immediately preceding trust-policy step is the
+one reviewed exception that executes checked-out code. The checker pins all
+steps, `id: decide`, the sole output mapping
 (`full: ${{ steps.decide.outputs.full }}`), shell and input environment.
 Like the history checks, the scope script clears inherited Git settings,
 checks the repository location, disables replacement objects and refuses grafts,
 shallow or indeterminate history before making any decision. A failed
 precondition emits no scope output and cannot authorize a heavy-job skip.
 No other job may declare outputs or step IDs. Checkout still uses its read token;
-this exception is safe only within the trust/admission and hosted-runner assumptions
-above, not because the checked-out contents have been independently trusted.
+execution still depends on the trust/admission and runner-isolation prerequisites
+above. Checkout does not independently establish trust in the submitted contents.
 
 For PRs, it compares the checked-out commit with its merge base against the exact
 `refs/remotes/origin/<base_ref>` ref. Base input must be a literal branch name:
@@ -314,9 +326,9 @@ changes to an exempt line or its surrounding data flow need reviewer scrutiny.
 
 `CI required result` keeps its name and `if: always()`, depending on **every other
 job**, including `scope`. The checker computes that set from the workflow and
-requires exact coverage without duplicate dependencies. The aggregate retains
-its literal hosted-label allowlist (`ubuntu-24.04` or `ubuntu-latest`), no checkout,
-actions, token permissions or job environment, and a two-minute timeout. Its
+requires exact coverage without duplicate dependencies. The aggregate now uses
+literal self-hosted labels. It keeps its two-minute timeout and has no checkout,
+actions, token permissions or job environment. No hosted-label exception remains. Its
 single pinned inline script receives results through step environment variables,
 never interpolated into shell text. It requires scope `success`, FULL exactly
 `true` or `false`, and light results exactly `success`. Each heavy result must be
@@ -324,81 +336,71 @@ never interpolated into shell text. It requires scope `success`, FULL exactly
 and unknown results fail. Skipping scope or a light job always fails, even when
 all heavy jobs skipped. Workflow-level path filters and schedules remain forbidden.
 
-The owner-approved PR-B exception moves **Go race detector (ops, bridge and
-scorer packages)** (`race`) to literal `ubuntu-24.04` with explicit
-`contents: none` and a two-minute timeout. It retains `needs: [scope, race-packages]`
-and the full heavy-job trust/scope condition. It has no checkout, actions,
-secrets or repository-code execution: its single pinned shell step receives
-`needs.race-packages.result` through `RACE_RESULT` and requires exactly `success`.
-The checker rejects changes to its permissions, dependencies, result comparison
-and runner. This removes a self-hosted job boundary without moving race tests.
-The earlier estimate of about **0.5 minute of runtime** for the status job is
-not a billed-minute estimate; include per-job rounding when budgeting below.
+**Go race detector (ops, bridge and scorer packages)** (`race`) also uses
+`[self-hosted, Linux, X64]` with explicit `contents: none` and a two-minute
+timeout. It retains `needs: [scope, race-packages]` and the full heavy-job
+trust/scope condition. It has no checkout, actions, secrets or repository-code
+execution: its single pinned shell step receives `needs.race-packages.result`
+through `RACE_RESULT` and requires exactly `success`. The checker rejects changes
+to its permissions, dependencies, result comparison and literal runner selector.
 
-PR-C adds exactly **UI test and build** (`ui`), **Secret scan and public hygiene**
-(`secrets`) and **Hermes profile structure** (`profiles`) on literal
-`ubuntu-24.04`. Together with `scope`, `required` and `race`, these are the
-complete hosted-job allowlist. Every other CI job stays self-hosted and must
-run its trust-policy check. The three light jobs keep their names, job IDs,
-timeouts, dependency-free execution and full actor/rerun-actor/repository/event
-trust guards. Each declares only `permissions: contents: read`, has no deployment
-`environment` or secret references, and checks out with `persist-credentials:
-false`. All action commit pins, UI commands, the pinned gitleaks install and the
-pinned profile parser install stay unchanged. `secrets` retains `fetch-depth: 0`
-and the submitted PR head/event SHA; both history-range scripts remain byte-identical.
-The real-clone tests exercise their physical workspace/toplevel checks on full
-clones, including symlink aliases and refusal of unrelated or shallow checkouts.
+**UI test and build** (`ui`), **Secret scan and public hygiene** (`secrets`) and
+**Hermes profile structure** (`profiles`) retain their names, job IDs, timeouts,
+dependency-free execution and full trust guards. Each declares only
+`permissions: contents: read`, has no deployment `environment` or secret
+references, and checks out with `persist-credentials: false`. All action commit
+pins, UI commands, the pinned gitleaks install and the pinned profile parser
+install stay unchanged. `secrets` retains `fetch-depth: 0` and the submitted PR
+head/event SHA; both history-range scripts remain unchanged. Each now runs the
+pinned trust-policy step directly after checkout.
 
-This exception relies on GitHub-hosted ephemeral VMs, the read-only checkout
-token, unchanged trust admission and no supplied repository secrets. The light
-jobs need public dependencies rather than a private-network connection. They
-no longer execute `Check self-hosted runner trust policy`, which is reserved
-for the self-hosted jobs. Exact step contracts also forbid adding that step or
-self-hosted labels back to hosted jobs, extra permissions, deployment environments,
-secret/token expressions and unpinned actions. The two hosted status jobs retain
-`contents: none`; they do not acquire checkout permissions.
+All ten jobs queue on the **single self-hosted runner**. For a full run, the
+six moved jobs add their execution time plus six per-job start overheads to
+that runner's work. A rough estimate from the earlier figures is **6.5-8.5
+minutes plus per-job start overhead**: 2-3 for secrets, 1-2 for UI, 1 for
+profiles, 2 combined for scope/required, and about 0.5 for the race summary.
+Except for the race runtime estimate, those inputs were rounded hosted-budget
+estimates, so they are only rough timing proxies, not measured self-hosted
+runtime. Cold downloads, reset delays and contention can make a run longer;
+actual elapsed time and any billing saving remain **UNVERIFIED**.
 
-**Hosted-minute budget (estimate, not a measured hosted run):** using the supplied
-2026-10-29 design's timings and whole-minute per-job rounding for standard Linux,
-budget the following billed minutes per admitted run:
+When the runner is offline or held, **no job produces a completed check,
+including the aggregate**. An absent or queued **CI required result** is not
+a pass and must block merging. The aggregate now executes on the same runner
+as the workers and is no longer an out-of-band reporter. Its `if: always()`
+and complete dependency set still reject skipped/refused workers when it can
+execute, subject only to the existing successful `full=false` scope contract.
+They cannot make it execute without an available runner. Required-check
+settings and this behavior need owner read-back and remain **UNVERIFIED**.
 
-| Jobs | Estimated hosted minutes |
-| --- | --- |
-| `secrets` | 2-3 |
-| `ui` | 1-2 |
-| `profiles` | 1 |
-| `scope` + `required` | 2 |
-| `race` (full suite only) | 1 |
-| Total, full suite / light suite | **7-9 / 6-8** |
+The runner guest's egress policy must allow the light jobs' pinned public
+downloads: the npm registry, the pinned gitleaks release and its Go dependencies,
+and the pinned Python parser. This source change cannot verify egress,
+installed tools, runner availability or cold-install success. These owner
+read-backs remain **UNVERIFIED**; no network or guest configuration is changed.
 
-The newly moved jobs add **4-6 minutes per run**. Python/offline contracts and
-all Go test execution remain self-hosted to avoid their much larger hosted
-cost. For the owner's **2,000 minutes/month** private-repository budget, planning
-for 150 full-suite-equivalent runs uses about **1,050-1,350 minutes**, leaving
-650-950 for reruns, cold installs and other workflows. This is a planning envelope,
-not a workflow-enforced limit. The design's historical volume of about 305 runs
-per month would consume roughly **1,830-2,745 minutes**, depending on scope and
-duration, and cannot be claimed to stay well below 2,000. Confirm actual usage,
-account allowance and spending limits before relying on the quota headroom;
-none is verified here. Cold dependency installs or reruns can increase usage.
-Quota exhaustion or hosted outages can block the required check and therefore
-merges. This patch neither changes billing settings nor adds automatic fallback.
+History: the 2026-10-16 self-hosted decision was followed by WP1SFIX's hosted
+status aggregate and the late-October scope, PR-B status and PR-C light-job
+exceptions; all were withdrawn on 2026-11-10. The earlier budget estimate said
+about 305 runs a month could not be claimed to stay under 2,000 hosted minutes;
+October had about 320 runs. That estimate is historical, not a current budget.
 
-All six hosted jobs' workflow text remains PR-controlled. A PR changing its workflow
-and checker can bypass source policy; these jobs are not an external security
-boundary. Runner-group restrictions, outside-collaborator approval, disabled fork
-workflows, required-check enforcement and external admission/isolation still need
-end-to-end evidence. Actual runner registration and shadow labels require the
-owner read-back above. A01/C-01 stays open. This source change performs no live
-probe or mutation, changes no repository setting, and does not establish GitHub's
-actual skipped-needs or matrix-result behavior.
+All workflow text remains PR-controlled. A PR changing its workflow and checker
+can bypass source policy; these jobs are not an external security boundary.
+Runner-group restrictions, outside-collaborator approval, disabled fork
+workflows, required-check enforcement and external admission/isolation still
+need end-to-end evidence. Actual runner registration and shadow labels require
+owner read-back. **A01/C-01 stays OPEN.** This source change performs no live
+probe or mutation, changes no repository setting, and does not establish
+GitHub's actual skipped-needs or matrix-result behavior.
 
 ## In-job Python contract shards (PR-D)
 
 `python-contracts` retains its job ID, name, self-hosted labels, dependency,
 trust guard, permissions, checkout/action pins and first trust-policy check.
-The hosted jobs, scope decision, history-range scripts and result aggregator
-are unchanged. After installing the same pinned parser in the same venv,
+The sharding change left the other jobs, scope decision, history-range scripts
+and result aggregator unchanged; runner routing now follows the policy above.
+After installing the same pinned parser in the same venv,
 `Test ci contracts` invokes `scripts/run-python-contracts.py` once. GitHub steps
 are sequential, so the three other suites and two offline preflights now appear
 under their original names in the launcher's START/PASS/FAIL log records.

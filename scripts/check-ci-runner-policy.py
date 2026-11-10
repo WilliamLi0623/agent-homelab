@@ -217,7 +217,7 @@ JOB_NAMES = {
 }
 WORKERS = set(JOB_NAMES)
 HEAVY = frozenset({"go", "race-packages", "race", "python-contracts", "umask"})
-HOSTED_JOBS = frozenset({"scope", "required", "race", "ui", "secrets", "profiles"})
+EXPLICIT_READ_JOBS = frozenset({"scope", "ui", "secrets", "profiles"})
 SCOPE_OUTPUTS = {"full": "${{ steps.decide.outputs.full }}"}
 RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"])
 
@@ -520,6 +520,15 @@ REVIEWED_STEPS["scope"] = [
      "env": {"EVENT_NAME": "${{ github.event_name }}", "BASE_REF": "${{ github.base_ref }}"},
      "shell": SHELL, "run": SCOPE_SCRIPT},
 ]
+# These checkout jobs now share the heavy jobs' first validation step.
+# UI alone overrides its inherited ui/ cwd to invoke the root checker.
+for _job in ("scope", "ui", "secrets", "profiles"):
+    _trust_step = {"name": "Check self-hosted runner trust policy", "shell": SHELL,
+                   "run": "/bin/bash -p scripts/check-ci-runner-policy.sh"}
+    if _job == "ui":
+        _trust_step["working-directory"] = "."
+    REVIEWED_STEPS[_job].insert(1, _trust_step)
+
 TIMEOUTS = {"scope": "5", "go": "20", "ui": "15", "secrets": "15", "race-packages": "35", "race": "2",
             "profiles": "10", "python-contracts": "25", "umask": "15"}
 JOB_ENVS = {job: {"GOFLAGS": "-mod=readonly"} for job in ("go", "race-packages", "umask")}
@@ -528,7 +537,6 @@ NEEDS = {job: (["scope", "race-packages"] if job == "race" else
 RACE_STRATEGY = {'fail-fast': 'false',
                  'matrix': {'include': [{'scope': 'supported ops, bridge and scorer'}]}}
 UMASK_STRATEGY = {'fail-fast': 'false', 'matrix': {'umask': ['077']}}
-HOSTED_LABELS = frozenset({"ubuntu-latest", "ubuntu-24.04"})
 REQUIRED_SCRIPT = r'''fail() {
   printf '%s\n' 'Required CI work did not satisfy the scope/result contract.' >&2
   exit 1
@@ -582,11 +590,10 @@ def normalized_steps(steps):
 def check_required(fields, jobs):
     require(isinstance(fields, dict), "required job must be a mapping")
     require(set(fields) == {"name", "if", "needs", "runs-on", "permissions", "timeout-minutes", "steps"},
-            "hosted result job must have only the status contract fields")
+            "result job must have only the status contract fields")
     require(fields["name"] == "CI required result", "required check name must remain stable")
     require(expression(fields["if"]) == expression("always()"), "required result must always run")
-    require(isinstance(fields["runs-on"], str) and fields["runs-on"] in HOSTED_LABELS,
-            "status-only job requires a literal allowlisted GitHub-hosted label")
+    check_runner(fields)
     require(fields["permissions"] == {"contents": "none"}, "status-only job must have no permissions")
     require(fields["timeout-minutes"] == "2", "status-only job timeout must be two minutes")
     # Compute from the actual inventory, never just check a fixed subset.
@@ -653,47 +660,11 @@ def check_run_scripts(value):
             check_run_scripts(child)
 
 
-def runner_choices(fields):
-    """Enumerate finite axes OR include-only matrices; reject unresolved routing.
-
-    Exclude/mixed-include/dynamic matrices are intentionally unsupported. Looking
-    at just one matrix choice or classifying hosted-looking labels is unsafe.
-    """
-    from itertools import product
-    strategy = fields.get("strategy")
-    rows = [{}]
-    if strategy is not None:
-        require(isinstance(strategy, dict) and set(strategy) <= {"fail-fast", "matrix"},
-                "unsupported strategy")
-        require(strategy.get("fail-fast", "false") == "false", "matrix fail-fast must be false")
-        matrix = strategy.get("matrix")
-        require(isinstance(matrix, dict) and matrix, "matrix must be static and nonempty")
-        if "include" in matrix:
-            require(set(matrix) == {"include"}, "mixed matrix include/axes are unsupported")
-            rows = matrix["include"]
-            require(isinstance(rows, list) and rows and all(isinstance(row, dict) and row for row in rows),
-                    "include must enumerate nonempty matrix rows")
-        else:
-            require("exclude" not in matrix, "matrix exclude is unsupported")
-            count = 1
-            for values in matrix.values():
-                require(isinstance(values, list) and values, "matrix axes must be nonempty lists")
-                count *= len(values)
-                require(count <= 256, "matrix exceeds enumeration bound")
-            rows = [dict(zip(matrix, values)) for values in product(*matrix.values())]
-        require(len(rows) <= 256, "matrix exceeds enumeration bound")
-        require(not any("${{" in text for text in strings(rows)), "dynamic matrix is unsupported")
-    choices = []
-    for row in rows:
-        runner = fields.get("runs-on")
-        if isinstance(runner, str) and "${{" in runner:
-            match = re.fullmatch(r"\$\{\{ *matrix\.([A-Za-z_][A-Za-z0-9_-]*) *\}\}", runner)
-            require(match is not None and match[1] in row, "unresolved runner expression")
-            runner = row[match[1]]
-        require(isinstance(runner, list) and runner in RUNNERS,
-                "runner must use approved explicit self-hosted labels (including every matrix row)")
-        choices.append(runner)
-    return choices
+def check_runner(fields):
+    """No hosted exception or expression routing: admit only literal label lists."""
+    runner = fields.get("runs-on")
+    require(isinstance(runner, list) and runner in RUNNERS,
+            "runner must use approved explicit self-hosted labels")
 
 
 def check_steps(job, fields):
@@ -723,7 +694,7 @@ def check_ci(workflow):
         "needs.scope.outputs.full", "needs.scope.result", "always()", "github.workflow", "github.ref",
         "github.event_name", "github.event.before", "github.base_ref",
         "github.event.pull_request.head.sha || github.sha", "matrix.scope",
-        "matrix.umask", "matrix.runner", "needs.race-packages.result",
+        "matrix.umask", "needs.race-packages.result",
         "needs.go.result", "needs.ui.result", "needs.secrets.result", "needs.race.result",
         "needs.profiles.result", "needs.python-contracts.result", "needs.umask.result",
     )]
@@ -761,26 +732,14 @@ def check_ci(workflow):
             require(strategy == RACE_STRATEGY, "supported race scope and fail-fast contract changed")
         elif job == "umask":
             require(strategy == UMASK_STRATEGY, "only umask 077 belongs in the matrix; go tests pin umask 022")
-        elif strategy is not None:
-            require(isinstance(strategy, dict), "strategy must be a mapping")
-            require(job == "go" and fields.get("runs-on") == "${{ matrix.runner }}",
-                    "unexpected job strategy")
-            require(strategy.get("fail-fast") == "false", "explicit fail-fast false required")
-            matrix = strategy.get("matrix", {})
-            require(isinstance(matrix, dict), "matrix must be a mapping")
-            require(set(matrix) == {"runner"} or (set(matrix) == {"include"} and
-                    isinstance(matrix["include"], list) and
-                    all(isinstance(row, dict) and set(row) == {"runner"} for row in matrix["include"])),
-                    "only a runner-only matrix may vary worker execution")
+        else:
+            require(strategy is None, "unexpected job strategy")
         if job == "scope":
             require(fields.get("outputs") == SCOPE_OUTPUTS, "scope outputs must match the exact contract")
-        if job in HOSTED_JOBS:
-            require(fields.get("runs-on") == "ubuntu-24.04", "hosted job requires literal ubuntu-24.04")
-            if job != "race":
-                require(fields.get("permissions") == {"contents": "read"},
-                        "hosted code job needs explicit contents: read")
-        else:
-            runner_choices(fields)
+        if job in EXPLICIT_READ_JOBS:
+            require(fields.get("permissions") == {"contents": "read"},
+                    "checkout job needs explicit contents: read")
+        check_runner(fields)
         check_steps(job, fields)
 
 
@@ -806,9 +765,8 @@ def check_manual(workflow):
     # all remaining values are exact literals/contracts, including the script.
     require(expression(fields["if"]) == expression(MANUAL_GUARD),
             "manual job requires the exact trust, dispatch and default-branch guards")
-    # The hosted status-job exception belongs to CI only. No hosted runner,
-    # dynamic label or matrix is permitted for this manual probe.
-    runner_choices(fields)
+    # The same literal self-hosted selector policy applies to both workflows.
+    check_runner(fields)
     timeout = fields["timeout-minutes"]
     require(isinstance(timeout, str) and re.fullmatch(r"(?:[1-9]|1[0-5])", timeout),
             "manual timeout must be a literal integer from 1 to 15 minutes")
