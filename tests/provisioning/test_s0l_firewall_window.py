@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import tempfile
 import subprocess
 import sys
@@ -17,6 +18,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "tools/provisioning/s0l_firewall_window.py"
+FIXTURES = ROOT / "tests/provisioning/fixtures"
+ATTACHED_LINK = FIXTURES / "s0l-bridge-link-attached.json"
+ATTACHED_ADDRESSES = FIXTURES / "s0l-bridge-addresses-attached.json"
 SPEC = importlib.util.spec_from_file_location("s0l_firewall_window", SOURCE)
 fw = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fw)
@@ -40,6 +44,8 @@ class FakePVE:
         self.listener = False
         self.listener_state = "absent"
         self.up = True
+        self.bridge_index = 7
+        self.port_mac = "02:00:00:00:00:01"
         self.addrs = []
         self.routes = []
         self.enabled = False
@@ -66,6 +72,7 @@ class FakePVE:
                               self.listener_state, self.up, self.addrs, self.routes,
                               self.enabled, self.daemon, self.rules, self.timer,
                               self.service, self.nft_unrelated,
+                              self.bridge_index, self.bridge_mac,
                               sorted(p.name for p in self.paths.firewall.iterdir()),
                               sorted(p.name for p in self.brif.iterdir()),
                               self.hostfw.exists(), self.paths.marker.exists()))
@@ -73,6 +80,11 @@ class FakePVE:
     @property
     def brif(self):
         return self.paths.sysnet / fw.BRIDGE / "brif"
+
+    @property
+    def bridge_mac(self):
+        # Linux adopts a port's address on attachment and clears it on detach.
+        return self.port_mac if any(self.brif.iterdir()) else "00:00:00:00:00:00"
 
     @property
     def hostfw(self):
@@ -162,8 +174,8 @@ class FakePVE:
             return 0, json.dumps([{"ifname": fw.BRIDGE, "addr_info": self.addrs}]), ""
         if label == "route": return 0, json.dumps(self.routes), ""
         if label == "link":
-            return 0, json.dumps([{"ifname": fw.BRIDGE, "ifindex": 7,
-                                  "address": "02:00:00:00:00:07",
+            return 0, json.dumps([{"ifname": fw.BRIDGE, "ifindex": self.bridge_index,
+                                  "address": self.bridge_mac,
                                   "flags": ["BROADCAST", "UP"] if self.up else ["BROADCAST"],
                                   "linkinfo": {"info_kind": "bridge"}}]), ""
         if label == "probe":
@@ -277,6 +289,300 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.fake.probes, ["open", "open", "open", "dropped", "dropped", "open"])
         self.assertEqual(self.fake.snapshot(), before)
         self.assertTrue(all(self.window_instance.result.values()))
+
+    def test_bridge_mac_changes_on_attach_and_detach(self):
+        observations = []
+        def hook(label, argv):
+            if label == "link":
+                observations.append((self.fake.bridge_index, self.fake.bridge_mac))
+        self.fake.hook = hook
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(observations[0], (7, "00:00:00:00:00:00"))
+        self.assertIn((7, "02:00:00:00:00:01"), observations)
+        self.assertEqual(observations[-1], (7, "00:00:00:00:00:00"))
+        self.assertEqual(self.fake.mutations.count("attach"), 1)
+        self.assertEqual(self.fake.mutations.count("detach"), 1)
+        self.assertTrue(self.window_instance.result["cleanup_ok"])
+
+    def test_clean_verification_ignores_recorded_mac(self):
+        window = self.window()
+        window.preflight()
+        # A retained receipt may contain a different historical MAC.
+        window.plan["link"]["mac"] = "02:00:00:00:00:07"
+        window.verify_clean()
+
+    def test_bridge_index_change_is_refused_by_target_and_clean_checks(self):
+        window = self.window()
+        window.preflight()
+        self.fake.bridge_index = 8
+        for check in (window.check_target, window.verify_clean):
+            with self.subTest(check=check.__name__):
+                with self.assertRaisesRegex(fw.Failure, "bridge_identity"):
+                    check()
+
+    def test_clean_verification_refuses_index_change_on_final_link_read(self):
+        window = self.window()
+        window.preflight()
+        reads = []
+        def hook(label, argv):
+            if label == "link":
+                reads.append(label)
+                if len(reads) == 2:
+                    self.fake.bridge_index = 8
+        self.fake.hook = hook
+        with self.assertRaisesRegex(fw.Failure, "bridge_identity"):
+            window.verify_clean()
+        self.assertEqual(len(reads), 2)
+
+    def test_bridge_index_change_after_attachment_is_unknown(self):
+        def hook(label, argv):
+            if label == "link" and "net0" in self.fake.config:
+                self.fake.bridge_index = 8
+        self.fake.hook = hook
+        self.assertEqual(self.execute(), 4)
+        self.assertIn("net0", self.fake.config)
+        self.assertEqual(self.fake.timer, "active")
+        self.assertEqual(self.fake.probes, [])
+        self.assertNotIn("detach", self.fake.mutations)
+        self.assertNotIn("disarm", self.fake.mutations)
+
+    def test_bridge_index_change_before_cleanup_is_unknown(self):
+        def hook(label, argv):
+            if label == "rollback":
+                self.fake.bridge_index = 8
+        self.fake.hook = hook
+        self.assertEqual(self.execute(), 4)
+        self.assertEqual(len(self.fake.probes), 6)
+        self.assertIn("net0", self.fake.config)
+        self.assertEqual(self.fake.timer, "active")
+        self.assertNotIn("detach", self.fake.mutations)
+        self.assertNotIn("disarm", self.fake.mutations)
+
+    def test_timer_recovery_accepts_mac_change_but_refuses_index_change(self):
+        for changed_index in (False, True):
+            with self.subTest(changed_index=changed_index), tempfile.TemporaryDirectory() as tmp:
+                self.fake = FakePVE(Path(tmp))
+                def hook(label, argv):
+                    if label == "rollback":
+                        raise fw.Failure("synthetic synchronous recovery failure")
+                self.fake.hook = hook
+                self.assertEqual(self.execute(), 4)
+                self.assertEqual(len(self.fake.probes), 6)
+                self.assertEqual(self.fake.bridge_mac, "02:00:00:00:00:01")
+                self.fake.hook = None
+                if changed_index:
+                    self.fake.bridge_index = 8
+                arm = next(a for label, a, _ in self.fake.calls if label == "arm")
+                rollback_arg = arm.index("--rollback")
+                spec = importlib.util.spec_from_file_location("s0l_frozen_recovery", arm[rollback_arg - 1])
+                recovery = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(recovery)
+                start = len(self.fake.mutations)
+                self.assertEqual(recovery.rollback(Path(arm[rollback_arg + 1]), self.fake.run),
+                                 4 if changed_index else 0)
+                if changed_index:
+                    self.assertEqual(len(self.fake.mutations), start)
+                    self.assertIn("net0", self.fake.config)
+                else:
+                    self.assertNotIn("net0", self.fake.config)
+                    self.assertEqual(self.fake.bridge_mac, "00:00:00:00:00:00")
+                    # Timer recovery leaves the timer/marker for owner reconciliation.
+                    self.window_instance.verify_clean()
+                    self.assertEqual(self.fake.mutations.count("detach"), 1)
+                self.assertEqual(self.fake.timer, "active")
+                self.assertTrue(self.fake.paths.marker.exists())
+                self.assertNotIn("disarm", self.fake.mutations)
+
+    def test_rollback_loads_literal_old_format_plan_with_mac(self):
+        # Handwritten old schema, never produced by the current preflight/prepare.
+        plan = json.loads('''{
+            "node": "pve-node", "vmid": "900", "paths": {},
+            "config": {"tags": "w12-rehearsal", "rootfs": "synthetic:volume"},
+            "link": {"index": 7, "mac": "00:00:00:00:00:00", "up": true},
+            "daemon": "running", "addresses": [["inet6", "fe80::1", 64]],
+            "net": {"name": "eth0", "bridge": "vmbrs0r", "ip": "192.0.2.10/24",
+                    "gw": "192.0.2.1", "type": "veth", "firewall": "1",
+                    "hwaddr": "02:00:00:00:00:01"}
+        }''')
+        plan["paths"] = self.fake.paths.export()
+        self.fake.addrs = [{"family": "inet6", "local": "fe80::1", "prefixlen": 64}]
+        self.fake.config["net0"] = ",".join(k + "=" + v for k, v in plan["net"].items())
+        (self.fake.brif / "veth900i0").touch()
+        self.fake.timer = "active"
+        self.fake.paths.evidence.mkdir(mode=0o700)
+        plan_path = self.fake.paths.evidence / "plan.json"
+        plan_path.write_text(json.dumps(plan))
+        self.fake.paths.marker.write_text(json.dumps({"plan": str(plan_path)}))
+        (self.fake.paths.evidence / "ownership.json").write_text('''{
+            "files": {}, "listener": false, "firewall": false,
+            "operations": [{"operation": "attach", "state": "complete", "upid": null}],
+            "quiescence_unknown": false
+        }''')
+        self.assertEqual(self.window().link()["mac"], "02:00:00:00:00:01")
+        marker_before = self.fake.paths.marker.read_bytes()
+        self.assertEqual(fw.rollback(plan_path, self.fake.run), 0)
+        self.assertEqual(self.fake.mutations, ["detach"])
+        self.assertNotIn("net0", self.fake.config)
+        self.assertEqual(self.window().link(), {"index": 7, "mac": "00:00:00:00:00:00", "up": True})
+        self.assertEqual(self.window().addresses(), [["inet6", "fe80::1", 64]])
+        self.assertEqual(self.fake.paths.marker.read_bytes(), marker_before)
+
+    def test_recorded_attached_link_and_addresses_parse(self):
+        documents = {
+            ("ip", "-j", "-d", "link", "show", "dev", "vmbrs0r"): ATTACHED_LINK,
+            ("ip", "-j", "address", "show", "dev", "vmbrs0r"): ATTACHED_ADDRESSES,
+        }
+        calls = []
+        def recording(argv, timeout):
+            calls.append(tuple(argv))
+            return 0, documents[tuple(argv)].read_text(), ""
+        window = fw.Window("900", self.fake.paths, recording)
+        self.assertEqual(window.link(), {"index": 7, "mac": "02:00:00:00:00:01", "up": True})
+        self.assertEqual(window.addresses(), [["inet6", "fe80::1", 64]])
+        self.assertEqual(calls, list(documents))
+
+    def test_fake_attached_state_uses_recorded_documents(self):
+        self.fake.addrs = [{"family": "inet6", "local": "fe80::1", "prefixlen": 64}]
+        original = self.fake.run
+        seen = {}
+        def attached(argv, timeout):
+            result = original(argv, timeout)
+            label = self.fake.classify(list(argv))
+            if "net0" in self.fake.config and label in ("link", "addresses"):
+                document = ATTACHED_LINK if label == "link" else ATTACHED_ADDRESSES
+                seen[label] = document.read_text()
+                return 0, seen[label], ""
+            return result
+        self.fake.run = attached
+        window = self.window()
+        window.preflight()
+        self.assertEqual(window.plan["link"]["mac"], "00:00:00:00:00:00")
+        window.prepare()
+        value = ",".join(k + "=" + v for k, v in window.plan["net"].items())
+        window.command(["pct", "set", "900", "--net0", value], operation="attach")
+        self.assertEqual(window.link(), {"index": 7, "mac": "02:00:00:00:00:01", "up": True})
+        self.assertEqual(window.addresses(), [["inet6", "fe80::1", 64]])
+        self.assertEqual(seen, {"link": ATTACHED_LINK.read_text(), "addresses": ATTACHED_ADDRESSES.read_text()})
+        self.assertIn("net0", window.check_target())
+        self.assertEqual(fw.rollback(self.fake.paths.evidence / "plan.json", attached), 0)
+        self.assertEqual(self.fake.mutations, ["attach", "detach"])
+        window.verify_clean()
+
+    def tree_snapshot(self, root):
+        # Compare every name, byte, inode, mode and write-related timestamp.
+        # Reads can update atime on the host mount; do not write to restore it.
+        snapshot = {}
+        for path in (root, *sorted(root.rglob("*"))):
+            st = path.lstat()
+            data = path.read_bytes() if stat.S_ISREG(st.st_mode) else None
+            snapshot[str(path.relative_to(root))] = (
+                st.st_mode, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, data)
+        return snapshot
+
+    def preflight_cli(self, *extra):
+        windows = []
+        original = fw.Window.__init__
+        def init(window, vmid, paths):
+            original(window, vmid, self.fake.paths, self.fake.run,
+                     uid=lambda: 0, clock=lambda: self.fake.now)
+            windows.append(window)
+        stdout = io.StringIO()
+        with mock.patch.object(fw.Window, "__init__", init), \
+                mock.patch.object(sys, "stdout", stdout):
+            code = fw.main(["900", "--preflight-only", *extra])
+        window, = windows
+        self.assertFalse(window.started)
+        self.assertFalse(any(window.result.values()))
+        return code, stdout.getvalue()
+
+    def assert_preflight_commands_read_only(self):
+        # Independent, exact argv allowlist: no tool constants/classifier as oracle.
+        allowed = {
+            ("hostname",), ("pveversion",),
+            ("iptables", "--version"), ("ip6tables", "--version"),
+            ("pvesh", "get", "/cluster/resources", "--type", "vm", "--output-format", "json"),
+            ("pct", "config", "900"), ("pct", "status", "900"),
+            ("pct", "exec", "900", "--", "ss", "-H", "-ltn"),
+            ("ip", "-j", "-d", "link", "show", "dev", "vmbrs0r"),
+            ("ip", "-j", "address", "show", "dev", "vmbrs0r"),
+            ("ip", "-j", "route", "show", "table", "all", "exact", "192.0.2.0/24"),
+            ("pve-firewall", "status"), ("iptables-save",), ("ip6tables-save",),
+            ("systemctl", "show", "--all", "--property=LoadState,ActiveState,SubState,Result", "s0l-fw-rollback.timer"),
+            ("systemctl", "show", "--all", "--property=LoadState,ActiveState,SubState,Result", "s0l-fw-rollback.service"),
+            ("pct", "exec", "900", "--", "systemctl", "show", "--all",
+             "--property=LoadState,ActiveState,SubState,Result", "s0l-listen.service"),
+        }
+        self.assertTrue(self.fake.calls)
+        for _, argv, _ in self.fake.calls:
+            self.assertIn(tuple(argv), allowed)
+        self.assertEqual(self.fake.mutations, [])
+
+    def test_preflight_only_is_read_only_with_absent_or_existing_intent(self):
+        for existing_intent in (False, True):
+            with self.subTest(existing_intent=existing_intent), tempfile.TemporaryDirectory() as tmp:
+                self.fake = FakePVE(Path(tmp))
+                # Retained unrelated content must survive unchanged too.
+                retained = self.fake.paths.operator_dir / "retained"
+                retained.mkdir()
+                (retained / "receipt").write_bytes(b"synthetic retained receipt\n")
+                if existing_intent:
+                    self.fake.paths.intent.write_bytes(b"CLEAN\n")
+                    self.fake.paths.intent.chmod(0o600)
+                before = self.tree_snapshot(Path(tmp))
+                state = self.fake.snapshot()
+                self.assertEqual(self.preflight_cli(), (0, "PREFLIGHT_OK\n"))
+                self.assertEqual(self.tree_snapshot(Path(tmp)), before)
+                self.assertEqual(self.fake.snapshot(), state)
+                self.assert_preflight_commands_read_only()
+
+    def test_preflight_only_refuses_legacy_backend_without_writes(self):
+        original = self.fake.run
+        def legacy(argv, timeout):
+            result = original(argv, timeout)
+            if argv == ["iptables", "--version"]:
+                return 0, "iptables v1.8.11 (legacy)\n", ""
+            return result
+        self.fake.run = legacy
+        before = self.tree_snapshot(Path(self.temp.name))
+        code, output = self.preflight_cli()
+        expected = io.StringIO()
+        fw.print_result(self.window().result, 2, expected)
+        self.assertEqual((code, output), (2, expected.getvalue()))
+        self.assertEqual(self.tree_snapshot(Path(self.temp.name)), before)
+        self.assert_preflight_commands_read_only()
+
+    def test_preflight_only_refuses_held_lock_without_writes(self):
+        before = self.tree_snapshot(Path(self.temp.name))
+        with fw.Lock(self.fake.paths.lock):
+            code, output = self.preflight_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("exit=REFUSED\n", output)
+        self.assertEqual(self.tree_snapshot(Path(self.temp.name)), before)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_preflight_only_unquiesced_read_does_not_write_existing_evidence(self):
+        self.fake.paths.evidence.mkdir(mode=0o700)
+        (self.fake.paths.evidence / "ownership.json").write_bytes(b"retained old journal\n")
+        def hook(label, argv):
+            raise fw.Unquiesced("synthetic unreadable command boundary")
+        self.fake.hook = hook
+        before = self.tree_snapshot(Path(self.temp.name))
+        code, output = self.preflight_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("exit=REFUSED\n", output)
+        self.assertEqual(self.tree_snapshot(Path(self.temp.name)), before)
+        self.assert_preflight_commands_read_only()
+
+    def test_preflight_only_cannot_combine_with_internal_modes(self):
+        for extra in (("--rollback", "synthetic-plan.json"), ("--probe", "22", "45000")):
+            with self.subTest(extra=extra), mock.patch.object(sys, "stderr", io.StringIO()), \
+                    mock.patch.object(fw, "rollback") as rollback, \
+                    mock.patch.object(fw, "socket_probe") as probe:
+                with self.assertRaises(SystemExit) as raised:
+                    fw.main(["--preflight-only", *extra])
+                self.assertEqual(raised.exception.code, 2)
+                rollback.assert_not_called()
+                probe.assert_not_called()
 
     def test_nf_tables_backend_without_tables_prints_nothing(self):
         # With the nf_tables backend and no iptables-nft table, *-save is

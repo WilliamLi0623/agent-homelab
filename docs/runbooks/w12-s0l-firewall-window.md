@@ -36,7 +36,12 @@ requires successful reads establishing:
   location. Inactive loaded units are conservatively refused too.
 
 The bridge's original administrative state, IPv6 link-local addresses and
-firewall daemon's running or stopped state are recorded. Existing link-local
+firewall daemon's running or stopped state are recorded. The bridge is identified
+only by its interface index. Its hardware address is retained in the private
+plan as an observation, never compared for identity or cleanup: Linux can change
+it when ports attach or detach. A changed interface index is still refused as
+`bridge_identity`; after effects have started, unverified recovery stays UNKNOWN.
+Existing link-local
 addresses are preserved, including their prefixes; missing baseline addresses
 prevent verified cleanup. Only addresses added during this window are removed.
 Thus an initially address-free bridge must end address-free; a bridge admitted
@@ -66,7 +71,26 @@ with the exact reviewed commit and artifact hashes before considering A33.
 
 ## Run and sequence
 
-Run from a trusted checkout as root on the confirmed PVE host:
+Run from a trusted checkout as root on the confirmed PVE host. **Do not start a
+mutating window until `--preflight-only` has passed on that target host in the
+same session**, using the same VMID and operator directory:
+
+```sh
+python3 -I tools/provisioning/s0l_firewall_window.py --preflight-only <rehearsal-vmid>
+```
+
+This runs the window's same preflight under the same nonblocking host lock and
+stops before intent or preparation. Success prints exactly `PREFLIGHT_OK` and
+exits 0; refusal prints the usual fixed boolean receipt with `exit=REFUSED` and
+exits 2. It creates, changes or deletes no file, evidence directory, marker,
+plan, timer or unit and submits no mutating command. It refuses if another
+window holds the existing directory lock; no lock file is created. The
+`writable(...)` checks use file metadata and access checks, not a temporary
+create/delete probe, so they do not change file or directory write timestamps.
+Ordinary reads can still update access times according to the host mount policy.
+`--preflight-only` cannot be combined with `--rollback` or `--probe`.
+
+After that success and the owner's exact window confirmation, run:
 
 ```sh
 python3 -I tools/provisioning/s0l_firewall_window.py <rehearsal-vmid>
@@ -177,10 +201,11 @@ while bounded cleanup is running.
 
 ## Results and recovery limits
 
-Stdout has only seven fixed booleans and a fixed exit meaning:
+For a mutating window, stdout has only seven fixed booleans and a fixed exit meaning:
 `baseline_open`, `group_allows_host_source`, `other_port_blocked`,
 `other_source_group_blocks`, `restored_source_allows`, `cleanup_ok` and
-`A33_named_group_enforced`. The last boolean is true only for exit 0.
+`A33_named_group_enforced`. The last boolean is true only for a window's exit 0;
+`PREFLIGHT_OK` establishes admission checks only, not enforcement or recovery.
 
 | Exit | Meaning |
 | --- | --- |
@@ -190,6 +215,21 @@ Stdout has only seven fixed booleans and a fixed exit meaning:
 | 3 | Failure followed by successful, verified rollback; `FAILED_CLEAN` |
 | 4 | State or recovery outcome unverified; `UNKNOWN` |
 | 5 | Internal exception or handled signal followed by successful, verified rollback; `TERMINATED_CLEAN` |
+
+**Fourth owner-run window — UNKNOWN (owner-reported, not reverified here).**
+Preflight, timer arming and attachment succeeded. The first read after
+attachment, synchronous cleanup and the fallback timer's rollback all refused
+with `bridge_identity`, leaving the window's `net0` attached. Host recordings
+showed the cause: the empty bridge reported an all-zero hardware address,
+adopted the first port's address on attachment and returned to all-zero after
+the last port detached. Its interface index and link-local address did not
+change. The old tool compared both index and hardware address; its fake kept a
+constant hardware address and missed this case. The source now checks index
+alone for identity, while cleanup still requires empty ports, exactly the
+recorded addresses and the original administrative state. Old plans containing
+`mac` remain loadable by the updated rollback code; retained frozen recovery
+copies are not rewritten by this source change. This correction and the
+sanitized recording fixtures are offline evidence only; A33 stays OPEN.
 
 All precondition refusals precede evidence/intent creation. A later local
 persistence failure can leave partial private records while still returning 2;
@@ -203,6 +243,10 @@ or systemd may be unavailable. Failed cancellation is not retried. An elapsed
 one-shot timer is not still armed. Inspect the exact unit and platform state
 through the independent console, retain the evidence, and reconcile before any
 new window. The timer is a fallback, not a five-minute restoration guarantee.
+After UNKNOWN, residue is removed only by an owner-confirmed, intent-logged
+single step against the exact target, followed by a read-back of the platform
+state. Do not run the tool again to remove residue or replay an uncertain
+operation; reconcile its outcome before any further step.
 SIGKILL, host reboot, an unresponsive kernel/mount or failed systemd recovery can
 prevent restoration. This procedure does not install reboot recovery.
 
