@@ -1,0 +1,31 @@
+[
+ {
+  "addr_info": [
+   {
+    "family": "inet6",
+    "local": "fe80::1",
+    "preferred_life_time": 4294967295,
+    "prefixlen": 64,
+    "protocol": "kernel_ll",
+    "scope": "link",
+    "valid_life_time": 4294967295
+   }
+  ],
+  "address": "02:00:00:00:00:01",
+  "broadcast": "ff:ff:ff:ff:ff:ff",
+  "flags": [
+   "BROADCAST",
+   "MULTICAST",
+   "UP",
+   "LOWER_UP"
+  ],
+  "group": "default",
+  "ifindex": 7,
+  "ifname": "vmbrs0r",
+  "link_type": "ether",
+  "mtu": 1500,
+  "operstate": "UP",
+  "qdisc": "noqueue",
+  "txqlen": 1000
+ }
+]

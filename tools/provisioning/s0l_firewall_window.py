@@ -344,6 +344,7 @@ class Window:
         self.vmid, self.paths = vmid, paths or Paths()
         self.run, self.uid, self.clock = runner, uid, clock
         self.started = False
+        self.preflight_only = False
         self.plan = {}
         self.owned = {"files": {}, "listener": False, "firewall": False,
                       "operations": [], "quiescence_unknown": False}
@@ -416,7 +417,7 @@ class Window:
             rc, out, err = self.run(list(argv), min(maximum, remaining))
         except Unquiesced:
             self.owned['quiescence_unknown'] = True
-            if self.paths.evidence.exists():
+            if not self.preflight_only and self.paths.evidence.exists():
                 self.save_owned()
             raise
         except (OSError, TimeoutError, subprocess.SubprocessError, UnicodeError) as exc:
@@ -629,7 +630,9 @@ class Window:
         if "net0" in config:
             require(parse_net(config["net0"]) == self.plan["net"], "net_owned")
         link = self.link()
-        require(all(link[k] == self.plan["link"][k] for k in ("index", "mac")), "bridge_identity")
+        # A bridge adopts a port's MAC on attachment. Keep it in the receipt,
+        # but only the interface index identifies the bridge across mutations.
+        require(link["index"] == self.plan["link"]["index"], "bridge_identity")
         return config
 
     def bridge_attached(self):
@@ -734,7 +737,9 @@ class Window:
         require("net0" not in self.check_target(), "clean_net")
         require(entries(self.brif) == [], "clean_bridge")
         require(self.addresses() == self.plan["addresses"], "clean_addresses")
-        require(self.link() == self.plan["link"], "clean_link")
+        link = self.link()
+        require(link["index"] == self.plan["link"]["index"], "bridge_identity")
+        require(link["up"] == self.plan["link"]["up"], "clean_link")
         require(self.stopped(self.unit(LISTENER + ".service", guest=True)), "clean_listener")
 
     def undo(self):
@@ -830,7 +835,8 @@ class Window:
         self.verify_clean()
         self.result["cleanup_ok"] = True
 
-    def execute(self):
+    def execute(self, preflight_only=False):
+        self.preflight_only = preflight_only
         handlers = {}
         old_alarm = signal.getitimer(signal.ITIMER_REAL)
         old_alarm_handler = signal.getsignal(signal.SIGALRM)
@@ -848,9 +854,12 @@ class Window:
             with Lock(self.paths.lock) as self.lock:
                 try:
                     self.preflight()
-                    self.prepare()
-                    self.arm()
-                    code = 0 if self.exercise() else 1
+                    if preflight_only:
+                        code = 0
+                    else:
+                        self.prepare()
+                        self.arm()
+                        code = 0 if self.exercise() else 1
                 except Terminated:
                     code = 5 if self.started else 2
                 except (Failure, OSError, ValueError, KeyError, TypeError):
@@ -940,18 +949,25 @@ def main(argv=None):
     parser.add_argument("vmid", nargs="?")
     parser.add_argument("--home", type=Path, default=None, dest="operator_dir",
                         help="private operator directory (default: HOME); evidence must be new")
+    parser.add_argument("--preflight-only", action="store_true",
+                        help="check window admission without writing or starting a window")
     parser.add_argument("--rollback", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--probe", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.preflight_only and (args.rollback is not None or args.probe is not None):
+        parser.error("--preflight-only cannot be combined with --rollback or --probe")
     if args.probe is not None:
         print(socket_probe(*args.probe))
         return 0
     if args.rollback is not None:
         return rollback(args.rollback, inherited_fd=args.lock_fd)
     window = Window(args.vmid or "", Paths(home=args.operator_dir))
-    code = window.execute()
-    print_result(window.result, code)
+    code = window.execute(preflight_only=args.preflight_only)
+    if args.preflight_only and code == 0:
+        print("PREFLIGHT_OK")
+    else:
+        print_result(window.result, code)
     return code
 
 
