@@ -1,5 +1,10 @@
 # W12 gates and OPEN items (PR-H, documentation only)
 
+**On hold since 2026-11-10 (board D40, [record](../design/controller-kanban-boundary-owner-decision-20261110.md)).** The owner chose the
+Controller as the executor behind Hermes Kanban. This path is frozen and
+preserved: nothing here is prepared, requested or run until the owner reopens
+it, and every cell keeps its recorded state.
+
 This register authorizes nothing and closes no live cell. Every live effect
 requires the owner's immediate exact confirmation of target, credential
 reference and window. Use the [runbook](w12-operator-runbook.md) and

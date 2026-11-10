@@ -11,7 +11,8 @@ own output and the orchestrator's later read-only read-back. The owner's
 replies of 2026-11-10 are in their own
 [decision record](design/w12-owner-decisions-20261110.md); the later decisions
 of that day on the legacy Controller are in
-[a second record](design/controller-revival-owner-decisions-20261110.md).
+[a second record](design/controller-revival-owner-decisions-20261110.md) and
+[a third](design/controller-kanban-boundary-owner-decision-20261110.md).
 
 ### State
 
@@ -71,9 +72,9 @@ of that day on the legacy Controller are in
   The orchestrator had said it would watch that usage and did not; it cannot
   read billing. The change that routes every job to the self-hosted runner,
   with job ids and names unchanged so that the required check keeps its
-  context, is candidate `3496ae6` (two commits on `74ae5a3`), in review by
-  both reviewers and not yet a pull request. It claims no measured saving and
-  lengthens each run on the single runner.
+  context, is candidate `3496ae6` (two commits on `74ae5a3`), approved by
+  both reviewers on that commit and not yet a pull request. It claims no
+  measured saving and lengthens each run on the single runner.
 - **Merged without any CI result (2026-11-07 to 2026-11-09):** #157, #160 and
   #161 (documentation only); #158 and #159 (token ACL checker); #162 (firewall
   window tool and two one-line script changes); #163 (tests). Each was reviewed
@@ -135,10 +136,20 @@ of that day on the legacy Controller are in
     so the next window uses a new operator directory.
 - **Host firewall backend:** the host stays on the nf_tables alternative
   (owner decision of 2026-11-10).
-- **Open pull requests:** #164 and #165 (above), both waiting for a successful
-  run on their head commit; #67 (draft, shelved since 2026-10-15). The bridge
-  identity fix and the preflight-only mode are one candidate commit stacked on
-  #165, in review by both reviewers and not yet a pull request.
+- **The ruleset refused #165 after a successful dispatched run.** On #165's
+  head commit `5dd9ca4` the dispatched run 42777206890 succeeded in every job,
+  `CI required result` included, and the merge was still refused as against
+  the base branch policy. That commit also carries the older check of the
+  same name from the refused run 42770922983. Why the ruleset did not accept
+  the dispatched result is not established. The orchestrator closed and
+  reopened #165 at 16:12Z to obtain a run of the `pull_request` event
+  (42852206634), which was running when this was written. No bypass was used.
+- **Open pull requests:** #164 and #165 (above), both waiting for a result the
+  ruleset accepts on their head commit; #67 (draft, shelved since
+  2026-10-15). The bridge
+  identity fix and the preflight-only mode are one candidate commit
+  (`af1b06e`) stacked on #165, approved by both reviewers and not yet a pull
+  request.
 - **Housekeeping on 2026-11-10:** host root filesystem 90% used, review guest
   root 81%. The owner approved one retirement batch under the criteria of the
   decision record. It removed 101 clean worktrees whose branches were merged,
@@ -168,11 +179,42 @@ the session's edits to the codex-b entry point and the review lane registry
   `UNKNOWN` (the legacy database holds 18 such rows), the ban on destroying
   LXC210, and the merge gate (signed commits imported by the orchestrator,
   two non-author reviews of the exact commit, CI on the exact head).
-- **Open with the owner:** how a restored Controller and Hermes Kanban divide
-  scheduling. Until that is decided the non-Controller path of D38 stands as
-  written.
-- **Plan:** the order of work below is unchanged. The lane runs beside it and
-  shares the implementation guest's disk and the codex-b quota.
+- **Scheduling boundary:** open when D39 was recorded, decided later the same
+  day (D40, next section).
+- **Shared capacity:** the lane shares the implementation guest's disk and the
+  codex-b quota with the orchestrator's work. That guest's root filesystem
+  was 97% used at 16:08Z.
+
+### Kanban schedules, the Controller executes (D40, owner decision of 2026-11-10)
+
+The owner proposed keeping Kanban as the record and control of every task
+while Hermes has workers created and removed through the Controller, asked
+for a comparison, and agreed to the orchestrator's recommendation
+([record](design/controller-kanban-boundary-owner-decision-20261110.md)).
+
+- **Decided:** Hermes Kanban keeps what is to be done, priority, record and
+  control. The Controller executes. Hermes instructs it at task level through
+  the existing MCP gateway, one Controller task per card attempt. A
+  Controller interface that only creates and removes workers is not adopted.
+- **Four conditions:** execution state is authoritative in the Controller,
+  with the card attempt's identifier as the idempotency key; the scope of the
+  Controller's Proxmox token is checked and narrowed if it is too wide;
+  Hermes is connected only after R1 to R5 have passed the gate and the 18
+  legacy `UNKNOWN` rows are settled; the D38 worker path (`homelab-ops-mcp`,
+  `homelab-run-agent`, the enrollment helper, the W12 documents) is frozen
+  and preserved, nothing deleted.
+- **State:** a direction. Nothing is connected and nothing was deployed. The
+  Controller's token scope, the template it clones and its Kubernetes state
+  have not been read by the orchestrator.
+- **W12:** its remaining owner steps are on hold; the record lists each item
+  as on hold, reusable or still needed. Every W12 cell keeps its recorded
+  state. The four W12 documents an operator would act on carry an on-hold
+  notice.
+- **Template 3900 is not rebuilt** while it is unknown which template the
+  Controller clones: both paths use the worker range and the template range.
+- **Still to be written:** the card-to-task mapping (cancel, retry, several
+  attempts, how the Hermes guest reaches the gateway, H-D3 restated), and the
+  correction of the documents that describe D38's worker path as selected.
 
 ### What this stretch showed
 
@@ -186,6 +228,23 @@ the session's edits to the codex-b entry point and the review lane registry
    clean merge state hid the absence of checks.
 
 ### Re-sequenced plan (order of work; no authorization follows from it)
+
+**Changed by D40 later on 2026-11-10.** P1 item 4 and all of P2 below are on
+hold with the D38 worker path; their text is kept as the state in which they
+stopped. P0, P1 items 1 to 3 and 5, and P3 stand. The order on the Controller
+path, none of it authorized by this list:
+
+1. The revival lane delivers R1 to R5 as patches on an exact base; each passes
+   import as a signed commit, both non-author reviews and CI.
+2. The lane proposes, row by row, how the 18 legacy `UNKNOWN` rows are settled
+   from the platform's own records; the owner confirms any live step.
+3. Read-only facts about the deployed Controller: the scope of its Proxmox
+   token (checked offline with the ACL checker once the owner exports the
+   ACL), the template it clones, and the state of its Kubernetes cluster.
+4. The card-to-task mapping design, reviewed, and with it the correction of
+   the documents that describe D38's worker path as selected.
+5. Only then: the Hermes deployment gates and a connection, each live step
+   under the owner's exact confirmation.
 
 **P0, restore the foundation.**
 
@@ -202,10 +261,10 @@ needed).**
 
 1. Fix the bridge identity check (interface index only) with a failing test
    first and a fake that changes the bridge address on attach. Implemented,
-   in review.
+   approved by both reviewers.
 2. Add a read-only preflight-only mode to the window tool, and derive the
    fake's outputs from sanitized recordings of the real host. Implemented in
-   the same candidate, in review. Rule from now on: no mutating window until
+   the same candidate. Rule from now on: no mutating window until
    a preflight-only pass is clean on the target host.
 3. Write the A33 partial receipt for the UNKNOWN run and the backend finding.
 4. Prepare one reviewed owner sheet per session instead of single commands:
@@ -215,7 +274,8 @@ needed).**
    recovery, with a regression test before any fix; a changed witness reaches
    the runner only through a new owner-confirmed baseline.
 
-**P2, the critical path to the first live path (owner-gated).** The runbook
+**P2, the critical path to the first live path (owner-gated; on hold since
+D40).** The runbook
 order is unchanged and no change to it is proposed: freeze L0 and pin L0b →
 R0 (S0-R) → isolated S1 and S2 → S0-L (L1, L1b, L2, L3, L4, L5) → S3-a to
 S3-g. Where each stands:
@@ -242,7 +302,7 @@ S3-g. Where each stands:
   verdict. **This remains the largest schedule risk**, because the S0-R
   verifier rejected three passes and each verified stage needs a sign-off.
 
-Offline work that shortens the path and starts now: the W10
+Offline work that was to start before D40 and is not started now: the W10
 reproducible-build prerequisite plan, the template rebuild command file, and
 the read-only `observe` design. The A31 observation uses the host's local
 `pvesh` (decision record).
@@ -258,13 +318,18 @@ The eight items of the first version of this queue were answered on
 2026-11-10 ([record](design/w12-owner-decisions-20261110.md)). What remains
 with the owner:
 
-1. The next owner sheet, when it is reviewed: preflight-only, the window, the
-   read-only L1 unknowns, the helper installation, the A31 observation.
-2. The restricted token expires about 80 days after 2026-11-07; renew or
-   replace it before then.
-3. D39 leaves open how a restored Controller and Hermes Kanban divide
-   scheduling (side by side and for which work, or one replacing the other),
-   and who verifies a live acceptance of the restored Controller.
+1. Withdrawn by D40: the next owner sheet (preflight-only, the window, the
+   read-only L1 unknowns, the helper installation, the A31 observation). No
+   W12 step is asked of the owner while that path is on hold.
+2. The restricted token of 2026-11-07 expires about 80 days after that date.
+   Hermes no longer receives it. Reuse it for the Controller if its role
+   fits, keep it, or revoke it: an owner decision, not urgent.
+3. Who verifies a live acceptance of the restored Controller.
+4. Whether any client other than Hermes may create Controller tasks in
+   service. The orchestrator's reading of D40 is that every task has a card
+   and enters through Hermes.
+5. The implementation guest's root filesystem is 97% used. Removing finished
+   job directories there is a deletion and waits for the owner's approval.
 
 ## Checkpoint: 2026-11-01, W12 design approved, source slices PR-C to PR-H merged
 
@@ -1721,8 +1786,9 @@ V2 bootstrap defects on old `main` are SUPERSEDED; V2 is frozen (`Freeze-V2.ps1`
 | D12 | Board carrier remains `claude/repo-status-audit-da0af8`. Orchestrator: Claude until 15:10, codex-a for cleanup and publication, Claude (Opus 5.5) again from 16:52. | In force (owner handovers, 2026-10-05) |
 | D14 | Model routing (owner, 22:00, supersedes the 16:52 and 18:20 versions): the Claude planner plans only; WORKERS (implementation, search, test runs, logs) run through `ccr` on GLM 5.3 at maximum reasoning (`--model cch,glm-5.3-flash`, router `reasoning_effort` max); REVIEWERS are Muse Spark (`ccr`) and Antigravity (`gemini-3.8-flash-high`) in parallel until codex-b returns, Muse dropped on an inactivity watchdog if it stays silent; codex-b is used again for reviews as Sol 6.1 at medium effort, no higher. Sonnet 5.5 stays the native fallback. | In force |
 | D16 | Goal (owner, 22:00): complete the plan from the board in dependency order with the D14 routing, stopping only at the owner gates in `AGENTS.md`. A2 accepted under D29; PRs #2 and #3 merged by the orchestrator through gh. | In force |
-| D38 | No-Controller scheduler scheme: owner decision 2026-10-12/13; O1 delegated to the dispatcher 2026-10-13. Hermes Kanban owns scheduling decisions; `homelab-ops-mcp` and forced-command `homelab-run-agent` are the documented worker action path, with platform restrictions enforcing scope. Legacy Controller LXC210 accepts no new tasks and is preserved. Lane-specific freeze/keep decisions are recorded in the 2026-10-13 checkpoint above. | Decision recorded; implementation and deployment not established. Amended by D39: the Controller freeze is lifted, the rest stands |
-| D39 | Owner, 2026-11-10: the freeze of the legacy Controller (LXC210) is lifted and a revival lane, started by the owner on the implementation guest, restores it; that guest keeps the root access to the host given for this work; the orchestrator keeps the lane's edits to the codex-b entry point (effort `high`, as the written policy says) and to the review lane registry. LXC210 is still not destroyed, `UNKNOWN` is still never replayed, and source still reaches `main` only through the ordinary gate. The division of scheduling between the Controller and Hermes Kanban is not decided. [Record](design/controller-revival-owner-decisions-20261110.md). | In force; nothing deployed; scheduling boundary open |
+| D38 | No-Controller scheduler scheme: owner decision 2026-10-12/13; O1 delegated to the dispatcher 2026-10-13. Hermes Kanban owns scheduling decisions; `homelab-ops-mcp` and forced-command `homelab-run-agent` are the documented worker action path, with platform restrictions enforcing scope. Legacy Controller LXC210 accepts no new tasks and is preserved. Lane-specific freeze/keep decisions are recorded in the 2026-10-13 checkpoint above. | Decision recorded; implementation and deployment not established. Amended by D39 (the Controller freeze is lifted) and by D40 (the Controller, not `homelab-ops-mcp` and `homelab-run-agent`, is the executor; that worker path is frozen and preserved). Kanban's ownership of scheduling stands |
+| D39 | Owner, 2026-11-10: the freeze of the legacy Controller (LXC210) is lifted and a revival lane, started by the owner on the implementation guest, restores it; that guest keeps the root access to the host given for this work; the orchestrator keeps the lane's edits to the codex-b entry point (effort `high`, as the written policy says) and to the review lane registry. LXC210 is still not destroyed, `UNKNOWN` is still never replayed, and source still reaches `main` only through the ordinary gate. The division of scheduling between the Controller and Hermes Kanban was not decided here. [Record](design/controller-revival-owner-decisions-20261110.md). | In force; nothing deployed; scheduling boundary decided by D40 |
+| D40 | Owner, 2026-11-10: Hermes Kanban keeps the record, priority and control of every task; the Controller (LXC210) alone executes (creates and removes workers, starts, cancels and collects runs). Hermes instructs it at task level through the existing MCP gateway, one Controller task per card attempt, the card attempt's identifier as the idempotency key, execution state authoritative in the Controller. Conditions: the Controller's Proxmox token scope is checked and narrowed if too wide; Hermes is connected only after R1 to R5 pass the gate and the legacy `UNKNOWN` rows are settled; the D38 worker path and the W12 documents are frozen and preserved, nothing deleted. A Controller interface that only creates and removes workers is not adopted. [Record](design/controller-kanban-boundary-owner-decision-20261110.md). | Direction decided; nothing connected or deployed; mapping design not written; W12 owner steps on hold |
 | D15 | The 2026-10-05 consolidated plan's Sign in with ChatGPT plan-usage amendments M1-M7 are assessed, not adopted. They stay optional additions that keep Controller authority, epoch identity pins, the C6/C8 fences, UNKNOWN settlement and single writers; a Plus worker adds no allowance and model availability needs real admission checks. D14 routing is unchanged. | Proposed; owner decision pending |
 | D13 | Round-2 multi-agent plan (section 7): work that does not depend on D7 starts now; the critical path waits for D7. | In force (orchestrator, owner request 13:25) |
 
@@ -1791,7 +1857,7 @@ note grants no publication, visibility-change or release-tag authority.
 | Muse | A2 supplementary review (parallel to Antigravity, owner request 21:12) | ABANDONED by the inactivity watchdog if no output by 21:41 (two earlier runs: gateway 524 timeouts, then a 30-minute limit); no verdict recorded | read-only | none |
 | Antigravity | A2 non-author review (owner-designated); runtime / future B13-ADJ | A2 review DONE: three rounds, APPROVE at `b248125`; runtime work still BLOCKED B11 (headless cannot run commands) | read-only; no runtime lease | `_inputs/agy-a2-review{,2,3}/` (sequences and results); historical WP-03V `6680442` |
 | codex-a | GOV-SYNC cleanup, adoption, main/v3 publication | DONE; handed back 16:52 | former board carrier | `9abbef9`; publication `06c57bf` read back by Claude 16:54 |
-| Codex CLI session on the implementation guest (started by the owner, 2026-11-10) | Legacy Controller revival, slices R1 to R5 (D39); runtime operator of LXC210 | ACTIVE: uncommitted source candidate, R1 to R3 CHANGES_REQUESTED by codex-b on tree `573283a`; nothing deployed | implementation guest only; base `f7a636a`; no worktree or branch in this repository | none delivered |
+| Codex CLI session on the implementation guest (started by the owner, 2026-11-10) | Legacy Controller revival, slices R1 to R5 (D39, D40); runtime operator of LXC210 | ACTIVE: uncommitted source candidate, R1 to R3 CHANGES_REQUESTED by codex-b on tree `573283a`; nothing deployed | implementation guest only; base `f7a636a`; no worktree or branch in this repository | none delivered |
 | Claude orchestrator | board, integration; A2 author | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8`; `wp01a-a2-20261005` / `claude/wp01a-a2-20261005` | board PR #2; GOV-CI PR #3; negative controls PR #4; A2 `b4982ce` |
 
 Task files for the dispatched runs are in the ignored `.worktrees/_inputs/<task>/TASK.md`.

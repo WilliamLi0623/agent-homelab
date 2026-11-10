@@ -1,5 +1,10 @@
 # W12 operator runbook (PR-H, documentation only)
 
+**On hold since 2026-11-10 (board D40, [record](../design/controller-kanban-boundary-owner-decision-20261110.md)).** The owner chose the
+Controller as the executor behind Hermes Kanban. This path is frozen and
+preserved: nothing here is prepared, requested or run until the owner reopens
+it, and every cell keeps its recorded state.
+
 **This text authorizes nothing. Nothing has been run, installed, minted or
 enrolled by this document. Every live step and every individual effect needs
 the owner's immediate, exact confirmation of its target, credential reference

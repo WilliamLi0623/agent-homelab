@@ -1,5 +1,10 @@
 # S0-L A33 — named firewall group window (owner-run)
 
+**On hold since 2026-11-10 (board D40, [record](../design/controller-kanban-boundary-owner-decision-20261110.md)).** The owner chose the
+Controller as the executor behind Hermes Kanban. This path is frozen and
+preserved: nothing here is prepared, requested or run until the owner reopens
+it, and every cell keeps its recorded state.
+
 **Candidate source procedure; A33 remains OPEN.** This tool replaces the bash
 window. Offline tests do not establish firewall enforcement, PVE compatibility
 or recovery on a host. Running it requires the owner's exact confirmation of the

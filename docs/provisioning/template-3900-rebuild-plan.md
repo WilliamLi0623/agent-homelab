@@ -1,5 +1,11 @@
 # Standard worker template 3900: rebuild plan (proposal)
 
+**On hold since 2026-11-10 (board D40, [record](../design/controller-kanban-boundary-owner-decision-20261110.md)).** The owner chose the
+Controller as the executor behind Hermes Kanban. This path is frozen and
+preserved: nothing here is prepared, requested or run until the owner reopens
+it, and every cell keeps its recorded state. In particular, 3900 is not rebuilt
+while it is unknown which template the Controller clones.
+
 **Status: plan only.** Nothing here builds, replaces or deletes a template. Each
 destructive or live step needs the owner's exact confirmation at that moment
 (AGENTS.md; design D4), with durable intent recorded before the submission, one

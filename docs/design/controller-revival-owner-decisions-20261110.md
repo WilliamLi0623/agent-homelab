@@ -127,19 +127,23 @@ Both edits are **kept**.
   description, and nothing else.
 - **Registry lane:** the edit only appends one review-only lane for the R1 to
   R3 snapshot. No existing lane changed.
-- **From now on** these two files are changed by the orchestrator only, or by
-  the revival lane with an intent line and a previous copy as it did here,
-  and each change is reported for the board.
+- **Later changes are outside this record.** Reply 3 delegates the choice on
+  the edits already made and nothing after them. From now on these two files
+  are changed by the orchestrator, or by another agent only under a separate
+  assignment that names the change. The revival lane has no standing
+  permission to edit them.
 
 ## Open
 
 1. **Scheduling boundary.** D38 gives scheduling to Hermes Kanban and the
    worker path to `homelab-ops-mcp` and `homelab-run-agent`. A restored
-   Controller schedules its own work through its Kubernetes executor. The
-   owner has not said whether the two run side by side, on which workloads,
-   or whether one is to replace the other. Until the owner does, the
-   non-Controller path is unchanged, and no protocol adapter or UI is
-   repointed from one to the other.
+   Controller schedules its own work through its Kubernetes executor. When
+   this record was written the owner had not said whether the two run side
+   by side, on which workloads, or whether one is to replace the other.
+   **Decided later on 2026-11-10 (D40,
+   [record](controller-kanban-boundary-owner-decision-20261110.md)):** Kanban
+   keeps the record and control of tasks, and the Controller executes them at
+   task level.
 2. **Verifier.** No verifier is named for a live acceptance of the restored
    Controller.
 3. **Shared capacity.** The lane shares the implementation guest's disk (90%
