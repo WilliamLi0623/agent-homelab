@@ -129,7 +129,7 @@ branches, `refs/old/*`, the retained backups and bundles, and sessions.
   workflow with real jobs. Reads of branch protection still return the
   plan-upgrade message. Nothing was changed in the repository to obtain this.
 - **First run after recovery:** the hosted jobs succeeded. The self-hosted Go
-  test job was cancelled at 05:35:56Z because the runner's job witness exited
+  test job failed at 05:35:56Z because the runner's job witness exited
   on an error in its scan of exiting processes, which stops the runner
   service by design. This is an availability defect of the witness scan, not
   a test failure, and it is tracked on the board. The host's resetter

@@ -143,8 +143,14 @@ carry over.
   codex-workers Proxmox pool and restricted token, tag checks, SSH forced commands,
   per-run isolation, deployment-configured limits) enforces what an agent can touch,
   not agent prompts. Protocol adapters and UIs never become a second scheduler or call
-  Proxmox/K3s directly. The legacy Controller (LXC210) is frozen: it accepts no new
-  tasks, is not destroyed, and its code is preserved. UNKNOWN is a reconciliation
+  Proxmox/K3s directly. The legacy Controller (LXC210) is no longer frozen: the
+  owner lifted that part of D38 on 2026-11-10 (board D39,
+  [record](docs/design/controller-revival-owner-decisions-20261110.md)). Only the
+  revival lane named on the board works on it and operates its guest; every
+  other agent still submits nothing to it and does not touch it. It is not
+  destroyed, and its database and code are preserved. How a restored Controller
+  and Hermes Kanban divide scheduling is an open owner decision: until it is
+  made, the path above is unchanged. UNKNOWN is a reconciliation
   state, never permission to replay a mutation; an operation of unknown outcome is
   settled only by reading back the platform's own record (Proxmox tags, run-agent run
   records), never by repeating it.

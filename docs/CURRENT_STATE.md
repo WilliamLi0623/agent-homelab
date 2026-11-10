@@ -9,7 +9,9 @@ authorizes nothing, grants no publication approval, closes no V3-ACC row and
 leaves A01/C-01 **OPEN**. Owner-run live steps are reported from the owner's
 own output and the orchestrator's later read-only read-back. The owner's
 replies of 2026-11-10 are in their own
-[decision record](design/w12-owner-decisions-20261110.md).
+[decision record](design/w12-owner-decisions-20261110.md); the later decisions
+of that day on the legacy Controller are in
+[a second record](design/controller-revival-owner-decisions-20261110.md).
 
 ### State
 
@@ -46,6 +48,32 @@ replies of 2026-11-10 are in their own
   The interruption was an availability defect of the witness, not a test
   failure. From dispatch to the final result took 67 minutes on the single
   runner, including the interruption and the rerun.
+- **Second stop, a stated cause and the ruleset (later on 2026-11-10).** In
+  run 42770922983 (#165's head) nine jobs succeeded and the last one, the
+  hosted `CI required result`, was not started: its annotation said that the
+  job was not started because the account was locked for a billing issue.
+  That is the first direct statement of a cause. It fits the outage of
+  2026-11-06 as well, which the orchestrator has not shown separately. The
+  owner changed the account's plan, and a dispatch at 07:42Z was accepted
+  with real jobs. Since then the repository's ruleset is
+  readable and enforced: `main` refuses deletion and non-fast-forward updates
+  and requires the status check `CI required result`, so a pull request is
+  blocked until that job succeeds on its head commit. This supersedes the
+  statement above that `main` has no readable server-side protection; the
+  procedural gate stays in addition. One loss: the orchestrator reran that
+  single unstarted job at 07:37Z while the lock was active, and the refused
+  rerun replaced the run's nine recorded successes with a `startup_failure`
+  and zero jobs. A partly successful run is not rerun while runs are being
+  refused.
+- **Owner decision on CI runners (2026-11-10): no GitHub-hosted job remains.**
+  `ci.yml` on `main` runs six light jobs on hosted runners (the 2026-10-29
+  speed-up); on a private repository each start is billed as a full minute.
+  The orchestrator had said it would watch that usage and did not; it cannot
+  read billing. The change that routes every job to the self-hosted runner,
+  with job ids and names unchanged so that the required check keeps its
+  context, is candidate `3496ae6` (two commits on `74ae5a3`), in review by
+  both reviewers and not yet a pull request. It claims no measured saving and
+  lengthens each run on the single runner.
 - **Merged without any CI result (2026-11-07 to 2026-11-09):** #157, #160 and
   #161 (documentation only); #158 and #159 (token ACL checker); #162 (firewall
   window tool and two one-line script changes); #163 (tests). Each was reviewed
@@ -118,6 +146,33 @@ replies of 2026-11-10 are in their own
   further entries met the criteria but were left because a process or another
   session was inside them. Remote branches, recovery refs, backups and
   sessions were not touched.
+
+### Legacy Controller: freeze lifted (D39, owner decision of 2026-11-10)
+
+The owner started a Codex CLI session on the implementation guest to restore
+the legacy Controller, then asked the orchestrator to assess it, and decided
+on three points ([record](design/controller-revival-owner-decisions-20261110.md)):
+the freeze is lifted, the implementation guest keeps the root access to the
+host that the owner gave it for this work, and the orchestrator decides on
+the session's edits to the codex-b entry point and the review lane registry
+(both kept).
+
+- **Deployed state, read at about 07:55Z:** unchanged. The Controller service on
+  LXC210 is the process started on 2026-10-04, with the same binary. Nothing
+  of the revival work is in service.
+- **Source state:** an uncommitted candidate on the implementation guest
+  (slices R1 to R3); codex-b gave CHANGES_REQUESTED on its tree `573283a`.
+  Later slices (result custody, worker authentication, cancellation) are in
+  progress or not started. Nothing has been delivered to the orchestrator.
+- **What did not change:** the rules for live changes, the ban on replaying
+  `UNKNOWN` (the legacy database holds 18 such rows), the ban on destroying
+  LXC210, and the merge gate (signed commits imported by the orchestrator,
+  two non-author reviews of the exact commit, CI on the exact head).
+- **Open with the owner:** how a restored Controller and Hermes Kanban divide
+  scheduling. Until that is decided the non-Controller path of D38 stands as
+  written.
+- **Plan:** the order of work below is unchanged. The lane runs beside it and
+  shares the implementation guest's disk and the codex-b quota.
 
 ### What this stretch showed
 
@@ -207,6 +262,9 @@ with the owner:
    read-only L1 unknowns, the helper installation, the A31 observation.
 2. The restricted token expires about 80 days after 2026-11-07; renew or
    replace it before then.
+3. D39 leaves open how a restored Controller and Hermes Kanban divide
+   scheduling (side by side and for which work, or one replacing the other),
+   and who verifies a live acceptance of the restored Controller.
 
 ## Checkpoint: 2026-11-01, W12 design approved, source slices PR-C to PR-H merged
 
@@ -1663,7 +1721,8 @@ V2 bootstrap defects on old `main` are SUPERSEDED; V2 is frozen (`Freeze-V2.ps1`
 | D12 | Board carrier remains `claude/repo-status-audit-da0af8`. Orchestrator: Claude until 15:10, codex-a for cleanup and publication, Claude (Opus 5.5) again from 16:52. | In force (owner handovers, 2026-10-05) |
 | D14 | Model routing (owner, 22:00, supersedes the 16:52 and 18:20 versions): the Claude planner plans only; WORKERS (implementation, search, test runs, logs) run through `ccr` on GLM 5.3 at maximum reasoning (`--model cch,glm-5.3-flash`, router `reasoning_effort` max); REVIEWERS are Muse Spark (`ccr`) and Antigravity (`gemini-3.8-flash-high`) in parallel until codex-b returns, Muse dropped on an inactivity watchdog if it stays silent; codex-b is used again for reviews as Sol 6.1 at medium effort, no higher. Sonnet 5.5 stays the native fallback. | In force |
 | D16 | Goal (owner, 22:00): complete the plan from the board in dependency order with the D14 routing, stopping only at the owner gates in `AGENTS.md`. A2 accepted under D29; PRs #2 and #3 merged by the orchestrator through gh. | In force |
-| D38 | No-Controller scheduler scheme: owner decision 2026-10-12/13; O1 delegated to the dispatcher 2026-10-13. Hermes Kanban owns scheduling decisions; `homelab-ops-mcp` and forced-command `homelab-run-agent` are the documented worker action path, with platform restrictions enforcing scope. Legacy Controller LXC210 accepts no new tasks and is preserved. Lane-specific freeze/keep decisions are recorded in the 2026-10-13 checkpoint above. | Decision recorded; implementation and deployment not established |
+| D38 | No-Controller scheduler scheme: owner decision 2026-10-12/13; O1 delegated to the dispatcher 2026-10-13. Hermes Kanban owns scheduling decisions; `homelab-ops-mcp` and forced-command `homelab-run-agent` are the documented worker action path, with platform restrictions enforcing scope. Legacy Controller LXC210 accepts no new tasks and is preserved. Lane-specific freeze/keep decisions are recorded in the 2026-10-13 checkpoint above. | Decision recorded; implementation and deployment not established. Amended by D39: the Controller freeze is lifted, the rest stands |
+| D39 | Owner, 2026-11-10: the freeze of the legacy Controller (LXC210) is lifted and a revival lane, started by the owner on the implementation guest, restores it; that guest keeps the root access to the host given for this work; the orchestrator keeps the lane's edits to the codex-b entry point (effort `high`, as the written policy says) and to the review lane registry. LXC210 is still not destroyed, `UNKNOWN` is still never replayed, and source still reaches `main` only through the ordinary gate. The division of scheduling between the Controller and Hermes Kanban is not decided. [Record](design/controller-revival-owner-decisions-20261110.md). | In force; nothing deployed; scheduling boundary open |
 | D15 | The 2026-10-05 consolidated plan's Sign in with ChatGPT plan-usage amendments M1-M7 are assessed, not adopted. They stay optional additions that keep Controller authority, epoch identity pins, the C6/C8 fences, UNKNOWN settlement and single writers; a Plus worker adds no allowance and model availability needs real admission checks. D14 routing is unchanged. | Proposed; owner decision pending |
 | D13 | Round-2 multi-agent plan (section 7): work that does not depend on D7 starts now; the critical path waits for D7. | In force (orchestrator, owner request 13:25) |
 
@@ -1732,6 +1791,7 @@ note grants no publication, visibility-change or release-tag authority.
 | Muse | A2 supplementary review (parallel to Antigravity, owner request 21:12) | ABANDONED by the inactivity watchdog if no output by 21:41 (two earlier runs: gateway 524 timeouts, then a 30-minute limit); no verdict recorded | read-only | none |
 | Antigravity | A2 non-author review (owner-designated); runtime / future B13-ADJ | A2 review DONE: three rounds, APPROVE at `b248125`; runtime work still BLOCKED B11 (headless cannot run commands) | read-only; no runtime lease | `_inputs/agy-a2-review{,2,3}/` (sequences and results); historical WP-03V `6680442` |
 | codex-a | GOV-SYNC cleanup, adoption, main/v3 publication | DONE; handed back 16:52 | former board carrier | `9abbef9`; publication `06c57bf` read back by Claude 16:54 |
+| Codex CLI session on the implementation guest (started by the owner, 2026-11-10) | Legacy Controller revival, slices R1 to R5 (D39); runtime operator of LXC210 | ACTIVE: uncommitted source candidate, R1 to R3 CHANGES_REQUESTED by codex-b on tree `573283a`; nothing deployed | implementation guest only; base `f7a636a`; no worktree or branch in this repository | none delivered |
 | Claude orchestrator | board, integration; A2 author | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8`; `wp01a-a2-20261005` / `claude/wp01a-a2-20261005` | board PR #2; GOV-CI PR #3; negative controls PR #4; A2 `b4982ce` |
 
 Task files for the dispatched runs are in the ignored `.worktrees/_inputs/<task>/TASK.md`.
