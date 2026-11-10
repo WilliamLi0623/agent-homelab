@@ -478,6 +478,10 @@ class Window:
     def rules(self, enabled):
         for executable in ("iptables-save", "ip6tables-save"):
             text = self.command([executable])
+            if text == "" and not enabled:
+                # nf_tables backend with no iptables-nft table prints nothing
+                # (warnings go to stderr): no PVEFW chains, not a malformed read.
+                continue
             require("*filter\n" in text and "\nCOMMIT\n" in text, "rules_parse")
             chains = set(re.findall(r"^:([^ ]+) ", text, re.MULTILINE))
             if enabled:
