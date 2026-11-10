@@ -1,41 +1,62 @@
 # Current state (canonical)
 
-## Checkpoint: 2026-11-10, CI unavailable since 2026-11-06, S0-L partial, plan re-sequenced
+## Checkpoint: 2026-11-10, CI accepting runs again after a five-day outage, S0-L partial, plan re-sequenced
 
 Updated by the orchestrator at source `main` `74ae5a3` on `agent/board-20261110`.
 Facts come from merged pull requests, their review records, GitHub API
 read-backs and read-only host read-backs on 2026-11-10 (UTC). This checkpoint
 authorizes nothing, grants no publication approval, closes no V3-ACC row and
 leaves A01/C-01 **OPEN**. Owner-run live steps are reported from the owner's
-own output and the orchestrator's later read-only read-back.
+own output and the orchestrator's later read-only read-back. The owner's
+replies of 2026-11-10 are in their own
+[decision record](design/w12-owner-decisions-20261110.md).
 
 ### State
 
-- **CI is unavailable (blocks every merge).** The last successful run is
-  2026-11-05T01:32Z. From 2026-11-06T00:19Z every event produces exactly one
-  run that ends in `startup_failure` with zero jobs, under a placeholder
-  workflow that GitHub names `BuildFailed`. Such runs cannot be rerun.
-  Diagnostic pull request #166 (closed, never merged) showed that a push to a
-  branch no workflow listens to also produces such a run, and that two added
-  one-step workflows (one self-hosted, one hosted) were never registered. The
-  failure therefore happens before any workflow file is evaluated: it is not
-  caused by `ci.yml` and is not specific to hosted runners, so moving jobs to
-  the self-hosted runner would not restore CI. Over the same period the API
-  answers branch-protection and ruleset reads with a plan-upgrade message, so
-  **`main` currently has no readable server-side protection**. The owner
-  reports that an account benefit lapsed; the orchestrator cannot read billing
-  and has not confirmed the account-side cause. The self-hosted runner is
-  online and its reset timer is active.
+- **CI was unavailable from 2026-11-06 to 2026-11-10; the no-merge default
+  stays until a run succeeds on the commit in question.** The last successful
+  run before the outage is 2026-11-05T01:32Z. From 2026-11-06T00:19Z every run
+  the orchestrator inspected ended in `startup_failure` with zero jobs, under a
+  placeholder workflow that GitHub names `BuildFailed`; such runs could not be
+  rerun. Observations from diagnostic pull request #166 (closed, never merged):
+  a push to a branch that no workflow listens to also produced such a run, and
+  two added one-step workflows (one self-hosted, one hosted) were never
+  registered. Over the same period the API answered branch-protection and
+  ruleset reads with a plan-upgrade message. **Inference, not confirmed:** the
+  cause was on the account or repository side rather than in `ci.yml` or in the
+  choice of runner. GitHub's internal order of evaluation is not visible, so
+  this does not exclude every workflow-related cause; a move of jobs to the
+  self-hosted runner is simply not an evidenced remedy. The owner reports that
+  an account benefit lapsed; the orchestrator cannot read billing.
+- **Recovery, as observed:** a manual dispatch of the CI workflow on `main` at
+  2026-11-10T05:31:53Z was accepted as a run of the registered workflow with
+  real jobs. Nothing in the repository was changed to obtain this. Branch
+  protection reads still return the plan-upgrade message, so **`main` has no
+  readable server-side protection** and the merge gate is procedural: each
+  merge records the successful run on its exact head commit.
+- **First run after recovery (`main`, `74ae5a3`):** run 42762705028. The
+  hosted jobs succeeded. The self-hosted Go build, vet and test job was cut
+  off at 05:35:56Z: the runner's job witness exited on an error in its scan
+  of exiting processes, which stops the runner service by design. The host's
+  resetter restored the guest by 05:45Z without intervention, and the
+  remaining self-hosted jobs (race detector, supported packages under a
+  restrictive umask, Python and provisioning contracts) then succeeded. A
+  rerun of only the failed job succeeded at 06:38Z, so **the run concluded
+  successfully on its second attempt and `74ae5a3` now has a CI result.**
+  The interruption was an availability defect of the witness, not a test
+  failure. From dispatch to the final result took 67 minutes on the single
+  runner, including the interruption and the rerun.
 - **Merged without any CI result (2026-11-07 to 2026-11-09):** #157, #160 and
   #161 (documentation only); #158 and #159 (token ACL checker); #162 (firewall
-  window tool and two one-line script changes); #163 (tests). Each was reviewed on an exact
-  commit, but a clean merge state during the outage meant that no check ran,
-  not that checks passed. Between the last merge with CI (`2a36367`) and
-  `74ae5a3` no Go, UI or workflow file changed; the non-documentation delta is
-  seven files under `scripts/`, `tests/provisioning/` and `tools/provisioning/`.
-  Compensating run on 2026-11-10, on an exact export of `74ae5a3` on the
-  orchestrator's coding guest: `scripts/run-python-contracts.py` passed every shard except two tests that
-  need a Git repository, which the export was not; both passed when rerun
+  window tool and two one-line script changes); #163 (tests). Each was reviewed
+  on an exact commit, but a clean merge state during the outage meant that no
+  check ran, not that checks passed. Between the last merge with CI
+  (`2a36367`) and `74ae5a3` no Go, UI or workflow file changed; the
+  non-documentation delta is seven files under `scripts/`,
+  `tests/provisioning/` and `tools/provisioning/`. Compensating run on
+  2026-11-10, on an exact export of `74ae5a3` on the orchestrator's coding
+  guest: `scripts/run-python-contracts.py` passed every shard except two tests
+  that need a Git repository, which the export was not; both passed when rerun
   inside a scratch repository holding the same tree. This is not a CI result
   and closes no gate.
 - **Merged since the 2026-11-01 checkpoint:** #147 that checkpoint; #148,
@@ -48,15 +69,18 @@ own output and the orchestrator's later read-only read-back.
   the installed PVE field shapes; #160 the L1 partial receipt; #161 the plans
   for a read-only `observe` and for the template rebuild; #162 the owner-run
   firewall window tool; #163 tests pinning the A05 target guards.
-- **S0-R:** three verifier passes ended in REJECT. On 2026-11-04 the owner
+- **S0-R (R0):** three verifier passes ended in REJECT. On 2026-11-04 the owner
   accepted the residual risk for the G2/G3 **source merge only**
   ([record](provisioning/s0r-owner-risk-acceptance-20261104.md)). S0-R remains
-  not verifier-accepted and every open cell is carried forward.
-- **S0-L, owner-run, all partial:**
-  - **L1:** the owner minted the restricted identity and token on 2026-11-07.
-    The offline ACL check passed after #158 and #159. The
-    [receipt](provisioning/s0l-l1-receipt-20261108.md) is blocked with eight
-    unknown items.
+  not verifier-accepted, every open cell is carried forward with its original
+  criterion, and that acceptance covers no later live stage.
+- **Owner-run steps taken so far, all partial.** Each was a separately
+  confirmed single step that collects evidence for a carried cell. None of them
+  shows that a prerequisite earlier in the runbook order has passed.
+  - **L1 (cell C01):** the owner minted the restricted identity and token on
+    2026-11-07. The offline ACL check passed after #158 and #159. The
+    [receipt](provisioning/s0l-l1-receipt-20261108.md) is blocked: eight items
+    are unknown, and separately it has no verifier sign-off.
   - **A05:** only the refusal probe ran. The partial receipt is #164 (open).
     The installed-helper run and the verifier gate are outstanding.
   - **A33 (named firewall group window on the rehearsal guest):** four owner
@@ -69,19 +93,31 @@ own output and the orchestrator's later read-only read-back.
     address, which changes when the first port attaches, so its identity check
     failed after the attach; the rollback and the fallback timer use the same
     check and failed the same way.
-  - **Residue of the UNKNOWN run (read back read-only on 2026-11-10):** the
-    rehearsal guest still carries the window's `net0`, and the rehearsal bridge
-    still has that guest's firewall port. The bridge's interface index equals
-    the planned one; only its hardware address differs. No firewall setting was
-    changed (firewall disabled, no group or host file, no listener unit); the
-    timer is gone; the marker and the evidence directory are retained. Removal
-    is a live change and waits for the owner's exact confirmation. No further
-    window may run before it.
-- **Open pull requests:** #164 and #165 (above), both waiting for CI; #67
-  (draft, shelved since 2026-10-15).
-- **Housekeeping read on 2026-11-10:** host root filesystem 90% used, review
-  guest root 81%; 189 worktrees are registered. Retirement of worktrees,
-  branches and sessions stays with the owner.
+  - **Residue of the UNKNOWN run, removed on 2026-11-10:** the run left the
+    window's `net0` on the rehearsal guest and that guest's firewall port on
+    the rehearsal bridge. The owner confirmed the removal and ran one prepared
+    block at 05:51Z: intent line, a guard that the configuration was exactly
+    the recorded residue, one `pct set --delete net0`, and a read-back that
+    reported `RESULT: CLEAN`. The orchestrator's own read-only read-back
+    afterwards found no network device and no pending change on the guest, an
+    empty bridge whose hardware address is all-zero again with the same
+    interface index, the firewall disabled, no group or host firewall file
+    and no window unit. This is the state found, not a trace of everything the
+    run did. The marker and the evidence directory of the run are retained,
+    so the next window uses a new operator directory.
+- **Host firewall backend:** the host stays on the nf_tables alternative
+  (owner decision of 2026-11-10).
+- **Open pull requests:** #164 and #165 (above), both waiting for a successful
+  run on their head commit; #67 (draft, shelved since 2026-10-15). The bridge
+  identity fix and the preflight-only mode are one candidate commit stacked on
+  #165, in review by both reviewers and not yet a pull request.
+- **Housekeeping on 2026-11-10:** host root filesystem 90% used, review guest
+  root 81%. The owner approved one retirement batch under the criteria of the
+  decision record. It removed 101 clean worktrees whose branches were merged,
+  with their local branches; the manifest is kept outside the repository. 34
+  further entries met the criteria but were left because a process or another
+  session was inside them. Remote branches, recovery refs, backups and
+  sessions were not touched.
 
 ### What this stretch showed
 
@@ -98,62 +134,79 @@ own output and the orchestrator's later read-only read-back.
 
 **P0, restore the foundation.**
 
-1. Owner: restore GitHub Actions for the account (the failed run's page shows
-   the reason; billing and plan settings are owner-only). Until then the
-   default is **no merge**.
-2. When CI returns: run it on `main` first, because seven merges are
-   unverified, then on #165 and #164. Record whether branch protection is
-   available again; if it is not, the gate is procedural and each merge records
-   the run it relied on.
-3. Owner confirmation, then one logged removal of the residue `net0` with
-   read-back. The orchestrator has already copied the attached-state
-   observations to a private directory as test input.
-4. Owner decision: keep the nf_tables alternative on the host, or return to the
-   legacy backend after the window.
+1. CI on `main` first, because seven merges were unverified: done on
+   2026-11-10 (above). Then #165, then #164, then this checkpoint, one at a
+   time on the single runner. A merge needs a successful run on its exact
+   head commit.
+2. Done on 2026-11-10: the owner removed the residue `net0` and the
+   read-back is clean (above). The attached-state observations are kept in a
+   private directory, and sanitized copies are test input for P1.
 
 **P1, make the owner-run tools right before the next live run (no owner
 needed).**
 
 1. Fix the bridge identity check (interface index only) with a failing test
-   first and a fake that changes the bridge address on attach.
+   first and a fake that changes the bridge address on attach. Implemented,
+   in review.
 2. Add a read-only preflight-only mode to the window tool, and derive the
-   fake's outputs from sanitized recordings of the real host. Rule from now on:
-   no mutating window until a preflight-only pass is clean on the target host.
+   fake's outputs from sanitized recordings of the real host. Implemented in
+   the same candidate, in review. Rule from now on: no mutating window until
+   a preflight-only pass is clean on the target host.
 3. Write the A33 partial receipt for the UNKNOWN run and the backend finding.
 4. Prepare one reviewed owner sheet per session instead of single commands:
    preflight-only, window, the read-only L1 unknowns, the helper installation
-   for A05.
+   for A05, the A31 observation.
+5. Diagnose the witness scan failure that cancelled the first job after
+   recovery, with a regression test before any fix; a changed witness reaches
+   the runner only through a new owner-confirmed baseline.
 
-**P2, the critical path to the first live path (owner-gated, in runbook
-order):** L0 and L0b (pins, W10 artifacts, D15) → L1 unknowns → L1b → L2
-template rebuild → L3 → L4 → L5 → S1 → S2 → S3-a to S3-g. Offline work that
-shortens it and starts now: the W10 reproducible-build prerequisite plan, the
-template rebuild command file (inputs pending), the A31 identity comparison and
-the read-only `observe` design. **Largest schedule risk:** every verified stage needs a named
-non-author verifier (D8) and no substitute is adopted. For S0-R the owner
-designated a reviewer session, which rejected three passes; who verifies the
-S0-L and S3 stages is not yet named, and the L1 receipt is blocked on exactly
-that gate.
+**P2, the critical path to the first live path (owner-gated).** The runbook
+order is unchanged and no change to it is proposed: freeze L0 and pin L0b →
+R0 (S0-R) → isolated S1 and S2 → S0-L (L1, L1b, L2, L3, L4, L5) → S3-a to
+S3-g. Where each stands:
+
+- **L0 and L0b:** open. The W11 item of the L0 gate is met by the owner's
+  explicit acceptance of the residual on 2026-11-10, for that gate only. The
+  candidate review and CI with a pin sheet and the actual W10 artifact and
+  installation evidence (D15) are still required.
+- **R0:** not verifier-accepted. Its re-test list is the carried cells; the
+  owner-run steps above collect evidence for some of them and close none.
+  S1 requires R0, so nothing after R0 starts on the strength of those steps.
+- **S1, S2:** not started.
+- **S0-L:** L1 partial as above; L2 needs the rebuild, whose version and
+  egress inputs the owner gave on 2026-11-10 and whose Go binaries still wait
+  for W10.
+- **Verifier (D8):** resolved on 2026-11-01 as the Antigravity role, with the
+  rule that a stage waits if the role is unavailable. Its availability and
+  access grant have stayed open and it has not been exercised for W12. On
+  2026-11-10 the owner delegated the naming for S0-L and S3 to the
+  orchestrator, which names a non-author reviewer session on the review guest
+  (the arrangement the owner designated for S0-R), one verifier per stage,
+  named before the stage starts. The wait rule stands: an unavailable verifier
+  blocks the stage, and a REJECT is not replaced by another verifier's
+  verdict. **This remains the largest schedule risk**, because the S0-R
+  verifier rejected three passes and each verified stage needs a sign-off.
+
+Offline work that shortens the path and starts now: the W10
+reproducible-build prerequisite plan, the template rebuild command file, and
+the read-only `observe` design. The A31 observation uses the host's local
+`pvesh` (decision record).
 
 **P3, parked until the owner reopens them (no work is spent here):** the
 DeepSeek harness, #67, JIT phase 2, the pre-warmed cache idea, the
 quota-handoff proposals, the Kanban "owner refused" finding, publication,
 visibility and release tags.
 
-### Owner queue, in the order that unblocks work
+### Owner queue
 
-1. Restore Actions (P0.1).
-2. Confirm removal of the residue `net0` (P0.3).
-3. Keep or revert the host `iptables` alternative (P0.4).
-4. Name the verifier for the S0-L and S3 stages (D8), or decide how those
-   stages proceed without one.
-5. The template rebuild inputs
-   ([plan](provisioning/template-3900-rebuild-plan.md)).
-6. The W11 admission option or an explicitly accepted residual (blocks L0).
-7. The A31 identity choice and the helper installation for the formal A05
-   receipt.
-8. One retirement batch for finished worktrees and branches, from a list the
-   orchestrator prepares.
+The eight items of the first version of this queue were answered on
+2026-11-10 ([record](design/w12-owner-decisions-20261110.md)). What remains
+with the owner:
+
+1. The next owner sheet, when it is reviewed: preflight-only, the window, the
+   read-only L1 unknowns, the helper installation, the A31 observation.
+2. The restricted token expires about 80 days after 2026-11-07; renew or
+   replace it before then.
 
 ## Checkpoint: 2026-11-01, W12 design approved, source slices PR-C to PR-H merged
 
