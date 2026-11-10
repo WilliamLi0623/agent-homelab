@@ -278,6 +278,28 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.fake.snapshot(), before)
         self.assertTrue(all(self.window_instance.result.values()))
 
+    def test_nf_tables_backend_without_tables_prints_nothing(self):
+        # With the nf_tables backend and no iptables-nft table, *-save is
+        # empty. That is the absence of PVEFW chains, not a malformed read.
+        original = self.fake.run
+        def silent(argv, timeout):
+            if self.fake.classify(list(argv)) in ("iptables-save", "ip6tables-save") and not self.fake.enabled:
+                return 0, "", ""
+            return original(argv, timeout)
+        self.fake.run = silent
+        before = self.fake.snapshot()
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.fake.snapshot(), before)
+
+    def test_empty_rules_after_enable_are_not_applied(self):
+        original = self.fake.run
+        def silent(argv, timeout):
+            if self.fake.classify(list(argv)) in ("iptables-save", "ip6tables-save") and self.fake.enabled:
+                return 0, "", ""
+            return original(argv, timeout)
+        self.fake.run = silent
+        self.assertEqual(self.execute(), 3)
+
     def test_originally_down_bridge(self):
         self.fake.up = False
         before = self.fake.snapshot()
@@ -823,7 +845,7 @@ class WindowTests(unittest.TestCase):
                              ("resources", "{}"), ("addresses", "[]"), ("link", "[]"),
                              ("route", "null"), ("timer", "ActiveState=inactive\n"),
                              ("firewall_status", "not enabled or disabled"),
-                             ("iptables-save", ""), ("backend", "legacy"), ("version", "unknown")):
+                             ("iptables-save", "garbage\n"), ("ip6tables-save", "# only a warning\ntext\n"), ("backend", "legacy"), ("version", "unknown")):
             with self.subTest(command=label, value=value):
                 def malformed(argv, timeout):
                     if self.fake.classify(list(argv)) == label: return 0, value, ""

@@ -17,8 +17,9 @@ this node's host exemption; it is not a guest-scoped cluster switch.
 Before writing intent, creating evidence or submitting a live change, it
 requires successful reads establishing:
 
-- root, a private operator directory, PVE 9.2 and the iptables-nft backend for
-  both IP families; exactly one node directory, matching `hostname`;
+- root, a private operator directory, PVE 9.2 and the nf_tables backend for
+  `iptables` and `ip6tables` (on Debian this is the `update-alternatives` setting; the
+  tool never changes it, and a host pinned to `iptables-legacy` is refused); exactly one node directory, matching `hostname`;
 - a canonical decimal VMID of 3–9 digits, excluding 101, 210 and 3000–4999;
   exactly one resource record, an LXC on this node in no pool;
 - the exact tag set `{w12-rehearsal}`, no `netN` interface of any index, a
@@ -26,7 +27,9 @@ requires successful reads establishing:
 - `vmbrs0r` is a bridge, with a readable empty port directory, no IPv4 or
   non-link-local IPv6 addresses, and no route for `192.0.2.0/24` in any routing table;
 - disabled firewall status, no PVEFW or target guest chains in either
-  `iptables-save` or `ip6tables-save`, a readable empty firewall directory,
+  `iptables-save` or `ip6tables-save` (with the nf_tables backend and no iptables-nft
+  table, empty output means no chains; any other output must parse, and once the
+  firewall is enabled the expected chains must be present), a readable empty firewall directory,
   and no local `host.fw`, including dangling symlinks;
 - no stale active recovery marker or existing evidence directory; rollback
   timer/service and guest listener unit explicitly absent; writable intent
