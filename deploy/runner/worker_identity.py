@@ -164,7 +164,19 @@ def terminal_group(entry, before, seen_tasks):
     if leader[0] not in ('Z', 'X'):
         raise FileNotFoundError('nonterminal process executable unavailable')
 
-    def snapshot():
+    def benign_teardown(records, previous):
+        # snapshot() has checked every seen TID pin before reaching this test.
+        # Neither shrinking evidence nor a Z/X transition proves group exit.
+        return ((entry.name not in records or records[entry.name][1:] == before) and
+                all(record[0] in ('Z', 'X') for record in records.values()) and
+                (previous is None or
+                 (records.keys() <= previous.keys() and
+                  all(record[0] in ('Z', 'X') for record in previous.values()))))
+
+    def pinned_terminal(current):
+        return current[1:] == before and current[0] in ('Z', 'X')
+
+    def snapshot(previous=None):
         tasks = list((entry / 'task').iterdir())
         if not tasks:
             # Proc can expose an empty task directory during final teardown.
@@ -175,12 +187,16 @@ def terminal_group(entry, before, seen_tasks):
         if any(not re.fullmatch(r'[1-9][0-9]*', task.name) for task in tasks):
             raise ValueError('invalid terminal task listing')
         records = {task.name: terminal_record(task) for task in tasks}
-        if records.get(entry.name) != leader:
-            raise ValueError('terminal task leader missing or changed')
         for tid, record in records.items():
             if tid in seen_tasks and seen_tasks[tid] != record[1:]:
                 raise ValueError('thread identity changed during scan')
             seen_tasks[tid] = record[1:]
+        if records.get(entry.name) != leader:
+            # Reject known contradictory evidence before a fresh leader read:
+            # its disappearance must not turn a refusal into a teardown retry.
+            if benign_teardown(records, previous) and pinned_terminal(terminal_record(entry)):
+                raise FileNotFoundError('terminal task leader teardown during scan')
+            raise ValueError('terminal task leader missing or changed')
         return records
 
     first = snapshot()
@@ -194,15 +210,20 @@ def terminal_group(entry, before, seen_tasks):
                 # Another live thread may still expose the shared mm. If none
                 # does, workers() re-snapshots within the shared exit budget.
                 continue
-            after = snapshot()
+            after = snapshot(first)
             if terminal_record(entry) != leader:
                 raise ValueError('terminal process identity changed during scan')
             if first.keys() != after.keys() or after[tid][0] in ('Z', 'X'):
                 raise FileNotFoundError('live task listing changed during scan')
             return executable, thread, first[tid][1:]
         raise FileNotFoundError('live thread executable unavailable')
-    second = snapshot()
-    if first != second or terminal_record(entry) != leader:
+    second = snapshot(first)
+    if not benign_teardown(second, first):
+        raise ValueError('terminal process group changed during scan')
+    current = terminal_record(entry)
+    if first != second or current != leader:
+        if pinned_terminal(current):
+            raise FileNotFoundError('terminal process group teardown during scan')
         raise ValueError('terminal process group changed during scan')
     return None, None, None
 

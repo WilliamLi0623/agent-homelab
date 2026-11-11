@@ -38,6 +38,21 @@ enforcement, runner isolation and end-to-end hardening remain unverified. The
 checklist below retains these acceptance obligations without marking reported
 work as independently verified. No publication or production readiness is claimed.
 
+### Bounded witness teardown retries (source only)
+
+The witness now retries disappearing terminal tasks, Z/X-only state changes,
+and a missing task-list leader whose own stat still confirms its pinned terminal
+identity. It retains all leader/thread pins and the shared 0.5 s exit budget;
+exit still requires two equal complete terminal snapshots or a vanished entry.
+Changed identities, new task IDs, live tasks in terminal evidence, malformed
+records and denied reads remain refusals; exhausted retries still stop the
+witness. Whole-scan limits and gap/admission policy are unchanged. Failed scan
+diagnostics include the attempt number and its monotonic duration in milliseconds.
+This is **source only**: the installed witness is older and receives this change
+only through a new owner-confirmed baseline with a coherent set of the other
+runner files. The incident analysis could not establish whether this would have
+avoided the 2026-11-10 job cancellations.
+
 ## Worker admission
 
 Set the repository Actions variable `CI_TRUSTED_ACTORS` to a comma-separated
