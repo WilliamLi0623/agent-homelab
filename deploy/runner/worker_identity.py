@@ -152,6 +152,54 @@ def terminal_record(entry):
     return fields[0], fields[1], fields[19]
 
 
+def singleton_record(entry):
+    """Sample a terminal, single-thread leader, or leave the full proof to run."""
+    # The hot path uses strings and one text open, without constructing Path
+    # objects for every proc field. num_threads is kernel state, not comm.
+    with open(str(entry) + '/stat') as stream:
+        prefix, separator, tail = stream.read().rpartition(')')
+    fields = tail.split()
+    if (not separator or not prefix.startswith(entry.name + ' (') or
+            len(fields) < 20 or len(fields[0]) != 1 or
+            not (fields[1].isascii() and fields[1].isdecimal()) or
+            not (fields[19].isascii() and fields[19].isdecimal()) or
+            not (fields[17].isascii() and fields[17].isdecimal())):
+        raise ValueError('invalid terminal process record')
+    if fields[0] in ('Z', 'X') and fields[17] == '1':
+        return fields[0], fields[1], fields[19]
+    return None
+
+
+def terminal_singleton(entry, leader):
+    """Prove the sole terminal task twice; otherwise use the general proof."""
+    # A Z/X task cannot exec, create threads or become live again. With the
+    # kernel's num_threads == 1, the only task is the leader itself, whose
+    # /stat and /task/PID/stat describe the same task. Two complete singleton
+    # listings bracketed by matching leader records therefore prove the whole
+    # group without reopening that alias. Never infer this from PPID or comm:
+    # even a reparented zombie leader can still have a live Worker thread.
+    task_directory = str(entry) + '/task'
+    first = os.listdir(task_directory)
+    if not first:
+        raise FileNotFoundError('singleton task listing unavailable')
+    if first != [entry.name]:
+        # Do not let a fresh full snapshot erase already-malformed evidence.
+        if any(not re.fullmatch(r'[1-9][0-9]*', tid) for tid in first):
+            raise ValueError('invalid terminal task listing')
+        return False
+    second = os.listdir(task_directory)
+    if not second:
+        raise FileNotFoundError('singleton task listing unavailable')
+    if second != first:
+        raise ValueError('terminal process group changed during scan')
+    current = singleton_record(entry)
+    if current is None or current[1:] != leader[1:]:
+        raise ValueError('terminal process identity changed during scan')
+    if current != leader:
+        raise FileNotFoundError('terminal singleton teardown during scan')
+    return True
+
+
 def terminal_group(entry, before, seen_tasks):
     """Return (executable, live task, task identity), or all None if exited."""
     # A missing exe alone is not exit proof: the main thread can be a zombie
@@ -243,7 +291,7 @@ def workers(expected=None, proc=None, expected_uid=None):
             try:
                 candidate = os.readlink(str(entry) + '/exe')
             except (FileNotFoundError, ProcessLookupError):
-                candidate = None  # Still requires the full exit/group proof.
+                candidate = None  # Still requires a complete exit/group proof.
             if (candidate is not None and candidate.rsplit('/', 1)[-1]
                     not in ('Runner.Worker', 'Runner.Worker (deleted)')):
                 continue
@@ -251,22 +299,32 @@ def workers(expected=None, proc=None, expected_uid=None):
             # prefilter result here could splice a prior PID's executable onto
             # a replacement process's PPID/starttime. Exec after an unrelated
             # sample is observed on the next scan, as with the old single read.
-            before = incarnation(entry)
+            singleton = singleton_record(entry) if candidate is None else None
+            before = singleton[1:] if singleton is not None else incarnation(entry)
             # /proc/PID/exe is a kernel link, not a comm supplied by job code.
             retried = False
             seen_tasks = {}
             thread = thread_before = None
             while True:
                 try:
-                    executable_link = entry / 'exe'
-                    try:
-                        executable = os.readlink(executable_link)
-                    except (FileNotFoundError, ProcessLookupError):
-                        if exit_deadline is None:
-                            exit_deadline = time.monotonic() + 0.5
-                        executable, thread, thread_before = terminal_group(entry, before, seen_tasks)
-                        if thread is not None:
-                            executable_link = thread / 'exe'
+                    # Attempt the singleton proof once. Incomplete evidence
+                    # retries through terminal_group with this original pin,
+                    # never a refreshed identity or a per-process budget.
+                    sample, singleton = singleton, None
+                    if sample is not None and exit_deadline is None:
+                        exit_deadline = time.monotonic() + 0.5
+                    if sample is not None and terminal_singleton(entry, sample):
+                        executable = None
+                    else:
+                        executable_link = entry / 'exe'
+                        try:
+                            executable = os.readlink(executable_link)
+                        except (FileNotFoundError, ProcessLookupError):
+                            if exit_deadline is None:
+                                exit_deadline = time.monotonic() + 0.5
+                            executable, thread, thread_before = terminal_group(entry, before, seen_tasks)
+                            if thread is not None:
+                                executable_link = thread / 'exe'
                     if retried and before != incarnation(entry):
                         raise ValueError('process identity changed during scan')
                     if candidate is not None and executable != candidate:

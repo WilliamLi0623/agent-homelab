@@ -44,6 +44,17 @@ The witness now retries disappearing terminal tasks, Z/X-only state changes,
 and a missing task-list leader whose own stat still confirms its pinned terminal
 identity. It retains all leader/thread pins and the shared 0.5 s exit budget;
 exit still requires two equal complete terminal snapshots or a vanished entry.
+For an exe-less leader, the kernel's terminal state and `num_threads == 1`
+permit a cheaper proof: two complete task listings must each contain only the
+leader, bracketed by matching validated leader state, PPID and starttime. The
+leader's stat also describes its sole task, so that task's stat alias need not
+be reopened. A terminal task cannot exec or create another thread; comm and
+parent identity alone never qualify an entry. Other groups retain the full
+thread proof, including executable authentication through a live thread of a
+zombie leader. Empty listings and Z/X transitions retry through that full proof
+with the original incarnation pin and shared budget. The synthetic 3,000-entry
+regression includes an authentic Worker and checks scan cost; its timing ceiling
+allows slow test hosts and is not a live cadence or deployment acceptance result.
 Changed identities, new task IDs, live tasks in terminal evidence, malformed
 records and denied reads remain refusals; exhausted retries still stop the
 witness. Whole-scan limits and gap/admission policy are unchanged. Failed scan

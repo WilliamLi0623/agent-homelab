@@ -1,12 +1,47 @@
 """Lazy proc reads retain the authenticated Worker and terminal-group boundaries."""
 import json
+from contextlib import ExitStack
 import os
 from pathlib import Path
+import time
 import unittest
 from unittest import mock
 
 import test_runner_hardening as hardening
 import test_runner_identity as identity
+
+
+class TerminalScanCost(unittest.TestCase):
+    def test_three_thousand_terminal_entries_keep_worker_and_scan_budget(self):
+        case = identity.WorkerIdentity()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        for number in range(10000, 13000):
+            entry = case.process(str(number), case.binary, comm='job ) fixture')
+            case.terminal_group(entry, state='Z' if number % 2 else 'X')
+            # Linux stat field 20 (index 17 after comm) is num_threads.
+            record = entry / 'stat'
+            prefix, _, tail = record.read_text().rpartition(')')
+            fields = tail.split()
+            fields[17] = '1'
+            text = prefix + ') ' + ' '.join(fields) + '\n'
+            record.write_text(text)
+            (entry / 'task' / entry.name / 'stat').write_text(text)
+        _, worker = case.worker_pair()
+        module = case.helper()
+        samples = []
+        for _ in range(3):
+            started = time.monotonic()
+            found = module.workers(proc=case.proc)
+            samples.append(time.monotonic() - started)
+            self.assertEqual(found, {worker.name})
+        print('3,000 terminal entries, scan seconds: ' +
+              ', '.join(f'{sample:.6f}' for sample in samples), flush=True)
+        # A median tolerates one scheduling outlier. This regression ceiling
+        # leaves headroom for slow CI hosts (base median here: 1.50 s). It is
+        # not a live cadence guarantee; the witness still enforces its 1 s
+        # window, including two scans and its pause, on every observation.
+        self.assertLess(sorted(samples)[1], .65, samples)
 
 
 class LazyIncarnation(unittest.TestCase):
@@ -335,6 +370,284 @@ class ScanCadence(unittest.TestCase):
         self.assertEqual(sample['scanned'], 10_400_000_000)
         self.assertEqual(case.attempts(), ['1', '2', '3'])
         self.assertFalse((case.state / 'gap').exists())
+
+
+class SingletonExit(unittest.TestCase):
+    setUp = LazyIncarnation.setUp
+
+    def group(self, state='Z', threads='1', live=False):
+        case = self.case
+        if live:
+            parent, child, thread = case.live_thread_group()
+        else:
+            parent, child = case.worker_pair()
+            case.terminal_group(child)
+        self.record(child, state=state, threads=threads)
+        (child / 'task' / child.name / 'stat').write_text((child / 'stat').read_text())
+        module = case.helper()
+        return parent, child, module
+
+    def record(self, entry, **changes):
+        path = entry / 'stat'
+        prefix, _, tail = path.read_text().rpartition(')')
+        fields = tail.split()
+        for name, index in (('state', 0), ('parent', 1), ('threads', 17), ('start', 19)):
+            if name in changes:
+                fields[index] = changes[name]
+        path.write_text(prefix + ') ' + ' '.join(fields) + '\n')
+
+    def listings(self, child, change):
+        original = os.listdir
+        calls = []
+
+        def listing(path):
+            if os.fspath(path) == str(child / 'task'):
+                calls.append(path)
+                result = change(len(calls))
+                if result is not None:
+                    return result
+            return original(path)
+
+        original_iterdir = Path.iterdir
+
+        def iterdir(path):
+            if path == child / 'task':
+                return iter(path / name for name in listing(path))
+            return original_iterdir(path)
+
+        patch = ExitStack()
+        patch.enter_context(mock.patch.object(os, 'listdir', listing))
+        patch.enter_context(mock.patch.object(Path, 'iterdir', iterdir))
+        self.addCleanup(patch.close)
+        self.listing_patch = patch
+        return calls
+
+    def test_singleton_proof_reads_both_listings_without_full_group(self):
+        _, child, module = self.group()
+        calls = self.listings(child, lambda n: None)
+        with mock.patch.object(module, 'terminal_group', wraps=module.terminal_group) as full:
+            self.assertEqual(module.workers(), set())
+        self.assertEqual(len(calls), 2)
+        full.assert_not_called()
+
+    def test_nonterminal_single_thread_cannot_prove_exit(self):
+        _, _, module = self.group(state='S')
+        elapsed, _ = self.case.retry_clock(module)
+        with self.assertRaises(ValueError):
+            module.workers()
+        self.assertAlmostEqual(elapsed[0], .5)
+
+    def test_multiple_threads_require_full_proof_even_with_singleton_listings(self):
+        _, child, module = self.group(threads='2', live=True)
+        # The cheap listing could miss a thread during teardown. The earlier
+        # kernel count of two forbids treating it as a complete single task.
+        self.listings(child, lambda n: [child.name])
+        original = Path.iterdir
+
+        def listing(path):
+            if path == child / 'task':
+                return iter((path / child.name, path / '303'))
+            return original(path)
+
+        with mock.patch.object(Path, 'iterdir', listing):
+            self.assertEqual(module.workers(), {child.name})
+
+    def test_first_listing_must_contain_the_leader(self):
+        _, child, module = self.group()
+        self.listings(child, lambda n: ['999'])
+        self.case.retry_clock(module)
+        with self.assertRaises(ValueError):
+            module.workers()
+
+    def test_malformed_first_listing_cannot_be_erased_by_a_fresh_snapshot(self):
+        _, child, module = self.group()
+        self.listings(child, lambda n: ['malformed'] if n == 1 else None)
+        _, clock = self.case.retry_clock(module)
+        with self.assertRaises(ValueError):
+            module.workers()
+        clock.sleep.assert_not_called()
+
+    def test_second_listing_cannot_add_or_replace_tasks(self):
+        _, child, module = self.group()
+        _, clock = self.case.retry_clock(module)
+        for second in ([child.name, '303'], ['303'], ['malformed']):
+            with self.subTest(second=second):
+                calls = self.listings(child, lambda n: [child.name] if n == 1 else second)
+                with self.assertRaises(ValueError):
+                    module.workers()
+                self.assertEqual(len(calls), 2)
+                clock.sleep.assert_not_called()
+                self.listing_patch.close()
+
+    def test_empty_listing_retries_with_the_original_pin(self):
+        _, child, module = self.group()
+        for empty_at in (1, 2):
+            with self.subTest(empty_at=empty_at):
+                _, clock = self.case.retry_clock(module)
+                calls = self.listings(child, lambda n: [] if n == empty_at else None)
+                self.case.assert_scan(module, set())
+                self.assertEqual(clock.sleep.call_count, 1)
+                self.assertGreaterEqual(len(calls), empty_at + 2)
+                self.listing_patch.close()
+
+    def test_persistent_empty_listing_exhausts_existing_budget(self):
+        _, child, module = self.group()
+        self.listings(child, lambda n: [])
+        elapsed, clock = self.case.retry_clock(module)
+        with self.assertRaises(ValueError):
+            module.workers()
+        self.assertAlmostEqual(elapsed[0], .5)
+        self.assertGreater(clock.sleep.call_count, 0)
+
+    def test_retry_cannot_repin_a_reused_leader(self):
+        _, child, module = self.group()
+        self.listings(child, lambda n: [] if n == 1 else None)
+
+        def reuse():
+            self.record(child, start='999')
+            (child / 'task' / child.name / 'stat').write_text((child / 'stat').read_text())
+
+        _, clock = self.case.retry_clock(module, reuse)
+        with self.assertRaises(ValueError):
+            module.workers()
+        self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_final_leader_read_rejects_reuse_and_reparenting(self):
+        _, child, module = self.group()
+        _, clock = self.case.retry_clock(module)
+        for field in ('start', 'parent'):
+            with self.subTest(field=field):
+                saved = (child / 'stat').read_text()
+
+                def change(n):
+                    if n == 2:
+                        self.record(child, **{field: '999'})
+
+                self.listings(child, change)
+                with self.assertRaises(ValueError):
+                    module.workers()
+                clock.sleep.assert_not_called()
+                self.listing_patch.close()
+                (child / 'stat').write_text(saved)
+
+    def test_final_leader_must_still_be_terminal_and_single_threaded(self):
+        _, child, module = self.group()
+        _, clock = self.case.retry_clock(module)
+        for field, value in (('state', 'S'), ('threads', '2')):
+            with self.subTest(field=field):
+                saved = (child / 'stat').read_text()
+                self.listings(child, lambda n: self.record(child, **{field: value}) if n == 2 else None)
+                with self.assertRaises(ValueError):
+                    module.workers()
+                clock.sleep.assert_not_called()
+                self.listing_patch.close()
+                (child / 'stat').write_text(saved)
+
+    def test_singleton_retries_share_the_exit_budget_across_entries(self):
+        _, child, module = self.group()
+        entries = [child]
+        for pid in ('402', '502'):
+            entry = self.case.process(pid, self.case.binary, parent='201')
+            self.case.terminal_group(entry)
+            self.record(entry, threads='1')
+            (entry / 'task' / pid / 'stat').write_text((entry / 'stat').read_text())
+            entries.append(entry)
+        elapsed, _ = self.case.retry_clock(module)
+        deadlines = {str(entry / 'task'): .2 * (index + 1)
+                     for index, entry in enumerate(entries)}
+        original_listdir, original_iterdir = os.listdir, Path.iterdir
+
+        def listing(path):
+            if str(path) in deadlines:
+                return [] if elapsed[0] < deadlines[str(path)] else [Path(path).parent.name]
+            return original_listdir(path)
+
+        def iterdir(path):
+            if path == self.case.proc:
+                return iter(entries)
+            if str(path) in deadlines:
+                return iter(path / name for name in listing(path))
+            return original_iterdir(path)
+
+        with mock.patch.object(os, 'listdir', listing), mock.patch.object(Path, 'iterdir', iterdir):
+            with self.assertRaises(ValueError):
+                module.workers()
+        self.assertAlmostEqual(elapsed[0], .5)
+
+    def test_terminal_state_transition_requires_a_fresh_pair(self):
+        _, child, module = self.group()
+
+        def transition(n):
+            if n == 2:
+                self.record(child, state='X')
+                self.record(child / 'task' / child.name, state='X')
+
+        self.listings(child, transition)
+        _, clock = self.case.retry_clock(module)
+        self.assertEqual(module.workers(), set())
+        self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_stat_pid_and_numeric_fields_are_validated(self):
+        _, child, module = self.group()
+        path = child / 'stat'
+        saved = path.read_text()
+        bad = [saved.replace(child.name + ' (', '999 ('),
+               saved.replace(' 201 ', ' invalid '), saved.replace(' 100\n', ' invalid\n'),
+               saved.replace(' 201 ', ' ２０１ '), 'malformed', saved.rsplit(' ', 1)[0]]
+        for text in bad:
+            with self.subTest(text=text):
+                path.write_text(text)
+                with self.assertRaises(ValueError):
+                    module.workers()
+        path.write_text(saved)
+
+    def test_permission_errors_are_not_exit_evidence(self):
+        _, child, module = self.group()
+        _, clock = self.case.retry_clock(module)
+
+        def denied(n):
+            raise PermissionError('synthetic task listing denial')
+
+        self.listings(child, denied)
+        with self.assertRaises(PermissionError):
+            module.workers()
+        clock.sleep.assert_not_called()
+
+    def test_mid_exit_worker_recovers_its_executable(self):
+        _, child, module = self.group(state='S')
+        _, clock = self.case.retry_clock(module, lambda:
+            (child / 'exe').symlink_to(self.case.install / 'bin/Runner.Worker'))
+        self.assertEqual(module.workers(), {child.name})
+        self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_observed_worker_executable_never_uses_singleton_shortcut(self):
+        _, child, module = self.group()
+        link = child / 'exe'
+        link.symlink_to(self.case.install / 'bin/Runner.Worker')
+        self.case.assert_scan(module, {child.name})
+        link.unlink()
+        link.symlink_to(str(self.case.install / 'bin/Runner.Worker') + ' (deleted)')
+        with self.assertRaises(ValueError):
+            module.workers()
+
+    def test_live_thread_reparented_or_deleted_worker_is_still_refused(self):
+        _, child, module = self.group(threads='2', live=True)
+        self.record(child, parent='1')
+        self.record(child / 'task' / child.name, parent='1')
+        self.record(child / 'task/303', parent='1')
+        with self.assertRaises(ValueError):
+            module.workers()
+        self.record(child, parent='201')
+        self.record(child / 'task' / child.name, parent='201')
+        self.record(child / 'task/303', parent='201')
+        link = child / 'task/303/exe'
+        for target in (str(self.case.install / 'bin/Runner.Worker') + ' (deleted)',
+                       str(self.case.base / 'old/Runner.Worker')):
+            with self.subTest(target=target):
+                link.unlink()
+                link.symlink_to(target)
+                with self.assertRaises(ValueError):
+                    module.workers()
 
 
 if __name__ == '__main__':

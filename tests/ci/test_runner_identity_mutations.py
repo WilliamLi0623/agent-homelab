@@ -14,6 +14,41 @@ import test_runner_scan_cost as scan_cost
 # Each entry alters one safety decision and names a behavioral oracle. No source
 # substring assertion or syntax/runtime error is accepted as a mutant kill.
 IDENTITY_MUTANTS = [
+    ('singleton-only-missing-exe', 'singleton_record(entry) if candidate is None else None',
+     'singleton_record(entry)', 'SingletonExit', 'test_observed_worker_executable_never_uses_singleton_shortcut'),
+    ('singleton-terminal-state', "fields[0] in ('Z', 'X') and fields[17] == '1'",
+     "fields[17] == '1'", 'SingletonExit', 'test_nonterminal_single_thread_cannot_prove_exit'),
+    ('singleton-thread-count', " and fields[17] == '1'", '',
+     'SingletonExit', 'test_multiple_threads_require_full_proof_even_with_singleton_listings'),
+    ('singleton-first-leader', '    if first != [entry.name]:', '    if False:',
+     'SingletonExit', 'test_first_listing_must_contain_the_leader'),
+    ('singleton-malformed-listing', "if any(not re.fullmatch(r'[1-9][0-9]*', tid) for tid in first):",
+     'if False:', 'SingletonExit', 'test_malformed_first_listing_cannot_be_erased_by_a_fresh_snapshot'),
+    ('singleton-first-empty', "    if not first:\n        raise FileNotFoundError('singleton task listing unavailable')\n", '',
+     'SingletonExit', 'test_empty_listing_retries_with_the_original_pin'),
+    ('singleton-second-empty', "    if not second:\n        raise FileNotFoundError('singleton task listing unavailable')\n", '',
+     'SingletonExit', 'test_empty_listing_retries_with_the_original_pin'),
+    ('singleton-second-listing', '    second = os.listdir(task_directory)', '    second = first',
+     'SingletonExit', 'test_second_listing_cannot_add_or_replace_tasks'),
+    ('singleton-listing-match', '    if second != first:', '    if False:',
+     'SingletonExit', 'test_second_listing_cannot_add_or_replace_tasks'),
+    ('singleton-final-read', '    current = singleton_record(entry)', '    current = leader',
+     'SingletonExit', 'test_final_leader_read_rejects_reuse_and_reparenting'),
+    ('singleton-final-pin', 'current is None or current[1:] != leader[1:]', 'current is None',
+     'SingletonExit', 'test_final_leader_read_rejects_reuse_and_reparenting'),
+    ('singleton-final-terminal-count', 'current is None or current[1:] != leader[1:]',
+     'current is not None and current[1:] != leader[1:]',
+     'SingletonExit', 'test_final_leader_must_still_be_terminal_and_single_threaded'),
+    ('singleton-equal-pair', '    if current != leader:', '    if False:',
+     'SingletonExit', 'test_terminal_state_transition_requires_a_fresh_pair'),
+    ('singleton-retry-repin', '                    retried = True',
+     '                    before = incarnation(entry)\n                    retried = True',
+     'SingletonExit', 'test_retry_cannot_repin_a_reused_leader'),
+    ('singleton-renew-budget', 'if sample is not None and exit_deadline is None:',
+     'if sample is not None:', 'SingletonExit', 'test_singleton_retries_share_the_exit_budget_across_entries'),
+    ('singleton-stat-pid', "not separator or not prefix.startswith(entry.name + ' (') or\n            len(fields) < 20 or len(fields[0]) != 1 or\n            not (fields[1].isascii()",
+     "not separator or\n            len(fields) < 20 or len(fields[0]) != 1 or\n            not (fields[1].isascii()",
+     'SingletonExit', 'test_stat_pid_and_numeric_fields_are_validated'),
     ('teardown-group-no-retry', "raise FileNotFoundError('terminal process group teardown during scan')",
      "raise ValueError('terminal process group teardown during scan')",
      'WorkerIdentity', 'test_teardown_shrink_recovers_with_original_pins'),
@@ -286,7 +321,7 @@ def run_safety_mutant(target):
         syntax = subprocess.run(['bash', '-n'], input=mutant, text=True, capture_output=True)
         if syntax.returncode:
             return name, syntax.stderr, 0, []
-    module = (scan_cost if suite == 'LazyIncarnation' else
+    module = (scan_cost if suite in ('LazyIncarnation', 'SingletonExit') else
               identity_fix if suite == 'RunnerIdentityFix' else
               update if suite == 'RunnerUpdate' else
               hardening if suite in ('ResetBehavior', 'WitnessBehavior') else identity)
