@@ -233,8 +233,9 @@ of that day on the legacy Controller are in
     that ended the witness, four earlier ones in the same two attempts, and
     five in three of the six steps that were not cut. Outside the bursts the
     journal shows gap warnings only singly or in pairs. Which tests run at
-    that point of the step is not established. The first four cuts have no
-    journal; their step ended 159 to 171 seconds after it began (above).
+    that point of the step is not established. The captured boots do not
+    cover the first four cuts; their test steps ended 159 to 171 seconds
+    after starting (above).
   - **Analysis** (a read-only session on the implementation guest, against
     the installed files supplied by hash): the installed witness is
     `worker_identity.py` as of `3e8cd8c` and `job-witness.sh` as of `1faf05a`,
