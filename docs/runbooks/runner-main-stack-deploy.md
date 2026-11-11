@@ -4,7 +4,7 @@ Plan only, 2026-11-11; source reference `main` at `7eb5b90`. Nothing here has
 run live. The owner's RUNNERB decision selects option B; it supersedes the
 undecided delivery choice in `docs/CURRENT_STATE.md:262-267`, not the live gates.
 The orchestrator executes each separately confirmed step after independent review.
-**B1 compatibility is not established; B2 is blocked until B1 passes.** The
+**The mixed stack is incompatible; B2 is blocked until the new B1 passes.** The
 commands below make the eventual full installation reviewable, not authorized.
 
 ## Compatibility and evidence
@@ -13,14 +13,16 @@ The supplied `RUNNERB-INVENTORY.md` is a historical hash-match report, not a
 fresh probe: host resetter `1a47fe4`, guest witness `1faf05a`, identity helper
 `3e8cd8c`, baseline `runner-filtered-14`, idle/busy limits 150/150, no admission
 bundle. Common files and the witness/reset units match main. Egress hashes were
-not matched. Runner 2.338.2 has plain `bin`/`externals`. The imported checkout
-contains no historical resetter source; do not invent line citations for it.
-All source citations below refer to the `7eb5b90` tree, not an installed file.
+not matched. Runner 2.338.2 has plain `bin`/`externals`. The supplied
+`RUNNERB2-INPUT.md` resolves the historical caller: its installed-resetter
+excerpt at `1a47fe4`, lines 188-194, calls `worker_identity.py --probe "$1"`
+with **one argument**, accepts only exit 10 as absence and maps exit 2 to
+`Worker probe unknown`. Other source citations refer to the `7eb5b90` tree.
 
 | Guest / host combination | Assessment and source boundary |
 | --- | --- |
 | Installed witness/helper + installed `1a47fe4` resetter | Reported working legacy protocol; gaps mark DIRTY, scan failure/death still stops the bound runner. No new compatibility proof. |
-| Main witness + main helper, common.sh and witness unit unchanged, no admission; installed resetter | **Not approved for B1.** Witness itself has no admission dependency, but the helper CLI now requires `--probe RUNNER_DIR RUNNER_UID` (`deploy/runner/worker_identity.py:341-355`). A legacy `--probe RUNNER_DIR` caller exits 2, not absence 10, so resets refuse with an unknown Worker probe. Inventory's host config has no UID; inspect the actual old caller before claiming its ABI. |
+| Main witness + main helper, common.sh and witness unit unchanged, no admission; installed resetter | **Resolved: incompatible.** The helper requires `--probe RUNNER_DIR RUNNER_UID` (`deploy/runner/worker_identity.py:341-355`); the supplied one-argument caller exits 2, yielding `Worker probe unknown`. B1 cannot install the main witness under the unchanged host. |
 | Main witness/helper, old one-line identity config | **Incompatible even without admission:** exact two-line `RUNNER_DIR` then non-root `RUNNER_UID` config is mandatory (`worker_identity.py:79-100`). Config/layout changes invalidate an already pinned observer (`:116-132`); change only while stopped. |
 | Main resetter with old host config or without host-admission.sh | **Incompatible:** UID required before transport; helper sourced unconditionally (`deploy/runner/runner-reset.sh:18-35,99-102`). Adding admission guest files alone does not repair this. |
 | Main resetter/host-admission with legacy guest or without admission bundle | **Incompatible:** host calls fixed admission operations, matching session/receipts and UID-aware Worker probe (`deploy/runner/host-admission.sh:33-77,180-215`; `runner-reset.sh:196-208`). |
@@ -91,6 +93,8 @@ For staged/installed files use `sha256sum`, `stat -c '%u:%g %a %F %n'`,
 
 ## B0 — freeze inputs and establish a recoverable starting point
 
+B1 observes today's running stack first. Perform B0's pause/stop/backup/staging
+only after B1 passes, immediately before B2. Read-only inventory may precede B1.
 Before any service change, read the existing reset config privately, exact guest
 identity, storage and snapshot order. Require unprivileged/non-template, no extra
 mounts, audited rootfs identity, no protected guest ID, and no other operator.
@@ -98,26 +102,30 @@ Read `pct config "$VMID"`, `pct config "$VMID" --snapshot runner-filtered-14`,
 `pct listsnapshot "$VMID"` and `zfs list -t snapshot -o name,creation -s creation`.
 Also confirm enough storage for retained recovery material; delete nothing.
 
-**Recovery gate:** once a newer snapshot exists on the same ZFS rootfs, ordinary
-rollback to `runner-filtered-14` may be refused. Renaming a snapshot does not
-make it newest. Before B1/B2, the owner must review a storage-specific recovery
-procedure that preserves the candidate volume/snapshots and restores the exact
-`runner-filtered-14` disk/config, with task read-backs. That procedure is absent
-from the supplied inputs. Do not promise a working nondeleting rollback by
-writing `pct rollback` alone (`runner-reset-egress.md:295-298,1465-1469`).
+**Recovery gate:** on this ZFS rootfs, `pct rollback` refuses a non-newest snapshot.
+Use the October file-level recovery below (`RUNNERB2-INPUT.md`;
+`docs/CURRENT_STATE.md:627-637`), not rollback to `runner-filtered-14` after B2's
+snapshot. Before replacement, retain copies and SHA-256 of **every existing
+host and guest file B2 replaces**, outside guest rollback custody in `$E`.
+Use B2's manifest plus all affected unit drop-ins and the managed runner unit;
+include scripts, identity/admission/reset/egress configs and rendered rules.
+Record original absent paths, owner/group/mode/ACLs and unit enablement too.
+Each copied file must match its source hash; missing backups block B2.
 
 | Step | Command / read-only requirement | Read-back / gate |
 | --- | --- | --- |
-| B0.0 | Read `nl -ba "$LIB/runner-reset.sh"` privately, especially config parser and Worker probe. | Freeze its SHA-256 and exact caller/exit mapping. A directory-only probe makes B1 incompatible. Do this before any live mutation; never run a live reset as a compatibility test. |
+| B0.0 | Read installed script/config hashes privately against the supplied inventory and `RUNNERB2-INPUT.md`. | Freeze the pre-B tuple; drift requires review. The one-argument caller is resolved, not an open investigation. Never run a live reset as a compatibility test. |
 | B0.1 | Owner pauses new workflow submissions; read repository run queue and runner busy state through already-authorized GitHub access. | No queued/in-progress/waiting run; no concurrent dispatch/merge. Retain run IDs/status only. Local idle cannot prove the remote queue empty. |
 | B0.2 | `systemctl stop homelab-runner-reset.timer` | `systemctl show homelab-runner-reset.timer -p ActiveState`; require inactive. |
 | B0.3 | `systemctl disable homelab-runner-reset.timer` | `systemctl is-enabled homelab-runner-reset.timer`; require disabled (normally exit 1). |
 | B0.4 | Read `systemctl show homelab-runner-reset.service -p ActiveState -p Job -p Result` and `find "$HS" -mindepth 1 -maxdepth 1 -printf '%f\n'`. | Wait read-only for original reset completion. Require inactive, empty Job and **only reset.lock**. Any pending/STUCK/dirty-busy/receipt is a reconciliation gate, not something to remove for installation. |
 | B0.5 | `flock -n "$HS/reset.lock" true` | Exit 0 proves momentary availability; timer stays off, sole operator retained. Do not hold this lock across resetter invocations: they acquire it themselves. |
 | B0.6 | `pct exec "$VMID" -- systemctl show "$SVC" -p User -p Group -p DynamicUser -p ActiveState -p Job -p ExecStart -p ExecStop -p KillMode -p SendSIGKILL -p Restart -p UnitFileState` | Inspect privately; fixed non-root account, graceful stop, no automatic kill escalation. Check root-owned ancestry/ACLs of units, scripts and configs. |
-| B0.7 | `pct exec "$VMID" -- systemctl stop "$SVC"` | `unit_read "$SVC"` plus cgroup/original job; authenticated Worker absence using the **installed** helper's B0.0-verified CLI. Require empty managed service and no unmanaged Listener. Unknown probe blocks. |
+| B0.7 | `pct exec "$VMID" -- systemctl stop "$SVC"` | `unit_read "$SVC"` plus cgroup/original job; authenticated Worker absence using the **installed one-argument** helper (only exit 10 means absent). Require empty managed service and no unmanaged Listener. Unknown probe blocks. |
 | B0.8a | `install -d -o root -g root -m 0700 "$E/pre-B-host"` | Require previously absent destination; verify protected directory/ancestry. |
-| B0.8 | `cp -a --parents "$LIB/runner-reset.sh" "$LIB/common.sh" "$CFG/reset.conf" /etc/systemd/system/homelab-runner-reset.service /etc/systemd/system/homelab-runner-reset.timer /etc/systemd/system/homelab-runner-reset.service.d "$E/pre-B-host"` | Destination must be a newly prepared protected directory; compare every file hash, mode and all drop-ins. Record original enablement separately. Keep the inventory's `SNAPSHOT=runner-filtered-14`, 150/150 config intact here. |
+| B0.8, per existing host file | `cp -a --parents '<original-host-path>' "$E/pre-B-host"` | Compare SHA-256 and metadata for every host manifest file and drop-in, including any existing host-admission.sh. Preserve the original reset.conf with `SNAPSHOT=runner-filtered-14`, 150/150. |
+| B0.9a | `install -d -o root -g root -m 0700 "$E/pre-B-guest"` | Previously absent protected destination on the host, outside guest rollback custody. |
+| B0.9, per existing guest file | `pct pull "$VMID" '<original-guest-path>' '<unique-pre-B-guest-copy>'` | Under `$E/pre-B-guest`, compare host-copy SHA-256 with guest source SHA-256; record original path and metadata separately. Cover the entire guest manifest and affected units/drop-ins; record absence instead of fabricating a backup. |
 
 Stage reviewed main files on the host from an immutable checkout: require
 `git -C "$SRC" rev-parse HEAD` equals `$SHA` and a clean tree, then record
@@ -132,64 +140,55 @@ Create missing stage/backup parent directories separately using
 read their ancestry/mode. Preserve source file modes when comparing artifacts.
 
 B0 ends with owner confirmation of **existing** baseline `runner-filtered-14`,
-its exact disk/config, pre-B host manifest and recovery procedure. Do not create
-an extra B0 snapshot that invalidates its newest position. If B0 stops here,
-restore only changed service enablement after read-back and separate confirmation;
+its disk/config, pre-B host/guest backups and recovery procedure. Take no extra B0
+snapshot. If stopping here, restore changed service enablement after read-back and separate confirmation;
 no software has changed and no new baseline is claimed.
 
-## B1 — witness-only measurement gate
+## B1 — read-only measurement of today's installed stack
 
-The source answer is conditional at the missing historical caller boundary,
-not an unconditional yes. A UID-less probe is demonstrably rejected before
-reading config: `python3 -I -S deploy/runner/worker_identity.py --probe /synthetic-runner`
-exits 2. Main's correct caller passes both arguments and accepts only exit 10
-as absence (`runner-reset.sh:199-209`). Updating guest identity.conf alone cannot
-add the missing host argument. Do not add UID to an old strict host parser,
-wrap/patch its probe, or install main host-admission merely to make B1 appear valid.
+**Current outcome: B1 NOT RUN, B2 NOT RELEASED.** Wait until the separate CI
+pull request changing the full Go test command to `go test -p 4` (pending review)
+is merged and used by the measured runs. Observe the **installed** witness during
+the full Go test step over **at least five consecutive full CI runs**. B1 makes
+no live mutation: no witness/helper/config installation, host-script patch,
+shadow witness, service change or new snapshot; the existing resetter operates
+normally. Updating guest identity.conf cannot repair the resolved host ABI.
 
-**Current outcome: B1 NOT RUN, B2 NOT RELEASED.** If B0.0 confirms the legacy
-one-argument caller, there is no executable B1 with the stipulated unchanged
-host. Return that exact finding for a separately scoped, reviewed compatible
-measurement route; this documentation task implements no bridge/backport.
-If the historical read-back instead proves a compatible caller, retain that
-source/ABI evidence and amend/review this plan's B1 installation commands before
-installing. Do not skip B1 or treat inability to measure as a pass.
+Read the witness journal through the host using the established read-only
+guest-journal custody method, preserving it outside rollback custody **before
+each automatic rollback**. A final pull can miss the failing boot. Record run IDs,
+workflow SHA, exact Go command/parallelism, step UTC bounds, load/process count,
+per-boot installed hashes and journal coverage; count gap warnings and witness
+refusals for every full Go test step. Retain scoped errors/attempt durations,
+scan intervals, restarts, cancellations and reset/read-back results; no job stdout
+or credentials. Missing/truncated/rate-limited evidence blocks a pass. No rerun-only
+success counts; workload/version changes restart the five-run series.
 
-The measurement contract for that reviewed route is **N = 5 consecutive full
-real CI runs**, each including the entire Go build/vet/test step, with no gap
-warnings during that step **or the rest of the run**, no witness refusal/restart,
-no runner-shutdown cancellation and successful reset/read-back between runs.
-No rerun-only success counts. Record workflow SHA, Go command/package parallelism,
-load/process count, step UTC bounds, per-boot witness hashes and journal coverage.
-Keep `-p 4` pending unless actually merged and selected; any workload/version
-change restarts the five-run series and limits conclusions to that configuration.
+- **Zero gap warnings in every full Go test step and no witness refusal:**
+  proceed through B0 to B2, subject to its review and owner gates. Main's witness
+  is cheaper than the installed one, so this is a favourable signal by
+  **inference, not proof** that main will avoid gaps under that workload.
+- **Gaps persist:** B2's admission monitor is expected to cancel jobs as in
+  October. Stop and return the per-run counts and timing to the owner; **do not
+  deploy B2**. A refusal/restart or runner-shutdown cancellation also blocks
+  promotion. Preserve evidence; B1 changed no stack files to restore.
 
-Collect journal evidence on the host **before each automatic rollback** through
-the established read-only guest-journal custody method; a final journal pull can
-miss the failing boot. Missing/truncated/rate-limited evidence fails the series.
-Retain full scoped witness errors/attempt durations, gap counts, scan intervals
-and NRestarts; do not capture job stdout or credentials. The separate 3,000-process
+Do not relax freshness bounds or hide gaps. The separate 3,000-process
 p99 <=100 ms / >=4x benchmark remains required evidence, not a replacement for
 real CI (`runner-reset-egress.md:1252-1265`; `tests/ci/test_runner_scan_benchmark.py:53-107`).
-Any gap/cut/refusal stops promotion: preserve evidence, keep admission absent,
-return to the confirmed pre-B tuple using recovery below, investigate offline.
-Do not relax freshness bounds or hide gaps. The eventual B1 capture must bind
-its own `<new-baseline>`, UID config, zero witness and unchanged legacy boot
-policy; owner confirms that snapshot and read-backs before measurement. B1's
-snapshot/read-back procedure must be reviewed with the resolved compatibility route.
 
 ## B2 — full main bundle, contingent on a recorded B1 pass
 
-Re-enter B0's quiet window; recheck all hashes/latches, retain B1 evidence outside
-the guest, select a distinct `$NEW='<new-baseline>'`. Preserve 150/150 host limits
+Enter B0's quiet window after B1 passes; recheck hashes/latches, retain B1 evidence
+outside the guest, select a distinct `$NEW='<new-baseline>'`. Preserve 150/150 host limits
 unless the owner separately selects a change; do not silently restore October's
-30/60. Newest-snapshot recovery must already be resolved. Archive any prior
+30/60. B0's complete external backups must be verified. Archive any prior
 installation receipts only after reconciliation and a separate owner recovery
 decision; never move them aside to renew consumed bootstrap authority.
-Begin from a verified clean B1 restoration, with no jobs admitted afterward;
-retain its successful task/disk evidence. Inventory workspace, caches outside it,
-per-job logs and processes. If any job residue remains, stop for an exact cleanup
-and evidence-preservation procedure before capture. Setting a zero counter is
+Begin after the installed resetter's confirmed normal reset following the last
+B1 job, with no jobs admitted afterward; retain its task/disk evidence. Inventory
+workspace, caches outside it, per-job logs and processes. Residue requires an exact
+cleanup and evidence-preservation procedure before capture. Setting a zero counter is
 not cleaning a disk; never bless the post-measurement dirty guest as the baseline.
 
 Prepare protected stage files, each with its own hash and root:root mode:
@@ -335,41 +334,56 @@ Repeat the B1 five-full-run criterion with admission active, including the heavy
 Go step. Archive evidence outside rollback custody continuously. Any unexplained
 gap, cancellation, spurious veto or missing evidence blocks acceptance/promotion.
 
-## Recovery to runner-filtered-14 and the pre-B host tuple
+## Nondeleting recovery of the pre-B stack onto a new baseline
 
-Applies to a B1 failure, B2 failure or owner abandonment. Pause new runs; stop,
-then disable the host timer as separate B0 steps. Settle every original task and
-preserve host receipts/config/journal and guest witness/admission evidence.
-For B2, an already submitted stop is read back; do not issue another hold. If
-no stop exists, separately confirm `pct exec "$VMID" -- python3 -I -S "$LIB/admission.py" --hold`,
-then require stopped/empty read-back and Worker absence. For B1 use its verified
-legacy stop protocol. Never use a busy/unknown probe as absence.
+Applies after B2 changes or owner abandonment; a B1 failure only stops promotion.
+Follow the October precedent (`RUNNERB2-INPUT.md`; `docs/CURRENT_STATE.md:627-637`):
+file-level restore from B0's hash-recorded host/guest backups, then a **new newest
+baseline**. **No snapshot deletion, no recursive or forced rollback.** Preserve
+every snapshot, volume and B file; do not roll back to `runner-filtered-14`.
 
-After settlement, gracefully shut down once and read terminal success/stopped.
-**Storage precondition:** if `runner-filtered-14` is still newest on the audited
-rootfs, separately confirm `pct rollback "$VMID" runner-filtered-14`; read the
-original task, config and disk evidence. If newer B snapshots exist, stop here
-and use only the separately reviewed nondeleting retained-volume restore from
-B0. No `--force`, recursive rollback, snapshot deletion or renaming fiction.
-Until that recovery procedure exists, B0 cannot pass and deployment cannot start.
+Pause new runs; stop, then disable the host timer as separate B0 steps with
+read-back. Settle every original task and preserve host receipts/config/journal
+and guest witness/admission evidence outside rollback custody. Read back an
+already submitted stop; never issue another hold. With no stop and main admission
+installed, separately confirm
+`pct exec "$VMID" -- python3 -I -S "$LIB/admission.py" --hold` and require
+stopped/empty read-back and Worker absence. For a partial installation use the
+verified installed stop/probe protocol. Busy/unknown is never absence.
 
-Once the exact baseline-14 disk/config is restored, for each changed host file
-run `mv -T '<current-host-file>' '<unique-retained-B-file>'`, read its hash and
-absence, then separately `cp -a '<pre-B-host-file>' '<original-host-path>'` and
-verify hash/mode. Move added `host-admission.sh` aside; restore pre-B reset.conf,
-common/reset scripts, units and audited live override. Reconcile then move
-completed B receipts to unique protected evidence paths, one at a time, only
-under explicit recovery authorization; leave reset.lock's inode in place.
-Unsettled pending/STUCK is never moved away to enable old code.
+Each row/substep is **one mutation with intent, exact confirmation and read-back**.
+Repeat file/unit rows separately; runner stopped until R13, queue paused through R15.
 
-Reload host systemd once; read effective ExecStart, baseline-14 config, 150/150
-limits and hashes against B0. Start the restored guest once, read original task
-success/running, old witness/helper/config hashes, normalised runner layout,
-counter 0, no gap, absent admission units/drop-in and original enabled runner.
-Preserve all B snapshots/volumes/files; guest restoration supplies old files,
-not ad hoc deletion of admission files. Recheck no-sudo, egress and online/idle
-state before separate timer enable and start. Owner confirms baseline-14 and
-pre-B tuple restored; no acceptance result from B is carried over.
+| Step | One submission / restoration requirement | Read-back / gate |
+| --- | --- | --- |
+| R1, per active unit | `pct exec "$VMID" -- systemctl stop '<unit>'` | Stop admission-monitor timer first, then monitor/failure/boot-gate services and witness, as installed; each inactive, empty Job/PIDs/cgroup, original operations settled. |
+| R2, per main-only enabled unit | `pct exec "$VMID" -- systemctl disable '<unit>'` | Disabled; use B0's original-absence/enablement record. Do not disable retained pre-B dependencies. |
+| R3, per changed/added file | `mv -T '<current-file>' '<unique-retained-B-file>'` (via `pct exec` for guest files) | Retained SHA-256 and original absence; move main-only units, drop-ins, configs and host-admission.sh outside all active search paths. Preserve an external copy before any later reset. |
+| R4, per host file | `cp -a '<pre-B-host-copy>' '<original-host-path>'` | B0 SHA-256, ownership/mode/ACLs; restore common/reset scripts, reset.conf, units and live override. |
+| R5, per guest file/substep | Stage B0's external copy with B2.4, then restore with B2.5, separately. | Hash each stage and destination against B0; restore original metadata (each needed metadata change separately), witness/helper/common/egress files, configs, units and drop-ins. Originally absent paths stay absent. |
+| R6, separately per system | `systemctl daemon-reload` (via `pct exec` for guest) | Effective units match B0; no main-only admission dependency, host ExecStart is the original --live; timer still disabled/inactive. |
+| R7, per unit | `pct exec "$VMID" -- systemctl enable "$SVC"`; restore other units' original enablement separately. | Managed runner enabled as before but still stopped/empty; witness and egress enablement matches B0. |
+| R8 | `pct exec "$VMID" -- systemctl restart homelab-runner-egress.service` | Restored rules active; read nft table, verify no-sudo/egress controls, original protected layout and B0 hashes. |
+
+Reconcile then archive completed B receipts to unique protected evidence paths,
+one move/read-back at a time under exact recovery authorization; retain reset.lock's
+inode. Unsettled pending/STUCK is never moved away to enable old code. Inventory
+workspace, caches, logs and processes as in B2; residue requires a separately
+confirmed cleanup/evidence-preservation procedure before capture. A zero counter
+does not clean a disk. Select a distinct `$NEW='<new-recovery-baseline>'`.
+
+| Capture / resume step | One submission | Required read-back |
+| --- | --- | --- |
+| R9 | `pct exec "$VMID" -- "$LIB/job-witness.sh" --set-clean-baseline "$NEW" "$SVC" --confirm-runner-stopped` | Use the restored witness's verified baseline CLI; runner/witness inactive and old helper proves absence first. Read zero jobs/generation, exact clean baseline and protected modes. |
+| R10 | `pct shutdown "$VMID" --timeout 60 --forceStop 0` | Original task terminal success and guest stopped; no force stop. |
+| R11 | `pct snapshot "$VMID" "$NEW"` | Original task success, exact disk/config, snapshot list and ZFS order: **NEWEST**. Owner confirms; retain every older snapshot. |
+| R12 | `install -o root -g root -m 0600 '<staged-pre-B-reset.conf-with-new-SNAPSHOT>' "$CFG/reset.conf"` | Only `SNAPSHOT=` differs from B0 and equals `$NEW`; old parser/config and 150/150 retained. Hash/stat read-back; other restored manifest files match B0. |
+| R13 | `pct start "$VMID"` | Original task success/running; old witness ready, counter 0/no gap, original enabled runner online/idle, no admission dependency; recheck no-sudo/egress. No job admitted yet. |
+| R14 | `systemctl enable homelab-runner-reset.timer` | Enabled, inactive; settled host latches and restored live ExecStart. |
+| R15 | `systemctl start homelab-runner-reset.timer` | Active/next trigger, journal reads the new baseline without refusal; owner confirms restored pre-B behaviour on `$NEW`. |
+
+No acceptance result from B carries over. Take no newer diagnostic snapshot after
+R11; normal resets must target the new newest recovery baseline.
 
 ## What remains open
 
@@ -379,6 +393,7 @@ STUCK/dirty-busy tolerance, A4/provenance, unmanaged Listeners, writable binarie
 storage authenticity, updater transitions and the upstream `--once` assignment
 race remain open (`docs/CURRENT_STATE.md:645-661,715-718`). Main drains a matching
 authorized job but still vetoes uncertainty; it does not remove that tradeoff.
-The historical caller ABI, nondeleting baseline-14 recovery, live source hashes,
-pending `-p 4`, all fault/load/packet/required-check cells and independent review
-remain gates. No local tests, dry-run, HTTP success or source merge closes them.
+The historical caller and nondeleting recovery method are resolved by the supplied
+input; live source/backup hashes, merged `-p 4`, B1 measurements, all
+fault/load/packet/required-check cells and independent review remain gates.
+No local tests, dry-run, HTTP success or source merge closes them.
