@@ -1,12 +1,18 @@
 # W12 gates and OPEN items (PR-H, documentation only)
 
+**On hold since 2026-11-10 (board D40, [record](../design/controller-kanban-boundary-owner-decision-20261110.md)).** The owner chose the
+Controller as the executor behind Hermes Kanban. This path is frozen and
+preserved: nothing here is prepared, requested or run until the owner reopens
+it, and every cell keeps its recorded state.
+
 This register authorizes nothing and closes no live cell. Every live effect
 requires the owner's immediate exact confirmation of target, credential
 reference and window. Use the [runbook](w12-operator-runbook.md) and
 [receipt templates](w12-receipt-templates.md). Entries are based on the
 [revision 5 design](../design/w12-custody-enrollment.md), all D1–D16 in section 7,
 all section 9 risks (including 2a), and the
-[later owner decisions](../design/w12-owner-decisions-20261101.md).
+[later owner decisions](../design/w12-owner-decisions-20261101.md) and the
+[owner decisions of 2026-11-10](../design/w12-owner-decisions-20261110.md).
 
 Design-level approval of all recommendations is recorded. D8/D11 were delegated
 and resolved; rehearsal creation is reported, not independently verified here.
@@ -20,7 +26,7 @@ or prerequisite that must be resolved before its dependent step.
 | Gate / design reference | Current boundary or OPEN item | Blocks | Evidence, decision or source change needed |
 | --- | --- | --- | --- |
 | Immediate owner authorization, all steps | **OPEN per effect**, including reads/launches/model calls under their scopes; this text supplies none. | Every live step, rollback, removal, rotation and emergency action | Owner's exact action/target/private binding, credential reference, budget/window; durable intent before one submission and original-record readback. |
-| Exact source, W10 and W11, 5.4 L0; 9.11 | **OPEN**; board/provenance claims are attributed. W11 rollback does not establish W12 readiness. | L0, R0, S1, S0-L, S3 | Immutable candidate review/CI and pin sheet; W10 actual artifact/installation evidence; W11 receipt or specifically accepted residual, never inferred closure. |
+| Exact source, W10 and W11, 5.4 L0; 9.11 | **OPEN**; board/provenance claims are attributed. W11 rollback does not establish W12 readiness. W11 item only: the owner explicitly accepted the residual for the W12 L0 gate on 2026-11-10; W11 itself, A01 and C-01 stay OPEN. | L0, R0, S1, S0-L, S3 | Immutable candidate review/CI and pin sheet; W10 actual artifact/installation evidence. The W11 item is met by the recorded acceptance, not by closure; a wider scope needs another owner statement. |
 | S0-R pre-merge gate, 5.3/6/8 | **OPEN; G2/G3 BLOCKED.** No live helper rehearsal mode. | PR-G2 merge; PR-G3 and all live helper uses/S3 | Real stdin/EOF and no-logging results, original net0/task semantics, H/G exhaustion/lost-remote evidence, service/socket failure cases, secret and worktree readbacks; named verifier acceptance plus required exact-source code reviews/CI. |
 | PR-G2/G3 merged interface, section 8 | **BLOCKED in merged G1**: observe/enroll/verify/destroy-key/prepare return not-implemented exit 2. | Enroll entry/E1a–E3a, E4, Prepare, D12; successful S3 | Accepted S0-R results and reviewed G2/G3 merge. Do not execute direct child shapes on a live worker as a bypass. |
 | D1; 4.3 | Design approved; **OPEN installed** dedicated account/static launcher/no-argument sudo and stopped-issuer contract. | R0, L3/L4, S1, rotation | Compiled identity/layout agreement, installed hashes, sudo no arguments/environment policy and real privilege/exec/exit checks. No Hermes secret env. |
@@ -30,7 +36,7 @@ or prerequisite that must be resolved before its dependent step.
 | D5; 4.5/5.5 | W12 literal-address design approved; **OPEN private values** and absence/fresh-host proof. | L4 and next batches | Owner supplies exact private slot/address in policy range; no real values in docs. Generation-serial DNS for production is future work. |
 | D6; 4.6 | W12 rootfs custody design approved; **OPEN installed durability/space**. | L3/L5/S3-e/f; production | Disjoint private root, at least recommended 2 GiB free and verified filesystem behavior; dedicated coordinated volume before production. |
 | D7; 4.7 | Worker-tier credential design approved; **OPEN credential supply/delivery/revocation evidence**. | E2e/E4/S3-d and rotation | Owner supplies named private reference only; selected harness matches compiled worker-tools names, no hypervisor credentials on worker. |
-| D8; 5.1 | Resolved: owner single operator, Antigravity read-only verifier; **OPEN availability/access grant**. | R0 and every verified stage | Named non-author verifier with exact private read scope. If unavailable, wait; no substitute adopted. |
+| D8; 5.1 | Resolved: owner single operator, Antigravity read-only verifier. For S0-L and S3 a non-author reviewer session on the review guest may be named instead (owner delegation of 2026-11-10; the arrangement the owner designated for S0-R). **OPEN availability/access grant and per-stage naming**. | R0 and every verified stage | One non-author verifier named before the stage starts, with exact private read scope. If it is unavailable, wait; no further substitute is adopted and a REJECT is not replaced by a second verifier's verdict. |
 | D9; 5.4/6; 9.5 | Sticky hold approved; **OPEN actual Kanban enforcement**. | S2, S3-b/c/d | Scratch proof of no launch until separately authorized unblock of same card/attempt. Start before E5 causes UNKNOWN/global block. |
 | D10; 4.6/9.7 | Design approved to create policy before production; **OPEN archival policy**. | Production, not permission for extra W12 transfers | 1 GiB total quota, 64 MiB charged per attempted key, 16 keys, no reclamation. Reviewed archival/volume policy required. |
 | D11; 4.1 | Resolved: repository sanitized receipts and PVE large-pool root-only private custody; **OPEN actual grants and secret-free evidence checks**. | R0 and receipts/L5 | Exact private paths stay in owner notes; verify root-only custody. Runtime custody is separate. No hashes of secret-bearing evidence; ACL exports are never hashed into receipts. |

@@ -1,5 +1,11 @@
 # Standard worker template 3900: rebuild plan (proposal)
 
+**On hold since 2026-11-10 (board D40, [record](../design/controller-kanban-boundary-owner-decision-20261110.md)).** The owner chose the
+Controller as the executor behind Hermes Kanban. This path is frozen and
+preserved: nothing here is prepared, requested or run until the owner reopens
+it, and every cell keeps its recorded state. In particular, 3900 is not rebuilt
+while it is unknown which template the Controller clones.
+
 **Status: plan only.** Nothing here builds, replaces or deletes a template. Each
 destructive or live step needs the owner's exact confirmation at that moment
 (AGENTS.md; design D4), with durable intent recorded before the submission, one
@@ -20,14 +26,18 @@ stock image needs fixed: no host keys, no stock `ssh.service.requires` link,
 collision-free accounts, same-release Git, and the package index was unsigned in
 the rehearsal's host chroot.
 
-## Inputs still needed from the owner
+## Inputs
+
+The owner answered the version and egress questions on 2026-11-10
+([record](../design/w12-owner-decisions-20261110.md)). No step is authorized by
+that answer.
 
 | Input | State |
 | --- | --- |
-| Harness versions and sources (Codex, Claude Code, OpenCode) | Unconfirmed defaults were proposed by the orchestrator (Codex 0.166.0, Claude Code 2.1.316, OpenCode 1.19.5); the owner must confirm exact versions and verified sources |
+| Harness versions and sources (Codex, Claude Code, OpenCode) | Owner decision: the latest stable release of each when the command file is prepared. The command file pins the exact version and the published integrity digest, the build verifies both, and the receipt records them. Read on 2026-11-10 and resolved again when the file is frozen: Codex 0.167.0, Claude Code 2.1.322, OpenCode 1.19.5 |
 | tmux and Git | Ubuntu 24.04 release-pocket packages with exact versions, installed from a signature-verified index |
 | `homelab-run-agent` and `homelab-worker-tools` binaries | Reproducible-build records are W10/D15 items and are still pending; the manifest entries are unresolved |
-| Network egress for the build container | Owner decision |
+| Network egress for the build container | Owner decision: allowed for the scratch build container during steps 1 and 2. Steps 5 and 7b stay without network |
 | DeepSeek harness | Reported by the owner as shelved; not in this template |
 
 ## Steps

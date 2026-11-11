@@ -136,21 +136,41 @@ carry over.
 
 ## Project invariants
 
-- Scheduling and execution are owned by Hermes Kanban and its agents (planner,
-  scheduler/runner profiles). Worker instances (VMID 3000-3899) are created and
-  destroyed, and runs are started, cancelled and collected, only through the
-  homelab-ops-mcp tools and the forced-command homelab-run-agent; the platform (the
-  codex-workers Proxmox pool and restricted token, tag checks, SSH forced commands,
-  per-run isolation, deployment-configured limits) enforces what an agent can touch,
-  not agent prompts. Protocol adapters and UIs never become a second scheduler or call
-  Proxmox/K3s directly. The legacy Controller (LXC210) is frozen: it accepts no new
-  tasks, is not destroyed, and its code is preserved. UNKNOWN is a reconciliation
-  state, never permission to replay a mutation; an operation of unknown outcome is
-  settled only by reading back the platform's own record (Proxmox tags, run-agent run
-  records), never by repeating it.
+- Scheduling is owned by Hermes Kanban and its agents (planner, scheduler/runner
+  profiles): which task runs, its priority, its record and its control. Execution is
+  owned by the Controller (LXC210), by the owner's decision of 2026-11-10 (board D40,
+  [record](docs/design/controller-kanban-boundary-owner-decision-20261110.md)): it alone
+  creates and destroys worker instances (VMID 3000-3899) and starts, cancels and
+  collects runs. Hermes instructs it only at task level through the MCP gateway, one
+  Controller task per Kanban card attempt, with the card attempt's identifier as the
+  idempotency key. Execution state is authoritative in the Controller; a card stores
+  the task identifier and mirrors the state. On this path the Hermes guest holds the
+  gateway's request credential and no Proxmox, Kubernetes or worker SSH credential.
+  The platform (the gateway's principal and tool allowlist, the scope of the
+  Controller's Proxmox token, the worker VMID range, per-run isolation,
+  deployment-configured limits) enforces what an agent can touch, not agent prompts.
+  Protocol adapters and UIs never become a second scheduler or call Proxmox/K3s
+  directly.
+- D40 is the decided direction, not the deployed state. Hermes is connected to the
+  Controller only after the revival slices have passed the merge gate, the legacy
+  UNKNOWN rows are settled and the scope of the Controller's Proxmox token is checked.
+  Until then only the revival lane named on the board works on the Controller,
+  operates its guest and submits anything to it (board D39,
+  [record](docs/design/controller-revival-owner-decisions-20261110.md)); every other
+  agent does not touch it. LXC210 is not destroyed, and its database and code are
+  preserved. The former worker path (the homelab-ops-mcp tools, the forced-command
+  homelab-run-agent and the W12 enrollment documents) is frozen and preserved: nothing
+  of it is deleted, no live step of it is prepared or run, and it creates no guest in
+  the worker range.
+- UNKNOWN is a reconciliation state, never permission to replay a mutation; an
+  operation of unknown outcome is settled only by reading back the platform's own
+  record (Proxmox tags and task records, Kubernetes objects, run-agent run records),
+  never by repeating it.
 - H-D3: guest `<hermes-guest>` additionally runs the Kanban dispatcher and one local stdio MCP
   server. It still has no terminal, code-execution, browser or coding-CLI toolsets, no
-  Proxmox root access and no generic shell key.
+  Proxmox root access and no generic shell key. That stdio server is the frozen worker
+  path's; how the guest reaches the Controller's gateway under D40 is not designed yet,
+  and H-D3 is restated with that design.
 - Keep durable task, attempt and Session-generation identity idempotent. `UNKNOWN` is a
   reconciliation state, never permission to replay a mutation or tool action.
 - VMID ranges: workers 3000-3899, templates 3900-3902, key-source template 3990,

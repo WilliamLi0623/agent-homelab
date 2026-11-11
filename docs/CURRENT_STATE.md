@@ -1,5 +1,398 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-11-10, CI accepting runs again after a five-day outage, S0-L partial, plan re-sequenced
+
+Updated by the orchestrator at source `main` `74ae5a3` on `agent/board-20261110`;
+the merges, the ruleset finding and the witness section were brought up to
+`main` `6fad4fa` at 20:45Z on 2026-11-10.
+Facts come from merged pull requests, their review records, GitHub API
+read-backs and read-only host read-backs on 2026-11-10 (UTC). This checkpoint
+authorizes nothing, grants no publication approval, closes no V3-ACC row and
+leaves A01/C-01 **OPEN**. Owner-run live steps are reported from the owner's
+own output and the orchestrator's later read-only read-back. The owner's
+replies of 2026-11-10 are in their own
+[decision record](design/w12-owner-decisions-20261110.md); the later decisions
+of that day on the legacy Controller are in
+[a second record](design/controller-revival-owner-decisions-20261110.md) and
+[a third](design/controller-kanban-boundary-owner-decision-20261110.md).
+
+### State
+
+- **CI was unavailable from 2026-11-06 to 2026-11-10; the no-merge default
+  stays until a run succeeds on the commit in question.** The last successful
+  run before the outage is 2026-11-05T01:32Z. From 2026-11-06T00:19Z every run
+  the orchestrator inspected ended in `startup_failure` with zero jobs, under a
+  placeholder workflow that GitHub names `BuildFailed`; such runs could not be
+  rerun. Observations from diagnostic pull request #166 (closed, never merged):
+  a push to a branch that no workflow listens to also produced such a run, and
+  two added one-step workflows (one self-hosted, one hosted) were never
+  registered. Over the same period the API answered branch-protection and
+  ruleset reads with a plan-upgrade message. **Inference, not confirmed:** the
+  cause was on the account or repository side rather than in `ci.yml` or in the
+  choice of runner. GitHub's internal order of evaluation is not visible, so
+  this does not exclude every workflow-related cause; a move of jobs to the
+  self-hosted runner is simply not an evidenced remedy. The owner reports that
+  an account benefit lapsed; the orchestrator cannot read billing.
+- **Recovery, as observed:** a manual dispatch of the CI workflow on `main` at
+  2026-11-10T05:31:53Z was accepted as a run of the registered workflow with
+  real jobs. Nothing in the repository was changed to obtain this. Branch
+  protection reads still return the plan-upgrade message, so **`main` has no
+  readable server-side protection** and the merge gate is procedural: each
+  merge records the successful run on its exact head commit.
+- **First run after recovery (`main`, `74ae5a3`):** run 42762705028. The
+  hosted jobs succeeded. The self-hosted Go build, vet and test job was cut
+  off at 05:35:56Z: the runner's job witness exited on an error in its scan
+  of exiting processes, which stops the runner service by design. The host's
+  resetter restored the guest by 05:45Z without intervention, and the
+  remaining self-hosted jobs (race detector, supported packages under a
+  restrictive umask, Python and provisioning contracts) then succeeded. A
+  rerun of only the failed job succeeded at 06:38Z, so **the run concluded
+  successfully on its second attempt and `74ae5a3` now has a CI result.**
+  The interruption was an availability defect of the witness, not a test
+  failure. From dispatch to the final result took 67 minutes on the single
+  runner, including the interruption and the rerun.
+- **Second stop, a stated cause and the ruleset (later on 2026-11-10).** In
+  run 42770922983 (#165's head) nine jobs succeeded and the last one, the
+  hosted `CI required result`, was not started: its annotation said that the
+  job was not started because the account was locked for a billing issue.
+  That is the first direct statement of a cause. It fits the outage of
+  2026-11-06 as well, which the orchestrator has not shown separately. The
+  owner changed the account's plan, and a dispatch at 07:42Z was accepted
+  with real jobs. Since then the repository's ruleset is
+  readable and enforced: `main` refuses deletion and non-fast-forward updates
+  and requires the status check `CI required result`, so a pull request is
+  blocked until that job succeeds on its head commit. This supersedes the
+  statement above that `main` has no readable server-side protection; the
+  procedural gate stays in addition. One loss: the orchestrator reran that
+  single unstarted job at 07:37Z while the lock was active, and the refused
+  rerun replaced the run's nine recorded successes with a `startup_failure`
+  and zero jobs. A partly successful run is not rerun while runs are being
+  refused.
+- **Owner decision on CI runners (2026-11-10): no GitHub-hosted job remains.**
+  `ci.yml` on `main` runs six light jobs on hosted runners (the 2026-10-29
+  speed-up); on a private repository each start is billed as a full minute.
+  The orchestrator had said it would watch that usage and did not; it cannot
+  read billing. The change that routes every job to the self-hosted runner,
+  with job ids and names unchanged so that the required check keeps its
+  context, was approved by both reviewers on `3496ae6` and merged as #167
+  (`022544e`) on 2026-11-10. The sentence above describes `main` before that
+  merge. The change claims no measured saving and lengthens each run on the
+  single runner.
+- **Merged without any CI result (2026-11-07 to 2026-11-09):** #157, #160 and
+  #161 (documentation only); #158 and #159 (token ACL checker); #162 (firewall
+  window tool and two one-line script changes); #163 (tests). Each was reviewed
+  on an exact commit, but a clean merge state during the outage meant that no
+  check ran, not that checks passed. Between the last merge with CI
+  (`2a36367`) and `74ae5a3` no Go, UI or workflow file changed; the
+  non-documentation delta is seven files under `scripts/`,
+  `tests/provisioning/` and `tools/provisioning/`. Compensating run on
+  2026-11-10, on an exact export of `74ae5a3` on the orchestrator's coding
+  guest: `scripts/run-python-contracts.py` passed every shard except two tests
+  that need a Git repository, which the export was not; both passed when rerun
+  inside a scratch repository holding the same tree. This is not a CI result
+  and closes no gate.
+- **Merged since the 2026-11-01 checkpoint:** #147 that checkpoint; #148,
+  #151, #153, #155 the S0-R rehearsal records; #149, #150, #152 defects the
+  rehearsal exposed (identifier forms, the per-effect workload bundle path,
+  `ssh.socket` reached through `requires` and `upholds`); #156 the owner's
+  decision on the S0-R merge gate; #154 the helper's live subcommands G2 and G3
+  as source against fake executables; #157 the DeepSeek harness design
+  (**shelved by the owner on 2026-11-08**); #158, #159 the ACL checker accepting
+  the installed PVE field shapes; #160 the L1 partial receipt; #161 the plans
+  for a read-only `observe` and for the template rebuild; #162 the owner-run
+  firewall window tool; #163 tests pinning the A05 target guards.
+- **S0-R (R0):** three verifier passes ended in REJECT. On 2026-11-04 the owner
+  accepted the residual risk for the G2/G3 **source merge only**
+  ([record](provisioning/s0r-owner-risk-acceptance-20261104.md)). S0-R remains
+  not verifier-accepted, every open cell is carried forward with its original
+  criterion, and that acceptance covers no later live stage.
+- **Owner-run steps taken so far, all partial.** Each was a separately
+  confirmed single step that collects evidence for a carried cell. None of them
+  shows that a prerequisite earlier in the runbook order has passed.
+  - **L1 (cell C01):** the owner minted the restricted identity and token on
+    2026-11-07. The offline ACL check passed after #158 and #159. The
+    [receipt](provisioning/s0l-l1-receipt-20261108.md) is blocked: eight items
+    are unknown, and separately it has no verifier sign-off.
+  - **A05:** only the refusal probe ran. The partial receipt is #164 (merged,
+    `6fad4fa`).
+    The installed-helper run and the verifier gate are outstanding.
+  - **A33 (named firewall group window on the rehearsal guest):** four owner
+    runs, none enforced. Three were refused before any change: the host's
+    `iptables` alternative was the legacy backend (the documents had assumed
+    nf_tables; the owner switched it and logged the intent), and then the
+    nf_tables backend printed nothing for an empty rule set, which the tool
+    read as malformed (fixed in #165, approved by both reviewers, merged as
+    `d7cdb8d`). The
+    fourth run ended **UNKNOWN**: the tool compares the bridge's hardware
+    address, which changes when the first port attaches, so its identity check
+    failed after the attach; the rollback and the fallback timer use the same
+    check and failed the same way.
+  - **Residue of the UNKNOWN run, removed on 2026-11-10:** the run left the
+    window's `net0` on the rehearsal guest and that guest's firewall port on
+    the rehearsal bridge. The owner confirmed the removal and ran one prepared
+    block at 05:51Z: intent line, a guard that the configuration was exactly
+    the recorded residue, one `pct set --delete net0`, and a read-back that
+    reported `RESULT: CLEAN`. The orchestrator's own read-only read-back
+    afterwards found no network device and no pending change on the guest, an
+    empty bridge whose hardware address is all-zero again with the same
+    interface index, the firewall disabled, no group or host firewall file
+    and no window unit. This is the state found, not a trace of everything the
+    run did. The marker and the evidence directory of the run are retained,
+    so the next window uses a new operator directory.
+- **Host firewall backend:** the host stays on the nf_tables alternative
+  (owner decision of 2026-11-10).
+- **The ruleset refused #165 after a successful dispatched run.** On #165's
+  head commit `5dd9ca4` the dispatched run 42777206890 succeeded in every job,
+  `CI required result` included, and the merge was still refused as against
+  the base branch policy. That commit also carries the older check of the
+  same name from the refused run 42770922983. The orchestrator closed and
+  reopened #165 at 16:12Z to obtain a run of the `pull_request` event
+  (42852206634). That run succeeded and the merge was then accepted; #167 and
+  #164 were merged the same way. Observed rule, three cases: the ruleset
+  accepts the result of a `pull_request` run on the head commit and did not
+  accept a dispatched one. GitHub's reason is not established. A pull request
+  therefore gets its run by being opened, or closed and reopened; no bypass
+  was used.
+- **Merged on 2026-11-10 after the recovery:** #165 (`d7cdb8d`), #167
+  (`022544e`) and #164 (`6fad4fa`), each on a successful `pull_request` run
+  on its exact head commit, one at a time.
+- **Open pull requests:** #67 only (draft, shelved since 2026-10-15). Not yet
+  pull requests: this checkpoint; the bridge identity fix with the
+  preflight-only mode (`af1b06e`, approved by both reviewers; its base #165
+  is now on `main`); the witness change below (`f8f7ef8`).
+- **The runner's job witness cut a running job four times on 2026-11-10.**
+  Each time the step running the Go tests of the job `Go build, vet and test`
+  ended as cancelled, not failed: run 42762705028 at 05:35Z, run 42862037406
+  (#167) at 17:22Z, run 42875791663 (the push run of `022544e`) at 19:09Z and
+  run 42875890675 (#164) at 19:28Z, the last three about four minutes into
+  the step. In each case the host's journal shows the resetter reporting the
+  witness as unavailable with a recorded observation gap and treating the
+  guest as dirty. That report does not mark the cut by itself: in the fourth
+  case it was already present before the job started, and the resetter read
+  the witness as inactive or stalled 13 seconds before the step ended as
+  cancelled. The witness's own log lines exist
+  for the first case only (supplied to the analysis below); for the other
+  three the guest's journal was lost with the rollback, so their attribution
+  to the same scan error is by likeness, not read. The resetter restored the
+  guest each time, and a rerun of only the cancelled job succeeded for the
+  dispatched run and the two pull request runs; the push run of `022544e`
+  has not been rerun and shows a failure that is not a test failure. Between
+  17:22Z and 20:33Z that job was cut in three of five attempts. Why the rate
+  rose is not established; the job ran on the self-hosted runner before #167
+  as well.
+  - **Analysis** (a read-only session on the implementation guest, against
+    the installed files supplied by hash): the installed witness is
+    `worker_identity.py` as of `3e8cd8c` and `job-witness.sh` as of `1faf05a`,
+    older than `main`. Its scan raises on ordinary process teardown (an empty
+    or shrinking task listing, a task leader gone from the listing); three
+    failed scans, or one second, end the witness, and the runner is bound to
+    it. `main` already retries the empty listing and still stops on the other
+    two observations. The analysis reproduced those with real process churn.
+    It studied the first incident only and could not establish what ended it.
+  - **Source change:** `f8f7ef8` on `agent/wittear-20261110` (base `022544e`)
+    retries a change that is demonstrably teardown (every task terminal, pins
+    unchanged, no new task, the leader's own record still pinned) inside the
+    existing 0.5 s budget and keeps every other refusal; the failed-scan log
+    line gains the attempt number and duration. Both non-author reviews
+    approve that commit, with one optional remark on how the mutation count
+    is worded. It is source only and it does not show that the incidents
+    would have been avoided.
+  - **Not decided (owner):** how a changed witness reaches the runner. `main`
+    is not a drop-in for the installed files, and the fuller W11 behaviour was
+    rolled back on 2026-10-27 because it cancelled jobs. Any path ends in a
+    new owner-confirmed baseline. Until then the rule stands: wait for the
+    reset and a clear latch, rerun only the cancelled job, and never read a
+    cancelled step as a test failure.
+- **Housekeeping on 2026-11-10:** host root filesystem 90% used, review guest
+  root 81%. The owner approved one retirement batch under the criteria of the
+  decision record. It removed 101 clean worktrees whose branches were merged,
+  with their local branches; the manifest is kept outside the repository. 34
+  further entries met the criteria but were left because a process or another
+  session was inside them. Remote branches, recovery refs, backups and
+  sessions were not touched.
+
+### Legacy Controller: freeze lifted (D39, owner decision of 2026-11-10)
+
+The owner started a Codex CLI session on the implementation guest to restore
+the legacy Controller, then asked the orchestrator to assess it, and decided
+on three points ([record](design/controller-revival-owner-decisions-20261110.md)):
+the freeze is lifted, the implementation guest keeps the root access to the
+host that the owner gave it for this work, and the orchestrator decides on
+the session's edits to the codex-b entry point and the review lane registry
+(both kept).
+
+- **Deployed state, read at about 07:55Z:** unchanged. The Controller service on
+  LXC210 is the process started on 2026-10-04, with the same binary. Nothing
+  of the revival work is in service.
+- **Source state:** an uncommitted candidate on the implementation guest
+  (slices R1 to R3); codex-b gave CHANGES_REQUESTED on its tree `573283a`.
+  Later slices (result custody, worker authentication, cancellation) are in
+  progress or not started. Nothing has been delivered to the orchestrator.
+- **What did not change:** the rules for live changes, the ban on replaying
+  `UNKNOWN` (the legacy database holds 18 such rows), the ban on destroying
+  LXC210, and the merge gate (signed commits imported by the orchestrator,
+  two non-author reviews of the exact commit, CI on the exact head).
+- **Scheduling boundary:** open when D39 was recorded, decided later the same
+  day (D40, next section).
+- **Shared capacity:** the lane shares the implementation guest's disk and the
+  codex-b quota with the orchestrator's work. That guest's root filesystem
+  was 97% used at 16:08Z.
+
+### Kanban schedules, the Controller executes (D40, owner decision of 2026-11-10)
+
+The owner proposed keeping Kanban as the record and control of every task
+while Hermes has workers created and removed through the Controller, asked
+for a comparison, and agreed to the orchestrator's recommendation
+([record](design/controller-kanban-boundary-owner-decision-20261110.md)).
+
+- **Decided:** Hermes Kanban keeps what is to be done, priority, record and
+  control. The Controller executes. Hermes instructs it at task level through
+  the existing MCP gateway, one Controller task per card attempt. A
+  Controller interface that only creates and removes workers is not adopted.
+- **Four conditions:** execution state is authoritative in the Controller,
+  with the card attempt's identifier as the idempotency key; the scope of the
+  Controller's Proxmox token is checked and narrowed if it is too wide;
+  Hermes is connected only after R1 to R5 have passed the gate and the 18
+  legacy `UNKNOWN` rows are settled; the D38 worker path (`homelab-ops-mcp`,
+  `homelab-run-agent`, the enrollment helper, the W12 documents) is frozen
+  and preserved, nothing deleted.
+- **State:** a direction. Nothing is connected and nothing was deployed. The
+  Controller's token scope, the template it clones and its Kubernetes state
+  have not been read by the orchestrator.
+- **W12:** its remaining owner steps are on hold; the record lists each item
+  as on hold, reusable or still needed. Every W12 cell keeps its recorded
+  state. The four W12 documents an operator would act on carry an on-hold
+  notice.
+- **Template 3900 is not rebuilt** while it is unknown which template the
+  Controller clones: both paths use the worker range and the template range.
+- **Still to be written:** the card-to-task mapping (cancel, retry, several
+  attempts, how the Hermes guest reaches the gateway, H-D3 restated), and the
+  correction of the documents that describe D38's worker path as selected.
+
+### What this stretch showed
+
+1. Each live window attempt exposed exactly one new difference between the
+   tool's fake and the real host (backend, empty output, bridge address), at
+   the cost of one owner round trip each. The fakes were written from
+   documentation, not from recorded host output.
+2. The owner's time is the bottleneck: every live step is an owner paste of a
+   command prepared by the orchestrator.
+3. The merge gate was only as strong as the hosting plan: when CI stopped, a
+   clean merge state hid the absence of checks.
+
+### Re-sequenced plan (order of work; no authorization follows from it)
+
+**Changed by D40 later on 2026-11-10.** P1 item 4 and all of P2 below are on
+hold with the D38 worker path; their text is kept as the state in which they
+stopped. P0, P1 items 1 to 3 and 5, and P3 stand. The order on the Controller
+path, none of it authorized by this list:
+
+1. The revival lane delivers R1 to R5 as patches on an exact base; each passes
+   import as a signed commit, both non-author reviews and CI.
+2. The lane proposes, row by row, how the 18 legacy `UNKNOWN` rows are settled
+   from the platform's own records; the owner confirms any live step.
+3. Read-only facts about the deployed Controller: the scope of its Proxmox
+   token (checked offline with the ACL checker once the owner exports the
+   ACL), the template it clones, and the state of its Kubernetes cluster.
+4. The card-to-task mapping design, reviewed, and with it the correction of
+   the documents that describe D38's worker path as selected.
+5. Only then: the Hermes deployment gates and a connection, each live step
+   under the owner's exact confirmation.
+
+**P0, restore the foundation.**
+
+1. CI on `main` first, because seven merges were unverified: done on
+   2026-11-10 (above). #165, #167 and #164 are merged; then this checkpoint,
+   the bridge fix and the witness change, one at a time on the single
+   runner. A merge needs a successful `pull_request` run on its exact head
+   commit.
+2. Done on 2026-11-10: the owner removed the residue `net0` and the
+   read-back is clean (above). The attached-state observations are kept in a
+   private directory, and sanitized copies are test input for P1.
+
+**P1, make the owner-run tools right before the next live run (no owner
+needed).**
+
+1. Fix the bridge identity check (interface index only) with a failing test
+   first and a fake that changes the bridge address on attach. Implemented,
+   approved by both reviewers.
+2. Add a read-only preflight-only mode to the window tool, and derive the
+   fake's outputs from sanitized recordings of the real host. Implemented in
+   the same candidate. Rule from now on: no mutating window until
+   a preflight-only pass is clean on the target host.
+3. Write the A33 partial receipt for the UNKNOWN run and the backend finding.
+4. Prepare one reviewed owner sheet per session instead of single commands:
+   preflight-only, window, the read-only L1 unknowns, the helper installation
+   for A05, the A31 observation.
+5. Diagnose the witness scan failure that cancelled the first job after
+   recovery, with a regression test before any fix; a changed witness reaches
+   the runner only through a new owner-confirmed baseline. Diagnosed, and a
+   source change is approved by both reviewers (`f8f7ef8`, above); the path
+   to the runner is in the owner queue.
+
+**P2, the critical path to the first live path (owner-gated; on hold since
+D40).** The runbook
+order is unchanged and no change to it is proposed: freeze L0 and pin L0b →
+R0 (S0-R) → isolated S1 and S2 → S0-L (L1, L1b, L2, L3, L4, L5) → S3-a to
+S3-g. Where each stands:
+
+- **L0 and L0b:** open. The W11 item of the L0 gate is met by the owner's
+  explicit acceptance of the residual on 2026-11-10, for that gate only. The
+  candidate review and CI with a pin sheet and the actual W10 artifact and
+  installation evidence (D15) are still required.
+- **R0:** not verifier-accepted. Its re-test list is the carried cells; the
+  owner-run steps above collect evidence for some of them and close none.
+  S1 requires R0, so nothing after R0 starts on the strength of those steps.
+- **S1, S2:** not started.
+- **S0-L:** L1 partial as above; L2 needs the rebuild, whose version and
+  egress inputs the owner gave on 2026-11-10 and whose Go binaries still wait
+  for W10.
+- **Verifier (D8):** resolved on 2026-11-01 as the Antigravity role, with the
+  rule that a stage waits if the role is unavailable. Its availability and
+  access grant have stayed open and it has not been exercised for W12. On
+  2026-11-10 the owner delegated the naming for S0-L and S3 to the
+  orchestrator, which names a non-author reviewer session on the review guest
+  (the arrangement the owner designated for S0-R), one verifier per stage,
+  named before the stage starts. The wait rule stands: an unavailable verifier
+  blocks the stage, and a REJECT is not replaced by another verifier's
+  verdict. **This remains the largest schedule risk**, because the S0-R
+  verifier rejected three passes and each verified stage needs a sign-off.
+
+Offline work that was to start before D40 and is not started now: the W10
+reproducible-build prerequisite plan, the template rebuild command file, and
+the read-only `observe` design. The A31 observation uses the host's local
+`pvesh` (decision record).
+
+**P3, parked until the owner reopens them (no work is spent here):** the
+DeepSeek harness, #67, JIT phase 2, the pre-warmed cache idea, the
+quota-handoff proposals, the Kanban "owner refused" finding, publication,
+visibility and release tags.
+
+### Owner queue
+
+The eight items of the first version of this queue were answered on
+2026-11-10 ([record](design/w12-owner-decisions-20261110.md)). What remains
+with the owner:
+
+1. Withdrawn by D40: the next owner sheet (preflight-only, the window, the
+   read-only L1 unknowns, the helper installation, the A31 observation). No
+   W12 step is asked of the owner while that path is on hold.
+2. The restricted token of 2026-11-07 expires about 80 days after that date.
+   Hermes no longer receives it. Reuse it for the Controller if its role
+   fits, keep it, or revoke it: an owner decision, not urgent.
+3. Who verifies a live acceptance of the restored Controller.
+4. Whether any client other than Hermes may create Controller tasks in
+   service. The orchestrator's reading of D40 is that every task has a card
+   and enters through Hermes.
+5. The implementation guest's root filesystem is 97% used. Removing finished
+   job directories there is a deletion and waits for the owner's approval.
+6. How the witness change reaches the runner. Options put to the owner at
+   19:35Z: (A) port the narrow retry, with the empty-listing retry, onto the
+   installed versions and build a new baseline from that; (B) install the
+   coherent runner files of `main`, which include the behaviour rolled back
+   on 2026-10-27; (C) change nothing and keep rerunning. The orchestrator
+   recommends (A). Every live step needs the owner's exact confirmation.
+
 ## Checkpoint: 2026-11-01, W12 design approved, source slices PR-C to PR-H merged
 
 Updated by the orchestrator at source `main` `9125f6c` on `agent/board-20261101`.
@@ -1455,7 +1848,9 @@ V2 bootstrap defects on old `main` are SUPERSEDED; V2 is frozen (`Freeze-V2.ps1`
 | D12 | Board carrier remains `claude/repo-status-audit-da0af8`. Orchestrator: Claude until 15:10, codex-a for cleanup and publication, Claude (Opus 5.5) again from 16:52. | In force (owner handovers, 2026-10-05) |
 | D14 | Model routing (owner, 22:00, supersedes the 16:52 and 18:20 versions): the Claude planner plans only; WORKERS (implementation, search, test runs, logs) run through `ccr` on GLM 5.3 at maximum reasoning (`--model cch,glm-5.3-flash`, router `reasoning_effort` max); REVIEWERS are Muse Spark (`ccr`) and Antigravity (`gemini-3.8-flash-high`) in parallel until codex-b returns, Muse dropped on an inactivity watchdog if it stays silent; codex-b is used again for reviews as Sol 6.1 at medium effort, no higher. Sonnet 5.5 stays the native fallback. | In force |
 | D16 | Goal (owner, 22:00): complete the plan from the board in dependency order with the D14 routing, stopping only at the owner gates in `AGENTS.md`. A2 accepted under D29; PRs #2 and #3 merged by the orchestrator through gh. | In force |
-| D38 | No-Controller scheduler scheme: owner decision 2026-10-12/13; O1 delegated to the dispatcher 2026-10-13. Hermes Kanban owns scheduling decisions; `homelab-ops-mcp` and forced-command `homelab-run-agent` are the documented worker action path, with platform restrictions enforcing scope. Legacy Controller LXC210 accepts no new tasks and is preserved. Lane-specific freeze/keep decisions are recorded in the 2026-10-13 checkpoint above. | Decision recorded; implementation and deployment not established |
+| D38 | No-Controller scheduler scheme: owner decision 2026-10-12/13; O1 delegated to the dispatcher 2026-10-13. Hermes Kanban owns scheduling decisions; `homelab-ops-mcp` and forced-command `homelab-run-agent` are the documented worker action path, with platform restrictions enforcing scope. Legacy Controller LXC210 accepts no new tasks and is preserved. Lane-specific freeze/keep decisions are recorded in the 2026-10-13 checkpoint above. | Decision recorded; implementation and deployment not established. Amended by D39 (the Controller freeze is lifted) and by D40 (the Controller, not `homelab-ops-mcp` and `homelab-run-agent`, is the executor; that worker path is frozen and preserved). Kanban's ownership of scheduling stands |
+| D39 | Owner, 2026-11-10: the freeze of the legacy Controller (LXC210) is lifted and a revival lane, started by the owner on the implementation guest, restores it; that guest keeps the root access to the host given for this work; the orchestrator keeps the lane's edits to the codex-b entry point (effort `high`, as the written policy says) and to the review lane registry. LXC210 is still not destroyed, `UNKNOWN` is still never replayed, and source still reaches `main` only through the ordinary gate. The division of scheduling between the Controller and Hermes Kanban was not decided here. [Record](design/controller-revival-owner-decisions-20261110.md). | In force; nothing deployed; scheduling boundary decided by D40 |
+| D40 | Owner, 2026-11-10: Hermes Kanban keeps the record, priority and control of every task; the Controller (LXC210) alone executes (creates and removes workers, starts, cancels and collects runs). Hermes instructs it at task level through the existing MCP gateway, one Controller task per card attempt, the card attempt's identifier as the idempotency key, execution state authoritative in the Controller. Conditions: the Controller's Proxmox token scope is checked and narrowed if too wide; Hermes is connected only after R1 to R5 pass the gate and the legacy `UNKNOWN` rows are settled; the D38 worker path and the W12 documents are frozen and preserved, nothing deleted. A Controller interface that only creates and removes workers is not adopted. [Record](design/controller-kanban-boundary-owner-decision-20261110.md). | Direction decided; nothing connected or deployed; mapping design not written; W12 owner steps on hold |
 | D15 | The 2026-10-05 consolidated plan's Sign in with ChatGPT plan-usage amendments M1-M7 are assessed, not adopted. They stay optional additions that keep Controller authority, epoch identity pins, the C6/C8 fences, UNKNOWN settlement and single writers; a Plus worker adds no allowance and model availability needs real admission checks. D14 routing is unchanged. | Proposed; owner decision pending |
 | D13 | Round-2 multi-agent plan (section 7): work that does not depend on D7 starts now; the critical path waits for D7. | In force (orchestrator, owner request 13:25) |
 
@@ -1524,6 +1919,8 @@ note grants no publication, visibility-change or release-tag authority.
 | Muse | A2 supplementary review (parallel to Antigravity, owner request 21:12) | ABANDONED by the inactivity watchdog if no output by 21:41 (two earlier runs: gateway 524 timeouts, then a 30-minute limit); no verdict recorded | read-only | none |
 | Antigravity | A2 non-author review (owner-designated); runtime / future B13-ADJ | A2 review DONE: three rounds, APPROVE at `b248125`; runtime work still BLOCKED B11 (headless cannot run commands) | read-only; no runtime lease | `_inputs/agy-a2-review{,2,3}/` (sequences and results); historical WP-03V `6680442` |
 | codex-a | GOV-SYNC cleanup, adoption, main/v3 publication | DONE; handed back 16:52 | former board carrier | `9abbef9`; publication `06c57bf` read back by Claude 16:54 |
+| Codex CLI session on the implementation guest (started by the owner, 2026-11-10) | Legacy Controller revival, slices R1 to R5 (D39, D40); runtime operator of LXC210 | ACTIVE: uncommitted source candidate, R1 to R3 CHANGES_REQUESTED by codex-b on tree `573283a`; nothing deployed | implementation guest only; base `f7a636a`; no worktree or branch in this repository | none delivered |
+| Session on the implementation guest (`gpt-6-astra`, dispatched by the orchestrator, 2026-11-10) | WITTEAR: narrow teardown retry in the runner witness, source only | DONE: patch imported as signed `f8f7ef8`; both non-author reviews APPROVE on that commit; not pushed; no deployment | `.worktrees/wittear-20261110` / `agent/wittear-20261110`, base `022544e` | `f8f7ef8` |
 | Claude orchestrator | board, integration; A2 author | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8`; `wp01a-a2-20261005` / `claude/wp01a-a2-20261005` | board PR #2; GOV-CI PR #3; negative controls PR #4; A2 `b4982ce` |
 
 Task files for the dispatched runs are in the ignored `.worktrees/_inputs/<task>/TASK.md`.
