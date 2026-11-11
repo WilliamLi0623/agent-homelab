@@ -37,11 +37,12 @@ class TerminalScanCost(unittest.TestCase):
             self.assertEqual(found, {worker.name})
         print('5,000 terminal entries, scan seconds: ' +
               ', '.join(f'{sample:.6f}' for sample in samples), flush=True)
-        # 60 us per terminal entry, including an authenticated Worker. Two
-        # scans plus the shipped .2 s pause must fit inside the 1 s window.
+        # 36 us per terminal entry, including an authenticated Worker. This
+        # leaves 1.3x headroom above a 135 ms isolated synthetic scan. Run this
+        # module's shard alone when measuring (see the hardening guide).
         # A median tolerates one scheduling outlier; this synthetic regression
         # is not a real-procfs cadence or deployment acceptance result.
-        self.assertLess(sorted(samples)[1], .30, samples)
+        self.assertLess(sorted(samples)[1], .18, samples)
 
 
 class LazyIncarnation(unittest.TestCase):
@@ -268,21 +269,26 @@ class LazyIncarnation(unittest.TestCase):
         case.terminal_group(child)
         module = case.helper()
         _, clock = case.retry_clock(module)
-        iterdir = Path.iterdir
+        iterdir, listdir = Path.iterdir, os.listdir
         enumerations = 0
         task_reads = 0
 
-        def listing(path):
-            nonlocal enumerations, task_reads
+        def enumeration(path):
+            nonlocal enumerations
             if path == case.proc:
                 enumerations += 1
+            return listdir(path)
+
+        def listing(path):
+            nonlocal task_reads
             if path == child / 'task':
                 task_reads += 1
                 if task_reads == 1:
                     return iter(())
             return iterdir(path)
 
-        with mock.patch.object(Path, 'iterdir', listing):
+        with mock.patch.object(Path, 'iterdir', listing), \
+                mock.patch.object(os, 'listdir', enumeration):
             case.assert_scan(module, set())
         self.assertEqual(enumerations, 1)
         self.assertEqual(clock.sleep.call_count, 1)
@@ -432,13 +438,31 @@ class SingletonExit(unittest.TestCase):
         self.assertEqual(calls, [])
         full.assert_not_called()
 
+    def test_singleton_hot_path_avoids_path_objects_and_keeps_both_reads(self):
+        _, child, module = self.group()
+        # The validated runner identity is outside the per-PID hot path.
+        # Any Path construction inside this singleton-only scan is overhead.
+        with mock.patch.object(module, 'identity', return_value=('worker', 'listener')), \
+                mock.patch.object(module, 'Path', side_effect=AssertionError('hot Path allocation')), \
+                mock.patch.object(Path, 'iterdir', side_effect=AssertionError('hot Path enumeration')), \
+                mock.patch.object(os, 'open', wraps=os.open) as opened, \
+                mock.patch.object(os, 'pread', wraps=os.pread) as reads, \
+                mock.patch.object(os, 'close', wraps=os.close) as closed:
+            self.assertEqual(module.workers(proc=self.case.proc), set())
+        self.assertEqual(opened.call_args_list,
+                         [mock.call(str(child / 'stat'), os.O_RDONLY | os.O_CLOEXEC)])
+        self.assertEqual(reads.call_count, 2)
+        fd = reads.call_args_list[0].args[0]
+        self.assertEqual(reads.call_args_list, [mock.call(fd, 4096, 0)] * 2)
+        self.assertEqual(closed.call_args_list, [mock.call(fd)])
+
     def after_sample(self, module, child, change):
         original = module.singleton_record
         calls = []
 
-        def sample(entry, fd):
-            result = original(entry, fd)
-            if entry == child:
+        def sample(pid_prefix, fd):
+            result = original(pid_prefix, fd)
+            if pid_prefix == child.name.encode('ascii') + b' (':
                 calls.append(result)
                 if len(calls) == 1:
                     change()
@@ -577,13 +601,13 @@ class SingletonExit(unittest.TestCase):
         original_listdir, original_iterdir = os.listdir, Path.iterdir
 
         def listing(path):
+            if path == self.case.proc:
+                return [entry.name for entry in entries]
             if str(path) in deadlines:
                 return [] if elapsed[0] < deadlines[str(path)] else [Path(path).parent.name]
             return original_listdir(path)
 
         def iterdir(path):
-            if path == self.case.proc:
-                return iter(entries)
             if str(path) in deadlines:
                 return iter(path / name for name in listing(path))
             return original_iterdir(path)
@@ -656,13 +680,15 @@ class SingletonExit(unittest.TestCase):
         elapsed, _ = self.case.retry_clock(module)
         ready = {entry: .2 * (i + 1) for i, entry in enumerate(entries)}
         counts = dict.fromkeys(entries, 0)
-        sample, group, iterdir = module.singleton_record, module.terminal_group, Path.iterdir
+        sample, group, listdir = module.singleton_record, module.terminal_group, os.listdir
+        prefixes = {entry.name.encode('ascii') + b' (': entry for entry in entries}
 
-        def record(entry, fd):
+        def record(pid_prefix, fd):
+            entry = prefixes[pid_prefix]
             counts[entry] += 1
             if counts[entry] == 2:
                 raise FileNotFoundError('synthetic incomplete stat')
-            return sample(entry, fd)
+            return sample(pid_prefix, fd)
 
         def full(entry, *args):
             if elapsed[0] < ready[entry]:
@@ -671,8 +697,8 @@ class SingletonExit(unittest.TestCase):
 
         with mock.patch.object(module, 'singleton_record', record), \
                 mock.patch.object(module, 'terminal_group', full), \
-                mock.patch.object(Path, 'iterdir', lambda path: iter(entries)
-                                  if path == self.case.proc else iterdir(path)):
+                mock.patch.object(os, 'listdir', lambda path: [entry.name for entry in entries]
+                                  if path == self.case.proc else listdir(path)):
             with self.assertRaises(ValueError):
                 module.workers()
         self.assertAlmostEqual(elapsed[0], .5)
@@ -716,6 +742,20 @@ class SingletonExit(unittest.TestCase):
         path = child / 'stat'
         path.write_bytes(path.read_bytes().replace(b'job ) name', b'job ) \xff\n)'))
         self.case.assert_scan(module, set())
+
+    def test_stat_suffix_does_not_change_validated_fields(self):
+        _, child, module = self.group()
+        path = child / 'stat'
+        saved = path.read_bytes().rstrip(b'\n')
+        # Real stat records extend beyond starttime. Bounded splitting must
+        # keep field 22 separate from that suffix and still validate it.
+        for suffix in (b'', b' 23', b' 23 24 25' * 50, b' \xff ignored'):
+            with self.subTest(suffix=suffix[:20]):
+                path.write_bytes(saved + suffix + b'\n')
+                self.case.assert_scan(module, set())
+                path.write_bytes(saved.rsplit(b' ', 1)[0] + b' invalid' + suffix + b'\n')
+                with self.assertRaisesRegex(ValueError, 'invalid terminal process record'):
+                    module.workers()
 
     def test_bounded_stat_read_refuses_truncation_and_closes_fd(self):
         _, child, module = self.group()

@@ -21,14 +21,14 @@ class RunnerIdentityFix(unittest.TestCase):
                 case = self.fixture()
                 self.update(case)
                 module = case.helper()
-                original = Path.iterdir
+                original = os.listdir
 
                 def enumeration(path):
                     if path == case.proc:
                         self.update(case, '2.339.0', names=(name,))
                     return original(path)
 
-                with mock.patch.object(Path, 'iterdir', enumeration):
+                with mock.patch.object(os, 'listdir', enumeration):
                     with self.assertRaisesRegex(ValueError, 'identity changed'):
                         module.workers()
                 link = case.install / name

@@ -89,9 +89,25 @@ reads share one descriptor; a reusable userspace buffer would not eliminate the
 second kernel sample and is not needed by this implementation.
 
 The synthetic regression checks 5,000 terminal entries plus an authentic Worker
-against a 300 ms median ceiling. The opt-in
+against a 180 ms median ceiling (over 1.3 times a 135 ms isolated synthetic scan).
+The scan enumerates the complete proc directory with `os.listdir`, builds string
+paths on the common path, and keeps both validated singleton pins as bytes.
+Only the fallback converts the original pin to text and constructs a `Path`;
+it never refreshes the pin. The parser splits only through starttime and the
+ignored suffix. The same fields, two offset-zero reads, retained descriptor,
+refusals and retry budgets remain required.
+
+Run the existing scan-cost shard by itself after all other validation loads:
+`HOMELAB_CI_SHARD=1 python3 scripts/run-python-contracts.py --ci-shard 16`.
+The WSCAN validation runs this shard separately from all other shards, retaining
+the full test inventory. The general contract scheduler currently permits this
+shard to overlap other shards; changing that scheduler and its policy pins is
+outside this scanner/test/documentation write surface. The isolated measurement
+does not establish timing stability under concurrent CI load; that calibration
+remains open. The opt-in
 `tests/ci/probe_runner_terminal_scan.py` compares baseline/current full `/proc`
-scans with hundreds of owned zombies, reaps them all, and checks state refresh
+scans with up to 5,000 owned zombies (`--children 2000 --scans 30` for the minimum
+round-3 load), reaps them all, and checks state refresh
 and post-reap failure on the same descriptor. This offline source task did not
 inspect the running kernel's source/build or exercise a real `de_thread` race;
 the source references above identify relied-on contracts, not a verified match

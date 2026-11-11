@@ -152,7 +152,7 @@ def terminal_record(entry):
     return fields[0], fields[1], fields[19]
 
 
-def singleton_record(entry, fd):
+def singleton_record(pid_prefix, fd):
     """Sample a terminal, single-thread leader, or leave the full proof to run."""
     # One bounded binary read: no TextIO buffering/decoding, EOF read or task
     # directory lookup. comm is arbitrary bytes (including ')' and newlines).
@@ -162,19 +162,21 @@ def singleton_record(entry, fd):
     data = os.pread(fd, 4096, 0)
     if len(data) == 4096 or not data.endswith(b'\n'):
         raise ValueError('incomplete terminal process record')
-    prefix, separator, tail = data.rpartition(b')')
-    fields = tail.split()
-    if (not separator or not prefix.startswith(entry.name.encode('ascii') + b' (') or
+    end = data.rfind(b')')
+    # Only fields through starttime are used. Limit splitting the ignored
+    # suffix, and keep the validated pin as bytes across the two samples.
+    fields = data[end + 1:].split(None, 20)
+    if (end < 0 or not data.startswith(pid_prefix, 0, end) or
             len(fields) < 20 or len(fields[0]) != 1 or
             not fields[1].isdigit() or not fields[19].isdigit() or
             not fields[17].isdigit()):
         raise ValueError('invalid terminal process record')
     if fields[0] in (b'Z', b'X') and fields[17] == b'1':
-        return fields[0].decode('ascii'), fields[1].decode('ascii'), fields[19].decode('ascii')
+        return fields[0], fields[1], fields[19]
     return None
 
 
-def terminal_singleton(entry, leader, fd):
+def terminal_singleton(pid_prefix, leader, fd):
     """Corroborate singleton exit with a fresh state/count/incarnation read."""
     # fs/proc/array.c:do_task_stat samples state and signal->nr_threads;
     # kernel/exit.c releases mm before exit_notify sets EXIT_ZOMBIE, and
@@ -185,8 +187,8 @@ def terminal_singleton(entry, leader, fd):
     # corroborate state/count on a second lookup instead of relying on the
     # precise synchronization of the separate state/count/release paths. A
     # bare incarnation() cannot detect that replacement. PPID is no filter.
-    current = singleton_record(entry, fd)
-    if current is None or current[1:] != leader[1:]:
+    current = singleton_record(pid_prefix, fd)
+    if current is None or current[1] != leader[1] or current[2] != leader[2]:
         raise ValueError('terminal process identity changed during scan')
     if current != leader:
         raise FileNotFoundError('terminal singleton teardown during scan')
@@ -274,16 +276,20 @@ def workers(expected=None, proc=None, expected_uid=None):
     proc = PROC if proc is None else proc
     found = set()
     exit_deadline = None
-    for entry in proc.iterdir():
-        if not entry.name.isdecimal():
+    proc_prefix = str(proc) + '/'
+    for name in os.listdir(proc):
+        if not name.isdecimal():
             continue
+        # Enumerate the whole directory, but allocate Path objects only for
+        # authentication or the full group proof, not ordinary singletons.
+        entry = proc_prefix + name
         record_fd = None
         try:
             # One kernel-link read is enough to ignore an unrelated executable;
             # do not open/parse stat for every build subprocess. This is only a
             # prefilter, never the executable used to authenticate a Worker.
             try:
-                candidate = os.readlink(str(entry) + '/exe')
+                candidate = os.readlink(entry + '/exe')
             except (FileNotFoundError, ProcessLookupError):
                 candidate = None  # Still requires a complete exit/group proof.
             if (candidate is not None and candidate.rsplit('/', 1)[-1]
@@ -295,12 +301,17 @@ def workers(expected=None, proc=None, expected_uid=None):
             # sample is observed on the next scan, as with the old single read.
             singleton = None
             if candidate is None:
-                record_fd = os.open(str(entry) + '/stat', os.O_RDONLY | os.O_CLOEXEC)
-                singleton = singleton_record(entry, record_fd)
-            before = singleton[1:] if singleton is not None else incarnation(entry)
+                record_fd = os.open(entry + '/stat', os.O_RDONLY | os.O_CLOEXEC)
+                pid_prefix = name.encode('ascii') + b' ('
+                singleton = singleton_record(pid_prefix, record_fd)
+            if singleton is not None:
+                before = None  # The original singleton sample holds the pin.
+            else:
+                entry = Path(entry)
+                before = incarnation(entry)
             # /proc/PID/exe is a kernel link, not a comm supplied by job code.
             retried = False
-            seen_tasks = {}
+            seen_tasks = None
             thread = thread_before = None
             while True:
                 try:
@@ -310,7 +321,7 @@ def workers(expected=None, proc=None, expected_uid=None):
                     sample, singleton = singleton, None
                     if sample is not None and exit_deadline is None:
                         exit_deadline = time.monotonic() + 0.5
-                    if sample is not None and terminal_singleton(entry, sample, record_fd):
+                    if sample is not None and terminal_singleton(pid_prefix, sample, record_fd):
                         executable = None
                     else:
                         executable_link = entry / 'exe'
@@ -319,6 +330,8 @@ def workers(expected=None, proc=None, expected_uid=None):
                         except (FileNotFoundError, ProcessLookupError):
                             if exit_deadline is None:
                                 exit_deadline = time.monotonic() + 0.5
+                            if seen_tasks is None:
+                                seen_tasks = {}
                             executable, thread, thread_before = terminal_group(entry, before, seen_tasks)
                             if thread is not None:
                                 executable_link = thread / 'exe'
@@ -328,6 +341,11 @@ def workers(expected=None, proc=None, expected_uid=None):
                         raise ValueError('candidate executable changed during scan')
                     break
                 except (FileNotFoundError, ProcessLookupError):
+                    if sample is not None:
+                        # Adapt the ORIGINAL pin to the full proof's text
+                        # interface only on retry. Do not reread/refresh it.
+                        entry = Path(entry)
+                        before = tuple(value.decode('ascii') for value in sample[1:])
                     # A vanished process needs no further thread retries. Let
                     # the outer absence check confirm it without another wait.
                     os.stat(entry)
@@ -374,7 +392,7 @@ def workers(expected=None, proc=None, expected_uid=None):
             # exit. A retained entry with incomplete records is uncertainty.
             # Do not use exists(): it can suppress permission/other errors.
             try:
-                entry.stat()
+                os.stat(entry)
             except (FileNotFoundError, ProcessLookupError):
                 continue
             raise ValueError('process still present after incomplete scan; reconcile')
