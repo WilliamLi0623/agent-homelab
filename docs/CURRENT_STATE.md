@@ -4,7 +4,8 @@
 
 Updated by the orchestrator at source `main` `74ae5a3` on `agent/board-20261110`;
 the merges, the ruleset finding and the witness section were brought up to
-`main` `6fad4fa` at 20:45Z on 2026-11-10.
+`main` `6fad4fa` at 20:45Z on 2026-11-10, and the merges and the witness
+section again to `main` `0d4aed7` on 2026-11-11 (on `agent/board-20261111`).
 Facts come from merged pull requests, their review records, GitHub API
 read-backs and read-only host read-backs on 2026-11-10 (UTC). This checkpoint
 authorizes nothing, grants no publication approval, closes no V3-ACC row and
@@ -153,17 +154,21 @@ of that day on the legacy Controller are in
   accept a dispatched one. GitHub's reason is not established. A pull request
   therefore gets its run by being opened, or closed and reopened; no bypass
   was used.
-- **Merged on 2026-11-10 after the recovery:** #165 (`d7cdb8d`), #167
-  (`022544e`) and #164 (`6fad4fa`), each on a successful `pull_request` run
-  on its exact head commit, one at a time.
-- **Open pull requests:** #67 only (draft, shelved since 2026-10-15). Not yet
-  pull requests: this checkpoint; the bridge identity fix with the
-  preflight-only mode (`af1b06e`, approved by both reviewers; its base #165
-  is now on `main`); the witness change below (`f8f7ef8`).
-- **The runner's job witness cut a running job four times on 2026-11-10.**
-  Each time the step running the Go tests of the job `Go build, vet and test`
-  ended as cancelled, not failed: run 42762705028 at 05:35Z, run 42862037406
-  (#167) at 17:22Z, run 42875791663 (the push run of `022544e`) at 19:09Z and
+- **Merged after the recovery:** on 2026-11-10 #165 (`d7cdb8d`), #167
+  (`022544e`), #164 (`6fad4fa`) and #168 (`e297ab5`: the bridge identity fix
+  with the preflight-only mode, head `af1b06e`, approved by both reviewers);
+  on 2026-11-11 #169 (`bf4dd5e`, the first version of this checkpoint) and
+  #170 (`0d4aed7`, the witness change below, head `f8f7ef8`). Each was
+  merged on a successful `pull_request` run on its exact head commit, one at
+  a time. Two of #169's five commits were first returned with changes
+  requested; each finding was fixed in the following commit, which was then
+  approved, and the head commit was approved.
+- **Open pull requests:** #67 only (draft, shelved since 2026-10-15). Not
+  yet a pull request: this update of the checkpoint.
+- **The runner's job witness cut a running job five times on 2026-11-10
+  and again on 2026-11-11.** In the first four the step running the Go tests
+  of the job `Go build, vet and test` ended as cancelled, not failed: run
+  42762705028 at 05:35Z, run 42862037406 (#167) at 17:22Z, run 42875791663 (the push run of `022544e`) at 19:09Z and
   run 42875890675 (#164) at 19:28Z, the last three about four minutes into
   the step. In each case the host's journal shows the resetter reporting the
   witness as unavailable with a recorded observation gap and treating the
@@ -180,14 +185,47 @@ of that day on the legacy Controller are in
   17:22Z and 20:33Z that job was cut in three of five attempts. Why the rate
   rose is not established; the job ran on the self-hosted runner before #167
   as well.
+  - **Fifth cut, the first one read from the witness itself.** Run
+    42914518248 (#169) at 23:55:51Z, again about four minutes into the Go
+    test step; the rerun of that job succeeded. From 20:50Z the orchestrator
+    kept a private copy of the witness's journal, read from the host without
+    entering the guest, so these lines survived the rollback. Over the two
+    boots it covers (20:41Z to 00:04Z) the witness logged nine failed scan
+    attempts: seven `invalid terminal task listing` and two
+    `terminal process identity changed during scan`. After eight of them it
+    kept running. The ninth, a listing error, ended it: the journal has that
+    one attempt line, the outer handler's repeat of the same error and the
+    refusal, all within a millisecond. By the installed source a first failed
+    attempt ends the scan only when one second has passed since that scan
+    began. So, if the journal kept every line, the witness stopped on a single
+    listing error in a scan that had already run for a second, not on three
+    failures in a row. Slow scans are frequent under that job: of the second
+    boot's 39 gap warnings, 18 fall in the minute 23:10Z, inside the same job
+    of the push run of `e297ab5` (which was not cut), and 14 in the minute
+    23:55Z. The installed version raises the listing error for an empty task
+    directory or a malformed entry name and does not say which; the analysis
+    below counted empty listings and no malformed name in its instrumented
+    trial. `main` has retried the
+    empty case inside the scan since `f85b952`, and `f8f7ef8` does not change
+    that path. This is not a cause shown for the first four cuts.
+  - **Sixth cut, same reading.** Run 42931066696 (#170, the witness change's
+    own pull request run; the runner executes the installed witness, not the
+    one under test) at 01:45:37Z on 2026-11-11, four minutes into the same
+    step. The boot from 00:23Z logged six failed attempts, four listing and
+    two identity errors, and survived five. The sixth has the same three
+    lines as the fifth cut: one listing error, its repeat, the refusal, in a
+    minute with 15 gap warnings. A listing error 34 seconds earlier was
+    survived. The same step of the push run of `bf4dd5e` in that boot had 17
+    gap warnings in one minute and one listing error, and was not cut.
   - **Analysis** (a read-only session on the implementation guest, against
     the installed files supplied by hash): the installed witness is
     `worker_identity.py` as of `3e8cd8c` and `job-witness.sh` as of `1faf05a`,
     older than `main`. Its scan raises on ordinary process teardown (an empty
-    or shrinking task listing, a task leader gone from the listing); three
-    failed scans, or one second, end the witness, and the runner is bound to
-    it. `main` already retries the empty listing and still stops on the other
-    two observations. The analysis reproduced those with real process churn.
+    or shrinking task listing, a task leader gone from the listing). A scan
+    ends the witness when its third attempt fails, or when an attempt fails
+    once one second has passed since the scan began, and the runner is bound
+    to it. Before #170 `main` retried the empty listing and still stopped on
+    the other two observations. The analysis reproduced those with real process churn.
     It studied the first incident only and could not establish what ended it.
   - **Source change:** `f8f7ef8` on `agent/wittear-20261110` (base `022544e`)
     retries a change that is demonstrably teardown (every task terminal, pins
@@ -196,7 +234,10 @@ of that day on the legacy Controller are in
     line gains the attempt number and duration. Both non-author reviews
     approve that commit, with one optional remark on how the mutation count
     is worded. It is source only and it does not show that the incidents
-    would have been avoided.
+    would have been avoided; the fifth cut's lines point at the empty-listing
+    retry that `main` already has, not at the observations this commit adds.
+    Merged as #170 (`0d4aed7`) on 2026-11-11. Nothing is installed: the
+    runner still executes the older files.
   - **Not decided (owner):** how a changed witness reaches the runner. `main`
     is not a drop-in for the installed files, and the fuller W11 behaviour was
     rolled back on 2026-10-27 because it cancelled jobs. Any path ends in a
@@ -302,9 +343,9 @@ path, none of it authorized by this list:
 **P0, restore the foundation.**
 
 1. CI on `main` first, because seven merges were unverified: done on
-   2026-11-10 (above). #165, #167 and #164 are merged; then this checkpoint,
-   the bridge fix and the witness change, one at a time on the single
-   runner. A merge needs a successful `pull_request` run on its exact head
+   2026-11-10 (above). #165, #167, #164, the bridge fix (#168), the first
+   version of this checkpoint (#169) and the witness change (#170) are
+   merged, one at a time on the single runner. A merge needs a successful `pull_request` run on its exact head
    commit.
 2. Done on 2026-11-10: the owner removed the residue `net0` and the
    read-back is clean (above). The attached-state observations are kept in a
@@ -314,11 +355,11 @@ path, none of it authorized by this list:
 needed).**
 
 1. Fix the bridge identity check (interface index only) with a failing test
-   first and a fake that changes the bridge address on attach. Implemented,
-   approved by both reviewers.
+   first and a fake that changes the bridge address on attach. Merged as
+   #168.
 2. Add a read-only preflight-only mode to the window tool, and derive the
-   fake's outputs from sanitized recordings of the real host. Implemented in
-   the same candidate. Rule from now on: no mutating window until
+   fake's outputs from sanitized recordings of the real host. Merged in
+   the same pull request. Rule from now on: no mutating window until
    a preflight-only pass is clean on the target host.
 3. Write the A33 partial receipt for the UNKNOWN run and the backend finding.
 4. Prepare one reviewed owner sheet per session instead of single commands:
@@ -327,8 +368,8 @@ needed).**
 5. Diagnose the witness scan failure that cancelled the first job after
    recovery, with a regression test before any fix; a changed witness reaches
    the runner only through a new owner-confirmed baseline. Diagnosed, and a
-   source change is approved by both reviewers (`f8f7ef8`, above); the path
-   to the runner is in the owner queue.
+   source change is approved by both reviewers and merged (`f8f7ef8`, #170,
+   above); the path to the runner is in the owner queue.
 
 **P2, the critical path to the first live path (owner-gated; on hold since
 D40).** The runbook
@@ -392,6 +433,11 @@ with the owner:
    coherent runner files of `main`, which include the behaviour rolled back
    on 2026-10-27; (C) change nothing and keep rerunning. The orchestrator
    recommends (A). Every live step needs the owner's exact confirmation.
+   Added on 2026-11-11: the two cuts with witness lines read (above) failed on
+   the task listing error in a slow scan. The empty-listing retry of `main`
+   addresses that error if the listing was empty; both (A) and (B) carry it,
+   and the narrow retry of `f8f7ef8` alone would not. Any other scan error in
+   a slow scan would still end the witness under either option. No answer yet.
 
 ## Checkpoint: 2026-11-01, W12 design approved, source slices PR-C to PR-H merged
 
@@ -1920,7 +1966,7 @@ note grants no publication, visibility-change or release-tag authority.
 | Antigravity | A2 non-author review (owner-designated); runtime / future B13-ADJ | A2 review DONE: three rounds, APPROVE at `b248125`; runtime work still BLOCKED B11 (headless cannot run commands) | read-only; no runtime lease | `_inputs/agy-a2-review{,2,3}/` (sequences and results); historical WP-03V `6680442` |
 | codex-a | GOV-SYNC cleanup, adoption, main/v3 publication | DONE; handed back 16:52 | former board carrier | `9abbef9`; publication `06c57bf` read back by Claude 16:54 |
 | Codex CLI session on the implementation guest (started by the owner, 2026-11-10) | Legacy Controller revival, slices R1 to R5 (D39, D40); runtime operator of LXC210 | ACTIVE: uncommitted source candidate, R1 to R3 CHANGES_REQUESTED by codex-b on tree `573283a`; nothing deployed | implementation guest only; base `f7a636a`; no worktree or branch in this repository | none delivered |
-| Session on the implementation guest (`gpt-6-astra`, dispatched by the orchestrator, 2026-11-10) | WITTEAR: narrow teardown retry in the runner witness, source only | DONE: patch imported as signed `f8f7ef8`; both non-author reviews APPROVE on that commit; not pushed; no deployment | `.worktrees/wittear-20261110` / `agent/wittear-20261110`, base `022544e` | `f8f7ef8` |
+| Session on the implementation guest (`gpt-6-astra`, dispatched by the orchestrator, 2026-11-10) | WITTEAR: narrow teardown retry in the runner witness, source only | DONE: patch imported as signed `f8f7ef8`; both non-author reviews APPROVE on that commit; merged as #170 (`0d4aed7`) on 2026-11-11; no deployment | `.worktrees/wittear-20261110` / `agent/wittear-20261110`, base `022544e` | `f8f7ef8` |
 | Claude orchestrator | board, integration; A2 author | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8`; `wp01a-a2-20261005` / `claude/wp01a-a2-20261005` | board PR #2; GOV-CI PR #3; negative controls PR #4; A2 `b4982ce` |
 
 Task files for the dispatched runs are in the ignored `.worktrees/_inputs/<task>/TASK.md`.
