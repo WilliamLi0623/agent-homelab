@@ -651,8 +651,10 @@ or passing acceptance. No live change or release gate is established here.
 
 The required Linux race command is explicitly bounded and names all six
 packages; a missing package is an error. The full Go job's test step explicitly
-sets `umask 022` before `go test ./... -count=1`, covering these packages too;
-its build and vet steps are unchanged. The separate `umask` job runs the same six
+sets `umask 022` before `go test -p 4 ./... -count=1`, covering these packages too;
+its build and vet steps are unchanged. Limiting package parallelism to four is a
+mitigation for CPU contention with the runner's job witness during the full Go
+test step; its effect is not yet measured. The separate `umask` job runs the same six
 packages without the race detector under `077` only (matrix fail-fast is
 disabled), displayed as **Supported Go packages (umask 077)**. Removing the
 duplicate `022` matrix entry preserves both umask variants. The checker pins

@@ -325,7 +325,7 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go build ./...'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}', 'run': 'go vet ./...'},
         {'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
-         'run': 'umask 022\ngo test ./... -count=1'}],
+         'run': 'umask 022\ngo test -p 4 ./... -count=1'}],
  'race-packages': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
   'with': {'persist-credentials': 'false'}},
  {'name': 'Check self-hosted runner trust policy',
