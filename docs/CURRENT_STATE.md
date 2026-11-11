@@ -7,10 +7,11 @@ the merges, the ruleset finding and the witness section were brought up to
 `main` `6fad4fa` at 20:45Z on 2026-11-10, and the merges and the witness
 section again to `main` `0d4aed7` on 2026-11-11 (on `agent/board-20261111`).
 Facts come from merged pull requests, their review records, GitHub API
-read-backs and read-only host read-backs on 2026-11-10 (UTC). This checkpoint
-authorizes nothing, grants no publication approval, closes no V3-ACC row and
-leaves A01/C-01 **OPEN**. Owner-run live steps are reported from the owner's
-own output and the orchestrator's later read-only read-back. The owner's
+read-backs and read-only host read-backs on 2026-11-10 and 2026-11-11 (UTC).
+This checkpoint authorizes nothing, grants no publication approval, closes no
+V3-ACC row and leaves A01/C-01 **OPEN**. Owner-run live steps are reported
+from the owner's own output and the orchestrator's later read-only read-back.
+The owner's
 replies of 2026-11-10 are in their own
 [decision record](design/w12-owner-decisions-20261110.md); the later decisions
 of that day on the legacy Controller are in
@@ -168,9 +169,11 @@ of that day on the legacy Controller are in
 - **The runner's job witness cut a running job five times on 2026-11-10
   and again on 2026-11-11.** In the first four the step running the Go tests
   of the job `Go build, vet and test` ended as cancelled, not failed: run
-  42762705028 at 05:35Z, run 42862037406 (#167) at 17:22Z, run 42875791663 (the push run of `022544e`) at 19:09Z and
-  run 42875890675 (#164) at 19:28Z, the last three about four minutes into
-  the step. In each case the host's journal shows the resetter reporting the
+  42762705028 at 05:35Z, run 42862037406 (#167) at 17:22Z, run 42875791663
+  (the push run of `022544e`) at 19:09Z and run 42875890675 (#164) at 19:28Z.
+  By the step times of the GitHub API the test step was cancelled between
+  159 and 171 seconds after it began in all four, about four minutes into
+  the job. In each case the host's journal shows the resetter reporting the
   witness as unavailable with a recorded observation gap and treating the
   guest as dirty. That report does not mark the cut by itself: in the fourth
   case it was already present before the job started, and the resetter read
@@ -186,8 +189,9 @@ of that day on the legacy Controller are in
   rose is not established; the job ran on the self-hosted runner before #167
   as well.
   - **Fifth cut, the first one read from the witness itself.** Run
-    42914518248 (#169) at 23:55:51Z, again about four minutes into the Go
-    test step; the rerun of that job succeeded. From 20:50Z the orchestrator
+    42914518248 (#169): the witness stopped at 23:55:51Z, about 168 seconds
+    after the test step began, and the step ended as cancelled 12 seconds
+    later; the rerun of that job succeeded. From 20:50Z the orchestrator
     kept a private copy of the witness's journal, read from the host without
     entering the guest, so these lines survived the rollback. Over the two
     boots it covers (20:41Z to 00:04Z) the witness logged nine failed scan
@@ -198,25 +202,39 @@ of that day on the legacy Controller are in
     refusal, all within a millisecond. By the installed source a first failed
     attempt ends the scan only when one second has passed since that scan
     began. So, if the journal kept every line, the witness stopped on a single
-    listing error in a scan that had already run for a second, not on three
-    failures in a row. Slow scans are frequent under that job: of the second
-    boot's 39 gap warnings, 18 fall in the minute 23:10Z, inside the same job
-    of the push run of `e297ab5` (which was not cut), and 14 in the minute
-    23:55Z. The installed version raises the listing error for an empty task
-    directory or a malformed entry name and does not say which; the analysis
-    below counted empty listings and no malformed name in its instrumented
-    trial. `main` has retried the
-    empty case inside the scan since `f85b952`, and `f8f7ef8` does not change
-    that path. This is not a cause shown for the first four cuts.
+    listing error in a scan that was a second old when the failure was
+    handled, not on three failures in a row. The installed version raises the
+    listing error for an empty task directory or a malformed entry name and
+    does not say which; the analysis below counted empty listings and no
+    malformed name in its instrumented trial. `main` has retried the empty
+    case inside the scan since `f85b952`, and `f8f7ef8` does not change that
+    path. This is not a cause shown for the first four cuts.
   - **Sixth cut, same reading.** Run 42931066696 (#170, the witness change's
     own pull request run; the runner executes the installed witness, not the
-    one under test) at 01:45:37Z on 2026-11-11, four minutes into the same
-    step. The boot from 00:23Z logged six failed attempts, four listing and
-    two identity errors, and survived five. The sixth has the same three
-    lines as the fifth cut: one listing error, its repeat, the refusal, in a
-    minute with 15 gap warnings. A listing error 34 seconds earlier was
-    survived. The same step of the push run of `bf4dd5e` in that boot had 17
-    gap warnings in one minute and one listing error, and was not cut.
+    one under test): the witness stopped at 01:45:37Z on 2026-11-11, about
+    171 seconds after the test step began. The boot from 00:23Z logged six
+    failed attempts, four listing and two identity errors, and survived five.
+    The sixth has the same three lines as the fifth cut: one listing error,
+    its repeat, the refusal. A listing error about 33 seconds earlier was
+    survived.
+  - **Observation gaps cluster at one point of the test step.** The witness
+    records a gap when more than a second lies between the start of one scan
+    and the completion of the next; that interval includes the half-second
+    pause and scheduling, so a gap is not by itself a scan that took a
+    second. Up to 02:19Z on 2026-11-11 the journal covers the test step of
+    eight attempts of that job. Each has one burst of 14 to 18 gap warnings
+    that begins 134 to 142 seconds after the step began and, where the step
+    was not cut, ends by 175 seconds: the push run of `6fad4fa` (18), #168
+    (16), the push run of `e297ab5` (18), #169's first attempt (14 before the
+    stop at 168 seconds), its second attempt (18), the push run of `bf4dd5e`
+    (17), #170's first attempt (14 before the stop at 171 seconds) and its
+    second attempt (16). Of the 13 listing errors logged in that time, 11
+    fall between 130 and 172 seconds after one of these steps began: the two
+    that ended the witness, four earlier ones in the same two attempts, and
+    five in three of the six steps that were not cut. Outside the bursts the
+    journal shows gap warnings only singly or in pairs. Which tests run at
+    that point of the step is not established. The first four cuts have no
+    journal; their step ended 159 to 171 seconds after it began (above).
   - **Analysis** (a read-only session on the implementation guest, against
     the installed files supplied by hash): the installed witness is
     `worker_identity.py` as of `3e8cd8c` and `job-witness.sh` as of `1faf05a`,
@@ -225,8 +243,9 @@ of that day on the legacy Controller are in
     ends the witness when its third attempt fails, or when an attempt fails
     once one second has passed since the scan began, and the runner is bound
     to it. Before #170 `main` retried the empty listing and still stopped on
-    the other two observations. The analysis reproduced those with real process churn.
-    It studied the first incident only and could not establish what ended it.
+    the other two observations. The analysis reproduced those with real
+    process churn. It studied the first incident only and could not establish
+    what ended it.
   - **Source change:** `f8f7ef8` on `agent/wittear-20261110` (base `022544e`)
     retries a change that is demonstrably teardown (every task terminal, pins
     unchanged, no new task, the leader's own record still pinned) inside the
@@ -234,8 +253,9 @@ of that day on the legacy Controller are in
     line gains the attempt number and duration. Both non-author reviews
     approve that commit, with one optional remark on how the mutation count
     is worded. It is source only and it does not show that the incidents
-    would have been avoided; the fifth cut's lines point at the empty-listing
-    retry that `main` already has, not at the observations this commit adds.
+    would have been avoided; the lines of the fifth and sixth cut point at
+    the listing error, which the retry that `main` already has addresses if
+    the listing was empty, not at the observations this commit adds.
     Merged as #170 (`0d4aed7`) on 2026-11-11. Nothing is installed: the
     runner still executes the older files.
   - **Not decided (owner):** how a changed witness reaches the runner. `main`
