@@ -12,11 +12,11 @@ import test_runner_identity as identity
 
 
 class TerminalScanCost(unittest.TestCase):
-    def test_three_thousand_terminal_entries_keep_worker_and_scan_budget(self):
+    def test_five_thousand_terminal_entries_keep_worker_and_scan_budget(self):
         case = identity.WorkerIdentity()
         case.setUp()
         self.addCleanup(case.doCleanups)
-        for number in range(10000, 13000):
+        for number in range(10000, 15000):
             entry = case.process(str(number), case.binary, comm='job ) fixture')
             case.terminal_group(entry, state='Z' if number % 2 else 'X')
             # Linux stat field 20 (index 17 after comm) is num_threads.
@@ -35,13 +35,13 @@ class TerminalScanCost(unittest.TestCase):
             found = module.workers(proc=case.proc)
             samples.append(time.monotonic() - started)
             self.assertEqual(found, {worker.name})
-        print('3,000 terminal entries, scan seconds: ' +
+        print('5,000 terminal entries, scan seconds: ' +
               ', '.join(f'{sample:.6f}' for sample in samples), flush=True)
-        # A median tolerates one scheduling outlier. This regression ceiling
-        # leaves headroom for slow CI hosts (base median here: 1.50 s). It is
-        # not a live cadence guarantee; the witness still enforces its 1 s
-        # window, including two scans and its pause, on every observation.
-        self.assertLess(sorted(samples)[1], .65, samples)
+        # 60 us per terminal entry, including an authenticated Worker. Two
+        # scans plus the shipped .2 s pause must fit inside the 1 s window.
+        # A median tolerates one scheduling outlier; this synthetic regression
+        # is not a real-procfs cadence or deployment acceptance result.
+        self.assertLess(sorted(samples)[1], .30, samples)
 
 
 class LazyIncarnation(unittest.TestCase):
@@ -422,13 +422,32 @@ class SingletonExit(unittest.TestCase):
         self.listing_patch = patch
         return calls
 
-    def test_singleton_proof_reads_both_listings_without_full_group(self):
+    def test_singleton_proof_uses_two_small_reads_and_no_task_listing(self):
         _, child, module = self.group()
-        calls = self.listings(child, lambda n: None)
-        with mock.patch.object(module, 'terminal_group', wraps=module.terminal_group) as full:
-            self.assertEqual(module.workers(), set())
-        self.assertEqual(len(calls), 2)
+        calls = self.listings(child, lambda n: self.fail('singleton listed tasks'))
+        with mock.patch.object(module, 'terminal_group', wraps=module.terminal_group) as full, \
+                mock.patch.object(module, 'singleton_record', wraps=module.singleton_record) as reads:
+            self.case.assert_scan(module, set())
+        self.assertEqual(reads.call_count, 2)
+        self.assertEqual(calls, [])
         full.assert_not_called()
+
+    def after_sample(self, module, child, change):
+        original = module.singleton_record
+        calls = []
+
+        def sample(entry, fd):
+            result = original(entry, fd)
+            if entry == child:
+                calls.append(result)
+                if len(calls) == 1:
+                    change()
+            return result
+
+        patch = mock.patch.object(module, 'singleton_record', sample)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return calls
 
     def test_nonterminal_single_thread_cannot_prove_exit(self):
         _, _, module = self.group(state='S')
@@ -453,14 +472,14 @@ class SingletonExit(unittest.TestCase):
             self.assertEqual(module.workers(), {child.name})
 
     def test_first_listing_must_contain_the_leader(self):
-        _, child, module = self.group()
+        _, child, module = self.group(threads='2')
         self.listings(child, lambda n: ['999'])
         self.case.retry_clock(module)
         with self.assertRaises(ValueError):
             module.workers()
 
     def test_malformed_first_listing_cannot_be_erased_by_a_fresh_snapshot(self):
-        _, child, module = self.group()
+        _, child, module = self.group(threads='2')
         self.listings(child, lambda n: ['malformed'] if n == 1 else None)
         _, clock = self.case.retry_clock(module)
         with self.assertRaises(ValueError):
@@ -468,19 +487,21 @@ class SingletonExit(unittest.TestCase):
         clock.sleep.assert_not_called()
 
     def test_second_listing_cannot_add_or_replace_tasks(self):
-        _, child, module = self.group()
-        _, clock = self.case.retry_clock(module)
+        _, child, module = self.group(threads='2')
+        extra = child / 'task/303'
+        extra.mkdir()
+        (extra / 'stat').write_text((child / 'stat').read_text().replace(child.name + ' (', '303 ('))
         for second in ([child.name, '303'], ['303'], ['malformed']):
             with self.subTest(second=second):
-                calls = self.listings(child, lambda n: [child.name] if n == 1 else second)
+                _, clock = self.case.retry_clock(module)
+                self.listings(child, lambda n: [child.name] if n == 1 else second)
                 with self.assertRaises(ValueError):
                     module.workers()
-                self.assertEqual(len(calls), 2)
                 clock.sleep.assert_not_called()
                 self.listing_patch.close()
 
     def test_empty_listing_retries_with_the_original_pin(self):
-        _, child, module = self.group()
+        _, child, module = self.group(threads='2')
         for empty_at in (1, 2):
             with self.subTest(empty_at=empty_at):
                 _, clock = self.case.retry_clock(module)
@@ -491,7 +512,7 @@ class SingletonExit(unittest.TestCase):
                 self.listing_patch.close()
 
     def test_persistent_empty_listing_exhausts_existing_budget(self):
-        _, child, module = self.group()
+        _, child, module = self.group(threads='2')
         self.listings(child, lambda n: [])
         elapsed, clock = self.case.retry_clock(module)
         with self.assertRaises(ValueError):
@@ -500,7 +521,7 @@ class SingletonExit(unittest.TestCase):
         self.assertGreater(clock.sleep.call_count, 0)
 
     def test_retry_cannot_repin_a_reused_leader(self):
-        _, child, module = self.group()
+        _, child, module = self.group(threads='2')
         self.listings(child, lambda n: [] if n == 1 else None)
 
         def reuse():
@@ -513,43 +534,41 @@ class SingletonExit(unittest.TestCase):
         self.assertEqual(clock.sleep.call_count, 1)
 
     def test_final_leader_read_rejects_reuse_and_reparenting(self):
-        _, child, module = self.group()
-        _, clock = self.case.retry_clock(module)
+        _, child, _ = self.group()
+        saved = (child / 'stat').read_bytes()
         for field in ('start', 'parent'):
             with self.subTest(field=field):
-                saved = (child / 'stat').read_text()
-
-                def change(n):
-                    if n == 2:
-                        self.record(child, **{field: '999'})
-
-                self.listings(child, change)
+                module = self.case.helper()
+                _, clock = self.case.retry_clock(module)
+                self.after_sample(module, child, lambda: self.record(child, **{field: '999'}))
                 with self.assertRaises(ValueError):
                     module.workers()
                 clock.sleep.assert_not_called()
-                self.listing_patch.close()
-                (child / 'stat').write_text(saved)
+                (child / 'stat').write_bytes(saved)
 
     def test_final_leader_must_still_be_terminal_and_single_threaded(self):
-        _, child, module = self.group()
-        _, clock = self.case.retry_clock(module)
+        _, child, _ = self.group()
+        saved = (child / 'stat').read_bytes()
+        # de_thread can replace a zombie leader with a live thread under the
+        # SAME PID, parent and inherited starttime. The second state/count,
+        # not just incarnation(), must be sampled and validated anew.
         for field, value in (('state', 'S'), ('threads', '2')):
             with self.subTest(field=field):
-                saved = (child / 'stat').read_text()
-                self.listings(child, lambda n: self.record(child, **{field: value}) if n == 2 else None)
+                module = self.case.helper()
+                _, clock = self.case.retry_clock(module)
+                self.after_sample(module, child, lambda: self.record(child, **{field: value}))
                 with self.assertRaises(ValueError):
                     module.workers()
                 clock.sleep.assert_not_called()
-                self.listing_patch.close()
-                (child / 'stat').write_text(saved)
+                (child / 'stat').write_bytes(saved)
 
     def test_singleton_retries_share_the_exit_budget_across_entries(self):
-        _, child, module = self.group()
+        _, child, module = self.group(threads='2')
         entries = [child]
         for pid in ('402', '502'):
             entry = self.case.process(pid, self.case.binary, parent='201')
             self.case.terminal_group(entry)
-            self.record(entry, threads='1')
+            self.record(entry, threads='2')
             (entry / 'task' / pid / 'stat').write_text((entry / 'stat').read_text())
             entries.append(entry)
         elapsed, _ = self.case.retry_clock(module)
@@ -577,15 +596,140 @@ class SingletonExit(unittest.TestCase):
     def test_terminal_state_transition_requires_a_fresh_pair(self):
         _, child, module = self.group()
 
-        def transition(n):
-            if n == 2:
-                self.record(child, state='X')
-                self.record(child / 'task' / child.name, state='X')
+        def transition():
+            self.record(child, state='X')
+            self.record(child / 'task' / child.name, state='X')
 
-        self.listings(child, transition)
+        self.after_sample(module, child, transition)
         _, clock = self.case.retry_clock(module)
         self.assertEqual(module.workers(), set())
         self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_singleton_read_failure_retries_without_repinning(self):
+        _, child, module = self.group()
+        original = module.singleton_record
+        calls = []
+
+        def missing(entry, fd):
+            calls.append(entry)
+            if len(calls) == 2:
+                raise FileNotFoundError('synthetic incomplete stat')
+            return original(entry, fd)
+
+        def reuse():
+            self.record(child, start='999')
+            self.record(child / 'task' / child.name, start='999')
+
+        _, clock = self.case.retry_clock(module, reuse)
+        with mock.patch.object(module, 'singleton_record', missing):
+            with self.assertRaises(ValueError):
+                module.workers()
+        self.assertEqual(clock.sleep.call_count, 1)
+
+    def test_singleton_missing_final_stat_requires_vanished_entry(self):
+        _, child, module = self.group()
+        self.after_sample(module, child, lambda: (child / 'stat').unlink())
+        elapsed, _ = self.case.retry_clock(module)
+        pread = os.pread
+
+        def read(fd, size, offset):
+            # A real proc inode looks up its task anew even with an open fd;
+            # an unlinked ordinary fixture file would retain old contents.
+            if not (child / 'stat').exists():
+                raise ProcessLookupError('synthetic detached proc inode')
+            return pread(fd, size, offset)
+
+        with mock.patch.object(os, 'pread', read):
+            with self.assertRaises(ValueError):
+                module.workers()
+        self.assertAlmostEqual(elapsed[0], .5)
+
+    def test_singleton_stat_retries_share_the_exit_budget(self):
+        _, child, module = self.group()
+        entries = [child]
+        for pid in ('402', '502'):
+            entry = self.case.process(pid, self.case.binary, parent='201')
+            self.case.terminal_group(entry)
+            self.record(entry, threads='1')
+            (entry / 'task' / pid / 'stat').write_text((entry / 'stat').read_text())
+            entries.append(entry)
+        elapsed, _ = self.case.retry_clock(module)
+        ready = {entry: .2 * (i + 1) for i, entry in enumerate(entries)}
+        counts = dict.fromkeys(entries, 0)
+        sample, group, iterdir = module.singleton_record, module.terminal_group, Path.iterdir
+
+        def record(entry, fd):
+            counts[entry] += 1
+            if counts[entry] == 2:
+                raise FileNotFoundError('synthetic incomplete stat')
+            return sample(entry, fd)
+
+        def full(entry, *args):
+            if elapsed[0] < ready[entry]:
+                raise FileNotFoundError('synthetic incomplete group')
+            return group(entry, *args)
+
+        with mock.patch.object(module, 'singleton_record', record), \
+                mock.patch.object(module, 'terminal_group', full), \
+                mock.patch.object(Path, 'iterdir', lambda path: iter(entries)
+                                  if path == self.case.proc else iterdir(path)):
+            with self.assertRaises(ValueError):
+                module.workers()
+        self.assertAlmostEqual(elapsed[0], .5)
+
+    def test_singleton_stat_permission_denial_is_not_exit(self):
+        _, _, module = self.group()
+        _, clock = self.case.retry_clock(module)
+        with mock.patch.object(module, 'singleton_record', side_effect=PermissionError('synthetic denial')):
+            with self.assertRaises(PermissionError):
+                module.workers()
+        clock.sleep.assert_not_called()
+
+    def test_pid_reuse_after_missing_exe_does_not_hide_live_worker(self):
+        _, child, module = self.group()
+        readlink = os.readlink
+        changed = False
+
+        def replace(path, *args, **kwargs):
+            nonlocal changed
+            try:
+                return readlink(path, *args, **kwargs)
+            except FileNotFoundError:
+                if Path(path) == child / 'exe' and not changed:
+                    changed = True
+                    self.record(child, state='S', start='999')
+                    (child / 'exe').symlink_to(self.case.install / 'bin/Runner.Worker')
+                raise
+
+        with mock.patch.object(os, 'readlink', replace):
+            self.case.assert_scan(module, {child.name})
+
+    def test_non_listener_parent_never_short_circuits_live_threads(self):
+        parent, child, module = self.group(threads='2', live=True)
+        (parent / 'exe').unlink()
+        (parent / 'exe').symlink_to(self.case.binary)
+        with self.assertRaisesRegex(ValueError, 'Worker lineage unavailable'):
+            module.workers()
+
+    def test_terminal_comm_bytes_do_not_determine_identity(self):
+        _, child, module = self.group()
+        path = child / 'stat'
+        path.write_bytes(path.read_bytes().replace(b'job ) name', b'job ) \xff\n)'))
+        self.case.assert_scan(module, set())
+
+    def test_bounded_stat_read_refuses_truncation_and_closes_fd(self):
+        _, child, module = self.group()
+        path = child / 'stat'
+        saved = path.read_bytes().rstrip(b'\n')
+        # An exactly full buffer with a newline must still refuse: a short
+        # read must be complete, and no second chunk may splice two samples.
+        for data in (saved + b' ' * (4095 - len(saved)) + b'\n', saved):
+            with self.subTest(size=len(data)):
+                path.write_bytes(data)
+                with mock.patch.object(os, 'close', wraps=os.close) as closed:
+                    with self.assertRaises(ValueError):
+                        module.workers()
+                self.assertGreater(closed.call_count, 0)
 
     def test_stat_pid_and_numeric_fields_are_validated(self):
         _, child, module = self.group()
@@ -593,7 +737,9 @@ class SingletonExit(unittest.TestCase):
         saved = path.read_text()
         bad = [saved.replace(child.name + ' (', '999 ('),
                saved.replace(' 201 ', ' invalid '), saved.replace(' 100\n', ' invalid\n'),
-               saved.replace(' 201 ', ' ２０１ '), 'malformed', saved.rsplit(' ', 1)[0]]
+               saved.replace(' 201 ', ' ２０１ '), 'malformed', saved.rsplit(' ', 1)[0],
+               saved.replace(' 1 0 100', ' invalid 0 100'),
+               saved.replace(' 1 0 100', ' １ 0 100')]
         for text in bad:
             with self.subTest(text=text):
                 path.write_text(text)
@@ -602,7 +748,7 @@ class SingletonExit(unittest.TestCase):
         path.write_text(saved)
 
     def test_permission_errors_are_not_exit_evidence(self):
-        _, child, module = self.group()
+        _, child, module = self.group(threads='2')
         _, clock = self.case.retry_clock(module)
 
         def denied(n):

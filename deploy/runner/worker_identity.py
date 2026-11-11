@@ -152,47 +152,40 @@ def terminal_record(entry):
     return fields[0], fields[1], fields[19]
 
 
-def singleton_record(entry):
+def singleton_record(entry, fd):
     """Sample a terminal, single-thread leader, or leave the full proof to run."""
-    # The hot path uses strings and one text open, without constructing Path
-    # objects for every proc field. num_threads is kernel state, not comm.
-    with open(str(entry) + '/stat') as stream:
-        prefix, separator, tail = stream.read().rpartition(')')
+    # One bounded binary read: no TextIO buffering/decoding, EOF read or task
+    # directory lookup. comm is arbitrary bytes (including ')' and newlines).
+    # Offset zero restarts the proc seq_file on each call; proc_single_show
+    # looks up the task from the inode's struct pid again. Keeping this fd
+    # also prevents a recycled numeric PID from changing the proc inode.
+    data = os.pread(fd, 4096, 0)
+    if len(data) == 4096 or not data.endswith(b'\n'):
+        raise ValueError('incomplete terminal process record')
+    prefix, separator, tail = data.rpartition(b')')
     fields = tail.split()
-    if (not separator or not prefix.startswith(entry.name + ' (') or
+    if (not separator or not prefix.startswith(entry.name.encode('ascii') + b' (') or
             len(fields) < 20 or len(fields[0]) != 1 or
-            not (fields[1].isascii() and fields[1].isdecimal()) or
-            not (fields[19].isascii() and fields[19].isdecimal()) or
-            not (fields[17].isascii() and fields[17].isdecimal())):
+            not fields[1].isdigit() or not fields[19].isdigit() or
+            not fields[17].isdigit()):
         raise ValueError('invalid terminal process record')
-    if fields[0] in ('Z', 'X') and fields[17] == '1':
-        return fields[0], fields[1], fields[19]
+    if fields[0] in (b'Z', b'X') and fields[17] == b'1':
+        return fields[0].decode('ascii'), fields[1].decode('ascii'), fields[19].decode('ascii')
     return None
 
 
-def terminal_singleton(entry, leader):
-    """Prove the sole terminal task twice; otherwise use the general proof."""
-    # A Z/X task cannot exec, create threads or become live again. With the
-    # kernel's num_threads == 1, the only task is the leader itself, whose
-    # /stat and /task/PID/stat describe the same task. Two complete singleton
-    # listings bracketed by matching leader records therefore prove the whole
-    # group without reopening that alias. Never infer this from PPID or comm:
-    # even a reparented zombie leader can still have a live Worker thread.
-    task_directory = str(entry) + '/task'
-    first = os.listdir(task_directory)
-    if not first:
-        raise FileNotFoundError('singleton task listing unavailable')
-    if first != [entry.name]:
-        # Do not let a fresh full snapshot erase already-malformed evidence.
-        if any(not re.fullmatch(r'[1-9][0-9]*', tid) for tid in first):
-            raise ValueError('invalid terminal task listing')
-        return False
-    second = os.listdir(task_directory)
-    if not second:
-        raise FileNotFoundError('singleton task listing unavailable')
-    if second != first:
-        raise ValueError('terminal process group changed during scan')
-    current = singleton_record(entry)
+def terminal_singleton(entry, leader, fd):
+    """Corroborate singleton exit with a fresh state/count/incarnation read."""
+    # fs/proc/array.c:do_task_stat samples state and signal->nr_threads;
+    # kernel/exit.c releases mm before exit_notify sets EXIT_ZOMBIE, and
+    # __exit_signal decrements nr_threads on release. A terminal sole task
+    # cannot exec/clone. No task listings are needed for this kernel count.
+    # BUT stat fields are not one atomic snapshot: fs/exec.c:de_thread can
+    # replace a zombie leader, inheriting its PID AND starttime. Conservatively
+    # corroborate state/count on a second lookup instead of relying on the
+    # precise synchronization of the separate state/count/release paths. A
+    # bare incarnation() cannot detect that replacement. PPID is no filter.
+    current = singleton_record(entry, fd)
     if current is None or current[1:] != leader[1:]:
         raise ValueError('terminal process identity changed during scan')
     if current != leader:
@@ -284,6 +277,7 @@ def workers(expected=None, proc=None, expected_uid=None):
     for entry in proc.iterdir():
         if not entry.name.isdecimal():
             continue
+        record_fd = None
         try:
             # One kernel-link read is enough to ignore an unrelated executable;
             # do not open/parse stat for every build subprocess. This is only a
@@ -299,7 +293,10 @@ def workers(expected=None, proc=None, expected_uid=None):
             # prefilter result here could splice a prior PID's executable onto
             # a replacement process's PPID/starttime. Exec after an unrelated
             # sample is observed on the next scan, as with the old single read.
-            singleton = singleton_record(entry) if candidate is None else None
+            singleton = None
+            if candidate is None:
+                record_fd = os.open(str(entry) + '/stat', os.O_RDONLY | os.O_CLOEXEC)
+                singleton = singleton_record(entry, record_fd)
             before = singleton[1:] if singleton is not None else incarnation(entry)
             # /proc/PID/exe is a kernel link, not a comm supplied by job code.
             retried = False
@@ -313,7 +310,7 @@ def workers(expected=None, proc=None, expected_uid=None):
                     sample, singleton = singleton, None
                     if sample is not None and exit_deadline is None:
                         exit_deadline = time.monotonic() + 0.5
-                    if sample is not None and terminal_singleton(entry, sample):
+                    if sample is not None and terminal_singleton(entry, sample, record_fd):
                         executable = None
                     else:
                         executable_link = entry / 'exe'
@@ -381,6 +378,9 @@ def workers(expected=None, proc=None, expected_uid=None):
             except (FileNotFoundError, ProcessLookupError):
                 continue
             raise ValueError('process still present after incomplete scan; reconcile')
+        finally:
+            if record_fd is not None:
+                os.close(record_fd)
     # Bracket even empty/terminal-only scans. Re-resolve the configured links;
     # validating the already-resolved files would miss an updater switch.
     identity(expected, expected_uid)
