@@ -310,9 +310,10 @@ def speedup_cases(base):
         yield changed('umask/' + name, ['jobs', 'umask', 'strategy', 'matrix'], 'umask', masks)
     go_steps = base['jobs']['go']['steps']
     for name, script in (
-        ('missing-022', 'go test ./... -count=1'),
-        ('wrong-umask', 'umask 077\ngo test ./... -count=1'),
-        ('late-umask', 'go test ./... -count=1\numask 022'),
+        ('missing-022', 'go test -p 4 ./... -count=1'),
+        ('wrong-umask', 'umask 077\ngo test -p 4 ./... -count=1'),
+        ('late-umask', 'go test -p 4 ./... -count=1\numask 022'),
+        ('missing-package-limit', 'umask 022\ngo test ./... -count=1'),
     ):
         yield changed('go/' + name, ['jobs', 'go', 'steps', len(go_steps) - 1], 'run', script)
     for job in ('go', 'race-packages', 'python-contracts', 'umask'):

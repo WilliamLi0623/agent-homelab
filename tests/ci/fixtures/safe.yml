@@ -217,10 +217,11 @@ jobs:
         run: go build ./...
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: go vet ./...
+      # Limit full Go test CPU contention with the runner's job witness; measured effect pending.
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
           umask 022
-          go test ./... -count=1
+          go test -p 4 ./... -count=1
 
   # WP-9 replaces disabled legacy race scope with supported-package coverage.
   # Retire the old Store/Session check name: it never covered those packages here.

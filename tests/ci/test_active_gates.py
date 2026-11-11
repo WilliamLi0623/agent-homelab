@@ -316,7 +316,7 @@ class ActiveGates(unittest.TestCase):
                          'Supported Go packages (umask ${{ matrix.umask }})')
         self.assertIn("umask '${{ matrix.umask }}'\n" + ORDINARY,
                       [s.get('run', '').strip() for s in jobs['umask']['steps']])
-        for command in ('go build ./...', 'go vet ./...', 'umask 022\ngo test ./... -count=1'):
+        for command in ('go build ./...', 'go vet ./...', 'umask 022\ngo test -p 4 ./... -count=1'):
             self.assertIn(command, [s.get('run', '').strip() for s in jobs['go']['steps']])
 
     def test_full_go_test_step_sets_umask_independently_of_runner_default(self):
@@ -333,7 +333,12 @@ class ActiveGates(unittest.TestCase):
                         ['-c', 'umask ' + inherited + '\n' + step['run']],
                         env={'PATH': str(root)}, capture_output=True, text=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.splitlines(), ['0022', 'test', './...', '-count=1'])
+                    self.assertEqual(result.stdout.splitlines(), ['0022', 'test', '-p', '4', './...', '-count=1'])
+
+    def test_full_go_test_step_without_package_limit_is_rejected(self):
+        self.workflow['jobs']['go']['steps'][-1]['run'] = 'umask 022\ngo test ./... -count=1'
+        with self.assertRaisesRegex(POLICY.PolicyError, 'contract'):
+            POLICY.check(self.workflow)
 
     def test_all_python_suites_and_dual_site_preflight_are_required(self):
         from test_python_contracts import runner
