@@ -122,7 +122,7 @@ Each copied file must match its source hash; missing backups block B2.
 
 | Step | Command / read-only requirement | Read-back / gate |
 | --- | --- | --- |
-| B0.0 | Read installed script/config hashes privately against the supplied inventory and `RUNNERB2-INPUT.md`. | Freeze the pre-B tuple; drift requires review. The one-argument caller is resolved, not an open investigation. Never run a live reset as a compatibility test. |
+| B0.0 | Read installed script/config hashes privately against the supplied inventory and `RUNNERB2-INPUT.md`, including the installed resetter's exact graceful-shutdown deadline before B1. Main's `deploy/runner/runner-reset.sh:292-296` allows 60 s (75 s outer transport timeout), with no force stop. | Freeze the pre-B tuple; drift requires review. Require B1's observer termination budget well inside the installed deadline; unknown/insufficient margin blocks B1. The one-argument caller is resolved. Never run a live reset as a compatibility test. |
 | B0.1 | Owner pauses new workflow submissions; read repository run queue and runner busy state through already-authorized GitHub access. | No queued/in-progress/waiting run; no concurrent dispatch/merge. Retain run IDs/status only. Local idle cannot prove the remote queue empty. |
 | B0.2 | `systemctl stop homelab-runner-reset.timer` | `systemctl show homelab-runner-reset.timer -p ActiveState`; require inactive. |
 | B0.3 | `systemctl disable homelab-runner-reset.timer` | `systemctl is-enabled homelab-runner-reset.timer`; require disabled (normally exit 1). |
@@ -156,9 +156,8 @@ no software has changed and no new baseline is claimed.
 
 **B1 NOT RUN, B2 NOT RELEASED.** Separately start a read-only root observer inside the guest; import unmodified
 `deploy/runner/worker_identity.py` from `$SHA` once, keeping pins across scans/retries. Freeze hashes.
-Stage helper/wrapper outside the runner's writable tree in root:root 0700 `$GS` with protected
-ancestry/ACLs, using B0's individually confirmed file steps. Write only precreated root:root 0600
-`$GS/shadow.jsonl`, no bytecode, witness state, installed units/configs or runner files; no stack installation.
+Stage helper/wrapper in root:root 0700 `$GS` outside the runner's writable tree; protect ancestry/ACLs, use B0 confirmations.
+Emit only stdout journal records; no file log, bytecode, witness state, installed config/unit/runner writes or stack installation.
 
 Use real `$RD` and fixed non-root `$RU` from B0.6/B2's service-user read-back. Explicit
 `workers(RD, expected_uid=RU)` still needs a config: separately stage root:root 0600 `$GS/identity.input`
@@ -170,29 +169,30 @@ Reviewed `shadow.py` must implement main's `job-witness.sh:113-135,312-342`: mon
 the first attempt; retry `OSError`/`ValueError`, refusing on the third failure or any failure at elapsed
 1 s or more; `IdentityChanged` refuses immediately. Gap = completion minus previous scan start >1 s
 (initialize before the first scan); retain this start, pause **0.2 s**. Never reset pins/budget on retry.
-Log sequence, boot ID, UTC/monotonic bounds, attempts/errors, scan ms, gaps and fatal refusal; flush
-each record; exit on refusal, final marker on graceful SIGTERM. No environment/job stdout/credentials/command lines.
+Log sequence from 1, boot ID, UTC/monotonic bounds, attempts/errors, scan ms, gaps and fatal refusal;
+flush each record; exit on refusal, final marker on graceful SIGTERM. No environment/job stdout/credentials/command lines.
 Do not copy `WSCAN-scanloop.py` unchanged: it uses dummy identity and 0.5 s sleep.
 
-Each row is a separately owner-confirmed submission with intent and read-back; the wrapper
-and host collector must be reviewed before use. Fixed guest unit: `runnerb-shadow.service`.
+Each B1 submission needs separate per-boot confirmation and intent/read-back; review wrapper/journal custody first.
+Systemd owns termination: `RuntimeMaxSec=4h` allows CI's 144-minute total job timeout budget plus reset/setup
+margin; verify the full-run window fits. `TimeoutStopSec=5s` then SIGKILL empties only the observer cgroup;
+require completion within 10 s, well inside B0's deadline. Keep default dependencies for automatic shutdown stop;
+no added runner/witness ordering, stop hooks or extensions. Observer/custody must never hold up shutdown/rollback.
 
 | Step | One submission / requirement | Read-back / gate |
 | --- | --- | --- |
-| B1.1, each boot | Stage the helper, wrapper, private identity input and empty exclusive log separately; verify `$SHA`/hashes and protected modes. Read boot ID and require the fixed unit absent, no prior process. | Retain hashes/boot ID on host; unresolved prior start/stop blocks. No persistent unit, baseline or resetter change. |
-| B1.2 | Start the host-side collector once, reading only the shadow log via `pct exec "$VMID" -- tail -c +1 -f "$GS/shadow.jsonl"` into a unique root-only `$E/<boot-id>-shadow.jsonl`; retain its PID. | Collector alive, protected host file open; flush/sync host output continuously. B1.3 checks the first records. Collect installed witness journal separately through the established host custody method. |
-| B1.3 | `pct exec "$VMID" -- systemd-run --unit=runnerb-shadow --property=User=root --property=Restart=no --property=SendSIGKILL=no --property=UMask=0077 --property=ProtectSystem=strict --property=ReadWritePaths="$GS/shadow.jsonl" --property=StandardOutput=null --property=StandardError=null /usr/bin/python3 -I -B -S "$GS/shadow.py" "$GS/worker_identity.py" "$GS/identity.input" "$RD" "$RU" "$GS/shadow.jsonl"` | `unit_read runnerb-shadow.service`; active, root MainPID, expected command/hash, first complete scan present on host before the Go step. Never add dependencies on runner/witness units. |
-| B1.4 | After the full Go step, `pct exec "$VMID" -- systemctl stop runnerb-shadow.service` once. | Original stop job complete, inactive, zero PIDs, empty cgroup; final marker/sequence and guest log hash match the synced host copy **before reset**. A lost stop reply is UNKNOWN, never a second stop. |
-| B1.5 | Stop only the recorded host collector PID after final-copy verification, by a separately confirmed SIGTERM if still running. | Original process exited; retain protected log/hash and collection result. If reset already ended it, read back that exit instead of resending. |
+| B1.1 | Recreate helper, wrapper and private identity input separately each boot; verify `$SHA`/hashes and protected modes. Read boot ID and require fixed `runnerb-shadow.service` absent, no prior process. | Retain hashes/boot ID on host; unresolved prior start/stop blocks. No persistent unit, baseline or resetter change. |
+| B1.2 | Use the SAME established read-only host-side guest-journal custody method as the installed witness, without entering the guest or spawning a guest collector. Include `SYSLOG_IDENTIFIER=runnerb-shadow`, `_SYSTEMD_UNIT=runnerb-shadow.service` and this `_BOOT_ID`; keep witness collection. | Continuous capture to unique root-only `$E/<boot-id>-shadow.jsonl` outside rollback custody, retaining journal cursors/metadata; flush/sync host output. Confirm capture active before B1.3; no guest file or collector needs settlement. |
+| B1.3 | `pct exec "$VMID" -- systemd-run --unit=runnerb-shadow --property=Type=simple --property=User=root --property=Restart=no --property=RuntimeMaxSec=4h --property=TimeoutStopSec=5s --property=SendSIGKILL=yes --property=KillMode=control-group --property=UMask=0077 --property=ProtectSystem=strict --property=StandardOutput=journal --property=SyslogIdentifier=runnerb-shadow --property=StandardError=null /usr/bin/python3 -I -B -S "$GS/shadow.py" "$GS/worker_identity.py" "$GS/identity.input" "$RD" "$RU"` | `unit_read runnerb-shadow.service`; active/root, expected command/hash, first complete scan on host before Go step. Read effective policy with `pct exec "$VMID" -- systemctl show runnerb-shadow.service -p Type -p RuntimeMaxUSec -p TimeoutStopUSec -p SendSIGKILL -p KillMode -p KillSignal -p FinalKillSignal -p ExecStop -p ExecStopPost -p DefaultDependencies -p Before -p After -p StandardOutput -p SyslogIdentifier`; require stated bounds, SIGTERM/SIGKILL, no hooks/extra ordering. Mismatch blocks measurement. |
+| B1.4 | After the full Go step, if no stop/reset already began, `pct exec "$VMID" -- systemctl stop runnerb-shadow.service` once. | Original stop job complete within budget, inactive, zero PIDs, empty cgroup; reconcile timeout/failed state read-only. Lost reply is UNKNOWN, never a second stop or manual kill. |
+| B1.5 | Verify and sync the final host journal copy **before reset**; retain its hash and collection result. | Require this boot/unit's contiguous sequence from 1 through final marker, full Go-step coverage and settled B1.4. Host custody continues independently; no guest collector to stop. |
 
-Automatic rollback after each job discards guest stage/log and transient unit; nothing is enabled
-for boot. Restage/restart with fresh confirmation/custody on **each boot** before the next
-measured Go step; use boot ID, not a reused PID. Host custody survives rollback, the observer
-does not. A host scanner reads the wrong `/proc`; extra mounts/startup hooks/resetter changes
-are outside B1. If queued jobs leave no setup interval, stop measurement and ask the owner for
-a feasible window. Never disable normal reset or claim missed coverage. Export continuously:
-a final pull alone can lose the failing boot. Abrupt reset, missing final marker, lost/truncated/
-rate-limited records or collector failure blocks a pass; preserve the prefix.
+Rollback removes observer/staging each job; recreate both with fresh B1 confirmations/custody on **each boot**.
+Host custody survives; nothing is enabled for boot. Use boot ID, not reused PID. If reset starts first,
+the observer is killed with the guest: invalid measurement (missing final marker), never delay reset.
+Runtime/stop timeout, kill, lost/truncated/rate-limited records or custody failure block a pass; preserve the prefix.
+A host scanner reads the wrong `/proc`; mounts/hooks/resetter changes are outside B1. No setup window: return to owner.
+Never disable reset or claim missed coverage. Export continuously; a final pull alone can lose the failing boot.
 
 Record run IDs/workflow SHA, exact Go command (`go test -p 4 ./... -count=1` today), full step UTC
 bounds, boot IDs, installed/shadow hashes, load/process counts, retries, max scan/gap, refusals/
@@ -424,6 +424,6 @@ race remain open (`docs/CURRENT_STATE.md:645-661,715-718`). Main drains a matchi
 authorized job but still vetoes uncertainty; it does not remove that tradeoff.
 The historical caller and nondeleting recovery method are resolved; `-p 4` is used in CI.
 WSCAN is reported merged but not deployed; the supplied probe cadence remains unverified.
-Shadow wrapper/collector review, per-boot setup/custody, B1 measurements, live source/backup hashes,
+Shadow wrapper/journal-custody review, per-boot setup/bounds/custody, B1 measurements, live source/backup hashes,
 all fault/load/packet/required-check cells and independent review remain open gates.
 No local tests, dry-run, HTTP success or source merge closes them.
