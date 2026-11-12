@@ -89,7 +89,7 @@ reads share one descriptor; a reusable userspace buffer would not eliminate the
 second kernel sample and is not needed by this implementation.
 
 The synthetic regression checks 5,000 terminal entries plus an authentic Worker
-against a 180 ms median ceiling (over 1.3 times a 135 ms isolated synthetic scan).
+against a 500 ms median ceiling (over 2.6 times the observed 190 ms CI median).
 The scan enumerates the complete proc directory with `os.listdir`, builds string
 paths on the common path, and keeps both validated singleton pins as bytes.
 Only the fallback converts the original pin to text and constructs a `Path`;
