@@ -1,11 +1,12 @@
 # Deploy the coherent main runner stack (option B)
 
-Plan only, revised 2026-11-12; source `main` at `6532a61`, or the exact reviewed SHA
-at execution time. Nothing here has run live. The owner's RUNNERB choice supersedes the
+Plan only, revised 2026-11-12; use the reviewed main SHA at execution time
+(currently at least `6532a61`). Nothing here has run live. The owner's RUNNERB choice supersedes the
 undecided delivery choice in `docs/CURRENT_STATE.md:262-267`, not the live gates.
 The orchestrator executes each separately confirmed step after independent review.
-**The mixed stack is incompatible; B2 is blocked until the new B1 passes.** The
-commands below make the eventual full installation reviewable, not authorized.
+**Owner decision, 2026-11-12: "Go straight to B2" — B1 is skipped; B2 is released
+subject to B0 and exact owner confirmation of every live step.** The mixed stack
+remains incompatible. The commands make the full installation reviewable, not authorized.
 
 ## Compatibility and evidence
 
@@ -22,7 +23,7 @@ with **one argument**, accepts only exit 10 as absence and maps exit 2 to
 | Guest / host combination | Assessment and source boundary |
 | --- | --- |
 | Installed witness/helper + installed `1a47fe4` resetter | Reported working legacy protocol; gaps mark DIRTY, scan failure/death still stops the bound runner. No new compatibility proof. |
-| Main witness + main helper, common.sh and witness unit unchanged, no admission; installed resetter | **Resolved: incompatible.** The helper requires `--probe RUNNER_DIR RUNNER_UID` (`deploy/runner/worker_identity.py:417-431`); the supplied one-argument caller exits 2, yielding `Worker probe unknown`. B1 only shadows the scanner; it cannot install the main witness under the unchanged host. |
+| Main witness + main helper, common.sh and witness unit unchanged, no admission; installed resetter | **Resolved: incompatible.** The helper requires `--probe RUNNER_DIR RUNNER_UID` (`deploy/runner/worker_identity.py:417-431`); the supplied one-argument caller exits 2, yielding `Worker probe unknown`. B1 was designed only to shadow the scanner; it provided no installation path under the unchanged host. |
 | Main witness/helper, old one-line identity config | **Incompatible even without admission:** exact two-line `RUNNER_DIR` then non-root `RUNNER_UID` config is mandatory (`worker_identity.py:79-100`). Config/layout changes invalidate an already pinned observer (`:116-132`); change only while stopped. |
 | Main resetter with old host config or without host-admission.sh | **Incompatible:** UID required before transport; helper sourced unconditionally (`deploy/runner/runner-reset.sh:18-35,99-102`). Adding admission guest files alone does not repair this. |
 | Main resetter/host-admission with legacy guest or without admission bundle | **Incompatible:** host calls fixed admission operations, matching session/receipts and UID-aware Worker probe (`deploy/runner/host-admission.sh:33-77,180-215`; `runner-reset.sh:196-208`). |
@@ -53,9 +54,19 @@ scans pause 0.2 s (`:342`). New evidence below is **orchestrator-reported**, not
   `WSCAN-OWNER-DECISION.md`'s revised criterion, met by local root procfs probes, not runner acceptance.
 - Supplied `WSCAN-LIVE.md`: `174be1d` had 18 gaps in its measured pass; `3c73851` had zero
   in five of five passes, max scan 290-351 ms. One test-cleanup race is a separate follow-up.
-  Supplied probe sleeps 0.5 s, unlike the report's 0.2 s; retain the discrepancy, use main's cadence in B1.
+  Supplied probe sleeps 0.5 s, unlike the report's 0.2 s; retain the discrepancy. Nothing was measured on the CI guest with main's scanner.
 - Control run 43135216942 on `3c73851` used the **installed old witness**: 17 Go-step gaps,
   no refusal, job succeeded. Nothing is deployed. Zero gaps on that scanner no longer tests main's fix.
+- Since `-p 4`, the installed witness logged 12-17 gap warnings per full Go test step.
+  It still cut a job at 2026-11-12T05:48:52Z: PR #175, run 43156921840, the seventh cut.
+  The witness logged `invalid terminal task listing` and refused; the runner received a shutdown signal.
+  Main has retried the empty listing since `f85b952` and includes the scan fix `6532a61`.
+
+**Accepted residual risk:** with main's admission, any observation gap fails closed
+and stops the runner, cancelling the running job — the October W11 rollback reason.
+There is no live evidence yet that main's scanner avoids gaps on the CI guest.
+The owner's decision accepts proceeding without B1; it does not establish availability
+or waive acceptance. The post-deployment watch and STOP rule below apply.
 
 ## Operator convention and UNKNOWN
 
@@ -101,8 +112,10 @@ For staged/installed files use `sha256sum`, `stat -c '%u:%g %a %F %n'`,
 
 ## B0 — freeze inputs and establish a recoverable starting point
 
-B1 shadows main's scanner first. B0's pause/stop/backup/full-stack staging follows a B1
-pass, immediately before B2; read-only inventory and B1's separate shadow staging precede it.
+B0's quiet window starts after the installed resetter's confirmed normal reset,
+with no job admitted afterward. The owner pauses workflow submissions at B0.1;
+confirm that reset and retain its task/disk evidence before stopping the timer at B0.2.
+B0's stop/backup/full-stack staging then precedes B2; no B1 measurement is required.
 Before any service change, read the existing reset config privately, exact guest
 identity, storage and snapshot order. Require unprivileged/non-template, no extra
 mounts, audited rootfs identity, no protected guest ID, and no other operator.
@@ -122,8 +135,8 @@ Each copied file must match its source hash; missing backups block B2.
 
 | Step | Command / read-only requirement | Read-back / gate |
 | --- | --- | --- |
-| B0.0 | Read installed script/config hashes privately against the supplied inventory and `RUNNERB2-INPUT.md`, including the installed resetter's exact graceful-shutdown deadline before B1. Main's `deploy/runner/runner-reset.sh:292-296` allows 60 s (75 s outer transport timeout), with no force stop. | Freeze the pre-B tuple; drift requires review. Require B1's observer termination budget well inside the installed deadline; unknown/insufficient margin blocks B1. The one-argument caller is resolved. Never run a live reset as a compatibility test. |
-| B0.1 | Owner pauses new workflow submissions; read repository run queue and runner busy state through already-authorized GitHub access. | No queued/in-progress/waiting run; no concurrent dispatch/merge. Retain run IDs/status only. Local idle cannot prove the remote queue empty. |
+| B0.0 | Read installed script/config hashes privately against the supplied inventory and `RUNNERB2-INPUT.md`, including the installed resetter's exact graceful-shutdown deadline. Main's `deploy/runner/runner-reset.sh:292-296` allows 60 s (75 s outer transport timeout), with no force stop. | Freeze the pre-B tuple; drift or an unknown deadline requires review before B2. The one-argument caller is resolved. Never run a live reset as a compatibility test. |
+| B0.1 | Owner pauses new workflow submissions; read repository run queue and runner busy state through already-authorized GitHub access. | No queued/in-progress/waiting run; no concurrent dispatch/merge. Confirm normal reset completion and no job admitted afterward before B0.2; retain task/disk evidence and run IDs/status only. Local idle cannot prove the remote queue empty. |
 | B0.2 | `systemctl stop homelab-runner-reset.timer` | `systemctl show homelab-runner-reset.timer -p ActiveState`; require inactive. |
 | B0.3 | `systemctl disable homelab-runner-reset.timer` | `systemctl is-enabled homelab-runner-reset.timer`; require disabled (normally exit 1). |
 | B0.4 | Read `systemctl show homelab-runner-reset.service -p ActiveState -p Job -p Result` and `find "$HS" -mindepth 1 -maxdepth 1 -printf '%f\n'`. | Wait read-only for original reset completion. Require inactive, empty Job and **only reset.lock**. Any pending/STUCK/dirty-busy/receipt is a reconciliation gate, not something to remove for installation. |
@@ -152,73 +165,27 @@ its disk/config, pre-B host/guest backups and recovery procedure. Take no extra 
 snapshot. If stopping here, restore changed service enablement after read-back and separate confirmation;
 no software has changed and no new baseline is claimed.
 
-## B1 — shadow main's scanner on the real runner guest
+## B1 — shadow measurement skipped by owner decision
 
-**B1 NOT RUN, B2 NOT RELEASED.** Separately start a read-only root observer inside the guest; import unmodified
-`deploy/runner/worker_identity.py` from `$SHA` once, keeping pins across scans/retries. Freeze hashes.
-Stage helper/wrapper in root:root 0700 `$GS` outside the runner's writable tree; protect ancestry/ACLs, use B0 confirmations.
-Emit only stdout journal records; no file log, bytecode, witness state, installed config/unit/runner writes or stack installation.
+The shadow procedure was designed and reviewed, but not selected. On 2026-11-12
+the owner chose "Go straight to B2" from A-lite backport first, B with shadow B1,
+straight to B2, or pause. **B1 is SKIPPED, not passed.** No shadow is staged or run.
+B2 is released subject to B0, independent review and exact per-step confirmation;
+the installed-stack acceptance criteria and the separate scanner benchmark remain.
 
-Use real `$RD` and fixed non-root `$RU` from B0.6/B2's service-user read-back. Explicit
-`workers(RD, expected_uid=RU)` still needs a config: separately stage root:root 0600 `$GS/identity.input`
-with exactly `RUNNER_DIR` then `RUNNER_UID` as in B2; point only the imported module's `CONFIG` there.
-Keep `identity()` and layout/ownership/lineage checks intact; installed identity.conf is untouched.
-Dummy identity omits real Worker cost/validation and cannot qualify B1. No runner files are executed.
+## B2 — full main bundle, subject to B0 and per-step confirmation
 
-Reviewed `shadow.py` must implement main's `job-witness.sh:113-135,312-342`: monotonic start before
-the first attempt; retry `OSError`/`ValueError`, refusing on the third failure or any failure at elapsed
-1 s or more; `IdentityChanged` refuses immediately. Gap = completion minus previous scan start >1 s
-(initialize before the first scan); retain this start, pause **0.2 s**. Never reset pins/budget on retry.
-Log sequence from 1, boot ID, UTC/monotonic bounds, attempts/errors, scan ms, gaps and fatal refusal;
-flush each record; exit on refusal, final marker on graceful SIGTERM. No environment/job stdout/credentials/command lines.
-Do not copy `WSCAN-scanloop.py` unchanged: it uses dummy identity and 0.5 s sleep.
-
-Each B1 submission needs separate per-boot confirmation and intent/read-back; review wrapper/journal custody first.
-Systemd owns termination: `RuntimeMaxSec=4h` allows CI's 144-minute total job timeout budget plus reset/setup
-margin; verify the full-run window fits. `TimeoutStopSec=5s` then SIGKILL empties only the observer cgroup;
-require completion within 10 s, well inside B0's deadline. Keep default dependencies for automatic shutdown stop;
-no added runner/witness ordering, stop hooks or extensions. Observer/custody must never hold up shutdown/rollback.
-
-| Step | One submission / requirement | Read-back / gate |
-| --- | --- | --- |
-| B1.1 | Recreate helper, wrapper and private identity input separately each boot; verify `$SHA`/hashes and protected modes. Read boot ID and require fixed `runnerb-shadow.service` absent, no prior process. | Retain hashes/boot ID on host; unresolved prior start/stop blocks. No persistent unit, baseline or resetter change. |
-| B1.2 | Use the SAME established read-only host-side guest-journal custody method as the installed witness, without entering the guest or spawning a guest collector. Include `SYSLOG_IDENTIFIER=runnerb-shadow`, `_SYSTEMD_UNIT=runnerb-shadow.service` and this `_BOOT_ID`; keep witness collection. | Continuous capture to unique root-only `$E/<boot-id>-shadow.jsonl` outside rollback custody, retaining journal cursors/metadata; flush/sync host output. Confirm capture active before B1.3; no guest file or collector needs settlement. |
-| B1.3 | `pct exec "$VMID" -- systemd-run --unit=runnerb-shadow --property=Type=simple --property=User=root --property=Restart=no --property=RuntimeMaxSec=4h --property=TimeoutStopSec=5s --property=SendSIGKILL=yes --property=KillMode=control-group --property=UMask=0077 --property=ProtectSystem=strict --property=StandardOutput=journal --property=SyslogIdentifier=runnerb-shadow --property=StandardError=null /usr/bin/python3 -I -B -S "$GS/shadow.py" "$GS/worker_identity.py" "$GS/identity.input" "$RD" "$RU"` | `unit_read runnerb-shadow.service`; active/root, expected command/hash, first complete scan on host before Go step. Read effective policy with `pct exec "$VMID" -- systemctl show runnerb-shadow.service -p Type -p RuntimeMaxUSec -p TimeoutStopUSec -p SendSIGKILL -p KillMode -p KillSignal -p FinalKillSignal -p ExecStop -p ExecStopPost -p DefaultDependencies -p Before -p After -p StandardOutput -p SyslogIdentifier`; require stated bounds, SIGTERM/SIGKILL, no hooks/extra ordering. Mismatch blocks measurement. |
-| B1.4 | After the full Go step, if no stop/reset already began, `pct exec "$VMID" -- systemctl stop runnerb-shadow.service` once. | Original stop job complete within budget, inactive, zero PIDs, empty cgroup; reconcile timeout/failed state read-only. Lost reply is UNKNOWN, never a second stop or manual kill. |
-| B1.5 | Verify and sync the final host journal copy **before reset**; retain its hash and collection result. | Require this boot/unit's contiguous sequence from 1 through final marker, full Go-step coverage and settled B1.4. Host custody continues independently; no guest collector to stop. |
-
-Rollback removes observer/staging each job; recreate both with fresh B1 confirmations/custody on **each boot**.
-Host custody survives; nothing is enabled for boot. Use boot ID, not reused PID. If reset starts first,
-the observer is killed with the guest: invalid measurement (missing final marker), never delay reset.
-Runtime/stop timeout, kill, lost/truncated/rate-limited records or custody failure block a pass; preserve the prefix.
-A host scanner reads the wrong `/proc`; mounts/hooks/resetter changes are outside B1. No setup window: return to owner.
-Never disable reset or claim missed coverage. Export continuously; a final pull alone can lose the failing boot.
-
-Record run IDs/workflow SHA, exact Go command (`go test -p 4 ./... -count=1` today), full step UTC
-bounds, boot IDs, installed/shadow hashes, load/process counts, retries, max scan/gap, refusals/
-restarts/cancellations and reset results. **Pass: zero shadow gaps and no scan error that would
-refuse in every full Go test step of at least five consecutive full CI runs**, with complete
-custody. Report survived retries; no rerun-only success counts. Changed workload/source restarts
-the series. Failure returns counts/timings/coverage to the owner; B2 stays blocked. Pass permits
-B0/B2's gates only. The installed witness runs in parallel and keeps marking DIRTY; its gaps
-need not be zero. Its refusal/restart or cancellation prevents a complete qualifying step.
-The shadow is neither witness service nor admission, omits their state/notify/monitor work and adds
-CPU/logging load; no whole-stack readiness is proven. Stop before B0; retain evidence. Never relax bounds.
-The separate 3,000-process p99 <=100 ms / >=4x benchmark remains required (`runner-reset-egress.md:1252-1265`).
-
-## B2 — full main bundle, contingent on a recorded B1 pass
-
-Enter B0's quiet window after B1 passes; recheck hashes/latches, retain B1 evidence
-outside the guest, select a distinct `$NEW='<new-baseline>'`. Preserve 150/150 host limits
-unless the owner separately selects a change; do not silently restore October's
-30/60. B0's complete external backups must be verified. Archive any prior
-installation receipts only after reconciliation and a separate owner recovery
-decision; never move them aside to renew consumed bootstrap authority.
-Begin after the installed resetter's confirmed normal reset following the last
-B1 job, with no jobs admitted afterward; retain its task/disk evidence. Inventory
-workspace, caches outside it, per-job logs and processes. Residue requires an exact
-cleanup and evidence-preservation procedure before capture. Setting a zero counter is
-not cleaning a disk; never bless the post-measurement dirty guest as the baseline.
+Enter B0's quiet window after a confirmed normal reset, with no job admitted
+afterward and workflow submissions paused by the owner at B0.1. Recheck hashes/latches
+and retain the reset's task/disk evidence outside the guest; select a distinct
+`$NEW='<new-baseline>'`. Preserve 150/150 host limits unless the owner separately
+selects a change; do not silently restore October's 30/60. B0's complete external
+backups must be verified. Archive any prior installation receipts only after
+reconciliation and a separate owner recovery decision; never move them aside to
+renew consumed bootstrap authority. Inventory workspace, caches outside it,
+per-job logs and processes. Residue requires an exact cleanup and
+evidence-preservation procedure before capture. Setting a zero counter is not
+cleaning a disk; never bless a dirty guest as the baseline.
 
 Prepare protected stage files, each with its own hash and root:root mode:
 
@@ -321,6 +288,29 @@ never resend bootstrap or manually start the Listener to recover it.
 B2 ends with read-back and owner acceptance of the **already captured** `$NEW`,
 not another snapshot of consumed admission/job state. Rollback below applies.
 
+## Post-deployment watch — first full CI runs after B2.24
+
+Observe the first full CI runs after B2.24, including every full Go test step;
+the five-consecutive-run acceptance criterion below remains in force. Before
+admitting the first authorized job, confirm continuous witness-journal capture
+through the established read-only host custody method, without entering the guest
+or spawning a guest collector. Retain boot IDs, journal cursors/metadata and
+unique root-only copies under `$E`, outside rollback custody; flush/sync and hash
+the host copies. Keep capture across resets so a failing boot is not lost.
+
+Record run IDs/workflow SHA, exact installed hashes, boot IDs, full Go-step UTC
+bounds and command (`go test -p 4 ./... -count=1` today), gap counts per full Go
+test step, load/process counts, retries, max scan/gap, refusals/restarts/cancellations,
+admission/monitor results and reset results. Missing, truncated or rate-limited
+evidence blocks acceptance; preserve the available prefix and report the gap.
+
+**STOP:** on the first gap-driven closure or cancellation, the orchestrator stops
+further rollout/acceptance steps and returns the evidence to the owner. The owner
+decides between keeping the stack with reruns, a fix, or the nondeleting recovery
+below. **No automatic recovery.** No operator rerun, repair or recovery proceeds
+without that decision and exact confirmation of each live step; UNKNOWN is still
+settled by read-back, never by replay.
+
 ## Acceptance — exact installed hashes, all cells initially NOT RUN
 
 Use `runner-reset-egress.md:317-374` as the seven-cell acceptance contract:
@@ -359,13 +349,18 @@ Use `runner-reset-egress.md:317-374` as the seven-cell acceptance contract:
 
 Each injection needs its own reviewed exact target/command, intent, read-back
 and recovery window before execution; this list is not a batch fault script.
-Repeat the B1 five-full-run criterion on the installed main witness with admission active,
-including the heavy Go step, without the shadow. Archive evidence outside rollback custody continuously. Any unexplained
-gap, cancellation, spurious veto or missing evidence blocks acceptance/promotion.
+Require **zero gaps and no scan error that would refuse in every full Go test step
+of at least five consecutive full CI runs** on the installed main witness with
+admission active, with complete host custody. Report survived retries; no rerun-only
+success counts. Changed workload/source restarts the series. A witness refusal,
+restart or cancellation prevents a complete qualifying step. Any unexplained gap,
+cancellation, spurious veto or missing evidence blocks acceptance/promotion.
+The separate 3,000-process p99 <=100 ms / >=4x benchmark remains required
+(`runner-reset-egress.md:1252-1265`).
 
 ## Nondeleting recovery of the pre-B stack onto a new baseline
 
-Applies after B2 changes or owner abandonment; a B1 failure stops promotion and follows B1's shadow stop/custody steps.
+Applies after B2 changes or owner abandonment, only on an exact owner recovery decision.
 Follow the October precedent (`RUNNERB2-INPUT.md`; `docs/CURRENT_STATE.md:627-637`):
 file-level restore from B0's hash-recorded host/guest backups, then a **new newest
 baseline**. **No snapshot deletion, no recursive or forced rollback.** Preserve
@@ -424,6 +419,7 @@ race remain open (`docs/CURRENT_STATE.md:645-661,715-718`). Main drains a matchi
 authorized job but still vetoes uncertainty; it does not remove that tradeoff.
 The historical caller and nondeleting recovery method are resolved; `-p 4` is used in CI.
 WSCAN is reported merged but not deployed; the supplied probe cadence remains unverified.
-Shadow wrapper/journal-custody review, per-boot setup/bounds/custody, B1 measurements, live source/backup hashes,
-all fault/load/packet/required-check cells and independent review remain open gates.
+B1 is skipped, not an open prerequisite. Live source/backup hashes, host journal custody,
+the post-deployment watch, scanner benchmark, all fault/load/packet/required-check cells
+and independent review remain open gates.
 No local tests, dry-run, HTTP success or source merge closes them.
