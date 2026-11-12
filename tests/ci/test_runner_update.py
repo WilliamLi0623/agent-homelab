@@ -222,7 +222,7 @@ class RunnerUpdate(unittest.TestCase):
             case = self.fixture()
             self.update(case)
             module = case.helper()
-            original = Path.iterdir
+            original = os.listdir
             changed = False
             def enumeration(path):
                 nonlocal changed
@@ -230,7 +230,7 @@ class RunnerUpdate(unittest.TestCase):
                     changed = True
                     self.update(case, '2.339.0', names=(name,))
                 return original(path)
-            with self.subTest(name=name), mock.patch.object(Path, 'iterdir', enumeration):
+            with self.subTest(name=name), mock.patch.object(os, 'listdir', enumeration):
                 with self.assertRaisesRegex(ValueError, 'identity changed'):
                     module.workers()
                 with self.assertRaisesRegex(ValueError, 'identity changed'):

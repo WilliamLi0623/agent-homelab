@@ -468,12 +468,12 @@ class WorkerIdentity(unittest.TestCase):
             if elapsed[0] >= 0.3 and first.is_dir():
                 shutil.rmtree(first)
         elapsed, _ = self.retry_clock(module, first_exits)
-        original = Path.iterdir
+        original = os.listdir
         def ordered(path):
             if path == self.proc:
-                return iter((first, child))
+                return [first.name, child.name]
             return original(path)
-        with mock.patch.object(Path, 'iterdir', ordered):
+        with mock.patch.object(os, 'listdir', ordered):
             with self.assertRaises(ValueError):
                 module.workers()
         self.assertFalse(first.is_dir())
@@ -527,14 +527,15 @@ class WorkerIdentity(unittest.TestCase):
         self.terminal_group(terminal)
         helper = self.base / 'worker_identity.py'
         code = '''
-_fixture_iterdir = Path.iterdir
+_fixture_listdir = os.listdir
 def _with_vanished_sibling(path):
-    entries = list(_fixture_iterdir(path))
+    entries = _fixture_listdir(path)
     if path == PROC:
-        entries.insert(0, PROC / '404')
-    return iter(entries)
-Path = type('FixturePath', (type(Path()),), {'iterdir': _with_vanished_sibling})
-PROC = Path(PROC)
+        entries.insert(0, '404')
+    return entries
+import types as _fixture_types
+os = _fixture_types.SimpleNamespace(**{name: getattr(os, name) for name in dir(os)})
+os.listdir = _with_vanished_sibling
 '''
         body = helper.read_text().replace('def workers(', code + '\n\ndef workers(', 1)
         helper.write_text(body.replace('proc = PROC if proc is None else proc',
@@ -684,13 +685,13 @@ PROC = Path(PROC)
 
     def test_identity_fixture_never_enumerates_host_proc(self):
         module = self.helper()
-        original = Path.iterdir
+        original = os.listdir
 
         def fixture_only(path):
-            self.assertNotEqual(path, Path('/proc'), 'test scanned host processes')
+            self.assertNotEqual(Path(path), Path('/proc'), 'test scanned host processes')
             return original(path)
 
-        with mock.patch.object(Path, 'iterdir', fixture_only):
+        with mock.patch.object(os, 'listdir', fixture_only):
             self.assertEqual(module.workers(), set())
 
     def test_identity_config_and_binary_aliases_fail_closed(self):
@@ -739,22 +740,28 @@ PROC = Path(PROC)
             str(self.base / 'worker_identity.py'), str(helper)))
         injection = """
 _original_workers, _original_identity = workers, identity
+_original_listdir = os.listdir
 _scan_number = 0
 def identity(expected=None, expected_uid=None):
     with (Path(__file__).parent / 'identity-reads').open('a') as log:
         log.write('read\\n')
     return _original_identity(expected, expected_uid)
+def _scan_entries(path):
+    if path != PROC:
+        return _original_listdir(path)
+    def entries():
+        yield '201'
+        yield '202' if _scan_number == 1 else '203'
+        if PERSISTENT or _scan_number == 1:
+            raise SCAN_ERROR
+    return entries()
+import types as _fixture_types
+os = _fixture_types.SimpleNamespace(**{name: getattr(os, name) for name in dir(os)})
+os.listdir = _scan_entries
 def workers(expected=None, proc=None):
     global _scan_number
     _scan_number += 1
-    class Scan:
-        def __truediv__(self, name): return PROC / name
-        def iterdir(self):
-            yield PROC / '201'
-            yield PROC / ('202' if _scan_number == 1 else '203')
-            if PERSISTENT or _scan_number == 1:
-                raise SCAN_ERROR
-    return _original_workers(expected, proc=Scan())
+    return _original_workers(expected, proc=PROC)
 """.replace('PERSISTENT', repr(persistent)).replace('SCAN_ERROR', repr(error))
         helper.write_text((self.base / 'worker_identity.py').read_text().replace(
             "if __name__ == '__main__':", injection + "\nif __name__ == '__main__':"))
@@ -944,7 +951,7 @@ def workers(expected=None, proc=None):
         vanished = self.process('301', self.binary)
         entries = list(self.proc.iterdir())
         shutil.rmtree(vanished)
-        with mock.patch.object(Path, 'iterdir', return_value=iter(entries)):
+        with mock.patch.object(os, 'listdir', return_value=[entry.name for entry in entries]):
             self.assertEqual(self.helper().workers(proc=self.proc), {child.name})
         result, calls = self.case.run_case('identity-fixture')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1182,12 +1189,12 @@ def workers(expected=None, proc=None):
             entry = self.process(pid, self.binary, parent='201')
             self.terminal_group(entry, thread_state='Z')
             entries.append(entry)
-        original = Path.iterdir
+        original, listdir = Path.iterdir, os.listdir
         reads = {entry: 0 for entry in entries}
         visited = []
+        def enumeration(path):
+            return [entry.name for entry in entries] if path == self.proc else listdir(path)
         def listing(path):
-            if path == self.proc:
-                return iter(entries)
             if path.name == 'task' and path.parent in reads:
                 entry = path.parent
                 reads[entry] += 1
@@ -1200,7 +1207,8 @@ def workers(expected=None, proc=None):
                 names = (entry.name,) if settled or reads[entry] % 2 == 0 else (entry.name, '303')
                 return iter(path / name for name in names)
             return original(path)
-        with mock.patch.object(Path, 'iterdir', listing):
+        with mock.patch.object(Path, 'iterdir', listing), \
+                mock.patch.object(os, 'listdir', enumeration):
             with self.assertRaisesRegex(ValueError, 'process still present after incomplete scan; reconcile'):
                 module.workers()
         self.assertEqual(visited, entries)
@@ -1216,11 +1224,11 @@ def workers(expected=None, proc=None):
         for order in ((live, child, zombie), (zombie, child, live), (child, live, zombie)):
             with self.subTest(order=[entry.name for entry in order]):
                 self.teardown_listing(child, [('202', '303'), ('202',), ('202',), ('202',)])
-                original = Path.iterdir
+                original = os.listdir
                 def listing(path):
-                    return iter(order) if path == self.proc else original(path)
+                    return [entry.name for entry in order] if path == self.proc else original(path)
                 clock.sleep.reset_mock()
-                with mock.patch.object(Path, 'iterdir', listing):
+                with mock.patch.object(os, 'listdir', listing):
                     self.assert_scan(module, {'402', '502'})
                 self.assertEqual(clock.sleep.call_count, 1)
 
@@ -1295,7 +1303,7 @@ def workers(expected=None, proc=None):
                 shutil.rmtree(first)
         elapsed, _ = self.retry_clock(module, first_exits)
         # Retain an enumerated path after disappearance, as /proc can do.
-        with mock.patch.object(Path, 'iterdir', return_value=iter((first, second))):
+        with mock.patch.object(os, 'listdir', return_value=[first.name, second.name]):
             with self.assertRaisesRegex(ValueError, 'process still present'):
                 module.workers()
         self.assertFalse(first.is_dir())
@@ -1350,7 +1358,7 @@ def workers(expected=None, proc=None):
                 config.assert_called_once_with(Path('/etc/homelab-runner/identity.conf'))
             # Observe the chosen path without actually reading host processes.
             with mock.patch.object(module, 'identity', return_value=('worker', 'listener')):
-                with mock.patch.object(Path, 'iterdir', autospec=True, return_value=iter(())) as scan:
+                with mock.patch.object(os, 'listdir', return_value=[]) as scan:
                     self.assertEqual(module.workers(), set())
                     scan.assert_called_once_with(Path('/proc'))
             result = subprocess.run([sys.executable, '-I', '-S', str(source),

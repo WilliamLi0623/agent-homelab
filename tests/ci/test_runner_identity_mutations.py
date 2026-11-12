@@ -14,6 +14,44 @@ import test_runner_scan_cost as scan_cost
 # Each entry alters one safety decision and names a behavioral oracle. No source
 # substring assertion or syntax/runtime error is accepted as a mutant kill.
 IDENTITY_MUTANTS = [
+    ('singleton-only-missing-exe', '            if candidate is None:',
+     '            if True:', 'SingletonExit', 'test_observed_worker_executable_never_uses_singleton_shortcut'),
+    ('singleton-terminal-state', "fields[0] in (b'Z', b'X') and fields[17] == b'1'",
+     "fields[17] == b'1'", 'SingletonExit', 'test_nonterminal_single_thread_cannot_prove_exit'),
+    ('singleton-thread-count', " and fields[17] == b'1'", '',
+     'SingletonExit', 'test_multiple_threads_require_full_proof_even_with_singleton_listings'),
+    ('singleton-final-read', '    current = singleton_record(pid_prefix, fd)', '    current = leader',
+     'SingletonExit', 'test_final_leader_read_rejects_reuse_and_reparenting'),
+    ('singleton-final-pin', 'current is None or current[1] != leader[1] or current[2] != leader[2]', 'current is None',
+     'SingletonExit', 'test_final_leader_read_rejects_reuse_and_reparenting'),
+    ('singleton-final-terminal-count', 'current is None or current[1] != leader[1] or current[2] != leader[2]',
+     'current is not None and (current[1] != leader[1] or current[2] != leader[2])',
+     'SingletonExit', 'test_final_leader_must_still_be_terminal_and_single_threaded'),
+    ('singleton-final-incarnation-only', '    current = singleton_record(pid_prefix, fd)',
+     "    fields = os.pread(fd, 4096, 0).rpartition(b')')[2].split()\n"
+     "    current = (leader[0], fields[1], fields[19])",
+     'SingletonExit', 'test_final_leader_must_still_be_terminal_and_single_threaded'),
+    ('singleton-equal-pair', '    if current != leader:', '    if False:',
+     'SingletonExit', 'test_terminal_state_transition_requires_a_fresh_pair'),
+    ('singleton-retry-repin', '                    retried = True',
+     '                    before = incarnation(entry)\n                    retried = True',
+     'SingletonExit', 'test_singleton_read_failure_retries_without_repinning'),
+    ('singleton-renew-budget', 'if sample is not None and exit_deadline is None:',
+     'if sample is not None:', 'SingletonExit', 'test_singleton_stat_retries_share_the_exit_budget'),
+    ('singleton-stat-pid', "not data.startswith(pid_prefix, 0, end) or",
+     '', 'SingletonExit', 'test_stat_pid_and_numeric_fields_are_validated'),
+    ('singleton-stat-parent', 'not fields[1].isdigit() or', '',
+     'SingletonExit', 'test_stat_pid_and_numeric_fields_are_validated'),
+    ('singleton-stat-start', 'not fields[19].isdigit() or', '',
+     'SingletonExit', 'test_stat_pid_and_numeric_fields_are_validated'),
+    ('singleton-stat-threads', 'not fields[17].isdigit()', 'False',
+     'SingletonExit', 'test_stat_pid_and_numeric_fields_are_validated'),
+    ('singleton-stat-size', 'len(data) == 4096 or ', '',
+     'SingletonExit', 'test_bounded_stat_read_refuses_truncation_and_closes_fd'),
+    ('singleton-stat-completeness', "not data.endswith(b'\\n')", 'False',
+     'SingletonExit', 'test_bounded_stat_read_refuses_truncation_and_closes_fd'),
+    ('singleton-pread-offset', 'os.pread(fd, 4096, 0)', 'os.read(fd, 4096)',
+     'SingletonExit', 'test_singleton_proof_uses_two_small_reads_and_no_task_listing'),
     ('teardown-group-no-retry', "raise FileNotFoundError('terminal process group teardown during scan')",
      "raise ValueError('terminal process group teardown during scan')",
      'WorkerIdentity', 'test_teardown_shrink_recovers_with_original_pins'),
@@ -139,8 +177,8 @@ IDENTITY_MUTANTS = [
     ('eacces', '\n        except (FileNotFoundError, ProcessLookupError):',
      '\n        except PermissionError:\n            continue\n        except (FileNotFoundError, ProcessLookupError):',
      'WorkerIdentity', 'test_unreadable_candidate_exe_is_unknown_not_absent'),
-    ('absence-requires-no-candidate', '                entry.stat()',
-     "                raise FileNotFoundError('mutated exit proof')",
+    ('absence-requires-no-candidate', '\n                os.stat(entry)',
+     "\n                raise FileNotFoundError('mutated exit proof')",
      'WorkerIdentity', 'test_parent_disappears_mid_scan_is_unknown'),
     ('terminal-disabled', 'return None, None, None',
      "raise FileNotFoundError('mutated terminal proof')",
@@ -286,7 +324,7 @@ def run_safety_mutant(target):
         syntax = subprocess.run(['bash', '-n'], input=mutant, text=True, capture_output=True)
         if syntax.returncode:
             return name, syntax.stderr, 0, []
-    module = (scan_cost if suite == 'LazyIncarnation' else
+    module = (scan_cost if suite in ('LazyIncarnation', 'SingletonExit') else
               identity_fix if suite == 'RunnerIdentityFix' else
               update if suite == 'RunnerUpdate' else
               hardening if suite in ('ResetBehavior', 'WitnessBehavior') else identity)

@@ -43,11 +43,78 @@ work as independently verified. No publication or production readiness is claime
 The witness now retries disappearing terminal tasks, Z/X-only state changes,
 and a missing task-list leader whose own stat still confirms its pinned terminal
 identity. It retains all leader/thread pins and the shared 0.5 s exit budget;
-exit still requires two equal complete terminal snapshots or a vanished entry.
-Changed identities, new task IDs, live tasks in terminal evidence, malformed
-records and denied reads remain refusals; exhausted retries still stop the
-witness. Whole-scan limits and gap/admission policy are unchanged. Failed scan
-diagnostics include the attempt number and its monotonic duration in milliseconds.
+exit requires two equal complete terminal snapshots, corroborated singleton
+records, or a vanished entry. For an exe-less leader, two validated stat records
+must agree on terminal state (Z/X), PPID and starttime, and both must report
+`num_threads == 1`. This path lists no task directories. It uses one open stat
+descriptor and two bounded binary `pread` calls at offset zero, avoiding text
+buffering, decoding of job-controlled comm bytes, repeated opens and alias reads.
+A second state/count sample is retained conservatively; an incarnation-only
+recheck would not corroborate these fields. Other groups retain the full two-snapshot
+thread proof, including authentication through a live thread of a zombie leader.
+Empty or changing task listings and Z/X transitions still retry through that
+proof with the original leader/thread pins and the shared budget. Malformed
+records, permission errors and changed pins refuse; exhausted retries stop the
+witness. Observed Worker/deleted-Worker links never use the singleton shortcut.
+
+The kernel argument relies on Linux's
+[`do_task_stat`](https://github.com/torvalds/linux/blob/v6.12/fs/proc/array.c)
+reporting task state and the signal's thread count, and
+[`do_exit`, `exit_notify`, `__exit_signal`](https://github.com/torvalds/linux/blob/v6.12/kernel/exit.c)
+releasing the address space before terminal exit notification and decrementing
+the thread count on task release. A terminal sole task cannot exec or create
+threads. These stat fields are not an atomic snapshot:
+[`de_thread`](https://github.com/torvalds/linux/blob/v6.12/fs/exec.c)
+can replace a zombie leader with a live thread inheriting its PID and starttime.
+We do not rely on the precise synchronization between the separate
+state/count/release paths to establish that one sample suffices. A second
+state/count sample detects a live replacement even when its incarnation fields
+match. Offset-zero reads rely on
+[`seq_read_iter`/`traverse`](https://github.com/torvalds/linux/blob/v6.12/fs/seq_file.c)
+restarting the sequence and
+[`proc_single_show`](https://github.com/torvalds/linux/blob/v6.12/fs/proc/base.c)
+looking up the task through the inode's retained PID object on each read. That
+object does not become a new incarnation when the numeric PID is recycled;
+reaping must make the next read fail, rather than serve cached terminal data.
+A retained entry after incomplete evidence still refuses or takes the bounded
+full proof with its original pin. As before, changes after the final sample
+are outside the polling snapshot.
+
+PPID is compared as an incarnation pin, never used to skip a non-Listener child.
+A terminal leader can retain live threads; a Worker can lose its Listener by
+reparenting. Those cases must still authenticate or refuse with unavailable
+lineage. Comm, process names and job-supplied data establish no authority. The
+single-stat and parent-only shortcuts were therefore not adopted. Two small
+reads share one descriptor; a reusable userspace buffer would not eliminate the
+second kernel sample and is not needed by this implementation.
+
+The synthetic regression checks 5,000 terminal entries plus an authentic Worker
+against a 180 ms median ceiling (over 1.3 times a 135 ms isolated synthetic scan).
+The scan enumerates the complete proc directory with `os.listdir`, builds string
+paths on the common path, and keeps both validated singleton pins as bytes.
+Only the fallback converts the original pin to text and constructs a `Path`;
+it never refreshes the pin. The parser splits only through starttime and the
+ignored suffix. The same fields, two offset-zero reads, retained descriptor,
+refusals and retry budgets remain required.
+
+Run the existing scan-cost shard by itself after all other validation loads:
+`HOMELAB_CI_SHARD=1 python3 scripts/run-python-contracts.py --ci-shard 16`.
+The WSCAN validation runs this shard separately from all other shards, retaining
+the full test inventory. The general contract scheduler currently permits this
+shard to overlap other shards; changing that scheduler and its policy pins is
+outside this scanner/test/documentation write surface. The isolated measurement
+does not establish timing stability under concurrent CI load; that calibration
+remains open. The opt-in
+`tests/ci/probe_runner_terminal_scan.py` compares baseline/current full `/proc`
+scans with up to 5,000 owned zombies (`--children 2000 --scans 30` for the minimum
+round-3 load), reaps them all, and checks state refresh
+and post-reap failure on the same descriptor. This offline source task did not
+inspect the running kernel's source/build or exercise a real `de_thread` race;
+the source references above identify relied-on contracts, not a verified match
+to that kernel. Neither the synthetic ceiling nor the steady-zombie probe proves
+5,000-entry burst timing, privileged visibility, or live deployment acceptance.
+The 1 s observation limit, 0.5 s exit budget and 200 ms pause are unchanged.
+Failed scan diagnostics include attempt number and monotonic duration.
 This is **source only**: the installed witness is older and receives this change
 only through a new owner-confirmed baseline with a coherent set of the other
 runner files. The incident analysis could not establish whether this would have
