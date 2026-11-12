@@ -1,7 +1,7 @@
 # Deploy the coherent main runner stack (option B)
 
-Plan only, 2026-11-11; source reference `main` at `7eb5b90`. Nothing here has
-run live. The owner's RUNNERB decision selects option B; it supersedes the
+Plan only, revised 2026-11-12; source `main` at `6532a61`, or the exact reviewed SHA
+at execution time. Nothing here has run live. The owner's RUNNERB choice supersedes the
 undecided delivery choice in `docs/CURRENT_STATE.md:262-267`, not the live gates.
 The orchestrator executes each separately confirmed step after independent review.
 **The mixed stack is incompatible; B2 is blocked until the new B1 passes.** The
@@ -17,12 +17,12 @@ not matched. Runner 2.338.2 has plain `bin`/`externals`. The supplied
 `RUNNERB2-INPUT.md` resolves the historical caller: its installed-resetter
 excerpt at `1a47fe4`, lines 188-194, calls `worker_identity.py --probe "$1"`
 with **one argument**, accepts only exit 10 as absence and maps exit 2 to
-`Worker probe unknown`. Other source citations refer to the `7eb5b90` tree.
+`Worker probe unknown`. Source citations below refer to the `6532a61` tree.
 
 | Guest / host combination | Assessment and source boundary |
 | --- | --- |
 | Installed witness/helper + installed `1a47fe4` resetter | Reported working legacy protocol; gaps mark DIRTY, scan failure/death still stops the bound runner. No new compatibility proof. |
-| Main witness + main helper, common.sh and witness unit unchanged, no admission; installed resetter | **Resolved: incompatible.** The helper requires `--probe RUNNER_DIR RUNNER_UID` (`deploy/runner/worker_identity.py:341-355`); the supplied one-argument caller exits 2, yielding `Worker probe unknown`. B1 cannot install the main witness under the unchanged host. |
+| Main witness + main helper, common.sh and witness unit unchanged, no admission; installed resetter | **Resolved: incompatible.** The helper requires `--probe RUNNER_DIR RUNNER_UID` (`deploy/runner/worker_identity.py:417-431`); the supplied one-argument caller exits 2, yielding `Worker probe unknown`. B1 only shadows the scanner; it cannot install the main witness under the unchanged host. |
 | Main witness/helper, old one-line identity config | **Incompatible even without admission:** exact two-line `RUNNER_DIR` then non-root `RUNNER_UID` config is mandatory (`worker_identity.py:79-100`). Config/layout changes invalidate an already pinned observer (`:116-132`); change only while stopped. |
 | Main resetter with old host config or without host-admission.sh | **Incompatible:** UID required before transport; helper sourced unconditionally (`deploy/runner/runner-reset.sh:18-35,99-102`). Adding admission guest files alone does not repair this. |
 | Main resetter/host-admission with legacy guest or without admission bundle | **Incompatible:** host calls fixed admission operations, matching session/receipts and UID-aware Worker probe (`deploy/runner/host-admission.sh:33-77,180-215`; `runner-reset.sh:196-208`). |
@@ -43,11 +43,19 @@ October snapshot is recorded at `docs/CURRENT_STATE.md:688-700`.
 
 The W11 rollback followed gap-triggered cancellations (`docs/CURRENT_STATE.md:638-661`).
 Main's liveness writes omit fsync, authority writes retain it (`job-witness.sh:83-101`);
-the scan prefilter is cheaper (`worker_identity.py:239-254`), empty/benign teardown
-retries remain bounded (`:179-227,259-287`), and scans pause 0.2 s (`job-witness.sh:342`).
-These include #130/`aabf899`, `f85b952`, `f8f7ef8`; none proves that real CI gaps
-disappear. Eight reported Go steps all had gap bursts (`docs/CURRENT_STATE.md:220-238`).
-The separate proposed Go `-p 4` change is pending, not part of this deployment.
+scans pause 0.2 s (`:342`). New evidence below is **orchestrator-reported**, not freshly verified here:
+
+- `go test -p 4` merged as #172 (`174be1d`), but run 42980394486 still had 16 gap
+  warnings 138-172 s into the Go test step; the step took 619 s versus about 420 s before.
+- `TestW3ForkChainQuiescence` budget subtests leave up to about 5,300 exiting single-threaded
+  processes; every exe-less entry took the full terminal-group proof. #173 (`6532a61`;
+  `7b86433`, `8fdf836`, `3c73851`) fixes that cost, dual-approved under supplied
+  `WSCAN-OWNER-DECISION.md`'s revised criterion, met by local root procfs probes, not runner acceptance.
+- Supplied `WSCAN-LIVE.md`: `174be1d` had 18 gaps in its measured pass; `3c73851` had zero
+  in five of five passes, max scan 290-351 ms. One test-cleanup race is a separate follow-up.
+  Supplied probe sleeps 0.5 s, unlike the report's 0.2 s; retain the discrepancy, use main's cadence in B1.
+- Control run 43135216942 on `3c73851` used the **installed old witness**: 17 Go-step gaps,
+  no refusal, job succeeded. Nothing is deployed. Zero gaps on that scanner no longer tests main's fix.
 
 ## Operator convention and UNKNOWN
 
@@ -93,8 +101,8 @@ For staged/installed files use `sha256sum`, `stat -c '%u:%g %a %F %n'`,
 
 ## B0 — freeze inputs and establish a recoverable starting point
 
-B1 observes today's running stack first. Perform B0's pause/stop/backup/staging
-only after B1 passes, immediately before B2. Read-only inventory may precede B1.
+B1 shadows main's scanner first. B0's pause/stop/backup/full-stack staging follows a B1
+pass, immediately before B2; read-only inventory and B1's separate shadow staging precede it.
 Before any service change, read the existing reset config privately, exact guest
 identity, storage and snapshot order. Require unprivileged/non-template, no extra
 mounts, audited rootfs identity, no protected guest ID, and no other operator.
@@ -144,38 +152,59 @@ its disk/config, pre-B host/guest backups and recovery procedure. Take no extra 
 snapshot. If stopping here, restore changed service enablement after read-back and separate confirmation;
 no software has changed and no new baseline is claimed.
 
-## B1 — read-only measurement of today's installed stack
+## B1 — shadow main's scanner on the real runner guest
 
-**Current outcome: B1 NOT RUN, B2 NOT RELEASED.** Wait until the separate CI
-pull request changing the full Go test command to `go test -p 4` (pending review)
-is merged and used by the measured runs. Observe the **installed** witness during
-the full Go test step over **at least five consecutive full CI runs**. B1 makes
-no live mutation: no witness/helper/config installation, host-script patch,
-shadow witness, service change or new snapshot; the existing resetter operates
-normally. Updating guest identity.conf cannot repair the resolved host ABI.
+**B1 NOT RUN, B2 NOT RELEASED.** Separately start a read-only root observer inside the guest; import unmodified
+`deploy/runner/worker_identity.py` from `$SHA` once, keeping pins across scans/retries. Freeze hashes.
+Stage helper/wrapper outside the runner's writable tree in root:root 0700 `$GS` with protected
+ancestry/ACLs, using B0's individually confirmed file steps. Write only precreated root:root 0600
+`$GS/shadow.jsonl`, no bytecode, witness state, installed units/configs or runner files; no stack installation.
 
-Read the witness journal through the host using the established read-only
-guest-journal custody method, preserving it outside rollback custody **before
-each automatic rollback**. A final pull can miss the failing boot. Record run IDs,
-workflow SHA, exact Go command/parallelism, step UTC bounds, load/process count,
-per-boot installed hashes and journal coverage; count gap warnings and witness
-refusals for every full Go test step. Retain scoped errors/attempt durations,
-scan intervals, restarts, cancellations and reset/read-back results; no job stdout
-or credentials. Missing/truncated/rate-limited evidence blocks a pass. No rerun-only
-success counts; workload/version changes restart the five-run series.
+Use real `$RD` and fixed non-root `$RU` from B0.6/B2's service-user read-back. Explicit
+`workers(RD, expected_uid=RU)` still needs a config: separately stage root:root 0600 `$GS/identity.input`
+with exactly `RUNNER_DIR` then `RUNNER_UID` as in B2; point only the imported module's `CONFIG` there.
+Keep `identity()` and layout/ownership/lineage checks intact; installed identity.conf is untouched.
+Dummy identity omits real Worker cost/validation and cannot qualify B1. No runner files are executed.
 
-- **Zero gap warnings in every full Go test step and no witness refusal:**
-  proceed through B0 to B2, subject to its review and owner gates. Main's witness
-  is cheaper than the installed one, so this is a favourable signal by
-  **inference, not proof** that main will avoid gaps under that workload.
-- **Gaps persist:** B2's admission monitor is expected to cancel jobs as in
-  October. Stop and return the per-run counts and timing to the owner; **do not
-  deploy B2**. A refusal/restart or runner-shutdown cancellation also blocks
-  promotion. Preserve evidence; B1 changed no stack files to restore.
+Reviewed `shadow.py` must implement main's `job-witness.sh:113-135,312-342`: monotonic start before
+the first attempt; retry `OSError`/`ValueError`, refusing on the third failure or any failure at elapsed
+1 s or more; `IdentityChanged` refuses immediately. Gap = completion minus previous scan start >1 s
+(initialize before the first scan); retain this start, pause **0.2 s**. Never reset pins/budget on retry.
+Log sequence, boot ID, UTC/monotonic bounds, attempts/errors, scan ms, gaps and fatal refusal; flush
+each record; exit on refusal, final marker on graceful SIGTERM. No environment/job stdout/credentials/command lines.
+Do not copy `WSCAN-scanloop.py` unchanged: it uses dummy identity and 0.5 s sleep.
 
-Do not relax freshness bounds or hide gaps. The separate 3,000-process
-p99 <=100 ms / >=4x benchmark remains required evidence, not a replacement for
-real CI (`runner-reset-egress.md:1252-1265`; `tests/ci/test_runner_scan_benchmark.py:53-107`).
+Each row is a separately owner-confirmed submission with intent and read-back; the wrapper
+and host collector must be reviewed before use. Fixed guest unit: `runnerb-shadow.service`.
+
+| Step | One submission / requirement | Read-back / gate |
+| --- | --- | --- |
+| B1.1, each boot | Stage the helper, wrapper, private identity input and empty exclusive log separately; verify `$SHA`/hashes and protected modes. Read boot ID and require the fixed unit absent, no prior process. | Retain hashes/boot ID on host; unresolved prior start/stop blocks. No persistent unit, baseline or resetter change. |
+| B1.2 | Start the host-side collector once, reading only the shadow log via `pct exec "$VMID" -- tail -c +1 -f "$GS/shadow.jsonl"` into a unique root-only `$E/<boot-id>-shadow.jsonl`; retain its PID. | Collector alive, protected host file open; flush/sync host output continuously. B1.3 checks the first records. Collect installed witness journal separately through the established host custody method. |
+| B1.3 | `pct exec "$VMID" -- systemd-run --unit=runnerb-shadow --property=User=root --property=Restart=no --property=SendSIGKILL=no --property=UMask=0077 --property=ProtectSystem=strict --property=ReadWritePaths="$GS/shadow.jsonl" --property=StandardOutput=null --property=StandardError=null /usr/bin/python3 -I -B -S "$GS/shadow.py" "$GS/worker_identity.py" "$GS/identity.input" "$RD" "$RU" "$GS/shadow.jsonl"` | `unit_read runnerb-shadow.service`; active, root MainPID, expected command/hash, first complete scan present on host before the Go step. Never add dependencies on runner/witness units. |
+| B1.4 | After the full Go step, `pct exec "$VMID" -- systemctl stop runnerb-shadow.service` once. | Original stop job complete, inactive, zero PIDs, empty cgroup; final marker/sequence and guest log hash match the synced host copy **before reset**. A lost stop reply is UNKNOWN, never a second stop. |
+| B1.5 | Stop only the recorded host collector PID after final-copy verification, by a separately confirmed SIGTERM if still running. | Original process exited; retain protected log/hash and collection result. If reset already ended it, read back that exit instead of resending. |
+
+Automatic rollback after each job discards guest stage/log and transient unit; nothing is enabled
+for boot. Restage/restart with fresh confirmation/custody on **each boot** before the next
+measured Go step; use boot ID, not a reused PID. Host custody survives rollback, the observer
+does not. A host scanner reads the wrong `/proc`; extra mounts/startup hooks/resetter changes
+are outside B1. If queued jobs leave no setup interval, stop measurement and ask the owner for
+a feasible window. Never disable normal reset or claim missed coverage. Export continuously:
+a final pull alone can lose the failing boot. Abrupt reset, missing final marker, lost/truncated/
+rate-limited records or collector failure blocks a pass; preserve the prefix.
+
+Record run IDs/workflow SHA, exact Go command (`go test -p 4 ./... -count=1` today), full step UTC
+bounds, boot IDs, installed/shadow hashes, load/process counts, retries, max scan/gap, refusals/
+restarts/cancellations and reset results. **Pass: zero shadow gaps and no scan error that would
+refuse in every full Go test step of at least five consecutive full CI runs**, with complete
+custody. Report survived retries; no rerun-only success counts. Changed workload/source restarts
+the series. Failure returns counts/timings/coverage to the owner; B2 stays blocked. Pass permits
+B0/B2's gates only. The installed witness runs in parallel and keeps marking DIRTY; its gaps
+need not be zero. Its refusal/restart or cancellation prevents a complete qualifying step.
+The shadow is neither witness service nor admission, omits their state/notify/monitor work and adds
+CPU/logging load; no whole-stack readiness is proven. Stop before B0; retain evidence. Never relax bounds.
+The separate 3,000-process p99 <=100 ms / >=4x benchmark remains required (`runner-reset-egress.md:1252-1265`).
 
 ## B2 — full main bundle, contingent on a recorded B1 pass
 
@@ -330,13 +359,13 @@ Use `runner-reset-egress.md:317-374` as the seven-cell acceptance contract:
 
 Each injection needs its own reviewed exact target/command, intent, read-back
 and recovery window before execution; this list is not a batch fault script.
-Repeat the B1 five-full-run criterion with admission active, including the heavy
-Go step. Archive evidence outside rollback custody continuously. Any unexplained
+Repeat the B1 five-full-run criterion on the installed main witness with admission active,
+including the heavy Go step, without the shadow. Archive evidence outside rollback custody continuously. Any unexplained
 gap, cancellation, spurious veto or missing evidence blocks acceptance/promotion.
 
 ## Nondeleting recovery of the pre-B stack onto a new baseline
 
-Applies after B2 changes or owner abandonment; a B1 failure only stops promotion.
+Applies after B2 changes or owner abandonment; a B1 failure stops promotion and follows B1's shadow stop/custody steps.
 Follow the October precedent (`RUNNERB2-INPUT.md`; `docs/CURRENT_STATE.md:627-637`):
 file-level restore from B0's hash-recorded host/guest backups, then a **new newest
 baseline**. **No snapshot deletion, no recursive or forced rollback.** Preserve
@@ -393,7 +422,8 @@ STUCK/dirty-busy tolerance, A4/provenance, unmanaged Listeners, writable binarie
 storage authenticity, updater transitions and the upstream `--once` assignment
 race remain open (`docs/CURRENT_STATE.md:645-661,715-718`). Main drains a matching
 authorized job but still vetoes uncertainty; it does not remove that tradeoff.
-The historical caller and nondeleting recovery method are resolved by the supplied
-input; live source/backup hashes, merged `-p 4`, B1 measurements, all
-fault/load/packet/required-check cells and independent review remain gates.
+The historical caller and nondeleting recovery method are resolved; `-p 4` is used in CI.
+WSCAN is reported merged but not deployed; the supplied probe cadence remains unverified.
+Shadow wrapper/collector review, per-boot setup/custody, B1 measurements, live source/backup hashes,
+all fault/load/packet/required-check cells and independent review remain open gates.
 No local tests, dry-run, HTTP success or source merge closes them.
