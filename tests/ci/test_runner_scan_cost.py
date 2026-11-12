@@ -37,12 +37,13 @@ class TerminalScanCost(unittest.TestCase):
             self.assertEqual(found, {worker.name})
         print('5,000 terminal entries, scan seconds: ' +
               ', '.join(f'{sample:.6f}' for sample in samples), flush=True)
-        # 36 us per terminal entry, including an authenticated Worker. This
-        # leaves 1.3x headroom above a 135 ms isolated synthetic scan. Run this
-        # module's shard alone when measuring (see the hardening guide).
+        # 500 ms leaves over 2.6x headroom above the observed 190 ms CI median
+        # under concurrent shard load. Reported pre-WSCAN medians of 1.4-3.1 s
+        # remain 2.8-6.2x above this ceiling. Run this module's shard alone when
+        # measuring (see the hardening guide).
         # A median tolerates one scheduling outlier; this synthetic regression
         # is not a real-procfs cadence or deployment acceptance result.
-        self.assertLess(sorted(samples)[1], .18, samples)
+        self.assertLess(sorted(samples)[1], .5, samples)
 
 
 class LazyIncarnation(unittest.TestCase):
