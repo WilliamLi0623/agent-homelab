@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -19,12 +21,18 @@ const forkChainSource = `
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
     if (argc != 5) return 10;
     if (strcmp(argv[4], "chain") != 0) {
+        // Keep this open file description across exec and every fork. Only the
+        // last generation's exit releases the lock; the counter's first write
+        // proves that acquisition happened before any generation could write.
+        int lifetime = open(argv[1], O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (lifetime < 0 || flock(lifetime, LOCK_EX) != 0) return 18;
         pid_t child = fork();
         if (child < 0) return 11;
         if (child > 0) {
@@ -107,15 +115,13 @@ func TestW3ForkChainQuiescence(t *testing.T) {
 				branchHarness(t, "exec "+shellQuote(binary)+" "+shellQuote(counter)+" "+shellQuote(release)+" "+shellQuote(stop)+" parent")
 				done := make(chan error, 1)
 				t.Cleanup(func() {
-					_ = os.WriteFile(stop, nil, 0600)
-					_ = os.WriteFile(release, nil, 0600)
-					// Keep the stop file present long enough for an escaped red-run
-					// generation to observe it before TempDir removes the directory.
-					time.Sleep(60 * time.Millisecond)
-					select {
-					case <-done:
-					case <-time.After(15 * time.Second):
-						t.Error("fixture worker did not finish during cleanup")
+					for _, path := range []string{stop, release} {
+						if err := os.WriteFile(path, nil, 0600); err != nil {
+							t.Error(err)
+						}
+					}
+					if err := waitForkChainWriters(s, c.RunID, done, counter, 15*time.Second); err != nil {
+						t.Error(err)
 					}
 				})
 				go func() { done <- s.Worker(c.RunID, c.Harness, c.Worktree); close(done) }()
@@ -160,6 +166,267 @@ func TestW3ForkChainQuiescence(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func waitForkChainWriters(s *Store, id string, done <-chan error, counter string, timeout time.Duration) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	select {
+	case <-done:
+	case <-deadline.C:
+		return fmt.Errorf("fixture worker did not finish: %w", context.DeadlineExceeded)
+	}
+	r, err := s.read(id)
+	if err != nil {
+		return err
+	}
+	if !r.WorkerStarted || (r.ProcessGroup == 0 && r.Quiescent) {
+		return nil // No supervisor was spawned, and the worker can no longer launch one.
+	}
+	if r.ProcessGroup <= 0 || r.ProcessStart == "" || r.ProofPath == "" {
+		return errors.New("fixture supervisor identity missing during cleanup")
+	}
+	// UNKNOWN can return before the supervisor's atomicFile(proof), which creates
+	// .transaction-* and then renames it in the run directory. Join the worker
+	// above, then require the pinned supervisor's exit and either its bound
+	// child-exhaustion proof or the fixture's independent lifetime lock. A failed
+	// supervisor can legitimately exit without proof and leave UNKNOWN behind.
+	// This is teardown only: it must not reconcile away the oracle's UNKNOWN.
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		alive, err := processAlive(processIdentity{PID: r.ProcessGroup, Start: r.ProcessStart})
+		if err == nil && !alive {
+			proof, err := readBounded(r.ProofPath, 256)
+			if err == nil && string(proof) == r.ProcessStart {
+				return nil
+			}
+			if forkChainExited(counter) {
+				return nil
+			}
+		}
+		select {
+		case <-poll.C:
+		case <-deadline.C:
+			return fmt.Errorf("fixture supervisor or fork chain did not finish: %w", context.DeadlineExceeded)
+		}
+	}
+}
+
+func forkChainExited(counter string) bool {
+	f, err := os.Open(counter)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	// An empty/missing counter has not acknowledged the initial lock acquisition.
+	// Never mistake a not-yet-started chain for one that has finished.
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return false
+	}
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil
+}
+
+func TestW3ForkChainCleanupWaitsForSupervisor(t *testing.T) {
+	s, c := startFixture(t, "exit 0\n")
+	c.Request.RuntimeSeconds = 4
+	if _, err := s.Start(c); err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return time.Now().Add(2 * time.Second) }
+	marker := filepath.Join(s.root, "ready")
+	branchHarness(t, "echo $$ > "+shellQuote(marker)+"\nexec sleep 30")
+	done := make(chan error, 1)
+	var supervisor processIdentity
+	t.Cleanup(func() {
+		if supervisor.PID != 0 {
+			if err := signalIdentity(supervisor, syscall.SIGCONT); err != nil {
+				t.Error(err)
+			}
+		}
+		// Also keep the failing-first run from leaving its paused writer behind.
+		if r, err := s.read(c.RunID); err == nil && r.ProcessGroup != 0 {
+			if err := quiesce(r); err != nil {
+				t.Error("fixture supervisor did not quiesce", err)
+			}
+		}
+		if err := waitForkChainWriters(s, c.RunID, done, "", 15*time.Second); err != nil {
+			t.Error(err)
+		}
+	})
+	go func() { done <- s.Worker(c.RunID, c.Harness, c.Worktree); close(done) }()
+	waitW3PID(t, marker)
+	r, err := s.read(c.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor = processIdentity{PID: r.ProcessGroup, Start: r.ProcessStart}
+	if err := signalIdentity(supervisor, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrOutcomeUncertain) {
+			t.Fatal("paused supervisor did not leave the worker UNKNOWN", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("worker exceeded budget and cleanup bound")
+	}
+	r, err = s.read(c.RunID)
+	if err != nil || r.State != "outcome_uncertain" || r.Quiescent {
+		t.Fatal("incomplete supervisor evidence did not retain UNKNOWN", err)
+	}
+	if _, err := os.Stat(r.ProofPath); !os.IsNotExist(err) {
+		t.Fatal("paused supervisor already published proof", err)
+	}
+	// Worker completion cannot allow TempDir removal while the real supervisor
+	// still has its final atomicFile(proof) write ahead of it. SIGSTOP makes this
+	// interleaving deterministic; the short bound tests refusal, not scheduling.
+	if err := waitForkChainWriters(s, c.RunID, done, "", 100*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Error("cleanup accepted a pending supervisor proof write", err)
+	}
+	if err := signalIdentity(supervisor, syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForkChainWriters(s, c.RunID, done, "", 15*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := os.ReadFile(r.ProofPath)
+	if err != nil || string(proof) != r.ProcessStart {
+		t.Fatal("cleanup returned before the supervisor published its bound proof", err)
+	}
+	if alive, err := processAlive(supervisor); err != nil || alive {
+		t.Fatal("cleanup returned before the supervisor exited", err)
+	}
+	r, err = s.read(c.RunID)
+	if err != nil || r.State != "outcome_uncertain" || r.Quiescent {
+		t.Fatal("fixture cleanup changed the observed UNKNOWN result", err)
+	}
+}
+
+func TestW3ForkChainCleanupRequiresEveryWriter(t *testing.T) {
+	self, _, _, err := processInfo(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pending := range []string{"worker", "supervisor", "unbound-proof"} {
+		t.Run(pending, func(t *testing.T) {
+			s, c := startFixture(t, "exit 0\n")
+			if _, err := s.Start(c); err != nil {
+				t.Fatal(err)
+			}
+			// A synthetic record pins this live test process; no worker is launched.
+			r, err := s.update(c.RunID, func(r *record) error {
+				r.WorkerStarted = true
+				r.ProcessGroup, r.ProcessStart = self.PID, self.Start
+				r.ProofPath = filepath.Join(s.runDir(c.RunID), "fixture-proof")
+				if pending != "supervisor" {
+					r.ProcessStart += "0" // This pinned identity is already absent.
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof := r.ProcessStart
+			if pending == "unbound-proof" {
+				proof = self.Start
+			}
+			if err := os.WriteFile(r.ProofPath, []byte(proof), 0600); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error)
+			if pending != "worker" {
+				close(done)
+			}
+			if err := waitForkChainWriters(s, c.RunID, done, "", 50*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("cleanup accepted incomplete writer evidence", err)
+			}
+		})
+	}
+}
+
+func TestW3ForkChainCleanupWithoutProof(t *testing.T) {
+	binary := buildForkChain(t)
+	s, c := startFixture(t, "exit 0\n")
+	if _, err := s.Start(c); err != nil {
+		t.Fatal(err)
+	}
+	self, _, _, err := processInfo(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model a supervisor that exited without proof, while a real detached chain
+	// remains. No worker is launched for this synthetic UNKNOWN record.
+	r, err := s.update(c.RunID, func(r *record) error {
+		r.State, r.WorkerStarted = "outcome_uncertain", true
+		r.ProcessGroup, r.ProcessStart = self.PID, self.Start+"0"
+		r.ProofPath = filepath.Join(s.runDir(c.RunID), "absent-proof")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	counter, release, stop := filepath.Join(dir, "counter"), filepath.Join(dir, "release"), filepath.Join(dir, "stop")
+	cmd := exec.Command(binary, counter, release, stop, "parent")
+	cmd.Env = []string{}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait(); close(done) }()
+	t.Cleanup(func() {
+		for _, path := range []string{stop, release} {
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Error(err)
+			}
+		}
+		if err := waitForkChainWriters(s, c.RunID, done, counter, 15*time.Second); err != nil {
+			t.Error(err)
+		}
+	})
+	ready := time.NewTicker(time.Millisecond)
+	defer ready.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for chainCounterBytes(counter) < 32 {
+		select {
+		case <-ready.C:
+		case <-deadline.C:
+			t.Fatal("fixture did not reach replacing-child barrier")
+		}
+	}
+	if err := os.WriteFile(release, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("fixture parent did not exit")
+	}
+	// The parent is reaped: the lock must survive re-exec and replacing forks in
+	// the detached generations, not just the original parent's lifetime.
+	if err := waitForkChainWriters(s, c.RunID, done, counter, 100*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("cleanup accepted a live detached chain without proof", err)
+	}
+	if err := os.WriteFile(stop, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForkChainWriters(s, c.RunID, done, counter, 15*time.Second); err != nil {
+		t.Fatal("cleanup required proof after every fixture writer exited", err)
+	}
+	if _, err := os.Stat(r.ProofPath); !os.IsNotExist(err) {
+		t.Fatal("fixture invented supervisor proof", err)
+	}
+	r, err = s.read(c.RunID)
+	if err != nil || r.State != "outcome_uncertain" || r.Quiescent {
+		t.Fatal("fixture cleanup changed UNKNOWN without supervisor proof", err)
 	}
 }
 
