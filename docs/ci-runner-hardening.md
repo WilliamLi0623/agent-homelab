@@ -120,6 +120,18 @@ only through a new owner-confirmed baseline with a coherent set of the other
 runner files. The incident analysis could not establish whether this would have
 avoided the 2026-11-10 job cancellations.
 
+For transient attach-helper `EACCES` on proc exe links, the shared identity helper
+now retries in 5 ms pauses within one 50 ms deadline per scan, covering both the
+witness and `--probe`. This allows margin over the observed 0.6-1.0 ms unreadable
+windows without multiplying the wait across entries. Prefilter, authentication,
+live-thread and Listener reads, including strict exe resolution, retain incarnation
+checks; disappearance still requires the existing exit proof, and persistent
+denial fails closed. Readable and exited entries incur no extra syscalls. The
+witness's three-attempt loop needs no extra pause because the helper already
+waits: at most 150 ms of added retry waiting across three attempts, excluding
+scheduling and I/O, with the existing gap check retained. LXC attach recovery and
+live cadence remain unverified; this is source only.
+
 ## Worker admission
 
 Set the repository Actions variable `CI_TRUSTED_ACTORS` to a comma-separated

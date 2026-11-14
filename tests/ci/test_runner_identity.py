@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import types
 import unittest
 from unittest import mock
@@ -16,6 +17,263 @@ import test_runner_hardening as hardening
 
 # Test metadata only; changing this simulates a different process owner.
 FIXTURE_UID = os.getuid()
+
+
+class TransientExe(unittest.TestCase):
+    def fixture(self):
+        case = WorkerIdentity()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        return case
+
+    def denial(self, target, failures=3, skip=0, after_read=lambda: None):
+        original = os.readlink
+        reads = []
+
+        def readlink(path, *args, **kwargs):
+            if Path(path) == target:
+                reads.append(path)
+                if len(reads) > skip and (failures is None or len(reads) <= skip + failures):
+                    raise PermissionError(errno.EACCES, 'synthetic exe denial', str(path))
+                value = original(path, *args, **kwargs)
+                if len(reads) > skip:
+                    after_read()
+                return value
+            return original(path, *args, **kwargs)
+
+        patch = mock.patch.object(os, 'readlink', readlink)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return reads
+
+    def site(self, name):
+        case = self.fixture()
+        if name.startswith('thread'):
+            parent, child, thread = case.live_thread_group()
+            target, skip = thread, int(name.endswith('resolution'))
+        else:
+            parent, child = case.worker_pair()
+            target = parent if name.startswith('parent') else child
+            skip = {'prefilter': 0, 'authentication': 1, 'resolution': 2}[name.split('-')[-1]]
+        # Parent prefilter precedes child authentication, regardless of readdir order.
+        original = os.listdir
+        patch = mock.patch.object(os, 'listdir', lambda path: (
+            sorted(original(path)) if path == case.proc else original(path)))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return case, child, target, skip
+
+    sites = ('worker-prefilter', 'worker-authentication', 'worker-resolution',
+             'parent-authentication', 'parent-resolution', 'thread-authentication',
+             'thread-resolution')
+
+    def test_unrelated_transient_exe_preserves_absence_and_worker(self):
+        for busy in (False, True):
+            with self.subTest(busy=busy):
+                case = self.fixture()
+                unrelated = case.process('101', case.binary)
+                found = {case.worker_pair()[1].name} if busy else set()
+                module = case.helper()
+                elapsed, clock = case.retry_clock(module)
+                reads = self.denial(unrelated / 'exe')
+                self.assertEqual(module.workers(), found)
+                self.assertEqual(len(reads), 4)
+                self.assertAlmostEqual(elapsed[0], .015)
+                self.assertEqual(clock.sleep.call_count, 3)
+
+    def test_transient_at_every_exe_read_including_resolution(self):
+        for name in self.sites:
+            with self.subTest(site=name):
+                case, child, target, skip = self.site(name)
+                module = case.helper()
+                elapsed, _ = case.retry_clock(module)
+                self.denial(target / 'exe', skip=skip)
+                self.assertEqual(module.workers(), {child.name})
+                self.assertAlmostEqual(elapsed[0], .015)
+
+    def test_persistent_denial_at_every_site_exhausts_shared_bound(self):
+        for name in self.sites:
+            with self.subTest(site=name):
+                case, _, target, skip = self.site(name)
+                module = case.helper()
+                elapsed, clock = case.retry_clock(module)
+                self.denial(target / 'exe', failures=None, skip=skip)
+                with self.assertRaises(PermissionError) as error:
+                    module.workers()
+                self.assertEqual(error.exception.errno, errno.EACCES)
+                self.assertAlmostEqual(elapsed[0], .05)
+                self.assertTrue(all(0 < call.args[0] <= .005 for call in clock.sleep.call_args_list))
+
+    def test_persistent_denial_real_clock_is_bounded(self):
+        case = self.fixture()
+        entry = case.process('101', case.binary)
+        module = case.helper()
+        self.denial(entry / 'exe', failures=None)
+        started = time.monotonic()
+        with self.assertRaises(PermissionError):
+            module.workers()
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, .045)
+        self.assertLess(elapsed, .25)
+
+    def test_disappearing_unreadable_entry_requires_existing_exit_proof(self):
+        case = self.fixture()
+        entry = case.process('101', case.binary)
+        module = case.helper()
+        elapsed, _ = case.retry_clock(module, lambda: shutil.rmtree(entry))
+        self.denial(entry / 'exe', failures=1)
+        with mock.patch.object(os, 'stat', wraps=os.stat) as stats:
+            self.assertEqual(module.workers(), set())
+        self.assertTrue(any(Path(call.args[0]) == entry for call in stats.call_args_list))
+        self.assertAlmostEqual(elapsed[0], .005)
+
+    def test_eacces_then_missing_exe_requires_complete_terminal_proof(self):
+        case = self.fixture()
+        entry = case.process('101', case.binary)
+        module = case.helper()
+        case.retry_clock(module, lambda: case.terminal_group(entry))
+        self.denial(entry / 'exe', failures=1)
+        with mock.patch.object(module, 'terminal_group', wraps=module.terminal_group) as proof:
+            self.assertEqual(module.workers(), set())
+        proof.assert_called_once()
+
+    def test_eacces_then_missing_exe_of_live_entry_is_not_exit(self):
+        case = self.fixture()
+        entry = case.process('101', case.binary)
+        module = case.helper()
+        elapsed, _ = case.retry_clock(module, lambda: (entry / 'exe').unlink(missing_ok=True))
+        self.denial(entry / 'exe', failures=1)
+        with self.assertRaisesRegex(ValueError, 'process still present'):
+            module.workers()
+        self.assertAlmostEqual(elapsed[0], .505)  # Existing exit budget is separate.
+
+    def test_listener_disappearing_during_retry_does_not_prove_worker_exit(self):
+        case, child, parent, skip = self.site('parent-authentication')
+        module = case.helper()
+        case.retry_clock(module, lambda: shutil.rmtree(parent))
+        self.denial(parent / 'exe', failures=1, skip=skip)
+        with self.assertRaisesRegex(ValueError, 'process still present'):
+            module.workers()
+        self.assertTrue(child.is_dir())
+
+    def test_worker_exec_during_prefilter_wait_is_authenticated(self):
+        case = self.fixture()
+        _, child = case.worker_pair()
+        link = child / 'exe'
+        link.unlink()
+        link.symlink_to(case.binary)
+        module = case.helper()
+
+        def exec_worker():
+            link.unlink()
+            link.symlink_to(case.install / 'bin/Runner.Worker')
+
+        case.retry_clock(module, exec_worker)
+        self.denial(link, failures=1)
+        self.assertEqual(module.workers(), {child.name})
+
+    def test_reuse_during_wait_or_successful_retry_is_refused_at_every_site(self):
+        for name in self.sites:
+            for moment in ('sleep', 'read'):
+                with self.subTest(site=name, moment=moment):
+                    case, _, target, skip = self.site(name)
+                    module = case.helper()
+                    record = target / 'stat'
+                    saved = record.read_text()
+
+                    def reuse():
+                        record.write_text(saved.rstrip().rsplit(' ', 1)[0] + ' 999\n')
+
+                    case.retry_clock(module, reuse if moment == 'sleep' else lambda: None)
+                    self.denial(target / 'exe', failures=1, skip=skip,
+                                after_read=reuse if moment == 'read' else lambda: None)
+                    with self.assertRaisesRegex(ValueError, 'identity changed'):
+                        module.workers()
+
+    def test_many_entries_share_one_deadline_and_new_scan_gets_its_own(self):
+        case = self.fixture()
+        entries = [case.process(str(400 + i), case.binary) for i in range(40)]
+        module = case.helper()
+        elapsed, _ = case.retry_clock(module)
+        original = os.readlink
+        denied = set()
+
+        def once_per_entry(path, *args, **kwargs):
+            if Path(path).parent in entries and str(path) not in denied:
+                denied.add(str(path))
+                raise PermissionError(errno.EACCES, 'synthetic exe denial', str(path))
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(os, 'readlink', once_per_entry):
+            for _ in range(2):
+                denied.clear()
+                started = elapsed[0]
+                with self.assertRaises(PermissionError):
+                    module.workers()
+                self.assertGreater(len(denied), 1)
+                self.assertAlmostEqual(elapsed[0] - started, .05)
+
+    def test_other_exe_errors_are_not_retried(self):
+        case = self.fixture()
+        entry = case.process('101', case.binary)
+        module = case.helper()
+        _, clock = case.retry_clock(module)
+        original = os.readlink
+        for code in (errno.EPERM, errno.EIO):
+            def denied(path, *args, **kwargs):
+                if Path(path) == entry / 'exe':
+                    raise OSError(code, 'synthetic non-EACCES failure', str(path))
+                return original(path, *args, **kwargs)
+            with self.subTest(errno=code), mock.patch.object(os, 'readlink', denied):
+                with self.assertRaises(OSError) as error:
+                    module.workers()
+                self.assertEqual(error.exception.errno, code)
+        clock.sleep.assert_not_called()
+
+    def inject_denial(self, case, entry, persistent=False):
+        helper = case.base / 'worker_identity.py'
+        body = f'''
+_original_readlink = os.readlink
+_exe_reads = 0
+def _fixture_readlink(path, *args, **kwargs):
+    global _exe_reads
+    if Path(path) == Path({str(entry / 'exe')!r}):
+        _exe_reads += 1
+        if {persistent!r} or _exe_reads <= 3:
+            raise PermissionError(13, 'synthetic exe denial', str(path))
+    return _original_readlink(path, *args, **kwargs)
+os.readlink = _fixture_readlink
+'''
+        helper.write_text(helper.read_text().replace("if __name__ == '__main__':",
+                                                    body + "\nif __name__ == '__main__':"))
+
+    def test_probe_recovers_transient_and_refuses_persistent_denial(self):
+        for busy, persistent, expected in ((False, False, 10), (True, False, 0),
+                                           (True, True, 2)):
+            with self.subTest(busy=busy, persistent=persistent):
+                case = self.fixture()
+                entry = case.process('101', case.binary)
+                if busy:
+                    case.worker_pair()
+                self.inject_denial(case, entry, persistent)
+                result = subprocess.run([sys.executable, '-I', '-S',
+                                         str(case.base / 'worker_identity.py'), '--probe',
+                                         str(case.install), str(os.getuid() or 1001)],
+                                        capture_output=True, text=True, timeout=3)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if persistent:
+                    self.assertIn('PermissionError:', result.stderr)
+                    self.assertIn('REFUSE: Worker identity unavailable', result.stderr)
+
+    def test_witness_recovers_transient_without_observation_gap(self):
+        case = self.fixture()
+        entry = case.process('101', case.binary)
+        self.inject_denial(case, entry)
+        witness = case.shared_witness()
+        daemon = witness.start_ready()
+        self.assertIsNone(daemon.poll())
+        self.assertFalse((witness.state / 'gap').exists())
+        self.assertEqual((witness.state / 'jobs-seen').read_text(), '0\n')
 
 
 class WorkerIdentity(unittest.TestCase):
@@ -1016,9 +1274,9 @@ def workers(expected=None, proc=None):
         reads = self.teardown_listing(child, [('202', '303'), ('202',), ('202',), ('202',)])
         original = module.terminal_group
         pins = []
-        def group(entry, before, seen):
-            pins.append((before, seen, dict(seen)))
-            return original(entry, before, seen)
+        def group(entry, before, seen, exe_reads):
+            pins.append((before, seen, dict(seen), exe_reads))
+            return original(entry, before, seen, exe_reads)
         with mock.patch.object(module, 'terminal_group', group):
             self.assert_scan(module, set())
         self.assertEqual(len(reads), 4, 'shrinking evidence alone cannot prove exit')
@@ -1026,6 +1284,7 @@ def workers(expected=None, proc=None):
         self.assertAlmostEqual(elapsed[0], 0.01)
         self.assertEqual([pin[0] for pin in pins], [('201', '100')] * 2)
         self.assertIs(pins[0][1], pins[1][1])
+        self.assertIs(pins[0][3], pins[1][3])
         self.assertEqual(pins[1][2], {'202': ('201', '100'), '303': ('201', '101')})
 
     def test_teardown_reappearing_thread_keeps_original_pin(self):
