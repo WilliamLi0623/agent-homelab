@@ -172,23 +172,55 @@ func TestSSHMaterialRejectsWritableAncestor(t *testing.T) {
 }
 
 func TestSSHMaterialPrepareFailureNeverRetries(t *testing.T) {
-	registry, binding := materialRegistryFixture(t)
-	failure, err := NewSSHMaterialRegistry(registry.root, "/bin/false")
-	if err != nil {
-		// /bin may be a symlink on merged-/usr hosts; use the real approved path.
-		failure, err = NewSSHMaterialRegistry(registry.root, "/usr/bin/false")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = failure.Prepare(context.Background(), binding); !errors.Is(err, ErrSSHMaterialUnknown) {
-		t.Fatalf("failed keygen not ambiguous: %v", err)
-	}
-	if _, err = failure.Prepare(context.Background(), binding); !errors.Is(err, ErrSSHMaterialExists) {
-		t.Fatalf("failed keygen replay allowed: %v", err)
-	}
-	if _, err = failure.Load(binding); !errors.Is(err, ErrSSHMaterialInvalid) {
-		t.Fatalf("partial key material accepted: %v", err)
+	for _, layout := range []string{"regular", "symlinked"} {
+		t.Run(layout, func(t *testing.T) {
+			registry, binding := materialRegistryFixture(t)
+			// Own the failing executable instead of depending on the host's coreutils.
+			// The marker proves keygen ran exactly once, including within Prepare.
+			keygen := filepath.Join(registry.root, "false")
+			if err := os.WriteFile(keygen, []byte("#!/bin/sh\nprintf 'called\\n' >> \"$0.calls\"\nexit 1\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			calls := keygen + ".calls"
+			if layout == "symlinked" {
+				bin := filepath.Join(registry.root, "usr", "bin")
+				if err := os.MkdirAll(bin, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../../false", filepath.Join(bin, "false")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("usr/bin", filepath.Join(registry.root, "bin")); err != nil {
+					t.Fatal(err)
+				}
+				keygen = filepath.Join(registry.root, "bin", "false")
+				if _, err := NewSSHMaterialRegistry(registry.root, keygen); !errors.Is(err, ErrSSHMaterialInvalid) {
+					t.Fatalf("symlinked keygen accepted: %v", err)
+				}
+			}
+			// Resolve the fixture's layout; the constructor still validates the
+			// complete resolved path, ownership and permissions without symlinks.
+			keygen, err := filepath.EvalSymlinks(keygen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			failure, err := NewSSHMaterialRegistry(registry.root, keygen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = failure.Prepare(context.Background(), binding); !errors.Is(err, ErrSSHMaterialUnknown) {
+				t.Fatalf("failed keygen not ambiguous: %v", err)
+			}
+			if _, err = failure.Prepare(context.Background(), binding); !errors.Is(err, ErrSSHMaterialExists) {
+				t.Fatalf("failed keygen replay allowed: %v", err)
+			}
+			if _, err = failure.Load(binding); !errors.Is(err, ErrSSHMaterialInvalid) {
+				t.Fatalf("partial key material accepted: %v", err)
+			}
+			if got, err := os.ReadFile(calls); err != nil || string(got) != "called\n" {
+				t.Fatalf("keygen invocation count: got %q, error %v", got, err)
+			}
+		})
 	}
 }
 
