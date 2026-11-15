@@ -703,7 +703,7 @@ if command in ('shutdown', 'rollback', 'start'):
 
         def exhaust(args, now):
             # Wait for the real flock attempt before advancing past its actual
-            # 250 ms deadline. Interpreter startup/CPU pressure consume none
+            # operation-specific deadline. Interpreter startup/CPU pressure consume none
             # of the freshness budget in this oracle.
             self.set_admission_time(now)
             attempt.unlink(missing_ok=True)
@@ -715,7 +715,8 @@ if command in ('shutdown', 'rollback', 'start'):
                     self.assertIsNone(process.poll(), 'CLI exited before attempting its lock')
                     self.assertLess(time.monotonic(), deadline, 'no flock attempt')
                     time.sleep(.005)
-                self.set_admission_time(now + 250_000_001)
+                wait_ns = 5_000_000_001 if args == ('--check',) else 250_000_001
+                self.set_admission_time(now + wait_ns)
                 stdout, stderr = process.communicate(timeout=10)
                 return process.returncode, stdout, stderr
             finally:

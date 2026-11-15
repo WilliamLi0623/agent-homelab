@@ -122,6 +122,16 @@ avoided the 2026-11-10 job cancellations.
 
 ## Worker admission
 
+The managed runner's once-only `--check` waits up to 5 seconds for the admission
+lock, comfortably beyond observed 0.5-1 second monitor runs and within the explicit
+60 second unit start timeout and the host's 90 second start budget. It validates
+under the lock without renewing the marker or extending its 2 second freshness:
+expiration while waiting still persists VETO and exits 1 with
+`REFUSE: admission marker stale; start denied`. A stuck lock exits 75 with
+`lock-busy:no-submission`; observation calls retain their 0.25 second wait and
+holds retain their 2 second wait and durable revocation request. The host still
+latches an unsuccessful start as UNKNOWN and never resends it automatically.
+
 Set the repository Actions variable `CI_TRUSTED_ACTORS` to a comma-separated
 list of explicitly trusted GitHub logins, with no spaces, quotes or wildcards.
 For example, `synthetic-owner,synthetic-second` is synthetic documentation data.

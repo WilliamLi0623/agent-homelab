@@ -1,4 +1,5 @@
 """Failure holds use the real CLI/flock; only platform boundaries are faked."""
+import configparser
 import fcntl
 import json
 import os
@@ -357,6 +358,183 @@ class RevocationMutations(unittest.TestCase):
                     RevocationOrdering(method).run(result)
                 self.assertEqual(result.errors, [], 'harness errors do not kill mutants')
                 self.assertTrue(result.failures, 'revocation mutant survived')
+
+
+class StartLock(unittest.TestCase):
+    def setUp(self):
+        # Reuse the real-flock/deadline handshakes used to prove --hold's bound.
+        # Only scratch paths, platform commands and the safety clock are faked.
+        self.fixture = FailureHold()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.case = self.fixture.case
+        self.fixture.release()
+        self.marker = self.case.guest / 'runtime/admissible'
+
+    def start(self):
+        # Fake systemd invokes the actual CLI precheck before starting its
+        # Listener stand-in. A failed precheck must never create 'active'.
+        return self.fixture.start_hold([str(self.case.ctl), 'start', '--', 'runner-test.service'])
+
+    def calls(self):
+        return [json.loads(line) for line in (self.case.guest / 'calls').read_text().splitlines()]
+
+    def assert_denied(self, process, *, stale=False):
+        stdout, stderr = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 1, (stdout, stderr))
+        self.assertEqual(stdout, '')
+        if stale:
+            self.assertEqual(stderr, 'REFUSE: admission marker stale; start denied\n')
+        else:
+            self.assertIn('ALERT: admission HELD/UNKNOWN', stderr)
+        self.assertFalse(self.fixture.active.exists(), 'Listener started after veto')
+        self.assertEqual(self.fixture.record()['phase'], 'VETO')
+        self.assertEqual(self.fixture.record()['stop'], 'NONE')
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(any(call[0] == 'stop' for call in self.calls()), 'precheck submitted stop')
+
+    def test_once_only_start_outwaits_normal_monitor_collision(self):
+        before = self.fixture.state.read_bytes()
+        marker = self.marker.read_bytes()
+        with (self.case.guest / 'state/lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = self.start()
+            waiting = self.fixture.advance_waiter(process, 1_250_000_000)
+            self.assertFalse(self.fixture.active.exists())
+        stdout, stderr = process.communicate(timeout=30)
+        self.assertTrue(waiting, 'precheck abandoned an ordinary 1.25 s lock collision')
+        self.assertEqual((process.returncode, stdout, stderr), (0, '', ''))
+        self.assertTrue(self.fixture.active.exists())
+        self.assertEqual(self.fixture.state.read_bytes(), before)
+        self.assertEqual(self.marker.read_bytes(), marker, 'precheck renewed the marker')
+        self.assertEqual(sum(call[0] == 'start' for call in self.calls()), 1)
+        self.assertFalse(any(call[0] == 'stop' for call in self.calls()))
+
+    def test_stuck_lock_exits_75_without_submission_at_five_seconds(self):
+        before = self.fixture.state.read_bytes()
+        marker = self.marker.read_bytes()
+        command = self.fixture.hold_command()
+        command[-1] = '--check'
+        with (self.case.guest / 'state/lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = self.fixture.start_hold(command)
+            self.assertTrue(self.fixture.advance_waiter(process, 4_999_999_999),
+                            'precheck expired before its five-second bound')
+            self.assertFalse(self.fixture.advance_waiter(process, 5_000_000_001),
+                             'precheck waited beyond its five-second bound')
+            stdout, stderr = process.communicate(timeout=30)
+        self.assertEqual((process.returncode, stdout, stderr), (75, 'lock-busy:no-submission\n', ''))
+        self.assertEqual(self.fixture.state.read_bytes(), before)
+        self.assertEqual(self.marker.read_bytes(), marker)
+        self.assertFalse(self.fixture.request.exists())
+        self.assertFalse(self.fixture.active.exists())
+        self.assertFalse(any(call[0] in ('start', 'stop') for call in self.calls()))
+
+    def test_marker_expiring_during_wait_is_a_distinct_closed_refusal(self):
+        with (self.case.guest / 'state/lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = self.start()
+            self.assertTrue(self.fixture.advance_waiter(process, 3_000_000_000))
+        self.assert_denied(process, stale=True)
+
+    def test_marker_refreshed_by_lock_owner_is_validated_after_wait(self):
+        with (self.case.guest / 'state/lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = self.start()
+            self.assertTrue(self.fixture.advance_waiter(process, 4_500_000_000))
+            # Model a healthy monitor publishing its fresh marker under lock.
+            self.fixture.fresh_marker()
+            marker = self.marker.read_bytes()
+        stdout, stderr = process.communicate(timeout=30)
+        self.assertEqual((process.returncode, stdout, stderr), (0, '', ''))
+        self.assertTrue(self.fixture.active.exists())
+        self.assertEqual(self.marker.read_bytes(), marker)
+
+    def test_revocation_published_during_wait_still_vetoes(self):
+        with (self.case.guest / 'state/lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = self.start()
+            self.assertTrue(self.fixture.advance_waiter(process, 1_250_000_000))
+            self.fixture.request.write_text(json.dumps('e' * 64))
+            self.fixture.request.chmod(0o600)
+        self.assert_denied(process)
+        self.assertTrue(self.fixture.request.exists())
+
+    def test_monitor_veto_during_wait_is_not_reopened(self):
+        with (self.case.guest / 'state/lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = self.start()
+            self.assertTrue(self.fixture.advance_waiter(process, 1_250_000_000))
+            data = self.fixture.record()
+            data['phase'] = 'VETO'
+            self.fixture.state.write_text(json.dumps(data))
+            self.marker.unlink()
+        self.assert_denied(process)
+
+    def test_worker_consumption_during_wait_still_vetoes(self):
+        with (self.case.guest / 'state/lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = self.start()
+            self.assertTrue(self.fixture.advance_waiter(process, 1_250_000_000))
+            self.case.sample(1, ['301'])
+        self.assert_denied(process)
+
+    def test_status_staleness_keeps_existing_alert(self):
+        self.case.set_admission_time(13_000_000_000)
+        result = self.case.invoke('--status', allowed=(1,))
+        self.assertIn('ALERT: admission HELD/UNKNOWN', result.stderr)
+        self.assertEqual(self.fixture.record()['phase'], 'RELEASED')
+
+
+class StartLockContract(unittest.TestCase):
+    def test_precheck_has_start_timeout_headroom(self):
+        # systemd permits ExecStart= reset followed by a replacement value.
+        unit = configparser.ConfigParser(interpolation=None, strict=False)
+        unit.read_string(hardening.source_text('30-admission.conf'))
+        service = unit['Service']
+        self.assertEqual(service.get('TimeoutStartSec'), '60')
+        self.assertEqual(service['Restart'], 'no')
+        # Three existing check subprocesses have ten-second timeouts. Five
+        # seconds of lock wait leaves 25 seconds for remaining startup work.
+        self.assertLess(5 + 3 * 10, admission.seconds(service['TimeoutStartSec']))
+        self.assertIn('timeout 90 pct exec "$VMID" -- systemctl start -- "$GUEST_SERVICE"',
+                      hardening.source_text('host-admission.sh'))
+
+
+class StartLockMutations(unittest.TestCase):
+    def test_precheck_wait_and_freshness_guards(self):
+        original = hardening.source_text('admission.py')
+        mutants = [
+            ('ordinary-deadline', 'CHECK_LOCK_WAIT_SECONDS = 5.0', 'CHECK_LOCK_WAIT_SECONDS = 0.25',
+             'test_once_only_start_outwaits_normal_monitor_collision'),
+            ('short-bound', 'CHECK_LOCK_WAIT_SECONDS = 5.0', 'CHECK_LOCK_WAIT_SECONDS = 4.0',
+             'test_stuck_lock_exits_75_without_submission_at_five_seconds'),
+            ('long-bound', 'CHECK_LOCK_WAIT_SECONDS = 5.0', 'CHECK_LOCK_WAIT_SECONDS = 6.0',
+             'test_stuck_lock_exits_75_without_submission_at_five_seconds'),
+            ('unselected-bound', "check=args == ['--check']", 'check=False',
+             'test_once_only_start_outwaits_normal_monitor_collision'),
+            ('expired-authority', 'if age < 0 or age > MAX_AGE_NS:', 'if False:',
+             'test_marker_expiring_during_wait_is_a_distinct_closed_refusal'),
+            ('false-unknown-alert', "raise StaleMarker('admission marker stale')",
+             "raise ValueError('admission marker stale')",
+             'test_marker_expiring_during_wait_is_a_distinct_closed_refusal'),
+            ('discard-veto', "                    data['phase'] = 'VETO'",
+             "                    data['phase'] = 'RELEASED'",
+             'test_marker_expiring_during_wait_is_a_distinct_closed_refusal'),
+            ('skip-validation', '                check()', '                pass',
+             'test_worker_consumption_during_wait_still_vetoes'),
+        ]
+        for name, needle, replacement, method in mutants:
+            with self.subTest(mutant=name):
+                self.assertEqual(original.count(needle), 1)
+                changed = original.replace(needle, replacement)
+                compile(changed, 'admission.py', 'exec')
+                result = unittest.TestResult()
+                result.failfast = True
+                with mock.patch.dict(hardening.SOURCE_CACHE, {'admission.py': changed}):
+                    StartLock(method).run(result)
+                self.assertEqual(result.errors, [], 'harness errors do not kill mutants')
+                self.assertTrue(result.failures, 'start-lock mutant survived')
 
 
 if __name__ == '__main__':
