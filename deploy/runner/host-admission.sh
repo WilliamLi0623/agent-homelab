@@ -31,7 +31,48 @@ admission_save() {
     admission_record "$ADMISSION" "$admission_identity"$'\n'"session=$admission_session"$'\n'"stop=$admission_stop"
 }
 admission_guest() {
-    timeout 100 pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null
+    case "${1:-}" in
+        --status|--session|--bootstrap-status) ;;
+        *)
+            # Mutations, including hold's durable revocation request, remain
+            # single submissions even if the transport returns exit 75.
+            timeout 100 pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null
+            return $? ;;
+    esac
+    # Four observations cover up to 1 s of ordinary guest lock waits plus
+    # 0.3 s of backoff. Share the original transport budget, never four 100 s
+    # timeouts. No marker refresh or new freshness check is introduced here.
+    local attempt result='' status=124 remaining deadline=$((SECONDS + 100))
+    for ((attempt=1; attempt<=4; attempt++)); do
+        remaining=$((deadline - SECONDS))
+        if (( remaining <= 0 )); then
+            # A previously proven lock collision stays non-submission even
+            # if the budget expires before another query can be dispatched.
+            printf '%s' "$result"
+            return "$status"
+        fi
+        # Preserve trailing newlines until the exact receipt comparison: an
+        # extra line must not be mistaken for proof of non-submission.
+        if result=$(timeout "$remaining" pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null
+                    status=$?; printf '.'; exit "$status"); then
+            printf '%s' "${result%.}"
+            return 0
+        else
+            status=$?
+        fi
+        result=${result%.}
+        if [[ $status != 75 || ( $result != lock-busy:no-submission && $result != $'lock-busy:no-submission\n' ) ]]; then
+            # Failed observations carry no trusted data. In particular, do
+            # not let an outer command substitution trim a malformed receipt
+            # into the timer path's non-submission exception.
+            return "$status"
+        fi
+        if (( attempt == 4 )); then
+            printf '%s' "$result"
+            return "$status"
+        fi
+        sleep 0.1 || return 1
+    done
 }
 admission_read_session() {
     local session

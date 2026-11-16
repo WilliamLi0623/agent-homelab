@@ -965,5 +965,298 @@ else: sys.exit(99)
         self.assertTrue(list(case.state.glob('release-*')))
 
 
+# HOSTLOCK: real host scripts with synthetic transport responses.
+HOSTLOCK_BUSY = 'lock-busy:no-submission\n'
+
+# Insert at the fake transport boundary, after its ordinary call logging. Each
+# stage has a finite response sequence, then resumes the existing fake protocol.
+# No production script is replaced with a reimplementation of its control flow.
+HOSTLOCK_FAULTS = '''
+        stage = action.removeprefix('--')
+        if action == '--status':
+            stage = ('release-status' if (base / 'release-binding').exists() else
+                     'restore-status' if (base / 'restored').exists() else
+                     'confirm-status' if (base / 'runner-stopped').exists() else 'drain-status')
+        elif action == '--session' and (base / 'restored').exists():
+            stage = 'restore-session'
+        scripted_response(stage)
+        if action == '--bootstrap-status':
+            print('held:' + 'a' * 64 + ':1')
+            sys.exit(0)
+'''
+
+HOSTLOCK_RESPONSES = '''
+def scripted_response(stage):
+    trace = base / 'hostlock-trace'
+    previous = trace.read_text().splitlines() if trace.exists() else []
+    with trace.open('a') as stream: stream.write(stage + '\\n')
+    replies = json.loads((base / 'hostlock-responses').read_text()).get(stage, [])
+    index = previous.count(stage)
+    if index < len(replies) and replies[index] is not None:
+        status, output = replies[index]
+        sys.stdout.write(output)
+        sys.exit(status)
+'''
+
+
+class HostReadbackContention(unittest.TestCase):
+    def setUp(self):
+        self.new_case()
+
+    def new_case(self, responses=None):
+        self.case = hardening.ResetBehavior()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.base, self.state = self.case.base, self.case.state
+        pct = self.case.bin / 'pct'
+        body = pct.read_text()
+        body = body.replace("command = args[0]", HOSTLOCK_RESPONSES + "\ncommand = args[0]")
+        body = body.replace('        action = sub[4]', '        action = sub[4]' + HOSTLOCK_FAULTS)
+        body = body.replace("    elif sub[1] == 'start': pass",
+                            "    elif sub[1] == 'start': scripted_response('runner-start')")
+        pct.write_text(body)
+        (self.case.bin / 'sleep').write_text(
+            '#!/bin/bash\nprintf "sleep %s\\n" "$*" >> "$RUNNER_CASE/events"\n')
+        self.responses(responses or {})
+
+    def responses(self, values):
+        (self.base / 'hostlock-responses').write_text(json.dumps(values))
+
+    def run_host(self, mode='--live', scenario='dirty-error'):
+        args = ['bash', str(self.base / 'runner-reset.sh'), mode]
+        if mode in ('--record-baseline', '--bootstrap-release'):
+            args += ['--confirm-baseline', 'clean-synthetic']
+        result = subprocess.run(args, env=dict(os.environ, RUNNER_CASE=str(self.base),
+                                               RUNNER_SCENARIO=scenario),
+                                text=True, capture_output=True, timeout=hardening.COMMAND_TIMEOUT)
+        path = self.base / 'calls'
+        calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return result, calls
+
+    def trace(self):
+        path = self.base / 'hostlock-trace'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def assert_mutations(self, calls, hold=1, release=1, start=1):
+        self.assertEqual(sum('--hold' in call for call in calls), hold)
+        self.assertEqual(sum('--release' in call for call in calls), release)
+        self.assertEqual(sum(call[3:5] == ['systemctl', 'start'] for call in calls), start)
+
+    def assert_success(self, result, calls, hold=1):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_mutations(calls, hold=hold)
+        completed, = self.state.glob('completed-*')
+        released, = self.state.glob('release-*')
+        self.assertEqual(completed.read_bytes(), released.read_bytes())
+        self.assertFalse((self.state / 'pending').exists())
+        self.assertFalse((self.state / 'admission-veto').exists())
+        release = next(i for i, call in enumerate(calls) if '--release' in call)
+        start = next(i for i, call in enumerate(calls) if call[3:5] == ['systemctl', 'start'])
+        self.assertLess(release, start)
+        self.assertTrue(any('--status' in call for call in calls[release + 1:start]))
+
+    def assert_latched(self, result, calls, message, step, hold=1, release=0):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertIn('step=' + step + '\n', (self.state / 'pending').read_text())
+        self.assert_mutations(calls, hold=hold, release=release, start=0)
+        veto = (self.state / 'admission-veto').read_bytes()
+        for mode in ('--live', '--status', '--dry-run'):
+            again, after = self.run_host(mode)
+            self.assertEqual(again.returncode, 1, again.stderr)
+            self.assertEqual(after, calls, 'automatic invocation passed the pending fence')
+            self.assertEqual((self.state / 'admission-veto').read_bytes(), veto)
+
+    def test_release_readback_retries_then_verifies_binding_before_start(self):
+        self.responses({'release-status': [(75, HOSTLOCK_BUSY)] * 3})
+        result, calls = self.run_host()
+        self.assert_success(result, calls)
+        self.assertEqual(self.trace().count('release-status'), 4)
+        events = (self.base / 'events').read_text().splitlines()
+        self.assertEqual(events.count('sleep 0.1'), 3)
+        self.assertEqual(sum('intent=release' in e and e.startswith('journal ') for e in events), 1)
+        self.assertEqual(sum('intent=start-runner' in e and e.startswith('journal ') for e in events), 1)
+
+    def test_confirm_restore_and_session_reads_survive_transient_contention(self):
+        stages = ('session', 'confirm-status', 'restore-session', 'restore-status')
+        self.responses({stage: [(75, HOSTLOCK_BUSY)] for stage in stages})
+        result, calls = self.run_host()
+        self.assert_success(result, calls)
+        for stage in stages:
+            self.assertEqual(self.trace().count(stage), 2, stage)
+
+    def test_readback_after_contention_still_checks_every_release_field(self):
+        for field, value in (('session', 'c' * 64), ('token', 'd' * 64), ('generation', '2')):
+            with self.subTest(field=field):
+                self.new_case({'release-status': [(75, HOSTLOCK_BUSY)]})
+                pct = self.case.bin / 'pct'
+                # Alter only the returned binding, leaving the host receipts intact.
+                index = ('session', 'token', 'generation').index(field)
+                pct.write_text(pct.read_text().replace(
+                    "'released:' + release.read_text()",
+                    f"'released:' + ':'.join({value!r} if i == {index} else part "
+                    "for i, part in enumerate(release.read_text().split(':')))"))
+                result, calls = self.run_host()
+                self.assert_latched(result, calls, 'release binding mismatch', 'release', release=1)
+                self.assertEqual(self.trace().count('release-status'), 2)
+
+    def test_confirm_and_restore_binding_mismatch_after_contention_refuses(self):
+        for stage, message, step in (
+                ('confirm-status', 'admission is not held for the stopped generation', 'stop-runner'),
+                ('restore-status', 'restored runner is not held', 'start')):
+            with self.subTest(stage=stage):
+                self.new_case({stage: [(75, HOSTLOCK_BUSY), (0, 'held:' + 'c' * 64 + '\n')]})
+                result, calls = self.run_host()
+                self.assert_latched(result, calls, message, step)
+                self.assertEqual(self.trace().count(stage), 2)
+
+    def test_persistent_contention_keeps_existing_unknown_latches(self):
+        for stage, message, step, release in (
+                ('confirm-status', 'admission read-back unknown', 'stop-runner', 0),
+                ('restore-status', 'restored admission state unknown', 'start', 0),
+                ('restore-session', 'admission session unavailable', 'start', 0),
+                ('release-status', 'release read-back UNKNOWN', 'release', 1)):
+            with self.subTest(stage=stage):
+                self.new_case({stage: [(75, HOSTLOCK_BUSY)] * 4})
+                result, calls = self.run_host()
+                self.assert_latched(result, calls, message, step, release=release)
+                self.assertEqual(self.trace().count(stage), 4)
+                self.assertEqual((self.base / 'events').read_text().splitlines().count('sleep 0.1'), 3)
+
+    def test_session_exhaustion_refuses_before_any_mutation(self):
+        self.responses({'session': [(75, HOSTLOCK_BUSY)] * 4})
+        result, calls = self.run_host()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('admission session unavailable', result.stderr)
+        self.assertEqual(self.trace().count('session'), 4)
+        self.assertEqual(self.case.mutations(calls), [])
+        self.assertFalse((self.state / 'pending').exists())
+        self.assertFalse((self.state / 'admission-veto').exists())
+
+    def test_other_failures_are_not_retried_even_after_proven_contention(self):
+        for response in ((1, HOSTLOCK_BUSY), (124, HOSTLOCK_BUSY), (255, ''), (75, ''),
+                         (75, HOSTLOCK_BUSY + 'extra\n'), (75, ' ' + HOSTLOCK_BUSY), (75, HOSTLOCK_BUSY + '\n')):
+            for first_busy in (False, True):
+                with self.subTest(response=response, first_busy=first_busy):
+                    replies = ([(75, HOSTLOCK_BUSY)] if first_busy else []) + [response]
+                    self.new_case({'release-status': replies})
+                    result, calls = self.run_host()
+                    self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+                    self.assertEqual(self.trace().count('release-status'), len(replies))
+
+    def test_mutations_and_runner_start_are_never_retried(self):
+        for stage, message, step, hold, release, start in (
+                ('hold', 'runner stop outcome unknown', 'stop-runner', 1, 0, 0),
+                ('release', 'release delivery UNKNOWN; do not resend', 'release', 1, 1, 0),
+                ('runner-start', 'runner start UNKNOWN; do not resend', 'start-runner', 1, 1, 1)):
+            with self.subTest(stage=stage):
+                self.new_case({stage: [(75, HOSTLOCK_BUSY)]})
+                result, calls = self.run_host()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertIn('step=' + step + '\n', (self.state / 'pending').read_text())
+                self.assert_mutations(calls, hold=hold, release=release, start=start)
+                self.assertEqual(self.trace().count(stage), 1)
+                again, after = self.run_host()
+                self.assertEqual(again.returncode, 1)
+                self.assertEqual(after, calls)
+
+    def test_timer_still_defers_on_exhaustion_without_closure(self):
+        self.responses({'drain-status': [(75, HOSTLOCK_BUSY)] * 4})
+        result, calls = self.run_host(scenario='')
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn('observation deferred', result.stderr)
+        self.assertEqual(self.trace().count('drain-status'), 4)
+        self.assertEqual(self.case.mutations(calls), [])
+        for name in ('pending', 'admission-veto', 'dirty-busy'):
+            self.assertFalse((self.state / name).exists())
+
+    def test_timer_does_not_defer_on_an_extra_receipt_line(self):
+        self.responses({'drain-status': [(75, HOSTLOCK_BUSY + '\n')]})
+        result, calls = self.run_host(scenario='')
+        self.assert_success(result, calls)
+        self.assertNotIn('observation deferred', result.stderr)
+        self.assertEqual(self.trace().count('drain-status'), 1)
+
+    def test_transport_budget_is_shared_across_observation_attempts(self):
+        self.responses({'release-status': [(75, HOSTLOCK_BUSY)]})
+        helper = self.base / 'host-admission.sh'
+        # Advance Bash's elapsed-time clock at backoff without a real 100 s
+        # wait. This fixture seam is local to the copied host script.
+        helper.write_text(helper.read_text() + '''
+sleep() {
+    if [[ $1 == 0.1 ]]; then
+        printf 'retry-budget-expired\\n' >> "$RUNNER_CASE/events"
+        SECONDS=$((SECONDS + 100))
+    fi
+}
+''')
+        result, calls = self.run_host()
+        self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+        self.assertEqual(self.trace().count('release-status'), 1)
+        self.assertIn('retry-budget-expired', (self.base / 'events').read_text())
+
+    def test_timer_budget_exhaustion_preserves_proven_non_submission(self):
+        self.responses({'drain-status': [(75, HOSTLOCK_BUSY)]})
+        helper = self.base / 'host-admission.sh'
+        helper.write_text(helper.read_text() + '\nsleep() { SECONDS=$((SECONDS + 100)); }\n')
+        result, calls = self.run_host(scenario='')
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn('observation deferred', result.stderr)
+        self.assertEqual(self.trace().count('drain-status'), 1)
+        self.assertEqual(self.case.mutations(calls), [])
+        self.assertFalse((self.state / 'pending').exists())
+        self.assertFalse((self.state / 'admission-veto').exists())
+
+    def test_explicit_stop_reconciliation_retries_only_the_observation(self):
+        self.responses({'confirm-status': [(75, HOSTLOCK_BUSY)] * 4})
+        result, calls = self.run_host()
+        self.assert_latched(result, calls, 'admission read-back unknown', 'stop-runner')
+        self.responses({'confirm-status': [None] * 4 + [(75, HOSTLOCK_BUSY)]})
+        settled, after = self.run_host('--reconcile-admission')
+        self.assertEqual(settled.returncode, 0, settled.stderr)
+        self.assertEqual(self.case.mutations(after), self.case.mutations(calls))
+        self.assertEqual(self.trace().count('confirm-status'), 6)
+        self.assertFalse((self.state / 'pending').exists())
+        self.assertIn('stop=CLOSED', (self.state / 'admission-veto').read_text())
+
+    def test_bootstrap_retries_both_proofs_and_release_readback(self):
+        self.responses({'bootstrap-status': [(75, HOSTLOCK_BUSY), None, (75, HOSTLOCK_BUSY), None, (75, HOSTLOCK_BUSY)],
+                        'release-status': [(75, HOSTLOCK_BUSY)]})
+        recorded, calls = self.run_host('--record-baseline')
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        self.assertEqual(self.case.mutations(calls), [])
+        receipt = (self.state / 'baseline').read_bytes()
+        result, calls = self.run_host('--bootstrap-release')
+        self.assert_success(result, calls, hold=0)
+        self.assertEqual(self.trace().count('bootstrap-status'), 6)
+        self.assertEqual((self.state / 'bootstrap-used').read_bytes(), receipt)
+        self.assertEqual((self.state / 'baseline').read_bytes(), receipt)
+        again, after = self.run_host('--bootstrap-release')
+        self.assertEqual(again.returncode, 1)
+        self.assertEqual(after, calls)
+
+    def test_bootstrap_exhaustion_never_consumes_authority(self):
+        for phase in ('record', 'proof', 'revalidation'):
+            with self.subTest(phase=phase):
+                self.new_case()
+                if phase != 'record':
+                    recorded, _ = self.run_host('--record-baseline')
+                    self.assertEqual(recorded.returncode, 0, recorded.stderr)
+                before = self.trace().count('bootstrap-status')
+                prefix = [] if phase == 'record' else [None] * (1 if phase == 'proof' else 2)
+                self.responses({'bootstrap-status': prefix + [(75, HOSTLOCK_BUSY)] * 4})
+                mode = '--record-baseline' if phase == 'record' else '--bootstrap-release'
+                result, calls = self.run_host(mode)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('bootstrap guest ' + ('revalidation' if phase == 'revalidation' else 'proof')
+                              + ' unavailable', result.stderr)
+                self.assertEqual(self.trace().count('bootstrap-status') - before,
+                                 5 if phase == 'revalidation' else 4)
+                self.assertEqual(self.case.mutations(calls), [])
+                for name in ('bootstrap-used', 'pending', 'admission-veto'):
+                    self.assertFalse((self.state / name).exists())
+
+
 if __name__ == '__main__':
     unittest.main()
