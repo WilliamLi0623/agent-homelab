@@ -967,6 +967,12 @@ else: sys.exit(99)
 
 # HOSTLOCK: real host scripts with synthetic transport responses.
 HOSTLOCK_BUSY = 'lock-busy:no-submission\n'
+HOSTLOCK_NUL_RECEIPTS = (
+    ('embedded', 'lock-busy:\x00no-submission\n'),
+    ('trailing', 'lock-busy:no-submission\x00\n'),
+    ('leading', '\x00' + HOSTLOCK_BUSY),
+    ('after-newline', HOSTLOCK_BUSY + '\x00'),
+)
 
 # Insert at the fake transport boundary, after its ordinary call logging. Each
 # stage has a finite response sequence, then resumes the existing fake protocol.
@@ -1144,6 +1150,59 @@ class HostReadbackContention(unittest.TestCase):
                     self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
                     self.assertEqual(self.trace().count('release-status'), len(replies))
 
+    def test_nul_receipts_are_not_retried_or_allowed_to_clear_pending(self):
+        for stage, message, step, release in (
+                ('release-status', 'release read-back UNKNOWN', 'release', 1),
+                ('confirm-status', 'admission read-back unknown', 'stop-runner', 0),
+                ('restore-status', 'restored admission state unknown', 'start', 0)):
+            for position, reply in HOSTLOCK_NUL_RECEIPTS:
+                for first_busy in (False, True):
+                    with self.subTest(stage=stage, position=position, first_busy=first_busy):
+                        replies = ([(75, HOSTLOCK_BUSY)] if first_busy else []) + [(75, reply)]
+                        self.new_case({stage: replies})
+                        result, calls = self.run_host()
+                        self.assert_latched(result, calls, message, step, release=release)
+                        self.assertEqual(self.trace().count(stage), len(replies))
+                        events = (self.base / 'events').read_text().splitlines()
+                        self.assertEqual(events.count('sleep 0.1'), int(first_busy))
+
+    def test_nul_successful_status_cannot_authorize_progress(self):
+        for stage, message, step, release in (
+                ('release-status', 'release read-back UNKNOWN', 'release', 1),
+                ('confirm-status', 'admission read-back unknown', 'stop-runner', 0),
+                ('restore-status', 'restored admission state unknown', 'start', 0)):
+            for position, index in (('leading', '0'), ('embedded', '5'), ('trailing', 'len(reply)')):
+                with self.subTest(stage=stage, position=position):
+                    self.new_case()
+                    pct = self.case.bin / 'pct'
+                    # Corrupt the real fake binding, including its generated
+                    # release token, without changing the host receipts.
+                    output = "'released:' + release.read_text() if release.exists() else 'held:' + session"
+                    pct.write_text(pct.read_text().replace(
+                        f'print({output})',
+                        f'reply = {output}\n'
+                        f'            if stage == {stage!r}: reply = reply[:{index}] + "\\x00" + reply[{index}:]\n'
+                        '            print(reply)'))
+                    result, calls = self.run_host()
+                    self.assert_latched(result, calls, message, step, release=release)
+                    self.assertEqual(self.trace().count(stage), 1)
+
+    def test_nul_successful_session_and_bootstrap_proofs_refuse(self):
+        for stage, mode, reply, message in (
+                ('session', '--live', 'a' * 64, 'admission session unavailable'),
+                ('bootstrap-status', '--record-baseline', 'held:' + 'a' * 64 + ':1',
+                 'bootstrap guest proof unavailable')):
+            for position, index in (('leading', 0), ('embedded', 5), ('trailing', len(reply))):
+                with self.subTest(stage=stage, position=position):
+                    self.new_case({stage: [(0, reply[:index] + '\x00' + reply[index:] + '\n')]})
+                    result, calls = self.run_host(mode)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(self.trace().count(stage), 1)
+                    self.assertEqual(self.case.mutations(calls), [])
+                    for name in ('pending', 'admission-veto', 'baseline', 'bootstrap-used'):
+                        self.assertFalse((self.state / name).exists())
+
     def test_mutations_and_runner_start_are_never_retried(self):
         for stage, message, step, hold, release, start in (
                 ('hold', 'runner stop outcome unknown', 'stop-runner', 1, 0, 0),
@@ -1162,14 +1221,16 @@ class HostReadbackContention(unittest.TestCase):
                 self.assertEqual(after, calls)
 
     def test_timer_still_defers_on_exhaustion_without_closure(self):
-        self.responses({'drain-status': [(75, HOSTLOCK_BUSY)] * 4})
-        result, calls = self.run_host(scenario='')
-        self.assertEqual(result.returncode, 75, result.stderr)
-        self.assertIn('observation deferred', result.stderr)
-        self.assertEqual(self.trace().count('drain-status'), 4)
-        self.assertEqual(self.case.mutations(calls), [])
-        for name in ('pending', 'admission-veto', 'dirty-busy'):
-            self.assertFalse((self.state / name).exists())
+        for reply in (HOSTLOCK_BUSY, HOSTLOCK_BUSY.rstrip('\n')):
+            with self.subTest(reply=reply):
+                self.new_case({'drain-status': [(75, reply)] * 4})
+                result, calls = self.run_host(scenario='')
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertIn('observation deferred', result.stderr)
+                self.assertEqual(self.trace().count('drain-status'), 4)
+                self.assertEqual(self.case.mutations(calls), [])
+                for name in ('pending', 'admission-veto', 'dirty-busy'):
+                    self.assertFalse((self.state / name).exists())
 
     def test_timer_does_not_defer_on_an_extra_receipt_line(self):
         self.responses({'drain-status': [(75, HOSTLOCK_BUSY + '\n')]})
@@ -1177,6 +1238,18 @@ class HostReadbackContention(unittest.TestCase):
         self.assert_success(result, calls)
         self.assertNotIn('observation deferred', result.stderr)
         self.assertEqual(self.trace().count('drain-status'), 1)
+
+    def test_timer_nul_receipts_close_instead_of_deferring(self):
+        for position, reply in HOSTLOCK_NUL_RECEIPTS:
+            with self.subTest(position=position):
+                # If the close has an uncertain outcome, the timer must keep
+                # its pending stop, never turn the malformed reply into 75.
+                self.new_case({'drain-status': [(75, reply)] * 4, 'hold': [(124, '')]})
+                result, calls = self.run_host(scenario='')
+                self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
+                self.assertNotIn('observation deferred', result.stderr)
+                self.assertEqual(self.trace().count('drain-status'), 1)
+                self.assertNotIn('sleep 0.1', (self.base / 'events').read_text().splitlines())
 
     def test_transport_budget_is_shared_across_observation_attempts(self):
         self.responses({'release-status': [(75, HOSTLOCK_BUSY)]})

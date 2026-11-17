@@ -53,7 +53,17 @@ admission_guest() {
         fi
         # Preserve trailing newlines until the exact receipt comparison: an
         # extra line must not be mistaken for proof of non-submission.
-        if result=$(timeout "$remaining" pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null
+        # Reject NULs as raw bytes before Bash can silently strip them. This
+        # also protects successful bindings and the timer's exit-75 exception.
+        # runner-reset.sh enables pipefail: either failure stays a failure.
+        if result=$(timeout "$remaining" pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null |
+                    python3 -I -S -c '
+import sys
+reply = sys.stdin.buffer.read()
+if b"\x00" in reply:
+    sys.exit(1)
+sys.stdout.buffer.write(reply)
+'
                     status=$?; printf '.'; exit "$status"); then
             printf '%s' "${result%.}"
             return 0
