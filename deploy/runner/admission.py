@@ -29,9 +29,14 @@ ROOT_UID = ROOT_GID = 0
 MAX_AGE_NS = 2_000_000_000
 LOCK_WAIT_SECONDS = 0.25  # Less than the monitor's 500 ms completion-relative period.
 HOLD_LOCK_WAIT_SECONDS = 2.0  # Safety holds outwait ordinary contention, but are bounded.
+CHECK_LOCK_WAIT_SECONDS = 5.0  # Outwait 0.5-1 s monitor runs within the 60 s unit start timeout.
 CGROUP_ROOT = Path('/sys/fs/cgroup')
 TOKEN = re.compile(r'[0-9a-f]{64}')
 GENERATION = re.compile(r'[1-9][0-9]{0,19}')
+
+
+class StaleMarker(ValueError):
+    """Freshness expired (possibly while waiting); never authority to renew."""
 
 
 def protected(path, mode=None, *, boundary=None):
@@ -273,7 +278,7 @@ def checked_observation():
         raise ValueError('admission marker mismatch')
     age = time.monotonic_ns() - marker['issued']
     if age < 0 or age > MAX_AGE_NS:
-        raise ValueError('admission marker stale')
+        raise StaleMarker('admission marker stale')
     sample = observation(snapshot)
     if sample['generation'] != data['generation']:
         raise ValueError('witness generation changed')
@@ -388,14 +393,15 @@ class LockBusy(BlockingIOError):
 
 
 @contextlib.contextmanager
-def locked(*, hold=False):
+def locked(*, hold=False, check=False):
     protected(STATE, 0o700)
     path = STATE / 'lock'
     if path.exists() or path.is_symlink():
         protected(path, 0o600)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        deadline = time.monotonic() + (HOLD_LOCK_WAIT_SECONDS if hold else LOCK_WAIT_SECONDS)
+        wait = CHECK_LOCK_WAIT_SECONDS if check else (HOLD_LOCK_WAIT_SECONDS if hold else LOCK_WAIT_SECONDS)
+        deadline = time.monotonic() + wait
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -429,7 +435,7 @@ def main(args):
         # session can acknowledge it. Process death/cap exhaustion cannot lose
         # this request, and it is NOT evidence that a stop was submitted.
         write(STATE / 'revoke-request', secrets.token_hex(32))
-    with locked(hold=args == ['--hold']):
+    with locked(hold=args == ['--hold'], check=args == ['--check']):
         if args == ['--check']:
             try:
                 check()
@@ -502,6 +508,10 @@ if __name__ == '__main__':
         elif sys.argv[1:] == ['--hold']:
             print('ALERT: revocation pending; stop unconfirmed', file=sys.stderr)
         sys.exit(status)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         # No record, environment or transport contents in diagnostics.
+        if isinstance(error, StaleMarker) and sys.argv[1:] == ['--check']:
+            # The normal precheck veto is already durable. Waiting never
+            # refreshes authority or turns expiration into UNKNOWN stop work.
+            sys.exit('REFUSE: admission marker stale; start denied')
         sys.exit('ALERT: admission HELD/UNKNOWN; inspect protected state and original systemd job')

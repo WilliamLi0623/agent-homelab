@@ -134,6 +134,27 @@ live cadence remain unverified; this is source only.
 
 ## Worker admission
 
+The managed runner's once-only `--check` waits up to 5 seconds for the admission
+lock, comfortably beyond observed 0.5-1 second monitor runs and within the explicit
+60 second unit start timeout and the host's 90 second start budget. It validates
+under the lock without renewing the marker or extending its 2 second freshness:
+expiration while waiting still persists VETO and exits 1 with
+`REFUSE: admission marker stale; start denied`. A stuck lock exits 75 with
+`lock-busy:no-submission`; observation calls retain their 0.25 second wait and
+holds retain their 2 second wait and durable revocation request. The host still
+latches an unsuccessful start as UNKNOWN and never resends it automatically.
+
+Host `--status`, `--session` and `--bootstrap-status` observations now make at
+most four attempts, retrying only exit 75 with the exact
+`lock-busy:no-submission` receipt. Three 100 ms backoffs plus four guest lock
+waits total at most 1.3 seconds, excluding transport/observation execution;
+all attempts share the original 100 second transport budget. Exhaustion keeps
+the existing refusal/UNKNOWN messages, or the timer's exit-75 observation
+deferral. Any other failure stops retries immediately. Binding validation,
+the marker's existing freshness checks and every durable intent remain in
+place; hold, release and runner start are each submitted at most once.
+This is a source fix, not evidence of deployment or live contention acceptance.
+
 Set the repository Actions variable `CI_TRUSTED_ACTORS` to a comma-separated
 list of explicitly trusted GitHub logins, with no spaces, quotes or wildcards.
 For example, `synthetic-owner,synthetic-second` is synthetic documentation data.

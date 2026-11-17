@@ -143,18 +143,34 @@ After exit, admission closes and the full existing idle interval and final
 Worker-absence check still precede shutdown/rollback. Unmanaged busy can still
 prevent cleanup and trigger STUCK, which remains owner-cleared only.
 
-Ordinary guest operations (monitor, check, session, status, release and boot)
-waits up to **250 ms** for the shared lock, less than the monitor's 500 ms
-interval budget, polling at most every 10 ms. An exhausted wait exits **75**
+Ordinary guest operations (monitor, session, status, bootstrap-status, release
+and boot) wait up to **250 ms** for the shared lock, less than the monitor's
+500 ms completion-relative interval, polling at most every 10 ms. The once-only
+start precheck (`--check`) instead waits up to **five seconds**, within the
+60 second unit start timeout and host's 90 second start budget. Waiting does
+not renew its marker: expiration still denies start and persists VETO.
+An exhausted ordinary or precheck lock wait exits **75**
 before state mutation or command submission. This is a definite non-submission,
 not UNKNOWN from a transport timeout. The monitor unit treats 75 as a skipped
 observation and tries at its next scheduled tick, avoiding a spurious
-OnFailure -> hold -> VETO. Startup still refuses on 75. A host drain-status read returning 75 **and** the helper receipt
-`lock-busy:no-submission` defers
-that invocation before a veto or pending latch is created; it is not dirty
-evidence. A transport exit 75 without that exact helper receipt remains
-observation uncertainty and follows the closure path. Other host command failures remain closed; a pending mutation is retained for explicit reconciliation,
-not blindly resent. If contention finds a pending revocation or a stale,
+OnFailure -> hold -> VETO. Startup still refuses on 75.
+
+The host retries only read-only `--status`, `--session` and `--bootstrap-status`
+queries returning 75 **and** exactly `lock-busy:no-submission` (with an optional
+single terminating newline). It makes at most four attempts, separated by
+100 ms: up to 1.3 seconds of guest lock waiting plus backoff, excluding command
+execution. All attempts share the original 100 second transport budget.
+This covers stop confirmation, restored state/session, release read-back and
+both bootstrap proofs without changing their ordering or binding checks.
+Persistent contention retains each caller's existing refusal/UNKNOWN latch;
+the host drain-status path instead defers with exit 75 before creating a veto
+or pending latch. It is not dirty evidence. A transport exit 75 without that
+exact helper receipt remains observation uncertainty and follows the closure
+path. Other host command failures remain closed; a pending mutation is retained for explicit reconciliation,
+not blindly resent. No hold, release or runner start is retried. No freshness
+condition is added to session or held/bootstrap observations; released status
+and start still enforce the existing two-second marker age, with no renewal
+by host retries. If contention finds a pending revocation or a stale,
 mismatched or unreadable released marker, the monitor exits 1 instead,
 activating the safety hold. Freshness guards remain mandatory.
 
@@ -347,9 +363,12 @@ All of the following remain **NOT RUN** against a live installation:
    beyond five starts and continue for at least 60 seconds in each phase.
 5. Run concurrent monitor/start-time check/host session/status/release/hold at
    the actual cadence. Require no spurious VETO, pending latch or second stop
-   for ordinary collisions. Exhaust the ordinary 250 ms wait separately: verify exit 75,
-   definite non-submission, startup refusal and retained host uncertainty where
-   applicable. A genuine launch/safety failure must still trigger hold. Hold
+   for ordinary collisions. Exhaust the ordinary 250 ms and precheck five-second
+   waits separately: verify exit 75 and definite non-submission. For host
+   observations, verify bounded retry on the exact receipt, matching read-back
+   before advancing, and the existing refusal/deferral on exhaustion. Precheck
+   exhaustion must still deny startup. A genuine launch/safety failure must
+   still trigger hold. Hold
    the real lock for 400 ms during the failure unit's exact `--hold` entrypoint:
    require VETO and confirmed stop. Separately hold it past two seconds: require
    exit 1 and a durable root-only revoke-request, then release the lock and run
@@ -389,8 +408,10 @@ assuming a fixed sleep was enough. This is an ordering/concurrency test, not
 a measurement of guest scheduling latency.
 
 Separate deadline regressions hold the real admission lock, wait for each
-CLI's first flock attempt, then advance the injected clock past 250 ms. They
-require exit 75, unchanged release/marker, no revocation request and no stop;
+CLI's first flock attempt, then advance the injected clock past 250 ms for
+ordinary observations or five seconds for `--check`. While the lock remains
+unavailable, these require exit 75, unchanged state/marker, no revocation request
+and no stop;
 the next unlocked monitor tick must retain the release. Advancing beyond the
 two-second marker limit instead requires a safety failure and eventual durable
 VETO -> stop -> CLOSED, with no stop resubmission. A delayed first observation
@@ -406,6 +427,13 @@ lock bounds and all safety holds are unchanged. Installed load acceptance in
 steps 4–5 above is still NOT RUN; offline scheduling experiments do not justify
 loosening those safety bounds or establish the cause of a particular hosted
 failure without its marker-age/monitor evidence.
+
+The `HostReadbackContention` regressions in `test_runner_admission.py` run the
+real reset/admission shell scripts with fake `pct`: transient and exhausted
+contention, exact receipt matching, binding mismatches, bootstrap fences and
+single mutation submissions. Their stubbed backoff checks ordering and counts,
+not installed latency.
+
 All offline witness fixtures now share a controlled freshness clock, including
 baseline reset/startup and coherent-observation readers. The publication-order
 test delays a real synced write past 100 ms of host time while logical time stays
