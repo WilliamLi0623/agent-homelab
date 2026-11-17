@@ -1166,6 +1166,162 @@ class HostReadbackContention(unittest.TestCase):
                         events = (self.base / 'events').read_text().splitlines()
                         self.assertEqual(events.count('sleep 0.1'), int(first_busy))
 
+    def record_observation_results(self):
+        # Observe the helper's raw return, before its caller trims newlines or
+        # maps errors to a refusal. Keep the production control flow intact.
+        helper = self.base / 'host-admission.sh'
+        helper.write_text(helper.read_text().replace('admission_guest() {', 'bytecap_guest() {') + '''
+admission_guest() {
+    local output status
+    output=$(bytecap_guest "$@"; status=$?; printf '.'; exit "$status") && status=0 || status=$?
+    output=${output%.}
+    printf '%s:%s:%s\\n' "$1" "$status" "${#output}" >> "$RUNNER_CASE/observation-results"
+    printf '%s' "$output"
+    return "$status"
+}
+''')
+
+    def assert_failed_observation(self, index=-1):
+        results = (self.base / 'observation-results').read_text().splitlines()
+        status, size = [line for line in results if line.startswith('--status:')][index].split(':')[1:]
+        self.assertNotIn(int(status), (0, 75))
+        self.assertEqual(int(size), 0, 'failed observation forwarded untrusted output')
+
+    def stall_validator(self, stage):
+        # Delay only the validator after the fake transport has replied. The
+        # timeout seam expires on that handshake, not on machine startup speed.
+        # Without a validator deadline the finite delay ends and exposes the bug.
+        python = self.case.bin / 'python3'
+        python.write_text('''#!/usr/bin/python3
+import os, pathlib, sys
+args = sys.argv[1:]
+if len(args) == 4 and args[:3] == ['-I', '-S', '-c'] and 'sys.stdin.buffer' in args[3]:
+    args[3] = args[3].replace('sys.stdout.buffer.write(reply)', ''' + repr(f'''
+import os, pathlib, time
+base = pathlib.Path(os.environ['RUNNER_CASE'])
+if (base / 'hostlock-trace').read_text().splitlines()[-1] == {stage!r}:
+    (base / 'validator-ready').touch()
+    time.sleep(0.5)
+sys.stdout.buffer.write(reply)
+''') + ''')
+os.execv('/usr/bin/python3', ['python3', *args])
+''')
+        python.chmod(0o755)
+        timeout = self.case.bin / 'timeout'
+        timeout.write_text('''#!/usr/bin/python3
+import os, pathlib, signal, subprocess, sys, time
+args = sys.argv[1:]
+if not any('sys.stdin.buffer' in arg for arg in args):
+    os.execv('/usr/bin/timeout', ['timeout', *args])
+base = pathlib.Path(os.environ['RUNNER_CASE'])
+process = subprocess.Popen(args[1:], start_new_session=True)
+try:
+    deadline = time.monotonic() + 30
+    while process.poll() is None:
+        if (base / 'validator-ready').exists():
+            (base / 'validator-expired').write_text(args[0])
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=5)
+            (base / 'validator-ready').unlink()
+            sys.exit(124)
+        if time.monotonic() >= deadline:
+            raise RuntimeError('validator handshake missing')
+        time.sleep(0.005)
+    sys.exit(process.returncode)
+finally:
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=5)
+''')
+
+    def test_stalled_validator_on_release_readback_retains_pending(self):
+        self.record_observation_results()
+        self.stall_validator('release-status')
+        result, calls = self.run_host()
+        self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+        self.assertEqual(self.trace().count('release-status'), 1)
+        self.assert_failed_observation()
+        self.assertTrue((self.base / 'validator-expired').exists())
+
+    def test_stalled_validator_on_timer_never_defers(self):
+        self.responses({'drain-status': [(75, HOSTLOCK_BUSY)] * 4, 'hold': [(124, '')]})
+        self.record_observation_results()
+        self.stall_validator('drain-status')
+        result, calls = self.run_host(scenario='')
+        self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
+        self.assertNotIn('observation deferred', result.stderr)
+        self.assertEqual(self.trace().count('drain-status'), 1)
+        self.assert_failed_observation(0)
+        self.assertTrue((self.base / 'validator-expired').exists())
+        self.assertNotIn('sleep 0.1', (self.base / 'events').read_text().splitlines())
+
+    def pad_release_reply(self, size):
+        pct = self.case.bin / 'pct'
+        output = "'released:' + release.read_text() if release.exists() else 'held:' + session"
+        pct.write_text(pct.read_text().replace(
+            f'print({output})',
+            f'reply = {output}\n'
+            f'            if stage == "release-status": reply += "\\n" * ({size} - len(reply) - 1)\n'
+            '            print(reply)'))
+
+    def test_oversized_successful_reply_retains_pending(self):
+        self.pad_release_reply(4097)
+        self.record_observation_results()
+        result, calls = self.run_host()
+        self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+        self.assertEqual(self.trace().count('release-status'), 1)
+        self.assert_failed_observation()
+
+    def test_oversized_exit75_reply_is_failed_observation(self):
+        for stage in ('release-status', 'drain-status'):
+            with self.subTest(stage=stage):
+                reply = HOSTLOCK_BUSY + '\n' * (4097 - len(HOSTLOCK_BUSY))
+                self.new_case({stage: [(75, reply)] * 4, **({'hold': [(124, '')]} if stage == 'drain-status' else {})})
+                self.record_observation_results()
+                result, calls = self.run_host(scenario='' if stage == 'drain-status' else 'dirty-error')
+                if stage == 'release-status':
+                    self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+                else:
+                    self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
+                self.assertEqual(self.trace().count(stage), 1)
+                self.assert_failed_observation(0 if stage == 'drain-status' else -1)
+                self.assertNotIn('observation deferred', result.stderr)
+                self.assertNotIn('sleep 0.1', (self.base / 'events').read_text().splitlines())
+
+    def test_reply_exactly_at_byte_cap_is_accepted(self):
+        self.pad_release_reply(4096)
+        self.record_observation_results()
+        result, calls = self.run_host()
+        self.assert_success(result, calls)
+        self.assertEqual(self.trace().count('release-status'), 1)
+        self.assertEqual((self.base / 'observation-results').read_text().splitlines()[-1], '--status:0:4096')
+
+    def test_budget_expiring_before_acceptance_discards_reply(self):
+        for stage, status in (('release-status', 0), ('drain-status', 75)):
+            with self.subTest(stage=stage):
+                self.new_case({stage: [(75, HOSTLOCK_BUSY)] * 4, 'hold': [(124, '')]} if status else {})
+                # Advance a fixture clock as soon as the target transport has
+                # replied, even when the timeout command itself returns normally.
+                helper = self.base / 'host-admission.sh'
+                helper.write_text(helper.read_text().replace('SECONDS', '$(bytecap_seconds)') + f'''
+bytecap_seconds() {{
+    if [[ -f $RUNNER_CASE/hostlock-trace ]] && /usr/bin/grep -qx {stage} "$RUNNER_CASE/hostlock-trace"; then
+        printf 100
+    else
+        printf 0
+    fi
+}}
+''')
+                self.record_observation_results()
+                result, calls = self.run_host(scenario='' if status else 'dirty-error')
+                if status:
+                    self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
+                else:
+                    self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+                self.assertEqual(self.trace().count(stage), 1)
+                self.assert_failed_observation(0 if status else -1)
+                self.assertNotIn('observation deferred', result.stderr)
+
     def test_nul_successful_status_cannot_authorize_progress(self):
         for stage, message, step, release in (
                 ('release-status', 'release read-back UNKNOWN', 'release', 1),

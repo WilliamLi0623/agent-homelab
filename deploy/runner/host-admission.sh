@@ -40,7 +40,7 @@ admission_guest() {
             return $? ;;
     esac
     # Four observations cover up to 1 s of ordinary guest lock waits plus
-    # 0.3 s of backoff. Share the original transport budget, never four 100 s
+    # 0.3 s of backoff. Share the original observation budget, never four 100 s
     # timeouts. No marker refresh or new freshness check is introduced here.
     local attempt result='' status=124 remaining deadline=$((SECONDS + 100))
     for ((attempt=1; attempt<=4; attempt++)); do
@@ -55,22 +55,33 @@ admission_guest() {
         # extra line must not be mistaken for proof of non-submission.
         # Reject NULs as raw bytes before Bash can silently strip them. This
         # also protects successful bindings and the timer's exit-75 exception.
-        # runner-reset.sh enables pipefail: either failure stays a failure.
-        if result=$(timeout "$remaining" pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null |
-                    python3 -I -S -c '
+        # One timeout covers transport AND validation; retain pipefail in the
+        # child shell as in runner-reset.sh. admission.py emits at most 160
+        # bytes (8-byte phase, two 64-hex tokens, 20-digit generation, three
+        # colons and newline). A 4096-byte cap leaves ample protocol headroom.
+        if result=$(timeout "$remaining" bash -p -o pipefail -c '
+                    validator=$1; shift
+                    pct exec "$@" 2>/dev/null | python3 -I -S -c "$validator"
+'                   bash '
 import sys
-reply = sys.stdin.buffer.read()
-if b"\x00" in reply:
+reply = sys.stdin.buffer.read(4097)
+if len(reply) > 4096 or b"\x00" in reply:
     sys.exit(1)
 sys.stdout.buffer.write(reply)
-'
+'                   "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@"
                     status=$?; printf '.'; exit "$status"); then
-            printf '%s' "${result%.}"
-            return 0
+            status=0
         else
             status=$?
         fi
+        # Even a completed pipeline cannot authorize success or non-submission
+        # once its budget has expired. Discard all bytes, including a busy receipt.
+        (( SECONDS < deadline )) || return 124
         result=${result%.}
+        if [[ $status == 0 ]]; then
+            printf '%s' "$result"
+            return 0
+        fi
         if [[ $status != 75 || ( $result != lock-busy:no-submission && $result != $'lock-busy:no-submission\n' ) ]]; then
             # Failed observations carry no trusted data. In particular, do
             # not let an outer command substitution trim a malformed receipt
