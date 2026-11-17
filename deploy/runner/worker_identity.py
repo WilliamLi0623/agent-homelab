@@ -4,6 +4,7 @@
 Configuration is protected; runner binaries may remain job-writable for upstream
 self-update. This is executable path/parent identity, NOT binary attestation.
 """
+import errno
 import os
 from pathlib import Path
 import re
@@ -139,6 +140,49 @@ def incarnation(entry):
     return fields[1], fields[19]
 
 
+class ExeReads:
+    """Retry EACCES with one lazy deadline shared by every exe in a scan."""
+
+    def __init__(self):
+        self.deadline = None
+
+    def read(self, link, before=None, *, resolve=False):
+        try:
+            return link.resolve(strict=True) if resolve else os.readlink(link)
+        except PermissionError as error:
+            if error.errno != errno.EACCES:
+                raise
+            # Attach helpers were unreadable for at least 0.6-1.0 ms. Allow
+            # 5 ms pauses within 50 ms total, not a fresh budget per process.
+            if self.deadline is None:
+                self.deadline = time.monotonic() + 0.05
+            entry = Path(link).parent
+            if before is None:
+                before = incarnation(entry)
+            while True:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise error
+                time.sleep(min(0.005, remaining))
+                if before != incarnation(entry):
+                    raise ValueError('process identity changed during exe retry')
+                try:
+                    value = link.resolve(strict=True) if resolve else os.readlink(link)
+                except PermissionError as retry_error:
+                    if retry_error.errno != errno.EACCES:
+                        raise
+                    error = retry_error
+                    continue
+                except (FileNotFoundError, ProcessLookupError):
+                    # Missing exe still needs the caller's full exit proof.
+                    if before != incarnation(entry):
+                        raise ValueError('process identity changed during exe retry')
+                    raise
+                if before != incarnation(entry):
+                    raise ValueError('process identity changed during exe retry')
+                return value
+
+
 def terminal_record(entry):
     # Validate the fields used as exit evidence, including the PID/TID. As with
     # incarnation(), comm can contain spaces and closing parentheses.
@@ -195,7 +239,7 @@ def terminal_singleton(pid_prefix, leader, fd):
     return True
 
 
-def terminal_group(entry, before, seen_tasks):
+def terminal_group(entry, before, seen_tasks, exe_reads):
     """Return (executable, live task, task identity), or all None if exited."""
     # A missing exe alone is not exit proof: the main thread can be a zombie
     # while another thread still runs. Require the entire group to be terminal
@@ -248,7 +292,7 @@ def terminal_group(entry, before, seen_tasks):
         for tid in live:
             thread = entry / 'task' / tid
             try:
-                executable = os.readlink(thread / 'exe')
+                executable = exe_reads.read(thread / 'exe', first[tid][1:])
             except (FileNotFoundError, ProcessLookupError):
                 # Another live thread may still expose the shared mm. If none
                 # does, workers() re-snapshots within the shared exit budget.
@@ -276,6 +320,7 @@ def workers(expected=None, proc=None, expected_uid=None):
     proc = PROC if proc is None else proc
     found = set()
     exit_deadline = None
+    exe_reads = ExeReads()
     proc_prefix = str(proc) + '/'
     for name in os.listdir(proc):
         if not name.isdecimal():
@@ -289,7 +334,7 @@ def workers(expected=None, proc=None, expected_uid=None):
             # do not open/parse stat for every build subprocess. This is only a
             # prefilter, never the executable used to authenticate a Worker.
             try:
-                candidate = os.readlink(entry + '/exe')
+                candidate = exe_reads.read(entry + '/exe')
             except (FileNotFoundError, ProcessLookupError):
                 candidate = None  # Still requires a complete exit/group proof.
             if (candidate is not None and candidate.rsplit('/', 1)[-1]
@@ -326,13 +371,13 @@ def workers(expected=None, proc=None, expected_uid=None):
                     else:
                         executable_link = entry / 'exe'
                         try:
-                            executable = os.readlink(executable_link)
+                            executable = exe_reads.read(executable_link, before)
                         except (FileNotFoundError, ProcessLookupError):
                             if exit_deadline is None:
                                 exit_deadline = time.monotonic() + 0.5
                             if seen_tasks is None:
                                 seen_tasks = {}
-                            executable, thread, thread_before = terminal_group(entry, before, seen_tasks)
+                            executable, thread, thread_before = terminal_group(entry, before, seen_tasks, exe_reads)
                             if thread is not None:
                                 executable_link = thread / 'exe'
                     if retried and before != incarnation(entry):
@@ -368,18 +413,19 @@ def workers(expected=None, proc=None, expected_uid=None):
                 if Path(executable.removesuffix(' (deleted)')).name == 'Runner.Worker':
                     raise ValueError('Worker executable is not the resolved runner identity')
                 continue
-            if str(executable_link.resolve(strict=True)) != worker:
+            if str(exe_reads.read(executable_link, thread_before if thread is not None else before,
+                                  resolve=True)) != worker:
                 raise ValueError('Worker executable resolution changed')
             parent = proc / before[0]
             parent_before = incarnation(parent)
-            parent_exe = os.readlink(parent / 'exe')
+            parent_exe = exe_reads.read(parent / 'exe', parent_before)
             if parent_exe == listener + ' (deleted)':
                 raise ValueError('running Listener executable was replaced; reconcile')
             if parent_exe != listener:
                 # A matching Worker is still potentially active even without
                 # authenticated lineage (including reparenting after exit).
                 raise ValueError('Worker lineage unavailable; reconcile')
-            if str((parent / 'exe').resolve(strict=True)) != listener:
+            if str(exe_reads.read(parent / 'exe', parent_before, resolve=True)) != listener:
                 raise ValueError('Listener executable resolution changed')
             if before != incarnation(entry) or parent_before != incarnation(parent):
                 raise ValueError('process identity changed during scan')
