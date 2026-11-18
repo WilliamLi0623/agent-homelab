@@ -39,12 +39,27 @@ admission_guest() {
             timeout 100 pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null
             return $? ;;
     esac
-    # The supervisor and its children must never inherit the reset lock
+    local budget_us=100000000
+    local timeout_cmd=timeout
+    # Some hosts install GNU coreutils alongside a different timeout.
+    if command -v gnutimeout >/dev/null; then
+        timeout_cmd=gnutimeout
+    fi
+    local start_us=${EPOCHREALTIME/./} deadline_us deadline_wall watchdog_us watchdog
+    deadline_us=$((10#$start_us + budget_us))
+    printf -v deadline_wall '%d.%06d' "$((deadline_us / 1000000))" "$((deadline_us % 1000000))"
+    # Allow 500 ms for dispatch and normal teardown after the acceptance
+    # deadline. The foreground watchdog can kill a stalled supervisor exec
+    # and reap it without killing itself. Neither inherits the reset lock
     # or the caller input.
-    python3 -I -S -c '
+    watchdog_us=$((budget_us + 500000))
+    printf -v watchdog '%d.%06d' "$((watchdog_us / 1000000))" "$((watchdog_us % 1000000))"
+    "$timeout_cmd" --foreground -s KILL "$watchdog" python3 -I -S -c '
 from contextlib import contextmanager
 import ctypes
+import math
 import os
+import re
 import select
 import signal
 import sys
@@ -67,7 +82,7 @@ if len(reply) > 4096 or b"\\x00" in reply:
 sys.stdout.buffer.write(reply)
 """
 busy = b"lock-busy:no-submission"
-budget = 100
+budget = int(sys.argv[2]) / 1_000_000
 libc = ctypes.CDLL(None)
 supervisor_pid = os.getpid()
 interrupted = 0
@@ -183,7 +198,7 @@ def observe_attempt(deadline, wake_fd):
         with pipe() as (verdict, to_supervisor):
             with pipe() as (from_transport, to_validator):
                 # The transport inherits the supervisor stdin (/dev/null).
-                launch(["pct", "exec", *sys.argv[1:]], children, None,
+                launch(["pct", "exec", *sys.argv[3:]], children, None,
                        to_validator.fileno(), deadline, wake_fd)
                 to_validator.close()
                 launch(["python3", "-I", "-S", "-c", validator], children,
@@ -219,6 +234,19 @@ def observe_attempt(deadline, wake_fd):
 
 
 def observe():
+    if not re.fullmatch(r"[0-9]+\.[0-9]{6}", sys.argv[1]):
+        return 1, b""
+    deadline_wall = float(sys.argv[1])
+    # Sample monotonic first so a pause between clock reads cannot give
+    # the supervisor extra time. All later checks use monotonic time.
+    now = time.monotonic()
+    remaining = deadline_wall - time.time()
+    if not math.isfinite(remaining) or remaining > budget:
+        return 1, b""
+    if remaining <= 0:
+        return 124, b""
+    deadline = now + remaining
+
     # Linux reparents orphaned descendants to this supervisor for reaping.
     PR_SET_CHILD_SUBREAPER = 36
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
@@ -229,7 +257,7 @@ def observe():
     with pipe(os.O_NONBLOCK) as (wake, notify):
         signal.set_wakeup_fd(notify.fileno())
         try:
-            return observe_until(time.monotonic() + budget, wake.fileno())
+            return observe_until(deadline, wake.fileno())
         finally:
             signal.set_wakeup_fd(-1)
 
@@ -265,7 +293,7 @@ if interrupted:
     sys.exit(128 + interrupted)
 sys.stdout.buffer.write(reply)
 sys.exit(status)
-'       "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" </dev/null 9>&-
+'       "$deadline_wall" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" </dev/null 9>&-
 }
 admission_read_session() {
     local session

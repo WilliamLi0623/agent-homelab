@@ -1009,6 +1009,11 @@ def scripted_response(stage):
 '''
 
 
+def with_observation_budget(source, seconds):
+    return (source.replace('budget = 100', f'budget = {seconds}')
+            .replace('budget_us=100000000', f'budget_us={round(seconds * 1_000_000)}'))
+
+
 class HostObservationLimits(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1020,7 +1025,7 @@ class HostObservationLimits(unittest.TestCase):
     def prepare_observation(self, transport, budget):
         # Scale only the read-only budget. On the old implementation map its
         # whole-second duration onto the same real timeout proportionally.
-        self.helper.write_text(self.source.replace('budget = 100', f'budget = {budget}')
+        self.helper.write_text(with_observation_budget(self.source, budget)
                                .replace('SECONDS + 100', 'SECONDS + 1')
                                .replace('SECONDS', '$(legacy_seconds)'))
         pct = self.base / 'pct'
@@ -1032,8 +1037,9 @@ if [[ $1 == 1 ]]; then shift; set -- {budget} "$@"; fi
 exec /usr/bin/timeout "$@"
 ''')
         timeout.chmod(0o755)
+
     def observation_command(self, legacy_offset=None):
-        return ['bash', '-c', '''
+        return ['bash', '-o', 'pipefail', '-c', '''
 exec 9>>"$1/lock"
 flock -n 9 || exit 99
 source "$1/host-admission.sh"
@@ -1070,7 +1076,7 @@ admission_guest --status
         try:
             command = self.observation_command()
             if wait_for_lease:
-                command[2] = 'read -r || exit 98\n' + command[2]
+                command[4] = 'read -r || exit 98\n' + command[4]
             with subprocess.Popen(command, env=self.observation_env(),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL) as process:
@@ -1164,6 +1170,74 @@ exec /usr/bin/python3 "$@"
 
     def test_supervisor_sigterm_interrupts_transport_exec(self):
         self.delayed_exec('transport', terminate=True)
+
+    def test_supervisor_start_after_deadline_discards_success(self):
+        python = self.base / 'python3'
+        python.write_text('''#!/bin/bash
+if (( $# > 4 )); then /usr/bin/sleep 1.05; fi
+exec /usr/bin/python3 "$@"
+''')
+        python.chmod(0o755)
+        result, elapsed = self.observe("print('ready')", 0.8)
+        print(f'delayed supervisor elapsed={elapsed:.3f}s status={result.returncode} '
+              f'bytes={len(result.stdout)}', flush=True)
+        self.assertEqual((result.returncode, result.stdout), (124, b''))
+        self.assertGreaterEqual(elapsed, 1.05)
+
+    def test_wrapper_kills_blocked_supervisor_exec_and_releases_lock(self):
+        budget = 0.4
+        self.prepare_observation("print('ready')", budget)
+        python = self.base / 'python3'
+        python.write_text('#!/bin/bash\nexec /usr/bin/python3 "$@"\n')
+        python.chmod(0o755)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
+        try:
+            with self.lifecycle_probe(wait_for_lease=True) as process, python.open('r+b') as lease:
+                fcntl.fcntl(lease, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                start = time.monotonic()
+                process.stdin.write(b'\n')
+                process.stdin.flush()
+                self.assertIsNotNone(signal.sigtimedwait({signal.SIGIO}, 2),
+                                     'supervisor never tried to exec the leased file')
+                self.assertEqual(subprocess.run(
+                    ['flock', '-n', str(self.base / 'lock'), 'true']).returncode, 1)
+                limit = budget + 0.5 + 0.35
+                try:
+                    status = process.wait(timeout=max(0, start + limit - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    status = None
+                elapsed = time.monotonic() - start
+                reacquire = subprocess.run(
+                    ['flock', '-n', str(self.base / 'lock'), 'true']).returncode
+                print(f'blocked supervisor elapsed={elapsed:.3f}s status={status} '
+                      f'reacquire={reacquire}', flush=True)
+                self.assertEqual((status, reacquire), (137, 0))
+                self.assertLess(elapsed, limit)
+                self.assertEqual(process.stdout.read(), b'')
+        finally:
+            while signal.sigtimedwait({signal.SIGIO}, 0) is not None:
+                pass
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    def test_invalid_supervisor_deadline_fails_without_querying(self):
+        python = self.base / 'python3'
+        queried = self.base / 'queried'
+        for deadline in ('', 'invalid', 'NaN', 'inf', '9999999999.000000', '9' * 400 + '.000000'):
+            with self.subTest(deadline=deadline):
+                queried.unlink(missing_ok=True)
+                python.write_text(f'''#!/bin/bash
+args=("$@")
+if (( $# > 4 )); then args[4]={deadline!r}; fi
+exec /usr/bin/python3 "${{args[@]}}"
+''')
+                python.chmod(0o755)
+                result, _ = self.observe('''
+import os, pathlib
+(pathlib.Path(os.environ['RUNNER_CASE']) / 'queried').touch()
+print('ready')
+''', 1)
+                self.assertEqual((result.returncode, result.stdout), (1, b''))
+                self.assertFalse(queried.exists())
 
     def assert_lifecycle(self, process, start, status, pids, *, supervisor_killed=False):
         self.assertEqual(process.wait(timeout=2), status)
@@ -1540,11 +1614,45 @@ admission_guest() {
         self.assertNotIn(int(status), (0, 75))
         self.assertEqual(int(size), 0, 'failed observation forwarded untrusted output')
 
+    def test_late_supervisor_cannot_authorize_start_or_timer_deferral(self):
+        for stage in ('release-status', 'drain-status'):
+            with self.subTest(stage=stage):
+                timer = stage == 'drain-status'
+                self.new_case({'drain-status': [(75, HOSTLOCK_BUSY)] * 4,
+                               'hold': [(124, '')]} if timer else {})
+                self.record_observation_results()
+                helper = self.base / 'host-admission.sh'
+                helper.write_text(with_observation_budget(helper.read_text(), 0.8))
+                condition = '! -e "$RUNNER_CASE/hostlock-trace"' if timer else '-e "$RUNNER_CASE/release-binding"'
+                python = self.case.bin / 'python3'
+                python.write_text(f'''#!/bin/bash
+if (( $# > 4 )) && [[ ${{!#}} == --status && {condition} ]]; then
+    /usr/bin/sleep 1.05
+    : > "$RUNNER_CASE/delayed-supervisor"
+fi
+exec /usr/bin/python3 "$@"
+''')
+                python.chmod(0o755)
+                result, calls = self.run_host(scenario='' if timer else 'dirty-error')
+                observations = (self.base / 'observation-results').read_text().splitlines()
+                statuses = [line for line in observations if line.startswith('--status:')]
+                status = statuses[0 if timer else -1]
+                print(f'delayed {stage} {status} runner-starts={self.trace().count("runner-start")}',
+                      flush=True)
+                self.assertEqual(status, '--status:124:0')
+                self.assertTrue((self.base / 'delayed-supervisor').exists())
+                self.assertNotIn(stage, self.trace())
+                self.assertNotIn('observation deferred', result.stderr)
+                if timer:
+                    self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
+                else:
+                    self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+
     def stall_validator(self, stage):
         # Use the real production deadline and stall only the selected validator
         # after its transport replies. Record that the intended stage was reached.
         helper = self.base / 'host-admission.sh'
-        helper.write_text(helper.read_text().replace('budget = 100', 'budget = 2'))
+        helper.write_text(with_observation_budget(helper.read_text(), 2))
         python = self.case.bin / 'python3'
         python.write_text('''#!/usr/bin/python3
 import os, sys
@@ -1567,7 +1675,7 @@ os.execv('/usr/bin/python3', ['python3', *args])
         # real test transport/backoff, and deadline computations are unchanged.
         helper = self.base / 'host-admission.sh'
         helper.write_text(helper.read_text().replace('time.monotonic()', 'fixture_now()').replace(
-            'budget = 100', f'''budget = 100
+            'interrupted = 0', f'''interrupted = 0
 
 
 def fixture_now():
