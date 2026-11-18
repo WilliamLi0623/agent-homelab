@@ -159,14 +159,18 @@ The host retries only read-only `--status`, `--session` and `--bootstrap-status`
 queries returning 75 **and** exactly `lock-busy:no-submission` (with an optional
 single terminating newline). It makes at most four attempts, separated by
 100 ms: up to 1.3 seconds of guest lock waiting plus backoff, excluding command
-execution. The reset shell fixes one 100-second deadline before launching the
-supervisor, which converts it once to monotonic time. The deadline covers
-supervisor startup, transport and validator launch, reply validation and backoff.
-A GNU `timeout` watchdog (installed as `gnutimeout` on some hosts) sends SIGKILL
-after 100.5 seconds to bound a stalled supervisor exec. The extra 500 ms allows
-for dispatch and normal teardown without extending the reply acceptance
-deadline. Delaying exec of the outermost wrapper (`timeout` or Bash itself)
-via a file lease on the root-owned system binary requires host root, which
+execution. The reset shell reads the first field of `/proc/uptime` before
+launching the supervisor. The kernel supplies this start time as a dot decimal
+in every locale. The supervisor validates the sample and adds 100 seconds to
+it on `CLOCK_BOOTTIME`. The deadline covers supervisor startup, transport and
+validator launch, reply validation and backoff. The supervisor checks it again
+after reaping each attempt's processes, before accepting a reply. An unreadable
+or invalid start time fails the observation. The helper verifies that its
+selected `timeout` (installed as `gnutimeout` on some hosts) is from GNU coreutils
+before running the supervisor. The watchdog sends SIGKILL after 100.5 seconds
+to bound a stalled supervisor exec. The extra 500 ms is for teardown. Delaying
+exec of the outermost wrapper (`timeout` or Bash itself) via a file lease on
+the root-owned system binary requires host root, which
 is outside the threat model. If the deadline expires during backoff, an
 already accepted busy receipt still proves non-submission. Before retrying
 or returning, the supervisor kills each attempt's process group with SIGKILL
@@ -644,7 +648,9 @@ still depends on this manual configuration/storage audit.
 Confirm `pct config --snapshot`, rollback,
 move-volume options and shutdown semantics on the installed PVE version.
 This source has not been tested against that installation. The guest needs
-Bash, systemd, nftables at `/usr/sbin/nft`, Python 3, coreutils/findutils (including `readlink -e`). The host needs Bash, pct, flock, timeout, logger and sync.
+Bash, systemd, nftables at `/usr/sbin/nft`, Python 3, coreutils/findutils
+(including `readlink -e`). The host needs Bash, pct, flock, GNU coreutils
+`timeout`, logger and sync.
 Package installation, if needed, is a separately recorded operator action.
 
 A journal entry example (fixed event labels; no credentials):

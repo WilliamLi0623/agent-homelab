@@ -1014,6 +1014,20 @@ def with_observation_budget(source, seconds):
             .replace('budget_us=100000000', f'budget_us={round(seconds * 1_000_000)}'))
 
 
+def with_backward_wall_step(source, condition='True'):
+    # Delay supervisor startup, then move only its realtime sample backwards.
+    # Keep the elapsed-time clock and the watchdog on their real clocks.
+    return source.replace('import time\n', f'''import time
+
+if {condition}:
+    time.sleep(1.05)
+    wall_time = time.time
+    time.time = lambda: wall_time() - 0.7
+    with open(os.path.join(os.environ["RUNNER_CASE"], "wall-step"), "w"):
+        pass
+''', 1)
+
+
 class HostObservationLimits(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1038,7 +1052,7 @@ exec /usr/bin/timeout "$@"
 ''')
         timeout.chmod(0o755)
 
-    def observation_command(self, legacy_offset=None):
+    def observation_command(self, legacy_offset=None, *, mode='--status'):
         return ['bash', '-o', 'pipefail', '-c', '''
 exec 9>>"$1/lock"
 flock -n 9 || exit 99
@@ -1053,8 +1067,8 @@ legacy_seconds() {
         printf 0
     fi
 }
-admission_guest --status
-''', 'bash', str(self.base), '' if legacy_offset is None else str(legacy_offset)]
+admission_guest "${@:3}"
+''', 'bash', str(self.base), '' if legacy_offset is None else str(legacy_offset), mode]
 
     def observation_env(self):
         return dict(os.environ, PATH=f'{self.base}:/usr/bin:/bin', RUNNER_CASE=str(self.base))
@@ -1184,6 +1198,104 @@ exec /usr/bin/python3 "$@"
         self.assertEqual((result.returncode, result.stdout), (124, b''))
         self.assertGreaterEqual(elapsed, 1.05)
 
+    def test_backward_wall_step_cannot_extend_supervisor_startup_budget(self):
+        queries = self.base / 'queries'
+        self.prepare_observation(f'open({str(queries)!r}, "a").write("query\\n")\nprint("ready")', 0.9)
+        self.helper.write_text(with_backward_wall_step(self.helper.read_text()))
+        start = time.monotonic()
+        result = subprocess.run(self.observation_command(), env=self.observation_env(),
+                                capture_output=True, timeout=5)
+        count = len(queries.read_text().splitlines()) if queries.exists() else 0
+        print(f'backward wall step elapsed={time.monotonic() - start:.3f}s '
+              f'status={result.returncode} bytes={len(result.stdout)} queries={count}', flush=True)
+        self.assertTrue((self.base / 'wall-step').exists())
+        self.assertEqual((result.returncode, result.stdout, count), (124, b'', 0))
+
+    def test_comma_decimal_locale_accepts_each_read_only_mode(self):
+        env = self.observation_env()
+        env.pop('LC_ALL', None)
+        env['LANG'] = 'C'
+        for name in ('de_DE.UTF-8', 'fr_FR.UTF-8'):
+            probe = subprocess.run(['bash', '-c', 'printf "%.1f" 1'],
+                                   env=dict(env, LC_ALL=name), capture_output=True, timeout=5)
+            if probe.stdout == b'1,0':
+                break
+        else:
+            self.skipTest('no de_DE.UTF-8 or fr_FR.UTF-8 comma-decimal locale installed')
+
+        queries = self.base / 'queries'
+        for variable in ('LC_ALL', 'LC_NUMERIC'):
+            localized = dict(env, **{variable: name})
+            probe = subprocess.run(['bash', '-c', 'printf "%.1f" 1'],
+                                   env=localized, check=True, capture_output=True, timeout=5)
+            self.assertEqual(probe.stdout, b'1,0', f'{variable} did not select comma decimals')
+            session = 'a' * 64
+            for mode, reply in (('--status', 'held:' + session),
+                                ('--session', session),
+                                ('--bootstrap-status', 'held:' + session + ':1')):
+                with self.subTest(locale_variable=variable, mode=mode):
+                    queries.unlink(missing_ok=True)
+                    self.prepare_observation(f'''
+import sys
+with open({str(queries)!r}, 'a') as log:
+    print(' '.join(sys.argv[8:]), file=log)
+print({reply!r})
+''', 1)
+                    command = self.observation_command(mode=mode)
+                    if mode != '--status':
+                        command += ['runner-test.service', 'clean-synthetic']
+                    result = subprocess.run(command, env=localized, capture_output=True, timeout=5)
+                    count = queries.read_text().splitlines() if queries.exists() else []
+                    print(f'{variable}={name} {mode} status={result.returncode} '
+                          f'bytes={len(result.stdout)} queries={len(count)}', flush=True)
+                    self.assertEqual((result.returncode, result.stdout, count),
+                                     (0, (reply + '\n').encode(), [' '.join(command[8:])]))
+
+    def test_non_gnu_timeout_fails_without_querying(self):
+        queried = self.base / 'queried'
+        timeout_calls = self.base / 'timeout-calls'
+        self.prepare_observation(f'open({str(queried)!r}, "w").close()\nprint("ready")', 1)
+        for command in ('flock', 'python3'):
+            (self.base / command).symlink_to('/usr/bin/' + command)
+        # A non-GNU implementation may accept the same flags and still
+        # fail to bound a stalled exec. Make it otherwise run the query.
+        for name in ('gnutimeout', 'timeout'):
+            with self.subTest(binary=name):
+                timeout_calls.write_text('')
+                queried.unlink(missing_ok=True)
+                selected = self.base / name
+                selected.write_text('''#!/bin/bash
+if [[ $1 == --version ]]; then
+    printf 'version\\n' >> "$RUNNER_CASE/timeout-calls"
+    printf 'timeout (synthetic non-GNU) 1.0\\n'
+    exit 0
+fi
+printf 'run\\n' >> "$RUNNER_CASE/timeout-calls"
+shift 4
+exec "$@"
+''')
+                selected.chmod(0o755)
+                result = subprocess.run(self.observation_command(), executable='/bin/bash',
+                                        env=dict(self.observation_env(), PATH=str(self.base)),
+                                        capture_output=True, timeout=5)
+                calls = timeout_calls.read_text().splitlines()
+                count = int(queried.exists())
+                print(f'non-GNU {name} status={result.returncode} bytes={len(result.stdout)} '
+                      f'queries={count} calls={calls}', flush=True)
+                selected.unlink()
+                self.assertEqual((result.returncode, result.stdout, count, calls), (1, b'', 0, ['version']))
+
+    def test_unreadable_uptime_fails_without_querying(self):
+        queried = self.base / 'queried'
+        self.prepare_observation(f'open({str(queried)!r}, "w").close()\nprint("ready")', 1)
+        source = self.helper.read_text()
+        self.assertIn('</proc/uptime', source)
+        self.helper.write_text(source.replace('</proc/uptime', '<"$RUNNER_CASE/missing-uptime"'))
+        result = subprocess.run(self.observation_command(), env=self.observation_env(),
+                                capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (1, b''))
+        self.assertFalse(queried.exists())
+
     def test_wrapper_kills_blocked_supervisor_exec_and_releases_lock(self):
         budget = 0.4
         self.prepare_observation("print('ready')", budget)
@@ -1222,7 +1334,8 @@ exec /usr/bin/python3 "$@"
     def test_invalid_supervisor_deadline_fails_without_querying(self):
         python = self.base / 'python3'
         queried = self.base / 'queried'
-        for deadline in ('', 'invalid', 'NaN', 'inf', '9999999999.000000', '9' * 400 + '.000000'):
+        for deadline in ('', 'invalid', '1,23', '+1.23', 'NaN', 'inf',
+                         '9999999999.000000', '9' * 400 + '.000000'):
             with self.subTest(deadline=deadline):
                 queried.unlink(missing_ok=True)
                 python.write_text(f'''#!/bin/bash
@@ -1299,10 +1412,10 @@ else:
 
     def test_post_validation_expiry_reaps_lingering_descendant(self):
         self.prepare_lingering_transport(busy=False)
-        before = '        remaining = deadline - time.monotonic()\n        if remaining <= 0:\n            return 124'
+        before = '        remaining = deadline - boottime()\n        if remaining <= 0:\n            return 124'
         source = self.helper.read_text()
         self.assertIn(before, source)
-        self.helper.write_text(source.replace(before, before.replace('time.monotonic()', '(time.monotonic() + budget)')))
+        self.helper.write_text(source.replace(before, before.replace('boottime()', '(boottime() + budget)')))
         start = time.monotonic()
         with self.lifecycle_probe() as process:
             self.assert_lifecycle(process, start, 124, self.recorded_pids('earlier'))
@@ -1648,6 +1761,27 @@ exec /usr/bin/python3 "$@"
                 else:
                     self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
 
+    def test_backward_wall_step_cannot_authorize_late_release(self):
+        self.record_observation_results()
+        helper = self.base / 'host-admission.sh'
+        helper.write_text(with_backward_wall_step(
+            with_observation_budget(helper.read_text(), 0.9),
+            'sys.argv[-1] == "--status" and '
+            'os.path.exists(os.path.join(os.environ["RUNNER_CASE"], "release-binding"))'))
+        result, calls = self.run_host()
+        observations = (self.base / 'observation-results').read_text().splitlines()
+        status = [line for line in observations if line.startswith('--status:')][-1]
+        queries = self.trace().count('release-status')
+        starts = self.trace().count('runner-start')
+        pending = self.state / 'pending'
+        step = next((line for line in pending.read_text().splitlines() if line.startswith('step=')),
+                    '') if pending.exists() else 'cleared'
+        print(f'backward wall step release {status} queries={queries} starts={starts} pending={step}',
+              flush=True)
+        self.assertTrue((self.base / 'wall-step').exists())
+        self.assertEqual((status, queries, starts, step), ('--status:124:0', 0, 0, 'step=release'))
+        self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+
     def stall_validator(self, stage):
         # Use the real production deadline and stall only the selected validator
         # after its transport replies. Record that the intended stage was reached.
@@ -1659,7 +1793,7 @@ import os, sys
 args = sys.argv[1:]
 if len(args) == 4 and 'sys.stdout.buffer.write' in args[3]:
     args[3] = args[3].replace('sys.stdout.buffer.write(reply)', ''' + repr(f'''
-import pathlib, time
+import os, pathlib, time
 base = pathlib.Path(os.environ['RUNNER_CASE'])
 if (base / 'hostlock-trace').read_text().splitlines()[-1] == {stage!r}:
     (base / 'validator-ready').touch()
@@ -1671,10 +1805,12 @@ os.execv('/usr/bin/python3', ['python3', *args])
         python.chmod(0o755)
 
     def advance_clock_on(self, condition):
-        # Keep this seam in the copied supervisor. The condition observes the
-        # real test transport/backoff, and deadline computations are unchanged.
+        # Advance only the status deadline checks. Later session read-backs
+        # must not inherit the clock advance from a recorded status query.
         helper = self.base / 'host-admission.sh'
-        helper.write_text(helper.read_text().replace('time.monotonic()', 'fixture_now()').replace(
+        source = helper.read_text().replace(' - boottime()', ' - fixture_now()')
+        source = source.replace('if boottime() >= deadline:', 'if fixture_now() >= deadline:')
+        helper.write_text(source.replace(
             'interrupted = 0', f'''interrupted = 0
 
 
@@ -1682,7 +1818,8 @@ def fixture_now():
     from pathlib import Path
 
     case = Path(os.environ["RUNNER_CASE"])
-    return time.monotonic() + (budget if {condition} else 0)
+    advance = sys.argv[-1] == "--status" and ({condition})
+    return boottime() + (budget if advance else 0)
 '''))
 
     def expire_during_backoff(self):

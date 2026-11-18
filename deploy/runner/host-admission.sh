@@ -40,18 +40,19 @@ admission_guest() {
             return $? ;;
     esac
     local budget_us=100000000
-    local timeout_cmd=timeout
+    local start timeout_cmd=timeout timeout_version
+    # Linux reports CLOCK_BOOTTIME with a dot decimal regardless of locale.
+    IFS=' ' read -r start _ </proc/uptime || return 1
     # Some hosts install GNU coreutils alongside a different timeout.
     if command -v gnutimeout >/dev/null; then
         timeout_cmd=gnutimeout
     fi
-    local start_us=${EPOCHREALTIME/./} deadline_us deadline_wall watchdog_us watchdog
-    deadline_us=$((10#$start_us + budget_us))
-    printf -v deadline_wall '%d.%06d' "$((deadline_us / 1000000))" "$((deadline_us % 1000000))"
-    # Allow 500 ms for dispatch and normal teardown after the acceptance
-    # deadline. The foreground watchdog can kill a stalled supervisor exec
-    # and reap it without killing itself. Neither inherits the reset lock
-    # or the caller input.
+    timeout_version=$(LC_ALL=C "$timeout_cmd" --version </dev/null 9>&- 2>/dev/null) || return 1
+    [[ ${timeout_version%%$'\n'*} == *'GNU coreutils'* ]] || return 1
+    # The supervisor enforces the reply deadline. Allow 500 ms for teardown.
+    # The foreground watchdog can kill a stalled supervisor exec and reap it
+    # without killing itself. Neither inherits the reset lock or caller input.
+    local watchdog_us watchdog
     watchdog_us=$((budget_us + 500000))
     printf -v watchdog '%d.%06d' "$((watchdog_us / 1000000))" "$((watchdog_us % 1000000))"
     "$timeout_cmd" --foreground -s KILL "$watchdog" python3 -I -S -c '
@@ -110,10 +111,14 @@ def pipe(flags=0):
         yield reader, writer
 
 
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
 def time_left(deadline):
     if interrupted:
         raise InterruptedError
-    remaining = deadline - time.monotonic()
+    remaining = deadline - boottime()
     if remaining <= 0:
         raise TimeoutError
     return remaining
@@ -234,18 +239,16 @@ def observe_attempt(deadline, wake_fd):
 
 
 def observe():
-    if not re.fullmatch(r"[0-9]+\.[0-9]{6}", sys.argv[1]):
+    if not re.fullmatch(r"[0-9]+\.[0-9]+", sys.argv[1]):
         return 1, b""
-    deadline_wall = float(sys.argv[1])
-    # Sample monotonic first so a pause between clock reads cannot give
-    # the supervisor extra time. All later checks use monotonic time.
-    now = time.monotonic()
-    remaining = deadline_wall - time.time()
-    if not math.isfinite(remaining) or remaining > budget:
+    start = float(sys.argv[1])
+    now = boottime()
+    # Allow one tick of the 10 ms /proc/uptime resolution.
+    if not math.isfinite(start) or start > now + 0.01:
         return 1, b""
-    if remaining <= 0:
+    deadline = start + budget
+    if deadline <= now:
         return 124, b""
-    deadline = now + remaining
 
     # Linux reparents orphaned descendants to this supervisor for reaping.
     PR_SET_CHILD_SUBREAPER = 36
@@ -265,7 +268,7 @@ def observe():
 def observe_until(deadline, wake_fd):
     last = (124, b"")
     for attempt in range(4):
-        if time.monotonic() >= deadline:
+        if boottime() >= deadline:
             # A busy receipt accepted before backoff remains proof of
             # non-submission if the budget expires before the next attempt.
             return last
@@ -275,7 +278,7 @@ def observe_until(deadline, wake_fd):
             return 124, b""
         except OSError:
             return 1, b""
-        remaining = deadline - time.monotonic()
+        remaining = deadline - boottime()
         if remaining <= 0:
             return 124, b""
         if status == 0:
@@ -293,7 +296,7 @@ if interrupted:
     sys.exit(128 + interrupted)
 sys.stdout.buffer.write(reply)
 sys.exit(status)
-'       "$deadline_wall" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" </dev/null 9>&-
+'       "$start" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" </dev/null 9>&-
 }
 admission_read_session() {
     local session
