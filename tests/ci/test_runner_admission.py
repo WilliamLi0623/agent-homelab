@@ -1028,6 +1028,39 @@ if {condition}:
 ''', 1)
 
 
+def with_uptime_rounding_clock(source, elapsed, condition='true'):
+    # Bash reads at uptime 200.001, Python samples BOOTTIME at 1200.0488,
+    # and then reads uptime at 200.0490. Each uptime read drops its fraction
+    # below 10 ms. Advance BOOTTIME only once the reply is ready for acceptance.
+    start = "    IFS=' ' read -r start _ </proc/uptime || return 1\n"
+    watchdog = "IFS=' ' read -r now _ </proc/uptime"
+    boot = '    return time.clock_gettime(time.CLOCK_BOOTTIME)'
+    sample = '            line = uptime.readline()'
+    accept = '        remaining = deadline - boottime()'
+    for anchor in (start, watchdog, boot, sample, accept):
+        if source.count(anchor) != 1:
+            raise AssertionError(f'clock seam requires exactly one {anchor!r}')
+    return (source.replace(start, f'''\
+    local -x RUNNER_TEST_ROUNDING_CLOCK=
+    if {condition}; then
+        RUNNER_TEST_ROUNDING_CLOCK=1
+        start=200.00
+    else
+    {start.rstrip()}
+    fi
+''')
+            .replace(watchdog, "{ if [[ $RUNNER_TEST_ROUNDING_CLOCK ]]; then now=200.04; "
+                     f"else {watchdog}; fi; }}")
+            .replace(boot, '    if os.environ.get("RUNNER_TEST_ROUNDING_CLOCK"):\n'
+                     '        return 1200.0488\n' + boot)
+            .replace(sample, '            line = (b"200.04 0.00\\n" if '
+                     'os.environ.get("RUNNER_TEST_ROUNDING_CLOCK") else uptime.readline())')
+            .replace(accept, f'''\
+        if os.environ.pop("RUNNER_TEST_ROUNDING_CLOCK", ""):
+            time.clock_gettime = lambda _clock: 1200.001 + {elapsed!r}
+{accept}'''))
+
+
 class HostObservationLimits(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1352,6 +1385,16 @@ print('ready')
                       f'query times since shell start={elapsed_queries}', flush=True)
                 self.assertTrue(all(elapsed < budget for elapsed in elapsed_queries), elapsed_queries)
                 self.assertEqual((result.returncode, result.stdout, queries), (124, b'', []))
+
+    def test_clock_handoff_accounts_for_uptime_rounding(self):
+        for elapsed, status, output in ((100.004, 124, b''), (100.008, 124, b''),
+                                        (99.98, 0, b'ready\n')):
+            with self.subTest(elapsed=elapsed):
+                self.prepare_observation("print('ready')", 100)
+                self.helper.write_text(with_uptime_rounding_clock(self.helper.read_text(), elapsed))
+                result = subprocess.run(self.observation_command(), env=self.observation_env(),
+                                        capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (status, output), result.stderr)
 
     def test_validator_exit_after_eof_needs_no_periodic_poll(self):
         self.prepare_observation("print('ready')", 1)
@@ -2007,6 +2050,18 @@ exec /usr/bin/python3 "$@"
               flush=True)
         self.assertTrue((self.base / 'wall-step').exists())
         self.assertEqual((status, queries, starts, step), ('--status:124:0', 0, 0, 'step=release'))
+        self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+
+    def test_uptime_rounding_cannot_authorize_late_release(self):
+        self.record_observation_results()
+        helper = self.base / 'host-admission.sh'
+        helper.write_text(with_uptime_rounding_clock(
+            helper.read_text(), 100.004,
+            '[[ $1 == --status && -e "$RUNNER_CASE/release-binding" ]]'))
+        result, calls = self.run_host()
+        observations = (self.base / 'observation-results').read_text().splitlines()
+        self.assertEqual(observations[-1], '--status:124:0')
+        self.assertEqual(self.trace().count('release-status'), 1)
         self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
 
     def stall_validator(self, stage):

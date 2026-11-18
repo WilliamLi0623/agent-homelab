@@ -109,6 +109,7 @@ if len(reply) > 4096 or b"\\x00" in reply:
 sys.stdout.buffer.write(reply)
 """
 busy = b"lock-busy:no-submission"
+UPTIME_RESOLUTION = 0.01
 budget = int(sys.argv[2]) / 1_000_000
 libc = ctypes.CDLL(None)
 supervisor_pid = os.getpid()
@@ -297,7 +298,8 @@ def observe():
     elapsed_ticks = uptime_now - start
     if elapsed_ticks < -2:
         return 1, b""
-    remaining = budget - elapsed_ticks / 100
+    # Truncation in /proc/uptime can undercount elapsed time by almost one tick.
+    remaining = budget - elapsed_ticks / 100 - UPTIME_RESOLUTION
     if remaining <= 0:
         return 124, b""
     deadline = boot_before + remaining

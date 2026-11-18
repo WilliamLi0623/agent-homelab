@@ -162,9 +162,9 @@ single terminating newline). It makes at most four attempts, separated by
 execution. Before launching the supervisor, the reset shell reads the
 locale-independent first field of `/proc/uptime`. At startup the supervisor
 samples `CLOCK_BOOTTIME` first and then reads that same file. It subtracts the
-elapsed uptime from the 100-second budget and adds the remainder to the earlier
-`CLOCK_BOOTTIME` sample, so a pause between the samples consumes budget. This
-works with native procfs on a PVE host and
+elapsed uptime and a 10 ms allowance for truncation from the 100-second budget
+and adds the remainder to the earlier `CLOCK_BOOTTIME` sample, so a pause between
+the samples consumes budget. This works with native procfs on a PVE host and
 with container-relative uptime from lxcfs. Unreadable or malformed uptime
 fails the observation, as does uptime moving backwards by more than 20 ms.
 A supervisor that starts after the budget has elapsed returns 124 before
