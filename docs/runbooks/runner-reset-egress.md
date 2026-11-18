@@ -165,14 +165,13 @@ in every locale. The supervisor validates the sample and adds 100 seconds to
 it on `CLOCK_BOOTTIME`. The deadline covers supervisor startup, transport and
 validator launch, reply validation and backoff. The supervisor checks it again
 after reaping each attempt's processes, before accepting a reply. An unreadable
-or invalid start time fails the observation. The helper verifies that its
-selected `timeout` (installed as `gnutimeout` on some hosts) is from GNU coreutils
-before running the supervisor. The watchdog sends SIGKILL after 100.5 seconds
-to bound a stalled supervisor exec. The extra 500 ms is for teardown. Delaying
-exec of the outermost wrapper (`timeout` or Bash itself) via a file lease on
-the root-owned system binary requires host root, which
-is outside the threat model. If the deadline expires during backoff, an
-already accepted busy receipt still proves non-submission. Before retrying
+or invalid start time fails the observation. A Bash builtin watchdog uses the
+same boot-time start, rechecks boot time between waits of up to 100 ms,
+and sends SIGKILL if the supervisor is still running at the 100-second deadline
+plus 500 ms of teardown grace. This also bounds a stalled supervisor exec.
+Delaying exec of Bash itself via a file lease on the root-owned system binary
+requires host root, which is outside the threat model. If the deadline expires
+during backoff, an already accepted busy receipt still proves non-submission. Before retrying
 or returning, the supervisor kills each attempt's process group with SIGKILL
 and reaps its direct children and adopted children in that group. It also
 does this on SIGTERM, SIGINT and SIGHUP. If the supervisor itself receives
@@ -649,8 +648,9 @@ Confirm `pct config --snapshot`, rollback,
 move-volume options and shutdown semantics on the installed PVE version.
 This source has not been tested against that installation. The guest needs
 Bash, systemd, nftables at `/usr/sbin/nft`, Python 3, coreutils/findutils
-(including `readlink -e`). The host needs Bash, pct, flock, GNU coreutils
-`timeout`, logger and sync.
+(including `readlink -e`). The host needs Bash 5 or newer, python3, pct, flock,
+logger, sync and `timeout` for reset operations outside the read-only admission
+watchdog.
 Package installation, if needed, is a separately recorded operator action.
 
 A journal entry example (fixed event labels; no credentials):

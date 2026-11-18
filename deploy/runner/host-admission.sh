@@ -40,22 +40,13 @@ admission_guest() {
             return $? ;;
     esac
     local budget_us=100000000
-    local start timeout_cmd=timeout timeout_version
+    local start deadline_us supervisor watchdog_pid status=0
     # Linux reports CLOCK_BOOTTIME with a dot decimal regardless of locale.
     IFS=' ' read -r start _ </proc/uptime || return 1
-    # Some hosts install GNU coreutils alongside a different timeout.
-    if command -v gnutimeout >/dev/null; then
-        timeout_cmd=gnutimeout
-    fi
-    timeout_version=$(LC_ALL=C "$timeout_cmd" --version </dev/null 9>&- 2>/dev/null) || return 1
-    [[ ${timeout_version%%$'\n'*} == *'GNU coreutils'* ]] || return 1
+    [[ $start =~ ^[0-9]{1,12}\.[0-9]{2}$ ]] || return 1
     # The supervisor enforces the reply deadline. Allow 500 ms for teardown.
-    # The foreground watchdog can kill a stalled supervisor exec and reap it
-    # without killing itself. Neither inherits the reset lock or caller input.
-    local watchdog_us watchdog
-    watchdog_us=$((budget_us + 500000))
-    printf -v watchdog '%d.%06d' "$((watchdog_us / 1000000))" "$((watchdog_us % 1000000))"
-    "$timeout_cmd" --foreground -s KILL "$watchdog" python3 -I -S -c '
+    deadline_us=$((10#${start%.*} * 1000000 + 10#${start#*.} * 10000 + budget_us + 500000))
+    python3 -I -S -c '
 from contextlib import contextmanager
 import ctypes
 import math
@@ -296,7 +287,28 @@ if interrupted:
     sys.exit(128 + interrupted)
 sys.stdout.buffer.write(reply)
 sys.exit(status)
-'       "$start" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" </dev/null 9>&-
+'       "$start" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" </dev/null 9>&- &
+    supervisor=$!
+
+    # Bash keeps the write end of the coprocess input open and writes nothing.
+    # Recheck boot time in short intervals because read -t waits in awake time.
+    coproc {
+        while IFS=' ' read -r now _ </proc/uptime && [[ $now =~ ^[0-9]{1,12}\.[0-9]{2}$ ]]; do
+            remaining=$((deadline_us - 10#${now%.*} * 1000000 - 10#${now#*.} * 10000))
+            (( remaining > 0 )) || break
+            (( remaining <= 100000 )) || remaining=100000
+            printf -v delay '0.%06d' "$remaining"
+            read -r -t "$delay" _ || (( $? > 128 )) || break
+        done
+        kill -KILL "$supervisor" 2>/dev/null || :
+    } 9>&- >/dev/null
+    watchdog_pid=$!
+
+    # Suppress Bash's job diagnostic, which would echo the entire inline program.
+    wait "$supervisor" 2>/dev/null || status=$?
+    kill "$watchdog_pid" 2>/dev/null || :
+    wait "$watchdog_pid" 2>/dev/null || :
+    return "$status"
 }
 admission_read_session() {
     local session

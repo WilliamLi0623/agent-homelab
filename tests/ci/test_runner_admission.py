@@ -1091,9 +1091,11 @@ admission_guest "${@:3}"
             command = self.observation_command()
             if wait_for_lease:
                 command[4] = 'read -r || exit 98\n' + command[4]
-            with subprocess.Popen(command, env=self.observation_env(),
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL) as process:
+            with (
+                (self.base / 'observation-stderr').open('wb') as errors,
+                subprocess.Popen(command, env=self.observation_env(), stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=errors) as process,
+            ):
                 try:
                     yield process
                 finally:
@@ -1192,10 +1194,12 @@ if (( $# > 4 )); then /usr/bin/sleep 1.05; fi
 exec /usr/bin/python3 "$@"
 ''')
         python.chmod(0o755)
-        result, elapsed = self.observe("print('ready')", 0.8)
+        queries = self.base / 'queries'
+        result, elapsed = self.observe(f'open({str(queries)!r}, "w").close()\nprint("ready")', 0.8)
         print(f'delayed supervisor elapsed={elapsed:.3f}s status={result.returncode} '
               f'bytes={len(result.stdout)}', flush=True)
         self.assertEqual((result.returncode, result.stdout), (124, b''))
+        self.assertFalse(queries.exists())
         self.assertGreaterEqual(elapsed, 1.05)
 
     def test_backward_wall_step_cannot_extend_supervisor_startup_budget(self):
@@ -1251,14 +1255,13 @@ print({reply!r})
                     self.assertEqual((result.returncode, result.stdout, count),
                                      (0, (reply + '\n').encode(), [' '.join(command[8:])]))
 
-    def test_non_gnu_timeout_fails_without_querying(self):
+    def test_read_only_query_ignores_non_gnu_timeout(self):
         queried = self.base / 'queried'
         timeout_calls = self.base / 'timeout-calls'
-        self.prepare_observation(f'open({str(queried)!r}, "w").close()\nprint("ready")', 1)
+        self.prepare_observation(f'open({str(queried)!r}, "a").write("query\\n")\nprint("ready")', 1)
         for command in ('flock', 'python3'):
             (self.base / command).symlink_to('/usr/bin/' + command)
-        # A non-GNU implementation may accept the same flags and still
-        # fail to bound a stalled exec. Make it otherwise run the query.
+        # Put the non-GNU binary first and record any capability probe or run.
         for name in ('gnutimeout', 'timeout'):
             with self.subTest(binary=name):
                 timeout_calls.write_text('')
@@ -1279,11 +1282,11 @@ exec "$@"
                                         env=dict(self.observation_env(), PATH=str(self.base)),
                                         capture_output=True, timeout=5)
                 calls = timeout_calls.read_text().splitlines()
-                count = int(queried.exists())
+                count = len(queried.read_text().splitlines()) if queried.exists() else 0
                 print(f'non-GNU {name} status={result.returncode} bytes={len(result.stdout)} '
                       f'queries={count} calls={calls}', flush=True)
                 selected.unlink()
-                self.assertEqual((result.returncode, result.stdout, count, calls), (1, b'', 0, ['version']))
+                self.assertEqual((result.returncode, result.stdout, count, calls), (0, b'ready\n', 1, []))
 
     def test_unreadable_uptime_fails_without_querying(self):
         queried = self.base / 'queried'
@@ -1296,9 +1299,17 @@ exec "$@"
         self.assertEqual((result.returncode, result.stdout), (1, b''))
         self.assertFalse(queried.exists())
 
-    def test_wrapper_kills_blocked_supervisor_exec_and_releases_lock(self):
-        budget = 0.4
+    def blocked_supervisor_exec(self, used_seconds):
+        budget = 0.8 if used_seconds else 0.4
         self.prepare_observation("print('ready')", budget)
+        if used_seconds:
+            # Simulate time already spent since the sampled boot-clock start.
+            # Leave enough grace for the supervisor to reach the exec seam.
+            self.helper.write_text(self.helper.read_text().replace(
+                "read -r start _ </proc/uptime || return 1\n", f"""\
+read -r start _ </proc/uptime || return 1
+    start="$((${{start%.*}} - {used_seconds})).${{start#*.}}"
+""", 1))
         python = self.base / 'python3'
         python.write_text('#!/bin/bash\nexec /usr/bin/python3 "$@"\n')
         python.chmod(0o755)
@@ -1313,7 +1324,7 @@ exec "$@"
                                      'supervisor never tried to exec the leased file')
                 self.assertEqual(subprocess.run(
                     ['flock', '-n', str(self.base / 'lock'), 'true']).returncode, 1)
-                limit = budget + 0.5 + 0.35
+                limit = budget + 0.5 + 0.35 - used_seconds
                 try:
                     status = process.wait(timeout=max(0, start + limit - time.monotonic()))
                 except subprocess.TimeoutExpired:
@@ -1321,15 +1332,22 @@ exec "$@"
                 elapsed = time.monotonic() - start
                 reacquire = subprocess.run(
                     ['flock', '-n', str(self.base / 'lock'), 'true']).returncode
-                print(f'blocked supervisor elapsed={elapsed:.3f}s status={status} '
-                      f'reacquire={reacquire}', flush=True)
+                print(f'blocked supervisor prior={used_seconds}s elapsed={elapsed:.3f}s '
+                      f'status={status} reacquire={reacquire}', flush=True)
                 self.assertEqual((status, reacquire), (137, 0))
                 self.assertLess(elapsed, limit)
                 self.assertEqual(process.stdout.read(), b'')
+                self.assertEqual((self.base / 'observation-stderr').read_bytes(), b'')
         finally:
             while signal.sigtimedwait({signal.SIGIO}, 0) is not None:
                 pass
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    def test_watchdog_kills_blocked_supervisor_exec_and_releases_lock(self):
+        self.blocked_supervisor_exec(0)
+
+    def test_watchdog_uses_original_start_for_blocked_supervisor(self):
+        self.blocked_supervisor_exec(1)
 
     def test_invalid_supervisor_deadline_fails_without_querying(self):
         python = self.base / 'python3'
@@ -1728,6 +1746,12 @@ admission_guest() {
         self.assertEqual(int(size), 0, 'failed observation forwarded untrusted output')
 
     def test_late_supervisor_cannot_authorize_start_or_timer_deferral(self):
+        self.check_delayed_supervisor(stalled=False)
+
+    def test_killed_supervisor_cannot_authorize_start_or_timer_deferral(self):
+        self.check_delayed_supervisor(stalled=True)
+
+    def check_delayed_supervisor(self, *, stalled):
         for stage in ('release-status', 'drain-status'):
             with self.subTest(stage=stage):
                 timer = stage == 'drain-status'
@@ -1737,11 +1761,12 @@ admission_guest() {
                 helper = self.base / 'host-admission.sh'
                 helper.write_text(with_observation_budget(helper.read_text(), 0.8))
                 condition = '! -e "$RUNNER_CASE/hostlock-trace"' if timer else '-e "$RUNNER_CASE/release-binding"'
+                delay = ('exec /usr/bin/sleep 5' if stalled else '/usr/bin/sleep 1.05')
                 python = self.case.bin / 'python3'
                 python.write_text(f'''#!/bin/bash
 if (( $# > 4 )) && [[ ${{!#}} == --status && {condition} ]]; then
-    /usr/bin/sleep 1.05
     : > "$RUNNER_CASE/delayed-supervisor"
+    {delay}
 fi
 exec /usr/bin/python3 "$@"
 ''')
@@ -1750,9 +1775,10 @@ exec /usr/bin/python3 "$@"
                 observations = (self.base / 'observation-results').read_text().splitlines()
                 statuses = [line for line in observations if line.startswith('--status:')]
                 status = statuses[0 if timer else -1]
-                print(f'delayed {stage} {status} runner-starts={self.trace().count("runner-start")}',
+                print(f'delayed {stage} stalled={stalled} {status} '
+                      f'queries={self.trace().count(stage)} runner-starts={self.trace().count("runner-start")}',
                       flush=True)
-                self.assertEqual(status, '--status:124:0')
+                self.assertEqual(status, f'--status:{137 if stalled else 124}:0')
                 self.assertTrue((self.base / 'delayed-supervisor').exists())
                 self.assertNotIn(stage, self.trace())
                 self.assertNotIn('observation deferred', result.stderr)
