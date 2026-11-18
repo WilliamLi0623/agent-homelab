@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import stat
 import shlex
+import signal
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -1005,6 +1007,145 @@ def scripted_response(stage):
 '''
 
 
+class HostObservationLimits(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.helper = self.base / 'host-admission.sh'
+        self.source = hardening.source_text('host-admission.sh')
+
+    def observe(self, transport, budget):
+        # Scale only the read-only budget. On the old implementation map its
+        # whole-second duration onto the same real timeout proportionally.
+        self.helper.write_text(self.source.replace('budget = 100', f'budget = {budget}')
+                               .replace('SECONDS + 100', 'SECONDS + 1')
+                               .replace('SECONDS', '$(legacy_seconds)'))
+        pct = self.base / 'pct'
+        pct.write_text('#!/usr/bin/python3\n' + transport)
+        pct.chmod(0o755)
+        timeout = self.base / 'timeout'
+        timeout.write_text(f'''#!/bin/bash
+if [[ $1 == 1 ]]; then shift; set -- {budget} "$@"; fi
+exec /usr/bin/timeout "$@"
+''')
+        timeout.chmod(0o755)
+        start = time.monotonic()
+        result = subprocess.run(
+            ['bash', '-c', '''
+exec 9>>"$1/lock"
+flock -n 9 || exit 99
+source "$1/host-admission.sh"
+# Fractional cases begin late in a legacy SECONDS tick. Other cases
+# isolate the independent bugs from that rounding.
+legacy_origin=${EPOCHREALTIME/./}
+legacy_case=$2
+legacy_seconds() {
+    local now=${EPOCHREALTIME/./}
+    if [[ $legacy_case == fractional ]]; then
+        printf '%s' "$(((10#$now - 10#$legacy_origin + 600000) / 1000000))"
+    else
+        printf 0
+    fi
+}
+admission_guest --status
+''', 'bash', str(self.base), 'fractional' if budget == 1 else ''],
+            env=dict(os.environ, PATH=f'{self.base}:/usr/bin:/bin', RUNNER_CASE=str(self.base)),
+            capture_output=True, timeout=5)
+        return result, time.monotonic() - start
+
+    def test_timeout_reaps_transport_and_validator_and_releases_lock(self):
+        # Record the validator PID without replacing the validator or timeout.
+        python = self.base / 'python3'
+        python.write_text('''#!/bin/bash
+if [[ $4 == *sys.stdout.buffer.write* && $4 != *subprocess.Popen* ]]; then
+    printf '%s\n' "$$" > "$RUNNER_CASE/validator-pid"
+fi
+exec /usr/bin/python3 "$@"
+''')
+        python.chmod(0o755)
+        result, elapsed = self.observe('''
+import os, pathlib, signal, time
+base = pathlib.Path(os.environ['RUNNER_CASE'])
+def cleanup(*args):
+    time.sleep(1.5)
+    raise SystemExit
+signal.signal(signal.SIGTERM, cleanup)
+(base / 'transport-pid').write_text(str(os.getpid()))
+(base / 'transport-has-lock').write_text(str(pathlib.Path('/proc/self/fd/9').exists()))
+time.sleep(4)
+''', 0.4)
+        pids = [int((self.base / f'{name}-pid').read_text()) for name in ('transport', 'validator')]
+        surviving = [pid for pid in pids if Path(f'/proc/{pid}').exists()]
+
+        # flock must contend through a separately opened file description.
+        with (self.base / 'lock').open() as lock:
+            # Duplicating the test's independent fd into flock is sufficient.
+            reacquire = subprocess.run(['flock', '-n', str(lock.fileno())],
+                                       pass_fds=(lock.fileno(),), check=False).returncode
+        inherited = (self.base / 'transport-has-lock').read_text()
+        print(f'timeout elapsed={elapsed:.3f}s reacquire={reacquire} surviving={surviving} inherited={inherited}',
+              flush=True)
+        self.assertEqual((result.returncode, result.stdout), (124, b''))
+        self.assertEqual((reacquire, surviving, inherited), (0, [], 'False'))
+        self.assertLess(elapsed, 0.65)
+
+    def test_validator_reads_at_most_cap_plus_one_and_handles_short_reads(self):
+        # The wrapper gives the real validator a preloaded pipe and reports
+        # how much is left. A second run feeds small writes with gaps.
+        python = self.base / 'python3'
+        python.write_text('''#!/usr/bin/python3
+import array, fcntl, os, pathlib, subprocess, sys, termios, time
+args = sys.argv[1:]
+if len(args) != 4 or 'sys.stdout.buffer.write' not in args[3] or 'subprocess.Popen' in args[3]:
+    os.execv('/usr/bin/python3', ['python3', *args])
+remaining = array.array('i', [0])
+while remaining[0] < 8192:
+    time.sleep(0.005)
+    fcntl.ioctl(0, termios.FIONREAD, remaining, True)
+process = subprocess.run(['/usr/bin/python3', *args], check=False)
+fcntl.ioctl(0, termios.FIONREAD, remaining, True)
+(pathlib.Path(os.environ['RUNNER_CASE']) / 'bytes-left').write_text(str(remaining[0]))
+sys.exit(process.returncode)
+''')
+        python.chmod(0o755)
+        result, _ = self.observe('import os\nos.write(1, b"x" * 8192)\n', 0.8)
+        remaining = int((self.base / 'bytes-left').read_text())
+        print(f'validator queued=8192 left={remaining}', flush=True)
+        self.assertEqual((result.returncode, result.stdout), (1, b''))
+        python.unlink()
+        fragmented, _ = self.observe('''
+import os, time
+for part in (b'held:', b'a' * 32, b'a' * 32, b'\\n'):
+    os.write(1, part)
+    time.sleep(0.025)
+''', 0.8)
+        self.assertEqual((fragmented.returncode, fragmented.stdout), (0, b'held:' + b'a' * 64 + b'\n'))
+        self.assertGreaterEqual(remaining, 8192 - 4097)
+
+    def test_fractional_deadline_bounds_retries_and_accepts_timely_reply(self):
+        with self.subTest('busy then stalled'):
+            result, elapsed = self.observe('''
+import os, pathlib, time
+attempt = pathlib.Path(os.environ['RUNNER_CASE']) / 'attempt'
+if not attempt.exists():
+    attempt.touch()
+    time.sleep(0.19)
+    print('lock-busy:no-submission')
+    raise SystemExit(75)
+attempt.write_text('second')
+time.sleep(4)
+''', 1)
+            print(f'busy then stalled elapsed={elapsed:.3f}s', flush=True)
+            self.assertEqual((self.base / 'attempt').read_text(), 'second')
+            self.assertEqual((result.returncode, result.stdout), (124, b''))
+            self.assertLess(elapsed, 1.20)
+        with self.subTest('timely reply'):
+            result, elapsed = self.observe("import time; time.sleep(0.70); print('held:synthetic')", 1)
+            print(f'timely reply elapsed={elapsed:.3f}s status={result.returncode}', flush=True)
+            self.assertEqual((result.returncode, result.stdout), (0, b'held:synthetic\n'))
+
+
 class HostReadbackContention(unittest.TestCase):
     def setUp(self):
         self.new_case()
@@ -1021,8 +1162,14 @@ class HostReadbackContention(unittest.TestCase):
         body = body.replace("    elif sub[1] == 'start': pass",
                             "    elif sub[1] == 'start': scripted_response('runner-start')")
         pct.write_text(body)
-        (self.case.bin / 'sleep').write_text(
-            '#!/bin/bash\nprintf "sleep %s\\n" "$*" >> "$RUNNER_CASE/events"\n')
+        helper = self.base / 'host-admission.sh'
+        helper.write_text(helper.read_text().replace(
+            '            time.sleep(min(0.1, remaining))', '''\
+            case = os.environ["RUNNER_CASE"]
+            with open(os.path.join(case, "events"), "a") as events:
+                events.write(f"sleep {min(0.1, remaining)}\\n")
+                if os.path.exists(os.path.join(case, "expire-during-backoff")):
+                    events.write("retry-budget-expired\\n")'''))
         self.responses(responses or {})
 
     def responses(self, values):
@@ -1188,51 +1335,46 @@ admission_guest() {
         self.assertEqual(int(size), 0, 'failed observation forwarded untrusted output')
 
     def stall_validator(self, stage):
-        # Delay only the validator after the fake transport has replied. The
-        # timeout seam expires on that handshake, not on machine startup speed.
-        # Without a validator deadline the finite delay ends and exposes the bug.
+        # Use the real production deadline and stall only the selected validator
+        # after its transport replies. Record that the intended stage was reached.
+        helper = self.base / 'host-admission.sh'
+        helper.write_text(helper.read_text().replace('budget = 100', 'budget = 2'))
         python = self.case.bin / 'python3'
         python.write_text('''#!/usr/bin/python3
-import os, pathlib, sys
+import os, sys
 args = sys.argv[1:]
-if len(args) == 4 and args[:3] == ['-I', '-S', '-c'] and 'sys.stdin.buffer' in args[3]:
+if len(args) == 4 and 'sys.stdout.buffer.write' in args[3] and 'subprocess.Popen' not in args[3]:
     args[3] = args[3].replace('sys.stdout.buffer.write(reply)', ''' + repr(f'''
-import os, pathlib, time
+import pathlib, time
 base = pathlib.Path(os.environ['RUNNER_CASE'])
 if (base / 'hostlock-trace').read_text().splitlines()[-1] == {stage!r}:
     (base / 'validator-ready').touch()
-    time.sleep(0.5)
+    time.sleep(5)
 sys.stdout.buffer.write(reply)
 ''') + ''')
 os.execv('/usr/bin/python3', ['python3', *args])
 ''')
         python.chmod(0o755)
-        timeout = self.case.bin / 'timeout'
-        timeout.write_text('''#!/usr/bin/python3
-import os, pathlib, signal, subprocess, sys, time
-args = sys.argv[1:]
-if not any('sys.stdin.buffer' in arg for arg in args):
-    os.execv('/usr/bin/timeout', ['timeout', *args])
-base = pathlib.Path(os.environ['RUNNER_CASE'])
-process = subprocess.Popen(args[1:], start_new_session=True)
-try:
-    deadline = time.monotonic() + 30
-    while process.poll() is None:
-        if (base / 'validator-ready').exists():
-            (base / 'validator-expired').write_text(args[0])
-            os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=5)
-            (base / 'validator-ready').unlink()
-            sys.exit(124)
-        if time.monotonic() >= deadline:
-            raise RuntimeError('validator handshake missing')
-        time.sleep(0.005)
-    sys.exit(process.returncode)
-finally:
-    if process.poll() is None:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait(timeout=5)
-''')
+
+    def advance_clock_on(self, condition):
+        # Keep this seam in the copied supervisor. The condition observes the
+        # real test transport/backoff, and deadline computations are unchanged.
+        helper = self.base / 'host-admission.sh'
+        helper.write_text(helper.read_text().replace('time.monotonic()', 'fixture_now()').replace(
+            'budget = 100', f'''budget = 100
+
+
+def fixture_now():
+    from pathlib import Path
+
+    case = Path(os.environ["RUNNER_CASE"])
+    return time.monotonic() + (budget if {condition} else 0)
+'''))
+
+    def expire_during_backoff(self):
+        (self.base / 'expire-during-backoff').touch()
+        self.advance_clock_on('(case / "events").exists() and '
+                              '"retry-budget-expired" in (case / "events").read_text()')
 
     def test_stalled_validator_on_release_readback_retains_pending(self):
         self.record_observation_results()
@@ -1241,7 +1383,7 @@ finally:
         self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
         self.assertEqual(self.trace().count('release-status'), 1)
         self.assert_failed_observation()
-        self.assertTrue((self.base / 'validator-expired').exists())
+        self.assertTrue((self.base / 'validator-ready').exists())
 
     def test_stalled_validator_on_timer_never_defers(self):
         self.responses({'drain-status': [(75, HOSTLOCK_BUSY)] * 4, 'hold': [(124, '')]})
@@ -1252,7 +1394,7 @@ finally:
         self.assertNotIn('observation deferred', result.stderr)
         self.assertEqual(self.trace().count('drain-status'), 1)
         self.assert_failed_observation(0)
-        self.assertTrue((self.base / 'validator-expired').exists())
+        self.assertTrue((self.base / 'validator-ready').exists())
         self.assertNotIn('sleep 0.1', (self.base / 'events').read_text().splitlines())
 
     def pad_release_reply(self, size):
@@ -1300,18 +1442,11 @@ finally:
         for stage, status in (('release-status', 0), ('drain-status', 75)):
             with self.subTest(stage=stage):
                 self.new_case({stage: [(75, HOSTLOCK_BUSY)] * 4, 'hold': [(124, '')]} if status else {})
-                # Advance a fixture clock as soon as the target transport has
-                # replied, even when the timeout command itself returns normally.
-                helper = self.base / 'host-admission.sh'
-                helper.write_text(helper.read_text().replace('SECONDS', '$(bytecap_seconds)') + f'''
-bytecap_seconds() {{
-    if [[ -f $RUNNER_CASE/hostlock-trace ]] && /usr/bin/grep -qx {stage} "$RUNNER_CASE/hostlock-trace"; then
-        printf 100
-    else
-        printf 0
-    fi
-}}
-''')
+                # Advance the clock after the selected transport has replied,
+                # even if the pipeline returned normally.
+                self.advance_clock_on(
+                    f'(case / "hostlock-trace").exists() and '
+                    f'"{stage}" in (case / "hostlock-trace").read_text().splitlines()')
                 self.record_observation_results()
                 result, calls = self.run_host(scenario='' if status else 'dirty-error')
                 if status:
@@ -1409,17 +1544,7 @@ bytecap_seconds() {{
 
     def test_transport_budget_is_shared_across_observation_attempts(self):
         self.responses({'release-status': [(75, HOSTLOCK_BUSY)]})
-        helper = self.base / 'host-admission.sh'
-        # Advance Bash's elapsed-time clock at backoff without a real 100 s
-        # wait. This fixture seam is local to the copied host script.
-        helper.write_text(helper.read_text() + '''
-sleep() {
-    if [[ $1 == 0.1 ]]; then
-        printf 'retry-budget-expired\\n' >> "$RUNNER_CASE/events"
-        SECONDS=$((SECONDS + 100))
-    fi
-}
-''')
+        self.expire_during_backoff()
         result, calls = self.run_host()
         self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
         self.assertEqual(self.trace().count('release-status'), 1)
@@ -1427,8 +1552,7 @@ sleep() {
 
     def test_timer_budget_exhaustion_preserves_proven_non_submission(self):
         self.responses({'drain-status': [(75, HOSTLOCK_BUSY)]})
-        helper = self.base / 'host-admission.sh'
-        helper.write_text(helper.read_text() + '\nsleep() { SECONDS=$((SECONDS + 100)); }\n')
+        self.expire_during_backoff()
         result, calls = self.run_host(scenario='')
         self.assertEqual(result.returncode, 75, result.stderr)
         self.assertIn('observation deferred', result.stderr)

@@ -159,13 +159,15 @@ The host retries only read-only `--status`, `--session` and `--bootstrap-status`
 queries returning 75 **and** exactly `lock-busy:no-submission` (with an optional
 single terminating newline). It makes at most four attempts, separated by
 100 ms: up to 1.3 seconds of guest lock waiting plus backoff, excluding command
-execution. All attempts share the original 100 second observation budget,
-covering transport and reply validation; replies arriving after the budget
-expires are discarded. Replies are capped at 4096 bytes (the largest current
-`admission.py` reply is 160 bytes); the validator reads at most 4097 bytes and
-rejects oversize or NUL-containing replies. A validator timeout, budget expiry
-before reply acceptance, or an oversized reply fails with no forwarded output
-and a non-zero status other than 75, never a lock-collision retry or timer deferral.
+execution. One 100-second monotonic deadline covers all attempts, reply
+validation and backoff. If the deadline expires during backoff, an already
+accepted busy receipt still proves non-submission. On timeout the supervisor
+immediately kills the observation process group and reaps its children, with
+zero TERM grace. Only the host parent retains its reset lock. Replies are
+capped at 4096 bytes (the largest current `admission.py` reply is 160 bytes).
+The validator reads at most 4097 bytes from the pipe and rejects oversize or
+NUL-containing replies. A timeout, expiry before acceptance, or oversized
+reply fails with no forwarded output and a non-zero status other than 75.
 This covers stop confirmation, restored state/session, release read-back and
 both bootstrap proofs without changing their ordering or binding checks.
 Persistent contention retains each caller's existing refusal/UNKNOWN latch;
