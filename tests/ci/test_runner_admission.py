@@ -1320,6 +1320,81 @@ exec "$@"
                       f'bytes={len(result.stdout)} queries={queries}', flush=True)
                 self.assertEqual((result.returncode, result.stdout, queries), (status, output, count))
 
+    def test_clock_handoff_pause_cannot_extend_shell_budget(self):
+        queried = self.base / 'queried'
+        shell_start = self.base / 'shell-start'
+        transport = f'''
+from pathlib import Path
+with Path({str(queried)!r}).open('a') as queries:
+    print(Path('/proc/uptime').read_text().split()[0], file=queries)
+print('ready')
+'''
+        budget = 0.4
+        sample = '            line = uptime.readline()\n'
+        pause = '            time.sleep(0.55)\n'
+        start = 'read -r start _ </proc/uptime || return 1\n'
+        for label, sampling in (('before-uptime', pause + sample),
+                                ('after-uptime', sample + pause)):
+            with self.subTest(pause=label):
+                queried.unlink(missing_ok=True)
+                self.prepare_observation(transport, budget)
+                source = self.helper.read_text()
+                self.assertIn(sample, source)
+                self.assertIn(start, source)
+                self.helper.write_text(source.replace(sample, sampling, 1).replace(
+                    start, start + '    printf "%s\\n" "$start" > "$RUNNER_CASE/shell-start"\n', 1))
+                result = subprocess.run(self.observation_command(), env=self.observation_env(),
+                                        capture_output=True, timeout=5)
+                started = float(shell_start.read_text())
+                queries = queried.read_text().splitlines() if queried.exists() else []
+                elapsed_queries = [float(value) - started for value in queries]
+                print(f'clock pause={label} status={result.returncode} bytes={len(result.stdout)} '
+                      f'query times since shell start={elapsed_queries}', flush=True)
+                self.assertTrue(all(elapsed < budget for elapsed in elapsed_queries), elapsed_queries)
+                self.assertEqual((result.returncode, result.stdout, queries), (124, b'', []))
+
+    def test_validator_exit_after_eof_needs_no_periodic_poll(self):
+        self.prepare_observation("print('ready')", 1)
+        source = self.helper.read_text()
+        imports = 'import time\n'
+        validator_reply = 'sys.stdout.buffer.write(reply)\n"""'
+        self.assertIn(imports, source)
+        self.assertIn(validator_reply, source)
+        self.helper.write_text(source.replace(imports, imports + '''
+def forbid_periodic_sleep(_delay):
+    raise AssertionError("supervisor slept instead of waiting for child exit")
+
+time.sleep = forbid_periodic_sleep
+''', 1).replace(validator_reply, '''sys.stdout.buffer.write(reply)
+sys.stdout.flush()
+os.close(1)
+import time
+time.sleep(0.2)
+"""''', 1))
+        result = subprocess.run(self.observation_command(), env=self.observation_env(),
+                                capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (0, b'ready\n'), result.stderr)
+
+    def test_late_watchdog_preserves_completed_success(self):
+        reply = b'ready:\xff\n\n'
+        self.prepare_observation(f'import sys\nsys.stdout.buffer.write({reply!r})', 0.8)
+        source = self.helper.read_text()
+        marker = '            # EOF on the completion pipe ends the watchdog.'
+        self.assertIn(marker, source)
+        self.helper.write_text(source.replace(marker, '            sleep 1.5\n' + marker, 1)
+                               + '''
+kill() {
+    printf '%s\\n' "$*" >> "$RUNNER_CASE/watchdog-signals"
+    builtin kill "$@"
+}
+''')
+        result = subprocess.run(self.observation_command(), env=self.observation_env(),
+                                capture_output=True, timeout=5)
+        signalled = (self.base / 'watchdog-signals').exists()
+        print(f'late watchdog status={result.returncode} bytes={len(result.stdout)} '
+              f'group signalled={signalled}', flush=True)
+        self.assertEqual((result.returncode, result.stdout, signalled), (0, reply, False))
+
     def test_live_watchdog_and_supervisor_do_not_own_reset_lock(self):
         self.prepare_observation('''
 import os, pathlib, time

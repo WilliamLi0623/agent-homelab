@@ -161,9 +161,10 @@ single terminating newline). It makes at most four attempts, separated by
 100 ms: up to 1.3 seconds of guest lock waiting plus backoff, excluding command
 execution. Before launching the supervisor, the reset shell reads the
 locale-independent first field of `/proc/uptime`. At startup the supervisor
-samples that same file and then `CLOCK_BOOTTIME`. It subtracts the elapsed
-uptime from the 100-second budget and adds the remainder to its
-`CLOCK_BOOTTIME` sample once. This works with native procfs on a PVE host and
+samples `CLOCK_BOOTTIME` first and then reads that same file. It subtracts the
+elapsed uptime from the 100-second budget and adds the remainder to the earlier
+`CLOCK_BOOTTIME` sample, so a pause between the samples consumes budget. This
+works with native procfs on a PVE host and
 with container-relative uptime from lxcfs. Unreadable or malformed uptime
 fails the observation, as does uptime moving backwards by more than 20 ms.
 A supervisor that starts after the budget has elapsed returns 124 before
@@ -171,13 +172,17 @@ querying. The deadline covers supervisor startup, transport and validator
 launch, reply validation and backoff. The supervisor checks it on
 `CLOCK_BOOTTIME` after reaping each attempt's processes and before accepting
 a reply. A Bash builtin watchdog compares fresh uptime samples with the
-reset shell's start between waits of up to 100 ms. The supervisor closes the
-coprocess's completion pipe on exit. At the 100-second deadline plus 500 ms
-of teardown grace, the watchdog sends SIGKILL to its own private group,
-which also contains the supervisor and bounds a stalled supervisor exec.
-The coprocess reaps both stages from outside that group.
+reset shell's start between waits of up to 100 ms. EOF on the coprocess's
+completion pipe indicates supervisor exit and takes priority over the
+watchdog deadline. At the 100-second deadline plus 500 ms of teardown grace,
+the watchdog checks again for EOF before sending SIGKILL to its own private
+group, which also contains the supervisor and bounds a stalled supervisor
+exec. The coprocess reaps both stages from outside that group and returns the
+supervisor's status.
 Delaying exec of Bash itself via a file lease on the root-owned system binary
-requires host root, which is outside the threat model. If the deadline expires
+requires host root, which is outside the threat model. Bash uptime reads may
+discard embedded NULs, an accepted residual because malformed kernel or lxcfs
+uptime implies a compromised host. If the deadline expires
 during backoff, an already accepted busy receipt still proves non-submission. Before retrying
 or returning, the supervisor kills each attempt's process group with SIGKILL
 and reaps its direct children and adopted children in that group. It also
