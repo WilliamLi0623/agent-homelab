@@ -161,9 +161,15 @@ single terminating newline). It makes at most four attempts, separated by
 100 ms: up to 1.3 seconds of guest lock waiting plus backoff, excluding command
 execution. One 100-second monotonic deadline covers all attempts, reply
 validation and backoff. If the deadline expires during backoff, an already
-accepted busy receipt still proves non-submission. On timeout the supervisor
-immediately kills the observation process group and reaps its children, with
-zero TERM grace. Only the host parent retains its reset lock. Replies are
+accepted busy receipt still proves non-submission. Before retrying or
+returning, the supervisor kills each attempt's process group with SIGKILL
+and reaps its direct children and adopted children in that group. It also
+does this on SIGTERM, SIGINT and SIGHUP. If the supervisor itself receives
+SIGKILL, Linux sends SIGKILL to the direct transport and validator. Their
+descendants can outlive that signal. The transport reads from `/dev/null`
+and the validator reads from the transport pipe. The host reset shell and
+its surrounding Bash command substitutions retain the reset lock. The
+supervisor and observation children run with fd 9 closed. Replies are
 capped at 4096 bytes (the largest current `admission.py` reply is 160 bytes).
 The validator reads at most 4097 bytes from the pipe and rejects oversize or
 NUL-containing replies. A timeout, expiry before acceptance, or oversized

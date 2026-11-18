@@ -39,8 +39,8 @@ admission_guest() {
             timeout 100 pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null
             return $? ;;
     esac
-    # The parent retains fd 9. The supervisor and both pipeline children
-    # must never inherit the reset lock.
+    # The supervisor and its children must never inherit the reset lock
+    # or the caller input.
     python3 -I -S -c '
 import ctypes
 import os
@@ -65,35 +65,107 @@ if len(reply) > 4096 or b"\\x00" in reply:
     sys.exit(1)
 sys.stdout.buffer.write(reply)
 """
-pipeline = """
-    validator=$1; shift
-    pct exec "$@" 2>/dev/null | python3 -I -S -c "$validator"
-"""
 busy = b"lock-busy:no-submission"
 budget = 100
+libc = ctypes.CDLL(None)
+supervisor_pid = os.getpid()
+active_group = None
+interrupted = 0
 
 
-def stop_pipeline(process):
-    # Kill the whole group immediately. Read-only queries need no TERM
-    # cleanup window. Reap even children orphaned by the pipeline shell.
+def kill_group(group):
     try:
-        os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(group, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    process.wait()
+
+
+def interrupt(signum, _frame):
+    global interrupted
+    interrupted = interrupted or signum
+    if active_group is not None:
+        kill_group(active_group)
+
+
+def child_setup(group):
+    PR_SET_PDEATHSIG = 1
+    if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+        os._exit(1)
+    # The supervisor may have died between fork and prctl.
+    if os.getppid() != supervisor_pid:
+        os._exit(1)
+    os.setpgid(0, group)
+
+
+def transport_status(process, deadline):
+    # Keep the transport PID reserved as the group leader until SIGKILL.
+    # Normally the transport has already exited when the validator finishes.
+    while True:
+        exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if exited is not None:
+            return exited.si_status if exited.si_code == os.CLD_EXITED else -exited.si_status
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, 0)
+        time.sleep(min(0.01, remaining))
+
+
+def reap_group(group):
     while True:
         try:
-            os.waitpid(-process.pid, 0)
+            os.waitpid(-group, 0)
         except ChildProcessError:
             break
 
 
+def observe_attempt(deadline):
+    global active_group
+    transport = validation = None
+    try:
+        read_fd, write_fd = os.pipe()
+        with open(read_fd, "rb") as from_transport, open(write_fd, "wb") as to_validator:
+            if interrupted:
+                return 128 + interrupted, b""
+            transport = subprocess.Popen(
+                ["pct", "exec", *sys.argv[1:]], stdin=subprocess.DEVNULL,
+                stdout=to_validator, stderr=subprocess.DEVNULL,
+                preexec_fn=lambda: child_setup(0),
+            )
+            active_group = transport.pid
+            to_validator.close()
+            if interrupted:
+                return 128 + interrupted, b""
+            validation = subprocess.Popen(
+                ["python3", "-I", "-S", "-c", validator], stdin=from_transport,
+                stdout=subprocess.PIPE, preexec_fn=lambda: child_setup(transport.pid),
+            )
+        if interrupted:
+            return 128 + interrupted, b""
+        reply, _ = validation.communicate(timeout=max(0, deadline - time.monotonic()))
+        status = transport_status(transport, deadline)
+        # Match pipefail: the rightmost failing command supplies the status.
+        return validation.returncode or status, reply
+    finally:
+        active_group = None
+        if transport is not None:
+            # Read-only queries need no TERM grace. Reap both direct
+            # children and any same-group descendants adopted by us.
+            kill_group(transport.pid)
+            transport.wait()
+            if validation is not None:
+                validation.stdout.close()
+                validation.wait()
+            reap_group(transport.pid)
+
+
 def observe():
-    # Linux reparents orphaned pipeline children to this supervisor so
-    # timeout can wait for their exit even if the shell dies first.
+    # Linux reparents orphaned descendants to this supervisor for reaping.
     PR_SET_CHILD_SUBREAPER = 36
-    if ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         return 1, b""
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, interrupt)
 
     deadline = time.monotonic() + budget
     last = (124, b"")
@@ -102,19 +174,15 @@ def observe():
             # A busy receipt accepted before backoff remains proof of
             # non-submission if the budget expires before the next attempt.
             return last
-        with subprocess.Popen(
-            ["bash", "-p", "-o", "pipefail", "-c", pipeline, "bash", validator, *sys.argv[1:]],
-            stdout=subprocess.PIPE, start_new_session=True,
-        ) as process:
-            try:
-                reply, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                stop_pipeline(process)
-                return 124, b""
+        try:
+            status, reply = observe_attempt(deadline)
+        except subprocess.TimeoutExpired:
+            return 124, b""
+        except (OSError, subprocess.SubprocessError):
+            return 1, b""
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return 124, b""
-        status = process.returncode
         if status == 0:
             return 0, reply
         if status != 75 or reply not in (busy, busy + b"\n"):
@@ -126,9 +194,11 @@ def observe():
 
 
 status, reply = observe()
+if interrupted:
+    sys.exit(128 + interrupted)
 sys.stdout.buffer.write(reply)
 sys.exit(status)
-'       "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 9>&-
+'       "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" </dev/null 9>&-
 }
 admission_read_session() {
     local session

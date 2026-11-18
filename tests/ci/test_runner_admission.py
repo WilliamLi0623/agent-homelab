@@ -2,6 +2,7 @@
 import importlib.util
 import configparser
 import contextlib
+import ctypes
 import io
 import json
 import multiprocessing
@@ -1015,7 +1016,7 @@ class HostObservationLimits(unittest.TestCase):
         self.helper = self.base / 'host-admission.sh'
         self.source = hardening.source_text('host-admission.sh')
 
-    def observe(self, transport, budget):
+    def prepare_observation(self, transport, budget):
         # Scale only the read-only budget. On the old implementation map its
         # whole-second duration onto the same real timeout proportionally.
         self.helper.write_text(self.source.replace('budget = 100', f'budget = {budget}')
@@ -1030,29 +1031,163 @@ if [[ $1 == 1 ]]; then shift; set -- {budget} "$@"; fi
 exec /usr/bin/timeout "$@"
 ''')
         timeout.chmod(0o755)
-        start = time.monotonic()
-        result = subprocess.run(
-            ['bash', '-c', '''
+    def observation_command(self, legacy_offset=None):
+        return ['bash', '-c', '''
 exec 9>>"$1/lock"
 flock -n 9 || exit 99
 source "$1/host-admission.sh"
-# Fractional cases begin late in a legacy SECONDS tick. Other cases
-# isolate the independent bugs from that rounding.
 legacy_origin=${EPOCHREALTIME/./}
-legacy_case=$2
+legacy_offset=$2
 legacy_seconds() {
     local now=${EPOCHREALTIME/./}
-    if [[ $legacy_case == fractional ]]; then
-        printf '%s' "$(((10#$now - 10#$legacy_origin + 600000) / 1000000))"
+    if [[ -n $legacy_offset ]]; then
+        printf '%s' "$(((10#$now - 10#$legacy_origin + legacy_offset) / 1000000))"
     else
         printf 0
     fi
 }
 admission_guest --status
-''', 'bash', str(self.base), 'fractional' if budget == 1 else ''],
-            env=dict(os.environ, PATH=f'{self.base}:/usr/bin:/bin', RUNNER_CASE=str(self.base)),
-            capture_output=True, timeout=5)
+''', 'bash', str(self.base), '' if legacy_offset is None else str(legacy_offset)]
+
+    def observation_env(self):
+        return dict(os.environ, PATH=f'{self.base}:/usr/bin:/bin', RUNNER_CASE=str(self.base))
+
+    def observe(self, transport, budget, *, legacy_offset=None):
+        self.prepare_observation(transport, budget)
+        start = time.monotonic()
+        result = subprocess.run(self.observation_command(legacy_offset), env=self.observation_env(),
+                                capture_output=True, timeout=5)
         return result, time.monotonic() - start
+
+    @contextlib.contextmanager
+    def lifecycle_probe(self):
+        # Adopt orphans independently of the supervisor, including on SIGKILL.
+        libc = ctypes.CDLL(None)
+        previous = ctypes.c_int()
+        self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+        try:
+            with subprocess.Popen(self.observation_command(), env=self.observation_env(),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL) as process:
+                try:
+                    yield process
+                finally:
+                    paths = list(self.base.glob('*-pid'))
+                    for path in paths:
+                        if path.stat().st_size:
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(int(path.read_text()), signal.SIGKILL)
+                    process.wait(timeout=5)
+                    for path in paths:
+                        if path.stat().st_size:
+                            with contextlib.suppress(ChildProcessError):
+                                os.waitpid(int(path.read_text()), 0)
+                        path.unlink()
+        finally:
+            libc.prctl(36, previous.value, 0, 0, 0)
+
+    def recorded_pids(self, *names):
+        paths = [self.base / f'{name}-pid' for name in names]
+        deadline = time.monotonic() + 2
+        while not all(path.exists() and path.stat().st_size for path in paths):
+            self.assertLess(time.monotonic(), deadline, f'missing PID records for {names}')
+            time.sleep(0.005)
+        return [int(path.read_text()) for path in paths]
+
+    def assert_lifecycle(self, process, start, status, pids, *, supervisor_killed=False):
+        self.assertEqual(process.wait(timeout=2), status)
+        self.assertEqual(process.stdout.read(), b'')
+        deadline = start + 0.50
+        while True:
+            if supervisor_killed:
+                for pid in pids:
+                    with contextlib.suppress(ChildProcessError):
+                        os.waitpid(pid, os.WNOHANG)
+            survivors = [pid for pid in pids if Path(f'/proc/{pid}').exists()]
+            if not survivors or not supervisor_killed or time.monotonic() >= deadline:
+                break
+            time.sleep(0.005)
+        try:
+            os.write(process.stdin.fileno(), b'x')
+        except BrokenPipeError:
+            stdin_reader = False
+        else:
+            stdin_reader = True
+        elapsed = time.monotonic() - start
+        print(f'lifecycle status={status} elapsed={elapsed:.3f}s survivors={survivors} '
+              f'stdin_reader={stdin_reader}', flush=True)
+        self.assertEqual((survivors, stdin_reader), ([], False))
+        self.assertLess(elapsed, 0.50 if supervisor_killed else 2)
+
+    def prepare_lingering_transport(self, *, busy):
+        self.prepare_observation('''
+import os, pathlib, signal, sys, time
+base = pathlib.Path(os.environ['RUNNER_CASE'])
+earlier = base / 'earlier-pid'
+if earlier.exists():
+    (base / 'earlier-at-retry').write_text(str(pathlib.Path('/proc', earlier.read_text()).exists()))
+    (base / 'retry-pid').write_text(str(os.getpid()))
+    time.sleep(4)
+else:
+    if os.fork() == 0:
+        with open(os.devnull, 'wb') as sink:
+            os.dup2(sink.fileno(), 1)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        earlier.write_text(str(os.getpid()))
+        time.sleep(4)
+        os._exit(0)
+    while not earlier.exists() or not earlier.stat().st_size:
+        time.sleep(0.005)
+    if BUSY:
+        print('lock-busy:no-submission')
+        sys.exit(75)
+    print('held:synthetic')
+'''.replace('BUSY', repr(busy)), 0.65)
+
+    def test_busy_attempt_reaped_before_retry_and_stalled_retry_reaped_on_return(self):
+        self.prepare_lingering_transport(busy=True)
+        start = time.monotonic()
+        with self.lifecycle_probe() as process:
+            pids = self.recorded_pids('earlier', 'retry')
+            self.assert_lifecycle(process, start, 124, pids)
+            self.assertEqual((self.base / 'earlier-at-retry').read_text(), 'False')
+
+    def test_post_validation_expiry_reaps_lingering_descendant(self):
+        self.prepare_lingering_transport(busy=False)
+        before = '        remaining = deadline - time.monotonic()'
+        source = self.helper.read_text()
+        self.assertIn(before, source)
+        self.helper.write_text(source.replace(before, '        remaining = deadline - (time.monotonic() + budget)'))
+        start = time.monotonic()
+        with self.lifecycle_probe() as process:
+            self.assert_lifecycle(process, start, 124, self.recorded_pids('earlier'))
+
+    def test_supervisor_signals_stop_direct_transport_and_validator(self):
+        python = self.base / 'python3'
+        python.write_text(r'''#!/bin/bash
+if [[ $4 == *subprocess.Popen* ]]; then
+    printf '%s\n' "$$" > "$RUNNER_CASE/supervisor-pid"
+else
+    printf '%s\n' "$$" > "$RUNNER_CASE/validator-pid"
+fi
+exec /usr/bin/python3 "$@"
+''')
+        python.chmod(0o755)
+        self.prepare_observation('''
+import os, pathlib, time
+base = pathlib.Path(os.environ['RUNNER_CASE'])
+(base / 'transport-stdin').write_text(os.readlink('/proc/self/fd/0'))
+(base / 'transport-pid').write_text(str(os.getpid()))
+time.sleep(4)
+''', 3)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(signal=sig), self.lifecycle_probe() as process:
+                supervisor, *children = self.recorded_pids('supervisor', 'transport', 'validator')
+                start = time.monotonic()
+                os.kill(supervisor, sig)
+                self.assert_lifecycle(process, start, 128 + sig, children, supervisor_killed=True)
+                self.assertEqual((self.base / 'transport-stdin').read_text(), '/dev/null')
 
     def test_timeout_reaps_transport_and_validator_and_releases_lock(self):
         # Record the validator PID without replacing the validator or timeout.
@@ -1135,13 +1270,14 @@ if not attempt.exists():
     raise SystemExit(75)
 attempt.write_text('second')
 time.sleep(4)
-''', 1)
+''', 1, legacy_offset=0)
             print(f'busy then stalled elapsed={elapsed:.3f}s', flush=True)
             self.assertEqual((self.base / 'attempt').read_text(), 'second')
             self.assertEqual((result.returncode, result.stdout), (124, b''))
             self.assertLess(elapsed, 1.20)
         with self.subTest('timely reply'):
-            result, elapsed = self.observe("import time; time.sleep(0.70); print('held:synthetic')", 1)
+            result, elapsed = self.observe("import time; time.sleep(0.70); print('held:synthetic')", 1,
+                                           legacy_offset=600_000)
             print(f'timely reply elapsed={elapsed:.3f}s status={result.returncode}', flush=True)
             self.assertEqual((result.returncode, result.stdout), (0, b'held:synthetic\n'))
 
