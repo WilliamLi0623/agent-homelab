@@ -42,10 +42,11 @@ admission_guest() {
     # The supervisor and its children must never inherit the reset lock
     # or the caller input.
     python3 -I -S -c '
+from contextlib import contextmanager
 import ctypes
 import os
+import select
 import signal
-import subprocess
 import sys
 import time
 
@@ -69,44 +70,102 @@ busy = b"lock-busy:no-submission"
 budget = 100
 libc = ctypes.CDLL(None)
 supervisor_pid = os.getpid()
-active_group = None
 interrupted = 0
-
-
-def kill_group(group):
-    try:
-        os.killpg(group, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
 
 
 def interrupt(signum, _frame):
     global interrupted
     interrupted = interrupted or signum
-    if active_group is not None:
-        kill_group(active_group)
 
 
 def child_setup(group):
     PR_SET_PDEATHSIG = 1
     if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
-        os._exit(1)
+        raise OSError("parent-death signal setup failed")
     # The supervisor may have died between fork and prctl.
     if os.getppid() != supervisor_pid:
         os._exit(1)
     os.setpgid(0, group)
 
 
-def transport_status(process, deadline):
-    # Keep the transport PID reserved as the group leader until SIGKILL.
-    # Normally the transport has already exited when the validator finishes.
+@contextmanager
+def pipe(flags=0):
+    read_fd, write_fd = os.pipe2(os.O_CLOEXEC | flags)
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+        yield reader, writer
+
+
+def time_left(deadline):
+    if interrupted:
+        raise InterruptedError
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+def read_pipe(fd, count, deadline, wake_fd):
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    poller.register(wake_fd, select.POLLIN)
     while True:
-        exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        events = dict(poller.poll(time_left(deadline) * 1000))
+        time_left(deadline)
+        if fd in events:
+            return os.read(fd, count)
+        if wake_fd in events:
+            # A signal may have reached the child just after fork, before
+            # it disabled the inherited wakeup fd.
+            os.read(wake_fd, 4096)
+
+
+def launch(args, children, stdin, stdout, deadline, wake_fd):
+    group = children[0] if children else 0
+    with pipe() as (exec_result, exec_error):
+        time_left(deadline)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                signal.set_wakeup_fd(-1)
+                child_setup(group)
+                signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+                signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+                if stdin is None:
+                    with open(os.devnull, "wb") as sink:
+                        os.dup2(sink.fileno(), 2)
+                else:
+                    os.dup2(stdin, 0)
+                os.dup2(stdout, 1)
+                error_fd = exec_error.fileno()
+                # As with close_fds, pass only stdio through exec. The
+                # directory fd from listdir is already closed.
+                for entry in os.listdir("/proc/self/fd"):
+                    fd = int(entry)
+                    if fd > 2 and fd != error_fd:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                os.execvp(args[0], args)
+            except BaseException:
+                try:
+                    os.write(exec_error.fileno(), b"1")
+                finally:
+                    os._exit(1)
+        # Track the PID before waiting for CLOEXEC (or an error byte).
+        children.append(pid)
+        exec_error.close()
+        if read_pipe(exec_result.fileno(), 1, deadline, wake_fd):
+            raise OSError("observation child launch failed")
+
+
+def child_status(pid, deadline):
+    # Reserve the PID until teardown, including the transport group leader.
+    while True:
+        remaining = time_left(deadline)
+        exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         if exited is not None:
             return exited.si_status if exited.si_code == os.CLD_EXITED else -exited.si_status
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired(process.args, 0)
         time.sleep(min(0.01, remaining))
 
 
@@ -118,44 +177,45 @@ def reap_group(group):
             break
 
 
-def observe_attempt(deadline):
-    global active_group
-    transport = validation = None
+def observe_attempt(deadline, wake_fd):
+    children = []
     try:
-        read_fd, write_fd = os.pipe()
-        with open(read_fd, "rb") as from_transport, open(write_fd, "wb") as to_validator:
-            if interrupted:
-                return 128 + interrupted, b""
-            transport = subprocess.Popen(
-                ["pct", "exec", *sys.argv[1:]], stdin=subprocess.DEVNULL,
-                stdout=to_validator, stderr=subprocess.DEVNULL,
-                preexec_fn=lambda: child_setup(0),
-            )
-            active_group = transport.pid
-            to_validator.close()
-            if interrupted:
-                return 128 + interrupted, b""
-            validation = subprocess.Popen(
-                ["python3", "-I", "-S", "-c", validator], stdin=from_transport,
-                stdout=subprocess.PIPE, preexec_fn=lambda: child_setup(transport.pid),
-            )
-        if interrupted:
-            return 128 + interrupted, b""
-        reply, _ = validation.communicate(timeout=max(0, deadline - time.monotonic()))
-        status = transport_status(transport, deadline)
+        with pipe() as (verdict, to_supervisor):
+            with pipe() as (from_transport, to_validator):
+                # The transport inherits the supervisor stdin (/dev/null).
+                launch(["pct", "exec", *sys.argv[1:]], children, None,
+                       to_validator.fileno(), deadline, wake_fd)
+                to_validator.close()
+                launch(["python3", "-I", "-S", "-c", validator], children,
+                       from_transport.fileno(), to_supervisor.fileno(), deadline, wake_fd)
+            to_supervisor.close()
+            reply = bytearray()
+            while True:
+                chunk = read_pipe(verdict.fileno(), 4096, deadline, wake_fd)
+                if not chunk:
+                    break
+                reply.extend(chunk)
+        validation_status = child_status(children[1], deadline)
+        transport_status = child_status(children[0], deadline)
         # Match pipefail: the rightmost failing command supplies the status.
-        return validation.returncode or status, reply
+        return validation_status or transport_status, reply
     finally:
-        active_group = None
-        if transport is not None:
+        if children:
             # Read-only queries need no TERM grace. Reap both direct
             # children and any same-group descendants adopted by us.
-            kill_group(transport.pid)
-            transport.wait()
-            if validation is not None:
-                validation.stdout.close()
-                validation.wait()
-            reap_group(transport.pid)
+            for pid in children:
+                # A launch interrupted before setpgid needs a direct kill.
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                os.killpg(children[0], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for pid in children:
+                os.waitpid(pid, 0)
+            reap_group(children[0])
 
 
 def observe():
@@ -166,8 +226,15 @@ def observe():
 
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, interrupt)
+    with pipe(os.O_NONBLOCK) as (wake, notify):
+        signal.set_wakeup_fd(notify.fileno())
+        try:
+            return observe_until(time.monotonic() + budget, wake.fileno())
+        finally:
+            signal.set_wakeup_fd(-1)
 
-    deadline = time.monotonic() + budget
+
+def observe_until(deadline, wake_fd):
     last = (124, b"")
     for attempt in range(4):
         if time.monotonic() >= deadline:
@@ -175,10 +242,10 @@ def observe():
             # non-submission if the budget expires before the next attempt.
             return last
         try:
-            status, reply = observe_attempt(deadline)
-        except subprocess.TimeoutExpired:
+            status, reply = observe_attempt(deadline, wake_fd)
+        except TimeoutError:
             return 124, b""
-        except (OSError, subprocess.SubprocessError):
+        except OSError:
             return 1, b""
         remaining = deadline - time.monotonic()
         if remaining <= 0:

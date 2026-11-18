@@ -159,9 +159,10 @@ The host retries only read-only `--status`, `--session` and `--bootstrap-status`
 queries returning 75 **and** exactly `lock-busy:no-submission` (with an optional
 single terminating newline). It makes at most four attempts, separated by
 100 ms: up to 1.3 seconds of guest lock waiting plus backoff, excluding command
-execution. One 100-second monotonic deadline covers all attempts, reply
-validation and backoff. If the deadline expires during backoff, an already
-accepted busy receipt still proves non-submission. Before retrying or
+execution. One 100-second monotonic deadline covers all attempts, including
+transport and validator launch, reply validation and backoff. If the deadline
+expires during backoff, an already accepted busy receipt still proves
+non-submission. Before retrying or
 returning, the supervisor kills each attempt's process group with SIGKILL
 and reaps its direct children and adopted children in that group. It also
 does this on SIGTERM, SIGINT and SIGHUP. If the supervisor itself receives

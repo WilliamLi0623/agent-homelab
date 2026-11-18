@@ -3,6 +3,7 @@ import importlib.util
 import configparser
 import contextlib
 import ctypes
+import fcntl
 import io
 import json
 import multiprocessing
@@ -1060,29 +1061,33 @@ admission_guest --status
         return result, time.monotonic() - start
 
     @contextlib.contextmanager
-    def lifecycle_probe(self):
+    def lifecycle_probe(self, *, wait_for_lease=False):
         # Adopt orphans independently of the supervisor, including on SIGKILL.
         libc = ctypes.CDLL(None)
         previous = ctypes.c_int()
         self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
         self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
         try:
-            with subprocess.Popen(self.observation_command(), env=self.observation_env(),
+            command = self.observation_command()
+            if wait_for_lease:
+                command[2] = 'read -r || exit 98\n' + command[2]
+            with subprocess.Popen(command, env=self.observation_env(),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL) as process:
                 try:
                     yield process
                 finally:
-                    paths = list(self.base.glob('*-pid'))
-                    for path in paths:
-                        if path.stat().st_size:
-                            with contextlib.suppress(ProcessLookupError):
-                                os.kill(int(path.read_text()), signal.SIGKILL)
                     process.wait(timeout=5)
-                    for path in paths:
+                    for path in self.base.glob('*-pid'):
                         if path.stat().st_size:
+                            pid = int(path.read_text())
+                            # Only signal a live, unreaped child adopted by
+                            # this fixture. Its PID stays reserved until waitpid.
                             with contextlib.suppress(ChildProcessError):
-                                os.waitpid(int(path.read_text()), 0)
+                                if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                                    with contextlib.suppress(ProcessLookupError):
+                                        os.kill(pid, signal.SIGKILL)
+                                os.waitpid(pid, 0)
                         path.unlink()
         finally:
             libc.prctl(36, previous.value, 0, 0, 0)
@@ -1094,6 +1099,71 @@ admission_guest --status
             self.assertLess(time.monotonic(), deadline, f'missing PID records for {names}')
             time.sleep(0.005)
         return [int(path.read_text()) for path in paths]
+
+    def delayed_exec(self, stage, *, terminate=False):
+        budget = 4 if terminate else 0.40
+        self.prepare_observation("print('ready')", budget)
+        # Start the supervisor normally, but resolve the validator via a
+        # separate executable so its exec can be delayed independently.
+        validator_dir = self.base / 'validator-bin'
+        validator_dir.mkdir()
+        validator = validator_dir / 'python3'
+        validator.write_text('#!/bin/bash\nexec /usr/bin/python3 "$@"\n')
+        validator.chmod(0o755)
+        supervisor = self.base / 'python3'
+        supervisor.write_text('''#!/bin/bash
+printf '%s\n' "$$" > "$RUNNER_CASE/supervisor-pid"
+export PATH="$RUNNER_CASE/validator-bin:$PATH"
+exec /usr/bin/python3 "$@"
+''')
+        supervisor.chmod(0o755)
+        executable = self.base / 'pct' if stage == 'transport' else validator
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
+        try:
+            with self.lifecycle_probe(wait_for_lease=True) as process, executable.open('r+b') as lease:
+                fcntl.fcntl(lease, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                # Launch only after the lease is held (see the observation command).
+                start = time.monotonic()
+                process.stdin.write(b'\n')
+                process.stdin.flush()
+                self.assertIsNotNone(signal.sigtimedwait({signal.SIGIO}, 2),
+                                     f'{stage} never tried to exec the leased file')
+                supervisor_pid, = self.recorded_pids('supervisor')
+                child_list = Path(f'/proc/{supervisor_pid}/task/{supervisor_pid}/children')
+                children = [int(pid) for pid in child_list.read_text().split()]
+                child, = [pid for pid in children
+                          if (os.getpgid(pid) == pid) == (stage == 'transport')]
+                if terminate:
+                    start = time.monotonic()
+                    os.kill(supervisor_pid, signal.SIGTERM)
+                limit = 0.50 if terminate else budget + 0.35
+                try:
+                    status = process.wait(timeout=max(0, start + limit - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    status = None
+                elapsed = time.monotonic() - start
+                reacquire = subprocess.run(['flock', '-n', str(self.base / 'lock'), 'true'],
+                                           check=False).returncode
+                survived = Path(f'/proc/{child}').exists()
+                print(f'launch stage={stage} signal={terminate} elapsed={elapsed:.3f}s '
+                      f'status={status} reacquire={reacquire} survived={survived}', flush=True)
+                self.assertEqual((status, reacquire, survived),
+                                 (143 if terminate else 124, 0, False))
+                self.assertLess(elapsed, limit)
+                self.assertEqual(process.stdout.read(), b'')
+        finally:
+            while signal.sigtimedwait({signal.SIGIO}, 0) is not None:
+                pass
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    def test_transport_exec_delay_obeys_deadline(self):
+        self.delayed_exec('transport')
+
+    def test_validator_exec_delay_obeys_deadline(self):
+        self.delayed_exec('validator')
+
+    def test_supervisor_sigterm_interrupts_transport_exec(self):
+        self.delayed_exec('transport', terminate=True)
 
     def assert_lifecycle(self, process, start, status, pids, *, supervisor_killed=False):
         self.assertEqual(process.wait(timeout=2), status)
@@ -1155,10 +1225,10 @@ else:
 
     def test_post_validation_expiry_reaps_lingering_descendant(self):
         self.prepare_lingering_transport(busy=False)
-        before = '        remaining = deadline - time.monotonic()'
+        before = '        remaining = deadline - time.monotonic()\n        if remaining <= 0:\n            return 124'
         source = self.helper.read_text()
         self.assertIn(before, source)
-        self.helper.write_text(source.replace(before, '        remaining = deadline - (time.monotonic() + budget)'))
+        self.helper.write_text(source.replace(before, before.replace('time.monotonic()', '(time.monotonic() + budget)')))
         start = time.monotonic()
         with self.lifecycle_probe() as process:
             self.assert_lifecycle(process, start, 124, self.recorded_pids('earlier'))
@@ -1166,7 +1236,7 @@ else:
     def test_supervisor_signals_stop_direct_transport_and_validator(self):
         python = self.base / 'python3'
         python.write_text(r'''#!/bin/bash
-if [[ $4 == *subprocess.Popen* ]]; then
+if [[ $# != 4 ]]; then
     printf '%s\n' "$$" > "$RUNNER_CASE/supervisor-pid"
 else
     printf '%s\n' "$$" > "$RUNNER_CASE/validator-pid"
@@ -1193,7 +1263,7 @@ time.sleep(4)
         # Record the validator PID without replacing the validator or timeout.
         python = self.base / 'python3'
         python.write_text('''#!/bin/bash
-if [[ $4 == *sys.stdout.buffer.write* && $4 != *subprocess.Popen* ]]; then
+if [[ $# == 4 && $4 == *sys.stdout.buffer.write* ]]; then
     printf '%s\n' "$$" > "$RUNNER_CASE/validator-pid"
 fi
 exec /usr/bin/python3 "$@"
@@ -1232,7 +1302,7 @@ time.sleep(4)
         python.write_text('''#!/usr/bin/python3
 import array, fcntl, os, pathlib, subprocess, sys, termios, time
 args = sys.argv[1:]
-if len(args) != 4 or 'sys.stdout.buffer.write' not in args[3] or 'subprocess.Popen' in args[3]:
+if len(args) != 4 or 'sys.stdout.buffer.write' not in args[3]:
     os.execv('/usr/bin/python3', ['python3', *args])
 remaining = array.array('i', [0])
 while remaining[0] < 8192:
@@ -1479,7 +1549,7 @@ admission_guest() {
         python.write_text('''#!/usr/bin/python3
 import os, sys
 args = sys.argv[1:]
-if len(args) == 4 and 'sys.stdout.buffer.write' in args[3] and 'subprocess.Popen' not in args[3]:
+if len(args) == 4 and 'sys.stdout.buffer.write' in args[3]:
     args[3] = args[3].replace('sys.stdout.buffer.write(reply)', ''' + repr(f'''
 import pathlib, time
 base = pathlib.Path(os.environ['RUNNER_CASE'])
