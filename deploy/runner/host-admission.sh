@@ -40,16 +40,28 @@ admission_guest() {
             return $? ;;
     esac
     local budget_us=100000000
-    local start deadline_us supervisor watchdog_pid status=0
-    # Linux reports CLOCK_BOOTTIME with a dot decimal regardless of locale.
+    local start start_us deadline_us reply_fd observation_pid status=0
+    # Sample the same uptime source the supervisor and watchdog will read.
     IFS=' ' read -r start _ </proc/uptime || return 1
     [[ $start =~ ^[0-9]{1,12}\.[0-9]{2}$ ]] || return 1
     # The supervisor enforces the reply deadline. Allow 500 ms for teardown.
-    deadline_us=$((10#${start%.*} * 1000000 + 10#${start#*.} * 10000 + budget_us + 500000))
-    python3 -I -S -c '
+    start_us=$((10#${start%.*} * 1000000 + 10#${start#*.} * 10000))
+    deadline_us=$((start_us + budget_us + 500000))
+    exec {reply_fd}>&1 || return 1
+    coproc {
+        exec 9>&-
+        # Give the two pipeline stages a private process group and reap both
+        # from outside that group. Neither stage can signal a recycled PID.
+        set -m || exit 1
+        set -o pipefail
+        IFS= read -r coordinator_stat </proc/self/stat || exit 1
+        IFS=' ' read -r _ _ coordinator_group _ <<< "${coordinator_stat##*) }"
+        {
+            # Hold the watchdog pipe open until supervisor exit, including
+            # during exec. Keep the observation reply on the original stdout.
+            exec python3 -I -S -c '
 from contextlib import contextmanager
 import ctypes
-import math
 import os
 import re
 import select
@@ -229,17 +241,32 @@ def observe_attempt(deadline, wake_fd):
             reap_group(children[0])
 
 
+def uptime_ticks(sample):
+    if not re.fullmatch(rb"[0-9]{1,12}\.[0-9]{2}", sample):
+        raise ValueError("invalid uptime sample")
+    return int(sample.replace(b".", b""))
+
+
 def observe():
-    if not re.fullmatch(r"[0-9]+\.[0-9]+", sys.argv[1]):
+    try:
+        with open("/proc/uptime", "rb") as uptime:
+            line = uptime.readline()
+            now = boottime()
+        if not line.endswith(b"\n"):
+            return 1, b""
+        uptime_now = uptime_ticks(line[:-1].lstrip(b" ").split(b" ", 1)[0])
+        start = uptime_ticks(sys.argv[1].encode("ascii"))
+    except (OSError, ValueError):
         return 1, b""
-    start = float(sys.argv[1])
-    now = boottime()
-    # Allow one tick of the 10 ms /proc/uptime resolution.
-    if not math.isfinite(start) or start > now + 0.01:
+    # lxcfs uptime can have a different origin from CLOCK_BOOTTIME.
+    # Compare the uptime samples in centiseconds and allow two ticks.
+    elapsed_ticks = uptime_now - start
+    if elapsed_ticks < -2:
         return 1, b""
-    deadline = start + budget
-    if deadline <= now:
+    remaining = budget - elapsed_ticks / 100
+    if remaining <= 0:
         return 124, b""
+    deadline = now + remaining
 
     # Linux reparents orphaned descendants to this supervisor for reaping.
     PR_SET_CHILD_SUBREAPER = 36
@@ -287,27 +314,34 @@ if interrupted:
     sys.exit(128 + interrupted)
 sys.stdout.buffer.write(reply)
 sys.exit(status)
-'       "$start" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" </dev/null 9>&- &
-    supervisor=$!
-
-    # Bash keeps the write end of the coprocess input open and writes nothing.
-    # Recheck boot time in short intervals because read -t waits in awake time.
-    coproc {
-        while IFS=' ' read -r now _ </proc/uptime && [[ $now =~ ^[0-9]{1,12}\.[0-9]{2}$ ]]; do
-            remaining=$((deadline_us - 10#${now%.*} * 1000000 - 10#${now#*.} * 10000))
-            (( remaining > 0 )) || break
-            (( remaining <= 100000 )) || remaining=100000
-            printf -v delay '0.%06d' "$remaining"
-            read -r -t "$delay" _ || (( $? > 128 )) || break
-        done
-        kill -KILL "$supervisor" 2>/dev/null || :
-    } 9>&- >/dev/null
-    watchdog_pid=$!
+'               "$start" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" \
+                3>&1 >&"$reply_fd" {reply_fd}>&- </dev/null
+        } | {
+            exec {reply_fd}>&-
+            # EOF on the completion pipe ends the watchdog. Recheck uptime
+            # between waits because read -t only counts awake time.
+            while IFS=' ' read -r now _ </proc/uptime && [[ $now =~ ^[0-9]{1,12}\.[0-9]{2}$ ]]; do
+                now_us=$((10#${now%.*} * 1000000 + 10#${now#*.} * 10000))
+                remaining=$((deadline_us - now_us))
+                (( remaining > 0 && now_us >= start_us - 20000 )) || break
+                (( remaining <= 100000 )) || remaining=100000
+                printf -v delay '0.%06d' "$remaining"
+                read -r -t "$delay" _ || (( $? > 128 )) || exit 0
+            done
+            # The kernel targets our current group, whose identity is live
+            # through delivery even if the supervisor has already exited.
+            IFS= read -r watchdog_stat </proc/self/stat || exit 1
+            IFS=' ' read -r _ _ watchdog_group _ <<< "${watchdog_stat##*) }"
+            [[ $watchdog_group =~ ^[1-9][0-9]*$ && $watchdog_group != "$coordinator_group" ]] || exit 1
+            kill -KILL 0
+        } &
+        wait -f "$!" 2>/dev/null
+    }
+    observation_pid=$!
+    exec {reply_fd}>&-
 
     # Suppress Bash's job diagnostic, which would echo the entire inline program.
-    wait "$supervisor" 2>/dev/null || status=$?
-    kill "$watchdog_pid" 2>/dev/null || :
-    wait "$watchdog_pid" 2>/dev/null || :
+    wait "$observation_pid" 2>/dev/null || status=$?
     return "$status"
 }
 admission_read_session() {

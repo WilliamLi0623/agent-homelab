@@ -1299,7 +1299,82 @@ exec "$@"
         self.assertEqual((result.returncode, result.stdout), (1, b''))
         self.assertFalse(queried.exists())
 
-    def blocked_supervisor_exec(self, used_seconds):
+    def test_clock_handoff_accepts_offset_but_rejects_late_start(self):
+        queried = self.base / 'queried'
+        transport = f'open({str(queried)!r}, "a").write("query\\n")\nprint("ready")'
+        for elapsed, status, output, count in ((0, 0, b'ready\n', 1), (1, 124, b'', 0)):
+            with self.subTest(elapsed=elapsed):
+                queried.unlink(missing_ok=True)
+                self.prepare_observation(transport, 1)
+                source = self.helper.read_text()
+                clock = 'return time.clock_gettime(time.CLOCK_BOOTTIME)'
+                start = 'read -r start _ </proc/uptime || return 1\n'
+                self.assertIn(clock, source)
+                self.assertIn(start, source)
+                self.helper.write_text(source.replace(clock, clock + ' + 10000000').replace(
+                    start, start + f'    start="$((${{start%.*}} - {elapsed})).${{start#*.}}"\n', 1))
+                result = subprocess.run(self.observation_command(), env=self.observation_env(),
+                                        capture_output=True, timeout=5)
+                queries = queried.read_bytes().count(b'\n') if queried.exists() else 0
+                print(f'clock offset elapsed={elapsed}s status={result.returncode} '
+                      f'bytes={len(result.stdout)} queries={queries}', flush=True)
+                self.assertEqual((result.returncode, result.stdout, queries), (status, output, count))
+
+    def test_live_watchdog_and_supervisor_do_not_own_reset_lock(self):
+        self.prepare_observation('''
+import os, pathlib, time
+base = pathlib.Path(os.environ['RUNNER_CASE'])
+(base / 'transport-pid').write_text(str(os.getpid()))
+while not (base / 'finish-transport').exists():
+    time.sleep(0.01)
+''', 3)
+        source = self.helper.read_text()
+        marker = 'remaining=$((deadline_us'
+        self.assertIn(marker, source)
+        self.helper.write_text(source.replace(marker, '''
+                if [[ ! -s $RUNNER_CASE/watchdog-pid ]]; then
+                    printf '%s\\n' "$BASHPID" > "$RUNNER_CASE/watchdog-pid"
+                fi
+                ''' + marker))
+        python = self.base / 'python3'
+        python.write_text('''#!/bin/bash
+if (( $# > 4 )); then printf '%s\\n' "$$" > "$RUNNER_CASE/supervisor-pid"; fi
+exec /usr/bin/python3 "$@"
+''')
+        python.chmod(0o755)
+        with self.lifecycle_probe() as process:
+            supervisor, watchdog, _ = self.recorded_pids('supervisor', 'watchdog', 'transport')
+            lock = (self.base / 'lock').stat()
+            # A pidfd keeps fixture signals bound to this exact watchdog.
+            handle = os.pidfd_open(watchdog)
+            try:
+                signal.pidfd_send_signal(handle, signal.SIGSTOP)
+                try:
+                    owners = {}
+                    for name, pid in (('watchdog', watchdog), ('supervisor', supervisor)):
+                        descriptors = []
+                        for fd in Path(f'/proc/{pid}/fd').iterdir():
+                            with contextlib.suppress(FileNotFoundError):
+                                info = fd.stat()
+                                if (info.st_dev, info.st_ino) == (lock.st_dev, lock.st_ino):
+                                    descriptors.append(fd.name)
+                        owners[name] = sorted(descriptors)
+                    self.assertEqual(subprocess.run(
+                        ['flock', '-n', str(self.base / 'lock'), 'true']).returncode, 1)
+                    process.kill()
+                    process.wait(timeout=2)
+                    reacquire = subprocess.run(
+                        ['flock', '-n', str(self.base / 'lock'), 'true']).returncode
+                    print(f'live lock descriptors={owners} paused-watchdog reacquire={reacquire}',
+                          flush=True)
+                    self.assertEqual((owners, reacquire), ({'watchdog': [], 'supervisor': []}, 0))
+                finally:
+                    (self.base / 'finish-transport').touch()
+                    signal.pidfd_send_signal(handle, signal.SIGCONT)
+            finally:
+                os.close(handle)
+
+    def blocked_supervisor_exec(self, used_seconds, *, trace_signals=False):
         budget = 0.8 if used_seconds else 0.4
         self.prepare_observation("print('ready')", budget)
         if used_seconds:
@@ -1315,6 +1390,21 @@ read -r start _ </proc/uptime || return 1
         python.chmod(0o755)
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
         try:
+            if trace_signals:
+                self.helper.write_text(self.helper.read_text() + '''
+fixture_caller=$BASHPID
+kill() {
+    if [[ $BASHPID == "$fixture_caller" && ${!#} =~ ^[1-9][0-9]*$ ]]; then
+        # Force reaping before the old parent's watchdog cancellation.
+        wait "${!#}" 2>/dev/null || :
+        if [[ ! -e /proc/${!#} ]]; then
+            printf '%s\\n' "${!#}" >> "$RUNNER_CASE/reaped-signal-targets"
+            return 1
+        fi
+    fi
+    builtin kill "$@"
+}
+''')
             with self.lifecycle_probe(wait_for_lease=True) as process, python.open('r+b') as lease:
                 fcntl.fcntl(lease, fcntl.F_SETLEASE, fcntl.F_WRLCK)
                 start = time.monotonic()
@@ -1349,6 +1439,11 @@ read -r start _ </proc/uptime || return 1
     def test_watchdog_uses_original_start_for_blocked_supervisor(self):
         self.blocked_supervisor_exec(1)
 
+    def test_expired_watchdog_is_never_signalled_after_reaping(self):
+        self.blocked_supervisor_exec(0, trace_signals=True)
+        targets = self.base / 'reaped-signal-targets'
+        self.assertEqual(targets.read_text().splitlines() if targets.exists() else [], [])
+
     def test_invalid_supervisor_deadline_fails_without_querying(self):
         python = self.base / 'python3'
         queried = self.base / 'queried'
@@ -1369,6 +1464,22 @@ print('ready')
 ''', 1)
                 self.assertEqual((result.returncode, result.stdout), (1, b''))
                 self.assertFalse(queried.exists())
+
+    def test_invalid_supervisor_uptime_sample_fails_without_querying(self):
+        sample = self.base / 'supervisor-uptime'
+        queried = self.base / 'queried'
+        for value in (None, b'1,00 0.00\n', b'1.00 0.00', b'0.00 0.00\n'):
+            with self.subTest(value=value):
+                self.prepare_observation(f'open({str(queried)!r}, "w").close()\nprint("ready")', 1)
+                sample.unlink(missing_ok=True)
+                if value is not None:
+                    sample.write_bytes(value)
+                source = self.helper.read_text()
+                self.assertIn('open("/proc/uptime", "rb")', source)
+                self.helper.write_text(source.replace('"/proc/uptime", "rb"', f'"{sample}", "rb"'))
+                result = subprocess.run(self.observation_command(), env=self.observation_env(),
+                                        capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout, queried.exists()), (1, b'', False))
 
     def assert_lifecycle(self, process, start, status, pids, *, supervisor_killed=False):
         self.assertEqual(process.wait(timeout=2), status)
@@ -1730,11 +1841,13 @@ class HostReadbackContention(unittest.TestCase):
         helper = self.base / 'host-admission.sh'
         helper.write_text(helper.read_text().replace('admission_guest() {', 'bytecap_guest() {') + '''
 admission_guest() {
-    local output status
-    output=$(bytecap_guest "$@"; status=$?; printf '.'; exit "$status") && status=0 || status=$?
-    output=${output%.}
-    printf '%s:%s:%s\\n' "$1" "$status" "${#output}" >> "$RUNNER_CASE/observation-results"
-    printf '%s' "$output"
+    local output status=0 bytes
+    output=$(mktemp "$RUNNER_CASE/observation.XXXXXX") || return 1
+    (bytecap_guest "$@") > "$output" || status=$?
+    bytes=$(wc -c < "$output")
+    printf '%s:%s:%s\\n' "$1" "$status" "$bytes" >> "$RUNNER_CASE/observation-results"
+    cat -- "$output"
+    rm -- "$output"
     return "$status"
 }
 ''')
@@ -1744,6 +1857,19 @@ admission_guest() {
         status, size = [line for line in results if line.startswith('--status:')][index].split(':')[1:]
         self.assertNotIn(int(status), (0, 75))
         self.assertEqual(int(size), 0, 'failed observation forwarded untrusted output')
+
+    def test_observation_oracle_counts_and_replays_raw_bytes(self):
+        self.record_observation_results()
+        command = '''
+source "$RUNNER_CASE/host-admission.sh"
+bytecap_guest() { printf '\\0\\303\\251\\n'; return 1; }
+admission_guest --status
+'''
+        result = subprocess.run(['bash', '-c', command],
+                                env=dict(os.environ, RUNNER_CASE=str(self.base)),
+                                capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (1, b'\x00\xc3\xa9\n'))
+        self.assertEqual((self.base / 'observation-results').read_text(), '--status:1:4\n')
 
     def test_late_supervisor_cannot_authorize_start_or_timer_deferral(self):
         self.check_delayed_supervisor(stalled=False)

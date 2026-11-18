@@ -159,16 +159,23 @@ The host retries only read-only `--status`, `--session` and `--bootstrap-status`
 queries returning 75 **and** exactly `lock-busy:no-submission` (with an optional
 single terminating newline). It makes at most four attempts, separated by
 100 ms: up to 1.3 seconds of guest lock waiting plus backoff, excluding command
-execution. The reset shell reads the first field of `/proc/uptime` before
-launching the supervisor. The kernel supplies this start time as a dot decimal
-in every locale. The supervisor validates the sample and adds 100 seconds to
-it on `CLOCK_BOOTTIME`. The deadline covers supervisor startup, transport and
-validator launch, reply validation and backoff. The supervisor checks it again
-after reaping each attempt's processes, before accepting a reply. An unreadable
-or invalid start time fails the observation. A Bash builtin watchdog uses the
-same boot-time start, rechecks boot time between waits of up to 100 ms,
-and sends SIGKILL if the supervisor is still running at the 100-second deadline
-plus 500 ms of teardown grace. This also bounds a stalled supervisor exec.
+execution. Before launching the supervisor, the reset shell reads the
+locale-independent first field of `/proc/uptime`. At startup the supervisor
+samples that same file and then `CLOCK_BOOTTIME`. It subtracts the elapsed
+uptime from the 100-second budget and adds the remainder to its
+`CLOCK_BOOTTIME` sample once. This works with native procfs on a PVE host and
+with container-relative uptime from lxcfs. Unreadable or malformed uptime
+fails the observation, as does uptime moving backwards by more than 20 ms.
+A supervisor that starts after the budget has elapsed returns 124 before
+querying. The deadline covers supervisor startup, transport and validator
+launch, reply validation and backoff. The supervisor checks it on
+`CLOCK_BOOTTIME` after reaping each attempt's processes and before accepting
+a reply. A Bash builtin watchdog compares fresh uptime samples with the
+reset shell's start between waits of up to 100 ms. The supervisor closes the
+coprocess's completion pipe on exit. At the 100-second deadline plus 500 ms
+of teardown grace, the watchdog sends SIGKILL to its own private group,
+which also contains the supervisor and bounds a stalled supervisor exec.
+The coprocess reaps both stages from outside that group.
 Delaying exec of Bash itself via a file lease on the root-owned system binary
 requires host root, which is outside the threat model. If the deadline expires
 during backoff, an already accepted busy receipt still proves non-submission. Before retrying
@@ -179,8 +186,10 @@ SIGKILL, Linux sends SIGKILL to the direct transport and validator. Their
 descendants can outlive that signal. The transport reads from `/dev/null`
 and the validator reads from the transport pipe. The host reset shell and
 its surrounding Bash command substitutions retain the reset lock. The
-watchdog, supervisor and observation children run with fd 9 closed. Replies are
-capped at 4096 bytes (the largest current `admission.py` reply is 160 bytes).
+coprocess permanently closes fd 9 before launching the watchdog and
+supervisor, so they and the observation children hold no descriptor on the
+lock. Replies are capped at 4096 bytes (the largest current
+`admission.py` reply is 160 bytes).
 The validator reads at most 4097 bytes from the pipe and rejects oversize or
 NUL-containing replies. A timeout, expiry before acceptance, or oversized
 reply fails with no forwarded output and a non-zero status other than 75.
@@ -648,9 +657,9 @@ Confirm `pct config --snapshot`, rollback,
 move-volume options and shutdown semantics on the installed PVE version.
 This source has not been tested against that installation. The guest needs
 Bash, systemd, nftables at `/usr/sbin/nft`, Python 3, coreutils/findutils
-(including `readlink -e`). The host needs Bash 5 or newer, python3, pct, flock,
-logger, sync and `timeout` for reset operations outside the read-only admission
-watchdog.
+(including `readlink -e`). The host needs Bash 5 or newer with job control,
+python3, pct, flock, logger, sync and `timeout` for reset operations outside
+the read-only admission watchdog.
 Package installation, if needed, is a separately recorded operator action.
 
 A journal entry example (fixed event labels; no credentials):
