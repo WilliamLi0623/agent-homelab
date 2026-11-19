@@ -4,6 +4,10 @@ import configparser
 import contextlib
 import ctypes
 import fcntl
+from dataclasses import dataclass
+from enum import Enum
+from functools import wraps
+import hashlib
 import io
 import json
 import multiprocessing
@@ -22,6 +26,118 @@ from unittest import mock
 
 import test_runner_hardening as hardening
 from runner_test_clock import Clock, script_clock, set_time
+
+
+class FixtureMeasurementError(RuntimeError):
+    pass
+
+
+def fixture_measurement(collect):
+    """Keep command-bearing exceptions out of unittest diagnostics."""
+    @wraps(collect)
+    def measure(*args, **kwargs):
+        try:
+            return collect(*args, **kwargs)
+        except (OSError, subprocess.SubprocessError, FixtureMeasurementError):
+            pass
+        del args, kwargs
+        raise FixtureMeasurementError('fixture process or file operation failed')
+    return measure
+
+
+def rewrite_fixture(path, *edits, source=None):
+    """Apply source edits only when every seam is present."""
+    text = path.read_text() if source is None else source
+    for edit in edits:
+        if edit[0] not in text:
+            return False
+        text = text.replace(*edit)
+    path.write_text(text)
+    return True
+
+
+@fixture_measurement
+def measure_command(command, *, expected=b'', **options):
+    result = subprocess.run(command, capture_output=True, **options)
+    return result.returncode, result.stdout == expected, len(result.stdout)
+
+
+def wait_status(process, deadline):
+    try:
+        return process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def count_lines(path):
+    return len(path.read_bytes().splitlines()) if path.exists() else 0
+
+
+class HostDiagnostic(Enum):
+    ADMISSION_NOT_HELD = 'admission is not held for the stopped generation'
+    ADMISSION_READBACK_UNKNOWN = 'admission read-back unknown'
+    SESSION_UNAVAILABLE = 'admission session unavailable'
+    BOOTSTRAP_PROOF_UNAVAILABLE = 'bootstrap guest proof unavailable'
+    BOOTSTRAP_REVALIDATION_UNAVAILABLE = 'bootstrap guest revalidation unavailable'
+    OBSERVATION_DEFERRED = 'observation deferred'
+    RELEASE_BINDING_MISMATCH = 'release binding mismatch'
+    RELEASE_DELIVERY_UNKNOWN = 'release delivery UNKNOWN; do not resend'
+    RELEASE_READBACK_UNKNOWN = 'release read-back UNKNOWN'
+    RESTORED_NOT_HELD = 'restored runner is not held'
+    RESTORED_STATE_UNKNOWN = 'restored admission state unknown'
+    RUNNER_START_UNKNOWN = 'runner start UNKNOWN; do not resend'
+    RUNNER_STOP_UNKNOWN = 'runner stop outcome unknown'
+
+
+@dataclass(frozen=True)
+class HostRun:
+    status: int
+    diagnostics: frozenset[HostDiagnostic]
+    calls: tuple[int, ...]
+    mutations: tuple[int, ...]
+    holds: int
+    releases: int
+    starts: int
+    release_before_start: bool
+    status_between_release_and_start: bool
+    stop_before_probe: bool
+    runner_activity_check: bool
+
+    def reported(self, message):
+        return message in self.diagnostics
+
+
+def summarize_host_run(result, calls):
+    # Preserve ordered call and mutation comparisons without returning argv.
+    def call_digest(call):
+        return int.from_bytes(hashlib.sha256(json.dumps(call).encode()).digest(), 'big')
+
+    mutations = hardening.ResetBehavior.mutations(calls)
+    releases = [i for i, call in enumerate(calls) if '--release' in call]
+    starts = [i for i, call in enumerate(calls) if call[3:5] == ['systemctl', 'start']]
+    ordered = bool(releases and starts and releases[0] < starts[0])
+    probes = [i for i, call in enumerate(calls) if call[0] == 'exec' and call[3:6] == ['/bin/bash', '-p', '-c']]
+    return HostRun(
+        result.returncode, frozenset(marker for marker in HostDiagnostic if marker.value in result.stderr),
+        tuple(map(call_digest, calls)), tuple(map(call_digest, mutations)),
+        sum('--hold' in call for call in calls), len(releases), len(starts), ordered,
+        ordered and any('--status' in call for call in calls[releases[0] + 1:starts[0]]),
+        bool(mutations and probes and calls.index(mutations[0]) < probes[0]),
+        any(call[3:5] == ['systemctl', 'is-active'] and call[-1] == 'runner-test.service' for call in calls),
+    )
+
+
+def new_reset_fixture(add_cleanup):
+    case = hardening.ResetBehavior()
+    add_cleanup(case.doCleanups)
+    case.setUp()
+    del case.initial_script
+    return case
+
+
+@fixture_measurement
+def measure_reset(case, *options, **kwargs):
+    return summarize_host_run(*case.run_case(*options, **kwargs))
 
 
 class AdmissionGuest(unittest.TestCase):
@@ -50,6 +166,8 @@ class AdmissionGuest(unittest.TestCase):
         self.clean = True
         self.active = False
         self.commands = []
+        self.stop_preconditions = []
+        self.addCleanup(self.assert_systemctl_calls)
         self.fail_stop = False
         self.pending_job = False
         self.count = 0
@@ -68,16 +186,15 @@ class AdmissionGuest(unittest.TestCase):
             return dict(generation=self.generation, count=self.count, workers=self.workers)
         self.gate.observation = observation
         def systemctl(*args):
-            self.commands.append(args)
-            if args[0] == 'stop':
-                record = self.record()
-                self.assertEqual(record['stop'], 'UNKNOWN')
-                self.assertFalse(self.marker.exists())
+            action = args[0]
+            # Other runner fixtures read the action at index zero.
+            self.commands.append((action if action in ('stop', 'show', 'start') else 'unexpected',))
+            if action == 'stop':
+                self.stop_preconditions.append(self.record()['stop'] == 'UNKNOWN' and not self.marker.exists())
                 if self.fail_stop:
                     raise TimeoutError('synthetic lost response')
                 self.active = False
                 return ''
-            self.assertEqual(args[0], 'show')
             fields = dict(ActiveState='active' if self.active else 'inactive',
                           Job='1' if self.pending_job else '', MainPID='0', ControlPID='0',
                           ControlGroup='', UnitFileState='disabled', Result='success')
@@ -87,6 +204,11 @@ class AdmissionGuest(unittest.TestCase):
         self.gate.boot()
         self.session = self.record()['session']
         self.token = 'a' * 64
+
+    def assert_systemctl_calls(self):
+        self.assertTrue(all(action in ('stop', 'show') for action, in self.commands),
+                        'unexpected fixture systemctl action')
+        self.assertTrue(all(self.stop_preconditions), 'stop preceded durable UNKNOWN or marker removal')
 
     @property
     def marker(self):
@@ -144,7 +266,7 @@ class AdmissionGuest(unittest.TestCase):
         with self.assertRaises(ValueError): self.gate.check()
         with self.assertRaises(ValueError): self.release()
         self.gate.monitor()
-        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.assertEqual(self.commands.count(('stop',)), 1)
 
     def test_independent_monitor_detects_stale_witness(self):
         self.release()
@@ -161,14 +283,14 @@ class AdmissionGuest(unittest.TestCase):
         with self.assertRaises(ValueError): self.gate.monitor()
         self.assertEqual(self.record()['stop'], 'UNKNOWN')
         with self.assertRaises(ValueError): self.gate.monitor()
-        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.assertEqual(self.commands.count(('stop',)), 1)
         self.active = False
         self.pending_job = True
         with self.assertRaises(ValueError): self.gate.monitor()
         self.pending_job = False
         self.gate.monitor()
         self.assertEqual(self.record()['stop'], 'CLOSED')
-        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.assertEqual(self.commands.count(('stop',)), 1)
 
     def test_restored_marker_and_duplicate_release_cannot_open_new_boot(self):
         self.release()
@@ -180,7 +302,7 @@ class AdmissionGuest(unittest.TestCase):
         with self.assertRaises(ValueError): self.gate.check()
         with self.assertRaises(ValueError): self.release()
         self.assertNotEqual(self.record()['session'], self.session)
-        self.assertFalse(any(c[0] == 'start' for c in self.commands))
+        self.assertNotIn(('start',), self.commands)
 
     def invoke(self, *args):
         with mock.patch.object(self.gate.os, 'geteuid', return_value=0):
@@ -194,7 +316,7 @@ class AdmissionGuest(unittest.TestCase):
         with self.assertRaises(ValueError): self.invoke('--monitor')
         original = self.record()
         self.assertEqual(original['stop'], 'UNKNOWN')
-        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.assertEqual(self.commands.count(('stop',)), 1)
         self.invoke('--boot')
         self.assertNotEqual(self.record()['session'], original['session'])
         self.assertEqual(self.record()['stop'], 'UNKNOWN')
@@ -202,7 +324,7 @@ class AdmissionGuest(unittest.TestCase):
         self.assertEqual(self.record()['token'], '')
         self.assertFalse(self.marker.exists())
         with self.assertRaises(ValueError): self.invoke('--monitor')
-        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.assertEqual(self.commands.count(('stop',)), 1)
         self.active = False
         self.pending_job = True
         with self.assertRaises(ValueError): self.invoke('--monitor')
@@ -211,7 +333,7 @@ class AdmissionGuest(unittest.TestCase):
         self.invoke('--monitor')
         self.assertEqual(self.record()['stop'], 'CLOSED')
         self.assertEqual(self.record()['stop_session'], original['session'])
-        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.assertEqual(self.commands.count(('stop',)), 1)
         self.clean = True
         with self.assertRaises(ValueError): self.invoke('--check')
 
@@ -238,7 +360,7 @@ class AdmissionGuest(unittest.TestCase):
         self.assertEqual(self.record()['stop'], 'UNKNOWN')
         self.assertEqual(self.record()['stop_session'], legacy['session'])
         with self.assertRaises(ValueError): self.invoke('--monitor')
-        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.assertEqual(self.commands.count(('stop',)), 1)
 
     def test_restarted_release_requires_authoritative_stop_readback(self):
         self.release()
@@ -258,7 +380,7 @@ class AdmissionGuest(unittest.TestCase):
         self.invoke('--release', new_session, 'b' * 64, self.generation)
         self.assertEqual(self.record()['stop'], 'NONE')
         self.invoke('--check')
-        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.assertEqual(self.commands.count(('stop',)), 1)
 
     def test_boot_rejects_corrupt_retained_stop_without_replacing_it(self):
         path = self.gate.STATE / 'admission.json'
@@ -290,16 +412,26 @@ class AdmissionGuest(unittest.TestCase):
                 with self.gate.locked(): pass
         self.assertEqual(self.now, 10_250_000_000)
         with mock.patch.object(self.gate.os, 'geteuid', return_value=0):
-            for args in (['--dirty'], ['--release'], ['--notify', '900002'],
-                         ['--release', self.session, '../target', '1'],
-                         ['--session', 'other.service', 'clean-synthetic']):
-                with self.subTest(args=args), self.assertRaises(ValueError):
-                    self.gate.main(args)
+            for case in ('dirty', 'release', 'notify', 'release-target', 'wrong-service'):
+                with self.subTest(case=case):
+                    self.assertTrue(self.rejects_guest_arguments(case), 'malformed guest invocation accepted')
         self.assertEqual(self.record(), before)
         self.assertEqual(self.commands, [])
         with mock.patch.object(self.gate.os, 'geteuid', return_value=1234):
             with self.assertRaises(ValueError): self.gate.main(['--monitor'])
         self.assertEqual(self.commands, [])
+
+    def rejects_guest_arguments(self, case):
+        args = {
+            'dirty': ['--dirty'], 'release': ['--release'], 'notify': ['--notify', '900002'],
+            'release-target': ['--release', self.session, '../target', '1'],
+            'wrong-service': ['--session', 'other.service', 'clean-synthetic'],
+        }[case]
+        try:
+            self.gate.main(args)
+        except ValueError:
+            return True
+        return False
 
     def test_guest_veto_and_stop_receipt_fsync_before_external_command(self):
         self.release()
@@ -333,6 +465,33 @@ def unit_config(name):
     return unit
 
 
+def timer_settings(name, monitor):
+    timer = unit_config(name)['Timer']
+    return timer['Unit'] == monitor, seconds(timer['OnUnitInactiveSec'])
+
+
+@dataclass(frozen=True)
+class MonitorUnit:
+    interval: float
+    burst: int
+    executable_matches: bool
+    root_user: bool
+    action: str
+    failure_units: tuple[str, ...]
+
+
+def monitor_settings(name, *, default_limit=False):
+    unit = unit_config(name)
+    command = shlex.split(unit['Service']['ExecStart'])
+    action = command[4] if len(command) == 5 and command[4] in ('--monitor', '--hold', '--status') else ''
+    return MonitorUnit(
+        10 if default_limit else seconds(unit.get('Unit', 'StartLimitIntervalSec', fallback='10s')),
+        5 if default_limit else unit.getint('Unit', 'StartLimitBurst', fallback=5),
+        command[:4] == ['/usr/bin/python3', '-I', '-S', '/usr/local/lib/homelab-runner/admission.py'],
+        unit['Service']['User'] == 'root', action, tuple(unit.get('Unit', 'OnFailure', fallback='').split()),
+    )
+
+
 def seconds(value):
     if value.endswith('ms'):
         return float(value[:-2]) / 1000
@@ -348,13 +507,9 @@ class MonitorScheduler:
     def __init__(self, case, *, default_limit=False):
         self.case = case
         self.monitor = 'homelab-runner-admission-monitor.service'
-        self.units = {self.monitor: unit_config(self.monitor)}
-        if default_limit:
-            self.units[self.monitor].remove_option('Unit', 'StartLimitIntervalSec')
-            self.units[self.monitor].remove_option('Unit', 'StartLimitBurst')
-        timer = unit_config('homelab-runner-admission-monitor.timer')
-        case.assertEqual(timer['Timer']['Unit'], self.monitor)
-        self.period = seconds(timer['Timer']['OnUnitInactiveSec'])
+        self.units = {self.monitor: monitor_settings(self.monitor, default_limit=default_limit)}
+        correct_unit, self.period = timer_settings('homelab-runner-admission-monitor.timer', self.monitor)
+        case.assertTrue(correct_unit, 'monitor timer selects the wrong unit')
         self.elapsed = 0
         self.budgets = {}
         self.executed = self.refused = 0
@@ -362,33 +517,30 @@ class MonitorScheduler:
     def start(self, name, *, fail_launch=False):
         if name not in self.units:
             self.case.assertTrue((hardening.DEPLOY / name).is_file(), 'missing failure unit')
-            self.units[name] = unit_config(name)
+            self.units[name] = monitor_settings(name)
         unit = self.units[name]
-        interval = seconds(unit.get('Unit', 'StartLimitIntervalSec', fallback='10s'))
-        burst = unit.getint('Unit', 'StartLimitBurst', fallback=5)
         beginning, count = self.budgets.get(name, (self.elapsed, 0))
-        if self.elapsed - beginning > interval:
+        if self.elapsed - beginning > unit.interval:
             beginning, count = self.elapsed, 0
-        refused = bool(interval and count >= burst)
+        refused = bool(unit.interval and count >= unit.burst)
         failed = refused or fail_launch
         if refused:
             self.refused += 1
         else:
             self.budgets[name] = (beginning, count + 1)
             if not fail_launch:
-                command = shlex.split(unit['Service']['ExecStart'])
-                self.case.assertEqual(command[:4], ['/usr/bin/python3', '-I', '-S',
-                                                   '/usr/local/lib/homelab-runner/admission.py'])
-                self.case.assertEqual(unit['Service']['User'], 'root')
+                self.case.assertTrue(unit.executable_matches, 'unexpected admission unit executable')
+                self.case.assertTrue(unit.root_user, 'admission unit must run as root')
+                self.case.assertTrue(unit.action, 'unexpected admission unit arguments')
                 if name == self.monitor:
                     self.executed += 1
                 try:
                     with contextlib.redirect_stdout(io.StringIO()):
-                        self.case.invoke(*command[4:])
+                        self.case.invoke(unit.action)
                 except (ValueError, OSError, subprocess.SubprocessError):
                     failed = True
         if failed:
-            for handler in unit.get('Unit', 'OnFailure', fallback='').split():
+            for handler in unit.failure_units:
                 self.start(handler)
 
     def tick(self, *, fail_launch=False):
@@ -418,7 +570,7 @@ class AdmissionMonitor(unittest.TestCase):
         self.assertEqual(scheduler.refused, 0)
         self.assertFalse(self.case.active)
         self.assertEqual(self.case.record()['phase'], 'HELD')
-        self.assertEqual(sum(c[0] == 'stop' for c in self.case.commands), 1)
+        self.assertEqual(self.case.commands.count(('stop',)), 1)
 
     def test_refused_monitor_start_latches_veto_before_dirty(self):
         # Fault injection restores the manager's default budget. OnFailure
@@ -438,7 +590,7 @@ class AdmissionMonitor(unittest.TestCase):
         self.assertEqual(self.case.record()['phase'], 'VETO')
         self.assertEqual(self.case.record()['stop'], 'CLOSED')
         self.assertFalse(self.case.marker.exists())
-        self.assertEqual(sum(c[0] == 'stop' for c in self.case.commands), 1)
+        self.assertEqual(self.case.commands.count(('stop',)), 1)
 
     def test_failed_monitor_launch_latches_and_never_replays_unknown(self):
         scheduler = MonitorScheduler(self.case)
@@ -449,7 +601,7 @@ class AdmissionMonitor(unittest.TestCase):
         self.assertEqual(self.case.record()['phase'], 'VETO')
         self.assertEqual(self.case.record()['stop'], 'UNKNOWN')
         self.assertFalse(self.case.marker.exists())
-        self.assertEqual(sum(c[0] == 'stop' for c in self.case.commands), 1)
+        self.assertEqual(self.case.commands.count(('stop',)), 1)
         self.assertEqual(scheduler.refused, 0, 'failure handler exhausted its start budget')
         self.case.active = False
         self.case.pending_job = True
@@ -461,7 +613,7 @@ class AdmissionMonitor(unittest.TestCase):
         scheduler.tick()
         with self.assertRaises(ValueError): self.case.invoke('--check')
         with self.assertRaises(ValueError): self.case.release()
-        self.assertEqual(sum(c[0] == 'stop' for c in self.case.commands), 1)
+        self.assertEqual(self.case.commands.count(('stop',)), 1)
 
     def test_failed_monitor_waits_for_concurrent_release_before_veto(self):
         scheduler = MonitorScheduler(self.case)
@@ -485,7 +637,7 @@ class AdmissionMonitor(unittest.TestCase):
             try:
                 scheduler.tick(fail_launch=True)
             except BaseException as error:
-                errors.append(error)
+                errors.append(type(error).__name__)
             finally:
                 finished.set()
         worker = threading.Thread(target=failed_start)
@@ -514,92 +666,94 @@ class AdmissionMonitor(unittest.TestCase):
         self.assertEqual(self.case.record()['phase'], 'VETO')
         self.assertFalse(self.case.active)
         self.assertFalse(self.case.marker.exists())
-        self.assertEqual(sum(c[0] == 'stop' for c in self.case.commands), 1)
+        self.assertEqual(self.case.commands.count(('stop',)), 1)
 
 
 class AdmissionHost(unittest.TestCase):
     def setUp(self):
-        self.case = hardening.ResetBehavior()
-        self.case.setUp()
-        self.addCleanup(self.case.doCleanups)
+        self.case = new_reset_fixture(self.addCleanup)
 
     def test_dirty_closes_before_idle_sampling(self):
-        result, calls = self.case.run_case('busy')
-        stops = self.case.mutations(calls)
-        self.assertTrue(stops, 'DIRTY/busy left managed admission open')
-        stop = calls.index(stops[0])
-        probes = [i for i, c in enumerate(calls) if c[0] == 'exec' and c[3:6] == ['/bin/bash', '-p', '-c']]
-        self.assertTrue(probes)
-        self.assertLess(stop, min(probes), 'idle sampling preceded admission closure')
+        measured = measure_reset(self.case, 'busy')
+        self.assertTrue(measured.mutations, 'DIRTY/busy left managed admission open')
+        self.assertTrue(measured.stop_before_probe, 'missing idle probe or probe preceded admission closure')
         self.assertTrue((self.case.state / 'admission-veto').exists())
 
     def test_after_start_failure_no_release_is_delivered(self):
-        result, calls = self.case.run_case('restored-dirty')
-        self.assertNotEqual(result.returncode, 0)
+        measured = measure_reset(self.case, 'restored-dirty')
+        self.assertNotEqual(measured.status, 0)
         self.assertTrue((self.case.state / 'pending').exists())
-        self.assertFalse(any('--release' in c for c in calls))
-        self.assertFalse(any(c[3:5] == ['systemctl', 'is-active'] and c[-1] == 'runner-test.service' for c in calls),
+        self.assertEqual(measured.releases, 0)
+        self.assertFalse(measured.runner_activity_check,
                          'reset waited for an admitting runner before validating restored state')
 
 
 class AdmissionProtocol(unittest.TestCase):
     def setUp(self):
-        self.case = hardening.ResetBehavior()
-        self.case.setUp()
-        self.addCleanup(self.case.doCleanups)
+        self.case = new_reset_fixture(self.addCleanup)
 
     def test_hold_intent_is_durable_before_stop_and_idle(self):
-        result, calls = self.case.run_case('busy')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = measure_reset(self.case, 'busy')
+        self.assertEqual(result.status, 0)
         records = json.loads((self.case.base / 'stop-records').read_text())
         self.assertIsInstance(records['pending'], str)
         self.assertIsInstance(records['admission-veto'], str)
         self.assertTrue(records['pending'].endswith('step=stop-runner\n'))
         self.assertTrue(records['admission-veto'].endswith('stop=UNKNOWN\n'))
-        events = (self.case.base / 'events').read_text().splitlines()
-        stop = next(i for i, e in enumerate(events) if '--hold' in e)
         for name in ('pending', 'admission-veto'):
-            sync_file = events.index(f'sync -f {self.case.state}/{name}')
-            sync_dir = next(i for i in range(sync_file + 1, stop) if events[i] == f'sync -f {self.case.state}')
-            self.assertLess(sync_file, sync_dir)
+            with self.subTest(record=name):
+                self.assertTrue(self.synced_before_hold(name), 'record or directory sync missing before hold')
         self.assertIn('stop=CLOSED', (self.case.state / 'admission-veto').read_text())
         self.assertNotIn('pending', [p.name for p in self.case.state.iterdir()])
-        before = self.case.mutations(calls)
-        result, calls = self.case.run_case('busy')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.case.mutations(calls), before)
+        before = result.mutations
+        result = measure_reset(self.case, 'busy')
+        self.assertEqual(result.status, 0)
+        self.assertEqual(result.mutations, before)
+
+    def synced_before_hold(self, name):
+        events = (self.case.base / 'events').read_text().splitlines()
+        hold = next((i for i, event in enumerate(events) if '--hold' in event), 0)
+        try:
+            record_sync = events.index(f'sync -f {self.case.state}/{name}', 0, hold)
+            events.index(f'sync -f {self.case.state}', record_sync + 1, hold)
+        except ValueError:
+            return False
+        return True
 
     def test_unknown_stop_is_never_retried_and_explicit_readback_settles(self):
         for scenario in ('stop-error', 'stop-timeout', 'still-active', 'service-error'):
             with self.subTest(scenario=scenario):
                 self.case.fresh()
-                result, calls = self.case.run_case(scenario)
-                self.assertNotEqual(result.returncode, 0)
+                result = measure_reset(self.case, scenario)
+                self.assertNotEqual(result.status, 0)
                 self.assertIn('stop=UNKNOWN', (self.case.state / 'admission-veto').read_text())
-                self.assertEqual(len(self.case.mutations(calls)), 1)
+                self.assertEqual(len(result.mutations), 1)
                 for mode in ('--live', '--status', '--dry-run'):
-                    retry, again = self.case.run_case('clean', mode)
-                    self.assertNotEqual(retry.returncode, 0)
-                    self.assertEqual(again, calls)
-                settled, after = self.case.run_case('', '--reconcile-admission')
-                self.assertEqual(settled.returncode, 0, settled.stderr)
-                self.assertEqual(self.case.mutations(after), self.case.mutations(calls))
+                    retry = measure_reset(self.case, 'clean', mode)
+                    self.assertNotEqual(retry.status, 0)
+                    self.assertEqual(retry.calls, result.calls)
+                settled = measure_reset(self.case, '', '--reconcile-admission')
+                self.assertEqual(settled.status, 0)
+                self.assertEqual(settled.mutations, result.mutations)
                 self.assertIn('stop=CLOSED', (self.case.state / 'admission-veto').read_text())
                 self.assertFalse((self.case.state / 'pending').exists())
                 self.assertFalse(list(self.case.state.glob('release-*')))
 
     def test_crash_before_stop_submission_does_not_authorize_resubmission(self):
         path = self.case.base / 'host-admission.sh'
-        original = path.read_text()
-        path.write_text(original.replace('    intent stop-runner', "    exit 71 # synthetic host crash\n    intent stop-runner"))
-        result, calls = self.case.run_case()
-        self.assertEqual(result.returncode, 71)
-        self.assertEqual(self.case.mutations(calls), [])
+        backup = path.with_suffix('.original')
+        backup.write_bytes(path.read_bytes())
+        self.assertTrue(rewrite_fixture(path, ('    intent stop-runner',
+                                             '    exit 71 # synthetic host crash\n    intent stop-runner')),
+                        'stop intent seam missing')
+        result = measure_reset(self.case)
+        self.assertEqual(result.status, 71)
+        self.assertEqual(result.mutations, ())
         self.assertIn('stop=UNKNOWN', (self.case.state / 'admission-veto').read_text())
-        path.write_text(original)
-        retry, again = self.case.run_case()
-        self.assertNotEqual(retry.returncode, 0)
-        self.assertEqual(self.case.mutations(again), [])
+        path.write_bytes(backup.read_bytes())
+        retry = measure_reset(self.case)
+        self.assertNotEqual(retry.status, 0)
+        self.assertEqual(retry.mutations, ())
 
     def test_unknown_worker_durability_failure_cannot_submit_stop(self):
         # Bash ignores errexit inside a function tested by `if ! function`.
@@ -607,22 +761,23 @@ class AdmissionProtocol(unittest.TestCase):
         pct = self.case.bin / 'pct'
         pct.write_text(pct.read_text().replace("scenario != 'clean'", 'False'))
         sync = self.case.bin / 'sync'
-        original = sync.read_text()
+        backup = sync.with_suffix('.original')
+        backup.write_bytes(sync.read_bytes())
         for target in ('admission-veto', 'pending'):
             with self.subTest(target=target):
                 self.case.fresh()
-                sync.write_text(original + '\n[[ $2 != "$RUNNER_CASE/state-dir/' + target + '" ]]\n')
-                result, calls = self.case.run_case('probe-error')
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(self.case.mutations(calls), [], 'stop submitted without durable veto/intent')
+                sync.write_text(backup.read_text() + '\n[[ $2 != "$RUNNER_CASE/state-dir/' + target + '" ]]\n')
+                result = measure_reset(self.case, 'probe-error')
+                self.assertNotEqual(result.status, 0)
+                self.assertEqual(result.mutations, (), 'stop submitted without durable veto/intent')
 
     def test_release_crash_boundaries_keep_runner_stopped(self):
         path = self.case.base / 'host-admission.sh'
-        original = path.read_text()
+        backup = path.with_suffix('.original')
+        backup.write_bytes(path.read_bytes())
         for point in ('completion', 'settlement', 'authorization', 'delivery', 'readback'):
             with self.subTest(point=point):
                 self.case.fresh()
-                body = original
                 anchors = {
                     'completion': '    admission_record "$STATE_DIR/completed-$token" "$release_identity"',
                     'settlement': '    admission_record "$STATE_DIR/release-$token" "$release_identity"',
@@ -630,50 +785,49 @@ class AdmissionProtocol(unittest.TestCase):
                     'delivery': '    result=$(admission_guest --status) || refuse \'release read-back UNKNOWN\'',
                     'readback': '    intent start-runner',
                 }
-                body = body.replace(anchors[point], '    exit 72 # synthetic crash\n' + anchors[point])
-                path.write_text(body)
-                result, calls = self.case.run_case()
-                self.assertEqual(result.returncode, 72, result.stderr)
-                self.assertFalse(any(c[3:5] == ['systemctl', 'start'] for c in calls))
+                self.assertTrue(rewrite_fixture(path, (anchors[point],
+                                                       '    exit 72 # synthetic crash\n' + anchors[point])),
+                                'release crash seam missing')
+                result = measure_reset(self.case)
+                self.assertEqual(result.status, 72)
+                self.assertEqual(result.starts, 0)
                 self.assertTrue((self.case.base / 'runner-stopped').exists())
-                path.write_text(original)
-                before = self.case.mutations(calls)
-                retry, after = self.case.run_case('clean')
-                self.assertEqual(self.case.mutations(after), before)
+                path.write_bytes(backup.read_bytes())
+                before = result.mutations
+                retry = measure_reset(self.case, 'clean')
+                self.assertEqual(retry.mutations, before)
 
     def test_release_bound_to_completion_and_readback_before_start(self):
-        result, calls = self.case.run_case()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = measure_reset(self.case)
+        self.assertEqual(result.status, 0)
         completed = list(self.case.state.glob('completed-*'))
         release = list(self.case.state.glob('release-*'))
         self.assertEqual(len(completed), 1)
         self.assertEqual(len(release), 1)
         self.assertEqual(completed[0].read_bytes(), release[0].read_bytes())
-        delivery = next(i for i, c in enumerate(calls) if '--release' in c)
-        start = next(i for i, c in enumerate(calls) if c[3:5] == ['systemctl', 'start'])
-        self.assertLess(delivery, start)
-        self.assertTrue(any('--status' in c for c in calls[delivery+1:start]))
+        self.assertTrue(result.release_before_start, 'release did not precede start')
+        self.assertTrue(result.status_between_release_and_start, 'missing read-back before start')
         self.assertFalse((self.case.state / 'pending').exists())
 
     def test_read_only_modes_do_not_consume_release_or_close(self):
         for mode in (None, '--status', '--dry-run'):
             self.case.fresh()
-            result, calls = self.case.run_case('busy', mode)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(self.case.mutations(calls), [])
+            result = measure_reset(self.case, 'busy', mode)
+            self.assertEqual(result.status, 0)
+            self.assertEqual(result.mutations, ())
             self.assertEqual([p.name for p in self.case.state.iterdir()], ['reset.lock'])
 
     def test_bad_notifications_and_protected_targets_reach_nothing(self):
         for mode in ('--dirty', '--notify', '--release', '--hold', '--dirty=900002'):
-            result, calls = self.case.run_case(mode=mode)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(calls, [])
+            result = measure_reset(self.case, mode=mode)
+            self.assertNotEqual(result.status, 0)
+            self.assertEqual(result.calls, ())
         for vmid in (101, 210, 3990, 4000, 4999):
             self.case.fresh()
             self.case.configure_vmid(vmid, forbid_calls=True)
-            result, calls = self.case.run_case()
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(calls, [])
+            result = measure_reset(self.case)
+            self.assertNotEqual(result.status, 0)
+            self.assertEqual(result.calls, ())
 
     def test_storage_drift_refuses_before_hold(self):
         good = 'rootfs: synthetic:volume\nunprivileged: 1\nhostname: example.invalid\n'
@@ -681,33 +835,34 @@ class AdmissionProtocol(unittest.TestCase):
             with self.subTest(side=side):
                 self.case.fresh()
                 (self.case.base / (side + '-config')).write_text(good.replace('synthetic:volume', 'synthetic:other'))
-                result, calls = self.case.run_case()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(self.case.mutations(calls), [])
+                result = measure_reset(self.case)
+                self.assertNotEqual(result.status, 0)
+                self.assertEqual(result.mutations, ())
                 (self.case.base / (side + '-config')).unlink()
-        body = (self.case.bin / 'pct').read_text()
-        (self.case.bin / 'pct').write_text(body.replace("if command == 'config':", """if command == 'config':
+        pct = self.case.bin / 'pct'
+        pct.write_text(pct.read_text().replace("if command == 'config':", """if command == 'config':
     countfile = base / 'config-count'
     count = int(countfile.read_text()) + 1 if countfile.exists() else 1
     countfile.write_text(str(count))
     if count > 2:
         print('rootfs: synthetic:changed\\nunprivileged: 1\\nhostname: example.invalid')
         sys.exit(0)"""))
-        result, calls = self.case.run_case()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.case.mutations(calls), [])
+        result = measure_reset(self.case)
+        self.assertNotEqual(result.status, 0)
+        self.assertEqual(result.mutations, ())
 
     def test_generation_or_release_readback_mismatch_never_starts(self):
         pct = self.case.bin / 'pct'
-        original = pct.read_text()
+        backup = pct.with_suffix('.original')
+        backup.write_bytes(pct.read_bytes())
         for before, after in (("session = 'b' * 64", "session = 'a' * 64"),
                               ("'released:' + release.read_text()", "'released:' + 'c' * 64")):
             with self.subTest(mismatch=before):
                 self.case.fresh()
-                pct.write_text(original.replace(before, after))
-                result, calls = self.case.run_case()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(any(c[3:5] == ['systemctl', 'start'] for c in calls))
+                pct.write_text(backup.read_text().replace(before, after))
+                result = measure_reset(self.case)
+                self.assertNotEqual(result.status, 0)
+                self.assertEqual(result.starts, 0)
                 self.assertTrue((self.case.state / 'pending').exists())
 
 
@@ -737,18 +892,20 @@ class AdmissionTrust(unittest.TestCase):
                     with self.assertRaises(ValueError): module.protected(path, 0o600)
 
     def test_units_require_root_precheck_and_independent_timer(self):
-        dropin = (hardening.DEPLOY / '30-admission.conf').read_text()
-        self.assertIn('ExecStartPre=+/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py --check', dropin)
-        for name in ('homelab-runner-admission.service', 'homelab-runner-witness.service', 'homelab-runner-egress.service'):
-            self.assertIn(name, dropin)
-        self.assertIn('SendSIGKILL=no', dropin)
-        self.assertIn('Restart=no', dropin)
-        monitor = (hardening.DEPLOY / 'homelab-runner-admission-monitor.service').read_text()
-        self.assertIn('User=root', monitor)
-        self.assertIn('admission.py --monitor', monitor)
-        timer = (hardening.DEPLOY / 'homelab-runner-admission-monitor.timer').read_text()
-        self.assertIn('OnUnitInactiveSec=500ms', timer)
-        self.assertIn('OnBootSec=1s', timer)
+        for name, markers in (
+                ('30-admission.conf', (
+                    'ExecStartPre=+/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py --check',
+                    'homelab-runner-admission.service', 'homelab-runner-witness.service',
+                    'homelab-runner-egress.service', 'SendSIGKILL=no', 'Restart=no')),
+                ('homelab-runner-admission-monitor.service', ('User=root', 'admission.py --monitor')),
+                ('homelab-runner-admission-monitor.timer', ('OnUnitInactiveSec=500ms', 'OnBootSec=1s'))):
+            with self.subTest(unit=name):
+                self.assertTrue(unit_has_markers(name, markers), 'required admission unit setting missing')
+
+
+def unit_has_markers(name, markers):
+    text = (hardening.DEPLOY / name).read_text()
+    return all(marker in text for marker in markers)
 
 
 # New behavior plus the stop/intent guards relocated from the STUCK path.
@@ -823,18 +980,21 @@ ADMISSION_MUTANTS = [
 ]
 
 
-def admission_mutant(target):
-    name, source, needle, replacement, suite, method = target
+@fixture_measurement
+def install_admission_mutant(source, needle, replacement):
     original = hardening.source_text(source)
     if original.count(needle) != 1:
-        return name, 'ineffective/ambiguous anchor', 0, []
+        return 'ineffective/ambiguous anchor'
     changed = original.replace(needle, replacement)
     if source.endswith('.py'):
-        compile(changed, source, 'exec')
+        try:
+            compile(changed, source, 'exec')
+        except SyntaxError:
+            return 'invalid Python syntax'
     elif source.endswith('.sh'):
         syntax = subprocess.run(['bash', '-n'], input=changed, text=True, capture_output=True)
         if syntax.returncode:
-            return name, 'invalid shell syntax', 0, []
+            return 'invalid shell syntax'
     else:
         # Units are data, not shell. Parse them before running the scheduler
         # oracle; a malformed unit is not a behavioral mutation kill.
@@ -842,12 +1002,24 @@ def admission_mutant(target):
         try:
             parser.read_string(changed)
         except configparser.Error:
-            return name, 'invalid unit syntax', 0, []
+            return 'invalid unit syntax'
+    hardening.SOURCE_CACHE[source] = changed
+    return ''
+
+
+def admission_mutant(target):
+    name, source, suite, method = target[0], target[1], target[4], target[5]
+    syntax = install_admission_mutant(*target[1:4])
+    del target
+    if syntax:
+        return name, syntax, 0, 0
     outcome = unittest.TestResult()
     outcome.failfast = True
-    with mock.patch.dict(hardening.SOURCE_CACHE, {source: changed}):
+    try:
         globals()[suite](method).run(outcome)
-    return name, '', len(outcome.failures), [detail for _, detail in outcome.errors]
+        return name, '', len(outcome.failures), len(outcome.errors)
+    finally:
+        hardening.SOURCE_CACHE.pop(source)
 
 
 class AdmissionMutations(unittest.TestCase):
@@ -858,35 +1030,40 @@ class AdmissionMutations(unittest.TestCase):
         for name, syntax, failures, errors in results:
             with self.subTest(mutant=name):
                 self.assertEqual(syntax, '')
-                self.assertEqual(errors, [], 'harness error is not a mutation kill')
+                self.assertEqual(errors, 0, 'harness error is not a mutation kill')
                 self.assertGreater(failures, 0, 'surviving admission mutant')
         print(f'Admission mutants: {len(results)} killed, 0 survivors', flush=True)
 
 
+@fixture_measurement
+def measure_witness_admission(damage):
+    case = hardening.WitnessBehavior()
+    case.setUp()
+    try:
+        (case.state / 'gap').unlink(missing_ok=True)
+        case.put('jobs-seen', '1\n' if damage == 'dirty' else '0\n')
+        case.put('generation', '1\n')
+        case.put('observer-active', '2\n' if damage == 'generation' else '1\n')
+        case.put('clean-baseline', 'other\n0\n' if damage == 'baseline' else 'clean-synthetic\n0\n')
+        case.put('scan-progress', f'1\n{case.now - (3_000_000_000 if damage == "stale" else 0)}\n')
+        if damage == 'gap': case.put('gap', '1\n')
+        result = case.run_witness('--read-admission', 'clean-synthetic')
+        return result.returncode == 0, result.stdout == ('1\n' if damage == 'clean' else '')
+    finally:
+        case.doCleanups()
+
+
 class AdmissionWitness(unittest.TestCase):
     def test_coherent_clean_generation_only(self):
-        case = hardening.WitnessBehavior()
-        case.setUp()
-        self.addCleanup(case.doCleanups)
         for damage in ('clean', 'dirty', 'gap', 'stale', 'generation', 'baseline'):
             with self.subTest(damage=damage):
-                (case.state / 'gap').unlink(missing_ok=True)
-                case.put('jobs-seen', '1\n' if damage == 'dirty' else '0\n')
-                case.put('generation', '1\n')
-                case.put('observer-active', '2\n' if damage == 'generation' else '1\n')
-                case.put('clean-baseline', 'other\n0\n' if damage == 'baseline' else 'clean-synthetic\n0\n')
-                case.put('scan-progress', f'1\n{case.now - (3_000_000_000 if damage == "stale" else 0)}\n')
-                if damage == 'gap': case.put('gap', '1\n')
-                result = case.run_witness('--read-admission', 'clean-synthetic')
-                self.assertEqual(result.returncode == 0, damage == 'clean', result.stderr)
-                self.assertEqual(result.stdout, '1\n' if damage == 'clean' else '')
+                self.assertEqual(measure_witness_admission(damage), (damage == 'clean', True),
+                                 'unexpected witness admission reply')
 
 
 class AdmissionComposition(unittest.TestCase):
     def test_actual_host_guest_protocol_across_reset(self):
-        case = hardening.ResetBehavior()
-        case.setUp()
-        self.addCleanup(case.doCleanups)
+        case = new_reset_fixture(self.addCleanup)
         base = case.base
         guest = base / 'guest'
         guest.mkdir(mode=0o700)
@@ -926,28 +1103,49 @@ elif args[0] == 'is-active': sys.exit(0 if active.exists() else 1)
 else: sys.exit(99)
 ''')
         ctl.chmod(0o755)
-        body = hardening.source_text('admission.py')
-        for original, replacement in (("STATE = Path('/var/lib/homelab-runner-admission')", f'STATE = Path({str(guest / "state")!r})'),
-                                      ("RUNTIME = Path('/run/homelab-runner-admission')", f'RUNTIME = Path({str(guest / "runtime")!r})'),
-                                      ("CONFIG = Path('/etc/homelab-runner/admission.conf')", f'CONFIG = Path({str(config)!r})'),
-                                      ("WITNESS = '/usr/local/lib/homelab-runner/job-witness.sh'", f'WITNESS = {str(witness)!r}'),
-                                      ('ROOT_UID = ROOT_GID = 0', 'ROOT_UID, ROOT_GID = os.getuid(), os.getgid()'),
-                                      ('*, boundary=None', f'*, boundary=Path({str(base)!r})'),
-                                      ('if os.geteuid() != 0:', 'if False:'),
-                                      ("['/usr/bin/systemctl', *args]", f'[{str(ctl)!r}, *args]')):
-            self.assertIn(original, body)
-            body = body.replace(original, replacement)
-        clock = guest / 'clock'
-        set_time(clock, 10_000_000_000)
-        gate.write_text(script_clock(body, 'TOKEN = re.compile', clock))
-        def invoke(*args):
-            result = subprocess.run(['/usr/bin/python3', '-I', '-S', str(gate), *args], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-        invoke('--boot')
+        self.assertTrue(self.prepare_composed_gate(gate, config, witness, ctl, base),
+                        'composed guest source seam missing')
+        self.assertEqual(self.invoke_guest(gate, '--boot'), 0, 'composed guest boot failed')
         # A local monitor and the host share the same stop intent: only one
         # underlying stop is submitted, even when both observe this generation.
-        invoke('--monitor')
-        pct = case.bin / 'pct'
+        self.assertEqual(self.invoke_guest(gate, '--monitor'), 0, 'composed guest monitor failed')
+        self.wire_guest_transport(case.bin / 'pct', gate, ctl)
+        self.assertEqual(measure_reset(case).status, 0, 'composed host reset failed')
+        self.assertEqual(self.guest_service_counts(guest), (1, 1), 'unexpected guest stops or starts')
+        self.assertTrue((guest / 'active').exists())
+        self.assertFalse((case.state / 'pending').exists())
+        self.assertEqual(json.loads((guest / 'state/admission.json').read_text())['phase'], 'RELEASED')
+        self.assertTrue(list(case.state.glob('release-*')))
+
+    @staticmethod
+    def prepare_composed_gate(gate, config, witness, ctl, base):
+        guest = gate.parent
+        edits = (
+            ("STATE = Path('/var/lib/homelab-runner-admission')", f'STATE = Path({str(guest / "state")!r})'),
+            ("RUNTIME = Path('/run/homelab-runner-admission')", f'RUNTIME = Path({str(guest / "runtime")!r})'),
+            ("CONFIG = Path('/etc/homelab-runner/admission.conf')", f'CONFIG = Path({str(config)!r})'),
+            ("WITNESS = '/usr/local/lib/homelab-runner/job-witness.sh'", f'WITNESS = {str(witness)!r}'),
+            ('ROOT_UID = ROOT_GID = 0', 'ROOT_UID, ROOT_GID = os.getuid(), os.getgid()'),
+            ('*, boundary=None', f'*, boundary=Path({str(base)!r})'),
+            ('if os.geteuid() != 0:', 'if False:'),
+            ("['/usr/bin/systemctl', *args]", f'[{str(ctl)!r}, *args]'),
+        )
+        if not rewrite_fixture(gate, *edits, source=hardening.source_text('admission.py')):
+            return False
+        clock = guest / 'clock'
+        set_time(clock, 10_000_000_000)
+        body = gate.read_text()
+        if body.count('TOKEN = re.compile') != 1:
+            return False
+        gate.write_text(script_clock(body, 'TOKEN = re.compile', clock))
+        return True
+
+    @staticmethod
+    def invoke_guest(gate, mode):
+        return measure_command(['/usr/bin/python3', '-I', '-S', str(gate), mode])[0]
+
+    @staticmethod
+    def wire_guest_transport(pct, gate, ctl):
         code = pct.read_text().replace("    if sub[0] == '/usr/bin/python3'", f'''    if sub[0] == '/usr/bin/python3':
         import subprocess
         sys.exit(subprocess.run(['/usr/bin/python3', '-I', '-S', {str(gate)!r}, *sub[4:]]).returncode)
@@ -959,15 +1157,11 @@ else: sys.exit(99)
     import subprocess
     sys.exit(subprocess.run(['/usr/bin/python3', '-I', '-S', {str(gate)!r}, '--boot']).returncode)''')
         pct.write_text(code)
-        result, calls = case.run_case()
-        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @staticmethod
+    def guest_service_counts(guest):
         commands = [json.loads(line) for line in (guest / 'calls').read_text().splitlines()]
-        self.assertEqual(sum(c[0] == 'stop' for c in commands), 1)
-        self.assertEqual(sum(c[0] == 'start' for c in commands), 1)
-        self.assertTrue((guest / 'active').exists())
-        self.assertFalse((case.state / 'pending').exists())
-        self.assertEqual(json.loads((guest / 'state/admission.json').read_text())['phase'], 'RELEASED')
-        self.assertTrue(list(case.state.glob('release-*')))
+        return sum(c[0] == 'stop' for c in commands), sum(c[0] == 'start' for c in commands)
 
 
 # HOSTLOCK: real host scripts with synthetic transport responses.
@@ -1029,7 +1223,7 @@ if {condition}:
 ''', 1)
 
 
-def with_uptime_rounding_clock(source, elapsed, condition='true'):
+def install_uptime_rounding_clock(path, elapsed, condition='true'):
     # Bash reads at uptime 200.001, Python samples BOOTTIME at 1200.0488,
     # and then reads uptime at 200.0490. Each uptime read drops its fraction
     # below 10 ms. Advance BOOTTIME only once the reply is ready for acceptance.
@@ -1038,10 +1232,10 @@ def with_uptime_rounding_clock(source, elapsed, condition='true'):
     boot = '    return time.clock_gettime(time.CLOCK_BOOTTIME)'
     sample = '            line = uptime.readline()'
     accept = '        remaining = deadline - boottime()'
-    for anchor in (start, watchdog, boot, sample, accept):
-        if source.count(anchor) != 1:
-            raise AssertionError(f'clock seam requires exactly one {anchor!r}')
-    return (source.replace(start, f'''\
+    source = path.read_text()
+    if any(source.count(anchor) != 1 for anchor in (start, watchdog, boot, sample, accept)):
+        return False
+    path.write_text(source.replace(start, f'''\
     local -x RUNNER_TEST_ROUNDING_CLOCK=
     if {condition}; then
         RUNNER_TEST_ROUNDING_CLOCK=1
@@ -1060,6 +1254,7 @@ def with_uptime_rounding_clock(source, elapsed, condition='true'):
         if os.environ.pop("RUNNER_TEST_ROUNDING_CLOCK", ""):
             time.clock_gettime = lambda _clock: 1200.001 + {elapsed!r}
 {accept}'''))
+    return True
 
 
 class HostObservationLimits(unittest.TestCase):
@@ -1068,12 +1263,13 @@ class HostObservationLimits(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.helper = self.base / 'host-admission.sh'
-        self.source = hardening.source_text('host-admission.sh')
+        self.template = self.base / 'host-admission.original'
+        self.template.write_text(hardening.source_text('host-admission.sh'))
 
     def prepare_observation(self, transport, budget):
         # Scale only the read-only budget. On the old implementation map its
         # whole-second duration onto the same real timeout proportionally.
-        self.helper.write_text(with_observation_budget(self.source, budget)
+        self.helper.write_text(with_observation_budget(self.template.read_text(), budget)
                                .replace('SECONDS + 100', 'SECONDS + 1')
                                .replace('SECONDS', '$(legacy_seconds)'))
         pct = self.base / 'pct'
@@ -1104,15 +1300,21 @@ legacy_seconds() {
 admission_guest "${@:3}"
 ''', 'bash', str(self.base), '' if legacy_offset is None else str(legacy_offset), mode]
 
-    def observation_env(self):
-        return dict(os.environ, PATH=f'{self.base}:/usr/bin:/bin', RUNNER_CASE=str(self.base))
+    def observation_env(self, **overrides):
+        return dict(os.environ, PATH=f'{self.base}:/usr/bin:/bin', RUNNER_CASE=str(self.base)) | overrides
 
-    def observe(self, transport, budget, *, legacy_offset=None):
+    @fixture_measurement
+    def measure_observation(self, expected=b'', *, legacy_offset=None, isolated_path=False):
+        options = {'executable': '/bin/bash'} if isolated_path else {}
+        env = self.observation_env(PATH=str(self.base)) if isolated_path else self.observation_env()
+        return measure_command(self.observation_command(legacy_offset), expected=expected, timeout=5,
+                               env=env, **options)
+
+    def observe(self, transport, budget, expected=b'', *, legacy_offset=None):
         self.prepare_observation(transport, budget)
         start = time.monotonic()
-        result = subprocess.run(self.observation_command(legacy_offset), env=self.observation_env(),
-                                capture_output=True, timeout=5)
-        return result, time.monotonic() - start
+        status, matched, size = self.measure_observation(expected, legacy_offset=legacy_offset)
+        return status, matched, size, time.monotonic() - start
 
     def prepare_setup_probe(self, *, stall_mktemp=False):
         self.prepare_observation("print('ready')", 0.4 if stall_mktemp else 2)
@@ -1136,48 +1338,51 @@ mktemp() { trace_setup_utility mktemp; builtin command mktemp "$@"; }
 rm() { trace_setup_utility rm; builtin command rm "$@"; }
 cat() { trace_setup_utility cat; builtin command cat "$@"; }
 ''')
-        command = self.observation_command()
-        command[4] = 'exec 8<&0\n' + command[4]
-        env = self.observation_env()
         if stall_mktemp:
-            env['STALL_MKTEMP'] = '1'
             python = self.base / 'python3'
             python.write_text('#!/bin/bash\nexec /usr/bin/sleep 10\n')
             python.chmod(0o755)
-        return command, env
 
-    def test_observation_setup_runs_no_external_utilities(self):
-        command, env = self.prepare_setup_probe()
-        result = subprocess.run(command, env=env, capture_output=True, timeout=5)
-        self.assertEqual((result.returncode, result.stdout), (0, b'ready\n'))
-        calls = self.base / 'setup-utilities'
-        self.assertEqual(calls.read_text().splitlines() if calls.exists() else [], [])
+    @fixture_measurement
+    def measure_setup_probe(self, *, stall_mktemp=False):
+        command = self.observation_command()
+        command[4] = 'exec 8<&0\n' + command[4]
+        env = self.observation_env(STALL_MKTEMP='1') if stall_mktemp else self.observation_env()
+        if not stall_mktemp:
+            status, matched, _ = measure_command(command, expected=b'ready\n', env=env, timeout=5)
+            return status, matched, count_lines(self.base / 'setup-utilities')
 
-    def test_stalled_setup_utility_cannot_extend_reset_lock(self):
-        command, env = self.prepare_setup_probe(stall_mktemp=True)
         start = time.monotonic()
         with subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
                 limit = start + 0.4 + 0.5 + 0.35  # Budget, teardown and harness tolerance.
-                try:
-                    status = process.wait(timeout=max(0, limit - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    status = None
-                reacquire = subprocess.run(
-                    ['flock', '-n', str(self.base / 'lock'), 'true']).returncode
-                self.assertEqual((status, reacquire), (137, 0))
-                self.assertEqual(process.stdout.read(), b'')
+                status = wait_status(process, limit)
+                reacquire = self.lock_status()
             finally:
                 process.stdin.close()
+            return status, reacquire, len(process.stdout.read())
+
+    def test_observation_setup_runs_no_external_utilities(self):
+        self.prepare_setup_probe()
+        self.assertEqual(self.measure_setup_probe(), (0, True, 0),
+                         'setup did not return the expected reply without utilities')
+
+    def test_stalled_setup_utility_cannot_extend_reset_lock(self):
+        self.prepare_setup_probe(stall_mktemp=True)
+        self.assertEqual(self.measure_setup_probe(stall_mktemp=True), (137, 0, 0),
+                         'stalled setup did not exit cleanly and release the lock')
+
+    def lock_status(self):
+        return measure_command(['flock', '-n', str(self.base / 'lock'), 'true'])[0]
 
     @contextlib.contextmanager
     def lifecycle_probe(self, *, wait_for_lease=False):
         # Adopt orphans independently of the supervisor, including on SIGKILL.
         libc = ctypes.CDLL(None)
         previous = ctypes.c_int()
-        self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
-        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+        if libc.prctl(37, ctypes.byref(previous), 0, 0, 0) or libc.prctl(36, 1, 0, 0, 0):
+            raise FixtureMeasurementError("cannot become a fixture subreaper")
         try:
             command = self.observation_command()
             if wait_for_lease:
@@ -1203,76 +1408,109 @@ cat() { trace_setup_utility cat; builtin command cat "$@"; }
                                 os.waitpid(pid, 0)
                         path.unlink()
         finally:
-            self.assertEqual(libc.prctl(36, previous.value, 0, 0, 0), 0)
+            if libc.prctl(36, previous.value, 0, 0, 0):
+                raise FixtureMeasurementError("cannot restore fixture subreaper state")
 
     def recorded_pids(self, *names):
         paths = [self.base / f'{name}-pid' for name in names]
         deadline = time.monotonic() + 2
         while not all(path.exists() and path.stat().st_size for path in paths):
-            self.assertLess(time.monotonic(), deadline, f'missing PID records for {names}')
+            if time.monotonic() >= deadline:
+                return ()
             time.sleep(0.005)
         return [int(path.read_text()) for path in paths]
 
-    def fixture_identity_matches(self, pid, matches):
+    def fixture_identity_matches(self, pid, coordinator):
         proc = Path('/proc', str(pid))
         try:
             args = (proc / 'cmdline').read_bytes().split(b'\0')
             env = (proc / 'environ').read_bytes().split(b'\0')
-            return matches(proc, args) and os.fsencode(f'RUNNER_CASE={self.base}') in env
+            if os.fsencode(f'RUNNER_CASE={self.base}') not in env:
+                return False
+            if coordinator is None:
+                return (len(args) > 4 and args[1:4] == [b'-I', b'-S', b'-c']
+                        and b'PR_SET_CHILD_SUBREAPER' in args[4])
+            expected_args = list(map(os.fsencode, self.observation_command()[1:])) + [b'']
+            stat_fields = (proc / 'stat').read_bytes().rpartition(b') ')[2].split()
+            return (args[1:] == expected_args and
+                    stat_fields[1:3] == [os.fsencode(str(coordinator)), os.fsencode(str(pid))])
         except OSError:
             return False
 
-    @contextlib.contextmanager
-    def verified_fixture_pidfd(self, pid, role, matches):
+    def open_verified_fixture_pidfd(self, pid, *, coordinator=None):
         try:
             handle = os.pidfd_open(pid)
         except OSError:
-            self.fail(f'could not open fixture {role} pidfd')
+            return None, 'could not open pidfd'
+        verified = False
         try:
-            self.assertTrue(self.fixture_identity_matches(pid, matches),
-                            f'fixture {role} identity mismatch')
+            if not self.fixture_identity_matches(pid, coordinator):
+                return None, 'identity mismatch'
             poller = select.poll()
             poller.register(handle, select.POLLIN)
-            self.assertFalse(bool(poller.poll(0)), f'fixture {role} already exited')
-            yield handle
+            if poller.poll(0):
+                return None, 'already exited'
+            verified = True
+            return handle, 'verified'
         finally:
-            os.close(handle)
+            if not verified:
+                os.close(handle)
+
+    def try_signal_supervisor(self, pid, sig):
+        handle, identity = self.open_verified_fixture_pidfd(pid)
+        if handle is not None:
+            try:
+                signal.pidfd_send_signal(handle, sig)
+            finally:
+                os.close(handle)
+        return identity
 
     def signal_supervisor(self, pid, sig):
-        def matches(_proc, args):
-            return (len(args) > 4 and args[1:4] == [b'-I', b'-S', b'-c']
-                    and b'PR_SET_CHILD_SUBREAPER' in args[4])
+        self.assertEqual(self.try_signal_supervisor(pid, sig), 'verified',
+                         'fixture supervisor identity check failed')
 
-        with self.verified_fixture_pidfd(pid, 'supervisor', matches) as handle:
-            signal.pidfd_send_signal(handle, sig)
+    @fixture_measurement
+    def spawn_identity_control(self, probe):
+        flags, program, run_case = {
+            'arguments': (['-c'], '# synthetic-argument', str(self.base)),
+            'inline code': (['-I', '-S', '-c'], '# synthetic-inline-code', str(self.base)),
+            'environment': (['-I', '-S', '-c'], '# PR_SET_CHILD_SUBREAPER', '/unrelated'),
+        }[probe]
+        python = '/usr/bin/python3'
+        with open(os.devnull, 'wb') as sink:
+            return os.posix_spawn(
+                python, [python, *flags, program + '\nimport time; time.sleep(30)'],
+                {'SYNTHETIC_SENTINEL': 'synthetic-unrelated-value', 'RUNNER_CASE': run_case},
+                file_actions=[(os.POSIX_SPAWN_DUP2, sink.fileno(), fd) for fd in (1, 2)],
+            )
+
+    def measure_identity_rejection(self, pid, tb_locals):
+        output = io.StringIO()
+        with mock.patch.object(signal, 'pidfd_send_signal') as send:
+            # The callback uses the PID as its only process data.
+            def reject(target_pid=pid, case=self):
+                case.signal_supervisor(target_pid, signal.SIGSTOP)
+
+            test = unittest.FunctionTestCase(reject)
+            options = {'tb_locals': True} if tb_locals else {}
+            result = unittest.TextTestRunner(stream=output, **options).run(test)
+        rendered = output.getvalue()
+        return (len(result.failures), len(result.errors), send.call_count,
+                'identity mismatch' in rendered, diagnostic_leaks(rendered))
 
     def test_supervisor_identity_failure_omits_process_data(self):
-        sentinel = 'synthetic-unrelated-value'
-        for probe, args, env in (('arguments', ['-c', '# synthetic-argument'], {}),
-                                 ('inline code', ['-I', '-S', '-c', '# synthetic-inline-code'], {}),
-                                 ('environment', ['-I', '-S', '-c', '# PR_SET_CHILD_SUBREAPER'],
-                                  {'RUNNER_CASE': '/unrelated'})):
+        for probe in ('arguments', 'inline code', 'environment'):
             with self.subTest(probe=probe):
-                with subprocess.Popen(
-                    ['/usr/bin/python3', *args[:-1], args[-1] + '\nimport time; time.sleep(30)'],
-                    env={'SYNTHETIC_SENTINEL': sentinel, 'RUNNER_CASE': str(self.base), **env},
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                ) as process:
-                    try:
-                        for tb_locals in (False, True):
-                            with self.subTest(tb_locals=tb_locals):
-                                output = io.StringIO()
-                                with mock.patch.object(signal, 'pidfd_send_signal') as send:
-                                    test = unittest.FunctionTestCase(
-                                        lambda: self.signal_supervisor(process.pid, signal.SIGSTOP))
-                                    result = unittest.TextTestRunner(
-                                        stream=output, tb_locals=tb_locals).run(test)
-                                send.assert_not_called()
-                                self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
-                                self.assertFalse(sentinel in output.getvalue(), 'environment leaked')
-                                self.assertFalse(args[-1] in output.getvalue(), 'command line leaked')
-                    finally:
-                        process.kill()
+                pid = self.spawn_identity_control(probe)
+                try:
+                    for tb_locals in (False, True):
+                        with self.subTest(tb_locals=tb_locals):
+                            self.assertEqual(self.measure_identity_rejection(pid, tb_locals),
+                                             (1, 0, 0, True, ()), 'unsafe identity rejection diagnostic')
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
 
     def delayed_exec(self, stage, *, terminate=False):
         budget = 4 if terminate else 0.40
@@ -1292,6 +1530,20 @@ exec /usr/bin/python3 "$@"
 ''')
         supervisor.chmod(0o755)
         executable = self.base / 'pct' if stage == 'transport' else validator
+        limit = 0.50 if terminate else budget + 0.35
+        attempted, recorded, identity, status, reacquire, survived, elapsed, size = (
+            self.measure_delayed_exec(stage, executable, terminate, limit))
+        self.assertTrue(attempted, 'fixture never tried to exec the leased file')
+        self.assertTrue(recorded, 'leased child PID missing')
+        self.assertEqual(identity, 'verified', 'fixture supervisor identity check failed')
+        print(f'launch stage={stage} signal={terminate} elapsed={elapsed:.3f}s '
+              f'status={status} reacquire={reacquire} survived={survived}', flush=True)
+        self.assertEqual((status, reacquire, survived), (143 if terminate else 124, 0, False))
+        self.assertLess(elapsed, limit)
+        self.assertEqual(size, 0)
+
+    @fixture_measurement
+    def measure_delayed_exec(self, stage, executable, terminate, limit):
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
         try:
             with self.lifecycle_probe(wait_for_lease=True) as process, executable.open('r+b') as lease:
@@ -1300,31 +1552,27 @@ exec /usr/bin/python3 "$@"
                 start = time.monotonic()
                 process.stdin.write(b'\n')
                 process.stdin.flush()
-                self.assertIsNotNone(signal.sigtimedwait({signal.SIGIO}, 2),
-                                     f'{stage} never tried to exec the leased file')
-                supervisor_pid, = self.recorded_pids('supervisor')
+                if signal.sigtimedwait({signal.SIGIO}, 2) is None:
+                    return False, False, None, None, None, None, 0, 0
+                pids = self.recorded_pids('supervisor')
+                if not pids:
+                    return True, False, None, None, None, None, 0, 0
+                supervisor_pid, = pids
                 child_list = Path(f'/proc/{supervisor_pid}/task/{supervisor_pid}/children')
                 children = [int(pid) for pid in child_list.read_text().split()]
-                child, = [pid for pid in children
-                          if (os.getpgid(pid) == pid) == (stage == 'transport')]
+                children = [pid for pid in children if (os.getpgid(pid) == pid) == (stage == 'transport')]
+                if len(children) != 1:
+                    return True, False, None, None, None, None, 0, 0
+                child, = children
+                identity = 'verified'
                 if terminate:
                     start = time.monotonic()
-                    self.signal_supervisor(supervisor_pid, signal.SIGTERM)
-                limit = 0.50 if terminate else budget + 0.35
-                try:
-                    status = process.wait(timeout=max(0, start + limit - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    status = None
+                    identity = self.try_signal_supervisor(supervisor_pid, signal.SIGTERM)
+                status = wait_status(process, start + limit)
                 elapsed = time.monotonic() - start
-                reacquire = subprocess.run(['flock', '-n', str(self.base / 'lock'), 'true'],
-                                           check=False).returncode
+                reacquire = self.lock_status()
                 survived = Path(f'/proc/{child}').exists()
-                print(f'launch stage={stage} signal={terminate} elapsed={elapsed:.3f}s '
-                      f'status={status} reacquire={reacquire} survived={survived}', flush=True)
-                self.assertEqual((status, reacquire, survived),
-                                 (143 if terminate else 124, 0, False))
-                self.assertLess(elapsed, limit)
-                self.assertEqual(process.stdout.read(), b'')
+                return True, True, identity, status, reacquire, survived, elapsed, len(process.stdout.read())
         finally:
             while signal.sigtimedwait({signal.SIGIO}, 0) is not None:
                 pass
@@ -1347,10 +1595,10 @@ exec /usr/bin/python3 "$@"
 ''')
         python.chmod(0o755)
         queries = self.base / 'queries'
-        result, elapsed = self.observe(f'open({str(queries)!r}, "w").close()\nprint("ready")', 0.8)
-        print(f'delayed supervisor elapsed={elapsed:.3f}s status={result.returncode} '
-              f'bytes={len(result.stdout)}', flush=True)
-        self.assertEqual((result.returncode, result.stdout), (124, b''))
+        status, _, size, elapsed = self.observe(f'open({str(queries)!r}, "w").close()\nprint("ready")', 0.8)
+        print(f'delayed supervisor elapsed={elapsed:.3f}s status={status} '
+              f'bytes={size}', flush=True)
+        self.assertEqual((status, size), (124, 0))
         self.assertFalse(queries.exists())
         self.assertGreaterEqual(elapsed, 1.05)
 
@@ -1359,53 +1607,59 @@ exec /usr/bin/python3 "$@"
         self.prepare_observation(f'open({str(queries)!r}, "a").write("query\\n")\nprint("ready")', 0.9)
         self.helper.write_text(with_backward_wall_step(self.helper.read_text()))
         start = time.monotonic()
-        result = subprocess.run(self.observation_command(), env=self.observation_env(),
-                                capture_output=True, timeout=5)
-        count = len(queries.read_text().splitlines()) if queries.exists() else 0
+        status, _, size = self.measure_observation()
+        count = count_lines(queries)
         print(f'backward wall step elapsed={time.monotonic() - start:.3f}s '
-              f'status={result.returncode} bytes={len(result.stdout)} queries={count}', flush=True)
+              f'status={status} bytes={size} queries={count}', flush=True)
         self.assertTrue((self.base / 'wall-step').exists())
-        self.assertEqual((result.returncode, result.stdout, count), (124, b'', 0))
+        self.assertEqual((status, size, count), (124, 0, 0))
 
-    def test_comma_decimal_locale_accepts_each_read_only_mode(self):
-        env = self.observation_env()
+    def comma_decimal_locale(self, variable, name):
+        return measure_command(['bash', '-c', 'printf "%.1f" 1'], expected=b'1,0',
+                               env=self.localized_env(variable, name), timeout=5)[:2] == (0, True)
+
+    def localized_env(self, variable, name):
+        env = self.observation_env(LANG='C')
         env.pop('LC_ALL', None)
-        env['LANG'] = 'C'
-        for name in ('de_DE.UTF-8', 'fr_FR.UTF-8'):
-            probe = subprocess.run(['bash', '-c', 'printf "%.1f" 1'],
-                                   env=dict(env, LC_ALL=name), capture_output=True, timeout=5)
-            if probe.stdout == b'1,0':
-                break
-        else:
-            self.skipTest('no de_DE.UTF-8 or fr_FR.UTF-8 comma-decimal locale installed')
+        env[variable] = name
+        return env
 
+    @fixture_measurement
+    def measure_localized_observation(self, variable, name, mode, reply):
         queries = self.base / 'queries'
-        for variable in ('LC_ALL', 'LC_NUMERIC'):
-            localized = dict(env, **{variable: name})
-            probe = subprocess.run(['bash', '-c', 'printf "%.1f" 1'],
-                                   env=localized, check=True, capture_output=True, timeout=5)
-            self.assertEqual(probe.stdout, b'1,0', f'{variable} did not select comma decimals')
-            session = 'a' * 64
-            for mode, reply in (('--status', 'held:' + session),
-                                ('--session', session),
-                                ('--bootstrap-status', 'held:' + session + ':1')):
-                with self.subTest(locale_variable=variable, mode=mode):
-                    queries.unlink(missing_ok=True)
-                    self.prepare_observation(f'''
+        queries.unlink(missing_ok=True)
+        self.prepare_observation(f'''
 import sys
 with open({str(queries)!r}, 'a') as log:
     print(' '.join(sys.argv[8:]), file=log)
 print({reply!r})
 ''', 1)
-                    command = self.observation_command(mode=mode)
-                    if mode != '--status':
-                        command += ['runner-test.service', 'clean-synthetic']
-                    result = subprocess.run(command, env=localized, capture_output=True, timeout=5)
-                    count = queries.read_text().splitlines() if queries.exists() else []
-                    print(f'{variable}={name} {mode} status={result.returncode} '
-                          f'bytes={len(result.stdout)} queries={len(count)}', flush=True)
-                    self.assertEqual((result.returncode, result.stdout, count),
-                                     (0, (reply + '\n').encode(), [' '.join(command[8:])]))
+        command = self.observation_command(mode=mode)
+        if mode != '--status':
+            command += ['runner-test.service', 'clean-synthetic']
+        status, matched, size = measure_command(command, expected=(reply + '\n').encode(),
+                                               env=self.localized_env(variable, name), timeout=5)
+        calls = queries.read_text().splitlines() if queries.exists() else []
+        print(f'{variable}={name} {mode} status={status} bytes={size} queries={len(calls)}', flush=True)
+        return status, matched, calls == [' '.join(command[8:])]
+
+    def test_comma_decimal_locale_accepts_each_read_only_mode(self):
+        for name in ('de_DE.UTF-8', 'fr_FR.UTF-8'):
+            if self.comma_decimal_locale('LC_ALL', name):
+                break
+        else:
+            self.skipTest('no de_DE.UTF-8 or fr_FR.UTF-8 comma-decimal locale installed')
+
+        for variable in ('LC_ALL', 'LC_NUMERIC'):
+            self.assertTrue(self.comma_decimal_locale(variable, name),
+                            'fixture locale did not select comma decimals')
+            session = 'a' * 64
+            for mode, reply in (('--status', 'held:' + session),
+                                ('--session', session),
+                                ('--bootstrap-status', 'held:' + session + ':1')):
+                with self.subTest(locale_variable=variable, mode=mode):
+                    self.assertEqual(self.measure_localized_observation(variable, name, mode, reply),
+                                     (0, True, True), 'localized query failed')
 
     def test_read_only_query_ignores_non_gnu_timeout(self):
         queried = self.base / 'queried'
@@ -1430,132 +1684,119 @@ shift 4
 exec "$@"
 ''')
                 selected.chmod(0o755)
-                result = subprocess.run(self.observation_command(), executable='/bin/bash',
-                                        env=dict(self.observation_env(), PATH=str(self.base)),
-                                        capture_output=True, timeout=5)
-                calls = timeout_calls.read_text().splitlines()
-                count = len(queried.read_text().splitlines()) if queried.exists() else 0
-                print(f'non-GNU {name} status={result.returncode} bytes={len(result.stdout)} '
-                      f'queries={count} calls={calls}', flush=True)
+                status, matched, size = self.measure_observation(b'ready\n', isolated_path=True)
+                calls = count_lines(timeout_calls)
+                count = count_lines(queried)
+                print(f'non-GNU {name} status={status} bytes={size} queries={count} calls={calls}', flush=True)
                 selected.unlink()
-                self.assertEqual((result.returncode, result.stdout, count, calls), (0, b'ready\n', 1, []))
+                self.assertEqual((status, matched, count, calls), (0, True, 1, 0))
 
     def test_unreadable_uptime_fails_without_querying(self):
         queried = self.base / 'queried'
         self.prepare_observation(f'open({str(queried)!r}, "w").close()\nprint("ready")', 1)
-        source = self.helper.read_text()
-        self.assertIn('</proc/uptime', source)
-        self.helper.write_text(source.replace('</proc/uptime', '<"$RUNNER_CASE/missing-uptime"'))
-        result = subprocess.run(self.observation_command(), env=self.observation_env(),
-                                capture_output=True, timeout=5)
-        self.assertEqual((result.returncode, result.stdout), (1, b''))
+        self.assertTrue(rewrite_fixture(self.helper, ('</proc/uptime', '<"$RUNNER_CASE/missing-uptime"')),
+                        'uptime input seam missing')
+        self.assertEqual(self.measure_observation()[:2], (1, True))
         self.assertFalse(queried.exists())
 
     def test_clock_handoff_accepts_offset_but_rejects_late_start(self):
         queried = self.base / 'queried'
-        transport = f'open({str(queried)!r}, "a").write("query\\n")\nprint("ready")'
         for elapsed, status, output, count in ((0, 0, b'ready\n', 1), (1, 124, b'', 0)):
             with self.subTest(elapsed=elapsed):
                 queried.unlink(missing_ok=True)
-                self.prepare_observation(transport, 1)
-                source = self.helper.read_text()
+                self.prepare_observation(f'open({str(queried)!r}, "a").write("query\\n")\nprint("ready")', 1)
                 clock = 'return time.clock_gettime(time.CLOCK_BOOTTIME)'
                 start = 'read -r start _ </proc/uptime || return 1\n'
-                self.assertIn(clock, source)
-                self.assertIn(start, source)
-                self.helper.write_text(source.replace(clock, clock + ' + 10000000').replace(
-                    start, start + f'    start="$((${{start%.*}} - {elapsed})).${{start#*.}}"\n', 1))
-                result = subprocess.run(self.observation_command(), env=self.observation_env(),
-                                        capture_output=True, timeout=5)
+                self.assertTrue(rewrite_fixture(
+                    self.helper, (clock, clock + ' + 10000000'),
+                    (start, start + f'    start="$((${{start%.*}} - {elapsed})).${{start#*.}}"\n', 1)),
+                    'clock offset seam missing')
+                actual, matched, size = self.measure_observation(output)
                 queries = queried.read_bytes().count(b'\n') if queried.exists() else 0
-                print(f'clock offset elapsed={elapsed}s status={result.returncode} '
-                      f'bytes={len(result.stdout)} queries={queries}', flush=True)
-                self.assertEqual((result.returncode, result.stdout, queries), (status, output, count))
+                print(f'clock offset elapsed={elapsed}s status={actual} '
+                      f'bytes={size} queries={queries}', flush=True)
+                self.assertEqual((actual, matched, queries), (status, True, count))
 
     def test_clock_handoff_pause_cannot_extend_shell_budget(self):
         queried = self.base / 'queried'
         shell_start = self.base / 'shell-start'
-        transport = f'''
+        budget = 0.4
+        sample = '            line = uptime.readline()\n'
+        start = 'read -r start _ </proc/uptime || return 1\n'
+        for label in ('before-uptime', 'after-uptime'):
+            with self.subTest(pause=label):
+                queried.unlink(missing_ok=True)
+                self.prepare_observation(f'''
 from pathlib import Path
 with Path({str(queried)!r}).open('a') as queries:
     print(Path('/proc/uptime').read_text().split()[0], file=queries)
 print('ready')
-'''
-        budget = 0.4
-        sample = '            line = uptime.readline()\n'
-        pause = '            time.sleep(0.55)\n'
-        start = 'read -r start _ </proc/uptime || return 1\n'
-        for label, sampling in (('before-uptime', pause + sample),
-                                ('after-uptime', sample + pause)):
-            with self.subTest(pause=label):
-                queried.unlink(missing_ok=True)
-                self.prepare_observation(transport, budget)
-                source = self.helper.read_text()
-                self.assertIn(sample, source)
-                self.assertIn(start, source)
-                self.helper.write_text(source.replace(sample, sampling, 1).replace(
-                    start, start + '    printf "%s\\n" "$start" > "$RUNNER_CASE/shell-start"\n', 1))
-                result = subprocess.run(self.observation_command(), env=self.observation_env(),
-                                        capture_output=True, timeout=5)
+''', budget)
+                self.assertTrue(self.instrument_clock_pause(label, sample, start), 'clock pause seam missing')
+                status, _, size = self.measure_observation()
                 started = float(shell_start.read_text())
                 queries = queried.read_text().splitlines() if queried.exists() else []
                 elapsed_queries = [float(value) - started for value in queries]
-                print(f'clock pause={label} status={result.returncode} bytes={len(result.stdout)} '
+                print(f'clock pause={label} status={status} bytes={size} '
                       f'query times since shell start={elapsed_queries}', flush=True)
                 self.assertTrue(all(elapsed < budget for elapsed in elapsed_queries), elapsed_queries)
-                self.assertEqual((result.returncode, result.stdout, queries), (124, b'', []))
+                self.assertEqual((status, size, len(queries)), (124, 0, 0))
+
+    def instrument_clock_pause(self, label, sample, start):
+        pause = '            time.sleep(0.55)\n'
+        sampling = pause + sample if label == 'before-uptime' else sample + pause
+        return rewrite_fixture(self.helper, (sample, sampling, 1),
+                               (start, start + '    printf "%s\\n" "$start" > "$RUNNER_CASE/shell-start"\n', 1))
 
     def test_clock_handoff_accounts_for_uptime_rounding(self):
         for elapsed, status, output in ((100.004, 124, b''), (100.008, 124, b''),
                                         (99.98, 0, b'ready\n')):
             with self.subTest(elapsed=elapsed):
                 self.prepare_observation("print('ready')", 100)
-                self.helper.write_text(with_uptime_rounding_clock(self.helper.read_text(), elapsed))
-                result = subprocess.run(self.observation_command(), env=self.observation_env(),
-                                        capture_output=True, timeout=5)
-                self.assertEqual((result.returncode, result.stdout), (status, output), result.stderr)
+                self.assertTrue(install_uptime_rounding_clock(self.helper, elapsed), 'uptime rounding seam missing')
+                self.assertEqual(self.measure_observation(output)[:2], (status, True))
 
     def test_validator_exit_after_eof_needs_no_periodic_poll(self):
         self.prepare_observation("print('ready')", 1)
-        source = self.helper.read_text()
+        self.assertTrue(self.instrument_validator_eof(), 'validator EOF seam missing')
+        self.assertEqual(self.measure_observation(b'ready\n')[:2], (0, True))
+
+    def instrument_validator_eof(self):
         imports = 'import time\n'
         validator_reply = 'sys.stdout.buffer.write(reply)\n"""'
-        self.assertIn(imports, source)
-        self.assertIn(validator_reply, source)
-        self.helper.write_text(source.replace(imports, imports + '''
+        return rewrite_fixture(self.helper, (imports, imports + '''
 def forbid_periodic_sleep(_delay):
     raise AssertionError("supervisor slept instead of waiting for child exit")
 
 time.sleep = forbid_periodic_sleep
-''', 1).replace(validator_reply, '''sys.stdout.buffer.write(reply)
+''', 1), (validator_reply, '''sys.stdout.buffer.write(reply)
 sys.stdout.flush()
 os.close(1)
 import time
 time.sleep(0.2)
 """''', 1))
-        result = subprocess.run(self.observation_command(), env=self.observation_env(),
-                                capture_output=True, timeout=5)
-        self.assertEqual((result.returncode, result.stdout), (0, b'ready\n'), result.stderr)
 
     def test_late_watchdog_preserves_completed_success(self):
         reply = b'ready:\xff\n\n'
         self.prepare_observation(f'import sys\nsys.stdout.buffer.write({reply!r})', 0.8)
-        source = self.helper.read_text()
+        self.assertTrue(self.instrument_late_watchdog(), 'watchdog completion seam missing')
+        status, matched, size = self.measure_observation(reply)
+        signalled = (self.base / 'watchdog-signals').exists()
+        print(f'late watchdog status={status} bytes={size} group signalled={signalled}', flush=True)
+        self.assertEqual((status, matched, signalled), (0, True, False))
+
+    def instrument_late_watchdog(self):
         marker = '            # EOF on the completion pipe ends the watchdog.'
-        self.assertIn(marker, source)
-        self.helper.write_text(source.replace(marker, '            sleep 1.5\n' + marker, 1)
-                               + '''
+        if not rewrite_fixture(self.helper, (marker, '            sleep 1.5\n' + marker, 1)):
+            return False
+        with self.helper.open('a') as source:
+            source.write('''
 kill() {
     printf '%s\\n' "$*" >> "$RUNNER_CASE/watchdog-signals"
     builtin kill "$@"
 }
 ''')
-        result = subprocess.run(self.observation_command(), env=self.observation_env(),
-                                capture_output=True, timeout=5)
-        signalled = (self.base / 'watchdog-signals').exists()
-        print(f'late watchdog status={result.returncode} bytes={len(result.stdout)} '
-              f'group signalled={signalled}', flush=True)
-        self.assertEqual((result.returncode, result.stdout, signalled), (0, reply, False))
+        return True
 
     def instrument_watchdog_lock_probe(self):
         source = self.helper.read_text()
@@ -1575,7 +1816,7 @@ kill() {
                 ''' + marker))
         return True
 
-    def test_live_watchdog_and_supervisor_do_not_own_reset_lock(self):
+    def prepare_live_watchdog_lock_probe(self):
         self.prepare_observation('''
 import os, pathlib, time
 base = pathlib.Path(os.environ['RUNNER_CASE'])
@@ -1583,81 +1824,100 @@ base = pathlib.Path(os.environ['RUNNER_CASE'])
 while not (base / 'finish-transport').exists():
     time.sleep(0.01)
 ''', 3)
-        self.assertTrue(self.instrument_watchdog_lock_probe(), 'watchdog lock fixture seam missing')
         python = self.base / 'python3'
         python.write_text('''#!/bin/bash
 if (( $# > 4 )); then printf '%s\\n' "$$" > "$RUNNER_CASE/supervisor-pid"; fi
 exec /usr/bin/python3 "$@"
 ''')
         python.chmod(0o755)
+
+    def test_live_watchdog_and_supervisor_do_not_own_reset_lock(self):
+        self.prepare_live_watchdog_lock_probe()
+        self.assertTrue(self.instrument_watchdog_lock_probe(), 'watchdog lock fixture seam missing')
+        identity, held, owners, reacquire, capture_exited = self.measure_live_watchdog_lock()
+        self.assertEqual(identity, 'verified', 'fixture watchdog identity check failed')
+        self.assertEqual(held, 1, 'caller did not hold the reset lock')
+        self.assertEqual((owners, reacquire), ((0, 0, 0), 0))
+        self.assertTrue(capture_exited, 'capture shell did not exit')
+
+    @fixture_measurement
+    def measure_live_watchdog_lock(self, *, unrelated=False):
         with self.lifecycle_probe() as process:
-            supervisor, watchdog, coordinator, capture, _ = self.recorded_pids(
-                'supervisor', 'watchdog', 'coordinator', 'capture', 'transport')
+            pids = self.recorded_pids('supervisor', 'watchdog', 'coordinator', 'capture', 'transport')
+            if not pids:
+                return 'missing PID records', None, (), None, False
+            supervisor, watchdog, coordinator, capture, transport = pids
+            if unrelated:
+                watchdog = transport
             lock = (self.base / 'lock').stat()
 
-            def matches_watchdog(proc, args):
-                expected_args = list(map(os.fsencode, self.observation_command()[1:])) + [b'']
-                stat_fields = (proc / 'stat').read_bytes().rpartition(b') ')[2].split()
-                return (args[1:] == expected_args and
-                        stat_fields[1:3] == [os.fsencode(str(coordinator)), os.fsencode(str(watchdog))])
-
-            with self.verified_fixture_pidfd(watchdog, 'watchdog', matches_watchdog) as handle:
+            handle, identity = self.open_verified_fixture_pidfd(watchdog, coordinator=coordinator)
+            if handle is None:
+                (self.base / 'finish-transport').touch()
+                return identity, None, (), None, False
+            try:
                 signal.pidfd_send_signal(handle, signal.SIGSTOP)
                 try:
-                    owners = {}
-                    for name, pid in (('watchdog', watchdog), ('supervisor', supervisor), ('capture', capture)):
-                        descriptors = []
-                        for fd in Path(f'/proc/{pid}/fd').iterdir():
-                            with contextlib.suppress(FileNotFoundError):
-                                info = fd.stat()
-                                if (info.st_dev, info.st_ino) == (lock.st_dev, lock.st_ino):
-                                    descriptors.append(fd.name)
-                        owners[name] = sorted(descriptors)
-                    self.assertEqual(subprocess.run(
-                        ['flock', '-n', str(self.base / 'lock'), 'true']).returncode, 1)
+                    owners = tuple(self.lock_descriptor_count(pid, lock) for pid in
+                                   (watchdog, supervisor, capture))
+                    held = self.lock_status()
                     process.kill()
                     process.wait(timeout=2)
-                    reacquire = subprocess.run(
-                        ['flock', '-n', str(self.base / 'lock'), 'true']).returncode
-                    print(f'live lock descriptors={owners} paused-watchdog reacquire={reacquire}',
-                          flush=True)
-                    self.assertEqual((owners, reacquire), ({'watchdog': [], 'supervisor': [], 'capture': []}, 0))
+                    reacquire = self.lock_status()
                 finally:
                     (self.base / 'finish-transport').touch()
                     signal.pidfd_send_signal(handle, signal.SIGCONT)
+                    capture_exited = False
                     if process.returncode == -signal.SIGKILL:
                         # The fixture adopts the capture shell, which waits
                         # for the coordinator.
                         deadline = time.monotonic() + 5
-                        while os.waitpid(capture, os.WNOHANG)[0] == 0:
-                            self.assertLess(time.monotonic(), deadline, 'capture shell did not exit')
+                        while time.monotonic() < deadline:
+                            if os.waitpid(capture, os.WNOHANG)[0]:
+                                capture_exited = True
+                                break
                             time.sleep(0.005)
+            finally:
+                os.close(handle)
+            print(f'live lock descriptors={owners} paused-watchdog reacquire={reacquire}', flush=True)
+            return identity, held, owners, reacquire, capture_exited
+
+    @staticmethod
+    def lock_descriptor_count(pid, lock):
+        count = 0
+        for fd in Path(f'/proc/{pid}/fd').iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                info = fd.stat()
+                count += (info.st_dev, info.st_ino) == (lock.st_dev, lock.st_ino)
+        return count
 
     def test_lock_fixture_rejects_unrelated_watchdog_pid(self):
-        recorded_pids = self.recorded_pids
+        self.prepare_live_watchdog_lock_probe()
+        self.assertTrue(self.instrument_watchdog_lock_probe(), 'watchdog lock fixture seam missing')
+        with mock.patch.object(signal, 'pidfd_send_signal') as send:
+            identity, *_ = self.measure_live_watchdog_lock(unrelated=True)
+        self.assertEqual(identity, 'identity mismatch', 'unrelated watchdog PID was not rejected')
+        self.assertEqual(send.call_count, 0)
 
-        def swap_watchdog(*names):
-            supervisor, _, coordinator, capture, transport = recorded_pids(*names)
-            return supervisor, transport, coordinator, capture, transport
-
-        with (mock.patch.object(self, 'recorded_pids', side_effect=swap_watchdog),
-              mock.patch.object(signal, 'pidfd_send_signal') as send):
-            with self.assertRaisesRegex(AssertionError, 'fixture watchdog identity mismatch'):
-                self.test_live_watchdog_and_supervisor_do_not_own_reset_lock()
-            send.assert_not_called()
+    def measure_lock_seam_failure(self, marker, tb_locals):
+        original = self.template.with_suffix('.backup')
+        original.write_bytes(self.template.read_bytes())
+        self.template.write_text(original.read_text().replace(marker, ''))
+        try:
+            output = io.StringIO()
+            test = unittest.FunctionTestCase(self.test_live_watchdog_and_supervisor_do_not_own_reset_lock)
+            options = {'tb_locals': True} if tb_locals else {}
+            result = unittest.TextTestRunner(stream=output, **options).run(test)
+            return len(result.failures), len(result.errors), diagnostic_leaks(output.getvalue())
+        finally:
+            self.template.write_bytes(original.read_bytes())
 
     def test_lock_fixture_seam_failure_omits_inline_source(self):
-        for marker in ('    coproc {\n', 'remaining=$((deadline_us'):
+        for seam, marker in enumerate(('    coproc {\n', 'remaining=$((deadline_us')):
             for tb_locals in (False, True):
-                with self.subTest(marker=marker, tb_locals=tb_locals):
-                    output = io.StringIO()
-                    with mock.patch.object(self, 'source', self.source.replace(marker, '')):
-                        test = unittest.FunctionTestCase(
-                            self.test_live_watchdog_and_supervisor_do_not_own_reset_lock)
-                        result = unittest.TextTestRunner(stream=output, tb_locals=tb_locals).run(test)
-                    self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
-                    self.assertFalse('PR_SET_CHILD_SUBREAPER' in output.getvalue(),
-                                     'inline supervisor source leaked')
+                with self.subTest(seam=seam, tb_locals=tb_locals):
+                    self.assertEqual(self.measure_lock_seam_failure(marker, tb_locals), (1, 0, ()),
+                                     'unsafe missing lock seam diagnostic')
 
     def blocked_supervisor_exec(self, used_seconds, *, trace_signals=False):
         budget = 0.8 if used_seconds else 0.4
@@ -1673,10 +1933,8 @@ read -r start _ </proc/uptime || return 1
         python = self.base / 'python3'
         python.write_text('#!/bin/bash\nexec /usr/bin/python3 "$@"\n')
         python.chmod(0o755)
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
-        try:
-            if trace_signals:
-                self.helper.write_text(self.helper.read_text() + '''
+        if trace_signals:
+            self.helper.write_text(self.helper.read_text() + '''
 fixture_caller=$BASHPID
 kill() {
     if [[ $BASHPID == "$fixture_caller" && ${!#} =~ ^[1-9][0-9]*$ ]]; then
@@ -1690,29 +1948,32 @@ kill() {
     builtin kill "$@"
 }
 ''')
+        limit = budget + 0.5 + 0.35 - used_seconds
+        attempted, held, status, reacquire, elapsed, size = self.measure_blocked_supervisor(python, limit)
+        self.assertTrue(attempted, 'supervisor never tried to exec the leased file')
+        self.assertEqual(held, 1, 'caller did not hold the reset lock')
+        print(f'blocked supervisor prior={used_seconds}s elapsed={elapsed:.3f}s '
+              f'status={status} reacquire={reacquire}', flush=True)
+        self.assertEqual((status, reacquire), (137, 0))
+        self.assertLess(elapsed, limit)
+        self.assertEqual(size, 0)
+        self.assertEqual((self.base / 'observation-stderr').stat().st_size, 0)
+
+    @fixture_measurement
+    def measure_blocked_supervisor(self, python, limit):
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
+        try:
             with self.lifecycle_probe(wait_for_lease=True) as process, python.open('r+b') as lease:
                 fcntl.fcntl(lease, fcntl.F_SETLEASE, fcntl.F_WRLCK)
                 start = time.monotonic()
                 process.stdin.write(b'\n')
                 process.stdin.flush()
-                self.assertIsNotNone(signal.sigtimedwait({signal.SIGIO}, 2),
-                                     'supervisor never tried to exec the leased file')
-                self.assertEqual(subprocess.run(
-                    ['flock', '-n', str(self.base / 'lock'), 'true']).returncode, 1)
-                limit = budget + 0.5 + 0.35 - used_seconds
-                try:
-                    status = process.wait(timeout=max(0, start + limit - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    status = None
+                if signal.sigtimedwait({signal.SIGIO}, 2) is None:
+                    return False, None, None, None, 0, 0
+                held = self.lock_status()
+                status = wait_status(process, start + limit)
                 elapsed = time.monotonic() - start
-                reacquire = subprocess.run(
-                    ['flock', '-n', str(self.base / 'lock'), 'true']).returncode
-                print(f'blocked supervisor prior={used_seconds}s elapsed={elapsed:.3f}s '
-                      f'status={status} reacquire={reacquire}', flush=True)
-                self.assertEqual((status, reacquire), (137, 0))
-                self.assertLess(elapsed, limit)
-                self.assertEqual(process.stdout.read(), b'')
-                self.assertEqual((self.base / 'observation-stderr').read_bytes(), b'')
+                return True, held, status, self.lock_status(), elapsed, len(process.stdout.read())
         finally:
             while signal.sigtimedwait({signal.SIGIO}, 0) is not None:
                 pass
@@ -1727,7 +1988,7 @@ kill() {
     def test_expired_watchdog_is_never_signalled_after_reaping(self):
         self.blocked_supervisor_exec(0, trace_signals=True)
         targets = self.base / 'reaped-signal-targets'
-        self.assertEqual(targets.read_text().splitlines() if targets.exists() else [], [])
+        self.assertEqual(count_lines(targets), 0, 'watchdog was signalled after reaping')
 
     def test_invalid_supervisor_deadline_fails_without_querying(self):
         python = self.base / 'python3'
@@ -1742,12 +2003,12 @@ if (( $# > 4 )); then args[4]={deadline!r}; fi
 exec /usr/bin/python3 "${{args[@]}}"
 ''')
                 python.chmod(0o755)
-                result, _ = self.observe('''
+                status, _, size, _ = self.observe('''
 import os, pathlib
 (pathlib.Path(os.environ['RUNNER_CASE']) / 'queried').touch()
 print('ready')
 ''', 1)
-                self.assertEqual((result.returncode, result.stdout), (1, b''))
+                self.assertEqual((status, size), (1, 0))
                 self.assertFalse(queried.exists())
 
     def test_invalid_supervisor_uptime_sample_fails_without_querying(self):
@@ -1759,24 +2020,38 @@ print('ready')
                 sample.unlink(missing_ok=True)
                 if value is not None:
                     sample.write_bytes(value)
-                source = self.helper.read_text()
-                self.assertIn('open("/proc/uptime", "rb")', source)
-                self.helper.write_text(source.replace('"/proc/uptime", "rb"', f'"{sample}", "rb"'))
-                result = subprocess.run(self.observation_command(), env=self.observation_env(),
-                                        capture_output=True, timeout=5)
-                self.assertEqual((result.returncode, result.stdout, queried.exists()), (1, b'', False))
+                self.assertTrue(rewrite_fixture(
+                    self.helper, ('open("/proc/uptime", "rb")', f'open("{sample}", "rb")')),
+                    'supervisor uptime seam missing')
+                self.assertEqual(self.measure_observation()[:2], (1, True))
+                self.assertFalse(queried.exists())
 
-    def assert_lifecycle(self, process, start, status, pids, *, supervisor_killed=False):
-        self.assertEqual(process.wait(timeout=2), status)
-        self.assertEqual(process.stdout.read(), b'')
+    @fixture_measurement
+    def measure_lifecycle(self, names, *, sig=None):
+        start = time.monotonic()
+        with self.lifecycle_probe() as process:
+            pids = self.recorded_pids(*names)
+            if not pids:
+                return 'missing PID records', None, None, None, None, 0
+            identity = 'verified'
+            if sig is not None:
+                supervisor, *pids = pids
+                start = time.monotonic()
+                identity = self.try_signal_supervisor(supervisor, sig)
+            return (identity, *self.collect_lifecycle(process, start, pids, supervisor_signalled=sig is not None))
+
+    @staticmethod
+    def collect_lifecycle(process, start, pids, *, supervisor_signalled):
+        status = process.wait(timeout=2)
+        size = len(process.stdout.read())
         deadline = start + 0.50
         while True:
-            if supervisor_killed:
+            if supervisor_signalled:
                 for pid in pids:
                     with contextlib.suppress(ChildProcessError):
                         os.waitpid(pid, os.WNOHANG)
             survivors = [pid for pid in pids if Path(f'/proc/{pid}').exists()]
-            if not survivors or not supervisor_killed or time.monotonic() >= deadline:
+            if not survivors or not supervisor_signalled or time.monotonic() >= deadline:
                 break
             time.sleep(0.005)
         try:
@@ -1786,10 +2061,15 @@ print('ready')
         else:
             stdin_reader = True
         elapsed = time.monotonic() - start
+        return status, size, len(survivors), stdin_reader, elapsed
+
+    def assert_lifecycle(self, measured, expected, deadline):
+        identity, status, size, survivors, stdin_reader, elapsed = measured
+        self.assertEqual(identity, 'verified', 'fixture PID record or identity check failed')
         print(f'lifecycle status={status} elapsed={elapsed:.3f}s survivors={survivors} '
               f'stdin_reader={stdin_reader}', flush=True)
-        self.assertEqual((survivors, stdin_reader), ([], False))
-        self.assertLess(elapsed, 0.50 if supervisor_killed else 2)
+        self.assertEqual((status, size, survivors, stdin_reader), (expected, 0, 0, False))
+        self.assertLess(elapsed, deadline)
 
     def prepare_lingering_transport(self, *, busy):
         self.prepare_observation('''
@@ -1818,21 +2098,15 @@ else:
 
     def test_busy_attempt_reaped_before_retry_and_stalled_retry_reaped_on_return(self):
         self.prepare_lingering_transport(busy=True)
-        start = time.monotonic()
-        with self.lifecycle_probe() as process:
-            pids = self.recorded_pids('earlier', 'retry')
-            self.assert_lifecycle(process, start, 124, pids)
-            self.assertEqual((self.base / 'earlier-at-retry').read_text(), 'False')
+        self.assert_lifecycle(self.measure_lifecycle(('earlier', 'retry')), 124, 2)
+        self.assertEqual((self.base / 'earlier-at-retry').read_text(), 'False')
 
     def test_post_validation_expiry_reaps_lingering_descendant(self):
         self.prepare_lingering_transport(busy=False)
         before = '        remaining = deadline - boottime()\n        if remaining <= 0:\n            return 124'
-        source = self.helper.read_text()
-        self.assertIn(before, source)
-        self.helper.write_text(source.replace(before, before.replace('boottime()', '(boottime() + budget)')))
-        start = time.monotonic()
-        with self.lifecycle_probe() as process:
-            self.assert_lifecycle(process, start, 124, self.recorded_pids('earlier'))
+        self.assertTrue(rewrite_fixture(self.helper, (before, before.replace('boottime()', '(boottime() + budget)'))),
+                        'post-validation deadline seam missing')
+        self.assert_lifecycle(self.measure_lifecycle(('earlier',)), 124, 2)
 
     def test_supervisor_signals_stop_direct_transport_and_validator(self):
         python = self.base / 'python3'
@@ -1853,11 +2127,9 @@ base = pathlib.Path(os.environ['RUNNER_CASE'])
 time.sleep(4)
 ''', 3)
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            with self.subTest(signal=sig), self.lifecycle_probe() as process:
-                supervisor, *children = self.recorded_pids('supervisor', 'transport', 'validator')
-                start = time.monotonic()
-                self.signal_supervisor(supervisor, sig)
-                self.assert_lifecycle(process, start, 128 + sig, children, supervisor_killed=True)
+            with self.subTest(signal=sig):
+                measured = self.measure_lifecycle(('supervisor', 'transport', 'validator'), sig=sig)
+                self.assert_lifecycle(measured, 128 + sig, 0.50)
                 self.assertEqual((self.base / 'transport-stdin').read_text(), '/dev/null')
 
     def test_timeout_reaps_transport_and_validator_and_releases_lock(self):
@@ -1870,7 +2142,7 @@ fi
 exec /usr/bin/python3 "$@"
 ''')
         python.chmod(0o755)
-        result, elapsed = self.observe('''
+        status, _, size, elapsed = self.observe('''
 import os, pathlib, signal, time
 base = pathlib.Path(os.environ['RUNNER_CASE'])
 def cleanup(*args):
@@ -1884,17 +2156,18 @@ time.sleep(4)
         pids = [int((self.base / f'{name}-pid').read_text()) for name in ('transport', 'validator')]
         surviving = [pid for pid in pids if Path(f'/proc/{pid}').exists()]
 
-        # flock must contend through a separately opened file description.
-        with (self.base / 'lock').open() as lock:
-            # Duplicating the test's independent fd into flock is sufficient.
-            reacquire = subprocess.run(['flock', '-n', str(lock.fileno())],
-                                       pass_fds=(lock.fileno(),), check=False).returncode
+        reacquire = self.independent_lock_status()
         inherited = (self.base / 'transport-has-lock').read_text()
         print(f'timeout elapsed={elapsed:.3f}s reacquire={reacquire} surviving={surviving} inherited={inherited}',
               flush=True)
-        self.assertEqual((result.returncode, result.stdout), (124, b''))
+        self.assertEqual((status, size), (124, 0))
         self.assertEqual((reacquire, surviving, inherited), (0, [], 'False'))
         self.assertLess(elapsed, 0.65)
+
+    def independent_lock_status(self):
+        # Duplicating an independently opened file description is sufficient.
+        with (self.base / 'lock').open() as lock:
+            return measure_command(['flock', '-n', str(lock.fileno())], pass_fds=(lock.fileno(),))[0]
 
     def test_validator_reads_at_most_cap_plus_one_and_handles_short_reads(self):
         # The wrapper gives the real validator a preloaded pipe and reports
@@ -1915,23 +2188,23 @@ fcntl.ioctl(0, termios.FIONREAD, remaining, True)
 sys.exit(process.returncode)
 ''')
         python.chmod(0o755)
-        result, _ = self.observe('import os\nos.write(1, b"x" * 8192)\n', 0.8)
+        status, _, size, _ = self.observe('import os\nos.write(1, b"x" * 8192)\n', 0.8)
         remaining = int((self.base / 'bytes-left').read_text())
         print(f'validator queued=8192 left={remaining}', flush=True)
-        self.assertEqual((result.returncode, result.stdout), (1, b''))
+        self.assertEqual((status, size), (1, 0))
         python.unlink()
-        fragmented, _ = self.observe('''
+        status, matched, _, _ = self.observe('''
 import os, time
 for part in (b'held:', b'a' * 32, b'a' * 32, b'\\n'):
     os.write(1, part)
     time.sleep(0.025)
-''', 0.8)
-        self.assertEqual((fragmented.returncode, fragmented.stdout), (0, b'held:' + b'a' * 64 + b'\n'))
+''', 0.8, b'held:' + b'a' * 64 + b'\n')
+        self.assertEqual((status, matched), (0, True))
         self.assertGreaterEqual(remaining, 8192 - 4097)
 
     def test_fractional_deadline_bounds_retries_and_accepts_timely_reply(self):
         with self.subTest('busy then stalled'):
-            result, elapsed = self.observe('''
+            status, _, size, elapsed = self.observe('''
 import os, pathlib, time
 attempt = pathlib.Path(os.environ['RUNNER_CASE']) / 'attempt'
 if not attempt.exists():
@@ -1944,13 +2217,14 @@ time.sleep(4)
 ''', 1, legacy_offset=0)
             print(f'busy then stalled elapsed={elapsed:.3f}s', flush=True)
             self.assertEqual((self.base / 'attempt').read_text(), 'second')
-            self.assertEqual((result.returncode, result.stdout), (124, b''))
+            self.assertEqual((status, size), (124, 0))
             self.assertLess(elapsed, 1.20)
         with self.subTest('timely reply'):
-            result, elapsed = self.observe("import time; time.sleep(0.70); print('held:synthetic')", 1,
+            status, matched, _, elapsed = self.observe("import time; time.sleep(0.70); print('held:synthetic')", 1,
+                                                        b'held:synthetic\n',
                                            legacy_offset=600_000)
-            print(f'timely reply elapsed={elapsed:.3f}s status={result.returncode}', flush=True)
-            self.assertEqual((result.returncode, result.stdout), (0, b'held:synthetic\n'))
+            print(f'timely reply elapsed={elapsed:.3f}s status={status}', flush=True)
+            self.assertEqual((status, matched), (0, True))
 
 
 class HostReadbackContention(unittest.TestCase):
@@ -1958,9 +2232,7 @@ class HostReadbackContention(unittest.TestCase):
         self.new_case()
 
     def new_case(self, responses=None):
-        self.case = hardening.ResetBehavior()
-        self.case.setUp()
-        self.addCleanup(self.case.doCleanups)
+        self.case = new_reset_fixture(self.addCleanup)
         self.base, self.state = self.case.base, self.case.state
         pct = self.case.bin / 'pct'
         body = pct.read_text()
@@ -1982,6 +2254,7 @@ class HostReadbackContention(unittest.TestCase):
     def responses(self, values):
         (self.base / 'hostlock-responses').write_text(json.dumps(values))
 
+    @fixture_measurement
     def run_host(self, mode='--live', scenario='dirty-error'):
         args = ['bash', str(self.base / 'runner-reset.sh'), mode]
         if mode in ('--record-baseline', '--bootstrap-release'):
@@ -1991,51 +2264,59 @@ class HostReadbackContention(unittest.TestCase):
                                 text=True, capture_output=True, timeout=hardening.COMMAND_TIMEOUT)
         path = self.base / 'calls'
         calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-        return result, calls
+        return summarize_host_run(result, calls)
 
     def trace(self):
         path = self.base / 'hostlock-trace'
         return path.read_text().splitlines() if path.exists() else []
 
-    def assert_mutations(self, calls, hold=1, release=1, start=1):
-        self.assertEqual(sum('--hold' in call for call in calls), hold)
-        self.assertEqual(sum('--release' in call for call in calls), release)
-        self.assertEqual(sum(call[3:5] == ['systemctl', 'start'] for call in calls), start)
+    def count_backoffs(self):
+        return (self.base / 'events').read_text().splitlines().count('sleep 0.1')
 
-    def assert_success(self, result, calls, hold=1):
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assert_mutations(calls, hold=hold)
+    def count_intents(self, action):
+        return sum(f'intent={action}' in event and event.startswith('journal ')
+                   for event in (self.base / 'events').read_text().splitlines())
+
+    def event_reported(self, message):
+        return message in (self.base / 'events').read_text()
+
+    def assert_reported(self, result, diagnostic):
+        self.assertTrue(result.reported(diagnostic), diagnostic.value)
+
+    def assert_mutations(self, result, hold=1, release=1, start=1):
+        self.assertEqual((result.holds, result.releases, result.starts), (hold, release, start))
+
+    def assert_success(self, result, hold=1):
+        self.assertEqual(result.status, 0)
+        self.assert_mutations(result, hold=hold)
         completed, = self.state.glob('completed-*')
         released, = self.state.glob('release-*')
         self.assertEqual(completed.read_bytes(), released.read_bytes())
         self.assertFalse((self.state / 'pending').exists())
         self.assertFalse((self.state / 'admission-veto').exists())
-        release = next(i for i, call in enumerate(calls) if '--release' in call)
-        start = next(i for i, call in enumerate(calls) if call[3:5] == ['systemctl', 'start'])
-        self.assertLess(release, start)
-        self.assertTrue(any('--status' in call for call in calls[release + 1:start]))
+        self.assertTrue(result.release_before_start, 'release did not precede start')
+        self.assertTrue(result.status_between_release_and_start, 'missing read-back before start')
 
-    def assert_latched(self, result, calls, message, step, hold=1, release=0):
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn(message, result.stderr)
+    def assert_latched(self, result, message, step, hold=1, release=0):
+        self.assertEqual(result.status, 1)
+        self.assert_reported(result, message)
         self.assertIn('step=' + step + '\n', (self.state / 'pending').read_text())
-        self.assert_mutations(calls, hold=hold, release=release, start=0)
+        self.assert_mutations(result, hold=hold, release=release, start=0)
         veto = (self.state / 'admission-veto').read_bytes()
         for mode in ('--live', '--status', '--dry-run'):
-            again, after = self.run_host(mode)
-            self.assertEqual(again.returncode, 1, again.stderr)
-            self.assertEqual(after, calls, 'automatic invocation passed the pending fence')
+            again = self.run_host(mode)
+            self.assertEqual(again.status, 1)
+            self.assertEqual(again.calls, result.calls, 'automatic invocation passed the pending fence')
             self.assertEqual((self.state / 'admission-veto').read_bytes(), veto)
 
     def test_release_readback_retries_then_verifies_binding_before_start(self):
         self.responses({'release-status': [(75, HOSTLOCK_BUSY)] * 3})
-        result, calls = self.run_host()
-        self.assert_success(result, calls)
+        result = self.run_host()
+        self.assert_success(result)
         self.assertEqual(self.trace().count('release-status'), 4)
-        events = (self.base / 'events').read_text().splitlines()
-        self.assertEqual(events.count('sleep 0.1'), 3)
-        self.assertEqual(sum('intent=release' in e and e.startswith('journal ') for e in events), 1)
-        self.assertEqual(sum('intent=start-runner' in e and e.startswith('journal ') for e in events), 1)
+        self.assertEqual(self.count_backoffs(), 3)
+        self.assertEqual(self.count_intents('release'), 1)
+        self.assertEqual(self.count_intents('start-runner'), 1)
 
     def test_release_readback_reaps_descendants_in_another_session(self):
         self.check_release_descendants(('busy', 'success', 'timeout'))
@@ -2060,26 +2341,7 @@ class HostReadbackContention(unittest.TestCase):
         self.record_observation_results()
         scan_error = outcome in ('list-error', 'read-error')
         if scan_error:
-            helper = self.base / 'host-admission.sh'
-            source = helper.read_text()
-            target = ('os.listdir("/proc/self/task")' if outcome == 'list-error' else
-                      'open(f"/proc/self/task/{tid}/children", "rb")')
-            self.assertTrue(target in source, 'child scan injection point missing')
-            helper.write_text(source.replace(target, f'fail_scan_once(lambda: {target})')
-                              .replace('def reap_children(wake_fd):', '''\
-def fail_scan_once(scan):
-    import errno
-    from pathlib import Path
-
-    case = Path(os.environ["RUNNER_CASE"])
-    injected = case / "scan-failed"
-    if (case / "escaped-pids").exists() and not injected.exists():
-        injected.touch()
-        raise OSError(errno.ENOMEM, "synthetic child scan failure")
-    return scan()
-
-
-def reap_children(wake_fd):'''))
+            self.assertTrue(self.instrument_scan_failure(outcome), 'child scan injection point missing')
         if outcome == 'timeout':
             helper = self.base / 'host-admission.sh'
             helper.write_text(with_observation_budget(helper.read_text(), 2))
@@ -2109,16 +2371,16 @@ def reap_children(wake_fd):'''))
 '''))
         escaped = self.base / 'escaped-pids'
         try:
-            result, calls = self.run_host()
+            result = self.run_host()
             self.assertEqual(self.trace().count('release-status'), 2 if outcome == 'busy' else 1)
             if outcome == 'timeout' or scan_error:
                 self.assertEqual((self.base / 'observation-results').read_text().splitlines()[-1],
                                  '--status:1:0' if scan_error else '--status:124:0')
-                self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+                self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
                 if scan_error:
                     self.assertTrue((self.base / 'scan-failed').exists())
             else:
-                self.assert_success(result, calls)
+                self.assert_success(result)
             if outcome == 'busy':
                 self.assertEqual((self.base / 'escaped-at-retry').read_text(), 'False')
             pids = escaped.read_text().split()
@@ -2135,11 +2397,31 @@ def reap_children(wake_fd):'''))
                                 os.kill(pid, signal.SIGKILL)
                         os.waitpid(pid, 0)
 
+    def instrument_scan_failure(self, outcome):
+        helper = self.base / 'host-admission.sh'
+        target = ('os.listdir("/proc/self/task")' if outcome == 'list-error' else
+                  'open(f"/proc/self/task/{tid}/children", "rb")')
+        return rewrite_fixture(helper, (target, f'fail_scan_once(lambda: {target})'),
+                               ('def reap_children(wake_fd):', '''\
+def fail_scan_once(scan):
+    import errno
+    from pathlib import Path
+
+    case = Path(os.environ["RUNNER_CASE"])
+    injected = case / "scan-failed"
+    if (case / "escaped-pids").exists() and not injected.exists():
+        injected.touch()
+        raise OSError(errno.ENOMEM, "synthetic child scan failure")
+    return scan()
+
+
+def reap_children(wake_fd):'''))
+
     def test_confirm_restore_and_session_reads_survive_transient_contention(self):
         stages = ('session', 'confirm-status', 'restore-session', 'restore-status')
         self.responses({stage: [(75, HOSTLOCK_BUSY)] for stage in stages})
-        result, calls = self.run_host()
-        self.assert_success(result, calls)
+        result = self.run_host()
+        self.assert_success(result)
         for stage in stages:
             self.assertEqual(self.trace().count(stage), 2, stage)
 
@@ -2154,40 +2436,40 @@ def reap_children(wake_fd):'''))
                     "'released:' + release.read_text()",
                     f"'released:' + ':'.join({value!r} if i == {index} else part "
                     "for i, part in enumerate(release.read_text().split(':')))"))
-                result, calls = self.run_host()
-                self.assert_latched(result, calls, 'release binding mismatch', 'release', release=1)
+                result = self.run_host()
+                self.assert_latched(result, HostDiagnostic.RELEASE_BINDING_MISMATCH, 'release', release=1)
                 self.assertEqual(self.trace().count('release-status'), 2)
 
     def test_confirm_and_restore_binding_mismatch_after_contention_refuses(self):
         for stage, message, step in (
-                ('confirm-status', 'admission is not held for the stopped generation', 'stop-runner'),
-                ('restore-status', 'restored runner is not held', 'start')):
+                ('confirm-status', HostDiagnostic.ADMISSION_NOT_HELD, 'stop-runner'),
+                ('restore-status', HostDiagnostic.RESTORED_NOT_HELD, 'start')):
             with self.subTest(stage=stage):
                 self.new_case({stage: [(75, HOSTLOCK_BUSY), (0, 'held:' + 'c' * 64 + '\n')]})
-                result, calls = self.run_host()
-                self.assert_latched(result, calls, message, step)
+                result = self.run_host()
+                self.assert_latched(result, message, step)
                 self.assertEqual(self.trace().count(stage), 2)
 
     def test_persistent_contention_keeps_existing_unknown_latches(self):
         for stage, message, step, release in (
-                ('confirm-status', 'admission read-back unknown', 'stop-runner', 0),
-                ('restore-status', 'restored admission state unknown', 'start', 0),
-                ('restore-session', 'admission session unavailable', 'start', 0),
-                ('release-status', 'release read-back UNKNOWN', 'release', 1)):
+                ('confirm-status', HostDiagnostic.ADMISSION_READBACK_UNKNOWN, 'stop-runner', 0),
+                ('restore-status', HostDiagnostic.RESTORED_STATE_UNKNOWN, 'start', 0),
+                ('restore-session', HostDiagnostic.SESSION_UNAVAILABLE, 'start', 0),
+                ('release-status', HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', 1)):
             with self.subTest(stage=stage):
                 self.new_case({stage: [(75, HOSTLOCK_BUSY)] * 4})
-                result, calls = self.run_host()
-                self.assert_latched(result, calls, message, step, release=release)
+                result = self.run_host()
+                self.assert_latched(result, message, step, release=release)
                 self.assertEqual(self.trace().count(stage), 4)
-                self.assertEqual((self.base / 'events').read_text().splitlines().count('sleep 0.1'), 3)
+                self.assertEqual(self.count_backoffs(), 3)
 
     def test_session_exhaustion_refuses_before_any_mutation(self):
         self.responses({'session': [(75, HOSTLOCK_BUSY)] * 4})
-        result, calls = self.run_host()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('admission session unavailable', result.stderr)
+        result = self.run_host()
+        self.assertEqual(result.status, 1)
+        self.assert_reported(result, HostDiagnostic.SESSION_UNAVAILABLE)
         self.assertEqual(self.trace().count('session'), 4)
-        self.assertEqual(self.case.mutations(calls), [])
+        self.assertEqual(result.mutations, ())
         self.assertFalse((self.state / 'pending').exists())
         self.assertFalse((self.state / 'admission-veto').exists())
 
@@ -2198,25 +2480,24 @@ def reap_children(wake_fd):'''))
                 with self.subTest(response=response, first_busy=first_busy):
                     replies = ([(75, HOSTLOCK_BUSY)] if first_busy else []) + [response]
                     self.new_case({'release-status': replies})
-                    result, calls = self.run_host()
-                    self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+                    result = self.run_host()
+                    self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
                     self.assertEqual(self.trace().count('release-status'), len(replies))
 
     def test_nul_receipts_are_not_retried_or_allowed_to_clear_pending(self):
         for stage, message, step, release in (
-                ('release-status', 'release read-back UNKNOWN', 'release', 1),
-                ('confirm-status', 'admission read-back unknown', 'stop-runner', 0),
-                ('restore-status', 'restored admission state unknown', 'start', 0)):
+                ('release-status', HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', 1),
+                ('confirm-status', HostDiagnostic.ADMISSION_READBACK_UNKNOWN, 'stop-runner', 0),
+                ('restore-status', HostDiagnostic.RESTORED_STATE_UNKNOWN, 'start', 0)):
             for position, reply in HOSTLOCK_NUL_RECEIPTS:
                 for first_busy in (False, True):
                     with self.subTest(stage=stage, position=position, first_busy=first_busy):
                         replies = ([(75, HOSTLOCK_BUSY)] if first_busy else []) + [(75, reply)]
                         self.new_case({stage: replies})
-                        result, calls = self.run_host()
-                        self.assert_latched(result, calls, message, step, release=release)
+                        result = self.run_host()
+                        self.assert_latched(result, message, step, release=release)
                         self.assertEqual(self.trace().count(stage), len(replies))
-                        events = (self.base / 'events').read_text().splitlines()
-                        self.assertEqual(events.count('sleep 0.1'), int(first_busy))
+                        self.assertEqual(self.count_backoffs(), int(first_busy))
 
     def record_observation_results(self):
         # Observe the helper's raw return, before its caller trims newlines or
@@ -2243,16 +2524,19 @@ admission_guest() {
 
     def test_observation_oracle_counts_and_replays_raw_bytes(self):
         self.record_observation_results()
+        self.assertEqual(self.measure_observation_oracle(), (1, True, 4),
+                         'observation oracle changed the raw reply')
+        self.assertEqual((self.base / 'observation-results').read_text(), '--status:1:4\n')
+
+    @fixture_measurement
+    def measure_observation_oracle(self):
         command = '''
 source "$RUNNER_CASE/host-admission.sh"
 bytecap_guest() { printf '\\0\\303\\251\\n'; return 1; }
 admission_guest --status
 '''
-        result = subprocess.run(['bash', '-c', command],
-                                env=dict(os.environ, RUNNER_CASE=str(self.base)),
-                                capture_output=True, timeout=5)
-        self.assertEqual((result.returncode, result.stdout), (1, b'\x00\xc3\xa9\n'))
-        self.assertEqual((self.base / 'observation-results').read_text(), '--status:1:4\n')
+        return measure_command(['bash', '-c', command], expected=b'\x00\xc3\xa9\n',
+                               env=dict(os.environ, RUNNER_CASE=str(self.base)), timeout=5)
 
     def test_late_supervisor_cannot_authorize_start_or_timer_deferral(self):
         self.check_delayed_supervisor(stalled=False)
@@ -2267,11 +2551,22 @@ admission_guest --status
                 self.new_case({'drain-status': [(75, HOSTLOCK_BUSY)] * 4,
                                'hold': [(124, '')]} if timer else {})
                 self.record_observation_results()
-                helper = self.base / 'host-admission.sh'
-                source = with_observation_budget(helper.read_text(), 2)
-                final_write = '\nsys.exit(status)'
-                self.assertTrue(final_write in source, 'supervisor finalization seam missing')
-                helper.write_text(source.replace(final_write, '''\
+                self.assertTrue(self.pause_supervisor_finalization(stage), 'supervisor finalization seam missing')
+                result = self.run_host(scenario='' if timer else 'dirty-error')
+                self.assertTrue((self.base / 'paused-finalization').exists())
+                self.assertEqual(self.trace().count(stage), 4 if timer else 1)
+                self.assertFalse(result.reported(HostDiagnostic.OBSERVATION_DEFERRED), 'unexpected observation deferral')
+                if timer:
+                    self.assert_latched(result, HostDiagnostic.RUNNER_STOP_UNKNOWN, 'stop-runner')
+                else:
+                    self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
+                statuses = [line for line in (self.base / 'observation-results').read_text().splitlines()
+                            if line.startswith('--status:')]
+                self.assertEqual(statuses[0 if timer else -1], '--status:137:0')
+
+    def pause_supervisor_finalization(self, stage):
+        helper = self.base / 'host-admission.sh'
+        return rewrite_fixture(helper, ('\nsys.exit(status)', '''\
 
 if reply and sys.argv[-1] == "--status":
     from pathlib import Path
@@ -2280,18 +2575,7 @@ if reply and sys.argv[-1] == "--status":
     if (case / "hostlock-trace").read_text().splitlines()[-1] == ''' + json.dumps(stage) + ''':
         (case / "paused-finalization").touch()
         time.sleep(10)
-sys.exit(status)'''))
-                result, calls = self.run_host(scenario='' if timer else 'dirty-error')
-                self.assertTrue((self.base / 'paused-finalization').exists())
-                self.assertEqual(self.trace().count(stage), 4 if timer else 1)
-                self.assertNotIn('observation deferred', result.stderr)
-                if timer:
-                    self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
-                else:
-                    self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
-                statuses = [line for line in (self.base / 'observation-results').read_text().splitlines()
-                            if line.startswith('--status:')]
-                self.assertEqual(statuses[0 if timer else -1], '--status:137:0')
+sys.exit(status)'''), source=with_observation_budget(helper.read_text(), 2))
 
     def check_delayed_supervisor(self, *, stalled):
         for stage in ('release-status', 'drain-status'):
@@ -2313,7 +2597,7 @@ fi
 exec /usr/bin/python3 "$@"
 ''')
                 python.chmod(0o755)
-                result, calls = self.run_host(scenario='' if timer else 'dirty-error')
+                result = self.run_host(scenario='' if timer else 'dirty-error')
                 observations = (self.base / 'observation-results').read_text().splitlines()
                 statuses = [line for line in observations if line.startswith('--status:')]
                 status = statuses[0 if timer else -1]
@@ -2323,11 +2607,11 @@ exec /usr/bin/python3 "$@"
                 self.assertEqual(status, f'--status:{137 if stalled else 124}:0')
                 self.assertTrue((self.base / 'delayed-supervisor').exists())
                 self.assertNotIn(stage, self.trace())
-                self.assertNotIn('observation deferred', result.stderr)
+                self.assertFalse(result.reported(HostDiagnostic.OBSERVATION_DEFERRED), 'unexpected observation deferral')
                 if timer:
-                    self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
+                    self.assert_latched(result, HostDiagnostic.RUNNER_STOP_UNKNOWN, 'stop-runner')
                 else:
-                    self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+                    self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
 
     def test_backward_wall_step_cannot_authorize_late_release(self):
         self.record_observation_results()
@@ -2336,7 +2620,7 @@ exec /usr/bin/python3 "$@"
             with_observation_budget(helper.read_text(), 0.9),
             'sys.argv[-1] == "--status" and '
             'os.path.exists(os.path.join(os.environ["RUNNER_CASE"], "release-binding"))'))
-        result, calls = self.run_host()
+        result = self.run_host()
         observations = (self.base / 'observation-results').read_text().splitlines()
         status = [line for line in observations if line.startswith('--status:')][-1]
         queries = self.trace().count('release-status')
@@ -2348,19 +2632,19 @@ exec /usr/bin/python3 "$@"
               flush=True)
         self.assertTrue((self.base / 'wall-step').exists())
         self.assertEqual((status, queries, starts, step), ('--status:124:0', 0, 0, 'step=release'))
-        self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+        self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
 
     def test_uptime_rounding_cannot_authorize_late_release(self):
         self.record_observation_results()
         helper = self.base / 'host-admission.sh'
-        helper.write_text(with_uptime_rounding_clock(
-            helper.read_text(), 100.004,
-            '[[ $1 == --status && -e "$RUNNER_CASE/release-binding" ]]'))
-        result, calls = self.run_host()
+        self.assertTrue(install_uptime_rounding_clock(
+            helper, 100.004, '[[ $1 == --status && -e "$RUNNER_CASE/release-binding" ]]'),
+            'uptime rounding seam missing')
+        result = self.run_host()
         observations = (self.base / 'observation-results').read_text().splitlines()
         self.assertEqual(observations[-1], '--status:124:0')
         self.assertEqual(self.trace().count('release-status'), 1)
-        self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+        self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
 
     def stall_validator(self, stage):
         # Use the real production deadline and stall only the selected validator
@@ -2410,8 +2694,8 @@ def fixture_now():
     def test_stalled_validator_on_release_readback_retains_pending(self):
         self.record_observation_results()
         self.stall_validator('release-status')
-        result, calls = self.run_host()
-        self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+        result = self.run_host()
+        self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
         self.assertEqual(self.trace().count('release-status'), 1)
         self.assert_failed_observation()
         self.assertTrue((self.base / 'validator-ready').exists())
@@ -2420,13 +2704,13 @@ def fixture_now():
         self.responses({'drain-status': [(75, HOSTLOCK_BUSY)] * 4, 'hold': [(124, '')]})
         self.record_observation_results()
         self.stall_validator('drain-status')
-        result, calls = self.run_host(scenario='')
-        self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
-        self.assertNotIn('observation deferred', result.stderr)
+        result = self.run_host(scenario='')
+        self.assert_latched(result, HostDiagnostic.RUNNER_STOP_UNKNOWN, 'stop-runner')
+        self.assertFalse(result.reported(HostDiagnostic.OBSERVATION_DEFERRED), 'unexpected observation deferral')
         self.assertEqual(self.trace().count('drain-status'), 1)
         self.assert_failed_observation(0)
         self.assertTrue((self.base / 'validator-ready').exists())
-        self.assertNotIn('sleep 0.1', (self.base / 'events').read_text().splitlines())
+        self.assertEqual(self.count_backoffs(), 0)
 
     def pad_release_reply(self, size):
         pct = self.case.bin / 'pct'
@@ -2440,8 +2724,8 @@ def fixture_now():
     def test_oversized_successful_reply_retains_pending(self):
         self.pad_release_reply(4097)
         self.record_observation_results()
-        result, calls = self.run_host()
-        self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+        result = self.run_host()
+        self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
         self.assertEqual(self.trace().count('release-status'), 1)
         self.assert_failed_observation()
 
@@ -2451,21 +2735,21 @@ def fixture_now():
                 reply = HOSTLOCK_BUSY + '\n' * (4097 - len(HOSTLOCK_BUSY))
                 self.new_case({stage: [(75, reply)] * 4, **({'hold': [(124, '')]} if stage == 'drain-status' else {})})
                 self.record_observation_results()
-                result, calls = self.run_host(scenario='' if stage == 'drain-status' else 'dirty-error')
+                result = self.run_host(scenario='' if stage == 'drain-status' else 'dirty-error')
                 if stage == 'release-status':
-                    self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+                    self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
                 else:
-                    self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
+                    self.assert_latched(result, HostDiagnostic.RUNNER_STOP_UNKNOWN, 'stop-runner')
                 self.assertEqual(self.trace().count(stage), 1)
                 self.assert_failed_observation(0 if stage == 'drain-status' else -1)
-                self.assertNotIn('observation deferred', result.stderr)
-                self.assertNotIn('sleep 0.1', (self.base / 'events').read_text().splitlines())
+                self.assertFalse(result.reported(HostDiagnostic.OBSERVATION_DEFERRED), 'unexpected observation deferral')
+                self.assertEqual(self.count_backoffs(), 0)
 
     def test_reply_exactly_at_byte_cap_is_accepted(self):
         self.pad_release_reply(4096)
         self.record_observation_results()
-        result, calls = self.run_host()
-        self.assert_success(result, calls)
+        result = self.run_host()
+        self.assert_success(result)
         self.assertEqual(self.trace().count('release-status'), 1)
         self.assertEqual((self.base / 'observation-results').read_text().splitlines()[-1], '--status:0:4096')
 
@@ -2479,86 +2763,90 @@ def fixture_now():
                     f'(case / "hostlock-trace").exists() and '
                     f'"{stage}" in (case / "hostlock-trace").read_text().splitlines()')
                 self.record_observation_results()
-                result, calls = self.run_host(scenario='' if status else 'dirty-error')
+                result = self.run_host(scenario='' if status else 'dirty-error')
                 if status:
-                    self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
+                    self.assert_latched(result, HostDiagnostic.RUNNER_STOP_UNKNOWN, 'stop-runner')
                 else:
-                    self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+                    self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
                 self.assertEqual(self.trace().count(stage), 1)
                 self.assert_failed_observation(0 if status else -1)
-                self.assertNotIn('observation deferred', result.stderr)
+                self.assertFalse(result.reported(HostDiagnostic.OBSERVATION_DEFERRED), 'unexpected observation deferral')
 
     def test_nul_successful_status_cannot_authorize_progress(self):
         for stage, message, step, release in (
-                ('release-status', 'release read-back UNKNOWN', 'release', 1),
-                ('confirm-status', 'admission read-back unknown', 'stop-runner', 0),
-                ('restore-status', 'restored admission state unknown', 'start', 0)):
+                ('release-status', HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', 1),
+                ('confirm-status', HostDiagnostic.ADMISSION_READBACK_UNKNOWN, 'stop-runner', 0),
+                ('restore-status', HostDiagnostic.RESTORED_STATE_UNKNOWN, 'start', 0)):
             for position, index in (('leading', '0'), ('embedded', '5'), ('trailing', 'len(reply)')):
                 with self.subTest(stage=stage, position=position):
                     self.new_case()
                     pct = self.case.bin / 'pct'
-                    # Corrupt the real fake binding, including its generated
-                    # release token, without changing the host receipts.
-                    output = "'released:' + release.read_text() if release.exists() else 'held:' + session"
-                    pct.write_text(pct.read_text().replace(
-                        f'print({output})',
-                        f'reply = {output}\n'
-                        f'            if stage == {stage!r}: reply = reply[:{index}] + "\\x00" + reply[{index}:]\n'
-                        '            print(reply)'))
-                    result, calls = self.run_host()
-                    self.assert_latched(result, calls, message, step, release=release)
+                    self.inject_nul_status(pct, stage, index)
+                    result = self.run_host()
+                    self.assert_latched(result, message, step, release=release)
                     self.assertEqual(self.trace().count(stage), 1)
+
+    @staticmethod
+    def inject_nul_status(pct, stage, index):
+        # Corrupt the real fake binding, including its generated
+        # release token, without changing the host receipts.
+        output = "'released:' + release.read_text() if release.exists() else 'held:' + session"
+        pct.write_text(pct.read_text().replace(
+            f'print({output})',
+            f'reply = {output}\n'
+            f'            if stage == {stage!r}: reply = reply[:{index}] + "\\x00" + reply[{index}:]\n'
+            '            print(reply)'))
 
     def test_nul_successful_session_and_bootstrap_proofs_refuse(self):
         for stage, mode, reply, message in (
-                ('session', '--live', 'a' * 64, 'admission session unavailable'),
+                ('session', '--live', 'a' * 64, HostDiagnostic.SESSION_UNAVAILABLE),
                 ('bootstrap-status', '--record-baseline', 'held:' + 'a' * 64 + ':1',
-                 'bootstrap guest proof unavailable')):
+                 HostDiagnostic.BOOTSTRAP_PROOF_UNAVAILABLE)):
             for position, index in (('leading', 0), ('embedded', 5), ('trailing', len(reply))):
                 with self.subTest(stage=stage, position=position):
                     self.new_case({stage: [(0, reply[:index] + '\x00' + reply[index:] + '\n')]})
-                    result, calls = self.run_host(mode)
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn(message, result.stderr)
+                    result = self.run_host(mode)
+                    self.assertEqual(result.status, 1)
+                    self.assert_reported(result, message)
                     self.assertEqual(self.trace().count(stage), 1)
-                    self.assertEqual(self.case.mutations(calls), [])
+                    self.assertEqual(result.mutations, ())
                     for name in ('pending', 'admission-veto', 'baseline', 'bootstrap-used'):
                         self.assertFalse((self.state / name).exists())
 
     def test_mutations_and_runner_start_are_never_retried(self):
         for stage, message, step, hold, release, start in (
-                ('hold', 'runner stop outcome unknown', 'stop-runner', 1, 0, 0),
-                ('release', 'release delivery UNKNOWN; do not resend', 'release', 1, 1, 0),
-                ('runner-start', 'runner start UNKNOWN; do not resend', 'start-runner', 1, 1, 1)):
+                ('hold', HostDiagnostic.RUNNER_STOP_UNKNOWN, 'stop-runner', 1, 0, 0),
+                ('release', HostDiagnostic.RELEASE_DELIVERY_UNKNOWN, 'release', 1, 1, 0),
+                ('runner-start', HostDiagnostic.RUNNER_START_UNKNOWN, 'start-runner', 1, 1, 1)):
             with self.subTest(stage=stage):
                 self.new_case({stage: [(75, HOSTLOCK_BUSY)]})
-                result, calls = self.run_host()
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(message, result.stderr)
+                result = self.run_host()
+                self.assertEqual(result.status, 1)
+                self.assert_reported(result, message)
                 self.assertIn('step=' + step + '\n', (self.state / 'pending').read_text())
-                self.assert_mutations(calls, hold=hold, release=release, start=start)
+                self.assert_mutations(result, hold=hold, release=release, start=start)
                 self.assertEqual(self.trace().count(stage), 1)
-                again, after = self.run_host()
-                self.assertEqual(again.returncode, 1)
-                self.assertEqual(after, calls)
+                again = self.run_host()
+                self.assertEqual(again.status, 1)
+                self.assertEqual(again.calls, result.calls)
 
     def test_timer_still_defers_on_exhaustion_without_closure(self):
         for reply in (HOSTLOCK_BUSY, HOSTLOCK_BUSY.rstrip('\n')):
             with self.subTest(reply=reply):
                 self.new_case({'drain-status': [(75, reply)] * 4})
-                result, calls = self.run_host(scenario='')
-                self.assertEqual(result.returncode, 75, result.stderr)
-                self.assertIn('observation deferred', result.stderr)
+                result = self.run_host(scenario='')
+                self.assertEqual(result.status, 75)
+                self.assert_reported(result, HostDiagnostic.OBSERVATION_DEFERRED)
                 self.assertEqual(self.trace().count('drain-status'), 4)
-                self.assertEqual(self.case.mutations(calls), [])
+                self.assertEqual(result.mutations, ())
                 for name in ('pending', 'admission-veto', 'dirty-busy'):
                     self.assertFalse((self.state / name).exists())
 
     def test_timer_does_not_defer_on_an_extra_receipt_line(self):
         self.responses({'drain-status': [(75, HOSTLOCK_BUSY + '\n')]})
-        result, calls = self.run_host(scenario='')
-        self.assert_success(result, calls)
-        self.assertNotIn('observation deferred', result.stderr)
+        result = self.run_host(scenario='')
+        self.assert_success(result)
+        self.assertFalse(result.reported(HostDiagnostic.OBSERVATION_DEFERRED), 'unexpected observation deferral')
         self.assertEqual(self.trace().count('drain-status'), 1)
 
     def test_timer_nul_receipts_close_instead_of_deferring(self):
@@ -2567,39 +2855,39 @@ def fixture_now():
                 # If the close has an uncertain outcome, the timer must keep
                 # its pending stop, never turn the malformed reply into 75.
                 self.new_case({'drain-status': [(75, reply)] * 4, 'hold': [(124, '')]})
-                result, calls = self.run_host(scenario='')
-                self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
-                self.assertNotIn('observation deferred', result.stderr)
+                result = self.run_host(scenario='')
+                self.assert_latched(result, HostDiagnostic.RUNNER_STOP_UNKNOWN, 'stop-runner')
+                self.assertFalse(result.reported(HostDiagnostic.OBSERVATION_DEFERRED), 'unexpected observation deferral')
                 self.assertEqual(self.trace().count('drain-status'), 1)
-                self.assertNotIn('sleep 0.1', (self.base / 'events').read_text().splitlines())
+                self.assertEqual(self.count_backoffs(), 0)
 
     def test_transport_budget_is_shared_across_observation_attempts(self):
         self.responses({'release-status': [(75, HOSTLOCK_BUSY)]})
         self.expire_during_backoff()
-        result, calls = self.run_host()
-        self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+        result = self.run_host()
+        self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
         self.assertEqual(self.trace().count('release-status'), 1)
-        self.assertIn('retry-budget-expired', (self.base / 'events').read_text())
+        self.assertTrue(self.event_reported('retry-budget-expired'), 'retry budget expiry was not recorded')
 
     def test_timer_budget_exhaustion_preserves_proven_non_submission(self):
         self.responses({'drain-status': [(75, HOSTLOCK_BUSY)]})
         self.expire_during_backoff()
-        result, calls = self.run_host(scenario='')
-        self.assertEqual(result.returncode, 75, result.stderr)
-        self.assertIn('observation deferred', result.stderr)
+        result = self.run_host(scenario='')
+        self.assertEqual(result.status, 75)
+        self.assert_reported(result, HostDiagnostic.OBSERVATION_DEFERRED)
         self.assertEqual(self.trace().count('drain-status'), 1)
-        self.assertEqual(self.case.mutations(calls), [])
+        self.assertEqual(result.mutations, ())
         self.assertFalse((self.state / 'pending').exists())
         self.assertFalse((self.state / 'admission-veto').exists())
 
     def test_explicit_stop_reconciliation_retries_only_the_observation(self):
         self.responses({'confirm-status': [(75, HOSTLOCK_BUSY)] * 4})
-        result, calls = self.run_host()
-        self.assert_latched(result, calls, 'admission read-back unknown', 'stop-runner')
+        result = self.run_host()
+        self.assert_latched(result, HostDiagnostic.ADMISSION_READBACK_UNKNOWN, 'stop-runner')
         self.responses({'confirm-status': [None] * 4 + [(75, HOSTLOCK_BUSY)]})
-        settled, after = self.run_host('--reconcile-admission')
-        self.assertEqual(settled.returncode, 0, settled.stderr)
-        self.assertEqual(self.case.mutations(after), self.case.mutations(calls))
+        settled = self.run_host('--reconcile-admission')
+        self.assertEqual(settled.status, 0)
+        self.assertEqual(settled.mutations, result.mutations)
         self.assertEqual(self.trace().count('confirm-status'), 6)
         self.assertFalse((self.state / 'pending').exists())
         self.assertIn('stop=CLOSED', (self.state / 'admission-veto').read_text())
@@ -2607,39 +2895,121 @@ def fixture_now():
     def test_bootstrap_retries_both_proofs_and_release_readback(self):
         self.responses({'bootstrap-status': [(75, HOSTLOCK_BUSY), None, (75, HOSTLOCK_BUSY), None, (75, HOSTLOCK_BUSY)],
                         'release-status': [(75, HOSTLOCK_BUSY)]})
-        recorded, calls = self.run_host('--record-baseline')
-        self.assertEqual(recorded.returncode, 0, recorded.stderr)
-        self.assertEqual(self.case.mutations(calls), [])
+        recorded = self.run_host('--record-baseline')
+        self.assertEqual(recorded.status, 0)
+        self.assertEqual(recorded.mutations, ())
         receipt = (self.state / 'baseline').read_bytes()
-        result, calls = self.run_host('--bootstrap-release')
-        self.assert_success(result, calls, hold=0)
+        result = self.run_host('--bootstrap-release')
+        self.assert_success(result, hold=0)
         self.assertEqual(self.trace().count('bootstrap-status'), 6)
         self.assertEqual((self.state / 'bootstrap-used').read_bytes(), receipt)
         self.assertEqual((self.state / 'baseline').read_bytes(), receipt)
-        again, after = self.run_host('--bootstrap-release')
-        self.assertEqual(again.returncode, 1)
-        self.assertEqual(after, calls)
+        again = self.run_host('--bootstrap-release')
+        self.assertEqual(again.status, 1)
+        self.assertEqual(again.calls, result.calls)
 
     def test_bootstrap_exhaustion_never_consumes_authority(self):
         for phase in ('record', 'proof', 'revalidation'):
             with self.subTest(phase=phase):
                 self.new_case()
                 if phase != 'record':
-                    recorded, _ = self.run_host('--record-baseline')
-                    self.assertEqual(recorded.returncode, 0, recorded.stderr)
+                    recorded = self.run_host('--record-baseline')
+                    self.assertEqual(recorded.status, 0)
                 before = self.trace().count('bootstrap-status')
                 prefix = [] if phase == 'record' else [None] * (1 if phase == 'proof' else 2)
                 self.responses({'bootstrap-status': prefix + [(75, HOSTLOCK_BUSY)] * 4})
                 mode = '--record-baseline' if phase == 'record' else '--bootstrap-release'
-                result, calls = self.run_host(mode)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn('bootstrap guest ' + ('revalidation' if phase == 'revalidation' else 'proof')
-                              + ' unavailable', result.stderr)
+                result = self.run_host(mode)
+                self.assertEqual(result.status, 1)
+                message = (HostDiagnostic.BOOTSTRAP_REVALIDATION_UNAVAILABLE if phase == 'revalidation'
+                           else HostDiagnostic.BOOTSTRAP_PROOF_UNAVAILABLE)
+                self.assert_reported(result, message)
                 self.assertEqual(self.trace().count('bootstrap-status') - before,
                                  5 if phase == 'revalidation' else 4)
-                self.assertEqual(self.case.mutations(calls), [])
+                self.assertEqual(result.mutations, ())
                 for name in ('bootstrap-used', 'pending', 'admission-veto'):
                     self.assertFalse((self.state / name).exists())
+
+
+DIAGNOSTIC_SENTINEL = 'synthetic-admission-diagnostic-value'
+DIAGNOSTIC_MARKERS = (
+    ('environment', DIAGNOSTIC_SENTINEL),
+    ('child environment', 'synthetic-unrelated-value'),
+    ('Bash program', 'exec 9>>'),
+    ('helper source prefix', '# Sourced only by runner-reset.sh'),
+    ('supervisor program', 'PR_SET_CHILD_SUBREAPER'),
+    ('child program prefix', '# synth'),
+    ('Bash argv', "['bash', '-o', 'pipefail', '-c'"),
+    ('Python argv', "['/usr/bin/python3', '-"),
+    ('process representation', '<Popen:'),
+)
+
+
+def diagnostic_leaks(rendered):
+    return tuple(label for label, marker in DIAGNOSTIC_MARKERS if marker in rendered)
+
+
+def run_diagnostic_control(suite, method, tb_locals, seam):
+    runner = unittest.TextTestRunner
+    nested = []
+
+    class CaptureNestedRunner(runner):
+        def run(self, test):
+            result = super().run(test)
+            nested.append((len(result.failures), len(result.errors),
+                           diagnostic_leaks(self.stream.getvalue())))
+            return result
+
+    def break_setup(case, **options):
+        prepared = prepare_setup(case, **options)
+        (case.base / 'python3').write_text('#!/bin/bash\nexit 42\n')
+        (case.base / 'python3').chmod(0o755)
+        return prepared
+
+    def remove_uptime_marker(case, *args, **kwargs):
+        prepare_observation(case, *args, **kwargs)
+        case.helper.write_text(case.helper.read_text().replace('</proc/uptime', '</dev/null'))
+
+    def remove_finalization_marker(case):
+        record_results(case)
+        path = case.base / 'host-admission.sh'
+        path.write_text(path.read_text().replace('\nsys.exit(status)', '\nraise SystemExit(status)'))
+
+    prepare_setup = HostObservationLimits.prepare_setup_probe
+    prepare_observation = HostObservationLimits.prepare_observation
+    record_results = HostReadbackContention.record_observation_results
+    patches = {
+        'setup': mock.patch.object(HostObservationLimits, 'prepare_setup_probe', break_setup),
+        'uptime': mock.patch.object(HostObservationLimits, 'prepare_observation', remove_uptime_marker),
+        'finalization': mock.patch.object(HostReadbackContention, 'record_observation_results',
+                                          remove_finalization_marker),
+        'identity': mock.patch.object(unittest, 'TextTestRunner', CaptureNestedRunner),
+    }
+    output = io.StringIO()
+    with (mock.patch.dict(os.environ, PATH='/usr/bin:/bin', LC_ALL='C',
+                          TMPDIR=tempfile.gettempdir(), SYNTHETIC_SENTINEL=DIAGNOSTIC_SENTINEL,
+                          clear=True),
+          patches[seam], contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
+        options = {'tb_locals': True} if tb_locals else {}
+        result = runner(stream=output, **options).run(suite(method))
+    return len(result.failures), len(result.errors), diagnostic_leaks(output.getvalue()), tuple(nested)
+
+
+class AdmissionDiagnosticHygiene(unittest.TestCase):
+    def test_forced_setup_failures_omit_sensitive_locals(self):
+        for suite, method, seam, failures in (
+                (HostObservationLimits, 'test_observation_setup_runs_no_external_utilities', 'setup', 1),
+                (HostObservationLimits, 'test_stalled_setup_utility_cannot_extend_reset_lock', 'setup', 1),
+                (HostObservationLimits, 'test_supervisor_identity_failure_omits_process_data', 'identity', 0),
+                (HostObservationLimits, 'test_unreadable_uptime_fails_without_querying', 'uptime', 1),
+                (HostReadbackContention,
+                 'test_watchdog_kill_during_finalization_discards_validated_reply', 'finalization', 2)):
+            for tb_locals in (False, True):
+                with self.subTest(method=method, tb_locals=tb_locals):
+                    measured = run_diagnostic_control(suite, method, tb_locals, seam)
+                    nested = ((1, 0, ()),) * 6 if seam == 'identity' else ()
+                    self.assertEqual(measured, (failures, 0, (), nested),
+                                     'unexpected diagnostic content or outcome')
 
 
 if __name__ == '__main__':
