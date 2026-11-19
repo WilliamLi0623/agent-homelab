@@ -1114,6 +1114,63 @@ admission_guest "${@:3}"
                                 capture_output=True, timeout=5)
         return result, time.monotonic() - start
 
+    def prepare_setup_probe(self, *, stall_mktemp=False):
+        self.prepare_observation("print('ready')", 0.4 if stall_mktemp else 2)
+        start = "    IFS=' ' read -r start _ </proc/uptime || return 1\n"
+        self.helper.write_text(self.helper.read_text().replace(
+            start, start + '    local sampled_uptime=1\n', 1) + '''
+trace_setup_utility() {
+    if [[ ${sampled_uptime:-} == 1 ]]; then
+        printf '%s\\n' "$1" >> "$RUNNER_CASE/setup-utilities"
+        if [[ $1 == mktemp && ${STALL_MKTEMP:-} == 1 ]]; then
+            read -r -t 3 -u 8 _ || :
+        fi
+    fi
+}
+command() {
+    # Catch the standard-utility path as well as ordinary PATH lookups.
+    if [[ $1 == -p ]]; then trace_setup_utility "$2"; fi
+    builtin command "$@"
+}
+mktemp() { trace_setup_utility mktemp; builtin command mktemp "$@"; }
+rm() { trace_setup_utility rm; builtin command rm "$@"; }
+cat() { trace_setup_utility cat; builtin command cat "$@"; }
+''')
+        command = self.observation_command()
+        command[4] = 'exec 8<&0\n' + command[4]
+        env = self.observation_env()
+        if stall_mktemp:
+            env['STALL_MKTEMP'] = '1'
+            python = self.base / 'python3'
+            python.write_text('#!/bin/bash\nexec /usr/bin/sleep 10\n')
+            python.chmod(0o755)
+        return command, env
+
+    def test_observation_setup_runs_no_external_utilities(self):
+        command, env = self.prepare_setup_probe()
+        result = subprocess.run(command, env=env, capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (0, b'ready\n'))
+        calls = self.base / 'setup-utilities'
+        self.assertEqual(calls.read_text().splitlines() if calls.exists() else [], [])
+
+    def test_stalled_setup_utility_cannot_extend_reset_lock(self):
+        command, env = self.prepare_setup_probe(stall_mktemp=True)
+        start = time.monotonic()
+        with subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                limit = start + 0.4 + 0.5 + 0.35  # Budget, teardown and harness tolerance.
+                try:
+                    status = process.wait(timeout=max(0, limit - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    status = None
+                reacquire = subprocess.run(
+                    ['flock', '-n', str(self.base / 'lock'), 'true']).returncode
+                self.assertEqual((status, reacquire), (137, 0))
+                self.assertEqual(process.stdout.read(), b'')
+            finally:
+                process.stdin.close()
+
     @contextlib.contextmanager
     def lifecycle_probe(self, *, wait_for_lease=False):
         # Adopt orphans independently of the supervisor, including on SIGKILL.
@@ -1156,6 +1213,15 @@ admission_guest "${@:3}"
             time.sleep(0.005)
         return [int(path.read_text()) for path in paths]
 
+    def fixture_identity_matches(self, pid, matches):
+        proc = Path('/proc', str(pid))
+        try:
+            args = (proc / 'cmdline').read_bytes().split(b'\0')
+            env = (proc / 'environ').read_bytes().split(b'\0')
+            return matches(proc, args) and os.fsencode(f'RUNNER_CASE={self.base}') in env
+        except OSError:
+            return False
+
     @contextlib.contextmanager
     def verified_fixture_pidfd(self, pid, role, matches):
         try:
@@ -1163,14 +1229,8 @@ admission_guest "${@:3}"
         except OSError:
             self.fail(f'could not open fixture {role} pidfd')
         try:
-            proc = Path('/proc', str(pid))
-            try:
-                args = (proc / 'cmdline').read_bytes().split(b'\0')
-                env = (proc / 'environ').read_bytes().split(b'\0')
-                identity_matches = matches(proc, args) and os.fsencode(f'RUNNER_CASE={self.base}') in env
-            except OSError:
-                self.fail(f'could not read fixture {role} identity')
-            self.assertTrue(identity_matches, f'fixture {role} identity mismatch')
+            self.assertTrue(self.fixture_identity_matches(pid, matches),
+                            f'fixture {role} identity mismatch')
             poller = select.poll()
             poller.register(handle, select.POLLIN)
             self.assertFalse(bool(poller.poll(0)), f'fixture {role} already exited')
@@ -1199,15 +1259,18 @@ admission_guest "${@:3}"
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 ) as process:
                     try:
-                        output = io.StringIO()
-                        with mock.patch.object(signal, 'pidfd_send_signal') as send:
-                            test = unittest.FunctionTestCase(
-                                lambda: self.signal_supervisor(process.pid, signal.SIGSTOP))
-                            result = unittest.TextTestRunner(stream=output).run(test)
-                        send.assert_not_called()
-                        self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
-                        self.assertFalse(sentinel in output.getvalue(), 'environment leaked')
-                        self.assertFalse(args[-1] in output.getvalue(), 'command line leaked')
+                        for tb_locals in (False, True):
+                            with self.subTest(tb_locals=tb_locals):
+                                output = io.StringIO()
+                                with mock.patch.object(signal, 'pidfd_send_signal') as send:
+                                    test = unittest.FunctionTestCase(
+                                        lambda: self.signal_supervisor(process.pid, signal.SIGSTOP))
+                                    result = unittest.TextTestRunner(
+                                        stream=output, tb_locals=tb_locals).run(test)
+                                send.assert_not_called()
+                                self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
+                                self.assertFalse(sentinel in output.getvalue(), 'environment leaked')
+                                self.assertFalse(args[-1] in output.getvalue(), 'command line leaked')
                     finally:
                         process.kill()
 
@@ -1494,6 +1557,24 @@ kill() {
               f'group signalled={signalled}', flush=True)
         self.assertEqual((result.returncode, result.stdout, signalled), (0, reply, False))
 
+    def instrument_watchdog_lock_probe(self):
+        source = self.helper.read_text()
+        capture_marker = '    exec {reply_fd}>&1 || return 1\n'
+        coordinator_marker = '    coproc {\n'
+        marker = 'remaining=$((deadline_us'
+        if not all(anchor in source for anchor in (capture_marker, coordinator_marker, marker)):
+            return False
+        source = source.replace(capture_marker, capture_marker +
+                                '    printf "%s\\n" "$BASHPID" > "$RUNNER_CASE/capture-pid"\n', 1)
+        source = source.replace(coordinator_marker, coordinator_marker +
+                                '        printf "%s\\n" "$BASHPID" > "$RUNNER_CASE/coordinator-pid"\n', 1)
+        self.helper.write_text(source.replace(marker, '''
+                if [[ ! -s $RUNNER_CASE/watchdog-pid ]]; then
+                    printf '%s\\n' "$BASHPID" > "$RUNNER_CASE/watchdog-pid"
+                fi
+                ''' + marker))
+        return True
+
     def test_live_watchdog_and_supervisor_do_not_own_reset_lock(self):
         self.prepare_observation('''
 import os, pathlib, time
@@ -1502,18 +1583,7 @@ base = pathlib.Path(os.environ['RUNNER_CASE'])
 while not (base / 'finish-transport').exists():
     time.sleep(0.01)
 ''', 3)
-        source = self.helper.read_text()
-        coordinator_marker = '        exec 9>&-\n'
-        self.assertIn(coordinator_marker, source)
-        source = source.replace(coordinator_marker, coordinator_marker +
-                                '        printf "%s\\n" "$BASHPID" > "$RUNNER_CASE/coordinator-pid"\n', 1)
-        marker = 'remaining=$((deadline_us'
-        self.assertIn(marker, source)
-        self.helper.write_text(source.replace(marker, '''
-                if [[ ! -s $RUNNER_CASE/watchdog-pid ]]; then
-                    printf '%s\\n' "$BASHPID" > "$RUNNER_CASE/watchdog-pid"
-                fi
-                ''' + marker))
+        self.assertTrue(self.instrument_watchdog_lock_probe(), 'watchdog lock fixture seam missing')
         python = self.base / 'python3'
         python.write_text('''#!/bin/bash
 if (( $# > 4 )); then printf '%s\\n' "$$" > "$RUNNER_CASE/supervisor-pid"; fi
@@ -1521,8 +1591,8 @@ exec /usr/bin/python3 "$@"
 ''')
         python.chmod(0o755)
         with self.lifecycle_probe() as process:
-            supervisor, watchdog, coordinator, _ = self.recorded_pids(
-                'supervisor', 'watchdog', 'coordinator', 'transport')
+            supervisor, watchdog, coordinator, capture, _ = self.recorded_pids(
+                'supervisor', 'watchdog', 'coordinator', 'capture', 'transport')
             lock = (self.base / 'lock').stat()
 
             def matches_watchdog(proc, args):
@@ -1535,7 +1605,7 @@ exec /usr/bin/python3 "$@"
                 signal.pidfd_send_signal(handle, signal.SIGSTOP)
                 try:
                     owners = {}
-                    for name, pid in (('watchdog', watchdog), ('supervisor', supervisor)):
+                    for name, pid in (('watchdog', watchdog), ('supervisor', supervisor), ('capture', capture)):
                         descriptors = []
                         for fd in Path(f'/proc/{pid}/fd').iterdir():
                             with contextlib.suppress(FileNotFoundError):
@@ -1551,30 +1621,43 @@ exec /usr/bin/python3 "$@"
                         ['flock', '-n', str(self.base / 'lock'), 'true']).returncode
                     print(f'live lock descriptors={owners} paused-watchdog reacquire={reacquire}',
                           flush=True)
-                    self.assertEqual((owners, reacquire), ({'watchdog': [], 'supervisor': []}, 0))
+                    self.assertEqual((owners, reacquire), ({'watchdog': [], 'supervisor': [], 'capture': []}, 0))
                 finally:
                     (self.base / 'finish-transport').touch()
                     signal.pidfd_send_signal(handle, signal.SIGCONT)
                     if process.returncode == -signal.SIGKILL:
-                        # The caller is gone, so the fixture owns the
-                        # coordinator until it exits and is reaped here.
+                        # The fixture adopts the capture shell, which waits
+                        # for the coordinator.
                         deadline = time.monotonic() + 5
-                        while os.waitpid(coordinator, os.WNOHANG)[0] == 0:
-                            self.assertLess(time.monotonic(), deadline, 'coordinator did not exit')
+                        while os.waitpid(capture, os.WNOHANG)[0] == 0:
+                            self.assertLess(time.monotonic(), deadline, 'capture shell did not exit')
                             time.sleep(0.005)
 
     def test_lock_fixture_rejects_unrelated_watchdog_pid(self):
         recorded_pids = self.recorded_pids
 
         def swap_watchdog(*names):
-            supervisor, _, coordinator, transport = recorded_pids(*names)
-            return supervisor, transport, coordinator, transport
+            supervisor, _, coordinator, capture, transport = recorded_pids(*names)
+            return supervisor, transport, coordinator, capture, transport
 
         with (mock.patch.object(self, 'recorded_pids', side_effect=swap_watchdog),
               mock.patch.object(signal, 'pidfd_send_signal') as send):
             with self.assertRaisesRegex(AssertionError, 'fixture watchdog identity mismatch'):
                 self.test_live_watchdog_and_supervisor_do_not_own_reset_lock()
             send.assert_not_called()
+
+    def test_lock_fixture_seam_failure_omits_inline_source(self):
+        for marker in ('    coproc {\n', 'remaining=$((deadline_us'):
+            for tb_locals in (False, True):
+                with self.subTest(marker=marker, tb_locals=tb_locals):
+                    output = io.StringIO()
+                    with mock.patch.object(self, 'source', self.source.replace(marker, '')):
+                        test = unittest.FunctionTestCase(
+                            self.test_live_watchdog_and_supervisor_do_not_own_reset_lock)
+                        result = unittest.TextTestRunner(stream=output, tb_locals=tb_locals).run(test)
+                    self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
+                    self.assertFalse('PR_SET_CHILD_SUBREAPER' in output.getvalue(),
+                                     'inline supervisor source leaked')
 
     def blocked_supervisor_exec(self, used_seconds, *, trace_signals=False):
         budget = 0.8 if used_seconds else 0.4
@@ -2186,11 +2269,10 @@ admission_guest --status
                 self.record_observation_results()
                 helper = self.base / 'host-admission.sh'
                 source = with_observation_budget(helper.read_text(), 2)
-                final_write = 'sys.stdout.buffer.write(reply)\nsys.exit(status)'
+                final_write = '\nsys.exit(status)'
                 self.assertTrue(final_write in source, 'supervisor finalization seam missing')
                 helper.write_text(source.replace(final_write, '''\
-sys.stdout.buffer.write(reply)
-sys.stdout.buffer.flush()
+
 if reply and sys.argv[-1] == "--status":
     from pathlib import Path
 

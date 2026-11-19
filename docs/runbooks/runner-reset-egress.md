@@ -193,13 +193,15 @@ SIGKILL, Linux sends SIGKILL to the direct transport and validator. Their
 descendants can outlive that signal. The transport reads from `/dev/null`
 and the validator reads from the transport pipe. The host reset shell and
 its surrounding Bash command substitutions retain the reset lock. The
-coprocess permanently closes fd 9 before launching the watchdog and
-supervisor, so they and the observation children hold no descriptor on the
-lock. Replies are capped at 4096 bytes (the largest current
+reply capture shell permanently closes fd 9 before launching the coprocess,
+so the watchdog, supervisor and observation children hold no descriptor on
+the lock. Replies are capped at 4096 bytes (the largest current
 `admission.py` reply is 160 bytes).
 The validator reads at most 4097 bytes from the pipe and rejects oversize or
-NUL-containing replies. The shell forwards the staged reply only after the
-supervisor exits with success or the accepted busy receipt status. A timeout,
+NUL-containing replies. Watchdog setup uses Bash builtins, with the supervisor
+as the only external command. The shell captures the supervisor's bounded,
+status-suffixed reply and forwards it only when the suffix matches the
+supervisor's exit status for success or the accepted busy receipt. A timeout,
 expiry before acceptance, or oversized reply fails with no forwarded output
 and a non-zero status other than 75.
 This covers stop confirmation, restored state/session, release read-back and

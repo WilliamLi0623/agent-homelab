@@ -40,27 +40,29 @@ admission_guest() {
             return $? ;;
     esac
     local budget_us=100000000
-    local start start_us deadline_us reply_file reply_fd reply_reader reply observation_pid status=0
+    local start start_us deadline_us reply status=0
     # Sample the same uptime source the supervisor and watchdog will read.
     IFS=' ' read -r start _ </proc/uptime || return 1
     [[ $start =~ ^[0-9]{1,12}\.[0-9]{2}$ ]] || return 1
     # The supervisor enforces the reply deadline. Allow 500 ms for teardown.
     start_us=$((10#${start%.*} * 1000000 + 10#${start#*.} * 10000))
     deadline_us=$((start_us + budget_us + 500000))
-    # Stage the validated reply in a private, unlinked file. Use separate
-    # offsets so the caller reads from the start only after the final status.
-    reply_file=$(command -p mktemp) || return 1
-    if ! exec {reply_fd}>"$reply_file" {reply_reader}<"$reply_file"; then
-        command -p rm -- "$reply_file"
-        return 1
-    fi
-    if ! command -p rm -- "$reply_file"; then
-        exec {reply_fd}>&- {reply_reader}<&-
-        return 1
-    fi
+    reply=$(admission_observe "$@") || status=$?
+    # The status suffix preserves trailing newlines in the captured reply.
+    # Match it against the exit status before forwarding any bytes.
+    case "$status:$reply" in
+        0:*S) printf '%s' "${reply%S}" || status=1 ;;
+        75:*B) printf '%s' "${reply%B}" || status=1 ;;
+        0:*) status=1 ;;
+    esac
+    return "$status"
+}
+admission_observe() {
+    local reply_fd observation_pid
+    exec 9>&-
+    # Keep the reply capture separate from the coprocess completion pipe.
+    exec {reply_fd}>&1 || return 1
     coproc {
-        exec 9>&-
-        exec {reply_reader}<&-
         # Give the two pipeline stages a private process group and reap both
         # from outside that group. Use the last stage for the result so a
         # watchdog signal cannot overwrite the supervisor's exit status.
@@ -383,7 +385,10 @@ def observe_until(deadline, wake_fd):
 status, reply = observe()
 if interrupted:
     sys.exit(128 + interrupted)
-sys.stdout.buffer.write(reply)
+if status == 0 or (status == 75 and reply):
+    frame = reply + (b"S" if status == 0 else b"B")
+    if os.write(1, frame) != len(frame):
+        sys.exit(1)
 sys.exit(status)
 '               "$start" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" \
                 3>&1 >&"$reply_fd" {reply_fd}>&- {completion_fd}<&- </dev/null
@@ -398,14 +403,7 @@ sys.exit(status)
     exec {reply_fd}>&-
 
     # Suppress Bash's job diagnostic, which would echo the entire inline program.
-    wait "$observation_pid" 2>/dev/null || status=$?
-    if (( status == 0 || status == 75 )); then
-        # The validator rejects NULs. Read through EOF to keep trailing LFs.
-        LC_ALL=C IFS= read -r -d '' -u "$reply_reader" reply || :
-        printf '%s' "$reply" || status=1
-    fi
-    exec {reply_reader}<&-
-    return "$status"
+    wait "$observation_pid" 2>/dev/null
 }
 admission_read_session() {
     local session
