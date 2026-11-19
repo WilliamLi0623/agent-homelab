@@ -1156,21 +1156,60 @@ admission_guest "${@:3}"
             time.sleep(0.005)
         return [int(path.read_text()) for path in paths]
 
-    def signal_supervisor(self, pid, sig):
-        handle = os.pidfd_open(pid)
+    @contextlib.contextmanager
+    def verified_fixture_pidfd(self, pid, role, matches):
+        try:
+            handle = os.pidfd_open(pid)
+        except OSError:
+            self.fail(f'could not open fixture {role} pidfd')
         try:
             proc = Path('/proc', str(pid))
-            args = (proc / 'cmdline').read_bytes().split(b'\0')
-            self.assertEqual(args[1:4], [b'-I', b'-S', b'-c'])
-            self.assertIn(b'PR_SET_CHILD_SUBREAPER', args[4])
-            self.assertIn(os.fsencode(f'RUNNER_CASE={self.base}'),
-                          (proc / 'environ').read_bytes().split(b'\0'))
+            try:
+                args = (proc / 'cmdline').read_bytes().split(b'\0')
+                env = (proc / 'environ').read_bytes().split(b'\0')
+                identity_matches = matches(proc, args) and os.fsencode(f'RUNNER_CASE={self.base}') in env
+            except OSError:
+                self.fail(f'could not read fixture {role} identity')
+            self.assertTrue(identity_matches, f'fixture {role} identity mismatch')
             poller = select.poll()
             poller.register(handle, select.POLLIN)
-            self.assertFalse(poller.poll(0), 'fixture supervisor already exited')
-            signal.pidfd_send_signal(handle, sig)
+            self.assertFalse(bool(poller.poll(0)), f'fixture {role} already exited')
+            yield handle
         finally:
             os.close(handle)
+
+    def signal_supervisor(self, pid, sig):
+        def matches(_proc, args):
+            return (len(args) > 4 and args[1:4] == [b'-I', b'-S', b'-c']
+                    and b'PR_SET_CHILD_SUBREAPER' in args[4])
+
+        with self.verified_fixture_pidfd(pid, 'supervisor', matches) as handle:
+            signal.pidfd_send_signal(handle, sig)
+
+    def test_supervisor_identity_failure_omits_process_data(self):
+        sentinel = 'synthetic-unrelated-value'
+        for probe, args, env in (('arguments', ['-c', '# synthetic-argument'], {}),
+                                 ('inline code', ['-I', '-S', '-c', '# synthetic-inline-code'], {}),
+                                 ('environment', ['-I', '-S', '-c', '# PR_SET_CHILD_SUBREAPER'],
+                                  {'RUNNER_CASE': '/unrelated'})):
+            with self.subTest(probe=probe):
+                with subprocess.Popen(
+                    ['/usr/bin/python3', *args[:-1], args[-1] + '\nimport time; time.sleep(30)'],
+                    env={'SYNTHETIC_SENTINEL': sentinel, 'RUNNER_CASE': str(self.base), **env},
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ) as process:
+                    try:
+                        output = io.StringIO()
+                        with mock.patch.object(signal, 'pidfd_send_signal') as send:
+                            test = unittest.FunctionTestCase(
+                                lambda: self.signal_supervisor(process.pid, signal.SIGSTOP))
+                            result = unittest.TextTestRunner(stream=output).run(test)
+                        send.assert_not_called()
+                        self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
+                        self.assertFalse(sentinel in output.getvalue(), 'environment leaked')
+                        self.assertFalse(args[-1] in output.getvalue(), 'command line leaked')
+                    finally:
+                        process.kill()
 
     def delayed_exec(self, stage, *, terminate=False):
         budget = 4 if terminate else 0.40
@@ -1485,9 +1524,14 @@ exec /usr/bin/python3 "$@"
             supervisor, watchdog, coordinator, _ = self.recorded_pids(
                 'supervisor', 'watchdog', 'coordinator', 'transport')
             lock = (self.base / 'lock').stat()
-            # A pidfd keeps fixture signals bound to this exact watchdog.
-            handle = os.pidfd_open(watchdog)
-            try:
+
+            def matches_watchdog(proc, args):
+                expected_args = list(map(os.fsencode, self.observation_command()[1:])) + [b'']
+                stat_fields = (proc / 'stat').read_bytes().rpartition(b') ')[2].split()
+                return (args[1:] == expected_args and
+                        stat_fields[1:3] == [os.fsencode(str(coordinator)), os.fsencode(str(watchdog))])
+
+            with self.verified_fixture_pidfd(watchdog, 'watchdog', matches_watchdog) as handle:
                 signal.pidfd_send_signal(handle, signal.SIGSTOP)
                 try:
                     owners = {}
@@ -1518,8 +1562,19 @@ exec /usr/bin/python3 "$@"
                         while os.waitpid(coordinator, os.WNOHANG)[0] == 0:
                             self.assertLess(time.monotonic(), deadline, 'coordinator did not exit')
                             time.sleep(0.005)
-            finally:
-                os.close(handle)
+
+    def test_lock_fixture_rejects_unrelated_watchdog_pid(self):
+        recorded_pids = self.recorded_pids
+
+        def swap_watchdog(*names):
+            supervisor, _, coordinator, transport = recorded_pids(*names)
+            return supervisor, transport, coordinator, transport
+
+        with (mock.patch.object(self, 'recorded_pids', side_effect=swap_watchdog),
+              mock.patch.object(signal, 'pidfd_send_signal') as send):
+            with self.assertRaisesRegex(AssertionError, 'fixture watchdog identity mismatch'):
+                self.test_live_watchdog_and_supervisor_do_not_own_reset_lock()
+            send.assert_not_called()
 
     def blocked_supervisor_exec(self, used_seconds, *, trace_signals=False):
         budget = 0.8 if used_seconds else 0.4
@@ -1900,12 +1955,18 @@ class HostReadbackContention(unittest.TestCase):
         self.assertEqual(sum('intent=start-runner' in e and e.startswith('journal ') for e in events), 1)
 
     def test_release_readback_reaps_descendants_in_another_session(self):
+        self.check_release_descendants(('busy', 'success', 'timeout'))
+
+    def test_release_readback_drains_children_after_failed_scan(self):
+        self.check_release_descendants(('list-error', 'read-error'))
+
+    def check_release_descendants(self, outcomes):
         libc = ctypes.CDLL(None)
         previous = ctypes.c_int()
         self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
         self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
         try:
-            for outcome in ('busy', 'success', 'timeout'):
+            for outcome in outcomes:
                 with self.subTest(outcome=outcome):
                     self.check_release_descendant_cleanup(outcome)
         finally:
@@ -1914,6 +1975,28 @@ class HostReadbackContention(unittest.TestCase):
     def check_release_descendant_cleanup(self, outcome):
         self.new_case({'release-status': [(75, HOSTLOCK_BUSY)]} if outcome == 'busy' else {})
         self.record_observation_results()
+        scan_error = outcome in ('list-error', 'read-error')
+        if scan_error:
+            helper = self.base / 'host-admission.sh'
+            source = helper.read_text()
+            target = ('os.listdir("/proc/self/task")' if outcome == 'list-error' else
+                      'open(f"/proc/self/task/{tid}/children", "rb")')
+            self.assertTrue(target in source, 'child scan injection point missing')
+            helper.write_text(source.replace(target, f'fail_scan_once(lambda: {target})')
+                              .replace('def reap_children(wake_fd):', '''\
+def fail_scan_once(scan):
+    import errno
+    from pathlib import Path
+
+    case = Path(os.environ["RUNNER_CASE"])
+    injected = case / "scan-failed"
+    if (case / "escaped-pids").exists() and not injected.exists():
+        injected.touch()
+        raise OSError(errno.ENOMEM, "synthetic child scan failure")
+    return scan()
+
+
+def reap_children(wake_fd):'''))
         if outcome == 'timeout':
             helper = self.base / 'host-admission.sh'
             helper.write_text(with_observation_budget(helper.read_text(), 2))
@@ -1945,10 +2028,12 @@ class HostReadbackContention(unittest.TestCase):
         try:
             result, calls = self.run_host()
             self.assertEqual(self.trace().count('release-status'), 2 if outcome == 'busy' else 1)
-            if outcome == 'timeout':
+            if outcome == 'timeout' or scan_error:
                 self.assertEqual((self.base / 'observation-results').read_text().splitlines()[-1],
-                                 '--status:124:0')
+                                 '--status:1:0' if scan_error else '--status:124:0')
                 self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+                if scan_error:
+                    self.assertTrue((self.base / 'scan-failed').exists())
             else:
                 self.assert_success(result, calls)
             if outcome == 'busy':
@@ -2091,6 +2176,40 @@ admission_guest --status
 
     def test_killed_supervisor_cannot_authorize_start_or_timer_deferral(self):
         self.check_delayed_supervisor(stalled=True)
+
+    def test_watchdog_kill_during_finalization_discards_validated_reply(self):
+        for stage in ('release-status', 'drain-status'):
+            with self.subTest(stage=stage):
+                timer = stage == 'drain-status'
+                self.new_case({'drain-status': [(75, HOSTLOCK_BUSY)] * 4,
+                               'hold': [(124, '')]} if timer else {})
+                self.record_observation_results()
+                helper = self.base / 'host-admission.sh'
+                source = with_observation_budget(helper.read_text(), 2)
+                final_write = 'sys.stdout.buffer.write(reply)\nsys.exit(status)'
+                self.assertTrue(final_write in source, 'supervisor finalization seam missing')
+                helper.write_text(source.replace(final_write, '''\
+sys.stdout.buffer.write(reply)
+sys.stdout.buffer.flush()
+if reply and sys.argv[-1] == "--status":
+    from pathlib import Path
+
+    case = Path(os.environ["RUNNER_CASE"])
+    if (case / "hostlock-trace").read_text().splitlines()[-1] == ''' + json.dumps(stage) + ''':
+        (case / "paused-finalization").touch()
+        time.sleep(10)
+sys.exit(status)'''))
+                result, calls = self.run_host(scenario='' if timer else 'dirty-error')
+                self.assertTrue((self.base / 'paused-finalization').exists())
+                self.assertEqual(self.trace().count(stage), 4 if timer else 1)
+                self.assertNotIn('observation deferred', result.stderr)
+                if timer:
+                    self.assert_latched(result, calls, 'runner stop outcome unknown', 'stop-runner')
+                else:
+                    self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+                statuses = [line for line in (self.base / 'observation-results').read_text().splitlines()
+                            if line.startswith('--status:')]
+                self.assertEqual(statuses[0 if timer else -1], '--status:137:0')
 
     def check_delayed_supervisor(self, *, stalled):
         for stage in ('release-status', 'drain-status'):

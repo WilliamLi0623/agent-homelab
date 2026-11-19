@@ -40,16 +40,27 @@ admission_guest() {
             return $? ;;
     esac
     local budget_us=100000000
-    local start start_us deadline_us reply_fd observation_pid status=0
+    local start start_us deadline_us reply_file reply_fd reply_reader reply observation_pid status=0
     # Sample the same uptime source the supervisor and watchdog will read.
     IFS=' ' read -r start _ </proc/uptime || return 1
     [[ $start =~ ^[0-9]{1,12}\.[0-9]{2}$ ]] || return 1
     # The supervisor enforces the reply deadline. Allow 500 ms for teardown.
     start_us=$((10#${start%.*} * 1000000 + 10#${start#*.} * 10000))
     deadline_us=$((start_us + budget_us + 500000))
-    exec {reply_fd}>&1 || return 1
+    # Stage the validated reply in a private, unlinked file. Use separate
+    # offsets so the caller reads from the start only after the final status.
+    reply_file=$(command -p mktemp) || return 1
+    if ! exec {reply_fd}>"$reply_file" {reply_reader}<"$reply_file"; then
+        command -p rm -- "$reply_file"
+        return 1
+    fi
+    if ! command -p rm -- "$reply_file"; then
+        exec {reply_fd}>&- {reply_reader}<&-
+        return 1
+    fi
     coproc {
         exec 9>&-
+        exec {reply_reader}<&-
         # Give the two pipeline stages a private process group and reap both
         # from outside that group. Use the last stage for the result so a
         # watchdog signal cannot overwrite the supervisor's exit status.
@@ -83,7 +94,7 @@ admission_guest() {
         }
         observation_watchdog | {
             # Hold the watchdog pipe open until supervisor exit, including
-            # during exec. Keep the observation reply on the original stdout.
+            # during exec. Keep the observation reply off the completion pipe.
             exec python3 -I -S -c '
 import ctypes
 import os
@@ -226,25 +237,28 @@ def child_status(pid, deadline, wake_fd):
 def reap_children(wake_fd):
     poller = select.poll()
     poller.register(wake_fd, select.POLLIN)
+    cleanup_failed = False
     # The existing watchdog bounds teardown even if a child cannot exit.
     while True:
-        for tid in os.listdir("/proc/self/task"):
-            try:
+        try:
+            for tid in os.listdir("/proc/self/task"):
                 with open(f"/proc/self/task/{tid}/children", "rb") as entries:
                     pids = entries.read().split()
-            except FileNotFoundError:
-                continue
-            for pid in pids:
-                # Nobody else waits in this supervisor. The child PID stays
-                # reserved through SIGKILL even if it exits after the scan.
-                try:
-                    os.kill(int(pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                for pid in pids:
+                    # Nobody else waits in this supervisor. The child PID stays
+                    # reserved through SIGKILL even if it exits after the scan.
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        except OSError:
+            cleanup_failed = True
         try:
             while os.waitpid(-1, os.WNOHANG)[0]:
                 pass
         except ChildProcessError:
+            if cleanup_failed:
+                raise OSError("observation child cleanup failed")
             return
         # Rescan for children adopted while the previous set was exiting.
         if poller.poll(10):
@@ -385,6 +399,12 @@ sys.exit(status)
 
     # Suppress Bash's job diagnostic, which would echo the entire inline program.
     wait "$observation_pid" 2>/dev/null || status=$?
+    if (( status == 0 || status == 75 )); then
+        # The validator rejects NULs. Read through EOF to keep trailing LFs.
+        LC_ALL=C IFS= read -r -d '' -u "$reply_reader" reply || :
+        printf '%s' "$reply" || status=1
+    fi
+    exec {reply_reader}<&-
     return "$status"
 }
 admission_read_session() {

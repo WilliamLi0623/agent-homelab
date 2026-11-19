@@ -186,8 +186,9 @@ uptime implies a compromised host. If the deadline expires
 during backoff, an already accepted busy receipt still proves non-submission. Before retrying
 or returning, the supervisor sends SIGKILL to each attempt's process group
 and kills and reaps its direct and adopted descendants across process groups
-and sessions within the watchdog deadline. It also
-does this on SIGTERM, SIGINT and SIGHUP. If the supervisor itself receives
+and sessions within the watchdog deadline, including on SIGTERM, SIGINT and
+SIGHUP. A failed child scan fails the observation. Cleanup continues until no
+children remain or the watchdog kills the supervisor. If the supervisor receives
 SIGKILL, Linux sends SIGKILL to the direct transport and validator. Their
 descendants can outlive that signal. The transport reads from `/dev/null`
 and the validator reads from the transport pipe. The host reset shell and
@@ -197,8 +198,10 @@ supervisor, so they and the observation children hold no descriptor on the
 lock. Replies are capped at 4096 bytes (the largest current
 `admission.py` reply is 160 bytes).
 The validator reads at most 4097 bytes from the pipe and rejects oversize or
-NUL-containing replies. A timeout, expiry before acceptance, or oversized
-reply fails with no forwarded output and a non-zero status other than 75.
+NUL-containing replies. The shell forwards the staged reply only after the
+supervisor exits with success or the accepted busy receipt status. A timeout,
+expiry before acceptance, or oversized reply fails with no forwarded output
+and a non-zero status other than 75.
 This covers stop confirmation, restored state/session, release read-back and
 both bootstrap proofs without changing their ordering or binding checks.
 Persistent contention retains each caller's existing refusal/UNKNOWN latch;
