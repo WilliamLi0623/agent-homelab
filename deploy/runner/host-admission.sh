@@ -223,12 +223,32 @@ def child_status(pid, deadline, wake_fd):
             os.read(wake_fd, 4096)
 
 
-def reap_group(group):
+def reap_children(wake_fd):
+    poller = select.poll()
+    poller.register(wake_fd, select.POLLIN)
+    # The existing watchdog bounds teardown even if a child cannot exit.
     while True:
+        for tid in os.listdir("/proc/self/task"):
+            try:
+                with open(f"/proc/self/task/{tid}/children", "rb") as entries:
+                    pids = entries.read().split()
+            except FileNotFoundError:
+                continue
+            for pid in pids:
+                # Nobody else waits in this supervisor. The child PID stays
+                # reserved through SIGKILL even if it exits after the scan.
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         try:
-            os.waitpid(-group, 0)
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
         except ChildProcessError:
-            break
+            return
+        # Rescan for children adopted while the previous set was exiting.
+        if poller.poll(10):
+            os.read(wake_fd, 4096)
 
 
 def observe_attempt(deadline, wake_fd):
@@ -257,8 +277,7 @@ def observe_attempt(deadline, wake_fd):
         return validation_status or transport_status, reply
     finally:
         if children:
-            # Read-only queries need no TERM grace. Reap both direct
-            # children and any same-group descendants adopted by us.
+            # Read-only queries need no TERM grace.
             for pid in children:
                 # A launch interrupted before setpgid needs a direct kill.
                 try:
@@ -271,7 +290,7 @@ def observe_attempt(deadline, wake_fd):
                 pass
             for pid in children:
                 os.waitpid(pid, 0)
-            reap_group(children[0])
+            reap_children(wake_fd)
 
 
 def uptime_ticks(sample):

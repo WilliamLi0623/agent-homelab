@@ -10,6 +10,7 @@ import multiprocessing
 import subprocess
 import os
 from pathlib import Path
+import select
 import stat
 import shlex
 import signal
@@ -1145,7 +1146,7 @@ admission_guest "${@:3}"
                                 os.waitpid(pid, 0)
                         path.unlink()
         finally:
-            libc.prctl(36, previous.value, 0, 0, 0)
+            self.assertEqual(libc.prctl(36, previous.value, 0, 0, 0), 0)
 
     def recorded_pids(self, *names):
         paths = [self.base / f'{name}-pid' for name in names]
@@ -1154,6 +1155,22 @@ admission_guest "${@:3}"
             self.assertLess(time.monotonic(), deadline, f'missing PID records for {names}')
             time.sleep(0.005)
         return [int(path.read_text()) for path in paths]
+
+    def signal_supervisor(self, pid, sig):
+        handle = os.pidfd_open(pid)
+        try:
+            proc = Path('/proc', str(pid))
+            args = (proc / 'cmdline').read_bytes().split(b'\0')
+            self.assertEqual(args[1:4], [b'-I', b'-S', b'-c'])
+            self.assertIn(b'PR_SET_CHILD_SUBREAPER', args[4])
+            self.assertIn(os.fsencode(f'RUNNER_CASE={self.base}'),
+                          (proc / 'environ').read_bytes().split(b'\0'))
+            poller = select.poll()
+            poller.register(handle, select.POLLIN)
+            self.assertFalse(poller.poll(0), 'fixture supervisor already exited')
+            signal.pidfd_send_signal(handle, sig)
+        finally:
+            os.close(handle)
 
     def delayed_exec(self, stage, *, terminate=False):
         budget = 4 if terminate else 0.40
@@ -1190,7 +1207,7 @@ exec /usr/bin/python3 "$@"
                           if (os.getpgid(pid) == pid) == (stage == 'transport')]
                 if terminate:
                     start = time.monotonic()
-                    os.kill(supervisor_pid, signal.SIGTERM)
+                    self.signal_supervisor(supervisor_pid, signal.SIGTERM)
                 limit = 0.50 if terminate else budget + 0.35
                 try:
                     status = process.wait(timeout=max(0, start + limit - time.monotonic()))
@@ -1447,6 +1464,10 @@ while not (base / 'finish-transport').exists():
     time.sleep(0.01)
 ''', 3)
         source = self.helper.read_text()
+        coordinator_marker = '        exec 9>&-\n'
+        self.assertIn(coordinator_marker, source)
+        source = source.replace(coordinator_marker, coordinator_marker +
+                                '        printf "%s\\n" "$BASHPID" > "$RUNNER_CASE/coordinator-pid"\n', 1)
         marker = 'remaining=$((deadline_us'
         self.assertIn(marker, source)
         self.helper.write_text(source.replace(marker, '''
@@ -1461,7 +1482,8 @@ exec /usr/bin/python3 "$@"
 ''')
         python.chmod(0o755)
         with self.lifecycle_probe() as process:
-            supervisor, watchdog, _ = self.recorded_pids('supervisor', 'watchdog', 'transport')
+            supervisor, watchdog, coordinator, _ = self.recorded_pids(
+                'supervisor', 'watchdog', 'coordinator', 'transport')
             lock = (self.base / 'lock').stat()
             # A pidfd keeps fixture signals bound to this exact watchdog.
             handle = os.pidfd_open(watchdog)
@@ -1489,6 +1511,13 @@ exec /usr/bin/python3 "$@"
                 finally:
                     (self.base / 'finish-transport').touch()
                     signal.pidfd_send_signal(handle, signal.SIGCONT)
+                    if process.returncode == -signal.SIGKILL:
+                        # The caller is gone, so the fixture owns the
+                        # coordinator until it exits and is reaped here.
+                        deadline = time.monotonic() + 5
+                        while os.waitpid(coordinator, os.WNOHANG)[0] == 0:
+                            self.assertLess(time.monotonic(), deadline, 'coordinator did not exit')
+                            time.sleep(0.005)
             finally:
                 os.close(handle)
 
@@ -1689,7 +1718,7 @@ time.sleep(4)
             with self.subTest(signal=sig), self.lifecycle_probe() as process:
                 supervisor, *children = self.recorded_pids('supervisor', 'transport', 'validator')
                 start = time.monotonic()
-                os.kill(supervisor, sig)
+                self.signal_supervisor(supervisor, sig)
                 self.assert_lifecycle(process, start, 128 + sig, children, supervisor_killed=True)
                 self.assertEqual((self.base / 'transport-stdin').read_text(), '/dev/null')
 
@@ -1869,6 +1898,74 @@ class HostReadbackContention(unittest.TestCase):
         self.assertEqual(events.count('sleep 0.1'), 3)
         self.assertEqual(sum('intent=release' in e and e.startswith('journal ') for e in events), 1)
         self.assertEqual(sum('intent=start-runner' in e and e.startswith('journal ') for e in events), 1)
+
+    def test_release_readback_reaps_descendants_in_another_session(self):
+        libc = ctypes.CDLL(None)
+        previous = ctypes.c_int()
+        self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+        try:
+            for outcome in ('busy', 'success', 'timeout'):
+                with self.subTest(outcome=outcome):
+                    self.check_release_descendant_cleanup(outcome)
+        finally:
+            self.assertEqual(libc.prctl(36, previous.value, 0, 0, 0), 0)
+
+    def check_release_descendant_cleanup(self, outcome):
+        self.new_case({'release-status': [(75, HOSTLOCK_BUSY)]} if outcome == 'busy' else {})
+        self.record_observation_results()
+        if outcome == 'timeout':
+            helper = self.base / 'host-admission.sh'
+            helper.write_text(with_observation_budget(helper.read_text(), 2))
+        pct = self.case.bin / 'pct'
+        pct.write_text(pct.read_text().replace('    index = previous.count(stage)', f'''\
+    index = previous.count(stage)
+    if stage == 'release-status':
+        import time
+        escaped = base / 'escaped-pids'
+        if index == 0:
+            if os.fork() == 0:
+                os.setsid()
+                with open(os.devnull, 'wb') as sink:
+                    os.dup2(sink.fileno(), 1)
+                parent = os.getpid()
+                if os.fork() == 0:
+                    escaped.write_text(f'{{parent}} {{os.getpid()}}\\n')
+                time.sleep(30)
+                os._exit(0)
+            while not escaped.exists() or not escaped.stat().st_size:
+                time.sleep(0.005)
+            if {outcome!r} == 'timeout':
+                time.sleep(30)
+        else:
+            (base / 'escaped-at-retry').write_text(str(
+                any(pathlib.Path('/proc', pid).exists() for pid in escaped.read_text().split())))
+'''))
+        escaped = self.base / 'escaped-pids'
+        try:
+            result, calls = self.run_host()
+            self.assertEqual(self.trace().count('release-status'), 2 if outcome == 'busy' else 1)
+            if outcome == 'timeout':
+                self.assertEqual((self.base / 'observation-results').read_text().splitlines()[-1],
+                                 '--status:124:0')
+                self.assert_latched(result, calls, 'release read-back UNKNOWN', 'release', release=1)
+            else:
+                self.assert_success(result, calls)
+            if outcome == 'busy':
+                self.assertEqual((self.base / 'escaped-at-retry').read_text(), 'False')
+            pids = escaped.read_text().split()
+            self.assertEqual(len(pids), 2)
+            self.assertEqual([pid for pid in pids if Path('/proc', pid).exists()], [])
+        finally:
+            if escaped.exists():
+                # The fixture adopts survivors on a regression. Check child
+                # ownership before signalling, and wait in parent-first order.
+                for pid in map(int, escaped.read_text().split()):
+                    with contextlib.suppress(ChildProcessError):
+                        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
 
     def test_confirm_restore_and_session_reads_survive_transient_contention(self):
         stages = ('session', 'confirm-status', 'restore-session', 'restore-status')

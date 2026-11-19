@@ -184,8 +184,9 @@ requires host root, which is outside the threat model. Bash uptime reads may
 discard embedded NULs, an accepted residual because malformed kernel or lxcfs
 uptime implies a compromised host. If the deadline expires
 during backoff, an already accepted busy receipt still proves non-submission. Before retrying
-or returning, the supervisor kills each attempt's process group with SIGKILL
-and reaps its direct children and adopted children in that group. It also
+or returning, the supervisor sends SIGKILL to each attempt's process group
+and kills and reaps its direct and adopted descendants across process groups
+and sessions within the watchdog deadline. It also
 does this on SIGTERM, SIGINT and SIGHUP. If the supervisor itself receives
 SIGKILL, Linux sends SIGKILL to the direct transport and validator. Their
 descendants can outlive that signal. The transport reads from `/dev/null`
