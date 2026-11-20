@@ -29,7 +29,13 @@ import test_runner_hardening as hardening
 from runner_test_clock import Clock, script_clock, set_time
 
 
+class FixtureError(Exception):
+    pass
+
+
 class AdmissionTestCase(unittest.TestCase):
+    """Redact test bodies and subtests. Unittest runs lifecycle hooks and cleanups outside this guard."""
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         for name, method in vars(cls).items():
@@ -48,11 +54,11 @@ class AdmissionTestCase(unittest.TestCase):
     def _fixture_errors(self):
         try:
             yield
-        except (AssertionError, unittest.SkipTest, KeyboardInterrupt, unittest.case._ShouldStop):
+        except (AssertionError, FixtureError, unittest.SkipTest, KeyboardInterrupt, unittest.case._ShouldStop):
             # unittest uses _ShouldStop for fail-fast and expected failures in subtests.
             raise
         except BaseException as error:
-            raise self.failureException(f'fixture error: {type(error).__name__} in {self.id()}') from None
+            raise FixtureError(f'fixture error: {type(error).__name__} in {self.id()}') from None
 
     @contextlib.contextmanager
     def subTest(self, *args, **kwargs):
@@ -520,7 +526,7 @@ class AdmissionGuest(AdmissionTestCase):
             events.append('rename')
             real_replace(src, dst)
         def systemctl(*args):
-            events.append(args[0])
+            events.append(args[0] if args[0] in ('stop', 'show') else 'unexpected')
             return real_systemctl(*args)
         with mock.patch.object(self.gate.os, 'fsync', fsync), \
                 mock.patch.object(self.gate.os, 'replace', replace), \
@@ -768,11 +774,14 @@ class AdmissionProtocol(AdmissionTestCase):
     def test_hold_intent_is_durable_before_stop_and_idle(self):
         result = measure_reset(self.case, 'busy')
         self.assertEqual(result.status, 0)
-        records = read_fixture_value(self.case.base / 'stop-records', json.loads)
-        self.assertIsInstance(records['pending'], str)
-        self.assertIsInstance(records['admission-veto'], str)
-        self.assertTrue(records['pending'].endswith('step=stop-runner\n'))
-        self.assertTrue(records['admission-veto'].endswith('stop=UNKNOWN\n'))
+        def check_stop_records(text):
+            records = json.loads(text)
+            return tuple(isinstance(records[name], str) and records[name].endswith(suffix)
+                         for name, suffix in (('pending', 'step=stop-runner\n'),
+                                              ('admission-veto', 'stop=UNKNOWN\n')))
+
+        self.assertEqual(read_fixture_value(self.case.base / 'stop-records', check_stop_records),
+                         (True, True), 'missing stop intent or unknown stop receipt')
         for name in ('pending', 'admission-veto'):
             with self.subTest(record=name):
                 self.assertTrue(self.synced_before_hold(name), 'record or directory sync missing before hold')
@@ -2190,7 +2199,8 @@ else:
     def test_busy_attempt_reaped_before_retry_and_stalled_retry_reaped_on_return(self):
         self.prepare_lingering_transport(busy=True)
         self.assert_lifecycle(self.measure_lifecycle(('earlier', 'retry')), 124, 2)
-        self.assertEqual((self.base / 'earlier-at-retry').read_text(), 'False')
+        self.assertTrue(read_fixture_value(self.base / 'earlier-at-retry', lambda value: value == 'False'),
+                        'earlier transport was not reaped before retry')
 
     def test_post_validation_expiry_reaps_lingering_descendant(self):
         self.prepare_lingering_transport(busy=False)
@@ -2221,7 +2231,8 @@ time.sleep(4)
             with self.subTest(signal=sig):
                 measured = self.measure_lifecycle(('supervisor', 'transport', 'validator'), sig=sig)
                 self.assert_lifecycle(measured, 128 + sig, 0.50)
-                self.assertEqual((self.base / 'transport-stdin').read_text(), '/dev/null')
+                self.assertTrue(read_fixture_value(self.base / 'transport-stdin', lambda value: value == '/dev/null'),
+                                'transport stdin did not point to the null device')
 
     def test_timeout_reaps_transport_and_validator_and_releases_lock(self):
         # Record the validator PID without replacing the validator or timeout.
@@ -2238,11 +2249,11 @@ exec /usr/bin/python3 "$@"
         surviving = [pid for pid in pids if Path(f'/proc/{pid}').exists()]
 
         reacquire = self.independent_lock_status()
-        inherited = (self.base / 'transport-has-lock').read_text()
-        print(f'timeout elapsed={elapsed:.3f}s reacquire={reacquire} surviving={surviving} inherited={inherited}',
+        closed = read_fixture_value(self.base / 'transport-has-lock', lambda value: value == 'False')
+        print(f'timeout elapsed={elapsed:.3f}s reacquire={reacquire} surviving={surviving} lock closed={closed}',
               flush=True)
         self.assertEqual((status, size), (124, 0))
-        self.assertEqual((reacquire, surviving, inherited), (0, [], 'False'))
+        self.assertEqual((reacquire, surviving, closed), (0, [], True))
         self.assertLess(elapsed, 0.65)
 
     def independent_lock_status(self):
@@ -2300,7 +2311,8 @@ time.sleep(4)
 '''
             status, _, size, elapsed = self.observe(transport, 1, legacy_offset=0)
             print(f'busy then stalled elapsed={elapsed:.3f}s', flush=True)
-            self.assertEqual((self.base / 'attempt').read_text(), 'second')
+            self.assertTrue(read_fixture_value(self.base / 'attempt', lambda value: value == 'second'),
+                            'transport retry was not recorded')
             self.assertEqual((status, size), (124, 0))
             self.assertLess(elapsed, 1.20)
         with self.subTest('timely_reply'):
@@ -2463,15 +2475,15 @@ class HostReadbackContention(AdmissionTestCase):
                     os.waitpid(pid, 0)
         self.assertEqual(self.trace().count('release-status'), 2 if outcome == 'busy' else 1)
         if outcome == 'timeout' or scan_error:
-            self.assertEqual((self.base / 'observation-results').read_text().splitlines()[-1],
-                             '--status:1:0' if scan_error else '--status:124:0')
+            self.assertEqual(self.read_observation_result(), (1 if scan_error else 124, 0))
             self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
             if scan_error:
                 self.assertTrue((self.base / 'scan-failed').exists())
         else:
             self.assert_success(result)
         if outcome == 'busy':
-            self.assertEqual((self.base / 'escaped-at-retry').read_text(), 'False')
+            self.assertTrue(read_fixture_value(self.base / 'escaped-at-retry', lambda value: value == 'False'),
+                            'escaped transport was not reaped before retry')
         self.assertEqual((len(pids), survivors), (2, 0))
 
     def instrument_scan_failure(self, outcome):
@@ -2594,13 +2606,22 @@ admission_guest() {
 ''')
 
     @fixture_measurement
-    def read_observation_result(self, index):
-        results = (self.base / 'observation-results').read_text().splitlines()
-        status, size = [line for line in results if line.startswith('--status:')][index].split(':')[1:]
-        return int(status), int(size)
+    def read_observation_result(self, index=-1, *, status_only=False, single=False):
+        """Read the indexed record, optionally filtering for status before selection."""
+        data = (self.base / 'observation-results').read_bytes()
+        records = data.splitlines()
+        if status_only:
+            records = [record for record in records if record.startswith(b'--status:')]
+        record = records[index]
+        mode, status_field, size_field = record.split(b':')
+        status, size = int(status_field), int(size_field)
+        if (mode != b'--status' or min(status, size) < 0 or record != b'--status:%d:%d' % (status, size)
+                or (single and data != record + b'\n')):
+            raise ValueError('invalid observation record')
+        return status, size
 
     def assert_failed_observation(self, index=-1):
-        status, size = self.read_observation_result(index)
+        status, size = self.read_observation_result(index, status_only=True)
         self.assertNotIn(status, (0, 75))
         self.assertEqual(size, 0, 'failed observation forwarded untrusted output')
 
@@ -2608,7 +2629,7 @@ admission_guest() {
         self.record_observation_results()
         self.assertEqual(self.measure_observation_oracle(), (1, True, 4),
                          'observation oracle changed the raw reply')
-        self.assertEqual((self.base / 'observation-results').read_text(), '--status:1:4\n')
+        self.assertEqual(self.read_observation_result(single=True), (1, 4))
 
     @fixture_measurement
     def measure_observation_oracle(self):
@@ -2642,9 +2663,7 @@ admission_guest --status
                     self.assert_latched(result, HostDiagnostic.RUNNER_STOP_UNKNOWN, 'stop-runner')
                 else:
                     self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
-                statuses = [line for line in (self.base / 'observation-results').read_text().splitlines()
-                            if line.startswith('--status:')]
-                self.assertEqual(statuses[0 if timer else -1], '--status:137:0')
+                self.assertEqual(self.read_observation_result(0 if timer else -1, status_only=True), (137, 0))
 
     def pause_supervisor_finalization(self, stage):
         helper = self.base / 'host-admission.sh'
@@ -2680,15 +2699,10 @@ exec /usr/bin/python3 "$@"
 ''')
                 python.chmod(0o755)
                 result = self.run_host(scenario='' if timer else 'dirty-error')
-                observations = (self.base / 'observation-results').read_text().splitlines()
-                statuses = [line for line in observations if line.startswith('--status:')]
-                status = statuses[0 if timer else -1]
-                print(f'delayed {stage} stalled={stalled} {status} '
-                      f'queries={self.trace().count(stage)} runner-starts={self.trace().count("runner-start")}',
-                      flush=True)
-                self.assertEqual(status, f'--status:{137 if stalled else 124}:0')
+                status, size = self.read_observation_result(0 if timer else -1, status_only=True)
+                self.assertEqual((status, size), (137 if stalled else 124, 0))
                 self.assertTrue((self.base / 'delayed-supervisor').exists())
-                self.assertNotIn(stage, self.trace())
+                self.assertEqual(self.trace().count(stage), 0, 'unexpected query')
                 self.assertFalse(result.reported(HostDiagnostic.OBSERVATION_DEFERRED), 'unexpected observation deferral')
                 if timer:
                     self.assert_latched(result, HostDiagnostic.RUNNER_STOP_UNKNOWN, 'stop-runner')
@@ -2703,17 +2717,17 @@ exec /usr/bin/python3 "$@"
             'sys.argv[-1] == "--status" and '
             'os.path.exists(os.path.join(os.environ["RUNNER_CASE"], "release-binding"))'))
         result = self.run_host()
-        observations = (self.base / 'observation-results').read_text().splitlines()
-        status = [line for line in observations if line.startswith('--status:')][-1]
+        status, size = self.read_observation_result(status_only=True)
         queries = self.trace().count('release-status')
         starts = self.trace().count('runner-start')
         pending = self.state / 'pending'
-        step = next((line for line in pending.read_text().splitlines() if line.startswith('step=')),
-                    '') if pending.exists() else 'cleared'
-        print(f'backward wall step release {status} queries={queries} starts={starts} pending={step}',
-              flush=True)
+        release_pending = pending.exists() and read_fixture_value(
+            pending, lambda value: next((line for line in value.splitlines() if line.startswith('step=')),
+                                        '') == 'step=release')
+        print(f'backward wall step release status={status} bytes={size} queries={queries} '
+              f'starts={starts} release pending={release_pending}', flush=True)
         self.assertTrue((self.base / 'wall-step').exists())
-        self.assertEqual((status, queries, starts, step), ('--status:124:0', 0, 0, 'step=release'))
+        self.assertEqual((status, size, queries, starts, release_pending), (124, 0, 0, 0, True))
         self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
 
     def test_uptime_rounding_cannot_authorize_late_release(self):
@@ -2723,8 +2737,7 @@ exec /usr/bin/python3 "$@"
             helper, 100.004, '[[ $1 == --status && -e "$RUNNER_CASE/release-binding" ]]'),
             'uptime rounding seam missing')
         result = self.run_host()
-        observations = (self.base / 'observation-results').read_text().splitlines()
-        self.assertEqual(observations[-1], '--status:124:0')
+        self.assertEqual(self.read_observation_result(), (124, 0))
         self.assertEqual(self.trace().count('release-status'), 1)
         self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
 
@@ -2833,7 +2846,7 @@ def fixture_now():
         result = self.run_host()
         self.assert_success(result)
         self.assertEqual(self.trace().count('release-status'), 1)
-        self.assertEqual((self.base / 'observation-results').read_text().splitlines()[-1], '--status:0:4096')
+        self.assertEqual(self.read_observation_result(), (0, 4096))
 
     def test_budget_expiring_before_acceptance_discards_reply(self):
         for stage, status in (('release-status', 0), ('drain-status', 75)):
@@ -3115,8 +3128,34 @@ class AdmissionExceptionDiagnostics(AdmissionTestCase):
                          f'fixture error: {kind} in {case.id()}' in rendered,
                          sum(marker in rendered for marker in forbidden),
                          getattr(case, 'resumed', False)),
-                        (1, 0, True, 0, method == 'test_subtest'),
+                        (0, 1, True, 0, method == 'test_subtest'),
                         'unexpected fixture exception diagnostic or outcome')
+
+    def test_fixture_error_cannot_kill_admission_mutant(self):
+        anchor = "submit = data['stop'] == 'NONE'"
+        target = ('comment-only', 'admission.py', anchor, anchor + '  # diagnostic control',
+                  'AdmissionGuest', 'test_stop_timeout_is_durable_unknown_and_readback_only')
+        self.assertEqual(admission_mutant(target), ('comment-only', '', 0, 0))
+
+        worker_results = []
+
+        def run_worker(worker, targets):
+            worker_results.extend(worker(item) for item in targets)
+            return mock.Mock(get=mock.Mock(return_value=worker_results))
+
+        pool = mock.MagicMock()
+        pool.__enter__.return_value.map_async.side_effect = run_worker
+        output = io.StringIO()
+        case = AdmissionMutations('test_admission_safety_mutants')
+        with (mock.patch.object(AdmissionGuest, 'release', side_effect=OSError(DIAGNOSTIC_SENTINEL)),
+              mock.patch.dict(globals(), ADMISSION_MUTANTS=[target]),
+              mock.patch.object(multiprocessing, 'get_context') as context,
+              contextlib.redirect_stdout(io.StringIO())):
+            context.return_value.Pool.return_value = pool
+            result = unittest.TextTestRunner(stream=output).run(case)
+        self.assertEqual(worker_results, [('comment-only', '', 0, 1)])
+        self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
+        self.assertTrue('harness error is not a mutation kill' in output.getvalue())
 
     def test_assertions_skips_and_interrupts_keep_unittest_behavior(self):
         class SyntheticCase(AdmissionTestCase):
@@ -3152,7 +3191,7 @@ class AdmissionExceptionDiagnostics(AdmissionTestCase):
         self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
 
     def test_launch_failures_omit_transport_programs(self):
-        for method, marker, failures in (
+        for method, marker, errors in (
                 ('test_supervisor_start_after_deadline_discards_success', 'open({str(queries)!r}', 1),
                 ('test_validator_reads_at_most_cap_plus_one_and_handles_short_reads', 'os.write(1, b"x" * 8192)', 1),
                 ('test_fractional_deadline_bounds_retries_and_accepts_timely_reply', 'time.sleep(0.70)', 2)):
@@ -3166,7 +3205,39 @@ class AdmissionExceptionDiagnostics(AdmissionTestCase):
                 self.assertEqual(
                     (len(result.failures), len(result.errors), rendered.count(diagnostic),
                      marker in rendered, DIAGNOSTIC_SENTINEL in rendered),
-                    (failures, 0, failures, False, False), 'unexpected launch diagnostic or outcome')
+                    (0, errors, errors, False, False), 'unexpected launch diagnostic or outcome')
+
+    def test_malformed_byte_counts_use_fixed_default_diagnostics(self):
+        def record(case, status):
+            (case.base / 'observation-results').write_text(f'--status:{status}:{DIAGNOSTIC_SENTINEL}\n')
+
+        def run_oracle(case):
+            record(case, 1)
+            return 1, True, 4
+
+        def run_host(case, **options):
+            record(case, 124 if 'scenario' in options else 0)
+
+        for method, errors in (
+                ('test_observation_oracle_counts_and_replays_raw_bytes', 1),
+                ('test_reply_exactly_at_byte_cap_is_accepted', 1),
+                ('test_late_supervisor_cannot_authorize_start_or_timer_deferral', 2)):
+            with self.subTest(method=method):
+                case = HostReadbackContention(method)
+                output = io.StringIO()
+                stdout = io.StringIO()
+                with (mock.patch.object(HostReadbackContention, 'measure_observation_oracle', run_oracle),
+                      mock.patch.object(HostReadbackContention, 'run_host', run_host),
+                      mock.patch.object(case, 'assert_success'),
+                      mock.patch.object(case, 'trace', return_value=['release-status']),
+                      contextlib.redirect_stdout(stdout)):
+                    result = unittest.TextTestRunner(stream=output).run(case)
+                rendered = output.getvalue()
+                diagnostic = f'fixture error: FixtureMeasurementError in {case.id()}'
+                self.assertEqual(
+                    (len(result.failures), len(result.errors), rendered.count(diagnostic),
+                     DIAGNOSTIC_SENTINEL in rendered, DIAGNOSTIC_SENTINEL in stdout.getvalue()),
+                    (0, errors, errors, False, False), 'unexpected byte-count diagnostic or outcome')
 
     def test_malformed_measurements_use_fixed_collector_error(self):
         case = HostReadbackContention()
@@ -3186,6 +3257,24 @@ class AdmissionExceptionDiagnostics(AdmissionTestCase):
                      'FixtureMeasurementError: fixture process or file operation failed' in rendered,
                      DIAGNOSTIC_SENTINEL in rendered),
                     (0, 1, True, False), 'unexpected measurement diagnostic or outcome')
+
+    def test_observation_record_selection_and_framing(self):
+        case = HostReadbackContention()
+        with tempfile.TemporaryDirectory() as temp:
+            case.base = Path(temp)
+            path = case.base / 'observation-results'
+            status = b'--status:1:4\n'
+            session = b'--session:0:64\n'
+            path.write_bytes(status + session)
+            self.assertEqual(case.read_observation_result(status_only=True), (1, 4))
+            with self.assertRaises(FixtureMeasurementError):
+                case.read_observation_result()
+            path.write_bytes(status)
+            self.assertEqual(case.read_observation_result(single=True), (1, 4))
+            for record in (status[:-1], status + b'\n', session + status, b'--status:1:04\n'):
+                path.write_bytes(record)
+                with self.assertRaises(FixtureMeasurementError):
+                    case.read_observation_result(single=True)
 
 
 class AdmissionDiagnosticHygiene(AdmissionTestCase):
