@@ -33,18 +33,19 @@ class FixtureMeasurementError(RuntimeError):
 
 
 def fixture_measurement(collect):
-    """Keep command-bearing exceptions out of unittest diagnostics."""
+    """Report collector errors without the original exception or its frames."""
     @wraps(collect)
     def measure(*args, **kwargs):
         try:
             return collect(*args, **kwargs)
-        except (OSError, subprocess.SubprocessError, FixtureMeasurementError):
+        except Exception:
             pass
         del args, kwargs
         raise FixtureMeasurementError('fixture process or file operation failed')
     return measure
 
 
+@fixture_measurement
 def rewrite_fixture(path, *edits, source=None):
     """Apply source edits only when every seam is present."""
     text = path.read_text() if source is None else source
@@ -118,7 +119,7 @@ def summarize_host_run(result, calls):
     ordered = bool(releases and starts and releases[0] < starts[0])
     probes = [i for i, call in enumerate(calls) if call[0] == 'exec' and call[3:6] == ['/bin/bash', '-p', '-c']]
     return HostRun(
-        result.returncode, frozenset(marker for marker in HostDiagnostic if marker.value in result.stderr),
+        result.returncode, frozenset(marker for marker in HostDiagnostic if marker.value.encode() in result.stderr),
         tuple(map(call_digest, calls)), tuple(map(call_digest, mutations)),
         sum('--hold' in call for call in calls), len(releases), len(starts), ordered,
         ordered and any('--status' in call for call in calls[releases[0] + 1:starts[0]]),
@@ -135,9 +136,19 @@ def new_reset_fixture(add_cleanup):
     return case
 
 
+def collect_reset_run(base, arguments, scenario, timeout):
+    result = subprocess.run(['bash', str(base / 'runner-reset.sh'), *arguments],
+                            env=dict(os.environ, RUNNER_CASE=str(base), RUNNER_SCENARIO=scenario),
+                            capture_output=True, timeout=timeout)
+    path = base / 'calls'
+    calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return summarize_host_run(result, calls)
+
+
 @fixture_measurement
-def measure_reset(case, *options, **kwargs):
-    return summarize_host_run(*case.run_case(*options, **kwargs))
+def measure_reset(case, scenario='', mode='--live', confirmation=None, timeout=hardening.COMMAND_TIMEOUT):
+    arguments = [value for value in (mode, confirmation) if value is not None]
+    return collect_reset_run(case.base, arguments, scenario, timeout)
 
 
 class AdmissionGuest(unittest.TestCase):
@@ -992,7 +1003,7 @@ def install_admission_mutant(source, needle, replacement):
         except SyntaxError:
             return 'invalid Python syntax'
     elif source.endswith('.sh'):
-        syntax = subprocess.run(['bash', '-n'], input=changed, text=True, capture_output=True)
+        syntax = subprocess.run(['bash', '-n'], input=changed.encode(), capture_output=True)
         if syntax.returncode:
             return 'invalid shell syntax'
     else:
@@ -1038,8 +1049,8 @@ class AdmissionMutations(unittest.TestCase):
 @fixture_measurement
 def measure_witness_admission(damage):
     case = hardening.WitnessBehavior()
-    case.setUp()
     try:
+        case.setUp()
         (case.state / 'gap').unlink(missing_ok=True)
         case.put('jobs-seen', '1\n' if damage == 'dirty' else '0\n')
         case.put('generation', '1\n')
@@ -1047,8 +1058,10 @@ def measure_witness_admission(damage):
         case.put('clean-baseline', 'other\n0\n' if damage == 'baseline' else 'clean-synthetic\n0\n')
         case.put('scan-progress', f'1\n{case.now - (3_000_000_000 if damage == "stale" else 0)}\n')
         if damage == 'gap': case.put('gap', '1\n')
-        result = case.run_witness('--read-admission', 'clean-synthetic')
-        return result.returncode == 0, result.stdout == ('1\n' if damage == 'clean' else '')
+        result = subprocess.run(
+            ['python3', '-I', '-S', str(case.script), str(case.state), '--read-admission', 'clean-synthetic'],
+            env=case.env, capture_output=True, timeout=10)
+        return result.returncode == 0, result.stdout == (b'1\n' if damage == 'clean' else b'')
     finally:
         case.doCleanups()
 
@@ -2256,15 +2269,10 @@ class HostReadbackContention(unittest.TestCase):
 
     @fixture_measurement
     def run_host(self, mode='--live', scenario='dirty-error'):
-        args = ['bash', str(self.base / 'runner-reset.sh'), mode]
+        arguments = [mode]
         if mode in ('--record-baseline', '--bootstrap-release'):
-            args += ['--confirm-baseline', 'clean-synthetic']
-        result = subprocess.run(args, env=dict(os.environ, RUNNER_CASE=str(self.base),
-                                               RUNNER_SCENARIO=scenario),
-                                text=True, capture_output=True, timeout=hardening.COMMAND_TIMEOUT)
-        path = self.base / 'calls'
-        calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-        return summarize_host_run(result, calls)
+            arguments += ['--confirm-baseline', 'clean-synthetic']
+        return collect_reset_run(self.base, arguments, scenario, hardening.COMMAND_TIMEOUT)
 
     def trace(self):
         path = self.base / 'hostlock-trace'
@@ -2996,6 +3004,8 @@ def run_diagnostic_control(suite, method, tb_locals, seam):
 
 
 class AdmissionDiagnosticHygiene(unittest.TestCase):
+    # Diagnostic hygiene is required for CI's default unittest formatting.
+    # Traceback locals are best effort. Keep the existing coverage below.
     def test_forced_setup_failures_omit_sensitive_locals(self):
         for suite, method, seam, failures in (
                 (HostObservationLimits, 'test_observation_setup_runs_no_external_utilities', 'setup', 1),
@@ -3010,6 +3020,85 @@ class AdmissionDiagnosticHygiene(unittest.TestCase):
                     nested = ((1, 0, ()),) * 6 if seam == 'identity' else ()
                     self.assertEqual(measured, (failures, 0, (), nested),
                                      'unexpected diagnostic content or outcome')
+
+    def test_collector_failures_omit_process_data(self):
+        argv_marker = 'synthetic-collector-argument'
+        source_marker = 'synthetic-collector-source'
+        shell_output = r"""printf '\377%s %s\n' "$SYNTHETIC_SENTINEL" "$*" >&2"""
+
+        def reset():
+            case = new_reset_fixture(self.addCleanup)
+            (case.base / 'runner-reset.sh').write_text(shell_output)
+            (case.base / 'calls').write_text(f'{argv_marker}\n')
+            measure_reset(case, mode=argv_marker)
+
+        def witness():
+            setup = hardening.WitnessBehavior.setUp
+
+            def replace_witness(case):
+                setup(case)
+                case.script = case.base / argv_marker
+                case.script.write_text(
+                    'import os, sys\n'
+                    'sys.stdout.buffer.write(b"\\xff" + os.environb[b"SYNTHETIC_SENTINEL"]\n'
+                    '                        + os.fsencode(sys.argv[0]))\n')
+
+            with mock.patch.object(hardening.WitnessBehavior, 'setUp', replace_witness):
+                self.assertEqual(measure_witness_admission('clean'), (True, True),
+                                 'unexpected witness admission reply')
+
+        def host():
+            case = HostReadbackContention()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            (case.base / 'runner-reset.sh').write_text(shell_output + '\nexit 42\n')
+            self.assertEqual(case.run_host(mode=argv_marker).status, 0, 'unexpected host status')
+
+        def syntax():
+            with tempfile.TemporaryDirectory() as temp:
+                bash = Path(temp) / 'bash'
+                bash.write_text('#!/bin/sh\n' + shell_output + '\ncat >&2\nexit 2\n')
+                bash.chmod(0o755)
+                with (mock.patch.dict(os.environ, PATH=temp + ':/usr/bin:/bin'),
+                      mock.patch.object(hardening, 'source_text', return_value=f'# {source_marker}')):
+                    self.assertEqual(install_admission_mutant('synthetic.sh', source_marker, argv_marker), '',
+                                     'unexpected shell syntax result')
+
+        def pid():
+            case = HostObservationLimits()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            command = ['bash', '-c', 'printf "%s\\n" "$1" > "$RUNNER_CASE/supervisor-pid"',
+                       'bash', argv_marker]
+            with mock.patch.object(case, 'observation_command', return_value=command):
+                case.measure_lifecycle(('supervisor',))
+
+        def source_write():
+            with tempfile.TemporaryDirectory(prefix=argv_marker) as temp:
+                rewrite_fixture(Path(temp), (source_marker, argv_marker), source=source_marker)
+
+        operation_failed = 'fixture process or file operation failed'
+        forbidden = (argv_marker, source_marker, 'UnicodeDecodeError', 'JSONDecodeError',
+                     'ValueError', 'IsADirectoryError', 'During handling of the above exception')
+        for control, errors, diagnostic in (
+                (reset, 1, operation_failed),
+                (witness, 0, 'unexpected witness admission reply'),
+                (host, 0, 'unexpected host status'),
+                (syntax, 0, 'unexpected shell syntax result'),
+                (pid, 1, operation_failed),
+                (source_write, 1, operation_failed)):
+            with self.subTest(collector=control.__name__):
+                output = io.StringIO()
+                with mock.patch.dict(os.environ, PATH='/usr/bin:/bin', LC_ALL='C',
+                                     TMPDIR=tempfile.gettempdir(),
+                                     SYNTHETIC_SENTINEL=DIAGNOSTIC_SENTINEL, clear=True):
+                    result = unittest.TextTestRunner(stream=output).run(unittest.FunctionTestCase(control))
+                rendered = output.getvalue()
+                self.assertEqual(
+                    (len(result.failures), len(result.errors),
+                     any(line.endswith(f': {diagnostic}') for line in rendered.splitlines()),
+                     diagnostic_leaks(rendered), sum(marker in rendered for marker in forbidden)),
+                    (1 - errors, errors, True, (), 0), 'unexpected collector diagnostic or outcome')
 
 
 if __name__ == '__main__':
