@@ -1,4 +1,5 @@
 """W11 bounded closure; fake host transport/systemd only, never live services."""
+import ast
 import importlib.util
 import configparser
 import contextlib
@@ -61,6 +62,16 @@ def rewrite_fixture(path, *edits, source=None):
 def measure_command(command, *, expected=b'', **options):
     result = subprocess.run(command, capture_output=True, **options)
     return result.returncode, result.stdout == expected, len(result.stdout)
+
+
+@fixture_measurement
+def read_fixture_value(path, convert):
+    return convert(path.read_text())
+
+
+@fixture_measurement
+def read_pid_list(path):
+    return [int(field) for field in path.read_text().split()]
 
 
 def wait_status(process, deadline):
@@ -136,12 +147,22 @@ def new_reset_fixture(add_cleanup):
     return case
 
 
+def read_call_log(path):
+    calls = []
+    for line in path.read_text().splitlines():
+        call = json.loads(line)
+        if not isinstance(call, list) or not call or not all(isinstance(arg, str) for arg in call):
+            raise ValueError('invalid fixture call record')
+        calls.append(call)
+    return calls
+
+
 def collect_reset_run(base, arguments, scenario, timeout):
     result = subprocess.run(['bash', str(base / 'runner-reset.sh'), *arguments],
                             env=dict(os.environ, RUNNER_CASE=str(base), RUNNER_SCENARIO=scenario),
                             capture_output=True, timeout=timeout)
     path = base / 'calls'
-    calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    calls = read_call_log(path) if path.exists() else []
     return summarize_host_run(result, calls)
 
 
@@ -153,13 +174,16 @@ def measure_reset(case, scenario='', mode='--live', confirmation=None, timeout=h
 
 class AdmissionGuest(unittest.TestCase):
     def setUp(self):
+        self.set_up_fixture(self.addCleanup)
+
+    def set_up_fixture(self, add_cleanup):
         path = hardening.DEPLOY / 'admission.py'
         self.assertTrue(path.is_file(), 'root admission gate is missing')
         spec = importlib.util.spec_from_file_location('admission_fixture', path)
         self.gate = importlib.util.module_from_spec(spec)
         exec(compile(hardening.source_text('admission.py'), str(path), 'exec'), self.gate.__dict__)
         self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
+        add_cleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.gate.STATE = self.base / 'state'
         self.gate.RUNTIME = self.base / 'runtime'
@@ -178,7 +202,7 @@ class AdmissionGuest(unittest.TestCase):
         self.active = False
         self.commands = []
         self.stop_preconditions = []
-        self.addCleanup(self.assert_systemctl_calls)
+        add_cleanup(self.assert_systemctl_calls)
         self.fail_stop = False
         self.pending_job = False
         self.count = 0
@@ -186,7 +210,7 @@ class AdmissionGuest(unittest.TestCase):
         self.unit_overrides = {}
         clock_patch = mock.patch.object(self.gate, 'time', Clock(lambda: self.now))
         clock_patch.start()
-        self.addCleanup(clock_patch.stop)
+        add_cleanup(clock_patch.stop)
         def witness(snapshot):
             if not self.clean:
                 raise ValueError('synthetic dirty/stale/gap')
@@ -226,7 +250,7 @@ class AdmissionGuest(unittest.TestCase):
         return self.gate.RUNTIME / 'admissible'
 
     def record(self):
-        return json.loads((self.gate.STATE / 'admission.json').read_text())
+        return read_fixture_value(self.gate.STATE / 'admission.json', json.loads)
 
     def release(self):
         self.gate.release(self.session, self.token, self.generation)
@@ -563,8 +587,7 @@ class MonitorScheduler:
 class AdmissionMonitor(unittest.TestCase):
     def setUp(self):
         self.case = AdmissionGuest()
-        self.case.setUp()
-        self.addCleanup(self.case.doCleanups)
+        self.case.set_up_fixture(self.addCleanup)
 
     def test_sustained_clean_and_held_monitor_starts(self):
         scheduler = MonitorScheduler(self.case)
@@ -706,7 +729,7 @@ class AdmissionProtocol(unittest.TestCase):
     def test_hold_intent_is_durable_before_stop_and_idle(self):
         result = measure_reset(self.case, 'busy')
         self.assertEqual(result.status, 0)
-        records = json.loads((self.case.base / 'stop-records').read_text())
+        records = read_fixture_value(self.case.base / 'stop-records', json.loads)
         self.assertIsInstance(records['pending'], str)
         self.assertIsInstance(records['admission-veto'], str)
         self.assertTrue(records['pending'].endswith('step=stop-runner\n'))
@@ -866,9 +889,9 @@ class AdmissionProtocol(unittest.TestCase):
         pct = self.case.bin / 'pct'
         backup = pct.with_suffix('.original')
         backup.write_bytes(pct.read_bytes())
-        for before, after in (("session = 'b' * 64", "session = 'a' * 64"),
-                              ("'released:' + release.read_text()", "'released:' + 'c' * 64")):
-            with self.subTest(mismatch=before):
+        for mismatch, before, after in (('session', "session = 'b' * 64", "session = 'a' * 64"),
+                                        ('release', "'released:' + release.read_text()", "'released:' + 'c' * 64")):
+            with self.subTest(mismatch=mismatch):
                 self.case.fresh()
                 pct.write_text(backup.read_text().replace(before, after))
                 result = measure_reset(self.case)
@@ -903,14 +926,14 @@ class AdmissionTrust(unittest.TestCase):
                     with self.assertRaises(ValueError): module.protected(path, 0o600)
 
     def test_units_require_root_precheck_and_independent_timer(self):
-        for name, markers in (
-                ('30-admission.conf', (
+        for unit, name, markers in (
+                ('precheck', '30-admission.conf', (
                     'ExecStartPre=+/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py --check',
                     'homelab-runner-admission.service', 'homelab-runner-witness.service',
                     'homelab-runner-egress.service', 'SendSIGKILL=no', 'Restart=no')),
-                ('homelab-runner-admission-monitor.service', ('User=root', 'admission.py --monitor')),
-                ('homelab-runner-admission-monitor.timer', ('OnUnitInactiveSec=500ms', 'OnBootSec=1s'))):
-            with self.subTest(unit=name):
+                ('service', 'homelab-runner-admission-monitor.service', ('User=root', 'admission.py --monitor')),
+                ('timer', 'homelab-runner-admission-monitor.timer', ('OnUnitInactiveSec=500ms', 'OnBootSec=1s'))):
+            with self.subTest(unit=unit):
                 self.assertTrue(unit_has_markers(name, markers), 'required admission unit setting missing')
 
 
@@ -1127,7 +1150,8 @@ else: sys.exit(99)
         self.assertEqual(self.guest_service_counts(guest), (1, 1), 'unexpected guest stops or starts')
         self.assertTrue((guest / 'active').exists())
         self.assertFalse((case.state / 'pending').exists())
-        self.assertEqual(json.loads((guest / 'state/admission.json').read_text())['phase'], 'RELEASED')
+        record = read_fixture_value(guest / 'state/admission.json', json.loads)
+        self.assertEqual(record['phase'], 'RELEASED')
         self.assertTrue(list(case.state.glob('release-*')))
 
     @staticmethod
@@ -1172,8 +1196,9 @@ else: sys.exit(99)
         pct.write_text(code)
 
     @staticmethod
+    @fixture_measurement
     def guest_service_counts(guest):
-        commands = [json.loads(line) for line in (guest / 'calls').read_text().splitlines()]
+        commands = read_call_log(guest / 'calls')
         return sum(c[0] == 'stop' for c in commands), sum(c[0] == 'start' for c in commands)
 
 
@@ -1268,6 +1293,21 @@ def install_uptime_rounding_clock(path, elapsed, condition='true'):
             time.clock_gettime = lambda _clock: 1200.001 + {elapsed!r}
 {accept}'''))
     return True
+
+
+MISSING_UPTIME_EDIT = ('</proc/uptime', '<"$RUNNER_CASE/missing-uptime"')
+
+TIMEOUT_TRANSPORT = '''
+import os, pathlib, signal, time
+base = pathlib.Path(os.environ['RUNNER_CASE'])
+def cleanup(*args):
+    time.sleep(1.5)
+    raise SystemExit
+signal.signal(signal.SIGTERM, cleanup)
+(base / 'transport-pid').write_text(str(os.getpid()))
+(base / 'transport-has-lock').write_text(str(pathlib.Path('/proc/self/fd/9').exists()))
+time.sleep(4)
+'''
 
 
 class HostObservationLimits(unittest.TestCase):
@@ -1411,7 +1451,7 @@ cat() { trace_setup_utility cat; builtin command cat "$@"; }
                     process.wait(timeout=5)
                     for path in self.base.glob('*-pid'):
                         if path.stat().st_size:
-                            pid = int(path.read_text())
+                            pid = read_fixture_value(path, int)
                             # Only signal a live, unreaped child adopted by
                             # this fixture. Its PID stays reserved until waitpid.
                             with contextlib.suppress(ChildProcessError):
@@ -1431,7 +1471,7 @@ cat() { trace_setup_utility cat; builtin command cat "$@"; }
             if time.monotonic() >= deadline:
                 return ()
             time.sleep(0.005)
-        return [int(path.read_text()) for path in paths]
+        return [read_fixture_value(path, int) for path in paths]
 
     def fixture_identity_matches(self, pid, coordinator):
         proc = Path('/proc', str(pid))
@@ -1707,8 +1747,7 @@ exec "$@"
     def test_unreadable_uptime_fails_without_querying(self):
         queried = self.base / 'queried'
         self.prepare_observation(f'open({str(queried)!r}, "w").close()\nprint("ready")', 1)
-        self.assertTrue(rewrite_fixture(self.helper, ('</proc/uptime', '<"$RUNNER_CASE/missing-uptime"')),
-                        'uptime input seam missing')
+        self.assertTrue(rewrite_fixture(self.helper, MISSING_UPTIME_EDIT), 'uptime input seam missing')
         self.assertEqual(self.measure_observation()[:2], (1, True))
         self.assertFalse(queried.exists())
 
@@ -1747,7 +1786,7 @@ print('ready')
 ''', budget)
                 self.assertTrue(self.instrument_clock_pause(label, sample, start), 'clock pause seam missing')
                 status, _, size = self.measure_observation()
-                started = float(shell_start.read_text())
+                started = read_fixture_value(shell_start, float)
                 queries = queried.read_text().splitlines() if queried.exists() else []
                 elapsed_queries = [float(value) - started for value in queries]
                 print(f'clock pause={label} status={status} bytes={size} '
@@ -2016,11 +2055,12 @@ if (( $# > 4 )); then args[4]={deadline!r}; fi
 exec /usr/bin/python3 "${{args[@]}}"
 ''')
                 python.chmod(0o755)
-                status, _, size, _ = self.observe('''
+                transport = '''
 import os, pathlib
 (pathlib.Path(os.environ['RUNNER_CASE']) / 'queried').touch()
 print('ready')
-''', 1)
+'''
+                status, _, size, _ = self.observe(transport, 1)
                 self.assertEqual((status, size), (1, 0))
                 self.assertFalse(queried.exists())
 
@@ -2155,18 +2195,8 @@ fi
 exec /usr/bin/python3 "$@"
 ''')
         python.chmod(0o755)
-        status, _, size, elapsed = self.observe('''
-import os, pathlib, signal, time
-base = pathlib.Path(os.environ['RUNNER_CASE'])
-def cleanup(*args):
-    time.sleep(1.5)
-    raise SystemExit
-signal.signal(signal.SIGTERM, cleanup)
-(base / 'transport-pid').write_text(str(os.getpid()))
-(base / 'transport-has-lock').write_text(str(pathlib.Path('/proc/self/fd/9').exists()))
-time.sleep(4)
-''', 0.4)
-        pids = [int((self.base / f'{name}-pid').read_text()) for name in ('transport', 'validator')]
+        status, _, size, elapsed = self.observe(TIMEOUT_TRANSPORT, 0.4)
+        pids = [read_fixture_value(self.base / f'{name}-pid', int) for name in ('transport', 'validator')]
         surviving = [pid for pid in pids if Path(f'/proc/{pid}').exists()]
 
         reacquire = self.independent_lock_status()
@@ -2202,22 +2232,23 @@ sys.exit(process.returncode)
 ''')
         python.chmod(0o755)
         status, _, size, _ = self.observe('import os\nos.write(1, b"x" * 8192)\n', 0.8)
-        remaining = int((self.base / 'bytes-left').read_text())
+        remaining = read_fixture_value(self.base / 'bytes-left', int)
         print(f'validator queued=8192 left={remaining}', flush=True)
         self.assertEqual((status, size), (1, 0))
         python.unlink()
-        status, matched, _, _ = self.observe('''
+        transport = '''
 import os, time
 for part in (b'held:', b'a' * 32, b'a' * 32, b'\\n'):
     os.write(1, part)
     time.sleep(0.025)
-''', 0.8, b'held:' + b'a' * 64 + b'\n')
+'''
+        status, matched, _, _ = self.observe(transport, 0.8, b'held:' + b'a' * 64 + b'\n')
         self.assertEqual((status, matched), (0, True))
         self.assertGreaterEqual(remaining, 8192 - 4097)
 
     def test_fractional_deadline_bounds_retries_and_accepts_timely_reply(self):
-        with self.subTest('busy then stalled'):
-            status, _, size, elapsed = self.observe('''
+        with self.subTest('busy_then_stalled'):
+            transport = '''
 import os, pathlib, time
 attempt = pathlib.Path(os.environ['RUNNER_CASE']) / 'attempt'
 if not attempt.exists():
@@ -2227,12 +2258,13 @@ if not attempt.exists():
     raise SystemExit(75)
 attempt.write_text('second')
 time.sleep(4)
-''', 1, legacy_offset=0)
+'''
+            status, _, size, elapsed = self.observe(transport, 1, legacy_offset=0)
             print(f'busy then stalled elapsed={elapsed:.3f}s', flush=True)
             self.assertEqual((self.base / 'attempt').read_text(), 'second')
             self.assertEqual((status, size), (124, 0))
             self.assertLess(elapsed, 1.20)
-        with self.subTest('timely reply'):
+        with self.subTest('timely_reply'):
             status, matched, _, elapsed = self.observe("import time; time.sleep(0.70); print('held:synthetic')", 1,
                                                         b'held:synthetic\n',
                                            legacy_offset=600_000)
@@ -2380,30 +2412,29 @@ class HostReadbackContention(unittest.TestCase):
         escaped = self.base / 'escaped-pids'
         try:
             result = self.run_host()
-            self.assertEqual(self.trace().count('release-status'), 2 if outcome == 'busy' else 1)
-            if outcome == 'timeout' or scan_error:
-                self.assertEqual((self.base / 'observation-results').read_text().splitlines()[-1],
-                                 '--status:1:0' if scan_error else '--status:124:0')
-                self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
-                if scan_error:
-                    self.assertTrue((self.base / 'scan-failed').exists())
-            else:
-                self.assert_success(result)
-            if outcome == 'busy':
-                self.assertEqual((self.base / 'escaped-at-retry').read_text(), 'False')
-            pids = escaped.read_text().split()
-            self.assertEqual(len(pids), 2)
-            self.assertEqual([pid for pid in pids if Path('/proc', pid).exists()], [])
         finally:
-            if escaped.exists():
-                # The fixture adopts survivors on a regression. Check child
-                # ownership before signalling, and wait in parent-first order.
-                for pid in map(int, escaped.read_text().split()):
-                    with contextlib.suppress(ChildProcessError):
-                        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-                            with contextlib.suppress(ProcessLookupError):
-                                os.kill(pid, signal.SIGKILL)
-                        os.waitpid(pid, 0)
+            pids = read_pid_list(escaped) if escaped.exists() else []
+            survivors = sum(Path('/proc', str(pid)).exists() for pid in pids)
+            # The fixture adopts survivors on a regression. Check child
+            # ownership before signalling, and wait in parent-first order.
+            for pid in pids:
+                with contextlib.suppress(ChildProcessError):
+                    if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+        self.assertEqual(self.trace().count('release-status'), 2 if outcome == 'busy' else 1)
+        if outcome == 'timeout' or scan_error:
+            self.assertEqual((self.base / 'observation-results').read_text().splitlines()[-1],
+                             '--status:1:0' if scan_error else '--status:124:0')
+            self.assert_latched(result, HostDiagnostic.RELEASE_READBACK_UNKNOWN, 'release', release=1)
+            if scan_error:
+                self.assertTrue((self.base / 'scan-failed').exists())
+        else:
+            self.assert_success(result)
+        if outcome == 'busy':
+            self.assertEqual((self.base / 'escaped-at-retry').read_text(), 'False')
+        self.assertEqual((len(pids), survivors), (2, 0))
 
     def instrument_scan_failure(self, outcome):
         helper = self.base / 'host-admission.sh'
@@ -2944,6 +2975,7 @@ DIAGNOSTIC_MARKERS = (
     ('environment', DIAGNOSTIC_SENTINEL),
     ('child environment', 'synthetic-unrelated-value'),
     ('Bash program', 'exec 9>>'),
+    ('missing uptime redirection', '$RUNNER_CASE/missing-uptime'),
     ('helper source prefix', '# Sourced only by runner-reset.sh'),
     ('supervisor program', 'PR_SET_CHILD_SUBREAPER'),
     ('child program prefix', '# synth'),
@@ -3006,6 +3038,108 @@ def run_diagnostic_control(suite, method, tb_locals, seam):
 class AdmissionDiagnosticHygiene(unittest.TestCase):
     # Diagnostic hygiene is required for CI's default unittest formatting.
     # Traceback locals are best effort. Keep the existing coverage below.
+    def test_diagnostic_sites_use_collectors_and_safe_source_lines(self):
+        # Keep direct conversions and PID list parsing in collectors, and long
+        # literal strings and shell redirections out of traceback-visible calls. Subtest labels
+        # must be constants or simple names, with identifier-like literal text
+        # (including labels taken from unpacked literal loop rows).
+        violations = set()
+
+        class Guard(ast.NodeVisitor):
+            def __init__(self):
+                self.function = ''
+                self.loops = []
+
+            def visit_FunctionDef(self, node):
+                previous, self.function = self.function, node.name
+                self.generic_visit(node)
+                self.function = previous
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_For(self, node):
+                self.loops.append(node)
+                self.generic_visit(node)
+                self.loops.pop()
+
+            def safe_label(self, label):
+                if isinstance(label, ast.Constant):
+                    if isinstance(label.value, str):
+                        return label.value.replace('-', '_').isidentifier()
+                    return True
+                if not isinstance(label, ast.Name):
+                    return False
+                for loop in reversed(self.loops):
+                    if isinstance(loop.target, ast.Tuple) and isinstance(loop.iter, (ast.Tuple, ast.List)):
+                        for index, target in enumerate(loop.target.elts):
+                            if isinstance(target, ast.Name) and target.id == label.id:
+                                return all(self.safe_label(row.elts[index])
+                                           for row in loop.iter.elts
+                                           if isinstance(row, (ast.Tuple, ast.List))
+                                           and index < len(row.elts)
+                                           and isinstance(row.elts[index], ast.Constant))
+                return True
+
+            def visit_Call(self, node):
+                name = ast.unparse(node.func)
+                method = name.rsplit('.', 1)[-1]
+                args = [*node.args, *(keyword.value for keyword in node.keywords)]
+                if not self.function.startswith(('measure_', 'read_', 'parse_', 'collect_')):
+                    if name in ('int', 'float', 'json.loads') and args and self.file_read(args[0]):
+                        violations.add((node.lineno, 'direct conversion outside collector'))
+                    if name == 'map' and len(args) == 2 and ast.unparse(args[0]) == 'int':
+                        if any(self.file_read(part) for part in ast.walk(args[1])):
+                            violations.add((node.lineno, 'direct PID list conversion outside collector'))
+                if (method in ('observe', 'run', 'subTest') or method.startswith('assert')
+                        or name.startswith('subprocess.')):
+                    for arg in args:
+                        for part in ast.walk(arg):
+                            if isinstance(part, ast.Constant) and isinstance(part.value, (str, bytes)):
+                                if len(part.value) > 80:
+                                    violations.add((part.lineno, 'long inline call argument'))
+                                if (method.startswith('assert') and isinstance(part.value, str)
+                                        and part.value.startswith(('</', '<"'))):
+                                    violations.add((part.lineno, 'inline shell redirection in assertion'))
+                if method == 'subTest' and not all(self.safe_label(arg) for arg in args):
+                    violations.add((node.lineno, 'unsafe subtest label'))
+                self.generic_visit(node)
+
+            @staticmethod
+            def file_read(node):
+                return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ('read_text', 'read', 'decode'))
+
+        Guard().visit(ast.parse(Path(__file__).read_text(encoding='utf-8')))
+        self.assertFalse(violations, f'unsafe diagnostic sites (line and rule): {sorted(violations)}')
+
+    def test_embedded_guest_cleanup_reports_failed_stop_precondition(self):
+        check_calls = AdmissionGuest.assert_systemctl_calls
+
+        def reject_stop(case):
+            case.stop_preconditions.append(False)
+            check_calls(case)
+
+        case = AdmissionMonitor('test_sustained_clean_and_held_monitor_starts')
+        output = io.StringIO()
+        with mock.patch.object(AdmissionGuest, 'assert_systemctl_calls', reject_stop):
+            result = unittest.TextTestRunner(stream=output).run(case)
+        self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
+        self.assertTrue('stop preceded durable UNKNOWN or marker removal' in output.getvalue())
+
+    def test_call_log_rejects_malformed_records(self):
+        case = new_reset_fixture(self.addCleanup)
+        (case.base / 'runner-reset.sh').write_text('exit 42\n')
+        path = case.base / 'calls'
+        for shape, record in (
+                ('invalid_json', DIAGNOSTIC_SENTINEL), ('string', json.dumps(DIAGNOSTIC_SENTINEL)),
+                ('empty_list', '[]'), ('mixed_list', '["stop", 1]')):
+            with self.subTest(shape=shape):
+                path.write_text(record + '\n')
+                for collect in (lambda: measure_reset(case),
+                                lambda: AdmissionComposition.guest_service_counts(case.base)):
+                    with self.assertRaises(FixtureMeasurementError):
+                        collect()
+
     def test_forced_setup_failures_omit_sensitive_locals(self):
         for suite, method, seam, failures in (
                 (HostObservationLimits, 'test_observation_setup_runs_no_external_utilities', 'setup', 1),
@@ -3073,21 +3207,57 @@ class AdmissionDiagnosticHygiene(unittest.TestCase):
             with mock.patch.object(case, 'observation_command', return_value=command):
                 case.measure_lifecycle(('supervisor',))
 
+        def timeout_pid():
+            case = HostObservationLimits('test_timeout_reaps_transport_and_validator_and_releases_lock')
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            observe = case.observe
+
+            def corrupt_pid(*args, **kwargs):
+                measured = observe(*args, **kwargs)
+                (case.base / 'validator-pid').write_text(argv_marker)
+                return measured
+
+            with mock.patch.object(case, 'observe', corrupt_pid):
+                case.test_timeout_reaps_transport_and_validator_and_releases_lock()
+
+        def timeout_launch():
+            case = HostObservationLimits('test_timeout_reaps_transport_and_validator_and_releases_lock')
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            with mock.patch.object(subprocess, 'run', side_effect=OSError(argv_marker)):
+                case.test_timeout_reaps_transport_and_validator_and_releases_lock()
+
+        def descendant_pid():
+            case = HostReadbackContention()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+
+            def corrupt_pid():
+                (case.base / 'escaped-pids').write_text(argv_marker)
+
+            with mock.patch.object(case, 'run_host', corrupt_pid):
+                case.check_release_descendant_cleanup('success')
+
         def source_write():
             with tempfile.TemporaryDirectory(prefix=argv_marker) as temp:
                 rewrite_fixture(Path(temp), (source_marker, argv_marker), source=source_marker)
 
         operation_failed = 'fixture process or file operation failed'
-        forbidden = (argv_marker, source_marker, 'UnicodeDecodeError', 'JSONDecodeError',
-                     'ValueError', 'IsADirectoryError', 'During handling of the above exception')
+        forbidden = (argv_marker, source_marker, 'import os, pathlib, signal, time', 'UnicodeDecodeError',
+                     'JSONDecodeError', 'ValueError', 'IsADirectoryError', 'During handling of the above exception')
         for control, errors, diagnostic in (
                 (reset, 1, operation_failed),
                 (witness, 0, 'unexpected witness admission reply'),
                 (host, 0, 'unexpected host status'),
                 (syntax, 0, 'unexpected shell syntax result'),
                 (pid, 1, operation_failed),
+                (timeout_pid, 1, operation_failed),
+                (timeout_launch, 1, operation_failed),
+                (descendant_pid, 1, operation_failed),
                 (source_write, 1, operation_failed)):
-            with self.subTest(collector=control.__name__):
+            collector = control.__name__
+            with self.subTest(collector=collector):
                 output = io.StringIO()
                 with mock.patch.dict(os.environ, PATH='/usr/bin:/bin', LC_ALL='C',
                                      TMPDIR=tempfile.gettempdir(),
