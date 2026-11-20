@@ -30,7 +30,32 @@ from runner_test_clock import Clock, script_clock, set_time
 
 
 class FixtureError(Exception):
-    pass
+    @classmethod
+    def for_test(cls, error_type, case):
+        return cls(f'fixture error: {error_type.__name__} in {case.id()}')
+
+
+class FixtureThread(threading.Thread):
+    """Relay thread failures without retaining exception data or tracebacks."""
+
+    def __init__(self, *, target):
+        super().__init__(target=target)
+        self.finished = threading.Event()
+        self._error_type = None
+
+    def run(self):
+        try:
+            super().run()
+        except BaseException as error:
+            self._error_type = type(error)
+        finally:
+            self.finished.set()
+
+    def join_or_fixture_error(self, case, *, timeout):
+        self.join(timeout)
+        error_type = TimeoutError if self.is_alive() else self._error_type
+        if error_type is not None:
+            raise FixtureError.for_test(error_type, case) from None
 
 
 class AdmissionTestCase(unittest.TestCase):
@@ -58,7 +83,7 @@ class AdmissionTestCase(unittest.TestCase):
             # unittest uses _ShouldStop for fail-fast and expected failures in subtests.
             raise
         except BaseException as error:
-            raise FixtureError(f'fixture error: {type(error).__name__} in {self.id()}') from None
+            raise FixtureError.for_test(type(error), self) from None
 
     @contextlib.contextmanager
     def subTest(self, *args, **kwargs):
@@ -698,8 +723,6 @@ class AdmissionMonitor(AdmissionTestCase):
         scheduler = MonitorScheduler(self.case)
         attempting = threading.Event()
         resume = threading.Event()
-        finished = threading.Event()
-        errors = []
         sleeps = 0
         def sleep(seconds):
             # The lock really failed. Hold it for 400 ms of logical time,
@@ -713,13 +736,9 @@ class AdmissionMonitor(AdmissionTestCase):
             if not resume.wait(30):
                 raise AssertionError('release owner did not resume failure hold')
         def failed_start():
-            try:
-                scheduler.tick(fail_launch=True)
-            except BaseException as error:
-                errors.append(type(error).__name__)
-            finally:
-                finished.set()
-        worker = threading.Thread(target=failed_start)
+            scheduler.tick(fail_launch=True)
+        worker = FixtureThread(target=failed_start)
+        started = False
         with mock.patch.object(self.case.gate.time, 'sleep', sleep):
             try:
                 with self.case.gate.locked():
@@ -727,21 +746,23 @@ class AdmissionMonitor(AdmissionTestCase):
                     self.case.release()
                     self.case.active = True
                     worker.start()
+                    started = True
                     # A shortened-deadline mutant finishes here; do not mistake
                     # a harness barrier for proof that the handler kept waiting.
-                    import time
                     deadline = time.monotonic() + 30
-                    while not attempting.is_set() and not finished.is_set():
-                        self.assertLess(time.monotonic(), deadline, 'handler did not reach retry')
-                        finished.wait(.01)
-                    self.assertTrue(attempting.is_set(), 'handler did not retry past 400 ms')
-                    self.assertFalse(finished.is_set(), 'handler abandoned its veto on lock overlap')
+                    while (not attempting.is_set() and not worker.finished.is_set()
+                           and time.monotonic() < deadline):
+                        worker.finished.wait(.01)
+                    attempted = attempting.is_set()
+                    finished_while_locked = worker.finished.is_set()
             finally:
-                # Always release the lock before joining, including red runs.
-                resume.set()
-                worker.join(30)
-        self.assertFalse(worker.is_alive(), 'handler did not finish after lock release')
-        self.assertEqual(errors, [])
+                # Release the lock before joining and surface any worker error
+                # before checking its behavior.
+                if started:
+                    resume.set()
+                    worker.join_or_fixture_error(self, timeout=30)
+        self.assertTrue(attempted, 'handler did not retry past 400 ms')
+        self.assertFalse(finished_while_locked, 'handler abandoned its veto on lock overlap')
         self.assertEqual(self.case.record()['phase'], 'VETO')
         self.assertFalse(self.case.active)
         self.assertFalse(self.case.marker.exists())
@@ -3045,6 +3066,19 @@ def diagnostic_leaks(rendered):
     return tuple(label for label, marker in DIAGNOSTIC_MARKERS if marker in rendered)
 
 
+def admission_mutant_with_failure_unit_read_error(target):
+    """Inject the synthetic read error inside the spawned mutation worker."""
+    source_text = hardening.source_text
+
+    def read_unit(name):
+        if name == 'homelab-runner-admission-failure.service':
+            raise OSError(DIAGNOSTIC_SENTINEL)
+        return source_text(name)
+
+    with mock.patch.object(hardening, 'source_text', read_unit):
+        return admission_mutant(target)
+
+
 def run_diagnostic_control(suite, method, tb_locals, seam):
     runner = unittest.TextTestRunner
     nested = []
@@ -3092,6 +3126,55 @@ def run_diagnostic_control(suite, method, tb_locals, seam):
 
 
 class AdmissionExceptionDiagnostics(AdmissionTestCase):
+    def test_thread_errors_use_fixed_default_diagnostics(self):
+        class SyntheticCase(AdmissionTestCase):
+            def test_body(case):
+                def fail():
+                    raise OSError(DIAGNOSTIC_SENTINEL)  # synthetic thread source marker
+
+                worker = FixtureThread(target=fail)
+                worker.start()
+                worker.join_or_fixture_error(case, timeout=5)
+                case.fail('thread error was lost')
+
+        case = SyntheticCase('test_body')
+        output = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = unittest.TextTestRunner(stream=output).run(case)
+        rendered = output.getvalue() + stderr.getvalue()
+        self.assertEqual(
+            (len(result.failures), len(result.errors),
+             f'FixtureError: fixture error: OSError in {case.id()}' in rendered,
+             DIAGNOSTIC_SENTINEL in rendered, 'synthetic thread source marker' in rendered),
+            (0, 1, True, False, False), 'unexpected thread exception diagnostic or outcome')
+
+    def test_monitor_thread_error_cannot_kill_admission_mutant(self):
+        overlap = next(item for item in ADMISSION_MUTANTS if item[0] == 'failure-lock-overlap')
+        _, source, anchor, _, suite, method = overlap
+        target = ('comment-only', source, anchor, anchor + '  # diagnostic control', suite, method)
+        with multiprocessing.get_context('spawn').Pool(hardening.contract_pool_size(1)) as pool:
+            healthy = pool.apply_async(admission_mutant, (target,)).get(timeout=hardening.POOL_TIMEOUT)
+            broken = pool.apply_async(admission_mutant_with_failure_unit_read_error, (target,)).get(
+                timeout=hardening.POOL_TIMEOUT)
+
+        for probe, worker_result, expected, diagnostic in (
+                ('healthy', healthy, ('comment-only', '', 0, 0), 'surviving admission mutant'),
+                ('read-error', broken, ('comment-only', '', 0, 1), 'harness error is not a mutation kill')):
+            with self.subTest(probe=probe):
+                pool = mock.MagicMock()
+                pool.__enter__.return_value.map_async.return_value.get.return_value = [worker_result]
+                output = io.StringIO()
+                with (mock.patch.dict(globals(), ADMISSION_MUTANTS=[target]),
+                      mock.patch.object(multiprocessing, 'get_context') as context,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    context.return_value.Pool.return_value = pool
+                    result = unittest.TextTestRunner(stream=output).run(
+                        AdmissionMutations('test_admission_safety_mutants'))
+                self.assertEqual(
+                    (worker_result, len(result.failures), len(result.errors), diagnostic in output.getvalue()),
+                    (expected, 1, 0, True), 'unexpected worker counts or enclosing mutation verdict')
+
     def test_fixture_exceptions_use_fixed_default_diagnostics(self):
         class SyntheticCase(AdmissionTestCase):
             def raise_fixture_error(self):
