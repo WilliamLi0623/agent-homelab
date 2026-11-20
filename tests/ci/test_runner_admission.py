@@ -2398,7 +2398,7 @@ class HostReadbackContention(AdmissionTestCase):
         self.assertEqual((result.holds, result.releases, result.starts), (hold, release, start))
 
     def assert_success(self, result, hold=1):
-        self.assertEqual(result.status, 0)
+        self.assertEqual(result.status, 0, ', '.join(sorted(label.value for label in result.diagnostics)))
         self.assert_mutations(result, hold=hold)
         completed, = self.state.glob('completed-*')
         released, = self.state.glob('release-*')
