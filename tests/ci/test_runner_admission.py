@@ -29,6 +29,38 @@ import test_runner_hardening as hardening
 from runner_test_clock import Clock, script_clock, set_time
 
 
+class AdmissionTestCase(unittest.TestCase):
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        for name, method in vars(cls).items():
+            if name.startswith('test') and callable(method):
+                setattr(cls, name, cls._wrap_test_method(method))
+
+    @staticmethod
+    def _wrap_test_method(method):
+        @wraps(method)
+        def run_test(self):
+            with self._fixture_errors():
+                return method(self)
+        return run_test
+
+    @contextlib.contextmanager
+    def _fixture_errors(self):
+        try:
+            yield
+        except (AssertionError, unittest.SkipTest, KeyboardInterrupt, unittest.case._ShouldStop):
+            # unittest uses _ShouldStop for fail-fast and expected failures in subtests.
+            raise
+        except BaseException as error:
+            raise self.failureException(f'fixture error: {type(error).__name__} in {self.id()}') from None
+
+    @contextlib.contextmanager
+    def subTest(self, *args, **kwargs):
+        with super().subTest(*args, **kwargs):
+            with self._fixture_errors():
+                yield
+
+
 class FixtureMeasurementError(RuntimeError):
     pass
 
@@ -72,6 +104,13 @@ def read_fixture_value(path, convert):
 @fixture_measurement
 def read_pid_list(path):
     return [int(field) for field in path.read_text().split()]
+
+
+@fixture_measurement
+def read_query_elapsed(shell_start, queried):
+    started = float(shell_start.read_text())
+    queries = queried.read_text().splitlines() if queried.exists() else []
+    return [float(value) - started for value in queries]
 
 
 def wait_status(process, deadline):
@@ -172,7 +211,7 @@ def measure_reset(case, scenario='', mode='--live', confirmation=None, timeout=h
     return collect_reset_run(case.base, arguments, scenario, timeout)
 
 
-class AdmissionGuest(unittest.TestCase):
+class AdmissionGuest(AdmissionTestCase):
     def setUp(self):
         self.set_up_fixture(self.addCleanup)
 
@@ -584,7 +623,7 @@ class MonitorScheduler:
         self.start(self.monitor, fail_launch=fail_launch)
 
 
-class AdmissionMonitor(unittest.TestCase):
+class AdmissionMonitor(AdmissionTestCase):
     def setUp(self):
         self.case = AdmissionGuest()
         self.case.set_up_fixture(self.addCleanup)
@@ -703,7 +742,7 @@ class AdmissionMonitor(unittest.TestCase):
         self.assertEqual(self.case.commands.count(('stop',)), 1)
 
 
-class AdmissionHost(unittest.TestCase):
+class AdmissionHost(AdmissionTestCase):
     def setUp(self):
         self.case = new_reset_fixture(self.addCleanup)
 
@@ -722,7 +761,7 @@ class AdmissionHost(unittest.TestCase):
                          'reset waited for an admitting runner before validating restored state')
 
 
-class AdmissionProtocol(unittest.TestCase):
+class AdmissionProtocol(AdmissionTestCase):
     def setUp(self):
         self.case = new_reset_fixture(self.addCleanup)
 
@@ -900,7 +939,7 @@ class AdmissionProtocol(unittest.TestCase):
                 self.assertTrue((self.case.state / 'pending').exists())
 
 
-class AdmissionTrust(unittest.TestCase):
+class AdmissionTrust(AdmissionTestCase):
     def test_original_protected_metadata_rejects_job_writes_and_aliases(self):
         spec = importlib.util.spec_from_file_location('admission_trust', hardening.DEPLOY / 'admission.py')
         module = importlib.util.module_from_spec(spec)
@@ -1056,7 +1095,7 @@ def admission_mutant(target):
         hardening.SOURCE_CACHE.pop(source)
 
 
-class AdmissionMutations(unittest.TestCase):
+class AdmissionMutations(AdmissionTestCase):
     def test_admission_safety_mutants(self):
         with multiprocessing.get_context('spawn').Pool(hardening.contract_pool_size(1)) as pool:
             results = pool.map_async(admission_mutant, ADMISSION_MUTANTS).get(timeout=hardening.POOL_TIMEOUT)
@@ -1089,7 +1128,7 @@ def measure_witness_admission(damage):
         case.doCleanups()
 
 
-class AdmissionWitness(unittest.TestCase):
+class AdmissionWitness(AdmissionTestCase):
     def test_coherent_clean_generation_only(self):
         for damage in ('clean', 'dirty', 'gap', 'stale', 'generation', 'baseline'):
             with self.subTest(damage=damage):
@@ -1097,7 +1136,7 @@ class AdmissionWitness(unittest.TestCase):
                                  'unexpected witness admission reply')
 
 
-class AdmissionComposition(unittest.TestCase):
+class AdmissionComposition(AdmissionTestCase):
     def test_actual_host_guest_protocol_across_reset(self):
         case = new_reset_fixture(self.addCleanup)
         base = case.base
@@ -1310,7 +1349,7 @@ time.sleep(4)
 '''
 
 
-class HostObservationLimits(unittest.TestCase):
+class HostObservationLimits(AdmissionTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -1648,7 +1687,8 @@ exec /usr/bin/python3 "$@"
 ''')
         python.chmod(0o755)
         queries = self.base / 'queries'
-        status, _, size, elapsed = self.observe(f'open({str(queries)!r}, "w").close()\nprint("ready")', 0.8)
+        transport = f'open({str(queries)!r}, "w").close()\nprint("ready")'
+        status, _, size, elapsed = self.observe(transport, 0.8)
         print(f'delayed supervisor elapsed={elapsed:.3f}s status={status} '
               f'bytes={size}', flush=True)
         self.assertEqual((status, size), (124, 0))
@@ -1786,13 +1826,11 @@ print('ready')
 ''', budget)
                 self.assertTrue(self.instrument_clock_pause(label, sample, start), 'clock pause seam missing')
                 status, _, size = self.measure_observation()
-                started = read_fixture_value(shell_start, float)
-                queries = queried.read_text().splitlines() if queried.exists() else []
-                elapsed_queries = [float(value) - started for value in queries]
+                elapsed_queries = read_query_elapsed(shell_start, queried)
                 print(f'clock pause={label} status={status} bytes={size} '
                       f'query times since shell start={elapsed_queries}', flush=True)
                 self.assertTrue(all(elapsed < budget for elapsed in elapsed_queries), elapsed_queries)
-                self.assertEqual((status, size, len(queries)), (124, 0, 0))
+                self.assertEqual((status, size, len(elapsed_queries)), (124, 0, 0))
 
     def instrument_clock_pause(self, label, sample, start):
         pause = '            time.sleep(0.55)\n'
@@ -2231,7 +2269,8 @@ fcntl.ioctl(0, termios.FIONREAD, remaining, True)
 sys.exit(process.returncode)
 ''')
         python.chmod(0o755)
-        status, _, size, _ = self.observe('import os\nos.write(1, b"x" * 8192)\n', 0.8)
+        transport = 'import os\nos.write(1, b"x" * 8192)\n'
+        status, _, size, _ = self.observe(transport, 0.8)
         remaining = read_fixture_value(self.base / 'bytes-left', int)
         print(f'validator queued=8192 left={remaining}', flush=True)
         self.assertEqual((status, size), (1, 0))
@@ -2265,14 +2304,13 @@ time.sleep(4)
             self.assertEqual((status, size), (124, 0))
             self.assertLess(elapsed, 1.20)
         with self.subTest('timely_reply'):
-            status, matched, _, elapsed = self.observe("import time; time.sleep(0.70); print('held:synthetic')", 1,
-                                                        b'held:synthetic\n',
-                                           legacy_offset=600_000)
+            transport = "import time; time.sleep(0.70); print('held:synthetic')"
+            status, matched, _, elapsed = self.observe(transport, 1, b'held:synthetic\n', legacy_offset=600_000)
             print(f'timely reply elapsed={elapsed:.3f}s status={status}', flush=True)
             self.assertEqual((status, matched), (0, True))
 
 
-class HostReadbackContention(unittest.TestCase):
+class HostReadbackContention(AdmissionTestCase):
     def setUp(self):
         self.new_case()
 
@@ -2555,11 +2593,16 @@ admission_guest() {
 }
 ''')
 
-    def assert_failed_observation(self, index=-1):
+    @fixture_measurement
+    def read_observation_result(self, index):
         results = (self.base / 'observation-results').read_text().splitlines()
         status, size = [line for line in results if line.startswith('--status:')][index].split(':')[1:]
-        self.assertNotIn(int(status), (0, 75))
-        self.assertEqual(int(size), 0, 'failed observation forwarded untrusted output')
+        return int(status), int(size)
+
+    def assert_failed_observation(self, index=-1):
+        status, size = self.read_observation_result(index)
+        self.assertNotIn(status, (0, 75))
+        self.assertEqual(size, 0, 'failed observation forwarded untrusted output')
 
     def test_observation_oracle_counts_and_replays_raw_bytes(self):
         self.record_observation_results()
@@ -3035,7 +3078,117 @@ def run_diagnostic_control(suite, method, tb_locals, seam):
     return len(result.failures), len(result.errors), diagnostic_leaks(output.getvalue()), tuple(nested)
 
 
-class AdmissionDiagnosticHygiene(unittest.TestCase):
+class AdmissionExceptionDiagnostics(AdmissionTestCase):
+    def test_fixture_exceptions_use_fixed_default_diagnostics(self):
+        class SyntheticCase(AdmissionTestCase):
+            def raise_fixture_error(self):
+                raise self.error from RuntimeError(DIAGNOSTIC_SENTINEL)  # synthetic inline-program marker
+
+            def test_body(self):
+                self.raise_fixture_error()
+
+            def test_subtest(self):
+                with self.subTest('fixture'):
+                    self.raise_fixture_error()
+                self.resumed = True
+
+        errors = (
+            ValueError(DIAGNOSTIC_SENTINEL),
+            OSError(DIAGNOSTIC_SENTINEL),
+            json.JSONDecodeError(DIAGNOSTIC_SENTINEL, '', 0),
+            UnicodeDecodeError('ascii', DIAGNOSTIC_SENTINEL.encode() + b'\xff', 0, 1,
+                               DIAGNOSTIC_SENTINEL),
+        )
+        for error in errors:
+            kind = type(error).__name__
+            for method in ('test_body', 'test_subtest'):
+                with self.subTest(kind=kind, method=method):
+                    case = SyntheticCase(method)
+                    case.error = error
+                    output = io.StringIO()
+                    result = unittest.TextTestRunner(stream=output).run(case)
+                    rendered = output.getvalue()
+                    forbidden = (DIAGNOSTIC_SENTINEL, 'synthetic inline-program marker',
+                                 'raise self.error from RuntimeError(')
+                    self.assertEqual(
+                        (len(result.failures), len(result.errors),
+                         f'fixture error: {kind} in {case.id()}' in rendered,
+                         sum(marker in rendered for marker in forbidden),
+                         getattr(case, 'resumed', False)),
+                        (1, 0, True, 0, method == 'test_subtest'),
+                        'unexpected fixture exception diagnostic or outcome')
+
+    def test_assertions_skips_and_interrupts_keep_unittest_behavior(self):
+        class SyntheticCase(AdmissionTestCase):
+            def test_body(self):
+                raise self.error
+
+            def test_subtest(self):
+                with self.subTest('fixture'):
+                    raise self.error
+
+        for method in ('test_body', 'test_subtest'):
+            with self.subTest(method=method):
+                for error, counts in ((AssertionError('fixed assertion message'), (1, 0, 0)),
+                                      (unittest.SkipTest('fixed skip reason'), (0, 0, 1))):
+                    case = SyntheticCase(method)
+                    case.error = error
+                    output = io.StringIO()
+                    result = unittest.TextTestRunner(stream=output).run(case)
+                    self.assertEqual((len(result.failures), len(result.errors), len(result.skipped)), counts)
+                    if isinstance(error, unittest.SkipTest):
+                        self.assertEqual([reason for _, reason in result.skipped], [str(error)])
+                    else:
+                        self.assertTrue(str(error) in output.getvalue(), 'missing original assertion message')
+
+                case = SyntheticCase(method)
+                case.error = KeyboardInterrupt()
+                with self.assertRaises(KeyboardInterrupt):
+                    unittest.TextTestRunner(stream=io.StringIO()).run(case)
+
+        case = SyntheticCase('test_subtest')
+        case.error = AssertionError('fixed assertion message')
+        result = unittest.TextTestRunner(stream=io.StringIO(), failfast=True).run(case)
+        self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
+
+    def test_launch_failures_omit_transport_programs(self):
+        for method, marker, failures in (
+                ('test_supervisor_start_after_deadline_discards_success', 'open({str(queries)!r}', 1),
+                ('test_validator_reads_at_most_cap_plus_one_and_handles_short_reads', 'os.write(1, b"x" * 8192)', 1),
+                ('test_fractional_deadline_bounds_retries_and_accepts_timely_reply', 'time.sleep(0.70)', 2)):
+            with self.subTest(method=method):
+                case = HostObservationLimits(method)
+                output = io.StringIO()
+                with mock.patch.object(subprocess, 'run', side_effect=OSError(DIAGNOSTIC_SENTINEL)):
+                    result = unittest.TextTestRunner(stream=output).run(case)
+                rendered = output.getvalue()
+                diagnostic = f'fixture error: FixtureMeasurementError in {case.id()}'
+                self.assertEqual(
+                    (len(result.failures), len(result.errors), rendered.count(diagnostic),
+                     marker in rendered, DIAGNOSTIC_SENTINEL in rendered),
+                    (failures, 0, failures, False, False), 'unexpected launch diagnostic or outcome')
+
+    def test_malformed_measurements_use_fixed_collector_error(self):
+        case = HostReadbackContention()
+        with tempfile.TemporaryDirectory() as temp:
+            case.base = Path(temp)
+            shell_start = case.base / 'shell-start'
+            queried = case.base / 'queried'
+            shell_start.write_text('1.0\n')
+            queried.write_text(DIAGNOSTIC_SENTINEL + '\n')
+            (case.base / 'observation-results').write_text(f'--status:1:{DIAGNOSTIC_SENTINEL}\n')
+            for collect in (lambda: read_query_elapsed(shell_start, queried), case.assert_failed_observation):
+                output = io.StringIO()
+                result = unittest.TextTestRunner(stream=output).run(unittest.FunctionTestCase(collect))
+                rendered = output.getvalue()
+                self.assertEqual(
+                    (len(result.failures), len(result.errors),
+                     'FixtureMeasurementError: fixture process or file operation failed' in rendered,
+                     DIAGNOSTIC_SENTINEL in rendered),
+                    (0, 1, True, False), 'unexpected measurement diagnostic or outcome')
+
+
+class AdmissionDiagnosticHygiene(AdmissionTestCase):
     # Diagnostic hygiene is required for CI's default unittest formatting.
     # Traceback locals are best effort. Keep the existing coverage below.
     def test_diagnostic_sites_use_collectors_and_safe_source_lines(self):
@@ -3100,7 +3253,8 @@ class AdmissionDiagnosticHygiene(unittest.TestCase):
                                 if (method.startswith('assert') and isinstance(part.value, str)
                                         and part.value.startswith(('</', '<"'))):
                                     violations.add((part.lineno, 'inline shell redirection in assertion'))
-                if method == 'subTest' and not all(self.safe_label(arg) for arg in args):
+                # The base override forwards labels checked at each call site.
+                if method == 'subTest' and name != 'super().subTest' and not all(self.safe_label(arg) for arg in args):
                     violations.add((node.lineno, 'unsafe subtest label'))
                 self.generic_visit(node)
 
@@ -3207,6 +3361,9 @@ class AdmissionDiagnosticHygiene(unittest.TestCase):
             with mock.patch.object(case, 'observation_command', return_value=command):
                 case.measure_lifecycle(('supervisor',))
 
+        # Exercise the original collector boundary inside the timeout test body.
+        timeout_body = HostObservationLimits.test_timeout_reaps_transport_and_validator_and_releases_lock.__wrapped__
+
         def timeout_pid():
             case = HostObservationLimits('test_timeout_reaps_transport_and_validator_and_releases_lock')
             case.setUp()
@@ -3219,14 +3376,14 @@ class AdmissionDiagnosticHygiene(unittest.TestCase):
                 return measured
 
             with mock.patch.object(case, 'observe', corrupt_pid):
-                case.test_timeout_reaps_transport_and_validator_and_releases_lock()
+                timeout_body(case)
 
         def timeout_launch():
             case = HostObservationLimits('test_timeout_reaps_transport_and_validator_and_releases_lock')
             case.setUp()
             self.addCleanup(case.doCleanups)
             with mock.patch.object(subprocess, 'run', side_effect=OSError(argv_marker)):
-                case.test_timeout_reaps_transport_and_validator_and_releases_lock()
+                timeout_body(case)
 
         def descendant_pid():
             case = HostReadbackContention()
