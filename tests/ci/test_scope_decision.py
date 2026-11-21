@@ -85,8 +85,8 @@ def decide(repo, step, event, base_ref='main', path=None):
 class ScopeDecisionTests(unittest.TestCase):
     def setUp(self):
         jobs = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
-        self.assertIn('scope', jobs, 'the hosted scope decision is required')
-        self.step = next(step for step in jobs['scope']['steps'] if step.get('id') == 'decide')
+        self.assertIn('light', jobs, 'the hosted scope decision is required')
+        self.step = next(step for step in jobs['light']['steps'] if step.get('id') == 'decide')
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.repo = SyntheticRepo(Path(temp.name))

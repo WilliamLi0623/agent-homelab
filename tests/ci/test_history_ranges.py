@@ -23,7 +23,7 @@ ZERO = '0' * 40
 
 class HistoryRangeTests(unittest.TestCase):
     def setUp(self):
-        steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['secrets']['steps']
+        steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['light']['steps']
         self.steps = {s['name']: s for s in steps if s.get('name') in (SCAN, IDENTITY)}
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -133,7 +133,8 @@ class HistoryRangeTests(unittest.TestCase):
                 (SCAN, 'workflow_dispatch', self.repo.base))
 
     def scope_step(self):
-        return next(step for step in parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'] if step.get('id') == 'decide')
+        steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['light']['steps']
+        return next(step for step in steps if step.get('id') == 'decide')
 
     def round_two_old_script(self, script):
         # Preserve the supplied replacement/shallow guards and every range
@@ -521,7 +522,7 @@ class HistoryRangeTests(unittest.TestCase):
                     self.assertIn(self.marker, self.scan_patches.read_text())
 
     def test_scope_disables_replacements_before_git(self):
-        step = next(step for step in parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'] if step.get('id') == 'decide')
+        step = self.scope_step()
         docs_tree = self.repo.tree('seed', self.repo.docs_path)
         docs = self.repo.commit(docs_tree, [self.repo.base])
         covered = self.repo.commit(docs_tree, [self.repo.base, docs])
@@ -566,7 +567,7 @@ class HistoryRangeTests(unittest.TestCase):
 
     def test_scope_refuses_shallow_history_without_output(self):
         self.fresh_clone(shallow=True)
-        step = next(step for step in parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'] if step.get('id') == 'decide')
+        step = self.scope_step()
         for event in ('pull_request', 'push', 'workflow_dispatch'):
             with self.subTest(event=event):
                 for name, script in self.guard_variants(step['run'], ('drop-shallow-check',)):
@@ -578,7 +579,7 @@ class HistoryRangeTests(unittest.TestCase):
                 self.assertEqual(output, '')
 
     def test_shallow_probe_failure_or_unexpected_output_fails_closed(self):
-        scope = next(step for step in parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'] if step.get('id') == 'decide')
+        scope = self.scope_step()
         for output, status in (('false\n', 37), ('', 37), ('true\n', 0), ('', 0),
                                ('FALSE\n', 0), (' false\n', 0), ('false true\n', 0),
                                ('false\ntrue\n', 0)):
@@ -760,7 +761,7 @@ class HistoryRangeTests(unittest.TestCase):
         from mutation_sweep import history_script_mutations, yaml
         workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
         counts = []
-        for index, step in enumerate(workflow['jobs']['secrets']['steps']):
+        for index, step in enumerate(workflow['jobs']['light']['steps']):
             if step.get('name') not in (SCAN, IDENTITY):
                 continue
             seen = set()
@@ -770,7 +771,7 @@ class HistoryRangeTests(unittest.TestCase):
                     seen.add(name)
                     self.assertNotEqual(script, step['run'])
                     candidate = copy.deepcopy(workflow)
-                    candidate['jobs']['secrets']['steps'][index]['run'] = script
+                    candidate['jobs']['light']['steps'][index]['run'] = script
                     with self.assertRaises(POLICY.PolicyError):
                         POLICY.check(parse(yaml(candidate)))
             self.assertTrue({'abbreviated-range', 'drop-ref-status', 'narrow-range',

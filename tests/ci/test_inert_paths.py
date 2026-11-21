@@ -179,7 +179,8 @@ NON_DEPENDENCIES = {'cmd/agentd/retirement_test.go': [('const refusal = "agentd 
 
 
 def inert_contract():
-    script = next(step for step in parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['scope']['steps'] if step.get('id') == 'decide')['run']
+    steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['light']['steps']
+    script = next(step for step in steps if step.get('id') == 'decide')['run']
     body = script.split('inert() {\n', 1)[1].split('\n}', 1)[0]
     rows = re.findall(r'^\s+([^\n]+)\) return ([01]) ;;$', body, flags=re.M)
     assert len(rows) == 3 and rows[-1] == ('*', '1'), 'unexpected inert contract'
