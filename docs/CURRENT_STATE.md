@@ -14,13 +14,13 @@ and recovery evidence is retained on `pve-node`. A01/C-01 remain **OPEN**.
 | --- | --- | --- |
 | #172 (`174be1d`) | GOPAR | Set package parallelism to four for the full CI Go test step (`go test -p 4`). The runbook records that the installed witness still logged observation gaps. |
 | #173 (`6532a61`) | WSCAN | Reduced witness scan cost by avoiding unnecessary process-stat reads and using a narrow proof for terminal single-threaded processes. |
-| #174 | FORKFLAKE | Fixed fork-chain fixture cleanup so it waits for the worker and checks that the supervisor and fixture writers have finished before the test directory is removed. |
-| #175 | SCANCEIL | Added a synthetic 5,000-terminal-process scan regression with a 500 ms median ceiling. |
-| #176 | RUNNERB | Added the [main runner stack deployment runbook](runbooks/runner-main-stack-deploy.md) for the coherent host and guest installation (option B). |
-| #178 | FALSEBIN | Addressed runner binary identity handling. The source treats a `Runner.Worker` outside the resolved identity as uncertainty. |
-| #179 | STARTLOCK | Gave the runner startup admission check up to five seconds to acquire the lock and required fresh checks after acquisition. The earlier contention latches that led to R1–R4 on 2026-11-15 and 2026-11-16 motivated this change. |
-| #177 | WEXE | Added a shared 50 ms witness-scan budget for retrying transient executable-read `EACCES`, with process identity checked across the retry. |
-| #180 | BYTECAP | Bounded host admission observation replies before shell capture. The installed host `host-admission.sh` is still the pre-#180 version. |
+| #174 (`830468d`) | FORKFLAKE | `test(run-agent)`: the fork-chain fixture waits for every writer before removing the run directory. |
+| #175 (`fc42836`) | SCANCEIL | `test(runner)`: gave the synthetic scan-cost ceiling headroom for the CI runner (500 ms). |
+| #176 (`8d374f9`) | RUNNERB | Added the [main runner stack deployment runbook](runbooks/runner-main-stack-deploy.md) for the coherent host and guest installation (option B). |
+| #178 (`43b8536`) | FALSEBIN | `test(sessionruntime)`: the SSH-material fixture no longer assumes `/bin/false` is a regular file (test-only; no runner change). |
+| #179 (`e6530e4`) | STARTLOCK | Gave the runner startup admission check up to five seconds to acquire the lock and required fresh checks after acquisition. The earlier contention latches that led to R1–R4 on 2026-11-15 and 2026-11-16 motivated this change. |
+| #177 (`8619c9b`) | WEXE | Added a shared 50 ms witness-scan budget for retrying transient executable-read `EACCES`, with process identity checked across the retry. |
+| #180 (`cdefbe3`) | BYTECAP | Bounded the host's read-only admission observations in time (one shared deadline including launch and cleanup), reply size (4096 bytes) and process lifetime. The installed host `host-admission.sh` is still the pre-#180 version. |
 
 The owner closed BYTECAP for source merge on 2026-11-20 after 20 review
 rounds. BYTECAP-TESTS remains open for mutation oracles that report a kill when
