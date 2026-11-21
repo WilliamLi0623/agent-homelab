@@ -1,13 +1,28 @@
-# Current reviewer policy — Muse primary / Codex B Sol High
+# Current implementation and reviewer profiles
 
-> **Status: historical October 8 routing snapshot.** Superseded by the
-> [October 19 board checkpoint](../CURRENT_STATE.md#multi-agent-coordination-record),
-> which reports recovered quotas, `gpt-6-astra` implementation and independent
-> `gpt-6.1-sol` review in separate sessions. The task assignment selects the writer;
-> the retained launcher descriptions do not prove updated configuration or authorize
-> identity fallback. Helpers remain deployment-local; no new review is claimed here.
-> The routing authority is now the policy section of [AGENTS.md](../../AGENTS.md); see the
-> [handoff decision record](handoff-decisions-20261031.md).
+Routing follows the owner's 2026-11-18 decisions. The policy section of
+[AGENTS.md](../../AGENTS.md#current-implementation-and-reviewer-policy) is the
+routing authority. The task assignment selects the sole writer for each write
+surface.
+
+| Role | Session | Model | Reasoning effort |
+| --- | --- | --- | --- |
+| Implementer | Implementation session on `<impl-guest>` | `gpt-6.2-sol` | `medium` |
+| Reviewer | Separate non-author session on `<impl-guest>` | `gpt-6.2-astra` | `ultra` |
+| Second reviewer for non-trivial code | `codex-b` via the fixed entry below | `gpt-6.2-astra` | `ultra` |
+
+A documentation-only change needs one approving `<impl-guest>` review.
+Non-trivial code needs both reviewers to approve the same frozen SHA. Reviewers
+keep the primary tree read-only and use an exact separate scratch copy for tests
+that write files.
+
+Run `/usr/local/bin/homelab-codex-batch` with no arguments for the codex-b
+review. The entry is B-only, with no account, model or effort fallback. If
+quota, authentication or network access fails, record a pending review gate.
+Configured logins alone do not establish quota recovery or the installed
+launcher configuration. Never resume a thread under another account or provider.
+The [handoff decision record](handoff-decisions-20261031.md) records the earlier
+B-only decision.
 
 This page records deployment-specific routing, not a prerequisite for a public
 source build. See [CONTRIBUTING.md](../../CONTRIBUTING.md) for generic roles and
@@ -19,7 +34,7 @@ All launchers/helpers named here are **DEPLOYMENT-LOCAL** dependencies:
 
 | Name | Availability |
 | --- | --- |
-| `homelab-codex-batch` (including its placeholder path below) | Fixed reviewer entry; implementation/installer not supplied here. |
+| `homelab-codex-batch` | Fixed reviewer entry; implementation/installer not supplied here. |
 | `codex-a`, `codex-b` | Account launchers; implementation/installer not supplied here. |
 | `homelab-review` | Interactive session helper; implementation/installer not supplied here. |
 
@@ -31,19 +46,17 @@ accounts, sudo, hooks or permissions to reproduce this setup. Source checks do
 not need these dependencies. A required authenticated review remains pending
 when its authorized tooling or independently enrolled credentials are unavailable.
 
-Owner instruction, 2026-10-08: use OpenCode Muse Spark 1.3 Contributor with max
-effort as the temporary primary coder. The independent reviewer is only codex-b,
-GPT-6.1-Sol with high reasoning effort. Run `homelab-codex-batch` with no arguments.
-Both B configuration and the entry pin this model/effort; there is no A fallback.
-If B quota/auth/network fails, report an unclosed review gate. Login is not quota
-recovery; do not automatically re-enable the historical A-first policy below.
 The profiles remain separate credential/session homes, all running as `<user>`.
-Only after both account recovery is verified may the temporary role choice be
-reassessed. Never resume a thread under another account or provider.
 
-The previous Claude-primary and A-to-B fallback guide below is retained for
-historical context and possible future restoration. It does not select the current
-primary or reviewer. The **DEPLOYMENT-LOCAL** fixed entry now runs the B-only policy.
+## Historical routing since 2026-10-08
+
+On 2026-10-08 the owner temporarily chose OpenCode Muse Spark 1.3 Contributor
+at max effort for implementation and codex-b with `gpt-6.1-sol` at `high` for
+independent review. The
+[2026-10-19 board checkpoint](../CURRENT_STATE.md#multi-agent-coordination-record)
+records reported quota recovery, `gpt-6-astra` implementation and independent
+`gpt-6.1-sol` review in separate sessions. The 2026-11-18 decisions above
+supersede those model and effort settings.
 
 ---
 
