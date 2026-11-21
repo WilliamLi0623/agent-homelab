@@ -1,5 +1,90 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-11-21
+
+Source reference: `main` at `cdefbe3`. The pull request list and operational
+updates come from the orchestrator's checkpoint inputs. The imported tree
+provides source context and the RUNNERB runbook records the plan and earlier
+evidence. Live observations below are orchestrator-reported; the deployment
+and recovery evidence is retained on `pve-node`. A01/C-01 remain **OPEN**.
+
+### Merged source, 2026-11-11 to 2026-11-21 (UTC)
+
+| PR | Task | Change |
+| --- | --- | --- |
+| #172 (`174be1d`) | GOPAR | Set package parallelism to four for the full CI Go test step (`go test -p 4`). The runbook records that the installed witness still logged observation gaps. |
+| #173 (`6532a61`) | WSCAN | Reduced witness scan cost by avoiding unnecessary process-stat reads and using a narrow proof for terminal single-threaded processes. |
+| #174 | FORKFLAKE | Fixed fork-chain fixture cleanup so it waits for the worker and checks that the supervisor and fixture writers have finished before the test directory is removed. |
+| #175 | SCANCEIL | Added a synthetic 5,000-terminal-process scan regression with a 500 ms median ceiling. |
+| #176 | RUNNERB | Added the [main runner stack deployment runbook](runbooks/runner-main-stack-deploy.md) for the coherent host and guest installation (option B). |
+| #178 | FALSEBIN | Addressed runner binary identity handling. The source treats a `Runner.Worker` outside the resolved identity as uncertainty. |
+| #179 | STARTLOCK | Gave the runner startup admission check up to five seconds to acquire the lock and required fresh checks after acquisition. The earlier contention latches that led to R1–R4 on 2026-11-15 and 2026-11-16 motivated this change. |
+| #177 | WEXE | Added a shared 50 ms witness-scan budget for retrying transient executable-read `EACCES`, with process identity checked across the retry. |
+| #180 | BYTECAP | Bounded host admission observation replies before shell capture. The installed host `host-admission.sh` is still the pre-#180 version. |
+
+The owner closed BYTECAP for source merge on 2026-11-20 after 20 review
+rounds. BYTECAP-TESTS remains open for mutation oracles that report a kill when
+a fixture breaks, default-format diagnostics that sometimes print raw records,
+and the summary count. Deploying #180 requires separate owner confirmation of
+each live step.
+
+### Runner operations and CI
+
+- **2026-11-17:** The owner confirmed the staged deployment of the main runner
+  stack to the runner guest. The new baseline is `runner-filtered-16`, which
+  supersedes `runner-filtered-15`. The host uses `IDLE_SECONDS=30`. This settles
+  the earlier queue item on how to deliver the witness change.
+- **2026-11-19:** The PVE host rebooted at about 12:19Z. At 15:46Z the resetter
+  stopped the idle runner and the Worker-absence probe returned **UNKNOWN**
+  once. A later read-only probe found the Worker absent. The resulting admission
+  veto left the runner offline for about 37 hours. Why the resetter initiated
+  the stop while the runner was clean and idle remains **OPEN**.
+- **2026-11-21, R5:** The owner confirmed recovery stages A–D. The operator
+  stopped the host timer, retained the veto as evidence, stopped the guest
+  witness and ran a dry run, performed one live full reset to
+  `runner-filtered-16`, then restarted the host timer. Subsequent cycles were
+  reported clean.
+- **CI:** The single self-hosted runner resets after each job, taking about
+  four minutes. GitHub cancels some queued jobs with “not acquired by Runner
+  ... even after multiple attempts”. Each run needs one or two `rerun --failed`
+  attempts when the runner is idle. A proposal to reduce the number of jobs
+  awaits the owner's decision.
+- **Implementation guest:** After the host reboot, `<impl-guest>` lost DNS
+  because its container configuration had no nameserver. The owner confirmed
+  the DNS change. The guest later filled its root filesystem, and cleanup
+  restored space within the owner's 2026-11-11 permission.
+
+### Model policy (owner decision, 2026-11-18)
+
+Implementation on `<impl-guest>` uses `gpt-6.2-sol` at `medium`. The separate
+non-author review session on `<impl-guest>` and codex-b both use
+`gpt-6.2-astra` at `ultra`. Documentation-only work needs one approving
+`<impl-guest>` review. Non-trivial code needs both reviews on the same frozen
+SHA. The codex-b entry stays B-only, with no account, model or effort fallback.
+Quota exhaustion leaves the review gate pending. The current routing and review
+instructions are in [AGENTS.md](../AGENTS.md#current-implementation-and-reviewer-policy)
+and the [reviewer-profile guide](development/codex-reviewer-profiles.md).
+
+### Owner queue
+
+The unresolved items from the 2026-11-10 checkpoint carry forward:
+
+1. The restricted token of 2026-11-07 expires about 80 days after that date.
+   Hermes no longer receives it. Reuse it for the Controller if its role
+   fits, keep it, or revoke it: an owner decision, not urgent.
+2. Who verifies a live acceptance of the restored Controller.
+3. Whether any client other than Hermes may create Controller tasks in
+   service. The orchestrator's reading of D40 is that every task has a card
+   and enters through Hermes.
+
+Added in this checkpoint:
+
+4. Deploy #180 to the host, with separate owner confirmation for each step.
+5. Address the deferred mutation oracle, default-format diagnostic and summary
+   count issues in BYTECAP-TESTS.
+6. Decide the CI job-count proposal.
+7. Establish the cause of the 2026-11-19 stop while the runner was clean and idle.
+
 ## Checkpoint: 2026-11-10, CI accepting runs again after a five-day outage, S0-L partial, plan re-sequenced
 
 Updated by the orchestrator at source `main` `74ae5a3` on `agent/board-20261110`;
