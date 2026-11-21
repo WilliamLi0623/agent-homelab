@@ -460,7 +460,8 @@ def bounded_steps(base):
         'Validate Hermes template structure and synthetic artifacts',
     }
     yield 'light', [step for step in base['jobs']['light']['steps']
-                    if step.get('name') in light_names or step.get('run') in light_runs]
+                    if step.get('name') in light_names or step.get('run') in light_runs
+                    or step.get('id') in ('event_reserve', 'event_checkout')]
     yield 'go', [step for step in base['jobs']['go']['steps']
                  if step.get('run', '').startswith(('umask 022\n', 'umask 077\n'))]
 
@@ -489,6 +490,25 @@ def checkout_and_timeout_cases(base):
             candidate = copy.deepcopy(base)
             candidate['jobs']['light']['steps'][event]['with'][key] = value
             yield f'checkout/event/{key}', candidate
+        reserve = next(i for i, step in enumerate(light) if step.get('id') == 'event_reserve')
+        candidate = copy.deepcopy(base)
+        del candidate['jobs']['light']['steps'][reserve]
+        yield 'checkout/reservation/missing', candidate
+        candidate = copy.deepcopy(base)
+        steps = candidate['jobs']['light']['steps']
+        steps[reserve], steps[event] = steps[event], steps[reserve]
+        yield 'checkout/reservation/after-fetch', candidate
+        for index, label, guard in (
+                (reserve, 'reservation-cancelled', "always() && steps.submitted_checkout.outcome == 'success'"),
+                (event, 'event-cancelled', "always() && steps.event_reserve.outcome == 'success'"),
+                (event, 'without-reservation-success', '${{ !cancelled() }}')):
+            candidate = copy.deepcopy(base)
+            candidate['jobs']['light']['steps'][index]['if'] = guard
+            yield f'checkout/{label}', candidate
+        candidate = copy.deepcopy(base)
+        script = candidate['jobs']['light']['steps'][reserve]['run']
+        candidate['jobs']['light']['steps'][reserve]['run'] = script.replace('mkdir --', 'mkdir -p --')
+        yield 'checkout/reservation/reuse-directory', candidate
 
     for index, step in enumerate(light):
         cwd = step.get('working-directory')
@@ -504,6 +524,13 @@ def checkout_and_timeout_cases(base):
             candidate = copy.deepcopy(base)
             candidate['jobs']['light']['steps'][index]['with']['cache-dependency-path'] = 'ui/package-lock.json'
             yield 'checkout/ui-cache-use-head', candidate
+        if 'npm_config_cache' in step.get('env', {}):
+            candidate = copy.deepcopy(base)
+            del candidate['jobs']['light']['steps'][index]['env']
+            yield f'checkout/{index}/unbound-npm-cache', candidate
+            candidate = copy.deepcopy(base)
+            candidate['jobs']['light']['steps'][index]['env']['npm_config_cache'] = 'head-cache'
+            yield f'checkout/{index}/wrong-npm-cache', candidate
         if step.get('id') == 'decide' or step.get('name') in (
                 'Scan submitted commit range', 'Check pull request commit identity'):
             candidate = copy.deepcopy(base)

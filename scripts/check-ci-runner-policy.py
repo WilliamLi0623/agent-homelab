@@ -222,7 +222,31 @@ def after_success(step):
     return f"always() && steps.{step}.outcome == 'success'"
 
 
+def unless_cancelled_after_success(step):
+    return "${{ !cancelled() && steps." + step + ".outcome == 'success' }}"
+
+
 SHELL = '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+EVENT_NPM_ENV = {'npm_config_cache': '${{ runner.temp }}/ci-event-npm-cache'}
+EVENT_RESERVATION_SCRIPT = r'''fail() {
+  printf '%s\n' 'Cannot reserve a fresh event-tree checkout directory.' >&2
+  exit 1
+}
+destination=event-tree
+cd -P -- "${GITHUB_WORKSPACE:?}" || fail
+workspace=$PWD
+prefix=$(git rev-parse --show-prefix) || fail
+[[ -z "$prefix" ]] || fail
+tracked=$(git --no-replace-objects ls-tree --full-tree HEAD -- "$destination") || fail
+[[ -z "$tracked" && ! -e "$destination" && ! -L "$destination" ]] || fail
+mkdir -- "$destination" || fail
+[[ -d "$destination" && ! -L "$destination" ]] || fail
+physical=$(cd -P -- "$destination" && printf '%s/' "$PWD") || fail
+[[ "$physical" == "${workspace%/}/$destination/" ]] || fail
+unset GLOBIGNORE
+shopt -s dotglob nullglob
+entries=("$destination"/*)
+[[ ${#entries[@]} -eq 0 ]] || fail'''
 HISTORY_REFS_SCRIPT = r'''# Remember graft overrides before clearing every inherited Git setting.
 inherited_grafts=${GIT_GRAFT_FILE+x}
 while IFS= read -r v; do
@@ -420,6 +444,7 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
   'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}],
  'light': [
         {"uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+         "id": "submitted_checkout",
          "with": {"ref": "${{ github.event.pull_request.head.sha || github.sha }}",
                   "fetch-depth": "0", "persist-credentials": "false"}},
         {"name": "Check self-hosted runner trust policy", "id": "trust", "shell": SHELL,
@@ -484,9 +509,15 @@ base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
 head_id=$(commit_id HEAD) || exit 1
 range="$base_id..$head_id"
 bash scripts/check-commit-identity.sh "$range"'''},
+        {'name': 'Reserve event-tree checkout directory',
+         'id': 'event_reserve',
+         'if': unless_cancelled_after_success('submitted_checkout'),
+         'timeout-minutes': '1',
+         'shell': SHELL, 'run': EVENT_RESERVATION_SCRIPT},
         {'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
          'id': 'event_checkout',
-         'if': 'always()',
+         'if': unless_cancelled_after_success('event_reserve'),
+         'timeout-minutes': '5',
          'with': {'path': 'event-tree', 'persist-credentials': 'false'}},
         {'name': 'Check event-tree self-hosted runner trust policy',
          'id': 'event_trust',
@@ -509,16 +540,17 @@ bash scripts/check-commit-identity.sh "$range"'''},
         {'uses': 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020',
          'id': 'ui_node',
          'if': after_success('event_trust'),
+         'env': EVENT_NPM_ENV,
          'with': {'node-version': '22',
                   'cache': 'npm',
                   'cache-dependency-path': 'event-tree/ui/package-lock.json'}},
         {'shell': SHELL, 'working-directory': 'event-tree/ui', 'id': 'ui_dependencies',
-         'timeout-minutes': '5',
+         'timeout-minutes': '5', 'env': EVENT_NPM_ENV,
          'if': after_success('ui_node'), 'run': 'npm ci --no-audit --no-fund'},
         {'shell': SHELL, 'working-directory': 'event-tree/ui', 'timeout-minutes': '4',
-         'if': after_success('ui_dependencies'), 'run': 'npm test -- --run'},
+         'if': after_success('ui_dependencies'), 'env': EVENT_NPM_ENV, 'run': 'npm test -- --run'},
         {'shell': SHELL, 'working-directory': 'event-tree/ui', 'timeout-minutes': '5',
-         'if': after_success('ui_dependencies'), 'run': 'npm run build'}],
+         'if': after_success('ui_dependencies'), 'env': EVENT_NPM_ENV, 'run': 'npm run build'}],
  'python-contracts': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
                        'with': {'persist-credentials': 'false'}},
                       {'name': 'Check self-hosted runner trust policy',
@@ -608,7 +640,7 @@ def expression(value):
         value = value[3:-2].strip()
     tokens = []
     while value:
-        match = re.match(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|!=|[(),])", value)
+        match = re.match(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|!=|[!(),])", value)
         require(match is not None, "unsupported expression syntax")
         tokens.append(match[1])
         value = value[match.end():].lstrip()
@@ -683,6 +715,8 @@ def check_ci(workflow):
         "needs.light.outputs.full", "needs.light.result", "always()", "github.workflow", "github.ref",
         "github.event_name", "github.event.before", "github.base_ref",
         "github.event.pull_request.head.sha || github.sha",
+        unless_cancelled_after_success('submitted_checkout'),
+        unless_cancelled_after_success('event_reserve'), "runner.temp",
         "needs.go.result", "needs.race.result", "needs.python-contracts.result",
     )]
     for text in strings(workflow):

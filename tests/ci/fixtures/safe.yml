@@ -37,6 +37,7 @@ jobs:
       full: ${{ steps.decide.outputs.full }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: submitted_checkout
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -251,9 +252,35 @@ jobs:
           bash scripts/check-commit-identity.sh "$range"
       # Keep event files out of the submitted-head checks above. The default
       # checkout selects the synthetic merge commit on pull_request.
+      - name: Reserve event-tree checkout directory
+        id: event_reserve
+        if: ${{ !cancelled() && steps.submitted_checkout.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: |
+          fail() {
+            printf '%s\n' 'Cannot reserve a fresh event-tree checkout directory.' >&2
+            exit 1
+          }
+          destination=event-tree
+          cd -P -- "${GITHUB_WORKSPACE:?}" || fail
+          workspace=$PWD
+          prefix=$(git rev-parse --show-prefix) || fail
+          [[ -z "$prefix" ]] || fail
+          tracked=$(git --no-replace-objects ls-tree --full-tree HEAD -- "$destination") || fail
+          [[ -z "$tracked" && ! -e "$destination" && ! -L "$destination" ]] || fail
+          mkdir -- "$destination" || fail
+          [[ -d "$destination" && ! -L "$destination" ]] || fail
+          physical=$(cd -P -- "$destination" && printf '%s/' "$PWD") || fail
+          [[ "$physical" == "${workspace%/}/$destination/" ]] || fail
+          unset GLOBIGNORE
+          shopt -s dotglob nullglob
+          entries=("$destination"/*)
+          [[ ${#entries[@]} -eq 0 ]] || fail
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         id: event_checkout
-        if: always()
+        if: ${{ !cancelled() && steps.event_reserve.outcome == 'success' }}
+        timeout-minutes: 5
         with:
           path: event-tree
           persist-credentials: false
@@ -281,6 +308,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         id: ui_node
         if: always() && steps.event_trust.outcome == 'success'
+        # setup-node resolves npm's cache from the workspace root. Use the
+        # same explicit cache here and in every event-tree npm command.
+        env:
+          npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
         with:
           node-version: '22'
           cache: npm
@@ -290,16 +321,22 @@ jobs:
         id: ui_dependencies
         if: always() && steps.ui_node.outcome == 'success'
         timeout-minutes: 5
+        env:
+          npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
         run: npm ci --no-audit --no-fund
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         working-directory: event-tree/ui
         if: always() && steps.ui_dependencies.outcome == 'success'
         timeout-minutes: 4
+        env:
+          npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
         run: npm test -- --run
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         working-directory: event-tree/ui
         if: always() && steps.ui_dependencies.outcome == 'success'
         timeout-minutes: 5
+        env:
+          npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
         run: npm run build
 
   go:
