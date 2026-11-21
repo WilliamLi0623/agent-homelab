@@ -39,50 +39,371 @@ admission_guest() {
             timeout 100 pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null
             return $? ;;
     esac
-    # Four observations cover up to 1 s of ordinary guest lock waits plus
-    # 0.3 s of backoff. Share the original transport budget, never four 100 s
-    # timeouts. No marker refresh or new freshness check is introduced here.
-    local attempt result='' status=124 remaining deadline=$((SECONDS + 100))
-    for ((attempt=1; attempt<=4; attempt++)); do
-        remaining=$((deadline - SECONDS))
-        if (( remaining <= 0 )); then
-            # A previously proven lock collision stays non-submission even
-            # if the budget expires before another query can be dispatched.
-            printf '%s' "$result"
-            return "$status"
-        fi
-        # Preserve trailing newlines until the exact receipt comparison: an
-        # extra line must not be mistaken for proof of non-submission.
-        # Reject NULs as raw bytes before Bash can silently strip them. This
-        # also protects successful bindings and the timer's exit-75 exception.
-        # runner-reset.sh enables pipefail: either failure stays a failure.
-        if result=$(timeout "$remaining" pct exec "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" 2>/dev/null |
-                    python3 -I -S -c '
+    local budget_us=100000000
+    local start start_us deadline_us reply status=0
+    # Sample the same uptime source the supervisor and watchdog will read.
+    IFS=' ' read -r start _ </proc/uptime || return 1
+    [[ $start =~ ^[0-9]{1,12}\.[0-9]{2}$ ]] || return 1
+    # The supervisor enforces the reply deadline. Allow 500 ms for teardown.
+    start_us=$((10#${start%.*} * 1000000 + 10#${start#*.} * 10000))
+    deadline_us=$((start_us + budget_us + 500000))
+    reply=$(admission_observe "$@") || status=$?
+    # The status suffix preserves trailing newlines in the captured reply.
+    # Match it against the exit status before forwarding any bytes.
+    case "$status:$reply" in
+        0:*S) printf '%s' "${reply%S}" || status=1 ;;
+        75:*B) printf '%s' "${reply%B}" || status=1 ;;
+        0:*) status=1 ;;
+    esac
+    return "$status"
+}
+admission_observe() {
+    local reply_fd observation_pid
+    exec 9>&-
+    # Keep the reply capture separate from the coprocess completion pipe.
+    exec {reply_fd}>&1 || return 1
+    coproc {
+        # Give the two pipeline stages a private process group and reap both
+        # from outside that group. Use the last stage for the result so a
+        # watchdog signal cannot overwrite the supervisor's exit status.
+        set -m || exit 1
+        set +o pipefail
+        IFS= read -r coordinator_stat </proc/self/stat || exit 1
+        IFS=' ' read -r _ _ coordinator_group _ <<< "${coordinator_stat##*) }"
+        # Reopen the coprocess stdout pipe for reading in the watchdog.
+        exec {completion_fd}</proc/self/fd/1 || exit 1
+        observation_watchdog() {
+            exec {reply_fd}>&-
+            # EOF on the completion pipe ends the watchdog. A zero-time
+            # read reports readiness including EOF. No stage writes data.
+            while :; do
+                read -r -t 0 -u "$completion_fd" _ && exit 0
+                IFS=' ' read -r now _ </proc/uptime && [[ $now =~ ^[0-9]{1,12}\.[0-9]{2}$ ]] || break
+                now_us=$((10#${now%.*} * 1000000 + 10#${now#*.} * 10000))
+                remaining=$((deadline_us - now_us))
+                (( remaining > 0 && now_us >= start_us - 20000 )) || break
+                # Recheck uptime between waits: read -t counts awake time.
+                (( remaining <= 100000 )) || remaining=100000
+                printf -v delay '0.%06d' "$remaining"
+                read -r -t "$delay" -u "$completion_fd" _ || (( $? > 128 )) || exit 0
+            done
+            # Signal our own group, whose identity stays live through delivery.
+            IFS= read -r watchdog_stat </proc/self/stat || exit 1
+            IFS=' ' read -r _ _ watchdog_group _ <<< "${watchdog_stat##*) }"
+            [[ $watchdog_group =~ ^[1-9][0-9]*$ && $watchdog_group != "$coordinator_group" ]] || exit 1
+            read -r -t 0 -u "$completion_fd" _ && exit 0
+            kill -KILL 0
+        }
+        observation_watchdog | {
+            # Hold the watchdog pipe open until supervisor exit, including
+            # during exec. Keep the observation reply off the completion pipe.
+            exec python3 -I -S -c '
+import ctypes
+import os
+import select
+import signal
 import sys
-reply = sys.stdin.buffer.read()
-if b"\x00" in reply:
+import time
+
+# admission.py emits at most 160 bytes: an 8-byte phase, two 64-hex
+# tokens, a 20-digit generation, three colons and a newline.
+validator = """
+import os
+import sys
+
+reply = bytearray()
+while len(reply) < 4097:
+    chunk = os.read(0, 4097 - len(reply))
+    if not chunk:
+        break
+    reply.extend(chunk)
+if len(reply) > 4096 or b"\\x00" in reply:
     sys.exit(1)
 sys.stdout.buffer.write(reply)
-'
-                    status=$?; printf '.'; exit "$status"); then
-            printf '%s' "${result%.}"
-            return 0
-        else
-            status=$?
-        fi
-        result=${result%.}
-        if [[ $status != 75 || ( $result != lock-busy:no-submission && $result != $'lock-busy:no-submission\n' ) ]]; then
-            # Failed observations carry no trusted data. In particular, do
-            # not let an outer command substitution trim a malformed receipt
-            # into the timer path's non-submission exception.
-            return "$status"
-        fi
-        if (( attempt == 4 )); then
-            printf '%s' "$result"
-            return "$status"
-        fi
-        sleep 0.1 || return 1
-    done
+"""
+busy = b"lock-busy:no-submission"
+UPTIME_RESOLUTION = 0.01
+budget = int(sys.argv[2]) / 1_000_000
+libc = ctypes.CDLL(None)
+supervisor_pid = os.getpid()
+interrupted = 0
+
+
+def interrupt(signum, _frame):
+    global interrupted
+    interrupted = interrupted or signum
+
+
+def child_changed(_signum, _frame):
+    # The wakeup fd notifies the poller. waitid reads the actual status.
+    pass
+
+
+def child_setup(group):
+    PR_SET_PDEATHSIG = 1
+    if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+        raise OSError("parent-death signal setup failed")
+    # The supervisor may have died between fork and prctl.
+    if os.getppid() != supervisor_pid:
+        os._exit(1)
+    os.setpgid(0, group)
+
+
+def pipe(flags=0):
+    read_fd, write_fd = os.pipe2(os.O_CLOEXEC | flags)
+    return os.fdopen(read_fd, "rb"), os.fdopen(write_fd, "wb")
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def time_left(deadline):
+    if interrupted:
+        raise InterruptedError
+    remaining = deadline - boottime()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+def read_pipe(fd, count, deadline, wake_fd):
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    poller.register(wake_fd, select.POLLIN)
+    while True:
+        events = dict(poller.poll(time_left(deadline) * 1000))
+        time_left(deadline)
+        if fd in events:
+            return os.read(fd, count)
+        if wake_fd in events:
+            # Drain notifications, including any written by a just-forked
+            # child before it disabled the inherited wakeup fd.
+            os.read(wake_fd, 4096)
+
+
+def launch(args, children, stdin, stdout, deadline, wake_fd):
+    group = children[0] if children else 0
+    exec_result, exec_error = pipe()
+    with exec_result, exec_error:
+        time_left(deadline)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                signal.set_wakeup_fd(-1)
+                child_setup(group)
+                signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+                signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+                if stdin is None:
+                    with open(os.devnull, "wb") as sink:
+                        os.dup2(sink.fileno(), 2)
+                else:
+                    os.dup2(stdin, 0)
+                os.dup2(stdout, 1)
+                error_fd = exec_error.fileno()
+                # As with close_fds, pass only stdio through exec. The
+                # directory fd from listdir is already closed.
+                for entry in os.listdir("/proc/self/fd"):
+                    fd = int(entry)
+                    if fd > 2 and fd != error_fd:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                os.execvp(args[0], args)
+            except BaseException:
+                try:
+                    os.write(exec_error.fileno(), b"1")
+                finally:
+                    os._exit(1)
+        # Track the PID before waiting for CLOEXEC (or an error byte).
+        children.append(pid)
+        exec_error.close()
+        if read_pipe(exec_result.fileno(), 1, deadline, wake_fd):
+            raise OSError("observation child launch failed")
+
+
+def child_status(pid, deadline, wake_fd):
+    # Reserve the PID until teardown, including the transport group leader.
+    poller = select.poll()
+    poller.register(wake_fd, select.POLLIN)
+    while True:
+        time_left(deadline)
+        exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if exited is not None:
+            return exited.si_status if exited.si_code == os.CLD_EXITED else -exited.si_status
+        if poller.poll(time_left(deadline) * 1000):
+            os.read(wake_fd, 4096)
+
+
+def reap_children(wake_fd):
+    poller = select.poll()
+    poller.register(wake_fd, select.POLLIN)
+    cleanup_failed = False
+    # The existing watchdog bounds teardown even if a child cannot exit.
+    while True:
+        try:
+            for tid in os.listdir("/proc/self/task"):
+                with open(f"/proc/self/task/{tid}/children", "rb") as entries:
+                    pids = entries.read().split()
+                for pid in pids:
+                    # Nobody else waits in this supervisor. The child PID stays
+                    # reserved through SIGKILL even if it exits after the scan.
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        except OSError:
+            cleanup_failed = True
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            if cleanup_failed:
+                raise OSError("observation child cleanup failed")
+            return
+        # Rescan for children adopted while the previous set was exiting.
+        if poller.poll(10):
+            os.read(wake_fd, 4096)
+
+
+def observe_attempt(deadline, wake_fd):
+    children = []
+    try:
+        verdict, to_supervisor = pipe()
+        with verdict, to_supervisor:
+            from_transport, to_validator = pipe()
+            with from_transport, to_validator:
+                # The transport inherits the supervisor stdin (/dev/null).
+                launch(["pct", "exec", *sys.argv[3:]], children, None,
+                       to_validator.fileno(), deadline, wake_fd)
+                to_validator.close()
+                launch(["python3", "-I", "-S", "-c", validator], children,
+                       from_transport.fileno(), to_supervisor.fileno(), deadline, wake_fd)
+            to_supervisor.close()
+            reply = bytearray()
+            while True:
+                chunk = read_pipe(verdict.fileno(), 4096, deadline, wake_fd)
+                if not chunk:
+                    break
+                reply.extend(chunk)
+        validation_status = child_status(children[1], deadline, wake_fd)
+        transport_status = child_status(children[0], deadline, wake_fd)
+        # Match pipefail: the rightmost failing command supplies the status.
+        return validation_status or transport_status, reply
+    finally:
+        if children:
+            # Read-only queries need no TERM grace.
+            for pid in children:
+                # A launch interrupted before setpgid needs a direct kill.
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                os.killpg(children[0], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for pid in children:
+                os.waitpid(pid, 0)
+            reap_children(wake_fd)
+
+
+def uptime_ticks(sample):
+    seconds, _, ticks = sample.partition(b".")
+    if not (1 <= len(seconds) <= 12 and seconds.isdigit() and len(ticks) == 2 and ticks.isdigit()):
+        raise ValueError("invalid uptime sample")
+    return int(seconds) * 100 + int(ticks)
+
+
+def observe():
+    try:
+        # Charge any interval between the samples to the observation budget.
+        boot_before = boottime()
+        with open("/proc/uptime", "rb") as uptime:
+            line = uptime.readline()
+        if not line.endswith(b"\n"):
+            return 1, b""
+        uptime_now = uptime_ticks(line[:-1].lstrip(b" ").split(b" ", 1)[0])
+        start = uptime_ticks(sys.argv[1].encode("ascii"))
+    except (OSError, ValueError):
+        return 1, b""
+    # lxcfs uptime can have a different origin from CLOCK_BOOTTIME.
+    # Compare the uptime samples in centiseconds and allow two ticks.
+    elapsed_ticks = uptime_now - start
+    if elapsed_ticks < -2:
+        return 1, b""
+    # Truncation in /proc/uptime can undercount elapsed time by almost one tick.
+    remaining = budget - elapsed_ticks / 100 - UPTIME_RESOLUTION
+    if remaining <= 0:
+        return 124, b""
+    deadline = boot_before + remaining
+
+    # Linux reparents orphaned descendants to this supervisor for reaping.
+    PR_SET_CHILD_SUBREAPER = 36
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        return 1, b""
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, interrupt)
+    signal.signal(signal.SIGCHLD, child_changed)
+    wake, notify = pipe(os.O_NONBLOCK)
+    with wake, notify:
+        signal.set_wakeup_fd(notify.fileno())
+        try:
+            return observe_until(deadline, wake.fileno())
+        finally:
+            signal.set_wakeup_fd(-1)
+
+
+def observe_until(deadline, wake_fd):
+    last = (124, b"")
+    for attempt in range(4):
+        if boottime() >= deadline:
+            # A busy receipt accepted before backoff remains proof of
+            # non-submission if the budget expires before the next attempt.
+            return last
+        try:
+            status, reply = observe_attempt(deadline, wake_fd)
+        except TimeoutError:
+            return 124, b""
+        except OSError:
+            return 1, b""
+        remaining = deadline - boottime()
+        if remaining <= 0:
+            return 124, b""
+        if status == 0:
+            return 0, reply
+        if status != 75 or reply not in (busy, busy + b"\n"):
+            return (128 - status if status < 0 else status), b""
+        last = (75, reply)
+        if attempt < 3:
+            time.sleep(min(0.1, remaining))
+    return last
+
+
+status, reply = observe()
+if interrupted:
+    sys.exit(128 + interrupted)
+if status == 0 or (status == 75 and reply):
+    frame = reply + (b"S" if status == 0 else b"B")
+    if os.write(1, frame) != len(frame):
+        sys.exit(1)
+sys.exit(status)
+'               "$start" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" \
+                3>&1 >&"$reply_fd" {reply_fd}>&- {completion_fd}<&- </dev/null
+        } &
+        exec >&- {completion_fd}<&-
+        # Job control has placed the stages in their group. Disable it for
+        # the wait so Bash waits for exit instead of tracking job stops.
+        set +m
+        wait "$!" 2>/dev/null
+    }
+    observation_pid=$!
+    exec {reply_fd}>&-
+
+    # Suppress Bash's job diagnostic, which would echo the entire inline program.
+    wait "$observation_pid" 2>/dev/null
 }
 admission_read_session() {
     local session

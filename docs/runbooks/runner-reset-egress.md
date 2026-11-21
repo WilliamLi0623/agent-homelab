@@ -159,7 +159,51 @@ The host retries only read-only `--status`, `--session` and `--bootstrap-status`
 queries returning 75 **and** exactly `lock-busy:no-submission` (with an optional
 single terminating newline). It makes at most four attempts, separated by
 100 ms: up to 1.3 seconds of guest lock waiting plus backoff, excluding command
-execution. All attempts share the original 100 second transport budget.
+execution. Before launching the supervisor, the reset shell reads the
+locale-independent first field of `/proc/uptime`. At startup the supervisor
+samples `CLOCK_BOOTTIME` first and then reads that same file. It subtracts the
+elapsed uptime and a 10 ms allowance for truncation from the 100-second budget
+and adds the remainder to the earlier `CLOCK_BOOTTIME` sample, so a pause between
+the samples consumes budget. This works with native procfs on a PVE host and
+with container-relative uptime from lxcfs. Unreadable or malformed uptime
+fails the observation, as does uptime moving backwards by more than 20 ms.
+A supervisor that starts after the budget has elapsed returns 124 before
+querying. The deadline covers supervisor startup, transport and validator
+launch, reply validation and backoff. The supervisor checks it on
+`CLOCK_BOOTTIME` after reaping each attempt's processes and before accepting
+a reply. A Bash builtin watchdog compares fresh uptime samples with the
+reset shell's start between waits of up to 100 ms. EOF on the coprocess's
+completion pipe indicates supervisor exit and takes priority over the
+watchdog deadline. At the 100-second deadline plus 500 ms of teardown grace,
+the watchdog checks again for EOF before sending SIGKILL to its own private
+group, which also contains the supervisor and bounds a stalled supervisor
+exec. The coprocess reaps both stages from outside that group and returns the
+supervisor's status.
+Delaying exec of Bash itself via a file lease on the root-owned system binary
+requires host root, which is outside the threat model. Bash uptime reads may
+discard embedded NULs, an accepted residual because malformed kernel or lxcfs
+uptime implies a compromised host. If the deadline expires
+during backoff, an already accepted busy receipt still proves non-submission. Before retrying
+or returning, the supervisor sends SIGKILL to each attempt's process group
+and kills and reaps its direct and adopted descendants across process groups
+and sessions within the watchdog deadline, including on SIGTERM, SIGINT and
+SIGHUP. A failed child scan fails the observation. Cleanup continues until no
+children remain or the watchdog kills the supervisor. If the supervisor receives
+SIGKILL, Linux sends SIGKILL to the direct transport and validator. Their
+descendants can outlive that signal. The transport reads from `/dev/null`
+and the validator reads from the transport pipe. The host reset shell and
+its surrounding Bash command substitutions retain the reset lock. The
+reply capture shell permanently closes fd 9 before launching the coprocess,
+so the watchdog, supervisor and observation children hold no descriptor on
+the lock. Replies are capped at 4096 bytes (the largest current
+`admission.py` reply is 160 bytes).
+The validator reads at most 4097 bytes from the pipe and rejects oversize or
+NUL-containing replies. Watchdog setup uses Bash builtins, with the supervisor
+as the only external command. The shell captures the supervisor's bounded,
+status-suffixed reply and forwards it only when the suffix matches the
+supervisor's exit status for success or the accepted busy receipt. A timeout,
+expiry before acceptance, or oversized reply fails with no forwarded output
+and a non-zero status other than 75.
 This covers stop confirmation, restored state/session, release read-back and
 both bootstrap proofs without changing their ordering or binding checks.
 Persistent contention retains each caller's existing refusal/UNKNOWN latch;
@@ -623,7 +667,10 @@ still depends on this manual configuration/storage audit.
 Confirm `pct config --snapshot`, rollback,
 move-volume options and shutdown semantics on the installed PVE version.
 This source has not been tested against that installation. The guest needs
-Bash, systemd, nftables at `/usr/sbin/nft`, Python 3, coreutils/findutils (including `readlink -e`). The host needs Bash, pct, flock, timeout, logger and sync.
+Bash, systemd, nftables at `/usr/sbin/nft`, Python 3, coreutils/findutils
+(including `readlink -e`). The host needs Bash 5 or newer with job control,
+python3, pct, flock, logger, sync and `timeout` for reset operations outside
+the read-only admission watchdog.
 Package installation, if needed, is a separately recorded operator action.
 
 A journal entry example (fixed event labels; no credentials):
