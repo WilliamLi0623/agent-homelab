@@ -202,9 +202,11 @@ silently add GitHub's implicit `success()` condition. The dependency-free
 `light` job runs on every admitted event, including covered pushes and
 docs-only PRs. The heavy jobs (`go`, `race`, and `python-contracts`) depend
 on `light` and append `needs.light.outputs.full != 'false'` to their guards.
-Only an explicit `false` skips them. Missing or malformed output still requests
-full testing. The required result job accepts a heavy skip only when `light`
-succeeded and emitted `full=false`.
+Actions compares this string case-insensitively, so `false` and variants such
+as `FALSE` skip heavy-job selection. The scope producer emits lowercase
+`true` or `false`. The required result job fails closed on missing or invalid
+output and accepts a heavy skip only when `light` succeeded and emitted
+exactly `false`.
 
 The secret scan and PR identity check resolve the literal base branch through
 its exact `refs/remotes/origin/<base_ref>` ref and resolve actual `HEAD` with
@@ -243,15 +245,18 @@ base inputs, and required job results and output at their exact steps.
 Workflow-wide environment and all other keys are refused, including
 `SHELLOPTS`, `BASHOPTS`, `BASH_ENV`, `ENV`, `PS4`, `PROMPT_COMMAND`, `IFS`,
 `PATH`, `LD_PRELOAD` and `LD_LIBRARY_PATH`; case variants and quoted keys
-do not bypass the policy. Only the three npm command steps set
-`working-directory: ui`. The checker rejects changes to the reviewed
+do not bypass the policy. The event trust check and Hermes steps run in
+`event-tree`, and the three npm command steps run in `event-tree/ui`.
+The checker rejects changes to either checkout or to the reviewed
 conditions, shell, commands, timeouts and failure handling.
 
 In every checkout job (`light`, `go`, `race`, `python-contracts`), the policy
-is the **first validation step, immediately after the mandatory pinned
-checkout**, with no step-level `if` or environment. It runs from the repository
-root before setup actions and other commands. Checkout provides the submitted
-checker, and the checker pins this order and step. `required` runs only the
+is the **first validation step, immediately after the initial pinned
+checkout**, with no step-level `if` or environment. It runs from that checkout
+root before setup actions and other commands. The second checkout in `light`
+also runs its own copy of the policy before Hermes or UI setup, and those
+steps require the event policy to succeed. The checker pins this order.
+`required` runs only the
 pinned inline result script. The separate manual reset-acceptance workflow
 retains its reviewed inline probe. Runner admission is enforced externally.
 
@@ -386,12 +391,23 @@ settings, checks the repository location, disables replacement objects, and
 refuses grafts and shallow or indeterminate history. A failed precondition
 emits no scope output and cannot authorize a heavy-job skip.
 
-Independent checks in `light` use `always()` with an explicit successful
-prerequisite. The trust step gates setup, public hygiene and PR identity.
-The scanner and profile checks require their respective installs, and both UI
-commands require successful npm dependency installation. Scope and check
-failures fail the job while the remaining independent steps can still run.
-The existing action pins, tool versions and commands are retained.
+Scope, the scanner, public hygiene and PR identity use the initial checkout.
+After those checks, a second pinned checkout uses the default event ref in
+`event-tree`, with credentials persistence disabled. On PRs this is the
+synthetic merge commit, so Hermes and UI test the combined tree even when
+the PR only changes documentation. Hermes installs its parser requirements
+and reads its templates there. Node setup keys its cache on the event tree's
+lockfile, and npm installs, tests and builds in the event UI directory.
+
+The event checkout remains eligible after earlier check failures. Other
+independent steps use `always()` with their own successful prerequisite.
+The scanner and profile checks require their respective installs, and both
+UI commands require successful npm dependency installation. Step limits in
+`light` cover scanner install and scan (8 and 5 minutes), hygiene (3),
+Hermes parser install and validation (3 and 2), and the three UI steps
+(5, 4 and 5). The Go suite and umask `077` step have 20- and 11-minute
+limits, respectively. These limits leave time within the job backstops for
+setup and other steps. Scope and check failures still fail the job.
 
 For PRs, it compares the checked-out commit with its merge base against the exact
 `refs/remotes/origin/<base_ref>` ref. Base input must be a literal branch name:

@@ -135,10 +135,12 @@ jobs:
       - name: Install pinned secret scanner
         id: scanner_install
         if: always() && steps.scanner_go.outcome == 'success'
+        timeout-minutes: 8
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
       - name: Scan submitted commit range
         if: always() && steps.scanner_install.outcome == 'success'
+        timeout-minutes: 5
         env:
           EVENT_NAME: ${{ github.event_name }}
           PUSH_BEFORE: ${{ github.event.before }}
@@ -203,6 +205,7 @@ jobs:
           gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.github/workflows/.gitleaksignore .
       - name: Check repository public hygiene
         if: always() && steps.trust.outcome == 'success'
+        timeout-minutes: 3
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: bash scripts/check-public-hygiene.sh
       - name: Check pull request commit identity
@@ -246,36 +249,57 @@ jobs:
           head_id=$(commit_id HEAD) || exit 1
           range="$base_id..$head_id"
           bash scripts/check-commit-identity.sh "$range"
+      # Keep event files out of the submitted-head checks above. The default
+      # checkout selects the synthetic merge commit on pull_request.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: event_checkout
+        if: always()
+        with:
+          path: event-tree
+          persist-credentials: false
+      - name: Check event-tree self-hosted runner trust policy
+        id: event_trust
+        if: always() && steps.event_checkout.outcome == 'success'
+        working-directory: event-tree
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - name: 'Install pinned test parser'
         id: profile_parser
-        if: always() && steps.trust.outcome == 'success'
+        if: always() && steps.event_trust.outcome == 'success'
+        timeout-minutes: 3
+        working-directory: event-tree
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           python3 -m venv "$RUNNER_TEMP/wp9-python"
           "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check -r tests/requirements.txt
       - name: 'Validate Hermes template structure and synthetic artifacts'
         if: always() && steps.profile_parser.outcome == 'success'
+        timeout-minutes: 2
+        working-directory: event-tree
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         id: ui_node
-        if: always() && steps.trust.outcome == 'success'
+        if: always() && steps.event_trust.outcome == 'success'
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: ui/package-lock.json
+          cache-dependency-path: event-tree/ui/package-lock.json
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        working-directory: ui
+        working-directory: event-tree/ui
         id: ui_dependencies
         if: always() && steps.ui_node.outcome == 'success'
+        timeout-minutes: 5
         run: npm ci --no-audit --no-fund
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        working-directory: ui
+        working-directory: event-tree/ui
         if: always() && steps.ui_dependencies.outcome == 'success'
+        timeout-minutes: 4
         run: npm test -- --run
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        working-directory: ui
+        working-directory: event-tree/ui
         if: always() && steps.ui_dependencies.outcome == 'success'
+        timeout-minutes: 5
         run: npm run build
 
   go:
@@ -375,11 +399,13 @@ jobs:
         run: go vet ./...
       # Limit full Go test CPU contention with the runner's job witness; measured effect pending.
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        timeout-minutes: 20
         run: |
           umask 022
           go test -p 4 ./... -count=1
       - name: 'Test supported packages with umask 077'
         if: always() && steps.go_setup.outcome == 'success'
+        timeout-minutes: 11
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           umask 077

@@ -385,7 +385,7 @@ class ActiveGates(unittest.TestCase):
         self.assertNotIn('working-directory', trust)
         self.assertNotIn('defaults', light)
         ui_steps = [step for step in light['steps'] if step.get('run', '').startswith('npm ')]
-        self.assertEqual([step['working-directory'] for step in ui_steps], ['ui'] * 3)
+        self.assertEqual([step['working-directory'] for step in ui_steps], ['event-tree/ui'] * 3)
         for directory in ('.', 'ui', '/tmp'):
             candidate = copy.deepcopy(self.workflow)
             candidate['jobs']['light']['steps'][1]['working-directory'] = directory

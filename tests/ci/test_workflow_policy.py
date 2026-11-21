@@ -789,7 +789,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn('if', steps[2])
         for step, dependency in zip(steps[3:], (
                 'trust', 'scanner_go', 'scanner_install', 'trust', 'trust',
-                'trust', 'profile_parser', 'trust', 'ui_node',
+                None, 'event_checkout', 'event_trust', 'profile_parser', 'event_trust', 'ui_node',
                 'ui_dependencies', 'ui_dependencies'), strict=True):
             name = step.get('name', step.get('run', step.get('uses')))
             for status in ('success', 'failure', 'skipped', 'cancelled', ''):
@@ -801,7 +801,144 @@ class WorkflowPolicyTests(unittest.TestCase):
                                    f'steps.{dependency}.outcome': status}
                         pr_only = name == 'Check pull request commit identity'
                         self.assertEqual(evaluate(guard, context),
-                                         status == 'success' and (event == 'pull_request' or not pr_only))
+                                         (dependency is None or status == 'success')
+                                         and (event == 'pull_request' or not pr_only))
+
+    def test_checkout_and_timeout_mutations_are_rejected(self):
+        from mutation_sweep import checkout_and_timeout_cases, yaml
+
+        cases = dict(checkout_and_timeout_cases(self.workflow))
+        self.assertTrue(cases)
+        for name, workflow in cases.items():
+            with self.subTest(mutation=name):
+                candidate = parse(yaml(workflow))
+                self.assertNotEqual(candidate, self.workflow)
+                self.reject(candidate)
+
+    def test_long_steps_leave_time_under_job_backstops(self):
+        from mutation_sweep import bounded_steps
+
+        for job, steps in bounded_steps(self.workflow):
+            with self.subTest(job=job):
+                self.assertEqual(len(steps), {'light': 8, 'go': 2}[job])
+                total = 0
+                for step in steps:
+                    timeout = step.get('timeout-minutes', '')
+                    self.assertRegex(timeout, r'^[1-9][0-9]*$')
+                    total += int(timeout)
+                self.assertLess(total, int(self.workflow['jobs'][job]['timeout-minutes']))
+
+    def test_divergent_pr_build_and_dependencies_use_the_event_merge(self):
+        import os
+        import shlex
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / 'workspace'
+            workspace.mkdir()
+            env = {'PATH': os.defpath, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+                   'GIT_AUTHOR_NAME': 'Fixture', 'GIT_COMMITTER_NAME': 'Fixture',
+                   'GIT_AUTHOR_EMAIL': 'fixture@example.invalid',
+                   'GIT_COMMITTER_EMAIL': 'fixture@example.invalid'}
+
+            def git(*args, cwd=workspace):
+                return subprocess.check_output(['git', *args], cwd=cwd, env=env, text=True,
+                                               stderr=subprocess.PIPE, timeout=10).strip()
+
+            def commit(message):
+                git('add', '.')
+                git('commit', '-qm', message)
+                return git('rev-parse', 'HEAD')
+
+            steps = self.workflow['jobs']['light']['steps']
+            build = next(step for step in steps if step.get('run') == 'npm run build')
+            # Stand in for npm dispatch so the Python suite needs no Node install.
+            # The fixture's build links a consumer to a separate shell export.
+            npm = root / 'npm'
+            npm.write_text('#!/bin/bash\n[ "$*" = "run build" ] || exit 2\nexec /bin/bash -e build.sh\n')
+            npm.chmod(0o755)
+
+            def run_build(cwd):
+                return subprocess.run(shlex.split(build['shell'])[:-1] + ['-c', build['run']],
+                                      cwd=cwd, env=dict(env, PATH=f'{root}:{os.defpath}'),
+                                      capture_output=True, text=True, timeout=10)
+
+            git('init', '-q')
+            for directory in ('ui', 'scripts', 'tests/profiles', 'deploy/hermes'):
+                (workspace / directory).mkdir(parents=True, exist_ok=True)
+            exports = workspace / 'ui/exports.sh'
+            consumer = workspace / 'ui/build.sh'
+            exports.write_text('previous_export() { :; }\nexport -f previous_export\n')
+            consumer.write_text('source ./exports.sh\n')
+            dependencies = ('ui/package-lock.json', 'tests/requirements.txt',
+                            'tests/profiles/validate_templates.py', 'deploy/hermes/template',
+                            'scripts/check-ci-runner-policy.sh')
+            for path in dependencies:
+                (workspace / path).write_text('ancestor\n')
+            ancestor = commit('Common ancestor')
+            exports.write_text('renamed_export() { :; }\nexport -f renamed_export\n')
+            for path in dependencies:
+                (workspace / path).write_text('advanced base\n')
+            base = commit('Rename export on base')
+            result = run_build(workspace / 'ui')
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            git('checkout', '-q', '--detach', ancestor)
+            consumer.write_text('source ./exports.sh\nprevious_export\n')
+            head = commit('Use original export on PR head')
+            result = run_build(workspace / 'ui')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            git('checkout', '-q', '--detach', base)
+            git('merge', '-q', '--no-ff', '-m', 'Synthetic event merge', head)
+            merge = git('rev-parse', 'HEAD')
+            self.assertEqual(git('show', '-s', '--format=%P', merge).split(), [base, head])
+            git('checkout', '-q', '--detach', head)
+
+            # Model checkout's default event SHA and the explicit submitted-head
+            # expression with local Git. Observe HEAD in the actual step paths.
+            for step in steps:
+                if not step.get('uses', '').startswith('actions/checkout@'):
+                    continue
+                options = step['with']
+                ref = options.get('ref')
+                if ref == '${{ github.event.pull_request.head.sha || github.sha }}':
+                    ref = head
+                elif ref is None:
+                    ref = merge
+                cwd = workspace / options.get('path', '.')
+                if cwd != workspace:
+                    git('clone', '-q', str(workspace), str(cwd))
+                git('checkout', '-q', '--detach', ref, cwd=cwd)
+
+            by_id = {step['id']: step for step in steps if 'id' in step}
+            by_name = {step['name']: step for step in steps if 'name' in step}
+            by_run = {step['run']: step for step in steps if 'run' in step}
+            for step in (by_id['decide'], by_name['Scan submitted commit range'],
+                         by_name['Check pull request commit identity']):
+                cwd = workspace / step.get('working-directory', '.')
+                self.assertEqual(git('rev-parse', 'HEAD', cwd=cwd), head)
+            for step in (by_id['profile_parser'],
+                         by_name['Validate Hermes template structure and synthetic artifacts'],
+                         by_run['npm ci --no-audit --no-fund'], by_run['npm test -- --run'], build):
+                with self.subTest(step=step.get('name', step['run'])):
+                    cwd = workspace / step.get('working-directory', '.')
+                    self.assertEqual(git('rev-parse', 'HEAD', cwd=cwd), merge)
+            with self.subTest(step='UI build result'):
+                result = run_build(workspace / build.get('working-directory', '.'))
+                self.assertEqual(result.returncode, 127, result.stderr)
+                self.assertIn('previous_export: command not found', result.stderr)
+            with self.subTest(step='event trust'):
+                self.assertIn('event_trust', by_id)
+                event_root = workspace / by_id['event_trust']['working-directory']
+                self.assertEqual(git('rev-parse', 'HEAD', cwd=event_root), merge)
+                for path in dependencies[1:]:
+                    self.assertEqual((event_root / path).read_text(), 'advanced base\n')
+            with self.subTest(step='Node cache'):
+                lockfile = workspace / by_id['ui_node']['with']['cache-dependency-path']
+                self.assertEqual(git('rev-parse', 'HEAD', cwd=lockfile.parent), merge)
+                self.assertEqual(lockfile.read_text(), 'advanced base\n')
 
     def test_runner_policy_mutations_are_effective_and_rejected(self):
         from mutation_sweep import runner_policy_cases, yaml

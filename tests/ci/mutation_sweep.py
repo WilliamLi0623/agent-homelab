@@ -429,7 +429,7 @@ def runner_policy_cases(base):
 
     for index, step in enumerate(base['jobs']['light']['steps']):
         step_path = path + ['steps', index]
-        if step.get('working-directory') == 'ui':
+        if step.get('run', '').startswith('npm '):
             yield changed(f'light/ui/{index}/missing-cwd', step_path,
                           'working-directory', remove=True)
         if 'if' in step:
@@ -452,6 +452,72 @@ def runner_policy_cases(base):
         yield changed('light/checkout/changed-' + key, checkout, key, value)
 
 
+def bounded_steps(base):
+    light_runs = {'npm ci --no-audit --no-fund', 'npm test -- --run', 'npm run build'}
+    light_names = {
+        'Install pinned secret scanner', 'Scan submitted commit range',
+        'Check repository public hygiene', 'Install pinned test parser',
+        'Validate Hermes template structure and synthetic artifacts',
+    }
+    yield 'light', [step for step in base['jobs']['light']['steps']
+                    if step.get('name') in light_names or step.get('run') in light_runs]
+    yield 'go', [step for step in base['jobs']['go']['steps']
+                 if step.get('run', '').startswith(('umask 022\n', 'umask 077\n'))]
+
+
+def checkout_and_timeout_cases(base):
+    light = base['jobs']['light']['steps']
+    checkouts = [i for i, step in enumerate(light)
+                 if step.get('uses', '').startswith('actions/checkout@')]
+    if len(checkouts) == 2:
+        head, event = checkouts
+        event_path = light[event]['with']['path']
+        candidate = copy.deepcopy(base)
+        steps = candidate['jobs']['light']['steps']
+        steps[event]['with']['ref'] = steps[head]['with'].pop('ref')
+        yield 'checkout/swap-refs', candidate
+        for index, other_path in ((head, event_path), (event, None)):
+            candidate = copy.deepcopy(base)
+            options = candidate['jobs']['light']['steps'][index]['with']
+            if other_path is None:
+                del options['path']
+            else:
+                options['path'] = other_path
+            yield f'checkout/{index}/wrong-path', candidate
+        for key, value in (('fetch-depth', '0'), ('persist-credentials', 'true'),
+                           ('ref', light[head]['with']['ref'])):
+            candidate = copy.deepcopy(base)
+            candidate['jobs']['light']['steps'][event]['with'][key] = value
+            yield f'checkout/event/{key}', candidate
+
+    for index, step in enumerate(light):
+        cwd = step.get('working-directory')
+        if cwd:
+            candidate = copy.deepcopy(base)
+            target = candidate['jobs']['light']['steps'][index]
+            if cwd.endswith('/ui'):
+                target['working-directory'] = 'ui'
+            else:
+                del target['working-directory']
+            yield f'checkout/{index}/use-head', candidate
+        if step.get('id') == 'ui_node':
+            candidate = copy.deepcopy(base)
+            candidate['jobs']['light']['steps'][index]['with']['cache-dependency-path'] = 'ui/package-lock.json'
+            yield 'checkout/ui-cache-use-head', candidate
+        if step.get('id') == 'decide' or step.get('name') in (
+                'Scan submitted commit range', 'Check pull request commit identity'):
+            candidate = copy.deepcopy(base)
+            candidate['jobs']['light']['steps'][index]['working-directory'] = 'event-tree'
+            yield f'checkout/{index}/use-event', candidate
+
+    for job, steps in bounded_steps(base):
+        for step in steps:
+            index = base['jobs'][job]['steps'].index(step)
+            candidate = copy.deepcopy(base)
+            candidate['jobs'][job]['steps'][index].pop('timeout-minutes', None)
+            yield f'step-timeout/{job}/{index}/missing', candidate
+
+
 def cases(base):
     def changed(name, path, key, value=None, remove=False):
         workflow = copy.deepcopy(base)
@@ -468,6 +534,8 @@ def cases(base):
     for name, workflow in speedup_cases(base):
         yield name, yaml(workflow)
     for name, workflow in runner_policy_cases(base):
+        yield name, yaml(workflow)
+    for name, workflow in checkout_and_timeout_cases(base):
         yield name, yaml(workflow)
     for index, step in enumerate(jobs['light']['steps']):
         if step.get('name') in ('Scan submitted commit range', 'Check pull request commit identity'):
@@ -592,7 +660,8 @@ def cases(base):
             for key, value in (('if', 'false'), ('if', 'always()'), ('continue-on-error', 'true'),
                                ('timeout-minutes', '0'), ('timeout-minutes', '999999'),
                                ('working-directory', '/tmp'), ('shell', 'bash -n {0}')):
-                yield changed('step/{}/{}/{}/{}'.format(job, index, key, value), path, key, value)
+                if step.get(key) != value:
+                    yield changed('step/{}/{}/{}/{}'.format(job, index, key, value), path, key, value)
             for key in ('run', 'uses'):
                 if key not in step:
                     continue
