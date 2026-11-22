@@ -833,7 +833,8 @@ class WorkflowPolicyTests(unittest.TestCase):
         reservation = next((step for step in steps if step.get('id') == 'event_reserve'), None)
         self.assertIsNotNone(reservation)
         self.assertEqual(steps.index(reservation) + 1, steps.index(checkout))
-        for existing in ('fresh', 'directory', 'file', 'symlink', 'dangling', 'tracked', 'tracked child'):
+        for existing in ('fresh', 'directory', 'file', 'symlink', 'dangling', 'tracked', 'tracked child',
+                         'tracked with alternate Git', 'fresh with alternate Git', 'mismatched HEAD'):
             with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 workspace = root / 'work space'
@@ -849,18 +850,26 @@ class WorkflowPolicyTests(unittest.TestCase):
                        'GIT_CONFIG_GLOBAL': '/dev/null', 'GITHUB_WORKSPACE': str(alias)}
 
                 def git(*args):
-                    subprocess.run(['git', *args], cwd=workspace, env=env,
-                                   check=True, capture_output=True, timeout=10)
+                    return subprocess.run(['git', *args], cwd=workspace, env=env, text=True,
+                                          check=True, capture_output=True, timeout=10).stdout.strip()
 
                 git('init', '-q')
-                if existing == 'tracked':
+                identity = ('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                            '-c', 'commit.gpgsign=false')
+                alternate = root / 'alternate'
+                if existing.endswith('with alternate Git') or existing == 'mismatched HEAD':
+                    git(*identity, 'commit', '-qm', 'Earlier head', '--allow-empty')
+                    earlier = git('rev-parse', 'HEAD')
+                    if existing.endswith('with alternate Git'):
+                        git('clone', '-q', '.', str(alternate))
+                if existing in ('tracked', 'tracked with alternate Git'):
                     destination.write_text('tracked\n')
                 elif existing == 'tracked child':
                     destination.mkdir()
                     (destination / 'child').write_text('tracked\n')
                 git('add', '.')
-                git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                    '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Submitted head', '--allow-empty')
+                git(*identity, 'commit', '-qm', 'Submitted head', '--allow-empty')
+                submitted = git('rev-parse', 'HEAD')
                 if existing == 'directory':
                     destination.mkdir()
                 elif existing == 'file':
@@ -869,15 +878,19 @@ class WorkflowPolicyTests(unittest.TestCase):
                     destination.symlink_to(outside, target_is_directory=True)
                 elif existing == 'dangling':
                     destination.symlink_to(root / 'missing', target_is_directory=True)
-                elif existing == 'tracked':
+                elif existing in ('tracked', 'tracked with alternate Git'):
                     destination.unlink()
                 elif existing == 'tracked child':
                     (destination / 'child').unlink()
                     destination.rmdir()
 
+                env['SUBMITTED_SHA'] = earlier if existing == 'mismatched HEAD' else submitted
+                if existing.endswith('with alternate Git'):
+                    env.update(GIT_DIR=str(alternate / '.git'), GIT_WORK_TREE=str(workspace))
+
                 result = subprocess.run(shlex.split(reservation['shell'])[:-1] + ['-c', reservation['run']],
                                         cwd=root, env=env, capture_output=True, text=True, timeout=10)
-                expected = existing == 'fresh'
+                expected = existing in ('fresh', 'fresh with alternate Git')
                 self.assertEqual(result.returncode == 0, expected, result.stderr)
                 outcome = 'success' if result.returncode == 0 else 'failure'
                 self.assertEqual(evaluate(checkout['if'], {'steps.event_reserve.outcome': outcome}), expected)
@@ -886,6 +899,8 @@ class WorkflowPolicyTests(unittest.TestCase):
                     self.assertFalse(destination.is_symlink())
                     self.assertEqual(destination.resolve(strict=True), destination)
                     self.assertEqual(list(destination.iterdir()), [])
+                elif existing in ('tracked with alternate Git', 'mismatched HEAD'):
+                    self.assertFalse(destination.exists())
 
     def test_checkout_and_timeout_mutations_are_rejected(self):
         from mutation_sweep import checkout_and_timeout_cases, yaml

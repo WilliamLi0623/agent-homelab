@@ -256,6 +256,8 @@ jobs:
         id: event_reserve
         if: ${{ !cancelled() && steps.submitted_checkout.outcome == 'success' }}
         timeout-minutes: 1
+        env:
+          SUBMITTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
           fail() {
@@ -265,9 +267,12 @@ jobs:
           destination=event-tree
           cd -P -- "${GITHUB_WORKSPACE:?}" || fail
           workspace=$PWD
-          prefix=$(git rev-parse --show-prefix) || fail
+          unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES GIT_NAMESPACE
+          prefix=$(git -C "$workspace" rev-parse --show-prefix) || fail
           [[ -z "$prefix" ]] || fail
-          tracked=$(git --no-replace-objects ls-tree --full-tree HEAD -- "$destination") || fail
+          head=$(git -C "$workspace" rev-parse --verify HEAD) || fail
+          [[ "$head" == "${SUBMITTED_SHA:-}" ]] || fail
+          tracked=$(git -C "$workspace" --no-replace-objects ls-tree --full-tree "$SUBMITTED_SHA" -- "$destination") || fail
           [[ -z "$tracked" && ! -e "$destination" && ! -L "$destination" ]] || fail
           mkdir -- "$destination" || fail
           [[ -d "$destination" && ! -L "$destination" ]] || fail

@@ -227,6 +227,7 @@ def unless_cancelled_after_success(step):
 
 
 SHELL = '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+SUBMITTED_REF = '${{ github.event.pull_request.head.sha || github.sha }}'
 EVENT_NPM_ENV = {'npm_config_cache': '${{ runner.temp }}/ci-event-npm-cache'}
 EVENT_RESERVATION_SCRIPT = r'''fail() {
   printf '%s\n' 'Cannot reserve a fresh event-tree checkout directory.' >&2
@@ -235,9 +236,12 @@ EVENT_RESERVATION_SCRIPT = r'''fail() {
 destination=event-tree
 cd -P -- "${GITHUB_WORKSPACE:?}" || fail
 workspace=$PWD
-prefix=$(git rev-parse --show-prefix) || fail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES GIT_NAMESPACE
+prefix=$(git -C "$workspace" rev-parse --show-prefix) || fail
 [[ -z "$prefix" ]] || fail
-tracked=$(git --no-replace-objects ls-tree --full-tree HEAD -- "$destination") || fail
+head=$(git -C "$workspace" rev-parse --verify HEAD) || fail
+[[ "$head" == "${SUBMITTED_SHA:-}" ]] || fail
+tracked=$(git -C "$workspace" --no-replace-objects ls-tree --full-tree "$SUBMITTED_SHA" -- "$destination") || fail
 [[ -z "$tracked" && ! -e "$destination" && ! -L "$destination" ]] || fail
 mkdir -- "$destination" || fail
 [[ -d "$destination" && ! -L "$destination" ]] || fail
@@ -445,7 +449,7 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
  'light': [
         {"uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
          "id": "submitted_checkout",
-         "with": {"ref": "${{ github.event.pull_request.head.sha || github.sha }}",
+         "with": {"ref": SUBMITTED_REF,
                   "fetch-depth": "0", "persist-credentials": "false"}},
         {"name": "Check self-hosted runner trust policy", "id": "trust", "shell": SHELL,
          "run": "/bin/bash -p scripts/check-ci-runner-policy.sh"},
@@ -513,6 +517,7 @@ bash scripts/check-commit-identity.sh "$range"'''},
          'id': 'event_reserve',
          'if': unless_cancelled_after_success('submitted_checkout'),
          'timeout-minutes': '1',
+         'env': {'SUBMITTED_SHA': SUBMITTED_REF},
          'shell': SHELL, 'run': EVENT_RESERVATION_SCRIPT},
         {'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
          'id': 'event_checkout',
@@ -714,7 +719,7 @@ def check_ci(workflow):
         ACTIVE_GUARD, HEAVY_GUARD, "steps.decide.outputs.full",
         "needs.light.outputs.full", "needs.light.result", "always()", "github.workflow", "github.ref",
         "github.event_name", "github.event.before", "github.base_ref",
-        "github.event.pull_request.head.sha || github.sha",
+        SUBMITTED_REF,
         unless_cancelled_after_success('submitted_checkout'),
         unless_cancelled_after_success('event_reserve'), "runner.temp",
         "needs.go.result", "needs.race.result", "needs.python-contracts.result",
