@@ -129,6 +129,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         id: scanner_go
         if: always() && steps.trust.outcome == 'success'
+        timeout-minutes: 3
         with:
           # Match the deliberately selected Go toolchain in the build job above.
           go-version: '1.24.11'
@@ -328,21 +329,21 @@ jobs:
         timeout-minutes: 5
         env:
           npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
-        run: npm ci --no-audit --no-fund
+        run: npm --prefix "$PWD" ci --no-audit --no-fund
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         working-directory: event-tree/ui
         if: always() && steps.ui_dependencies.outcome == 'success'
         timeout-minutes: 4
         env:
           npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
-        run: npm test -- --run
+        run: npm --prefix "$PWD" test -- --run
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         working-directory: event-tree/ui
         if: always() && steps.ui_dependencies.outcome == 'success'
         timeout-minutes: 5
         env:
           npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
-        run: npm run build
+        run: npm --prefix "$PWD" run build
 
   go:
     needs: light

@@ -453,7 +453,8 @@ def runner_policy_cases(base):
 
 
 def bounded_steps(base):
-    light_runs = {'npm ci --no-audit --no-fund', 'npm test -- --run', 'npm run build'}
+    light_runs = {'npm --prefix "$PWD" ci --no-audit --no-fund',
+                  'npm --prefix "$PWD" test -- --run', 'npm --prefix "$PWD" run build'}
     light_names = {
         'Install pinned secret scanner', 'Scan submitted commit range',
         'Check repository public hygiene', 'Install pinned test parser',
@@ -461,7 +462,7 @@ def bounded_steps(base):
     }
     yield 'light', [step for step in base['jobs']['light']['steps']
                     if step.get('name') in light_names or step.get('run') in light_runs
-                    or step.get('id') in ('event_reserve', 'event_checkout')]
+                    or step.get('id') in ('scanner_go', 'event_reserve', 'event_checkout')]
     yield 'go', [step for step in base['jobs']['go']['steps']
                  if step.get('run', '').startswith(('umask 022\n', 'umask 077\n'))]
 
@@ -531,6 +532,12 @@ def checkout_and_timeout_cases(base):
             candidate = copy.deepcopy(base)
             candidate['jobs']['light']['steps'][index]['env']['npm_config_cache'] = 'head-cache'
             yield f'checkout/{index}/wrong-npm-cache', candidate
+        run = step.get('run', '')
+        if run.startswith('npm --prefix "$PWD" '):
+            for label, prefix in (('missing', ''), ('wrong', '--prefix ../.. ')):
+                candidate = copy.deepcopy(base)
+                candidate['jobs']['light']['steps'][index]['run'] = run.replace('--prefix "$PWD" ', prefix, 1)
+                yield f'checkout/{index}/{label}-npm-prefix', candidate
         if step.get('id') == 'decide' or step.get('name') in (
                 'Scan submitted commit range', 'Check pull request commit identity'):
             candidate = copy.deepcopy(base)

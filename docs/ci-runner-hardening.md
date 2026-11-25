@@ -241,7 +241,12 @@ or an actual GitHub run.
 
 Job environments allow only the reviewed `GOFLAGS` value on `go` and `race`.
 Step environments allow only scanner and identity inputs, scope event and
-base inputs, and required job results and output at their exact steps.
+base inputs, `SUBMITTED_SHA` for event checkout reservation, and required job
+results and output at their exact steps. Node setup and the three npm
+commands use the same explicit `npm_config_cache` under `runner.temp`. The
+three npm commands also pass `--prefix "$PWD"` from the pinned
+`event-tree/ui` working directory to prevent npm from selecting an
+enclosing workspace in the submitted checkout.
 Workflow-wide environment and all other keys are refused, including
 `SHELLOPTS`, `BASHOPTS`, `BASH_ENV`, `ENV`, `PS4`, `PROMPT_COMMAND`, `IFS`,
 `PATH`, `LD_PRELOAD` and `LD_LIBRARY_PATH`; case variants and quoted keys
@@ -403,8 +408,9 @@ The event checkout remains eligible after earlier check failures. Other
 independent steps use `always()` with their own successful prerequisite.
 The scanner and profile checks require their respective installs, and both
 UI commands require successful npm dependency installation. Step limits in
-`light` cover scanner install and scan (8 and 5 minutes), hygiene (3),
-Hermes parser install and validation (3 and 2), and the three UI steps
+`light` cover scanner Go setup, install and scan (3, 8 and 5 minutes), hygiene
+(3), event checkout reservation and fetch (1 and 5), Hermes parser install
+and validation (3 and 2), and the three UI steps
 (5, 4 and 5). The Go suite and umask `077` step have 20- and 11-minute
 limits, respectively. These limits leave time within the job backstops for
 setup and other steps. Scope and check failures still fail the job.

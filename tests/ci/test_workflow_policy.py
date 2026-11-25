@@ -919,13 +919,60 @@ class WorkflowPolicyTests(unittest.TestCase):
 
         for job, steps in bounded_steps(self.workflow):
             with self.subTest(job=job):
-                self.assertEqual(len(steps), {'light': 10, 'go': 2}[job])
+                self.assertEqual(len(steps), {'light': 11, 'go': 2}[job])
                 total = 0
                 for step in steps:
                     timeout = step.get('timeout-minutes', '')
                     self.assertRegex(timeout, r'^[1-9][0-9]*$')
                     total += int(timeout)
                 self.assertLess(total, int(self.workflow['jobs'][job]['timeout-minutes']))
+
+    def test_native_npm_install_uses_event_ui_inside_head_workspace(self):
+        import json
+        import os
+        import shlex
+        import shutil
+        import subprocess
+        import tempfile
+
+        npm = shutil.which('npm')
+        if npm is None:
+            self.skipTest('npm is unavailable for the native install')
+        steps = self.workflow['jobs']['light']['steps']
+        install = next(step for step in steps if step.get('id') == 'ui_dependencies')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / 'submitted tree'
+            event_ui = workspace / 'event-tree/ui'
+            event_ui.mkdir(parents=True)
+            (workspace / 'package.json').write_text(json.dumps({
+                'name': 'submitted-head', 'private': True, 'workspaces': ['*/*'],
+            }))
+            manifest = {'name': 'event-ui', 'version': '1.0.0'}
+            (event_ui / 'package.json').write_text(json.dumps(manifest))
+            (event_ui / 'package-lock.json').write_text(json.dumps({
+                **manifest, 'lockfileVersion': 3, 'packages': {'': manifest},
+            }))
+            env = {'PATH': os.environ['PATH'], 'HOME': str(root),
+                   'npm_config_userconfig': str(root / 'user.npmrc'),
+                   'npm_config_globalconfig': str(root / 'global.npmrc'),
+                   'npm_config_offline': 'true', 'npm_config_update_notifier': 'false'}
+            env.update({
+                key: value.replace('${{ runner.temp }}', str(root))
+                for key, value in install['env'].items()
+            })
+            cwd = workspace / install['working-directory']
+            shell = shlex.split(install['shell'])[:-1] + ['-c']
+            prefix = install['run'].removesuffix(' ci --no-audit --no-fund') + ' prefix'
+            with self.subTest(command='npm prefix'):
+                result = subprocess.run(shell + [prefix], cwd=cwd, env=env, capture_output=True,
+                                        text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), str(event_ui))
+            with self.subTest(command=install['run']):
+                result = subprocess.run(shell + [install['run']],
+                                        cwd=cwd, env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_divergent_pr_build_and_dependencies_use_the_event_merge(self):
         import os
@@ -953,11 +1000,12 @@ class WorkflowPolicyTests(unittest.TestCase):
                 return git('rev-parse', 'HEAD')
 
             steps = self.workflow['jobs']['light']['steps']
-            build = next(step for step in steps if step.get('run') == 'npm run build')
+            build = next(step for step in steps if step.get('run') == 'npm --prefix "$PWD" run build')
             # Stand in for npm dispatch so the Python suite needs no Node install.
             # The fixture's build links a consumer to a separate shell export.
             npm = root / 'npm'
-            npm.write_text('#!/bin/bash\n[ "$*" = "run build" ] || exit 2\nexec /bin/bash -e build.sh\n')
+            npm.write_text('#!/bin/bash\n[ "$*" = "--prefix $PWD run build" ] || exit 2\n'
+                           'exec /bin/bash -e build.sh\n')
             npm.chmod(0o755)
 
             def run_build(cwd):
@@ -1023,7 +1071,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual(git('rev-parse', 'HEAD', cwd=cwd), head)
             for step in (by_id['profile_parser'],
                          by_name['Validate Hermes template structure and synthetic artifacts'],
-                         by_run['npm ci --no-audit --no-fund'], by_run['npm test -- --run'], build):
+                         by_id['ui_dependencies'], by_run['npm --prefix "$PWD" test -- --run'], build):
                 with self.subTest(step=step.get('name', step['run'])):
                     cwd = workspace / step.get('working-directory', '.')
                     self.assertEqual(git('rev-parse', 'HEAD', cwd=cwd), merge)
@@ -1064,7 +1112,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual(npm_cache(event_root), root / 'event-cache')
                 cache = npm_cache(workspace, by_id['ui_node'].get('env'))
                 self.assertEqual(cache, runner_temp / 'ci-event-npm-cache')
-                for step in (by_run['npm ci --no-audit --no-fund'], by_run['npm test -- --run'], build):
+                for step in (by_id['ui_dependencies'], by_run['npm --prefix "$PWD" test -- --run'], build):
                     with self.subTest(run=step['run']):
                         self.assertEqual(npm_cache(workspace / step['working-directory'], step.get('env')), cache)
 
