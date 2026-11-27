@@ -31,7 +31,6 @@ jobs:
     runs-on: [self-hosted, Linux, X64]
     permissions:
       contents: read
-    # Budget for the four former jobs in this single runner assignment.
     timeout-minutes: 45
     outputs:
       full: ${{ steps.decide.outputs.full }}
@@ -48,6 +47,7 @@ jobs:
         run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - name: Decide full or light suite
         id: decide
+        timeout-minutes: 3
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
@@ -212,6 +212,7 @@ jobs:
         run: bash scripts/check-public-hygiene.sh
       - name: Check pull request commit identity
         if: always() && steps.trust.outcome == 'success' && github.event_name == 'pull_request'
+        timeout-minutes: 3
         env:
           BASE_REF: ${{ github.base_ref }}
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
@@ -251,56 +252,34 @@ jobs:
           head_id=$(commit_id HEAD) || exit 1
           range="$base_id..$head_id"
           bash scripts/check-commit-identity.sh "$range"
-      # Keep event files out of the submitted-head checks above. The default
-      # checkout selects the synthetic merge commit on pull_request.
-      - name: Reserve event-tree checkout directory
-        id: event_reserve
-        if: ${{ !cancelled() && steps.submitted_checkout.outcome == 'success' }}
-        timeout-minutes: 1
-        env:
-          SUBMITTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: |
-          fail() {
-            printf '%s\n' 'Cannot reserve a fresh event-tree checkout directory.' >&2
-            exit 1
-          }
-          destination=event-tree
-          cd -P -- "${GITHUB_WORKSPACE:?}" || fail
-          workspace=$PWD
-          unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES GIT_NAMESPACE
-          prefix=$(git -C "$workspace" rev-parse --show-prefix) || fail
-          [[ -z "$prefix" ]] || fail
-          head=$(git -C "$workspace" rev-parse --verify HEAD) || fail
-          [[ "$head" == "${SUBMITTED_SHA:-}" ]] || fail
-          tracked=$(git -C "$workspace" --no-replace-objects ls-tree --full-tree "$SUBMITTED_SHA" -- "$destination") || fail
-          [[ -z "$tracked" && ! -e "$destination" && ! -L "$destination" ]] || fail
-          mkdir -- "$destination" || fail
-          [[ -d "$destination" && ! -L "$destination" ]] || fail
-          physical=$(cd -P -- "$destination" && printf '%s/' "$PWD") || fail
-          [[ "$physical" == "${workspace%/}/$destination/" ]] || fail
-          unset GLOBIGNORE
-          shopt -s dotglob nullglob
-          entries=("$destination"/*)
-          [[ ${#entries[@]} -eq 0 ]] || fail
+
+  event:
+    if: >-
+      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+      ((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch')) }}
+    name: Hermes profile structure and UI
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 30
+    steps:
+      # The default checkout selects the synthetic merge commit on pull_request.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        id: event_checkout
-        if: ${{ !cancelled() && steps.event_reserve.outcome == 'success' }}
         timeout-minutes: 5
         with:
-          path: event-tree
           persist-credentials: false
-      - name: Check event-tree self-hosted runner trust policy
-        id: event_trust
-        if: always() && steps.event_checkout.outcome == 'success'
-        working-directory: event-tree
+      - name: Check self-hosted runner trust policy
+        id: trust
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - name: 'Install pinned test parser'
         id: profile_parser
-        if: always() && steps.event_trust.outcome == 'success'
+        if: always() && steps.trust.outcome == 'success'
         timeout-minutes: 3
-        working-directory: event-tree
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           python3 -m venv "$RUNNER_TEMP/wp9-python"
@@ -308,42 +287,31 @@ jobs:
       - name: 'Validate Hermes template structure and synthetic artifacts'
         if: always() && steps.profile_parser.outcome == 'success'
         timeout-minutes: 2
-        working-directory: event-tree
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         id: ui_node
-        if: always() && steps.event_trust.outcome == 'success'
-        # setup-node resolves npm's cache from the workspace root. Use the
-        # same explicit cache here and in every event-tree npm command.
-        env:
-          npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
+        if: always() && steps.trust.outcome == 'success'
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: event-tree/ui/package-lock.json
+          cache-dependency-path: ui/package-lock.json
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        working-directory: event-tree/ui
+        working-directory: ui
         id: ui_dependencies
         if: always() && steps.ui_node.outcome == 'success'
         timeout-minutes: 5
-        env:
-          npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
-        run: npm --prefix "$PWD" ci --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        working-directory: event-tree/ui
+        working-directory: ui
         if: always() && steps.ui_dependencies.outcome == 'success'
         timeout-minutes: 4
-        env:
-          npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
-        run: npm --prefix "$PWD" test -- --run
+        run: npm test -- --run
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        working-directory: event-tree/ui
+        working-directory: ui
         if: always() && steps.ui_dependencies.outcome == 'success'
         timeout-minutes: 5
-        env:
-          npm_config_cache: ${{ runner.temp }}/ci-event-npm-cache
-        run: npm --prefix "$PWD" run build
+        run: npm run build
 
   go:
     needs: light
@@ -522,7 +490,7 @@ jobs:
   required:
     name: CI required result
     if: always()
-    needs: [light, go, race, python-contracts]
+    needs: [light, event, go, race, python-contracts]
     runs-on: [self-hosted, Linux, X64]
     permissions:
       contents: none
@@ -531,6 +499,7 @@ jobs:
       - name: Require all reviewed job results
         env:
           LIGHT_RESULT: ${{ needs.light.result }}
+          EVENT_RESULT: ${{ needs.event.result }}
           FULL: ${{ needs.light.outputs.full }}
           GO: ${{ needs.go.result }}
           RACE: ${{ needs.race.result }}
@@ -542,6 +511,7 @@ jobs:
             exit 1
           }
           [ "$LIGHT_RESULT" = success ] || fail
+          [ "$EVENT_RESULT" = success ] || fail
           case "$FULL" in true|false) ;; *) fail ;; esac
           for r in "$GO" "$RACE" "$PYTHON"; do
             [ "$r" = success ] || { [ "$FULL" = false ] && [ "$r" = skipped ]; } || fail

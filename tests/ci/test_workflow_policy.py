@@ -20,12 +20,15 @@ def parse(text):
 
 
 class PolicyRegressionTests(unittest.TestCase):
-    def test_five_job_inventory_and_no_legacy_race_shapes(self):
+    def test_six_job_inventory_and_no_legacy_shapes(self):
         import copy
         workflow = parse((ROOT / '.github/workflows/ci.yml').read_text())
         self.assertEqual(set(workflow['jobs']),
-                         {'light', 'go', 'race', 'python-contracts', 'required'})
+                         {'light', 'event', 'go', 'race', 'python-contracts', 'required'})
         POLICY.check(workflow)
+        without_event = copy.deepcopy(workflow)
+        del without_event['jobs']['event']
+        without_event['jobs']['required']['needs'].remove('event')
         matrix = copy.deepcopy(workflow)
         matrix['jobs']['race']['strategy'] = {
             'fail-fast': 'false',
@@ -38,7 +41,8 @@ class PolicyRegressionTests(unittest.TestCase):
             'shell': POLICY.SHELL,
             'run': 'test "$RACE_RESULT" = success',
         }]
-        for label, candidate in (('matrix', matrix), ('aggregator', aggregator)):
+        for label, candidate in (('without event', without_event), ('matrix', matrix),
+                                 ('aggregator', aggregator)):
             with self.subTest(shape=label), self.assertRaises(POLICY.PolicyError):
                 POLICY.check(candidate)
 
@@ -376,6 +380,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         step = aggregate['steps'][0]
         self.assertEqual(step['env'], {
             'LIGHT_RESULT': '${{ needs.light.result }}',
+            'EVENT_RESULT': '${{ needs.event.result }}',
             'FULL': '${{ needs.light.outputs.full }}',
             'GO': '${{ needs.go.result }}',
             'RACE': '${{ needs.race.result }}',
@@ -383,7 +388,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         })
         self.assertNotIn('${{', step['run'])
         heavy = ('GO', 'RACE', 'PYTHON')
-        expected = dict.fromkeys(('LIGHT_RESULT', *heavy), 'success')
+        expected = dict.fromkeys(('LIGHT_RESULT', 'EVENT_RESULT', *heavy), 'success')
 
         def execute(results):
             return subprocess.run(shlex.split(step['shell'])[:-1] + ['-c', step['run']],
@@ -402,13 +407,14 @@ class WorkflowPolicyTests(unittest.TestCase):
                 missing = dict(baseline)
                 del missing[job]
                 self.assertNotEqual(execute(missing), 0)
-            # Every combination of heavy success/skip, plus a bad light/scope
-            # result while *all* heavy workers were skipped.
+            # Every combination of heavy success/skip, with each always-required
+            # job also tested while all heavy workers were skipped.
             for skipped in itertools.product(('success', 'skipped'), repeat=len(heavy)):
                 results = dict(baseline, **dict(zip(heavy, skipped)))
                 self.assertEqual(execute(results) == 0, full == 'false' or 'skipped' not in skipped)
-            self.assertNotEqual(execute(dict(baseline, **dict.fromkeys(heavy, 'skipped'),
-                                             LIGHT_RESULT='skipped')), 0)
+            for job in ('LIGHT_RESULT', 'EVENT_RESULT'):
+                self.assertNotEqual(execute(dict(baseline, **dict.fromkeys(heavy, 'skipped'),
+                                                 **{job: 'skipped'})), 0)
         for full in ('', 'garbage', 'FALSE', 'True', 'false\n', '0', 'true; exit 0'):
             with self.subTest(full=full):
                 self.assertNotEqual(execute(dict(expected, FULL=full)), 0)
@@ -417,7 +423,7 @@ class WorkflowPolicyTests(unittest.TestCase):
     def test_every_worker_has_pinned_dag_and_status_condition(self):
         import copy
         heavy = ('go', 'race', 'python-contracts')
-        expected = {'light': [], **dict.fromkeys(heavy, 'light')}
+        expected = {'light': [], 'event': [], **dict.fromkeys(heavy, 'light')}
         for job, needs in expected.items():
             fields = self.workflow['jobs'][job]
             self.assertEqual(fields.get('needs', []), needs)
@@ -524,7 +530,8 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job):
                 timeout = fields['timeout-minutes']
                 self.assertRegex(timeout, r'^[1-9][0-9]*$')
-                self.assertLessEqual(int(timeout), {'light': 45, 'go': 35, 'race': 40, 'python-contracts': 25, 'required': 2}[job])
+                self.assertLessEqual(int(timeout), {'light': 45, 'event': 30, 'go': 35, 'race': 40,
+                                                    'python-contracts': 25, 'required': 2}[job])
                 if job == 'python-contracts':
                     # The previous ten-minute limit expired during provisioning.
                     self.assertGreaterEqual(int(timeout), 15)
@@ -788,119 +795,39 @@ class WorkflowPolicyTests(unittest.TestCase):
                         self.assertRegex(step['uses'], r'^actions/[a-z-]+@[0-9a-f]{40}$')
         POLICY.check(self.workflow)
 
-    def test_light_checks_have_independent_failure_paths_and_fail_closed(self):
-        steps = self.workflow['jobs']['light']['steps']
-        self.assertNotIn('if', steps[2])
-        for step, dependency in zip(steps[3:], (
-                'trust', 'scanner_go', 'scanner_install', 'trust', 'trust',
-                'submitted_checkout', 'event_reserve', 'event_checkout',
-                'event_trust', 'profile_parser', 'event_trust', 'ui_node',
-                'ui_dependencies', 'ui_dependencies'), strict=True):
-            name = step.get('name', step.get('run', step.get('uses')))
-            for status in ('success', 'failure', 'skipped', 'cancelled', ''):
-                for event in ('pull_request', 'push', 'workflow_dispatch'):
-                    with self.subTest(step=name, status=status, event=event):
-                        guard = step['if']
-                        self.assertIn('!cancelled()' if step.get('id') in ('event_reserve', 'event_checkout')
-                                      else 'always()', guard)
-                        context = {'github.event_name': event, 'steps.decide.outcome': 'failure',
-                                   f'steps.{dependency}.outcome': status}
-                        pr_only = name == 'Check pull request commit identity'
-                        self.assertEqual(evaluate(guard, context),
-                                         status == 'success'
-                                         and (event == 'pull_request' or not pr_only))
+    def test_light_and_event_checks_have_independent_prerequisites(self):
+        light_steps = self.workflow['jobs']['light']['steps']
+        self.assertNotIn('if', light_steps[2])
+        event_steps = self.workflow['jobs']['event']['steps']
+        for steps, dependencies in (
+                (light_steps[3:], ('trust', 'scanner_go', 'scanner_install', 'trust', 'trust')),
+                (event_steps[2:], ('trust', 'profile_parser', 'trust', 'ui_node',
+                                   'ui_dependencies', 'ui_dependencies'))):
+            for step, dependency in zip(steps, dependencies, strict=True):
+                name = step.get('name', step.get('run', step.get('uses')))
+                for status in ('success', 'failure', 'skipped', 'cancelled', ''):
+                    for event in ('pull_request', 'push', 'workflow_dispatch'):
+                        with self.subTest(step=name, status=status, event=event):
+                            guard = step['if']
+                            self.assertIn('always()', guard)
+                            context = {'github.event_name': event, 'steps.decide.outcome': 'failure',
+                                       f'steps.{dependency}.outcome': status}
+                            pr_only = name == 'Check pull request commit identity'
+                            self.assertEqual(evaluate(guard, context),
+                                             status == 'success'
+                                             and (event == 'pull_request' or not pr_only))
 
-    def test_event_fetch_skips_workflow_cancellation_but_runs_after_head_check_failure(self):
-        steps = {step['id']: step for step in self.workflow['jobs']['light']['steps'] if 'id' in step}
-        for step, prerequisite in (('event_reserve', 'submitted_checkout'),
-                                   ('event_checkout', 'event_reserve')):
-            with self.subTest(step=step):
-                self.assertIn(step, steps)
-                guard = steps[step]['if']
-                context = {'steps.decide.outcome': 'failure', f'steps.{prerequisite}.outcome': 'success'}
-                self.assertTrue(evaluate(guard, context))
-                self.assertFalse(evaluate(guard, {**context, 'workflow.cancelled': True}))
-                self.assertFalse(evaluate(guard, {**context, f'steps.{prerequisite}.outcome': 'failure'}))
-
-    def test_event_destination_reservation_fails_closed_before_checkout(self):
-        import os
-        import shlex
-        import subprocess
-        import tempfile
-
-        steps = self.workflow['jobs']['light']['steps']
-        checkout = next(step for step in steps if step.get('id') == 'event_checkout')
-        reservation = next((step for step in steps if step.get('id') == 'event_reserve'), None)
-        self.assertIsNotNone(reservation)
-        self.assertEqual(steps.index(reservation) + 1, steps.index(checkout))
-        for existing in ('fresh', 'directory', 'file', 'symlink', 'dangling', 'tracked', 'tracked child',
-                         'tracked with alternate Git', 'fresh with alternate Git', 'mismatched HEAD'):
-            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                workspace = root / 'work space'
-                workspace.mkdir()
-                alias = root / 'workspace-alias'
-                alias.symlink_to(workspace, target_is_directory=True)
-                outside = root / 'outside'
-                outside.mkdir()
-                sentinel = outside / 'sentinel'
-                sentinel.write_text('preserve\n')
-                destination = workspace / checkout['with']['path']
-                env = {'PATH': os.defpath, 'GIT_CONFIG_NOSYSTEM': '1',
-                       'GIT_CONFIG_GLOBAL': '/dev/null', 'GITHUB_WORKSPACE': str(alias)}
-
-                def git(*args):
-                    return subprocess.run(['git', *args], cwd=workspace, env=env, text=True,
-                                          check=True, capture_output=True, timeout=10).stdout.strip()
-
-                git('init', '-q')
-                identity = ('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-                            '-c', 'commit.gpgsign=false')
-                alternate = root / 'alternate'
-                if existing.endswith('with alternate Git') or existing == 'mismatched HEAD':
-                    git(*identity, 'commit', '-qm', 'Earlier head', '--allow-empty')
-                    earlier = git('rev-parse', 'HEAD')
-                    if existing.endswith('with alternate Git'):
-                        git('clone', '-q', '.', str(alternate))
-                if existing in ('tracked', 'tracked with alternate Git'):
-                    destination.write_text('tracked\n')
-                elif existing == 'tracked child':
-                    destination.mkdir()
-                    (destination / 'child').write_text('tracked\n')
-                git('add', '.')
-                git(*identity, 'commit', '-qm', 'Submitted head', '--allow-empty')
-                submitted = git('rev-parse', 'HEAD')
-                if existing == 'directory':
-                    destination.mkdir()
-                elif existing == 'file':
-                    destination.write_text('occupied\n')
-                elif existing == 'symlink':
-                    destination.symlink_to(outside, target_is_directory=True)
-                elif existing == 'dangling':
-                    destination.symlink_to(root / 'missing', target_is_directory=True)
-                elif existing in ('tracked', 'tracked with alternate Git'):
-                    destination.unlink()
-                elif existing == 'tracked child':
-                    (destination / 'child').unlink()
-                    destination.rmdir()
-
-                env['SUBMITTED_SHA'] = earlier if existing == 'mismatched HEAD' else submitted
-                if existing.endswith('with alternate Git'):
-                    env.update(GIT_DIR=str(alternate / '.git'), GIT_WORK_TREE=str(workspace))
-
-                result = subprocess.run(shlex.split(reservation['shell'])[:-1] + ['-c', reservation['run']],
-                                        cwd=root, env=env, capture_output=True, text=True, timeout=10)
-                expected = existing in ('fresh', 'fresh with alternate Git')
-                self.assertEqual(result.returncode == 0, expected, result.stderr)
-                outcome = 'success' if result.returncode == 0 else 'failure'
-                self.assertEqual(evaluate(checkout['if'], {'steps.event_reserve.outcome': outcome}), expected)
-                self.assertEqual(sentinel.read_text(), 'preserve\n')
-                if expected:
-                    self.assertFalse(destination.is_symlink())
-                    self.assertEqual(destination.resolve(strict=True), destination)
-                    self.assertEqual(list(destination.iterdir()), [])
-                elif existing in ('tracked with alternate Git', 'mismatched HEAD'):
-                    self.assertFalse(destination.exists())
+    def test_worker_checkouts_are_single_and_at_the_workspace_root(self):
+        for job, fields in self.workflow['jobs'].items():
+            if job == 'required':
+                continue
+            checkouts = [step for step in fields['steps']
+                         if step.get('uses', '').startswith('actions/checkout@')]
+            with self.subTest(job=job):
+                self.assertEqual(checkouts, fields['steps'][:1])
+                self.assertNotIn('path', checkouts[0]['with'])
+        self.assertEqual(self.workflow['jobs']['event']['steps'][0]['with'],
+                         {'persist-credentials': 'false'})
 
     def test_checkout_and_timeout_mutations_are_rejected(self):
         from mutation_sweep import checkout_and_timeout_cases, yaml
@@ -919,7 +846,7 @@ class WorkflowPolicyTests(unittest.TestCase):
 
         for job, steps in bounded_steps(self.workflow):
             with self.subTest(job=job):
-                self.assertEqual(len(steps), {'light': 11, 'go': 2}[job])
+                self.assertEqual(len(steps), {'light': 6, 'event': 6, 'go': 2}[job])
                 total = 0
                 for step in steps:
                     timeout = step.get('timeout-minutes', '')
@@ -927,63 +854,15 @@ class WorkflowPolicyTests(unittest.TestCase):
                     total += int(timeout)
                 self.assertLess(total, int(self.workflow['jobs'][job]['timeout-minutes']))
 
-    def test_native_npm_install_uses_event_ui_inside_head_workspace(self):
-        import json
-        import os
-        import shlex
-        import shutil
-        import subprocess
-        import tempfile
-
-        npm = shutil.which('npm')
-        if npm is None:
-            self.skipTest('npm is unavailable for the native install')
-        steps = self.workflow['jobs']['light']['steps']
-        install = next(step for step in steps if step.get('id') == 'ui_dependencies')
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workspace = root / 'submitted tree'
-            event_ui = workspace / 'event-tree/ui'
-            event_ui.mkdir(parents=True)
-            (workspace / 'package.json').write_text(json.dumps({
-                'name': 'submitted-head', 'private': True, 'workspaces': ['*/*'],
-            }))
-            manifest = {'name': 'event-ui', 'version': '1.0.0'}
-            (event_ui / 'package.json').write_text(json.dumps(manifest))
-            (event_ui / 'package-lock.json').write_text(json.dumps({
-                **manifest, 'lockfileVersion': 3, 'packages': {'': manifest},
-            }))
-            env = {'PATH': os.environ['PATH'], 'HOME': str(root),
-                   'npm_config_userconfig': str(root / 'user.npmrc'),
-                   'npm_config_globalconfig': str(root / 'global.npmrc'),
-                   'npm_config_offline': 'true', 'npm_config_update_notifier': 'false'}
-            env.update({
-                key: value.replace('${{ runner.temp }}', str(root))
-                for key, value in install['env'].items()
-            })
-            cwd = workspace / install['working-directory']
-            shell = shlex.split(install['shell'])[:-1] + ['-c']
-            prefix = install['run'].removesuffix(' ci --no-audit --no-fund') + ' prefix'
-            with self.subTest(command='npm prefix'):
-                result = subprocess.run(shell + [prefix], cwd=cwd, env=env, capture_output=True,
-                                        text=True, timeout=15)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), str(event_ui))
-            with self.subTest(command=install['run']):
-                result = subprocess.run(shell + [install['run']],
-                                        cwd=cwd, env=env, capture_output=True, text=True, timeout=15)
-                self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_divergent_pr_build_and_dependencies_use_the_event_merge(self):
         import os
         import shlex
-        import shutil
         import subprocess
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            workspace = root / 'workspace'
+            workspace = root / 'source'
             workspace.mkdir()
             env = {'PATH': os.defpath, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
                    'GIT_AUTHOR_NAME': 'Fixture', 'GIT_COMMITTER_NAME': 'Fixture',
@@ -999,12 +878,13 @@ class WorkflowPolicyTests(unittest.TestCase):
                 git('commit', '-qm', message)
                 return git('rev-parse', 'HEAD')
 
-            steps = self.workflow['jobs']['light']['steps']
-            build = next(step for step in steps if step.get('run') == 'npm --prefix "$PWD" run build')
+            jobs = self.workflow['jobs']
+            event_steps = jobs['event']['steps']
+            build = next(step for step in event_steps if step.get('run') == 'npm run build')
             # Stand in for npm dispatch so the Python suite needs no Node install.
             # The fixture's build links a consumer to a separate shell export.
             npm = root / 'npm'
-            npm.write_text('#!/bin/bash\n[ "$*" = "--prefix $PWD run build" ] || exit 2\n'
+            npm.write_text('#!/bin/bash\n[ "$*" = "run build" ] || exit 2\n'
                            'exec /bin/bash -e build.sh\n')
             npm.chmod(0o755)
 
@@ -1025,12 +905,12 @@ class WorkflowPolicyTests(unittest.TestCase):
                             'scripts/check-ci-runner-policy.sh')
             for path in dependencies:
                 (workspace / path).write_text('ancestor\n')
-            (workspace / '.npmrc').write_text('cache=${FIXTURE_ROOT}/head-cache\n')
+            (workspace / '.npmrc').write_text('workspaces=true\n')
             ancestor = commit('Common ancestor')
             exports.write_text('renamed_export() { :; }\nexport -f renamed_export\n')
             for path in dependencies:
                 (workspace / path).write_text('advanced base\n')
-            (workspace / '.npmrc').write_text('cache=${FIXTURE_ROOT}/event-cache\n')
+            (workspace / '.npmrc').write_text('workspaces=false\n')
             base = commit('Rename export on base')
             result = run_build(workspace / 'ui')
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1044,77 +924,41 @@ class WorkflowPolicyTests(unittest.TestCase):
             git('merge', '-q', '--no-ff', '-m', 'Synthetic event merge', head)
             merge = git('rev-parse', 'HEAD')
             self.assertEqual(git('show', '-s', '--format=%P', merge).split(), [base, head])
-            git('checkout', '-q', '--detach', head)
+            # Model the pinned checkout's ref selection with separate job
+            # workspace roots and observe HEAD in the actual step directories.
+            def checkout(job, expected_ref, revision):
+                steps = jobs[job]['steps']
+                checkouts = [step for step in steps
+                             if step.get('uses', '').startswith('actions/checkout@')]
+                self.assertEqual(checkouts, steps[:1])
+                options = checkouts[0]['with']
+                self.assertEqual(options.get('ref'), expected_ref)
+                self.assertNotIn('path', options)
+                job_root = root / job
+                git('clone', '-q', str(workspace), str(job_root))
+                git('checkout', '-q', '--detach', revision, cwd=job_root)
+                return job_root
 
-            # Model checkout's default event SHA and the explicit submitted-head
-            # expression with local Git. Observe HEAD in the actual step paths.
-            for step in steps:
-                if not step.get('uses', '').startswith('actions/checkout@'):
-                    continue
-                options = step['with']
-                ref = options.get('ref')
-                if ref == '${{ github.event.pull_request.head.sha || github.sha }}':
-                    ref = head
-                elif ref is None:
-                    ref = merge
-                cwd = workspace / options.get('path', '.')
-                if cwd != workspace:
-                    git('clone', '-q', str(workspace), str(cwd))
-                git('checkout', '-q', '--detach', ref, cwd=cwd)
-
-            by_id = {step['id']: step for step in steps if 'id' in step}
-            by_name = {step['name']: step for step in steps if 'name' in step}
-            by_run = {step['run']: step for step in steps if 'run' in step}
-            for step in (by_id['decide'], by_name['Scan submitted commit range'],
-                         by_name['Check pull request commit identity']):
-                cwd = workspace / step.get('working-directory', '.')
+            light_root = checkout('light', '${{ github.event.pull_request.head.sha || github.sha }}', head)
+            event_root = checkout('event', None, merge)
+            self.assertEqual((light_root / '.npmrc').read_text(), 'workspaces=true\n')
+            self.assertEqual((event_root / '.npmrc').read_text(), 'workspaces=false\n')
+            for step in jobs['light']['steps'][1:]:
+                cwd = light_root / step.get('working-directory', '.')
                 self.assertEqual(git('rev-parse', 'HEAD', cwd=cwd), head)
-            for step in (by_id['profile_parser'],
-                         by_name['Validate Hermes template structure and synthetic artifacts'],
-                         by_id['ui_dependencies'], by_run['npm --prefix "$PWD" test -- --run'], build):
-                with self.subTest(step=step.get('name', step['run'])):
-                    cwd = workspace / step.get('working-directory', '.')
+            for step in event_steps[1:]:
+                with self.subTest(step=step.get('name', step.get('run', step.get('uses')))):
+                    cwd = event_root / step.get('working-directory', '.')
                     self.assertEqual(git('rev-parse', 'HEAD', cwd=cwd), merge)
-            with self.subTest(step='UI build result'):
-                result = run_build(workspace / build.get('working-directory', '.'))
-                self.assertEqual(result.returncode, 127, result.stderr)
-                self.assertIn('previous_export: command not found', result.stderr)
-            with self.subTest(step='event trust'):
-                self.assertIn('event_trust', by_id)
-                event_root = workspace / by_id['event_trust']['working-directory']
-                self.assertEqual(git('rev-parse', 'HEAD', cwd=event_root), merge)
-                for path in dependencies[1:]:
-                    self.assertEqual((event_root / path).read_text(), 'advanced base\n')
-            with self.subTest(step='Node cache'):
-                lockfile = workspace / by_id['ui_node']['with']['cache-dependency-path']
-                self.assertEqual(git('rev-parse', 'HEAD', cwd=lockfile.parent), merge)
-                self.assertEqual(lockfile.read_text(), 'advanced base\n')
-
-            with self.subTest(step='effective npm cache'):
-                npm_cli = shutil.which('npm')
-                if npm_cli is None:
-                    self.skipTest('npm is unavailable for the native config lookup')
-                runner_temp = root / 'runner temp'
-                runner_temp.mkdir()
-                npm_env = {'PATH': os.environ['PATH'], 'HOME': str(root), 'FIXTURE_ROOT': str(root),
-                           'npm_config_userconfig': str(root / 'user.npmrc'),
-                           'npm_config_globalconfig': str(root / 'global.npmrc'),
-                           'npm_config_offline': 'true', 'npm_config_update_notifier': 'false'}
-
-                def npm_cache(cwd, step_env=None):
-                    config = {key: value.replace('${{ runner.temp }}', str(runner_temp))
-                              for key, value in (step_env or {}).items()}
-                    return Path(subprocess.check_output([npm_cli, 'config', 'get', 'cache'], cwd=cwd,
-                                                       env=dict(npm_env, **config), text=True,
-                                                       stderr=subprocess.PIPE, timeout=10).strip())
-
-                self.assertEqual(npm_cache(workspace), root / 'head-cache')
-                self.assertEqual(npm_cache(event_root), root / 'event-cache')
-                cache = npm_cache(workspace, by_id['ui_node'].get('env'))
-                self.assertEqual(cache, runner_temp / 'ci-event-npm-cache')
-                for step in (by_id['ui_dependencies'], by_run['npm --prefix "$PWD" test -- --run'], build):
-                    with self.subTest(run=step['run']):
-                        self.assertEqual(npm_cache(workspace / step['working-directory'], step.get('env')), cache)
+            result = run_build(event_root / build['working-directory'])
+            self.assertEqual(result.returncode, 127, result.stderr)
+            self.assertIn('previous_export: command not found', result.stderr)
+            for path in dependencies[1:]:
+                self.assertEqual((event_root / path).read_text(), 'advanced base\n')
+            node = next(step for step in event_steps if step.get('id') == 'ui_node')
+            lockfile = event_root / node['with']['cache-dependency-path']
+            self.assertEqual(lockfile, event_root / 'ui/package-lock.json')
+            self.assertEqual(lockfile.read_text(), 'advanced base\n')
 
     def test_runner_policy_mutations_are_effective_and_rejected(self):
         from mutation_sweep import runner_policy_cases, yaml

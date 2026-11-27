@@ -429,9 +429,6 @@ def runner_policy_cases(base):
 
     for index, step in enumerate(base['jobs']['light']['steps']):
         step_path = path + ['steps', index]
-        if step.get('run', '').startswith('npm '):
-            yield changed(f'light/ui/{index}/missing-cwd', step_path,
-                          'working-directory', remove=True)
         if 'if' in step:
             yield changed(f'light/guard/{index}/implicit-success', step_path, 'if', remove=True)
             yield changed(f'light/guard/{index}/requires-decide', step_path, 'if',
@@ -453,102 +450,64 @@ def runner_policy_cases(base):
 
 
 def bounded_steps(base):
-    light_runs = {'npm --prefix "$PWD" ci --no-audit --no-fund',
-                  'npm --prefix "$PWD" test -- --run', 'npm --prefix "$PWD" run build'}
     light_names = {
-        'Install pinned secret scanner', 'Scan submitted commit range',
-        'Check repository public hygiene', 'Install pinned test parser',
-        'Validate Hermes template structure and synthetic artifacts',
+        'Decide full or light suite', 'Install pinned secret scanner', 'Scan submitted commit range',
+        'Check repository public hygiene', 'Check pull request commit identity',
     }
     yield 'light', [step for step in base['jobs']['light']['steps']
-                    if step.get('name') in light_names or step.get('run') in light_runs
-                    or step.get('id') in ('scanner_go', 'event_reserve', 'event_checkout')]
+                    if step.get('name') in light_names or step.get('id') == 'scanner_go']
+    event_names = {'Install pinned test parser', 'Validate Hermes template structure and synthetic artifacts'}
+    yield 'event', [step for step in base['jobs']['event']['steps']
+                    if step.get('name') in event_names or step.get('run', '').startswith('npm ')
+                    or step.get('uses', '').startswith('actions/checkout@')]
     yield 'go', [step for step in base['jobs']['go']['steps']
                  if step.get('run', '').startswith(('umask 022\n', 'umask 077\n'))]
 
 
 def checkout_and_timeout_cases(base):
-    light = base['jobs']['light']['steps']
-    checkouts = [i for i, step in enumerate(light)
-                 if step.get('uses', '').startswith('actions/checkout@')]
-    if len(checkouts) == 2:
-        head, event = checkouts
-        event_path = light[event]['with']['path']
+    jobs = base['jobs']
+    # Required is status-only. Every worker uses a single root checkout.
+    checkout = jobs['event']['steps'][0]
+    for job in jobs:
         candidate = copy.deepcopy(base)
-        steps = candidate['jobs']['light']['steps']
-        steps[event]['with']['ref'] = steps[head]['with'].pop('ref')
-        yield 'checkout/swap-refs', candidate
-        for index, other_path in ((head, event_path), (event, None)):
-            candidate = copy.deepcopy(base)
-            options = candidate['jobs']['light']['steps'][index]['with']
-            if other_path is None:
-                del options['path']
-            else:
-                options['path'] = other_path
-            yield f'checkout/{index}/wrong-path', candidate
-        for key, value in (('fetch-depth', '0'), ('persist-credentials', 'true'),
-                           ('ref', light[head]['with']['ref'])):
-            candidate = copy.deepcopy(base)
-            candidate['jobs']['light']['steps'][event]['with'][key] = value
-            yield f'checkout/event/{key}', candidate
-        reserve = next(i for i, step in enumerate(light) if step.get('id') == 'event_reserve')
+        candidate['jobs'][job]['steps'].append(copy.deepcopy(checkout))
+        yield f'checkout/{job}/extra', candidate
         candidate = copy.deepcopy(base)
-        del candidate['jobs']['light']['steps'][reserve]
-        yield 'checkout/reservation/missing', candidate
-        candidate = copy.deepcopy(base)
-        steps = candidate['jobs']['light']['steps']
-        steps[reserve], steps[event] = steps[event], steps[reserve]
-        yield 'checkout/reservation/after-fetch', candidate
-        for index, label, guard in (
-                (reserve, 'reservation-cancelled', "always() && steps.submitted_checkout.outcome == 'success'"),
-                (event, 'event-cancelled', "always() && steps.event_reserve.outcome == 'success'"),
-                (event, 'without-reservation-success', '${{ !cancelled() }}')):
-            candidate = copy.deepcopy(base)
-            candidate['jobs']['light']['steps'][index]['if'] = guard
-            yield f'checkout/{label}', candidate
-        candidate = copy.deepcopy(base)
-        script = candidate['jobs']['light']['steps'][reserve]['run']
-        candidate['jobs']['light']['steps'][reserve]['run'] = script.replace('mkdir --', 'mkdir -p --')
-        yield 'checkout/reservation/reuse-directory', candidate
+        steps = candidate['jobs'][job]['steps']
+        if job == 'required':
+            steps.insert(0, copy.deepcopy(checkout))
+        steps[0]['with']['path'] = 'synthetic-subdir'
+        yield f'checkout/{job}/nested', candidate
 
-    for index, step in enumerate(light):
-        cwd = step.get('working-directory')
-        if cwd:
-            candidate = copy.deepcopy(base)
-            target = candidate['jobs']['light']['steps'][index]
-            if cwd.endswith('/ui'):
-                target['working-directory'] = 'ui'
-            else:
-                del target['working-directory']
-            yield f'checkout/{index}/use-head', candidate
+    candidate = copy.deepcopy(base)
+    candidate['jobs']['light']['steps'][0]['with'] = copy.deepcopy(checkout['with'])
+    yield 'checkout/light/default-event', candidate
+    head_options = jobs['light']['steps'][0]['with']
+    for key, value in (('fetch-depth', '0'), ('persist-credentials', 'true'),
+                       ('ref', head_options['ref'])):
+        candidate = copy.deepcopy(base)
+        candidate['jobs']['event']['steps'][0]['with'][key] = value
+        yield f'checkout/event/{key}', candidate
+
+    for index, step in enumerate(jobs['event']['steps']):
         if step.get('id') == 'ui_node':
             candidate = copy.deepcopy(base)
-            candidate['jobs']['light']['steps'][index]['with']['cache-dependency-path'] = 'ui/package-lock.json'
-            yield 'checkout/ui-cache-use-head', candidate
-        if 'npm_config_cache' in step.get('env', {}):
+            candidate['jobs']['event']['steps'][index]['with']['cache-dependency-path'] = 'package-lock.json'
+            yield 'event/ui-cache-wrong-lockfile', candidate
+        if step.get('run', '').startswith('npm '):
             candidate = copy.deepcopy(base)
-            del candidate['jobs']['light']['steps'][index]['env']
-            yield f'checkout/{index}/unbound-npm-cache', candidate
+            del candidate['jobs']['event']['steps'][index]['working-directory']
+            yield f'event/ui/{index}/missing-cwd', candidate
+        if 'if' in step:
             candidate = copy.deepcopy(base)
-            candidate['jobs']['light']['steps'][index]['env']['npm_config_cache'] = 'head-cache'
-            yield f'checkout/{index}/wrong-npm-cache', candidate
-        run = step.get('run', '')
-        if run.startswith('npm --prefix "$PWD" '):
-            for label, prefix in (('missing', ''), ('wrong', '--prefix ../.. ')):
-                candidate = copy.deepcopy(base)
-                candidate['jobs']['light']['steps'][index]['run'] = run.replace('--prefix "$PWD" ', prefix, 1)
-                yield f'checkout/{index}/{label}-npm-prefix', candidate
-        if step.get('id') == 'decide' or step.get('name') in (
-                'Scan submitted commit range', 'Check pull request commit identity'):
-            candidate = copy.deepcopy(base)
-            candidate['jobs']['light']['steps'][index]['working-directory'] = 'event-tree'
-            yield f'checkout/{index}/use-event', candidate
+            del candidate['jobs']['event']['steps'][index]['if']
+            yield f'event/guard/{index}/implicit-success', candidate
 
     for job, steps in bounded_steps(base):
         for step in steps:
             index = base['jobs'][job]['steps'].index(step)
             candidate = copy.deepcopy(base)
-            candidate['jobs'][job]['steps'][index].pop('timeout-minutes', None)
+            candidate['jobs'][job]['steps'][index].pop('timeout-minutes')
             yield f'step-timeout/{job}/{index}/missing', candidate
 
 
@@ -590,6 +549,9 @@ def cases(base):
     aggregate = jobs['required']['steps'][0]['run']
     for name, before, after in (
         ('light-optional', '[ "$LIGHT_RESULT" = success ] || fail', ':'),
+        ('event-optional', '[ "$EVENT_RESULT" = success ] || fail', ':'),
+        ('event-skipped', '[ "$EVENT_RESULT" = success ] || fail',
+         '[ "$EVENT_RESULT" = success ] || [ "$EVENT_RESULT" = skipped ] || fail'),
         ('full-optional', 'case "$FULL" in true|false) ;; *) fail ;; esac', ':'),
         ('light-skipped', '[ "$LIGHT_RESULT" = success ] || fail',
          '[ "$LIGHT_RESULT" = success ] || [ "$LIGHT_RESULT" = skipped ] || fail'),
@@ -601,6 +563,9 @@ def cases(base):
     for key in jobs['required']['steps'][0]['env']:
         yield changed('aggregate/missing-env/' + key, ['jobs', 'required', 'steps', 0, 'env'], key, remove=True)
         yield changed('aggregate/constant-env/' + key, ['jobs', 'required', 'steps', 0, 'env'], key, 'success')
+    yield changed('scope/event-heavy-guard', ['jobs', 'event'], 'if', jobs['go']['if'])
+    yield changed('aggregate/missing-event-dependency', ['jobs', 'required'], 'needs',
+                  [job for job in jobs['required']['needs'] if job != 'event'])
     for job in ('go', 'race', 'python-contracts'):
         guard = jobs[job]['if']
         for name, condition in (('missing', ''), ('true-only', " && needs.light.outputs.full == 'true'")):

@@ -350,7 +350,7 @@ class ActiveGates(unittest.TestCase):
             self.assertEqual(tasks['Test ' + label + ' contracts'],
                              ['-B', str(ROOT / 'scripts/run-python-contracts.py'), '--suite', directory])
         self.assertIn('tests/profiles/validate_templates.py',
-                      '\n'.join(s.get('run', '') for s in jobs['light']['steps']))
+                      '\n'.join(s.get('run', '') for s in jobs['event']['steps']))
         for site in ('a', 'b'):
             self.assertEqual(tasks['Offline synthetic site ' + site],
                              ['-B', 'tools/provisioning/preflight.py', '--offline', '--manifest',
@@ -363,7 +363,7 @@ class ActiveGates(unittest.TestCase):
 
     def test_self_hosted_jobs_keep_first_trust_check(self):
         jobs = self.workflow['jobs']
-        expected = {'light', 'go', 'race', 'python-contracts', 'required'}
+        expected = {'light', 'event', 'go', 'race', 'python-contracts', 'required'}
         self.assertEqual({job for job, fields in jobs.items()
                           if fields['runs-on'] == ['self-hosted', 'Linux', 'X64']}, expected)
         for job in sorted(expected - {'required'}):
@@ -374,26 +374,26 @@ class ActiveGates(unittest.TestCase):
                     'name': 'Check self-hosted runner trust policy',
                     'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}',
                     'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'}
-                if job == 'light':
+                if job in {'light', 'event'}:
                     trust_step['id'] = 'trust'
                 self.assertEqual(steps[1], trust_step)
 
     def test_ui_working_directory_does_not_apply_to_trust_check(self):
-        light = self.workflow['jobs']['light']
-        trust = light['steps'][1]
+        event = self.workflow['jobs']['event']
+        trust = event['steps'][1]
         self.assertEqual(trust['name'], 'Check self-hosted runner trust policy')
         self.assertNotIn('working-directory', trust)
-        self.assertNotIn('defaults', light)
-        ui_steps = [step for step in light['steps'] if step.get('run', '').startswith('npm ')]
-        self.assertEqual([step['working-directory'] for step in ui_steps], ['event-tree/ui'] * 3)
+        self.assertNotIn('defaults', event)
+        ui_steps = [step for step in event['steps'] if step.get('run', '').startswith('npm ')]
+        self.assertEqual([step['working-directory'] for step in ui_steps], ['ui'] * 3)
         for directory in ('.', 'ui', '/tmp'):
             candidate = copy.deepcopy(self.workflow)
-            candidate['jobs']['light']['steps'][1]['working-directory'] = directory
+            candidate['jobs']['event']['steps'][1]['working-directory'] = directory
             with self.subTest(directory=directory), self.assertRaises(POLICY.PolicyError):
                 POLICY.check(candidate)
 
     def test_new_jobs_cannot_lose_trust_or_required_results(self):
-        for job in ('light', 'go', 'race', 'python-contracts'):
+        for job in ('light', 'event', 'go', 'race', 'python-contracts'):
             self.assertIn(job, self.workflow['jobs'])
             for mutation in ('guard', 'needs', 'step'):
                 with self.subTest(job=job, mutation=mutation), tempfile.TemporaryDirectory() as tmp:

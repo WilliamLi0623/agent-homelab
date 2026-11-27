@@ -199,9 +199,9 @@ The checker pins every job's dependency set, timeout, step order, scripts, actio
 inputs and environment mappings (keys **and values**). Active worker guards
 contain `always()` plus the full trust predicate; dependency failure/skip cannot
 silently add GitHub's implicit `success()` condition. The dependency-free
-`light` job runs on every admitted event, including covered pushes and
-docs-only PRs. The heavy jobs (`go`, `race`, and `python-contracts`) depend
-on `light` and append `needs.light.outputs.full != 'false'` to their guards.
+`light` and `event` jobs run on every admitted event, including covered
+pushes and docs-only PRs. The heavy jobs (`go`, `race`, and `python-contracts`)
+depend on `light` and append `needs.light.outputs.full != 'false'` to their guards.
 Actions compares this string case-insensitively, so `false` and variants such
 as `FALSE` skip heavy-job selection. The scope producer emits lowercase
 `true` or `false`. The required result job fails closed on missing or invalid
@@ -241,29 +241,18 @@ or an actual GitHub run.
 
 Job environments allow only the reviewed `GOFLAGS` value on `go` and `race`.
 Step environments allow only scanner and identity inputs, scope event and
-base inputs, `SUBMITTED_SHA` for event checkout reservation, and required job
-results and output at their exact steps. Node setup and the three npm
-commands use the same explicit `npm_config_cache` under `runner.temp`. The
-three npm commands also pass `--prefix "$PWD"` from the pinned
-`event-tree/ui` working directory to prevent npm from selecting an
-enclosing workspace in the submitted checkout.
+base inputs, and required job results and scope output at their exact steps.
 Workflow-wide environment and all other keys are refused, including
 `SHELLOPTS`, `BASHOPTS`, `BASH_ENV`, `ENV`, `PS4`, `PROMPT_COMMAND`, `IFS`,
-`PATH`, `LD_PRELOAD` and `LD_LIBRARY_PATH`; case variants and quoted keys
-do not bypass the policy. The event trust check and Hermes steps run in
-`event-tree`, and the three npm command steps run in `event-tree/ui`.
-The checker rejects changes to either checkout or to the reviewed
+`PATH`, `LD_PRELOAD` and `LD_LIBRARY_PATH`. The checker pins the reviewed
 conditions, shell, commands, timeouts and failure handling.
 
-In every checkout job (`light`, `go`, `race`, `python-contracts`), the policy
-is the **first validation step, immediately after the initial pinned
-checkout**, with no step-level `if` or environment. It runs from that checkout
-root before setup actions and other commands. The second checkout in `light`
-also runs its own copy of the policy before Hermes or UI setup, and those
-steps require the event policy to succeed. The checker pins this order.
-`required` runs only the
-pinned inline result script. The separate manual reset-acceptance workflow
-retains its reviewed inline probe. Runner admission is enforced externally.
+In every checkout job (`light`, `event`, `go`, `race`, `python-contracts`),
+the policy is the **first validation step, immediately after the single
+pinned checkout**, with no step-level `if` or environment. It runs from that
+job's workspace root before setup actions and other commands. `required`
+runs only the pinned inline result script. The separate manual
+reset-acceptance workflow retains its reviewed inline probe. Runner admission is enforced externally.
 
 All run steps pin `/bin/bash --noprofile --norc -p -e -o pipefail {0}`. The
 executable checker wrapper uses `#!/bin/bash -p`; explicit callers handling an
@@ -376,17 +365,19 @@ patch does not require an unregistered label. The checker also admits the intend
 ## All jobs on the self-hosted runner
 
 One self-hosted runner resets its guest after each job, taking about four
-minutes. Cutting a full run from ten jobs to five halves the expected number
-of resets and reduces the number of queued jobs that can time out waiting for
-the runner. Actual elapsed time and cancellation rates remain unverified.
+minutes. A full run uses six jobs, down from the original ten. This reduces
+the expected number of resets and the number of queued jobs that can time
+out waiting for the runner. Actual elapsed time and cancellation rates
+remain unverified.
 
 | Job | Work | Timeout |
 | --- | --- | --- |
-| `light` | Scope decision, secret scan, public hygiene, PR commit identity, Hermes profile structure, UI tests and build | 45 min |
+| `light` | Scope decision, secret scan, public hygiene and PR commit identity | 45 min |
+| `event` | Hermes profile structure, UI tests and build | 30 min |
 | `go` | Go build, vet and tests with umask `022`, followed by supported-package tests with umask `077` | 35 min |
 | `race` | Race detector for the six supported ops, bridge and scorer packages | 35 min |
 | `python-contracts` | Python tests and synthetic offline provisioning checks | 25 min |
-| `required` | Stable **CI required result** status check for all four jobs | 2 min |
+| `required` | Stable **CI required result** status check for all five workers | 2 min |
 
 `light` checks out the submitted PR head or event SHA with full history and
 `persist-credentials: false`. Its `decide` step uses Git and Bash builtins
@@ -396,24 +387,25 @@ settings, checks the repository location, disables replacement objects, and
 refuses grafts and shallow or indeterminate history. A failed precondition
 emits no scope output and cannot authorize a heavy-job skip.
 
-Scope, the scanner, public hygiene and PR identity use the initial checkout.
-After those checks, a second pinned checkout uses the default event ref in
-`event-tree`, with credentials persistence disabled. On PRs this is the
-synthetic merge commit, so Hermes and UI test the combined tree even when
-the PR only changes documentation. Hermes installs its parser requirements
-and reads its templates there. Node setup keys its cache on the event tree's
-lockfile, and npm installs, tests and builds in the event UI directory.
+Scope, the scanner, public hygiene and PR identity use the `light` job's
+checkout. The `event` job uses the default event ref in its own workspace,
+with credentials persistence disabled. On PRs this selects the synthetic
+merge commit, so Hermes and UI check the combined tree even on docs-only
+PRs. Hermes installs its parser and reads its templates from the event
+workspace root. Node setup runs from that root and keys its cache on
+`ui/package-lock.json`. The npm install, test and build steps run in `ui`.
 
-The event checkout remains eligible after earlier check failures. Other
-independent steps use `always()` with their own successful prerequisite.
-The scanner and profile checks require their respective installs, and both
-UI commands require successful npm dependency installation. Step limits in
-`light` cover scanner Go setup, install and scan (3, 8 and 5 minutes), hygiene
-(3), event checkout reservation and fetch (1 and 5), Hermes parser install
-and validation (3 and 2), and the three UI steps
-(5, 4 and 5). The Go suite and umask `077` step have 20- and 11-minute
-limits, respectively. These limits leave time within the job backstops for
-setup and other steps. Scope and check failures still fail the job.
+Independent steps use `always()` with their own successful prerequisite.
+The scanner and Hermes validation require their respective installs, and
+UI tests and build both require successful npm dependency installation.
+The `light` limits are three minutes for scope, three for scanner Go setup,
+eight for scanner install, five for the scan, three for public hygiene and
+three for PR identity. The `event` limits are five minutes for checkout,
+three for parser install, two for Hermes validation and five, four and five
+for UI install, test and build. The Go suite and umask `077` step have
+20- and 11-minute limits, respectively. These limits leave time within the
+job backstops for setup and other steps. Scope and check failures fail the
+job.
 
 For PRs, it compares the checked-out commit with its merge base against the exact
 `refs/remotes/origin/<base_ref>` ref. Base input must be a literal branch name:
@@ -466,7 +458,8 @@ changes to an exempt line or its surrounding data flow need reviewer scrutiny.
 `CI required result` keeps its name and `if: always()`. The checker requires
 its dependencies to equal every other job, with no duplicates. The single
 pinned script receives results through step environment variables and requires
-`light` to report `success` and `FULL` to be exactly `true` or `false`.
+both `light` and `event` to report `success` and `FULL` to be exactly
+`true` or `false`.
 Each heavy result must be `success` or, **only when FULL=false**, `skipped`.
 Failure, cancellation, missing and unknown results fail the check.
 Workflow-level path filters and schedules remain forbidden.
@@ -480,11 +473,11 @@ execute, subject only to the existing successful `full=false` scope contract.
 They cannot make it execute without an available runner. Required-check
 settings and this behavior need owner read-back and remain **UNVERIFIED**.
 
-The runner guest's egress policy must allow the `light` job's pinned public
-downloads: the npm registry, the pinned gitleaks release and its Go dependencies,
-and the pinned Python parser. This source change cannot verify egress,
-installed tools, runner availability or cold-install success. These owner
-read-backs remain **UNVERIFIED**; no network or guest configuration is changed.
+The runner guest's egress policy must allow the `light` and `event` jobs to
+reach their package sources. These include the pinned gitleaks release and
+its Go dependencies, the npm registry and the pinned Python parser. This
+source change cannot verify egress, installed tools, runner availability or
+cold-install success. These owner read-backs remain **UNVERIFIED**.
 
 History: the 2026-10-16 self-hosted decision was followed by WP1SFIX's hosted
 status aggregate and the late-October scope, PR-B status and PR-C light-job
@@ -767,9 +760,10 @@ represents that scope. The frozen P18 known-defect skips are untouched. Full
 `go build ./...`, `go vet ./...` and `go test ./... -count=1` remain compatibility
 gates whenever full testing is requested. Runner integration/race expansion requires its separate acceptance.
 
-The Hermes validation step in `light` checks all six YAML templates against closed structural
-contracts: required nesting, exact MCP lists, built-in exclusions and no
-hooks/script-cron/plugin additions. It reuses the shipped offline preflight
+The Hermes validation step in `event` checks all six YAML templates against
+closed structural contracts for required nesting, exact MCP lists and
+built-in exclusions, including prohibitions on hooks, script-cron and
+plugin additions. It reuses the shipped offline preflight
 to verify both synthetic sites' artifact, recipe and notice hashes. The
 `python-contracts` job runs tests/ci, tests/profiles, tests/provisioning and
 tests/contracts plus explicit offline preflights for both sites. Python jobs

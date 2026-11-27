@@ -205,12 +205,13 @@ JOB_KEYS = {"name", "needs", "if", "runs-on", "permissions", "env",
 # The retired Store/Session race scope requires a supported-platform decision.
 JOB_NAMES = {
     "light": "CI scope and light checks",
+    "event": "Hermes profile structure and UI",
     "go": "Go build, vet and test",
     "race": "Go race detector (ops, bridge and scorer packages)",
     "python-contracts": "Python and offline provisioning contracts",
 }
 WORKERS = set(JOB_NAMES)
-HEAVY = WORKERS - {"light"}
+HEAVY = WORKERS - {"light", "event"}
 SCOPE_OUTPUTS = {"full": "${{ steps.decide.outputs.full }}"}
 RUNNERS = (["self-hosted", "Linux", "X64"], ["self-hosted", "homelab-selfhosted"])
 
@@ -222,35 +223,8 @@ def after_success(step):
     return f"always() && steps.{step}.outcome == 'success'"
 
 
-def unless_cancelled_after_success(step):
-    return "${{ !cancelled() && steps." + step + ".outcome == 'success' }}"
-
-
 SHELL = '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
 SUBMITTED_REF = '${{ github.event.pull_request.head.sha || github.sha }}'
-EVENT_NPM_ENV = {'npm_config_cache': '${{ runner.temp }}/ci-event-npm-cache'}
-EVENT_RESERVATION_SCRIPT = r'''fail() {
-  printf '%s\n' 'Cannot reserve a fresh event-tree checkout directory.' >&2
-  exit 1
-}
-destination=event-tree
-cd -P -- "${GITHUB_WORKSPACE:?}" || fail
-workspace=$PWD
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES GIT_NAMESPACE
-prefix=$(git -C "$workspace" rev-parse --show-prefix) || fail
-[[ -z "$prefix" ]] || fail
-head=$(git -C "$workspace" rev-parse --verify HEAD) || fail
-[[ "$head" == "${SUBMITTED_SHA:-}" ]] || fail
-tracked=$(git -C "$workspace" --no-replace-objects ls-tree --full-tree "$SUBMITTED_SHA" -- "$destination") || fail
-[[ -z "$tracked" && ! -e "$destination" && ! -L "$destination" ]] || fail
-mkdir -- "$destination" || fail
-[[ -d "$destination" && ! -L "$destination" ]] || fail
-physical=$(cd -P -- "$destination" && printf '%s/' "$PWD") || fail
-[[ "$physical" == "${workspace%/}/$destination/" ]] || fail
-unset GLOBIGNORE
-shopt -s dotglob nullglob
-entries=("$destination"/*)
-[[ ${#entries[@]} -eq 0 ]] || fail'''
 HISTORY_REFS_SCRIPT = r'''# Remember graft overrides before clearing every inherited Git setting.
 inherited_grafts=${GIT_GRAFT_FILE+x}
 while IFS= read -r v; do
@@ -454,6 +428,7 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
         {"name": "Check self-hosted runner trust policy", "id": "trust", "shell": SHELL,
          "run": "/bin/bash -p scripts/check-ci-runner-policy.sh"},
         {"name": "Decide full or light suite", "id": "decide",
+         "timeout-minutes": "3",
          "env": {"EVENT_NAME": "${{ github.event_name }}", "BASE_REF": "${{ github.base_ref }}"},
          "shell": SHELL, "run": SCOPE_SCRIPT},
         {'uses': 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff',
@@ -507,56 +482,47 @@ gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.gi
          'run': 'bash scripts/check-public-hygiene.sh'},
         {'name': 'Check pull request commit identity',
          'if': after_success('trust') + " && github.event_name == 'pull_request'",
+         'timeout-minutes': '3',
          'env': {'BASE_REF': '${{ github.base_ref }}'},
          'shell': SHELL,
          'run': HISTORY_REFS_SCRIPT + r'''plain_branch "$BASE_REF" || exit 1
 base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
 head_id=$(commit_id HEAD) || exit 1
 range="$base_id..$head_id"
-bash scripts/check-commit-identity.sh "$range"'''},
-        {'name': 'Reserve event-tree checkout directory',
-         'id': 'event_reserve',
-         'if': unless_cancelled_after_success('submitted_checkout'),
-         'timeout-minutes': '1',
-         'env': {'SUBMITTED_SHA': SUBMITTED_REF},
-         'shell': SHELL, 'run': EVENT_RESERVATION_SCRIPT},
+bash scripts/check-commit-identity.sh "$range"'''}],
+ 'event': [
         {'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
-         'id': 'event_checkout',
-         'if': unless_cancelled_after_success('event_reserve'),
          'timeout-minutes': '5',
-         'with': {'path': 'event-tree', 'persist-credentials': 'false'}},
-        {'name': 'Check event-tree self-hosted runner trust policy',
-         'id': 'event_trust',
-         'if': after_success('event_checkout'),
-         'working-directory': 'event-tree',
+         'with': {'persist-credentials': 'false'}},
+        {'name': 'Check self-hosted runner trust policy',
+         'id': 'trust',
          'shell': SHELL, 'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'},
         {'name': 'Install pinned test parser',
          'id': 'profile_parser',
-         'if': after_success('event_trust'),
-         'timeout-minutes': '3', 'working-directory': 'event-tree',
+         'if': after_success('trust'),
+         'timeout-minutes': '3',
          'run': 'python3 -m venv "$RUNNER_TEMP/wp9-python"\n'
                 '"$RUNNER_TEMP/wp9-python/bin/python" -m pip install '
                 '--disable-pip-version-check -r tests/requirements.txt',
          'shell': SHELL},
         {'name': 'Validate Hermes template structure and synthetic artifacts',
          'if': after_success('profile_parser'),
-         'timeout-minutes': '2', 'working-directory': 'event-tree',
+         'timeout-minutes': '2',
          'run': '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py',
          'shell': SHELL},
         {'uses': 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020',
          'id': 'ui_node',
-         'if': after_success('event_trust'),
-         'env': EVENT_NPM_ENV,
+         'if': after_success('trust'),
          'with': {'node-version': '22',
                   'cache': 'npm',
-                  'cache-dependency-path': 'event-tree/ui/package-lock.json'}},
-        {'shell': SHELL, 'working-directory': 'event-tree/ui', 'id': 'ui_dependencies',
-         'timeout-minutes': '5', 'env': EVENT_NPM_ENV,
-         'if': after_success('ui_node'), 'run': 'npm --prefix "$PWD" ci --no-audit --no-fund'},
-        {'shell': SHELL, 'working-directory': 'event-tree/ui', 'timeout-minutes': '4',
-         'if': after_success('ui_dependencies'), 'env': EVENT_NPM_ENV, 'run': 'npm --prefix "$PWD" test -- --run'},
-        {'shell': SHELL, 'working-directory': 'event-tree/ui', 'timeout-minutes': '5',
-         'if': after_success('ui_dependencies'), 'env': EVENT_NPM_ENV, 'run': 'npm --prefix "$PWD" run build'}],
+                  'cache-dependency-path': 'ui/package-lock.json'}},
+        {'shell': SHELL, 'working-directory': 'ui', 'id': 'ui_dependencies',
+         'timeout-minutes': '5',
+         'if': after_success('ui_node'), 'run': 'npm ci --no-audit --no-fund'},
+        {'shell': SHELL, 'working-directory': 'ui', 'timeout-minutes': '4',
+         'if': after_success('ui_dependencies'), 'run': 'npm test -- --run'},
+        {'shell': SHELL, 'working-directory': 'ui', 'timeout-minutes': '5',
+         'if': after_success('ui_dependencies'), 'run': 'npm run build'}],
  'python-contracts': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
                        'with': {'persist-credentials': 'false'}},
                       {'name': 'Check self-hosted runner trust policy',
@@ -571,19 +537,21 @@ bash scripts/check-commit-identity.sh "$range"'''},
                        'run': '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py',
                        'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}]}
 
-TIMEOUTS = {"light": "45", "go": "35", "race": "35", "python-contracts": "25"}
+TIMEOUTS = {"light": "45", "event": "30", "go": "35", "race": "35", "python-contracts": "25"}
 JOB_ENVS = {job: {"GOFLAGS": "-mod=readonly"} for job in ("go", "race")}
 REQUIRED_SCRIPT = r'''fail() {
   printf '%s\n' 'Required CI work did not satisfy the scope/result contract.' >&2
   exit 1
 }
 [ "$LIGHT_RESULT" = success ] || fail
+[ "$EVENT_RESULT" = success ] || fail
 case "$FULL" in true|false) ;; *) fail ;; esac
 for r in "$GO" "$RACE" "$PYTHON"; do
   [ "$r" = success ] || { [ "$FULL" = false ] && [ "$r" = skipped ]; } || fail
 done'''
 REQUIRED_ENV = {
-    'LIGHT_RESULT': '${{ needs.light.result }}', 'FULL': '${{ needs.light.outputs.full }}',
+    'LIGHT_RESULT': '${{ needs.light.result }}', 'EVENT_RESULT': '${{ needs.event.result }}',
+    'FULL': '${{ needs.light.outputs.full }}',
     'GO': '${{ needs.go.result }}', 'RACE': '${{ needs.race.result }}',
     'PYTHON': '${{ needs.python-contracts.result }}',
 }
@@ -720,9 +688,7 @@ def check_ci(workflow):
         ACTIVE_GUARD, HEAVY_GUARD, "steps.decide.outputs.full",
         "needs.light.outputs.full", "needs.light.result", "always()", "github.workflow", "github.ref",
         "github.event_name", "github.event.before", "github.base_ref",
-        SUBMITTED_REF,
-        unless_cancelled_after_success('submitted_checkout'),
-        unless_cancelled_after_success('event_reserve'), "runner.temp",
+        SUBMITTED_REF, "needs.event.result",
         "needs.go.result", "needs.race.result", "needs.python-contracts.result",
     )]
     for text in strings(workflow):
