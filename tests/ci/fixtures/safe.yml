@@ -36,7 +36,6 @@ jobs:
       full: ${{ steps.decide.outputs.full }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        id: submitted_checkout
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -131,7 +130,7 @@ jobs:
         if: always() && steps.trust.outcome == 'success'
         timeout-minutes: 3
         with:
-          # Match the deliberately selected Go toolchain in the build job above.
+          # Match the Go toolchain in the Go build, vet and test job.
           go-version: '1.24.11'
           cache: false
       - name: Install pinned secret scanner
@@ -265,6 +264,8 @@ jobs:
       github.event_name == 'workflow_dispatch')) }}
     name: Hermes profile structure and UI
     runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
     timeout-minutes: 30
     steps:
       # The default checkout selects the synthetic merge commit on pull_request.
@@ -326,6 +327,8 @@ jobs:
       github.event_name == 'workflow_dispatch')) && needs.light.outputs.full != 'false' }}
     name: Go build, vet and test
     runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
     # Include the supported-package run after the full Go suite.
     timeout-minutes: 35
     env:
@@ -436,6 +439,8 @@ jobs:
       github.event_name == 'workflow_dispatch')) && needs.light.outputs.full != 'false' }}
     name: 'Go race detector (ops, bridge and scorer packages)'
     runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
     # 25m gives 150% headroom over the observed 600s timeout; allow 10m for setup.
     timeout-minutes: 35
     steps:
@@ -468,6 +473,8 @@ jobs:
       github.event_name == 'workflow_dispatch')) && needs.light.outputs.full != 'false' }}
     name: 'Python and offline provisioning contracts'
     runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
     timeout-minutes: 25
     steps:
       - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'

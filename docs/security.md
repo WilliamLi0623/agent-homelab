@@ -10,8 +10,9 @@ Current CI policy and the unverified owner prerequisites are documented in
 [Self-hosted CI runner prerequisites](ci-runner-hardening.md). On 2026-11-10
 the owner withdrew all earlier hosted exceptions: every job now uses a
 self-hosted runner, including **CI required result**. Its pinned inline script
-runs no repository code and requires **CI scope and light checks** to succeed;
-heavy jobs may skip only after a successful `full=false` scope decision.
+runs no repository code and requires both **CI scope and light checks** and
+**Hermes profile structure and UI** to succeed. Heavy jobs may skip only after
+a successful `full=false` scope decision.
 The aggregate shares the workers' runner and cannot report while it is offline
 or held. An absent or queued required result is not a pass and must block
 merging; required-check enforcement remains **UNVERIFIED**. Workflow text

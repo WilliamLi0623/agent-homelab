@@ -422,7 +422,6 @@ REVIEWED_STEPS = {'go': [{'uses': 'actions/checkout@11d5960a326750d5838078e36cf3
   'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}],
  'light': [
         {"uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
-         "id": "submitted_checkout",
          "with": {"ref": SUBMITTED_REF,
                   "fetch-depth": "0", "persist-credentials": "false"}},
         {"name": "Check self-hosted runner trust policy", "id": "trust", "shell": SHELL,
@@ -614,7 +613,7 @@ def expression(value):
         value = value[3:-2].strip()
     tokens = []
     while value:
-        match = re.match(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|!=|[!(),])", value)
+        match = re.match(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|!=|[(),])", value)
         require(match is not None, "unsupported expression syntax")
         tokens.append(match[1])
         value = value[match.end():].lstrip()
@@ -707,8 +706,8 @@ def check_ci(workflow):
         allowed_keys = JOB_KEYS | {"outputs"} if job == "light" else JOB_KEYS
         require(isinstance(fields, dict) and not set(fields) - allowed_keys,
                 "unsupported job mapping or fields")
-        require(fields.get("permissions", {"contents": "read"}) == {"contents": "read"},
-                "job permissions must be contents: read")
+        require(fields.get("permissions") == {"contents": "read"},
+                "job permissions must explicitly declare contents: read")
         require(guarded(fields.get("if"), job),
                 "job {}: missing exact trusted actor, rerun actor, same-repo OWNER and event guards".format(job))
         require(fields.get("name") == JOB_NAMES[job], "job name must match the reviewed execution scope")
@@ -718,8 +717,6 @@ def check_ci(workflow):
         require(fields.get("env", {}) == JOB_ENVS.get(job, {}), "unreviewed job environment")
         if job == "light":
             require(fields.get("outputs") == SCOPE_OUTPUTS, "scope outputs must match the exact contract")
-            require(fields.get("permissions") == {"contents": "read"},
-                    "light checkout needs explicit contents: read")
         check_runner(fields)
         check_steps(job, fields)
 

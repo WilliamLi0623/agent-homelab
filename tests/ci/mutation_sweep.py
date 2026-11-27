@@ -378,6 +378,7 @@ def runner_policy_cases(base):
             ('extra-read', {'contents': contents, 'checks': 'read'}),
         ):
             yield changed(job + '/permissions/' + name, path, 'permissions', value)
+        yield changed(job + '/missing-permissions', path, 'permissions', remove=True)
         yield changed(job + '/environment', path, 'environment', 'synthetic')
         for name, value in (('secret', '${{ secrets.SYNTHETIC_TOKEN }}'),
                             ('bracket-secret', "${{ secrets['SYNTHETIC_TOKEN'] }}"),
@@ -405,7 +406,6 @@ def runner_policy_cases(base):
                               [{'uses': action}] + copy.deepcopy(base['jobs'][job]['steps']))
             yield changed(job + '/repository-code', path, 'steps',
                           copy.deepcopy(base['jobs'][job]['steps']) + [trust_step])
-            yield changed(job + '/missing-permissions', path, 'permissions', remove=True)
             yield changed(job + '/read-permission', path, 'permissions', {'contents': 'read'})
         else:
             steps = copy.deepcopy(base['jobs'][job]['steps'])
@@ -417,16 +417,17 @@ def runner_policy_cases(base):
                 reordered.insert(index, trust)
                 yield changed(job + '/trust-step/' + name, path, 'steps', reordered)
 
+    for job in ('light', 'event'):
+        checkout_path = ['jobs', job, 'steps', 0]
+        yield changed(job + '/checkout/token', checkout_path + ['with'], 'token', 'synthetic')
+        yield changed(job + '/checkout/missing-persist-credentials', checkout_path + ['with'],
+                      'persist-credentials', remove=True)
+        yield changed(job + '/changed-action-pin', checkout_path, 'uses',
+                      'actions/checkout@' + 'a' * 40)
 
     path = ['jobs', 'light']
-    yield changed('light/missing-permissions', path, 'permissions', remove=True)
-    for name, value in (('persist-credentials', 'true'), ('token', 'synthetic')):
-        yield changed('light/checkout/' + name, path + ['steps', 0, 'with'], name, value)
-    yield changed('light/checkout/missing-persist-credentials', path + ['steps', 0, 'with'],
-                  'persist-credentials', remove=True)
-    yield changed('light/changed-action-pin', path + ['steps', 0], 'uses',
-                  'actions/checkout@' + 'a' * 40)
-
+    yield changed('light/checkout/persist-credentials', path + ['steps', 0, 'with'],
+                  'persist-credentials', 'true')
     for index, step in enumerate(base['jobs']['light']['steps']):
         step_path = path + ['steps', index]
         if 'if' in step:

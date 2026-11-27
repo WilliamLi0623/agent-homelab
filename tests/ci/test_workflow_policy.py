@@ -233,7 +233,7 @@ def evaluate(text, context):
     text = text.strip()
     if text.startswith('${{'):
         text = text[3:-2].strip()
-    pattern = re.compile(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|!=|[!(),])")
+    pattern = re.compile(r"\s*('(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.-]*|&&|\|\||==|!=|[(),])")
     tokens = []
     while text:
         match = pattern.match(text)
@@ -247,8 +247,6 @@ def evaluate(text, context):
         nonlocal position
         token = tokens[position]
         position += 1
-        if token == '!':
-            return not atom()
         if token == '(':
             result = logical_or()
             assert tokens[position] == ')'
@@ -274,8 +272,6 @@ def evaluate(text, context):
                 return args[0].format(*args[1:])
             if token == 'always':
                 return True
-            if token == 'cancelled':
-                return context.get('workflow.cancelled', False)
             raise AssertionError('unknown function')
         return context.get(token, '')
 
@@ -784,8 +780,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual(fields['runs-on'], ['self-hosted', 'Linux', 'X64'])
                 if job == 'required':
                     continue
-                self.assertEqual(fields.get('permissions', self.workflow['permissions']),
-                                 {'contents': 'read'})
+                self.assertEqual(fields.get('permissions'), {'contents': 'read'})
                 self.assertNotIn('environment', fields)
                 self.assertEqual(fields['steps'][1]['run'],
                                  '/bin/bash -p scripts/check-ci-runner-policy.sh')
@@ -794,6 +789,15 @@ class WorkflowPolicyTests(unittest.TestCase):
                     if 'uses' in step:
                         self.assertRegex(step['uses'], r'^actions/[a-z-]+@[0-9a-f]{40}$')
         POLICY.check(self.workflow)
+
+    def test_each_ci_job_requires_explicit_permissions(self):
+        import copy
+
+        for job in self.workflow['jobs']:
+            with self.subTest(job=job):
+                workflow = copy.deepcopy(self.workflow)
+                workflow['jobs'][job].pop('permissions', None)
+                self.reject(workflow)
 
     def test_light_and_event_checks_have_independent_prerequisites(self):
         light_steps = self.workflow['jobs']['light']['steps']
@@ -826,6 +830,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertEqual(checkouts, fields['steps'][:1])
                 self.assertNotIn('path', checkouts[0]['with'])
+                self.assertNotIn('id', checkouts[0])
         self.assertEqual(self.workflow['jobs']['event']['steps'][0]['with'],
                          {'persist-credentials': 'false'})
 

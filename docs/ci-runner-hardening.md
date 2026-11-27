@@ -7,7 +7,7 @@ hosted jobs ran on each of about 320 runs in October. All earlier hosted
 exceptions are withdrawn, including WP1SFIX's aggregate, the Git-only scope
 decision, PR-B's race summary and PR-C's light jobs.
 
-All five CI jobs use `[self-hosted, Linux, X64]`; the manual reset-acceptance
+All six CI jobs use `[self-hosted, Linux, X64]`. The manual reset-acceptance
 workflow also remains self-hosted. These workflow and offline policy changes
 are source controls only. **A01/C-01 end-to-end acceptance remains OPEN.**
 Nothing here is a live result or a measured hosted-minute saving. Reported live
@@ -170,8 +170,8 @@ triggering a fork PR also fails admission. Branch names do not grant PR trust.
 Pushes are limited to `main` by the trigger and job condition. Allowlisted manual
 runs can select a revision; review that revision before dispatching it.
 
-Every code checkout uses `persist-credentials: false`. Workflow/job permissions
-are limited to `contents: read` for code-running workers. The required result
+Every code checkout uses `persist-credentials: false`. The CI workflow and each
+of its code-running jobs explicitly declare `contents: read`. The required result
 job sets `contents: none` (all other permissions also become none). The checker
 rejects explicit secrets and token expressions. Checkout still needs its short-lived read token; these settings do not
 make the runner credential-free or remove its ambient filesystem/network access.
@@ -182,7 +182,7 @@ The shared checker accepts a narrow YAML subset with `on` as a string key.
 It enumerates the complete job inventory, requires literal admitted self-hosted
 label lists and compares guards as tokens, preserving quoted string contents.
 Hosted labels, string selectors and expression/matrix routing are refused,
-including on the required result job and the manual workflow. All five CI jobs
+including on the required result job and the manual workflow. All six CI jobs
 have a fixed layout without matrices. Unknown jobs, triggers, conditions,
 expressions, permissions and action inputs fail closed.
 Only the three existing pinned checkout/setup actions are admitted. Local actions,
