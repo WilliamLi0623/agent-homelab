@@ -1172,6 +1172,62 @@ def workers(expected=None, proc=None):
         record.write_bytes(prefix + b' \xff\n')
         self.assert_probe_status(2)
 
+    def test_probe_refuses_malformed_process_and_task_states(self):
+        _, worker = self.worker_pair()
+        record = worker / 'stat'
+        original = record.read_bytes()
+        for state in (b'\xff', b'Q', b'RS'):
+            with self.subTest(reader='process', state=state):
+                record.write_bytes(original.replace(b') S ', b') ' + state + b' '))
+                self.assert_probe_status(2)
+        record.write_bytes(original)
+        executable = self.install / 'bin/Runner.Listener'
+        listener = self.process('204', executable)
+        self.terminal_group(listener, thread_state='S')
+        thread = listener / 'task/303'
+        (thread / 'exe').symlink_to(executable)
+        record = thread / 'stat'
+        original = record.read_bytes()
+        for state in (b'\xff', b'Q', b'RS'):
+            with self.subTest(reader='task', state=state):
+                record.write_bytes(original.replace(b') S ', b') ' + state + b' '))
+                self.assert_probe_status(2)
+
+    def test_stat_readers_validate_fields_outside_comm(self):
+        module = self.helper()
+        entry = self.process('202', self.binary)
+        record = entry / 'stat'
+        prefix = b'202 (\xff) \x80\n) '
+        fields = [b'S', b'2147483647'] + [b'0'] * 15 + [b'1', b'0', b'18446744073709551615']
+
+        def singleton():
+            with record.open('rb') as handle:
+                return module.singleton_record(b'202 (', handle.fileno())
+
+        readers = (lambda: module.incarnation(entry), lambda: module.terminal_record(entry), singleton)
+        pin = fields[1], fields[19]
+        for state in b'RSDZTtWXxKPI':
+            state = bytes((state,))
+            with self.subTest(state=state):
+                record.write_bytes(prefix + b' '.join([state] + fields[1:]) + b'\n')
+                self.assertEqual(readers[0](), pin)
+                self.assertEqual(readers[1](), (state, *pin))
+                self.assertEqual(singleton(), (state, *pin) if state in (b'Z', b'X') else None)
+
+        for index, invalid, affected in (
+            (0, b'\xff', readers), (0, b'Q', readers), (0, b'RS', readers),
+            (1, b'\xd9\xa1', readers), (1, b'2147483648', readers),
+            (2, b'\xff', readers), (17, b'+1', (singleton,)),
+            (17, b'2147483648', (singleton,)), (19, b'18446744073709551616', readers),
+        ):
+            malformed = fields.copy()
+            malformed[index] = invalid
+            record.write_bytes(prefix + b' '.join(malformed) + b'\n')
+            for reader in affected:
+                with self.subTest(index=index, value=invalid, reader=readers.index(reader)):
+                    with self.assertRaises(ValueError):
+                        reader()
+
     def test_shared_scanner_ignores_comm_and_rejects_changed_incarnation(self):
         module = self.helper()
         fake = self.lookalike()

@@ -14,6 +14,11 @@ import time
 
 CONFIG = Path('/etc/homelab-runner/identity.conf')
 PROC = Path('/proc')
+# proc_pid_stat(5), formerly in proc(5), lists these current and historical
+# state characters. W covers both the historical paging and waking states.
+STAT_STATES = b'RSDZTtWXxKPI'
+STAT_INT_MAX = b'2147483647'
+STAT_STARTTIME_MAX = b'18446744073709551615'
 # A witness imports this module once. Keep its first validated layout across
 # scans AND whole-scan retries; only a new observer may establish a new pin.
 _pinned_identity = None
@@ -133,12 +138,29 @@ def identity(expected=None, expected_uid=None):
     return worker, listener
 
 
+def within_decimal_bound(value, maximum):
+    # Compare decimal width before comparing digits to keep the pins as bytes.
+    return (len(value), value) <= (len(maximum), maximum)
+
+
+def valid_stat_values(pid, fields):
+    return (len(fields[0]) == 1 and fields[0] in STAT_STATES and
+            pid.isdigit() and within_decimal_bound(pid, STAT_INT_MAX) and
+            within_decimal_bound(fields[1], STAT_INT_MAX) and
+            within_decimal_bound(fields[19], STAT_STARTTIME_MAX))
+
+
 def incarnation(entry):
-    # comm may contain spaces and closing parentheses. Fields after the final
-    # ')' start at state; PPID and starttime distinguish reparenting/PID reuse.
-    fields = (entry / 'stat').read_bytes().rsplit(b')', 1)[1].split()
+    # comm may contain arbitrary bytes, including spaces and ')'. PPID and
+    # starttime after its final ')' distinguish reparenting and PID reuse.
+    prefix, tail = (entry / 'stat').read_bytes().rsplit(b')', 1)
+    fields = tail.split(None, 20)
+    pid = entry.name.encode('ascii')
+    if not prefix.startswith(pid + b' (') or not tail.isascii() or len(fields) < 20:
+        raise ValueError('invalid process incarnation')
     ppid, starttime = fields[1], fields[19]
-    if not ppid.isdigit() or not starttime.isdigit():
+    if (not ppid.isdigit() or not starttime.isdigit() or
+            not valid_stat_values(pid, fields)):
         raise ValueError('invalid process incarnation')
     return ppid, starttime
 
@@ -187,14 +209,14 @@ class ExeReads:
 
 
 def terminal_record(entry):
-    # Validate the fields used as exit evidence, including the PID/TID. As with
-    # incarnation(), comm can contain spaces and closing parentheses.
     prefix, separator, tail = (entry / 'stat').read_bytes().rpartition(b')')
-    fields = tail.split()
-    if (not separator or not prefix.startswith(entry.name.encode('ascii') + b' (') or
-            len(fields) < 20 or len(fields[0]) != 1 or
+    fields = tail.split(None, 20)
+    pid = entry.name.encode('ascii')
+    if (not separator or not prefix.startswith(pid + b' (') or
+            not tail.isascii() or len(fields) < 20 or
             not re.fullmatch(br'[0-9]+', fields[1]) or
-            not re.fullmatch(br'[0-9]+', fields[19])):
+            not re.fullmatch(br'[0-9]+', fields[19]) or
+            not valid_stat_values(pid, fields)):
         raise ValueError('invalid terminal process record')
     return fields[0], fields[1], fields[19]
 
@@ -210,13 +232,16 @@ def singleton_record(pid_prefix, fd):
     if len(data) == 4096 or not data.endswith(b'\n'):
         raise ValueError('incomplete terminal process record')
     end = data.rfind(b')')
-    # Only fields through starttime are used. Limit splitting the ignored
-    # suffix, and keep the validated pin as bytes across the two samples.
-    fields = data[end + 1:].split(None, 20)
+    tail = data[end + 1:]
+    # The bounded singleton proof reads fields through starttime. The thread
+    # count comes from the kernel's int signal->nr_threads.
+    fields = tail.split(None, 20)
     if (end < 0 or not data.startswith(pid_prefix, 0, end) or
-            len(fields) < 20 or len(fields[0]) != 1 or
-            not fields[1].isdigit() or not fields[19].isdigit() or
-            not fields[17].isdigit()):
+            len(fields) < 20 or not fields[1].isdigit() or
+            not fields[19].isdigit() or not fields[17].isdigit() or
+            not b' '.join(fields[:20]).isascii() or
+            not valid_stat_values(pid_prefix[:-2], fields) or
+            not within_decimal_bound(fields[17], STAT_INT_MAX)):
         raise ValueError('invalid terminal process record')
     if fields[0] in (b'Z', b'X') and fields[17] == b'1':
         return fields[0], fields[1], fields[19]
