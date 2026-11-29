@@ -34,7 +34,7 @@ grades structured submitted results. Neither schedules work or proves live actio
 The [recovery contract](runbooks/noncontroller-recovery.md) keeps activation blocked
 and all RC-1 through RC-7 acceptance cells open.
 
-CI uses [trusted-actor worker gates](ci-runner-hardening.md), a status-only hosted
+CI uses [trusted-actor worker gates](ci-runner-hardening.md), a status-only self-hosted
 aggregate and [runner witness/egress/reset controls](runbooks/runner-reset-egress.md).
 Source policy and reported hardening do not close A01/C-01 or prove runner isolation.
 

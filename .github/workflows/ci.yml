@@ -17,8 +17,7 @@ concurrency:
 # require the same repository and OWNER association. Empty allowlist denies all.
 # Owner runner isolation/settings remain prerequisites: docs/ci-runner-hardening.md.
 jobs:
-  # Git-only decision after the pinned trust-policy check; the same trust guard applies.
-  scope:
+  light:
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
       contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
@@ -28,11 +27,11 @@ jobs:
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch')) }}
-    name: CI scope decision
+    name: CI scope and light checks
     runs-on: [self-hosted, Linux, X64]
     permissions:
       contents: read
-    timeout-minutes: 5
+    timeout-minutes: 45
     outputs:
       full: ${{ steps.decide.outputs.full }}
     steps:
@@ -42,10 +41,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check self-hosted runner trust policy
+        id: trust
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - name: Decide full or light suite
         id: decide
+        timeout-minutes: 3
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
@@ -123,9 +124,135 @@ jobs:
             *) exit 1 ;;
           esac
           printf 'full=%s\n' "$full" >> "$GITHUB_OUTPUT"
+      # Each independent check uses its own prerequisite after trust validation.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        id: scanner_go
+        if: always() && steps.trust.outcome == 'success'
+        timeout-minutes: 3
+        with:
+          # Match the Go toolchain in the Go build, vet and test job.
+          go-version: '1.24.11'
+          cache: false
+      - name: Install pinned secret scanner
+        id: scanner_install
+        if: always() && steps.scanner_go.outcome == 'success'
+        timeout-minutes: 8
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
+      - name: Scan submitted commit range
+        if: always() && steps.scanner_install.outcome == 'success'
+        timeout-minutes: 5
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: |
+          # Remember graft overrides before clearing every inherited Git setting.
+          inherited_grafts=${GIT_GRAFT_FILE+x}
+          while IFS= read -r v; do
+            case "$v" in GIT_*) unset "$v" ;; esac
+          done < <(compgen -e)
+          export GIT_NO_REPLACE_OBJECTS=1
+          [ "$inherited_grafts" != x ] || exit 1
+          toplevel=$(git rev-parse --show-toplevel && printf x) || exit 1
+          toplevel=${toplevel%x}
+          cwd_p=$(pwd -P && printf x) || exit 1
+          cwd_p=${cwd_p%x}
+          ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P && printf x) || exit 1
+          ws_p=${ws_p%x}
+          [ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1
+          grafts=$(git rev-parse --git-path info/grafts) || exit 1
+          [ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1
+          shallow=$(git rev-parse --is-shallow-repository) || exit 1
+          [ "$shallow" = false ] || exit 1
+          # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
+          commit_id() {
+            local oid
+            oid=$(git show-ref --verify --hash -- "$1") || return 1
+            git rev-parse --verify --end-of-options "$oid^{commit}"
+          }
+          plain_branch() {
+            case "$1" in
+              ''|-*|refs/*|HEAD|@) return 1 ;;
+            esac
+            git check-ref-format "refs/heads/$1"
+          }
+          head_id=$(commit_id HEAD) || exit 1
+          case "$EVENT_NAME" in
+            pull_request)
+              plain_branch "$BASE_REF" || exit 1
+              base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
+              range="$base_id..$head_id"
+              ;;
+            push)
+              if [[ "$PUSH_BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+                # A first push has no predecessor: scan the branch's entire history.
+                range="$head_id"
+              else
+                [[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+                base_id=$(git rev-parse --verify --end-of-options "$PUSH_BEFORE^{commit}") || exit 1
+                # A missing object must not fall back to a tag named like its full ID.
+                [ "$base_id" = "$PUSH_BEFORE" ] || exit 1
+                range="$base_id..$head_id"
+              fi
+              ;;
+            workflow_dispatch)
+              # Manual runs audit all history reachable from the selected revision.
+              range="$head_id"
+              ;;
+            *) exit 1 ;;
+          esac
+          gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.github/workflows/.gitleaksignore .
+      - name: Check repository public hygiene
+        if: always() && steps.trust.outcome == 'success'
+        timeout-minutes: 3
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: bash scripts/check-public-hygiene.sh
+      - name: Check pull request commit identity
+        if: always() && steps.trust.outcome == 'success' && github.event_name == 'pull_request'
+        timeout-minutes: 3
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: |
+          # Remember graft overrides before clearing every inherited Git setting.
+          inherited_grafts=${GIT_GRAFT_FILE+x}
+          while IFS= read -r v; do
+            case "$v" in GIT_*) unset "$v" ;; esac
+          done < <(compgen -e)
+          export GIT_NO_REPLACE_OBJECTS=1
+          [ "$inherited_grafts" != x ] || exit 1
+          toplevel=$(git rev-parse --show-toplevel && printf x) || exit 1
+          toplevel=${toplevel%x}
+          cwd_p=$(pwd -P && printf x) || exit 1
+          cwd_p=${cwd_p%x}
+          ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P && printf x) || exit 1
+          ws_p=${ws_p%x}
+          [ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1
+          grafts=$(git rev-parse --git-path info/grafts) || exit 1
+          [ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1
+          shallow=$(git rev-parse --is-shallow-repository) || exit 1
+          [ "$shallow" = false ] || exit 1
+          # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
+          commit_id() {
+            local oid
+            oid=$(git show-ref --verify --hash -- "$1") || return 1
+            git rev-parse --verify --end-of-options "$oid^{commit}"
+          }
+          plain_branch() {
+            case "$1" in
+              ''|-*|refs/*|HEAD|@) return 1 ;;
+            esac
+            git check-ref-format "refs/heads/$1"
+          }
+          plain_branch "$BASE_REF" || exit 1
+          base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
+          head_id=$(commit_id HEAD) || exit 1
+          range="$base_id..$head_id"
+          bash scripts/check-commit-identity.sh "$range"
 
-  go:
-    needs: scope
+  event:
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
       contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
@@ -134,10 +261,76 @@ jobs:
       github.event.pull_request.base.repo.full_name == github.repository &&
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
+      github.event_name == 'workflow_dispatch')) }}
+    name: Hermes profile structure and UI
+    runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      # The default checkout selects the synthetic merge commit on pull_request.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - name: Check self-hosted runner trust policy
+        id: trust
+        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        run: /bin/bash -p scripts/check-ci-runner-policy.sh
+      - name: 'Install pinned test parser'
+        id: profile_parser
+        if: always() && steps.trust.outcome == 'success'
+        timeout-minutes: 3
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/wp9-python"
+          "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check -r tests/requirements.txt
+      - name: 'Validate Hermes template structure and synthetic artifacts'
+        if: always() && steps.profile_parser.outcome == 'success'
+        timeout-minutes: 2
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        id: ui_node
+        if: always() && steps.trust.outcome == 'success'
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        working-directory: ui
+        id: ui_dependencies
+        if: always() && steps.ui_node.outcome == 'success'
+        timeout-minutes: 5
+        run: npm ci --no-audit --no-fund
+      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        working-directory: ui
+        if: always() && steps.ui_dependencies.outcome == 'success'
+        timeout-minutes: 4
+        run: npm test -- --run
+      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        working-directory: ui
+        if: always() && steps.ui_dependencies.outcome == 'success'
+        timeout-minutes: 5
+        run: npm run build
+
+  go:
+    needs: light
+    if: >-
+      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+      ((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'OWNER') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch')) && needs.light.outputs.full != 'false' }}
     name: Go build, vet and test
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 20
+    permissions:
+      contents: read
+    # Include the supported-package run after the full Go suite.
+    timeout-minutes: 35
     env:
       GOFLAGS: -mod=readonly
     steps:
@@ -148,6 +341,7 @@ jobs:
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: /bin/bash -p scripts/check-ci-runner-policy.sh
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        id: go_setup
         with:
           # go.mod requires 1.22; the last Linux pass used the 1.24 line (1.24.7).
           # 1.24.11 also meets gitleaks v8.30.1's minimum without a toolchain upgrade.
@@ -219,15 +413,21 @@ jobs:
         run: go vet ./...
       # Limit full Go test CPU contention with the runner's job witness; measured effect pending.
       - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        timeout-minutes: 20
         run: |
           umask 022
           go test -p 4 ./... -count=1
+      - name: 'Test supported packages with umask 077'
+        if: always() && steps.go_setup.outcome == 'success'
+        timeout-minutes: 11
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: |
+          umask 077
+          go test ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=10m
 
-  # WP-9 replaces disabled legacy race scope with supported-package coverage.
-  # Retire the old Store/Session check name: it never covered those packages here.
-  # That scope stays deferred/unsupported; enabling it needs a supported-platform decision.
-  race-packages:
-    needs: scope
+  # WP-9 covers the supported ops, bridge and scorer packages.
+  race:
+    needs: light
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
       contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
@@ -236,9 +436,11 @@ jobs:
       github.event.pull_request.base.repo.full_name == github.repository &&
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
-    name: 'Go race detector packages (${{ matrix.scope }})'
+      github.event_name == 'workflow_dispatch')) && needs.light.outputs.full != 'false' }}
+    name: 'Go race detector (ops, bridge and scorer packages)'
     runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
     # 25m gives 150% headroom over the observed 600s timeout; allow 10m for setup.
     timeout-minutes: 35
     steps:
@@ -257,247 +459,9 @@ jobs:
         run: 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=25m'
     env:
       GOFLAGS: '-mod=readonly'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - scope: 'supported ops, bridge and scorer'
-  # Status comparison only on the shared runner; no repository code.
-  race:
-    name: 'Go race detector (ops, bridge and scorer packages)'
-    needs: [scope, race-packages]
-    if: >-
-      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-      github.event.pull_request.base.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'OWNER') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
-    runs-on: [self-hosted, Linux, X64]
-    permissions:
-      contents: none
-    timeout-minutes: 2
-    steps:
-      - name: 'Require supported ops, bridge and scorer race suites to succeed'
-        env:
-          RACE_RESULT: '${{ needs.race-packages.result }}'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: 'test "$RACE_RESULT" = success'
 
-  ui:
-    if: >-
-      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-      github.event.pull_request.base.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'OWNER') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) }}
-    name: UI test and build
-    runs-on: [self-hosted, Linux, X64]
-    permissions:
-      contents: read
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: ui
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Check self-hosted runner trust policy
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: /bin/bash -p scripts/check-ci-runner-policy.sh
-        working-directory: .
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: npm ci --no-audit --no-fund
-      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: npm test -- --run
-      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: npm run build
-
-  secrets:
-    if: >-
-      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-      github.event.pull_request.base.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'OWNER') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) }}
-    name: Secret scan and public hygiene
-    runs-on: [self-hosted, Linux, X64]
-    permissions:
-      contents: read
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          # Check the submitted PR commits, excluding GitHub's synthetic merge commit.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          # Fetch all branch refs, including origin/<base_ref>, and complete history.
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check self-hosted runner trust policy
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: /bin/bash -p scripts/check-ci-runner-policy.sh
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          # Match the deliberately selected Go toolchain in the build job above.
-          go-version: '1.24.11'
-          cache: false
-      - name: Install pinned secret scanner
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
-      - name: Scan submitted commit range
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          BASE_REF: ${{ github.base_ref }}
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: |
-          # Remember graft overrides before clearing every inherited Git setting.
-          inherited_grafts=${GIT_GRAFT_FILE+x}
-          while IFS= read -r v; do
-            case "$v" in GIT_*) unset "$v" ;; esac
-          done < <(compgen -e)
-          export GIT_NO_REPLACE_OBJECTS=1
-          [ "$inherited_grafts" != x ] || exit 1
-          toplevel=$(git rev-parse --show-toplevel && printf x) || exit 1
-          toplevel=${toplevel%x}
-          cwd_p=$(pwd -P && printf x) || exit 1
-          cwd_p=${cwd_p%x}
-          ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P && printf x) || exit 1
-          ws_p=${ws_p%x}
-          [ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1
-          grafts=$(git rev-parse --git-path info/grafts) || exit 1
-          [ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1
-          shallow=$(git rev-parse --is-shallow-repository) || exit 1
-          [ "$shallow" = false ] || exit 1
-          # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
-          commit_id() {
-            local oid
-            oid=$(git show-ref --verify --hash -- "$1") || return 1
-            git rev-parse --verify --end-of-options "$oid^{commit}"
-          }
-          plain_branch() {
-            case "$1" in
-              ''|-*|refs/*|HEAD|@) return 1 ;;
-            esac
-            git check-ref-format "refs/heads/$1"
-          }
-          head_id=$(commit_id HEAD) || exit 1
-          case "$EVENT_NAME" in
-            pull_request)
-              plain_branch "$BASE_REF" || exit 1
-              base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
-              range="$base_id..$head_id"
-              ;;
-            push)
-              if [[ "$PUSH_BEFORE" == 0000000000000000000000000000000000000000 ]]; then
-                # A first push has no predecessor: scan the branch's entire history.
-                range="$head_id"
-              else
-                [[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] || exit 1
-                base_id=$(git rev-parse --verify --end-of-options "$PUSH_BEFORE^{commit}") || exit 1
-                # A missing object must not fall back to a tag named like its full ID.
-                [ "$base_id" = "$PUSH_BEFORE" ] || exit 1
-                range="$base_id..$head_id"
-              fi
-              ;;
-            workflow_dispatch)
-              # Manual runs audit all history reachable from the selected revision.
-              range="$head_id"
-              ;;
-            *) exit 1 ;;
-          esac
-          gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.github/workflows/.gitleaksignore .
-      - name: Check repository public hygiene
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: bash scripts/check-public-hygiene.sh
-      - name: Check pull request commit identity
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: |
-          # Remember graft overrides before clearing every inherited Git setting.
-          inherited_grafts=${GIT_GRAFT_FILE+x}
-          while IFS= read -r v; do
-            case "$v" in GIT_*) unset "$v" ;; esac
-          done < <(compgen -e)
-          export GIT_NO_REPLACE_OBJECTS=1
-          [ "$inherited_grafts" != x ] || exit 1
-          toplevel=$(git rev-parse --show-toplevel && printf x) || exit 1
-          toplevel=${toplevel%x}
-          cwd_p=$(pwd -P && printf x) || exit 1
-          cwd_p=${cwd_p%x}
-          ws_p=$(cd -- "${GITHUB_WORKSPACE:-$PWD}" 2>/dev/null && pwd -P && printf x) || exit 1
-          ws_p=${ws_p%x}
-          [ "$toplevel" = "$cwd_p" ] && [ "$toplevel" = "$ws_p" ] || exit 1
-          grafts=$(git rev-parse --git-path info/grafts) || exit 1
-          [ -n "$grafts" ] && [ ! -e "$grafts" ] && [ ! -L "$grafts" ] || exit 1
-          shallow=$(git rev-parse --is-shallow-repository) || exit 1
-          [ "$shallow" = false ] || exit 1
-          # Resolve exact refs before peeling commits; revision DWIM can fall back to tags.
-          commit_id() {
-            local oid
-            oid=$(git show-ref --verify --hash -- "$1") || return 1
-            git rev-parse --verify --end-of-options "$oid^{commit}"
-          }
-          plain_branch() {
-            case "$1" in
-              ''|-*|refs/*|HEAD|@) return 1 ;;
-            esac
-            git check-ref-format "refs/heads/$1"
-          }
-          plain_branch "$BASE_REF" || exit 1
-          base_id=$(commit_id "refs/remotes/origin/$BASE_REF") || exit 1
-          head_id=$(commit_id HEAD) || exit 1
-          range="$base_id..$head_id"
-          bash scripts/check-commit-identity.sh "$range"
-
-  profiles:
-    if: >-
-      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-      github.event.pull_request.base.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'OWNER') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) }}
-    name: 'Hermes profile structure'
-    runs-on: [self-hosted, Linux, X64]
-    permissions:
-      contents: read
-    timeout-minutes: 10
-    steps:
-      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
-        with:
-          persist-credentials: false
-      - name: Check self-hosted runner trust policy
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: /bin/bash -p scripts/check-ci-runner-policy.sh
-      - name: 'Install pinned test parser'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/wp9-python"
-          "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check -r tests/requirements.txt
-      - name: 'Validate Hermes template structure and synthetic artifacts'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py'
   python-contracts:
-    needs: scope
+    needs: light
     if: >-
       ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
       contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
@@ -506,9 +470,11 @@ jobs:
       github.event.pull_request.base.repo.full_name == github.repository &&
       github.event.pull_request.author_association == 'OWNER') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
+      github.event_name == 'workflow_dispatch')) && needs.light.outputs.full != 'false' }}
     name: 'Python and offline provisioning contracts'
     runs-on: [self-hosted, Linux, X64]
+    permissions:
+      contents: read
     timeout-minutes: 25
     steps:
       - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
@@ -525,50 +491,13 @@ jobs:
       - name: 'Test ci contracts'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py'
-  umask:
-    needs: scope
-    if: >-
-      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-      github.event.pull_request.base.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'OWNER') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) && needs.scope.outputs.full != 'false' }}
-    name: 'Supported Go packages (umask ${{ matrix.umask }})'
-    runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 15
-    steps:
-      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
-        with:
-          persist-credentials: false
-      - name: 'Check self-hosted runner trust policy'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
-      - uses: 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff'
-        with:
-          go-version: '1.24.11'
-          cache: true
-      - name: 'Test supported packages under selected umask'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: |
-          umask '${{ matrix.umask }}'
-          go test ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=10m
-    env:
-      GOFLAGS: '-mod=readonly'
-    strategy:
-      fail-fast: false
-      matrix:
-        umask:
-          - '077'
 
   # Status comparison only on the shared runner; no repository code.
   # Keep this exact required-check name and report even when workers skip.
   required:
     name: CI required result
     if: always()
-    needs: [scope, go, ui, secrets, race-packages, race, profiles, python-contracts, umask]
+    needs: [light, event, go, race, python-contracts]
     runs-on: [self-hosted, Linux, X64]
     permissions:
       contents: none
@@ -576,27 +505,21 @@ jobs:
     steps:
       - name: Require all reviewed job results
         env:
-          SCOPE_RESULT: ${{ needs.scope.result }}
-          FULL: ${{ needs.scope.outputs.full }}
+          LIGHT_RESULT: ${{ needs.light.result }}
+          EVENT_RESULT: ${{ needs.event.result }}
+          FULL: ${{ needs.light.outputs.full }}
           GO: ${{ needs.go.result }}
-          UI: ${{ needs.ui.result }}
-          SECRETS: ${{ needs.secrets.result }}
-          RACE_PACKAGES: ${{ needs.race-packages.result }}
           RACE: ${{ needs.race.result }}
-          PROFILES: ${{ needs.profiles.result }}
           PYTHON: ${{ needs.python-contracts.result }}
-          UMASK: ${{ needs.umask.result }}
         shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
         run: |
           fail() {
             printf '%s\n' 'Required CI work did not satisfy the scope/result contract.' >&2
             exit 1
           }
-          [ "$SCOPE_RESULT" = success ] || fail
+          [ "$LIGHT_RESULT" = success ] || fail
+          [ "$EVENT_RESULT" = success ] || fail
           case "$FULL" in true|false) ;; *) fail ;; esac
-          for r in "$SECRETS" "$UI" "$PROFILES"; do
-            [ "$r" = success ] || fail
-          done
-          for r in "$GO" "$RACE_PACKAGES" "$RACE" "$PYTHON" "$UMASK"; do
+          for r in "$GO" "$RACE" "$PYTHON"; do
             [ "$r" = success ] || { [ "$FULL" = false ] && [ "$r" = skipped ]; } || fail
           done

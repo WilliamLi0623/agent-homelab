@@ -7,7 +7,7 @@ hosted jobs ran on each of about 320 runs in October. All earlier hosted
 exceptions are withdrawn, including WP1SFIX's aggregate, the Git-only scope
 decision, PR-B's race summary and PR-C's light jobs.
 
-All ten CI jobs use `[self-hosted, Linux, X64]`; the manual reset-acceptance
+All six CI jobs use `[self-hosted, Linux, X64]`. The manual reset-acceptance
 workflow also remains self-hosted. These workflow and offline policy changes
 are source controls only. **A01/C-01 end-to-end acceptance remains OPEN.**
 Nothing here is a live result or a measured hosted-minute saving. Reported live
@@ -170,11 +170,10 @@ triggering a fork PR also fails admission. Branch names do not grant PR trust.
 Pushes are limited to `main` by the trigger and job condition. Allowlisted manual
 runs can select a revision; review that revision before dispatching it.
 
-Every code checkout uses `persist-credentials: false`. Workflow/job permissions
-are limited to `contents: read` for code-running workers; the aggregate
-and race summary set
-`contents: none` (all other permissions also become none). No explicit secrets or token expressions are
-admitted. Checkout still needs its short-lived read token; these settings do not
+Every code checkout uses `persist-credentials: false`. The CI workflow and each
+of its code-running jobs explicitly declare `contents: read`. The required result
+job sets `contents: none` (all other permissions also become none). The checker
+rejects explicit secrets and token expressions. Checkout still needs its short-lived read token; these settings do not
 make the runner credential-free or remove its ambient filesystem/network access.
 Build/test/package-install commands retain their existing behavior, including
 public dependency downloads. Network isolation must be enforced outside the job.
@@ -183,9 +182,9 @@ The shared checker accepts a narrow YAML subset with `on` as a string key.
 It enumerates the complete job inventory, requires literal admitted self-hosted
 label lists and compares guards as tokens, preserving quoted string contents.
 Hosted labels, string selectors and expression/matrix routing are refused,
-including on the aggregate and the manual workflow. The fixed race-scope and
-umask matrices remain unchanged; neither selects a runner. Unknown jobs,
-triggers, conditions, expressions, permissions and action inputs fail closed.
+including on the required result job and the manual workflow. All six CI jobs
+have a fixed layout without matrices. Unknown jobs, triggers, conditions,
+expressions, permissions and action inputs fail closed.
 Only the three existing pinned checkout/setup actions are admitted. Local actions,
 composites, reusable workflows, containers and services are refused; none is an
 unscanned exception. Adding such a path requires explicit policy review and tests.
@@ -199,15 +198,15 @@ policy. Unsupported YAML syntax is rejected, not interpreted optimistically.
 The checker pins every job's dependency set, timeout, step order, scripts, action
 inputs and environment mappings (keys **and values**). Active worker guards
 contain `always()` plus the full trust predicate; dependency failure/skip cannot
-silently add GitHub's implicit `success()` condition. The `scope` job and
-light jobs (UI, secrets/hygiene/identity, profiles) have no dependencies. Heavy
-jobs (Go, race-packages, python-contracts and umask `077`) depend on
-`scope`; the heavy race summary depends on both `scope` and `race-packages`.
-Heavy guards append `needs.scope.outputs.full != 'false'`: only an explicit
-`false` skips them, so missing or malformed output still requests testing.
-Light jobs run on every admitted event, including covered pushes and docs-only
-PRs. The aggregate accepts a heavy skip only after a successful scope decision
-with `full=false`; it never accepts a skipped light job or scope job.
+silently add GitHub's implicit `success()` condition. The dependency-free
+`light` and `event` jobs run on every admitted event, including covered
+pushes and docs-only PRs. The heavy jobs (`go`, `race`, and `python-contracts`)
+depend on `light` and append `needs.light.outputs.full != 'false'` to their guards.
+Actions compares this string case-insensitively, so `false` and variants such
+as `FALSE` skip heavy-job selection. The scope producer emits lowercase
+`true` or `false`. The required result job fails closed on missing or invalid
+output and accepts a heavy skip only when `light` succeeded and emitted
+exactly `false`.
 
 The secret scan and PR identity check resolve the literal base branch through
 its exact `refs/remotes/origin/<base_ref>` ref and resolve actual `HEAD` with
@@ -240,29 +239,20 @@ refused before selecting a range. Native synthetic Git tests cover these cases
 and identity rejection; scanner range coverage does not attest gitleaks rules
 or an actual GitHub run.
 
-No workflow environment is allowed. Job environments allow only the reviewed
-`GOFLAGS` value on Go/race-packages/umask. Step environments allow only the
-race result, scanner/identity inputs, scope event/base inputs and aggregate
-results/output at their exact steps. Every
-other key is refused, including `SHELLOPTS`, `BASHOPTS`, `BASH_ENV`, `ENV`, `PS4`,
-`PROMPT_COMMAND`, `IFS`, `PATH`, `LD_PRELOAD` and `LD_LIBRARY_PATH`; case variants
-and quoted keys do not bypass the policy. Only UI's `working-directory: ui`
-default is allowed, with its trust-policy step pinned to `working-directory: .`
-to run the root checker before UI commands. Shell overrides, skipped steps,
-changed tests, continued errors, changed timeouts and unreviewed strategies
-fail closed.
+Job environments allow only the reviewed `GOFLAGS` value on `go` and `race`.
+Step environments allow only scanner and identity inputs, scope event and
+base inputs, and required job results and scope output at their exact steps.
+Workflow-wide environment and all other keys are refused, including
+`SHELLOPTS`, `BASHOPTS`, `BASH_ENV`, `ENV`, `PS4`, `PROMPT_COMMAND`, `IFS`,
+`PATH`, `LD_PRELOAD` and `LD_LIBRARY_PATH`. The checker pins the reviewed
+conditions, shell, commands, timeouts and failure handling.
 
-In every checkout job (`scope`, `go`, `race-packages`, `ui`, `secrets`,
-`profiles`, `python-contracts`, `umask`), the policy is the **first validation
-step, immediately after the mandatory pinned checkout**, with no step-level
-`if` or environment. Only UI's trust step has a working-directory override,
-fixed to `.` because the job defaults to `ui`. It precedes setup actions and all
-other run steps. Checkout must come first to load the submitted checker instead
-of executing a stale workspace. The checker pins this order and the exact step.
-`race` and `required` stay status-only: no checkout, actions or repository code.
-The separate manual reset-acceptance workflow retains its reviewed inline probe
-without a checkout or repository scripts. This ordering is not an external
-admission gate.
+In every checkout job (`light`, `event`, `go`, `race`, `python-contracts`),
+the policy is the **first validation step, immediately after the single
+pinned checkout**, with no step-level `if` or environment. It runs from that
+job's workspace root before setup actions and other commands. `required`
+runs only the pinned inline result script. The separate manual
+reset-acceptance workflow retains its reviewed inline probe. Runner admission is enforced externally.
 
 All run steps pin `/bin/bash --noprofile --norc -p -e -o pipefail {0}`. The
 executable checker wrapper uses `#!/bin/bash -p`; explicit callers handling an
@@ -343,8 +333,8 @@ privilege restrictions.
   candidate SHA. These are prerequisites, not settings changed by this patch.
   If any is weakened, disable covered-push skipping before relying on it.
   Verify native GitHub outcomes for docs-only PRs, covered merges, stale-base
-  merges, manual full runs and a failed/skipped scope job, including how skipped
-  matrix/needs jobs report to the aggregate. This read-back is **UNVERIFIED**.
+  merges, manual full runs and a failed or skipped `light` job. Check how skipped
+  dependencies report to the required result job. This read-back is **UNVERIFIED**.
 - [ ] Configure and verify `CI_TRUSTED_ACTORS`, including an empty-value negative
   and removal/revocation behavior. Keep runner registration credentials outside
   the repository and outside the job environment.
@@ -374,22 +364,48 @@ patch does not require an unregistered label. The checker also admits the intend
 
 ## All jobs on the self-hosted runner
 
-`scope` uses `[self-hosted, Linux, X64]`, `contents: read`, a five-minute timeout and
-the same actor, rerun-actor, repository and event trust predicate as other jobs.
-It checks out the submitted PR head (or event SHA) with full history and
-`persist-credentials: false`. Its decision script still runs only Git commands
-and Bash builtins; it executes no other checked-out file, installs no dependencies and
-builds no repository code. The immediately preceding trust-policy step is the
-one reviewed exception that executes checked-out code. The checker pins all
-steps, `id: decide`, the sole output mapping
-(`full: ${{ steps.decide.outputs.full }}`), shell and input environment.
-Like the history checks, the scope script clears inherited Git settings,
-checks the repository location, disables replacement objects and refuses grafts,
-shallow or indeterminate history before making any decision. A failed
-precondition emits no scope output and cannot authorize a heavy-job skip.
-No other job may declare outputs or step IDs. Checkout still uses its read token;
-execution still depends on the trust/admission and runner-isolation prerequisites
-above. Checkout does not independently establish trust in the submitted contents.
+One self-hosted runner resets its guest after each job, taking about four
+minutes. A full run uses six jobs, down from the original ten. This reduces
+the expected number of resets and the number of queued jobs that can time
+out waiting for the runner. Actual elapsed time and cancellation rates
+remain unverified.
+
+| Job | Work | Timeout |
+| --- | --- | --- |
+| `light` | Scope decision, secret scan, public hygiene and PR commit identity | 45 min |
+| `event` | Hermes profile structure, UI tests and build | 30 min |
+| `go` | Go build, vet and tests with umask `022`, followed by supported-package tests with umask `077` | 35 min |
+| `race` | Race detector for the six supported ops, bridge and scorer packages | 35 min |
+| `python-contracts` | Python tests and synthetic offline provisioning checks | 25 min |
+| `required` | Stable **CI required result** status check for all five workers | 2 min |
+
+`light` checks out the submitted PR head or event SHA with full history and
+`persist-credentials: false`. Its `decide` step uses Git and Bash builtins
+to produce the workflow's sole job output
+(`full: ${{ steps.decide.outputs.full }}`). The script clears inherited Git
+settings, checks the repository location, disables replacement objects, and
+refuses grafts and shallow or indeterminate history. A failed precondition
+emits no scope output and cannot authorize a heavy-job skip.
+
+Scope, the scanner, public hygiene and PR identity use the `light` job's
+checkout. The `event` job uses the default event ref in its own workspace,
+with credentials persistence disabled. On PRs this selects the synthetic
+merge commit, so Hermes and UI check the combined tree even on docs-only
+PRs. Hermes installs its parser and reads its templates from the event
+workspace root. Node setup runs from that root and keys its cache on
+`ui/package-lock.json`. The npm install, test and build steps run in `ui`.
+
+Independent steps use `always()` with their own successful prerequisite.
+The scanner and Hermes validation require their respective installs, and
+UI tests and build both require successful npm dependency installation.
+The `light` limits are three minutes for scope, three for scanner Go setup,
+eight for scanner install, five for the scan, three for public hygiene and
+three for PR identity. The `event` limits are five minutes for checkout,
+three for parser install, two for Hermes validation and five, four and five
+for UI install, test and build. The Go suite and umask `077` step have
+20- and 11-minute limits, respectively. These limits leave time within the
+job backstops for setup and other steps. Scope and check failures fail the
+job.
 
 For PRs, it compares the checked-out commit with its merge base against the exact
 `refs/remotes/origin/<base_ref>` ref. Base input must be a literal branch name:
@@ -439,45 +455,14 @@ No source file is exempt; new or duplicated references still fail. This is a
 conservative static tripwire: dynamically assembled paths can evade it, and
 changes to an exempt line or its surrounding data flow need reviewer scrutiny.
 
-`CI required result` keeps its name and `if: always()`, depending on **every other
-job**, including `scope`. The checker computes that set from the workflow and
-requires exact coverage without duplicate dependencies. The aggregate now uses
-literal self-hosted labels. It keeps its two-minute timeout and has no checkout,
-actions, token permissions or job environment. No hosted-label exception remains. Its
-single pinned inline script receives results through step environment variables,
-never interpolated into shell text. It requires scope `success`, FULL exactly
-`true` or `false`, and light results exactly `success`. Each heavy result must be
-`success`, or `skipped` **only when FULL=false**. Failure, cancellation, missing
-and unknown results fail. Skipping scope or a light job always fails, even when
-all heavy jobs skipped. Workflow-level path filters and schedules remain forbidden.
-
-**Go race detector (ops, bridge and scorer packages)** (`race`) also uses
-`[self-hosted, Linux, X64]` with explicit `contents: none` and a two-minute
-timeout. It retains `needs: [scope, race-packages]` and the full heavy-job
-trust/scope condition. It has no checkout, actions, secrets or repository-code
-execution: its single pinned shell step receives `needs.race-packages.result`
-through `RACE_RESULT` and requires exactly `success`. The checker rejects changes
-to its permissions, dependencies, result comparison and literal runner selector.
-
-**UI test and build** (`ui`), **Secret scan and public hygiene** (`secrets`) and
-**Hermes profile structure** (`profiles`) retain their names, job IDs, timeouts,
-dependency-free execution and full trust guards. Each declares only
-`permissions: contents: read`, has no deployment `environment` or secret
-references, and checks out with `persist-credentials: false`. All action commit
-pins, UI commands, the pinned gitleaks install and the pinned profile parser
-install stay unchanged. `secrets` retains `fetch-depth: 0` and the submitted PR
-head/event SHA; both history-range scripts remain unchanged. Each now runs the
-pinned trust-policy step directly after checkout.
-
-All ten jobs queue on the **single self-hosted runner**. For a full run, the
-six moved jobs add their execution time plus six per-job start overheads to
-that runner's work. A rough estimate from the earlier figures is **6.5-8.5
-minutes plus per-job start overhead**: 2-3 for secrets, 1-2 for UI, 1 for
-profiles, 2 combined for scope/required, and about 0.5 for the race summary.
-Except for the race runtime estimate, those inputs were rounded hosted-budget
-estimates, so they are only rough timing proxies, not measured self-hosted
-runtime. Cold downloads, reset delays and contention can make a run longer;
-actual elapsed time and any billing saving remain **UNVERIFIED**.
+`CI required result` keeps its name and `if: always()`. The checker requires
+its dependencies to equal every other job, with no duplicates. The single
+pinned script receives results through step environment variables and requires
+both `light` and `event` to report `success` and `FULL` to be exactly
+`true` or `false`.
+Each heavy result must be `success` or, **only when FULL=false**, `skipped`.
+Failure, cancellation, missing and unknown results fail the check.
+Workflow-level path filters and schedules remain forbidden.
 
 When the runner is offline or held, **no job produces a completed check,
 including the aggregate**. An absent or queued **CI required result** is not
@@ -488,11 +473,11 @@ execute, subject only to the existing successful `full=false` scope contract.
 They cannot make it execute without an available runner. Required-check
 settings and this behavior need owner read-back and remain **UNVERIFIED**.
 
-The runner guest's egress policy must allow the light jobs' pinned public
-downloads: the npm registry, the pinned gitleaks release and its Go dependencies,
-and the pinned Python parser. This source change cannot verify egress,
-installed tools, runner availability or cold-install success. These owner
-read-backs remain **UNVERIFIED**; no network or guest configuration is changed.
+The runner guest's egress policy must allow the `light` and `event` jobs to
+reach their package sources. These include the pinned gitleaks release and
+its Go dependencies, the npm registry and the pinned Python parser. This
+source change cannot verify egress, installed tools, runner availability or
+cold-install success. These owner read-backs remain **UNVERIFIED**.
 
 History: the 2026-10-16 self-hosted decision was followed by WP1SFIX's hosted
 status aggregate and the late-October scope, PR-B status and PR-C light-job
@@ -507,12 +492,13 @@ workflows, required-check enforcement and external admission/isolation still
 need end-to-end evidence. Actual runner registration and shadow labels require
 owner read-back. **A01/C-01 stays OPEN.** This source change performs no live
 probe or mutation, changes no repository setting, and does not establish
-GitHub's actual skipped-needs or matrix-result behavior.
+GitHub's actual skipped-needs behavior.
 
 ## In-job Python contract shards (PR-D)
 
-`python-contracts` retains its job ID, name, self-hosted labels, dependency,
-trust guard, permissions, checkout/action pins and first trust-policy check.
+`python-contracts` depends on `light` and retains its job ID, name, self-hosted
+labels, trust predicate, permissions, checkout/action pins and first trust-policy
+check.
 The sharding change left the other jobs, scope decision, history-range scripts
 and result aggregator unchanged; runner routing now follows the policy above.
 After installing the same pinned parser in the same venv,
@@ -754,22 +740,17 @@ packages; a missing package is an error. The full Go job's test step explicitly
 sets `umask 022` before `go test -p 4 ./... -count=1`, covering these packages too;
 its build and vet steps are unchanged. Limiting package parallelism to four is a
 mitigation for CPU contention with the runner's job witness during the full Go
-test step; its effect is not yet measured. The separate `umask` job runs the same six
-packages without the race detector under `077` only (matrix fail-fast is
-disabled), displayed as **Supported Go packages (umask 077)**. Removing the
-duplicate `022` matrix entry preserves both umask variants. The checker pins
-the explicit Go test umask and the sole `077` matrix entry.
+test step; its effect is not yet measured. The last `go` step runs the same
+six packages under umask `077` without the race detector. Successful Go setup
+lets that step run even when the earlier build, vet or full test fails.
 
 ```sh
-go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=10m
+go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=25m
 ```
 
-The summary check is **Go race detector (ops, bridge and scorer packages)**
-and aggregates only the six packages above. The `race` and `race-packages` job
-IDs stay unchanged; `CI required result` additionally depends on `scope`.
-The policy pins the truthful summary name, all other job/step names and the
-matrix label alongside the exact executed command. It rejects the retired
-scope in any check name, including case/spacing variants.
+**Go race detector (ops, bridge and scorer packages)** is the display name for
+the `race` job that runs this command. The policy pins the names and exact
+command and rejects claims of retired coverage in any check name.
 
 The historical `Go race detector (store and session runtime)` check name was
 retired because the WP-9 race command never covered those packages. The old
@@ -779,9 +760,10 @@ represents that scope. The frozen P18 known-defect skips are untouched. Full
 `go build ./...`, `go vet ./...` and `go test ./... -count=1` remain compatibility
 gates whenever full testing is requested. Runner integration/race expansion requires its separate acceptance.
 
-`profiles` checks all six Hermes YAML templates against closed structural
-contracts: required nesting, exact MCP lists, built-in exclusions and no
-hooks/script-cron/plugin additions. It reuses the shipped offline preflight
+The Hermes validation step in `event` checks all six YAML templates against
+closed structural contracts for required nesting, exact MCP lists and
+built-in exclusions, including prohibitions on hooks, script-cron and
+plugin additions. It reuses the shipped offline preflight
 to verify both synthetic sites' artifact, recipe and notice hashes. The
 `python-contracts` job runs tests/ci, tests/profiles, tests/provisioning and
 tests/contracts plus explicit offline preflights for both sites. Python jobs

@@ -18,7 +18,7 @@ These are standard external tools, not commands supplied by this repository:
 | Git (`git`) | Checkout, diffs and synthetic repository tests. |
 | Bash (`bash`) and standard Unix utilities | Repository shell checks and local process fixtures. |
 | Python 3 (`python3`) | Required by the public hygiene checker and its regression suite. |
-| Python venv/pip and `tests/requirements.txt` | The profile and Python contract CI jobs use a job-local venv with `PyYAML==6.0.3`. The pin has no hashes; the board retains that dependency residual. |
+| Python venv/pip and `tests/requirements.txt` | The **Hermes profile structure and UI** and **Python and offline provisioning contracts** jobs each use a job-local venv with `PyYAML==6.0.3`. The pin has no hashes. The board retains that dependency residual. |
 | OpenSSH client (`ssh-keygen`) | Local synthetic key fixtures in `internal/sessionruntime`; no real key or guest connection. |
 | Node.js (`node`) and npm (`npm`), for UI changes | The checked-in CI selects Node.js 22; use the committed [UI lockfile](../../ui/package-lock.json). |
 
@@ -106,7 +106,7 @@ bash scripts/test-check-scripts.sh
 ## CI source contracts
 
 The [CI guide](../ci-runner-hardening.md) describes trusted-actor admission,
-all eight required workers and the status-only hosted **CI required result**.
+all five CI workers and the status-only self-hosted **CI required result**.
 Its race/umask scope is six ops, bridge and scorer packages; Store/Session race
 coverage remains deferred. Python jobs exercise CI, profile, provisioning and
 recovery contracts. To reproduce those Python checks in a disposable local venv

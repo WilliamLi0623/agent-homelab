@@ -293,7 +293,7 @@ def history_script_mutations(script):
 
 
 def speedup_cases(base):
-    """Keep both umasks covered and the race summary status-only."""
+    """Keep both umasks covered and reject legacy race job shapes."""
     def changed(name, path, key, value=None, remove=False):
         workflow = copy.deepcopy(base)
         target = workflow
@@ -305,43 +305,52 @@ def speedup_cases(base):
             target[key] = value
         return 'speedup/' + name, workflow
 
-    for name, masks in (('restore-022', ['022', '077']), ('missing-077', []),
-                        ('replace-077', ['022'])):
-        yield changed('umask/' + name, ['jobs', 'umask', 'strategy', 'matrix'], 'umask', masks)
     go_steps = base['jobs']['go']['steps']
+    umask_step = ['jobs', 'go', 'steps', len(go_steps) - 1]
+    umask_script = go_steps[-1]['run']
+    for name, script in (('missing-077', umask_script.removeprefix('umask 077\n')),
+                         ('replace-077', umask_script.replace('umask 077', 'umask 022'))):
+        yield changed('umask/' + name, umask_step, 'run', script)
+    yield changed('umask/restore-matrix', ['jobs', 'go'], 'strategy',
+                  {'fail-fast': 'false', 'matrix': {'umask': ['022', '077']}})
+    yield changed('umask/setup-failure-ignored', umask_step, 'if', 'always()')
+    yield changed('umask/skipped-after-full-go-failure', umask_step, 'if', remove=True)
     for name, script in (
         ('missing-022', 'go test -p 4 ./... -count=1'),
         ('wrong-umask', 'umask 077\ngo test -p 4 ./... -count=1'),
         ('late-umask', 'go test -p 4 ./... -count=1\numask 022'),
         ('missing-package-limit', 'umask 022\ngo test ./... -count=1'),
     ):
-        yield changed('go/' + name, ['jobs', 'go', 'steps', len(go_steps) - 1], 'run', script)
-    for job in ('go', 'race-packages', 'python-contracts', 'umask'):
+        yield changed('go/' + name, ['jobs', 'go', 'steps', len(go_steps) - 2], 'run', script)
+    for job in ('go', 'race', 'python-contracts'):
         yield changed('hosted-worker/' + job, ['jobs', job], 'runs-on', 'ubuntu-24.04')
     race = ['jobs', 'race']
     for name, runner in (('latest', 'ubuntu-latest'), ('ubuntu', 'ubuntu-24.04'),
                          ('label-list', ['ubuntu-24.04'])):
         yield changed('race/runner/' + name, race, 'runs-on', runner)
-    yield changed('race/missing-permissions', race, 'permissions', remove=True)
-    for name, permissions in (('read', {'contents': 'read'}), ('write', {'contents': 'write'}),
-                              ('token', {'contents': 'none', 'id-token': 'write'})):
+    for name, permissions in (('none', {'contents': 'none'}), ('write', {'contents': 'write'}),
+                              ('token', {'contents': 'read', 'id-token': 'write'})):
         yield changed('race/permissions/' + name, race, 'permissions', permissions)
     steps = copy.deepcopy(base['jobs']['race']['steps'])
     steps.insert(0, copy.deepcopy(go_steps[0]))
     yield changed('race/checkout', race, 'steps', steps)
-    yield changed('race/secret', race + ['steps', 0], 'env', {
-        'RACE_RESULT': '${{ needs.race-packages.result }}',
-        'SYNTHETIC': '${{ secrets.SYNTHETIC_TOKEN }}'})
-    for name, needs in (('missing-scope', ['race-packages']), ('missing-packages', ['scope']),
-                        ('extra', ['scope', 'race-packages', 'go']),
-                        ('duplicate', ['scope', 'race-packages', 'scope'])):
+    yield changed('race/secret', race + ['steps', 0], 'env',
+                  {'SYNTHETIC': '${{ secrets.SYNTHETIC_TOKEN }}'})
+    for name, needs in (('missing-light', ['race-packages']), ('legacy', ['light', 'race-packages']),
+                        ('extra', ['light', 'go']), ('duplicate', ['light', 'light'])):
         yield changed('race/needs/' + name, race, 'needs', needs)
     yield changed('race/missing-needs', race, 'needs', remove=True)
-    for name, script in (('accept-skipped', 'test "$RACE_RESULT" = skipped'),
-                         ('accept-cancelled', 'test "$RACE_RESULT" != failure')):
-        yield changed('race/result/' + name, race + ['steps', 0], 'run', script)
-    for name, result in (('constant', 'success'), ('other-job', '${{ needs.go.result }}')):
-        yield changed('race/result/' + name, race + ['steps', 0], 'env', {'RACE_RESULT': result})
+    for name, result, script in (
+        ('legacy', '${{ needs.race-packages.result }}', 'test "$RACE_RESULT" = success'),
+        ('accept-skipped', '${{ needs.race-packages.result }}', 'test "$RACE_RESULT" = skipped'),
+        ('accept-cancelled', '${{ needs.race-packages.result }}', 'test "$RACE_RESULT" != failure'),
+        ('constant', 'success', 'test "$RACE_RESULT" = success'),
+        ('other-job', '${{ needs.go.result }}', 'test "$RACE_RESULT" = success'),
+    ):
+        yield changed('race/result/' + name, race, 'steps', [{
+            'name': 'Require supported ops, bridge and scorer race suites to succeed',
+            'env': {'RACE_RESULT': result}, 'shell': POLICY.SHELL, 'run': script,
+        }])
 
 
 def runner_policy_cases(base):
@@ -362,13 +371,14 @@ def runner_policy_cases(base):
         'shell': POLICY.SHELL, 'run': '/bin/bash -p scripts/check-ci-runner-policy.sh'}
     for job in base['jobs']:
         path = ['jobs', job]
-        contents = 'none' if job in ('required', 'race') else 'read'
+        contents = 'none' if job == 'required' else 'read'
         for name, value in (
             ('write', {'contents': 'write'}),
             ('extra-write', {'contents': contents, 'actions': 'write'}),
             ('extra-read', {'contents': contents, 'checks': 'read'}),
         ):
             yield changed(job + '/permissions/' + name, path, 'permissions', value)
+        yield changed(job + '/missing-permissions', path, 'permissions', remove=True)
         yield changed(job + '/environment', path, 'environment', 'synthetic')
         for name, value in (('secret', '${{ secrets.SYNTHETIC_TOKEN }}'),
                             ('bracket-secret', "${{ secrets['SYNTHETIC_TOKEN'] }}"),
@@ -389,14 +399,13 @@ def runner_policy_cases(base):
             ('dynamic', '${{ matrix.runner }}'), ('expression', '${{ github.ref }}'),
         ):
             yield changed(job + '/runner/' + name, path, 'runs-on', runner)
-        if job in ('race', 'required'):
+        if job == 'required':
             for name, action in (('checkout', 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'),
                                  ('setup-action', 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff')):
                 yield changed(job + '/' + name, path, 'steps',
                               [{'uses': action}] + copy.deepcopy(base['jobs'][job]['steps']))
             yield changed(job + '/repository-code', path, 'steps',
                           copy.deepcopy(base['jobs'][job]['steps']) + [trust_step])
-            yield changed(job + '/missing-permissions', path, 'permissions', remove=True)
             yield changed(job + '/read-permission', path, 'permissions', {'contents': 'read'})
         else:
             steps = copy.deepcopy(base['jobs'][job]['steps'])
@@ -408,21 +417,25 @@ def runner_policy_cases(base):
                 reordered.insert(index, trust)
                 yield changed(job + '/trust-step/' + name, path, 'steps', reordered)
 
-
-    for job in ('scope', 'ui', 'secrets', 'profiles'):
-        path = ['jobs', job]
-        yield changed(job + '/missing-permissions', path, 'permissions', remove=True)
-        for name, value in (('persist-credentials', 'true'), ('token', 'synthetic')):
-            yield changed(job + '/checkout/' + name, path + ['steps', 0, 'with'], name, value)
-        yield changed(job + '/checkout/missing-persist-credentials', path + ['steps', 0, 'with'],
+    for job in ('light', 'event'):
+        checkout_path = ['jobs', job, 'steps', 0]
+        yield changed(job + '/checkout/token', checkout_path + ['with'], 'token', 'synthetic')
+        yield changed(job + '/checkout/missing-persist-credentials', checkout_path + ['with'],
                       'persist-credentials', remove=True)
-        yield changed(job + '/changed-action-pin', path + ['steps', 0], 'uses',
+        yield changed(job + '/changed-action-pin', checkout_path, 'uses',
                       'actions/checkout@' + 'a' * 40)
 
-    yield changed('ui/trust-step/missing-root', ['jobs', 'ui', 'steps', 1],
-                  'working-directory', remove=True)
+    path = ['jobs', 'light']
+    yield changed('light/checkout/persist-credentials', path + ['steps', 0, 'with'],
+                  'persist-credentials', 'true')
+    for index, step in enumerate(base['jobs']['light']['steps']):
+        step_path = path + ['steps', index]
+        if 'if' in step:
+            yield changed(f'light/guard/{index}/implicit-success', step_path, 'if', remove=True)
+            yield changed(f'light/guard/{index}/requires-decide', step_path, 'if',
+                          step['if'] + " && steps.decide.outcome == 'success'")
     for directory in ('ui', '/tmp'):
-        yield changed('ui/trust-step/wrong-root/' + directory, ['jobs', 'ui', 'steps', 1],
+        yield changed('light/trust-step/wrong-root/' + directory, path + ['steps', 1],
                       'working-directory', directory)
     workflow = copy.deepcopy(base)
     workflow['jobs']['go']['runs-on'] = '${{ matrix.runner }}'
@@ -431,10 +444,72 @@ def runner_policy_cases(base):
         'matrix': {'include': [{'runner': ['self-hosted', 'homelab-selfhosted']}]}}
     yield 'runner-policy/go/matrix/include', workflow
 
-    checkout = ['jobs', 'secrets', 'steps', 0, 'with']
+    checkout = ['jobs', 'light', 'steps', 0, 'with']
     for key, value in (('fetch-depth', '1'), ('ref', 'refs/pull/1/merge')):
-        yield changed('secrets/checkout/missing-' + key, checkout, key, remove=True)
-        yield changed('secrets/checkout/changed-' + key, checkout, key, value)
+        yield changed('light/checkout/missing-' + key, checkout, key, remove=True)
+        yield changed('light/checkout/changed-' + key, checkout, key, value)
+
+
+def bounded_steps(base):
+    light_names = {
+        'Decide full or light suite', 'Install pinned secret scanner', 'Scan submitted commit range',
+        'Check repository public hygiene', 'Check pull request commit identity',
+    }
+    yield 'light', [step for step in base['jobs']['light']['steps']
+                    if step.get('name') in light_names or step.get('id') == 'scanner_go']
+    event_names = {'Install pinned test parser', 'Validate Hermes template structure and synthetic artifacts'}
+    yield 'event', [step for step in base['jobs']['event']['steps']
+                    if step.get('name') in event_names or step.get('run', '').startswith('npm ')
+                    or step.get('uses', '').startswith('actions/checkout@')]
+    yield 'go', [step for step in base['jobs']['go']['steps']
+                 if step.get('run', '').startswith(('umask 022\n', 'umask 077\n'))]
+
+
+def checkout_and_timeout_cases(base):
+    jobs = base['jobs']
+    # Required is status-only. Every worker uses a single root checkout.
+    checkout = jobs['event']['steps'][0]
+    for job in jobs:
+        candidate = copy.deepcopy(base)
+        candidate['jobs'][job]['steps'].append(copy.deepcopy(checkout))
+        yield f'checkout/{job}/extra', candidate
+        candidate = copy.deepcopy(base)
+        steps = candidate['jobs'][job]['steps']
+        if job == 'required':
+            steps.insert(0, copy.deepcopy(checkout))
+        steps[0]['with']['path'] = 'synthetic-subdir'
+        yield f'checkout/{job}/nested', candidate
+
+    candidate = copy.deepcopy(base)
+    candidate['jobs']['light']['steps'][0]['with'] = copy.deepcopy(checkout['with'])
+    yield 'checkout/light/default-event', candidate
+    head_options = jobs['light']['steps'][0]['with']
+    for key, value in (('fetch-depth', '0'), ('persist-credentials', 'true'),
+                       ('ref', head_options['ref'])):
+        candidate = copy.deepcopy(base)
+        candidate['jobs']['event']['steps'][0]['with'][key] = value
+        yield f'checkout/event/{key}', candidate
+
+    for index, step in enumerate(jobs['event']['steps']):
+        if step.get('id') == 'ui_node':
+            candidate = copy.deepcopy(base)
+            candidate['jobs']['event']['steps'][index]['with']['cache-dependency-path'] = 'package-lock.json'
+            yield 'event/ui-cache-wrong-lockfile', candidate
+        if step.get('run', '').startswith('npm '):
+            candidate = copy.deepcopy(base)
+            del candidate['jobs']['event']['steps'][index]['working-directory']
+            yield f'event/ui/{index}/missing-cwd', candidate
+        if 'if' in step:
+            candidate = copy.deepcopy(base)
+            del candidate['jobs']['event']['steps'][index]['if']
+            yield f'event/guard/{index}/implicit-success', candidate
+
+    for job, steps in bounded_steps(base):
+        for step in steps:
+            index = base['jobs'][job]['steps'].index(step)
+            candidate = copy.deepcopy(base)
+            candidate['jobs'][job]['steps'][index].pop('timeout-minutes')
+            yield f'step-timeout/{job}/{index}/missing', candidate
 
 
 def cases(base):
@@ -454,27 +529,33 @@ def cases(base):
         yield name, yaml(workflow)
     for name, workflow in runner_policy_cases(base):
         yield name, yaml(workflow)
-    for index, step in enumerate(jobs['secrets']['steps']):
+    for name, workflow in checkout_and_timeout_cases(base):
+        yield name, yaml(workflow)
+    for index, step in enumerate(jobs['light']['steps']):
         if step.get('name') in ('Scan submitted commit range', 'Check pull request commit identity'):
             for name, script in history_script_mutations(step['run']):
-                yield changed(f'history/{index}/{name}', ['jobs', 'secrets', 'steps', index],
+                yield changed(f'history/{index}/{name}', ['jobs', 'light', 'steps', index],
                               'run', script)
     # Keep the existing scope-decision mutant inventory stable. History guards
     # have their own native counterexamples in test_history_ranges.py.
-    decide = next(i for i, step in enumerate(jobs['scope']['steps']) if step.get('id') == 'decide')
+    decide = next(i for i, step in enumerate(jobs['light']['steps']) if step.get('id') == 'decide')
     for mutations in (scope_script_mutations, history_guard_mutations):
-        for name, script in mutations(jobs['scope']['steps'][decide]['run']):
-            yield changed('scope/' + name, ['jobs', 'scope', 'steps', decide], 'run', script)
-    yield changed('scope/always-false', ['jobs', 'scope', 'steps', decide], 'run',
+        for name, script in mutations(jobs['light']['steps'][decide]['run']):
+            yield changed('scope/' + name, ['jobs', 'light', 'steps', decide], 'run', script)
+    yield changed('scope/always-false', ['jobs', 'light', 'steps', decide], 'run',
                   'printf "full=false\\n" >> "$GITHUB_OUTPUT"')
     for key, value in (('outputs', {'full': 'false'}), ('outputs', {}),
                        ('runs-on', 'ubuntu-latest'), ('runs-on', 'ubuntu-24.04')):
-        yield changed('scope/' + key + '/' + str(value), ['jobs', 'scope'], key, value)
+        yield changed('scope/' + key + '/' + str(value), ['jobs', 'light'], key, value)
     aggregate = jobs['required']['steps'][0]['run']
     for name, before, after in (
-        ('scope-optional', '[ "$SCOPE_RESULT" = success ] || fail', ':'),
+        ('light-optional', '[ "$LIGHT_RESULT" = success ] || fail', ':'),
+        ('event-optional', '[ "$EVENT_RESULT" = success ] || fail', ':'),
+        ('event-skipped', '[ "$EVENT_RESULT" = success ] || fail',
+         '[ "$EVENT_RESULT" = success ] || [ "$EVENT_RESULT" = skipped ] || fail'),
         ('full-optional', 'case "$FULL" in true|false) ;; *) fail ;; esac', ':'),
-        ('light-skipped', '[ "$r" = success ] || fail', '[ "$r" = success ] || [ "$r" = skipped ] || fail'),
+        ('light-skipped', '[ "$LIGHT_RESULT" = success ] || fail',
+         '[ "$LIGHT_RESULT" = success ] || [ "$LIGHT_RESULT" = skipped ] || fail'),
         ('heavy-unconditional-skip', '[ "$FULL" = false ] && ', ''),
     ):
         assert before in aggregate, 'missing aggregate mutation anchor: ' + name
@@ -483,11 +564,14 @@ def cases(base):
     for key in jobs['required']['steps'][0]['env']:
         yield changed('aggregate/missing-env/' + key, ['jobs', 'required', 'steps', 0, 'env'], key, remove=True)
         yield changed('aggregate/constant-env/' + key, ['jobs', 'required', 'steps', 0, 'env'], key, 'success')
-    for job in ('go', 'race-packages', 'race', 'python-contracts', 'umask'):
+    yield changed('scope/event-heavy-guard', ['jobs', 'event'], 'if', jobs['go']['if'])
+    yield changed('aggregate/missing-event-dependency', ['jobs', 'required'], 'needs',
+                  [job for job in jobs['required']['needs'] if job != 'event'])
+    for job in ('go', 'race', 'python-contracts'):
         guard = jobs[job]['if']
-        for name, condition in (('missing', ''), ('true-only', " && needs.scope.outputs.full == 'true'")):
+        for name, condition in (('missing', ''), ('true-only', " && needs.light.outputs.full == 'true'")):
             yield changed('scope/heavy-guard/' + job + '/' + name, ['jobs', job], 'if',
-                          guard.replace(" && needs.scope.outputs.full != 'false'", condition))
+                          guard.replace(" && needs.light.outputs.full != 'false'", condition))
     for event in ('push', 'pull_request'):
         for key in ('paths', 'paths-ignore'):
             value = dict(base['on'][event] or {}, **{key: ['docs/**']})
@@ -510,7 +594,7 @@ def cases(base):
                   {'name': 'Install OpenSSH test dependency',
                    'shell': POLICY.SHELL, 'run': OLD_OPENSSH_SCRIPT})
     # Reject coverage claims for unexecuted packages in every display surface,
-    # including the matrix value interpolated into the package check name.
+    # including job names and step names.
     retired_names = (
         'Go race detector (store and session runtime)',
         'Go race detector (StOrE   AnD  SeSsIoN runtime)',
@@ -521,9 +605,6 @@ def cases(base):
     for job, fields in jobs.items():
         name_locations.extend((f'{job}/step/{i}', ['jobs', job, 'steps', i], 'name')
                               for i in range(len(fields['steps'])))
-    name_locations.append(('matrix',
-                           ['jobs', 'race-packages', 'strategy', 'matrix', 'include', 0],
-                           'scope'))
     for location, path, key in name_locations:
         for index, name in enumerate(retired_names):
             yield changed(f'race/retired-name/{location}/{index}', path, key, name)
@@ -558,7 +639,7 @@ def cases(base):
         limits = ('0', '-1', '999999', '${{ 0 }}')
         if job == 'python-contracts':
             limits += ('10', '14', '26')
-        if job == 'race-packages':
+        if job == 'race':
             limits += ('15', '24', '25', '29', '41', '1.5', 'true', '${{ 35 }}', None)
         for limit in limits:
             yield changed('timeout/{}/{}'.format(job, limit), ['jobs', job], 'timeout-minutes', limit)
@@ -579,7 +660,8 @@ def cases(base):
             for key, value in (('if', 'false'), ('if', 'always()'), ('continue-on-error', 'true'),
                                ('timeout-minutes', '0'), ('timeout-minutes', '999999'),
                                ('working-directory', '/tmp'), ('shell', 'bash -n {0}')):
-                yield changed('step/{}/{}/{}/{}'.format(job, index, key, value), path, key, value)
+                if step.get(key) != value:
+                    yield changed('step/{}/{}/{}/{}'.format(job, index, key, value), path, key, value)
             for key in ('run', 'uses'):
                 if key not in step:
                     continue
@@ -631,23 +713,24 @@ def cases(base):
     for key, value in (('env', {'SYNTHETIC': 'value'}), ('with', {'synthetic': 'value'}),
                        ('permissions', {'contents': 'read'}), ('name', 'Go build, vet and test')):
         yield changed('aggregate/' + key, required, key, value)
-    for job in ('race', 'race-packages'):
-        yield changed('race/disabled/' + job, ['jobs', job], 'if', jobs[job]['if'].replace('always()', 'false'))
-    race_steps = jobs['race-packages']['steps']
+    yield changed('race/disabled', ['jobs', 'race'], 'if', jobs['race']['if'].replace('always()', 'false'))
+    race_steps = jobs['race']['steps']
     race_command = race_steps[-1]['run']
     timeout_flag = next(arg for arg in race_command.split() if arg.startswith('-timeout='))
     for timeout in ('10m', '19m', '31m', '0', '-1m', '24h', '${{ 25 }}', None):
         replacement = '' if timeout is None else ' -timeout=' + timeout
         label = 'missing' if timeout is None else timeout
         yield changed('race/test-timeout/' + label,
-                      ['jobs', 'race-packages', 'steps', len(race_steps) - 1],
+                      ['jobs', 'race', 'steps', len(race_steps) - 1],
                       'run', race_command.replace(' ' + timeout_flag, replacement))
     for package in ('./internal/opsmcp', './cmd/homelab-ops-mcp', './internal/responsesbridge',
                     './cmd/responses-bridge', './internal/evalscore', './cmd/homelab-eval-score'):
-        yield changed('race/missing-package/' + package, ['jobs', 'race-packages', 'steps', len(race_steps) - 1],
+        yield changed('race/missing-package/' + package, ['jobs', 'race', 'steps', len(race_steps) - 1],
                       'run', race_steps[-1]['run'].replace(package + ' ', ''))
-    yield changed('race/dropped-matrix-row', ['jobs', 'race-packages', 'strategy', 'matrix'],
-                  'include', [])
+    for include in ([], [{'scope': 'supported ops, bridge and scorer'}]):
+        yield changed('race/legacy-matrix/' + str(bool(include)), ['jobs', 'race'], 'strategy',
+                      {'fail-fast': 'false', 'matrix': {'include': include}})
+    yield changed('race/legacy-packages-job', ['jobs'], 'race-packages', copy.deepcopy(jobs['race']))
     yield changed('new-job-not-in-needs', ['jobs'], 'unexpected', copy.deepcopy(jobs['go']))
     yield changed('missing-required', ['jobs'], 'required', remove=True)
     for timeout in ('20', '9', '0', None):
