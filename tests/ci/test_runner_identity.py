@@ -1193,6 +1193,46 @@ def workers(expected=None, proc=None):
                 record.write_bytes(original.replace(b') S ', b') ' + state + b' '))
                 self.assert_probe_status(2)
 
+    def test_probe_validates_process_and_thread_stat_suffix(self):
+        listener, worker = self.worker_pair()
+        self.terminal_group(listener, thread_state='S')
+        thread = listener / 'task/303'
+        (thread / 'exe').symlink_to(self.install / 'bin/Runner.Listener')
+        # Include fields beyond starttime so malformed separators cannot be
+        # detected just by counting the minimum number of fields.
+        fields = [b'S', b'201', b'7', b'8'] + [b'0'] * 15 + [b'100']
+        minimum = b' ' + b' '.join(fields)
+        full = minimum + b' 4096' + b' -1' * 29
+        cases = [
+            ('minimum fields', b'plain', minimum + b'\n', True),
+            ('full record', b'\xff) \x80(\n\x1c', full, True),
+            ('tab separator', b'plain', full.replace(b' 7 8 ', b' 7\t8 '), False),
+            ('two spaces', b'plain', full.replace(b' S ', b'  S '), False),
+            ('empty field', b'plain', full.replace(b' 7 8 ', b' 7  8 '), False),
+            ('non-numeric field', b'plain', full.replace(b' 7 8 ', b' +7 8 '), False),
+            ('trailing bytes', b'plain', full + b' invalid\n', False),
+            ('trailing space', b'plain', full + b' \n', False),
+            ('two newlines', b'plain', full + b'\n\n', False),
+            ('short record', b'plain', minimum.rsplit(b' ', 1)[0] + b'\n', False),
+        ]
+        for control in (b'\x1c', b'\x1d', b'\x1e', b'\x1f'):
+            cases.extend((
+                (f'{control!r} as field', b'plain', minimum.replace(b' 7 ', b' ' + control + b' '), False),
+                (f'{control!r} as separator', b'plain', full.replace(b' 7 8 ', b' 7' + control + b'8 '), False),
+            ))
+
+        # The Worker needs an executable Listener leader as parent. Check the
+        # thread in a separate scan with no Worker and no Listener leader exe.
+        (listener / 'exe').symlink_to(self.install / 'bin/Runner.Listener')
+        for entry, expected in ((worker, 0), (thread, 10)):
+            for label, name, tail, valid in cases:
+                with self.subTest(reader=entry.name, case=label):
+                    (entry / 'stat').write_bytes(entry.name.encode('ascii') + b' (' + name + b')' + tail)
+                    self.assert_probe_status(expected if valid else 2)
+            if entry == worker:
+                shutil.rmtree(worker)
+                (listener / 'exe').unlink()
+
     def test_stat_readers_validate_fields_outside_comm(self):
         module = self.helper()
         entry = self.process('202', self.binary)
@@ -1213,6 +1253,16 @@ def workers(expected=None, proc=None):
                 self.assertEqual(readers[0](), pin)
                 self.assertEqual(readers[1](), (state, *pin))
                 self.assertEqual(singleton(), (state, *pin) if state in (b'Z', b'X') else None)
+
+        terminal = prefix + b' '.join([b'Z', *fields[1:]]) + b' 4096 -1'
+        record.write_bytes(terminal)
+        with self.subTest(case='no final newline'):
+            self.assertEqual(singleton(), (b'Z', *pin))
+        record.write_bytes(terminal + b' \xff\n')
+        for reader in readers:
+            with self.subTest(case='invalid suffix', reader=readers.index(reader)):
+                with self.assertRaises(ValueError):
+                    reader()
 
         for index, invalid, affected in (
             (0, b'\xff', readers), (0, b'Q', readers), (0, b'RS', readers),
@@ -1247,6 +1297,29 @@ def workers(expected=None, proc=None):
         module.incarnation = changed
         with self.assertRaisesRegex(ValueError, 'identity changed'):
             module.workers()
+
+    def test_probe_rejects_starttime_change_with_later_numeric_fields(self):
+        _, worker = self.worker_pair()
+        record = worker / 'stat'
+        original = record.read_bytes().removesuffix(b'\n')
+        record.write_bytes(original + b' 4096' + b' 0' * 29 + b'\n')
+        module = self.helper()
+        read_bytes = Path.read_bytes
+        reads = 0
+
+        def changed(path):
+            nonlocal reads
+            data = read_bytes(path)
+            if path == record:
+                reads += 1
+                if reads == 2:
+                    return data.replace(b' 100 4096 ', b' 101 4096 ')
+            return data
+
+        with mock.patch.object(Path, 'read_bytes', changed):
+            with self.assertRaisesRegex(ValueError, 'process identity changed'):
+                module.workers()
+        self.assertEqual(reads, 2)
 
     def test_garbage_guest_identity_config_refuses_before_mutation(self):
         self.config.write_text('RUNNER_DIR=relative\n')

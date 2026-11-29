@@ -17,6 +17,7 @@ PROC = Path('/proc')
 # proc_pid_stat(5), formerly in proc(5), lists these current and historical
 # state characters. W covers both the historical paging and waking states.
 STAT_STATES = b'RSDZTtWXxKPI'
+STAT_TAIL = re.compile(br' [' + STAT_STATES + br'](?: -?[0-9]+){19,}\n?')
 STAT_INT_MAX = b'2147483647'
 STAT_STARTTIME_MAX = b'18446744073709551615'
 # A witness imports this module once. Keep its first validated layout across
@@ -143,26 +144,27 @@ def within_decimal_bound(value, maximum):
     return (len(value), value) <= (len(maximum), maximum)
 
 
-def valid_stat_values(pid, fields):
-    return (len(fields[0]) == 1 and fields[0] in STAT_STATES and
-            pid.isdigit() and within_decimal_bound(pid, STAT_INT_MAX) and
-            within_decimal_bound(fields[1], STAT_INT_MAX) and
-            within_decimal_bound(fields[19], STAT_STARTTIME_MAX))
+def parse_stat(data, pid_prefix, message='invalid terminal process record'):
+    # The expected PID and opening '(' anchor comm. Its bytes are opaque
+    # through the final ')'. Validate the entire suffix before indexing it.
+    prefix, separator, tail = data.rpartition(b')')
+    pid = pid_prefix[:-2]
+    if (not separator or not prefix.startswith(pid_prefix) or
+            not pid.isdigit() or not within_decimal_bound(pid, STAT_INT_MAX) or
+            not STAT_TAIL.fullmatch(tail)):
+        raise ValueError(message)
+    fields = tail[1:].removesuffix(b'\n').split(b' ', 20)
+    if (not fields[1].isdigit() or not fields[19].isdigit() or
+            not within_decimal_bound(fields[1], STAT_INT_MAX) or
+            not within_decimal_bound(fields[19], STAT_STARTTIME_MAX)):
+        raise ValueError(message)
+    return fields
 
 
 def incarnation(entry):
-    # comm may contain arbitrary bytes, including spaces and ')'. PPID and
-    # starttime after its final ')' distinguish reparenting and PID reuse.
-    prefix, tail = (entry / 'stat').read_bytes().rsplit(b')', 1)
-    fields = tail.split(None, 20)
-    pid = entry.name.encode('ascii')
-    if not prefix.startswith(pid + b' (') or not tail.isascii() or len(fields) < 20:
-        raise ValueError('invalid process incarnation')
-    ppid, starttime = fields[1], fields[19]
-    if (not ppid.isdigit() or not starttime.isdigit() or
-            not valid_stat_values(pid, fields)):
-        raise ValueError('invalid process incarnation')
-    return ppid, starttime
+    fields = parse_stat((entry / 'stat').read_bytes(), entry.name.encode('ascii') + b' (',
+                        'invalid process incarnation')
+    return fields[1], fields[19]
 
 
 class ExeReads:
@@ -209,15 +211,7 @@ class ExeReads:
 
 
 def terminal_record(entry):
-    prefix, separator, tail = (entry / 'stat').read_bytes().rpartition(b')')
-    fields = tail.split(None, 20)
-    pid = entry.name.encode('ascii')
-    if (not separator or not prefix.startswith(pid + b' (') or
-            not tail.isascii() or len(fields) < 20 or
-            not re.fullmatch(br'[0-9]+', fields[1]) or
-            not re.fullmatch(br'[0-9]+', fields[19]) or
-            not valid_stat_values(pid, fields)):
-        raise ValueError('invalid terminal process record')
+    fields = parse_stat((entry / 'stat').read_bytes(), entry.name.encode('ascii') + b' (')
     return fields[0], fields[1], fields[19]
 
 
@@ -229,19 +223,11 @@ def singleton_record(pid_prefix, fd):
     # looks up the task from the inode's struct pid again. Keeping this fd
     # also prevents a recycled numeric PID from changing the proc inode.
     data = os.pread(fd, 4096, 0)
-    if len(data) == 4096 or not data.endswith(b'\n'):
+    if len(data) == 4096:
         raise ValueError('incomplete terminal process record')
-    end = data.rfind(b')')
-    tail = data[end + 1:]
-    # The bounded singleton proof reads fields through starttime. The thread
-    # count comes from the kernel's int signal->nr_threads.
-    fields = tail.split(None, 20)
-    if (end < 0 or not data.startswith(pid_prefix, 0, end) or
-            len(fields) < 20 or not fields[1].isdigit() or
-            not fields[19].isdigit() or not fields[17].isdigit() or
-            not b' '.join(fields[:20]).isascii() or
-            not valid_stat_values(pid_prefix[:-2], fields) or
-            not within_decimal_bound(fields[17], STAT_INT_MAX)):
+    fields = parse_stat(data, pid_prefix)
+    # The thread count comes from the kernel's int signal->nr_threads.
+    if not fields[17].isdigit() or not within_decimal_bound(fields[17], STAT_INT_MAX):
         raise ValueError('invalid terminal process record')
     if fields[0] in (b'Z', b'X') and fields[17] == b'1':
         return fields[0], fields[1], fields[19]
