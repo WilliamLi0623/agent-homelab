@@ -816,7 +816,7 @@ os.listdir = _with_vanished_sibling
         helper = self.base / 'worker_identity.py'
         code = '''
 _fixture_iterdir = Path.iterdir
-_fixture_read_text = Path.read_text
+_fixture_read_bytes = Path.read_bytes
 _fixture_reads = {}
 def _fault_iterdir(path):
     entries = list(_fixture_iterdir(path))
@@ -829,8 +829,8 @@ def _fault_iterdir(path):
             if count % 2 == 0:
                 entries = [item for item in entries if item.name != '303']
     return iter(entries)
-def _fault_read_text(path, *args, **kwargs):
-    value = _fixture_read_text(path, *args, **kwargs)
+def _fault_read_bytes(path, *args, **kwargs):
+    value = _fixture_read_bytes(path, *args, **kwargs)
     if path.name == 'stat' and path.parent.name == '202':
         if FAULT == 'stat-denied' and path.parent.parent.name == 'task':
             raise PermissionError('synthetic stat denial')
@@ -839,17 +839,17 @@ def _fault_read_text(path, *args, **kwargs):
             _fixture_reads[path] = count
             if ((FAULT in ('starttime', 'starttime-once') and count == 1) or
                     (FAULT == 'late-starttime' and count >= 3)):
-                value = value.rstrip().rsplit(' ', 1)[0] + f' {100 + count}\\n'
+                value = value.rstrip().rsplit(b' ', 1)[0] + f' {100 + count}\\n'.encode('ascii')
     if path.name == 'stat' and path.parent.name == '303':
         count = _fixture_reads.get(path, 0) + 1
         _fixture_reads[path] = count
         if FAULT == 'thread-starttime':
-            value = value.rstrip().rsplit(' ', 1)[0] + f' {101 + count}\\n'
+            value = value.rstrip().rsplit(b' ', 1)[0] + f' {101 + count}\\n'.encode('ascii')
         if FAULT == 'thread-live-second' and count % 2 == 0:
-            value = value.replace(' Z ', ' S ')
+            value = value.replace(b' Z ', b' S ')
     return value
 Path = type('FixturePath', (type(Path()),),
-            {'iterdir': _fault_iterdir, 'read_text': _fault_read_text})
+            {'iterdir': _fault_iterdir, 'read_bytes': _fault_read_bytes})
 PROC = Path(PROC)
 '''.replace('FAULT', repr(fault))
         body = helper.read_text().replace('def workers(', code + '\n\ndef workers(', 1)
@@ -1125,6 +1125,53 @@ def workers(expected=None, proc=None):
         self.assertIn('REFUSE: Worker identity unavailable', result.stderr)
         self.assertEqual(result.stdout, '')
 
+    def assert_binary_comm_probe(self, entry, expected):
+        record = entry / 'stat'
+        prefix, tail = record.read_bytes().rsplit(b')', 1)
+        record.write_bytes(prefix.split(b' (', 1)[0] + b' (\xff\xfe) \xc3(\x80 )' + tail)
+        self.assert_probe_status(expected)
+
+    def assert_probe_status(self, expected):
+        result = subprocess.run([sys.executable, '-I', '-S',
+                                 str(self.base / 'worker_identity.py'),
+                                 '--probe', str(self.install), str(os.getuid() or 1001)],
+                                capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_probe_ignores_non_utf8_comm_on_unrelated_process(self):
+        unrelated = self.process('101', self.binary)
+        self.terminal_group(unrelated)
+        self.assert_binary_comm_probe(unrelated, 10)
+
+    def test_probe_ignores_non_utf8_comm_on_listener_thread(self):
+        executable = self.install / 'bin/Runner.Listener'
+        listener = self.process('201', executable, comm='Runner.Listener')
+        self.terminal_group(listener, thread_state='S')
+        thread = listener / 'task/303'
+        (thread / 'exe').symlink_to(executable)
+        self.assert_binary_comm_probe(thread, 10)
+
+    def test_probe_identifies_worker_with_non_utf8_comm(self):
+        _, worker = self.worker_pair()
+        self.assert_binary_comm_probe(worker, 0)
+
+    def test_probe_identifies_listener_with_non_utf8_comm(self):
+        listener, _ = self.worker_pair()
+        self.assert_binary_comm_probe(listener, 0)
+
+    def test_probe_refuses_stat_without_closing_parenthesis(self):
+        _, worker = self.worker_pair()
+        record = worker / 'stat'
+        record.write_bytes(record.read_bytes().replace(b')', b''))
+        self.assert_probe_status(2)
+
+    def test_probe_refuses_non_utf8_starttime(self):
+        _, worker = self.worker_pair()
+        record = worker / 'stat'
+        prefix, _ = record.read_bytes().rstrip().rsplit(b' ', 1)
+        record.write_bytes(prefix + b' \xff\n')
+        self.assert_probe_status(2)
+
     def test_shared_scanner_ignores_comm_and_rejects_changed_incarnation(self):
         module = self.helper()
         fake = self.lookalike()
@@ -1139,7 +1186,7 @@ def workers(expected=None, proc=None):
             if entry.name == child.name:
                 count += 1
                 if count > 1:
-                    return value[0], str(int(value[1]) + 1)
+                    return value[0], str(int(value[1]) + 1).encode('ascii')
             return value
         module.incarnation = changed
         with self.assertRaisesRegex(ValueError, 'identity changed'):
@@ -1282,10 +1329,10 @@ def workers(expected=None, proc=None):
         self.assertEqual(len(reads), 4, 'shrinking evidence alone cannot prove exit')
         self.assertEqual(clock.sleep.call_count, 1)
         self.assertAlmostEqual(elapsed[0], 0.01)
-        self.assertEqual([pin[0] for pin in pins], [('201', '100')] * 2)
+        self.assertEqual([pin[0] for pin in pins], [(b'201', b'100')] * 2)
         self.assertIs(pins[0][1], pins[1][1])
         self.assertIs(pins[0][3], pins[1][3])
-        self.assertEqual(pins[1][2], {'202': ('201', '100'), '303': ('201', '101')})
+        self.assertEqual(pins[1][2], {'202': (b'201', b'100'), '303': (b'201', b'101')})
 
     def test_teardown_reappearing_thread_keeps_original_pin(self):
         child, module, _, clock = self.teardown_fixture()
@@ -1418,7 +1465,7 @@ def workers(expected=None, proc=None):
         added = child / 'task/304'
         added.mkdir()
         self.teardown_record(added, start='102')
-        original = Path.read_text
+        original = Path.read_bytes
         for fault in ('new', 'live'):
             for missing in (False, True):
                 with self.subTest(fault=fault, missing=missing):
@@ -1436,7 +1483,7 @@ def workers(expected=None, proc=None):
                             raise FileNotFoundError('synthetic vanished leader stat')
                         return original(path, *args, **kwargs)
                     clock.sleep.reset_mock()
-                    with mock.patch.object(Path, 'read_text', read):
+                    with mock.patch.object(Path, 'read_bytes', read):
                         with self.assertRaisesRegex(ValueError, 'terminal (process group|task leader).*changed'):
                             module.workers()
                     clock.sleep.assert_not_called()
@@ -1493,7 +1540,7 @@ def workers(expected=None, proc=None):
 
     def test_teardown_malformed_or_denied_evidence_never_retries(self):
         child, module, _, clock = self.teardown_fixture()
-        original = Path.read_text
+        original = Path.read_bytes
         for fault in ('name', 'stat', 'task-denied', 'stat-denied'):
             with self.subTest(fault=fault):
                 def sequence(index):
@@ -1506,12 +1553,12 @@ def workers(expected=None, proc=None):
                 def read(path, *args, **kwargs):
                     if path == child / 'task/303/stat' and len(reads) == 2:
                         if fault == 'stat':
-                            return 'malformed synthetic record'
+                            return b'malformed synthetic record'
                         if fault == 'stat-denied':
                             raise PermissionError(errno.EACCES, 'synthetic stat denial')
                     return original(path, *args, **kwargs)
                 error = PermissionError if fault.endswith('denied') else ValueError
-                with mock.patch.object(Path, 'read_text', read), self.assertRaises(error):
+                with mock.patch.object(Path, 'read_bytes', read), self.assertRaises(error):
                     module.workers()
                 clock.sleep.assert_not_called()
 
