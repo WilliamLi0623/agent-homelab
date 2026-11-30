@@ -1257,9 +1257,13 @@ def workers(expected=None, proc=None):
         terminal = prefix + b' '.join([b'Z', *fields[1:]]) + b' 4096 -1'
         record.write_bytes(terminal)
         with self.subTest(case='no final newline'):
-            self.assertEqual(singleton(), (b'Z', *pin))
+            self.assertEqual(readers[0](), pin)
+            self.assertEqual(readers[1](), (b'Z', *pin))
+            with self.assertRaises(ValueError):
+                singleton()
         record.write_bytes(terminal + b' \xff\n')
-        for reader in readers:
+        self.assertEqual(singleton(), (b'Z', *pin))
+        for reader in readers[:2]:
             with self.subTest(case='invalid suffix', reader=readers.index(reader)):
                 with self.assertRaises(ValueError):
                     reader()

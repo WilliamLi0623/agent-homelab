@@ -17,7 +17,10 @@ PROC = Path('/proc')
 # proc_pid_stat(5), formerly in proc(5), lists these current and historical
 # state characters. W covers both the historical paging and waking states.
 STAT_STATES = b'RSDZTtWXxKPI'
-STAT_TAIL = re.compile(br' [' + STAT_STATES + br'](?: -?[0-9]+){19,}\n?')
+STAT_NUMBER = br'(?: -?[0-9]+)'
+STAT_FIELDS = br' [' + STAT_STATES + br']' + STAT_NUMBER + br'{19}'
+STAT_TAIL = re.compile(STAT_FIELDS + STAT_NUMBER + br'*\n?\Z')
+STAT_SINGLETON_TAIL = re.compile(STAT_FIELDS + br'(?= |\n?\Z)')
 STAT_INT_MAX = b'2147483647'
 STAT_STARTTIME_MAX = b'18446744073709551615'
 # A witness imports this module once. Keep its first validated layout across
@@ -144,16 +147,18 @@ def within_decimal_bound(value, maximum):
     return (len(value), value) <= (len(maximum), maximum)
 
 
-def parse_stat(data, pid_prefix, message='invalid terminal process record'):
+def parse_stat(data, pid_prefix, message='invalid terminal process record', *, prefix_only=False):
     # The expected PID and opening '(' anchor comm. Its bytes are opaque
-    # through the final ')'. Validate the entire suffix before indexing it.
+    # through the final ')'. The singleton reader only validates through field 22.
     prefix, separator, tail = data.rpartition(b')')
     pid = pid_prefix[:-2]
+    pattern = STAT_SINGLETON_TAIL if prefix_only else STAT_TAIL
+    match = pattern.match(tail)
     if (not separator or not prefix.startswith(pid_prefix) or
             not pid.isdigit() or not within_decimal_bound(pid, STAT_INT_MAX) or
-            not STAT_TAIL.fullmatch(tail)):
+            not match):
         raise ValueError(message)
-    fields = tail[1:].removesuffix(b'\n').split(b' ', 20)
+    fields = tail[1:match.end()].removesuffix(b'\n').split(b' ', 20)
     if (not fields[1].isdigit() or not fields[19].isdigit() or
             not within_decimal_bound(fields[1], STAT_INT_MAX) or
             not within_decimal_bound(fields[19], STAT_STARTTIME_MAX)):
@@ -223,9 +228,9 @@ def singleton_record(pid_prefix, fd):
     # looks up the task from the inode's struct pid again. Keeping this fd
     # also prevents a recycled numeric PID from changing the proc inode.
     data = os.pread(fd, 4096, 0)
-    if len(data) == 4096:
+    if len(data) == 4096 or not data.endswith(b'\n'):
         raise ValueError('incomplete terminal process record')
-    fields = parse_stat(data, pid_prefix)
+    fields = parse_stat(data, pid_prefix, prefix_only=True)
     # The thread count comes from the kernel's int signal->nr_threads.
     if not fields[17].isdigit() or not within_decimal_bound(fields[17], STAT_INT_MAX):
         raise ValueError('invalid terminal process record')

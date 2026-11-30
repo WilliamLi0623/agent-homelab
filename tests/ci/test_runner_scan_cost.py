@@ -757,6 +757,11 @@ class SingletonExit(unittest.TestCase):
                 path.write_bytes(saved.rsplit(b' ', 1)[0] + b' invalid' + suffix + b'\n')
                 with self.assertRaisesRegex(ValueError, 'invalid terminal process record'):
                     module.workers()
+        for separator in (b'', b'\t', b'\n'):
+            with self.subTest(separator=separator):
+                path.write_bytes(saved + separator + b'ignored\n')
+                with self.assertRaisesRegex(ValueError, 'invalid terminal process record'):
+                    module.workers()
 
     def test_bounded_stat_read_refuses_truncation_and_closes_fd(self):
         _, child, module = self.group()
@@ -778,8 +783,10 @@ class SingletonExit(unittest.TestCase):
         saved = path.read_text()
         bad = [saved.replace(child.name + ' (', '999 ('),
                saved.replace(' 201 ', ' invalid '), saved.replace(' 100\n', ' invalid\n'),
+               saved.replace(' 201 ', ' -1 '), saved.replace(' 100\n', ' -1\n'),
                saved.replace(' 201 ', ' ２０１ '), 'malformed', saved.rsplit(' ', 1)[0],
                saved.replace(' 1 0 100', ' invalid 0 100'),
+               saved.replace(' 1 0 100', ' -1 0 100'),
                saved.replace(' 1 0 100', ' １ 0 100')]
         for text in bad:
             with self.subTest(text=text):
