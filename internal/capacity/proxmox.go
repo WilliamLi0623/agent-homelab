@@ -195,10 +195,36 @@ func (r *ProxmoxRuntime) Create(ctx context.Context, request CreateRequest) (Nod
 // hundred bytes, and an oversized body proves nothing.
 const maxTaskReplyBytes = 64 << 10
 
+// maxInventoryBytes bounds the cluster guest inventory, which is evidence of
+// a different size than a task reply: one row per guest of the whole cluster.
+// The worker range alone holds 900 guests and an inventory row is a few
+// hundred bytes (under 1 KiB), so 2 MiB holds at least 2048 full rows, more
+// than twice the worker range plus the other guests, while an unbounded or
+// runaway body still proves nothing.
+const maxInventoryBytes = 2 << 20
+
 // taskIdentity is what a Proxmox UPID names: the node that runs the task, the
-// kind of task and the guest it concerns.
+// process that runs it (pid, process start and task start time, hexadecimal in
+// the UPID), the kind of task, the guest it concerns and the principal that
+// submitted it.
 type taskIdentity struct {
-	Node, Type, ID string
+	Node, Type, ID, User   string
+	PID, PStart, StartTime uint64
+}
+
+// parseUPIDNumber parses one hexadecimal process field of a UPID, with the
+// same bounds as the Proxmox operations client's receipt check.
+func parseUPIDNumber(field string) (uint64, bool) {
+	if len(field) == 0 || len(field) > 16 {
+		return 0, false
+	}
+	for _, c := range field {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return 0, false
+		}
+	}
+	value, err := strconv.ParseUint(field, 16, 64)
+	return value, err == nil
 }
 
 // checkTaskIdentity parses upid and requires it to name this runtime's node,
@@ -210,7 +236,14 @@ func (r *ProxmoxRuntime) checkTaskIdentity(upid string, vmid int, types []string
 	if len(parts) != 9 || parts[0] != "UPID" || parts[8] != "" {
 		return taskIdentity{}, fmt.Errorf("%q is not a task identity", upid)
 	}
-	identity := taskIdentity{Node: parts[1], Type: parts[5], ID: parts[6]}
+	identity := taskIdentity{Node: parts[1], Type: parts[5], ID: parts[6], User: parts[7]}
+	var ok [3]bool
+	identity.PID, ok[0] = parseUPIDNumber(parts[2])
+	identity.PStart, ok[1] = parseUPIDNumber(parts[3])
+	identity.StartTime, ok[2] = parseUPIDNumber(parts[4])
+	if !ok[0] || !ok[1] || !ok[2] || identity.Type == "" || identity.User == "" {
+		return taskIdentity{}, fmt.Errorf("%q is not a task identity", upid)
+	}
 	if identity.Node != r.node {
 		return taskIdentity{}, fmt.Errorf("task %q runs on another node", upid)
 	}
@@ -291,6 +324,11 @@ func (r *ProxmoxRuntime) waitForTask(ctx context.Context, upid string) error {
 					Node       *string         `json:"node"`
 					Type       *string         `json:"type"`
 					ID         json.RawMessage `json:"id"`
+					PID        json.RawMessage `json:"pid"`
+					PStart     json.RawMessage `json:"pstart"`
+					StartTime  json.RawMessage `json:"starttime"`
+					User       json.RawMessage `json:"user"`
+					TokenID    json.RawMessage `json:"tokenid"`
 				} `json:"data"`
 			}
 			if err := json.Unmarshal(data, &envelope); err != nil {
@@ -305,6 +343,12 @@ func (r *ProxmoxRuntime) waitForTask(ctx context.Context, upid string) error {
 				if json.Unmarshal(status.ID, &id) != nil || id != identity.ID {
 					return fmt.Errorf("%w: task status does not name task %s", ErrUnknown, upid)
 				}
+			}
+			if !numberMatches(status.PID, identity.PID) || !numberMatches(status.PStart, identity.PStart) || !numberMatches(status.StartTime, identity.StartTime) {
+				return fmt.Errorf("%w: task status names another process than task %s", ErrUnknown, upid)
+			}
+			if !principalMatches(status.User, status.TokenID, identity.User) {
+				return fmt.Errorf("%w: task status names another principal than task %s", ErrUnknown, upid)
 			}
 			if status.Status == "stopped" {
 				var exit string
@@ -327,12 +371,51 @@ func (r *ProxmoxRuntime) waitForTask(ctx context.Context, upid string) error {
 	}
 }
 
+// absentField reports whether an optional status field is omitted or null.
+func absentField(raw json.RawMessage) bool {
+	return len(raw) == 0 || string(raw) == "null"
+}
+
+// numberMatches compares an optional numeric task status field with the
+// value the receipt encodes. An omitted field proves nothing either way; a
+// present one must be a non-negative integer equal to the receipt's.
+func numberMatches(raw json.RawMessage, want uint64) bool {
+	if absentField(raw) {
+		return true
+	}
+	var got uint64
+	return json.Unmarshal(raw, &got) == nil && got == want
+}
+
+// principalMatches compares the optional task status principal with the
+// receipt's. The status API may split an API token principal into user and
+// tokenid; they are joined as user!tokenid before the comparison, as the
+// Session runtime's task observation does. A tokenid without a user, or a
+// field that is not text, is not evidence of the receipt's principal.
+func principalMatches(userRaw, tokenRaw json.RawMessage, want string) bool {
+	if absentField(userRaw) {
+		return absentField(tokenRaw)
+	}
+	var user, token string
+	if json.Unmarshal(userRaw, &user) != nil {
+		return false
+	}
+	if !absentField(tokenRaw) && json.Unmarshal(tokenRaw, &token) != nil {
+		return false
+	}
+	if token != "" {
+		user += "!" + token
+	}
+	return user == want
+}
+
 // readObservation decodes bounded, unambiguous read evidence. These reads
 // authorize readiness or subsequent destructive steps, so the same duplicate
-// field and trailing-value rules as mutation receipts apply.
-func readObservation(body io.Reader, output any) error {
-	data, err := io.ReadAll(io.LimitReader(body, maxTaskReplyBytes+1))
-	if err != nil || len(data) > maxTaskReplyBytes {
+// field and trailing-value rules as mutation receipts apply. limit is the
+// largest body that is still evidence.
+func readObservation(body io.Reader, output any, limit int) error {
+	data, err := io.ReadAll(io.LimitReader(body, int64(limit)+1))
+	if err != nil || len(data) > limit {
 		return fmt.Errorf("%w: unreadable Proxmox observation", ErrUnknown)
 	}
 	if err := jsonstrict.Check(data); err != nil {
@@ -364,7 +447,7 @@ func (r *ProxmoxRuntime) Observe(ctx context.Context, vmid int) (Node, error) {
 			Status string `json:"status"`
 		} `json:"data"`
 	}
-	if err := readObservation(response.Body, &envelope); err != nil {
+	if err := readObservation(response.Body, &envelope, maxTaskReplyBytes); err != nil {
 		return Node{}, fmt.Errorf("decode Proxmox status: %w", err)
 	}
 	if envelope.Data == nil {
@@ -396,7 +479,7 @@ func (r *ProxmoxRuntime) TargetAvailable(ctx context.Context, vmid int) (bool, e
 			VMID int
 		}
 	}
-	if err := readObservation(response.Body, &envelope); err != nil {
+	if err := readObservation(response.Body, &envelope, maxInventoryBytes); err != nil {
 		return false, fmt.Errorf("decode Proxmox VM inventory: %w", err)
 	}
 	if envelope.Data == nil {
@@ -467,7 +550,7 @@ func (r *ProxmoxRuntime) VerifyIdentity(ctx context.Context, node Node) error {
 			Description string `json:"description"`
 		} `json:"data"`
 	}
-	if err := readObservation(response.Body, &envelope); err != nil {
+	if err := readObservation(response.Body, &envelope, maxTaskReplyBytes); err != nil {
 		return fmt.Errorf("decode Proxmox identity: %w", err)
 	}
 	if (envelope.Data.VMID != 0 && envelope.Data.VMID != node.VMID) || envelope.Data.Hostname != expectedHostname {
@@ -527,7 +610,9 @@ func (r *ProxmoxRuntime) Stop(ctx context.Context, vmid int) error {
 	if observed.State == NodeStopped {
 		return nil
 	}
-	return r.action(ctx, http.MethodPost, vmid, "/status/stop", []string{"vzstop", "vzshutdown"})
+	// POST status/stop starts a vzstop task. A shutdown task of the same
+	// guest is another operation and does not prove this one.
+	return r.action(ctx, http.MethodPost, vmid, "/status/stop", []string{"vzstop"})
 }
 
 func (r *ProxmoxRuntime) Destroy(ctx context.Context, vmid int) error {
