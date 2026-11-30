@@ -25,19 +25,21 @@ end-to-end execution. See the [source overview](../README.md) and
 | Execute | `homelab-ops-mcp` tools and forced-command `homelab-run-agent` | The MCP tools provide the worker operations; the forced-command runner starts, cancels and collects runs. Worker instances use VMIDs 3000-3899; VM101 remains a special runner. |
 | Enforce | Platform boundary | The codex-workers Proxmox pool and restricted token, tag checks, SSH forced commands, per-run isolation and deployment-configured limits constrain actions independently of agent prompts. Hermes does not call Proxmox or K3s directly. |
 
-LXC210 and its database are preserved. The designated D39 revival lane alone
-operates or submits work to it before connection.
+LXC210 and its database are preserved. Before connection, the designated D39
+revival lane alone operates LXC210 and submits only its own test tasks.
 An unknown outcome is settled by reading the platform's own record (Proxmox tags or
 run-agent records); it is never permission to repeat a mutation. See [current state](CURRENT_STATE.md)
 for D39 and D40 gates. The [Hermes template guide](../deploy/hermes/README.md) names the
 pinned capability evidence, profile restrictions and outstanding live probes.
 
-The production ops SSH adapter refuses run starts with
-`ErrUnsupportedRunContract` before transport submission. Native status/event
-observations cannot settle the journal or authorize worker cleanup; full request
-binding, version negotiation and independent artifact custody remain gaps in the
-[P3 integration contract](../cmd/homelab-ops-mcp/README.md#p3-integration-and-the-start-fence).
-The generic `tail_run` schema is not compatible with native P3 events.
+In the frozen D38 source, the Ops server starts native runs through a private
+path that checks trust pins, the worker binding and the creation receipt before
+recording durable intent and submitting. Direct calls to the exported
+`ForcedSSH` adapter return `ErrUnsupportedRunContract` before transport.
+The server binds observations to the full request and projects versioned native
+events through `tail_run`. Native terminal observations alone cannot settle the
+journal or authorize worker cleanup. Settlement requires verified independent
+custody. See the [P3 integration contract](../cmd/homelab-ops-mcp/README.md#p3-integration-and-production-custody-x5).
 
 The [offline preflight](provisioning/prerequisites.md) checks explicit artifact
 manifests and bytes, and the [offline scorer](evals/noncontroller-scheduler/SCORING.md)

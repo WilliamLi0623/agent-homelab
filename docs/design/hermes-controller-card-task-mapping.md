@@ -58,11 +58,18 @@ replacement.
    intent and allow a first submission for that stage using the same identity.
    Require operator reconciliation when the available evidence is inconclusive.
 
-The existing store deduplicates equal intake requests and rejects reuse of a key
-with a different intake payload. This protects against duplicate delivery; an
-idempotency hint or receipt-loss error never authorizes a client to resend a
-possibly accepted mutation. The intake comparison covers the stored task
-request, so dispatch inputs also need their own immutable binding and receipt.
+The existing store records one intake row per key and compares the stored
+SHA-256 digest with the digest of the submitted repository, base ref, objective
+and execution class. A matching digest returns the existing task. A different
+digest returns an idempotency conflict. The digest uses NUL-separated fields,
+and the intake handlers accept strings with embedded NULs. Distinct field tuples
+can therefore have the same encoding and return the same task.
+
+D40 requires an unambiguous binding of the exact intake fields and submitting
+principal to the key. Verify that binding through read-only lookup before
+adopting a task after an ambiguous or duplicate submission. Dispatch inputs
+also need their own immutable binding and receipt. A possibly accepted mutation
+stays on hold until authoritative read-back settles it.
 
 ## Mirror execution, cancel and retry
 
@@ -133,7 +140,7 @@ the gaps and leaves API shapes to the implementation review.
 
 | Existing surface | Readiness for D40 |
 | --- | --- |
-| `submit_task` and Controller `POST /v1/tasks` | Both use `Store.CreateTask`, which records intake and task atomically. The gateway tool currently writes SQLite directly. Route Hermes writes through the authenticated Controller boundary with ownership enforced. There is no read-only gateway lookup by submission key. |
+| `submit_task` and Controller `POST /v1/tasks` | Both use `Store.CreateTask`, which records intake and task atomically. The gateway tool currently writes SQLite directly. Route Hermes writes through the authenticated Controller boundary with ownership enforced. Read-only lookup by submission key is missing from the gateway and the Controller revival code and is required for D40. |
 | `start_attempt`, `dispatch_task` | With `MCP_GATEWAY_CONTROLLER_URL` set they call Controller HTTP. Without it, start writes SQLite and dispatch refuses. Dispatch takes a Controller attempt ID, prompt and validation command and returns placement details. D40 needs receipt-backed read-back and Controller-enforced execution input policy; project task-level state to the client. Require authenticated upstream routing and fail closed if it is unavailable. |
 | `get_task`, `get_task_events`, `list_tasks` | These currently read SQLite. Reads expose task state and event metadata; event payloads and intake keys are absent from the MCP projection. `list_tasks` lists all tasks and cannot recover a lost intake response reliably. The HTTP API has `GET /v1/tasks/{id}/attempts`; the gateway has no corresponding tool. D40 needs principal-scoped reads of intake identity, active attempt, action receipts, reconciliation and release state, and result references. Protected recovery observations remain operator-only. |
 | `cancel_task`, Controller `POST /v1/tasks/{id}/cancel` | Both currently call the store cancellation operation, which updates task state and adds an event. Running cancellation, outcome read-back and settlement are R5 requirements. |
@@ -185,7 +192,7 @@ correlation identifiers and exclude secrets, full arguments and result bodies.
 | Event | Read-back before any further write |
 | --- | --- |
 | Lost reply or link timeout | Recover intake by key if the task ID is missing. Otherwise inspect the bound task, attempt and exact stage receipt. Keep uncertainty open if the record is absent or conflicting. |
-| Duplicate submit or concurrent runner | Serialize locally and rely on authoritative intake uniqueness to contain duplicate delivery. Equal payloads refer to one task; mismatched payloads produce a conflict. Adopt only the task proved by lookup. |
+| Duplicate submit or concurrent runner | Serialize locally. Store key uniqueness limits intake to one row per key. D40 requires exact field and principal matching, with a conflict on mismatch. Adopt the existing task only after the required read-only lookup verifies that binding. |
 | Gateway restart | Reauthenticate and resume reads against the authoritative Controller. The gateway keeps no authoritative action outcome in memory. Disable mutation replay on reconnect, including client or proxy retries. |
 | Controller restart | Reconstruct task, execution, cancellation, result and release progress from durable records. For a pending external effect the Controller operator checks the original Proxmox, Kubernetes and run records before classifying the outcome. Never replay an unresolved `UNKNOWN`. |
 | Hermes restart | Recover the active attempt, IDs and action intents from durable Kanban state. Read back each possibly sent stage before claiming more work. A restarted card runner retains the same attempt ID. |
@@ -199,10 +206,11 @@ per-attempt worker authentication, and running cancellation and failure
 settlement. Settle all 18 legacy `UNKNOWN` rows from the original platform records (10
 execution handles, five capacity records, three release records), with
 owner-confirmed scope for any live step. Check the actual Controller's Proxmox
-ACL with a read-only export and the offline checker. If wider than the needed
-worker pool and template access, require an owner-approved restricted
-replacement and verify its effective scope before use. Identify the clone
-template and Kubernetes state; keep the W12 template rebuild on hold.
+ACL with a read-only export and the offline checker. If the scope is wider than
+the worker range and template require, the owner alone replaces the token under
+exact confirmation. Use a restricted token and resource pool, and verify their
+effective scope before use. Identify the clone template and Kubernetes state.
+The W12 template rebuild stays on hold.
 The integration capabilities above and the separate Hermes deployment gates
 need evidence before onboarding the guest.
 
@@ -244,5 +252,8 @@ need evidence before onboarding the guest.
 - May other clients submit tasks in service, or must every task enter through
   a Kanban card? The draft assumes Hermes exclusively submits its own mapped
   tasks and that other clients cannot mutate them.
-- What worker network policy must the Controller enforce before the live
-  probes? The W12 containment acceptance covered the frozen path.
+- What worker network containment must the Controller enforce before live
+  probes? For W12 only, the owner accepted the residual risk of proceeding
+  without a worker-containment procedure. The W12 procedure remains open and
+  absent. See the [W12 owner decision](w12-owner-decisions-20261101.md) and
+  [gates register](../runbooks/w12-gates-and-open-items.md).
