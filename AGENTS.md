@@ -44,10 +44,11 @@ Routing follows the owner's 2026-11-18 model and reasoning-effort decisions:
   no GitHub credentials; it returns a patch that the
   orchestrator imports as a signed commit. Keep exactly one implementation
   writer per write surface.
-- **Review, always a non-author session on an exact frozen SHA:** a separate
-  `<impl-guest>` session with `gpt-6.2-astra` at `ultra`, and, for non-trivial code changes, also codex-b
-  `gpt-6.2-astra` at `ultra` through `/usr/local/bin/homelab-codex-batch` with no
-  arguments. A documentation-only change needs one approving `<impl-guest>` review.
+- **Review, always a non-author session on an exact frozen SHA:** the owner's
+  2026-11-30 decision sets both reviewers to `gpt-6-astra` at `ultra`, superseding
+  the 2026-11-18 reviewer model. Use a separate `<impl-guest>` session and, for
+  non-trivial code changes, also codex-b through `/usr/local/bin/homelab-codex-batch`
+  with no arguments. A documentation-only change needs one approving `<impl-guest>` review.
 - **The codex-b entry is B-only;** do not try codex-a, another model, or a lower
   effort after quota/auth/network failure. Record a pending review gate instead
   of inventing an approval. No reviewer substitute is adopted
