@@ -1193,7 +1193,7 @@ def workers(expected=None, proc=None):
                 record.write_bytes(original.replace(b') S ', b') ' + state + b' '))
                 self.assert_probe_status(2)
 
-    def test_probe_validates_process_and_thread_stat_suffix(self):
+    def test_probe_validates_process_and_thread_stat_prefix(self):
         listener, worker = self.worker_pair()
         self.terminal_group(listener, thread_state='S')
         thread = listener / 'task/303'
@@ -1210,9 +1210,9 @@ def workers(expected=None, proc=None):
             ('two spaces', b'plain', full.replace(b' S ', b'  S '), False),
             ('empty field', b'plain', full.replace(b' 7 8 ', b' 7  8 '), False),
             ('non-numeric field', b'plain', full.replace(b' 7 8 ', b' +7 8 '), False),
-            ('trailing bytes', b'plain', full + b' invalid\n', False),
-            ('trailing space', b'plain', full + b' \n', False),
-            ('two newlines', b'plain', full + b'\n\n', False),
+            ('trailing bytes', b'plain', full + b' ignored\n', True),
+            ('two newlines', b'plain', minimum + b'\n\n', True),
+            ('invalid starttime token', b'plain', minimum + b'ignored\n', False),
             ('short record', b'plain', minimum.rsplit(b' ', 1)[0] + b'\n', False),
         ]
         for control in (b'\x1c', b'\x1d', b'\x1e', b'\x1f'):
@@ -1229,6 +1229,34 @@ def workers(expected=None, proc=None):
                 with self.subTest(reader=entry.name, case=label):
                     (entry / 'stat').write_bytes(entry.name.encode('ascii') + b' (' + name + b')' + tail)
                     self.assert_probe_status(expected if valid else 2)
+            if entry == worker:
+                shutil.rmtree(worker)
+                (listener / 'exe').unlink()
+
+    def test_probe_ignores_trailing_space_and_accepts_padded_starttime(self):
+        listener, worker = self.worker_pair()
+        executable = self.install / 'bin/Runner.Listener'
+        self.terminal_group(listener, thread_state='S')
+        thread = listener / 'task/303'
+        (thread / 'exe').symlink_to(executable)
+        (listener / 'exe').symlink_to(executable)
+
+        for label, entry, expected in (('Worker', worker, 0),
+                                       ('Listener thread', thread, 10),
+                                       ('terminal singleton', listener, 10)):
+            record = entry / 'stat'
+            prefix, _ = record.read_bytes().rstrip(b'\n').rsplit(b' ', 1)
+            if entry == listener:
+                # Set field 20 to one and remove the task listing so only the
+                # bounded singleton path can prove that the Listener exited.
+                prefix = prefix.rsplit(b' ', 2)[0] + b' 1 0'
+                shutil.rmtree(listener / 'task')
+            suffix = b' 0' * 30
+            for start, ending in ((b'100', b'\n'), (b'100', b' \n'),
+                                  (b'0' * 18 + b'100', b'\n')):
+                with self.subTest(reader=label, start=start, ending=ending):
+                    record.write_bytes(prefix + b' ' + start + suffix + ending)
+                    self.assert_probe_status(expected)
             if entry == worker:
                 shutil.rmtree(worker)
                 (listener / 'exe').unlink()
@@ -1263,16 +1291,21 @@ def workers(expected=None, proc=None):
                 singleton()
         record.write_bytes(terminal + b' \xff\n')
         self.assertEqual(singleton(), (b'Z', *pin))
-        for reader in readers[:2]:
-            with self.subTest(case='invalid suffix', reader=readers.index(reader)):
-                with self.assertRaises(ValueError):
-                    reader()
+        self.assertEqual(readers[0](), pin)
+        self.assertEqual(readers[1](), (b'Z', *pin))
+
+        padded_start = b'0' * 18 + fields[19]
+        record.write_bytes(prefix + b' '.join([b'Z', *fields[1:19], padded_start]) + b'\n')
+        self.assertEqual(readers[0](), (pin[0], padded_start))
+        self.assertEqual(readers[1](), (b'Z', pin[0], padded_start))
+        self.assertEqual(singleton(), (b'Z', pin[0], padded_start))
 
         for index, invalid, affected in (
             (0, b'\xff', readers), (0, b'Q', readers), (0, b'RS', readers),
             (1, b'\xd9\xa1', readers), (1, b'2147483648', readers),
             (2, b'\xff', readers), (17, b'+1', (singleton,)),
             (17, b'2147483648', (singleton,)), (19, b'18446744073709551616', readers),
+            (19, b'00018446744073709551616', readers),
         ):
             malformed = fields.copy()
             malformed[index] = invalid

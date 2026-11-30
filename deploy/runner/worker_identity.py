@@ -19,7 +19,7 @@ PROC = Path('/proc')
 STAT_STATES = b'RSDZTtWXxKPI'
 STAT_NUMBER = br'(?: -?[0-9]+)'
 STAT_FIELDS = br' [' + STAT_STATES + br']' + STAT_NUMBER + br'{19}'
-STAT_TAIL = re.compile(STAT_FIELDS + STAT_NUMBER + br'*\n?\Z')
+STAT_TAIL = re.compile(STAT_FIELDS + br'(?=[ \n]|\Z)')
 STAT_SINGLETON_TAIL = re.compile(STAT_FIELDS + br'(?= |\n?\Z)')
 STAT_INT_MAX = b'2147483647'
 STAT_STARTTIME_MAX = b'18446744073709551615'
@@ -143,13 +143,14 @@ def identity(expected=None, expected_uid=None):
 
 
 def within_decimal_bound(value, maximum):
-    # Compare decimal width before comparing digits to keep the pins as bytes.
+    # Compare the magnitude without changing the byte strings used as pins.
+    value = value.lstrip(b'0')
     return (len(value), value) <= (len(maximum), maximum)
 
 
 def parse_stat(data, pid_prefix, message='invalid terminal process record', *, prefix_only=False):
     # The expected PID and opening '(' anchor comm. Its bytes are opaque
-    # through the final ')'. The singleton reader only validates through field 22.
+    # through the final ')'. The stat fields after starttime are ignored.
     prefix, separator, tail = data.rpartition(b')')
     pid = pid_prefix[:-2]
     pattern = STAT_SINGLETON_TAIL if prefix_only else STAT_TAIL
@@ -158,7 +159,7 @@ def parse_stat(data, pid_prefix, message='invalid terminal process record', *, p
             not pid.isdigit() or not within_decimal_bound(pid, STAT_INT_MAX) or
             not match):
         raise ValueError(message)
-    fields = tail[1:match.end()].removesuffix(b'\n').split(b' ', 20)
+    fields = tail[1:match.end()].split(b' ')
     if (not fields[1].isdigit() or not fields[19].isdigit() or
             not within_decimal_bound(fields[1], STAT_INT_MAX) or
             not within_decimal_bound(fields[19], STAT_STARTTIME_MAX)):
