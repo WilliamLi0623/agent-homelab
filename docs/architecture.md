@@ -1,11 +1,21 @@
 # Architecture
 
-## No-Controller scheduler direction (D38)
+## D40 direction
 
-The 2026-10-12/13 decision moves scheduling to Hermes Kanban and its profiles. This
-table records responsibilities in the selected design. Ops MCP, the native run
-agent and offline scorer have source implementations; Hermes configuration is
-still templates. Their presence does not establish installed enforcement or
+Hermes Kanban owns scheduling, card priority and control. The Controller
+(LXC210) owns execution and alone provisions and releases workers, starts and
+cancels runs, and collects results. Hermes reaches it at task level through the
+MCP gateway. Each card attempt maps to one Controller task and mirrors its
+execution state. The connection is undeployed. See the
+[D40 decision](design/controller-kanban-boundary-owner-decision-20261110.md)
+and [draft mapping](design/hermes-controller-card-task-mapping.md).
+
+## Frozen D38 worker path
+
+The 2026-10-12/13 D38 decision assigned the responsibilities below. D40
+superseded its execution path. The D38 worker path and W12 are frozen and
+preserved. Ops MCP, the native run agent and offline scorer have source
+implementations. Hermes configuration is still templates. Their presence does not establish installed enforcement or
 end-to-end execution. See the [source overview](../README.md) and
 [current state](CURRENT_STATE.md) for component status and acceptance gates.
 
@@ -15,10 +25,11 @@ end-to-end execution. See the [source overview](../README.md) and
 | Execute | `homelab-ops-mcp` tools and forced-command `homelab-run-agent` | The MCP tools provide the worker operations; the forced-command runner starts, cancels and collects runs. Worker instances use VMIDs 3000-3899; VM101 remains a special runner. |
 | Enforce | Platform boundary | The codex-workers Proxmox pool and restricted token, tag checks, SSH forced commands, per-run isolation and deployment-configured limits constrain actions independently of agent prompts. Hermes does not call Proxmox or K3s directly. |
 
-The legacy Controller in LXC210 accepts no new tasks and is preserved, not destroyed.
+LXC210 and its database are preserved. The designated D39 revival lane alone
+operates or submits work to it before connection.
 An unknown outcome is settled by reading the platform's own record (Proxmox tags or
 run-agent records); it is never permission to repeat a mutation. See [current state](CURRENT_STATE.md)
-for D38 scope. The [Hermes template guide](../deploy/hermes/README.md) names the
+for D39 and D40 gates. The [Hermes template guide](../deploy/hermes/README.md) names the
 pinned capability evidence, profile restrictions and outstanding live probes.
 
 The production ops SSH adapter refuses run starts with
@@ -40,7 +51,7 @@ Source policy and reported hardening do not close A01/C-01 or prove runner isola
 
 ## Legacy V3 architecture and code snapshot
 
-> **Status: frozen historical snapshot.** Superseded by the D38 overview above.
+> **Status: historical V3 snapshot.** See the D40 direction above.
 > Controller and agentd refuse startup by default; the owner's explicit break-glass
 > is described in the [frozen disposition](migration/frozen-audit-disposition-2026-10-14.md#legacy-go-executable-guard-n02).
 > The retained body below describes the old line, not a supported setup.

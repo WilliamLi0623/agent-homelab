@@ -1,9 +1,9 @@
 # V3 recovery
 
-> **Status: frozen legacy recovery guide.** Superseded by the
-> [no-Controller recovery contract](runbooks/noncontroller-recovery.md), whose
-> activation and RC-1 through RC-7 acceptance remain open. Preserve this body as
-> historical evidence; it is not the current backup/restore procedure.
+> **Status: frozen legacy recovery guide.** The
+> [D38 recovery contract](runbooks/noncontroller-recovery.md) is also frozen
+> and preserved. See the [D40 direction](design/controller-kanban-boundary-owner-decision-20261110.md)
+> and [current state](CURRENT_STATE.md) for the revival and connection gates.
 
 Rule (design intent): persist intent before every infrastructure mutation; a
 timeout or interrupted process must produce `UNKNOWN`, never an automatic replay.

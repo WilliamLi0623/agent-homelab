@@ -1,6 +1,9 @@
 # Coordinated recovery for the no-Controller path
 
-WP-10 / C-10, source contract dated 2026-10-15. **Activation remains blocked.**
+WP-10 / C-10, source contract dated 2026-10-15. **Frozen D38 contract.**
+[D40](../design/controller-kanban-boundary-owner-decision-20261110.md) assigns
+execution to the Controller. The D38 recovery procedure is preserved and its
+activation remains on hold.
 This is an offline recovery specification, not an installer or executable backup,
 restore, upgrade or resume tool. The tests use synthetic files and fake adapters;
 no real backup, service or guest is inspected. The old

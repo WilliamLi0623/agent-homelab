@@ -1,8 +1,12 @@
 # homelab-ops-mcp
 
+This tool is part of the frozen and preserved D38 worker path.
+[D40](../../docs/design/controller-kanban-boundary-owner-decision-20261110.md)
+assigns execution to the Controller. The Hermes connection is undeployed.
+
 ## Proxmox transport
 
-The supported Hermes configuration uses an **origin-only**
+The preserved D38 Hermes configuration uses an **origin-only**
 `HOMELAB_OPS_MCP_PVE_BASE_URL`, e.g. `https://pve-node.example.invalid:8006`.
 Do not append `/api2/json`: the HTTP adapter appends it when building each
 request. The offline Hermes contract rejects path prefixes (the lower-level

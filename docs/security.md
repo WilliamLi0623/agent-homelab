@@ -2,9 +2,9 @@
 
 > **Status: frozen legacy security snapshot.** Superseded for current work by
 > [SECURITY.md](../SECURITY.md), [AGENTS.md](../AGENTS.md), the
-> [D38 architecture](architecture.md) and [CI hardening gates](ci-runner-hardening.md).
+> [D40 architecture](architecture.md) and [CI hardening gates](ci-runner-hardening.md).
 > The body below describes the preserved Controller/Session line; it does not
-> establish security acceptance of the no-Controller path.
+> establish security acceptance of the D40 connection.
 
 Current CI policy and the unverified owner prerequisites are documented in
 [Self-hosted CI runner prerequisites](ci-runner-hardening.md). On 2026-11-10
@@ -24,14 +24,11 @@ check enforcement remain unverified owner steps. A01/C-01 remains open end to en
 > **Frozen legacy guide:** The remainder of this document describes the preserved
 > Controller/K3s security model. Those documents, services and bootstrap scripts
 > are frozen archival material, **not the supported installation**, and **must not
-> be used for new setups**. The selected design uses Hermes Kanban for planning
-> and scheduling, `homelab-ops-mcp` for worker operations and the forced-command
-> `homelab-run-agent` for execution. See the [public overview](../README.md),
-> [architecture](architecture.md) and [Hermes templates](../deploy/hermes/README.md)
-> for source status and open gates. The repository is a work in progress, not yet
-> a turnkey reproducible install; its replication plan is being designed. This
-> historical guide does not establish security or deployment acceptance for the
-> no-Controller path. The legacy Controller accepts no new tasks.
+> be used for new setups**. D40 assigns scheduling to Hermes Kanban and execution
+> to the Controller via the task-level MCP gateway. The connection is
+> undeployed. The D38 worker path is frozen and preserved. See the
+> [architecture](architecture.md) and [current state](CURRENT_STATE.md) for
+> source status and connection gates.
 
 The dynamic-worker Proxmox identity (`PROXMOX_TOKEN`) is meant to be limited to
 dynamic VMIDs 3000–3899, and the Controller's capacity manager allocates only in

@@ -1,9 +1,8 @@
 # Self-hosted task UI
 
 > **Status: frozen Controller UI integration.** Superseded by the
-> [D38 architecture](../architecture.md) and [current state](../CURRENT_STATE.md).
-> The retained UI/BFF instructions do not install the no-Controller design or
-> authorize new Controller tasks.
+> [D40 architecture](../architecture.md) and [current state](../CURRENT_STATE.md).
+> The retained UI/BFF instructions authorize no Controller submissions.
 
 The self-hosted operator interface is a static React application served behind
 a private HTTPS or Tailscale reverse proxy. The browser talks only to the UI

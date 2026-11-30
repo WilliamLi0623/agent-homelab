@@ -1,8 +1,8 @@
 # V3 deployment gates
 
 > **Status: frozen legacy deployment guide.** Superseded by the
-> [D38 architecture](architecture.md), [Hermes templates](../deploy/hermes/README.md)
-> and [offline prerequisites](provisioning/prerequisites.md). Do not use this body
+> [D40 architecture](architecture.md) and the
+> [connection gates](design/hermes-controller-card-task-mapping.md#connection-gates-and-acceptance). Do not use this body
 > for new setups. Controller and agentd refuse startup by default; only the owner
 > may authorize the [documented break-glass](migration/frozen-audit-disposition-2026-10-14.md#legacy-go-executable-guard-n02).
 

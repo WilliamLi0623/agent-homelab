@@ -3,15 +3,16 @@
 C-07 is **partial**. This package makes missing prerequisites detectable; it
 does not establish a reproducible Hermes installation or authorize deployment.
 The [revision 1 schema](../../artifacts/manifest.schema.json) and
-[unresolved example](../../artifacts/manifest.example.json) are the D38 offline
-artifact contract. The example deliberately contains no fabricated digests,
-complete Hermes dependency lock, or claims about available binaries.
+[unresolved example](../../artifacts/manifest.example.json) are the offline
+artifact contract for the frozen D38 path. The example deliberately contains
+no fabricated digests, complete Hermes dependency lock, or claims about
+available binaries.
 
 The root [versions.lock](../../versions.lock) is a **legacy V3/Controller
 inventory**, not an authoritative D38 lock. Its mutable image names, unresolved
 entries and version strings cannot establish artifact identity. The preflight
 does not read it. Root `config.example.yaml` is also not operational input for
-the active ops server and is never consumed by this tool.
+the frozen D38 ops server and is never consumed by this tool.
 
 ## Use and outcomes
 
@@ -173,7 +174,7 @@ are explicit regular-file inputs bounded to 1 MiB; no directories are scanned.
 ## Active ops inputs and private state
 
 The names below come from [`LoadConfig`](../../internal/opsmcp/server.go) in the
-active ops server. `site.ops_inputs` must declare precisely this set, once each.
+D38 ops server. `site.ops_inputs` must declare precisely this set, once each.
 It is a prerequisite checklist, not an environment file; values do not belong in
 the manifest. Unknown names and omissions are invalid.
 
