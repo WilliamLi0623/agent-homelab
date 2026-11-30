@@ -67,7 +67,7 @@ func TestRestartCannotReplayADeleteHiddenInNodeVerification(t *testing.T) {
 	deletes := 0
 	runtime := k3s.NewKubernetesRuntime(k3s.KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", WorkerImage: "worker", ServiceAccount: "worker", Token: "synthetic", HTTPClient: &http.Client{Transport: syntheticTransport(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
-			return syntheticReply(200, `{"metadata":{"name":"node"}}`)
+			return syntheticReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node"}}`)
 		}
 		deletes++
 		if deletes == 1 {
@@ -123,7 +123,7 @@ func storedCompletionFixture(t *testing.T, deleteStatus func(deletes int) int, j
 		case jobGone(deletes):
 			return syntheticReply(404, `{}`)
 		}
-		return syntheticReply(200, `{"metadata":{"name":"`+r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]+`","uid":"original-uid","labels":{"task_id":"`+task.ID+`","attempt_id":"`+attempt.ID+`","executor":"k3s"}},"status":{"active":1}}`)
+		return syntheticReply(200, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]+`","uid":"original-uid","labels":{"task_id":"`+task.ID+`","attempt_id":"`+attempt.ID+`","executor":"k3s"}},"status":{"active":1}}`)
 	})}})
 	jobID := runtime.JobName(task.ID, attempt.ID)
 	operation, err := db.BeginExecutionOperation(ctx, "job-1", store.ExecutionOperationObserve, string(k3s.HandleRunning))

@@ -7,6 +7,7 @@ import (
 
 	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 // P18 cell (c) duplicate dispatch / lost dispatch response: the same attempt
@@ -81,42 +82,37 @@ func TestP18DefiniteCreateFailureReleasesClaimOnceAndAllowsFreshDispatch(t *test
 
 // P18 cell C18 (rejection -> cleanup -> re-dispatch, release lineage): a
 // rejected Job create releases the first worker (full teardown, release
-// progress DONE). Re-dispatching the same attempt then claims a SECOND worker.
-// Releasing that second worker must tear it down; it must not be treated as
-// already released because of the first worker's DONE record.
-//
-// KNOWN DEFECT P18-D8: release progress is keyed by (task, attempt) only and
-// the deterministic generation and lowest free VMID make the second claim
-// carry the same identity, so EnsureReleaseProgress returns the old DONE row
-// and CapacityAdapter.Release deletes the second claim without running a
-// single teardown step. The second worker VM is leaked and its ledger row gone.
-func TestP18RedispatchAfterRejectedCreateTearsDownTheSecondWorker(t *testing.T) {
-	p18KnownDefect(t, "P18-D8")
+// progress DONE). Release progress is keyed by (task, attempt) and the
+// deterministic generation and lowest free VMID would give a second worker the
+// same identity, so its release could be mistaken for the first one's
+// (formerly known defect P18-D8: the second claim was deleted without
+// teardown). Re-dispatching a released attempt is therefore refused before any
+// second worker is claimed or created; a new attempt is required.
+func TestP18RedispatchAfterRejectedCreateClaimsNoSecondWorker(t *testing.T) {
 	database, _, task, attempt := p18Fixture(t)
 	proxmox := &adapterRuntime{}
 	teardown := &adapterReleaseOps{}
 	adapter := NewCapacityAdapterWithConfig(database, capacity.NewManager(proxmox, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{TemplateVMID: 3900, Priority: 1, ReleaseOperations: teardown})
-	kubernetes := &p18Runtime{createErr: errors.New("admission rejected")}
+	kubernetes := &p18Runtime{createErr: k3s.ErrRejected}
 	broker := New(adapter, k3s.New(kubernetes, database))
-	if _, err := broker.Dispatch(context.Background(), p18Request(task, attempt)); err == nil {
-		t.Fatal("setup: Dispatch() succeeded on a rejected create")
+	if _, err := broker.Dispatch(context.Background(), p18Request(task, attempt)); !errors.Is(err, k3s.ErrRejected) {
+		t.Fatalf("setup: Dispatch() = %v, want the definite create refusal", err)
 	}
 	firstTeardown := len(teardown.order)
-	if proxmox.createCalls != 1 || firstTeardown == 0 {
-		t.Fatalf("setup: worker creates=%d teardown steps=%d, want one worker created and torn down by the cleanup", proxmox.createCalls, firstTeardown)
+	if proxmox.createCalls != 1 || firstTeardown == 0 || kubernetes.created != 1 {
+		t.Fatalf("setup: worker creates=%d teardown steps=%d job creates=%d, want one worker created and torn down", proxmox.createCalls, firstTeardown, kubernetes.created)
+	}
+	if _, err := database.GetCapacityClaim(context.Background(), task.ID, attempt.ID); !errors.Is(err, store.ErrCapacityClaimNotFound) {
+		t.Fatalf("setup: first claim not released: %v", err)
 	}
 	kubernetes.createErr = nil
-	dispatch, err := broker.Dispatch(context.Background(), p18Request(task, attempt))
-	if err != nil {
-		t.Fatalf("setup: re-dispatch = %v", err)
+	if _, err := broker.Dispatch(context.Background(), p18Request(task, attempt)); !errors.Is(err, store.ErrCapacityAttemptReleased) {
+		t.Fatalf("re-dispatch of a released attempt = %v, want ErrCapacityAttemptReleased", err)
 	}
-	if proxmox.createCalls != 2 {
-		t.Fatalf("setup: worker creates=%d, want a second worker for the re-dispatch", proxmox.createCalls)
+	if proxmox.createCalls != 1 || proxmox.startCalls != 1 || kubernetes.created != 1 || len(teardown.order) != firstTeardown {
+		t.Fatalf("re-dispatch reached the platform: worker creates=%d starts=%d job creates=%d teardown=%v", proxmox.createCalls, proxmox.startCalls, kubernetes.created, teardown.order)
 	}
-	if _, err := broker.Complete(context.Background(), dispatch); err != nil {
-		t.Fatalf("Complete() = %v", err)
-	}
-	if got := len(teardown.order) - firstTeardown; got != firstTeardown {
-		t.Fatalf("second worker VMID %d teardown steps = %d, want %d: completion skipped the teardown (order=%v)", dispatch.Claim.VMID, got, firstTeardown, teardown.order)
+	if _, err := database.GetCapacityClaim(context.Background(), task.ID, attempt.ID); !errors.Is(err, store.ErrCapacityClaimNotFound) {
+		t.Fatalf("refused re-dispatch left a claim: %v", err)
 	}
 }

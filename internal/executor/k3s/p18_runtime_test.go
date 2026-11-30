@@ -33,7 +33,7 @@ func TestP18CreateJobLostResponseIsUnknownAndRetryDoesNotPostAgain(t *testing.T)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"metadata":{"name":"` + jobName("task-1", "attempt-1") + `","uid":"accepted-uid","labels":{"task_id":"task-1","attempt_id":"attempt-1","executor":"k3s","kueue.x-k8s.io/queue-name":"default"}}}`))
+			_, _ = w.Write([]byte(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"` + jobName("task-1", "attempt-1") + `","uid":"accepted-uid","labels":{"task_id":"task-1","attempt_id":"attempt-1","executor":"k3s","kueue.x-k8s.io/queue-name":"default"}}}`))
 			return
 		}
 		posts.Add(1)
@@ -130,7 +130,7 @@ func TestP18CrashBetweenJobCreateAndHandleRecordAdoptsExistingJob(t *testing.T) 
 			return
 		}
 		manifest.Metadata["uid"] = "accepted-uid"
-		accepted, _ = json.Marshal(map[string]any{"metadata": manifest.Metadata, "status": map[string]int{"active": 1}})
+		accepted, _ = json.Marshal(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": manifest.Metadata, "status": map[string]int{"active": 1}})
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write(accepted)
 	}))

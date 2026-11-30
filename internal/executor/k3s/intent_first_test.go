@@ -118,7 +118,7 @@ func TestCancelLostBetweenSubmissionAndOutcomeIsNotReplayedAfterRestart(t *testi
 	if _, _, err := db.RecordExecutionHandle(ctx, task.ID, attempt.ID, executorName, "job", string(HandleRunning)); err != nil {
 		t.Fatal(err)
 	}
-	jobBody := `{"metadata":{"name":"job","uid":"uid","labels":{"task_id":"` + task.ID + `","attempt_id":"` + attempt.ID + `","executor":"k3s"}},"status":{"active":1}}`
+	jobBody := `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"job","uid":"uid","labels":{"task_id":"` + task.ID + `","attempt_id":"` + attempt.ID + `","executor":"k3s"}},"status":{"active":1}}`
 	deletes := 0
 	crash := true
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {

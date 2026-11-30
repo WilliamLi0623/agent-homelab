@@ -137,6 +137,15 @@ func (c *ResultConsumer) releaseCompletedAttempt(ctx context.Context, input Comp
 			progressErr == nil && progress.Step == store.ReleaseStepDone && progress.State == store.ReleaseStateCompleted {
 			return nil
 		}
+		// The release reached DONE and deleted its claim, but its admission
+		// was not settled yet: settle it from the completed-release record.
+		if handleErr == nil && handle.TaskID == input.TaskID && handle.OperationKind == store.ExecutionOperationRelease && handle.OperationID != "" &&
+			progressErr == nil && progress.Step == store.ReleaseStepDone && progress.State == store.ReleaseStateCompleted {
+			if err := c.store.EndExecutionRelease(ctx, input.TaskID, input.AttemptID); err != nil {
+				return fmt.Errorf("%w: settle completed release admission: %v", ErrCompletionReleasePending, err)
+			}
+			return nil
+		}
 		return fmt.Errorf("%w: completed release evidence missing", ErrCompletionReleasePending)
 	}
 	if err != nil {

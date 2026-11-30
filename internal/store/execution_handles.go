@@ -204,23 +204,22 @@ func (s *Store) BeginExecutionOperation(ctx context.Context, externalID, kind, e
 		return "", fmt.Errorf("begin execution operation intent: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	handleID, err := soleHandleByExternalID(ctx, tx, externalID)
+	if err != nil {
+		return "", err
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE execution_handles SET state = ?, op_id = ?, op_kind = ?
- WHERE external_id = ? AND state = ? AND op_id = ''
+ WHERE id = ? AND external_id = ? AND state = ? AND op_id = ''
  AND NOT EXISTS (
    SELECT 1 FROM release_progress p JOIN task_attempts a ON a.id = execution_handles.attempt_id
    WHERE p.task_id = a.task_id AND p.attempt_id = a.id AND p.step <> ?
- )`, ExecutionHandleUnknown, operationID, kind, externalID, expectedState, ReleaseStepNone)
+ )`, ExecutionHandleUnknown, operationID, kind, handleID, externalID, expectedState, ReleaseStepNone)
 	if err != nil {
 		return "", fmt.Errorf("record execution operation intent: %w", err)
 	}
 	changed, err := result.RowsAffected()
 	if err != nil {
 		return "", fmt.Errorf("count execution operation intent: %w", err)
-	}
-	if changed > 1 {
-		// The external identity is unique only per executor: it does not
-		// name one handle, so no intent is recorded on any of them.
-		return "", ErrExecutionHandleConflict
 	}
 	if changed == 1 {
 		if err := tx.Commit(); err != nil {
@@ -248,6 +247,25 @@ func (s *Store) BeginExecutionOperation(ctx context.Context, externalID, kind, e
 
 type executionReleaseQueryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// soleHandleByExternalID resolves an external identity to exactly one handle
+// before anything is written. The schema makes the identity unique only per
+// executor: when it names several handles, the write is refused rather than
+// applied to whichever row happens to qualify.
+func soleHandleByExternalID(ctx context.Context, tx *sql.Tx, externalID string) (string, error) {
+	var count int
+	var id sql.NullString
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*), MIN(id) FROM execution_handles WHERE external_id = ?", externalID).Scan(&count, &id); err != nil {
+		return "", fmt.Errorf("resolve execution handle: %w", err)
+	}
+	switch {
+	case count == 0:
+		return "", ErrExecutionHandleNotFound
+	case count > 1:
+		return "", ErrExecutionHandleConflict
+	}
+	return id.String, nil
 }
 
 // unfinishedExecutionRelease reports release progress that left NONE (a step
@@ -352,17 +370,17 @@ func (s *Store) UpdateExecutionHandleStateIf(ctx context.Context, externalID, ex
 		return fmt.Errorf("begin execution handle update: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	result, err := tx.ExecContext(ctx, "UPDATE execution_handles SET state = ? WHERE external_id = ? AND state = ? AND op_id = ''", state, externalID, expectedState)
+	handleID, err := soleHandleByExternalID(ctx, tx, externalID)
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, "UPDATE execution_handles SET state = ? WHERE id = ? AND external_id = ? AND state = ? AND op_id = ''", state, handleID, externalID, expectedState)
 	if err != nil {
 		return fmt.Errorf("update execution handle: %w", err)
 	}
 	count, err := result.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("count execution handle update: %w", err)
-	}
-	if count > 1 {
-		// Not one handle: write nothing.
-		return ErrExecutionHandleConflict
 	}
 	if count == 1 {
 		if err := tx.Commit(); err != nil {

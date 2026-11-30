@@ -247,10 +247,19 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 		return ErrCapacityReleaseUnsafe
 	}
 	if progress.Step == store.ReleaseStepDone && progress.State == store.ReleaseStateCompleted {
-		if err := a.settleAdmission(ctx, claim); err != nil {
+		// A claim found next to an earlier DONE is the released one only
+		// while that release still holds the admission: it deletes its claim
+		// before settling the admission. Any other claim (one recorded after
+		// the release settled, or next to a release that completed before
+		// admissions existed) cannot be attributed to it and is kept for
+		// reconciliation; the completed release still fences execution.
+		if err := a.releaseHoldsAdmission(ctx, claim); err != nil {
+			if settleErr := a.settleAdmission(ctx, claim); settleErr != nil {
+				return settleErr
+			}
 			return err
 		}
-		return a.deleteReleasedClaim(ctx, claim)
+		return a.finishRelease(ctx, claim)
 	}
 	// Admission: before any release step may submit, the release takes the
 	// one exclusive admission on the attempt's execution handle, durably and
@@ -297,10 +306,7 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 			if _, err := a.store.AdvanceReleaseProgress(ctx, claim.TaskID, claim.AttemptID, occurrence, store.ReleaseStepDone, store.ReleaseStateCompleted, ""); err != nil {
 				return err
 			}
-			if err := a.settleAdmission(ctx, claim); err != nil {
-				return err
-			}
-			return a.deleteReleasedClaim(ctx, claim)
+			return a.finishRelease(ctx, claim)
 		}
 	}
 	node := capacity.Node{VMID: claim.VMID, Generation: claim.Generation, TaskID: claim.TaskID, AttemptID: claim.AttemptID, KubeNode: claim.KubeNode, State: capacity.NodeStopped}
@@ -368,10 +374,32 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 	if _, err := a.store.AdvanceReleaseProgress(ctx, claim.TaskID, claim.AttemptID, occurrence, store.ReleaseStepDone, store.ReleaseStateCompleted, ""); err != nil {
 		return err
 	}
-	if err := a.settleAdmission(ctx, claim); err != nil {
+	return a.finishRelease(ctx, claim)
+}
+
+// finishRelease removes the released claim and then settles the admission.
+// While the admission is held, a claim next to DONE is attributable to this
+// release; a crash after the claim deletion leaves only the admission, which
+// recovery settles from the DONE record without a claim.
+func (a *CapacityAdapter) finishRelease(ctx context.Context, claim Claim) error {
+	if err := a.deleteReleasedClaim(ctx, claim); err != nil {
 		return err
 	}
-	return a.deleteReleasedClaim(ctx, claim)
+	return a.settleAdmission(ctx, claim)
+}
+
+// releaseHoldsAdmission reports whether the attempt's RELEASE admission is
+// still held, the only durable evidence that ties a present claim to a
+// release that already reached DONE.
+func (a *CapacityAdapter) releaseHoldsAdmission(ctx context.Context, claim Claim) error {
+	handle, err := a.store.GetExecutionHandle(ctx, claim.AttemptID)
+	if err != nil {
+		return fmt.Errorf("%w: claim next to a completed release has no attributable admission: %v", ErrCapacityLedgerReconciliation, err)
+	}
+	if handle.TaskID != claim.TaskID || handle.OperationKind != store.ExecutionOperationRelease || handle.OperationID == "" {
+		return fmt.Errorf("%w: claim %s next to a completed release cannot be attributed to it; kept for reconciliation", ErrCapacityLedgerReconciliation, claim.ID)
+	}
+	return nil
 }
 
 // settleAdmission releases the execution admission of a completed release.

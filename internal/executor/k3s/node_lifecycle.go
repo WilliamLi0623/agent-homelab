@@ -68,7 +68,7 @@ func (r *KubernetesRuntime) Cordon(ctx context.Context, node string) error {
 	if err != nil {
 		return err
 	}
-	if reply.Metadata.Name != node || reply.Spec.Unschedulable == nil || !*reply.Spec.Unschedulable {
+	if reply.Kind != "Node" || reply.Metadata.Name != node || reply.Spec.Unschedulable == nil || !*reply.Spec.Unschedulable {
 		return fmt.Errorf("%w: the reply does not show Node %q cordoned", ErrUnknown, node)
 	}
 	return nil
@@ -155,7 +155,7 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 	err := r.exchange(ctx, http.MethodGet, jobPath, nil, &job, true)
 	jobUID := ""
 	if err == nil {
-		if job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+		if !job.isBatchJob() || job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 			return errors.New("Kubernetes execution identity mismatch during cleanup")
 		}
 		if bound {
@@ -195,7 +195,7 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 			return jobErr
 		}
 		if jobErr == nil {
-			if jobUID == "" || current.Metadata.Name != id || current.Metadata.UID != jobUID || !sameLabels(current.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+			if jobUID == "" || !current.isBatchJob() || current.Metadata.Name != id || current.Metadata.UID != jobUID || !sameLabels(current.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 				return errors.New("Kubernetes execution identity changed during cleanup")
 			}
 		}

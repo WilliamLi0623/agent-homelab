@@ -19,7 +19,7 @@ func ambiguousRuntime(rt roundTripFunc) *KubernetesRuntime {
 	return NewKubernetesRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: &http.Client{Transport: rt}})
 }
 
-const ambiguousJobBody = `{"metadata":{"name":"job","uid":"uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`
+const ambiguousJobBody = `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"job","uid":"uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`
 
 func runningHandle() *fakeHandles {
 	return &fakeHandles{handles: map[string]store.ExecutionHandle{"attempt": {TaskID: "task", AttemptID: "attempt", Executor: "k3s", ExternalID: "job", State: string(HandleRunning)}}}

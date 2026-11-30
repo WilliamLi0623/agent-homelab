@@ -24,7 +24,7 @@ func TestProductionReadsRejectForeignFrozenRoute(t *testing.T) {
 				if variant == "missing" {
 					delete(labels, routeLabelPrefix+"fingerprint")
 				}
-				job := mustJSONValue(map[string]any{"metadata": map[string]any{"name": "job", "uid": "original-uid", "labels": labels}, "status": map[string]int{"succeeded": 1}})
+				job := mustJSONValue(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": "job", "uid": "original-uid", "labels": labels}, "status": map[string]int{"succeeded": 1}})
 				var resultReads atomic.Int32
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.Method != http.MethodGet {

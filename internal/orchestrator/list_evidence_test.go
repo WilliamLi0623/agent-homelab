@@ -66,7 +66,7 @@ func TestUnprovenPodListKeepsReleaseIntentAndClaimAcrossReopen(t *testing.T) {
 			runtime := k3s.NewKubernetesRuntime(k3s.KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: &http.Client{Transport: syntheticTransport(func(r *http.Request) (*http.Response, error) {
 				if r.Method == http.MethodPatch {
 					patches++
-					return syntheticReply(200, `{"metadata":{"name":"`+claim.KubeNode+`"},"spec":{"unschedulable":true}}`)
+					return syntheticReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"`+claim.KubeNode+`"},"spec":{"unschedulable":true}}`)
 				}
 				if r.Method != http.MethodGet {
 					deletes++

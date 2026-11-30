@@ -128,3 +128,50 @@ func TestHandleWritesByAmbiguousExternalIDChangeNothing(t *testing.T) {
 		t.Fatalf("ambiguous handle write changed rows: before=%s after=%s", before, after)
 	}
 }
+
+// When the handle a caller loaded is fenced but another executor's handle
+// with the same external ID would qualify, nothing may be admitted on that
+// other attempt: ambiguity is rejected before any write. A unique external ID
+// is still admitted (control). Synthetic data only.
+func TestFencedHandleCannotLendItsExternalIDToAnotherAttempt(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "fenced.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows := []struct{ attempt, executor, external, state, op, kind string }{
+		{"attempt-a", "k3s", "shared-job", "UNKNOWN", "operation-a", ExecutionOperationMessage},
+		{"attempt-b", "other", "shared-job", "RUNNING", "", ""},
+		{"attempt-c", "k3s", "unique-job", "RUNNING", "", ""},
+	}
+	for i, row := range rows {
+		if _, err := db.db.Exec(`INSERT INTO task_attempts(id,task_id,attempt_number,model_profile,state,created_at) VALUES (?, 'shared-task', ?, 'worker', 'RUNNING', '2026-10-09T00:00:00Z')`, row.attempt, i+1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.db.Exec(`INSERT INTO execution_handles(id,attempt_id,executor,external_id,state,op_id,op_kind) VALUES (?,?,?,?,?,?,?)`, "handle-"+row.attempt, row.attempt, row.executor, row.external, row.state, row.op, row.kind); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := `SELECT id,attempt_id,executor,external_id,state,op_id,op_kind FROM execution_handles WHERE external_id='shared-job' ORDER BY id`
+	before := revivalRows(t, db.db, query)
+	if op, err := db.BeginExecutionOperation(ctx, "shared-job", ExecutionOperationCancel, "RUNNING"); err == nil || op != "" {
+		t.Fatalf("operation admitted on another attempt's handle: op=%q err=%v", op, err)
+	}
+	if err := db.UpdateExecutionHandleStateIf(ctx, "shared-job", "RUNNING", "SUCCEEDED"); err == nil {
+		t.Fatal("observation written to another attempt's handle")
+	}
+	if after := revivalRows(t, db.db, query); after != before {
+		t.Fatalf("ambiguous write changed rows: before=%s after=%s", before, after)
+	}
+	op, err := db.BeginExecutionOperation(ctx, "unique-job", ExecutionOperationCancel, "RUNNING")
+	if err != nil || op == "" {
+		t.Fatalf("unique handle refused: op=%q err=%v", op, err)
+	}
+	if err := db.ResolveExecutionOperation(ctx, "attempt-c", op, "unique-job", "RUNNING"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateExecutionHandleStateIf(ctx, "unique-job", "RUNNING", "SUCCEEDED"); err != nil {
+		t.Fatalf("unique handle observation refused: %v", err)
+	}
+}

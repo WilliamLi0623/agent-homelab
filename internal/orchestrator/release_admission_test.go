@@ -59,7 +59,7 @@ func newAdmissionFixture(t *testing.T, deleteReply func(deletes int, jobID strin
 		case jobGone(int(deletes.Load())):
 			return syntheticReply(404, `{}`)
 		}
-		return syntheticReply(200, `{"metadata":{"name":"`+name+`","uid":"original-uid","labels":{"task_id":"`+task.ID+`","attempt_id":"`+attempt.ID+`","executor":"k3s"}},"status":{"active":1}}`)
+		return syntheticReply(200, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+name+`","uid":"original-uid","labels":{"task_id":"`+task.ID+`","attempt_id":"`+attempt.ID+`","executor":"k3s"}},"status":{"active":1}}`)
 	})}})
 	ctx := context.Background()
 	operation, err := db.BeginExecutionOperation(ctx, "job-1", store.ExecutionOperationObserve, string(k3s.HandleRunning))
@@ -236,7 +236,7 @@ func TestDrainCleanupIsBoundToTheFrozenRoute(t *testing.T) {
 					deletes.Add(1)
 					return syntheticReply(200, jobStatusSuccess(jobID, "original-uid"))
 				}
-				return syntheticReply(200, `{"metadata":{"name":"`+jobID+`","uid":"original-uid","labels":`+string(labels)+`},"status":{"active":1}}`)
+				return syntheticReply(200, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+jobID+`","uid":"original-uid","labels":`+string(labels)+`},"status":{"active":1}}`)
 			})}})
 			ops := NewReleaseOperations(runtime, stubProxmoxLifecycle{}).WithRouteSource(db)
 			node := capacity.Node{VMID: 3010, Generation: "gen", TaskID: task.ID, AttemptID: attempt.ID, KubeNode: "node", State: capacity.NodeStopped}
@@ -269,7 +269,7 @@ func TestNativeReleaseDeletesAPodOncePerDrainIntent(t *testing.T) {
 	runtime := k3s.NewKubernetesRuntime(k3s.KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", WorkerImage: "worker", ServiceAccount: "worker", Token: "synthetic", DrainTimeout: 500_000_000, DrainPollInterval: 1_000_000, HTTPClient: &http.Client{Transport: syntheticTransport(func(r *http.Request) (*http.Response, error) {
 		switch r.Method {
 		case http.MethodPatch:
-			return syntheticReply(200, `{"metadata":{"name":"`+f.claim.KubeNode+`"},"spec":{"unschedulable":true}}`)
+			return syntheticReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"`+f.claim.KubeNode+`"},"spec":{"unschedulable":true}}`)
 		case http.MethodDelete:
 			if deletes.Add(1) > 1 {
 				return syntheticReply(500, `{}`)

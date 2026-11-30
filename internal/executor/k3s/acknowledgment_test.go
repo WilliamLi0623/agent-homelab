@@ -143,8 +143,8 @@ func TestAMeaningfulMessageAcknowledgmentReleasesTheFence(t *testing.T) {
 func TestAnIdentityFreeCreationReplyKeepsTheIntentUnknown(t *testing.T) {
 	for name, body := range map[string]string{
 		"empty": "", "empty_object": `{}`, "null": `null`,
-		"foreign_name": `{"metadata":{"name":"unrelated-job","uid":"uid-1"}}`,
-		"missing_uid":  `{"metadata":{"name":"NAME"}}`,
+		"foreign_name": `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"unrelated-job","uid":"uid-1"}}`,
+		"missing_uid":  `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"NAME"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newProtocolFixture(t)
@@ -175,7 +175,7 @@ func TestACompleteCreationReplyResolvesTheIntent(t *testing.T) {
 		}
 		labels := routeLabels(*request.Route)
 		labels["task_id"], labels["attempt_id"], labels["executor"] = request.TaskID, request.AttemptID, executorName
-		reply := map[string]any{"metadata": map[string]any{"name": jobName(request.TaskID, request.AttemptID), "uid": "created-uid", "labels": labels}}
+		reply := map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": jobName(request.TaskID, request.AttemptID), "uid": "created-uid", "labels": labels}}
 		return ambiguousReply(201, mustJSON(t, reply)), nil
 	})
 	job, err := New(runtime, f.db).CreateJob(context.Background(), request)
@@ -195,7 +195,7 @@ func TestVerifyNodeRemovedOnlyObserves(t *testing.T) {
 			if gets > 2 {
 				return ambiguousReply(404, `{}`), nil
 			}
-			return ambiguousReply(200, `{"metadata":{"name":"node"}}`), nil
+			return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node"}}`), nil
 		}
 		deletes++
 		return ambiguousReply(200, `{}`), nil
@@ -214,7 +214,7 @@ func TestVerifyNodeRemovedTimesOutWithoutDeleting(t *testing.T) {
 	deletes := 0
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
-			return ambiguousReply(200, `{"metadata":{"name":"node"}}`), nil
+			return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node"}}`), nil
 		}
 		deletes++
 		return ambiguousReply(200, `{}`), nil

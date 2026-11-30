@@ -106,7 +106,7 @@ func TestLegacyWorkerOptInPropagatesOnlyExplicitControllerConfiguration(t *testi
 							}
 							// Kubernetes confirms the submitted identity with a UID;
 							// a generic name-only reply cannot settle a creation.
-							encoded, err := json.Marshal(map[string]any{"metadata": map[string]any{
+							encoded, err := json.Marshal(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{
 								"name": pod.Metadata.Name, "uid": "synthetic-worker-job-uid", "labels": pod.Metadata.Labels,
 							}})
 							if err != nil {

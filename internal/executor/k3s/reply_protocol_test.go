@@ -25,9 +25,9 @@ func k8sMalformedReplies(name, uid string) map[string]string {
 		"wrong_type_array": `[]`,
 		"missing_identity": `{}`,
 		"foreign_identity": `{"metadata":{"name":"someone-else","uid":"foreign-uid"},"kind":"Status","status":"Success","details":{"name":"someone-else","uid":"foreign-uid"}}`,
-		"duplicate_keys":   `{"metadata":{"name":"` + name + `","name":"someone-else","uid":"` + uid + `"}}`,
-		"oversized":        `{"metadata":{"name":"` + name + `","uid":"` + uid + `","annotations":{"pad":"` + strings.Repeat("A", 3<<20) + `"}}}`,
-		"truncated":        `{"metadata":{"name":"` + name + `","uid":"`,
+		"duplicate_keys":   `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"` + name + `","name":"someone-else","uid":"` + uid + `"}}`,
+		"oversized":        `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"` + name + `","uid":"` + uid + `","annotations":{"pad":"` + strings.Repeat("A", 3<<20) + `"}}}`,
+		"truncated":        `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"` + name + `","uid":"`,
 	}
 }
 
@@ -46,7 +46,7 @@ func TestFrozenRouteIsCheckedBeforeCancel(t *testing.T) {
 	labels := routeLabels(frozenTestRoute())
 	labels[routeLabelPrefix+"fingerprint"] = "foreign-fingerprint"
 	labels["task_id"], labels["attempt_id"], labels["executor"] = f.task, f.attempt, executorName
-	body := mustJSONValue(map[string]any{"metadata": map[string]any{"name": "job", "uid": "replacement-uid", "labels": labels}, "status": map[string]int{"active": 1}})
+	body := mustJSONValue(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": "job", "uid": "replacement-uid", "labels": labels}, "status": map[string]int{"active": 1}})
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodDelete {
 			deletes.Add(1)
@@ -66,7 +66,7 @@ func TestFrozenRouteIsCheckedBeforeDelivery(t *testing.T) {
 	labels := routeLabels(frozenTestRoute())
 	labels[routeLabelPrefix+"fingerprint"] = "foreign-fingerprint"
 	labels["task_id"], labels["attempt_id"], labels["executor"] = f.task, f.attempt, executorName
-	body := mustJSONValue(map[string]any{"metadata": map[string]any{"name": "job", "uid": "original-uid", "labels": labels}, "status": map[string]int{"active": 1}})
+	body := mustJSONValue(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": "job", "uid": "original-uid", "labels": labels}, "status": map[string]int{"active": 1}})
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		switch {
 		case r.Method == http.MethodPost:
@@ -159,7 +159,7 @@ func TestExistingJobCreationRequiresCompleteIdentity(t *testing.T) {
 			labels["task_id"], labels["attempt_id"], labels["executor"] = task.ID, attempt.ID, executorName
 			metadata := map[string]any{"name": jobName(task.ID, attempt.ID), "uid": "original-uid", "labels": labels}
 			mutate(metadata)
-			body := mustJSONValue(map[string]any{"metadata": metadata, "status": map[string]int{"active": 1}})
+			body := mustJSONValue(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": metadata, "status": map[string]int{"active": 1}})
 			mutations := 0
 			runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 				if r.Method != http.MethodGet {
@@ -254,7 +254,7 @@ func TestMalformedReplyTableForJobMethods(t *testing.T) {
 func TestMalformedReplyTableForNodeLifecycle(t *testing.T) {
 	const node = "codex-node"
 	nodeReplies := k8sMalformedReplies(node, "node-uid")
-	nodeReplies["not_cordoned"] = `{"metadata":{"name":"` + node + `"},"spec":{"unschedulable":false}}`
+	nodeReplies["not_cordoned"] = `{"kind":"Node","apiVersion":"v1","metadata":{"name":"` + node + `"},"spec":{"unschedulable":false}}`
 	podList := `{"items":[{"metadata":{"name":"work-a","namespace":"default","uid":"uid-a"},"status":{"phase":"Running"}},{"metadata":{"name":"work-b","namespace":"default","uid":"uid-b"},"status":{"phase":"Running"}}]}`
 	type method struct {
 		name  string
@@ -278,7 +278,7 @@ func TestMalformedReplyTableForNodeLifecycle(t *testing.T) {
 			return ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 				switch {
 				case r.Method == http.MethodPatch:
-					return ambiguousReply(200, `{"metadata":{"name":"`+node+`"},"spec":{"unschedulable":true}}`), nil
+					return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"`+node+`"},"spec":{"unschedulable":true}}`), nil
 				case r.Method == http.MethodDelete:
 					mutations.Add(1)
 					return ambiguousReply(200, body), nil
@@ -295,7 +295,7 @@ func TestMalformedReplyTableForNodeLifecycle(t *testing.T) {
 				if strings.Contains(r.URL.Path, "/pods") {
 					return ambiguousReply(200, `{"items":[]}`), nil
 				}
-				return ambiguousReply(200, `{"metadata":{"name":"`+jobName("task", "attempt")+`","uid":"node-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`), nil
+				return ambiguousReply(200, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+jobName("task", "attempt")+`","uid":"node-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`), nil
 			})
 		}, func(r *KubernetesRuntime) error { return r.CleanupExecution(context.Background(), "task", "attempt") }},
 	}

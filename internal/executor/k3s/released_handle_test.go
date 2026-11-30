@@ -213,7 +213,7 @@ func TestDrainDeletesEachPodUIDOnceAndOnlyPolls(t *testing.T) {
 	rt := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		switch r.Method {
 		case http.MethodPatch:
-			return ambiguousReply(200, `{"metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
+			return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
 		case http.MethodDelete:
 			if deletes.Add(1) > 1 {
 				return ambiguousReply(500, `{}`), nil
@@ -258,7 +258,7 @@ func TestCleanupDeletesEachPodUIDOnceAndOnlyPolls(t *testing.T) {
 		case jobDeleted:
 			return ambiguousReply(404, `{}`), nil
 		}
-		return ambiguousReply(200, `{"metadata":{"name":"`+job+`","uid":"job-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`), nil
+		return ambiguousReply(200, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+job+`","uid":"job-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`), nil
 	})
 	rt.config.DrainPollInterval = time.Millisecond
 	rt.config.DrainTimeout = time.Second

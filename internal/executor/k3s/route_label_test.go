@@ -46,7 +46,7 @@ func TestAOnlyFrozenRouteFingerprintFitsProductionLabel(t *testing.T) {
 			t.Error("manifest lost full frozen-route identity")
 		}
 		w.WriteHeader(201)
-		json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": manifest.Metadata.Name, "uid": "created-uid", "labels": manifest.Metadata.Labels}})
+		json.NewEncoder(w).Encode(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": manifest.Metadata.Name, "uid": "created-uid", "labels": manifest.Metadata.Labels}})
 	}))
 	defer server.Close()
 	rt := NewProductionKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: server.Client()})

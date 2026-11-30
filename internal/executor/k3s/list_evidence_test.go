@@ -13,7 +13,7 @@ func TestLifecycleRequiresCompletePodLists(t *testing.T) {
 			t.Run(method+"/"+body, func(t *testing.T) {
 				r := ambiguousRuntime(func(req *http.Request) (*http.Response, error) {
 					if req.Method == http.MethodPatch {
-						return ambiguousReply(200, `{"metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
+						return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
 					}
 					if strings.Contains(req.URL.Path, "/jobs/") {
 						return ambiguousReply(404, `{}`), nil

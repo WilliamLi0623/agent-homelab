@@ -30,7 +30,7 @@ func (s *ambiguousCreateServer) roundTrip(r *http.Request) (*http.Response, erro
 	if !s.created {
 		return ambiguousReply(404, `{}`), nil
 	}
-	body := fmt.Sprintf(`{"metadata":{"name":%q,"uid":"uid","labels":{"task_id":"task","attempt_id":%q,"executor":"k3s"}},"status":{"active":1}}`, jobName("task", "attempt"), s.attempt)
+	body := fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":%q,"uid":"uid","labels":{"task_id":"task","attempt_id":%q,"executor":"k3s"}},"status":{"active":1}}`, jobName("task", "attempt"), s.attempt)
 	return ambiguousReply(200, body), nil
 }
 

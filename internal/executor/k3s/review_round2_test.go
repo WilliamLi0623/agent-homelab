@@ -74,7 +74,7 @@ func TestCreateRefusedByLocalValidationClearsItsIntent(t *testing.T) {
 			} `json:"metadata"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&manifest)
-		body, _ := json.Marshal(map[string]any{"metadata": map[string]any{"name": manifest.Metadata.Name, "uid": "created-uid", "labels": manifest.Metadata.Labels}})
+		body, _ := json.Marshal(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": manifest.Metadata.Name, "uid": "created-uid", "labels": manifest.Metadata.Labels}})
 		return ambiguousReply(201, string(body)), nil
 	})
 	ctx := context.Background()
@@ -189,7 +189,7 @@ func TestInitialJobEvidenceRejectsAnExtraRouteLabel(t *testing.T) {
 				labels["task_id"], labels["attempt_id"], labels["executor"] = request.TaskID, request.AttemptID, executorName
 				labels[routeLabelPrefix+"extra"] = "foreign"
 				name := jobName(request.TaskID, request.AttemptID)
-				body, _ := json.Marshal(map[string]any{"metadata": map[string]any{"name": name, "uid": "uid-1", "labels": labels}, "status": map[string]int{"active": 1}})
+				body, _ := json.Marshal(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": name, "uid": "uid-1", "labels": labels}, "status": map[string]int{"active": 1}})
 				if r.Method == http.MethodGet {
 					if phase == "existing" {
 						return ambiguousReply(200, string(body)), nil

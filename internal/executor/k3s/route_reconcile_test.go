@@ -60,7 +60,7 @@ func lostCreateRuntime(t *testing.T, tamper func(labels map[string]string)) (*Ku
 		if posts == 0 {
 			return ambiguousReply(404, `{}`), nil
 		}
-		body, err := json.Marshal(map[string]any{"metadata": map[string]any{"name": jobName("task", "attempt"), "uid": "uid", "labels": labels}, "status": map[string]int{"active": 1}})
+		body, err := json.Marshal(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": jobName("task", "attempt"), "uid": "uid", "labels": labels}, "status": map[string]int{"active": 1}})
 		if err != nil {
 			t.Fatal(err)
 		}

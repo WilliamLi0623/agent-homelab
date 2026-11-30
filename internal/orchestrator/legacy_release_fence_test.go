@@ -54,9 +54,19 @@ func TestLegacyCompletedReleaseFencesExecutionAfterRestart(t *testing.T) {
 					}
 				}
 				for i := 0; i < 2; i++ {
-					if err := adapter.Release(ctx, claim); err != nil {
+					err := adapter.Release(ctx, claim)
+					if !hadClaim && err != nil {
 						t.Fatal(err)
 					}
+					// A claim next to a release that completed without an
+					// admission cannot be attributed to it: it is kept for
+					// reconciliation, never deleted by inference.
+					if hadClaim && !errors.Is(err, ErrCapacityLedgerReconciliation) {
+						t.Fatalf("unattributable claim next to a legacy completion: Release() = %v", err)
+					}
+				}
+				if _, err := db.GetCapacityClaim(ctx, task.ID, attempt.ID); hadClaim != (err == nil) {
+					t.Fatalf("claim present=%v after release, read=%v", hadClaim, err)
 				}
 				if len(ops.order) != 0 {
 					t.Fatalf("completed release repeated platform steps: %v", ops.order)

@@ -71,7 +71,7 @@ func (f protocolFixture) jobBody(extra map[string]any) string {
 	for key, value := range extra {
 		metadata[key] = value
 	}
-	encoded, _ := json.Marshal(map[string]any{"metadata": metadata, "status": map[string]int{"active": 1}})
+	encoded, _ := json.Marshal(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": metadata, "status": map[string]int{"active": 1}})
 	return string(encoded)
 }
 
@@ -628,5 +628,5 @@ func createdReply(t *testing.T, r *http.Request) (*http.Response, error) {
 		t.Errorf("decode the submitted Job: %v", err)
 	}
 	metadata, _ := submitted["metadata"].(map[string]any)
-	return ambiguousReply(201, mustJSON(t, map[string]any{"metadata": map[string]any{"name": metadata["name"], "uid": "created-uid", "labels": metadata["labels"]}})), nil
+	return ambiguousReply(201, mustJSON(t, map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": metadata["name"], "uid": "created-uid", "labels": metadata["labels"]}})), nil
 }

@@ -135,7 +135,9 @@ func jobName(taskID, attemptID string) string {
 }
 
 type kJob struct {
-	Metadata struct {
+	Kind       string `json:"kind"`
+	APIVersion string `json:"apiVersion"`
+	Metadata   struct {
 		Name   string            `json:"name"`
 		Labels map[string]string `json:"labels"`
 		UID    string            `json:"uid"`
@@ -228,7 +230,7 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		// when it is provably the Job this attempt owns: its name, a UID,
 		// the ownership labels and the complete frozen route. Anything else
 		// leaves the creation unresolved; nothing is submitted.
-		if existing.Metadata.Name != name || existing.Metadata.UID == "" {
+		if !existing.isBatchJob() || existing.Metadata.Name != name || existing.Metadata.UID == "" {
 			return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: the object at %q has no complete name and UID", ErrUnknown, name)
 		}
 		if !sameLabels(existing.Metadata.Labels, labels) || sameRoute(observedRouteLabels(existing.Metadata.Labels), expectedRoute) != nil {
@@ -349,10 +351,18 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	// ownership labels and the complete frozen route. Anything else (an empty
 	// or null body, another object) does not prove this creation, which stays
 	// unresolved until the deterministic Job is observed.
-	if created.Metadata.Name != name || created.Metadata.UID == "" || !sameLabels(created.Metadata.Labels, labels) || sameRoute(observedRouteLabels(created.Metadata.Labels), expectedRoute) != nil {
+	if !created.isBatchJob() || created.Metadata.Name != name || created.Metadata.UID == "" || !sameLabels(created.Metadata.Labels, labels) || sameRoute(observedRouteLabels(created.Metadata.Labels), expectedRoute) != nil {
 		return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: the creation reply does not identify Job %q", ErrUnknown, name)
 	}
 	return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobPending}, nil
+}
+
+// isBatchJob reports whether a reply declares itself a batch/v1 Job. Only
+// such an object is positive evidence about a Job; a reply of another kind or
+// group, or one without its type identity, proves nothing about it (the same
+// rule DELETE receipts follow for the deleted kind).
+func (job kJob) isBatchJob() bool {
+	return job.Kind == "Job" && job.APIVersion == "batch/v1"
 }
 
 const routeLabelPrefix = "codex-route-"
@@ -654,7 +664,7 @@ func (r *KubernetesRuntime) executionJobBound(ctx context.Context, id, taskID, a
 	if err != nil {
 		return kJob{}, err
 	}
-	if job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+	if !job.isBatchJob() || job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 		return kJob{}, errors.New("Kubernetes execution identity mismatch")
 	}
 	if bound {

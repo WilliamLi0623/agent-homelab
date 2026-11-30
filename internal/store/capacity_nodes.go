@@ -19,6 +19,10 @@ var (
 	ErrCapacityClaimConflict = errors.New("capacity claim conflicts with an existing claim")
 	ErrCapacityClaimInvalid  = errors.New("capacity claim is invalid")
 	ErrCapacityClaimNotFound = errors.New("capacity claim not found")
+	// ErrCapacityAttemptReleased refuses a new claim for an attempt whose
+	// capacity release has started: release progress is keyed by the attempt,
+	// so a second worker could never be told apart from the released one.
+	ErrCapacityAttemptReleased = errors.New("capacity release of the attempt has started; it is not provisioned again")
 )
 
 type CapacityConfig struct {
@@ -121,6 +125,13 @@ func (s *Store) claimCapacityOnce(ctx context.Context, request CapacityClaimRequ
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return CapacityClaim{}, false, fmt.Errorf("read capacity claim: %w", err)
+	}
+	var released int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM release_progress WHERE task_id = ? AND attempt_id = ?)`, request.TaskID, request.AttemptID).Scan(&released); err != nil {
+		return CapacityClaim{}, false, fmt.Errorf("read release progress for capacity claim: %w", err)
+	}
+	if released != 0 {
+		return CapacityClaim{}, false, ErrCapacityAttemptReleased
 	}
 
 	vmid, err := s.nextCapacityVMID(ctx, tx, request.VMID, excluded)

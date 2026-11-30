@@ -27,7 +27,7 @@ func TestKubernetesRuntimeCreateJobIsDeterministicAndIdempotent(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			w.Write([]byte(`{"metadata":{"name":"` + jobName("task-1", "attempt-1") + `","uid":"created-uid","labels":{"task_id":"task-1","attempt_id":"attempt-1","executor":"k3s","kueue.x-k8s.io/queue-name":"default"}}}`))
+			w.Write([]byte(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"` + jobName("task-1", "attempt-1") + `","uid":"created-uid","labels":{"task_id":"task-1","attempt_id":"attempt-1","executor":"k3s","kueue.x-k8s.io/queue-name":"default"}}}`))
 			return
 		}
 		calls++
@@ -181,7 +181,7 @@ func TestKubernetesRuntimeDoesNotReuseJobWithDifferentRouteFingerprint(t *testin
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": jobName("fingerprint-task", "fingerprint-attempt"), "uid": "created-uid", "labels": savedLabels}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": jobName("fingerprint-task", "fingerprint-attempt"), "uid": "created-uid", "labels": savedLabels}})
 			return
 		}
 		creates++
@@ -475,14 +475,14 @@ func writeDeleted(w http.ResponseWriter, name, uid string) {
 // writeCordoned answers a cordon patch with the patched Node.
 func writeCordoned(w http.ResponseWriter, node string) {
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.WriteString(w, `{"metadata":{"name":"`+node+`"},"spec":{"unschedulable":true}}`)
+	_, _ = io.WriteString(w, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"`+node+`"},"spec":{"unschedulable":true}}`)
 }
 
 // writeCreatedJob answers a Job creation as the API server does: with the
 // created object, identified by its name, a UID and the submitted labels.
 func writeCreatedJob(w http.ResponseWriter, submitted map[string]any) {
 	metadata, _ := submitted["metadata"].(map[string]any)
-	reply := map[string]any{"metadata": map[string]any{"name": metadata["name"], "uid": "created-uid", "labels": metadata["labels"]}}
+	reply := map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": metadata["name"], "uid": "created-uid", "labels": metadata["labels"]}}
 	_ = json.NewEncoder(w).Encode(reply)
 }
 
@@ -508,7 +508,7 @@ func findEnv(envs []any, name string) (map[string]any, bool) {
 
 func serveExecutionJobFixture(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.WriteString(w, `{"metadata":{"name":"job","uid":"uid-1","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}},"status":{"active":1}}`)
+	_, _ = io.WriteString(w, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"job","uid":"uid-1","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}},"status":{"active":1}}`)
 }
 
 func serveExecutionPodFixture(w http.ResponseWriter) {
@@ -651,7 +651,7 @@ func TestKubernetesRuntimeObserveMapsStates(t *testing.T) {
 func TestKubernetesRuntimeObserveRejectsMismatchedJobLabels(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"metadata":{"name":"job","uid":"uid-1","labels":{"task_id":"other-task","attempt_id":"attempt","executor":"k3s"}}}`))
+		w.Write([]byte(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"job","uid":"uid-1","labels":{"task_id":"other-task","attempt_id":"attempt","executor":"k3s"}}}`))
 	}))
 	defer server.Close()
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "ns", Token: "token", WorkerImage: "image", ServiceAccount: "sa", HTTPClient: server.Client()})
@@ -850,7 +850,7 @@ func TestKubernetesRuntimeCleanupExecutionDeletesJobAndVerifiesPodsGone(t *testi
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"metadata":{"name":"`+jobID+`","uid":"uid-1","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`)
+			_, _ = io.WriteString(w, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+jobID+`","uid":"uid-1","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`)
 		case "/api/v1/namespaces/ns/pods/pod":
 			if r.Method != http.MethodDelete {
 				t.Errorf("orphan Pod delete method = %s", r.Method)
@@ -909,7 +909,7 @@ func TestKubernetesRuntimeCleanupRejectsRecreatedJobUID(t *testing.T) {
 				uid = "uid-2"
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"metadata":{"name":"`+jobID+`","uid":"`+uid+`","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`)
+			_, _ = io.WriteString(w, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+jobID+`","uid":"`+uid+`","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`)
 		case "/api/v1/namespaces/ns/pods":
 			w.Write([]byte(`{"items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"` + jobID + `","uid":"uid-2"}]}}]}`))
 		case "/api/v1/namespaces/ns/pods/pod":
