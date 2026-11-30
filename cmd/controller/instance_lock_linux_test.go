@@ -11,6 +11,7 @@ import (
 )
 
 func TestControllerProductionLifetimeLockSurvivesStoreClose(t *testing.T) {
+	setRequestAuthTestEnvironment(t)
 	setControllerEnvironment(t)
 	t.Setenv("KUBERNETES_BASE_URL", "")
 	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "")

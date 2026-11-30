@@ -85,21 +85,24 @@ func (s *Server) EnableSessionRuntimeOperator(token string) error {
 	if s.taskOperatorToken != "" && token == s.taskOperatorToken {
 		return errors.New("Session operator token must differ from the task recovery operator token")
 	}
+	if s.requestAuth.UsesToken(token) {
+		return errors.New("Session operator token must differ from Controller principal tokens")
+	}
 	s.sessionOperatorToken = token
-	s.mux.HandleFunc("POST /internal/v1/session-runtimes", s.operatorOnly(s.createSessionRuntime))
-	s.mux.HandleFunc("GET /internal/v1/session-runtimes/{session}/{epoch}", s.operatorOnly(s.readSessionRuntime))
-	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/stop", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
+	s.route("POST /internal/v1/session-runtimes", authSessionOperator, "", s.operatorOnly(s.createSessionRuntime))
+	s.route("GET /internal/v1/session-runtimes/{session}/{epoch}", authSessionOperator, "", s.operatorOnly(s.readSessionRuntime))
+	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/stop", authSessionOperator, "", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		return s.sessionRuntime.Stop(ctx, sessionID, epochID)
 	})))
-	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/resume", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
+	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/resume", authSessionOperator, "", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		return s.sessionRuntime.Resume(ctx, sessionID, epochID)
 	})))
-	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/delete", s.operatorOnly(s.deleteSessionRuntime))
-	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/reconcile", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
+	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/delete", authSessionOperator, "", s.operatorOnly(s.deleteSessionRuntime))
+	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/reconcile", authSessionOperator, "", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		_, err := s.sessionRuntime.Reconcile(ctx, sessionID, epochID)
 		return err
 	})))
-	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/replace", s.operatorOnly(s.replaceSessionRuntime))
+	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/replace", authSessionOperator, "", s.operatorOnly(s.replaceSessionRuntime))
 	return nil
 }
 

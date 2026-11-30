@@ -11,6 +11,7 @@ import (
 )
 
 func TestControllerInstanceLockRefusesBeforeDatabaseOpen(t *testing.T) {
+	setRequestAuthTestEnvironment(t)
 	path := filepath.Join(t.TempDir(), "not-created.sqlite")
 	_, _, err := newHandlerFromEnvironmentWithLock(path, func(got string) error {
 		if got != path {
@@ -28,6 +29,7 @@ func TestControllerInstanceLockRefusesBeforeDatabaseOpen(t *testing.T) {
 
 // Route/environment unit tests do not validate a kernel lifetime lock. The
 // real Linux primitive is exercised separately in sessionadmission tests.
-func newTestHandlerFromEnvironment(path string) (http.Handler, func(), error) {
+func newTestHandlerFromEnvironment(t *testing.T, path string) (http.Handler, func(), error) {
+	setRequestAuthTestEnvironment(t)
 	return newHandlerFromEnvironmentWithLock(path, func(string) error { return nil })
 }
