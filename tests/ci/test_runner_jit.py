@@ -952,6 +952,9 @@ class WitnessProtocolTests(unittest.TestCase):
         source = (ROOT / 'deploy/runner/runner-reset.sh').read_text()
         start = source.index('dirty_state() {\n')
         end = source.index('\n}\n', start) + len('\n}\n')
+        # The diagnostic journal line is part of the real classifier body.
+        diag_start = source.index('inconclusive_read() {\n')
+        diag_end = source.index('\n}\n', diag_start) + len('\n}\n')
         mismatch_guard = next(line for line in source.splitlines()
                               if line.startswith('[[ $dirty != mismatch ]]'))
         # Execute the real classifier AND its mismatch refusal. No live shell
@@ -961,7 +964,7 @@ class WitnessProtocolTests(unittest.TestCase):
                    'timeout() { printf "%s" "$wire"; return "$rc"; }\n'
                    'log() { :; }\nrefuse() { exit 1; }\n'
                    'admission_authorized() { [[ $authorized == yes ]]; }\n'
-                   + source[start:end] + '\ndirty=$(dirty_state)\nprintf "%s" "$dirty"\n'
+                   + source[diag_start:diag_end] + source[start:end] + '\ndirty=$(dirty_state)\nprintf "%s" "$dirty"\n'
                    + mismatch_guard + '\n')
         # These fixtures execute the shipped witness Python body via the
         # existing isolated state/clock/systemctl harness, not a duplicate model.

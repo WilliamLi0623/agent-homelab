@@ -1135,17 +1135,200 @@ exit 99
             self.assertIn(message, result.stderr)
             self.assertTrue((self.state / "pending").exists())
 
+    # Diagnostics for inconclusive reads (2026-11 latches): one journal line of
+    # fixed fields, never guest text, and no change to calls, latches or exit.
+    PROBE_HOOK = "        if stuck_case and scenario != 'clean': print('busy'); sys.exit(0)\n"
+    WITNESS_HOOK = "        if sub[1] == '--read-admission': print('1'); sys.exit(0)\n"
+
+    def diagnostic_pct(self, probe='', witness=''):
+        pct = FAKE_PCT
+        self.assertEqual(pct.count(self.PROBE_HOOK), 1)
+        self.assertEqual(pct.count(self.WITNESS_HOOK), 1)
+        pct = pct.replace(self.PROBE_HOOK, self.PROBE_HOOK + probe)
+        pct = pct.replace(self.WITNESS_HOOK, self.WITNESS_HOOK + witness)
+        (self.bin / 'pct').write_text(pct)
+
+    def guest_helper(self, code, stderr=''):
+        # Run the REAL inline guest script; only the identity helper is a stub.
+        stubs = self.base / 'guest-bin'
+        stubs.mkdir(exist_ok=True)
+        helper = stubs / 'python3'
+        helper.write_text('#!/bin/sh\n' + (f"printf '%s\\n' '{stderr}' >&2\n" if stderr else '')
+                          + f'exit {code}\n')
+        helper.chmod(0o755)
+        return ("        import subprocess\n"
+                f"        sub = [a.replace('PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'PATH={stubs}:/usr/bin:/bin') for a in sub]\n"
+                "        sys.exit(subprocess.run(sub).returncode)\n")
+
+    def diagnostic_run(self, mode='--dry-run'):
+        result, calls = self.run_case('', mode=mode)
+        events = (self.base / 'events').read_text()
+        state = {p.name: p.read_bytes() for p in sorted(self.state.iterdir()) if p.name != 'reset.lock'}
+        return result, calls, events, state
+
+    def diagnostic_differential(self, mode='--dry-run'):
+        # Same fixture with inconclusive_read as a no-op: everything except the
+        # diagnostic lines themselves must be identical.
+        pristine = self.base / 'pristine-state'
+        if pristine.exists(): shutil.rmtree(pristine)
+        shutil.copytree(self.state, pristine)
+        first = self.diagnostic_run(mode)
+        shutil.rmtree(self.state); shutil.copytree(pristine, self.state)
+        for name in ('calls', 'state', 'target-seen', 'probes', 'restored', 'outstanding-task',
+                     'runner-stopped', 'stop-records', 'events', 'release-binding'):
+            (self.base / name).unlink(missing_ok=True)
+        script = self.base / 'runner-reset.sh'
+        original = script.read_text()
+        self.assertEqual(original.count('inconclusive_read() {\n'), 1)
+        script.write_text(original.replace('inconclusive_read() {\n',
+                                           'inconclusive_read() { return 0; }\nunused_diagnostic() {\n'))
+        try:
+            second = self.diagnostic_run(mode)
+        finally:
+            script.write_text(original)
+        stamp = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ')
+        scratch = re.compile(r'(/\.[a-z-]+\.)[A-Za-z0-9]{6}\b')  # mktemp suffixes
+        def strip(text):
+            return [nonce.sub('N' * 64, scratch.sub(r'\1XXXXXX', stamp.sub('', line))) for line in text.splitlines()
+                    if ' diagnostic read=' not in line]
+        # Live release bindings carry fresh random nonces: normalize those only.
+        nonce = re.compile(r'\b[0-9a-f]{64}\b')
+        def calls(run): return nonce.sub('N' * 64, repr(run[1]))
+        def state(run): return {nonce.sub('N' * 64, name): nonce.sub('N' * 64, data.decode())
+                                for name, data in run[3].items()}
+        self.assertEqual(first[0].returncode, second[0].returncode)
+        self.assertEqual(calls(first), calls(second), 'platform calls changed')
+        self.assertEqual(state(first), state(second), 'host state changed')
+        self.assertEqual(strip(first[0].stderr), strip(second[0].stderr))
+        self.assertEqual(strip(first[2]), strip(second[2]))
+        self.assertNotIn(' diagnostic read=', second[0].stderr + second[2])
+        return first
+
+    def diagnostic_lines(self, events):
+        return [line.split(' runner-reset vmid=900001 ', 1)[1] for line in events.splitlines()
+                if line.startswith('journal ') and ' diagnostic read=' in line]
+
+    def assert_probe_unknown(self, result, calls, events, state, expected):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.diagnostic_lines(events), [expected])
+        journal = [line for line in events.splitlines() if line.startswith('journal ')]
+        order = [next(i for i, line in enumerate(journal) if needle in line) for needle in
+                 (' diagnostic read=worker-probe ', 'ALERT: Worker probe unknown', 'REFUSE: Worker probe unknown')]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(order[1], order[0] + 1)
+        self.assertIn(expected, result.stderr)
+        # Base behavior encoded by the existing probe-error tests: dirty
+        # witness closes admission (one hold), probe unknown keeps the veto.
+        self.assertEqual(self.mutations(calls), [['exec', '900001', '--', '/usr/bin/python3', '-I', '-S',
+                                                  '/usr/local/lib/homelab-runner/admission.py', '--hold']])
+        self.assertIn('admission-veto', state)
+        self.assertNotIn('pending', state)
+        self.assertFalse(any(c[0] in ('shutdown', 'rollback', 'start') for c in calls))
+        self.assertNotIn('secret-path', result.stdout + result.stderr + events)
+
+    def test_probe_transport_failure_diagnostic(self):
+        for code in (1, 124, 255):
+            with self.subTest(transport=code):
+                self.fresh()
+                self.diagnostic_pct(probe=f'        sys.exit({code})\n')
+                self.assert_probe_unknown(*self.diagnostic_differential('--live'),
+                    f'diagnostic read=worker-probe transport={code} guest=unknown class=none')
+
+    def test_probe_transport_output_is_not_a_marker(self):
+        # Non-marker stdout (pct's own or a forged half line) stays guest=unknown.
+        for label, body, expected in (
+                ('success-garbage', "        print('unknown'); sys.exit(0)\n", 'transport=0 guest=unknown class=none'),
+                ('error-absent', "        print('absent'); sys.exit(1)\n", 'transport=1 guest=unknown class=none'),
+                ('marker-not-last', "        print('probe-rc=2 class=OSError'); print('busy'); sys.exit(2)\n",
+                 'transport=2 guest=unknown class=none'),
+                ('marker-overlong', "        print('probe-rc=2 class=' + 'A' * 65); sys.exit(2)\n",
+                 'transport=2 guest=unknown class=none'),
+                ('marker-success', "        print(); print('probe-rc=7 class=OSError'); sys.exit(0)\n",
+                 'transport=0 guest=7 class=OSError')):
+            with self.subTest(case=label):
+                self.fresh()
+                self.diagnostic_pct(probe=body)
+                self.assert_probe_unknown(*self.diagnostic_differential('--live'),
+                                          'diagnostic read=worker-probe ' + expected)
+
+    def test_probe_guest_error_diagnostic_classes(self):
+        for code, stderr, expected in (
+                (2, 'OSError: secret-path /x/y', 'transport=2 guest=2 class=OSError'),
+                (2, 'ValueError: secret-path', 'transport=2 guest=2 class=ValueError'),
+                (2, 'IdentityChanged: secret-path', 'transport=2 guest=2 class=IdentityChanged'),
+                (1, 'weird token!: secret-path', 'transport=2 guest=1 class=other'),
+                (2, '/usr/bin/python3: secret-path', 'transport=2 guest=2 class=other'),
+                (2, 'Traceback (most recent call last): secret-path', 'transport=2 guest=2 class=other'),
+                (2, 'A' * 60 + 'Error: secret-path', 'transport=2 guest=2 class=other'),
+                (2, 'secret-path without a colon', 'transport=2 guest=2 class=other'),
+                (126, '', 'transport=2 guest=126 class=none')):
+            with self.subTest(code=code, stderr=stderr[:20]):
+                self.fresh()
+                self.diagnostic_pct(probe=self.guest_helper(code, stderr))
+                self.assert_probe_unknown(*self.diagnostic_differential('--live'),
+                                          'diagnostic read=worker-probe ' + expected)
+
+    def test_witness_counter_read_failure_diagnostic(self):
+        # Only the first (pre-reset) read fails; the restored read is healthy.
+        for label, body, transport in (
+                ('error', 'sys.exit(2)', 2), ('pct-failure', 'sys.exit(1)', 1),
+                ('timeout', 'sys.exit(124)', 124),
+                ('garbage', "print('secret-path'); sys.exit(0)", 0),
+                ('empty', 'sys.exit(0)', 0)):
+            for mode in ('--dry-run', '--live'):
+                with self.subTest(case=label, mode=mode):
+                    self.fresh()
+                    self.diagnostic_pct(witness=f"        if not (base / 'restored').exists(): {body}\n")
+                    result, calls, events, state = self.diagnostic_differential(mode)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.diagnostic_lines(events),
+                                     [f'diagnostic read=witness-counter transport={transport}'])
+                    journal = [line for line in events.splitlines() if line.startswith('journal ')]
+                    diag = next(i for i, line in enumerate(journal) if ' diagnostic read=' in line)
+                    self.assertIn('WARNING: witness unavailable', journal[diag + 1])
+                    # Base classification: unavailable is DIRTY; an idle guest is
+                    # reset only in live mode (test_observer_uncertainty_resets_when_idle).
+                    self.assertIn('dirty=dirty idle=yes', result.stderr)
+                    self.assertEqual([a[0] for a in self.mutations(calls)],
+                                     ['exec', 'shutdown', 'rollback', 'start', 'exec', 'exec'] if mode == '--live' else [])
+                    self.assertNotIn('pending', state)
+                    self.assertNotIn('secret-path', result.stderr + events)
+
+    def test_conclusive_reads_emit_no_diagnostic(self):
+        cases = [('', '', '', 0), ('clean', '', '', 0), ('busy', '', '', 0),
+                 ('witness-gap', '', '', 0), ('', self.guest_helper(0, 'OSError: secret-path'), '', 0),
+                 ('', self.guest_helper(10, 'OSError: secret-path'), '', 0),
+                 ('', '', "        if not (base / 'restored').exists(): print('7'); sys.exit(0)\n", 0)]
+        for scenario, probe, witness, code in cases:
+            for mode in ('--dry-run', '--live'):
+                with self.subTest(scenario=scenario, probe=bool(probe), witness=bool(witness), mode=mode):
+                    self.fresh()
+                    self.diagnostic_pct(probe=probe, witness=witness)
+                    result, calls = self.run_case(scenario, mode=mode)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    events = (self.base / 'events').read_text()
+                    self.assertNotIn('diagnostic read=', result.stderr + events)
+                    self.assertNotIn('secret-path', result.stderr + events)
+
     def test_guest_worker_probe_protocol(self):
         script = (self.base / 'runner-reset.sh').read_text()
         guest = script.split("-- /bin/bash -p -c '\n", 1)[1].split("' _ ", 1)[0]
         guest = guest.replace('PATH=/usr/sbin:/usr/bin:/sbin:/bin', f'PATH={self.bin}:/usr/bin:/bin')
-        for code, expected in ((0, 'busy'), (10, 'absent'), (1, ''), (2, '')):
+        # Helper errors add one marker line (status and pre-colon stderr token);
+        # it can never equal busy/absent and carries no message text.
+        for code, stderr, expected in ((0, '', 'busy'), (10, '', 'absent'),
+                                       (1, '', '\nprobe-rc=1 class=\n'), (2, '', '\nprobe-rc=2 class=\n'),
+                                       (2, 'OSError: secret-path /x/y', '\nprobe-rc=2 class=OSError\n'),
+                                       (127, 'no colon here', '\nprobe-rc=127 class=?\n'),
+                                       (0, 'OSError: secret-path', 'busy'), (10, 'OSError: secret-path', 'absent')):
             pgrep = self.bin / 'python3'
-            pgrep.write_text(f'#!/bin/sh\nexit {code}\n')
+            pgrep.write_text(f'#!/bin/sh\nprintf "%s\\n" "{stderr}" >&2\nexit {code}\n' if stderr
+                             else f'#!/bin/sh\nexit {code}\n')
             pgrep.chmod(0o755)
             result = subprocess.run(['bash', '-c', guest, '_', '/opt/runner', str(os.getuid() or 1001)],
                                     capture_output=True, text=True)
             self.assertEqual(result.stdout, expected)
+            self.assertNotIn('secret-path', result.stdout + result.stderr)
             self.assertEqual(result.returncode, 0 if code in (0, 10) else 2)
 
     def test_config_guard_cases(self):
@@ -2308,7 +2491,7 @@ class GuardMutations(unittest.TestCase):
                 targets.append(('runner-reset.sh', index, 'if false; then' if stripped.startswith('if ! worker_absent;') else '' if stripped.startswith('baseline-mismatch)') else ': # removed guard', test))
             elif ('|| die ' in stripped or '|| refuse ' in stripped or stripped.startswith('trusted_path ')) and not stripped.startswith('#'):
                 # Multiline Worker transport guard is mapped explicitly below.
-                self.assertEqual(stripped, "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }",
+                self.assertEqual(stripped, "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { inconclusive_read worker-probe \"$?\" \"$result\"; admission_close; refuse 'Worker probe unknown'; }",
                                  'unmapped guard: ' + stripped)
         for index, line in enumerate(common.splitlines()):
             if any(message in line for message in ('unsafe path', 'symlink in trusted path',
@@ -2317,7 +2500,7 @@ class GuardMutations(unittest.TestCase):
         special = [
             ('if [[ -e $PENDING || -L $PENDING ]]; then', 'if false; then',
              'test_unknown_rollback_cannot_be_retried_by_next_timer'),
-            ("fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }", "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || true",
+            ("fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { inconclusive_read worker-probe \"$?\" \"$result\"; admission_close; refuse 'Worker probe unknown'; }", "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || true",
              'test_precondition_and_observation_errors_never_mutate'),
         ]
         for needle, replacement, test in special:
