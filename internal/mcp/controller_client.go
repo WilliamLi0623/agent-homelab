@@ -15,6 +15,7 @@ import (
 	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
+	"github.com/WilliamLi0623/agent-homelab/internal/safehttp"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
@@ -137,9 +138,10 @@ func (c *ControllerClient) postJSON(ctx context.Context, path string, input, out
 	if c.token != "" {
 		request.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	response, err := c.httpClient.Do(request)
+	// Apply the policy at use, so an injected client cannot opt into redirects.
+	response, err := safehttp.NoRedirect(c.httpClient).Do(request)
 	if err != nil {
-		return fmt.Errorf("Controller request failed: %w", err)
+		return controllerRequestError{cause: err}
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
@@ -151,6 +153,13 @@ func (c *ControllerClient) postJSON(ctx context.Context, path string, input, out
 	}
 	return nil
 }
+
+// Transport errors can contain a credential-bearing URL or a malformed Location.
+// Preserve error classification without exposing those details to proxy callers.
+type controllerRequestError struct{ cause error }
+
+func (controllerRequestError) Error() string   { return "Controller request failed" }
+func (e controllerRequestError) Unwrap() error { return e.cause }
 
 func newContinuationKey(attemptID string) string {
 	return fmt.Sprintf("mcp-continuation-%s-%d", attemptID, time.Now().UnixNano())
@@ -178,10 +187,10 @@ func (r controllerAttemptResponse) domainValues(expectedTaskID string) (domain.T
 		return domain.Task{}, domain.Attempt{}, fmt.Errorf("controller returned an invalid attempt response")
 	}
 	return domain.Task{
-		ID: r.Task.ID, Repository: r.Task.Repository, BaseRef: r.Task.BaseRef, Objective: r.Task.Objective,
-		ExecutionClass: domain.ExecutionClass(r.Task.ExecutionClass), State: domain.TaskState(r.Task.State),
-	}, domain.Attempt{
-		ID: r.Attempt.ID, TaskID: r.Task.ID, Number: r.Attempt.Number, ModelProfile: r.Attempt.ModelProfile,
-		State: domain.AttemptState(r.Attempt.State),
-	}, nil
+			ID: r.Task.ID, Repository: r.Task.Repository, BaseRef: r.Task.BaseRef, Objective: r.Task.Objective,
+			ExecutionClass: domain.ExecutionClass(r.Task.ExecutionClass), State: domain.TaskState(r.Task.State),
+		}, domain.Attempt{
+			ID: r.Attempt.ID, TaskID: r.Task.ID, Number: r.Attempt.Number, ModelProfile: r.Attempt.ModelProfile,
+			State: domain.AttemptState(r.Attempt.State),
+		}, nil
 }
