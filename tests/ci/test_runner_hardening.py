@@ -443,28 +443,22 @@ exec /usr/bin/timeout "$@"
 # preimage arm can never silently drift from the reviewed base.
 PREIMAGE_RESET_BLOB = 'a4afc40cb00b75af17e5b93e820c847bdb444ca9'
 PREIMAGE_RESET_HUNKS = [
-    ("    local result transport\n", "    local result\n"),
-    ("    # On a helper error other than 10 the guest prints one fixed final line,\n"
-     "    # probe-rc=<n>, after the helper has returned; busy/absent are unchanged.\n", ""),
-    ('    [[ $rc == 10 ]] || { printf "\\nprobe-rc=%s\\n" "$rc" || true; }\n', ""),
-    ("2>/dev/null) || { transport=$?; admission_close; inconclusive_read worker-probe \"$transport\" \"$result\" || true; refuse",
-     "2>/dev/null) || { admission_close; refuse"),
-    ("*) admission_close; inconclusive_read worker-probe 0 \"$result\" || true; refuse", "*) admission_close; refuse"),
-    ("    local result transport=0\n", "    local result\n"),
-    ("2>/dev/null) || { transport=$?; result=unavailable; }\n", "2>/dev/null) || result=unavailable\n"),
-    ("            printf dirty\n"
-     "            # After the warning and classification; status discarded.\n"
-     "            if [[ ! $result =~ ^[1-9][0-9]*$ ]]; then inconclusive_read witness-counter \"$transport\" || true; fi ;;\n",
-     "            printf dirty ;;\n"),
+    ('2>/dev/null) || { probe_transport=$?; admission_close; log "diagnostic read=worker-probe transport=$probe_transport" || true; refuse',
+     '2>/dev/null) || { admission_close; refuse'),
+    ('    # Diagnostics only (above and below): after the closure, status discarded.\n', ''),
+    ("*) admission_close; log 'diagnostic read=worker-probe transport=0' || true; refuse", '*) admission_close; refuse'),
 ]
+# The one allowed diagnostic record, as a complete stderr line and as a
+# complete journal entry of the fixture's logger stub.
+DIAGNOSTIC_RECORD = (r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ runner-reset vmid=900001 '
+                     r'diagnostic read=worker-probe transport=(0|[1-9][0-9]{0,2})')
+DIAGNOSTIC_STDERR = re.compile('^' + DIAGNOSTIC_RECORD + '$')
+DIAGNOSTIC_JOURNAL = re.compile('^journal -t homelab-runner-reset -- ' + DIAGNOSTIC_RECORD + '$')
 
 
 def preimage_reset_source():
     import hashlib
     text = source_text('runner-reset.sh')
-    start = text.find('# Diagnostics only, called after the safety action')
-    if start >= 0:
-        text = text[:start] + text[text.index('worker_absent() {\n', start):]
     for new, old in PREIMAGE_RESET_HUNKS:
         text = text.replace(new, old)
     data = text.encode()
@@ -472,6 +466,47 @@ def preimage_reset_source():
     if blob != PREIMAGE_RESET_BLOB:
         raise AssertionError('reconstructed preimage is not the 999b222 runner-reset.sh blob')
     return text
+
+
+def diagnostic_view(run):
+    """Comparable view of one resetter run: (diagnostics, everything else).
+
+    Only the exact allowed diagnostic record is separated out. Normalized:
+    log timestamps, the random 6-character mktemp suffix (its purpose prefix
+    is kept) and release tokens identified by their protocol position (the
+    --release call argument and completed-/release- receipt names), each
+    mapped consistently by first appearance. Nothing else is rewritten.
+    """
+    import json
+    result, calls, events, state = run
+    tokens = []
+    for args in calls:
+        if '--release' in args:
+            tokens.append(args[args.index('--release') + 2])
+    for name in sorted(state):
+        match = re.fullmatch(r'(?:completed|release)-([0-9a-f]{64})', name)
+        if match: tokens.append(match.group(1))
+    mapping = {}
+    for token in tokens:
+        if re.fullmatch(r'[0-9a-f]{64}', token): mapping.setdefault(token, f'<release-token-{len(mapping)}>')
+    suffix = re.compile(r'(/\.[a-z]+\.)[A-Za-z0-9]{6}(?![A-Za-z0-9])')
+    def norm(text):
+        for token, label in mapping.items(): text = text.replace(token, label)
+        return suffix.sub(r'\1XXXXXX', text)
+    stamp = re.compile(r'^(journal -t homelab-runner-reset -- )?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ')
+    def split(text, record):
+        found, rest = [], []
+        for line in text.splitlines():
+            match = record.match(line)
+            if match: found.append(match.group(1))
+            else: rest.append(norm(stamp.sub(lambda m: m.group(1) or '', line)))
+        return found, rest
+    stderr_diag, stderr = split(result.stderr, DIAGNOSTIC_STDERR)
+    journal_diag, events = split(events, DIAGNOSTIC_JOURNAL)
+    view = {'returncode': result.returncode, 'stdout': norm(result.stdout), 'stderr': stderr,
+            'events': events, 'calls': norm(json.dumps(calls)),
+            'state': sorted((norm(name), norm(data.decode())) for name, data in state.items())}
+    return (stderr_diag, journal_diag), view
 
 
 class ResetBehavior(unittest.TestCase):
@@ -1171,12 +1206,13 @@ exit 99
             self.assertIn(message, result.stderr)
             self.assertTrue((self.state / "pending").exists())
 
-    # Diagnostics for inconclusive reads (2026-11 latches): one journal line of
-    # fixed fields after the safety action it accompanies. Every other observable
-    # (exit, stdout, other log lines, platform calls, host state, sleeps) must
-    # equal the actual 999b222 preimage, reconstructed and checked by blob hash.
+    # Diagnostics for inconclusive Worker probes (2026-11 latches): exactly one
+    # journal line, after admission closure. Every other observable (exit,
+    # stdout, other stderr/journal lines, platform calls, host state bytes,
+    # recorded sleeps) must equal the actual 999b222 preimage.
     PROBE_HOOK = "        if stuck_case and scenario != 'clean': print('busy'); sys.exit(0)\n"
     WITNESS_HOOK = "        if sub[1] == '--read-admission': print('1'); sys.exit(0)\n"
+    DEFAULT_LOGGER = '#!/bin/bash\nprintf "journal %s\\n" "$*" >> "$RUNNER_CASE/events"\n'
 
     def diagnostic_pct(self, probe='', witness=''):
         pct = FAKE_PCT
@@ -1188,14 +1224,16 @@ exit 99
         # Record idle cadence; the default stub returns silently.
         (self.bin / 'sleep').write_text('#!/bin/bash\nprintf "sleep %s\\n" "$*" >> "$RUNNER_CASE/events"\n')
 
-    def guest_helper(self, body):
-        # Run the REAL inline guest script of the arm under test; only the
-        # identity helper is a stub.
-        stubs = self.base / 'guest-bin'
-        stubs.mkdir(exist_ok=True)
-        helper = stubs / 'python3'
-        helper.write_text('#!/bin/bash\n' + body + '\n')
-        helper.chmod(0o755)
+    def set_logger(self, body):
+        (self.bin / 'logger').write_text(body)
+        self.addCleanup((self.bin / 'logger').write_text, self.DEFAULT_LOGGER)
+
+    def guest_helper(self, code):
+        # Run the REAL inline guest script; only the identity helper is a stub.
+        # Each call gets its own directory, so cases cannot overwrite each other.
+        stubs = Path(tempfile.mkdtemp(dir=self.base, prefix='guest-bin-'))
+        (stubs / 'python3').write_text(f'#!/bin/bash\nexit {code}\n')
+        (stubs / 'python3').chmod(0o755)
         return ("        import subprocess\n"
                 f"        sub = [a.replace('PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'PATH={stubs}:/usr/bin:/bin') for a in sub]\n"
                 "        sys.exit(subprocess.run(sub).returncode)\n")
@@ -1204,14 +1242,14 @@ exit 99
         script = source.replace("/etc/homelab-runner/reset.conf", str(self.base / "reset.conf"))
         (self.base / 'runner-reset.sh').write_text(script.replace("/var/lib/homelab-runner-reset", str(self.state)))
 
-    def run_arm(self, source, mode, env=None):
+    def reset_arm(self, source):
         self.fresh()
+        for name in ('stalled', 'release-sink', 'at-diagnostic'): (self.base / name).unlink(missing_ok=True)
         shutil.rmtree(self.state)
         self.state.mkdir()
         self.install_reset(source)
-        environment = dict(os.environ, RUNNER_CASE=str(self.base), RUNNER_SCENARIO=self.arm_scenario, **(env or {}))
-        result = subprocess.run(['bash', str(self.base / 'runner-reset.sh'), mode], env=environment,
-                                capture_output=True, text=True, timeout=COMMAND_TIMEOUT)
+
+    def collect_arm(self, result):
         import json
         path = self.base / 'calls'
         calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -1219,229 +1257,209 @@ exit 99
         state = {p.name: p.read_bytes() for p in sorted(self.state.iterdir()) if p.name != 'reset.lock'}
         return result, calls, events, state
 
-    @staticmethod
-    def arm_view(run):
-        # Normalize only identified random fields, with one consistent
-        # first-appearance mapping per run: release nonces/receipt names (64
-        # hex, excluding the fixture's fixed 'a'/'b' session IDs), mktemp
-        # suffixes and log timestamps. Diagnostic lines are the only removal.
-        import json
-        result, calls, events, state = run
-        mapping = {}
-        fixed = {'a' * 64, 'b' * 64}
-        token = re.compile(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])|(?<=/\.)[a-z-]+\.[A-Za-z0-9]{6}\b')
-        def norm(text):
-            def sub(match):
-                value = match.group(0)
-                if value in fixed: return value
-                return mapping.setdefault(value, f'<random-{len(mapping)}>')
-            return token.sub(sub, text)
-        stamp = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ')
-        def lines(text):
-            return [norm(stamp.sub('', line)) for line in text.splitlines() if ' diagnostic read=' not in line]
-        # The inline guest body differs by design (the probe-rc marker); it is
-        # compared separately against the preimage body. Everything else in
-        # each call, and the number and order of calls, must be equal.
-        def body(args):
-            return args[:6] + ['<guest-body>'] + args[7:] if args[3:6] == ['/bin/bash', '-p', '-c'] else args
-        calls = [body(a) for a in calls]
-        events = '\n'.join('pct ' + json.dumps(body(json.loads(line[4:]))) if line.startswith('pct [') else line
-                           for line in events.splitlines())
-        view = {'calls': norm(json.dumps(calls)), 'events': lines(events)}
-        view.update(returncode=result.returncode, stdout=result.stdout, stderr=lines(result.stderr))
-        view['state'] = sorted((norm(name), norm(data.decode())) for name, data in state.items())
-        return view
+    def run_arm(self, source, mode, scenario, env=None):
+        self.reset_arm(source)
+        environment = dict(os.environ, RUNNER_CASE=str(self.base), RUNNER_SCENARIO=scenario, **(env or {}))
+        result = subprocess.run(['bash', str(self.base / 'runner-reset.sh'), mode], env=environment,
+                                capture_output=True, text=True, timeout=COMMAND_TIMEOUT)
+        return self.collect_arm(result)
 
-    def assert_matches_preimage(self, mode, env=None, scenario=''):
-        self.arm_scenario = scenario
-        candidate = self.run_arm(source_text('runner-reset.sh'), mode, env)
-        preimage = self.run_arm(preimage_reset_source(), mode, env)
+    def assert_matches_preimage(self, expected, mode='--live', scenario='', env=None, runner=None):
+        runner = runner or self.run_arm
+        candidate = runner(source_text('runner-reset.sh'), mode, scenario, env)
+        preimage = runner(preimage_reset_source(), mode, scenario, env)
         self.install_reset(source_text('runner-reset.sh'))
-        self.assertNotIn(' diagnostic read=', preimage[0].stderr + preimage[2])
-        self.assertEqual(self.arm_view(candidate), self.arm_view(preimage))
+        candidate_diag, candidate_view = diagnostic_view(candidate)
+        preimage_diag, preimage_view = diagnostic_view(preimage)
+        self.assertEqual(preimage_diag, ([], []))
+        self.assertEqual(candidate_diag, (expected, expected))
+        self.assertEqual(candidate_view, preimage_view)
         return candidate
 
-    @staticmethod
-    def diagnostic_lines(events):
-        return [line.split(' runner-reset vmid=900001 ', 1)[1] for line in events.splitlines()
-                if line.startswith('journal ') and ' diagnostic read=' in line]
-
-    def assert_probe_diagnostic(self, run, expected):
-        result, calls, events, state = run
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(self.diagnostic_lines(events), ['diagnostic read=worker-probe ' + expected])
+    def assert_diagnostic_after_closure(self, events):
         lines = events.splitlines()
-        diag = next(i for i, line in enumerate(lines) if ' diagnostic read=' in line)
-        hold = next(i for i, line in enumerate(lines) if line.startswith('pct ') and '--hold' in line)
-        alert = next(i for i, line in enumerate(lines) if 'ALERT: Worker probe unknown' in line)
-        self.assertLess(hold, diag, 'diagnostic before admission closure')
-        self.assertEqual(alert, diag + 1)
-        self.assertIn('admission-veto', state)
+        diag = next(i for i, line in enumerate(lines) if DIAGNOSTIC_JOURNAL.match(line))
+        closed = max(i for i, line in enumerate(lines) if 'admission CLOSED' in line)
+        self.assertLess(closed, diag)
+        self.assertIn('ALERT: Worker probe unknown', lines[diag + 1])
 
-    def test_probe_unknown_diagnostic_matches_preimage(self):
-        cases = [
-            ('transport-1', 'sys', '        sys.exit(1)\n', 'transport=1 guest=unknown'),
-            ('transport-124', 'sys', '        sys.exit(124)\n', 'transport=124 guest=unknown'),
-            ('transport-255', 'sys', '        sys.exit(255)\n', 'transport=255 guest=unknown'),
-            ('garbage', 'sys', "        print('unknown'); sys.exit(0)\n", 'transport=0 guest=unknown'),
-            ('marker-on-success', 'sys', "        print(); print('probe-rc=7'); sys.exit(0)\n", 'transport=0 guest=unknown'),
-            ('marker-then-trailer', 'sys', "        print('probe-rc=7'); print('trailer'); sys.exit(2)\n", 'transport=2 guest=unknown'),
-            ('marker-oversized', 'sys', "        print('x' * 4100); print('probe-rc=7'); sys.exit(2)\n", 'transport=2 guest=unknown'),
-            ('marker-out-of-range', 'sys', "        print('probe-rc=300'); sys.exit(2)\n", 'transport=2 guest=unknown'),
-            ('helper-2', 'guest', 'echo "OSError: secret-path /x/y" >&2; exit 2', 'transport=2 guest=2'),
-            ('helper-1', 'guest', 'exit 1', 'transport=2 guest=1'),
-            ('helper-126', 'guest', 'printf partial; exit 126', 'transport=2 guest=126'),
-        ]
-        for label, kind, body, expected in cases:
+    def test_probe_transport_status_matches_preimage(self):
+        # Host-observed status of the bounded guest exec, for every class of
+        # reply; conclusive replies log nothing.
+        cases = [('0-busy', "        print('busy'); sys.exit(0)\n", []),
+                 ('0-absent', "        print('absent'); sys.exit(0)\n", []),
+                 ('0-garbage', "        print('unknown'); sys.exit(0)\n", ['0']),
+                 ('0-empty', '        sys.exit(0)\n', ['0'])]
+        cases += [(f'exit-{code}', f'        sys.exit({code})\n', [str(code)]) for code in (1, 2, 10, 124, 137, 255)]
+        cases += [('absent-then-1', "        print('absent'); sys.exit(1)\n", ['1'])]
+        cases += [(f'helper-{code}', code, [] if code in (0, 10) else ['2']) for code in (0, 10, 1, 2, 126)]
+        for label, probe, expected in cases:
             for scenario in ('', 'clean'):
-                with self.subTest(case=label, witness=scenario or 'dirty'):
-                    probe = body if kind == 'sys' else self.guest_helper(body)
-                    self.diagnostic_pct(probe=probe)
-                    run = self.assert_matches_preimage('--live', scenario=scenario)
-                    self.assert_probe_diagnostic(run, expected)
-                    self.assertNotIn('secret-path', run[0].stderr + run[2])
+                for mode in ('--live', '--dry-run'):
+                    with self.subTest(case=label, witness=scenario or 'dirty', mode=mode):
+                        body = self.guest_helper(probe) if isinstance(probe, int) else probe
+                        self.diagnostic_pct(probe=body)
+                        result, calls, events, state = self.assert_matches_preimage(expected, mode, scenario)
+                        if expected:
+                            self.assertEqual(result.returncode, 1, result.stderr)
+                            self.assertIn('REFUSE: Worker probe unknown', result.stderr)
+                            if mode == '--live':
+                                self.assertIn('admission-veto', state)
+                                self.assert_diagnostic_after_closure(events)
 
-    def test_witness_unavailable_diagnostic_matches_preimage(self):
-        # Only the first (pre-reset) read fails; the restored read is healthy.
-        for label, body, transport in (
-                ('error', 'sys.exit(2)', 2), ('pct-failure', 'sys.exit(1)', 1),
-                ('timeout', 'sys.exit(124)', 124),
-                ('garbage', "print('secret-path'); sys.exit(0)", 0),
-                ('empty', 'sys.exit(0)', 0)):
-            for mode in ('--dry-run', '--live'):
+    def test_witness_reads_add_no_diagnostic(self):
+        # dirty_state is byte-identical to the base: no line, same behavior.
+        for label, body in (('error', 'sys.exit(2)'), ('timeout', 'sys.exit(124)'),
+                            ('garbage', "print('x'); sys.exit(0)"), ('count', "print('7'); sys.exit(0)")):
+            for mode in ('--live', '--dry-run'):
                 with self.subTest(case=label, mode=mode):
                     self.diagnostic_pct(witness=f"        if not (base / 'restored').exists(): {body}\n")
-                    result, calls, events, state = self.assert_matches_preimage(mode)
+                    result, _, _, _ = self.assert_matches_preimage([], mode)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(self.diagnostic_lines(events),
-                                     [f'diagnostic read=witness-counter transport={transport}'])
-                    journal = [line for line in events.splitlines() if line.startswith('journal ')]
-                    diag = next(i for i, line in enumerate(journal) if ' diagnostic read=' in line)
-                    self.assertIn('WARNING: witness unavailable', journal[diag - 1])
-                    self.assertIn('dirty=dirty idle=yes', result.stderr)
-                    self.assertNotIn('secret-path', result.stderr + events)
-
-    def test_conclusive_reads_emit_no_diagnostic(self):
-        cases = [('', '', ''), ('clean', '', ''), ('busy', '', ''), ('witness-gap', '', ''),
-                 ('', self.guest_helper('echo "OSError: secret-path" >&2; exit 0'), ''),
-                 ('', self.guest_helper('echo "OSError: secret-path" >&2; exit 10'), ''),
-                 ('', '', "        if not (base / 'restored').exists(): print('7'); sys.exit(0)\n")]
-        for scenario, probe, witness in cases:
-            for mode in ('--dry-run', '--live'):
-                with self.subTest(scenario=scenario, probe=bool(probe), witness=bool(witness), mode=mode):
-                    self.diagnostic_pct(probe=probe, witness=witness)
-                    result, _, events, _ = self.assert_matches_preimage(mode, scenario=scenario)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertNotIn('diagnostic read=', result.stderr + events)
-                    self.assertNotIn('secret-path', result.stderr + events)
 
     def test_diagnostic_logger_failure_is_ignored(self):
         # The journal sink fails only for the diagnostic entry, also with
         # errexit inherited into command substitutions (POSIX mode).
-        (self.bin / 'logger').write_text('#!/bin/bash\nprintf "journal %s\\n" "$*" >> "$RUNNER_CASE/events"\n'
-                                         'case "$*" in *" diagnostic read="*) exit 13 ;; esac\n')
-        try:
-            for env in ({}, {'POSIXLY_CORRECT': '1'}):
-                for label, probe, witness, scenario in (
-                        ('witness', '', "        if not (base / 'restored').exists(): sys.exit(2)\n", ''),
-                        ('probe-dirty', '        sys.exit(1)\n', '', ''),
-                        ('probe-clean', '        sys.exit(1)\n', '', 'clean'),
-                        ('probe-garbage', "        print('unknown'); sys.exit(0)\n", '', 'clean')):
-                    for mode in ('--dry-run', '--live'):
-                        with self.subTest(env=env, case=label, mode=mode):
-                            self.diagnostic_pct(probe=probe, witness=witness)
-                            result, calls, events, state = self.assert_matches_preimage(mode, env, scenario)
-                            self.assertEqual(len(self.diagnostic_lines(events)), 1)
-                            if label == 'witness':
-                                self.assertEqual(result.returncode, 0, result.stderr)
-                                self.assertIn('WARNING: witness unavailable', result.stderr)
-                            else:
-                                self.assertEqual(result.returncode, 1, result.stderr)
-                                self.assertIn('REFUSE: Worker probe unknown', result.stderr)
-        finally:
-            (self.bin / 'logger').write_text('#!/bin/bash\nprintf "journal %s\\n" "$*" >> "$RUNNER_CASE/events"\n')
+        self.set_logger(self.DEFAULT_LOGGER + 'case "$*" in *" diagnostic read="*) exit 13 ;; esac\n')
+        for env in ({}, {'POSIXLY_CORRECT': '1'}):
+            for label, probe, scenario, expected in (
+                    ('probe-dirty', '        sys.exit(1)\n', '', ['1']),
+                    ('probe-clean', '        sys.exit(124)\n', 'clean', ['124']),
+                    ('probe-garbage', "        print('unknown'); sys.exit(0)\n", 'clean', ['0'])):
+                for mode in ('--dry-run', '--live'):
+                    with self.subTest(env=env, case=label, mode=mode):
+                        self.diagnostic_pct(probe=probe)
+                        result, _, _, _ = self.assert_matches_preimage(expected, mode, scenario, env)
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn('REFUSE: Worker probe unknown', result.stderr)
 
-    def test_stalled_diagnostic_sink_follows_durable_veto(self):
-        # The diagnostic sink blocks; the veto and the hold must already exist.
-        (self.bin / 'logger').write_text('''#!/bin/bash
+    STALLING_LOGGER = '''#!/bin/bash
 printf "journal %s\\n" "$*" >> "$RUNNER_CASE/events"
-case "$*" in *" diagnostic read=worker-probe"*)
+if [[ -n ${STALL_ON:-} && $* == *"$STALL_ON"* && ! -e $RUNNER_CASE/stalled ]]; then
     state="$RUNNER_CASE/state-dir"
     { [[ -f $state/admission-veto ]] && echo veto=yes || echo veto=no
-      grep -c -- '--hold' "$RUNNER_CASE/calls"; } > "$RUNNER_CASE/at-diagnostic"
+      grep -c -- '--hold' "$RUNNER_CASE/calls" || true; } > "$RUNNER_CASE/stalled.tmp"
+    mv -- "$RUNNER_CASE/stalled.tmp" "$RUNNER_CASE/stalled"
     for ((i = 0; i < 3000; i++)); do [[ -e $RUNNER_CASE/release-sink ]] && exit 0; /usr/bin/sleep 0.01; done
-    exit 1 ;;
-esac
-''')
+    exit 1
+fi
+'''
+
+    def stalled_run(self, source, mode, scenario, env):
+        # The sink stalls on the first entry containing STALL_ON. Optionally
+        # the reader then closes stderr, so the next stderr write gets SIGPIPE.
+        self.reset_arm(source)
+        environment = dict(os.environ, RUNNER_CASE=str(self.base), RUNNER_SCENARIO=scenario, **env)
+        close = environment.pop('CLOSE_STDERR', '') == '1'
+        process = subprocess.Popen(['bash', str(self.base / 'runner-reset.sh'), mode], env=environment,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stderr = out = ''
         try:
-            for scenario in ('', 'clean'):
-                with self.subTest(witness=scenario or 'dirty'):
-                    self.fresh()
-                    for name in ('at-diagnostic', 'release-sink'): (self.base / name).unlink(missing_ok=True)
-                    self.diagnostic_pct(probe='        sys.exit(1)\n')
-                    env = dict(os.environ, RUNNER_CASE=str(self.base), RUNNER_SCENARIO=scenario)
-                    process = subprocess.Popen(['bash', str(self.base / 'runner-reset.sh'), '--live'], env=env,
-                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                    try:
-                        deadline = time.monotonic() + COMMAND_TIMEOUT
-                        while not (self.base / 'at-diagnostic').exists():
-                            self.assertIsNone(process.poll(), 'no diagnostic reached the sink')
-                            self.assertLess(time.monotonic(), deadline)
-                            time.sleep(0.01)
-                        time.sleep(0.05)
-                        self.assertEqual((self.base / 'at-diagnostic').read_text().split(), ['veto=yes', '1'])
-                        self.assertIsNone(process.poll(), 'sink did not block')
-                        (self.base / 'release-sink').touch()
-                        _, stderr = process.communicate(timeout=COMMAND_TIMEOUT)
-                    finally:
-                        if process.poll() is None:
-                            process.kill(); process.wait()
-                    self.assertEqual(process.returncode, 1)
-                    self.assertIn('REFUSE: Worker probe unknown', stderr)
+            deadline = time.monotonic() + COMMAND_TIMEOUT
+            while not (self.base / 'stalled').exists():
+                self.assertIsNone(process.poll(), 'sink never stalled on ' + env['STALL_ON'])
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.stall_snapshot = (self.base / 'stalled').read_text().split()
+            self.assertIsNone(process.poll(), 'sink did not block')
+            if close:
+                process.stderr.close()
+                (self.base / 'release-sink').touch()
+                out = process.stdout.read()
+                process.wait(timeout=COMMAND_TIMEOUT)
+            else:
+                (self.base / 'release-sink').touch()
+                out, stderr = process.communicate(timeout=COMMAND_TIMEOUT)
         finally:
-            (self.bin / 'logger').write_text('#!/bin/bash\nprintf "journal %s\\n" "$*" >> "$RUNNER_CASE/events"\n')
+            if process.poll() is None:
+                process.kill(); process.wait()
+        return self.collect_arm(subprocess.CompletedProcess(process.args, process.returncode, out, stderr))
 
-    def guest_body(self, source, stubs):
-        guest = source.split("-- /bin/bash -p -c '\n", 1)[1].split("' _ ", 1)[0]
-        return guest.replace('PATH=/usr/sbin:/usr/bin:/sbin:/bin', f'PATH={stubs}:/usr/bin:/bin')
+    def test_stalled_diagnostic_sink_follows_durable_veto(self):
+        self.set_logger(self.STALLING_LOGGER)
+        for scenario in ('', 'clean'):
+            with self.subTest(witness=scenario or 'dirty'):
+                self.diagnostic_pct(probe='        sys.exit(1)\n')
+                candidate = self.stalled_run(source_text('runner-reset.sh'), '--live', scenario,
+                                             {'STALL_ON': ' diagnostic read=worker-probe'})
+                self.assertEqual(self.stall_snapshot, ['veto=yes', '1'])
+                self.assertEqual(candidate[0].returncode, 1)
+                self.assertIn('REFUSE: Worker probe unknown', candidate[0].stderr)
 
-    def test_guest_probe_completion_matches_preimage(self):
-        # Helper stderr stays discarded by the host redirection: a huge stream or
-        # a child that keeps stderr open must not change the answer or timing.
-        stubs = self.base / 'completion-bin'
-        stubs.mkdir(exist_ok=True)
-        bodies = {'candidate': self.guest_body(source_text('runner-reset.sh'), stubs),
-                  'preimage': self.guest_body(preimage_reset_source(), stubs)}
-        helpers = [
-            ('huge-stderr', 'head -c 16777216 /dev/zero >&2; exit {code}'),
-            ('child-keeps-stderr', '(exec /usr/bin/sleep 5 >/dev/null </dev/null) & exit {code}'),
-        ]
-        for label, helper in helpers:
-            for code in (0, 10, 2):
-                with self.subTest(helper=label, code=code):
-                    (stubs / 'python3').write_text('#!/bin/bash\n' + helper.format(code=code) + '\n')
-                    (stubs / 'python3').chmod(0o755)
-                    outcomes = {}
-                    for arm, body in bodies.items():
-                        started = time.monotonic()
-                        result = subprocess.run(['timeout', '3', 'bash', '-p', '-c', body, '_', '/opt/runner', '1001'],
-                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                                timeout=COMMAND_TIMEOUT)
-                        elapsed = time.monotonic() - started
-                        self.assertLess(elapsed, 2.5, arm)
-                        outcomes[arm] = (result.returncode, result.stdout)
-                    marker = {2: '\nprobe-rc=2\n'}.get(code, '')
-                    self.assertEqual(outcomes['preimage'], (0 if code in (0, 10) else 2,
-                                                            {0: 'busy', 10: 'absent'}.get(code, '')))
-                    self.assertEqual(outcomes['candidate'], (outcomes['preimage'][0], outcomes['preimage'][1] + marker))
+    def test_closed_stderr_matches_preimage(self):
+        # The reader closes stderr while the sink is stalled on a given entry;
+        # the next stderr write dies of SIGPIPE in both arms at the same point.
+        self.set_logger(self.STALLING_LOGGER)
+        cases = [('probe-clean', '        sys.exit(1)\n', '', 'clean', 'admission CLOSED'),
+                 ('probe-clean', '        sys.exit(1)\n', '', 'clean', 'intent=stop-runner'),
+                 ('probe-dirty', '        sys.exit(124)\n', '', '', 'admission CLOSED'),
+                 ('probe-garbage', "        print('x'); sys.exit(0)\n", '', 'clean', 'admission CLOSED'),
+                 ('witness', '', "        if not (base / 'restored').exists(): sys.exit(2)\n", '', 'WARNING: witness unavailable')]
+        for env in ({}, {'POSIXLY_CORRECT': '1'}):
+            for label, probe, witness, scenario, trigger in cases:
+                with self.subTest(case=label, trigger=trigger, env=env):
+                    self.diagnostic_pct(probe=probe, witness=witness)
+                    arm_env = dict(env, STALL_ON=trigger, CLOSE_STDERR='1')
+                    candidate = self.assert_matches_preimage(
+                        [], '--live', scenario, arm_env,
+                        runner=lambda source, mode, scenario, environment: self.stalled_run(
+                            source, mode, scenario, dict(environment)))
+                    self.assertEqual(candidate[0].returncode, -signal.SIGPIPE)
+                    if trigger == 'admission CLOSED':
+                        self.assertIn('admission-veto', candidate[3])
+
+    def test_diagnostic_view_negative_controls(self):
+        # The comparison must DETECT disclosure-shaped extra lines, another
+        # durability target and a different fixed digest, while equating only
+        # the identified random release token and mktemp suffix.
+        def run(stderr='', events='', calls=(), state=None):
+            return (subprocess.CompletedProcess([], 1, '', stderr), list(calls), events, dict(state or {}))
+        stamp = '2026-11-30T00:00:00Z runner-reset vmid=900001 '
+        diag = stamp + 'diagnostic read=worker-probe transport=1'
+        base_run = run(stderr=stamp + 'REFUSE: x\n', events='sync -f /s/.admission.Ab12Cd\n',
+                       calls=[['exec', '900001', '--release', 'a' * 64, 'e' * 64, '1']],
+                       state={'completed-' + 'e' * 64: b'release=' + b'e' * 64 + b'\ndigest=' + b'c' * 64})
+        same = run(stderr=diag + '\n' + stamp + 'REFUSE: x\n', events='sync -f /s/.admission.Zz99Yy\n',
+                   calls=[['exec', '900001', '--release', 'a' * 64, 'f' * 64, '1']],
+                   state={'completed-' + 'f' * 64: b'release=' + b'f' * 64 + b'\ndigest=' + b'c' * 64})
+        self.assertEqual(diagnostic_view(same)[1], diagnostic_view(base_run)[1])
+        self.assertEqual(diagnostic_view(same)[0], (['1'], []))
+        mutants = {
+            'extra-stderr': run(stderr=stamp + 'REFUSE: x\nsynthetic-secret diagnostic read=unexpected\n',
+                                events=base_run[2], calls=base_run[1], state=base_run[3]),
+            'prefixed-record': run(stderr='x' + diag + '\n' + stamp + 'REFUSE: x\n', events=base_run[2],
+                                   calls=base_run[1], state=base_run[3]),
+            'other-sync-target': run(stderr=base_run[0].stderr, events='sync -f /s/.pending.Ab12Cd\n',
+                                     calls=base_run[1], state=base_run[3]),
+            'other-digest': run(stderr=base_run[0].stderr, events=base_run[2], calls=base_run[1],
+                                state={'completed-' + 'e' * 64: b'release=' + b'e' * 64 + b'\ndigest=' + b'd' * 64}),
+            'other-session': run(stderr=base_run[0].stderr, events=base_run[2],
+                                 calls=[['exec', '900001', '--release', 'b' * 64, 'e' * 64, '1']], state=base_run[3]),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual(diagnostic_view(mutant)[1], diagnostic_view(base_run)[1])
+
+    def test_source_differs_from_preimage_only_after_probe_closure(self):
+        # Items fixed by review: dirty_state, the inline guest script and all
+        # code up to the admission closure are byte-identical to 999b222.
+        import difflib
+        candidate = source_text('runner-reset.sh').splitlines()
+        preimage = preimage_reset_source().splitlines()
+        changed = [line for line in difflib.ndiff(preimage, candidate) if line[:2] in ('- ', '+ ')]
+        self.assertEqual([line[2:].strip() for line in changed if line.startswith('+ ')], [
+            "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { probe_transport=$?; admission_close; "
+            "log \"diagnostic read=worker-probe transport=$probe_transport\" || true; refuse 'Worker probe unknown'; }",
+            '# Diagnostics only (above and below): after the closure, status discarded.',
+            "case \"$result\" in busy) return 1 ;; absent) return 0 ;; *) admission_close; "
+            "log 'diagnostic read=worker-probe transport=0' || true; refuse 'Worker probe unknown' ;; esac"])
+        self.assertEqual(len([line for line in changed if line.startswith('- ')]), 2)
 
     def test_guest_worker_probe_protocol(self):
         script = (self.base / 'runner-reset.sh').read_text()
         guest = script.split("-- /bin/bash -p -c '\n", 1)[1].split("' _ ", 1)[0]
         guest = guest.replace('PATH=/usr/sbin:/usr/bin:/sbin:/bin', f'PATH={self.bin}:/usr/bin:/bin')
-        # Conclusive answers are exactly base's; a helper error adds one fixed
-        # final marker line that can never equal busy/absent.
-        for code, expected in ((0, 'busy'), (10, 'absent'), (1, '\nprobe-rc=1\n'), (2, '\nprobe-rc=2\n')):
+        for code, expected in ((0, 'busy'), (10, 'absent'), (1, ''), (2, '')):
             pgrep = self.bin / 'python3'
             pgrep.write_text(f'#!/bin/sh\nexit {code}\n')
             pgrep.chmod(0o755)
@@ -2610,7 +2628,7 @@ class GuardMutations(unittest.TestCase):
                 targets.append(('runner-reset.sh', index, 'if false; then' if stripped.startswith('if ! worker_absent;') else '' if stripped.startswith('baseline-mismatch)') else ': # removed guard', test))
             elif ('|| die ' in stripped or '|| refuse ' in stripped or stripped.startswith('trusted_path ')) and not stripped.startswith('#'):
                 # Multiline Worker transport guard is mapped explicitly below.
-                self.assertEqual(stripped, "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { transport=$?; admission_close; inconclusive_read worker-probe \"$transport\" \"$result\" || true; refuse 'Worker probe unknown'; }",
+                self.assertEqual(stripped, "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { probe_transport=$?; admission_close; log \"diagnostic read=worker-probe transport=$probe_transport\" || true; refuse 'Worker probe unknown'; }",
                                  'unmapped guard: ' + stripped)
         for index, line in enumerate(common.splitlines()):
             if any(message in line for message in ('unsafe path', 'symlink in trusted path',
@@ -2619,7 +2637,7 @@ class GuardMutations(unittest.TestCase):
         special = [
             ('if [[ -e $PENDING || -L $PENDING ]]; then', 'if false; then',
              'test_unknown_rollback_cannot_be_retried_by_next_timer'),
-            ("fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { transport=$?; admission_close; inconclusive_read worker-probe \"$transport\" \"$result\" || true; refuse 'Worker probe unknown'; }", "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || true",
+            ("fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { probe_transport=$?; admission_close; log \"diagnostic read=worker-probe transport=$probe_transport\" || true; refuse 'Worker probe unknown'; }", "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || true",
              'test_precondition_and_observation_errors_never_mutate'),
         ]
         for needle, replacement, test in special:

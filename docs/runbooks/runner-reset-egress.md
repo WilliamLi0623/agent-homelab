@@ -614,42 +614,32 @@ systemctl show homelab-runner-witness.service -p ActiveState -p Result -p NResta
 journalctl -u homelab-runner-witness.service --since '-10min'
 ```
 
-**Inconclusive-read diagnostics (diagnostics only).** When the Worker probe or
-the witness counter read is inconclusive, the host logs one extra journal line
-after the safety action it accompanies (for the probe: after the admission
-closure and before the existing `ALERT`/`REFUSE` lines; for the witness: after
-the existing `WARNING` and the DIRTY classification), for example:
+**Inconclusive Worker-probe diagnostic (diagnostics only).** When the Worker
+probe is inconclusive and the admission closure has returned, the host logs one
+extra line immediately before the existing `ALERT`/`REFUSE` lines:
 
 ```text
-... runner-reset vmid=<vmid> diagnostic read=worker-probe transport=1 guest=unknown
-... runner-reset vmid=<vmid> diagnostic read=worker-probe transport=2 guest=2
-... runner-reset vmid=<vmid> diagnostic read=witness-counter transport=124
+... runner-reset vmid=<vmid> diagnostic read=worker-probe transport=<n>
 ```
 
-`transport` is the exit status of `timeout 30 pct exec` as observed by the host.
-124 is consistent with the host timeout but does not by itself prove it; 0
-means the command succeeded but its output was not a valid answer. `guest` is
-the helper status as reported by the inline guest wrapper, not independently
-verified: after a helper error other than 10, the wrapper prints one fixed final
-line `probe-rc=<n>` and exits 2. The host accepts it only when the transport
-status is 2, the whole response is at most 4096 bytes, the marker is the
-complete final line and `n` is at most 255. Otherwise `guest=unknown`, which
-records missing, malformed or oversized evidence and assigns no root cause by
-itself. The conclusive `busy`/`absent` output is byte-identical to before, and
-helper stderr is still discarded exactly as before. Nothing else from the guest
-is logged. The witness-counter line has no guest field because `job-witness.sh`
-is unchanged.
+`<n>` is the exit status of the bounded guest exec (`timeout 30 pct exec`) as
+observed by the host; 0 means the exec succeeded but its reply was neither
+`busy` nor `absent`. `pct exec` normally passes the guest command's status
+through, and the inline probe wrapper exits 2 on any helper error other than
+"absent", so `transport=2` normally points at the guest helper. Statuses such as
+1, 124 (consistent with the host timeout, which it does not prove) or 255
+normally point at the exec/transport layer. These are indications, not proof of
+a root cause. The line carries no guest output.
 
-These lines are diagnostics only: decisions, refusal texts, exit codes, latches,
-ordering of every safety action and the idle cadence are unchanged, and the
-call's status is discarded, so a failing journal sink is ignored. A journal sink
-that blocks while the diagnostic is written stalls the script after the safety
-action has completed, exactly as the existing `ALERT`/`REFUSE` or later log lines
-would. For the witness read the diagnostic runs inside the classifier's command
-substitution, so such a stall also delays the caller's subsequent admission
-closure, as a stall of the preceding `WARNING` line already does. The offline
-tests compare exit status, stdout, other log lines, platform calls, host state
-bytes and recorded sleeps against the reconstructed 999b222 resetter.
+No line is written when the admission closure itself refuses or exits before
+returning. In `--dry-run`/`--status` the closure returns without closing
+admission, and the line still precedes `ALERT`/`REFUSE`. The witness-counter
+read, the inline guest script and the parsing of its reply are unchanged.
+The call's status is discarded, so a journal sink that returns failure for this
+line is ignored. A stderr reader or journal sink that is closed or blocks at
+this point affects the script as the immediately following existing
+`ALERT`/`REFUSE` lines would. The offline tests compare these cases against the
+reconstructed 999b222 resetter.
 
 On the host, inspect `journalctl -t homelab-runner-reset --since '-10min'`
 and `systemctl show homelab-runner-reset.service -p Result -p ExecMainStatus`.

@@ -193,29 +193,9 @@ guest_state() {
     state=$(timeout 30 pct status "$VMID" 2>/dev/null) || refuse 'container state unknown'
     case "$state" in 'status: running') printf running ;; 'status: stopped') printf stopped ;; *) refuse 'container state unknown' ;; esac
 }
-# Diagnostics only, called after the safety action it accompanies and with its
-# status discarded: one journal line of fixed fields for an inconclusive read.
-# guest= is the wrapper's own report of the helper status (probe-rc marker),
-# accepted only as the complete final line of a short response that exited 2.
-inconclusive_read() {
-    local which=$1 transport=$2 guest=unknown marker
-    if [[ $which == worker-probe ]]; then
-        if [[ $transport == 2 && ${#3} -le 4096 ]]; then
-            marker=${3##*$'\n'}
-            if [[ $marker =~ ^probe-rc=([0-9]{1,3})$ ]] && (( 10#${BASH_REMATCH[1]} <= 255 )); then
-                guest=$((10#${BASH_REMATCH[1]}))
-            fi
-        fi
-        log "diagnostic read=worker-probe transport=$transport guest=$guest"
-    else
-        log "diagnostic read=witness-counter transport=$transport"
-    fi
-}
 worker_absent() {
-    local result transport
+    local result
     # pct itself can fail with exit 1: never confuse it with authenticated absence.
-    # On a helper error other than 10 the guest prints one fixed final line,
-    # probe-rc=<n>, after the helper has returned; busy/absent are unchanged.
     result=$(timeout 30 pct exec "$VMID" -- /bin/bash -p -c '
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -223,16 +203,16 @@ if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1" "
     printf busy
 else
     rc=$?
-    [[ $rc == 10 ]] || { printf "\nprobe-rc=%s\n" "$rc" || true; }
     [[ $rc == 10 ]] || exit 2
     printf absent
-fi' _ "$RUNNER_DIR" "$RUNNER_UID" 2>/dev/null) || { transport=$?; admission_close; inconclusive_read worker-probe "$transport" "$result" || true; refuse 'Worker probe unknown'; }
-    case "$result" in busy) return 1 ;; absent) return 0 ;; *) admission_close; inconclusive_read worker-probe 0 "$result" || true; refuse 'Worker probe unknown' ;; esac
+fi' _ "$RUNNER_DIR" "$RUNNER_UID" 2>/dev/null) || { probe_transport=$?; admission_close; log "diagnostic read=worker-probe transport=$probe_transport" || true; refuse 'Worker probe unknown'; }
+    # Diagnostics only (above and below): after the closure, status discarded.
+    case "$result" in busy) return 1 ;; absent) return 0 ;; *) admission_close; log 'diagnostic read=worker-probe transport=0' || true; refuse 'Worker probe unknown' ;; esac
 }
 dirty_state() {
-    local result transport=0
+    local result
     # Root-only witness interface: no runner paths, logs or credentials are read.
-    result=$(timeout 30 pct exec "$VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-counter "$SNAPSHOT" 2>/dev/null) || { transport=$?; result=unavailable; }
+    result=$(timeout 30 pct exec "$VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-counter "$SNAPSHOT" 2>/dev/null) || result=unavailable
     case "$result" in
         0) printf clean ;;
         1)
@@ -245,9 +225,7 @@ dirty_state() {
             if [[ ! $result =~ ^[1-9][0-9]*$ ]]; then
                 log 'WARNING: witness unavailable (inactive/stalled service, missing marker, counter, generation, permissions or baseline); treating guest as DIRTY'
             fi
-            printf dirty
-            # After the warning and classification; status discarded.
-            if [[ ! $result =~ ^[1-9][0-9]*$ ]]; then inconclusive_read witness-counter "$transport" || true; fi ;;
+            printf dirty ;;
     esac
 }
 stop_runner() {
