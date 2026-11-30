@@ -269,32 +269,48 @@ func TestP18RestartAfterReservationBeforeWorkerCreateDoesNotSubmitToAbsentWorker
 	}
 }
 
-// lostHandleRecord fails every execution-handle write, standing in for a
-// persistence failure after the Job was accepted by the cluster.
-type lostHandleRecord struct{ *store.Store }
+// lostHandleRecord fails the accepted CREATE outcome write. The preceding
+// native SQLite intent has committed before the runtime submits the Job.
+type lostHandleRecord struct {
+	*store.Store
+	failures int
+}
 
-func (lostHandleRecord) RecordExecutionHandle(context.Context, string, string, string, string, string) (store.ExecutionHandle, bool, error) {
-	return store.ExecutionHandle{}, false, errors.New("injected handle persistence failure")
+func (f *lostHandleRecord) ResolveExecutionOperation(context.Context, string, string, string, string) error {
+	f.failures++
+	return errors.New("injected accepted CREATE outcome persistence failure")
 }
 
 // P18 cell C15b, Broker level: the cluster accepted the Job but the Controller
 // could not persist the execution handle. The Job may be running on the claimed
 // worker, so the claim must be kept for reconciliation, not released.
 //
-// KNOWN DEFECT P18-D6: Executor.CreateJob returns a plain error here (not
-// ErrUnknown); Broker.Dispatch treats every non-UNKNOWN error as "no Job was
-// created" and releases the claim that hosts the accepted Job. The executor-only
-// half (C15a) passes: a later create adopts the existing Job.
+// The original P18-D6 known-defect gate is retained. Its fault injection follows
+// the current durable outcome writer so the cell still exercises lost
+// persistence after acceptance, rather than an unused legacy writer.
 func TestP18AcceptedJobWithLostHandleRecordKeepsTheHostingClaim(t *testing.T) {
 	p18KnownDefect(t, "P18-D6")
-	database, _, task, attempt := p18Fixture(t)
+	database, path, task, attempt := p18Fixture(t)
 	runtime := &p18Runtime{}
 	capacity := &fakeCapacity{}
-	broker := New(capacity, k3s.New(runtime, lostHandleRecord{database}))
-	if _, err := broker.Dispatch(context.Background(), p18Request(task, attempt)); err == nil || runtime.created != 1 {
-		t.Fatalf("setup: Dispatch() err=%v job creates=%d, want an error after exactly one accepted submission", err, runtime.created)
+	fault := &lostHandleRecord{Store: database}
+	broker := New(capacity, k3s.New(runtime, fault))
+	if _, err := broker.Dispatch(context.Background(), p18Request(task, attempt)); !errors.Is(err, k3s.ErrUnknown) || runtime.created != 1 || fault.failures != 1 {
+		t.Fatalf("setup: Dispatch() err=%v job creates=%d outcome-write failures=%d, want UNKNOWN after exactly one accepted submission and outcome-write failure", err, runtime.created, fault.failures)
 	}
 	if len(capacity.released) != 0 {
 		t.Fatalf("capacity released = %v although the cluster accepted a Job on that claim", capacity.released)
+	}
+	before, err := database.GetExecutionHandle(context.Background(), attempt.ID)
+	if err != nil || !before.Unresolved() || before.OperationKind != store.ExecutionOperationCreate {
+		t.Fatalf("lost outcome intent=%+v err=%v", before, err)
+	}
+	database = p18Reopen(t, database, path)
+	if _, err := New(capacity, k3s.New(runtime, database)).Dispatch(context.Background(), p18Request(task, attempt)); !errors.Is(err, k3s.ErrUnknownUnresolved) {
+		t.Fatalf("restart dispatch=%v, want unresolved CREATE", err)
+	}
+	after, err := database.GetExecutionHandle(context.Background(), attempt.ID)
+	if err != nil || after != before || runtime.created != 1 || len(capacity.released) != 0 {
+		t.Fatalf("restart changed intent or replayed/teardown: before=%+v after=%+v err=%v creates=%d releases=%v", before, after, err, runtime.created, capacity.released)
 	}
 }

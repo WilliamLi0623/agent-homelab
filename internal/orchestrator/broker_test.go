@@ -238,3 +238,21 @@ func TestCancelReleasesClaimAfterExecutorCancellation(t *testing.T) {
 		t.Fatalf("cancelled=%v released=%v", e.cancelled, c.released)
 	}
 }
+
+// An earlier create or mutation of the attempt is unresolved: a Job may
+// exist, so the worker is not torn down underneath it.
+func TestDispatchDoesNotReleaseClaimWhenAnEarlierOperationIsUnresolved(t *testing.T) {
+	c := &fakeCapacity{}
+	e := &fakeExecutor{createErr: k3s.ErrUnknownUnresolved}
+	b := New(c, e)
+	d, err := b.Dispatch(context.Background(), Request{TaskID: "task-1", AttemptID: "attempt-1", Route: normalWorkerRoute()})
+	if !errors.Is(err, k3s.ErrUnknownUnresolved) {
+		t.Fatalf("Dispatch() error=%v, want ErrUnknownUnresolved", err)
+	}
+	if len(c.released) != 0 {
+		t.Fatalf("released=%v, want the claim kept", c.released)
+	}
+	if d.Claim.ID == "" {
+		t.Fatalf("dispatch = %+v, want the kept claim returned for reconciliation", d)
+	}
+}

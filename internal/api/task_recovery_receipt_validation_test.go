@@ -80,6 +80,22 @@ func corruptEventPayload(t *testing.T, raw *sql.DB, eventType string, changes ma
 	}
 }
 
+// dropReleaseRecoveryGuards is test-only fault injection for the read-side
+// validation tests. Migration 20 prevents these corrupt writes in normal use;
+// removing its guards in a synthetic fixture models older/corrupt storage.
+// The store package separately verifies that the production guards reject them.
+func dropReleaseRecoveryGuards(t *testing.T, raw *sql.DB) {
+	t.Helper()
+	for _, name := range []string{
+		"rrc_immutable_update", "rrc_immutable_delete", "rrc_insert_guard",
+		"te_release_receipt_immutable_update", "te_release_receipt_immutable_delete", "te_release_receipt_insert_guard",
+	} {
+		if _, err := raw.Exec(`DROP TRIGGER IF EXISTS ` + name); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func openRawFixture(t *testing.T, dbPath string) *sql.DB {
 	t.Helper()
 	raw, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout%3d5000")
@@ -87,6 +103,7 @@ func openRawFixture(t *testing.T, dbPath string) *sql.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = raw.Close() })
+	dropReleaseRecoveryGuards(t, raw)
 	return raw
 }
 

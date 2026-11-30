@@ -19,7 +19,7 @@ func TestExecutionHandleIsIdempotentAndDurable(t *testing.T) {
 	if err != nil || created || second.ID != first.ID {
 		t.Fatalf("second record = (%+v, %t, %v)", second, created, err)
 	}
-	if err := database.UpdateExecutionHandleState(context.Background(), "job-1", "SUCCEEDED"); err != nil {
+	if err := database.UpdateExecutionHandleStateIf(context.Background(), "job-1", "RUNNING", "SUCCEEDED"); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := database.GetExecutionHandleByExternalID(context.Background(), "job-1")

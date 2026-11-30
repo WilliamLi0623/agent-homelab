@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 )
 
 var ErrReleaseOperationsUnavailable = errors.New("release operations are not configured")
@@ -29,6 +30,7 @@ type ProxmoxNodeLifecycle interface {
 // ReleaseOperations composes the Kubernetes and Proxmox boundaries without
 // allowing either subsystem to skip the mandatory release order.
 type ReleaseOperations struct {
+	routes           k3s.AttemptRouteReader
 	k3s              K3sNodeLifecycle
 	proxmox          ProxmoxNodeLifecycle
 	stopTimeout      time.Duration
@@ -37,6 +39,20 @@ type ReleaseOperations struct {
 
 func NewReleaseOperations(k3s K3sNodeLifecycle, proxmox ProxmoxNodeLifecycle) *ReleaseOperations {
 	return &ReleaseOperations{k3s: k3s, proxmox: proxmox, stopTimeout: 30 * time.Second, stopPollInterval: 250 * time.Millisecond}
+}
+
+// WithRouteSource supplies the trusted source of each attempt's frozen route.
+// A Kubernetes lifecycle that can bind its cleanup to that route is then only
+// ever used with it.
+func (o *ReleaseOperations) WithRouteSource(routes k3s.AttemptRouteReader) *ReleaseOperations {
+	o.routes = routes
+	return o
+}
+
+// routeBoundCleaner is implemented by lifecycles whose cleanup deletes the
+// Job only when it carries exactly the attempt's frozen route.
+type routeBoundCleaner interface {
+	CleanupExecutionBound(ctx context.Context, taskID, attemptID string, route map[string]string) error
 }
 
 func (o *ReleaseOperations) validate() error {
@@ -59,7 +75,21 @@ func (o *ReleaseOperations) Drain(ctx context.Context, node capacity.Node) error
 	if node.TaskID == "" || node.AttemptID == "" {
 		return capacity.ErrReleaseInvalid
 	}
-	if err := o.k3s.CleanupExecution(ctx, node.TaskID, node.AttemptID); err != nil {
+	cleanup := func() error { return o.k3s.CleanupExecution(ctx, node.TaskID, node.AttemptID) }
+	if bound, ok := o.k3s.(routeBoundCleaner); ok {
+		// The cleanup deletes a Job: it is bound to the attempt's complete
+		// frozen route, read from the durable source. Without that source it
+		// submits nothing.
+		if o.routes == nil {
+			return fmt.Errorf("%w: no source for the frozen route of the attempt", ErrReleaseOperationsUnavailable)
+		}
+		route, err := k3s.ExpectedRouteLabels(ctx, o.routes, node.TaskID, node.AttemptID)
+		if err != nil {
+			return err
+		}
+		cleanup = func() error { return bound.CleanupExecutionBound(ctx, node.TaskID, node.AttemptID, route) }
+	}
+	if err := cleanup(); err != nil {
 		return err
 	}
 	return o.k3s.Drain(ctx, node.KubeNode)

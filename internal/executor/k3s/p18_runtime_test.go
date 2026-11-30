@@ -2,9 +2,11 @@ package k3s
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,7 +33,7 @@ func TestP18CreateJobLostResponseIsUnknownAndRetryDoesNotPostAgain(t *testing.T)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"metadata":{"name":"job","labels":{"task_id":"task-1","attempt_id":"attempt-1","executor":"k3s","kueue.x-k8s.io/queue-name":"default"}}}`))
+			_, _ = w.Write([]byte(`{"metadata":{"name":"` + jobName("task-1", "attempt-1") + `","uid":"accepted-uid","labels":{"task_id":"task-1","attempt_id":"attempt-1","executor":"k3s","kueue.x-k8s.io/queue-name":"default"}}}`))
 			return
 		}
 		posts.Add(1)
@@ -78,58 +80,91 @@ func TestP18JobStateMapsKubernetesCounters(t *testing.T) {
 	}
 }
 
-// failFirstRecord simulates the Controller dying after the Job was created and
-// before the execution handle was durably recorded.
-type failFirstRecord struct {
-	*fakeHandles
+// failFirstCreateSettlement loses the outcome write after a Job is accepted.
+// The preceding CREATE intent is in native SQLite and survives process loss.
+type failFirstCreateSettlement struct {
+	*store.Store
 	failed bool
 }
 
-func (f *failFirstRecord) RecordExecutionHandle(ctx context.Context, taskID, attemptID, executor, externalID, state string) (store.ExecutionHandle, bool, error) {
+func (f *failFirstCreateSettlement) ResolveExecutionOperation(ctx context.Context, attemptID, operationID, externalID, state string) error {
 	if !f.failed {
 		f.failed = true
-		return store.ExecutionHandle{}, false, errors.New("controller died before the handle was recorded")
+		return errors.New("controller died before the accepted Job outcome was recorded")
 	}
-	return f.fakeHandles.RecordExecutionHandle(ctx, taskID, attemptID, executor, externalID, state)
+	return f.Store.ResolveExecutionOperation(ctx, attemptID, operationID, externalID, state)
 }
 
-// P18 cell (c) restart between submit and handle record: the Job exists but
-// the Controller has no handle for it. The next CreateJob must adopt the
-// existing Job through its deterministic name, not POST a second one.
+// P18 cell (c): lost persistence after submit retains CREATE across reopen.
+// A dispatch cannot replay it; only an attributable observation can settle it.
 func TestP18CrashBetweenJobCreateAndHandleRecordAdoptsExistingJob(t *testing.T) {
+	f := newProtocolFixture(t)
+	request := f.createFixture(t)
 	var posts atomic.Int32
-	var created atomic.Bool
+	var mu sync.Mutex
+	var accepted []byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
 		if r.Method == http.MethodGet {
-			if !created.Load() {
+			if accepted == nil {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			_, _ = w.Write([]byte(`{"metadata":{"name":"job","labels":{"task_id":"task-1","attempt_id":"attempt-1","executor":"k3s","kueue.x-k8s.io/queue-name":"default"}}}`))
+			_, _ = w.Write(accepted)
+			return
+		}
+		if r.Method != http.MethodPost {
+			t.Errorf("unexpected mutation %s", r.Method)
+			w.WriteHeader(500)
 			return
 		}
 		posts.Add(1)
-		created.Store(true)
+		var manifest struct {
+			Metadata map[string]any `json:"metadata"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&manifest); err != nil {
+			t.Error(err)
+			w.WriteHeader(500)
+			return
+		}
+		manifest.Metadata["uid"] = "accepted-uid"
+		accepted, _ = json.Marshal(map[string]any{"metadata": manifest.Metadata, "status": map[string]int{"active": 1}})
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"metadata":{"name":"job"}}`))
+		_, _ = w.Write(accepted)
 	}))
 	defer server.Close()
-	handles := &failFirstRecord{fakeHandles: &fakeHandles{}}
-	executor := New(NewKubernetesRuntime(p18RuntimeConfig(server, server.Client())), handles)
-	request := JobRequest{TaskID: "task-1", AttemptID: "attempt-1", Prompt: "hello"}
-	if _, err := executor.CreateJob(context.Background(), request); err == nil {
-		t.Fatal("CreateJob() succeeded although the handle could not be recorded")
+	runtime := NewKubernetesRuntime(p18RuntimeConfig(server, server.Client()))
+	handles := &failFirstCreateSettlement{Store: f.db}
+	if _, err := New(runtime, handles).CreateJob(context.Background(), request); !errors.Is(err, ErrUnknown) || !handles.failed || posts.Load() != 1 {
+		t.Fatalf("lost accepted outcome: err=%v failure entered=%t POSTs=%d", err, handles.failed, posts.Load())
 	}
-	job, err := executor.CreateJob(context.Background(), request)
+	before, err := f.db.GetExecutionHandle(context.Background(), request.AttemptID)
+	if err != nil || !before.Unresolved() || before.OperationKind != store.ExecutionOperationCreate {
+		t.Fatalf("CREATE intent=%+v err=%v", before, err)
+	}
+	f.reopen(t)
+	restarted := New(runtime, f.db)
+	if _, err := restarted.CreateJob(context.Background(), request); !errors.Is(err, ErrUnknownUnresolved) {
+		t.Fatalf("restart create=%v, want unresolved", err)
+	}
+	after, err := f.db.GetExecutionHandle(context.Background(), request.AttemptID)
+	if err != nil || after != before || posts.Load() != 1 {
+		t.Fatalf("restart replayed or changed CREATE: before=%+v after=%+v err=%v POSTs=%d", before, after, err, posts.Load())
+	}
+	job, err := restarted.Reconcile(context.Background(), request.AttemptID)
 	if err != nil {
-		t.Fatalf("CreateJob() after the crash = %v", err)
+		t.Fatalf("observe accepted Job after reopen=%v", err)
 	}
-	handle, err := handles.GetExecutionHandle(context.Background(), "attempt-1")
-	if err != nil || handle.ExternalID != job.ID {
-		t.Fatalf("handle=%+v err=%v job=%+v; the adopted Job must be recorded", handle, err, job)
+	handle, err := f.db.GetExecutionHandle(context.Background(), request.AttemptID)
+	if err != nil || handle.Unresolved() || handle.ExternalID != job.ID {
+		t.Fatalf("handle=%+v err=%v job=%+v; observed Job must settle CREATE", handle, err, job)
+	}
+	if _, err := restarted.CreateJob(context.Background(), request); err != nil {
+		t.Fatal(err)
 	}
 	if posts.Load() != 1 {
-		t.Fatalf("POSTs = %d, want 1: the existing Job must be adopted, not recreated", posts.Load())
+		t.Fatalf("POSTs=%d, want one accepted creation", posts.Load())
 	}
 }

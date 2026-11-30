@@ -62,7 +62,7 @@ func TestP18RedispatchWhileCreateIsUnknownNeitherResubmitsNorReleasesClaim(t *te
 func TestP18DefiniteCreateFailureReleasesClaimOnceAndAllowsFreshDispatch(t *testing.T) {
 	database, _, task, attempt := p18Fixture(t)
 	capacity := &fakeCapacity{}
-	runtime := &p18Runtime{createErr: errors.New("admission rejected")}
+	runtime := &p18Runtime{createErr: k3s.ErrRejected}
 	broker := New(capacity, k3s.New(runtime, database))
 	if _, err := broker.Dispatch(context.Background(), p18Request(task, attempt)); err == nil {
 		t.Fatal("Dispatch() succeeded on a rejected create")

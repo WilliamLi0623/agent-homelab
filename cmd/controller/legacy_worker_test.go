@@ -79,6 +79,10 @@ func TestLegacyWorkerOptInPropagatesOnlyExplicitControllerConfiguration(t *testi
 					// neither grant nor revoke the runtime's explicit opt-in.
 					t.Setenv(key, ambient)
 					var pod struct {
+						Metadata struct {
+							Name   string
+							Labels map[string]string
+						}
 						Spec struct {
 							Template struct {
 								Spec struct {
@@ -100,7 +104,15 @@ func TestLegacyWorkerOptInPropagatesOnlyExplicitControllerConfiguration(t *testi
 							if err := json.NewDecoder(r.Body).Decode(&pod); err != nil {
 								t.Fatal(err)
 							}
-							status, body = http.StatusCreated, `{"metadata":{"name":"job"}}`
+							// Kubernetes confirms the submitted identity with a UID;
+							// a generic name-only reply cannot settle a creation.
+							encoded, err := json.Marshal(map[string]any{"metadata": map[string]any{
+								"name": pod.Metadata.Name, "uid": "synthetic-worker-job-uid", "labels": pod.Metadata.Labels,
+							}})
+							if err != nil {
+								t.Fatal(err)
+							}
+							status, body = http.StatusCreated, string(encoded)
 						default:
 							t.Fatalf("unexpected method %s", r.Method)
 						}

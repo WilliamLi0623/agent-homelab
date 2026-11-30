@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
@@ -23,7 +24,9 @@ func TestObservationLoopSkipsRunningAndCompletesSucceededOnce(t *testing.T) {
 		t.Fatalf("running report = (%+v, %v)", report, err)
 	}
 	results = observingResults{result: k3s.Result{CommitSHA: resultTestCommitSHA}, job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}
-	consumer = NewResultConsumer(database, results, &releaseCapacity{})
+	// A successful release must leave durable DONE evidence, as production does.
+	adapter := NewCapacityAdapterWithConfig(database, capacity.NewManager(&adapterRuntime{}, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{TemplateVMID: 3900, Priority: 1, ReleaseOperations: &adapterReleaseOps{}})
+	consumer = NewResultConsumer(database, results, adapter)
 	loop = NewObservationLoop(database, consumer)
 	report, err = loop.RunOnce(context.Background())
 	if err != nil || report.Completed != 1 || report.Inspected != 1 {

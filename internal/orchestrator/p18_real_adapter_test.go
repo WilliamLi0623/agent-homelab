@@ -87,13 +87,9 @@ func TestP18UnknownCapacityClaimIsRefusedByReleaseGuardAndNeverReplayed(t *testi
 // retry) must return the identical durable completion, collect nothing and
 // release nothing; it also must survive a Controller restart.
 //
-// KNOWN DEFECT P18-D9: ResultConsumer.Complete and releaseCompletedAttempt
-// load the capacity claim before they look at the durable completion. After a
-// successful real release the claim no longer exists, so the duplicate fails
-// with "capacity claim not found". The fakes used by the earlier C8 test keep
-// the claim and could not see it.
+// Regression P18-D9: the real release removes the capacity claim; completion
+// retries must use durable finalized completion and release evidence.
 func TestP18DuplicateCompleteAfterRealReleaseReturnsTheDurableCompletion(t *testing.T) {
-	p18KnownDefect(t, "P18-D9")
 	for _, restart := range []bool{false, true} {
 		name := "same process"
 		if restart {

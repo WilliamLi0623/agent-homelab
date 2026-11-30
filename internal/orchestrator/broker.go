@@ -72,7 +72,9 @@ func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 		return Dispatch{}, err
 	}
 	job, err := b.executor.CreateJob(ctx, k3s.JobRequest{TaskID: r.TaskID, AttemptID: r.AttemptID, ModelProfile: r.ModelProfile, Route: r.Route, NodeName: claim.KubeNode, Prompt: r.Prompt, Repository: r.Repository, BaseRef: r.BaseRef, WorkspacePath: r.WorkspacePath, ValidationCommand: r.ValidationCommand})
-	if errors.Is(err, k3s.ErrUnknown) {
+	if errors.Is(err, k3s.ErrUnknown) || errors.Is(err, k3s.ErrUnknownUnresolved) {
+		// A Job may exist: the worker it runs on is not torn down until the
+		// operation is reconciled.
 		return Dispatch{Claim: claim}, err
 	}
 	if err != nil {

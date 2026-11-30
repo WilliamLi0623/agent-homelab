@@ -3,6 +3,7 @@ package k3s
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
@@ -48,8 +49,11 @@ func (f *fakeRuntime) CollectResult(_ context.Context, id, taskID, attemptID str
 	return f.results[id], nil
 }
 
+// fakeHandles is an in-memory ledger with the conditional semantics of the
+// SQLite store: handles are keyed by attempt.
 type fakeHandles struct {
 	handles map[string]store.ExecutionHandle
+	seq     int
 }
 
 func (f *fakeHandles) GetExecutionHandleByExternalID(_ context.Context, id string) (store.ExecutionHandle, error) {
@@ -78,16 +82,84 @@ func (f *fakeHandles) RecordExecutionHandle(_ context.Context, taskID, attempt, 
 	f.handles[attempt] = h
 	return h, true, nil
 }
-func (f *fakeHandles) UpdateExecutionHandleState(_ context.Context, external, state string) error {
+func (f *fakeHandles) nextOperation() string {
+	f.seq++
+	return fmt.Sprintf("operation-%d", f.seq)
+}
+func (f *fakeHandles) BeginExecutionCreate(_ context.Context, taskID, attempt, executor, external string) (store.ExecutionHandle, bool, error) {
+	if f.handles == nil {
+		f.handles = map[string]store.ExecutionHandle{}
+	}
+	if h, ok := f.handles[attempt]; ok {
+		return h, false, nil
+	}
+	h := store.ExecutionHandle{TaskID: taskID, AttemptID: attempt, Executor: executor, ExternalID: external, State: store.ExecutionHandleUnknown, OperationID: f.nextOperation(), OperationKind: store.ExecutionOperationCreate}
+	f.handles[attempt] = h
+	return h, true, nil
+}
+func (f *fakeHandles) BeginExecutionOperation(_ context.Context, external, kind, expected string) (string, error) {
 	for id, h := range f.handles {
-		if h.ExternalID == external {
-			h.State = state
-			f.handles[id] = h
-			return nil
+		if h.ExternalID != external {
+			continue
 		}
+		if h.State != expected || h.OperationID != "" || expected == store.ExecutionHandleUnknown {
+			return "", store.ErrExecutionOperationInFlight
+		}
+		h.State, h.OperationID, h.OperationKind = store.ExecutionHandleUnknown, f.nextOperation(), kind
+		f.handles[id] = h
+		return h.OperationID, nil
+	}
+	return "", store.ErrExecutionHandleNotFound
+}
+func (f *fakeHandles) BindExecutionOperationTarget(_ context.Context, attempt, operation, external string) error {
+	h, ok := f.handles[attempt]
+	if !ok || h.OperationID == "" || h.OperationID != operation {
+		return store.ErrExecutionHandleStale
+	}
+	h.ExternalID = external
+	f.handles[attempt] = h
+	return nil
+}
+func (f *fakeHandles) ResolveExecutionOperation(_ context.Context, attempt, operation, external, state string) error {
+	h, ok := f.handles[attempt]
+	if !ok || h.OperationID == "" || h.OperationID != operation {
+		return store.ErrExecutionHandleStale
+	}
+	h.ExternalID, h.State, h.OperationID, h.OperationKind = external, state, "", ""
+	f.handles[attempt] = h
+	return nil
+}
+func (f *fakeHandles) AbandonExecutionCreate(_ context.Context, attempt, operation string) error {
+	h, ok := f.handles[attempt]
+	if !ok || h.OperationID == "" || h.OperationID != operation || h.OperationKind != store.ExecutionOperationCreate {
+		return store.ErrExecutionHandleStale
+	}
+	delete(f.handles, attempt)
+	return nil
+}
+func (f *fakeHandles) UpdateExecutionHandleStateIf(_ context.Context, external, expected, state string) error {
+	for id, h := range f.handles {
+		if h.ExternalID != external {
+			continue
+		}
+		if h.State != expected || h.OperationID != "" {
+			return store.ErrExecutionHandleStale
+		}
+		h.State = state
+		f.handles[id] = h
+		return nil
 	}
 	return store.ErrExecutionHandleNotFound
 }
+
+// withoutFrozenRoute makes a fake ledger report, as the SQLite store does for
+// an attempt that was created without a route, that no route was frozen.
+type withoutFrozenRoute struct{ HandleStore }
+
+func (withoutFrozenRoute) GetAttemptRoute(context.Context, string, string) (store.AttemptRouteSnapshot, error) {
+	return store.AttemptRouteSnapshot{}, store.ErrAttemptRouteNotFound
+}
+
 func TestCreateJobIsIdempotentPerAttempt(t *testing.T) {
 	r := &fakeRuntime{}
 	e := New(r, &fakeHandles{})
@@ -139,9 +211,13 @@ func TestUnknownCreateCannotReplayAndCanReconcile(t *testing.T) {
 	if _, err := e.CreateJob(context.Background(), req); !errors.Is(err, ErrUnknownUnresolved) {
 		t.Fatalf("replay=%v", err)
 	}
-	h.handles[req.AttemptID] = store.ExecutionHandle{AttemptID: req.AttemptID, Executor: executorName, ExternalID: "job-1", State: string(HandleUnknown)}
+	// The identity the runtime later learns is bound to the same unresolved
+	// creation; nothing else about the handle changes.
+	if err := h.BindExecutionOperationTarget(context.Background(), req.AttemptID, h.handles[req.AttemptID].OperationID, "job-1"); err != nil {
+		t.Fatal(err)
+	}
 	r.createErr = nil
-	r.jobs = map[string]Job{"job-1": {ID: "job-1", AttemptID: req.AttemptID, State: JobRunning}}
+	r.jobs = map[string]Job{"job-1": {ID: "job-1", TaskID: req.TaskID, AttemptID: req.AttemptID, State: JobRunning}}
 	j, err := e.Reconcile(context.Background(), req.AttemptID)
 	if err != nil {
 		t.Fatal(err)

@@ -940,6 +940,7 @@ func TestTaskReleaseReceiptFailsClosedWhenAuditMalformed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
+	dropReleaseRecoveryGuards(t, raw)
 	if _, err := raw.Exec(`UPDATE task_events SET payload_json='not-json{{{' WHERE event_type='release.reconciled' AND task_id=? AND attempt_id=?`, taskID, attemptID); err != nil {
 		t.Fatal(err)
 	}

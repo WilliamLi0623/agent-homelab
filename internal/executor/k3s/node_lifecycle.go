@@ -15,9 +15,17 @@ var (
 	ErrDrainTimeout     = errors.New("Kubernetes Node drain timed out")
 )
 
+// isConflict reports a failed precondition: the object at the name is no
+// longer the one the request was bound to.
+func isConflict(err error) bool {
+	var status *kubernetesHTTPError
+	return !errors.Is(err, ErrUnknown) && errors.As(err, &status) && status.code == http.StatusConflict
+}
+
 type podReference struct {
 	Namespace string
 	Name      string
+	UID       string
 	Phase     string
 	Mirror    bool
 	DaemonSet bool
@@ -28,6 +36,7 @@ type podListResponse struct {
 		Metadata struct {
 			Name            string            `json:"name"`
 			Namespace       string            `json:"namespace"`
+			UID             string            `json:"uid"`
 			Annotations     map[string]string `json:"annotations"`
 			OwnerReferences []struct {
 				Kind string `json:"kind"`
@@ -49,11 +58,20 @@ func (r *KubernetesRuntime) Cordon(ctx context.Context, node string) error {
 		return errors.New("Kubernetes Node name is required")
 	}
 	path := r.path("api/v1/nodes/" + url.PathEscape(node))
-	err := r.doJSON(ctx, http.MethodPatch, path, map[string]any{"spec": map[string]bool{"unschedulable": true}}, nil)
+	// The reply is the patched Node: CORDON is complete only when it names
+	// this Node and reports it unschedulable.
+	var reply objectReply
+	err := r.doJSON(ctx, http.MethodPatch, path, map[string]any{"spec": map[string]bool{"unschedulable": true}}, &reply)
 	if isNotFound(err) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if reply.Metadata.Name != node || reply.Spec.Unschedulable == nil || !*reply.Spec.Unschedulable {
+		return fmt.Errorf("%w: the reply does not show Node %q cordoned", ErrUnknown, node)
+	}
+	return nil
 }
 
 // Drain cordons first, then deletes only ordinary non-terminal Pods assigned
@@ -72,6 +90,10 @@ func (r *KubernetesRuntime) Drain(ctx context.Context, node string) error {
 	}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
+	// A DELETE is submitted once per Pod identity under this intent. A Pod that
+	// is still listed after an accepted DELETE is terminating: the loop only
+	// reads. A Pod that replaces it has another UID and is a distinct target.
+	deleted := map[string]struct{}{}
 	for {
 		pods, err := r.podsOnNode(ctx, node)
 		if err != nil {
@@ -83,8 +105,14 @@ func (r *KubernetesRuntime) Drain(ctx context.Context, node string) error {
 				continue
 			}
 			remaining++
+			if _, submitted := deleted[pod.UID]; submitted {
+				continue
+			}
+			deleted[pod.UID] = struct{}{}
 			podPath := r.path("api/v1/namespaces/" + url.PathEscape(pod.Namespace) + "/pods/" + url.PathEscape(pod.Name))
-			if err := r.doJSON(ctx, http.MethodDelete, podPath, nil, nil); err != nil && !isNotFound(err) {
+			// Bound to the listed Pod's UID: a Pod that replaced it under the
+			// same name is not deleted, and the next listing decides.
+			if err := r.deleteWithUID(ctx, podPath, pod.Name, pod.UID, ""); err != nil && !isNotFound(err) && !isConflict(err) {
 				return err
 			}
 		}
@@ -105,6 +133,16 @@ func (r *KubernetesRuntime) Drain(ctx context.Context, node string) error {
 // and owner references bind them to the requested task and attempt. It waits
 // until both Job and Pods are absent before node teardown may proceed.
 func (r *KubernetesRuntime) CleanupExecution(ctx context.Context, taskID, attemptID string) error {
+	return r.cleanupExecution(ctx, taskID, attemptID, nil, false)
+}
+
+// CleanupExecutionBound is CleanupExecution that deletes the Job only when its
+// observed identity includes exactly the frozen route labels of the attempt.
+func (r *KubernetesRuntime) CleanupExecutionBound(ctx context.Context, taskID, attemptID string, route map[string]string) error {
+	return r.cleanupExecution(ctx, taskID, attemptID, route, true)
+}
+
+func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemptID string, route map[string]string, bound bool) error {
 	if err := r.config.ValidateConfig(); err != nil {
 		return err
 	}
@@ -114,14 +152,19 @@ func (r *KubernetesRuntime) CleanupExecution(ctx context.Context, taskID, attemp
 	id := jobName(taskID, attemptID)
 	jobPath := r.path("apis/batch/v1/namespaces/" + url.PathEscape(r.config.Namespace) + "/jobs/" + url.PathEscape(id))
 	var job kJob
-	err := r.doJSON(ctx, http.MethodGet, jobPath, nil, &job)
+	err := r.exchange(ctx, http.MethodGet, jobPath, nil, &job, true)
 	jobUID := ""
 	if err == nil {
 		if job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 			return errors.New("Kubernetes execution identity mismatch during cleanup")
 		}
+		if bound {
+			if err := sameRoute(observedRouteLabels(job.Metadata.Labels), route); err != nil {
+				return fmt.Errorf("%w: %q during cleanup", err, id)
+			}
+		}
 		jobUID = job.Metadata.UID
-		err = r.deleteWithUID(ctx, jobPath, job.Metadata.UID, "Foreground")
+		err = r.deleteWithUID(ctx, jobPath, id, job.Metadata.UID, "Foreground")
 		if err != nil && !isNotFound(err) {
 			return err
 		}
@@ -142,9 +185,12 @@ func (r *KubernetesRuntime) CleanupExecution(ctx context.Context, taskID, attemp
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	selector := url.QueryEscape("job-name=" + id + ",task_id=" + taskID + ",attempt_id=" + attemptID)
+	// Each Pod UID is deleted once under this intent; a Pod that stays listed
+	// after an accepted DELETE is terminating and is only polled.
+	podDeleted := map[string]struct{}{}
 	for {
 		var current kJob
-		jobErr := r.doJSON(ctx, http.MethodGet, jobPath, nil, &current)
+		jobErr := r.exchange(ctx, http.MethodGet, jobPath, nil, &current, true)
 		if jobErr != nil && !isNotFound(jobErr) {
 			return jobErr
 		}
@@ -154,9 +200,12 @@ func (r *KubernetesRuntime) CleanupExecution(ctx context.Context, taskID, attemp
 			}
 		}
 		var pods kPodList
-		podsErr := r.doJSON(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods)
+		podsErr := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true)
 		if podsErr != nil {
 			return podsErr
+		}
+		if pods.Items == nil {
+			return fmt.Errorf("%w: cleanup has no complete Pod list", ErrUnknown)
 		}
 		for _, pod := range pods.Items {
 			if pod.Metadata.Name == "" || pod.Metadata.UID == "" || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
@@ -188,8 +237,12 @@ func (r *KubernetesRuntime) CleanupExecution(ctx context.Context, taskID, attemp
 			if !ownerUIDMatches {
 				return errors.New("Kubernetes worker Pod owner UID mismatch during cleanup")
 			}
+			if _, submitted := podDeleted[pod.Metadata.UID]; submitted {
+				continue
+			}
+			podDeleted[pod.Metadata.UID] = struct{}{}
 			podPath := r.path("api/v1/namespaces/" + url.PathEscape(r.config.Namespace) + "/pods/" + url.PathEscape(pod.Metadata.Name))
-			if err := r.deleteWithUID(ctx, podPath, pod.Metadata.UID, ""); err != nil && !isNotFound(err) {
+			if err := r.deleteWithUID(ctx, podPath, pod.Metadata.Name, pod.Metadata.UID, ""); err != nil && !isNotFound(err) {
 				return err
 			}
 		}
@@ -213,7 +266,7 @@ func (r *KubernetesRuntime) RemoveNode(ctx context.Context, node string) error {
 	if strings.TrimSpace(node) == "" {
 		return errors.New("Kubernetes Node name is required")
 	}
-	err := r.doJSON(ctx, http.MethodDelete, r.path("api/v1/nodes/"+url.PathEscape(node)), nil, nil)
+	err := r.deleteAcknowledged(ctx, r.path("api/v1/nodes/"+url.PathEscape(node)), nil, node, "")
 	if isNotFound(err) {
 		return nil
 	}
@@ -245,9 +298,9 @@ func (r *KubernetesRuntime) VerifyNodeRemoved(ctx context.Context, node string) 
 		if err != nil {
 			return err
 		}
-		if err := r.RemoveNode(ctx, node); err != nil {
-			return err
-		}
+		// Verification only observes. The Node's deletion belongs to
+		// REMOVE_NODE's own intent; a mutation repeated here would be
+		// replayed by a restart that re-enters this step.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -261,12 +314,15 @@ func (r *KubernetesRuntime) VerifyNodeRemoved(ctx context.Context, node string) 
 func (r *KubernetesRuntime) podsOnNode(ctx context.Context, node string) ([]podReference, error) {
 	var response podListResponse
 	selector := url.QueryEscape("spec.nodeName=" + node)
-	if err := r.doJSON(ctx, http.MethodGet, r.path("api/v1/pods?fieldSelector="+selector), nil, &response); err != nil {
+	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/pods?fieldSelector="+selector), nil, &response, true); err != nil {
 		return nil, err
+	}
+	if response.Items == nil {
+		return nil, fmt.Errorf("%w: drain has no complete Pod list", ErrUnknown)
 	}
 	pods := make([]podReference, 0, len(response.Items))
 	for _, item := range response.Items {
-		pod := podReference{Namespace: item.Metadata.Namespace, Name: item.Metadata.Name, Phase: item.Status.Phase}
+		pod := podReference{Namespace: item.Metadata.Namespace, Name: item.Metadata.Name, UID: item.Metadata.UID, Phase: item.Status.Phase}
 		_, pod.Mirror = item.Metadata.Annotations["kubernetes.io/config.mirror"]
 		for _, owner := range item.Metadata.OwnerReferences {
 			if owner.Kind == "DaemonSet" {
@@ -274,7 +330,7 @@ func (r *KubernetesRuntime) podsOnNode(ctx context.Context, node string) ([]podR
 				break
 			}
 		}
-		if pod.Namespace == "" || pod.Name == "" {
+		if pod.Namespace == "" || pod.Name == "" || pod.UID == "" {
 			return nil, errors.New("Kubernetes Pod list contained an incomplete identity")
 		}
 		pods = append(pods, pod)
