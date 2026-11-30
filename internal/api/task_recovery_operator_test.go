@@ -1056,7 +1056,7 @@ func TestTaskRecoveryMalformedSemanticReceiptFailsClosed(t *testing.T) {
 		if settle.Code != http.StatusOK {
 			t.Fatalf("settlement status = %d", settle.Code)
 		}
-		raw := openRawFixture(t, dbPath)
+		raw := openCorruptibleRawFixture(t, dbPath)
 		corruptEventPayload(t, raw, "release.reconciled", map[string]any{"operator": nil, "confirmation": nil, "evidence_ref": nil, "proof": nil, "nonce": nil})
 		before := durableSnapshot(t, raw)
 		assertSanitizedFailure(t, authedObserveRecoveryHTTP(t, server, taskID, attemptID), releaseAuditFailure)

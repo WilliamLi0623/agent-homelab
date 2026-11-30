@@ -285,11 +285,11 @@ func (f *lostHandleRecord) ResolveExecutionOperation(context.Context, string, st
 // could not persist the execution handle. The Job may be running on the claimed
 // worker, so the claim must be kept for reconciliation, not released.
 //
-// The original P18-D6 known-defect gate is retained. Its fault injection follows
-// the current durable outcome writer so the cell still exercises lost
+// P18-D6 is closed by the durable CREATE intent: the executor reports the lost
+// outcome write as ErrUnknown, so the cell runs ungated. Its fault injection
+// follows the current durable outcome writer so it still exercises lost
 // persistence after acceptance, rather than an unused legacy writer.
 func TestP18AcceptedJobWithLostHandleRecordKeepsTheHostingClaim(t *testing.T) {
-	p18KnownDefect(t, "P18-D6")
 	database, path, task, attempt := p18Fixture(t)
 	runtime := &p18Runtime{}
 	capacity := &fakeCapacity{}

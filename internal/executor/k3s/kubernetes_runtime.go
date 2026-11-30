@@ -161,26 +161,32 @@ type kPodList struct {
 	} `json:"items"`
 }
 
+// localCreateRefusal marks a CreateJob failure found before the first request
+// to the cluster: nothing was submitted, so it is a definitive refusal.
+func localCreateRefusal(err error) error {
+	return fmt.Errorf("%w: %w", ErrRejected, err)
+}
+
 func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (Job, error) {
 	if err := r.config.ValidateConfig(); err != nil {
-		return Job{}, err
+		return Job{}, localCreateRefusal(err)
 	}
 	if r.requireRoute && request.Route == nil {
-		return Job{}, errors.New("resolved worker route is required")
+		return Job{}, localCreateRefusal(errors.New("resolved worker route is required"))
 	}
 	var route *modelrouter.ResolvedRoute
 	if request.Route != nil {
 		routeCopy := *request.Route
 		if err := modelrouter.ValidateResolvedRoute(routeCopy); err != nil {
-			return Job{}, fmt.Errorf("invalid resolved route: %w", err)
+			return Job{}, localCreateRefusal(fmt.Errorf("invalid resolved route: %w", err))
 		}
 		if routeCopy.Role != modelrouter.RoleWorker {
-			return Job{}, fmt.Errorf("invalid resolved route: role %q is not a worker route", routeCopy.Role)
+			return Job{}, localCreateRefusal(fmt.Errorf("invalid resolved route: role %q is not a worker route", routeCopy.Role))
 		}
 		route = &routeCopy
 	}
 	if route == nil && request.ModelProfile != "" && r.config.ModelProfile != "" && request.ModelProfile != r.config.ModelProfile {
-		return Job{}, fmt.Errorf("model profile %q is not configured for this worker (configured %q)", request.ModelProfile, r.config.ModelProfile)
+		return Job{}, localCreateRefusal(fmt.Errorf("model profile %q is not configured for this worker (configured %q)", request.ModelProfile, r.config.ModelProfile))
 	}
 	model, modelProfile, wireAPI, reasoningEffort, baseURL := r.config.Model, r.config.ModelProfile, r.config.WireAPI, r.config.ReasoningEffort, r.config.OpenAIBaseURL
 	secretName, secretKey := r.config.ModelSecretName, r.config.ModelSecretKey
@@ -194,22 +200,26 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	name := jobName(request.TaskID, request.AttemptID)
 	workspacePath := "/workspace/" + request.AttemptID
 	if request.WorkspacePath != "" && request.WorkspacePath != workspacePath {
-		return Job{}, errors.New("workspace path must be the attempt-scoped /workspace path")
+		return Job{}, localCreateRefusal(errors.New("workspace path must be the attempt-scoped /workspace path"))
 	}
 	labels := map[string]string{"task_id": request.TaskID, "attempt_id": request.AttemptID, "executor": executorName}
 	if r.config.QueueName != "" {
 		labels["kueue.x-k8s.io/queue-name"] = r.config.QueueName
 	}
+	// The complete route projection every later operation compares with:
+	// no missing, extra or different route label is accepted.
+	expectedRoute := map[string]string{}
 	if route != nil {
 		for key, value := range routeLabels(*route) {
 			labels[key] = value
+			expectedRoute[key] = value
 		}
 	}
 	if !validLabelValue(request.TaskID) || !validLabelValue(request.AttemptID) {
-		return Job{}, errors.New("task_id and attempt_id must be valid Kubernetes label values of at most 63 characters")
+		return Job{}, localCreateRefusal(errors.New("task_id and attempt_id must be valid Kubernetes label values of at most 63 characters"))
 	}
 	if request.NodeName != "" && !validLabelValue(request.NodeName) {
-		return Job{}, errors.New("node name must be a valid Kubernetes node label value")
+		return Job{}, localCreateRefusal(errors.New("node name must be a valid Kubernetes node label value"))
 	}
 	var existing kJob
 	err := r.exchange(ctx, http.MethodGet, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(name)), nil, &existing, true)
@@ -221,7 +231,7 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		if existing.Metadata.Name != name || existing.Metadata.UID == "" {
 			return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: the object at %q has no complete name and UID", ErrUnknown, name)
 		}
-		if !sameLabels(existing.Metadata.Labels, labels) {
+		if !sameLabels(existing.Metadata.Labels, labels) || sameRoute(observedRouteLabels(existing.Metadata.Labels), expectedRoute) != nil {
 			return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: existing Kubernetes Job %q has mismatched labels", ErrUnknown, name)
 		}
 		return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: jobState(existing.Status.Active, existing.Status.Succeeded, existing.Status.Failed)}, nil
@@ -339,7 +349,7 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	// ownership labels and the complete frozen route. Anything else (an empty
 	// or null body, another object) does not prove this creation, which stays
 	// unresolved until the deterministic Job is observed.
-	if created.Metadata.Name != name || created.Metadata.UID == "" || !sameLabels(created.Metadata.Labels, labels) {
+	if created.Metadata.Name != name || created.Metadata.UID == "" || !sameLabels(created.Metadata.Labels, labels) || sameRoute(observedRouteLabels(created.Metadata.Labels), expectedRoute) != nil {
 		return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: the creation reply does not identify Job %q", ErrUnknown, name)
 	}
 	return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobPending}, nil
@@ -448,6 +458,11 @@ func (r *KubernetesRuntime) sendMessage(ctx context.Context, id, taskID, attempt
 		return err
 	}
 	pod, err := r.workerPod(ctx, id, taskID, attemptID, route, bound)
+	if errors.Is(err, ErrWorkerNotReady) && !errors.Is(err, ErrUnknown) {
+		// No worker Pod is listed for the Job: the message POST has not been
+		// issued. That proven non-submission is a definitive refusal.
+		return fmt.Errorf("%w: %w", ErrRejected, err)
+	}
 	if err != nil {
 		return err
 	}
@@ -508,7 +523,7 @@ func (r *KubernetesRuntime) cancel(ctx context.Context, id, taskID, attemptID st
 		}
 		return err
 	}
-	err = r.deleteWithUID(ctx, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(id)), id, job.Metadata.UID, "Foreground")
+	err = r.deleteWithUID(ctx, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(id)), "Job", id, job.Metadata.UID, "Foreground")
 	if isNotFound(err) {
 		return nil
 	}
@@ -534,19 +549,20 @@ type objectReply struct {
 }
 
 // acknowledgesDeletion reports whether reply identifies the deletion of the
-// object name (and uid, when the request was bound to one): the deleted
-// object itself, or a successful Status that names it.
-func (reply objectReply) acknowledgesDeletion(name, uid string) bool {
+// object name of the given kind (and uid, when the request was bound to one):
+// the deleted object itself, of exactly that kind, or a successful Status that
+// names it. An object of another kind proves nothing about this deletion.
+func (reply objectReply) acknowledgesDeletion(kind, name, uid string) bool {
 	if reply.Kind == "Status" {
 		return string(reply.Status) == `"Success"` && reply.Details.Name == name && (uid == "" || reply.Details.UID == uid)
 	}
-	return reply.Metadata.Name == name && (uid == "" || reply.Metadata.UID == uid)
+	return kind != "" && reply.Kind == kind && reply.Metadata.Name == name && (uid == "" || reply.Metadata.UID == uid)
 }
 
 // deleteWithUID deletes the object name, bound to uid, and succeeds only when
 // the reply acknowledges that deletion. An empty, malformed or foreign reply
 // is an unknown outcome.
-func (r *KubernetesRuntime) deleteWithUID(ctx context.Context, resourcePath, name, uid, propagationPolicy string) error {
+func (r *KubernetesRuntime) deleteWithUID(ctx context.Context, resourcePath, kind, name, uid, propagationPolicy string) error {
 	if uid == "" {
 		return errors.New("Kubernetes delete requires a UID precondition")
 	}
@@ -560,15 +576,15 @@ func (r *KubernetesRuntime) deleteWithUID(ctx context.Context, resourcePath, nam
 	if propagationPolicy != "" {
 		options["propagationPolicy"] = propagationPolicy
 	}
-	return r.deleteAcknowledged(ctx, resourcePath, options, name, uid)
+	return r.deleteAcknowledged(ctx, resourcePath, options, kind, name, uid)
 }
 
-func (r *KubernetesRuntime) deleteAcknowledged(ctx context.Context, resourcePath string, options any, name, uid string) error {
+func (r *KubernetesRuntime) deleteAcknowledged(ctx context.Context, resourcePath string, options any, kind, name, uid string) error {
 	var reply objectReply
 	if err := r.doJSON(ctx, http.MethodDelete, resourcePath, options, &reply); err != nil {
 		return err
 	}
-	if !reply.acknowledgesDeletion(name, uid) {
+	if !reply.acknowledgesDeletion(kind, name, uid) {
 		return fmt.Errorf("%w: the reply does not acknowledge the deletion of %q", ErrUnknown, name)
 	}
 	return nil

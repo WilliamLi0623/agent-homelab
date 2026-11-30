@@ -102,13 +102,16 @@ func (s *Store) GetAttemptExecutionSpec(ctx context.Context, taskID, attemptID s
 
 // ListPendingAttemptExecutionSpecs retains attempts until both durable
 // finalization and release complete, including a crash before the first release
-// row. The observer resumes stored completion without recollecting its result.
+// row, and while a capacity claim remains (DONE committed before the release
+// admission was settled and the claim deleted). The observer resumes stored
+// completion without recollecting its result.
 func (s *Store) ListPendingAttemptExecutionSpecs(ctx context.Context) ([]AttemptExecutionSpec, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT s.id, s.task_id, s.attempt_id, s.branch, s.validation_command_json, s.created_at, s.updated_at
 FROM attempt_execution_specs s
 JOIN task_attempts a ON a.task_id = s.task_id AND a.id = s.attempt_id
 WHERE a.state NOT IN ('CANCELLED', 'PROVIDER_FAILED', 'EXECUTION_FAILED', 'VALIDATION_FAILED', 'UNKNOWN')
 AND (a.state <> 'COMPLETED'
+   OR EXISTS (SELECT 1 FROM capacity_nodes c WHERE c.task_id = s.task_id AND c.attempt_id = s.attempt_id)
    OR NOT EXISTS (
        SELECT 1 FROM release_progress rp
        WHERE rp.task_id = s.task_id

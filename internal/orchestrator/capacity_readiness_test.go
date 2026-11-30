@@ -22,6 +22,17 @@ func (r *readinessRuntime) Observe(context.Context, int) (capacity.Node, error) 
 	return r.observed, r.observeErr
 }
 
+// observeOnlyRuntime reports the owned worker RUNNING but offers no identity
+// verifier: it embeds only the capacity.Runtime method set.
+type observeOnlyRuntime struct {
+	capacity.Runtime
+	observed capacity.Node
+}
+
+func (r observeOnlyRuntime) Observe(context.Context, int) (capacity.Node, error) {
+	return r.observed, nil
+}
+
 func (r *readinessRuntime) VerifyIdentity(_ context.Context, expected capacity.Node) error {
 	r.verified = expected
 	return r.identityErr
@@ -67,7 +78,13 @@ func TestExistingCapacityClaimRequiresOwnedRunningWorkerAcrossReopen(t *testing.
 			case "unreadable":
 				runtime.observeErr = errors.New("status unavailable")
 			case "no_verifier":
-				external = &adapterRuntime{}
+				// Everything else would admit the claim; only the verifier is missing.
+				external = observeOnlyRuntime{Runtime: &runtime.adapterRuntime, observed: runtime.observed}
+				if _, ok := external.(interface {
+					VerifyIdentity(context.Context, capacity.Node) error
+				}); ok {
+					t.Fatal("no_verifier fixture still implements VerifyIdentity")
+				}
 			}
 			kubernetes := &p18Runtime{}
 			adapter := NewCapacityAdapter(db, capacity.NewManager(external, capacity.VMIDRange{Min: 3000, Max: 3899}), 3900)
