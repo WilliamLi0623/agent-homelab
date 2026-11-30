@@ -5,6 +5,7 @@ Configuration is protected; runner binaries may remain job-writable for upstream
 self-update. This is executable path/parent identity, NOT binary attestation.
 """
 import errno
+import locale
 import os
 from pathlib import Path
 import re
@@ -14,15 +15,6 @@ import time
 
 CONFIG = Path('/etc/homelab-runner/identity.conf')
 PROC = Path('/proc')
-# proc_pid_stat(5), formerly in proc(5), lists these current and historical
-# state characters. W covers both the historical paging and waking states.
-STAT_STATES = b'RSDZTtWXxKPI'
-STAT_NUMBER = br'(?: -?[0-9]+)'
-STAT_FIELDS = br' [' + STAT_STATES + br']' + STAT_NUMBER + br'{19}'
-STAT_TAIL = re.compile(STAT_FIELDS + br'(?=[ \n]|\Z)')
-STAT_SINGLETON_TAIL = re.compile(STAT_FIELDS + br'(?= |\n?\Z)')
-STAT_INT_MAX = b'2147483647'
-STAT_STARTTIME_MAX = b'18446744073709551615'
 # A witness imports this module once. Keep its first validated layout across
 # scans AND whole-scan retries; only a new observer may establish a new pin.
 _pinned_identity = None
@@ -142,34 +134,23 @@ def identity(expected=None, expected_uid=None):
     return worker, listener
 
 
-def within_decimal_bound(value, maximum):
-    # Compare the magnitude without changing the byte strings used as pins.
-    value = value.lstrip(b'0')
-    return (len(value), value) <= (len(maximum), maximum)
-
-
-def parse_stat(data, pid_prefix, message='invalid terminal process record', *, prefix_only=False):
-    # The expected PID and opening '(' anchor comm. Its bytes are opaque
-    # through the final ')'. The stat fields after starttime are ignored.
-    prefix, separator, tail = data.rpartition(b')')
-    pid = pid_prefix[:-2]
-    pattern = STAT_SINGLETON_TAIL if prefix_only else STAT_TAIL
-    match = pattern.match(tail)
-    if (not separator or not prefix.startswith(pid_prefix) or
-            not pid.isdigit() or not within_decimal_bound(pid, STAT_INT_MAX) or
-            not match):
-        raise ValueError(message)
-    fields = tail[1:match.end()].split(b' ')
-    if (not fields[1].isdigit() or not fields[19].isdigit() or
-            not within_decimal_bound(fields[1], STAT_INT_MAX) or
-            not within_decimal_bound(fields[19], STAT_STARTTIME_MAX)):
-        raise ValueError(message)
-    return fields
+def stat_text_parts(prefix, tail):
+    # Only bytes inside the first '(' and last ')' are opaque. With no
+    # closing delimiter, rpartition leaves the entire record in tail.
+    header, opening, _ = prefix.partition(b'(')
+    encoding = locale.getpreferredencoding(False)  # Path.read_text's default
+    return (header + opening).decode(encoding), tail.decode(encoding)
 
 
 def incarnation(entry):
-    fields = parse_stat((entry / 'stat').read_bytes(), entry.name.encode('ascii') + b' (',
-                        'invalid process incarnation')
+    # comm may contain spaces and closing parentheses. Fields after the final
+    # ')' start at state; PPID and starttime distinguish reparenting/PID reuse.
+    record = (entry / 'stat').read_bytes()
+    prefix, separator, tail = record.rpartition(b')')
+    _, tail = stat_text_parts(prefix, tail)
+    if not separator:
+        raise IndexError('list index out of range')
+    fields = tail.split()
     return fields[1], fields[19]
 
 
@@ -217,7 +198,16 @@ class ExeReads:
 
 
 def terminal_record(entry):
-    fields = parse_stat((entry / 'stat').read_bytes(), entry.name.encode('ascii') + b' (')
+    # Validate the fields used as exit evidence, including the PID/TID. As with
+    # incarnation(), comm can contain spaces and closing parentheses.
+    prefix, separator, tail = (entry / 'stat').read_bytes().rpartition(b')')
+    prefix, tail = stat_text_parts(prefix, tail)
+    fields = tail.split()
+    if (not separator or not prefix.startswith(entry.name + ' (') or
+            len(fields) < 20 or len(fields[0]) != 1 or
+            not re.fullmatch(r'[0-9]+', fields[1]) or
+            not re.fullmatch(r'[0-9]+', fields[19])):
+        raise ValueError('invalid terminal process record')
     return fields[0], fields[1], fields[19]
 
 
@@ -231,9 +221,14 @@ def singleton_record(pid_prefix, fd):
     data = os.pread(fd, 4096, 0)
     if len(data) == 4096 or not data.endswith(b'\n'):
         raise ValueError('incomplete terminal process record')
-    fields = parse_stat(data, pid_prefix, prefix_only=True)
-    # The thread count comes from the kernel's int signal->nr_threads.
-    if not fields[17].isdigit() or not within_decimal_bound(fields[17], STAT_INT_MAX):
+    end = data.rfind(b')')
+    # Only fields through starttime are used. Limit splitting the ignored
+    # suffix, and keep the validated pin as bytes across the two samples.
+    fields = data[end + 1:].split(None, 20)
+    if (end < 0 or not data.startswith(pid_prefix, 0, end) or
+            len(fields) < 20 or len(fields[0]) != 1 or
+            not fields[1].isdigit() or not fields[19].isdigit() or
+            not fields[17].isdigit()):
         raise ValueError('invalid terminal process record')
     if fields[0] in (b'Z', b'X') and fields[17] == b'1':
         return fields[0], fields[1], fields[19]
@@ -268,20 +263,20 @@ def terminal_group(entry, before, seen_tasks, exe_reads):
     leader = terminal_record(entry)
     if leader[1:] != before:
         raise ValueError('terminal process identity changed during scan')
-    if leader[0] not in (b'Z', b'X'):
+    if leader[0] not in ('Z', 'X'):
         raise FileNotFoundError('nonterminal process executable unavailable')
 
     def benign_teardown(records, previous):
         # snapshot() has checked every seen TID pin before reaching this test.
         # Neither shrinking evidence nor a Z/X transition proves group exit.
         return ((entry.name not in records or records[entry.name][1:] == before) and
-                all(record[0] in (b'Z', b'X') for record in records.values()) and
+                all(record[0] in ('Z', 'X') for record in records.values()) and
                 (previous is None or
                  (records.keys() <= previous.keys() and
-                  all(record[0] in (b'Z', b'X') for record in previous.values()))))
+                  all(record[0] in ('Z', 'X') for record in previous.values()))))
 
     def pinned_terminal(current):
-        return current[1:] == before and current[0] in (b'Z', b'X')
+        return current[1:] == before and current[0] in ('Z', 'X')
 
     def snapshot(previous=None):
         tasks = list((entry / 'task').iterdir())
@@ -307,7 +302,7 @@ def terminal_group(entry, before, seen_tasks, exe_reads):
         return records
 
     first = snapshot()
-    live = [tid for tid, record in first.items() if record[0] not in (b'Z', b'X')]
+    live = [tid for tid, record in first.items() if record[0] not in ('Z', 'X')]
     if live:
         for tid in live:
             thread = entry / 'task' / tid
@@ -320,7 +315,7 @@ def terminal_group(entry, before, seen_tasks, exe_reads):
             after = snapshot(first)
             if terminal_record(entry) != leader:
                 raise ValueError('terminal process identity changed during scan')
-            if first.keys() != after.keys() or after[tid][0] in (b'Z', b'X'):
+            if first.keys() != after.keys() or after[tid][0] in ('Z', 'X'):
                 raise FileNotFoundError('live task listing changed during scan')
             return executable, thread, first[tid][1:]
         raise FileNotFoundError('live thread executable unavailable')
@@ -407,9 +402,10 @@ def workers(expected=None, proc=None, expected_uid=None):
                     break
                 except (FileNotFoundError, ProcessLookupError):
                     if sample is not None:
-                        # Carry the original singleton pin into the full proof.
+                        # Adapt the ORIGINAL pin to the full proof's text
+                        # interface only on retry. Do not reread/refresh it.
                         entry = Path(entry)
-                        before = sample[1:]
+                        before = tuple(value.decode('ascii') for value in sample[1:])
                     # A vanished process needs no further thread retries. Let
                     # the outer absence check confirm it without another wait.
                     os.stat(entry)
@@ -435,7 +431,7 @@ def workers(expected=None, proc=None, expected_uid=None):
             if str(exe_reads.read(executable_link, thread_before if thread is not None else before,
                                   resolve=True)) != worker:
                 raise ValueError('Worker executable resolution changed')
-            parent = proc / before[0].decode('ascii')
+            parent = proc / before[0]
             parent_before = incarnation(parent)
             parent_exe = exe_reads.read(parent / 'exe', parent_before)
             if parent_exe == listener + ' (deleted)':

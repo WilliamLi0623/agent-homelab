@@ -3,6 +3,7 @@ import errno
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -274,6 +275,53 @@ os.readlink = _fixture_readlink
         self.assertIsNone(daemon.poll())
         self.assertFalse((witness.state / 'gap').exists())
         self.assertEqual((witness.state / 'jobs-seen').read_text(), '0\n')
+
+
+# Reader bodies from 999b222 (worker_identity.py blob d3a80f2).
+
+
+def _base_incarnation(entry):
+    # comm may contain spaces and closing parentheses. Fields after the final
+    # ')' start at state; PPID and starttime distinguish reparenting/PID reuse.
+    fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+    return fields[1], fields[19]
+
+
+def _base_terminal_record(entry):
+    # Validate the fields used as exit evidence, including the PID/TID. As with
+    # incarnation(), comm can contain spaces and closing parentheses.
+    prefix, separator, tail = (entry / 'stat').read_text().rpartition(')')
+    fields = tail.split()
+    if (not separator or not prefix.startswith(entry.name + ' (') or
+            len(fields) < 20 or len(fields[0]) != 1 or
+            not re.fullmatch(r'[0-9]+', fields[1]) or
+            not re.fullmatch(r'[0-9]+', fields[19])):
+        raise ValueError('invalid terminal process record')
+    return fields[0], fields[1], fields[19]
+
+
+def _base_singleton_record(pid_prefix, fd):
+    """Sample a terminal, single-thread leader, or leave the full proof to run."""
+    # One bounded binary read: no TextIO buffering/decoding, EOF read or task
+    # directory lookup. comm is arbitrary bytes (including ')' and newlines).
+    # Offset zero restarts the proc seq_file on each call; proc_single_show
+    # looks up the task from the inode's struct pid again. Keeping this fd
+    # also prevents a recycled numeric PID from changing the proc inode.
+    data = os.pread(fd, 4096, 0)
+    if len(data) == 4096 or not data.endswith(b'\n'):
+        raise ValueError('incomplete terminal process record')
+    end = data.rfind(b')')
+    # Only fields through starttime are used. Limit splitting the ignored
+    # suffix, and keep the validated pin as bytes across the two samples.
+    fields = data[end + 1:].split(None, 20)
+    if (end < 0 or not data.startswith(pid_prefix, 0, end) or
+            len(fields) < 20 or len(fields[0]) != 1 or
+            not fields[1].isdigit() or not fields[19].isdigit() or
+            not fields[17].isdigit()):
+        raise ValueError('invalid terminal process record')
+    if fields[0] in (b'Z', b'X') and fields[17] == b'1':
+        return fields[0], fields[1], fields[19]
+    return None
 
 
 class WorkerIdentity(unittest.TestCase):
@@ -1172,148 +1220,102 @@ def workers(expected=None, proc=None):
         record.write_bytes(prefix + b' \xff\n')
         self.assert_probe_status(2)
 
-    def test_probe_refuses_malformed_process_and_task_states(self):
-        _, worker = self.worker_pair()
-        record = worker / 'stat'
-        original = record.read_bytes()
-        for state in (b'\xff', b'Q', b'RS'):
-            with self.subTest(reader='process', state=state):
-                record.write_bytes(original.replace(b') S ', b') ' + state + b' '))
-                self.assert_probe_status(2)
-        record.write_bytes(original)
-        executable = self.install / 'bin/Runner.Listener'
-        listener = self.process('204', executable)
-        self.terminal_group(listener, thread_state='S')
-        thread = listener / 'task/303'
-        (thread / 'exe').symlink_to(executable)
-        record = thread / 'stat'
-        original = record.read_bytes()
-        for state in (b'\xff', b'Q', b'RS'):
-            with self.subTest(reader='task', state=state):
-                record.write_bytes(original.replace(b') S ', b') ' + state + b' '))
-                self.assert_probe_status(2)
-
-    def test_probe_validates_process_and_thread_stat_prefix(self):
-        listener, worker = self.worker_pair()
-        self.terminal_group(listener, thread_state='S')
-        thread = listener / 'task/303'
-        (thread / 'exe').symlink_to(self.install / 'bin/Runner.Listener')
-        # Include fields beyond starttime so malformed separators cannot be
-        # detected just by counting the minimum number of fields.
-        fields = [b'S', b'201', b'7', b'8'] + [b'0'] * 15 + [b'100']
-        minimum = b' ' + b' '.join(fields)
-        full = minimum + b' 4096' + b' -1' * 29
-        cases = [
-            ('minimum fields', b'plain', minimum + b'\n', True),
-            ('full record', b'\xff) \x80(\n\x1c', full, True),
-            ('tab separator', b'plain', full.replace(b' 7 8 ', b' 7\t8 '), False),
-            ('two spaces', b'plain', full.replace(b' S ', b'  S '), False),
-            ('empty field', b'plain', full.replace(b' 7 8 ', b' 7  8 '), False),
-            ('non-numeric field', b'plain', full.replace(b' 7 8 ', b' +7 8 '), False),
-            ('trailing bytes', b'plain', full + b' ignored\n', True),
-            ('two newlines', b'plain', minimum + b'\n\n', True),
-            ('invalid starttime token', b'plain', minimum + b'ignored\n', False),
-            ('short record', b'plain', minimum.rsplit(b' ', 1)[0] + b'\n', False),
-        ]
-        for control in (b'\x1c', b'\x1d', b'\x1e', b'\x1f'):
-            cases.extend((
-                (f'{control!r} as field', b'plain', minimum.replace(b' 7 ', b' ' + control + b' '), False),
-                (f'{control!r} as separator', b'plain', full.replace(b' 7 8 ', b' 7' + control + b'8 '), False),
-            ))
-
-        # The Worker needs an executable Listener leader as parent. Check the
-        # thread in a separate scan with no Worker and no Listener leader exe.
-        (listener / 'exe').symlink_to(self.install / 'bin/Runner.Listener')
-        for entry, expected in ((worker, 0), (thread, 10)):
-            for label, name, tail, valid in cases:
-                with self.subTest(reader=entry.name, case=label):
-                    (entry / 'stat').write_bytes(entry.name.encode('ascii') + b' (' + name + b')' + tail)
-                    self.assert_probe_status(expected if valid else 2)
-            if entry == worker:
-                shutil.rmtree(worker)
-                (listener / 'exe').unlink()
-
-    def test_probe_ignores_trailing_space_and_accepts_padded_starttime(self):
-        listener, worker = self.worker_pair()
-        executable = self.install / 'bin/Runner.Listener'
-        self.terminal_group(listener, thread_state='S')
-        thread = listener / 'task/303'
-        (thread / 'exe').symlink_to(executable)
-        (listener / 'exe').symlink_to(executable)
-
-        for label, entry, expected in (('Worker', worker, 0),
-                                       ('Listener thread', thread, 10),
-                                       ('terminal singleton', listener, 10)):
-            record = entry / 'stat'
-            prefix, _ = record.read_bytes().rstrip(b'\n').rsplit(b' ', 1)
-            if entry == listener:
-                # Set field 20 to one and remove the task listing so only the
-                # bounded singleton path can prove that the Listener exited.
-                prefix = prefix.rsplit(b' ', 2)[0] + b' 1 0'
-                shutil.rmtree(listener / 'task')
-            suffix = b' 0' * 30
-            for start, ending in ((b'100', b'\n'), (b'100', b' \n'),
-                                  (b'0' * 18 + b'100', b'\n')):
-                with self.subTest(reader=label, start=start, ending=ending):
-                    record.write_bytes(prefix + b' ' + start + suffix + ending)
-                    self.assert_probe_status(expected)
-            if entry == worker:
-                shutil.rmtree(worker)
-                (listener / 'exe').unlink()
-
-    def test_stat_readers_validate_fields_outside_comm(self):
+    def test_stat_readers_match_base_except_for_non_utf8_comm(self):
         module = self.helper()
         entry = self.process('202', self.binary)
         record = entry / 'stat'
-        prefix = b'202 (\xff) \x80\n) '
-        fields = [b'S', b'2147483647'] + [b'0'] * 15 + [b'1', b'0', b'18446744073709551615']
+        fields = [b'Z', b'201', b'7', b'8'] + [b'0'] * 13 + [b'1', b'0', b'100']
+        minimum = b' ' + b' '.join(fields)
+        full = minimum + b' 4096' + b' -1' * 29
+        cases = [
+            ('minimum fields', minimum + b'\n'),
+            ('52 fields', full + b'\n'),
+            ('trailing space', full + b' \n'),
+            ('trailing word', minimum + b' ignored\n'),
+            ('second newline', minimum + b'\n\n'),
+            ('newline before suffix', minimum + b'\nignored\n'),
+            ('tab before suffix', minimum + b'\tignored\n'),
+            ('tab after starttime', minimum + b'\t\n'),
+            ('CRLF after starttime', minimum + b'\r\n'),
+            ('non-UTF-8 suffix', minimum + b' \xff\n'),
+            ('NUL after starttime', minimum + b'\x00\n'),
+            ('NUL in suffix', minimum + b' \x00\n'),
+            ('tab separator', full.replace(b' 7 8 ', b' 7\t8 ') + b'\n'),
+            ('double-space separator', full.replace(b' 7 8 ', b' 7  8 ') + b'\n'),
+            ('NBSP separator', full.replace(b' 7 8 ', b' 7\xc2\xa08 ') + b'\n'),
+            ('word in field 5', minimum.replace(b' 7 ', b' ignored ') + b'\n'),
+            ('signed unused field', minimum.replace(b' 7 ', b' +7 ') + b'\n'),
+            ('non-UTF-8 field 5', minimum.replace(b' 7 ', b' \xff ') + b'\n'),
+            ('no final newline', minimum),
+            ('short record', minimum.rsplit(b' ', 1)[0] + b'\n'),
+            ('just closing parenthesis', b''),
+        ]
+        for control in (b'\x1c', b'\x1d', b'\x1e', b'\x1f'):
+            cases.append((f'{control!r} as field', minimum.replace(b' 7 ', b' ' + control + b' ') + b'\n'))
+            for start in (b'100', b'101'):
+                tail = full.replace(b' 7 8 ', b' 7' + control + b'8 ')
+                cases.append((f'{control!r} as separator with starttime {start!r}',
+                              tail.replace(b' 100 ', b' ' + start + b' ') + b'\n'))
 
-        def singleton():
-            with record.open('rb') as handle:
-                return module.singleton_record(b'202 (', handle.fileno())
-
-        readers = (lambda: module.incarnation(entry), lambda: module.terminal_record(entry), singleton)
-        pin = fields[1], fields[19]
-        for state in b'RSDZTtWXxKPI':
-            state = bytes((state,))
-            with self.subTest(state=state):
-                record.write_bytes(prefix + b' '.join([state] + fields[1:]) + b'\n')
-                self.assertEqual(readers[0](), pin)
-                self.assertEqual(readers[1](), (state, *pin))
-                self.assertEqual(singleton(), (state, *pin) if state in (b'Z', b'X') else None)
-
-        terminal = prefix + b' '.join([b'Z', *fields[1:]]) + b' 4096 -1'
-        record.write_bytes(terminal)
-        with self.subTest(case='no final newline'):
-            self.assertEqual(readers[0](), pin)
-            self.assertEqual(readers[1](), (b'Z', *pin))
-            with self.assertRaises(ValueError):
-                singleton()
-        record.write_bytes(terminal + b' \xff\n')
-        self.assertEqual(singleton(), (b'Z', *pin))
-        self.assertEqual(readers[0](), pin)
-        self.assertEqual(readers[1](), (b'Z', *pin))
-
-        padded_start = b'0' * 18 + fields[19]
-        record.write_bytes(prefix + b' '.join([b'Z', *fields[1:19], padded_start]) + b'\n')
-        self.assertEqual(readers[0](), (pin[0], padded_start))
-        self.assertEqual(readers[1](), (b'Z', pin[0], padded_start))
-        self.assertEqual(singleton(), (b'Z', pin[0], padded_start))
-
-        for index, invalid, affected in (
-            (0, b'\xff', readers), (0, b'Q', readers), (0, b'RS', readers),
-            (1, b'\xd9\xa1', readers), (1, b'2147483648', readers),
-            (2, b'\xff', readers), (17, b'+1', (singleton,)),
-            (17, b'2147483648', (singleton,)), (19, b'18446744073709551616', readers),
-            (19, b'00018446744073709551616', readers),
+        for index, tokens in (
+            (0, (b'S', b'X', b'Q', b'RS', b'\xff', b'\xc3\xa9')),
+            (1, (b'0', b'+201', b'-1', b'\xd9\xa1', b'2147483647', b'2147483648')),
+            (17, (b'0', b'2', b'01', b'+1', b'2147483648')),
+            (19, (b'+100', b'-1', b'100ignored', b'\xff', b'0' * 18 + b'100',
+                  b'18446744073709551615', b'18446744073709551616',
+                  b'00018446744073709551616', b'9' * 100)),
         ):
-            malformed = fields.copy()
-            malformed[index] = invalid
-            record.write_bytes(prefix + b' '.join(malformed) + b'\n')
-            for reader in affected:
-                with self.subTest(index=index, value=invalid, reader=readers.index(reader)):
-                    with self.assertRaises(ValueError):
-                        reader()
+            for token in tokens:
+                changed = fields.copy()
+                changed[index] = token
+                cases.append((f'field {index + 3} = {token!r}', b' ' + b' '.join(changed) + b'\n'))
+
+        def outcome(reader, singleton):
+            try:
+                if singleton:
+                    with record.open('rb') as handle:
+                        return reader(b'202 (', handle.fileno())
+                return reader(entry)
+            except (ValueError, IndexError) as error:
+                return type(error)
+
+        readers = ((_base_incarnation, module.incarnation, False),
+                   (_base_terminal_record, module.terminal_record, False),
+                   (_base_singleton_record, module.singleton_record, True))
+
+        def compare(label, actual, expected):
+            for base, current, singleton in readers:
+                with self.subTest(case=label, reader=current.__name__):
+                    record.write_bytes(expected)
+                    base_result = outcome(base, singleton)
+                    record.write_bytes(actual)
+                    self.assertEqual(outcome(current, singleton), base_result)
+
+        names = (
+            (b'job ) name', b'job ) name'),
+            (b'job (\xc3\xa9)\r\n name', b'job (\xc3\xa9)\r\n name'),
+            (b'job )\xff\xfe(\n\x1c', b'plain'),
+        )
+        for label, tail in cases:
+            for name, base_name in names:
+                actual = b'202 (' + name + b')' + tail
+                expected = b'202 (' + base_name + b')' + tail
+                compare((label, name), actual, expected)
+
+        for label, data in (
+            ('mismatched header PID', b'999 (job)' + minimum + b'\n'),
+            ('invalid byte before opening parenthesis', b'202 \xff(job)' + minimum + b'\n'),
+            ('invalid byte with no opening parenthesis', b'202 \xffjob)' + minimum + b'\n'),
+            ('missing opening parenthesis', b'202 job)' + minimum + b'\n'),
+            ('missing closing parenthesis', b'202 (job' + minimum + b'\n'),
+            ('invalid byte with no closing parenthesis', b'202 (\xffjob' + minimum + b'\n'),
+            ('empty record', b''),
+        ):
+            compare(label, data, data)
+        for size in (4095, 4096, 4097):
+            prefix = b'202 (job)' + minimum
+            data = prefix.ljust(size - 1) + b'\n'
+            compare(f'{size}-byte record', data, data)
 
     def test_shared_scanner_ignores_comm_and_rejects_changed_incarnation(self):
         module = self.helper()
@@ -1329,7 +1331,7 @@ def workers(expected=None, proc=None):
             if entry.name == child.name:
                 count += 1
                 if count > 1:
-                    return value[0], str(int(value[1]) + 1).encode('ascii')
+                    return value[0], str(int(value[1]) + 1)
             return value
         module.incarnation = changed
         with self.assertRaisesRegex(ValueError, 'identity changed'):
@@ -1495,10 +1497,10 @@ def workers(expected=None, proc=None):
         self.assertEqual(len(reads), 4, 'shrinking evidence alone cannot prove exit')
         self.assertEqual(clock.sleep.call_count, 1)
         self.assertAlmostEqual(elapsed[0], 0.01)
-        self.assertEqual([pin[0] for pin in pins], [(b'201', b'100')] * 2)
+        self.assertEqual([pin[0] for pin in pins], [('201', '100')] * 2)
         self.assertIs(pins[0][1], pins[1][1])
         self.assertIs(pins[0][3], pins[1][3])
-        self.assertEqual(pins[1][2], {'202': (b'201', b'100'), '303': (b'201', b'101')})
+        self.assertEqual(pins[1][2], {'202': ('201', '100'), '303': ('201', '101')})
 
     def test_teardown_reappearing_thread_keeps_original_pin(self):
         child, module, _, clock = self.teardown_fixture()

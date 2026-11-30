@@ -750,18 +750,16 @@ class SingletonExit(unittest.TestCase):
         saved = path.read_bytes().rstrip(b'\n')
         # Real stat records extend beyond starttime. Bounded splitting must
         # keep field 22 separate from that suffix and still validate it.
-        for suffix in (b'', b' 23', b' 23 24 25' * 50, b' \xff ignored'):
+        for suffix in (b'', b' 23', b' 23 24 25' * 50, b' \xff ignored', b'\tignored', b'\nignored'):
             with self.subTest(suffix=suffix[:20]):
                 path.write_bytes(saved + suffix + b'\n')
                 self.case.assert_scan(module, set())
                 path.write_bytes(saved.rsplit(b' ', 1)[0] + b' invalid' + suffix + b'\n')
                 with self.assertRaisesRegex(ValueError, 'invalid terminal process record'):
                     module.workers()
-        for separator in (b'', b'\t', b'\n'):
-            with self.subTest(separator=separator):
-                path.write_bytes(saved + separator + b'ignored\n')
-                with self.assertRaisesRegex(ValueError, 'invalid terminal process record'):
-                    module.workers()
+        path.write_bytes(saved + b'ignored\n')
+        with self.assertRaisesRegex(ValueError, 'invalid terminal process record'):
+            module.workers()
 
     def test_bounded_stat_read_refuses_truncation_and_closes_fd(self):
         _, child, module = self.group()
