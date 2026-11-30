@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
 )
 
 var (
@@ -67,13 +69,15 @@ func NewProxmoxRuntime(config ProxmoxConfig) *ProxmoxRuntime {
 	if client == nil {
 		client = http.DefaultClient
 	}
+	ownedClient := *client
+	ownedClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &ProxmoxRuntime{
 		baseURL:   strings.TrimRight(config.BaseURL, "/"),
 		node:      config.Node,
 		token:     config.Token,
 		pool:      defaultPool(config.Pool),
 		range_:    config.Range,
-		client:    client,
+		client:    &ownedClient,
 		cloneGate: make(chan struct{}, 1),
 	}
 }
@@ -120,16 +124,7 @@ func (r *ProxmoxRuntime) request(ctx context.Context, method, path string, form 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		defer response.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		if response.StatusCode == http.StatusNotFound {
-			return nil, fmt.Errorf("%w: %s", ErrNotFound, strings.TrimSpace(string(body)))
-		}
-		if response.StatusCode >= http.StatusBadRequest && response.StatusCode < http.StatusInternalServerError {
-			return nil, fmt.Errorf("%w: %s: %s", ErrRejected, response.Status, strings.TrimSpace(string(body)))
-		}
-		if method == http.MethodPost && strings.HasSuffix(path, "/clone") && strings.Contains(strings.ToLower(string(body)), "ct is locked (disk)") {
-			return nil, fmt.Errorf("%w: %s: %s", ErrRejected, response.Status, strings.TrimSpace(string(body)))
-		}
-		return nil, fmt.Errorf("proxmox %s %s returned %s: %s", method, path, response.Status, strings.TrimSpace(string(body)))
+		return nil, &proxmoxHTTPError{code: response.StatusCode, body: strings.TrimSpace(string(body))}
 	}
 	return response, nil
 }
@@ -179,24 +174,99 @@ func (r *ProxmoxRuntime) Create(ctx context.Context, request CreateRequest) (Nod
 		}
 		return Node{VMID: request.VMID, Generation: request.Generation, TaskID: request.TaskID, State: NodeUnknown}, fmt.Errorf("%w: %v", ErrUnknown, err)
 	}
-	var envelope struct {
-		Data string `json:"data"`
-	}
-	if err := json.NewDecoder(response.Body).Decode(&envelope); err != nil {
-		_ = response.Body.Close()
-		return Node{VMID: request.VMID, Generation: request.Generation, TaskID: request.TaskID, State: NodeUnknown}, fmt.Errorf("%w: decode clone task: %v", ErrUnknown, err)
-	}
+	upid, receiptErr := r.readTaskReceipt(response.Body)
 	_ = response.Body.Close()
-	if envelope.Data == "" {
-		return Node{VMID: request.VMID, Generation: request.Generation, TaskID: request.TaskID, State: NodeUnknown}, fmt.Errorf("%w: clone response omitted task id", ErrUnknown)
+	if receiptErr != nil {
+		return Node{VMID: request.VMID, Generation: request.Generation, TaskID: request.TaskID, State: NodeUnknown}, fmt.Errorf("%w: clone task receipt: %v", ErrUnknown, receiptErr)
 	}
-	if err := r.waitForTask(ctx, envelope.Data); err != nil {
+	// A clone task is a vzclone task whose guest is the source template. Any
+	// other task of this node (a destroy of the target, a clone of another
+	// template) is not the evidence of this clone.
+	if _, err := r.checkTaskIdentity(upid, request.TemplateVMID, []string{"vzclone"}); err != nil {
+		return Node{VMID: request.VMID, Generation: request.Generation, TaskID: request.TaskID, State: NodeUnknown}, fmt.Errorf("%w: clone task receipt: %v", ErrUnknown, err)
+	}
+	if err := r.waitForTask(ctx, upid); err != nil {
 		return Node{VMID: request.VMID, Generation: request.Generation, TaskID: request.TaskID, State: NodeUnknown}, err
 	}
 	return Node{VMID: request.VMID, Generation: request.Generation, TaskID: request.TaskID, State: NodeCreating}, nil
 }
 
+// maxTaskReplyBytes bounds a task receipt or task status: they are a few
+// hundred bytes, and an oversized body proves nothing.
+const maxTaskReplyBytes = 64 << 10
+
+// taskIdentity is what a Proxmox UPID names: the node that runs the task, the
+// kind of task and the guest it concerns.
+type taskIdentity struct {
+	Node, Type, ID string
+}
+
+// checkTaskIdentity parses upid and requires it to name this runtime's node,
+// the guest vmid (when vmid is not 0) and one of the allowed task types (when
+// any are given). A receipt for another node, guest or operation is not the
+// evidence of the submitted one.
+func (r *ProxmoxRuntime) checkTaskIdentity(upid string, vmid int, types []string) (taskIdentity, error) {
+	parts := strings.Split(upid, ":")
+	if len(parts) != 9 || parts[0] != "UPID" || parts[8] != "" {
+		return taskIdentity{}, fmt.Errorf("%q is not a task identity", upid)
+	}
+	identity := taskIdentity{Node: parts[1], Type: parts[5], ID: parts[6]}
+	if identity.Node != r.node {
+		return taskIdentity{}, fmt.Errorf("task %q runs on another node", upid)
+	}
+	if vmid != 0 && identity.ID != strconv.Itoa(vmid) {
+		return taskIdentity{}, fmt.Errorf("task %q concerns another guest", upid)
+	}
+	if len(types) != 0 {
+		allowed := false
+		for _, taskType := range types {
+			if identity.Type == taskType {
+				allowed = true
+			}
+		}
+		if !allowed {
+			return taskIdentity{}, fmt.Errorf("task %q is a %q task, not the submitted operation", upid, identity.Type)
+		}
+	}
+	return identity, nil
+}
+
+// readTaskReceipt reads a mutation's reply and returns the task identity it
+// carries. The reply must be one bounded, well-formed JSON object whose data
+// is a string: anything else is not a receipt.
+func (r *ProxmoxRuntime) readTaskReceipt(body io.Reader) (string, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxTaskReplyBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read receipt: %w", err)
+	}
+	if len(data) > maxTaskReplyBytes {
+		return "", errors.New("receipt is oversized")
+	}
+	if err := jsonstrict.Check(data); err != nil {
+		return "", fmt.Errorf("receipt is malformed: %w", err)
+	}
+	var envelope struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return "", fmt.Errorf("receipt is malformed: %w", err)
+	}
+	var upid string
+	if err := json.Unmarshal(envelope.Data, &upid); err != nil || upid == "" {
+		return "", errors.New("receipt carries no task identity")
+	}
+	return upid, nil
+}
+
+// waitForTask observes the task named by upid until it stops. Completion needs
+// explicit evidence: status "stopped" with exitstatus exactly "OK". A stopped
+// task without an exit status, a failed one, or a status that names another
+// task is an unknown outcome.
 func (r *ProxmoxRuntime) waitForTask(ctx context.Context, upid string) error {
+	identity, err := r.checkTaskIdentity(upid, 0, nil)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnknown, err)
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -205,32 +275,73 @@ func (r *ProxmoxRuntime) waitForTask(ctx context.Context, upid string) error {
 		path := "/nodes/" + url.PathEscape(r.node) + "/tasks/" + url.PathEscape(upid) + "/status"
 		response, err := r.request(waitCtx, http.MethodGet, path, nil)
 		if err == nil {
+			data, readErr := io.ReadAll(io.LimitReader(response.Body, maxTaskReplyBytes+1))
+			_ = response.Body.Close()
+			if readErr != nil || len(data) > maxTaskReplyBytes {
+				return fmt.Errorf("%w: task %s status is unreadable", ErrUnknown, upid)
+			}
+			if err := jsonstrict.Check(data); err != nil {
+				return fmt.Errorf("%w: task %s status is malformed: %v", ErrUnknown, upid, err)
+			}
 			var envelope struct {
 				Data struct {
-					Status     string `json:"status"`
-					ExitStatus string `json:"exitstatus"`
+					Status     string          `json:"status"`
+					ExitStatus json.RawMessage `json:"exitstatus"`
+					UPID       *string         `json:"upid"`
+					Node       *string         `json:"node"`
+					Type       *string         `json:"type"`
+					ID         json.RawMessage `json:"id"`
 				} `json:"data"`
 			}
-			decodeErr := json.NewDecoder(response.Body).Decode(&envelope)
-			_ = response.Body.Close()
-			if decodeErr != nil {
-				return fmt.Errorf("%w: decode task status: %v", ErrUnknown, decodeErr)
+			if err := json.Unmarshal(data, &envelope); err != nil {
+				return fmt.Errorf("%w: decode task status: %v", ErrUnknown, err)
 			}
-			if envelope.Data.Status == "stopped" {
-				if envelope.Data.ExitStatus != "" && envelope.Data.ExitStatus != "OK" {
-					return fmt.Errorf("%w: clone task %s exited with %s", ErrUnknown, upid, envelope.Data.ExitStatus)
+			status := envelope.Data
+			if (status.UPID != nil && *status.UPID != upid) || (status.Node != nil && *status.Node != identity.Node) || (status.Type != nil && *status.Type != identity.Type) {
+				return fmt.Errorf("%w: task status does not name task %s", ErrUnknown, upid)
+			}
+			if len(status.ID) != 0 && string(status.ID) != "null" {
+				var id string
+				if json.Unmarshal(status.ID, &id) != nil || id != identity.ID {
+					return fmt.Errorf("%w: task status does not name task %s", ErrUnknown, upid)
+				}
+			}
+			if status.Status == "stopped" {
+				var exit string
+				if json.Unmarshal(status.ExitStatus, &exit) != nil || exit == "" {
+					return fmt.Errorf("%w: task %s stopped without an exit status", ErrUnknown, upid)
+				}
+				if exit != "OK" {
+					return fmt.Errorf("%w: task %s exited with %s", ErrUnknown, upid, exit)
 				}
 				return nil
 			}
 		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Errorf("%w: observe clone task %s: %v", ErrUnknown, upid, err)
+			return fmt.Errorf("%w: observe task %s: %v", ErrUnknown, upid, err)
 		}
 		select {
 		case <-waitCtx.Done():
-			return fmt.Errorf("%w: wait for clone task %s: %v", ErrUnknown, upid, waitCtx.Err())
+			return fmt.Errorf("%w: wait for task %s: %v", ErrUnknown, upid, waitCtx.Err())
 		case <-ticker.C:
 		}
 	}
+}
+
+// readObservation decodes bounded, unambiguous read evidence. These reads
+// authorize readiness or subsequent destructive steps, so the same duplicate
+// field and trailing-value rules as mutation receipts apply.
+func readObservation(body io.Reader, output any) error {
+	data, err := io.ReadAll(io.LimitReader(body, maxTaskReplyBytes+1))
+	if err != nil || len(data) > maxTaskReplyBytes {
+		return fmt.Errorf("%w: unreadable Proxmox observation", ErrUnknown)
+	}
+	if err := jsonstrict.Check(data); err != nil {
+		return fmt.Errorf("%w: malformed Proxmox observation: %v", ErrUnknown, err)
+	}
+	if err := json.Unmarshal(data, output); err != nil {
+		return fmt.Errorf("%w: decode Proxmox observation: %v", ErrUnknown, err)
+	}
+	return nil
 }
 
 func (r *ProxmoxRuntime) Observe(ctx context.Context, vmid int) (Node, error) {
@@ -240,21 +351,24 @@ func (r *ProxmoxRuntime) Observe(ctx context.Context, vmid int) (Node, error) {
 	path := "/nodes/" + url.PathEscape(r.node) + "/lxc/" + strconv.Itoa(vmid) + "/status/current"
 	response, err := r.request(ctx, http.MethodGet, path, nil)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) || isMissingVMIDError(err, vmid) {
+		if errors.Is(err, ErrNotFound) {
 			return Node{}, ErrNotFound
 		}
 		return Node{}, ErrUnknown
 	}
 	defer response.Body.Close()
 	var envelope struct {
-		Data struct {
+		Data *struct {
 			VMID   int    `json:"vmid"`
 			Name   string `json:"name"`
 			Status string `json:"status"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(response.Body).Decode(&envelope); err != nil {
+	if err := readObservation(response.Body, &envelope); err != nil {
 		return Node{}, fmt.Errorf("decode Proxmox status: %w", err)
+	}
+	if envelope.Data == nil {
+		return Node{}, fmt.Errorf("%w: missing guest status", ErrUnknown)
 	}
 	state := NodeUnknown
 	switch envelope.Data.Status {
@@ -282,10 +396,16 @@ func (r *ProxmoxRuntime) TargetAvailable(ctx context.Context, vmid int) (bool, e
 			VMID int
 		}
 	}
-	if err := json.NewDecoder(response.Body).Decode(&envelope); err != nil {
+	if err := readObservation(response.Body, &envelope); err != nil {
 		return false, fmt.Errorf("decode Proxmox VM inventory: %w", err)
 	}
+	if envelope.Data == nil {
+		return false, fmt.Errorf("%w: missing inventory", ErrUnknown)
+	}
 	for _, resource := range envelope.Data {
+		if resource.VMID <= 0 {
+			return false, fmt.Errorf("%w: inventory contains an incomplete guest identity", ErrUnknown)
+		}
 		if resource.VMID == vmid {
 			return false, nil
 		}
@@ -293,15 +413,29 @@ func (r *ProxmoxRuntime) TargetAvailable(ctx context.Context, vmid int) (bool, e
 	return true, nil
 }
 
-func isMissingVMIDError(err error, vmid int) bool {
-	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "configuration file") &&
-		strings.Contains(message, fmt.Sprintf("lxc/%d.conf", vmid)) &&
-		strings.Contains(message, "does not exist")
+// proxmoxHTTPError is created only from an actual response to this request.
+// Neither transport error text nor a server/redirect body proves refusal.
+type proxmoxHTTPError struct {
+	code int
+	body string
 }
 
+func (e *proxmoxHTTPError) Error() string { return fmt.Sprintf("Proxmox HTTP %d: %s", e.code, e.body) }
+func (e *proxmoxHTTPError) Unwrap() error {
+	if e.code == http.StatusNotFound {
+		return ErrNotFound
+	}
+	if e.code >= http.StatusBadRequest && e.code < http.StatusInternalServerError {
+		return ErrRejected
+	}
+	return nil
+}
 func isVMIDOccupiedError(err error, vmid int) bool {
-	message := strings.ToLower(err.Error())
+	var reply *proxmoxHTTPError
+	if !errors.As(err, &reply) || !errors.Is(err, ErrRejected) {
+		return false
+	}
+	message := strings.ToLower(reply.body)
 	return strings.Contains(message, fmt.Sprintf("ct %d already exists", vmid)) ||
 		strings.Contains(message, fmt.Sprintf("vmid %d already exists", vmid))
 }
@@ -333,7 +467,7 @@ func (r *ProxmoxRuntime) VerifyIdentity(ctx context.Context, node Node) error {
 			Description string `json:"description"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(response.Body).Decode(&envelope); err != nil {
+	if err := readObservation(response.Body, &envelope); err != nil {
 		return fmt.Errorf("decode Proxmox identity: %w", err)
 	}
 	if (envelope.Data.VMID != 0 && envelope.Data.VMID != node.VMID) || envelope.Data.Hostname != expectedHostname {
@@ -349,7 +483,12 @@ func (r *ProxmoxRuntime) VerifyIdentity(ctx context.Context, node Node) error {
 	return nil
 }
 
-func (r *ProxmoxRuntime) action(ctx context.Context, method string, vmid int, suffix string) error {
+// action submits one guest mutation and completes it only on evidence: the
+// reply must carry the asynchronous task's identity (UPID) naming this node,
+// this guest and the submitted operation, and that task must be observed to
+// have exited OK. A missing, malformed, foreign or unproven receipt is an
+// unknown outcome, never a success.
+func (r *ProxmoxRuntime) action(ctx context.Context, method string, vmid int, suffix string, types []string) error {
 	if err := r.validate(vmid); err != nil {
 		return err
 	}
@@ -358,11 +497,19 @@ func (r *ProxmoxRuntime) action(ctx context.Context, method string, vmid int, su
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnknown, err)
 	}
-	return response.Body.Close()
+	defer response.Body.Close()
+	upid, err := r.readTaskReceipt(response.Body)
+	if err != nil {
+		return fmt.Errorf("%w: %s %s: %v", ErrUnknown, method, path, err)
+	}
+	if _, err := r.checkTaskIdentity(upid, vmid, types); err != nil {
+		return fmt.Errorf("%w: %s %s: %v", ErrUnknown, method, path, err)
+	}
+	return r.waitForTask(ctx, upid)
 }
 
 func (r *ProxmoxRuntime) Start(ctx context.Context, vmid int) error {
-	return r.action(ctx, http.MethodPost, vmid, "/status/start")
+	return r.action(ctx, http.MethodPost, vmid, "/status/start", []string{"vzstart"})
 }
 
 func (r *ProxmoxRuntime) Join(context.Context, int) error {
@@ -380,9 +527,9 @@ func (r *ProxmoxRuntime) Stop(ctx context.Context, vmid int) error {
 	if observed.State == NodeStopped {
 		return nil
 	}
-	return r.action(ctx, http.MethodPost, vmid, "/status/stop")
+	return r.action(ctx, http.MethodPost, vmid, "/status/stop", []string{"vzstop", "vzshutdown"})
 }
 
 func (r *ProxmoxRuntime) Destroy(ctx context.Context, vmid int) error {
-	return r.action(ctx, http.MethodDelete, vmid, "")
+	return r.action(ctx, http.MethodDelete, vmid, "", []string{"vzdestroy"})
 }

@@ -30,7 +30,7 @@ func TestProxmoxRuntimeCloneUsesOnlyDynamicVMIDs(t *testing.T) {
 		_ = r.ParseForm()
 		gotForm = r.PostForm
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"data":"UPID:test"}`)
+		_, _ = io.WriteString(w, `{"data":"UPID:pve-node:00000001:00000002:00000003:vzclone:3900:root@pam:"}`)
 	}))
 	defer server.Close()
 
@@ -84,7 +84,7 @@ func TestProxmoxRuntimeClassifiesTemplateDiskLockAsRejected(t *testing.T) {
 		if r.URL.Path != "/api2/json/nodes/pve-node/lxc/3900/clone" {
 			t.Fatalf("clone path = %q", r.URL.Path)
 		}
-		http.Error(w, "CT is locked (disk)", http.StatusInternalServerError)
+		http.Error(w, "CT is locked (disk)", http.StatusForbidden)
 	}))
 	defer server.Close()
 
@@ -123,11 +123,11 @@ func TestProxmoxRuntimeSerializesTemplateClones(t *testing.T) {
 				secondCloneObserved <- struct{}{}
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"data":"UPID:%d"}`, taskID)
+			_, _ = fmt.Fprintf(w, `{"data":"UPID:pve-node:0000000%d:00000002:00000003:vzclone:3900:root@pam:"}`, taskID)
 			return
 		}
 		if strings.Contains(r.URL.Path, "/tasks/") {
-			if strings.Contains(r.URL.Path, "UPID:1") {
+			if strings.Contains(r.URL.Path, "UPID:pve-node:00000001") {
 				select {
 				case <-firstTaskObserved:
 				default:
@@ -195,7 +195,7 @@ func TestProxmoxRuntimeClassifiesExistingTargetAsOccupied(t *testing.T) {
 		if r.URL.Path != "/api2/json/nodes/pve-node/lxc/3900/clone" {
 			t.Fatalf("clone path = %q", r.URL.Path)
 		}
-		http.Error(w, "CT 3010 already exists on node 'pve-node'", http.StatusInternalServerError)
+		http.Error(w, "CT 3010 already exists on node 'pve-node'", http.StatusConflict)
 	}))
 	defer server.Close()
 
@@ -252,7 +252,7 @@ func TestProxmoxRuntimeTreatsMissingConfigAsAbsentTarget(t *testing.T) {
 			t.Fatalf("status path = %q", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"data":null,"message":"Configuration file 'nodes/pve-node/lxc/3012.conf' does not exist\n"}`)
 	}))
 	defer server.Close()
