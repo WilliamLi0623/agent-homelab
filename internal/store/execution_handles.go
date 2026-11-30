@@ -196,24 +196,18 @@ func (s *Store) BeginExecutionOperation(ctx context.Context, externalID, kind, e
 		return "", ErrExecutionHandleConflict
 	}
 	operationID := newStoreID("operation")
-	// Any release progress beyond NONE fences the acquire: a completed one
+	// One write-first statement: it waits for a concurrent writer like any
+	// other write. It acquires only when the external ID names exactly one
+	// handle, and any release progress beyond NONE fences it: a completed one
 	// permanently, an unfinished one (for example a legacy DRAIN of unknown
 	// outcome that never held the admission) until it is reconciled.
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return "", fmt.Errorf("begin execution operation intent: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	handleID, err := soleHandleByExternalID(ctx, tx, externalID)
-	if err != nil {
-		return "", err
-	}
-	result, err := tx.ExecContext(ctx, `UPDATE execution_handles SET state = ?, op_id = ?, op_kind = ?
- WHERE id = ? AND external_id = ? AND state = ? AND op_id = ''
+	result, err := s.db.ExecContext(ctx, `UPDATE execution_handles SET state = ?, op_id = ?, op_kind = ?
+ WHERE external_id = ? AND state = ? AND op_id = ''
+ AND (SELECT COUNT(*) FROM execution_handles same WHERE same.external_id = execution_handles.external_id) = 1
  AND NOT EXISTS (
    SELECT 1 FROM release_progress p JOIN task_attempts a ON a.id = execution_handles.attempt_id
    WHERE p.task_id = a.task_id AND p.attempt_id = a.id AND p.step <> ?
- )`, ExecutionHandleUnknown, operationID, kind, handleID, externalID, expectedState, ReleaseStepNone)
+ )`, ExecutionHandleUnknown, operationID, kind, externalID, expectedState, ReleaseStepNone)
 	if err != nil {
 		return "", fmt.Errorf("record execution operation intent: %w", err)
 	}
@@ -222,12 +216,13 @@ func (s *Store) BeginExecutionOperation(ctx context.Context, externalID, kind, e
 		return "", fmt.Errorf("count execution operation intent: %w", err)
 	}
 	if changed == 1 {
-		if err := tx.Commit(); err != nil {
-			return "", fmt.Errorf("commit execution operation intent: %w", err)
-		}
 		return operationID, nil
 	}
-	_ = tx.Rollback()
+	if ambiguous, err := s.externalIDAmbiguous(ctx, externalID); err != nil {
+		return "", err
+	} else if ambiguous {
+		return "", ErrExecutionHandleConflict
+	}
 	handle, readErr := s.GetExecutionHandleByExternalID(ctx, externalID)
 	if errors.Is(readErr, ErrExecutionHandleNotFound) {
 		return "", ErrExecutionHandleNotFound
@@ -249,23 +244,15 @@ type executionReleaseQueryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// soleHandleByExternalID resolves an external identity to exactly one handle
-// before anything is written. The schema makes the identity unique only per
-// executor: when it names several handles, the write is refused rather than
-// applied to whichever row happens to qualify.
-func soleHandleByExternalID(ctx context.Context, tx *sql.Tx, externalID string) (string, error) {
+// externalIDAmbiguous reports an external identity that names more than one
+// handle. The schema makes it unique only per executor; the guarded writes
+// above never change such a handle, and this read only classifies the refusal.
+func (s *Store) externalIDAmbiguous(ctx context.Context, externalID string) (bool, error) {
 	var count int
-	var id sql.NullString
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*), MIN(id) FROM execution_handles WHERE external_id = ?", externalID).Scan(&count, &id); err != nil {
-		return "", fmt.Errorf("resolve execution handle: %w", err)
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM execution_handles WHERE external_id = ?", externalID).Scan(&count); err != nil {
+		return false, fmt.Errorf("count execution handles: %w", err)
 	}
-	switch {
-	case count == 0:
-		return "", ErrExecutionHandleNotFound
-	case count > 1:
-		return "", ErrExecutionHandleConflict
-	}
-	return id.String, nil
+	return count > 1, nil
 }
 
 // unfinishedExecutionRelease reports release progress that left NONE (a step
@@ -365,16 +352,8 @@ func (s *Store) UpdateExecutionHandleStateIf(ctx context.Context, externalID, ex
 	if externalID == "" || expectedState == "" || state == "" || expectedState == ExecutionHandleUnknown || state == ExecutionHandleUnknown || state == ExecutionHandleReleased {
 		return ErrExecutionHandleConflict
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin execution handle update: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	handleID, err := soleHandleByExternalID(ctx, tx, externalID)
-	if err != nil {
-		return err
-	}
-	result, err := tx.ExecContext(ctx, "UPDATE execution_handles SET state = ? WHERE id = ? AND external_id = ? AND state = ? AND op_id = ''", state, handleID, externalID, expectedState)
+	result, err := s.db.ExecContext(ctx, `UPDATE execution_handles SET state = ? WHERE external_id = ? AND state = ? AND op_id = ''
+ AND (SELECT COUNT(*) FROM execution_handles same WHERE same.external_id = execution_handles.external_id) = 1`, state, externalID, expectedState)
 	if err != nil {
 		return fmt.Errorf("update execution handle: %w", err)
 	}
@@ -383,12 +362,13 @@ func (s *Store) UpdateExecutionHandleStateIf(ctx context.Context, externalID, ex
 		return fmt.Errorf("count execution handle update: %w", err)
 	}
 	if count == 1 {
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit execution handle update: %w", err)
-		}
 		return nil
 	}
-	_ = tx.Rollback()
+	if ambiguous, err := s.externalIDAmbiguous(ctx, externalID); err != nil {
+		return err
+	} else if ambiguous {
+		return ErrExecutionHandleConflict
+	}
 	if count == 0 {
 		if _, readErr := s.GetExecutionHandleByExternalID(ctx, externalID); errors.Is(readErr, ErrExecutionHandleNotFound) {
 			return ErrExecutionHandleNotFound
@@ -471,11 +451,11 @@ func (s *Store) BeginExecutionRelease(ctx context.Context, taskID, attemptID str
 // fence for an absent or resolved handle. An unresolved non-RELEASE operation
 // is never cleared by inference from that historical completion.
 func (s *Store) EndExecutionRelease(ctx context.Context, taskID, attemptID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin execution release settlement: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer finish(false)
 	var exists int
 	if err := tx.QueryRowContext(ctx, "SELECT 1 FROM task_attempts WHERE id = ? AND task_id = ?", attemptID, taskID).Scan(&exists); err == sql.ErrNoRows {
 		// No executor can act without this attempt. If it is ever introduced,
@@ -497,7 +477,7 @@ func (s *Store) EndExecutionRelease(ctx context.Context, taskID, attemptID strin
 		if _, err := tx.ExecContext(ctx, "INSERT INTO execution_handles(id,attempt_id,executor,external_id,state,op_id,op_kind) VALUES (?,?,?,?,?,'','')", newStoreID("execution"), attemptID, "release", releasePlaceholderPrefix+attemptID, ExecutionHandleReleased); err != nil {
 			return fmt.Errorf("record legacy completed release fence: %w", err)
 		}
-		if err := tx.Commit(); err != nil {
+		if err := finish(true); err != nil {
 			return fmt.Errorf("commit legacy completed release fence: %w", err)
 		}
 		return nil
@@ -528,7 +508,7 @@ func (s *Store) EndExecutionRelease(ctx context.Context, taskID, attemptID strin
 	} else if changed != 1 {
 		return ErrExecutionHandleStale
 	}
-	if err := tx.Commit(); err != nil {
+	if err := finish(true); err != nil {
 		return fmt.Errorf("commit release settlement: %w", err)
 	}
 	return nil

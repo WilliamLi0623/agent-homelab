@@ -382,6 +382,15 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 // release; a crash after the claim deletion leaves only the admission, which
 // recovery settles from the DONE record without a claim.
 func (a *CapacityAdapter) finishRelease(ctx context.Context, claim Claim) error {
+	// The stored completion is the evidence the deletion relies on: it must
+	// read back valid, DONE/COMPLETED and for this claim before the claim goes.
+	progress, err := a.store.GetReleaseProgress(ctx, claim.TaskID, claim.AttemptID)
+	if err != nil {
+		return fmt.Errorf("%w: completed release evidence: %w", ErrCapacityLedgerReconciliation, err)
+	}
+	if !releaseProgressMatchesClaim(progress, claim) || progress.Step != store.ReleaseStepDone || progress.State != store.ReleaseStateCompleted {
+		return fmt.Errorf("%w: completed release evidence does not match claim %s", ErrCapacityLedgerReconciliation, claim.ID)
+	}
 	if err := a.deleteReleasedClaim(ctx, claim); err != nil {
 		return err
 	}

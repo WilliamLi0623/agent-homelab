@@ -68,7 +68,7 @@ func (r *KubernetesRuntime) Cordon(ctx context.Context, node string) error {
 	if err != nil {
 		return err
 	}
-	if reply.Kind != "Node" || reply.Metadata.Name != node || reply.Spec.Unschedulable == nil || !*reply.Spec.Unschedulable {
+	if reply.Kind != "Node" || !sameNamespace(reply.Metadata.Namespace, "") || reply.Metadata.Name != node || reply.Spec.Unschedulable == nil || !*reply.Spec.Unschedulable {
 		return fmt.Errorf("%w: the reply does not show Node %q cordoned", ErrUnknown, node)
 	}
 	return nil
@@ -112,7 +112,7 @@ func (r *KubernetesRuntime) Drain(ctx context.Context, node string) error {
 			podPath := r.path("api/v1/namespaces/" + url.PathEscape(pod.Namespace) + "/pods/" + url.PathEscape(pod.Name))
 			// Bound to the listed Pod's UID: a Pod that replaced it under the
 			// same name is not deleted, and the next listing decides.
-			if err := r.deleteWithUID(ctx, podPath, "Pod", pod.Name, pod.UID, ""); err != nil && !isNotFound(err) && !isConflict(err) {
+			if err := r.deleteWithUID(ctx, podPath, "Pod", pod.Namespace, pod.Name, pod.UID, ""); err != nil && !isNotFound(err) && !isConflict(err) {
 				return err
 			}
 		}
@@ -155,7 +155,7 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 	err := r.exchange(ctx, http.MethodGet, jobPath, nil, &job, true)
 	jobUID := ""
 	if err == nil {
-		if !job.isBatchJob() || job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+		if !r.jobEvidence(job) || job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 			return errors.New("Kubernetes execution identity mismatch during cleanup")
 		}
 		if bound {
@@ -164,7 +164,7 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 			}
 		}
 		jobUID = job.Metadata.UID
-		err = r.deleteWithUID(ctx, jobPath, "Job", id, job.Metadata.UID, "Foreground")
+		err = r.deleteWithUID(ctx, jobPath, "Job", r.config.Namespace, id, job.Metadata.UID, "Foreground")
 		if err != nil && !isNotFound(err) {
 			return err
 		}
@@ -195,7 +195,7 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 			return jobErr
 		}
 		if jobErr == nil {
-			if jobUID == "" || !current.isBatchJob() || current.Metadata.Name != id || current.Metadata.UID != jobUID || !sameLabels(current.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+			if jobUID == "" || !r.jobEvidence(current) || current.Metadata.Name != id || current.Metadata.UID != jobUID || !sameLabels(current.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 				return errors.New("Kubernetes execution identity changed during cleanup")
 			}
 		}
@@ -208,7 +208,7 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 			return fmt.Errorf("%w: cleanup has no complete Pod list", ErrUnknown)
 		}
 		for _, pod := range pods.Items {
-			if pod.Metadata.Name == "" || pod.Metadata.UID == "" || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+			if pod.Metadata.Name == "" || pod.Metadata.UID == "" || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 				return errors.New("Kubernetes worker Pod identity mismatch during cleanup")
 			}
 			ownedByJob := false
@@ -242,7 +242,7 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 			}
 			podDeleted[pod.Metadata.UID] = struct{}{}
 			podPath := r.path("api/v1/namespaces/" + url.PathEscape(r.config.Namespace) + "/pods/" + url.PathEscape(pod.Metadata.Name))
-			if err := r.deleteWithUID(ctx, podPath, "Pod", pod.Metadata.Name, pod.Metadata.UID, ""); err != nil && !isNotFound(err) {
+			if err := r.deleteWithUID(ctx, podPath, "Pod", r.config.Namespace, pod.Metadata.Name, pod.Metadata.UID, ""); err != nil && !isNotFound(err) {
 				return err
 			}
 		}
@@ -266,7 +266,7 @@ func (r *KubernetesRuntime) RemoveNode(ctx context.Context, node string) error {
 	if strings.TrimSpace(node) == "" {
 		return errors.New("Kubernetes Node name is required")
 	}
-	err := r.deleteAcknowledged(ctx, r.path("api/v1/nodes/"+url.PathEscape(node)), nil, "Node", node, "")
+	err := r.deleteAcknowledged(ctx, r.path("api/v1/nodes/"+url.PathEscape(node)), nil, "Node", "", node, "")
 	if isNotFound(err) {
 		return nil
 	}

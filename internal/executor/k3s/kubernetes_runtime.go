@@ -138,9 +138,10 @@ type kJob struct {
 	Kind       string `json:"kind"`
 	APIVersion string `json:"apiVersion"`
 	Metadata   struct {
-		Name   string            `json:"name"`
-		Labels map[string]string `json:"labels"`
-		UID    string            `json:"uid"`
+		Name      string            `json:"name"`
+		Labels    map[string]string `json:"labels"`
+		UID       string            `json:"uid"`
+		Namespace string            `json:"namespace"`
 	} `json:"metadata"`
 	Status struct {
 		Active    int `json:"active"`
@@ -153,6 +154,7 @@ type kPodList struct {
 		Metadata struct {
 			Name            string            `json:"name"`
 			UID             string            `json:"uid"`
+			Namespace       string            `json:"namespace"`
 			Labels          map[string]string `json:"labels"`
 			OwnerReferences []struct {
 				Kind string `json:"kind"`
@@ -230,7 +232,7 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		// when it is provably the Job this attempt owns: its name, a UID,
 		// the ownership labels and the complete frozen route. Anything else
 		// leaves the creation unresolved; nothing is submitted.
-		if !existing.isBatchJob() || existing.Metadata.Name != name || existing.Metadata.UID == "" {
+		if !r.jobEvidence(existing) || existing.Metadata.Name != name || existing.Metadata.UID == "" {
 			return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: the object at %q has no complete name and UID", ErrUnknown, name)
 		}
 		if !sameLabels(existing.Metadata.Labels, labels) || sameRoute(observedRouteLabels(existing.Metadata.Labels), expectedRoute) != nil {
@@ -351,7 +353,7 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	// ownership labels and the complete frozen route. Anything else (an empty
 	// or null body, another object) does not prove this creation, which stays
 	// unresolved until the deterministic Job is observed.
-	if !created.isBatchJob() || created.Metadata.Name != name || created.Metadata.UID == "" || !sameLabels(created.Metadata.Labels, labels) || sameRoute(observedRouteLabels(created.Metadata.Labels), expectedRoute) != nil {
+	if !r.jobEvidence(created) || created.Metadata.Name != name || created.Metadata.UID == "" || !sameLabels(created.Metadata.Labels, labels) || sameRoute(observedRouteLabels(created.Metadata.Labels), expectedRoute) != nil {
 		return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: the creation reply does not identify Job %q", ErrUnknown, name)
 	}
 	return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobPending}, nil
@@ -363,6 +365,20 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 // rule DELETE receipts follow for the deleted kind).
 func (job kJob) isBatchJob() bool {
 	return job.Kind == "Job" && job.APIVersion == "batch/v1"
+}
+
+// jobEvidence is isBatchJob for a Job in the configured namespace: a reply
+// that explicitly names another namespace is not evidence about the Job the
+// request addressed. An omitted namespace is accepted, as before: the request
+// URL names the namespace and the API server answers for that resource.
+func (r *KubernetesRuntime) jobEvidence(job kJob) bool {
+	return job.isBatchJob() && sameNamespace(job.Metadata.Namespace, r.config.Namespace)
+}
+
+// sameNamespace rejects only an explicit contradiction: a non-empty namespace
+// in a reply that differs from the expected one ("" for cluster-scoped kinds).
+func sameNamespace(observed, expected string) bool {
+	return observed == "" || observed == expected
 }
 
 const routeLabelPrefix = "codex-route-"
@@ -533,7 +549,7 @@ func (r *KubernetesRuntime) cancel(ctx context.Context, id, taskID, attemptID st
 		}
 		return err
 	}
-	err = r.deleteWithUID(ctx, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(id)), "Job", id, job.Metadata.UID, "Foreground")
+	err = r.deleteWithUID(ctx, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(id)), "Job", r.config.Namespace, id, job.Metadata.UID, "Foreground")
 	if isNotFound(err) {
 		return nil
 	}
@@ -546,8 +562,9 @@ type objectReply struct {
 	Kind     string          `json:"kind"`
 	Status   json.RawMessage `json:"status"`
 	Metadata struct {
-		Name string `json:"name"`
-		UID  string `json:"uid"`
+		Name      string `json:"name"`
+		UID       string `json:"uid"`
+		Namespace string `json:"namespace"`
 	} `json:"metadata"`
 	Details struct {
 		Name string `json:"name"`
@@ -562,17 +579,17 @@ type objectReply struct {
 // object name of the given kind (and uid, when the request was bound to one):
 // the deleted object itself, of exactly that kind, or a successful Status that
 // names it. An object of another kind proves nothing about this deletion.
-func (reply objectReply) acknowledgesDeletion(kind, name, uid string) bool {
+func (reply objectReply) acknowledgesDeletion(kind, namespace, name, uid string) bool {
 	if reply.Kind == "Status" {
 		return string(reply.Status) == `"Success"` && reply.Details.Name == name && (uid == "" || reply.Details.UID == uid)
 	}
-	return kind != "" && reply.Kind == kind && reply.Metadata.Name == name && (uid == "" || reply.Metadata.UID == uid)
+	return kind != "" && reply.Kind == kind && sameNamespace(reply.Metadata.Namespace, namespace) && reply.Metadata.Name == name && (uid == "" || reply.Metadata.UID == uid)
 }
 
 // deleteWithUID deletes the object name, bound to uid, and succeeds only when
 // the reply acknowledges that deletion. An empty, malformed or foreign reply
 // is an unknown outcome.
-func (r *KubernetesRuntime) deleteWithUID(ctx context.Context, resourcePath, kind, name, uid, propagationPolicy string) error {
+func (r *KubernetesRuntime) deleteWithUID(ctx context.Context, resourcePath, kind, namespace, name, uid, propagationPolicy string) error {
 	if uid == "" {
 		return errors.New("Kubernetes delete requires a UID precondition")
 	}
@@ -586,15 +603,15 @@ func (r *KubernetesRuntime) deleteWithUID(ctx context.Context, resourcePath, kin
 	if propagationPolicy != "" {
 		options["propagationPolicy"] = propagationPolicy
 	}
-	return r.deleteAcknowledged(ctx, resourcePath, options, kind, name, uid)
+	return r.deleteAcknowledged(ctx, resourcePath, options, kind, namespace, name, uid)
 }
 
-func (r *KubernetesRuntime) deleteAcknowledged(ctx context.Context, resourcePath string, options any, kind, name, uid string) error {
+func (r *KubernetesRuntime) deleteAcknowledged(ctx context.Context, resourcePath string, options any, kind, namespace, name, uid string) error {
 	var reply objectReply
 	if err := r.doJSON(ctx, http.MethodDelete, resourcePath, options, &reply); err != nil {
 		return err
 	}
-	if !reply.acknowledgesDeletion(kind, name, uid) {
+	if !reply.acknowledgesDeletion(kind, namespace, name, uid) {
 		return fmt.Errorf("%w: the reply does not acknowledge the deletion of %q", ErrUnknown, name)
 	}
 	return nil
@@ -664,7 +681,7 @@ func (r *KubernetesRuntime) executionJobBound(ctx context.Context, id, taskID, a
 	if err != nil {
 		return kJob{}, err
 	}
-	if !job.isBatchJob() || job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+	if !r.jobEvidence(job) || job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 		return kJob{}, errors.New("Kubernetes execution identity mismatch")
 	}
 	if bound {
@@ -706,7 +723,7 @@ func (r *KubernetesRuntime) workerPod(ctx context.Context, id, taskID, attemptID
 		return "", ErrWorkerNotReady
 	}
 	for _, pod := range pods.Items {
-		if !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+		if !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 			return "", errors.New("Kubernetes worker Pod identity mismatch")
 		}
 		ownedByJob := false

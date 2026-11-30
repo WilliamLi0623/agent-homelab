@@ -209,3 +209,29 @@ func TestDoneRecoveryKeepsAClaimItCannotAttribute(t *testing.T) {
 	}
 	r.noPlatformCalls(t)
 }
+
+// Malformed stored DONE evidence (here an empty occurrence marker) is
+// validated before anything is deleted: the claim and the held admission stay
+// recorded and the validation failure is reported. Synthetic corruption only.
+func TestDoneRecoveryValidatesStoredEvidenceBeforeDeletingTheClaim(t *testing.T) {
+	f := newDoneFixture(t, doneHeldClaimPresent)
+	raw, err := sql.Open("sqlite", f.path+"?_pragma=busy_timeout%3d5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`UPDATE release_progress SET updated_at = '' WHERE task_id = ? AND attempt_id = ?`, f.task, f.attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := f.open(t)
+	ctx := context.Background()
+	report := r.observe(t)
+	claim, claimErr := r.db.GetCapacityClaim(ctx, f.task, f.attempt)
+	handle, handleErr := r.db.GetExecutionHandle(ctx, f.attempt)
+	if claimErr != nil || claim.ID != f.claim.ID || handleErr != nil || !handle.Unresolved() || handle.OperationKind != store.ExecutionOperationRelease || report.Completed != 0 || len(report.Errors) != 1 {
+		t.Fatalf("malformed DONE evidence lost state: claim=%+v err=%v handle=%s/%s completed=%d errors=%v", claim, claimErr, handle.State, handle.OperationKind, report.Completed, report.Errors)
+	}
+	r.noPlatformCalls(t)
+}

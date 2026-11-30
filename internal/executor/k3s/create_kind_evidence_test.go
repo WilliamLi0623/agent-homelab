@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 // createEvidence describes the type identity a synthetic reply carries.
 type createEvidence struct {
 	kind, apiVersion string
+	namespace        string
 	omitKind         bool
 	accepted         bool
 }
@@ -31,7 +33,11 @@ var createEvidenceCases = map[string]createEvidence{
 func (e createEvidence) body(request JobRequest) string {
 	labels := routeLabels(*request.Route)
 	labels["task_id"], labels["attempt_id"], labels["executor"] = request.TaskID, request.AttemptID, executorName
-	object := map[string]any{"metadata": map[string]any{"name": jobName(request.TaskID, request.AttemptID), "uid": "uid-1", "labels": labels}, "status": map[string]int{"active": 1}}
+	metadata := map[string]any{"name": jobName(request.TaskID, request.AttemptID), "uid": "uid-1", "labels": labels}
+	if e.namespace != "" {
+		metadata["namespace"] = e.namespace
+	}
+	object := map[string]any{"metadata": metadata, "status": map[string]int{"active": 1}}
 	if !e.omitKind {
 		object["kind"] = e.kind
 	}
@@ -47,8 +53,23 @@ func (e createEvidence) body(request JobRequest) string {
 // existing Job adopted at the deterministic name. A reply of another kind,
 // another group or without a kind stays UNKNOWN; nothing is submitted again.
 func TestCreateEvidenceMustBeABatchV1Job(t *testing.T) {
+	runCreateEvidence(t, createEvidenceCases)
+}
+
+// A Job that explicitly names a namespace other than the configured one is
+// not evidence about the Job that was requested there. An omitted namespace
+// keeps the established behaviour (the request URL names the namespace).
+func TestCreateEvidenceMustNotNameAnotherNamespace(t *testing.T) {
+	runCreateEvidence(t, map[string]createEvidence{
+		"same_namespace":    {kind: "Job", apiVersion: "batch/v1", namespace: "codex", accepted: true},
+		"omitted_namespace": {kind: "Job", apiVersion: "batch/v1", accepted: true},
+		"other_namespace":   {kind: "Job", apiVersion: "batch/v1", namespace: "neighbor"},
+	})
+}
+
+func runCreateEvidence(t *testing.T, cases map[string]createEvidence) {
 	for _, phase := range []string{"create_reply", "lost_reply_readback", "existing_adoption"} {
-		for name, evidence := range createEvidenceCases {
+		for name, evidence := range cases {
 			t.Run(phase+"/"+name, func(t *testing.T) {
 				f := newProtocolFixture(t)
 				request := f.createFixture(t)
@@ -121,6 +142,71 @@ func TestCordonEvidenceMustBeTheNode(t *testing.T) {
 			}
 			if !errors.Is(err, ErrUnknown) {
 				t.Fatalf("kind %q accepted as CORDON evidence: %v", kind, err)
+			}
+		})
+	}
+}
+
+// The worker Pod a message is sent to, and an object returned for a Job
+// deletion, must not name another namespace either.
+func TestPodAndDeleteEvidenceMustNotNameAnotherNamespace(t *testing.T) {
+	for _, namespace := range []string{"codex", "", "neighbor"} {
+		t.Run("message_pod_"+namespace, func(t *testing.T) {
+			f := newProtocolFixture(t)
+			var posts atomic.Int32
+			runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/jobs/job"):
+					return ambiguousReply(200, f.jobBody(nil)), nil
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods"):
+					metadata := map[string]any{"name": "pod", "uid": "pod-uid", "labels": map[string]string{"task_id": f.task, "attempt_id": f.attempt, "executor": executorName}, "ownerReferences": []any{map[string]string{"kind": "Job", "name": "job", "uid": "original-uid"}}}
+					if namespace != "" {
+						metadata["namespace"] = namespace
+					}
+					encoded, _ := json.Marshal(map[string]any{"items": []any{map[string]any{"metadata": metadata}}})
+					return ambiguousReply(200, string(encoded)), nil
+				case r.Method == http.MethodPost:
+					posts.Add(1)
+					return ambiguousReply(200, `{"thread_id":"thread","events":["delivered"]}`), nil
+				}
+				return ambiguousReply(500, `{}`), nil
+			})
+			err := New(runtime, f.db).SendMessage(context.Background(), "job", "hello")
+			if namespace == "neighbor" {
+				if err == nil || posts.Load() != 0 {
+					t.Fatalf("Pod in another namespace addressed: err=%v POSTs=%d", err, posts.Load())
+				}
+				return
+			}
+			if err != nil || posts.Load() != 1 {
+				t.Fatalf("Pod namespace control: err=%v POSTs=%d", err, posts.Load())
+			}
+		})
+		t.Run("job_delete_"+namespace, func(t *testing.T) {
+			f := newProtocolFixture(t)
+			var deletes atomic.Int32
+			runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodDelete {
+					deletes.Add(1)
+					metadata := map[string]any{"name": "job", "uid": "original-uid"}
+					if namespace != "" {
+						metadata["namespace"] = namespace
+					}
+					encoded, _ := json.Marshal(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": metadata})
+					return ambiguousReply(200, string(encoded)), nil
+				}
+				return ambiguousReply(200, f.jobBody(nil)), nil
+			})
+			err := New(runtime, f.db).Cancel(context.Background(), "job")
+			handle := f.handle(t)
+			if namespace == "neighbor" {
+				if !errors.Is(err, ErrUnknown) || !handle.Unresolved() || handle.OperationKind != store.ExecutionOperationCancel || deletes.Load() != 1 {
+					t.Fatalf("deletion receipt from another namespace cleared CANCEL: err=%v handle=%s/%s", err, handle.State, handle.OperationKind)
+				}
+				return
+			}
+			if err != nil || handle.Unresolved() {
+				t.Fatalf("deletion receipt namespace control: err=%v handle=%s/%s", err, handle.State, handle.OperationKind)
 			}
 		})
 	}
