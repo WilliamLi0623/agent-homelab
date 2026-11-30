@@ -1,8 +1,11 @@
 # Hermes no-Controller templates (P6a)
 
-Templates and docs ONLY for the no-Controller scheme (Kanban schedule on
-guest `<hermes-guest>`, P6 live setup). Nothing here is live: no credentials, no real
-hosts, no secret values. Documentation values only: `192.0.2.0/24`,
+Frozen D38 templates and documentation for guest `<hermes-guest>`.
+[D40](../../docs/design/controller-kanban-boundary-owner-decision-20261110.md)
+assigns execution to the Controller and keeps Kanban scheduling. The
+[card-to-task mapping](../../docs/design/hermes-controller-card-task-mapping.md)
+is a draft for an undeployed connection. These templates are preserved and
+their live setup is on hold. Documentation values only: `192.0.2.0/24`,
 `example.invalid`, `pve-node`, `<pve-ssh-alias>`, `<user>`.
 
 WP-7 adds a read-only [offline prerequisite/artifact contract](../../docs/provisioning/prerequisites.md)

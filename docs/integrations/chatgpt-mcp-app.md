@@ -1,7 +1,7 @@
 # ChatGPT MCP app integration
 
 > **Status: frozen Controller integration.** Superseded by the
-> [D38 architecture](../architecture.md) and [Hermes templates](../../deploy/hermes/README.md).
+> [D40 architecture](../architecture.md) and [current state](../CURRENT_STATE.md).
 > This retained tunnel/gateway guide is not a supported entry point for new setups;
 > no live retirement or replacement acceptance is established here.
 

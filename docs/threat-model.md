@@ -1,7 +1,7 @@
 # V3 threat model
 
-> **Status: frozen V3 threat-model snapshot.** Superseded for the selected
-> no-Controller direction by [architecture](architecture.md),
+> **Status: frozen V3 threat-model snapshot.** See the
+> [D40 architecture](architecture.md),
 > [SECURITY.md](../SECURITY.md) and [current acceptance gates](CURRENT_STATE.md).
 > The legacy controls below are not proof of current deployed enforcement.
 

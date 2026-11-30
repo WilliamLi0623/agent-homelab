@@ -1,10 +1,10 @@
 # V3 operations
 
 > **Status: frozen legacy operations guide.** Superseded by the
-> [D38 architecture](architecture.md), [ops MCP contract](../cmd/homelab-ops-mcp/README.md)
-> and [current state](CURRENT_STATE.md). The Controller accepts no new tasks;
-> its executable and agentd refuse startup by default. The retained commands
-> below do not authorize reactivation or describe the current worker path.
+> [D40 architecture](architecture.md) and [current state](CURRENT_STATE.md).
+> The D39 revival lane alone operates LXC210 until connection. Controller and
+> agentd refuse startup by default in this source. The retained commands
+> below authorize no live action.
 
 The controller is the authoritative task interface. Operators use the REST API,
 the MCP gateway or the Web UI/BFF; they do not SSH into normal workers. The

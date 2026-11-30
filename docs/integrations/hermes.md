@@ -1,6 +1,15 @@
-# Hermes integration (D38 scheduler design)
+# Hermes integration
 
-## Selected guest `<hermes-guest>` roles (design target)
+[D40](../design/controller-kanban-boundary-owner-decision-20261110.md) keeps
+scheduling and card control in Hermes Kanban and assigns execution to the
+Controller through the MCP gateway. The connection is undeployed. See the
+[draft card-to-task mapping](../design/hermes-controller-card-task-mapping.md)
+for the proposed gateway contract and connection gates.
+
+## Superseded D38 guest roles
+
+The following worker path and templates are frozen and preserved. W12 live
+steps are on hold.
 
 Under the no-Controller decision recorded as D38, guest `<hermes-guest>` additionally runs the
 Hermes Kanban dispatcher and one local stdio MCP server. Hermes reaches worker
@@ -24,18 +33,21 @@ Proxmox root access and no generic shell key. Documentation examples use `192.0.
 configuration. The [template guide](../../deploy/hermes/README.md) contains the
 profile/MCP configuration, Shape B same-card escalation contract and pinned
 capability evidence. Its resolver, launcher, hook/cron/plugin and isolation gates
-remain separate live acceptance requirements. The
-[ops integration contract](../../cmd/homelab-ops-mcp/README.md#p3-integration-and-the-start-fence)
-keeps production run starts and authoritative settlement fenced. Neither the
-[offline preflight](../provisioning/prerequisites.md) nor profile structure tests
-establish an installed Hermes service. See [current state](../CURRENT_STATE.md)
-for the open run-start and operational gates.
+remain open. The frozen Ops server has a guarded native start path with full
+request binding, projects versioned native events and verifies independent
+custody receipts for settlement. Direct calls to the exported `ForcedSSH`
+adapter refuse execution. See the
+[ops integration contract](../../cmd/homelab-ops-mcp/README.md#p3-integration-and-production-custody-x5).
+Installed Hermes remains unverified. See the
+[offline preflight](../provisioning/prerequisites.md) for configuration checks
+and [current state](../CURRENT_STATE.md) for open operational gates.
 
 ## Superseded Hermes-to-Controller integration notes
 
-The material below documents the former Hermes-as-Controller-client design and is
-retained for history. It is superseded by D38 and does not describe the selected
-scheduler integration.
+The material below preserves the pre-Kanban Hermes client design for reference.
+Its allowlist, client configuration, replay instructions and H4 probes are
+superseded as integration guidance. The D40 mapping draft requires read-only
+reconciliation for ambiguous writes and tracks the necessary gateway gaps.
 
 Hermes is an interaction and delegation layer above the Controller. It is meant to reach
 the Controller only through the existing MCP gateway (`cmd/mcp-gateway`), with its own

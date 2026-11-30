@@ -109,15 +109,23 @@ cancelled and historical checks are not current passes.
   gaps, not an invitation to reconstruct private configuration.
 - [ ] Separately authorized live acceptance covers the actual Hermes launcher
   and tool restrictions, authenticated tool use, independent identities and OS
-  permissions, forced-command execution, pool/token/tag boundaries, configured
-  limits and protected resources. Same-UID profile homes do not isolate Unix
-  authority. Source tests, successful transport initialization and HTTP success
-  alone cannot close these cells.
+  permissions, configured limits and protected resources. For D40 execution,
+  verify that Hermes acts only at task level through its authenticated MCP
+  gateway principal. Verify that each card attempt binds to one Controller
+  task and that Kanban mirrors the Controller's authoritative state. Verify
+  that the Controller alone executes and that its pool, token and worker scope
+  enforce the platform boundary. See the [D40 connection gates](design/hermes-controller-card-task-mapping.md#connection-gates-and-acceptance).
+  Same-UID profile homes do not isolate Unix authority. Source tests, successful
+  transport initialization and HTTP success alone cannot close these cells.
 - [ ] Restart, lost-reply/UNKNOWN reconciliation, durable result custody and
   coordinated backup/restore/upgrade have exact-artifact operator evidence before
   readiness is claimed. UNKNOWN is settled from the platform's own record, never
   by repeating a mutation. Frozen Controller resources, VM101 and persistent
   Sessions are not disposable acceptance or cleanup targets.
+
+Forced-command execution is a historical D38 acceptance criterion. The frozen
+W12 [evidence and open items](runbooks/w12-gates-and-open-items.md) preserve its
+recorded status. W12 live steps are on hold.
 
 An evidence packet can be ready for owner review while publication and live
 gates remain pending. This checklist records no release, visibility change,
