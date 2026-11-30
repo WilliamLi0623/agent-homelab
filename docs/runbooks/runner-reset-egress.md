@@ -615,29 +615,41 @@ journalctl -u homelab-runner-witness.service --since '-10min'
 ```
 
 **Inconclusive-read diagnostics (diagnostics only).** When the Worker probe or
-the witness counter read is inconclusive, the host logs one extra journal line,
-before the existing `WARNING`/`ALERT`/`REFUSE` lines, for example:
+the witness counter read is inconclusive, the host logs one extra journal line
+after the safety action it accompanies (for the probe: after the admission
+closure and before the existing `ALERT`/`REFUSE` lines; for the witness: after
+the existing `WARNING` and the DIRTY classification), for example:
 
 ```text
-... runner-reset vmid=<vmid> diagnostic read=worker-probe transport=1 guest=unknown class=none
-... runner-reset vmid=<vmid> diagnostic read=worker-probe transport=2 guest=2 class=OSError
+... runner-reset vmid=<vmid> diagnostic read=worker-probe transport=1 guest=unknown
+... runner-reset vmid=<vmid> diagnostic read=worker-probe transport=2 guest=2
 ... runner-reset vmid=<vmid> diagnostic read=witness-counter transport=124
 ```
 
-`transport` is the exit status of `timeout ... pct exec` seen by the host (124 =
-host timeout; 0 = the command succeeded but its output was not a valid result).
-`guest` is the identity helper's own exit status, taken from a fixed final
-marker line (`probe-rc=<n> class=<t>`) that the inline guest script prints only
-after a helper error; `unknown` means no valid marker arrived, which points at
-the transport (`pct exec`/`lxc-attach`) or the guest shell rather than the
-helper. `class` is the helper's error class: the text before the first colon of
-its first stderr line, logged only when it matches
-`^[A-Za-z][A-Za-z0-9_]{0,40}(Error|Exception|Changed|Teardown)?$`; anything else
-is `other`, and `none` means no marker or no stderr. Message text, paths, PIDs,
-command lines and raw counter values are never logged. The witness-counter line
-has no guest fields because `job-witness.sh` is unchanged. These lines never
-change a decision, exit status, latch, retry, ordering or idle cadence; the
-offline tests compare every call and host state file against a no-op variant.
+`transport` is the exit status of `timeout 30 pct exec` as observed by the host.
+124 is consistent with the host timeout but does not by itself prove it; 0
+means the command succeeded but its output was not a valid answer. `guest` is
+the helper status as reported by the inline guest wrapper, not independently
+verified: after a helper error other than 10, the wrapper prints one fixed final
+line `probe-rc=<n>` and exits 2. The host accepts it only when the transport
+status is 2, the whole response is at most 4096 bytes, the marker is the
+complete final line and `n` is at most 255. Otherwise `guest=unknown`, which
+records missing, malformed or oversized evidence and assigns no root cause by
+itself. The conclusive `busy`/`absent` output is byte-identical to before, and
+helper stderr is still discarded exactly as before. Nothing else from the guest
+is logged. The witness-counter line has no guest field because `job-witness.sh`
+is unchanged.
+
+These lines are diagnostics only: decisions, refusal texts, exit codes, latches,
+ordering of every safety action and the idle cadence are unchanged, and the
+call's status is discarded, so a failing journal sink is ignored. A journal sink
+that blocks while the diagnostic is written stalls the script after the safety
+action has completed, exactly as the existing `ALERT`/`REFUSE` or later log lines
+would. For the witness read the diagnostic runs inside the classifier's command
+substitution, so such a stall also delays the caller's subsequent admission
+closure, as a stall of the preceding `WARNING` line already does. The offline
+tests compare exit status, stdout, other log lines, platform calls, host state
+bytes and recorded sleeps against the reconstructed 999b222 resetter.
 
 On the host, inspect `journalctl -t homelab-runner-reset --since '-10min'`
 and `systemctl show homelab-runner-reset.service -p Result -p ExecMainStatus`.

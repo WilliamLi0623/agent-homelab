@@ -193,51 +193,41 @@ guest_state() {
     state=$(timeout 30 pct status "$VMID" 2>/dev/null) || refuse 'container state unknown'
     case "$state" in 'status: running') printf running ;; 'status: stopped') printf stopped ;; *) refuse 'container state unknown' ;; esac
 }
-# Diagnostics only: one journal line of fixed fields for an inconclusive read.
-# It never changes a decision, retries or writes state. Guest text is parsed
-# only for an exit status and an allowlisted error-class token; message text,
-# paths and raw values are never logged.
+# Diagnostics only, called after the safety action it accompanies and with its
+# status discarded: one journal line of fixed fields for an inconclusive read.
+# guest= is the wrapper's own report of the helper status (probe-rc marker),
+# accepted only as the complete final line of a short response that exited 2.
 inconclusive_read() {
-    local which=$1 transport=$2 guest=unknown class=none marker
-    local token='^[A-Za-z][A-Za-z0-9_]{0,40}(Error|Exception|Changed|Teardown)?$'
+    local which=$1 transport=$2 guest=unknown marker
     if [[ $which == worker-probe ]]; then
-        # The guest marker is its own final line; it can never equal busy/absent.
-        marker=${3:0:4096}
-        marker=${marker##*$'\n'}
-        if [[ $marker =~ ^probe-rc=([0-9]{1,3})\ class=(.{0,64})$ ]]; then
-            guest=${BASH_REMATCH[1]}
-            if [[ -n ${BASH_REMATCH[2]} ]]; then
-                class=other
-                if [[ ${BASH_REMATCH[2]} =~ $token ]]; then class=${BASH_REMATCH[0]}; fi
+        if [[ $transport == 2 && ${#3} -le 4096 ]]; then
+            marker=${3##*$'\n'}
+            if [[ $marker =~ ^probe-rc=([0-9]{1,3})$ ]] && (( 10#${BASH_REMATCH[1]} <= 255 )); then
+                guest=$((10#${BASH_REMATCH[1]}))
             fi
         fi
-        log "diagnostic read=worker-probe transport=$transport guest=$guest class=$class"
+        log "diagnostic read=worker-probe transport=$transport guest=$guest"
     else
         log "diagnostic read=witness-counter transport=$transport"
     fi
 }
 worker_absent() {
-    local result
+    local result transport
     # pct itself can fail with exit 1: never confuse it with authenticated absence.
-    # On a helper error the guest prints one marker line: probe-rc=<n> class=<t>,
-    # where <t> is what precedes the first colon of the helper's first stderr
-    # line (capped), "?" without a colon, empty without stderr.
+    # On a helper error other than 10 the guest prints one fixed final line,
+    # probe-rc=<n>, after the helper has returned; busy/absent are unchanged.
     result=$(timeout 30 pct exec "$VMID" -- /bin/bash -p -c '
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if { err=$(python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1" "$2" 2>&1 1>&3 3>&-); } 3>&1; then
+if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1" "$2"; then
     printf busy
 else
     rc=$?
-    if [[ $rc != 10 ]]; then
-        first=${err%%[[:cntrl:]]*} class=
-        if [[ $first == *:* ]]; then class=${first%%:*}; elif [[ -n $first ]]; then class="?"; fi
-        printf "\nprobe-rc=%s class=%s\n" "$rc" "${class:0:64}"
-    fi
+    [[ $rc == 10 ]] || { printf "\nprobe-rc=%s\n" "$rc" || true; }
     [[ $rc == 10 ]] || exit 2
     printf absent
-fi' _ "$RUNNER_DIR" "$RUNNER_UID" 2>/dev/null) || { inconclusive_read worker-probe "$?" "$result"; admission_close; refuse 'Worker probe unknown'; }
-    case "$result" in busy) return 1 ;; absent) return 0 ;; *) inconclusive_read worker-probe 0 "$result"; admission_close; refuse 'Worker probe unknown' ;; esac
+fi' _ "$RUNNER_DIR" "$RUNNER_UID" 2>/dev/null) || { transport=$?; admission_close; inconclusive_read worker-probe "$transport" "$result" || true; refuse 'Worker probe unknown'; }
+    case "$result" in busy) return 1 ;; absent) return 0 ;; *) admission_close; inconclusive_read worker-probe 0 "$result" || true; refuse 'Worker probe unknown' ;; esac
 }
 dirty_state() {
     local result transport=0
@@ -253,10 +243,11 @@ dirty_state() {
             printf dirty ;;
         *)
             if [[ ! $result =~ ^[1-9][0-9]*$ ]]; then
-                inconclusive_read witness-counter "$transport"
                 log 'WARNING: witness unavailable (inactive/stalled service, missing marker, counter, generation, permissions or baseline); treating guest as DIRTY'
             fi
-            printf dirty ;;
+            printf dirty
+            # After the warning and classification; status discarded.
+            if [[ ! $result =~ ^[1-9][0-9]*$ ]]; then inconclusive_read witness-counter "$transport" || true; fi ;;
     esac
 }
 stop_runner() {
