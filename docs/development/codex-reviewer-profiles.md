@@ -1,6 +1,7 @@
 # Current implementation and reviewer profiles
 
-Routing follows the owner's 2026-11-18 decisions. The policy section of
+Implementation follows the owner's 2026-11-18 decision. The owner's 2026-11-30
+decision supersedes the reviewer model from 2026-11-18. The policy section of
 [AGENTS.md](../../AGENTS.md#current-implementation-and-reviewer-policy) is the
 routing authority. The task assignment selects the sole writer for each write
 surface.
@@ -8,8 +9,8 @@ surface.
 | Role | Session | Model | Reasoning effort |
 | --- | --- | --- | --- |
 | Implementer | Implementation session on `<impl-guest>` | `gpt-6.2-sol` | `medium` |
-| Reviewer | Separate non-author session on `<impl-guest>` | `gpt-6.2-astra` | `ultra` |
-| Second reviewer for non-trivial code | `codex-b` via the fixed entry below | `gpt-6.2-astra` | `ultra` |
+| Reviewer | Separate non-author session on `<impl-guest>` | `gpt-6-astra` | `ultra` |
+| Second reviewer for non-trivial code | `codex-b` via the fixed entry below | `gpt-6-astra` | `ultra` |
 
 A documentation-only change needs one approving `<impl-guest>` review.
 Non-trivial code needs both reviewers to approve the same frozen SHA. Reviewers
@@ -55,8 +56,9 @@ at max effort for implementation and codex-b with `gpt-6.1-sol` at `high` for
 independent review. The
 [2026-10-19 board checkpoint](../CURRENT_STATE.md#multi-agent-coordination-record)
 records reported quota recovery, `gpt-6-astra` implementation and independent
-`gpt-6.1-sol` review in separate sessions. The 2026-11-18 decisions above
-supersede those model and effort settings.
+`gpt-6.1-sol` review in separate sessions. The 2026-11-18 decisions
+superseded those model and effort settings and set both reviewers to
+`gpt-6.2-astra` at `ultra` until the 2026-11-30 decision.
 
 ---
 
