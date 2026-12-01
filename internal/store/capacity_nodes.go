@@ -19,6 +19,10 @@ var (
 	ErrCapacityClaimConflict = errors.New("capacity claim conflicts with an existing claim")
 	ErrCapacityClaimInvalid  = errors.New("capacity claim is invalid")
 	ErrCapacityClaimNotFound = errors.New("capacity claim not found")
+	// ErrCapacityAttemptReleased refuses a new claim for an attempt whose
+	// capacity release has started: release progress is keyed by the attempt,
+	// so a second worker could never be told apart from the released one.
+	ErrCapacityAttemptReleased = errors.New("capacity release of the attempt has started; it is not provisioned again")
 )
 
 type CapacityConfig struct {
@@ -121,6 +125,13 @@ func (s *Store) claimCapacityOnce(ctx context.Context, request CapacityClaimRequ
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return CapacityClaim{}, false, fmt.Errorf("read capacity claim: %w", err)
+	}
+	var released int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM release_progress WHERE task_id = ? AND attempt_id = ?)`, request.TaskID, request.AttemptID).Scan(&released); err != nil {
+		return CapacityClaim{}, false, fmt.Errorf("read release progress for capacity claim: %w", err)
+	}
+	if released != 0 {
+		return CapacityClaim{}, false, ErrCapacityAttemptReleased
 	}
 
 	vmid, err := s.nextCapacityVMID(ctx, tx, request.VMID, excluded)
@@ -245,6 +256,10 @@ func (s *Store) GetCapacityClaim(ctx context.Context, taskID, attemptID string) 
 	return claim, err
 }
 
+// UpdateCapacityClaimState sets a claim's state whatever it currently is. It
+// has no production caller: the capacity adapter's transitions go through
+// TransitionCapacityClaimState, which is conditional on the observed state. It
+// remains for fixtures that need to place a claim in a state directly.
 func (s *Store) UpdateCapacityClaimState(ctx context.Context, taskID, attemptID, state string) error {
 	if state != CapacityClaimed && state != CapacityCreating && state != CapacityUnknown {
 		return ErrCapacityClaimInvalid
@@ -268,6 +283,42 @@ func (s *Store) UpdateCapacityClaimState(ctx context.Context, taskID, attemptID,
 		return ErrCapacityClaimNotFound
 	}
 	return nil
+}
+
+// TransitionCapacityClaimState moves a claim from the state the caller
+// observed to the next one and fails when the claim is no longer in that state.
+// Unlike UpdateCapacityClaimState it cannot overwrite a state another writer
+// recorded in the meantime.
+func (s *Store) TransitionCapacityClaimState(ctx context.Context, taskID, attemptID, from, to string) error {
+	validState := func(state string) bool {
+		return state == CapacityClaimed || state == CapacityCreating || state == CapacityUnknown
+	}
+	if !validState(from) || !validState(to) {
+		return ErrCapacityClaimInvalid
+	}
+	s.capacityMu.Lock()
+	defer s.capacityMu.Unlock()
+	if s.capacityStateUpdateHook != nil {
+		if err := s.capacityStateUpdateHook(ctx, taskID, attemptID, to); err != nil {
+			return err
+		}
+	}
+	result, err := s.db.ExecContext(ctx, "UPDATE capacity_nodes SET state = ? WHERE task_id = ? AND attempt_id = ? AND state = ?", to, taskID, attemptID, from)
+	if err != nil {
+		return fmt.Errorf("transition capacity claim state: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count capacity claim transition: %w", err)
+	}
+	if count == 1 {
+		return nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM capacity_nodes WHERE task_id = ? AND attempt_id = ?", taskID, attemptID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return ErrCapacityClaimNotFound
+	}
+	return ErrCapacityClaimConflict
 }
 
 func (s *Store) validateStoredCapacityClaim(claim CapacityClaim) error {

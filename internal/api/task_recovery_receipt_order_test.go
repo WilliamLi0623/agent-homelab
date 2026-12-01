@@ -69,7 +69,9 @@ func TestLatestReleaseReceiptFollowsSettlementOrder(t *testing.T) {
 	for name, times := range receiptTimestampOrders {
 		t.Run(name, func(t *testing.T) {
 			server, _, path, taskID, attemptID, ids := twoReleaseSettlements(t)
-			raw := openRawFixture(t, path)
+			// Rewriting the event clock of an immutable receipt is fault
+			// injection: only this fixture removes the receipt guards.
+			raw := openCorruptibleRawFixture(t, path)
 			// Fixture SQL models only the event clock; both settlements,
 			// receipts, nonces and markers were written by the real handler.
 			for i, id := range ids {
@@ -107,7 +109,7 @@ func TestLatestReleaseReceiptFollowsSettlementOrder(t *testing.T) {
 // The same answer after SQLite close/reopen and Server reconstruction.
 func TestLatestReleaseReceiptSurvivesRestartWithRolledBackClock(t *testing.T) {
 	_, database, path, taskID, attemptID, ids := twoReleaseSettlements(t)
-	raw := openRawFixture(t, path)
+	raw := openCorruptibleRawFixture(t, path)
 	for i, id := range ids {
 		if _, err := raw.Exec(`UPDATE task_events SET created_at = ? WHERE id = ?`, receiptTimestampOrders["clock_rollback"][i], id); err != nil {
 			t.Fatal(err)

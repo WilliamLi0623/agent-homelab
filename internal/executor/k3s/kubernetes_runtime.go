@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
 	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
 )
 
@@ -75,6 +77,9 @@ func newKubernetesRuntime(config KubernetesConfig, requireRoute bool) *Kubernete
 	if config.HTTPClient == nil {
 		config.HTTPClient = http.DefaultClient
 	}
+	client := *config.HTTPClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	config.HTTPClient = &client
 	return &KubernetesRuntime{config: config, requireRoute: requireRoute}
 }
 
@@ -130,10 +135,13 @@ func jobName(taskID, attemptID string) string {
 }
 
 type kJob struct {
-	Metadata struct {
-		Name   string            `json:"name"`
-		Labels map[string]string `json:"labels"`
-		UID    string            `json:"uid"`
+	Kind       string `json:"kind"`
+	APIVersion string `json:"apiVersion"`
+	Metadata   struct {
+		Name      string            `json:"name"`
+		Labels    map[string]string `json:"labels"`
+		UID       string            `json:"uid"`
+		Namespace string            `json:"namespace"`
 	} `json:"metadata"`
 	Status struct {
 		Active    int `json:"active"`
@@ -146,6 +154,7 @@ type kPodList struct {
 		Metadata struct {
 			Name            string            `json:"name"`
 			UID             string            `json:"uid"`
+			Namespace       string            `json:"namespace"`
 			Labels          map[string]string `json:"labels"`
 			OwnerReferences []struct {
 				Kind string `json:"kind"`
@@ -156,26 +165,32 @@ type kPodList struct {
 	} `json:"items"`
 }
 
+// localCreateRefusal marks a CreateJob failure found before the first request
+// to the cluster: nothing was submitted, so it is a definitive refusal.
+func localCreateRefusal(err error) error {
+	return fmt.Errorf("%w: %w", ErrRejected, err)
+}
+
 func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (Job, error) {
 	if err := r.config.ValidateConfig(); err != nil {
-		return Job{}, err
+		return Job{}, localCreateRefusal(err)
 	}
 	if r.requireRoute && request.Route == nil {
-		return Job{}, errors.New("resolved worker route is required")
+		return Job{}, localCreateRefusal(errors.New("resolved worker route is required"))
 	}
 	var route *modelrouter.ResolvedRoute
 	if request.Route != nil {
 		routeCopy := *request.Route
 		if err := modelrouter.ValidateResolvedRoute(routeCopy); err != nil {
-			return Job{}, fmt.Errorf("invalid resolved route: %w", err)
+			return Job{}, localCreateRefusal(fmt.Errorf("invalid resolved route: %w", err))
 		}
 		if routeCopy.Role != modelrouter.RoleWorker {
-			return Job{}, fmt.Errorf("invalid resolved route: role %q is not a worker route", routeCopy.Role)
+			return Job{}, localCreateRefusal(fmt.Errorf("invalid resolved route: role %q is not a worker route", routeCopy.Role))
 		}
 		route = &routeCopy
 	}
 	if route == nil && request.ModelProfile != "" && r.config.ModelProfile != "" && request.ModelProfile != r.config.ModelProfile {
-		return Job{}, fmt.Errorf("model profile %q is not configured for this worker (configured %q)", request.ModelProfile, r.config.ModelProfile)
+		return Job{}, localCreateRefusal(fmt.Errorf("model profile %q is not configured for this worker (configured %q)", request.ModelProfile, r.config.ModelProfile))
 	}
 	model, modelProfile, wireAPI, reasoningEffort, baseURL := r.config.Model, r.config.ModelProfile, r.config.WireAPI, r.config.ReasoningEffort, r.config.OpenAIBaseURL
 	secretName, secretKey := r.config.ModelSecretName, r.config.ModelSecretKey
@@ -189,29 +204,39 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	name := jobName(request.TaskID, request.AttemptID)
 	workspacePath := "/workspace/" + request.AttemptID
 	if request.WorkspacePath != "" && request.WorkspacePath != workspacePath {
-		return Job{}, errors.New("workspace path must be the attempt-scoped /workspace path")
+		return Job{}, localCreateRefusal(errors.New("workspace path must be the attempt-scoped /workspace path"))
 	}
 	labels := map[string]string{"task_id": request.TaskID, "attempt_id": request.AttemptID, "executor": executorName}
 	if r.config.QueueName != "" {
 		labels["kueue.x-k8s.io/queue-name"] = r.config.QueueName
 	}
+	// The complete route projection every later operation compares with:
+	// no missing, extra or different route label is accepted.
+	expectedRoute := map[string]string{}
 	if route != nil {
-		labels["codex-route-mode"] = string(route.Mode)
-		labels["codex-route-generation"] = strconv.FormatInt(route.Generation, 10)
-		labels["codex-route-model"] = route.Model
-		labels["codex-route-fingerprint"] = routeFingerprint(*route)
+		for key, value := range routeLabels(*route) {
+			labels[key] = value
+			expectedRoute[key] = value
+		}
 	}
 	if !validLabelValue(request.TaskID) || !validLabelValue(request.AttemptID) {
-		return Job{}, errors.New("task_id and attempt_id must be valid Kubernetes label values of at most 63 characters")
+		return Job{}, localCreateRefusal(errors.New("task_id and attempt_id must be valid Kubernetes label values of at most 63 characters"))
 	}
 	if request.NodeName != "" && !validLabelValue(request.NodeName) {
-		return Job{}, errors.New("node name must be a valid Kubernetes node label value")
+		return Job{}, localCreateRefusal(errors.New("node name must be a valid Kubernetes node label value"))
 	}
 	var existing kJob
-	err := r.doJSON(ctx, http.MethodGet, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(name)), nil, &existing)
+	err := r.exchange(ctx, http.MethodGet, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(name)), nil, &existing, true)
 	if err == nil {
-		if !sameLabels(existing.Metadata.Labels, labels) {
-			return Job{}, fmt.Errorf("existing Kubernetes Job %q has mismatched labels", name)
+		// An object at the deterministic name settles this creation only
+		// when it is provably the Job this attempt owns: its name, a UID,
+		// the ownership labels and the complete frozen route. Anything else
+		// leaves the creation unresolved; nothing is submitted.
+		if !r.jobEvidence(existing) || existing.Metadata.Name != name || existing.Metadata.UID == "" {
+			return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: the object at %q has no complete name and UID", ErrUnknown, name)
+		}
+		if !sameLabels(existing.Metadata.Labels, labels) || sameRoute(observedRouteLabels(existing.Metadata.Labels), expectedRoute) != nil {
+			return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: existing Kubernetes Job %q has mismatched labels", ErrUnknown, name)
 		}
 		return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: jobState(existing.Status.Active, existing.Status.Succeeded, existing.Status.Failed)}, nil
 	}
@@ -285,14 +310,20 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	if request.NodeName != "" {
 		podSpec["nodeName"] = request.NodeName
 	}
+	annotations := map[string]string{}
+	if route != nil {
+		encoded, _ := json.Marshal(*route)
+		sum := sha256.Sum256(encoded)
+		annotations[routeLabelPrefix+"fingerprint"] = hex.EncodeToString(sum[:])
+	}
 	body := map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "Job",
-		"metadata":   map[string]any{"name": name, "labels": labels},
+		"metadata":   map[string]any{"name": name, "labels": labels, "annotations": annotations},
 		"spec": map[string]any{
 			"backoffLimit": 0,
 			"template": map[string]any{
-				"metadata": map[string]any{"labels": labels},
+				"metadata": map[string]any{"labels": labels, "annotations": annotations},
 				"spec":     podSpec,
 			},
 		},
@@ -310,15 +341,79 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	}
 	var created kJob
 	if err := r.doJSON(ctx, http.MethodPost, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs"), body, &created); err != nil {
+		if errors.Is(err, ErrUnknown) {
+			// The Job may exist under its deterministic name. Report that
+			// identity with the unknown outcome so it is reconciled by
+			// observing it, never by submitting the creation again.
+			return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, err
+		}
 		return Job{}, err
 	}
+	// The reply must identify the Job that was created: its name, a UID, the
+	// ownership labels and the complete frozen route. Anything else (an empty
+	// or null body, another object) does not prove this creation, which stays
+	// unresolved until the deterministic Job is observed.
+	if !r.jobEvidence(created) || created.Metadata.Name != name || created.Metadata.UID == "" || !sameLabels(created.Metadata.Labels, labels) || sameRoute(observedRouteLabels(created.Metadata.Labels), expectedRoute) != nil {
+		return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: the creation reply does not identify Job %q", ErrUnknown, name)
+	}
 	return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobPending}, nil
+}
+
+// isBatchJob reports whether a reply declares itself a batch/v1 Job. Only
+// such an object is positive evidence about a Job; a reply of another kind or
+// group, or one without its type identity, proves nothing about it (the same
+// rule DELETE receipts follow for the deleted kind).
+func (job kJob) isBatchJob() bool {
+	return job.Kind == "Job" && job.APIVersion == "batch/v1"
+}
+
+// jobEvidence is isBatchJob for a Job in the configured namespace: a reply
+// that explicitly names another namespace is not evidence about the Job the
+// request addressed. An omitted namespace is accepted, as before: the request
+// URL names the namespace and the API server answers for that resource.
+func (r *KubernetesRuntime) jobEvidence(job kJob) bool {
+	return job.isBatchJob() && sameNamespace(job.Metadata.Namespace, r.config.Namespace)
+}
+
+// sameNamespace rejects only an explicit contradiction: a non-empty namespace
+// in a reply that differs from the expected one ("" for cluster-scoped kinds).
+func sameNamespace(observed, expected string) bool {
+	return observed == "" || observed == expected
+}
+
+const routeLabelPrefix = "codex-route-"
+
+// routeLabels is the identity of a frozen route as carried by its Job. The
+// fingerprint covers every frozen field, the other labels are readable
+// projections of it.
+func routeLabels(route modelrouter.ResolvedRoute) map[string]string {
+	return map[string]string{
+		routeLabelPrefix + "mode":        string(route.Mode),
+		routeLabelPrefix + "generation":  strconv.FormatInt(route.Generation, 10),
+		routeLabelPrefix + "model":       route.Model,
+		routeLabelPrefix + "fingerprint": routeFingerprint(route),
+	}
+}
+
+// observedRouteLabels returns the frozen-route labels a Job carries, nil when
+// it carries none.
+func observedRouteLabels(labels map[string]string) map[string]string {
+	var observed map[string]string
+	for key, value := range labels {
+		if strings.HasPrefix(key, routeLabelPrefix) {
+			if observed == nil {
+				observed = map[string]string{}
+			}
+			observed[key] = value
+		}
+	}
+	return observed
 }
 
 func routeFingerprint(route modelrouter.ResolvedRoute) string {
 	encoded, _ := json.Marshal(route)
 	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:])
+	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:])
 }
 
 func workerCommand(config KubernetesConfig) string {
@@ -349,39 +444,152 @@ func (r *KubernetesRuntime) Observe(ctx context.Context, id, taskID, attemptID s
 	if err != nil {
 		return Job{}, err
 	}
-	return Job{ID: id, TaskID: taskID, AttemptID: attemptID, State: jobState(job.Status.Active, job.Status.Succeeded, job.Status.Failed)}, nil
+	return Job{ID: id, TaskID: taskID, AttemptID: attemptID, State: jobState(job.Status.Active, job.Status.Succeeded, job.Status.Failed), RouteLabels: observedRouteLabels(job.Metadata.Labels)}, nil
+}
+
+// JobName is the deterministic identity of the Job created for an attempt.
+func (r *KubernetesRuntime) JobName(taskID, attemptID string) string {
+	return jobName(taskID, attemptID)
+}
+
+// Inspect observes a Job and reports whether it exists. A Job that is absent
+// is the observable effect of a deletion; every other failure, including an
+// identity mismatch, is an error and proves nothing.
+func (r *KubernetesRuntime) Inspect(ctx context.Context, id, taskID, attemptID string) (Job, bool, error) {
+	if err := r.config.ValidateConfig(); err != nil {
+		return Job{}, false, err
+	}
+	job, err := r.executionJob(ctx, id, taskID, attemptID)
+	if errors.Is(err, ErrExecutionNotFound) {
+		return Job{}, false, nil
+	}
+	if err != nil {
+		return Job{}, false, err
+	}
+	return Job{ID: id, TaskID: taskID, AttemptID: attemptID, State: jobState(job.Status.Active, job.Status.Succeeded, job.Status.Failed), RouteLabels: observedRouteLabels(job.Metadata.Labels)}, true, nil
 }
 
 func (r *KubernetesRuntime) SendMessage(ctx context.Context, id, taskID, attemptID, message string) error {
+	return r.sendMessage(ctx, id, taskID, attemptID, message, nil, false)
+}
+
+// SendMessageBound is SendMessage that also requires the Job it addresses to
+// carry exactly the frozen route labels of the attempt.
+func (r *KubernetesRuntime) SendMessageBound(ctx context.Context, id, taskID, attemptID, message string, route map[string]string) error {
+	return r.sendMessage(ctx, id, taskID, attemptID, message, route, true)
+}
+
+func (r *KubernetesRuntime) sendMessage(ctx context.Context, id, taskID, attemptID, message string, route map[string]string, bound bool) error {
 	if err := r.config.ValidateConfig(); err != nil {
 		return err
 	}
-	pod, err := r.workerPod(ctx, id, taskID, attemptID)
+	pod, err := r.workerPod(ctx, id, taskID, attemptID, route, bound)
+	if errors.Is(err, ErrWorkerNotReady) && !errors.Is(err, ErrUnknown) {
+		// No worker Pod is listed for the Job: the message POST has not been
+		// issued. That proven non-submission is a definitive refusal.
+		return fmt.Errorf("%w: %w", ErrRejected, err)
+	}
 	if err != nil {
 		return err
 	}
-	return r.doJSON(ctx, http.MethodPost, r.podProxyPath(pod, "messages"), map[string]string{"prompt": message}, nil)
+	// The worker answers a delivered message with its result, whose contract
+	// is {"thread_id": string, "events": []string}. A reply of any other type
+	// or shape, an empty one or null does not establish what the worker did,
+	// so the delivery stays unknown.
+	var acknowledgment struct {
+		ThreadID string          `json:"thread_id"`
+		Events   json.RawMessage `json:"events"`
+	}
+	if err := r.doJSON(ctx, http.MethodPost, r.podProxyPath(pod, "messages"), map[string]string{"prompt": message}, &acknowledgment); err != nil {
+		return err
+	}
+	if acknowledgment.ThreadID == "" || !validEvents(acknowledgment.Events) {
+		return fmt.Errorf("%w: the worker's reply does not acknowledge the message", ErrUnknown)
+	}
+	return nil
+}
+
+// validEvents reports whether raw is a JSON array whose every element is a
+// non-empty JSON string. Decoding into []string alone is not enough: it turns
+// a null element into "" and the array still looks well formed.
+func validEvents(raw json.RawMessage) bool {
+	var elements []json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &elements) != nil || elements == nil {
+		return false
+	}
+	for _, element := range elements {
+		var text string
+		trimmed := bytes.TrimSpace(element)
+		if len(trimmed) == 0 || trimmed[0] != '"' || json.Unmarshal(trimmed, &text) != nil || text == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *KubernetesRuntime) Cancel(ctx context.Context, id, taskID, attemptID string) error {
+	return r.cancel(ctx, id, taskID, attemptID, nil, false)
+}
+
+// CancelBound is Cancel that deletes the Job only when its observed identity
+// includes exactly the frozen route labels of the attempt. The UID it binds
+// the DELETE to comes from that same observation.
+func (r *KubernetesRuntime) CancelBound(ctx context.Context, id, taskID, attemptID string, route map[string]string) error {
+	return r.cancel(ctx, id, taskID, attemptID, route, true)
+}
+
+func (r *KubernetesRuntime) cancel(ctx context.Context, id, taskID, attemptID string, route map[string]string, bound bool) error {
 	if err := r.config.ValidateConfig(); err != nil {
 		return err
 	}
-	job, err := r.executionJob(ctx, id, taskID, attemptID)
+	job, err := r.executionJobBound(ctx, id, taskID, attemptID, route, bound)
 	if err != nil {
 		if errors.Is(err, ErrExecutionNotFound) {
 			return nil
 		}
 		return err
 	}
-	err = r.deleteWithUID(ctx, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(id)), job.Metadata.UID, "Foreground")
+	err = r.deleteWithUID(ctx, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(id)), "Job", r.config.Namespace, id, job.Metadata.UID, "Foreground")
 	if isNotFound(err) {
 		return nil
 	}
 	return err
 }
 
-func (r *KubernetesRuntime) deleteWithUID(ctx context.Context, resourcePath, uid, propagationPolicy string) error {
+// objectReply is the part of a Kubernetes reply to a mutation that carries
+// identity: the object itself, or the Status of a deletion.
+type objectReply struct {
+	Kind     string          `json:"kind"`
+	Status   json.RawMessage `json:"status"`
+	Metadata struct {
+		Name      string `json:"name"`
+		UID       string `json:"uid"`
+		Namespace string `json:"namespace"`
+	} `json:"metadata"`
+	Details struct {
+		Name string `json:"name"`
+		UID  string `json:"uid"`
+	} `json:"details"`
+	Spec struct {
+		Unschedulable *bool `json:"unschedulable"`
+	} `json:"spec"`
+}
+
+// acknowledgesDeletion reports whether reply identifies the deletion of the
+// object name of the given kind (and uid, when the request was bound to one):
+// the deleted object itself, of exactly that kind, or a successful Status that
+// names it. An object of another kind proves nothing about this deletion.
+func (reply objectReply) acknowledgesDeletion(kind, namespace, name, uid string) bool {
+	if reply.Kind == "Status" {
+		return string(reply.Status) == `"Success"` && reply.Details.Name == name && (uid == "" || reply.Details.UID == uid)
+	}
+	return kind != "" && reply.Kind == kind && sameNamespace(reply.Metadata.Namespace, namespace) && reply.Metadata.Name == name && (uid == "" || reply.Metadata.UID == uid)
+}
+
+// deleteWithUID deletes the object name, bound to uid, and succeeds only when
+// the reply acknowledges that deletion. An empty, malformed or foreign reply
+// is an unknown outcome.
+func (r *KubernetesRuntime) deleteWithUID(ctx context.Context, resourcePath, kind, namespace, name, uid, propagationPolicy string) error {
 	if uid == "" {
 		return errors.New("Kubernetes delete requires a UID precondition")
 	}
@@ -395,14 +603,33 @@ func (r *KubernetesRuntime) deleteWithUID(ctx context.Context, resourcePath, uid
 	if propagationPolicy != "" {
 		options["propagationPolicy"] = propagationPolicy
 	}
-	return r.doJSON(ctx, http.MethodDelete, resourcePath, options, nil)
+	return r.deleteAcknowledged(ctx, resourcePath, options, kind, namespace, name, uid)
+}
+
+func (r *KubernetesRuntime) deleteAcknowledged(ctx context.Context, resourcePath string, options any, kind, namespace, name, uid string) error {
+	var reply objectReply
+	if err := r.doJSON(ctx, http.MethodDelete, resourcePath, options, &reply); err != nil {
+		return err
+	}
+	if !reply.acknowledgesDeletion(kind, namespace, name, uid) {
+		return fmt.Errorf("%w: the reply does not acknowledge the deletion of %q", ErrUnknown, name)
+	}
+	return nil
 }
 
 func (r *KubernetesRuntime) CollectResult(ctx context.Context, id, taskID, attemptID string) (Result, error) {
+	return r.collectResult(ctx, id, taskID, attemptID, nil, false)
+}
+
+func (r *KubernetesRuntime) CollectResultBound(ctx context.Context, id, taskID, attemptID string, route map[string]string) (Result, error) {
+	return r.collectResult(ctx, id, taskID, attemptID, route, true)
+}
+
+func (r *KubernetesRuntime) collectResult(ctx context.Context, id, taskID, attemptID string, route map[string]string, bound bool) (Result, error) {
 	if err := r.config.ValidateConfig(); err != nil {
 		return Result{}, err
 	}
-	pod, err := r.workerPod(ctx, id, taskID, attemptID)
+	pod, err := r.workerPod(ctx, id, taskID, attemptID, route, bound)
 	if err != nil {
 		return Result{}, err
 	}
@@ -414,12 +641,16 @@ func (r *KubernetesRuntime) CollectResult(ctx context.Context, id, taskID, attem
 		}
 		return Result{}, err
 	}
+	// The worker's result is {"thread_id": string, "events": []string,
+	// "commit_sha": string}: one object, no repeated key, events an array of
+	// strings. Anything else is not a result of this attempt.
 	var response struct {
 		ThreadID  string          `json:"thread_id"`
 		Events    json.RawMessage `json:"events"`
 		CommitSHA string          `json:"commit_sha"`
 	}
-	if json.Unmarshal(bytes.TrimSpace(data), &response) != nil || response.ThreadID == "" || len(response.Events) == 0 || string(response.Events) == "null" {
+	trimmed := bytes.TrimSpace(data)
+	if jsonstrict.Check(trimmed) != nil || json.Unmarshal(trimmed, &response) != nil || response.ThreadID == "" || !validEvents(response.Events) {
 		return Result{}, fmt.Errorf("%w: thread_id and events are required", ErrResultProtocol)
 	}
 	if len(response.CommitSHA) != 40 {
@@ -432,25 +663,51 @@ func (r *KubernetesRuntime) CollectResult(ctx context.Context, id, taskID, attem
 }
 
 func (r *KubernetesRuntime) executionJob(ctx context.Context, id, taskID, attemptID string) (kJob, error) {
+	return r.executionJobBound(ctx, id, taskID, attemptID, nil, false)
+}
+
+// executionJobBound observes the Job and checks its identity: name, UID and
+// the ownership labels, and, when bound, exactly the attempt's frozen route
+// labels. The observation is the one a mutation is then bound to.
+func (r *KubernetesRuntime) executionJobBound(ctx context.Context, id, taskID, attemptID string, route map[string]string, bound bool) (kJob, error) {
 	if taskID == "" || attemptID == "" {
 		return kJob{}, errors.New("Kubernetes execution identity mismatch")
 	}
 	var job kJob
-	err := r.doJSON(ctx, http.MethodGet, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(id)), nil, &job)
+	err := r.exchange(ctx, http.MethodGet, r.path("apis/batch/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/jobs/"+url.PathEscape(id)), nil, &job, true)
 	if isNotFound(err) {
 		return kJob{}, ErrExecutionNotFound
 	}
 	if err != nil {
 		return kJob{}, err
 	}
-	if job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+	if !r.jobEvidence(job) || job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 		return kJob{}, errors.New("Kubernetes execution identity mismatch")
+	}
+	if bound {
+		if err := sameRoute(observedRouteLabels(job.Metadata.Labels), route); err != nil {
+			return kJob{}, fmt.Errorf("%w: %q", err, id)
+		}
 	}
 	return job, nil
 }
 
-func (r *KubernetesRuntime) workerPod(ctx context.Context, id, taskID, attemptID string) (string, error) {
-	job, err := r.executionJob(ctx, id, taskID, attemptID)
+// sameRoute compares complete route label sets: no missing, extra or
+// different label is accepted.
+func sameRoute(observed, expected map[string]string) error {
+	if len(observed) != len(expected) {
+		return ErrRouteMismatch
+	}
+	for key, value := range expected {
+		if observed[key] != value {
+			return ErrRouteMismatch
+		}
+	}
+	return nil
+}
+
+func (r *KubernetesRuntime) workerPod(ctx context.Context, id, taskID, attemptID string, route map[string]string, bound bool) (string, error) {
+	job, err := r.executionJobBound(ctx, id, taskID, attemptID, route, bound)
 	if errors.Is(err, ErrExecutionNotFound) {
 		return "", ErrUnknown
 	}
@@ -459,14 +716,14 @@ func (r *KubernetesRuntime) workerPod(ctx context.Context, id, taskID, attemptID
 	}
 	var pods kPodList
 	selector := url.QueryEscape("job-name=" + id + ",task_id=" + taskID + ",attempt_id=" + attemptID)
-	if err := r.doJSON(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods); err != nil {
+	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
 		return "", err
 	}
 	if len(pods.Items) == 0 {
 		return "", ErrWorkerNotReady
 	}
 	for _, pod := range pods.Items {
-		if !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+		if !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 			return "", errors.New("Kubernetes worker Pod identity mismatch")
 		}
 		ownedByJob := false
@@ -503,16 +760,35 @@ func (r *KubernetesRuntime) read(ctx context.Context, method, endpoint string) (
 		return nil, unknown(err)
 	}
 	defer resp.Body.Close()
-	body, readErr := io.ReadAll(resp.Body)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxMutationReplyBytes+1))
 	if readErr != nil {
 		return nil, unknown(readErr)
+	}
+	if len(body) > maxMutationReplyBytes {
+		return nil, fmt.Errorf("%w: Kubernetes read reply exceeds the bound", ErrUnknown)
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("%w: Kubernetes redirect refused", ErrUnknown)
 	}
 	if resp.StatusCode >= 400 {
 		return nil, statusError(resp.StatusCode, body)
 	}
 	return body, nil
 }
+
+// maxMutationReplyBytes bounds the reply to a mutation: the replies that carry
+// identity are a few kilobytes, and an oversized body proves nothing.
+const maxMutationReplyBytes = 1 << 20
+
 func (r *KubernetesRuntime) doJSON(ctx context.Context, method, endpoint string, input any, output any) error {
+	return r.exchange(ctx, method, endpoint, input, output, method != http.MethodGet)
+}
+
+// exchange performs one request. strict additionally requires that a success
+// reply is bounded, is exactly one JSON value and carries no duplicate object
+// key: a reply used as evidence of identity or of an effect must not be
+// readable two ways. Mutations are always strict.
+func (r *KubernetesRuntime) exchange(ctx context.Context, method, endpoint string, input any, output any, strict bool) error {
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -540,25 +816,69 @@ func (r *KubernetesRuntime) doJSON(ctx context.Context, method, endpoint string,
 		return unknown(err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	mutation := method != http.MethodGet
+	reader := io.Reader(resp.Body)
+	if mutation || strict {
+		reader = io.LimitReader(resp.Body, maxMutationReplyBytes+1)
+	}
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		return unknown(err)
 	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w: Kubernetes redirect refused", ErrUnknown)
+	}
+	// A mutation whose response is a server error or an undecodable success
+	// may have been applied: its outcome is unknown, not a rejection.
 	if resp.StatusCode >= 400 {
+		if mutation && resp.StatusCode >= 500 {
+			return fmt.Errorf("%w: %w", ErrUnknown, statusError(resp.StatusCode, data))
+		}
 		return statusError(resp.StatusCode, data)
+	}
+	unproven := func(reason string, cause error) error {
+		if mutation {
+			return fmt.Errorf("%w: Kubernetes %s reply %s: %v", ErrUnknown, method, reason, cause)
+		}
+		return fmt.Errorf("Kubernetes %s reply %s: %w", method, reason, cause)
+	}
+	if (strict || mutation) && len(data) > maxMutationReplyBytes {
+		return unproven("is oversized", errors.New("reply exceeds the bound"))
+	}
+	if strict && len(data) != 0 {
+		if err := jsonstrict.Check(data); err != nil {
+			return unproven("is malformed", err)
+		}
 	}
 	if output != nil && len(data) != 0 {
 		if err := json.Unmarshal(data, output); err != nil {
+			if mutation {
+				return fmt.Errorf("%w: decode Kubernetes %s response: %v", ErrUnknown, method, err)
+			}
 			return fmt.Errorf("decode Kubernetes response: %w", err)
 		}
 	}
 	return nil
 }
 func unknown(err error) error { return fmt.Errorf("%w: transport failure", ErrUnknown) }
-func statusError(code int, body []byte) error {
-	return fmt.Errorf("Kubernetes API returned HTTP %d", code)
+
+// kubernetesHTTPError records the transport's status, rather than trusting
+// text from a response body or a decoding error as evidence of absence.
+type kubernetesHTTPError struct {
+	code int
 }
-func isNotFound(err error) bool { return err != nil && strings.Contains(err.Error(), "HTTP 404") }
+
+func (err *kubernetesHTTPError) Error() string {
+	return fmt.Sprintf("Kubernetes API returned HTTP %d", err.code)
+}
+
+func statusError(code int, body []byte) error {
+	return &kubernetesHTTPError{code: code}
+}
+func isNotFound(err error) bool {
+	var status *kubernetesHTTPError
+	return errors.As(err, &status) && status.code == http.StatusNotFound
+}
 func sameLabels(got, want map[string]string) bool {
 	for k, v := range want {
 		if got[k] != v {
@@ -581,4 +901,11 @@ func jobState(active, succeeded, failed int) JobState {
 		return JobRunning
 	}
 	return JobPending
+}
+
+// definitiveRefusal permits intent clearance only on an attributable client
+// refusal. Arbitrary runtime errors cannot prove that a submission was refused.
+func definitiveRefusal(err error) bool {
+	var status *kubernetesHTTPError
+	return !errors.Is(err, ErrUnknown) && (errors.Is(err, ErrRejected) || (errors.As(err, &status) && status.code >= http.StatusBadRequest && status.code < http.StatusInternalServerError))
 }

@@ -46,7 +46,7 @@ func TestAttemptExecutionSpecRejectsEmptyValidation(t *testing.T) {
 	}
 }
 
-func TestListPendingAttemptExecutionSpecsExcludesDurableCompletion(t *testing.T) {
+func TestListPendingAttemptExecutionSpecsRetainsUnfinalizedCompletion(t *testing.T) {
 	s := openCapacityTestStore(t)
 	task, _, err := s.CreateTask(context.Background(), domain.NewTask("task", "owner/repo", "main", "objective", "pending-spec-request"))
 	if err != nil {
@@ -68,7 +68,7 @@ func TestListPendingAttemptExecutionSpecsExcludesDurableCompletion(t *testing.T)
 		t.Fatal(err)
 	}
 	pending, err = s.ListPendingAttemptExecutionSpecs(context.Background())
-	if err != nil || len(pending) != 0 {
+	if err != nil || len(pending) != 1 {
 		t.Fatalf("pending after completion = (%+v, %v)", pending, err)
 	}
 }

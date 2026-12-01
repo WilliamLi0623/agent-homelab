@@ -33,6 +33,12 @@ type ResultObserver interface {
 	Observe(context.Context, string) (k3s.Job, error)
 }
 
+// attemptReconciler settles an unresolved execution operation by observing
+// its own effect.
+type attemptReconciler interface {
+	Reconcile(context.Context, string) (k3s.Job, error)
+}
+
 type CompletionInput struct {
 	TaskID            string
 	AttemptID         string
@@ -102,6 +108,9 @@ func (c *ResultConsumer) ObserveAndCompleteStored(ctx context.Context, taskID, a
 	input := CompletionInput{TaskID: taskID, AttemptID: attemptID, Branch: spec.Branch, ValidationCommand: spec.ValidationCommand}
 	completion, completionErr := c.loadExistingCompletion(ctx, input, "completion-"+attemptID, strings.Join(spec.ValidationCommand, " "))
 	if completionErr == nil {
+		if err := c.store.FinalizeAttemptSuccess(ctx, input.TaskID, input.AttemptID); err != nil {
+			return k3s.Job{}, completion, fmt.Errorf("finalize task and attempt state: %w", err)
+		}
 		if err := c.releaseCompletedAttempt(ctx, input); err != nil {
 			return k3s.Job{}, completion, err
 		}
@@ -117,7 +126,28 @@ func (c *ResultConsumer) ObserveAndCompleteStored(ctx context.Context, taskID, a
 // completion. It must not observe or recollect the worker result: the worker
 // Job may already have been removed while release was in an UNKNOWN state.
 func (c *ResultConsumer) releaseCompletedAttempt(ctx context.Context, input CompletionInput) error {
+	if err := c.settleExecutionBeforeRelease(ctx, input); err != nil {
+		return fmt.Errorf("%w: %v", ErrCompletionReleasePending, err)
+	}
 	claim, err := c.store.GetCapacityClaim(ctx, input.TaskID, input.AttemptID)
+	if errors.Is(err, store.ErrCapacityClaimNotFound) {
+		handle, handleErr := c.store.GetExecutionHandle(ctx, input.AttemptID)
+		progress, progressErr := c.store.GetReleaseProgress(ctx, input.TaskID, input.AttemptID)
+		if handleErr == nil && handle.TaskID == input.TaskID && handle.State == store.ExecutionHandleReleased &&
+			progressErr == nil && progress.Step == store.ReleaseStepDone && progress.State == store.ReleaseStateCompleted {
+			return nil
+		}
+		// The release reached DONE and deleted its claim, but its admission
+		// was not settled yet: settle it from the completed-release record.
+		if handleErr == nil && handle.TaskID == input.TaskID && handle.OperationKind == store.ExecutionOperationRelease && handle.OperationID != "" &&
+			progressErr == nil && progress.Step == store.ReleaseStepDone && progress.State == store.ReleaseStateCompleted {
+			if err := c.store.EndExecutionRelease(ctx, input.TaskID, input.AttemptID); err != nil {
+				return fmt.Errorf("%w: settle completed release admission: %v", ErrCompletionReleasePending, err)
+			}
+			return nil
+		}
+		return fmt.Errorf("%w: completed release evidence missing", ErrCompletionReleasePending)
+	}
 	if err != nil {
 		return fmt.Errorf("load capacity claim for completed release: %w", err)
 	}
@@ -127,6 +157,40 @@ func (c *ResultConsumer) releaseCompletedAttempt(ctx context.Context, input Comp
 	}
 	if err := c.capacity.Release(ctx, Claim{ID: claim.ID, VMID: claim.VMID, TaskID: claim.TaskID, AttemptID: claim.AttemptID, Generation: claim.Generation, KubeNode: kubeNode}); err != nil {
 		return fmt.Errorf("%w: %v", ErrCompletionReleasePending, err)
+	}
+	return nil
+}
+
+// settleExecutionBeforeRelease observes the effect of an unresolved execution
+// operation (a CANCEL whose DELETE reply was lost) before capacity release may
+// run. Release's DRAIN deletes the same Job: it must not be the thing that
+// repeats the unresolved deletion. Nothing is recollected or resubmitted here;
+// an operation whose effect is not observed keeps the release pending.
+func (c *ResultConsumer) settleExecutionBeforeRelease(ctx context.Context, input CompletionInput) error {
+	handle, err := c.store.GetExecutionHandle(ctx, input.AttemptID)
+	if errors.Is(err, store.ErrExecutionHandleNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load execution handle: %w", err)
+	}
+	if !handle.Unresolved() || handle.OperationKind == store.ExecutionOperationRelease {
+		// A release holds the admission: it is the thing being resumed.
+		return nil
+	}
+	reconciler, ok := c.results.(attemptReconciler)
+	if !ok {
+		return k3s.ErrUnknownUnresolved
+	}
+	if _, err := reconciler.Reconcile(ctx, input.AttemptID); err != nil {
+		return err
+	}
+	settled, err := c.store.GetExecutionHandle(ctx, input.AttemptID)
+	if err != nil {
+		return fmt.Errorf("reload execution handle: %w", err)
+	}
+	if settled.Unresolved() {
+		return k3s.ErrUnknownUnresolved
 	}
 	return nil
 }
@@ -147,10 +211,6 @@ func (c *ResultConsumer) Complete(ctx context.Context, input CompletionInput) (s
 	command := strings.Join(input.ValidationCommand, " ")
 	completionID := "completion-" + input.AttemptID
 
-	claim, err := c.store.GetCapacityClaim(ctx, input.TaskID, input.AttemptID)
-	if err != nil {
-		return store.CompletionRecord{}, fmt.Errorf("load capacity claim: %w", err)
-	}
 	completion, err := c.loadExistingCompletion(ctx, input, completionID, command)
 	if errors.Is(err, store.ErrValidationResultConflict) || errors.Is(err, store.ErrGitRefNotFound) {
 		return store.CompletionRecord{}, fmt.Errorf("load completion: %w", err)
@@ -158,41 +218,42 @@ func (c *ResultConsumer) Complete(ctx context.Context, input CompletionInput) (s
 	if err != nil && !errors.Is(err, store.ErrValidationResultNotFound) {
 		return store.CompletionRecord{}, err
 	}
-	var handle store.ExecutionHandle
-	handleLoaded := false
-	if errors.Is(err, store.ErrValidationResultNotFound) {
-		var handleErr error
-		handle, handleErr = c.store.GetExecutionHandle(ctx, input.AttemptID)
-		if handleErr != nil {
-			return store.CompletionRecord{}, fmt.Errorf("load execution handle: %w", handleErr)
+	if err == nil {
+		if err := c.store.FinalizeAttemptSuccess(ctx, input.TaskID, input.AttemptID); err != nil {
+			return completion, fmt.Errorf("finalize task and attempt state: %w", err)
 		}
-		handleLoaded = true
-		if handle.State == string(k3s.HandleUnknown) {
-			return store.CompletionRecord{}, k3s.ErrUnknownUnresolved
-		}
-		result, collectErr := c.results.CollectResult(ctx, handle.ExternalID)
-		if collectErr != nil {
-			return store.CompletionRecord{}, collectErr
-		}
-		if result.CommitSHA == "" {
-			return store.CompletionRecord{}, ErrCompletionResultMissing
-		}
-		completion, err = c.store.RecordAttemptCompletion(ctx, store.CompletionRecord{ID: completionID, TaskID: input.TaskID, AttemptID: input.AttemptID, Command: command, ValidationState: "PASSED", Branch: input.Branch, CommitSHA: result.CommitSHA})
-		if err != nil {
-			return store.CompletionRecord{}, fmt.Errorf("record completion: %w", err)
-		}
+		return completion, c.releaseCompletedAttempt(ctx, input)
 	}
-	if !handleLoaded {
-		var handleErr error
-		handle, handleErr = c.store.GetExecutionHandle(ctx, input.AttemptID)
-		if handleErr != nil {
-			return completion, fmt.Errorf("load execution handle: %w", handleErr)
-		}
-		if handle.State == string(k3s.HandleUnknown) {
-			return completion, k3s.ErrUnknownUnresolved
-		}
+	claim, err := c.store.GetCapacityClaim(ctx, input.TaskID, input.AttemptID)
+	if err != nil {
+		return store.CompletionRecord{}, fmt.Errorf("load capacity claim: %w", err)
 	}
-	if canceller, ok := c.results.(executionCanceller); ok {
+	// No durable completion exists yet; collect only while the handle permits it.
+	handle, err := c.store.GetExecutionHandle(ctx, input.AttemptID)
+	if err != nil {
+		return store.CompletionRecord{}, fmt.Errorf("load execution handle: %w", err)
+	}
+	if handle.State == store.ExecutionHandleReleased {
+		return store.CompletionRecord{}, store.ErrExecutionReleased
+	}
+	if handle.State == string(k3s.HandleUnknown) {
+		return store.CompletionRecord{}, k3s.ErrUnknownUnresolved
+	}
+	result, err := c.results.CollectResult(ctx, handle.ExternalID)
+	if err != nil {
+		return store.CompletionRecord{}, err
+	}
+	if result.CommitSHA == "" {
+		return store.CompletionRecord{}, ErrCompletionResultMissing
+	}
+	completion, err = c.store.RecordAttemptCompletion(ctx, store.CompletionRecord{ID: completionID, TaskID: input.TaskID, AttemptID: input.AttemptID, Command: command, ValidationState: "PASSED", Branch: input.Branch, CommitSHA: result.CommitSHA})
+	if err != nil {
+		return store.CompletionRecord{}, fmt.Errorf("record completion: %w", err)
+	}
+	// A release that already holds the admission has deleted (or is deleting)
+	// the Job itself; the executor is refused for its lifetime and a second
+	// cancellation is neither needed nor admissible.
+	if canceller, ok := c.results.(executionCanceller); ok && handle.OperationKind != store.ExecutionOperationRelease && handle.State != store.ExecutionHandleReleased {
 		if err := canceller.Cancel(ctx, handle.ExternalID); err != nil {
 			return completion, fmt.Errorf("%w: cancel execution: %v", ErrCompletionReleasePending, err)
 		}

@@ -940,6 +940,7 @@ func TestTaskReleaseReceiptFailsClosedWhenAuditMalformed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
+	dropReleaseRecoveryGuards(t, raw)
 	if _, err := raw.Exec(`UPDATE task_events SET payload_json='not-json{{{' WHERE event_type='release.reconciled' AND task_id=? AND attempt_id=?`, taskID, attemptID); err != nil {
 		t.Fatal(err)
 	}
@@ -1055,7 +1056,7 @@ func TestTaskRecoveryMalformedSemanticReceiptFailsClosed(t *testing.T) {
 		if settle.Code != http.StatusOK {
 			t.Fatalf("settlement status = %d", settle.Code)
 		}
-		raw := openRawFixture(t, dbPath)
+		raw := openCorruptibleRawFixture(t, dbPath)
 		corruptEventPayload(t, raw, "release.reconciled", map[string]any{"operator": nil, "confirmation": nil, "evidence_ref": nil, "proof": nil, "nonce": nil})
 		before := durableSnapshot(t, raw)
 		assertSanitizedFailure(t, authedObserveRecoveryHTTP(t, server, taskID, attemptID), releaseAuditFailure)

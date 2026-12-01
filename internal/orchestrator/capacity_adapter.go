@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
@@ -15,6 +17,10 @@ var (
 	ErrCapacityLedgerReconciliation = errors.New("capacity ledger requires reconciliation")
 	ErrCapacityReleaseUnsafe        = errors.New("capacity release is not safe to perform")
 )
+
+// releaseCheckpointTimeout bounds persisting one release outcome after its
+// external operation was submitted.
+const releaseCheckpointTimeout = 10 * time.Second
 
 var _ Capacity = (*CapacityAdapter)(nil)
 
@@ -38,6 +44,15 @@ type CapacityAdapter struct {
 	manager    *capacity.Manager
 	config     CapacityAdapterConfig
 	releaseOps capacity.WorkerReleaseOperations
+	// releasing holds the attempts whose release this adapter is running, so a
+	// second caller on the same adapter does not mistake the live owner's
+	// in-flight step for a lost one.
+	releasingMu sync.Mutex
+	releasing   map[string]struct{}
+	// beforeReleaseIntent is a test seam called after a Release decided what
+	// to submit and before its first intent is written. Production leaves it
+	// nil.
+	beforeReleaseIntent func()
 }
 
 type CapacityAdapterConfig struct {
@@ -102,12 +117,23 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			if claim.State == store.CapacityCreating {
 				return claim, fmt.Errorf("%w: claim remains CREATING", ErrCapacityLedgerReconciliation)
 			}
+			if claim.State != store.CapacityClaimed {
+				return claim, ErrCapacityLedgerReconciliation
+			}
+			// A reservation and a completed creation share CLAIMED. Recovery
+			// may only observe readiness, never infer it or replay creation/start.
+			if err := a.manager.VerifyReady(ctx, capacity.Node{
+				VMID: claim.VMID, Generation: claim.Generation, TaskID: claim.TaskID,
+				AttemptID: claim.AttemptID, KubeNode: workerHostname(claim.VMID, claim.Generation),
+			}); err != nil {
+				return claim, fmt.Errorf("%w: reserved worker readiness: %w", ErrCapacityLedgerReconciliation, err)
+			}
 			return claim, nil
 		}
 
 		available, err := a.manager.TargetAvailable(ctx, claim.VMID)
 		if err != nil {
-			_ = a.store.UpdateCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityUnknown)
+			_ = a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityClaimed, store.CapacityUnknown)
 			claim.State = store.CapacityUnknown
 			return claim, fmt.Errorf("%w: target VMID preflight: %v", capacity.ErrUnknown, err)
 		}
@@ -122,7 +148,9 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			blocked[claim.VMID] = struct{}{}
 			continue
 		}
-		if err := a.store.UpdateCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating); err != nil {
+		// The intent: only the caller that inserted the claim, and only from
+		// the CLAIMED state it observed, may record that it is about to clone.
+		if err := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityClaimed, store.CapacityCreating); err != nil {
 			return store.CapacityClaim{}, err
 		}
 		claim.State = store.CapacityCreating
@@ -144,7 +172,7 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			continue
 		}
 		if errors.Is(err, capacity.ErrUnknown) {
-			if persistErr := a.store.UpdateCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityUnknown); persistErr != nil {
+			if persistErr := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityUnknown); persistErr != nil {
 				claim.State = store.CapacityCreating
 				return claim, fmt.Errorf("%w: %w: persist UNKNOWN claim: %w", capacity.ErrUnknown, ErrCapacityLedgerReconciliation, persistErr)
 			}
@@ -160,7 +188,7 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			return claim, err
 		}
 		if err := a.manager.Start(ctx, createdNode); errors.Is(err, capacity.ErrUnknown) {
-			if persistErr := a.store.UpdateCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityUnknown); persistErr != nil {
+			if persistErr := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityUnknown); persistErr != nil {
 				claim.State = store.CapacityCreating
 				return claim, fmt.Errorf("%w: %w: persist UNKNOWN claim: %w", capacity.ErrUnknown, ErrCapacityLedgerReconciliation, persistErr)
 			}
@@ -169,7 +197,7 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		} else if err != nil {
 			return claim, err
 		}
-		if err := a.store.UpdateCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityClaimed); err != nil {
+		if err := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityClaimed); err != nil {
 			return claim, fmt.Errorf("%w: persist completed capacity claim: %w", ErrCapacityLedgerReconciliation, err)
 		}
 		claim.State = store.CapacityClaimed
@@ -207,7 +235,7 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 	if errors.Is(err, store.ErrCapacityClaimNotFound) {
 		progress, progressErr := a.store.GetReleaseProgress(ctx, claim.TaskID, claim.AttemptID)
 		if progressErr == nil && releaseProgressMatchesClaim(progress, claim) && progress.Step == store.ReleaseStepDone && progress.State == store.ReleaseStateCompleted {
-			return nil
+			return a.settleAdmission(ctx, claim)
 		}
 		return ErrCapacityReleaseUnsafe
 	}
@@ -219,7 +247,47 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 		return ErrCapacityReleaseUnsafe
 	}
 	if progress.Step == store.ReleaseStepDone && progress.State == store.ReleaseStateCompleted {
-		return a.deleteReleasedClaim(ctx, claim)
+		// A claim found next to an earlier DONE is the released one only
+		// while that release still holds the admission: it deletes its claim
+		// before settling the admission. Any other claim (one recorded after
+		// the release settled, or next to a release that completed before
+		// admissions existed) cannot be attributed to it and is kept for
+		// reconciliation; the completed release still fences execution.
+		if err := a.releaseHoldsAdmission(ctx, claim); err != nil {
+			if settleErr := a.settleAdmission(ctx, claim); settleErr != nil {
+				return settleErr
+			}
+			return err
+		}
+		return a.finishRelease(ctx, claim)
+	}
+	// Admission: before any release step may submit, the release takes the
+	// one exclusive admission on the attempt's execution handle, durably and
+	// in the row executor operations acquire. An unresolved executor
+	// operation (a CANCEL whose DELETE outcome is unknown, a CREATE, a
+	// delivery) refuses it, and while it is held every executor operation is
+	// refused, so DRAIN can never repeat a deletion the executor may have
+	// submitted. It is released only when the release completes.
+	if _, admitErr := a.store.BeginExecutionRelease(ctx, claim.TaskID, claim.AttemptID); admitErr != nil {
+		return fmt.Errorf("%w: execution admission: %w", ErrCapacityReleaseUnsafe, admitErr)
+	}
+	// Every decision below was taken from this occurrence of the progress row.
+	// Each write that acts on it is conditional on the row still being exactly
+	// that occurrence, and returns the next one: the occurrence is the owner's
+	// token, so of several overlapping callers only one can record an intent.
+	occurrence := progress.Occurrence()
+	if progress.State == store.ReleaseStateRunning && releaseStepMutates(progress.Step) {
+		if a.releaseInFlight(claim) {
+			// This adapter's own run owns the step: it is in flight, not lost.
+			return fmt.Errorf("%w: release step %s is in flight", ErrCapacityReleaseUnsafe, progress.Step)
+		}
+		// The step was submitted (or may have been) and its outcome never
+		// reached the ledger: the external result is unknown, not absent.
+		summary := fmt.Sprintf("release step %s was in flight and its outcome was not recorded; external outcome is unknown", progress.Step)
+		if _, err := a.store.AdvanceReleaseProgress(ctx, claim.TaskID, claim.AttemptID, occurrence, progress.Step, store.ReleaseStateUnknown, summary); err != nil {
+			return fmt.Errorf("%w: persist UNKNOWN for in-flight step %s: %w", ErrCapacityReleaseUnsafe, progress.Step, err)
+		}
+		return fmt.Errorf("%w: step %s is UNKNOWN until reconciled", ErrCapacityReleaseUnsafe, progress.Step)
 	}
 	start := capacity.ReleaseStepCordon
 	if progress.Step != store.ReleaseStepNone {
@@ -235,14 +303,55 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 			return err
 		}
 		if start == "" {
-			if err := a.store.UpdateReleaseProgress(ctx, claim.TaskID, claim.AttemptID, store.ReleaseStepDone, store.ReleaseStateCompleted, ""); err != nil {
+			if _, err := a.store.AdvanceReleaseProgress(ctx, claim.TaskID, claim.AttemptID, occurrence, store.ReleaseStepDone, store.ReleaseStateCompleted, ""); err != nil {
 				return err
 			}
-			return a.deleteReleasedClaim(ctx, claim)
+			return a.finishRelease(ctx, claim)
 		}
 	}
 	node := capacity.Node{VMID: claim.VMID, Generation: claim.Generation, TaskID: claim.TaskID, AttemptID: claim.AttemptID, KubeNode: claim.KubeNode, State: capacity.NodeStopped}
+	if releaseResumeNeedsIdentity(start) {
+		// A resumed run no longer holds the identity verification of the run
+		// that checkpointed it: the VMID may have been reused since. Observe
+		// ownership again before anything is submitted; failing or ambiguous
+		// verification leaves the resumed step UNKNOWN and submits nothing.
+		if err := a.releaseOps.VerifyIdentity(ctx, node); err != nil {
+			summary := fmt.Sprintf("identity re-verification before resumed %s failed; external outcome is unknown: %v", start, err)
+			if len(summary) > 2048 {
+				summary = summary[:2048]
+			}
+			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseCheckpointTimeout)
+			defer cancel()
+			if _, persistErr := a.store.AdvanceReleaseProgress(persistCtx, claim.TaskID, claim.AttemptID, occurrence, string(start), store.ReleaseStateUnknown, summary); persistErr != nil {
+				return fmt.Errorf("%w: identity re-verification before resumed %s failed: %w; persist UNKNOWN: %w", ErrCapacityReleaseUnsafe, start, err, persistErr)
+			}
+			return fmt.Errorf("%w: identity re-verification before resumed %s failed: %w", ErrCapacityReleaseUnsafe, start, err)
+		}
+	}
+	if a.beforeReleaseIntent != nil {
+		a.beforeReleaseIntent()
+	}
+	if !a.beginRelease(claim) {
+		return fmt.Errorf("%w: release is already in flight", ErrCapacityReleaseUnsafe)
+	}
+	defer a.endRelease(claim)
+	intent := func(intentCtx context.Context, _ capacity.Node, step capacity.ReleaseStep) error {
+		next, err := a.store.AdvanceReleaseProgress(intentCtx, claim.TaskID, claim.AttemptID, occurrence, string(step), store.ReleaseStateRunning, "")
+		if errors.Is(err, store.ErrReleaseProgressConflict) {
+			return fmt.Errorf("%w: release step %s is owned by another release: %w", ErrCapacityReleaseUnsafe, step, err)
+		}
+		if err != nil {
+			return err
+		}
+		occurrence = next
+		return nil
+	}
 	checkpoint := func(checkpointCtx context.Context, _ capacity.Node, step capacity.ReleaseStep, stepErr error) error {
+		// The operation has already been submitted: its outcome, notably
+		// UNKNOWN, must be persisted even when the caller cancelled the
+		// context the operation ran under, or the next Release would replay it.
+		checkpointCtx, cancel := context.WithTimeout(context.WithoutCancel(checkpointCtx), releaseCheckpointTimeout)
+		defer cancel()
 		state := store.ReleaseStateCompleted
 		summary := ""
 		if stepErr != nil {
@@ -252,15 +361,90 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 				summary = summary[:2048]
 			}
 		}
-		return a.store.UpdateReleaseProgress(checkpointCtx, claim.TaskID, claim.AttemptID, string(step), state, summary)
+		next, err := a.store.AdvanceReleaseProgress(checkpointCtx, claim.TaskID, claim.AttemptID, occurrence, string(step), state, summary)
+		if err != nil {
+			return err
+		}
+		occurrence = next
+		return nil
 	}
-	if err := capacity.ReleaseWorkerFromStep(ctx, node, a.releaseOps, start, checkpoint); err != nil {
+	if err := capacity.ReleaseWorkerFromStepWithIntent(ctx, node, a.releaseOps, start, intent, checkpoint); err != nil {
 		return err
 	}
-	if err := a.store.UpdateReleaseProgress(ctx, claim.TaskID, claim.AttemptID, store.ReleaseStepDone, store.ReleaseStateCompleted, ""); err != nil {
+	if _, err := a.store.AdvanceReleaseProgress(ctx, claim.TaskID, claim.AttemptID, occurrence, store.ReleaseStepDone, store.ReleaseStateCompleted, ""); err != nil {
 		return err
 	}
-	return a.deleteReleasedClaim(ctx, claim)
+	return a.finishRelease(ctx, claim)
+}
+
+// finishRelease removes the released claim and then settles the admission.
+// While the admission is held, a claim next to DONE is attributable to this
+// release; a crash after the claim deletion leaves only the admission, which
+// recovery settles from the DONE record without a claim.
+func (a *CapacityAdapter) finishRelease(ctx context.Context, claim Claim) error {
+	// The stored completion is the evidence the deletion relies on: it must
+	// read back valid, DONE/COMPLETED and for this claim before the claim goes.
+	progress, err := a.store.GetReleaseProgress(ctx, claim.TaskID, claim.AttemptID)
+	if err != nil {
+		return fmt.Errorf("%w: completed release evidence: %w", ErrCapacityLedgerReconciliation, err)
+	}
+	if !releaseProgressMatchesClaim(progress, claim) || progress.Step != store.ReleaseStepDone || progress.State != store.ReleaseStateCompleted {
+		return fmt.Errorf("%w: completed release evidence does not match claim %s", ErrCapacityLedgerReconciliation, claim.ID)
+	}
+	if err := a.deleteReleasedClaim(ctx, claim); err != nil {
+		return err
+	}
+	return a.settleAdmission(ctx, claim)
+}
+
+// releaseHoldsAdmission reports whether the attempt's RELEASE admission is
+// still held, the only durable evidence that ties a present claim to a
+// release that already reached DONE.
+func (a *CapacityAdapter) releaseHoldsAdmission(ctx context.Context, claim Claim) error {
+	handle, err := a.store.GetExecutionHandle(ctx, claim.AttemptID)
+	if err != nil {
+		return fmt.Errorf("%w: claim next to a completed release has no attributable admission: %v", ErrCapacityLedgerReconciliation, err)
+	}
+	if handle.TaskID != claim.TaskID || handle.OperationKind != store.ExecutionOperationRelease || handle.OperationID == "" {
+		return fmt.Errorf("%w: claim %s next to a completed release cannot be attributed to it; kept for reconciliation", ErrCapacityLedgerReconciliation, claim.ID)
+	}
+	return nil
+}
+
+// settleAdmission releases the execution admission of a completed release.
+func (a *CapacityAdapter) settleAdmission(ctx context.Context, claim Claim) error {
+	if err := a.store.EndExecutionRelease(ctx, claim.TaskID, claim.AttemptID); err != nil {
+		return fmt.Errorf("%w: settle execution admission: %w", ErrCapacityLedgerReconciliation, err)
+	}
+	return nil
+}
+
+func releaseKey(claim Claim) string { return claim.TaskID + "\x00" + claim.AttemptID }
+
+func (a *CapacityAdapter) beginRelease(claim Claim) bool {
+	a.releasingMu.Lock()
+	defer a.releasingMu.Unlock()
+	if a.releasing == nil {
+		a.releasing = map[string]struct{}{}
+	}
+	if _, exists := a.releasing[releaseKey(claim)]; exists {
+		return false
+	}
+	a.releasing[releaseKey(claim)] = struct{}{}
+	return true
+}
+
+func (a *CapacityAdapter) endRelease(claim Claim) {
+	a.releasingMu.Lock()
+	defer a.releasingMu.Unlock()
+	delete(a.releasing, releaseKey(claim))
+}
+
+func (a *CapacityAdapter) releaseInFlight(claim Claim) bool {
+	a.releasingMu.Lock()
+	defer a.releasingMu.Unlock()
+	_, running := a.releasing[releaseKey(claim)]
+	return running
 }
 
 func releaseProgressMatchesClaim(progress store.ReleaseProgress, claim Claim) bool {
@@ -286,6 +470,27 @@ func (a *CapacityAdapter) ReconcileRelease(ctx context.Context, claim Claim, obs
 		return ErrCapacityReleaseUnsafe
 	}
 	return a.store.ReconcileReleaseObservation(ctx, claim.TaskID, claim.AttemptID, claim.VMID, claim.Generation, claim.KubeNode, observation.ExpectedStep, observation.Resolution, observation.Nonce, observation.ExpectedUpdatedAt, observation.Audit, observation.Proof)
+}
+
+// releaseResumeNeedsIdentity reports whether resuming at start would reach a
+// step that depends on the guest still being the verified one, without passing
+// through VERIFY_IDENTITY itself.
+func releaseResumeNeedsIdentity(start capacity.ReleaseStep) bool {
+	switch start {
+	case capacity.ReleaseStepStop, capacity.ReleaseStepVerifyStopped, capacity.ReleaseStepDestroy:
+		return true
+	}
+	return false
+}
+
+// releaseStepMutates reports whether a store release step submits an external
+// mutation. Verification steps only observe and may be re-run.
+func releaseStepMutates(step string) bool {
+	switch step {
+	case store.ReleaseStepCordon, store.ReleaseStepDrain, store.ReleaseStepRemoveNode, store.ReleaseStepStop, store.ReleaseStepDestroy:
+		return true
+	}
+	return false
 }
 
 func nextReleaseStep(step string) (capacity.ReleaseStep, error) {

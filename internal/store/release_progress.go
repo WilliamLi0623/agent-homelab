@@ -97,30 +97,90 @@ func (s *Store) GetReleaseProgress(ctx context.Context, taskID, attemptID string
 	return progress, nil
 }
 
+// ReleaseOccurrence identifies one exact write of a release progress row. A
+// caller that read the row holds the occurrence it observed; a write that must
+// act on that observation is conditional on the row still being exactly that
+// occurrence.
+type ReleaseOccurrence struct {
+	Step, State, UpdatedAt string
+}
+
+// Occurrence returns the exact occurrence this progress row was read at.
+func (p ReleaseProgress) Occurrence() ReleaseOccurrence {
+	return ReleaseOccurrence{Step: p.Step, State: p.State, UpdatedAt: p.UpdatedAt}
+}
+
 // UpdateReleaseProgress permits idempotent checkpoints, forward-only steps,
-// and explicit UNKNOWN at the current step. It never infers external progress.
+// and explicit UNKNOWN. It never infers external progress and never leaves,
+// moves or re-stamps an UNKNOWN step. It acts on the row it reads inside the
+// call; a caller that decided from an earlier read must use
+// AdvanceReleaseProgress so that decision stays bound to what it observed.
 func (s *Store) UpdateReleaseProgress(ctx context.Context, taskID, attemptID, step, state, errorSummary string) error {
-	if _, ok := releaseStepOrder[step]; !ok || !validReleaseState(state) || len(errorSummary) > 2048 {
-		return ErrReleaseProgressInvalid
-	}
 	current, err := s.GetReleaseProgress(ctx, taskID, attemptID)
 	if err != nil {
 		return err
 	}
-	if releaseStepOrder[step] < releaseStepOrder[current.Step] {
-		return ErrReleaseProgressRegress
+	_, err = s.advanceReleaseProgress(ctx, taskID, attemptID, current, step, state, errorSummary)
+	return err
+}
+
+// AdvanceReleaseProgress is UpdateReleaseProgress conditional on the row still
+// being exactly the occurrence the caller observed. It is the single
+// acquisition and outcome primitive of the release sequence: of several
+// callers that observed the same occurrence only one write succeeds, the
+// others get ErrReleaseProgressConflict and must submit nothing. It returns
+// the occurrence it wrote, which is the owner's token for its next write.
+func (s *Store) AdvanceReleaseProgress(ctx context.Context, taskID, attemptID string, from ReleaseOccurrence, step, state, errorSummary string) (ReleaseOccurrence, error) {
+	current, err := s.GetReleaseProgress(ctx, taskID, attemptID)
+	if err != nil {
+		return ReleaseOccurrence{}, err
 	}
-	if current.State == ReleaseStateUnknown && state != ReleaseStateUnknown && state != ReleaseStateCompleted {
-		return ErrReleaseProgressReconcile
+	if current.Occurrence() != from {
+		return ReleaseOccurrence{}, fmt.Errorf("%w: release progress is %s/%s, not the observed %s/%s", ErrReleaseProgressConflict, current.Step, current.State, from.Step, from.State)
+	}
+	return s.advanceReleaseProgress(ctx, taskID, attemptID, current, step, state, errorSummary)
+}
+
+func (s *Store) advanceReleaseProgress(ctx context.Context, taskID, attemptID string, current ReleaseProgress, step, state, errorSummary string) (ReleaseOccurrence, error) {
+	if _, ok := releaseStepOrder[step]; !ok || !validReleaseState(state) || len(errorSummary) > 2048 {
+		return ReleaseOccurrence{}, ErrReleaseProgressInvalid
+	}
+	if releaseStepOrder[step] < releaseStepOrder[current.Step] {
+		return ReleaseOccurrence{}, ErrReleaseProgressRegress
+	}
+	// An unresolved step is settled only by ReconcileReleaseObservation, which
+	// binds an exact observation. A checkpoint can neither complete it, nor
+	// move past it, nor replace it with another step's UNKNOWN. Repeating the
+	// same unresolved step is idempotent and keeps its occurrence marker, so
+	// an observation prepared against it stays valid.
+	if current.State == ReleaseStateUnknown {
+		if state != ReleaseStateUnknown || step != current.Step {
+			return ReleaseOccurrence{}, ErrReleaseProgressReconcile
+		}
+		return current.Occurrence(), nil
 	}
 	if releaseStepOrder[step] == releaseStepOrder[current.Step] && current.State == ReleaseStateCompleted && state != ReleaseStateCompleted {
-		return ErrReleaseProgressRegress
+		return ReleaseOccurrence{}, ErrReleaseProgressRegress
 	}
-	_, err = s.db.ExecContext(ctx, "UPDATE release_progress SET step = ?, state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ?", step, state, errorSummary, time.Now().UTC().Format(time.RFC3339Nano), taskID, attemptID)
+	// Every write advances the marker: two writes of the same step and state
+	// must never be indistinguishable, whatever the clock resolution.
+	next := time.Now().UTC()
+	if previous, err := time.Parse(time.RFC3339Nano, current.UpdatedAt); err == nil && !next.After(previous) {
+		next = previous.Add(time.Nanosecond)
+	}
+	marker := next.Format(time.RFC3339Nano)
+	// The write is conditional on the row that was just validated, so a
+	// concurrent settlement or owner cannot be overwritten by a stale write.
+	result, err := s.db.ExecContext(ctx, "UPDATE release_progress SET step = ?, state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ? AND step = ? AND state = ? AND updated_at = ?", step, state, errorSummary, marker, taskID, attemptID, current.Step, current.State, current.UpdatedAt)
 	if err != nil {
-		return fmt.Errorf("update release progress: %w", err)
+		return ReleaseOccurrence{}, fmt.Errorf("update release progress: %w", err)
 	}
-	return nil
+	if changed, err := result.RowsAffected(); err != nil {
+		return ReleaseOccurrence{}, fmt.Errorf("update release progress: %w", err)
+	} else if changed != 1 {
+		return ReleaseOccurrence{}, fmt.Errorf("%w: release progress changed while it was being updated", ErrReleaseProgressConflict)
+	}
+	return ReleaseOccurrence{Step: step, State: state, UpdatedAt: marker}, nil
 }
 
 // Release observation resolutions: the operator asserts the external
@@ -329,26 +389,6 @@ func (s *Store) validateReleaseReconcileAudit(ctx context.Context, taskID, attem
 	}
 	if ledgerTask != taskID || ledgerAttempt != attemptID || ledgerStep != audit["step"] || ledgerOperator != audit["operator"] || ledgerConfirmation != audit["confirmation"] || ledgerEvidence != audit["evidence_ref"] || ledgerResolution != audit["resolution"] {
 		return invalid("disagrees with its consumed confirmation")
-	}
-	return nil
-}
-
-// ReconcileReleaseProgress is the only way to reopen an UNKNOWN step. The
-// proof is an external observation summary; this method does not verify it.
-func (s *Store) ReconcileReleaseProgress(ctx context.Context, request ReleaseProgressRequest, proof string) error {
-	if err := validateReleaseProgressRequest(request); err != nil || strings.TrimSpace(proof) == "" || len(proof) > 2048 {
-		return ErrReleaseProgressReconcile
-	}
-	current, err := s.GetReleaseProgress(ctx, request.TaskID, request.AttemptID)
-	if err != nil {
-		return err
-	}
-	if current.VMID != request.VMID || current.Generation != request.Generation || current.KubeNode != request.KubeNode || current.State != ReleaseStateUnknown {
-		return ErrReleaseProgressReconcile
-	}
-	_, err = s.db.ExecContext(ctx, "UPDATE release_progress SET state = ?, error_summary = ?, updated_at = ? WHERE task_id = ? AND attempt_id = ?", ReleaseStatePending, "reconciled: "+strings.TrimSpace(proof), time.Now().UTC().Format(time.RFC3339Nano), request.TaskID, request.AttemptID)
-	if err != nil {
-		return fmt.Errorf("reconcile release progress: %w", err)
 	}
 	return nil
 }

@@ -90,6 +90,25 @@ func (s *Store) migrate(ctx context.Context) error {
 					return fmt.Errorf("check task_attempts table for migration %d: %w", migration.Version, err)
 				}
 			}
+			if migration.Version == 20 {
+				// Legacy fixtures may carry a chain without migration 1's
+				// tables; there is nothing to guard or extend then.
+				table := ""
+				switch {
+				case strings.HasPrefix(statement, "CREATE TRIGGER te_release_receipt"):
+					table = "task_events"
+				case strings.HasPrefix(statement, "ALTER TABLE execution_handles"), strings.HasPrefix(statement, "CREATE TRIGGER eh_released_"):
+					table = "execution_handles"
+				}
+				if table != "" {
+					var exists int
+					if err := tx.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+						continue
+					} else if err != nil {
+						return fmt.Errorf("check %s table for migration %d: %w", table, migration.Version, err)
+					}
+				}
+			}
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return fmt.Errorf("apply migration %d: %w", migration.Version, err)
 			}
@@ -226,4 +245,4 @@ var schemaMigrations = []schemaMigration{{Version: 1, Statements: []string{
 	"ALTER TABLE session_epochs ADD COLUMN thread_effort TEXT",
 	"ALTER TABLE session_epochs ADD COLUMN thread_start_intent_at TEXT",
 	"CREATE TRIGGER session_epochs_thread_immutable BEFORE UPDATE ON session_epochs WHEN COALESCE(OLD.provider_thread_id, '') != '' AND (NEW.provider_thread_id IS NOT OLD.provider_thread_id OR NEW.thread_model_provider IS NOT OLD.thread_model_provider OR NEW.thread_model IS NOT OLD.thread_model OR NEW.thread_effort IS NOT OLD.thread_effort) BEGIN SELECT RAISE(ABORT, 'a bound Session epoch thread and its model pin are immutable'); END",
-}}, {Version: 17, Statements: migration17Statements()}, {Version: 18, Statements: migration18Statements}, {Version: 19, Statements: migration19Statements}}
+}}, {Version: 17, Statements: migration17Statements()}, {Version: 18, Statements: migration18Statements}, {Version: 19, Statements: migration19Statements}, {Version: 20, Statements: migration20Statements}}

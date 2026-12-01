@@ -218,7 +218,11 @@ func TestResultConsumerRejectsMissingCommitAndUnknownHandle(t *testing.T) {
 	if _, err := consumer.Complete(context.Background(), input); !errors.Is(err, ErrCompletionResultMissing) {
 		t.Fatalf("missing commit error = %v", err)
 	}
-	if err := database.UpdateExecutionHandleState(context.Background(), "job-1", string(k3s.HandleUnknown)); err != nil {
+	current, err := database.GetExecutionHandleByExternalID(context.Background(), "job-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.BeginExecutionOperation(context.Background(), "job-1", store.ExecutionOperationObserve, current.State); err != nil {
 		t.Fatal(err)
 	}
 	collector.result.CommitSHA = resultTestCommitSHA

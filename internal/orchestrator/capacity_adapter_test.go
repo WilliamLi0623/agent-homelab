@@ -72,10 +72,20 @@ func (r *adapterRuntime) Create(_ context.Context, request capacity.CreateReques
 	return capacity.Node{VMID: request.VMID, Generation: request.Generation, TaskID: request.TaskID, State: capacity.NodeCreating}, nil
 }
 func (r *adapterRuntime) Observe(_ context.Context, vmid int) (capacity.Node, error) {
+	if r.lastCreate.VMID == vmid && r.startCalls > 0 {
+		return capacity.Node{VMID: vmid, KubeNode: r.lastCreate.Hostname, State: capacity.NodeRunning}, nil
+	}
 	if r.occupied != nil && r.occupied[vmid] {
 		return capacity.Node{VMID: vmid, State: capacity.NodeStopped}, nil
 	}
 	return capacity.Node{}, capacity.ErrNotFound
+}
+
+func (r *adapterRuntime) VerifyIdentity(_ context.Context, node capacity.Node) error {
+	if r.lastCreate.VMID != node.VMID || r.lastCreate.Generation != node.Generation || r.lastCreate.TaskID != node.TaskID || r.lastCreate.Hostname != node.KubeNode {
+		return capacity.ErrIdentityInvalid
+	}
+	return capacity.ValidateWorkerMetadata(r.lastCreate.Metadata, node.Generation, node.TaskID)
 }
 func (r *adapterRuntime) Start(context.Context, int) error   { r.startCalls++; return nil }
 func (r *adapterRuntime) Join(context.Context, int) error    { return nil }
@@ -435,5 +445,46 @@ func TestCapacityAdapterClaimUsesConfiguredTemplateAndNilReceiverFailsClosed(t *
 	}
 	if _, err := nilAdapter.Claim(context.Background(), CapacityClaimRequest{TaskID: "task", AttemptID: "attempt", Generation: "gen", Priority: 1}); err == nil {
 		t.Fatal("nil Claim() unexpectedly succeeded")
+	}
+}
+
+// interferingRuntime lets another actor settle the claim while the clone is
+// still in flight, as a reconciler marking it UNKNOWN would.
+type interferingRuntime struct {
+	*adapterRuntime
+	interfere func()
+}
+
+func (r *interferingRuntime) Create(ctx context.Context, request capacity.CreateRequest) (capacity.Node, error) {
+	node, err := r.adapterRuntime.Create(ctx, request)
+	if r.interfere != nil {
+		r.interfere()
+	}
+	return node, err
+}
+
+func TestCapacityClaimIsNotOverwrittenByAWriterThatDidNotObserveItsState(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "claim.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	runtime := &interferingRuntime{adapterRuntime: &adapterRuntime{}}
+	runtime.interfere = func() {
+		if err := db.UpdateCapacityClaimState(context.Background(), "task", "attempt", store.CapacityUnknown); err != nil {
+			t.Error(err)
+		}
+	}
+	adapter := NewCapacityAdapter(db, capacity.NewManager(runtime, capacity.VMIDRange{Min: 3000, Max: 3899}), 3900)
+	claim, err := adapter.Claim(context.Background(), CapacityClaimRequest{TaskID: "task", AttemptID: "attempt", Generation: "gen", Priority: 1, TemplateVMID: 3900})
+	if !errors.Is(err, ErrCapacityLedgerReconciliation) {
+		t.Fatalf("Claim() = (%+v, %v), want ErrCapacityLedgerReconciliation: the claim changed under the writer", claim, err)
+	}
+	stored, err := db.GetCapacityClaim(context.Background(), "task", "attempt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != store.CapacityUnknown {
+		t.Fatalf("durable claim state = %s, want the other actor's UNKNOWN preserved", stored.State)
 	}
 }

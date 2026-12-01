@@ -100,27 +100,24 @@ func (s *Store) GetAttemptExecutionSpec(ctx context.Context, taskID, attemptID s
 	return spec, nil
 }
 
-// ListPendingAttemptExecutionSpecs returns dispatches that do not yet have a
-// durable completion record. The completion ID is deterministic, so a
-// restarted observer can avoid recollecting an already-consumed worker result.
+// ListPendingAttemptExecutionSpecs retains attempts until both durable
+// finalization and release complete, including a crash before the first release
+// row, while a capacity claim remains, and while a RELEASE admission is still
+// held (DONE committed before the claim was deleted and the admission settled). The observer resumes stored
+// completion without recollecting its result.
 func (s *Store) ListPendingAttemptExecutionSpecs(ctx context.Context) ([]AttemptExecutionSpec, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT s.id, s.task_id, s.attempt_id, s.branch, s.validation_command_json, s.created_at, s.updated_at
 FROM attempt_execution_specs s
 JOIN task_attempts a ON a.task_id = s.task_id AND a.id = s.attempt_id
 WHERE a.state NOT IN ('CANCELLED', 'PROVIDER_FAILED', 'EXECUTION_FAILED', 'VALIDATION_FAILED', 'UNKNOWN')
 AND (a.state <> 'COMPLETED'
-   OR EXISTS (
+   OR EXISTS (SELECT 1 FROM capacity_nodes c WHERE c.task_id = s.task_id AND c.attempt_id = s.attempt_id)
+   OR EXISTS (SELECT 1 FROM execution_handles h WHERE h.attempt_id = s.attempt_id AND h.op_kind = 'RELEASE' AND h.op_id <> '')
+   OR NOT EXISTS (
        SELECT 1 FROM release_progress rp
        WHERE rp.task_id = s.task_id
          AND rp.attempt_id = s.attempt_id
-         AND NOT (rp.step = 'DONE' AND rp.state = 'COMPLETED')
-   ))
-AND (NOT EXISTS (SELECT 1 FROM validation_results v WHERE v.id = 'completion-' || s.attempt_id)
-   OR EXISTS (
-       SELECT 1 FROM release_progress rp
-       WHERE rp.task_id = s.task_id
-         AND rp.attempt_id = s.attempt_id
-         AND NOT (rp.step = 'DONE' AND rp.state = 'COMPLETED')
+         AND rp.step = 'DONE' AND rp.state = 'COMPLETED'
    ))
 ORDER BY s.created_at, s.id`)
 	if err != nil {

@@ -27,9 +27,19 @@ func TestMigration19ConfirmationLedgerRegistered(t *testing.T) {
 	if err := s.RequireTable(context.Background(), "release_recovery_confirmations"); err != nil {
 		t.Fatalf("durable confirmation ledger missing: %v", err)
 	}
-	var version int
-	if err := s.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 19 {
-		t.Fatalf("version=%d err=%v", version, err)
+	assertMigrationAppliedAndLatest(t, s, 19)
+}
+
+// assertMigrationAppliedAndLatest checks that the given migration is recorded
+// and that the database sits at the latest version this binary knows.
+func assertMigrationAppliedAndLatest(t *testing.T, s *Store, version int) {
+	t.Helper()
+	var applied, max int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&applied); err != nil || applied != 1 {
+		t.Fatalf("migration %d recorded = %d, err = %v", version, applied, err)
+	}
+	if err := s.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&max); err != nil || max != schemaMigrations[len(schemaMigrations)-1].Version {
+		t.Fatalf("latest version = %d, want %d, err = %v", max, schemaMigrations[len(schemaMigrations)-1].Version, err)
 	}
 }
 
@@ -62,10 +72,7 @@ func TestMigration19UpgradesFrom18AndFailsClosed(t *testing.T) {
 		t.Fatalf("upgrade to 19: %v", err)
 	}
 	defer s.Close()
-	var version int
-	if err := s.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 19 {
-		t.Fatalf("version=%d err=%v", version, err)
-	}
+	assertMigrationAppliedAndLatest(t, s, 19)
 	if err := s.RequireTable(ctx, "release_recovery_confirmations"); err != nil {
 		t.Fatalf("confirmation ledger missing after upgrade: %v", err)
 	}

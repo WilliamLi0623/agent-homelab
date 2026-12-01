@@ -45,11 +45,14 @@ func TestReleaseProgressDoesNotRegressAndPersistsUnknown(t *testing.T) {
 	if err := s.UpdateReleaseProgress(context.Background(), "task", "attempt", ReleaseStepCordon, ReleaseStatePending, ""); !errors.Is(err, ErrReleaseProgressRegress) {
 		t.Fatalf("regression error = %v", err)
 	}
-	if err := s.ReconcileReleaseProgress(context.Background(), ReleaseProgressRequest{TaskID: "task", AttemptID: "attempt", VMID: 3010, Generation: "gen", KubeNode: "node"}, "verified node still present"); err != nil {
+	// DRAIN is a mutation: it is settled only by an observed effect through
+	// the exact observation contract, never by a proof string alone.
+	audit := ReconcileAudit{Operator: "task-recovery-operator", Confirmation: "observed", EvidenceRef: "evidence-1"}
+	if err := s.ReconcileReleaseObservation(context.Background(), "task", "attempt", 3010, "gen", "node", ReleaseStepDrain, ReleaseResolutionObserved, "nonce-drain-observed", got.UpdatedAt, audit, "drain observed complete"); err != nil {
 		t.Fatalf("reconcile = %v", err)
 	}
 	got, err = s.GetReleaseProgress(context.Background(), "task", "attempt")
-	if err != nil || got.State != ReleaseStatePending || got.Step != ReleaseStepDrain {
+	if err != nil || got.State != ReleaseStateCompleted || got.Step != ReleaseStepDrain {
 		t.Fatalf("reconciled progress = (%+v, %v)", got, err)
 	}
 }
@@ -263,18 +266,6 @@ func TestReconcileReleaseObservationRejectsStaleOccurrence(t *testing.T) {
 	// ...while an observation bound to the current onset settles.
 	if err := s.ReconcileReleaseObservation(context.Background(), "task", "attempt", 3010, "gen", "node", ReleaseStepVerifyIdentity, ReleaseResolutionAbsent, "nonce-occ-2", now.UpdatedAt, audit, "proof"); err != nil {
 		t.Fatalf("current occurrence settlement: %v", err)
-	}
-}
-
-func TestLegacyReconcileReleaseProgressStillWorksOnV19(t *testing.T) {
-	s := openCapacityTestStore(t)
-	unknownReleaseFixture(t, s)
-	if err := s.ReconcileReleaseProgress(context.Background(), ReleaseProgressRequest{TaskID: "task", AttemptID: "attempt", VMID: 3010, Generation: "gen", KubeNode: "node"}, "legacy proof path"); err != nil {
-		t.Fatalf("legacy reconcile: %v", err)
-	}
-	got, err := s.GetReleaseProgress(context.Background(), "task", "attempt")
-	if err != nil || got.State != ReleaseStatePending || got.Step != ReleaseStepCordon {
-		t.Fatalf("legacy reconciled progress = %+v, %v", got, err)
 	}
 }
 
