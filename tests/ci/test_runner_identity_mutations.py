@@ -14,6 +14,12 @@ import test_runner_scan_cost as scan_cost
 # Each entry alters one safety decision and names a behavioral oracle. No source
 # substring assertion or syntax/runtime error is accepted as a mutant kill.
 IDENTITY_MUTANTS = [
+    ('decode-process-stat', "record = (entry / 'stat').read_bytes()",
+     "record = (entry / 'stat').read_text(encoding='utf-8').encode('utf-8')",
+     'WorkerIdentity', 'test_probe_identifies_worker_with_non_utf8_comm'),
+    ('decode-task-stat', "(entry / 'stat').read_bytes().rpartition(b')')",
+     "(entry / 'stat').read_text(encoding='utf-8').encode('utf-8').rpartition(b')')",
+     'WorkerIdentity', 'test_probe_ignores_non_utf8_comm_on_listener_thread'),
     ('singleton-only-missing-exe', '            if candidate is None:',
      '            if True:', 'SingletonExit', 'test_observed_worker_executable_never_uses_singleton_shortcut'),
     ('singleton-terminal-state', "fields[0] in (b'Z', b'X') and fields[17] == b'1'",
@@ -38,7 +44,7 @@ IDENTITY_MUTANTS = [
      'SingletonExit', 'test_singleton_read_failure_retries_without_repinning'),
     ('singleton-renew-budget', 'if sample is not None and exit_deadline is None:',
      'if sample is not None:', 'SingletonExit', 'test_singleton_stat_retries_share_the_exit_budget'),
-    ('singleton-stat-pid', "not data.startswith(pid_prefix, 0, end) or",
+    ('singleton-stat-pid', 'not data.startswith(pid_prefix, 0, end) or',
      '', 'SingletonExit', 'test_stat_pid_and_numeric_fields_are_validated'),
     ('singleton-stat-parent', 'not fields[1].isdigit() or', '',
      'SingletonExit', 'test_stat_pid_and_numeric_fields_are_validated'),

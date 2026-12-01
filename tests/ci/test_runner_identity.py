@@ -3,6 +3,7 @@ import errno
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -274,6 +275,53 @@ os.readlink = _fixture_readlink
         self.assertIsNone(daemon.poll())
         self.assertFalse((witness.state / 'gap').exists())
         self.assertEqual((witness.state / 'jobs-seen').read_text(), '0\n')
+
+
+# Reader bodies from 999b222 (worker_identity.py blob d3a80f2).
+
+
+def _base_incarnation(entry):
+    # comm may contain spaces and closing parentheses. Fields after the final
+    # ')' start at state; PPID and starttime distinguish reparenting/PID reuse.
+    fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+    return fields[1], fields[19]
+
+
+def _base_terminal_record(entry):
+    # Validate the fields used as exit evidence, including the PID/TID. As with
+    # incarnation(), comm can contain spaces and closing parentheses.
+    prefix, separator, tail = (entry / 'stat').read_text().rpartition(')')
+    fields = tail.split()
+    if (not separator or not prefix.startswith(entry.name + ' (') or
+            len(fields) < 20 or len(fields[0]) != 1 or
+            not re.fullmatch(r'[0-9]+', fields[1]) or
+            not re.fullmatch(r'[0-9]+', fields[19])):
+        raise ValueError('invalid terminal process record')
+    return fields[0], fields[1], fields[19]
+
+
+def _base_singleton_record(pid_prefix, fd):
+    """Sample a terminal, single-thread leader, or leave the full proof to run."""
+    # One bounded binary read: no TextIO buffering/decoding, EOF read or task
+    # directory lookup. comm is arbitrary bytes (including ')' and newlines).
+    # Offset zero restarts the proc seq_file on each call; proc_single_show
+    # looks up the task from the inode's struct pid again. Keeping this fd
+    # also prevents a recycled numeric PID from changing the proc inode.
+    data = os.pread(fd, 4096, 0)
+    if len(data) == 4096 or not data.endswith(b'\n'):
+        raise ValueError('incomplete terminal process record')
+    end = data.rfind(b')')
+    # Only fields through starttime are used. Limit splitting the ignored
+    # suffix, and keep the validated pin as bytes across the two samples.
+    fields = data[end + 1:].split(None, 20)
+    if (end < 0 or not data.startswith(pid_prefix, 0, end) or
+            len(fields) < 20 or len(fields[0]) != 1 or
+            not fields[1].isdigit() or not fields[19].isdigit() or
+            not fields[17].isdigit()):
+        raise ValueError('invalid terminal process record')
+    if fields[0] in (b'Z', b'X') and fields[17] == b'1':
+        return fields[0], fields[1], fields[19]
+    return None
 
 
 class WorkerIdentity(unittest.TestCase):
@@ -816,7 +864,7 @@ os.listdir = _with_vanished_sibling
         helper = self.base / 'worker_identity.py'
         code = '''
 _fixture_iterdir = Path.iterdir
-_fixture_read_text = Path.read_text
+_fixture_read_bytes = Path.read_bytes
 _fixture_reads = {}
 def _fault_iterdir(path):
     entries = list(_fixture_iterdir(path))
@@ -829,8 +877,8 @@ def _fault_iterdir(path):
             if count % 2 == 0:
                 entries = [item for item in entries if item.name != '303']
     return iter(entries)
-def _fault_read_text(path, *args, **kwargs):
-    value = _fixture_read_text(path, *args, **kwargs)
+def _fault_read_bytes(path, *args, **kwargs):
+    value = _fixture_read_bytes(path, *args, **kwargs)
     if path.name == 'stat' and path.parent.name == '202':
         if FAULT == 'stat-denied' and path.parent.parent.name == 'task':
             raise PermissionError('synthetic stat denial')
@@ -839,17 +887,17 @@ def _fault_read_text(path, *args, **kwargs):
             _fixture_reads[path] = count
             if ((FAULT in ('starttime', 'starttime-once') and count == 1) or
                     (FAULT == 'late-starttime' and count >= 3)):
-                value = value.rstrip().rsplit(' ', 1)[0] + f' {100 + count}\\n'
+                value = value.rstrip().rsplit(b' ', 1)[0] + f' {100 + count}\\n'.encode('ascii')
     if path.name == 'stat' and path.parent.name == '303':
         count = _fixture_reads.get(path, 0) + 1
         _fixture_reads[path] = count
         if FAULT == 'thread-starttime':
-            value = value.rstrip().rsplit(' ', 1)[0] + f' {101 + count}\\n'
+            value = value.rstrip().rsplit(b' ', 1)[0] + f' {101 + count}\\n'.encode('ascii')
         if FAULT == 'thread-live-second' and count % 2 == 0:
-            value = value.replace(' Z ', ' S ')
+            value = value.replace(b' Z ', b' S ')
     return value
 Path = type('FixturePath', (type(Path()),),
-            {'iterdir': _fault_iterdir, 'read_text': _fault_read_text})
+            {'iterdir': _fault_iterdir, 'read_bytes': _fault_read_bytes})
 PROC = Path(PROC)
 '''.replace('FAULT', repr(fault))
         body = helper.read_text().replace('def workers(', code + '\n\ndef workers(', 1)
@@ -1125,6 +1173,150 @@ def workers(expected=None, proc=None):
         self.assertIn('REFUSE: Worker identity unavailable', result.stderr)
         self.assertEqual(result.stdout, '')
 
+    def assert_binary_comm_probe(self, entry, expected):
+        record = entry / 'stat'
+        prefix, tail = record.read_bytes().rsplit(b')', 1)
+        record.write_bytes(prefix.split(b' (', 1)[0] + b' (\xff\xfe) \xc3(\x80 )' + tail)
+        self.assert_probe_status(expected)
+
+    def assert_probe_status(self, expected):
+        result = subprocess.run([sys.executable, '-I', '-S',
+                                 str(self.base / 'worker_identity.py'),
+                                 '--probe', str(self.install), str(os.getuid() or 1001)],
+                                capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_probe_ignores_non_utf8_comm_on_unrelated_process(self):
+        unrelated = self.process('101', self.binary)
+        self.terminal_group(unrelated)
+        self.assert_binary_comm_probe(unrelated, 10)
+
+    def test_probe_ignores_non_utf8_comm_on_listener_thread(self):
+        executable = self.install / 'bin/Runner.Listener'
+        listener = self.process('201', executable, comm='Runner.Listener')
+        self.terminal_group(listener, thread_state='S')
+        thread = listener / 'task/303'
+        (thread / 'exe').symlink_to(executable)
+        self.assert_binary_comm_probe(thread, 10)
+
+    def test_probe_identifies_worker_with_non_utf8_comm(self):
+        _, worker = self.worker_pair()
+        self.assert_binary_comm_probe(worker, 0)
+
+    def test_probe_identifies_listener_with_non_utf8_comm(self):
+        listener, _ = self.worker_pair()
+        self.assert_binary_comm_probe(listener, 0)
+
+    def test_probe_refuses_stat_without_closing_parenthesis(self):
+        _, worker = self.worker_pair()
+        record = worker / 'stat'
+        record.write_bytes(record.read_bytes().replace(b')', b''))
+        self.assert_probe_status(2)
+
+    def test_probe_refuses_non_utf8_starttime(self):
+        _, worker = self.worker_pair()
+        record = worker / 'stat'
+        prefix, _ = record.read_bytes().rstrip().rsplit(b' ', 1)
+        record.write_bytes(prefix + b' \xff\n')
+        self.assert_probe_status(2)
+
+    def test_stat_readers_match_base_except_for_non_utf8_comm(self):
+        module = self.helper()
+        entry = self.process('202', self.binary)
+        record = entry / 'stat'
+        fields = [b'Z', b'201', b'7', b'8'] + [b'0'] * 13 + [b'1', b'0', b'100']
+        minimum = b' ' + b' '.join(fields)
+        full = minimum + b' 4096' + b' -1' * 29
+        cases = [
+            ('minimum fields', minimum + b'\n'),
+            ('52 fields', full + b'\n'),
+            ('trailing space', full + b' \n'),
+            ('trailing word', minimum + b' ignored\n'),
+            ('second newline', minimum + b'\n\n'),
+            ('newline before suffix', minimum + b'\nignored\n'),
+            ('tab before suffix', minimum + b'\tignored\n'),
+            ('tab after starttime', minimum + b'\t\n'),
+            ('CRLF after starttime', minimum + b'\r\n'),
+            ('non-UTF-8 suffix', minimum + b' \xff\n'),
+            ('NUL after starttime', minimum + b'\x00\n'),
+            ('NUL in suffix', minimum + b' \x00\n'),
+            ('tab separator', full.replace(b' 7 8 ', b' 7\t8 ') + b'\n'),
+            ('double-space separator', full.replace(b' 7 8 ', b' 7  8 ') + b'\n'),
+            ('NBSP separator', full.replace(b' 7 8 ', b' 7\xc2\xa08 ') + b'\n'),
+            ('word in field 5', minimum.replace(b' 7 ', b' ignored ') + b'\n'),
+            ('signed unused field', minimum.replace(b' 7 ', b' +7 ') + b'\n'),
+            ('non-UTF-8 field 5', minimum.replace(b' 7 ', b' \xff ') + b'\n'),
+            ('no final newline', minimum),
+            ('short record', minimum.rsplit(b' ', 1)[0] + b'\n'),
+            ('just closing parenthesis', b''),
+        ]
+        for control in (b'\x1c', b'\x1d', b'\x1e', b'\x1f'):
+            cases.append((f'{control!r} as field', minimum.replace(b' 7 ', b' ' + control + b' ') + b'\n'))
+            for start in (b'100', b'101'):
+                tail = full.replace(b' 7 8 ', b' 7' + control + b'8 ')
+                cases.append((f'{control!r} as separator with starttime {start!r}',
+                              tail.replace(b' 100 ', b' ' + start + b' ') + b'\n'))
+
+        for index, tokens in (
+            (0, (b'S', b'X', b'Q', b'RS', b'\xff', b'\xc3\xa9')),
+            (1, (b'0', b'+201', b'-1', b'\xd9\xa1', b'2147483647', b'2147483648')),
+            (17, (b'0', b'2', b'01', b'+1', b'2147483648')),
+            (19, (b'+100', b'-1', b'100ignored', b'\xff', b'0' * 18 + b'100',
+                  b'18446744073709551615', b'18446744073709551616',
+                  b'00018446744073709551616', b'9' * 100)),
+        ):
+            for token in tokens:
+                changed = fields.copy()
+                changed[index] = token
+                cases.append((f'field {index + 3} = {token!r}', b' ' + b' '.join(changed) + b'\n'))
+
+        def outcome(reader, singleton):
+            try:
+                if singleton:
+                    with record.open('rb') as handle:
+                        return reader(b'202 (', handle.fileno())
+                return reader(entry)
+            except (ValueError, IndexError) as error:
+                return type(error)
+
+        readers = ((_base_incarnation, module.incarnation, False),
+                   (_base_terminal_record, module.terminal_record, False),
+                   (_base_singleton_record, module.singleton_record, True))
+
+        def compare(label, actual, expected):
+            for base, current, singleton in readers:
+                with self.subTest(case=label, reader=current.__name__):
+                    record.write_bytes(expected)
+                    base_result = outcome(base, singleton)
+                    record.write_bytes(actual)
+                    self.assertEqual(outcome(current, singleton), base_result)
+
+        names = (
+            (b'job ) name', b'job ) name'),
+            (b'job (\xc3\xa9)\r\n name', b'job (\xc3\xa9)\r\n name'),
+            (b'job )\xff\xfe(\n\x1c', b'plain'),
+        )
+        for label, tail in cases:
+            for name, base_name in names:
+                actual = b'202 (' + name + b')' + tail
+                expected = b'202 (' + base_name + b')' + tail
+                compare((label, name), actual, expected)
+
+        for label, data in (
+            ('mismatched header PID', b'999 (job)' + minimum + b'\n'),
+            ('invalid byte before opening parenthesis', b'202 \xff(job)' + minimum + b'\n'),
+            ('invalid byte with no opening parenthesis', b'202 \xffjob)' + minimum + b'\n'),
+            ('missing opening parenthesis', b'202 job)' + minimum + b'\n'),
+            ('missing closing parenthesis', b'202 (job' + minimum + b'\n'),
+            ('invalid byte with no closing parenthesis', b'202 (\xffjob' + minimum + b'\n'),
+            ('empty record', b''),
+        ):
+            compare(label, data, data)
+        for size in (4095, 4096, 4097):
+            prefix = b'202 (job)' + minimum
+            data = prefix.ljust(size - 1) + b'\n'
+            compare(f'{size}-byte record', data, data)
+
     def test_shared_scanner_ignores_comm_and_rejects_changed_incarnation(self):
         module = self.helper()
         fake = self.lookalike()
@@ -1144,6 +1336,29 @@ def workers(expected=None, proc=None):
         module.incarnation = changed
         with self.assertRaisesRegex(ValueError, 'identity changed'):
             module.workers()
+
+    def test_probe_rejects_starttime_change_with_later_numeric_fields(self):
+        _, worker = self.worker_pair()
+        record = worker / 'stat'
+        original = record.read_bytes().removesuffix(b'\n')
+        record.write_bytes(original + b' 4096' + b' 0' * 29 + b'\n')
+        module = self.helper()
+        read_bytes = Path.read_bytes
+        reads = 0
+
+        def changed(path):
+            nonlocal reads
+            data = read_bytes(path)
+            if path == record:
+                reads += 1
+                if reads == 2:
+                    return data.replace(b' 100 4096 ', b' 101 4096 ')
+            return data
+
+        with mock.patch.object(Path, 'read_bytes', changed):
+            with self.assertRaisesRegex(ValueError, 'process identity changed'):
+                module.workers()
+        self.assertEqual(reads, 2)
 
     def test_garbage_guest_identity_config_refuses_before_mutation(self):
         self.config.write_text('RUNNER_DIR=relative\n')
@@ -1418,7 +1633,7 @@ def workers(expected=None, proc=None):
         added = child / 'task/304'
         added.mkdir()
         self.teardown_record(added, start='102')
-        original = Path.read_text
+        original = Path.read_bytes
         for fault in ('new', 'live'):
             for missing in (False, True):
                 with self.subTest(fault=fault, missing=missing):
@@ -1436,7 +1651,7 @@ def workers(expected=None, proc=None):
                             raise FileNotFoundError('synthetic vanished leader stat')
                         return original(path, *args, **kwargs)
                     clock.sleep.reset_mock()
-                    with mock.patch.object(Path, 'read_text', read):
+                    with mock.patch.object(Path, 'read_bytes', read):
                         with self.assertRaisesRegex(ValueError, 'terminal (process group|task leader).*changed'):
                             module.workers()
                     clock.sleep.assert_not_called()
@@ -1493,7 +1708,7 @@ def workers(expected=None, proc=None):
 
     def test_teardown_malformed_or_denied_evidence_never_retries(self):
         child, module, _, clock = self.teardown_fixture()
-        original = Path.read_text
+        original = Path.read_bytes
         for fault in ('name', 'stat', 'task-denied', 'stat-denied'):
             with self.subTest(fault=fault):
                 def sequence(index):
@@ -1506,12 +1721,12 @@ def workers(expected=None, proc=None):
                 def read(path, *args, **kwargs):
                     if path == child / 'task/303/stat' and len(reads) == 2:
                         if fault == 'stat':
-                            return 'malformed synthetic record'
+                            return b'malformed synthetic record'
                         if fault == 'stat-denied':
                             raise PermissionError(errno.EACCES, 'synthetic stat denial')
                     return original(path, *args, **kwargs)
                 error = PermissionError if fault.endswith('denied') else ValueError
-                with mock.patch.object(Path, 'read_text', read), self.assertRaises(error):
+                with mock.patch.object(Path, 'read_bytes', read), self.assertRaises(error):
                     module.workers()
                 clock.sleep.assert_not_called()
 

@@ -5,6 +5,7 @@ Configuration is protected; runner binaries may remain job-writable for upstream
 self-update. This is executable path/parent identity, NOT binary attestation.
 """
 import errno
+import locale
 import os
 from pathlib import Path
 import re
@@ -133,10 +134,23 @@ def identity(expected=None, expected_uid=None):
     return worker, listener
 
 
+def stat_text_parts(prefix, tail):
+    # Only bytes inside the first '(' and last ')' are opaque. With no
+    # closing delimiter, rpartition leaves the entire record in tail.
+    header, opening, _ = prefix.partition(b'(')
+    encoding = locale.getpreferredencoding(False)  # Path.read_text's default
+    return (header + opening).decode(encoding), tail.decode(encoding)
+
+
 def incarnation(entry):
     # comm may contain spaces and closing parentheses. Fields after the final
     # ')' start at state; PPID and starttime distinguish reparenting/PID reuse.
-    fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+    record = (entry / 'stat').read_bytes()
+    prefix, separator, tail = record.rpartition(b')')
+    _, tail = stat_text_parts(prefix, tail)
+    if not separator:
+        raise IndexError('list index out of range')
+    fields = tail.split()
     return fields[1], fields[19]
 
 
@@ -186,7 +200,8 @@ class ExeReads:
 def terminal_record(entry):
     # Validate the fields used as exit evidence, including the PID/TID. As with
     # incarnation(), comm can contain spaces and closing parentheses.
-    prefix, separator, tail = (entry / 'stat').read_text().rpartition(')')
+    prefix, separator, tail = (entry / 'stat').read_bytes().rpartition(b')')
+    prefix, tail = stat_text_parts(prefix, tail)
     fields = tail.split()
     if (not separator or not prefix.startswith(entry.name + ' (') or
             len(fields) < 20 or len(fields[0]) != 1 or
