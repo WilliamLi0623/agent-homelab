@@ -34,17 +34,17 @@ type gatewayConfig struct {
 
 func main() {
 	listenAddress := flag.String("listen", "", "private HTTP listen address; defaults to MCP_GATEWAY_LISTEN or loopback")
-	databasePath := flag.String("database", "", "Controller SQLite path; defaults to MCP_GATEWAY_DATABASE")
+	databasePath := flag.String("database", "", "deprecated; production gateway uses the Controller API")
 	authToken := flag.String("token", "", "Bearer token; defaults to MCP_GATEWAY_TOKEN")
-	controllerURL := flag.String("controller", "", "optional Controller URL; defaults to MCP_GATEWAY_CONTROLLER_URL")
-	controllerToken := flag.String("controller-token", "", "optional Controller Bearer token; defaults to MCP_GATEWAY_CONTROLLER_TOKEN")
+	controllerURL := flag.String("controller", "", "Controller URL; defaults to MCP_GATEWAY_CONTROLLER_URL")
+	controllerToken := flag.String("controller-token", "", "Controller service token; defaults to MCP_GATEWAY_CONTROLLER_TOKEN")
 	flag.Parse()
 
 	config, err := loadGatewayConfig(func(name string) string { return os.Getenv(name) }, *listenAddress, *databasePath, *authToken, *controllerURL, *controllerToken)
 	if err != nil {
 		log.Fatal(err)
 	}
-	handler, closeStore, err := newHandler(config)
+	handler, closeStore, err := newProductionHandler(config)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -85,9 +85,6 @@ func loadGatewayConfig(getenv func(string) string, flagListen, flagDatabase, fla
 	if databasePath == "" {
 		databasePath = strings.TrimSpace(getenv("MCP_GATEWAY_DATABASE"))
 	}
-	if databasePath == "" {
-		return gatewayConfig{}, fmt.Errorf("MCP_GATEWAY_DATABASE is required")
-	}
 	authToken := strings.TrimSpace(flagToken)
 	if authToken == "" {
 		authToken = strings.TrimSpace(getenv("MCP_GATEWAY_TOKEN"))
@@ -106,9 +103,9 @@ func loadGatewayConfig(getenv func(string) string, flagListen, flagDatabase, fla
 	if controllerURL == "" {
 		controllerURL = strings.TrimSpace(getenv("MCP_GATEWAY_CONTROLLER_URL"))
 	}
-	controllerToken := strings.TrimSpace(flagControllerToken)
+	controllerToken := flagControllerToken
 	if controllerToken == "" {
-		controllerToken = strings.TrimSpace(getenv("MCP_GATEWAY_CONTROLLER_TOKEN"))
+		controllerToken = getenv("MCP_GATEWAY_CONTROLLER_TOKEN")
 	}
 	principalsFile := strings.TrimSpace(getenv("MCP_GATEWAY_PRINCIPALS_FILE"))
 	return gatewayConfig{ListenAddress: listenAddress, DatabasePath: databasePath, AuthToken: authToken, ControllerURL: controllerURL, ControllerToken: controllerToken, PrincipalsFile: principalsFile}, nil

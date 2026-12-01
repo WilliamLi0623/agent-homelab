@@ -1,0 +1,282 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
+	"github.com/WilliamLi0623/agent-homelab/internal/safehttp"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
+)
+
+const remoteReplyLimit = 1 << 20
+
+var remoteBearerPattern = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+var remoteEventPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,256}$`)
+
+// RemoteController is the production gateway's only task backend. It has no
+// SQLite handle, local continuation ledger or scheduler and never retries a POST.
+type RemoteController struct {
+	baseURL string
+	token   string
+	client  *http.Client
+}
+
+func NewRemoteController(rawURL, token string) (*RemoteController, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, errors.New("invalid Controller endpoint")
+	}
+	if u.Scheme == "http" {
+		ip := net.ParseIP(u.Hostname())
+		if u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return nil, errors.New("Controller endpoint requires HTTPS outside loopback")
+		}
+	}
+	if len(token) < 32 || !remoteBearerPattern.MatchString(token) {
+		return nil, errors.New("a valid Controller service token is required")
+	}
+	return &RemoteController{baseURL: strings.TrimRight(u.String(), "/"), token: token, client: &http.Client{Timeout: 110 * time.Second}}, nil
+}
+
+func NewRemoteServer(remote *RemoteController) (*Server, error) {
+	if remote == nil {
+		return nil, errors.New("Controller API backend is required")
+	}
+	return &Server{remote: remote}, nil
+}
+
+func remoteID(value string) bool {
+	if value == "" || len(value) > 128 || value == "." || value == ".." {
+		return false
+	}
+	for _, c := range value {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func remoteTask(task Task, expected string) bool {
+	return remoteID(task.ID) && (expected == "" || task.ID == expected) && !empty(task.Repository, task.BaseRef, task.Objective, task.State, task.ExecutionClass)
+}
+
+func remoteArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(raw) > remoteReplyLimit || len(trimmed) == 0 || trimmed[0] != '{' || jsonstrict.Check(raw) != nil {
+		return ErrInvalidArguments
+	}
+	return decodeArguments(raw, dst)
+}
+
+func invalidRemoteReply() error { return errors.New("Controller response does not match the request") }
+
+func (c *RemoteController) CallTool(ctx context.Context, name string, args json.RawMessage) (any, error) {
+	switch name {
+	case "submit_task":
+		var in submitTaskArguments
+		if remoteArgs(args, &in) != nil || empty(in.Repository, in.BaseRef, in.Objective, in.IdempotencyKey) {
+			return nil, ErrInvalidArguments
+		}
+		var out SubmitTaskResult
+		status, err := c.exchange(ctx, http.MethodPost, "/v1/tasks", in, &out)
+		if err != nil {
+			return nil, err
+		}
+		if (status != http.StatusOK && status != http.StatusCreated) || !remoteTask(out.Task, "") || out.Task.Repository != in.Repository || out.Task.BaseRef != in.BaseRef || out.Task.Objective != in.Objective {
+			return nil, invalidRemoteReply()
+		}
+		out.Created = status == http.StatusCreated
+		return out, nil
+	case "list_tasks":
+		if remoteArgs(args, &struct{}{}) != nil {
+			return nil, ErrInvalidArguments
+		}
+		var out ListTasksResult
+		status, err := c.exchange(ctx, http.MethodGet, "/v1/tasks", nil, &out)
+		if err != nil {
+			return nil, err
+		}
+		if status != http.StatusOK || out.Tasks == nil {
+			return nil, invalidRemoteReply()
+		}
+		seen := map[string]bool{}
+		for _, task := range out.Tasks {
+			if !remoteTask(task, "") || seen[task.ID] {
+				return nil, invalidRemoteReply()
+			}
+			seen[task.ID] = true
+		}
+		return out, nil
+	case "get_task", "cancel_task", "get_task_events", "retry_task":
+		var in taskArguments
+		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) {
+			return nil, ErrInvalidArguments
+		}
+		path := "/v1/tasks/" + url.PathEscape(in.TaskID)
+		switch name {
+		case "get_task":
+			var out GetTaskResult
+			status, err := c.exchange(ctx, http.MethodGet, path, nil, &out)
+			if err != nil {
+				return nil, err
+			}
+			if status != http.StatusOK || !remoteTask(out.Task, in.TaskID) {
+				return nil, invalidRemoteReply()
+			}
+			return out, nil
+		case "cancel_task":
+			var out CancelTaskResult
+			status, err := c.exchange(ctx, http.MethodPost, path+"/cancel", struct{}{}, &out)
+			if err != nil {
+				return nil, err
+			}
+			if (status != http.StatusOK && status != http.StatusAccepted) || !remoteTask(out.Task, in.TaskID) {
+				return nil, invalidRemoteReply()
+			}
+			out.Pending = status == http.StatusAccepted
+			return out, nil
+		case "get_task_events":
+			var out GetTaskEventsResult
+			status, err := c.exchange(ctx, http.MethodGet, path+"/events", nil, &out)
+			if err != nil {
+				return nil, err
+			}
+			if status != http.StatusOK || out.Events == nil {
+				return nil, invalidRemoteReply()
+			}
+			for i := range out.Events {
+				event := &out.Events[i]
+				if !remoteEventPattern.MatchString(event.ID) || empty(event.Type, event.CreatedAt) || (event.TaskID != "" && event.TaskID != in.TaskID) {
+					return nil, invalidRemoteReply()
+				}
+				event.TaskID = in.TaskID
+			}
+			return out, nil
+		default:
+			return c.attempt(ctx, path+"/retry", in.TaskID, struct{}{})
+		}
+	case "start_attempt":
+		var in startAttemptArguments
+		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) {
+			return nil, ErrInvalidArguments
+		}
+		return c.attempt(ctx, "/v1/tasks/"+url.PathEscape(in.TaskID)+"/attempts", in.TaskID, map[string]string{"profile": in.Profile})
+	case "send_message":
+		var in sendMessageArguments
+		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) || empty(in.Body) {
+			return nil, ErrInvalidArguments
+		}
+		var message Message
+		status, err := c.exchange(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(in.TaskID)+"/messages", map[string]string{"body": in.Body}, &message)
+		if err != nil {
+			return nil, err
+		}
+		if status != http.StatusCreated || !remoteID(message.ID) || message.Role != "user" || (message.TaskID != "" && message.TaskID != in.TaskID) {
+			return nil, invalidRemoteReply()
+		}
+		message.TaskID = in.TaskID
+		return SendMessageResult{Message: message}, nil
+	case "continue_task":
+		var in continueTaskArguments
+		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) || !remoteID(in.AttemptID) || empty(in.Body, in.IdempotencyKey) || in.IdempotencyKey != strings.TrimSpace(in.IdempotencyKey) {
+			return nil, ErrInvalidArguments
+		}
+		var out ContinueTaskResult
+		status, err := c.exchange(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(in.TaskID)+"/turns", map[string]string{"attempt_id": in.AttemptID, "body": in.Body, "idempotency_key": in.IdempotencyKey}, &out, http.StatusConflict)
+		if err != nil {
+			return nil, err
+		}
+		if (status != http.StatusOK && status != http.StatusCreated && status != http.StatusAccepted && status != http.StatusConflict) || !remoteID(out.ID) || out.TaskID != in.TaskID || out.AttemptID != in.AttemptID || out.IdempotencyKey != in.IdempotencyKey || (status == http.StatusConflict && out.State != string(store.ContinuationRejected)) {
+			return nil, invalidRemoteReply()
+		}
+		switch out.State {
+		case string(store.ContinuationDelivered):
+			out.ErrorSummary = ""
+		case string(store.ContinuationRejected):
+			out.ErrorSummary = "continuation was refused"
+		case string(store.ContinuationUnknown):
+			out.ErrorSummary = "continuation outcome is unknown"
+		default:
+			return nil, invalidRemoteReply()
+		}
+		return out, nil
+	case "dispatch_task":
+		var in dispatchTaskArguments
+		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) || !remoteID(in.AttemptID) || empty(in.Prompt) || len(in.ValidationCommand) == 0 || empty(in.ValidationCommand[0]) {
+			return nil, ErrInvalidArguments
+		}
+		var out DispatchTaskResult
+		status, err := c.exchange(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(in.TaskID)+"/dispatch", map[string]any{"attempt_id": in.AttemptID, "prompt": in.Prompt, "validation_command": in.ValidationCommand}, &out)
+		if err != nil {
+			return nil, err
+		}
+		if (status != http.StatusOK && status != http.StatusAccepted) || out.TaskID != in.TaskID || out.AttemptID != in.AttemptID || !remoteID(out.ClaimID) || !remoteID(out.JobID) || out.VMID < 3000 || out.VMID > 3899 || out.State == "" {
+			return nil, invalidRemoteReply()
+		}
+		return out, nil
+	default:
+		return nil, ErrUnknownTool
+	}
+}
+
+func (c *RemoteController) attempt(ctx context.Context, path, taskID string, input any) (RetryTaskResult, error) {
+	var out RetryTaskResult
+	status, err := c.exchange(ctx, http.MethodPost, path, input, &out)
+	if err != nil {
+		return out, err
+	}
+	if (status != http.StatusOK && status != http.StatusCreated) || !remoteTask(out.Task, taskID) || !remoteID(out.Attempt.ID) || out.Attempt.Number < 1 || empty(out.Attempt.State, out.Attempt.ModelProfile) {
+		return RetryTaskResult{}, invalidRemoteReply()
+	}
+	return out, nil
+}
+
+func (c *RemoteController) exchange(ctx context.Context, method, path string, input, output any, acceptedErrors ...int) (int, error) {
+	var body io.Reader
+	if input != nil {
+		encoded, err := json.Marshal(input)
+		if err != nil || len(encoded) > remoteReplyLimit {
+			return 0, ErrInvalidArguments
+		}
+		body = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return 0, errors.New("cannot create Controller request")
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/json")
+	if input != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := safehttp.NoRedirect(c.client).Do(req)
+	if err != nil {
+		return 0, controllerRequestError{cause: err}
+	}
+	defer resp.Body.Close()
+	accepted := resp.StatusCode >= 200 && resp.StatusCode < 300
+	for _, status := range acceptedErrors {
+		accepted = accepted || resp.StatusCode == status
+	}
+	if !accepted {
+		return resp.StatusCode, fmt.Errorf("Controller returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, remoteReplyLimit+1))
+	trimmed := bytes.TrimSpace(data)
+	if err != nil || len(data) > remoteReplyLimit || len(trimmed) == 0 || trimmed[0] != '{' || jsonstrict.Check(data) != nil || json.Unmarshal(data, output) != nil {
+		return resp.StatusCode, errors.New("invalid or oversized Controller response")
+	}
+	return resp.StatusCode, nil
+}

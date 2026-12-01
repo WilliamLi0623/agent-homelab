@@ -7,12 +7,13 @@ import (
 	"strings"
 )
 
-// Mode is the fixed account-quota state used to resolve a role route.
+// Mode identifies a quota-driven route or an explicitly configured worker route.
 type Mode string
 
 const (
 	ModeNormal        Mode = "normal"
 	ModeQuotaFallback Mode = "quota_fallback"
+	ModeFixedGLM      Mode = "fixed_glm"
 )
 
 // Role identifies the kind of work, not a user-selectable model strategy.
@@ -50,6 +51,9 @@ type RouteConfig struct {
 	OpenAI RouteSettings
 	Spark  RouteSettings
 	GLM    RouteSettings
+	// FixedWorkerMode selects the operator-configured worker model. The empty
+	// value retains quota-driven selection; fixed_glm is independent of quota.
+	FixedWorkerMode Mode
 }
 
 // ResolvedRoute is a validated immutable snapshot suitable for persisting on
@@ -78,6 +82,8 @@ func ValidateResolvedRoute(route ResolvedRoute) error {
 	switch route.Mode {
 	case ModeNormal:
 		config.OpenAI = settings
+	case ModeFixedGLM:
+		config.GLM = settings
 	case ModeQuotaFallback:
 		switch route.Role {
 		case RoleOrchestrator:
@@ -128,6 +134,12 @@ func Resolve(mode Mode, role Role, config RouteConfig) (ResolvedRoute, error) {
 		}
 		settings = config.OpenAI
 		expected = RouteSettings{Provider: "openai", Model: "gpt-6-luna", WireAPI: WireAPIResponses, ReasoningEffort: "high"}
+	case ModeFixedGLM:
+		if role != RoleWorker {
+			return ResolvedRoute{}, fmt.Errorf("fixed GLM routing is only available for the worker role")
+		}
+		settings = config.GLM
+		expected = RouteSettings{Provider: "cch", Model: "glm-5.3-flash", WireAPI: WireAPIChatCompletions, ReasoningEffort: "max"}
 	case ModeQuotaFallback:
 		switch role {
 		case RoleOrchestrator:

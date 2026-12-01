@@ -120,8 +120,11 @@ func validateRoutingState(state RoutingState) error {
 }
 
 func validateAttemptRoute(route AttemptRouteSnapshot) error {
-	if route.Mode != "normal" && route.Mode != "quota_fallback" {
+	if route.Mode != "normal" && route.Mode != "quota_fallback" && route.Mode != "fixed_glm" {
 		return fmt.Errorf("%w: unsupported mode %q", ErrInvalidRoutingState, route.Mode)
+	}
+	if route.Mode == "fixed_glm" && (route.Role != "worker" || route.Provider != "cch" || route.Model != "glm-5.3-flash" || route.WireAPI != "chat-completions" || route.ReasoningEffort != "max") {
+		return fmt.Errorf("%w: invalid fixed GLM worker policy", ErrInvalidRoutingState)
 	}
 	if route.Generation < 1 || route.Role == "" || route.Provider == "" || route.Model == "" || route.WireAPI == "" || route.ReasoningEffort == "" {
 		return fmt.Errorf("%w: incomplete route snapshot", ErrInvalidRoutingState)

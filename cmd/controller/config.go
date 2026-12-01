@@ -214,6 +214,19 @@ func loadRouteConfig() (modelrouter.RouteConfig, error) {
 	cchBase := strings.TrimSpace(os.Getenv("CODEX_CCH_ROUTE_BASE_URL"))
 	cchSecret := strings.TrimSpace(os.Getenv("CODEX_CCH_ROUTE_SECRET_NAME"))
 	cchKey := strings.TrimSpace(os.Getenv("CODEX_CCH_ROUTE_SECRET_KEY"))
+	if fixed := os.Getenv("CODEX_CONTROLLER_WORKER_MODEL"); fixed != "" {
+		if fixed != "glm-5.3-flash" {
+			return modelrouter.RouteConfig{}, fmt.Errorf("CODEX_CONTROLLER_WORKER_MODEL must be glm-5.3-flash when set")
+		}
+		config := modelrouter.RouteConfig{
+			FixedWorkerMode: modelrouter.ModeFixedGLM,
+			GLM:             modelrouter.RouteSettings{Provider: "cch", Model: "glm-5.3-flash", WireAPI: modelrouter.WireAPIChatCompletions, ReasoningEffort: "max", BaseURL: cchBase, SecretName: cchSecret, SecretKey: cchKey},
+		}
+		if _, err := modelrouter.Resolve(modelrouter.ModeFixedGLM, modelrouter.RoleWorker, config); err != nil {
+			return modelrouter.RouteConfig{}, fmt.Errorf("fixed GLM worker route is not configured: %w", err)
+		}
+		return config, nil
+	}
 	configured := openAIBase != "" || openAISecret != "" || openAIKey != "" || cchBase != "" || cchSecret != "" || cchKey != ""
 	if !configured {
 		return modelrouter.RouteConfig{}, nil

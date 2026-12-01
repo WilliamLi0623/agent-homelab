@@ -844,7 +844,7 @@ func (s *Server) appendMessage(writer http.ResponseWriter, request *http.Request
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "append task message failed"})
 		return
 	}
-	writeJSON(writer, http.StatusCreated, map[string]string{"id": message.ID, "role": message.Role})
+	writeJSON(writer, http.StatusCreated, map[string]string{"id": message.ID, "task_id": message.TaskID, "role": message.Role, "created_at": message.CreatedAt.Format(time.RFC3339Nano)})
 }
 
 func (s *Server) listMessages(writer http.ResponseWriter, request *http.Request) {
@@ -1087,6 +1087,17 @@ func workerRoleMarker(profile, modelProfile string) (string, error) {
 }
 
 func (s *Server) resolveWorkerRoute(ctx context.Context) (modelrouter.ResolvedRoute, error) {
+	if s.routeConfig.FixedWorkerMode != "" {
+		if s.routeConfig.FixedWorkerMode != modelrouter.ModeFixedGLM {
+			return modelrouter.ResolvedRoute{}, errors.New("unsupported fixed worker routing mode")
+		}
+		route, err := modelrouter.Resolve(s.routeConfig.FixedWorkerMode, modelrouter.RoleWorker, s.routeConfig)
+		if err != nil {
+			return modelrouter.ResolvedRoute{}, err
+		}
+		route.Generation = 1
+		return route, modelrouter.ValidateResolvedRoute(route)
+	}
 	state, err := s.store.GetRoutingState(ctx)
 	if err != nil {
 		if errors.Is(err, store.ErrRoutingStateNotFound) {
