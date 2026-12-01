@@ -38,8 +38,17 @@ func TestSessionSchemaMigrationCreatesDistinctEntitiesAndConstraints(t *testing.
 	if got, want := schemaMigrations[len(schemaMigrations)-1].Version, migrationVersion; got != want {
 		t.Errorf("migration head = %d, recorded head = %d", got, want)
 	}
-	if len(schemaMigrations) < 2 || schemaMigrations[len(schemaMigrations)-1].Version != schemaMigrations[len(schemaMigrations)-2].Version+1 {
-		t.Errorf("session migration version %d does not immediately follow prior migration", schemaMigrations[len(schemaMigrations)-1].Version)
+	if len(schemaMigrations) < 2 {
+		t.Fatal("migration history missing")
+	}
+	for i := 1; i < len(schemaMigrations); i++ {
+		prior, current := schemaMigrations[i-1].Version, schemaMigrations[i].Version
+		if current != prior+1 && !(prior == 20 && current == 22) {
+			t.Errorf("unexpected migration gap %d -> %d", prior, current)
+		}
+		if current == 21 {
+			t.Fatal("reserved historical Session migration21 must not be applied")
+		}
 	}
 
 	if _, err := store.db.Exec(`

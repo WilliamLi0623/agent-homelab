@@ -45,7 +45,7 @@ func revivalRows(t *testing.T, db *sql.DB, query string) string {
 // Synthetic shape/counts only: this never opens a deployment database. Upgrade
 // must preserve every identity, occurrence and already consumed nonce and must
 // not infer what operation the old UNKNOWN rows represented.
-func TestRevivalMigration20PreservesTenFiveThreeLegacyUnknownRows(t *testing.T) {
+func TestRevivalMigration22PreservesTenFiveThreeLegacyUnknownRows(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "legacy19.sqlite")
 	raw := buildSchema19Database(t, path)
@@ -85,8 +85,12 @@ func TestRevivalMigration20PreservesTenFiveThreeLegacyUnknownRows(t *testing.T) 
 	}
 	defer db.Close()
 	var latest int
-	if err := db.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&latest); err != nil || latest != 20 {
+	if err := db.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&latest); err != nil || latest != 22 {
 		t.Fatalf("migration boundary latest=%d err=%v", latest, err)
+	}
+	var reserved int
+	if err := db.db.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version=21`).Scan(&reserved); err != nil || reserved != 0 {
+		t.Fatal("reserved migration21 applied", err)
 	}
 	for i := 0; i < 10; i++ {
 		attempt := fmt.Sprintf("legacy-attempt-%d", i)
