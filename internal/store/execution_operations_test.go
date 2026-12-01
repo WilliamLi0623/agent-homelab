@@ -14,7 +14,10 @@ import (
 func operationFixture(t *testing.T, attemptID string) (*Store, string) {
 	t.Helper()
 	database := newTestStore(t)
-	task := failedTask(t, database, "task-"+attemptID)
+	task, _, err := database.CreateTask(context.Background(), domain.NewTask("task-"+attemptID, "example.invalid/repo", "main", "active operation fixture", "operation-"+attemptID))
+	if err != nil {
+		t.Fatal(err)
+	}
 	insertAttempt(t, database, attemptID, task.ID, 1, domain.AttemptCreated)
 	return database, task.ID
 }
@@ -294,6 +297,26 @@ func TestReleaseAdmissionAndProgressWaitForConcurrentWriter(t *testing.T) {
 			}
 			if err = <-done; err != nil {
 				t.Fatal("writer wait failed", err)
+			}
+		})
+	}
+}
+
+// The admission matrix above deliberately varies handles on an active task.
+// Terminal tasks separately refuse fresh external effects, including a FAILED
+// task that previously happened to be used as an unrelated row fixture.
+func TestTerminalTaskCannotAcquireFreshExecutionOrCapacity(t *testing.T) {
+	for _, state := range []domain.TaskState{domain.TaskSucceeded, domain.TaskFailed, domain.TaskBlocked, domain.TaskCancelled} {
+		t.Run(string(state), func(t *testing.T) {
+			db, task := operationFixture(t, "terminal-attempt")
+			if _, err := db.db.Exec(`UPDATE tasks SET state=? WHERE id=?`, state, task); err != nil {
+				t.Fatal(err)
+			}
+			if _, created, err := db.BeginExecutionCreate(context.Background(), task, "terminal-attempt", "k3s", "job"); created || !errors.Is(err, ErrCancellationRequested) {
+				t.Fatalf("terminal CREATE admitted: created=%v err=%v", created, err)
+			}
+			if _, created, err := db.ClaimCapacity(context.Background(), CapacityClaimRequest{TaskID: task, AttemptID: "terminal-attempt", Generation: "generation", Priority: 1}); created || !errors.Is(err, ErrCancellationRequested) {
+				t.Fatalf("terminal capacity admitted: created=%v err=%v", created, err)
 			}
 		})
 	}

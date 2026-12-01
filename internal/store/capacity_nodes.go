@@ -111,6 +111,9 @@ func (s *Store) claimCapacityOnce(ctx context.Context, request CapacityClaimRequ
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := checkExecutionAdmission(ctx, tx, request.TaskID, request.AttemptID); err != nil {
+		return CapacityClaim{}, false, err
+	}
 	existing, err := scanCapacityClaim(tx.QueryRowContext(ctx, `
 		SELECT id, task_id, attempt_id, vmid, generation, priority, state, created_at
 		FROM capacity_nodes WHERE task_id = ? AND attempt_id = ?`, request.TaskID, request.AttemptID))
@@ -145,6 +148,9 @@ func (s *Store) claimCapacityOnce(ctx context.Context, request CapacityClaimRequ
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id, vmid, request.Generation, request.TaskID, request.AttemptID, request.Priority, CapacityClaimed, createdAt)
 	if err != nil {
 		return CapacityClaim{}, false, fmt.Errorf("insert capacity claim: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO execution_capacity_admissions(task_id,attempt_id,phase) VALUES(?,?,'RESERVED')`, request.TaskID, request.AttemptID); err != nil {
+		return CapacityClaim{}, false, fmt.Errorf("record local capacity reservation: %w", err)
 	}
 	claim := CapacityClaim{ID: id, TaskID: request.TaskID, AttemptID: request.AttemptID, VMID: vmid, Generation: request.Generation, Priority: request.Priority, State: CapacityClaimed, CreatedAt: createdAt}
 	if err := tx.Commit(); err != nil {

@@ -175,6 +175,9 @@ func (s *Store) BeginExecutionCreate(ctx context.Context, taskID, attemptID, exe
 	if hasHandle {
 		return existing, false, nil
 	}
+	if err := checkExecutionAdmission(ctx, tx, taskID, attemptID); err != nil {
+		return ExecutionHandle{}, false, err
+	}
 	// A release that reached a step beyond NONE without completing may have
 	// submitted a platform mutation. Releases recorded before migration 20
 	// never held the execution admission, so their unfinished progress is
@@ -214,13 +217,35 @@ func (s *Store) BeginExecutionOperation(ctx context.Context, externalID, kind, e
 	if externalID == "" || kind == "" || expectedState == "" || expectedState == ExecutionHandleUnknown {
 		return "", ErrExecutionHandleConflict
 	}
+	c, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer finish(false)
+	// The external ID is unique only per executor. Inside this immediate
+	// transaction (it holds the write lock, so nothing changes between this
+	// read and the write below) it must name exactly one handle: otherwise
+	// nothing is checked or written.
+	var handles int
+	var attempt string
+	if err = c.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(attempt_id), '') FROM execution_handles WHERE external_id=?`, externalID).Scan(&handles, &attempt); err != nil {
+		return "", err
+	}
+	if handles == 0 {
+		return "", ErrExecutionHandleNotFound
+	}
+	if handles > 1 {
+		return "", ErrExecutionHandleConflict
+	}
+	if err = checkCleanupAcquire(ctx, c, attempt, kind); err != nil {
+		return "", err
+	}
 	operationID := newStoreID("operation")
-	// One write-first statement: it waits for a concurrent writer like any
-	// other write. It acquires only when the external ID names exactly one
+	// The guarded write acquires only when the external ID names exactly one
 	// handle, and any release progress beyond NONE fences it: a completed one
 	// permanently, an unfinished one (for example a legacy DRAIN of unknown
 	// outcome that never held the admission) until it is reconciled.
-	result, err := s.db.ExecContext(ctx, `UPDATE execution_handles SET state = ?, op_id = ?, op_kind = ?
+	result, err := c.ExecContext(ctx, `UPDATE execution_handles SET state = ?, op_id = ?, op_kind = ?
  WHERE external_id = ? AND state = ? AND op_id = ''
  AND (SELECT COUNT(*) FROM execution_handles same WHERE same.external_id = execution_handles.external_id) = 1
  AND NOT EXISTS (
@@ -235,12 +260,13 @@ func (s *Store) BeginExecutionOperation(ctx context.Context, externalID, kind, e
 		return "", fmt.Errorf("count execution operation intent: %w", err)
 	}
 	if changed == 1 {
+		if err = finish(true); err != nil {
+			return "", err
+		}
 		return operationID, nil
 	}
-	if ambiguous, err := s.externalIDAmbiguous(ctx, externalID); err != nil {
+	if err = finish(false); err != nil {
 		return "", err
-	} else if ambiguous {
-		return "", ErrExecutionHandleConflict
 	}
 	handle, readErr := s.GetExecutionHandleByExternalID(ctx, externalID)
 	if errors.Is(readErr, ErrExecutionHandleNotFound) {
@@ -454,6 +480,9 @@ func (s *Store) beginExecutionRelease(ctx context.Context, taskID, attemptID str
 		return ExecutionAdmission{}, nil
 	} else if err != nil {
 		return ExecutionAdmission{}, fmt.Errorf("check attempt for release admission: %w", err)
+	}
+	if err := checkCleanupAcquire(ctx, tx, attemptID, ExecutionOperationRelease); err != nil {
+		return ExecutionAdmission{}, err
 	}
 	var id, externalID, state, operationID, kind string
 	err = tx.QueryRowContext(ctx, "SELECT id, external_id, state, op_id, op_kind FROM execution_handles WHERE attempt_id = ? ORDER BY id LIMIT 1", attemptID).Scan(&id, &externalID, &state, &operationID, &kind)
