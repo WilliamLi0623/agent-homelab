@@ -174,7 +174,14 @@ type kPod struct {
 	} `json:"metadata"`
 }
 
+// foreignType reports a Pod object that explicitly names another kind or API
+// version. List items may omit TypeMeta; an explicit foreign one is no evidence.
+func (p kPod) foreignType() bool {
+	return (p.Kind != "" && p.Kind != "Pod") || (p.APIVersion != "" && p.APIVersion != "v1")
+}
+
 type kPodList struct {
+	podListEvidence
 	Items []kPod `json:"items"`
 }
 
@@ -650,7 +657,7 @@ func (r *KubernetesRuntime) deleteAcknowledged(ctx context.Context, resourcePath
 		return err
 	}
 	if !reply.acknowledgesDeletion(kind, namespace, name, uid) {
-		return fmt.Errorf("%w: the reply does not acknowledge the deletion of %q", ErrUnknown, name)
+		return fmt.Errorf("%w: the reply does not acknowledge the deletion", ErrUnknown)
 	}
 	return nil
 }
@@ -757,11 +764,14 @@ func (r *KubernetesRuntime) workerPod(ctx context.Context, id, taskID, attemptID
 	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
 		return "", err
 	}
+	if !pods.complete(pods.Items != nil) {
+		return "", ErrUnknown
+	}
 	if len(pods.Items) == 0 {
 		return "", ErrWorkerNotReady
 	}
 	for _, pod := range pods.Items {
-		if !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+		if pod.foreignType() || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 			return "", errors.New("Kubernetes worker Pod identity mismatch")
 		}
 		ownedByJob := false

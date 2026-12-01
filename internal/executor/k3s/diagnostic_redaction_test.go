@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
 )
@@ -56,5 +58,54 @@ func TestKubernetesReplyDiagnosticsAreRedacted(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPodDeletionDiagnosticDoesNotEchoListName(t *testing.T) {
+	const marker = "synthetic-private-pod-name"
+	for _, kind := range []string{"Node", "Pod"} {
+		t.Run(kind, func(t *testing.T) {
+			var calls []string
+			lists := 0
+			r := ambiguousRuntime(func(req *http.Request) (*http.Response, error) {
+				calls = append(calls, req.Method+" "+req.URL.Path)
+				switch req.Method {
+				case http.MethodPatch:
+					return ambiguousReply(200, `{"kind":"Node","metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
+				case http.MethodGet:
+					lists++
+					if lists == 1 {
+						return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"`+marker+`","namespace":"codex","uid":"pod-uid"},"status":{"phase":"Running"}}]}`), nil
+					}
+					return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
+				case http.MethodDelete:
+					return ambiguousReply(200, `{"kind":"`+kind+`","metadata":{"name":"`+marker+`","namespace":"codex","uid":"pod-uid"}}`), nil
+				default:
+					t.Fatal("unexpected platform method")
+					return nil, nil
+				}
+			})
+			r.config.DrainPollInterval = time.Millisecond
+			err := r.Drain(context.Background(), "node")
+			want := []string{"PATCH /api/v1/nodes/node", "GET /api/v1/pods", "DELETE /api/v1/namespaces/codex/pods/" + marker}
+			if kind == "Pod" {
+				want = append(want, "GET /api/v1/pods")
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, ErrUnknown) {
+				t.Fatalf("foreign deletion reply = %v, want UNKNOWN", err)
+			}
+			for current := err; current != nil; current = errors.Unwrap(current) {
+				for _, format := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
+					if strings.Contains(fmt.Sprintf(format, current), marker) {
+						t.Errorf("format %s exposed upstream Pod name", format)
+					}
+				}
+			}
+			if !reflect.DeepEqual(calls, want) {
+				t.Errorf("platform calls=%v, want %v", calls, want)
+			}
+		})
 	}
 }

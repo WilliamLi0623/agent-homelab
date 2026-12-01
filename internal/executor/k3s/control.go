@@ -155,6 +155,9 @@ func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.Executi
 		if err = r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
 			return target, err
 		}
+		if !pods.complete(pods.Items != nil) {
+			return target, ErrUnknown
+		}
 		if len(pods.Items) == 0 {
 			return target, ErrWorkerNotReady
 		}
@@ -604,7 +607,7 @@ func (r *KubernetesRuntime) validateCleanupPod(pod kPod, in store.ExecutionInput
 	id := jobName(in.Spec.TaskID, in.Spec.AttemptID)
 	// List items may omit TypeMeta; an explicitly foreign kind or version is
 	// never evidence for this Pod.
-	if (pod.Kind != "" && pod.Kind != "Pod") || (pod.APIVersion != "" && pod.APIVersion != "v1") {
+	if pod.foreignType() {
 		return ErrWorkerControl
 	}
 	if in.JobID != id || in.Binding.JobUID == "" || !wp.ValidID(pod.Metadata.Name) || !wp.ValidID(pod.Metadata.UID) || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": in.Spec.TaskID, "attempt_id": in.Spec.AttemptID, "executor": executorName, controlSpecLabel: controlDigestLabel(in.Binding.SpecSHA256)}) || sameRoute(observedRouteLabels(pod.Metadata.Labels), route) != nil {
@@ -647,20 +650,13 @@ func (r *KubernetesRuntime) controlledCleanupPods(ctx context.Context, in store.
 	}
 	id := jobName(in.Spec.TaskID, in.Spec.AttemptID)
 	selector := url.QueryEscape("job-name=" + id + ",task_id=" + in.Spec.TaskID + ",attempt_id=" + in.Spec.AttemptID)
-	var list struct {
-		kPodList
-		Metadata struct {
-			Continue string `json:"continue"`
-		} `json:"metadata"`
-	}
-	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &list, true); err != nil {
+	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
 		return pods, err
 	}
-	// B3: a continuation token withholds the rest of the list.
-	if list.Items == nil || list.Metadata.Continue != "" {
+	// The same complete core/v1 PodList rule as every other list reader.
+	if !pods.complete(pods.Items != nil) {
 		return pods, ErrUnknown
 	}
-	pods = list.kPodList
 	for _, pod := range pods.Items {
 		if err := r.validateCleanupPod(pod, in, route); err != nil {
 			return pods, err

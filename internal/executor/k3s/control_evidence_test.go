@@ -81,7 +81,7 @@ func TestWorkerPodNamingAnotherNamespaceIsNotTheControlTarget(t *testing.T) {
 					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/jobs/"+jobID):
 						_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": jobID, "uid": "job-uid", "namespace": "test", "labels": labels}})
 					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods"):
-						_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{pod}})
+						_ = json.NewEncoder(w).Encode(map[string]any{"kind": "PodList", "apiVersion": "v1", "items": []any{pod}})
 					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods/pod-original"):
 						_ = json.NewEncoder(w).Encode(pod)
 					default:

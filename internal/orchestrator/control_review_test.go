@@ -168,7 +168,7 @@ func (c *reviewCluster) roundTrip(r *http.Request) (*http.Response, error) {
 	path := r.URL.Path
 	switch {
 	case c.cleanup && c.hidePods && strings.HasSuffix(path, "/pods"):
-		write(map[string]any{"items": []any{}})
+		write(map[string]any{"kind": "PodList", "apiVersion": "v1", "items": []any{}})
 	case c.cleanup && strings.Contains(path, "/nodes/"):
 		name := path[strings.LastIndex(path, "/")+1:]
 		if r.Method == http.MethodPatch {
@@ -181,7 +181,7 @@ func (c *reviewCluster) roundTrip(r *http.Request) (*http.Response, error) {
 	case c.cleanup && path == "/api/v1/pods":
 		items := []any{}
 
-		write(map[string]any{"items": items})
+		write(map[string]any{"kind": "PodList", "apiVersion": "v1", "items": items})
 	case c.cleanup && strings.Contains(path, "/jobs/") && r.Method == http.MethodDelete:
 		m := c.job["metadata"].(map[string]any)
 		var options struct {
@@ -203,7 +203,7 @@ func (c *reviewCluster) roundTrip(r *http.Request) (*http.Response, error) {
 	case c.cleanup && c.podGone && strings.Contains(path, "/pods/"):
 		w.WriteHeader(404)
 	case c.cleanup && c.podGone && strings.HasSuffix(path, "/pods"):
-		write(map[string]any{"items": []any{}})
+		write(map[string]any{"kind": "PodList", "apiVersion": "v1", "items": []any{}})
 	default:
 		c.controlAPI.ServeHTTP(w, r)
 	}

@@ -2,6 +2,7 @@ package k3s
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -33,10 +34,46 @@ type podReference struct {
 	DaemonSet bool
 }
 
+// podListEvidence binds a list to core/v1 Pods and requires a complete page.
+// Metadata may be omitted, but explicit nulls and malformed pagination fields
+// are not absence evidence. Raw fields distinguish omission from JSON null.
+type podListEvidence struct {
+	Kind       string          `json:"kind"`
+	APIVersion string          `json:"apiVersion"`
+	Metadata   json.RawMessage `json:"metadata"`
+}
+
+func (e podListEvidence) complete(itemsPresent bool) bool {
+	if e.Kind != "PodList" || e.APIVersion != "v1" || !itemsPresent {
+		return false
+	}
+	if len(e.Metadata) == 0 {
+		return true
+	}
+	var metadata struct {
+		Continue           json.RawMessage `json:"continue"`
+		RemainingItemCount json.RawMessage `json:"remainingItemCount"`
+	}
+	if string(e.Metadata) == "null" || json.Unmarshal(e.Metadata, &metadata) != nil {
+		return false
+	}
+	if len(metadata.Continue) != 0 {
+		var token string
+		if string(metadata.Continue) == "null" || json.Unmarshal(metadata.Continue, &token) != nil || token != "" {
+			return false
+		}
+	}
+	if len(metadata.RemainingItemCount) != 0 {
+		var remaining int64
+		if string(metadata.RemainingItemCount) == "null" || json.Unmarshal(metadata.RemainingItemCount, &remaining) != nil || remaining != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 type podListResponse struct {
-	Metadata struct {
-		Continue string `json:"continue"`
-	} `json:"metadata"`
+	podListEvidence
 	Items []struct {
 		Metadata struct {
 			Name            string            `json:"name"`
@@ -254,29 +291,23 @@ func (r *KubernetesRuntime) cleanupOriginalExecution(ctx context.Context, taskID
 				return errors.New("Kubernetes execution identity changed during cleanup")
 			}
 		}
-		var pods struct {
-			kPodList
-			Metadata struct {
-				Continue string `json:"continue"`
-			} `json:"metadata"`
-		}
+		var pods kPodList
 		var podsErr error
 		if pin != nil {
-			pods.kPodList, podsErr = r.controlledCleanupPods(ctx, *pin, route)
+			pods, podsErr = r.controlledCleanupPods(ctx, *pin, route)
 		} else {
 			podsErr = r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true)
 		}
 		if podsErr != nil {
 			return podsErr
 		}
-		// A continuation token explicitly withholds the rest of the list.
-		// Reject it before any Pod deletion or absence proof, including the
-		// readback after a deletion already submitted under this intent.
-		if pods.Items == nil || pods.Metadata.Continue != "" {
+		// Validate the envelope before deleting Pods or accepting absence,
+		// including readback after a deletion submitted under this intent.
+		if !pods.complete(pods.Items != nil) {
 			return fmt.Errorf("%w: cleanup has no complete Pod list", ErrUnknown)
 		}
 		for _, pod := range pods.Items {
-			if pod.Metadata.Name == "" || pod.Metadata.UID == "" || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+			if pod.foreignType() || pod.Metadata.Name == "" || pod.Metadata.UID == "" || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 				return errors.New("Kubernetes worker Pod identity mismatch during cleanup")
 			}
 			ownedByJob := false
@@ -385,7 +416,7 @@ func (r *KubernetesRuntime) podsOnNode(ctx context.Context, node string) ([]podR
 	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/pods?fieldSelector="+selector), nil, &response, true); err != nil {
 		return nil, err
 	}
-	if response.Items == nil || response.Metadata.Continue != "" {
+	if !response.complete(response.Items != nil) {
 		return nil, fmt.Errorf("%w: drain has no complete Pod list", ErrUnknown)
 	}
 	pods := make([]podReference, 0, len(response.Items))

@@ -336,7 +336,7 @@ func TestCancelReadFailureDoesNotStrandAdmission(t *testing.T) {
 				if (failure == "job-transport" && strings.Contains(r.URL.Path, "/jobs/")) || (failure != "job-transport" && strings.HasSuffix(r.URL.Path, "/pods")) {
 					f.calls = append(f.calls, r.Method+" "+r.URL.Path)
 					if failure == "pod-list-null" {
-						return ambiguousReply(200, `{"items":null}`), nil
+						return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":null}`), nil
 					}
 					return nil, errors.New("synthetic read failure")
 				}
@@ -472,9 +472,9 @@ func TestControlledDrainRefusesUnexpectedOrdinaryPod(t *testing.T) {
 					return ambiguousReply(200, `{"kind":"Pod","metadata":{"namespace":"test","name":"replacement","uid":"replacement-uid"}}`), nil
 				}
 				if present && !deleted {
-					return ambiguousReply(200, strings.Replace(`{"items":[{"metadata":{"namespace":"test","name":"replacement","uid":"replacement-uid"},"status":{"phase":"Running"}}]}`, "Running", phase, 1)), nil
+					return ambiguousReply(200, strings.Replace(`{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"namespace":"test","name":"replacement","uid":"replacement-uid"},"status":{"phase":"Running"}}]}`, "Running", phase, 1)), nil
 				}
-				return ambiguousReply(200, `{"items":[]}`), nil
+				return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 			})}
 			err := NewProductionKubernetesRuntime(cfg).Drain(context.Background(), "worker-test")
 			if present {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -156,9 +157,13 @@ func TestCancellationRequiresCompleteOriginalObjectAbsence(t *testing.T) {
 		name, list        string
 		replacement, want bool
 	}{
+		{"foreign-namespace", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"other","uid":"other-uid","namespace":"neighbor"}}]}`, false, false},
+		{"same-namespace", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"other","uid":"other-uid","namespace":"worker"}}]}`, false, true},
+		{"omitted-namespace", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"other","uid":"other-uid"}}]}`, false, true},
 		{"gone", `{"kind":"PodList","apiVersion":"v1","items":[]}`, false, true},
 		{"partial-list", `{"kind":"PodList","apiVersion":"v1","metadata":{"continue":"more"},"items":[]}`, false, false},
 		{"missing-list", `{"kind":"PodList","apiVersion":"v1"}`, false, false},
+		{"untyped-missing-list", `{}`, false, false},
 		{"malformed-owner", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"other","uid":"other-uid","ownerReferences":[{"kind":"Job"}]}}]}`, false, false},
 		{"owned-pod-with-changed-labels", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"other-pod","uid":"other-uid","ownerReferences":[{"kind":"Job","name":"job","uid":"original-job"}]}}]}`, false, false},
 		{"replacement-job", `{"kind":"PodList","apiVersion":"v1","items":[]}`, true, false},
@@ -168,6 +173,11 @@ func TestCancellationRequiresCompleteOriginalObjectAbsence(t *testing.T) {
 			p.gone = !tc.replacement
 			p.replacement = tc.replacement
 			p.podList = tc.list
+			var calls []string
+			c.runtime.config.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls = append(calls, req.Method+" "+req.URL.Path)
+				return p.roundTrip(req)
+			})
 			err := c.ReconcileMaintenance(context.Background(), m)
 			after, e := db.GetCancellation(context.Background(), m.ID)
 			if e != nil {
@@ -175,6 +185,16 @@ func TestCancellationRequiresCompleteOriginalObjectAbsence(t *testing.T) {
 			}
 			if (err == nil) != tc.want || (after.State == "SETTLED") != tc.want || p.posts != 0 {
 				t.Fatalf("err=%v state=%s posts=%d", err, after.State, p.posts)
+			}
+			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job"}
+			if !tc.replacement {
+				want = append(want, "GET /api/v1/namespaces/worker/pods")
+			}
+			if tc.want {
+				want = append(want, "GET /api/v1/namespaces/worker/pods/pod")
+			}
+			if !reflect.DeepEqual(calls, want) {
+				t.Fatalf("platform calls=%v, want %v", calls, want)
 			}
 		})
 	}
@@ -204,7 +224,7 @@ func TestOriginalReleaseCleanupNeverDeletesReplacementJobUID(t *testing.T) {
 					return ambiguousReply(200, `{"kind":"Status","apiVersion":"v1","status":"Success","details":{"name":"`+id+`","uid":"original-job"}}`), nil
 				}
 				if strings.Contains(r.URL.Path, "/pods") {
-					return ambiguousReply(200, `{"items":[]}`), nil
+					return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 				}
 				if gone {
 					return ambiguousReply(404, `{}`), nil

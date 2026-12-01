@@ -119,7 +119,7 @@ func storedCompletionFixture(t *testing.T, deleteStatus func(deletes int) int, j
 			deletes++
 			return syntheticReply(deleteStatus(deletes), `{}`)
 		case strings.Contains(r.URL.Path, "/pods"):
-			return syntheticReply(200, `{"items":[]}`)
+			return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`)
 		case jobGone(deletes):
 			return syntheticReply(404, `{}`)
 		}

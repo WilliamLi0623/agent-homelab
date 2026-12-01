@@ -50,9 +50,9 @@ func TestUnprovenInventoryKeepsCapacityReservationAcrossReopen(t *testing.T) {
 // subsequent STOP/DESTROY. Recovery must retain the same unresolved occurrence.
 func TestUnprovenPodListKeepsReleaseIntentAndClaimAcrossReopen(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
-		{"empty", ""}, {"null", "null"}, {"missing_items", `{}`}, {"null_items", `{"items":null}`},
-		{"duplicate", `{"items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}],"items":[]}`},
-		{"unicode_alias", `{"items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}],"itemſ":[]}`},
+		{"empty", ""}, {"null", "null"}, {"missing_items", `{}`}, {"null_items", `{"kind":"PodList","apiVersion":"v1","items":null}`},
+		{"duplicate", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}],"items":[]}`},
+		{"unicode_alias", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}],"itemſ":[]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, path, task, attempt := p18Fixture(t)

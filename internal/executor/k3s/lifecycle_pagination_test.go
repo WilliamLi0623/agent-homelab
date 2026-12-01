@@ -18,10 +18,10 @@ func TestLifecycleRejectsPartialPodListBeforeAndAfterDelete(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/after-delete=%t/empty=%t", method, afterDelete, empty), func(t *testing.T) {
 					job := jobName("task", "attempt")
 					pod := fmt.Sprintf(`{"metadata":{"namespace":"codex","name":"work","uid":"original-pod","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":%q,"uid":"original-job"}]},"status":{"phase":"Running"}}`, job)
-					full := `{"items":[` + pod + `]}`
-					partial := `{"metadata":{"continue":"remaining-owned-pods"},"items":[]}`
+					full := `{"kind":"PodList","apiVersion":"v1","items":[` + pod + `]}`
+					partial := `{"kind":"PodList","apiVersion":"v1","metadata":{"continue":"remaining-owned-pods"},"items":[]}`
 					if !empty {
-						partial = `{"metadata":{"continue":"remaining-owned-pods"},"items":[` + pod + `]}`
+						partial = `{"kind":"PodList","apiVersion":"v1","metadata":{"continue":"remaining-owned-pods"},"items":[` + pod + `]}`
 					}
 					jobDeletes, podDeletes, lists := 0, 0, 0
 					r := ambiguousRuntime(func(req *http.Request) (*http.Response, error) {

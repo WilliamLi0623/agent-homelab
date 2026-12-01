@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -47,6 +48,7 @@ type createRecoveryFixture struct {
 	jobReads         atomic.Int32
 	mode             atomic.Value
 	cancelOnRead     atomic.Bool
+	dropCreate       atomic.Bool
 	cancelReadResult chan error
 }
 
@@ -93,7 +95,7 @@ func newCreateRecoveryFixture(t *testing.T) *createRecoveryFixture {
 		t.Fatal(err)
 	}
 	f.api = &controlAPI{database: f.db, signer: f.signer, task: f.task.ID, attempt: f.attempt.ID, podUID: "pod-uid", results: map[string]wp.TurnReceipt{}, artifact: wp.Artifact{Base: base, Result: tip, ObjectFormat: "sha1", Ref: branch, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))}, data: data}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/jobs") && r.Method == http.MethodPost {
 			f.posts.Add(1)
 		}
@@ -113,9 +115,17 @@ func newCreateRecoveryFixture(t *testing.T) *createRecoveryFixture {
 			}
 		}
 		f.api.ServeHTTP(w, r)
-	}))
-	t.Cleanup(server.Close)
-	f.runtime = k3s.NewProductionKubernetesRuntime(k3s.KubernetesConfig{BaseURL: server.URL, Namespace: "test", Token: "synthetic-api-token", WorkerImage: "worker:test", ServiceAccount: "worker", WorkerControlRoot: "/var/lib/control", WorkerPolicyPath: "/etc/worker/policy.json", WorkerPolicySecretName: "worker-policy", WorkerPolicySecretKey: "policy.json", LegacyAgentdUnfreeze: true})
+	})
+	// Complete the API effect before dropping its reply, without opening sockets.
+	client := &http.Client{Transport: syntheticTransport(func(r *http.Request) (*http.Response, error) {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, r)
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/jobs") && f.dropCreate.Swap(false) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return recorder.Result(), nil
+	})}
+	f.runtime = k3s.NewProductionKubernetesRuntime(k3s.KubernetesConfig{BaseURL: "https://example.invalid", HTTPClient: client, Namespace: "test", Token: "synthetic-api-token", WorkerImage: "worker:test", ServiceAccount: "worker", WorkerControlRoot: "/var/lib/control", WorkerPolicyPath: "/etc/worker/policy.json", WorkerPolicySecretName: "worker-policy", WorkerPolicySecretKey: "policy.json", LegacyAgentdUnfreeze: true})
 	f.resolver, err = repositorysource.New(repositorysource.SourcePolicy{GitBinary: "/usr/bin/git", ScratchRoot: privateFixtureDir(t), Repositories: map[string]repositorysource.Source{"example/repo": {Transport: "file", Location: source, AllowFile: true}}})
 	if err != nil {
 		t.Fatal(err)
@@ -154,9 +164,7 @@ func (f *createRecoveryFixture) assemble(t *testing.T) {
 }
 func (f *createRecoveryFixture) dispatch(t *testing.T, drop bool) {
 	t.Helper()
-	f.api.mu.Lock()
-	f.api.dropCreate = drop
-	f.api.mu.Unlock()
+	f.dropCreate.Store(drop)
 	_, err := f.broker.Dispatch(context.Background(), Request{TaskID: f.task.ID, AttemptID: f.attempt.ID, ModelProfile: f.attempt.ModelProfile, Route: &f.route, Prompt: "initial", Repository: f.task.Repository, BaseRef: f.task.BaseRef, WorkspacePath: "/workspace/" + f.attempt.ID, ValidationCommand: []string{"true"}})
 	if drop && !errors.Is(err, k3s.ErrUnknown) {
 		t.Fatalf("lost CREATE reply = %v", err)
@@ -278,8 +286,15 @@ func TestCancellationDuringCreateReadbackCannotStartWorker(t *testing.T) {
 	f.ready()
 	f.cancelOnRead.Store(true)
 	f.pass(t)
-	if err := <-f.cancelReadResult; err != nil {
-		t.Fatal(err)
+	// The synchronous observation GET sends before returning. Missing wiring
+	// must fail here rather than waiting for the package timeout.
+	select {
+	case err := <-f.cancelReadResult:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("observation pass did not perform CREATE readback")
 	}
 	if f.starts() != 0 {
 		t.Fatal("readback crossed cancellation fence")
