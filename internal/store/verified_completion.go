@@ -32,10 +32,25 @@ func (s *Store) RecordVerifiedCompletion(ctx context.Context, task, attempt, bra
 		return CompletionRecord{}, ErrExecutionProtocolConflict
 	}
 	record := CompletionRecord{ID: "completion-" + attempt, TaskID: task, AttemptID: attempt, Command: protocolDisplayCommand(argv), ValidationState: "PASSED", Branch: branch, CommitSHA: commit}
-	var oldAttempt, command, validation, ref, oldBranch, oldCommit string
-	err = c.QueryRowContext(ctx, `SELECT v.attempt_id,v.command,v.state,COALESCE(v.output_ref,''),g.branch,g.commit_sha FROM validation_results v LEFT JOIN git_refs g ON g.task_id=? AND g.attempt_id=v.attempt_id WHERE v.id=?`, task, record.ID).Scan(&oldAttempt, &command, &validation, &ref, &oldBranch, &oldCommit)
+	// The attempt binding exists independently of validation metadata. Inspect
+	// every row under the same writer lock, including malformed foreign-task
+	// rows; the schema does not make attempt_id unique in git_refs.
+	var refs, matchingRefs int
+	if err = c.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(CASE WHEN task_id=? AND branch=? AND commit_sha=? AND remote_state='LOCAL' THEN 1 ELSE 0 END),0) FROM git_refs WHERE attempt_id=?`, task, branch, commit, attempt).Scan(&refs, &matchingRefs); err != nil {
+		return CompletionRecord{}, ErrExecutionProtocol
+	}
+	if refs > 1 || refs != matchingRefs {
+		return CompletionRecord{}, ErrCompletionConflict
+	}
+	payload, _ := json.Marshal(map[string]string{"summary": "validation passed and independent Git custody recorded", "state": "PASSED", "branch": branch, "commit_sha": commit, "custody_ref": reference})
+	var events, matchingEvents int
+	if err = c.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(CASE WHEN task_id=? AND payload_json=? THEN 1 ELSE 0 END),0) FROM task_events WHERE attempt_id=? AND event_type='attempt.completed'`, task, string(payload), attempt).Scan(&events, &matchingEvents); err != nil {
+		return CompletionRecord{}, ErrExecutionProtocol
+	}
+	var oldAttempt, command, validation, ref string
+	err = c.QueryRowContext(ctx, `SELECT attempt_id,command,state,COALESCE(output_ref,'') FROM validation_results WHERE id=?`, record.ID).Scan(&oldAttempt, &command, &validation, &ref)
 	if err == nil {
-		if oldAttempt == attempt && command == record.Command && validation == "PASSED" && ref == reference && oldBranch == branch && oldCommit == commit {
+		if oldAttempt == attempt && command == record.Command && validation == "PASSED" && ref == reference && refs == 1 && events == 1 && matchingEvents == 1 {
 			return record, nil
 		}
 		return CompletionRecord{}, ErrCompletionConflict
@@ -43,14 +58,19 @@ func (s *Store) RecordVerifiedCompletion(ctx context.Context, task, attempt, bra
 	if !errors.Is(err, sql.ErrNoRows) {
 		return CompletionRecord{}, ErrExecutionProtocol
 	}
+	// Partial records are not evidence that this atomic transaction completed.
+	if events != 0 {
+		return CompletionRecord{}, ErrCompletionConflict
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err = c.ExecContext(ctx, `INSERT INTO validation_results(id,attempt_id,command,state,output_ref,created_at) VALUES(?,?,?,'PASSED',?,?)`, record.ID, attempt, record.Command, reference, now); err != nil {
 		return CompletionRecord{}, ErrExecutionProtocol
 	}
-	if _, err = c.ExecContext(ctx, `INSERT INTO git_refs(id,task_id,attempt_id,branch,commit_sha,remote_state) VALUES(?,?,?,?,?,'LOCAL')`, newStoreID("git-ref"), task, attempt, branch, commit); err != nil {
-		return CompletionRecord{}, ErrExecutionProtocol
+	if refs == 0 {
+		if _, err = c.ExecContext(ctx, `INSERT INTO git_refs(id,task_id,attempt_id,branch,commit_sha,remote_state) VALUES(?,?,?,?,?,'LOCAL')`, newStoreID("git-ref"), task, attempt, branch, commit); err != nil {
+			return CompletionRecord{}, ErrExecutionProtocol
+		}
 	}
-	payload, _ := json.Marshal(map[string]string{"summary": "validation passed and independent Git custody recorded", "state": "PASSED", "branch": branch, "commit_sha": commit, "custody_ref": reference})
 	if _, err = c.ExecContext(ctx, `INSERT INTO task_events(id,task_id,attempt_id,event_type,payload_json,created_at) VALUES(?,?,?,'attempt.completed',?,?)`, newStoreID("event"), task, attempt, string(payload), now); err != nil {
 		return CompletionRecord{}, ErrExecutionProtocol
 	}

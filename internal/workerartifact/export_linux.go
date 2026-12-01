@@ -56,7 +56,7 @@ func isolatedCommand(ctx context.Context, gitBinary string, dir *os.File, args .
 // OID supplies the only export ref; later workspace ref movement has no effect.
 func (s *Storage) Export(ctx context.Context, gitBinary, workspace string, a workerprotocol.Artifact) (workerprotocol.Artifact, error) {
 	bad := func() (workerprotocol.Artifact, error) { return workerprotocol.Artifact{}, ErrStorage }
-	if !filepath.IsAbs(gitBinary) || !workerprotocol.ValidObjectID(a.Base, a.ObjectFormat) || !workerprotocol.ValidObjectID(a.Result, a.ObjectFormat) || !strings.HasPrefix(a.Ref, "refs/heads/") {
+	if workspace != s.workspace || !filepath.IsAbs(gitBinary) || !workerprotocol.ValidObjectID(a.Base, a.ObjectFormat) || !workerprotocol.ValidObjectID(a.Result, a.ObjectFormat) || !strings.HasPrefix(a.Ref, "refs/heads/") {
 		return bad()
 	}
 	probe := a
@@ -154,7 +154,6 @@ func copyObjects(ctx context.Context, source, dest *os.File, prefix string, coun
 				return ErrStorage
 			}
 			name := entry.Name()
-			relative := prefix + name
 			if entry.IsDir() {
 				if prefix != "" || (name != "pack" && name != "info" && !hexText(name, 2)) {
 					return ErrStorage
@@ -182,7 +181,17 @@ func copyObjects(ctx context.Context, source, dest *os.File, prefix string, coun
 				}
 				continue
 			}
-			if prefix == "" || strings.HasPrefix(relative, "info/") {
+			if prefix == "info/" && (name == "commit-graph" || name == "packs") {
+				// Derived maintenance hints are unnecessary for an independent
+				// export. Inspect the entry without following it, then omit it;
+				// no metadata bytes or pathname are supplied to Git.
+				var st unix.Stat_t
+				if unix.Fstatat(int(source.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
+					return ErrStorage
+				}
+				continue
+			}
+			if prefix == "" || prefix == "info/" {
 				return ErrStorage
 			}
 			valid := false

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
+	"golang.org/x/sys/unix"
 	"io"
 	"os"
 	"strconv"
@@ -226,11 +227,15 @@ func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerp
 		if e != nil {
 			return Receipt{}, ErrCustody
 		}
-		if !hasPending {
-			if s.importBare(ctx, dir, "repo.pending", "artifact.bundle", a) != nil {
+		if hasPending && s.verifyBare(ctx, dir, "repo.pending", "artifact.bundle", a) != nil {
+			// Only unpublished staging may be rebuilt, using the inspected local
+			// bundle above. Preserve and charge the interrupted tree first.
+			if ctx.Err() != nil || s.preserveInterruptedImport(root, dir, keyFor(receipt.SpecSHA256, revision)) != nil {
 				return Receipt{}, ErrCustody
 			}
-		} else if s.verifyBare(ctx, dir, "repo.pending", "artifact.bundle", a) != nil {
+			hasPending = false
+		}
+		if !hasPending && s.importBare(ctx, dir, "repo.pending", "artifact.bundle", a) != nil {
 			return Receipt{}, ErrCustody
 		}
 		if s.publishBare(dir, "repo.pending") != nil {
@@ -299,6 +304,64 @@ func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerp
 	}
 	return receipt, nil
 }
+
+// Each interrupted import consumes a separate full reservation. Empty slots
+// left by an interrupted move are reusable, occupied ones are never overwritten.
+// The root lock is held throughout; no worker or platform action is involved.
+func (s *Store) preserveInterruptedImport(root, dir *os.File, key string) error {
+	pending, err := openDirAt(dir, "repo.pending", s.owner)
+	if err != nil {
+		return ErrCustody
+	}
+	pending.Close()
+	for i := int64(0); i < s.limits.QuotaBytes/reservation(s.limits); i++ {
+		name := digestBytes([]byte("controller-custody-interrupted-v1\x00" + key + "\x00" + strconv.FormatInt(i, 10)))
+		exists, err := existsAt(root, name)
+		if err != nil {
+			return ErrCustody
+		}
+		if !exists {
+			// reserve reads the directory; use a fresh offset for each census.
+			census, err := openDirAt(root, ".", s.owner)
+			if err != nil {
+				return ErrCustody
+			}
+			err = s.reserve(census, name)
+			census.Close()
+			if err != nil {
+				return ErrCustody
+			}
+		}
+		archive, err := openDirAt(root, name, s.owner)
+		if err != nil {
+			return ErrCustody
+		}
+		entries, err := archive.ReadDir(2)
+		if err != nil && err != io.EOF {
+			archive.Close()
+			return ErrCustody
+		}
+		if len(entries) == 1 && entries[0].Name() == "repo.pending" && entries[0].IsDir() {
+			archive.Close()
+			continue
+		}
+		if len(entries) != 0 || s.sync(root, "recover:reservation_dir_synced") != nil {
+			archive.Close()
+			return ErrCustody
+		}
+		err = unix.Renameat2(int(dir.Fd()), "repo.pending", int(archive.Fd()), "repo.pending", unix.RENAME_NOREPLACE)
+		if err == nil {
+			err = s.sync(archive, "recover:archive_dir_synced")
+		}
+		archive.Close()
+		if err != nil {
+			return ErrCustody
+		}
+		return s.sync(dir, "recover:source_dir_synced")
+	}
+	return ErrCustody
+}
+
 func (s *Store) OpenBundle(ctx context.Context, spec workerprotocol.Spec, binding workerprotocol.Binding, revision int64) (io.ReadCloser, error) {
 	key, _, err := requestKey(spec, binding, revision)
 	if err != nil {

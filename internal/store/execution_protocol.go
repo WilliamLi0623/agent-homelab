@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/WilliamLi0623/agent-homelab/internal/controllercustody"
 	"github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
 	"strings"
 )
@@ -74,6 +75,9 @@ func readExecutionInput(ctx context.Context, q protocolQuery, task, attempt stri
 		}
 		r.Sealed = &v
 	}
+	if r.CustodyReference != "" && !executionCustodyMatches(r, r.CustodyReference) {
+		return ExecutionInput{}, ErrExecutionProtocol
+	}
 	return r, nil
 }
 
@@ -85,6 +89,15 @@ func expectedSealRequest(ctx context.Context, q protocolQuery, in ExecutionInput
 		return workerprotocol.SealRequest{}, ErrExecutionProtocol
 	}
 	return workerprotocol.SealRequest{Version: workerprotocol.Version, Binding: in.Binding, Revision: revision, TurnID: turn.Request.OperationID, OperationID: in.SealID}, nil
+}
+
+// A locator binds the exact seal, but never substitutes for filesystem readback.
+func executionCustodyMatches(in ExecutionInput, reference string) bool {
+	if in.Sealed == nil {
+		return false
+	}
+	r := controllercustody.Receipt{Version: 1, Reference: reference, SpecSHA256: in.Binding.SpecSHA256, Revision: in.Sealed.Revision, Sealed: *in.Sealed}
+	return r.ValidateFor(in.Spec, in.Binding, in.Sealed.Revision) == nil
 }
 func (s *Store) GetExecutionInput(ctx context.Context, task, attempt string) (ExecutionInput, error) {
 	return readExecutionInput(ctx, s.db, task, attempt)
@@ -488,7 +501,7 @@ func (s *Store) RecordExecutionCustody(ctx context.Context, r workerprotocol.Sea
 		return ErrExecutionProtocolConflict
 	}
 	request, err := expectedSealRequest(ctx, c, in, in.Revision)
-	if err != nil || r.ValidateFor(in.Spec, request) != nil || string(prior) != string(raw) || in.SealID != r.SealID {
+	if err != nil || r.ValidateFor(in.Spec, request) != nil || string(prior) != string(raw) || in.SealID != r.SealID || !executionCustodyMatches(in, reference) {
 		return ErrExecutionProtocolConflict
 	}
 	if in.CustodyReference != "" {

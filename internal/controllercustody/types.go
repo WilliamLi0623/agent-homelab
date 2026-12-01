@@ -95,11 +95,5 @@ func exactHex(value string, n int) bool {
 	return true
 }
 func validArtifact(a workerprotocol.Artifact) bool {
-	size := 40
-	if a.ObjectFormat == "sha256" {
-		size = 64
-	} else if a.ObjectFormat != "sha1" {
-		return false
-	}
-	return exactHex(a.Base, size) && exactHex(a.Result, size) && exactHex(a.SHA256, 64) && a.Size > 0 && a.Size <= workerprotocol.MaxBundleSize && safeRef(a.Ref)
+	return a.Validate() == nil
 }

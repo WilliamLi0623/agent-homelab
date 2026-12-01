@@ -19,7 +19,8 @@ var ErrStorage = errors.New("worker artifact unavailable")
 var ErrMissing = errors.New("worker artifact missing")
 
 type Storage struct {
-	root *os.File
+	root      *os.File
+	workspace string
 }
 
 func directory(path string) (*os.File, error) {
@@ -47,7 +48,7 @@ func directory(path string) (*os.File, error) {
 // The caller creates the private root before startup; no workspace path is used
 // to supply or recover control state.
 func Open(root, workspace string) (*Storage, error) {
-	if root == "/" || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace || root == workspace || strings.HasPrefix(root, workspace+"/") || strings.HasPrefix(workspace, root+"/") {
+	if root == "/" || workspace == "/" || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace || root == workspace || strings.HasPrefix(root, workspace+"/") || strings.HasPrefix(workspace, root+"/") {
 		return nil, ErrStorage
 	}
 	f, e := directory(root)
@@ -59,7 +60,7 @@ func Open(root, workspace string) (*Storage, error) {
 		f.Close()
 		return nil, ErrStorage
 	}
-	return &Storage{root: f}, nil
+	return &Storage{root: f, workspace: workspace}, nil
 }
 func (s *Storage) Close() error {
 	if s == nil || s.root == nil {

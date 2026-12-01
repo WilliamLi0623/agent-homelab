@@ -15,23 +15,6 @@ import (
 	"strings"
 )
 
-func safeRef(ref string) bool {
-	if !strings.HasPrefix(ref, "refs/heads/") || len(ref) > 267 || strings.Contains(ref, "..") || strings.Contains(ref, "@{") {
-		return false
-	}
-	for _, part := range strings.Split(ref, "/") {
-		if part == "" || part[0] == '.' || strings.HasSuffix(part, ".") || strings.HasSuffix(part, ".lock") {
-			return false
-		}
-		for _, c := range part {
-			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && !strings.ContainsRune("-_.", c) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // inspectBundle checks exact bytes and a single expected ref before Git runs.
 // It streams every packed entry and bounds both delta instructions and declared
 // reconstructed object sizes. Git subsequently verifies delta semantics, object
