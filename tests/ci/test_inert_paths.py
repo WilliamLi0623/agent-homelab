@@ -23,6 +23,12 @@ NON_DEPENDENCIES = {'cmd/agentd/retirement_test.go': [('const refusal = "agentd 
                                     'docs/migration/frozen-audit-disposition-2026-10-14.md.\\n"',
                                     1,
                                     'Diagnostic text; the document is not opened.')],
+ 'cmd/controller/legacy_worker_test.go': [('if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || '
+                                           'string(output) != "agentd is retired and frozen; refusing to run. '
+                                           'See docs/migration/frozen-audit-disposition-2026-10-14.md.\\n" {',
+                                           1,
+                                           'Retired agentd refusal output asserted; the document is not '
+                                           'opened.')],
  'cmd/controller/retirement_test.go': [('const refusal = "controller is retired and frozen; refusing to run. '
                                         'See docs/migration/frozen-audit-disposition-2026-10-14.md.\\n"',
                                         1,
