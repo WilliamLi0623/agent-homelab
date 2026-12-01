@@ -41,11 +41,11 @@ func TestPrepareClonesAndDetachesAttemptWorkspace(t *testing.T) {
 		t.Fatalf("calls = %d, want %d", got, want)
 	}
 	clone := runner.calls[0]
-	if clone.name != "git" || !sameArgs(clone.args, "clone", "--no-checkout", "--branch", "refs/heads/main", "--", "https://example.invalid/repo.git", workspace) {
+	if clone.name != "git" || !sameArgs(clone.args, "clone", "--no-checkout", "--branch", "main", "--", "https://example.invalid/repo.git", workspace) {
 		t.Fatalf("clone call = %#v", clone)
 	}
 	detach := runner.calls[1]
-	if detach.dir != workspace || detach.name != "git" || !sameArgs(detach.args, "-C", workspace, "checkout", "--detach", "refs/heads/main") {
+	if detach.dir != workspace || detach.name != "git" || !sameArgs(detach.args, "-C", workspace, "checkout", "--detach", "refs/heads/main", "--") {
 		t.Fatalf("detach call = %#v", detach)
 	}
 }
