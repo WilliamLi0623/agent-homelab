@@ -23,17 +23,28 @@ type ObservationReport struct {
 // a separate component so the Controller can start it after dependencies are
 // assembled and tests can run one bounded pass without sleeping.
 type ObservationLoop struct {
-	store    *store.Store
-	consumer *ResultConsumer
+	store       *store.Store
+	consumer    *ResultConsumer
+	maintenance *ExecutionMaintenance
 }
 
 func NewObservationLoop(database *store.Store, consumer *ResultConsumer) *ObservationLoop {
 	return &ObservationLoop{store: database, consumer: consumer}
 }
 
+func (l *ObservationLoop) WithMaintenance(m *ExecutionMaintenance) *ObservationLoop {
+	l.maintenance = m
+	return l
+}
+
 func (l *ObservationLoop) RunOnce(ctx context.Context) (ObservationReport, error) {
 	if l == nil || l.store == nil || l.consumer == nil {
 		return ObservationReport{}, ErrObservationUnavailable
+	}
+	if l.maintenance != nil {
+		if err := l.maintenance.RunOnce(ctx); err != nil {
+			return ObservationReport{}, err
+		}
 	}
 	specs, err := l.store.ListPendingAttemptExecutionSpecs(ctx)
 	if err != nil {
@@ -48,6 +59,11 @@ func (l *ObservationLoop) RunOnce(ctx context.Context) (ObservationReport, error
 		case errors.Is(err, ErrCompletionNotReady):
 			report.NotReady++
 		case errors.Is(err, ErrWorkerFailed), errors.Is(err, ErrWorkerCancelled):
+			if l.maintenance != nil && errors.Is(err, ErrWorkerFailed) {
+				if _, settleErr := l.store.QueueFailedTurn(ctx, spec.TaskID, spec.AttemptID); settleErr != nil {
+					report.Errors = append(report.Errors, settleErr)
+				}
+			}
 			report.Failed++
 			report.Errors = append(report.Errors, fmt.Errorf("attempt %s: %w", spec.AttemptID, err))
 		case errors.Is(err, k3s.ErrUnknown), errors.Is(err, k3s.ErrUnknownUnresolved):

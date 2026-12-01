@@ -336,6 +336,8 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		container["resources"] = resources
 	}
 	podSpec := map[string]any{
+		"hostPID":                      false,
+		"shareProcessNamespace":        false,
 		"restartPolicy":                "Never",
 		"automountServiceAccountToken": false,
 		"serviceAccountName":           r.config.ServiceAccount,

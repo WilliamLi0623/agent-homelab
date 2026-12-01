@@ -481,6 +481,14 @@ func (c *WorkerCoordinator) Verify(ctx context.Context, task, attempt string) (c
 // MayRelease refuses started, unverified attempts. A never-submitted idle Job
 // can be cleaned up without inventing a successful result.
 func (c *WorkerCoordinator) MayRelease(ctx context.Context, task, attempt string) error {
+	if m, e := c.database.GetExecutionMaintenance(ctx, task, attempt); e == nil {
+		if m.State != "SETTLED" {
+			return ErrWorkerControl
+		}
+		return c.database.MaintenanceAllowsRelease(ctx, task, attempt)
+	} else if !errors.Is(e, store.ErrExecutionProtocolNotFound) {
+		return e
+	}
 	in, err := c.database.GetExecutionInput(ctx, task, attempt)
 	if err != nil {
 		return ErrWorkerControl

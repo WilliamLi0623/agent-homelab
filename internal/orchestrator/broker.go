@@ -7,6 +7,7 @@ import (
 
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 type Claim struct {
@@ -83,6 +84,11 @@ func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 		var err error
 		jobRequest, err = b.preparer.PrepareJob(ctx, jobRequest)
 		if err != nil {
+			if recorder, ok := b.preparer.(interface {
+				PreparationFailed(context.Context, k3s.JobRequest) error
+			}); ok {
+				_ = recorder.PreparationFailed(ctx, k3s.JobRequest{TaskID: r.TaskID, AttemptID: r.AttemptID})
+			}
 			return Dispatch{}, err
 		}
 	}
@@ -92,7 +98,7 @@ func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 	}
 	jobRequest.NodeName = claim.KubeNode
 	job, err := b.executor.CreateJob(ctx, jobRequest)
-	if errors.Is(err, k3s.ErrUnknown) || errors.Is(err, k3s.ErrUnknownUnresolved) {
+	if errors.Is(err, k3s.ErrUnknown) || errors.Is(err, k3s.ErrUnknownUnresolved) || errors.Is(err, store.ErrCancellationRequested) {
 		// A Job may exist: the worker it runs on is not torn down until the
 		// operation is reconciled.
 		return Dispatch{Claim: claim}, err

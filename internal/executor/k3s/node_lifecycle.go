@@ -155,10 +155,21 @@ func (r *KubernetesRuntime) CleanupExecutionBound(ctx context.Context, taskID, a
 // CleanupExecutionPinned carries the Controller's durable identity into every
 // cleanup read and DELETE precondition, including recovery after Job absence.
 func (r *KubernetesRuntime) CleanupExecutionPinned(ctx context.Context, in store.ExecutionInput, route map[string]string) error {
-	return r.cleanupExecution(ctx, in.Spec.TaskID, in.Spec.AttemptID, route, true, &in)
+	return r.cleanupOriginalExecution(ctx, in.Spec.TaskID, in.Spec.AttemptID, route, true, &in, "", "", false)
 }
 
 func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemptID string, route map[string]string, bound bool, pin *store.ExecutionInput) error {
+	return r.cleanupOriginalExecution(ctx, taskID, attemptID, route, bound, pin, "", "", false)
+}
+
+// RequiresOriginalExecutionIdentity reports a runtime that cleans up only with
+// the Controller's durable identity. Such a runtime accepts only the complete
+// pinned input (CleanupExecutionPinned); the Job-only form below is refused.
+func (r *KubernetesRuntime) RequiresOriginalExecutionIdentity() bool { return r.requireControl }
+func (r *KubernetesRuntime) CleanupOriginalExecution(ctx context.Context, taskID, attemptID string, route map[string]string, jobID, jobUID string) error {
+	return r.cleanupOriginalExecution(ctx, taskID, attemptID, route, true, nil, jobID, jobUID, true)
+}
+func (r *KubernetesRuntime) cleanupOriginalExecution(ctx context.Context, taskID, attemptID string, route map[string]string, bound bool, pin *store.ExecutionInput, originalID, originalUID string, strict bool) error {
 	if r.requireControl && pin == nil || pin != nil && !validCleanupPin(*pin) {
 		return ErrWorkerControl
 	}
@@ -169,10 +180,13 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 		return errors.New("task and attempt IDs are required Kubernetes label values")
 	}
 	id := jobName(taskID, attemptID)
+	if strict && originalID != "" && id != originalID {
+		return ErrWorkerControl
+	}
 	jobPath := r.path("apis/batch/v1/namespaces/" + url.PathEscape(r.config.Namespace) + "/jobs/" + url.PathEscape(id))
 	var job kJob
 	err := r.exchange(ctx, http.MethodGet, jobPath, nil, &job, true)
-	jobUID := ""
+	jobUID := originalUID
 	if pin != nil {
 		jobUID = pin.Binding.JobUID
 		if err == nil && r.validateCleanupJob(job, *pin, route) != nil {
@@ -187,6 +201,9 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 		}
 	}
 	if err == nil {
+		if strict && (originalUID == "" || job.Metadata.UID != originalUID) {
+			return ErrWorkerControl
+		}
 		if !r.jobEvidence(job) || job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 			return errors.New("Kubernetes execution identity mismatch during cleanup")
 		}

@@ -160,12 +160,15 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			if err := a.store.DeleteCapacityClaimIfState(ctx, claim.TaskID, claim.AttemptID, claim.VMID, store.CapacityClaimed); err != nil {
 				return claim, err
 			}
+			if err := a.store.ClearRefusedCapacityAdmission(ctx, claim.TaskID, claim.AttemptID); err != nil {
+				return claim, err
+			}
 			blocked[claim.VMID] = struct{}{}
 			continue
 		}
 		// The intent: only the caller that inserted the claim, and only from
 		// the CLAIMED state it observed, may record that it is about to clone.
-		if err := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityClaimed, store.CapacityCreating); err != nil {
+		if err := a.store.BeginCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "CLONE"); err != nil {
 			return store.CapacityClaim{}, err
 		}
 		claim.State = store.CapacityCreating
@@ -183,6 +186,9 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			if deleteErr := a.store.DeleteCapacityClaimIfState(ctx, claim.TaskID, claim.AttemptID, claim.VMID, store.CapacityCreating); deleteErr != nil {
 				return claim, deleteErr
 			}
+			if err := a.store.ClearRefusedCapacityAdmission(ctx, claim.TaskID, claim.AttemptID); err != nil {
+				return claim, err
+			}
 			blocked[claim.VMID] = struct{}{}
 			continue
 		}
@@ -199,8 +205,20 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 				if deleteErr := a.store.DeleteCapacityClaimIfState(ctx, claim.TaskID, claim.AttemptID, claim.VMID, store.CapacityCreating); deleteErr != nil {
 					return claim, fmt.Errorf("%w: rejected capacity claim cleanup: %w", ErrCapacityLedgerReconciliation, deleteErr)
 				}
+				if err := a.store.ClearRefusedCapacityAdmission(ctx, claim.TaskID, claim.AttemptID); err != nil {
+					return claim, err
+				}
 			}
 			return claim, err
+		}
+		if err := a.store.RecordCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "CLONE", "CLONED"); err != nil {
+			return claim, err
+		}
+		if err := a.store.BeginCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "START"); err != nil {
+			if errors.Is(err, store.ErrCancellationRequested) {
+				return claim, err
+			}
+			return claim, fmt.Errorf("%w: admit capacity start after clone: %w", ErrCapacityLedgerReconciliation, err)
 		}
 		if err := a.manager.Start(ctx, createdNode); errors.Is(err, capacity.ErrUnknown) {
 			if persistErr := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityUnknown); persistErr != nil {
@@ -214,6 +232,9 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		}
 		if err := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityClaimed); err != nil {
 			return claim, fmt.Errorf("%w: persist completed capacity claim: %w", ErrCapacityLedgerReconciliation, err)
+		}
+		if err := a.store.RecordCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "START", "READY"); err != nil {
+			return claim, err
 		}
 		claim.State = store.CapacityClaimed
 		return claim, nil
