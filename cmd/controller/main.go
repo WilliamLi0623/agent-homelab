@@ -8,10 +8,13 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/api"
 	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/controllerauth"
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
@@ -65,6 +68,10 @@ func newHandlerFromEnvironmentWithLock(databasePath string, acquire func(string)
 }
 
 func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func(string) (*sessionadmission.InstanceLock, error)) (http.Handler, func(), error) {
+	requestAuth, err := requestAuthFromEnvironment()
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure Controller request authentication: %w", err)
+	}
 	if acquire == nil {
 		return nil, nil, errors.New("controller instance lock is required")
 	}
@@ -111,7 +118,12 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		return nil, nil, fmt.Errorf("operator tokens are set but the Controller environment is invalid: %w", configErr)
 	}
 	if configErr != nil {
-		return api.NewServerWithRoutingStateAndRoutes(database, nil, nil, nil, nil, routingStateTokenFromEnvironment(), modelrouter.RouteConfig{}, true), closeStore, nil
+		server := api.NewServerWithRoutingStateAndRoutes(database, nil, nil, nil, nil, routingStateTokenFromEnvironment(), modelrouter.RouteConfig{}, true)
+		if err := server.EnableRequestAuth(requestAuth, log.Default()); err != nil {
+			closeStore()
+			return nil, nil, err
+		}
+		return server, closeStore, nil
 	}
 
 	proxmoxRuntime := capacity.NewProxmoxRuntime(config.Proxmox)
@@ -174,6 +186,10 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		}
 	}
 	server := api.NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, dispatcher, completer, capacityAdapter, executor, routingStateTokenFromEnvironment(), config.Routes, true, sessionManager)
+	if err := server.EnableRequestAuth(requestAuth, log.Default()); err != nil {
+		closeStore()
+		return nil, nil, err
+	}
 	// The operator-only Session runtime routes are opt-in. A configured token
 	// that cannot be honoured is a deployment error, not a silent downgrade.
 	if operatorToken := os.Getenv("CODEX_SESSION_OPERATOR_TOKEN"); operatorToken != "" {
@@ -260,4 +276,46 @@ func sessionThreadPinFromEnvironment() (store.SessionThreadPin, bool, error) {
 		return pin, false, errors.New("CODEX_SESSION_THREAD_MODEL_PROVIDER, CODEX_SESSION_THREAD_MODEL and CODEX_SESSION_THREAD_EFFORT must be set together")
 	}
 	return pin, true, nil
+}
+
+// requestAuthFromEnvironment validates all request-auth configuration before
+// acquiring a lifetime lock, opening SQLite or launching any observation loop.
+// Recovery deploys enforce-only: legacy audit/off/exempt settings are errors.
+func requestAuthFromEnvironment() (*controllerauth.Authenticator, error) {
+	mode := os.Getenv("CODEX_CONTROLLER_AUTH_MODE")
+	if mode != "" && mode != "enforce" {
+		return nil, errors.New("CODEX_CONTROLLER_AUTH_MODE must be enforce")
+	}
+	for _, key := range []string{"CODEX_CONTROLLER_AUTH_EXEMPT_ROUTES", "CODEX_CONTROLLER_AUTH_EXEMPT_UNTIL", "CODEX_CONTROLLER_AUTH_ALLOW_OPEN_UNTIL"} {
+		if os.Getenv(key) != "" {
+			return nil, errors.New("Controller request authentication does not support exemptions or open windows")
+		}
+	}
+	path := os.Getenv("CODEX_CONTROLLER_PRINCIPALS_FILE")
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("CODEX_CONTROLLER_PRINCIPALS_FILE is required")
+	}
+	auth, err := controllerauth.LoadPrincipalsFile(path)
+	if err != nil {
+		return nil, err
+	}
+	// Validate raw values before the routing helper can trim or disable one.
+	specialTokens := []string{os.Getenv("CODEX_ROUTING_STATE_TOKEN"), os.Getenv("CODEX_SESSION_OPERATOR_TOKEN"), os.Getenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN")}
+	for i, token := range specialTokens {
+		if token != "" && (len(token) < 32 || strings.IndexFunc(token, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) >= 0) {
+			return nil, errors.New("invalid Controller special-route token configuration")
+		}
+		for _, other := range specialTokens[:i] {
+			if token != "" && token == other {
+				return nil, errors.New("Controller special-route tokens must differ")
+			}
+		}
+
+		if auth.UsesToken(token) {
+			return nil, errors.New("Controller principal must not reuse a special-route token")
+		}
+	}
+	return auth, nil
 }

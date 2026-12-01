@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/WilliamLi0623/agent-homelab/internal/controllerauth"
 	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
 	"github.com/WilliamLi0623/agent-homelab/internal/orchestrator"
@@ -78,7 +79,9 @@ type Server struct {
 	sessionRuntime         *sessionruntime.Manager
 	sessionAccount         SessionAccountService
 	sessionThread          SessionThreadService
-	mux                    *http.ServeMux
+	mux                    *routeMux
+	requestAuth            *controllerauth.Authenticator
+	authAudit              *requestAuthAudit
 }
 
 type createTaskRequest struct {
@@ -240,29 +243,29 @@ func NewServerWithRoutingStateAndRoutes(database *store.Store, dispatcher Dispat
 // persistent Session runtime manager without changing task routes or enabling
 // Session API endpoints before their authorization layer is implemented.
 func NewServerWithRoutingStateAndRoutesAndSessionRuntime(database *store.Store, dispatcher Dispatcher, completer Completer, releaser ReleaseReconciler, messageSender AttemptMessageSender, routingStateToken string, routeConfig modelrouter.RouteConfig, requireRoute bool, sessionManager *sessionruntime.Manager) *Server {
-	server := &Server{store: database, dispatcher: dispatcher, completer: completer, releaser: releaser, messageSender: messageSender, routingStateToken: routingStateToken, routeConfig: routeConfig, requireRoute: requireRoute, sessionRuntime: sessionManager, mux: http.NewServeMux()}
-	server.mux.HandleFunc("GET /v1/health", server.health)
-	server.mux.HandleFunc("GET /v1/ready", server.ready)
-	server.mux.HandleFunc("GET /v1/status", server.status)
-	server.mux.HandleFunc("POST /v1/tasks", server.createTask)
-	server.mux.HandleFunc("GET /v1/tasks", server.listTasks)
-	server.mux.HandleFunc("GET /v1/tasks/{id}", server.getTask)
-	server.mux.HandleFunc("GET /v1/tasks/{id}/attempts", server.listAttempts)
-	server.mux.HandleFunc("POST /v1/tasks/{id}/messages", server.appendMessage)
-	server.mux.HandleFunc("POST /v1/tasks/{id}/turns", server.continueTask)
-	server.mux.HandleFunc("GET /v1/tasks/{id}/messages", server.listMessages)
-	server.mux.HandleFunc("GET /v1/tasks/{id}/events", server.listEvents)
-	server.mux.HandleFunc("GET /v1/tasks/{id}/events/stream", server.streamEvents)
-	server.mux.HandleFunc("POST /v1/tasks/{id}/cancel", server.cancelTask)
-	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts", server.startAttempt)
-	server.mux.HandleFunc("POST /v1/tasks/{id}/dispatch", server.dispatchTask)
-	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attemptID}/complete", server.completeAttempt)
-	server.mux.HandleFunc("POST /v1/tasks/{id}/retry", server.retryTask)
-	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attemptID}/reconcile", server.taskRecoveryOnly(server.reconcileAttempt))
-	server.mux.HandleFunc("POST /v1/tasks/{id}/attempts/{attemptID}/release/reconcile", server.taskRecoveryOnly(server.reconcileRelease))
-	server.mux.HandleFunc("GET /v1/tasks/{id}/attempts/{attemptID}/recovery", server.taskRecoveryOnly(server.observeRecovery))
+	server := &Server{store: database, dispatcher: dispatcher, completer: completer, releaser: releaser, messageSender: messageSender, routingStateToken: routingStateToken, routeConfig: routeConfig, requireRoute: requireRoute, sessionRuntime: sessionManager, mux: newRouteMux()}
+	server.route("GET /v1/health", authPublic, "", server.health)
+	server.route("GET /v1/ready", authPublic, "", server.ready)
+	server.route("GET /v1/status", authPrincipal, "read", server.status)
+	server.route("POST /v1/tasks", authPrincipal, "task-write", server.createTask)
+	server.route("GET /v1/tasks", authPrincipal, "read", server.listTasks)
+	server.route("GET /v1/tasks/{id}", authPrincipal, "read", server.getTask)
+	server.route("GET /v1/tasks/{id}/attempts", authPrincipal, "read", server.listAttempts)
+	server.route("POST /v1/tasks/{id}/messages", authPrincipal, "task-write", server.appendMessage)
+	server.route("POST /v1/tasks/{id}/turns", authPrincipal, "turn", server.continueTask)
+	server.route("GET /v1/tasks/{id}/messages", authPrincipal, "read", server.listMessages)
+	server.route("GET /v1/tasks/{id}/events", authPrincipal, "read", server.listEvents)
+	server.route("GET /v1/tasks/{id}/events/stream", authPrincipal, "read", server.streamEvents)
+	server.route("POST /v1/tasks/{id}/cancel", authPrincipal, "task-cancel", server.cancelTask)
+	server.route("POST /v1/tasks/{id}/attempts", authPrincipal, "attempt-write", server.startAttempt)
+	server.route("POST /v1/tasks/{id}/dispatch", authPrincipal, "dispatch", server.dispatchTask)
+	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/complete", authPrincipal, "complete", server.completeAttempt)
+	server.route("POST /v1/tasks/{id}/retry", authPrincipal, "attempt-write", server.retryTask)
+	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/reconcile", authTaskRecovery, "", server.taskRecoveryOnly(server.reconcileAttempt))
+	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/release/reconcile", authTaskRecovery, "", server.taskRecoveryOnly(server.reconcileRelease))
+	server.route("GET /v1/tasks/{id}/attempts/{attemptID}/recovery", authTaskRecovery, "", server.taskRecoveryOnly(server.observeRecovery))
 	if routingStateToken != "" {
-		server.mux.HandleFunc("POST /internal/v1/routing-state", server.setRoutingState)
+		server.route("POST /internal/v1/routing-state", authRoutingState, "", server.setRoutingState)
 	}
 	return server
 }
@@ -284,6 +287,9 @@ func (s *Server) EnableTaskRecoveryOperator(token string) error {
 	}
 	if s.sessionOperatorToken != "" && token == s.sessionOperatorToken {
 		return errors.New("task recovery operator token must differ from the Session operator token")
+	}
+	if s.requestAuth.UsesToken(token) {
+		return errors.New("task recovery operator token must differ from Controller principal tokens")
 	}
 	s.taskOperatorToken = token
 	return nil

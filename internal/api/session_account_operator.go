@@ -59,10 +59,10 @@ func (s *Server) EnableSessionAccountOperator(service SessionAccountService) err
 		return errors.New("Session account operator routes are already enabled")
 	}
 	s.sessionAccount = service
-	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/account/login", s.operatorOnly(s.startSessionLogin))
-	s.mux.HandleFunc("GET /internal/v1/session-runtimes/{session}/{epoch}/account/login/{login}", s.operatorOnly(s.readSessionLogin))
-	s.mux.HandleFunc("GET /internal/v1/session-runtimes/{session}/{epoch}/account", s.operatorOnly(s.readSessionAccount))
-	s.mux.HandleFunc("GET /internal/v1/session-runtimes/{session}/{epoch}/account/default-model", s.operatorOnly(s.readSessionDefaultModel))
+	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/account/login", authSessionOperator, "", s.operatorOnly(s.startSessionLogin))
+	s.route("GET /internal/v1/session-runtimes/{session}/{epoch}/account/login/{login}", authSessionOperator, "", s.operatorOnly(s.readSessionLogin))
+	s.route("GET /internal/v1/session-runtimes/{session}/{epoch}/account", authSessionOperator, "", s.operatorOnly(s.readSessionAccount))
+	s.route("GET /internal/v1/session-runtimes/{session}/{epoch}/account/default-model", authSessionOperator, "", s.operatorOnly(s.readSessionDefaultModel))
 	return nil
 }
 

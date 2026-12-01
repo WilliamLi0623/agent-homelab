@@ -40,9 +40,9 @@ func (s *Server) EnableSessionThreadOperator(service SessionThreadService) error
 		return errors.New("Session thread operator routes are already enabled")
 	}
 	s.sessionThread = service
-	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/thread", s.operatorOnly(sessionThreadAction("start thread", service.StartThread)))
-	s.mux.HandleFunc("POST /internal/v1/session-runtimes/{session}/{epoch}/thread/reconcile", s.operatorOnly(sessionThreadAction("reconcile thread", service.Reconcile)))
-	s.mux.HandleFunc("GET /internal/v1/session-runtimes/{session}/{epoch}/thread", s.operatorOnly(sessionThreadAction("verify thread", service.VerifyThread)))
+	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/thread", authSessionOperator, "", s.operatorOnly(sessionThreadAction("start thread", service.StartThread)))
+	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/thread/reconcile", authSessionOperator, "", s.operatorOnly(sessionThreadAction("reconcile thread", service.Reconcile)))
+	s.route("GET /internal/v1/session-runtimes/{session}/{epoch}/thread", authSessionOperator, "", s.operatorOnly(sessionThreadAction("verify thread", service.VerifyThread)))
 	return nil
 }
 
