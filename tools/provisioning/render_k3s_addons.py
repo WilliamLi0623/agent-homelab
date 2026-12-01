@@ -55,8 +55,13 @@ class ManifestLoader(yaml.SafeLoader):
 def rendered_documents(payload, name):
     try:
         docs = [doc for doc in yaml.load_all(payload, Loader=ManifestLoader) if doc is not None]
-    except (yaml.YAMLError, UnicodeError, RecursionError) as error:
-        raise RenderError("invalid_yaml") from error
+    except RenderError:
+        raise
+    except (yaml.YAMLError, ValueError, LookupError, TypeError, AttributeError,
+            OverflowError, RecursionError):
+        # SafeLoader's explicit scalar/collection constructors also raise Python
+        # exceptions. Their messages and traceback context can contain source data.
+        raise RenderError("invalid_yaml") from None
     if not docs or len(docs) > 256:
         raise RenderError("invalid_document_count")
     identities = set()
@@ -93,7 +98,19 @@ def rendered_documents(payload, name):
             raise RenderError("invalid_tolerations")
         exact = 0
         for item in tolerations:
-            if not isinstance(item, dict):
+            if (not isinstance(item, dict)
+                    or set(item) - (TOLERATION.keys() | {"tolerationSeconds"})):
+                raise RenderError("invalid_tolerations")
+            if any(field in item and not isinstance(item[field], str) for field in TOLERATION):
+                raise RenderError("invalid_tolerations")
+            if (item.get("operator", "") not in ("", "Equal", "Exists")
+                    or item.get("effect", "") not in ("", "NoSchedule", "PreferNoSchedule", "NoExecute")
+                    or (item.get("operator") == "Exists" and item.get("value", "") != "")):
+                raise RenderError("invalid_tolerations")
+            seconds = item.get("tolerationSeconds")
+            if seconds is not None and (type(seconds) is not int
+                                        or not -(2**63) <= seconds < 2**63
+                                        or item.get("effect") != "NoExecute"):
                 raise RenderError("invalid_tolerations")
             if item == TOLERATION:
                 exact += 1

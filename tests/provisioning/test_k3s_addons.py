@@ -176,6 +176,107 @@ class K3sAddonTests(unittest.TestCase):
                 self.assertNotEqual(self.cli().returncode, 0)
                 self.assertFalse(self.output.exists())
 
+    def test_explicit_yaml_constructor_errors_are_value_free_before_writing(self):
+        marker = "synthetic-private-marker"
+        scalars = [
+            f'!!{tag} "{marker}"' for tag in ("int", "float", "bool", "timestamp")
+        ] + [
+            '!!int ""', '!!int "+"', '!!int "_"', '!!float ""', '!!float "_"',
+            '!!timestamp "2026-13-01"', '!!timestamp "2026-01-01T00:00:00+99:00"',
+            f'!!map [{marker}]', f'!!map "{marker}"',
+        ]
+        for relative, name in PACKAGES.items():
+            original = (self.source / relative).read_text()
+            for scalar in scalars:
+                with self.subTest(package=relative, scalar=scalar):
+                    docs = documents(name)
+                    docs[0]["data"]["probe"] = "SCALAR_PLACEHOLDER"
+                    payload = yaml.safe_dump_all(docs, sort_keys=False)
+                    (self.source / relative).write_text(
+                        payload.replace("SCALAR_PLACEHOLDER", scalar) + f"# {marker}\n")
+                    result = self.cli()
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, "")
+                    self.assertNotIn(marker, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.stderr, "REFUSED: invalid_yaml\n")
+                    self.assertFalse(self.output.exists())
+            (self.source / relative).write_text(original)
+
+    def test_valid_explicit_scalars_preserve_source_values(self):
+        for relative, name in PACKAGES.items():
+            docs = documents(name)
+            docs[0]["data"]["probe"] = "synthetic-private-marker"
+            docs[1]["spec"]["template"]["spec"]["hostNetwork"] = False
+            payload = yaml.safe_dump_all(docs, sort_keys=False)
+            payload = payload.replace("probe: synthetic-private-marker",
+                                      'probe: !!str "synthetic-private-marker"')
+            payload = payload.replace("replicas: 1", "replicas: !!int 1")
+            payload = payload.replace("hostNetwork: false", "hostNetwork: !!bool false")
+            (self.source / relative).write_text(payload)
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("synthetic-private-marker", result.stdout + result.stderr)
+        for relative, name in PACKAGES.items():
+            expected = list(yaml.safe_load_all((self.source / relative).read_text()))
+            expected[1]["spec"]["template"]["spec"]["tolerations"].append(TOLERATION)
+            actual = list(yaml.safe_load_all(
+                (self.output / "manifests" / ("homelab-" + name + ".yaml")).read_text()))
+            self.assertEqual(actual, expected)
+
+    def test_invalid_toleration_field_types_are_refused_before_writing(self):
+        cases = []
+        for field in ("key", "operator", "value", "effect"):
+            for value in (None, False, 1, 1.5, [], {}):
+                cases.append(dict(key="unrelated", operator="Equal", value="true",
+                                  effect="NoSchedule") | {field: value})
+        cases += [{"key": "", "operator": "Exists", "effect": "NoSchedule"}]
+        cases += [dict(key="unrelated", effect="NoExecute", tolerationSeconds=value)
+                  for value in (False, "30", 1.5, [], {}, 2**63, -(2**63)-1)]
+        cases += [
+            {"key": "unrelated", "operator": "synthetic-invalid"},
+            {"key": "unrelated", "effect": "synthetic-invalid"},
+            {"key": "unrelated", "operator": "Exists", "value": "true"},
+            {"key": "unrelated", "effect": "NoSchedule", "tolerationSeconds": 30},
+            {"key": "unrelated", "synthetic-unknown-field": "true"},
+        ]
+        for relative, name in PACKAGES.items():
+            original = (self.source / relative).read_text()
+            for index, item in enumerate(cases):
+                with self.subTest(package=relative, toleration=item):
+                    docs = documents(name)
+                    docs[1]["spec"]["template"]["spec"]["tolerations"].append(item)
+                    self.write(relative, docs)
+                    output = self.directory / f"invalid-{name}-{index}"
+                    result = self.cli(output)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(result.stderr, ("REFUSED: invalid_tolerations\n",
+                                                 "REFUSED: conflicting_control_toleration\n"))
+                    self.assertFalse(output.exists())
+            (self.source / relative).write_text(original)
+
+    def test_unrelated_valid_toleration_fields_are_preserved(self):
+        tolerations = [
+            {"key": "unrelated"},
+            {"key": "unrelated", "operator": "Equal", "value": "true", "effect": "NoSchedule"},
+            {"key": "unrelated", "operator": "Exists", "value": "", "effect": ""},
+            {"key": "unrelated", "operator": "", "value": "", "effect": "PreferNoSchedule"},
+        ] + [dict(key="unrelated", operator="Exists", effect="NoExecute", tolerationSeconds=value)
+             for value in (None, 0, 30, -1, 2**63-1, -(2**63))]
+        for relative, name in PACKAGES.items():
+            docs = documents(name)
+            docs[1]["spec"]["template"]["spec"]["tolerations"] = copy.deepcopy(tolerations)
+            self.write(relative, docs)
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in PACKAGES.values():
+            expected = documents(name)
+            expected[1]["spec"]["template"]["spec"]["tolerations"] = tolerations + [TOLERATION]
+            actual = list(yaml.safe_load_all(
+                (self.output / "manifests" / ("homelab-" + name + ".yaml")).read_text()))
+            self.assertEqual(actual, expected)
+
     def test_malformed_duplicate_key_alias_and_nonobject_yaml_are_value_free_errors(self):
         for content in ("kind: [", "kind: Deployment\nkind: ConfigMap\n", "---\n- not-an-object\n",
                         "key: &alias {synthetic: value}\ncopy: *alias\n"):
