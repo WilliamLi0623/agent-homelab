@@ -874,26 +874,25 @@ func (r *KubernetesRuntime) exchange(ctx context.Context, method, endpoint strin
 		}
 		return statusError(resp.StatusCode, data)
 	}
-	unproven := func(reason string, cause error) error {
+	// Parser and decoder errors can contain upstream field names or values.
+	// Return only fixed diagnostics, without retaining a raw cause to unwrap.
+	unproven := func(reason string) error {
 		if mutation {
-			return fmt.Errorf("%w: Kubernetes %s reply %s: %v", ErrUnknown, method, reason, cause)
+			return fmt.Errorf("%w: Kubernetes %s reply %s", ErrUnknown, method, reason)
 		}
-		return fmt.Errorf("Kubernetes %s reply %s: %w", method, reason, cause)
+		return fmt.Errorf("Kubernetes %s reply %s", method, reason)
 	}
 	if (strict || mutation) && len(data) > maxMutationReplyBytes {
-		return unproven("is oversized", errors.New("reply exceeds the bound"))
+		return unproven("is oversized")
 	}
 	if strict && len(data) != 0 {
 		if err := jsonstrict.Check(data); err != nil {
-			return unproven("is malformed", err)
+			return unproven("is malformed")
 		}
 	}
 	if output != nil && len(data) != 0 {
 		if err := json.Unmarshal(data, output); err != nil {
-			if mutation {
-				return fmt.Errorf("%w: decode Kubernetes %s response: %v", ErrUnknown, method, err)
-			}
-			return fmt.Errorf("decode Kubernetes response: %w", err)
+			return unproven("cannot be decoded")
 		}
 	}
 	return nil

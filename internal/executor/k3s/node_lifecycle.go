@@ -34,6 +34,9 @@ type podReference struct {
 }
 
 type podListResponse struct {
+	Metadata struct {
+		Continue string `json:"continue"`
+	} `json:"metadata"`
 	Items []struct {
 		Metadata struct {
 			Name            string            `json:"name"`
@@ -251,17 +254,25 @@ func (r *KubernetesRuntime) cleanupOriginalExecution(ctx context.Context, taskID
 				return errors.New("Kubernetes execution identity changed during cleanup")
 			}
 		}
-		var pods kPodList
+		var pods struct {
+			kPodList
+			Metadata struct {
+				Continue string `json:"continue"`
+			} `json:"metadata"`
+		}
 		var podsErr error
 		if pin != nil {
-			pods, podsErr = r.controlledCleanupPods(ctx, *pin, route)
+			pods.kPodList, podsErr = r.controlledCleanupPods(ctx, *pin, route)
 		} else {
 			podsErr = r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true)
 		}
 		if podsErr != nil {
 			return podsErr
 		}
-		if pods.Items == nil {
+		// A continuation token explicitly withholds the rest of the list.
+		// Reject it before any Pod deletion or absence proof, including the
+		// readback after a deletion already submitted under this intent.
+		if pods.Items == nil || pods.Metadata.Continue != "" {
 			return fmt.Errorf("%w: cleanup has no complete Pod list", ErrUnknown)
 		}
 		for _, pod := range pods.Items {
@@ -374,7 +385,7 @@ func (r *KubernetesRuntime) podsOnNode(ctx context.Context, node string) ([]podR
 	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/pods?fieldSelector="+selector), nil, &response, true); err != nil {
 		return nil, err
 	}
-	if response.Items == nil {
+	if response.Items == nil || response.Metadata.Continue != "" {
 		return nil, fmt.Errorf("%w: drain has no complete Pod list", ErrUnknown)
 	}
 	pods := make([]podReference, 0, len(response.Items))

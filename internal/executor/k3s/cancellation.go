@@ -24,6 +24,11 @@ func (c *WorkerCoordinator) ReconcileMaintenance(ctx context.Context, m store.Ex
 	if m.State == "SETTLED" {
 		return nil
 	}
+	if m.OriginalOperationKind == store.ExecutionOperationCreate && m.OriginalOperationID != "" {
+		if err := c.reconcilePendingCreate(ctx, m.TaskID, m.AttemptID, m.OriginalOperationID); err != nil {
+			return err
+		}
+	}
 	if settled, err := c.database.SettleNeverStarted(ctx, m.ID); err != nil {
 		return err
 	} else if settled {

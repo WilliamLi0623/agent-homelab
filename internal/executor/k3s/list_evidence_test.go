@@ -8,8 +8,8 @@ import (
 )
 
 func TestLifecycleRequiresCompletePodLists(t *testing.T) {
-	for _, method := range []string{"drain", "cleanup"} {
-		for _, body := range []string{"", "null", `{}`, `{"items":null}`, `{"items":[],"ITEMS":[]}`, `{"items":[]} {}`, `{"items":[null]}`, `{"items":[]}`} {
+	for _, method := range []string{"drain", "cleanup", "original-cleanup"} {
+		for _, body := range []string{"", "null", `{}`, `{"items":null}`, `{"items":[],"ITEMS":[]}`, `{"items":[]} {}`, `{"items":[null]}`, `{"metadata":{"continue":"remaining-owned-pods"},"items":[]}`, `{"metadata":{"continue":" "},"items":[]}`, `{"metadata":{"continue":12},"items":[]}`, `{"items":[]}`} {
 			t.Run(method+"/"+body, func(t *testing.T) {
 				r := ambiguousRuntime(func(req *http.Request) (*http.Response, error) {
 					if req.Method == http.MethodPatch {
@@ -26,6 +26,8 @@ func TestLifecycleRequiresCompletePodLists(t *testing.T) {
 				var err error
 				if method == "drain" {
 					err = r.Drain(context.Background(), "node")
+				} else if method == "original-cleanup" {
+					err = r.CleanupOriginalExecution(context.Background(), "task", "attempt", nil, jobName("task", "attempt"), "original-job-uid")
 				} else {
 					err = r.CleanupExecution(context.Background(), "task", "attempt")
 				}

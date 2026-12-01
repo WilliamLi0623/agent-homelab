@@ -83,10 +83,13 @@ names can carry old/new hashes. Existing open streams keep their connection-time
 authorization until closed. Restart interrupts streams and requests; clients must
 read back unknown mutation outcomes before any retry.
 
-This is an HTTP boundary only. The gateway's direct SQLite access remains an
-independent unresolved bypass of Controller HTTP validation. This slice does not
-change that access, transport encryption, existing special-token header parsing,
-server timeouts, production credentials or infrastructure. Callers using ordinary
-routes must provide appropriately scoped service tokens; BFF and gateway already
+This auth slice covered the HTTP boundary. At that historical stage, the gateway's
+direct SQLite access remained an independent bypass of Controller HTTP validation.
+The combined source now uses the
+[HTTP-only production gateway backend](controller-gateway-restoration-2026-11-10.md).
+Verification of the deployed gateway's isolation remains separate and pending.
+This auth slice does not change transport encryption, existing special-token
+header parsing, server timeouts, production credentials or infrastructure. Callers
+using ordinary routes must provide appropriately scoped service tokens; BFF and gateway already
 have outbound Controller-token settings, but live caller configuration is separate
 runtime work.

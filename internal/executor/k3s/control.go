@@ -268,8 +268,53 @@ func decodeWorkerJSON(response *http.Response, output any) error {
 	}
 	return nil
 }
+
+// reconcilePendingCreate is read-only at the platform boundary. It reuses the
+// exact original CREATE observation/CAS path; it never calls CreateJob, starts a
+// turn, or interprets another kind of UNKNOWN. expectedOperation binds a
+// cancellation to the operation captured when its request was admitted.
+func (c *WorkerCoordinator) reconcilePendingCreate(ctx context.Context, task, attempt, expectedOperation string) error {
+	h, err := c.database.GetExecutionHandle(ctx, attempt)
+	if errors.Is(err, store.ErrExecutionHandleNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if h.TaskID != task {
+		return ErrWorkerControl
+	}
+	if released(h) {
+		return store.ErrExecutionReleased
+	}
+	if !h.Unresolved() || h.OperationKind != store.ExecutionOperationCreate {
+		return nil
+	}
+	if h.OperationID == "" || (expectedOperation != "" && h.OperationID != expectedOperation) {
+		return ErrUnknownUnresolved
+	}
+	reader, err := NewControlled(c.runtime, c.database, c)
+	if err != nil {
+		return err
+	}
+	// Keep this exact snapshot's operation identity. Calling the broad Reconcile
+	// dispatcher after another read could select a newer, unrelated operation.
+	_, err = reader.reconcileCreate(ctx, h)
+	return err
+}
+
 func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt string) (store.ExecutionInput, error) {
 	in, err := c.database.GetExecutionInput(ctx, task, attempt)
+	if err != nil || in.CancelRequested {
+		return in, ErrWorkerControl
+	}
+	if err = c.reconcilePendingCreate(ctx, task, attempt, ""); err != nil {
+		return in, err
+	}
+	// A cancellation may have committed during the platform read. Re-read the
+	// permanent fence before readiness/start; BeginInitialTurn checks it again
+	// atomically with its durable intent.
+	in, err = c.database.GetExecutionInput(ctx, task, attempt)
 	if err != nil || in.CancelRequested {
 		return in, ErrWorkerControl
 	}
@@ -602,12 +647,20 @@ func (r *KubernetesRuntime) controlledCleanupPods(ctx context.Context, in store.
 	}
 	id := jobName(in.Spec.TaskID, in.Spec.AttemptID)
 	selector := url.QueryEscape("job-name=" + id + ",task_id=" + in.Spec.TaskID + ",attempt_id=" + in.Spec.AttemptID)
-	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
+	var list struct {
+		kPodList
+		Metadata struct {
+			Continue string `json:"continue"`
+		} `json:"metadata"`
+	}
+	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &list, true); err != nil {
 		return pods, err
 	}
-	if pods.Items == nil {
+	// B3: a continuation token withholds the rest of the list.
+	if list.Items == nil || list.Metadata.Continue != "" {
 		return pods, ErrUnknown
 	}
+	pods = list.kPodList
 	for _, pod := range pods.Items {
 		if err := r.validateCleanupPod(pod, in, route); err != nil {
 			return pods, err

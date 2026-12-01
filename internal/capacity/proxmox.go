@@ -109,7 +109,7 @@ func (r *ProxmoxRuntime) request(ctx context.Context, method, path string, form 
 	}
 	request, err := http.NewRequestWithContext(ctx, method, r.endpoint(path), body)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("Proxmox request could not be constructed")
 	}
 	if r.token != "" {
 		request.Header.Set("Authorization", r.token)
@@ -119,7 +119,16 @@ func (r *ProxmoxRuntime) request(ctx context.Context, method, path string, form 
 	}
 	response, err := r.client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("proxmox %s %s: %w", method, path, err)
+		// url.Error can contain the configured URL, a malformed redirect
+		// Location, or arbitrary transport diagnostics. Retain only safe
+		// cause classification, never the original error or its unwrap chain.
+		failure := &proxmoxTransportError{}
+		if errors.Is(err, context.Canceled) {
+			failure.cause = context.Canceled
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			failure.cause = context.DeadlineExceeded
+		}
+		return nil, failure
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		defer response.Body.Close()
@@ -234,7 +243,7 @@ func parseUPIDNumber(field string) (uint64, bool) {
 func (r *ProxmoxRuntime) checkTaskIdentity(upid string, vmid int, types []string) (taskIdentity, error) {
 	parts := strings.Split(upid, ":")
 	if len(parts) != 9 || parts[0] != "UPID" || parts[8] != "" {
-		return taskIdentity{}, fmt.Errorf("%q is not a task identity", upid)
+		return taskIdentity{}, errors.New("receipt is not a task identity")
 	}
 	identity := taskIdentity{Node: parts[1], Type: parts[5], ID: parts[6], User: parts[7]}
 	var ok [3]bool
@@ -242,13 +251,13 @@ func (r *ProxmoxRuntime) checkTaskIdentity(upid string, vmid int, types []string
 	identity.PStart, ok[1] = parseUPIDNumber(parts[3])
 	identity.StartTime, ok[2] = parseUPIDNumber(parts[4])
 	if !ok[0] || !ok[1] || !ok[2] || identity.Type == "" || identity.User == "" {
-		return taskIdentity{}, fmt.Errorf("%q is not a task identity", upid)
+		return taskIdentity{}, errors.New("receipt is not a task identity")
 	}
 	if identity.Node != r.node {
-		return taskIdentity{}, fmt.Errorf("task %q runs on another node", upid)
+		return taskIdentity{}, errors.New("task runs on another node")
 	}
 	if vmid != 0 && identity.ID != strconv.Itoa(vmid) {
-		return taskIdentity{}, fmt.Errorf("task %q concerns another guest", upid)
+		return taskIdentity{}, errors.New("task concerns another guest")
 	}
 	if len(types) != 0 {
 		allowed := false
@@ -258,7 +267,7 @@ func (r *ProxmoxRuntime) checkTaskIdentity(upid string, vmid int, types []string
 			}
 		}
 		if !allowed {
-			return taskIdentity{}, fmt.Errorf("task %q is a %q task, not the submitted operation", upid, identity.Type)
+			return taskIdentity{}, errors.New("task does not name the submitted operation")
 		}
 	}
 	return identity, nil
@@ -270,19 +279,19 @@ func (r *ProxmoxRuntime) checkTaskIdentity(upid string, vmid int, types []string
 func (r *ProxmoxRuntime) readTaskReceipt(body io.Reader) (string, error) {
 	data, err := io.ReadAll(io.LimitReader(body, maxTaskReplyBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("read receipt: %w", err)
+		return "", errors.New("receipt is unreadable")
 	}
 	if len(data) > maxTaskReplyBytes {
 		return "", errors.New("receipt is oversized")
 	}
 	if err := jsonstrict.Check(data); err != nil {
-		return "", fmt.Errorf("receipt is malformed: %w", err)
+		return "", errors.New("receipt is malformed")
 	}
 	var envelope struct {
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
-		return "", fmt.Errorf("receipt is malformed: %w", err)
+		return "", errors.New("receipt is malformed")
 	}
 	var upid string
 	if err := json.Unmarshal(envelope.Data, &upid); err != nil || upid == "" {
@@ -311,10 +320,10 @@ func (r *ProxmoxRuntime) waitForTask(ctx context.Context, upid string) error {
 			data, readErr := io.ReadAll(io.LimitReader(response.Body, maxTaskReplyBytes+1))
 			_ = response.Body.Close()
 			if readErr != nil || len(data) > maxTaskReplyBytes {
-				return fmt.Errorf("%w: task %s status is unreadable", ErrUnknown, upid)
+				return fmt.Errorf("%w: task status is unreadable", ErrUnknown)
 			}
 			if err := jsonstrict.Check(data); err != nil {
-				return fmt.Errorf("%w: task %s status is malformed: %v", ErrUnknown, upid, err)
+				return fmt.Errorf("%w: task status is malformed", ErrUnknown)
 			}
 			var envelope struct {
 				Data struct {
@@ -332,40 +341,40 @@ func (r *ProxmoxRuntime) waitForTask(ctx context.Context, upid string) error {
 				} `json:"data"`
 			}
 			if err := json.Unmarshal(data, &envelope); err != nil {
-				return fmt.Errorf("%w: decode task status: %v", ErrUnknown, err)
+				return fmt.Errorf("%w: task status is malformed", ErrUnknown)
 			}
 			status := envelope.Data
 			if (status.UPID != nil && *status.UPID != upid) || (status.Node != nil && *status.Node != identity.Node) || (status.Type != nil && *status.Type != identity.Type) {
-				return fmt.Errorf("%w: task status does not name task %s", ErrUnknown, upid)
+				return fmt.Errorf("%w: task status identity mismatch", ErrUnknown)
 			}
 			if len(status.ID) != 0 && string(status.ID) != "null" {
 				var id string
 				if json.Unmarshal(status.ID, &id) != nil || id != identity.ID {
-					return fmt.Errorf("%w: task status does not name task %s", ErrUnknown, upid)
+					return fmt.Errorf("%w: task status identity mismatch", ErrUnknown)
 				}
 			}
 			if !numberMatches(status.PID, identity.PID) || !numberMatches(status.PStart, identity.PStart) || !numberMatches(status.StartTime, identity.StartTime) {
-				return fmt.Errorf("%w: task status names another process than task %s", ErrUnknown, upid)
+				return fmt.Errorf("%w: task status names another process", ErrUnknown)
 			}
 			if !principalMatches(status.User, status.TokenID, identity.User) {
-				return fmt.Errorf("%w: task status names another principal than task %s", ErrUnknown, upid)
+				return fmt.Errorf("%w: task status names another principal", ErrUnknown)
 			}
 			if status.Status == "stopped" {
 				var exit string
 				if json.Unmarshal(status.ExitStatus, &exit) != nil || exit == "" {
-					return fmt.Errorf("%w: task %s stopped without an exit status", ErrUnknown, upid)
+					return fmt.Errorf("%w: task stopped without an exit status", ErrUnknown)
 				}
 				if exit != "OK" {
-					return fmt.Errorf("%w: task %s exited with %s", ErrUnknown, upid, exit)
+					return fmt.Errorf("%w: task failed", ErrUnknown)
 				}
 				return nil
 			}
 		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Errorf("%w: observe task %s: %v", ErrUnknown, upid, err)
+			return fmt.Errorf("%w: observe task: %v", ErrUnknown, err)
 		}
 		select {
 		case <-waitCtx.Done():
-			return fmt.Errorf("%w: wait for task %s: %v", ErrUnknown, upid, waitCtx.Err())
+			return fmt.Errorf("%w: wait for task: %v", ErrUnknown, waitCtx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -419,10 +428,10 @@ func readObservation(body io.Reader, output any, limit int) error {
 		return fmt.Errorf("%w: unreadable Proxmox observation", ErrUnknown)
 	}
 	if err := jsonstrict.Check(data); err != nil {
-		return fmt.Errorf("%w: malformed Proxmox observation: %v", ErrUnknown, err)
+		return fmt.Errorf("%w: malformed Proxmox observation", ErrUnknown)
 	}
 	if err := json.Unmarshal(data, output); err != nil {
-		return fmt.Errorf("%w: decode Proxmox observation: %v", ErrUnknown, err)
+		return fmt.Errorf("%w: malformed Proxmox observation", ErrUnknown)
 	}
 	return nil
 }
@@ -500,10 +509,23 @@ func (r *ProxmoxRuntime) TargetAvailable(ctx context.Context, vmid int) (bool, e
 // Neither transport error text nor a server/redirect body proves refusal.
 type proxmoxHTTPError struct {
 	code int
+	// Bounded response text is private evidence for the narrow occupied-VMID
+	// classification below. It must never enter returned or durable messages.
 	body string
 }
 
-func (e *proxmoxHTTPError) Error() string { return fmt.Sprintf("Proxmox HTTP %d: %s", e.code, e.body) }
+func (e *proxmoxHTTPError) Error() string { return fmt.Sprintf("Proxmox HTTP %d", e.code) }
+
+// Format also protects Go-syntax formatting, which otherwise prints private
+// fields instead of calling Error. Never format the error itself recursively.
+func (e *proxmoxHTTPError) Format(state fmt.State, verb rune) {
+	message := e.Error()
+	if verb == 'q' {
+		message = strconv.Quote(message)
+	}
+	_, _ = io.WriteString(state, message)
+}
+
 func (e *proxmoxHTTPError) Unwrap() error {
 	if e.code == http.StatusNotFound {
 		return ErrNotFound
@@ -513,6 +535,22 @@ func (e *proxmoxHTTPError) Unwrap() error {
 	}
 	return nil
 }
+
+// proxmoxTransportError retains only locally classified context sentinels.
+// In particular, Unwrap must not expose the original transport/url.Error.
+type proxmoxTransportError struct{ cause error }
+
+func (e *proxmoxTransportError) Error() string {
+	if e.cause == context.Canceled {
+		return "Proxmox request canceled"
+	}
+	if e.cause == context.DeadlineExceeded {
+		return "Proxmox request deadline exceeded"
+	}
+	return "Proxmox request failed"
+}
+func (e *proxmoxTransportError) Unwrap() error { return e.cause }
+
 func isVMIDOccupiedError(err error, vmid int) bool {
 	var reply *proxmoxHTTPError
 	if !errors.As(err, &reply) || !errors.Is(err, ErrRejected) {
@@ -583,10 +621,10 @@ func (r *ProxmoxRuntime) action(ctx context.Context, method string, vmid int, su
 	defer response.Body.Close()
 	upid, err := r.readTaskReceipt(response.Body)
 	if err != nil {
-		return fmt.Errorf("%w: %s %s: %v", ErrUnknown, method, path, err)
+		return fmt.Errorf("%w: mutation task receipt: %v", ErrUnknown, err)
 	}
 	if _, err := r.checkTaskIdentity(upid, vmid, types); err != nil {
-		return fmt.Errorf("%w: %s %s: %v", ErrUnknown, method, path, err)
+		return fmt.Errorf("%w: mutation task receipt: %v", ErrUnknown, err)
 	}
 	return r.waitForTask(ctx, upid)
 }
