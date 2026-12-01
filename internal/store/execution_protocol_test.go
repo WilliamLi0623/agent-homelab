@@ -178,3 +178,43 @@ func TestR4ProtocolRejectsUnsendablePromptBeforePin(t *testing.T) {
 		}
 	}
 }
+
+func TestFirstPodPinCannotCrossCleanupAdmission(t *testing.T) {
+	for _, kind := range []string{"idle", ExecutionOperationCancel, ExecutionOperationRelease} {
+		t.Run(kind, func(t *testing.T) {
+			db, spec := protocolFixture(t)
+			ctx := context.Background()
+			if _, _, err := db.PinExecutionInput(ctx, spec, "initial", "key-1", strings.Repeat("e", 64)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := db.RecordExecutionHandle(ctx, spec.TaskID, spec.AttemptID, "k3s", "job-name", "RUNNING"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.PinExecutionJob(ctx, spec.TaskID, spec.AttemptID, "job-name", "job-uid"); err != nil {
+				t.Fatal(err)
+			}
+			if kind == ExecutionOperationRelease {
+				if _, err := db.BeginExecutionRelease(ctx, spec.TaskID, spec.AttemptID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind == ExecutionOperationCancel {
+				if _, err := db.BeginExecutionOperation(ctx, "job-name", kind, "RUNNING"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := db.PinExecutionTarget(ctx, spec.TaskID, spec.AttemptID, "job-name", "job-uid", "pod-name", "pod-uid")
+			in, readErr := db.GetExecutionInput(ctx, spec.TaskID, spec.AttemptID)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if kind == "idle" {
+				if err != nil || in.PodName != "pod-name" {
+					t.Fatal("idle pin refused", err)
+				}
+			} else if err == nil || in.PodName != "" || in.Binding.PodUID != "" {
+				t.Error("first target pin crossed cleanup fence")
+			}
+		})
+	}
+}

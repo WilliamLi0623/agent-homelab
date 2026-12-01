@@ -77,5 +77,7 @@ must be a configured GitHub noreply identity.
 
 Production assembly uses the controlled coordinator, prepared broker, custody-gated
 capacity adapter and strict result consumer. Release operations are connected to
-the database's frozen route source. Local constructor tests do not establish live
+the database's frozen route source and durable original Job/Pod identities.
+Controlled cleanup refuses replacement resources before deletion; node drain
+does not delete additional ordinary Pods. Local constructor tests do not establish live
 platform identity, caller access, worker termination or successful deployment.

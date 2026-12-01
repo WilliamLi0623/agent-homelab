@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 var (
@@ -101,7 +103,15 @@ func (r *KubernetesRuntime) Drain(ctx context.Context, node string) error {
 		}
 		remaining := 0
 		for _, pod := range pods {
-			if pod.Mirror || pod.DaemonSet || pod.Phase == "Succeeded" || pod.Phase == "Failed" {
+			if pod.Mirror || pod.DaemonSet {
+				continue
+			}
+			if r.requireControl {
+				// Targeted cleanup already removed the original workload. A
+				// remaining ordinary Pod is not authority to delete a new target.
+				return ErrWorkerControl
+			}
+			if pod.Phase == "Succeeded" || pod.Phase == "Failed" {
 				continue
 			}
 			remaining++
@@ -133,16 +143,25 @@ func (r *KubernetesRuntime) Drain(ctx context.Context, node string) error {
 // and owner references bind them to the requested task and attempt. It waits
 // until both Job and Pods are absent before node teardown may proceed.
 func (r *KubernetesRuntime) CleanupExecution(ctx context.Context, taskID, attemptID string) error {
-	return r.cleanupExecution(ctx, taskID, attemptID, nil, false)
+	return r.cleanupExecution(ctx, taskID, attemptID, nil, false, nil)
 }
 
 // CleanupExecutionBound is CleanupExecution that deletes the Job only when its
 // observed identity includes exactly the frozen route labels of the attempt.
 func (r *KubernetesRuntime) CleanupExecutionBound(ctx context.Context, taskID, attemptID string, route map[string]string) error {
-	return r.cleanupExecution(ctx, taskID, attemptID, route, true)
+	return r.cleanupExecution(ctx, taskID, attemptID, route, true, nil)
 }
 
-func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemptID string, route map[string]string, bound bool) error {
+// CleanupExecutionPinned carries the Controller's durable identity into every
+// cleanup read and DELETE precondition, including recovery after Job absence.
+func (r *KubernetesRuntime) CleanupExecutionPinned(ctx context.Context, in store.ExecutionInput, route map[string]string) error {
+	return r.cleanupExecution(ctx, in.Spec.TaskID, in.Spec.AttemptID, route, true, &in)
+}
+
+func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemptID string, route map[string]string, bound bool, pin *store.ExecutionInput) error {
+	if r.requireControl && pin == nil || pin != nil && !validCleanupPin(*pin) {
+		return ErrWorkerControl
+	}
 	if err := r.config.ValidateConfig(); err != nil {
 		return err
 	}
@@ -154,6 +173,19 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 	var job kJob
 	err := r.exchange(ctx, http.MethodGet, jobPath, nil, &job, true)
 	jobUID := ""
+	if pin != nil {
+		jobUID = pin.Binding.JobUID
+		if err == nil && r.validateCleanupJob(job, *pin, route) != nil {
+			return ErrWorkerControl
+		}
+		if err != nil && !isNotFound(err) {
+			return err
+		}
+		// Validate all dependent Pods before the first foreground deletion.
+		if _, err := r.controlledCleanupPods(ctx, *pin, route); err != nil {
+			return err
+		}
+	}
 	if err == nil {
 		if !r.jobEvidence(job) || job.Metadata.Name != id || job.Metadata.UID == "" || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 			return errors.New("Kubernetes execution identity mismatch during cleanup")
@@ -195,12 +227,20 @@ func (r *KubernetesRuntime) cleanupExecution(ctx context.Context, taskID, attemp
 			return jobErr
 		}
 		if jobErr == nil {
+			if pin != nil && r.validateCleanupJob(current, *pin, route) != nil {
+				return ErrWorkerControl
+			}
 			if jobUID == "" || !r.jobEvidence(current) || current.Metadata.Name != id || current.Metadata.UID != jobUID || !sameLabels(current.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 				return errors.New("Kubernetes execution identity changed during cleanup")
 			}
 		}
 		var pods kPodList
-		podsErr := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true)
+		var podsErr error
+		if pin != nil {
+			pods, podsErr = r.controlledCleanupPods(ctx, *pin, route)
+		} else {
+			podsErr = r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true)
+		}
 		if podsErr != nil {
 			return podsErr
 		}

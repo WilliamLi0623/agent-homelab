@@ -92,7 +92,7 @@ func loadPreparedExecution(path, databasePath string, config *environmentConfig,
 	if readExecutionJSON(settings.SourcePolicyFile, ownerUID, &source) != nil || len(source.Repositories) == 0 || !canonicalExecutionPath(source.ScratchRoot) {
 		return nil, errExecutionConfiguration
 	}
-	database, err := filepath.Abs(databasePath)
+	database, err := physicalExecutionPath(databasePath)
 	if err != nil || containsExecutionPath(settings.CustodyRoot, source.ScratchRoot) || containsExecutionPath(source.ScratchRoot, settings.CustodyRoot) {
 		return nil, errExecutionConfiguration
 	}
@@ -141,6 +141,44 @@ func readExecutionJSON(path string, ownerUID uint32, output any) error {
 
 func canonicalExecutionPath(path string) bool {
 	return filepath.IsAbs(path) && filepath.Clean(path) == path && path != "/" && !strings.ContainsAny(path, "\x00\r\n")
+}
+
+// Resolve existing components even when SQLite has not created the leaf yet.
+// A dangling symlink is not a missing component: its destination is unproven.
+func physicalExecutionPath(path string) (string, error) {
+	// SQLite treats '?' as DSN syntax and resolves symlink/.. components
+	// differently from lexical filepath cleaning. Accept filesystem names only.
+	if path == "" || path == ":memory:" || strings.ContainsAny(path, "?\x00\r\n") || strings.HasPrefix(path, "file:") {
+		return "", errExecutionConfiguration
+	}
+	for _, component := range strings.Split(filepath.ToSlash(path), "/") {
+		if component == ".." {
+			return "", errExecutionConfiguration
+		}
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", errExecutionConfiguration
+	}
+	var missing []string
+	for {
+		_, err := os.Lstat(path)
+		if err == nil {
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return "", errExecutionConfiguration
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return resolved, nil
+		}
+		if !os.IsNotExist(err) || filepath.Dir(path) == path {
+			return "", errExecutionConfiguration
+		}
+		missing = append(missing, filepath.Base(path))
+		path = filepath.Dir(path)
+	}
 }
 
 func containsExecutionPath(parent, child string) bool {

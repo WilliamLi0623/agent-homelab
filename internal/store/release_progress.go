@@ -58,11 +58,11 @@ func (s *Store) EnsureReleaseProgress(ctx context.Context, request ReleaseProgre
 	if err := validateReleaseProgressRequest(request); err != nil {
 		return ReleaseProgress{}, false, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := s.beginImmediate(ctx)
 	if err != nil {
 		return ReleaseProgress{}, false, fmt.Errorf("begin release progress: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer finish(false)
 	existing, err := scanReleaseProgress(tx.QueryRowContext(ctx, `SELECT id, task_id, attempt_id, vmid, generation, kube_node, step, state, error_summary, updated_at FROM release_progress WHERE task_id = ? AND attempt_id = ?`, request.TaskID, request.AttemptID))
 	if err == nil {
 		if existing.VMID != request.VMID || existing.Generation != request.Generation || existing.KubeNode != request.KubeNode {
@@ -77,7 +77,7 @@ func (s *Store) EnsureReleaseProgress(ctx context.Context, request ReleaseProgre
 	if _, err := tx.ExecContext(ctx, `INSERT INTO release_progress(id, task_id, attempt_id, vmid, generation, kube_node, step, state, error_summary, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, progress.ID, progress.TaskID, progress.AttemptID, progress.VMID, progress.Generation, progress.KubeNode, progress.Step, progress.State, "", progress.UpdatedAt); err != nil {
 		return ReleaseProgress{}, false, fmt.Errorf("insert release progress: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := finish(true); err != nil {
 		return ReleaseProgress{}, false, fmt.Errorf("commit release progress: %w", err)
 	}
 	return progress, true, nil
@@ -233,11 +233,11 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 	if len(summary) > 2048 {
 		return ErrReleaseProgressReconcile
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin release observation: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer finish(false)
 	var step, state string
 	var rowVMID int
 	var rowGeneration, rowKubeNode, rowUpdatedAt string
@@ -272,7 +272,7 @@ func (s *Store) ReconcileReleaseObservation(ctx context.Context, taskID, attempt
 	if _, err := tx.ExecContext(ctx, `INSERT INTO task_events(id, task_id, attempt_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`, newStoreID("event"), taskID, attemptID, "release.reconciled", string(event), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return fmt.Errorf("record release reconciliation: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := finish(true); err != nil {
 		return fmt.Errorf("commit release observation: %w", err)
 	}
 	return nil

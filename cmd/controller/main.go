@@ -149,6 +149,9 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 	manager := capacity.NewManager(proxmoxRuntime, capacity.VMIDRange{Min: controllerVMIDMin, Max: controllerVMIDMax})
 	kubernetesRuntime := k3s.NewProductionKubernetesRuntime(config.Kubernetes)
 	config.CapacityConfig.ReleaseOperations = orchestrator.NewReleaseOperations(kubernetesRuntime, proxmoxRuntime).WithRouteSource(database)
+	if !prepared.archivalForTest {
+		config.CapacityConfig.ReleaseOperations.(*orchestrator.ReleaseOperations).WithExecutionSource(database)
+	}
 	var capacityAdapter *orchestrator.CapacityAdapter
 	var executor *k3s.Executor
 	var dispatcher *orchestrator.Broker

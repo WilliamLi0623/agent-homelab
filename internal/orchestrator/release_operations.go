@@ -8,6 +8,7 @@ import (
 
 	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
 
 var ErrReleaseOperationsUnavailable = errors.New("release operations are not configured")
@@ -30,6 +31,7 @@ type ProxmoxNodeLifecycle interface {
 // ReleaseOperations composes the Kubernetes and Proxmox boundaries without
 // allowing either subsystem to skip the mandatory release order.
 type ReleaseOperations struct {
+	inputs           *store.Store
 	routes           k3s.AttemptRouteReader
 	k3s              K3sNodeLifecycle
 	proxmox          ProxmoxNodeLifecycle
@@ -46,6 +48,12 @@ func NewReleaseOperations(k3s K3sNodeLifecycle, proxmox ProxmoxNodeLifecycle) *R
 // ever used with it.
 func (o *ReleaseOperations) WithRouteSource(routes k3s.AttemptRouteReader) *ReleaseOperations {
 	o.routes = routes
+	return o
+}
+
+// WithExecutionSource requires durable original resource pins during cleanup.
+func (o *ReleaseOperations) WithExecutionSource(database *store.Store) *ReleaseOperations {
+	o.inputs = database
 	return o
 }
 
@@ -88,6 +96,23 @@ func (o *ReleaseOperations) Drain(ctx context.Context, node capacity.Node) error
 			return err
 		}
 		cleanup = func() error { return bound.CleanupExecutionBound(ctx, node.TaskID, node.AttemptID, route) }
+	}
+	if o.inputs != nil {
+		bound, ok := o.k3s.(interface {
+			CleanupExecutionPinned(context.Context, store.ExecutionInput, map[string]string) error
+		})
+		if !ok || o.routes == nil {
+			return ErrReleaseOperationsUnavailable
+		}
+		in, err := o.inputs.GetExecutionInput(ctx, node.TaskID, node.AttemptID)
+		if err != nil {
+			return err
+		}
+		route, err := k3s.ExpectedRouteLabels(ctx, o.routes, node.TaskID, node.AttemptID)
+		if err != nil {
+			return err
+		}
+		cleanup = func() error { return bound.CleanupExecutionPinned(ctx, in, route) }
 	}
 	if err := cleanup(); err != nil {
 		return err

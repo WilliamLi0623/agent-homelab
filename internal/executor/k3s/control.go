@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -149,7 +150,7 @@ func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.Executi
 	}
 	target := ProtocolTarget{JobID: job.Metadata.Name, JobUID: job.Metadata.UID}
 	var pods kPodList
-	if initial {
+	if initial && in.PodName == "" && in.Binding.PodUID == "" {
 		selector := url.QueryEscape("job-name=" + in.JobID + ",task_id=" + in.Spec.TaskID + ",attempt_id=" + in.Spec.AttemptID)
 		if err = r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
 			return target, err
@@ -164,19 +165,7 @@ func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.Executi
 		if in.PodName == "" || in.Binding.PodUID == "" {
 			return target, ErrWorkerControl
 		}
-		pods.Items = make([]struct {
-			Metadata struct {
-				Name            string            `json:"name"`
-				UID             string            `json:"uid"`
-				Namespace       string            `json:"namespace"`
-				Labels          map[string]string `json:"labels"`
-				OwnerReferences []struct {
-					Kind string `json:"kind"`
-					Name string `json:"name"`
-					UID  string `json:"uid"`
-				} `json:"ownerReferences"`
-			} `json:"metadata"`
-		}, 1)
+		pods.Items = make([]kPod, 1)
 		if err = r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods/"+url.PathEscape(in.PodName)), nil, &pods.Items[0], true); err != nil {
 			return target, err
 		}
@@ -191,7 +180,7 @@ func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.Executi
 			owned = true
 		}
 	}
-	if !owned || (!initial && (pod.Metadata.UID != in.Binding.PodUID || pod.Metadata.Name != in.PodName)) {
+	if !owned || ((in.PodName != "" || in.Binding.PodUID != "") && (pod.Metadata.UID != in.Binding.PodUID || pod.Metadata.Name != in.PodName)) {
 		return target, ErrWorkerControl
 	}
 	target.PodName, target.PodUID = pod.Metadata.Name, pod.Metadata.UID
@@ -283,18 +272,15 @@ func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt str
 	if err != nil {
 		return in, err
 	}
-	// A Pod object may exist while its image/control endpoint is not ready.
-	// Probe without a mutation intent; only then pin and submit start once.
-	candidate := in
-	candidate.PodName = target.PodName
-	candidate.Binding.JobUID, candidate.Binding.PodUID = target.JobUID, target.PodUID
-	var health wp.Health
-	if err = c.workerJSON(ctx, candidate, http.MethodGet, "healthz", nil, &health); err != nil || health.ValidateFor(candidate.Binding) != nil {
-		return in, ErrWorkerNotReady
-	}
+	// Persist the target before any credential-bearing request. A competing
+	// observer must win the same immutable pin, even before revision one.
 	in, err = c.database.PinExecutionTarget(ctx, task, attempt, target.JobID, target.JobUID, target.PodName, target.PodUID)
 	if err != nil {
 		return in, err
+	}
+	var health wp.Health
+	if err = c.workerJSON(ctx, in, http.MethodGet, "healthz", nil, &health); err != nil || health.ValidateFor(in.Binding) != nil {
+		return in, ErrWorkerNotReady
 	}
 	turn, created, err := c.database.BeginInitialTurn(ctx, task, attempt)
 	if err != nil {
@@ -522,20 +508,98 @@ func (c *WorkerCoordinator) MayRelease(ctx context.Context, task, attempt string
 	return nil
 }
 
+func (r *KubernetesRuntime) validateCleanupJob(job kJob, in store.ExecutionInput, route map[string]string) error {
+	if in.JobID != jobName(in.Spec.TaskID, in.Spec.AttemptID) || in.Binding.JobUID == "" || !r.jobEvidence(job) || job.Metadata.Name != in.JobID || job.Metadata.UID != in.Binding.JobUID || !sameLabels(job.Metadata.Labels, map[string]string{"task_id": in.Spec.TaskID, "attempt_id": in.Spec.AttemptID, "executor": executorName, controlSpecLabel: controlDigestLabel(in.Binding.SpecSHA256)}) || sameRoute(observedRouteLabels(job.Metadata.Labels), route) != nil {
+		return ErrWorkerControl
+	}
+	return nil
+}
+
+func validCleanupPin(in store.ExecutionInput) bool {
+	if (in.JobID == "") != (in.Binding.JobUID == "") || (in.PodName == "") != (in.Binding.PodUID == "") {
+		return false
+	}
+	if in.JobID != "" && (in.JobID != jobName(in.Spec.TaskID, in.Spec.AttemptID) || !wp.ValidID(in.Binding.JobUID)) {
+		return false
+	}
+	if in.PodName != "" && (in.JobID == "" || !wp.ValidID(in.PodName) || !wp.ValidID(in.Binding.PodUID)) {
+		return false
+	}
+	return in.Revision == 0 || in.PodName != ""
+}
+
+func (r *KubernetesRuntime) validateCleanupPod(pod kPod, in store.ExecutionInput, route map[string]string) error {
+	id := jobName(in.Spec.TaskID, in.Spec.AttemptID)
+	if in.JobID != id || in.Binding.JobUID == "" || !wp.ValidID(pod.Metadata.Name) || !wp.ValidID(pod.Metadata.UID) || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": in.Spec.TaskID, "attempt_id": in.Spec.AttemptID, "executor": executorName, controlSpecLabel: controlDigestLabel(in.Binding.SpecSHA256)}) || sameRoute(observedRouteLabels(pod.Metadata.Labels), route) != nil {
+		return ErrWorkerControl
+	}
+	if in.PodName != "" && (pod.Metadata.Name != in.PodName || pod.Metadata.UID != in.Binding.PodUID) {
+		return ErrWorkerControl
+	}
+	for _, owner := range pod.Metadata.OwnerReferences {
+		if owner.Kind == "Job" && owner.Name == id && owner.UID == in.Binding.JobUID {
+			return nil
+		}
+	}
+	return ErrWorkerControl
+}
+
+func (r *KubernetesRuntime) controlledCleanupPods(ctx context.Context, in store.ExecutionInput, route map[string]string) (kPodList, error) {
+	var pods kPodList
+	if !validCleanupPin(in) {
+		return pods, ErrWorkerControl
+	}
+	pinnedPresent := false
+	if in.PodName != "" {
+		// A selector can hide a replacement whose labels changed. Read the
+		// durable name independently before any foreground Job deletion.
+		var pod kPod
+		err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods/"+url.PathEscape(in.PodName)), nil, &pod, true)
+		if err == nil {
+			if err = r.validateCleanupPod(pod, in, route); err != nil {
+				return pods, err
+			}
+			pinnedPresent = true
+		} else if !isNotFound(err) {
+			return pods, err
+		}
+	}
+	id := jobName(in.Spec.TaskID, in.Spec.AttemptID)
+	selector := url.QueryEscape("job-name=" + id + ",task_id=" + in.Spec.TaskID + ",attempt_id=" + in.Spec.AttemptID)
+	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
+		return pods, err
+	}
+	if pods.Items == nil {
+		return pods, ErrUnknown
+	}
+	for _, pod := range pods.Items {
+		if err := r.validateCleanupPod(pod, in, route); err != nil {
+			return pods, err
+		}
+	}
+	if in.PodName != "" && ((pinnedPresent && len(pods.Items) != 1) || (!pinnedPresent && len(pods.Items) != 0)) {
+		return pods, ErrWorkerControl
+	}
+	return pods, nil
+}
+
 func (c *WorkerCoordinator) cancelOriginalJob(ctx context.Context, h store.ExecutionHandle, route map[string]string) error {
 	in, err := c.database.GetExecutionInput(ctx, h.TaskID, h.AttemptID)
 	if err != nil || in.JobID != h.ExternalID || in.Binding.JobUID == "" {
-		return ErrWorkerControl
+		return fmt.Errorf("%w: cleanup identity unavailable", ErrRejected)
 	}
 	job, err := c.runtime.executionJobBound(ctx, h.ExternalID, h.TaskID, h.AttemptID, route, true)
 	if errors.Is(err, ErrExecutionNotFound) {
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: cleanup identity unavailable", ErrRejected)
 	}
-	if job.Metadata.UID != in.Binding.JobUID || job.Metadata.Labels[controlSpecLabel] != controlDigestLabel(in.Binding.SpecSHA256) {
-		return ErrWorkerControl
+	if c.runtime.validateCleanupJob(job, in, route) != nil {
+		return fmt.Errorf("%w: cleanup identity unavailable", ErrRejected)
+	}
+	if _, err := c.runtime.controlledCleanupPods(ctx, in, route); err != nil {
+		return fmt.Errorf("%w: cleanup identity unavailable", ErrRejected)
 	}
 	return c.runtime.deleteWithUID(ctx, c.runtime.path("apis/batch/v1/namespaces/"+url.PathEscape(c.runtime.config.Namespace)+"/jobs/"+url.PathEscape(in.JobID)), "Job", c.runtime.config.Namespace, in.JobID, in.Binding.JobUID, "Foreground")
 }

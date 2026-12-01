@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/agentd"
+	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
 	"github.com/WilliamLi0623/agent-homelab/internal/repositorysource"
 	"github.com/WilliamLi0623/agent-homelab/internal/workerartifact"
 	"github.com/WilliamLi0623/agent-homelab/internal/workercontrol"
@@ -152,6 +153,9 @@ func (r *boundClientRunner) StartNewTurn(ctx context.Context, prompt string) (st
 	if e != nil {
 		return "", nil, e
 	}
+	if !representableThreadID(thread) {
+		return "", nil, errOutcomeUnknown
+	}
 	if _, e = r.StartTurn(ctx, thread, prompt); e != nil {
 		return thread, nil, e
 	}
@@ -190,7 +194,7 @@ func (b *productionBackend) Run(ctx context.Context, prompt string) (string, str
 			events, e = b.runner.CollectTurnEvents(ctx)
 		}
 	}
-	if e != nil || b.thread == "" {
+	if e != nil || !representableThreadID(b.thread) {
 		return "", "", errOutcomeUnknown
 	}
 	turnID := ""
@@ -206,6 +210,10 @@ func (b *productionBackend) Run(ctx context.Context, prompt string) (string, str
 	}
 	return b.thread, commit, nil
 }
+func representableThreadID(id string) bool {
+	return id != "" && len(id) <= 256 && !strings.ContainsAny(id, "\x00\r\n")
+}
+
 func terminalOutcome(events []agentd.Event, toolLoop bool, thread, turnID string) error {
 	if len(events) == 0 {
 		return errOutcomeUnknown
@@ -215,12 +223,19 @@ func terminalOutcome(events []agentd.Event, toolLoop bool, thread, turnID string
 		var end struct {
 			ID string `json:"id"`
 		}
-		if last.Method != "muse.completed" || !containsEvent(events, "muse.tool_call") || json.Unmarshal(last.Params, &end) != nil || end.ID != thread || thread == "" {
+		if last.Method != "muse.completed" || !containsEvent(events, "muse.tool_call") || decodeNativeEvidence(last.Params, &end, "id") != nil || end.ID != thread || thread == "" {
 			return errOutcomeUnknown
 		}
 		return nil
 	}
-	if last.Method != "turn/completed" || turnID == "" {
+	terminals := 0
+	for _, event := range events {
+		if event.Method == "turn/completed" {
+			last = event
+			terminals++
+		}
+	}
+	if terminals != 1 || turnID == "" {
 		return errOutcomeUnknown
 	}
 	var end struct {
@@ -231,7 +246,8 @@ func terminalOutcome(events []agentd.Event, toolLoop bool, thread, turnID string
 			Error  json.RawMessage `json:"error"`
 		} `json:"turn"`
 	}
-	if json.Unmarshal(last.Params, &end) != nil || end.ThreadID != thread || end.Turn.ID != turnID {
+	var fields map[string]json.RawMessage
+	if decodeNativeEvidence(last.Params, &fields, "threadId", "turn") != nil || decodeNativeEvidence(last.Params, &end, "threadId", "turn") != nil || decodeNativeEvidence(fields["turn"], &end.Turn, "id", "status", "error") != nil || end.ThreadID != thread || end.Turn.ID != turnID {
 		return errOutcomeUnknown
 	}
 	switch end.Turn.Status {
@@ -243,6 +259,29 @@ func terminalOutcome(events []agentd.Event, toolLoop bool, thread, turnID string
 		}
 	}
 	return errOutcomeUnknown
+}
+
+// Native replies may carry extension fields, but evidence keys must be exact
+// and unique before encoding/json can collapse or case-fold them.
+func decodeNativeEvidence(raw []byte, out any, names ...string) error {
+	if jsonstrict.Check(raw) != nil {
+		return errOutcomeUnknown
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return errOutcomeUnknown
+	}
+	for key := range fields {
+		for _, name := range names {
+			if strings.EqualFold(key, name) && key != name {
+				return errOutcomeUnknown
+			}
+		}
+	}
+	if json.Unmarshal(raw, out) != nil {
+		return errOutcomeUnknown
+	}
+	return nil
 }
 
 // Validation and commit diagnostics stay in the child and are discarded. The

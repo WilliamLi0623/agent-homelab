@@ -429,18 +429,13 @@ func (e *Executor) SendMessageForAttempt(ctx context.Context, attemptID, message
 }
 
 func (e *Executor) Cancel(ctx context.Context, jobID string) error {
-	if e.control != nil {
-		h, err := e.handles.GetExecutionHandleByExternalID(ctx, jobID)
-		if err != nil {
-			return err
-		}
-		if err = e.control.MayRelease(ctx, h.TaskID, h.AttemptID); err != nil {
-			return err
-		}
-	}
-
 	return e.mutate(ctx, jobID, store.ExecutionOperationCancel, func(handle store.ExecutionHandle, route map[string]string) error {
 		if e.control != nil {
+			// The handle now excludes new turns. A pre-submission refusal
+			// restores this operation's admission without stranding UNKNOWN.
+			if err := e.control.MayRelease(ctx, handle.TaskID, handle.AttemptID); err != nil {
+				return fmt.Errorf("%w: %w", ErrRejected, err)
+			}
 			return e.control.cancelOriginalJob(ctx, handle, route)
 		}
 

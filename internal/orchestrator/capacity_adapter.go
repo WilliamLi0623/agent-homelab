@@ -246,7 +246,13 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 	if a == nil || a.store == nil || a.manager == nil || a.releaseOps == nil || claim.ID == "" || claim.TaskID == "" || claim.AttemptID == "" || claim.Generation == "" || claim.KubeNode == "" {
 		return ErrCapacityReleaseUnsafe
 	}
+	var releaseRevision int64
 	if a.releaseGate != nil {
+		in, err := a.store.GetExecutionInput(ctx, claim.TaskID, claim.AttemptID)
+		if err != nil {
+			return ErrCapacityReleaseUnsafe
+		}
+		releaseRevision = in.Revision
 		if err := a.releaseGate.MayRelease(ctx, claim.TaskID, claim.AttemptID); err != nil {
 			return ErrCapacityReleaseUnsafe
 		}
@@ -288,7 +294,13 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 	// delivery) refuses it, and while it is held every executor operation is
 	// refused, so DRAIN can never repeat a deletion the executor may have
 	// submitted. It is released only when the release completes.
-	if _, admitErr := a.store.BeginExecutionRelease(ctx, claim.TaskID, claim.AttemptID); admitErr != nil {
+	var admitErr error
+	if a.releaseGate != nil {
+		_, admitErr = a.store.BeginExecutionReleaseAtRevision(ctx, claim.TaskID, claim.AttemptID, releaseRevision)
+	} else {
+		_, admitErr = a.store.BeginExecutionRelease(ctx, claim.TaskID, claim.AttemptID)
+	}
+	if admitErr != nil {
 		return fmt.Errorf("%w: execution admission: %w", ErrCapacityReleaseUnsafe, admitErr)
 	}
 	// Every decision below was taken from this occurrence of the progress row.

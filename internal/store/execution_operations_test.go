@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 )
@@ -241,5 +243,58 @@ func TestBeginExecutionReleaseHasNothingToCoordinateForAnUnknownAttempt(t *testi
 	admission, err := database.BeginExecutionRelease(context.Background(), "task", "attempt-never-created")
 	if err != nil || admission.Held {
 		t.Fatalf("BeginExecutionRelease() = %+v, %v; want nothing held", admission, err)
+	}
+}
+
+func TestReleaseAdmissionAndProgressWaitForConcurrentWriter(t *testing.T) {
+	for _, kind := range []string{"admission", "progress"} {
+		t.Run(kind, func(t *testing.T) {
+			db, spec := protocolFixture(t)
+			turn := startProtocol(t, db, spec)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := db.SettleExecutionTurn(ctx, successReceipt(turn)); err != nil {
+				t.Fatal(err)
+			}
+			var sequence int
+			var databaseName, path string
+			if err := db.db.QueryRow("PRAGMA database_list").Scan(&sequence, &databaseName, &path); err != nil {
+				t.Fatal(err)
+			}
+			other, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			tx, finish, err := db.beginImmediate(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer finish(false)
+			if _, err = tx.ExecContext(ctx, "UPDATE execution_handles SET state='RUNNING' WHERE attempt_id=?", spec.AttemptID); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				var e error
+				if kind == "admission" {
+					_, e = other.BeginExecutionRelease(ctx, spec.TaskID, spec.AttemptID)
+				} else {
+					_, _, e = other.EnsureReleaseProgress(ctx, ReleaseProgressRequest{TaskID: spec.TaskID, AttemptID: spec.AttemptID, VMID: 3000, Generation: "sha256:" + strings.Repeat("a", 64), KubeNode: "worker-test"})
+				}
+				done <- e
+			}()
+			select {
+			case err := <-done:
+				t.Fatalf("did not wait for writer: %v", err)
+			case <-time.After(200 * time.Millisecond):
+			}
+			if err = finish(true); err != nil {
+				t.Fatal(err)
+			}
+			if err = <-done; err != nil {
+				t.Fatal("writer wait failed", err)
+			}
+		})
 	}
 }

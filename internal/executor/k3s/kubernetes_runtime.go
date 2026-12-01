@@ -158,20 +158,21 @@ type kJob struct {
 		Failed    int `json:"failed"`
 	} `json:"status"`
 }
+type kPod struct {
+	Metadata struct {
+		Name            string            `json:"name"`
+		UID             string            `json:"uid"`
+		Namespace       string            `json:"namespace"`
+		Labels          map[string]string `json:"labels"`
+		OwnerReferences []struct {
+			Kind string `json:"kind"`
+			Name string `json:"name"`
+			UID  string `json:"uid"`
+		} `json:"ownerReferences"`
+	} `json:"metadata"`
+}
 type kPodList struct {
-	Items []struct {
-		Metadata struct {
-			Name            string            `json:"name"`
-			UID             string            `json:"uid"`
-			Namespace       string            `json:"namespace"`
-			Labels          map[string]string `json:"labels"`
-			OwnerReferences []struct {
-				Kind string `json:"kind"`
-				Name string `json:"name"`
-				UID  string `json:"uid"`
-			} `json:"ownerReferences"`
-		} `json:"metadata"`
-	} `json:"items"`
+	Items []kPod `json:"items"`
 }
 
 // localCreateRefusal marks a CreateJob failure found before the first request

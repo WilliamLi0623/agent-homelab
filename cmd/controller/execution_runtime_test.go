@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -222,5 +223,125 @@ func TestProductionExecutionLoaderRejectsNonRootOwnedConfig(t *testing.T) {
 	}
 	if !errors.Is(err, errExecutionConfiguration) || locked {
 		t.Fatalf("production owner requirement bypassed: %v locked=%v", err, locked)
+	}
+}
+
+func TestExecutionRuntimeRejectsDatabaseAliasesBeforeLock(t *testing.T) {
+	for _, location := range []string{"custody", "source-scratch", "disjoint"} {
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/existing=%t", location, existing), func(t *testing.T) {
+				setControllerEnvironment(t)
+				setRequestAuthTestEnvironment(t)
+				path, _ := executionFixture(t)
+				target := filepath.Join(filepath.Dir(path), location)
+				if location == "disjoint" {
+					if err := os.Mkdir(target, 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				alias := filepath.Join(filepath.Dir(path), "database-alias")
+				if err := os.Symlink(target, alias); err != nil {
+					t.Fatal(err)
+				}
+				database := filepath.Join(alias, "controller.sqlite")
+				if existing {
+					if err := os.WriteFile(database, nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				locked := false
+				options := controllerAssemblyOptions{prepare: func(db string, cfg *environmentConfig) (*preparedExecution, error) {
+					return loadPreparedExecution(path, db, cfg, uint32(os.Geteuid()))
+				}}
+				_, closeStore, err := newHandlerFromEnvironmentWithLock(database, func(string) error { locked = true; return nil }, options)
+				if closeStore != nil {
+					closeStore()
+				}
+				if location == "disjoint" {
+					if err != nil || !locked {
+						t.Fatalf("disjoint control: err=%v lock=%v", err, locked)
+					}
+					return
+				}
+				if !errors.Is(err, errExecutionConfiguration) || locked {
+					t.Fatalf("database alias reached lock/SQLite: err=%v lock=%v", err, locked)
+				}
+				info, statErr := os.Stat(database)
+				if existing && (statErr != nil || info.Size() != 0) || !existing && !os.IsNotExist(statErr) {
+					t.Fatal("preflight changed database")
+				}
+			})
+		}
+	}
+}
+
+func TestExecutionRuntimeRejectsDatabasePathInterpretationAliases(t *testing.T) {
+	for _, kind := range []string{"parent-after-symlink", "dsn-query"} {
+		t.Run(kind, func(t *testing.T) {
+			setControllerEnvironment(t)
+			setRequestAuthTestEnvironment(t)
+			path, settings := executionFixture(t)
+			target := filepath.Join(settings.CustodyRoot, "controller.sqlite")
+			alias := filepath.Join(filepath.Dir(path), "database-link")
+			database := ""
+			if kind == "parent-after-symlink" {
+				child := filepath.Join(settings.CustodyRoot, "child")
+				if err := os.Mkdir(child, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(child, alias); err != nil {
+					t.Fatal(err)
+				}
+				database = alias + "/../controller.sqlite"
+			} else {
+				if err := os.WriteFile(target, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, alias); err != nil {
+					t.Fatal(err)
+				}
+				database = alias + "?mode=rwc"
+			}
+			locked := false
+			options := controllerAssemblyOptions{prepare: func(db string, cfg *environmentConfig) (*preparedExecution, error) {
+				return loadPreparedExecution(path, db, cfg, uint32(os.Geteuid()))
+			}}
+			_, closeStore, err := newHandlerFromEnvironmentWithLock(database, func(string) error { locked = true; return nil }, options)
+			if closeStore != nil {
+				closeStore()
+			}
+			if !errors.Is(err, errExecutionConfiguration) || locked {
+				t.Errorf("ambiguous path reached lock/SQLite: %v locked=%v", err, locked)
+			}
+			info, statErr := os.Stat(target)
+			if kind == "dsn-query" {
+				if statErr != nil || info.Size() != 0 {
+					t.Error("database changed")
+				}
+			} else if !os.IsNotExist(statErr) {
+				t.Error("database created")
+			}
+		})
+	}
+}
+
+func TestExecutionRuntimeRequiresFilesystemDatabaseBeforeLock(t *testing.T) {
+	for _, database := range []string{"", ":memory:", "file::memory:?cache=shared"} {
+		t.Run(database, func(t *testing.T) {
+			setControllerEnvironment(t)
+			setRequestAuthTestEnvironment(t)
+			path, _ := executionFixture(t)
+			locked := false
+			options := controllerAssemblyOptions{prepare: func(db string, cfg *environmentConfig) (*preparedExecution, error) {
+				return loadPreparedExecution(path, db, cfg, uint32(os.Geteuid()))
+			}}
+			_, closeStore, err := newHandlerFromEnvironmentWithLock(database, func(string) error { locked = true; return nil }, options)
+			if closeStore != nil {
+				closeStore()
+			}
+			if !errors.Is(err, errExecutionConfiguration) || locked {
+				t.Errorf("non-filesystem database passed preflight: err=%v locked=%v", err, locked)
+			}
+		})
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -501,5 +502,197 @@ func TestControlOrphanReceiptRefusesStartup(t *testing.T) {
 	if c, e := newControlServer(context.Background(), f.cfg); e == nil {
 		c.Close()
 		t.Fatal("orphan outcome was treated as a clean journal")
+	}
+}
+
+func TestNativeAmbiguousEvidenceCannotValidateOrCommit(t *testing.T) {
+	const terminal = `{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"native-turn","status":"completed"}}}`
+	prefix := []string{`{"id":1,"result":{}}`, `{"id":2,"result":{"thread":{"id":"native-thread"}}}`, `{"id":3,"result":{"turn":{"id":"native-turn"}}}`, terminal}
+	for _, tc := range []struct {
+		name    string
+		index   int
+		raw     string
+		success bool
+	}{
+		{"control", 3, terminal, true},
+		{"duplicate-status", 3, strings.Replace(terminal, `"status":"completed"`, `"status":"failed","status":"completed"`, 1), false},
+		{"folded-status", 3, strings.Replace(terminal, `"status":"completed"`, `"Status":"failed","status":"completed"`, 1), false},
+		{"duplicate-thread", 3, strings.Replace(terminal, `"threadId":`, `"threadId":"foreign","threadId":`, 1), false},
+		{"duplicate-turn", 3, strings.Replace(terminal, `"id":`, `"id":"foreign","id":`, 1), false},
+		{"folded-only-status", 3, strings.Replace(terminal, `"status":`, `"Status":`, 1), false},
+		{"duplicate-envelope-method", 3, strings.Replace(terminal, `"method":`, `"method":"turn/failed","method":`, 1), false},
+		{"folded-envelope-params", 3, strings.Replace(terminal, `"params":`, `"Params":{},"params":`, 1), false},
+		{"request-as-notification", 3, strings.Replace(terminal, `{"method":`, `{"id":99,"method":`, 1), false},
+		{"result-as-notification", 3, strings.Replace(terminal, `{"method":`, `{"result":{},"method":`, 1), false},
+		{"duplicate-response-id", 2, `{"id":99,"id":3,"result":{"turn":{"id":"native-turn"}}}`, false},
+		{"duplicate-thread-pin", 1, `{"id":2,"result":{"thread":{"id":"foreign","id":"native-thread"}}}`, false},
+		{"folded-turn-pin", 2, `{"id":3,"result":{"turn":{"ID":"foreign","id":"native-turn"}}}`, false},
+		{"folded-only-turn-pin", 2, `{"id":3,"result":{"turn":{"ID":"native-turn"}}}`, false},
+		{"null-initialize", 0, `{"id":1,"result":null}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := append([]string(nil), prefix...)
+			input[tc.index] = tc.raw
+			var output bytes.Buffer
+			validations, commits := 0, 0
+			b := &productionBackend{runner: &boundClientRunner{client: agentd.NewClient(strings.NewReader(strings.Join(input, "\n")+"\n"), &output)}, commit: func(context.Context) (string, error) { validations++; commits++; return strings.Repeat("a", 40), nil }}
+			thread, commit, err := b.Run(context.Background(), "synthetic")
+			if tc.success {
+				if err != nil || thread != "native-thread" || commit == "" || validations != 1 || commits != 1 {
+					t.Fatal("valid native evidence refused")
+				}
+			} else if !errors.Is(err, errOutcomeUnknown) || thread != "" || commit != "" || validations != 0 || commits != 0 {
+				t.Errorf("ambiguous native evidence reached validation/commit: err=%v validations=%d commits=%d", err, validations, commits)
+			}
+			want := []string{"initialize", "initialized", "thread/start", "turn/start"}
+			if !tc.success && tc.index == 0 {
+				want = want[:1]
+			}
+			if !tc.success && tc.index == 1 {
+				want = want[:3]
+			}
+			var got []string
+			for _, line := range strings.Split(strings.TrimSpace(output.String()), "\n") {
+				var req struct {
+					Method string `json:"method"`
+				}
+				if json.Unmarshal([]byte(line), &req) != nil {
+					t.Fatal("invalid request")
+				}
+				got = append(got, req.Method)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("requests=%v want=%v", got, want)
+			}
+		})
+	}
+}
+
+func TestNativeResumeEvidenceCannotAuthorizeAnotherTurn(t *testing.T) {
+	for _, result := range []string{`{"thread":{"id":"native-thread"}}`, `{"thread":{"id":"foreign"}}`, `{}`, `{"thread":{"id":"foreign","id":"native-thread"}}`} {
+		t.Run(result, func(t *testing.T) {
+			wire := `{"id":1,"result":{}}
+{"id":2,"result":{"thread":{"id":"native-thread"}}}
+{"id":3,"result":{"turn":{"id":"native-turn"}}}
+{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"native-turn","status":"completed"}}}
+{"id":4,"result":` + result + `}
+{"id":5,"result":{"turn":{"id":"next-turn"}}}
+{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"next-turn","status":"completed"}}}
+`
+			var output bytes.Buffer
+			calls := 0
+			b := &productionBackend{runner: &boundClientRunner{client: agentd.NewClient(strings.NewReader(wire), &output)}, commit: func(context.Context) (string, error) { calls++; return strings.Repeat("a", 40), nil }}
+			if _, _, err := b.Run(context.Background(), "initial"); err != nil {
+				t.Fatal(err)
+			}
+			output.Reset()
+			thread, commit, err := b.Run(context.Background(), "next")
+			valid := result == `{"thread":{"id":"native-thread"}}`
+			if valid {
+				if err != nil || thread != "native-thread" || commit == "" || calls != 2 {
+					t.Fatal("valid resume refused", err)
+				}
+			} else {
+				if !errors.Is(err, errOutcomeUnknown) || thread != "" || commit != "" || calls != 1 {
+					t.Error("foreign resume reached validation/commit")
+				}
+				if strings.Contains(output.String(), `"method":"turn/start"`) {
+					t.Error("foreign resume submitted another turn")
+				}
+			}
+		})
+	}
+}
+
+func TestNativeAmbiguityPersistsUnknownWorkerReceipt(t *testing.T) {
+	for _, status := range []string{`"status":"completed"`, `"status":"failed","status":"completed"`, `"status":"failed"`} {
+		t.Run(status, func(t *testing.T) {
+			f := newControlFixture(t)
+			wire := `{"id":1,"result":{}}
+{"id":2,"result":{"thread":{"id":"native-thread"}}}
+{"id":3,"result":{"turn":{"id":"native-turn"}}}
+{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"native-turn",` + status + `}}}
+`
+			commits := 0
+			backend := &productionBackend{runner: &boundClientRunner{client: agentd.NewClient(strings.NewReader(wire), io.Discard)}, commit: func(context.Context) (string, error) { commits++; return strings.Repeat("a", 40), nil }}
+			f.server.cfg.factory = func(context.Context, wp.TurnRequest) (controlBackend, error) { return backend, nil }
+			got := receipt(t, f.call(t, "POST", "/v1/start", f.request, nil))
+			want := wp.Unknown
+			if status == `"status":"completed"` {
+				want = wp.Succeeded
+			} else if status == `"status":"failed"` {
+				want = wp.Failed
+			}
+			if got.State != want {
+				t.Fatalf("state=%s want=%s", got.State, want)
+			}
+			if want == wp.Succeeded {
+				if commits != 1 || got.ValidationExitCode == nil || *got.ValidationExitCode != 0 {
+					t.Fatal("success control did not validate")
+				}
+			} else if commits != 0 || got.CommitSHA != "" || got.ThreadID != "" || got.ValidationExitCode != nil {
+				t.Fatal("unsafe receipt or validation effect")
+			}
+			read := receipt(t, f.call(t, "GET", "/v1/operations/start-one", nil, nil))
+			if !reflect.DeepEqual(got, read) {
+				t.Fatal("readback changed receipt")
+			}
+		})
+	}
+}
+
+func TestNativeQueuedTerminalEvidence(t *testing.T) {
+	for _, kind := range []string{"single-success", "failure-then-success", "queued-conflict"} {
+		t.Run(kind, func(t *testing.T) {
+			completed := `{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"native-turn","status":"completed"}}}`
+			failed := strings.Replace(completed, `"status":"completed"`, `"status":"failed"`, 1)
+			before, after := completed, ""
+			if kind == "failure-then-success" {
+				before, after = failed, completed
+			}
+			if kind == "queued-conflict" {
+				before = failed + "\n" + completed
+				after = completed
+			}
+			wire := `{"id":1,"result":{}}
+{"id":2,"result":{"thread":{"id":"native-thread"}}}
+` + before + `
+{"id":3,"result":{"turn":{"id":"native-turn"}}}
+` + after + "\n"
+			calls := 0
+			b := &productionBackend{runner: &boundClientRunner{client: agentd.NewClient(strings.NewReader(wire), io.Discard)}, commit: func(context.Context) (string, error) { calls++; return strings.Repeat("a", 40), nil }}
+			_, _, err := b.Run(context.Background(), "initial")
+			if kind == "single-success" {
+				if err != nil || calls != 1 {
+					t.Error("queued success lost", err)
+				}
+			} else if err == nil || calls != 0 {
+				t.Error("contradictory terminal authorized commit")
+			}
+		})
+	}
+}
+
+func TestNativeUnrepresentableThreadCannotValidateOrCommit(t *testing.T) {
+	for _, thread := range []string{"native-thread", strings.Repeat("a", 257), "thread\nforeign"} {
+		t.Run(fmt.Sprint(len(thread)), func(t *testing.T) {
+			id, _ := json.Marshal(thread)
+			wire := `{"id":1,"result":{}}
+{"id":2,"result":{"thread":{"id":` + string(id) + `}}}
+{"id":3,"result":{"turn":{"id":"native-turn"}}}
+{"method":"turn/completed","params":{"threadId":` + string(id) + `,"turn":{"id":"native-turn","status":"completed"}}}
+`
+			calls := 0
+			var output bytes.Buffer
+			b := &productionBackend{runner: &boundClientRunner{client: agentd.NewClient(strings.NewReader(wire), &output)}, commit: func(context.Context) (string, error) { calls++; return strings.Repeat("a", 40), nil }}
+			_, _, err := b.Run(context.Background(), "initial")
+			if thread == "native-thread" {
+				if err != nil || calls != 1 {
+					t.Fatal("valid control", err)
+				}
+			} else if err == nil || calls != 0 || strings.Contains(output.String(), `"method":"turn/start"`) {
+				t.Error("unrepresentable identity authorized work")
+			}
+		})
 	}
 }
