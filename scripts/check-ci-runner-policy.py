@@ -790,7 +790,7 @@ def check_file(path):
 
 # Hash pins the complete launcher: selection, concurrency, environment, waiting
 # and failure propagation require the same review as the workflow's inline text.
-PYTHON_CONTRACTS_SHA256 = 'f077981fca24f366afb7dde3e1368de55fd9cb7f6a358014d8df08a63ae22d98'
+PYTHON_CONTRACTS_SHA256 = 'def2f806f748cd8b6afadcf1db4244adb7ca2ab2317d0c88c2e7541bcd046f37'
 
 
 def check_python_contracts(root):

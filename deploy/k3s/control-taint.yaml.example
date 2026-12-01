@@ -1,0 +1,4 @@
+# Merge into the server configuration; preserve every other setting and taint.
+# An existing unit's --node-taint codex-control=true:NoSchedule stays in place.
+node-taint:
+  - "codex-control=true:NoSchedule"
