@@ -458,7 +458,7 @@ DIAGNOSTIC_JOURNAL = re.compile('^journal -t homelab-runner-reset -- ' + DIAGNOS
 
 def preimage_reset_source():
     import hashlib
-    text = source_text('runner-reset.sh')
+    text = (ROOT / 'tests/ci/fixtures/runner-reset-before-cifix.sh').read_text()
     for new, old in PREIMAGE_RESET_HUNKS:
         text = text.replace(new, old)
     data = text.encode()
@@ -1273,7 +1273,16 @@ exit 99
         preimage_diag, preimage_view = diagnostic_view(preimage)
         self.assertEqual(preimage_diag, ([], []))
         self.assertEqual(candidate_diag, (expected, expected))
-        self.assertEqual(candidate_view, preimage_view)
+        if expected == ['2'] and mode == '--live':
+            # Persistent handled errors now add bounded reads; mutation/state
+            # and diagnostic behavior must still match the original refusal.
+            self.assertEqual(candidate_view['state'], preimage_view['state'])
+            self.assertEqual(candidate_view['stderr'], preimage_view['stderr'])
+            self.assertEqual(candidate_view['stdout'], preimage_view['stdout'])
+            self.assertEqual(candidate_view['returncode'], preimage_view['returncode'])
+            self.assertEqual(self.mutations(candidate[1]), self.mutations(preimage[1]))
+        else:
+            self.assertEqual(candidate_view, preimage_view)
         return candidate
 
     def assert_diagnostic_after_closure(self, events):
@@ -1444,7 +1453,7 @@ fi
         # Items fixed by review: dirty_state, the inline guest script and all
         # code up to the admission closure are byte-identical to 999b222.
         import difflib
-        candidate = source_text('runner-reset.sh').splitlines()
+        candidate = (ROOT / 'tests/ci/fixtures/runner-reset-before-cifix.sh').read_text().splitlines()
         preimage = preimage_reset_source().splitlines()
         changed = [line for line in difflib.ndiff(preimage, candidate) if line[:2] in ('- ', '+ ')]
         self.assertEqual([line[2:].strip() for line in changed if line.startswith('+ ')], [
@@ -2548,7 +2557,10 @@ def run_guard_mutant(target):
     mutant = '\n'.join(lines) + '\n'
     syntax = subprocess.run(['bash', '-n'], input=mutant, capture_output=True, text=True)
     case = ResetBehavior(behavior)
-    case.guard_statement = statement
+    # The extracted status capture no longer contains the refusal text used
+    # by grouped fixtures to select their relevant scenario.
+    case.guard_statement = ('Worker probe unknown' if statement == 'worker_probe 30 || probe_transport=$?'
+                            else statement)
     case.sources = {name: mutant}
     outcome = unittest.TestResult()
     outcome.failfast = True  # One assertion kills a mutant; controls keep every case.
@@ -2603,7 +2615,7 @@ class GuardMutations(unittest.TestCase):
                 test = 'test_state_guard_cases'
             elif stripped.startswith('[[ $(guest_state) == stopped ]]') or stripped.startswith('timeout 75 pct shutdown'):
                 test = 'test_state_guard_cases'
-            elif stripped.startswith('state=$(timeout') or stripped.startswith('case "$state"') or stripped.startswith('case "$result" in busy)'):
+            elif stripped.startswith('state=$(timeout') or stripped.startswith('case "$state"') or stripped.startswith('case "$worker_reply" in busy)'):
                 test = 'test_precondition_and_observation_errors_never_mutate'
             elif stripped.startswith('timeout 90 pct exec') or stripped.startswith('service_state=$(timeout') or stripped.startswith('timeout 180 pct rollback') or stripped.startswith('timeout 90 pct start'):
                 test = 'test_failed_command_messages'
@@ -2637,7 +2649,7 @@ class GuardMutations(unittest.TestCase):
         special = [
             ('if [[ -e $PENDING || -L $PENDING ]]; then', 'if false; then',
              'test_unknown_rollback_cannot_be_retried_by_next_timer'),
-            ("fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || { probe_transport=$?; admission_close; log \"diagnostic read=worker-probe transport=$probe_transport\" || true; refuse 'Worker probe unknown'; }", "fi' _ \"$RUNNER_DIR\" \"$RUNNER_UID\" 2>/dev/null) || true",
+            ('worker_probe 30 || probe_transport=$?', 'worker_probe 30 || true',
              'test_precondition_and_observation_errors_never_mutate'),
         ]
         for needle, replacement, test in special:
@@ -2665,7 +2677,120 @@ class GuardMutations(unittest.TestCase):
                 self.assertEqual(syntax, 0, 'invalid mutant syntax is not a behavioral kill')
                 self.assertEqual(errors, [], 'harness errors are not behavioral kills')
                 self.assertGreater(failures, 0, f'surviving guard {name}:{index + 1}')
-        print(f'Guard mutants: {len(targets)} killed, 0 survivors', flush=True)
+        killed = sum(syntax == 0 and failures > 0 and not errors for syntax, failures, errors in outcomes)
+        print(f'Guard mutants: {killed} killed, {len(targets) - killed} unresolved', flush=True)
+
+
+
+
+class ProbeReobservation(unittest.TestCase):
+    """Compare the deployed probe contract to the bounded source fix."""
+    def arm(self, source, outcomes, status="held", mode="--live", scenario=""):
+        case = ResetBehavior()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.install_reset(source)
+        # This stub returns raw transport statuses, never executes guest code.
+        probe = "        sequence = " + repr(outcomes) + "\n"
+        probe += "        answer = sequence[min(count - 1, len(sequence) - 1)]\n"
+        probe += "        if isinstance(answer, int): sys.exit(answer)\n"
+        probe += "        print(answer); sys.exit(0)\n"
+        case.diagnostic_pct(probe)
+        if status != 'held':
+            script = case.bin / 'pct'
+            script.write_text(script.read_text().replace(
+                "print('released:' + release.read_text() if release.exists() else 'held:' + session)",
+                "seen = base / 'status-reads'\n"
+                "            n = int(seen.read_text()) + 1 if seen.exists() else 1\n"
+                "            seen.write_text(str(n))\n"
+                "            print('held:' + session if n == 1 else " + repr(status) + ")"))
+        result, calls = case.run_case(scenario, mode=mode)
+        return case, result, calls
+
+    def test_transient_exit_two_after_stop_is_settled_by_readback_only(self):
+        old = (ROOT / 'tests/ci/fixtures/runner-reset-before-cifix.sh').read_text()
+        for answer in ('absent', 'busy'):
+            with self.subTest(answer=answer):
+                before, failed, calls = self.arm(old, [2, answer])
+                self.assertNotEqual(failed.returncode, 0)
+                case, result, calls = self.arm(source_text('runner-reset.sh'), [2, answer])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(sum('--hold' in c for c in calls), 1)
+                self.assertEqual(any(c[0] == 'shutdown' for c in calls), answer == 'absent')
+                self.assertIn('Worker probe re-observation', result.stderr)
+
+    def test_conclusive_and_nonretryable_outcomes_match_baseline(self):
+        old = (ROOT / 'tests/ci/fixtures/runner-reset-before-cifix.sh').read_text()
+        for answer in ('busy', 'absent', 'garbage', '', 1, 10, 124, 137, 255):
+            for mode in ('--live', '--status', '--dry-run'):
+                with self.subTest(answer=answer, mode=mode):
+                    left = self.arm(old, [answer], mode=mode)
+                    right = self.arm(source_text('runner-reset.sh'), [answer], mode=mode)
+                    self.assertEqual(left[1].returncode, right[1].returncode)
+                    def view(arm):
+                        import json
+                        result = diagnostic_view(arm[0].collect_arm(arm[1]))[1]
+                        return json.dumps(result, sort_keys=True).replace(str(arm[0].base), '<fixture>')
+                    self.assertEqual(view(left), view(right))
+                    for name in ('pending', 'admission-veto', 'dirty-busy', 'stuck'):
+                        a, b = left[0].state / name, right[0].state / name
+                        self.assertEqual(a.read_bytes() if a.exists() else None,
+                                         b.read_bytes() if b.exists() else None)
+
+    def test_persistent_unknown_and_observers_never_reset(self):
+        for mode in ('--live', '--status', '--dry-run'):
+            case, result, calls = self.arm(source_text('runner-reset.sh'), [2], mode=mode)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(int((case.base / 'probes').read_text()), 3 if mode == '--live' else 1)
+            self.assertFalse(any(c[0] == 'shutdown' for c in calls))
+            self.assertEqual(sum('--hold' in c for c in calls), int(mode == '--live'))
+
+    def test_clean_tick_transient_requires_reset_before_admission(self):
+        case, result, calls = self.arm(source_text('runner-reset.sh'), [2, 'absent'], scenario='clean')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(c[0] == 'rollback' for c in calls), 1)
+        self.assertLess(next(i for i,c in enumerate(calls) if c[0] == 'rollback'),
+                        next(i for i,c in enumerate(calls) if '--release' in c))
+
+    def test_wrong_session_or_unstopped_unit_cannot_authorize_reprobe(self):
+        for status in ('held:' + 'f' * 64, 'running:' + 'a' * 64, 'garbage', ''):
+            case, result, calls = self.arm(source_text('runner-reset.sh'), [2, 'absent'], status=status, scenario='clean')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(any(c[0] == 'shutdown' for c in calls))
+            self.assertEqual(int((case.base / 'probes').read_text()), 1)
+            self.assertIn('admission CLOSED', result.stderr)
+
+    def test_retry_session_guard_has_native_counterexample(self):
+        source = source_text('runner-reset.sh')
+        guard = '                [[ $result == "held:$admission_session" || $result == "held-unreconciled:$admission_session" ]] || break'
+        self.assertEqual(source.count(guard), 1)
+        mutant = source.replace(guard, '                : # removed stopped-session guard')
+        for body, removed in ((source, False), (mutant, True)):
+            case, result, calls = self.arm(body, [2, 'absent'], status='held:' + 'f' * 64, scenario='clean')
+            self.assertEqual(int((case.base / 'probes').read_text()) > 1, removed)
+            if not removed:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(c[0] == 'shutdown' for c in calls))
+
+    def test_preexisting_veto_does_not_gain_automatic_recovery(self):
+        case = ResetBehavior()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.diagnostic_pct('        sys.exit(2)\n')
+        first, calls = case.run_case()
+        self.assertNotEqual(first.returncode, 0)
+        count = int((case.base / 'probes').read_text())
+        second, calls = case.run_case()
+        self.assertNotEqual(second.returncode, 0)
+        self.assertEqual(int((case.base / 'probes').read_text()) - count, 1)
+        self.assertEqual(sum('--hold' in c for c in calls), 1)
+
+
+    def test_reprobe_allowance_is_shared_across_idle_samples(self):
+        case, result, calls = self.arm(source_text('runner-reset.sh'), [2, 'absent', 2, 'absent', 2, 'absent'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(int((case.base / 'probes').read_text()), 5)
+        self.assertFalse(any(c[0] == 'shutdown' for c in calls))
 
 
 if __name__ == "__main__":

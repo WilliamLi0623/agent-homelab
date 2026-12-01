@@ -1,5 +1,33 @@
 # Runner snapshot reset and guest egress
 
+## CIFIX source update, 2026-12-01 (not deployed)
+
+The [reliability analysis](../development/ci-reliability-20261201.md) and
+[ordered deployment plan](../development/ci-reliability-deploy-plan-20261201.md)
+record the new source contracts and current evidence limits. Dated operational
+claims below are historical, not a statement of the installed version today.
+The workflow now needs one acquisition and a baseline containing Go 1.24.11's
+complete toolcache entry. Deploy and verify that new snapshot before publishing
+the workflow. Hosted-runner and actor restrictions remain in force.
+
+During a closure completed in the current invocation, a Worker probe transport
+status 2 may receive at most two additional read-only observations. Each requires
+the same session's terminal, empty unit/cgroup proof first. The additional
+observation budget is at most 212.2 seconds; persistent uncertainty refuses.
+A newly closed clean boot must pass the full idle/reset path before release.
+This is not automatic recovery of an existing veto: UNKNOWN pending operations,
+STUCK, old admission vetoes and witness gaps retain their reconciliation rules.
+No stop, shutdown, rollback, release or start is retried. Read-only probe
+transport timeout cleanup never permits killing a Worker.
+
+The process prefilter now tolerates an incarnation change only when a fresh,
+stable executable observation proves an unrelated process. Worker/Listener
+ambiguity, bad layout, denied reads and incomplete exit proofs remain unknown.
+The same helper serves the witness; historical teardown cuts still need correlated
+guest journals and scan timing before claiming resolution. Do not relax the
+one-second coverage budget. Use the deployment plan's 20-run/seven-day acceptance
+record; offline passes alone do not close A01/C-01.
+
 > **NOT INSTALLED — source only.** Following the owner's 2026-10-27 rollback
 > decision, the live runner runs the pre-W11 witness. These reviewed witness
 > liveness and scan-cost changes are merged as source for a possible future
