@@ -91,8 +91,9 @@ type Event struct {
 }
 
 type SubmitTaskResult struct {
-	Task    Task `json:"task"`
-	Created bool `json:"created"`
+	Task           Task   `json:"task"`
+	Created        bool   `json:"created"`
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 type GetTaskResult struct {
@@ -228,7 +229,7 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		return SubmitTaskResult{Task: taskView(persisted), Created: created}, nil
+		return SubmitTaskResult{Task: taskView(persisted), Created: created, IdempotencyKey: persisted.IdempotencyKey}, nil
 
 	case "start_attempt":
 		var input startAttemptArguments

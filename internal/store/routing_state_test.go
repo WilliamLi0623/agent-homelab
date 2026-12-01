@@ -55,6 +55,35 @@ func TestRoutingStateRejectsInvalidModeAndFirstReadIsAbsent(t *testing.T) {
 	}
 }
 
+func TestRoutingStateReadValidatesPersistedEvidence(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		mode, observed string
+		generation     int64
+		valid          bool
+	}{
+		{"fixed_glm", "2026-12-01T00:00:00Z", 7, false},
+		{"invalid", "2026-12-01T00:00:00Z", 7, false},
+		{"normal", "0001-01-01T00:00:00Z", 7, false},
+		{"normal", "2026-12-01T00:00:00Z", 0, false},
+		{"normal", "malformed", 7, false},
+		{"normal", "2026-12-01T00:00:00Z", 7, true},
+		{"quota_fallback", "2026-12-01T00:00:00Z", 7, true},
+	} {
+		if _, err := s.db.Exec("INSERT OR REPLACE INTO routing_state(id, mode, observed_at, generation) VALUES(1, ?, ?, ?)", tc.mode, tc.observed, tc.generation); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.GetRoutingState(ctx)
+		if (err == nil) != tc.valid {
+			t.Errorf("mode=%q generation=%d time=%q accepted=%v want %v", tc.mode, tc.generation, tc.observed, err == nil, tc.valid)
+		}
+		if tc.valid && (got.Mode != tc.mode || got.Generation != tc.generation) {
+			t.Error("valid quota evidence changed")
+		}
+	}
+}
+
 func TestRoutingStateConcurrentUpdatesKeepHighestGeneration(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

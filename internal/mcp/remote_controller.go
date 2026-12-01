@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/WilliamLi0623/agent-homelab/internal/domain"
 	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
 	"github.com/WilliamLi0623/agent-homelab/internal/safehttp"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
@@ -72,6 +73,20 @@ func remoteTask(task Task, expected string) bool {
 	return remoteID(task.ID) && (expected == "" || task.ID == expected) && !empty(task.Repository, task.BaseRef, task.Objective, task.State, task.ExecutionClass)
 }
 
+func remoteCancellationState(state string, pending bool) bool {
+	if !pending {
+		return state == string(domain.TaskCancelled)
+	}
+	switch domain.TaskState(state) {
+	case domain.TaskReceived, domain.TaskPlanned, domain.TaskWaitingForCapacity,
+		domain.TaskQueued, domain.TaskDispatched, domain.TaskRunning,
+		domain.TaskValidating, domain.TaskPublishing:
+		return true
+	default:
+		return false
+	}
+}
+
 func remoteArgs(raw json.RawMessage, dst any) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(raw) > remoteReplyLimit || len(trimmed) == 0 || trimmed[0] != '{' || jsonstrict.Check(raw) != nil {
@@ -94,7 +109,7 @@ func (c *RemoteController) CallTool(ctx context.Context, name string, args json.
 		if err != nil {
 			return nil, err
 		}
-		if (status != http.StatusOK && status != http.StatusCreated) || !remoteTask(out.Task, "") || out.Task.Repository != in.Repository || out.Task.BaseRef != in.BaseRef || out.Task.Objective != in.Objective {
+		if (status != http.StatusOK && status != http.StatusCreated) || !remoteTask(out.Task, "") || out.Task.Repository != in.Repository || out.Task.BaseRef != in.BaseRef || out.Task.Objective != in.Objective || out.IdempotencyKey != in.IdempotencyKey {
 			return nil, invalidRemoteReply()
 		}
 		out.Created = status == http.StatusCreated
@@ -142,7 +157,7 @@ func (c *RemoteController) CallTool(ctx context.Context, name string, args json.
 			if err != nil {
 				return nil, err
 			}
-			if (status != http.StatusOK && status != http.StatusAccepted) || !remoteTask(out.Task, in.TaskID) {
+			if (status != http.StatusOK && status != http.StatusAccepted) || !remoteTask(out.Task, in.TaskID) || !remoteCancellationState(out.Task.State, status == http.StatusAccepted) {
 				return nil, invalidRemoteReply()
 			}
 			out.Pending = status == http.StatusAccepted
@@ -202,6 +217,11 @@ func (c *RemoteController) CallTool(ctx context.Context, name string, args json.
 			return nil, invalidRemoteReply()
 		}
 		switch out.State {
+		case string(store.ContinuationPending):
+			if status != http.StatusAccepted {
+				return nil, invalidRemoteReply()
+			}
+			out.ErrorSummary = "continuation delivery is pending"
 		case string(store.ContinuationDelivered):
 			out.ErrorSummary = ""
 		case string(store.ContinuationRejected):

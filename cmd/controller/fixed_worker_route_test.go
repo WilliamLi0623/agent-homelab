@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -111,5 +112,114 @@ func TestFixedGLMWorkerConfigurationRefusesInvalidSelection(t *testing.T) {
 				t.Fatal("incomplete fixed model configuration accepted")
 			}
 		})
+	}
+}
+
+func TestFixedRouteRequiresExplicitSelectionAtEveryAdmission(t *testing.T) {
+	for _, endpoint := range []string{"attempts", "retry"} {
+		for _, mode := range []string{"normal", "quota_fallback", "fixed_glm", "invalid", ""} {
+			for _, explicit := range []bool{false, true} {
+				name := endpoint + "/" + mode + "/quota"
+				if explicit {
+					name = endpoint + "/" + mode + "/explicit"
+				}
+				t.Run(name, func(t *testing.T) {
+					fixedWorkerEnvironment(t)
+					t.Setenv("CODEX_OPENAI_ROUTE_BASE_URL", "https://openai.example.invalid/v1")
+					t.Setenv("CODEX_OPENAI_ROUTE_SECRET_NAME", "openai-model-gateway")
+					t.Setenv("CODEX_OPENAI_ROUTE_SECRET_KEY", "api-key")
+					if !explicit {
+						t.Setenv("CODEX_CONTROLLER_WORKER_MODEL", "")
+					}
+					config, err := loadRouteConfig()
+					if err != nil {
+						t.Fatal(err)
+					}
+					ctx := context.Background()
+					path := filepath.Join(t.TempDir(), "controller.sqlite")
+					db, err := store.Open(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer db.Close()
+					raw, err := sql.Open("sqlite", path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer raw.Close()
+					observed := time.Now().UTC().Format(time.RFC3339Nano)
+					if mode != "" {
+						if _, err := raw.Exec("INSERT INTO routing_state(id, mode, observed_at, generation) VALUES(1, ?, ?, 7)", mode, observed); err != nil {
+							t.Fatal(err)
+						}
+					}
+					task, _, err := db.CreateTask(ctx, domain.NewTask("task-fixed", "owner/repo", "main", "change", "intake-fixed"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if endpoint == "retry" {
+						if _, err := db.CancelTask(ctx, task.ID); err != nil {
+							t.Fatal(err)
+						}
+					}
+					server := api.NewServerWithRoutingStateAndRoutes(db, nil, nil, nil, nil, "", config, true)
+					w := httptest.NewRecorder()
+					server.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/tasks/"+task.ID+"/"+endpoint, bytes.NewBufferString(`{"profile":"worker"}`)))
+					valid := explicit || mode == "normal" || mode == "quota_fallback" || mode == ""
+					wantStatus := http.StatusServiceUnavailable
+					if valid {
+						wantStatus = http.StatusCreated
+					}
+					if w.Code != wantStatus {
+						t.Errorf("admission status=%d want %d", w.Code, wantStatus)
+					}
+					var count int
+					if err := raw.QueryRow("SELECT COUNT(*) FROM task_attempts WHERE task_id = ?", task.ID).Scan(&count); err != nil {
+						t.Fatal(err)
+					}
+					wantCount := 0
+					if valid {
+						wantCount = 1
+					}
+					if count != wantCount {
+						t.Errorf("persisted attempts=%d want %d", count, wantCount)
+					}
+					if valid && w.Code == http.StatusCreated {
+						var result struct{ Attempt struct{ ID string } }
+						if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+							t.Fatal(err)
+						}
+						snapshot, err := db.GetAttemptRoute(ctx, task.ID, result.Attempt.ID)
+						wantMode, generation := mode, int64(7)
+						if mode == "" {
+							wantMode, generation = "normal", 1
+						}
+						if explicit {
+							wantMode, generation = "fixed_glm", 1
+						}
+						if err != nil || snapshot.Mode != wantMode || snapshot.Generation != generation {
+							t.Fatalf("route=%+v err=%v", snapshot, err)
+						}
+						// A historical fixed snapshot remains valid after today's selector is unset.
+						config.FixedWorkerMode = ""
+						resolved := modelrouter.ResolvedRoute{Mode: modelrouter.Mode(snapshot.Mode), Generation: snapshot.Generation, Role: modelrouter.Role(snapshot.Role), Provider: snapshot.Provider, Model: snapshot.Model, WireAPI: modelrouter.WireAPI(snapshot.WireAPI), ReasoningEffort: snapshot.ReasoningEffort, BaseURL: snapshot.BaseURL, SecretName: snapshot.SecretName, SecretKey: snapshot.SecretKey}
+						if err := modelrouter.ValidateResolvedRouteAgainstConfig(resolved, config); err != nil {
+							t.Fatalf("historical route rejected: %v", err)
+						}
+					}
+					// Neither fixed selection nor a refusal invents or modifies a quota observation.
+					var storedMode, storedObserved string
+					var storedGeneration int64
+					err = raw.QueryRow("SELECT mode, observed_at, generation FROM routing_state WHERE id = 1").Scan(&storedMode, &storedObserved, &storedGeneration)
+					if mode == "" {
+						if err != sql.ErrNoRows {
+							t.Fatalf("invented quota state: %v", err)
+						}
+					} else if err != nil || storedMode != mode || storedObserved != observed || storedGeneration != 7 {
+						t.Fatal("quota state changed")
+					}
+				})
+			}
+		}
 	}
 }

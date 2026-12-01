@@ -17,7 +17,7 @@ func TestRemoteControllerRoutesEveryToolWithoutLocalState(t *testing.T) {
 		tool, arguments, method, path, reply string
 		status                               int
 	}{
-		{"submit_task", `{"repository":"owner/repo","base_ref":"main","objective":"change","idempotency_key":"create-1"}`, "POST", "/v1/tasks", `{"task":` + remoteTaskFixture + `}`, 201},
+		{"submit_task", `{"repository":"owner/repo","base_ref":"main","objective":"change","idempotency_key":"create-1"}`, "POST", "/v1/tasks", `{"task":` + remoteTaskFixture + `,"idempotency_key":"create-1"}`, 201},
 		{"list_tasks", `{}`, "GET", "/v1/tasks", `{"tasks":[` + remoteTaskFixture + `]}`, 200},
 		{"get_task", `{"task_id":"task-a"}`, "GET", "/v1/tasks/task-a", `{"task":` + remoteTaskFixture + `}`, 200},
 		{"start_attempt", `{"task_id":"task-a","profile":"worker"}`, "POST", "/v1/tasks/task-a/attempts", `{"task":` + remoteTaskFixture + `,"attempt":{"id":"attempt-a","number":1,"model_profile":"worker","state":"CREATED"}}`, 201},

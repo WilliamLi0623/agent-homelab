@@ -103,7 +103,8 @@ type taskResponse struct {
 }
 
 type createTaskResponse struct {
-	Task taskResponse `json:"task"`
+	Task           taskResponse `json:"task"`
+	IdempotencyKey string       `json:"idempotency_key,omitempty"`
 }
 
 type listTasksResponse struct {
@@ -1063,7 +1064,7 @@ func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 	if created {
 		status = http.StatusCreated
 	}
-	writeJSON(writer, status, createTaskResponse{Task: toTaskResponse(persisted)})
+	writeJSON(writer, status, createTaskResponse{Task: toTaskResponse(persisted), IdempotencyKey: persisted.IdempotencyKey})
 }
 
 // workerRoleMarker accepts the fixed role and maps known legacy profile values
