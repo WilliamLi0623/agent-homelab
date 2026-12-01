@@ -240,3 +240,188 @@ func (b *domainControlBackend) Run(context.Context, string) (string, string, err
 	return "", "", errOutcomeUnknown
 }
 func (*domainControlBackend) Close() error { return nil }
+
+func TestStopReviewZombieLeaderMustTerminateSibling(t *testing.T) {
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Fatal("native thread-group regression requires a C compiler")
+	}
+	dir := t.TempDir()
+	source, binary := filepath.Join(dir, "thread.c"), filepath.Join(dir, "thread")
+	code := `
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdio.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static pthread_barrier_t ready;
+static void *sibling(void *unused) {
+    printf("%ld\n", syscall(SYS_gettid)); fflush(stdout);
+    pthread_barrier_wait(&ready);
+    for (;;) pause();
+    return NULL;
+}
+int main(void) {
+    pthread_t thread;
+    if (pthread_barrier_init(&ready, NULL, 2)) return 2;
+    if (pthread_create(&thread, NULL, sibling, NULL)) return 3;
+    pthread_barrier_wait(&ready);
+    syscall(SYS_exit, 0);
+    return 4;
+}`
+	if err = os.WriteFile(source, []byte(code), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(cc, "-pthread", "-o", binary, source).CombinedOutput(); err != nil {
+		t.Fatalf("compile: %v %s", err, out)
+	}
+	cmd := exec.Command(binary)
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	line, err := bufio.NewReader(pipe).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	tid, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	// This oracle inspects the sibling TID, independently of leader liveness.
+	siblingLive := func() bool {
+		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/stat", pid, tid))
+		if errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := strings.LastIndex(string(raw), ") ")
+		if i < 0 || len(raw) <= i+2 {
+			t.Fatal("invalid task record")
+		}
+		return raw[i+2] != 'Z' && raw[i+2] != 'X'
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		raw, e := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if e != nil {
+			t.Fatal(e)
+		}
+		_, state, _, e := parseDomainStat(string(raw))
+		if e == nil && state == 'Z' && siblingLive() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fixture did not reach zombie leader/live sibling")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	birth := domainBirth(t, pid)
+	f := newControlFixture(t)
+	f.server.cfg.quiesce = func(ctx context.Context, done <-chan struct{}) error {
+		return quiesceProcessDomain(ctx, done, func() ([]int, error) {
+			raw, e := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+			if errors.Is(e, os.ErrNotExist) {
+				return nil, nil
+			}
+			if e != nil {
+				return nil, e
+			}
+			got, _, current, e := parseDomainStat(string(raw))
+			if e != nil || got != pid || current != birth {
+				return nil, errControl
+			}
+			return []int{pid}, nil
+		})
+	}
+	q := stopFor(f, 0)
+	if w := f.call(t, "POST", "/v1/stop", q, nil); w.Code != 202 {
+		t.Fatal(w.Code)
+	}
+	got := waitStop(t, f, q)
+	if got.State != wp.StopQuiescent || siblingLive() {
+		t.Fatalf("receipt=%s sibling_live=%v", got.State, siblingLive())
+	}
+}
+
+func TestStopReviewRequiresAffirmativeChildExhaustion(t *testing.T) {
+	for _, mode := range []string{"live-child", "wait-error", "control"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newControlFixture(t)
+			f.server.cfg.stopTimeout = 50 * time.Millisecond
+			f.server.cfg.quiesce = func(ctx context.Context, done <-chan struct{}) error {
+				return quiesceDomain(ctx, done, func() ([]int, error) { return nil, nil }, func() (bool, error) {
+					if mode == "wait-error" {
+						return false, unix.EINVAL
+					}
+					return mode == "control", nil
+				})
+			}
+			q := stopFor(f, 0)
+			f.call(t, "POST", "/v1/stop", q, nil)
+			got := waitStop(t, f, q)
+			if (got.State == wp.StopQuiescent) != (mode == "control") {
+				t.Fatal(got.State)
+			}
+		})
+	}
+	calls := 0
+	observations := []bool{false, true, false, true, true}
+	done := make(chan struct{})
+	close(done)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := quiesceDomain(ctx, done, func() ([]int, error) { return nil, nil }, func() (bool, error) {
+		if calls >= len(observations) {
+			return false, errControl
+		}
+		v := observations[calls]
+		calls++
+		return v, nil
+	})
+	if err != nil || calls != len(observations) {
+		t.Fatalf("unstable exhaustion accepted calls=%d err=%v", calls, err)
+	}
+}
+func TestStopReviewKernelChildExhaustion(t *testing.T) {
+	if os.Getenv("R5_REAP_PROBE") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestStopReviewKernelChildExhaustion$", "-test.v")
+		cmd.Env = append(os.Environ(), "R5_REAP_PROBE=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated reaper: %v %s", err, out)
+		}
+		return
+	}
+	child := exec.Command("/bin/sleep", "30")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer child.Wait()
+	defer child.Process.Kill()
+	if exhausted, err := reapDomainChildren(); err != nil || exhausted {
+		t.Fatalf("live child exhaustion=%v err=%v", exhausted, err)
+	}
+	done := make(chan struct{})
+	close(done)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	err := quiesceDomain(ctx, done, func() ([]int, error) { return nil, nil }, reapDomainChildren)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("missed child acknowledged", err)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err = quiesceDomain(ctx, done, func() ([]int, error) { return nil, nil }, reapDomainChildren); err != nil {
+		t.Fatal(err)
+	}
+}

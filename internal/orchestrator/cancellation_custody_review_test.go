@@ -214,3 +214,141 @@ func TestReviewerRealCustodyReleaseMustRecheckCancellationAtAcquire(t *testing.T
 		t.Fatalf("real custody gate allowed stale snapshot: effects=%v release=%v cancellation=%s terminal=%v", ops.order, releaseErr, m.State, m.TerminalRecorded)
 	}
 }
+
+type preparationReviewResolver struct {
+	*repositorysource.Resolver
+	unavailable bool
+}
+
+func (r *preparationReviewResolver) ValidatePin(pin repositorysource.Pin) error {
+	if r.unavailable {
+		return errors.New("synthetic unavailable source")
+	}
+	return r.Resolver.ValidatePin(pin)
+}
+
+type preparationReviewCapacity struct {
+	*fakeCapacity
+	db *store.Store
+}
+
+func (c *preparationReviewCapacity) Create(ctx context.Context, r ClaimRequest) (Claim, error) {
+	if err := c.db.CheckExecutionAdmission(ctx, r.TaskID, r.AttemptID); err != nil {
+		return Claim{}, err
+	}
+	return c.fakeCapacity.Create(ctx, r)
+}
+func preparationReviewFixture(t *testing.T) (*store.Store, string, *k3s.WorkerCoordinator, *preparationReviewResolver, Request) {
+	t.Helper()
+	ctx := context.Background()
+	source := privateFixtureDir(t)
+	controlFixtureGit(t, source, "", "init", "--bare", "--template=", "-b", "main")
+	blob := controlFixtureGit(t, source, "base\n", "hash-object", "-w", "--stdin")
+	tree := controlFixtureGit(t, source, "100644 blob "+blob+"\tfile.txt\n", "mktree")
+	base := controlFixtureGit(t, source, "base", "commit-tree", tree)
+	controlFixtureGit(t, source, "", "update-ref", "refs/heads/main", base)
+	path := filepath.Join(privateFixtureDir(t), "review.sqlite")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	task := domain.NewTask("review-task", "example.invalid/repo", "main", "work", "review-key")
+	if _, _, err = db.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	route := modelrouter.ResolvedRoute{Mode: modelrouter.Mode("fixed_glm"), Generation: 1, Role: modelrouter.RoleWorker, Provider: "cch", Model: "glm-5.3-flash", WireAPI: modelrouter.WireAPIChatCompletions, ReasoningEffort: "max", BaseURL: "https://model.example.invalid/v1", SecretName: "model", SecretKey: "api-key"}
+	_, attempt, err := db.StartAttemptWithRoute(ctx, task.ID, "worker", store.AttemptRouteSnapshot{Mode: string(route.Mode), Generation: 1, Role: string(route.Role), Provider: route.Provider, Model: route.Model, WireAPI: string(route.WireAPI), ReasoningEffort: route.ReasoningEffort, BaseURL: route.BaseURL, SecretName: route.SecretName, SecretKey: route.SecretKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver, err := repositorysource.New(repositorysource.SourcePolicy{GitBinary: "/usr/bin/git", ScratchRoot: privateFixtureDir(t), Repositories: map[string]repositorysource.Source{task.Repository: {Transport: "file", Location: source, AllowFile: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &preparationReviewResolver{Resolver: resolver}
+	objects, err := controllercustody.New(privateFixtureDir(t), "/usr/bin/git", uint32(os.Geteuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := workercontrol.NewSigner("key", bytes.Repeat([]byte{17}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := k3s.NewProductionKubernetesRuntime(k3s.KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "worker", Token: "synthetic", WorkerImage: "worker:test", ServiceAccount: "worker", WorkerControlRoot: "/var/lib/control", WorkerPolicyPath: "/etc/worker/policy.json", WorkerPolicySecretName: "worker-policy", WorkerPolicySecretKey: "policy.json", LegacyAgentdUnfreeze: true})
+	coordinator, err := k3s.NewWorkerCoordinator(runtime, db, wrapped, objects, signer, "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := Request{TaskID: task.ID, AttemptID: attempt.ID, Route: &route, Repository: task.Repository, BaseRef: "main", Prompt: "initial", WorkspacePath: "/workspace/" + attempt.ID, ValidationCommand: []string{"true"}}
+	if _, err = coordinator.PrepareJob(ctx, k3s.JobRequest{TaskID: req.TaskID, AttemptID: req.AttemptID, Route: req.Route, Repository: req.Repository, BaseRef: req.BaseRef, Prompt: req.Prompt, WorkspacePath: req.WorkspacePath, ValidationCommand: req.ValidationCommand}); err != nil {
+		t.Fatal(err)
+	}
+	return db, path, coordinator, wrapped, req
+}
+func TestPreparationReviewConflictCannotTerminalizeCanonicalDispatch(t *testing.T) {
+	for _, mode := range []string{"prompt", "ref", "repository", "command", "workspace", "canonical-failure", "canonical-replay"} {
+		t.Run(mode, func(t *testing.T) {
+			db, _, control, resolver, req := preparationReviewFixture(t)
+			ctx := context.Background()
+			cap := &preparationReviewCapacity{&fakeCapacity{}, db}
+			executor := &fakeExecutor{}
+			broker, err := NewPrepared(cap, executor, control)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := db.GetExecutionInput(ctx, req.TaskID, req.AttemptID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := req
+			switch mode {
+			case "prompt":
+				other.Prompt = "conflict"
+			case "ref":
+				other.BaseRef = "other"
+			case "repository":
+				other.Repository = "example.invalid/other"
+			case "command":
+				other.ValidationCommand = []string{"false"}
+			case "workspace":
+				other.WorkspacePath = "/workspace/other"
+			case "canonical-failure":
+				resolver.unavailable = true
+			}
+			_, err = broker.Dispatch(ctx, other)
+			if mode == "canonical-replay" {
+				if err != nil || len(executor.jobs) != 1 || len(cap.claims) != 1 {
+					t.Fatal("canonical replay refused", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("bad preparation accepted")
+			}
+			if len(cap.claims) != 0 || len(executor.jobs) != 0 || len(cap.released) != 0 {
+				t.Fatal("refusal crossed platform boundary")
+			}
+			task, err := db.GetTask(ctx, req.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "canonical-failure" {
+				if task.State != domain.TaskFailed {
+					t.Fatal("canonical failure not recorded", task.State)
+				}
+				return
+			}
+			after, err := db.GetExecutionInput(ctx, req.TaskID, req.AttemptID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.CancelRequested || after.Revision != before.Revision || after.Binding != before.Binding || task.State == domain.TaskFailed {
+				t.Errorf("conflict changed accepted attempt: state=%s cancelled=%v", task.State, after.CancelRequested)
+			}
+			if _, err = broker.Dispatch(ctx, req); err != nil || len(cap.claims) != 1 || len(executor.jobs) != 1 {
+				t.Fatalf("valid dispatch lost: err=%v claims=%d jobs=%d", err, len(cap.claims), len(executor.jobs))
+			}
+		})
+	}
+}

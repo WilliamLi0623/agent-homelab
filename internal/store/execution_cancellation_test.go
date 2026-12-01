@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	wp "github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
 )
@@ -300,5 +301,179 @@ func TestCancellationAtLastExecutableRevisionStillFences(t *testing.T) {
 	h, err := db.GetExecutionHandle(ctx, s.AttemptID)
 	if err != nil || h.OperationID != turn.Request.OperationID {
 		t.Fatal("request cleared pending operation", err)
+	}
+}
+
+func TestMaintenanceReviewCleanupRequiresValidatedDone(t *testing.T) {
+	for _, mode := range []string{"missing", "unfinished", "malformed", "valid"} {
+		t.Run(mode, func(t *testing.T) {
+			db, s := protocolFixture(t)
+			ctx := context.Background()
+			startProtocol(t, db, s)
+			m, err := db.RequestTaskCancellation(ctx, s.TaskID, CancellationRequest{IdempotencyKey: "review-cleanup"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			q, _, err := db.BeginMaintenanceStop(ctx, m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = db.RecordMaintenanceQuiescence(ctx, m.ID, wp.StopReceipt{Version: 1, Binding: q.Binding, OperationID: q.OperationID, PreviousRevision: q.PreviousRevision, Revision: q.Revision, State: wp.StopQuiescent}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = db.BeginExecutionRelease(ctx, s.TaskID, s.AttemptID); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "missing" {
+				_, _, err = db.EnsureReleaseProgress(ctx, ReleaseProgressRequest{TaskID: s.TaskID, AttemptID: s.AttemptID, VMID: 3000, Generation: "review", KubeNode: "review-node"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode != "unfinished" {
+					if _, err = db.db.Exec(`UPDATE release_progress SET step='DONE',state='COMPLETED' WHERE task_id=? AND attempt_id=?`, s.TaskID, s.AttemptID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "malformed" {
+					if _, err = db.db.Exec(`UPDATE release_progress SET updated_at='' WHERE task_id=? AND attempt_id=?`, s.TaskID, s.AttemptID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			err = db.CompleteMaintenanceCleanup(ctx, m.ID)
+			if (err == nil) != (mode == "valid") {
+				t.Fatalf("cleanup mode=%s err=%v", mode, err)
+			}
+			h, err := db.GetExecutionHandle(ctx, s.AttemptID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (h.State == ExecutionHandleReleased) != (mode == "valid") {
+				t.Fatal("unproven release settled", h.State)
+			}
+		})
+	}
+}
+func TestPreparationReviewChecksIdentityUnderWriter(t *testing.T) {
+	db, s := protocolFixture(t)
+	ctx := context.Background()
+	in, _, err := db.PinExecutionInput(ctx, s, "initial", "key", strings.Repeat("e", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := in.Binding
+	wrong.SpecSHA256 = strings.Repeat("0", 64)
+	if err = db.RecordPreparationFailure(ctx, wrong); !errors.Is(err, ErrExecutionProtocolConflict) {
+		t.Fatal(err)
+	}
+	after, err := db.GetExecutionInput(ctx, s.TaskID, s.AttemptID)
+	if err != nil || after.CancelRequested {
+		t.Fatal("wrong identity changed input", err)
+	}
+	if err = db.RecordPreparationFailure(ctx, in.Binding); err != nil {
+		t.Fatal("matching preparation refused", err)
+	}
+}
+
+func TestPreparationReviewWaitsForConcurrentRevisionWriter(t *testing.T) {
+	db, s := protocolFixture(t)
+	ctx := context.Background()
+	in, _, err := db.PinExecutionInput(ctx, s, "initial", "key", strings.Repeat("e", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sequence int
+	var name, path string
+	if err = db.db.QueryRow(`PRAGMA database_list`).Scan(&sequence, &name, &path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := openRawSQLite(t, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	tx, err := raw.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`UPDATE execution_inputs SET revision=revision+1 WHERE task_id=? AND attempt_id=?`, s.TaskID, s.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() { close(started); result <- db.RecordPreparationFailure(ctx, in.Binding) }()
+	<-started
+	select {
+	case err := <-result:
+		t.Fatalf("writer did not wait: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-result; !errors.Is(err, ErrExecutionProtocolConflict) {
+		t.Fatal("new revision not refused after writer", err)
+	}
+	if _, err = db.GetExecutionMaintenance(ctx, s.TaskID, s.AttemptID); !errors.Is(err, ErrExecutionProtocolNotFound) {
+		t.Fatal("concurrent revision terminalized", err)
+	}
+}
+
+func TestCancellationReviewOrphanAdmissionCannotProveNeverStarted(t *testing.T) {
+	for _, phase := range []string{"RESERVED", "CLONE", "CLONED", "START", "READY", "LEGACY", "REFUSED", "malformed", "absent"} {
+		t.Run(phase, func(t *testing.T) {
+			db, s := protocolFixture(t)
+			ctx := context.Background()
+			if _, _, err := db.PinExecutionInput(ctx, s, "initial", "key", strings.Repeat("e", 64)); err != nil {
+				t.Fatal(err)
+			}
+			claim, _, err := db.ClaimCapacity(ctx, CapacityClaimRequest{TaskID: s.TaskID, AttemptID: s.AttemptID, Generation: "review", Priority: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = db.db.Exec(`UPDATE execution_capacity_admissions SET phase=? WHERE task_id=? AND attempt_id=?`, phase, s.TaskID, s.AttemptID); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.DeleteCapacityClaimIfState(ctx, s.TaskID, s.AttemptID, claim.VMID, CapacityClaimed); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "absent" {
+				if _, err = db.db.Exec(`DELETE FROM execution_capacity_admissions WHERE task_id=? AND attempt_id=?`, s.TaskID, s.AttemptID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m, err := db.RequestTaskCancellation(ctx, s.TaskID, CancellationRequest{IdempotencyKey: "orphan-review"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			settled, err := db.SettleNeverStarted(ctx, m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := phase == "RESERVED" || phase == "absent"
+			if settled != want {
+				t.Errorf("orphan %s settled=%v", phase, settled)
+			}
+			err = db.CompleteMaintenanceCleanup(ctx, m.ID)
+			if (err == nil) != want {
+				t.Errorf("orphan %s cleanup err=%v", phase, err)
+			}
+			after, err := db.GetCancellation(ctx, m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.TerminalRecorded != want || (after.CleanupState == "DONE") != want {
+				t.Errorf("unproven terminal/cleanup: state=%s terminal=%v cleanup=%s", after.State, after.TerminalRecorded, after.CleanupState)
+			}
+			got, err := db.CapacityAdmissionPhase(ctx, s.TaskID, s.AttemptID)
+			if want {
+				if !errors.Is(err, ErrExecutionProtocolNotFound) {
+					t.Error("local orphan retained", got, err)
+				}
+			} else if err != nil || got != phase {
+				t.Error("unresolved admission changed", got, err)
+			}
+		})
 	}
 }

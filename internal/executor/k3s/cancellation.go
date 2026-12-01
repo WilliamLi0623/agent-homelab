@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
 	wp "github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
@@ -15,6 +16,11 @@ import (
 // durable intent. Every subsequent call, including restart, is read-only until
 // proof allows a separate resource-cleanup admission.
 func (c *WorkerCoordinator) ReconcileMaintenance(ctx context.Context, m store.ExecutionMaintenance) error {
+	var err error
+	m, err = c.database.GetCancellation(ctx, m.ID)
+	if err != nil {
+		return err
+	}
 	if m.State == "SETTLED" {
 		return nil
 	}
@@ -32,14 +38,38 @@ func (c *WorkerCoordinator) ReconcileMaintenance(ctx context.Context, m store.Ex
 	} else if e != nil {
 		return e
 	}
-	req, created, err := c.database.BeginMaintenanceStop(ctx, m.ID)
-	if err != nil {
-		return err
-	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var receipt wp.StopReceipt
-	if created {
-		err = c.workerJSON(ctx, in, http.MethodPost, "stop", req, &receipt)
+	var req wp.StopRequest
+	if m.StopRequest == nil {
+		prepared := wp.StopRequest{Version: wp.Version, Binding: in.Binding, OperationID: m.ID, PreviousRevision: m.PreviousRevision, Revision: m.Revision}
+		if prepared.Validate() != nil {
+			return ErrWorkerControl
+		}
+		request, e := c.prepareWorkerRequest(ctx, in, http.MethodPost, "stop", prepared)
+		if e != nil {
+			return e
+		}
+		var created bool
+		req, created, err = c.database.BeginMaintenanceStop(ctx, m.ID)
+		if err != nil {
+			return err
+		}
+		if req != prepared {
+			return ErrWorkerControl
+		}
+		if created {
+			var response *http.Response
+			response, err = c.sendWorkerRequest(request)
+			if err == nil {
+				err = decodeWorkerJSON(response, &receipt)
+			}
+		} else {
+			err = c.workerJSON(ctx, in, http.MethodGet, "cancellations/"+url.PathEscape(req.OperationID), nil, &receipt)
+		}
 	} else {
+		req = *m.StopRequest
 		err = c.workerJSON(ctx, in, http.MethodGet, "cancellations/"+url.PathEscape(req.OperationID), nil, &receipt)
 	}
 	if err != nil {
@@ -73,30 +103,23 @@ func (c *WorkerCoordinator) originalExecutionGone(ctx context.Context, in store.
 	// Enumerate the complete namespace, not a label-filtered subset: labels
 	// may change while an original owned Pod still exists.
 	var pods struct {
-		Metadata struct {
-			Continue string `json:"continue"`
+		Kind       string `json:"kind"`
+		APIVersion string `json:"apiVersion"`
+		Metadata   struct {
+			Continue           string `json:"continue"`
+			RemainingItemCount int64  `json:"remainingItemCount"`
 		} `json:"metadata"`
 		Items []json.RawMessage `json:"items"`
 	}
 	if err = c.runtime.exchange(ctx, http.MethodGet, c.runtime.path("api/v1/namespaces/"+url.PathEscape(c.runtime.config.Namespace)+"/pods"), nil, &pods, true); err != nil {
 		return false, err
 	}
-	if pods.Items == nil || pods.Metadata.Continue != "" {
+	if pods.Kind != "PodList" || pods.APIVersion != "v1" || pods.Items == nil || pods.Metadata.Continue != "" || pods.Metadata.RemainingItemCount != 0 {
 		return false, ErrUnknown
 	}
 	for _, raw := range pods.Items {
-		var pod struct {
-			Metadata struct {
-				Name            string `json:"name"`
-				UID             string `json:"uid"`
-				OwnerReferences []struct {
-					Kind string `json:"kind"`
-					Name string `json:"name"`
-					UID  string `json:"uid"`
-				} `json:"ownerReferences"`
-			} `json:"metadata"`
-		}
-		if json.Unmarshal(raw, &pod) != nil || pod.Metadata.Name == "" || pod.Metadata.UID == "" {
+		var pod kPod
+		if json.Unmarshal(raw, &pod) != nil || pod.Metadata.Name == "" || pod.Metadata.UID == "" || !sameNamespace(pod.Metadata.Namespace, c.runtime.config.Namespace) || (pod.Kind != "" && pod.Kind != "Pod") || (pod.APIVersion != "" && pod.APIVersion != "v1") {
 			return false, ErrUnknown
 		}
 		if pod.Metadata.UID == in.Binding.PodUID || pod.Metadata.Name == in.PodName {
@@ -125,5 +148,15 @@ func (c *WorkerCoordinator) originalExecutionGone(ctx context.Context, in store.
 }
 
 func (c *WorkerCoordinator) PreparationFailed(ctx context.Context, request JobRequest) error {
-	return c.database.RecordPreparationFailure(ctx, request.TaskID, request.AttemptID)
+	// Only an already pinned, matching preparation is attributable. A refused
+	// unpinned request cannot terminalize another request racing to pin input.
+	in, err := c.database.GetExecutionInput(ctx, request.TaskID, request.AttemptID)
+	if err != nil || request.Route == nil || request.WorkspacePath != "/workspace/"+request.AttemptID {
+		return ErrWorkerControl
+	}
+	route, err := json.Marshal(request.Route)
+	if err != nil || in.Spec.Repository != request.Repository || in.Spec.RequestedRef != request.BaseRef || in.Spec.InitialPromptSHA256 != wp.Hash([]byte(request.Prompt)) || in.Spec.RouteSHA256 != wp.Hash(route) || !store.ProtocolCommandMatches(in.Spec.ValidationCommand, request.ValidationCommand) {
+		return ErrWorkerControl
+	}
+	return c.database.RecordPreparationFailure(ctx, in.Binding)
 }

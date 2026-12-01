@@ -252,13 +252,17 @@ func (s *Store) DeleteCapacityClaimIfState(ctx context.Context, taskID, attemptI
 		return ErrCapacityClaimConflict
 	}
 	// The caller has established a definite refusal (or completed release).
-	// Retire only the refused reservation, with its exact claim, so a crash
-	// cannot strand the attempt's unique admission. Keep release and later
-	// provisioning evidence; neither is permission to provision this attempt again.
-	if _, err := c.ExecContext(ctx, `DELETE FROM execution_capacity_admissions
- WHERE task_id=? AND attempt_id=? AND phase IN ('RESERVED','CLONE')
+	// Retire only a reservation that never admitted a clone, with its exact
+	// claim, so a crash cannot strand the attempt's unique admission. A CLONE
+	// admission is retired only through RefuseCapacityClaim's durable REFUSED
+	// record (restack: one rule with the CTL-PR11 review fix). Keep release and
+	// later provisioning evidence; neither is permission to provision again.
+	if state == CapacityClaimed {
+		if _, err := c.ExecContext(ctx, `DELETE FROM execution_capacity_admissions
+ WHERE task_id=? AND attempt_id=? AND phase='RESERVED'
  AND NOT EXISTS(SELECT 1 FROM release_progress WHERE task_id=? AND attempt_id=?)`, taskID, attemptID, taskID, attemptID); err != nil {
-		return fmt.Errorf("retire refused capacity admission: %w", err)
+			return fmt.Errorf("retire refused capacity admission: %w", err)
+		}
 	}
 	return finish(true)
 }

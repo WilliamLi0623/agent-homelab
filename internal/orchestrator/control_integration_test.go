@@ -213,7 +213,7 @@ func (f *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.Contains(path, "/pods") && f.job != nil {
 		m := f.job["metadata"].(map[string]any)
-		pod := map[string]any{"metadata": map[string]any{"name": "pod-original", "uid": f.podUID, "labels": m["labels"], "ownerReferences": []any{map[string]string{"kind": "Job", "name": m["name"].(string), "uid": "job-uid"}}}}
+		pod := map[string]any{"kind": "Pod", "apiVersion": "v1", "metadata": map[string]any{"name": "pod-original", "uid": f.podUID, "labels": m["labels"], "ownerReferences": []any{map[string]string{"kind": "Job", "name": m["name"].(string), "uid": "job-uid"}}}}
 		if r.URL.RawQuery != "" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{pod}})
 		} else {

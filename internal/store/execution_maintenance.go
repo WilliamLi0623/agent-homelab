@@ -151,10 +151,14 @@ func (s *Store) SettleNeverStarted(ctx context.Context, id string) (bool, error)
 	}
 	if err == nil {
 		var phase string
-		e := c.QueryRowContext(ctx, `SELECT phase FROM execution_capacity_admissions WHERE attempt_id=?`, m.AttemptID).Scan(&phase)
-		if e == nil && phase == "RESERVED" && capacityState == CapacityClaimed && state == "" {
-			// No clone could have been admitted: that write now shares this lock.
-			if _, err = c.ExecContext(ctx, `DELETE FROM capacity_nodes WHERE task_id=? AND attempt_id=? AND state='CLAIMED'`, m.TaskID, m.AttemptID); err != nil {
+		e := c.QueryRowContext(ctx, `SELECT phase FROM execution_capacity_admissions WHERE task_id=? AND attempt_id=?`, m.TaskID, m.AttemptID).Scan(&phase)
+		if e == nil && state == "" && ((phase == "RESERVED" && (capacityState == CapacityClaimed || capacityState == CapacityUnknown)) || (phase == "REFUSED" && (capacityState == CapacityClaimed || capacityState == CapacityCreating))) {
+			// RESERVED proves no clone admission; REFUSED records a definite
+			// refusal. Delete both local records under the admission writer lock.
+			if _, err = c.ExecContext(ctx, `DELETE FROM capacity_nodes WHERE task_id=? AND attempt_id=?`, m.TaskID, m.AttemptID); err != nil {
+				return false, err
+			}
+			if _, err = c.ExecContext(ctx, `DELETE FROM execution_capacity_admissions WHERE task_id=? AND attempt_id=?`, m.TaskID, m.AttemptID); err != nil {
 				return false, err
 			}
 		} else if e != nil || (phase != "CLONED" && phase != "READY") || capacityState == CapacityUnknown {
@@ -163,6 +167,22 @@ func (s *Store) SettleNeverStarted(ctx context.Context, id string) (bool, error)
 			if _, err = c.ExecContext(ctx, `UPDATE capacity_nodes SET state='CLAIMED' WHERE task_id=? AND attempt_id=? AND state='CREATING'`, m.TaskID, m.AttemptID); err != nil {
 				return false, err
 			}
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		// A missing claim is not absence of an admitted capacity effect. Only
+		// an orphan RESERVED row proves that no clone was ever admitted.
+		var phase string
+		e := c.QueryRowContext(ctx, `SELECT phase FROM execution_capacity_admissions WHERE task_id=? AND attempt_id=?`, m.TaskID, m.AttemptID).Scan(&phase)
+		if e == nil {
+			if phase != "RESERVED" || state != "" {
+				return false, nil
+			}
+			if _, e = c.ExecContext(ctx, `DELETE FROM execution_capacity_admissions WHERE task_id=? AND attempt_id=? AND phase='RESERVED'`, m.TaskID, m.AttemptID); e != nil {
+				return false, e
+			}
+		} else if !errors.Is(e, sql.ErrNoRows) {
+			return false, e
 		}
 	}
 	if err = settleMaintenanceTerminal(ctx, c, &m, true); err != nil {
@@ -347,12 +367,18 @@ func (s *Store) RecordMaintenanceAbsence(ctx context.Context, id string, binding
 
 // RecordPreparationFailure settles only a failure before any external execution
 // or capacity admission. Once an effect is possible, its own ledger owns recovery.
-func (s *Store) RecordPreparationFailure(ctx context.Context, task, attempt string) error {
+func (s *Store) RecordPreparationFailure(ctx context.Context, expected wp.Binding) error {
+	task, attempt := expected.TaskID, expected.AttemptID
 	c, finish, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
 	defer finish(false)
+	in, err := readExecutionInput(ctx, c, task, attempt)
+	if err != nil || in.Binding != expected || in.CancelRequested || in.Revision != 0 {
+		return ErrExecutionProtocolConflict
+	}
+
 	if _, err := readMaintenance(ctx, c, "task_id=? AND attempt_id=?", task, attempt); err == nil {
 		return nil
 	} else if !errors.Is(err, ErrExecutionProtocolNotFound) {

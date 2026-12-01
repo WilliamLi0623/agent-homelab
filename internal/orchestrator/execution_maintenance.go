@@ -48,6 +48,13 @@ func (m *ExecutionMaintenance) RunOnce(ctx context.Context) error {
 func (m *ExecutionMaintenance) Reconcile(ctx context.Context, item store.ExecutionMaintenance) error {
 	if item.State != "SETTLED" {
 		if err := m.worker.ReconcileMaintenance(ctx, item); err != nil {
+			// Worker stop/absence proof is independent of provisioning readback.
+			// Recover a pre-Job START for the next pass, without resubmitting work.
+			if recovery, ok := m.capacity.(interface {
+				ReconcileProvisioning(context.Context, string, string) error
+			}); ok {
+				_ = recovery.ReconcileProvisioning(ctx, item.TaskID, item.AttemptID)
+			}
 			return err
 		}
 		var err error

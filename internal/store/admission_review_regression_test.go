@@ -19,7 +19,10 @@ func TestReviewCapacityRefusalRetiresReservationAtomically(t *testing.T) {
 			if _, err := db.db.Exec(`UPDATE execution_capacity_admissions SET phase=? WHERE attempt_id=?`, phase, spec.AttemptID); err != nil {
 				t.Fatal(err)
 			}
-			if phase == "RESERVED" || phase == "CLONE" {
+			// Restack adaptation (CTL-PR11 review fix): only a RESERVED
+			// admission is retired with a bare claim deletion; CLONE needs the
+			// durable REFUSED record of RefuseCapacityClaim and is retained here.
+			if phase == "RESERVED" {
 				if _, err := db.db.Exec(`CREATE TRIGGER review_refuse_admission_delete BEFORE DELETE ON execution_capacity_admissions BEGIN SELECT RAISE(ABORT,'injected retirement failure'); END`); err != nil {
 					t.Fatal(err)
 				}
@@ -45,7 +48,7 @@ func TestReviewCapacityRefusalRetiresReservationAtomically(t *testing.T) {
 			}
 			db = reopenMaintenanceStore(t, db)
 			got, err := db.CapacityAdmissionPhase(ctx, spec.TaskID, spec.AttemptID)
-			if phase == "RESERVED" || phase == "CLONE" {
+			if phase == "RESERVED" {
 				if !errors.Is(err, ErrExecutionProtocolNotFound) {
 					t.Errorf("refused admission survives: %s %v", got, err)
 				}

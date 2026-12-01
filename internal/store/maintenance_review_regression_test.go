@@ -36,6 +36,17 @@ func TestReviewColdMaintenanceCannotReconcileUnknownAttempt(t *testing.T) {
 			t.Run(action+"/"+string(state), func(t *testing.T) {
 				ctx := context.Background()
 				db, spec := protocolFixture(t)
+				// Restack adaptation (CTL-PR11 review fix): a preparation
+				// failure names the exact pinned binding it refers to, so
+				// that case pins the input (revision 0, no effects) first.
+				var binding wp.Binding
+				if action == "preparation_failure" {
+					in, _, err := db.PinExecutionInput(ctx, spec, "initial", "key-1", strings.Repeat("e", 64))
+					if err != nil {
+						t.Fatal(err)
+					}
+					binding = in.Binding
+				}
 				if _, err := db.db.Exec(`UPDATE task_attempts SET state=? WHERE id=?`, state, spec.AttemptID); err != nil {
 					t.Fatal(err)
 				}
@@ -49,7 +60,7 @@ func TestReviewColdMaintenanceCannotReconcileUnknownAttempt(t *testing.T) {
 				if action == "cancel" {
 					_, err = db.RequestTaskCancellation(ctx, spec.TaskID, CancellationRequest{IdempotencyKey: "review-cancel"})
 				} else {
-					err = db.RecordPreparationFailure(ctx, spec.TaskID, spec.AttemptID)
+					err = db.RecordPreparationFailure(ctx, binding)
 				}
 				if state == domain.AttemptUnknown && !errors.Is(err, ErrAttemptRequiresReconciliation) {
 					t.Errorf("cold maintenance bypassed UNKNOWN: %v", err)

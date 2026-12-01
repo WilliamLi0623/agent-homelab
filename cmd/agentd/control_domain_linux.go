@@ -93,12 +93,9 @@ func killDomainProcess(pid int) (bool, error) {
 	if err != nil {
 		return false, errControl
 	}
-	got, state, birth, err := parseDomainStat(string(raw))
+	got, _, birth, err := parseDomainStat(string(raw))
 	if err != nil || got != pid {
 		return false, errControl
-	}
-	if state == 'Z' || state == 'X' {
-		return false, nil
 	}
 	fd, err := unix.PidfdOpen(pid, 0)
 	if errors.Is(err, unix.ESRCH) {
@@ -115,11 +112,20 @@ func killDomainProcess(pid int) (bool, error) {
 	if err != nil {
 		return false, errControl
 	}
-	got, state, current, err := parseDomainStat(string(again))
+	got, _, current, err := parseDomainStat(string(again))
 	if err != nil || got != pid || current != birth {
 		return false, errControl
 	}
-	if state == 'Z' || state == 'X' {
+	// The leader can be Z while a sibling still runs. A readable pidfd proves
+	// the entire pinned thread group exited; leader state alone proves nothing.
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	if _, err = unix.Poll(poll, 0); err != nil {
+		return false, err
+	}
+	if poll[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+		return false, errControl
+	}
+	if poll[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0 {
 		return false, nil
 	}
 	if err = unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
@@ -135,8 +141,19 @@ func quiesceWorkerDomain(ctx context.Context, workDone <-chan struct{}) error {
 // census is unexported and injected only by local ownership-specific tests.
 // Production always uses the PID-1/proc-namespace guard above.
 func quiesceProcessDomain(ctx context.Context, workDone <-chan struct{}, census func() ([]int, error)) error {
+	var reap func() (bool, error)
+	if os.Getpid() == 1 {
+		reap = reapDomainChildren
+	}
+	return quiesceDomain(ctx, workDone, census, reap)
+}
+
+// Only PID 1 reaps production children, after application Wait calls drain.
+// Tests inject an isolated reaper; a missing reaper is never used by production.
+func quiesceDomain(ctx context.Context, workDone <-chan struct{}, census func() ([]int, error), reap func() (bool, error)) error {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
+	quietBefore := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -159,39 +176,44 @@ func quiesceProcessDomain(ctx context.Context, workDone <-chan struct{}, census 
 			completed = true
 		default:
 		}
-		if completed && !live {
-			// No direct command is still being Waited by application goroutines now.
-			// PID1 may reap orphaned children; outside PID1 (tests) never reap others.
-			if os.Getpid() == 1 {
-				for {
-					var status unix.WaitStatus
-					pid, e := unix.Wait4(-1, &status, unix.WNOHANG, nil)
-					if e != nil || pid <= 0 {
-						break
-					}
-				}
-			}
-			// A second census with no live process is required after work drained.
-			again, err := census()
+		quiet := completed && !live
+		if completed && reap != nil {
+			exhausted, err := reap()
 			if err != nil {
 				return err
 			}
-			quiet := true
-			for _, pid := range again {
-				running, err := killDomainProcess(pid)
-				if err != nil {
-					return err
-				}
-				quiet = quiet && !running
-			}
-			if quiet {
-				return nil
-			}
+			quiet = quiet && exhausted
 		}
+		if quiet && quietBefore {
+			return nil
+		}
+		quietBefore = quiet
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
 		}
 	}
+}
+
+func reapDomainChildren() (bool, error) {
+	// Bound the batch so exit churn cannot bypass the stop deadline. WALL also
+	// covers clone children that use an exit signal other than SIGCHLD.
+	for n := 0; n < 4096; n++ {
+		var status unix.WaitStatus
+		pid, err := unix.Wait4(-1, &status, unix.WNOHANG|unix.WALL, nil)
+		switch {
+		case errors.Is(err, unix.EINTR):
+			continue
+		case errors.Is(err, unix.ECHILD):
+			return true, nil
+		case err != nil:
+			return false, err
+		case pid == 0:
+			return false, nil
+		case pid < 0:
+			return false, errControl
+		}
+	}
+	return false, nil
 }

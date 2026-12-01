@@ -65,7 +65,7 @@ func (p *stopPlatform) roundTrip(r *http.Request) (*http.Response, error) {
 		if p.gone {
 			return ambiguousReply(404, `{}`), nil
 		}
-		return reply(200, map[string]any{"metadata": map[string]any{"name": p.input.PodName, "uid": p.input.Binding.PodUID, "labels": p.labels, "ownerReferences": []any{map[string]string{"kind": "Job", "name": p.input.JobID, "uid": p.input.Binding.JobUID}}}})
+		return reply(200, map[string]any{"kind": "Pod", "apiVersion": "v1", "metadata": map[string]any{"name": p.input.PodName, "uid": p.input.Binding.PodUID, "labels": p.labels, "ownerReferences": []any{map[string]string{"kind": "Job", "name": p.input.JobID, "uid": p.input.Binding.JobUID}}}})
 	default:
 		return nil, errors.New("unexpected synthetic request")
 	}
@@ -126,7 +126,7 @@ func stopFixture(t *testing.T, idle ...bool) (*WorkerCoordinator, *store.Store, 
 	labels["attempt_id"] = attempt.ID
 	labels["executor"] = "k3s"
 	labels[controlSpecLabel] = controlDigestLabel(digest)
-	platform := &stopPlatform{input: in, labels: labels, podList: `{"items":[]}`}
+	platform := &stopPlatform{input: in, labels: labels, podList: `{"kind":"PodList","apiVersion":"v1","items":[]}`}
 	runtime := NewKubernetesRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "worker", WorkerImage: "worker", ServiceAccount: "worker", Token: "synthetic", HTTPClient: &http.Client{Transport: roundTripFunc(platform.roundTrip)}})
 	return &WorkerCoordinator{runtime: runtime, database: db, signer: signer, keyID: "cancel-key"}, db, m, platform
 }
@@ -156,12 +156,12 @@ func TestCancellationRequiresCompleteOriginalObjectAbsence(t *testing.T) {
 		name, list        string
 		replacement, want bool
 	}{
-		{"gone", `{"items":[]}`, false, true},
-		{"partial-list", `{"metadata":{"continue":"more"},"items":[]}`, false, false},
-		{"missing-list", `{}`, false, false},
-		{"malformed-owner", `{"items":[{"metadata":{"name":"other","uid":"other-uid","ownerReferences":[{"kind":"Job"}]}}]}`, false, false},
-		{"owned-pod-with-changed-labels", `{"items":[{"metadata":{"name":"other-pod","uid":"other-uid","ownerReferences":[{"kind":"Job","name":"job","uid":"original-job"}]}}]}`, false, false},
-		{"replacement-job", `{"items":[]}`, true, false},
+		{"gone", `{"kind":"PodList","apiVersion":"v1","items":[]}`, false, true},
+		{"partial-list", `{"kind":"PodList","apiVersion":"v1","metadata":{"continue":"more"},"items":[]}`, false, false},
+		{"missing-list", `{"kind":"PodList","apiVersion":"v1"}`, false, false},
+		{"malformed-owner", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"other","uid":"other-uid","ownerReferences":[{"kind":"Job"}]}}]}`, false, false},
+		{"owned-pod-with-changed-labels", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"other-pod","uid":"other-uid","ownerReferences":[{"kind":"Job","name":"job","uid":"original-job"}]}}]}`, false, false},
+		{"replacement-job", `{"kind":"PodList","apiVersion":"v1","items":[]}`, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, db, m, p := stopFixture(t)
@@ -275,4 +275,136 @@ func TestControlledCancelRechecksMaintenanceAfterAllowedGate(t *testing.T) {
 	if err != nil || m.State != "REQUESTED" || m.TerminalRecorded {
 		t.Fatal("pending cancellation lost", m, err)
 	}
+}
+
+// Each probe runs the real coordinator and SQLite settlement path. Calls are
+// recorded at the platform boundary, including reads that must precede intent.
+func cancellationProbeTransport(c *WorkerCoordinator, p *stopPlatform, calls *[]string, podType string, unavailable *bool) {
+	c.runtime.config.HTTPClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		*calls = append(*calls, r.Method+" "+r.URL.Path)
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods/"+p.input.PodName) && !p.gone {
+			if unavailable != nil && *unavailable {
+				*unavailable = false
+				return ambiguousReply(503, `{}`), nil
+			}
+			response, err := p.roundTrip(r)
+			if err != nil {
+				return nil, err
+			}
+			defer response.Body.Close()
+			var pod map[string]any
+			if err := json.NewDecoder(response.Body).Decode(&pod); err != nil {
+				return nil, err
+			}
+			pod["kind"], pod["apiVersion"] = "Pod", "v1"
+			switch podType {
+			case "foreign":
+				pod["kind"], pod["apiVersion"] = "Job", "batch/v1"
+			case "missing":
+				delete(pod, "kind")
+			case "wrong-version":
+				pod["apiVersion"] = "v2"
+			}
+			raw, _ := json.Marshal(pod)
+			return ambiguousReply(200, string(raw)), nil
+		}
+		return p.roundTrip(r)
+	})
+}
+func assertCancellationCalls(t *testing.T, got, want []string) {
+	t.Helper()
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("platform calls=%v want=%v", got, want)
+	}
+}
+func TestCancellationReviewRequiresTypedCompletePodList(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		allowed    bool
+	}{
+		{"empty-control", `{"kind":"PodList","apiVersion":"v1","items":[]}`, true},
+		{"zero-remaining-control", `{"kind":"PodList","apiVersion":"v1","metadata":{"remainingItemCount":0},"items":[]}`, true},
+		{"untyped-item-control", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"other","uid":"other","namespace":"worker"}}]}`, true},
+		{"typed-item-control", `{"kind":"PodList","apiVersion":"v1","items":[{"kind":"Pod","apiVersion":"v1","metadata":{"name":"other","uid":"other"}}]}`, true},
+		{"wrong-kind", `{"kind":"NodeList","apiVersion":"v1","items":[]}`, false},
+		{"missing-kind", `{"apiVersion":"v1","items":[]}`, false},
+		{"wrong-version", `{"kind":"PodList","apiVersion":"v2","items":[]}`, false},
+		{"remaining", `{"kind":"PodList","apiVersion":"v1","metadata":{"remainingItemCount":1},"items":[]}`, false},
+		{"negative-remaining", `{"kind":"PodList","apiVersion":"v1","metadata":{"remainingItemCount":-1},"items":[]}`, false},
+		{"foreign-namespace", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"other","uid":"other","namespace":"neighbor"}}]}`, false},
+		{"foreign-item-kind", `{"kind":"PodList","apiVersion":"v1","items":[{"kind":"Job","metadata":{"name":"other","uid":"other"}}]}`, false},
+		{"foreign-item-version", `{"kind":"PodList","apiVersion":"v1","items":[{"apiVersion":"batch/v1","metadata":{"name":"other","uid":"other"}}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, db, m, p := stopFixture(t)
+			p.gone, p.podList = true, tc.body
+			var calls []string
+			cancellationProbeTransport(c, p, &calls, "", nil)
+			err := c.ReconcileMaintenance(context.Background(), m)
+			after, readErr := db.GetCancellation(context.Background(), m.ID)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if (err == nil) != tc.allowed || (after.State == "SETTLED") != tc.allowed || after.TerminalRecorded != tc.allowed || (after.AbsenceBinding != nil) != tc.allowed || (c.MayRelease(context.Background(), m.TaskID, m.AttemptID) == nil) != tc.allowed {
+				t.Errorf("allowed=%v err=%v state=%s terminal=%v absence=%v", tc.allowed, err, after.State, after.TerminalRecorded, after.AbsenceBinding != nil)
+			}
+			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods"}
+			if tc.allowed {
+				want = append(want, "GET /api/v1/namespaces/worker/pods/pod")
+			}
+			assertCancellationCalls(t, calls, want)
+		})
+	}
+}
+func TestCancellationReviewStopRequiresTypedPod(t *testing.T) {
+	for _, kind := range []string{"control", "foreign", "missing", "wrong-version"} {
+		t.Run(kind, func(t *testing.T) {
+			c, db, m, p := stopFixture(t)
+			var calls []string
+			cancellationProbeTransport(c, p, &calls, kind, nil)
+			_ = c.ReconcileMaintenance(context.Background(), m)
+			after, err := db.GetCancellation(context.Background(), m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods/pod"}
+			if kind == "control" {
+				want = append(want, "POST "+c.runtime.podProxyPath(p.input.PodName, "stop")[len(c.runtime.config.BaseURL):])
+			}
+			if kind != "control" && after.StopRequest != nil {
+				t.Error("refused Pod consumed stop intent")
+			}
+			assertCancellationCalls(t, calls, want)
+		})
+	}
+}
+func TestCancellationReviewPreflightFailureDoesNotConsumeStop(t *testing.T) {
+	c, db, m, p := stopFixture(t)
+	var calls []string
+	unavailable := true
+	cancellationProbeTransport(c, p, &calls, "control", &unavailable)
+	if err := c.ReconcileMaintenance(context.Background(), m); err == nil {
+		t.Fatal("failed read accepted")
+	}
+	after, err := db.GetCancellation(context.Background(), m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.StopRequest != nil || after.State != "REQUESTED" {
+		t.Errorf("preflight consumed intent: state=%s intent=%v", after.State, after.StopRequest != nil)
+	}
+	for i := 0; i < 2; i++ {
+		_ = c.ReconcileMaintenance(context.Background(), after)
+	}
+	after, err = db.GetCancellation(context.Background(), m.ID)
+	if err != nil || after.State != "SETTLED" || p.posts != 1 || p.reads != 1 {
+		t.Errorf("recovery state=%s POST=%d GET=%d err=%v", after.State, p.posts, p.reads, err)
+	}
+	base := []string{"GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /apis/batch/v1/namespaces/worker/jobs/job", "GET /api/v1/namespaces/worker/pods/pod"}
+	want := append([]string{}, base...)
+	want = append(want, base...)
+	want = append(want, "POST "+c.runtime.podProxyPath(p.input.PodName, "stop")[len(c.runtime.config.BaseURL):])
+	want = append(want, base...)
+	want = append(want, "GET "+c.runtime.podProxyPath(p.input.PodName, "cancellations/"+m.ID)[len(c.runtime.config.BaseURL):])
+	assertCancellationCalls(t, calls, want)
 }

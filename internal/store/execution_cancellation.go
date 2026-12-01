@@ -362,7 +362,47 @@ func (s *Store) ListPendingExecutionMaintenance(ctx context.Context) ([]Executio
 	return out, nil
 }
 func (s *Store) CompleteMaintenanceCleanup(ctx context.Context, id string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE execution_maintenance SET cleanup_state='DONE' WHERE id=? AND terminal_recorded=1 AND state='SETTLED' AND NOT EXISTS(SELECT 1 FROM capacity_nodes c WHERE c.task_id=execution_maintenance.task_id AND c.attempt_id=execution_maintenance.attempt_id) AND NOT EXISTS(SELECT 1 FROM execution_handles h WHERE h.attempt_id=execution_maintenance.attempt_id AND h.state!='RELEASED')`, id)
+	c, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer finish(false)
+	m, err := readMaintenance(ctx, c, "id=?", id)
+	if err != nil {
+		return err
+	}
+	if m.State != "SETTLED" || !m.TerminalRecorded {
+		return ErrExecutionProtocolConflict
+	}
+	var claims int
+	if err = c.QueryRowContext(ctx, `SELECT count(*) FROM capacity_nodes WHERE task_id=? AND attempt_id=?`, m.TaskID, m.AttemptID).Scan(&claims); err != nil {
+		return err
+	}
+	if claims != 0 {
+		return ErrExecutionProtocolConflict
+	}
+	var h ExecutionHandle
+	err = c.QueryRowContext(ctx, `SELECT id,state,op_id,op_kind FROM execution_handles WHERE attempt_id=?`, m.AttemptID).Scan(&h.ID, &h.State, &h.OperationID, &h.OperationKind)
+	if err == nil && h.State == ExecutionHandleUnknown && h.OperationKind == ExecutionOperationRelease && h.OperationID != "" {
+		// finishRelease deletes the claim before settling its admission. Only a
+		// validated DONE record and the maintenance proof allow that local tail.
+		completed, e := completedExecutionRelease(ctx, c, m.TaskID, m.AttemptID)
+		if e != nil {
+			return e
+		}
+		if !completed {
+			return ErrExecutionProtocolConflict
+		}
+		if e = maintenanceAllowsReleaseQuery(ctx, c, m.TaskID, m.AttemptID); e != nil {
+			return e
+		}
+		if _, e = c.ExecContext(ctx, `UPDATE execution_handles SET state='RELEASED',op_id='',op_kind='' WHERE id=? AND op_id=? AND op_kind='RELEASE'`, h.ID, h.OperationID); e != nil {
+			return e
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	result, err := c.ExecContext(ctx, `UPDATE execution_maintenance SET cleanup_state='DONE' WHERE id=? AND terminal_recorded=1 AND state='SETTLED' AND NOT EXISTS(SELECT 1 FROM capacity_nodes c WHERE c.task_id=execution_maintenance.task_id AND c.attempt_id=execution_maintenance.attempt_id) AND NOT EXISTS(SELECT 1 FROM execution_handles h WHERE h.attempt_id=execution_maintenance.attempt_id AND h.state!='RELEASED')`, id)
 	if err != nil {
 		return err
 	}
@@ -370,8 +410,9 @@ func (s *Store) CompleteMaintenanceCleanup(ctx context.Context, id string) error
 	if n != 1 {
 		return ErrExecutionProtocolConflict
 	}
-	return nil
+	return finish(true)
 }
+
 func maintenanceError(err error) error { return fmt.Errorf("execution maintenance: %w", err) }
 
 // CheckExecutionAdmission is an optional early HTTP refusal. Every mutation

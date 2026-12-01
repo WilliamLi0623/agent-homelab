@@ -124,8 +124,11 @@ func (f *reviewControl) roundTrip(r *http.Request) (*http.Response, error) {
 		meta := f.job["metadata"].(map[string]any)
 		pod := map[string]any{"metadata": map[string]any{"name": f.podName, "uid": f.podUID, "labels": meta["labels"], "ownerReferences": []any{map[string]any{"kind": "Job", "name": meta["name"], "uid": "job-uid"}}}}
 		if r.URL.RawQuery != "" {
-			return reply(map[string]any{"items": []any{pod}})
+			return reply(map[string]any{"kind": "PodList", "apiVersion": "v1", "items": []any{pod}})
 		}
+		// Restack adaptation (CTL-PR11/PR13 review fixes): a direct Pod GET
+		// and a Pod list carry their core/v1 TypeMeta, as the API sends them.
+		pod["kind"], pod["apiVersion"] = "Pod", "v1"
 		return reply(pod)
 	}
 	return ambiguousReply(404, `{}`), nil
@@ -424,7 +427,7 @@ func TestCancelChecksPinnedPodEvenWhenSelectorHidesReplacement(t *testing.T) {
 				f.runtime.config.HTTPClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 					if strings.HasSuffix(r.URL.Path, "/pods") {
 						f.calls = append(f.calls, r.Method+" "+r.URL.Path)
-						return ambiguousReply(200, `{"items":[]}`), nil
+						return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 					}
 					return f.roundTrip(r)
 				})

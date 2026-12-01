@@ -82,12 +82,13 @@ func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 	jobRequest := k3s.JobRequest{TaskID: r.TaskID, AttemptID: r.AttemptID, ModelProfile: r.ModelProfile, Route: r.Route, Prompt: r.Prompt, Repository: r.Repository, BaseRef: r.BaseRef, WorkspacePath: r.WorkspacePath, ValidationCommand: r.ValidationCommand}
 	if b.preparer != nil {
 		var err error
+		original := jobRequest
 		jobRequest, err = b.preparer.PrepareJob(ctx, jobRequest)
 		if err != nil {
 			if recorder, ok := b.preparer.(interface {
 				PreparationFailed(context.Context, k3s.JobRequest) error
 			}); ok {
-				_ = recorder.PreparationFailed(ctx, k3s.JobRequest{TaskID: r.TaskID, AttemptID: r.AttemptID})
+				_ = recorder.PreparationFailed(ctx, original)
 			}
 			return Dispatch{}, err
 		}
