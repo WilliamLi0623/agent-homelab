@@ -616,7 +616,11 @@ RUNBOOK_STATEMENTS = {
         'against platform readback, including pool, metadata, tags and RUNNING status before usability.',
         'Clone/boot require the original exact successful UPID; a missing UPID stays UNKNOWN even '
         'if a matching guest exists.',
-        'A lost config acknowledgement can settle by exact configuration readback.',
+        'Configuration requires its original synchronous null acknowledgement saved as `ack`, or its original exact `vzconfig` UPID observed stopped with exit status `OK`, plus exact metadata/tag readback.',
+        'A config step without its original receipt stays UNKNOWN even if matching metadata, tags or a running guest are visible.',
+        'Legacy `readback` config markers cannot authorize continuation.',
+        'Preserve the original journal and reservation; never manufacture a receipt or replay the mutation.',
+        'Restoring a missing receipt requires a separately reviewed, owner-authorized recovery procedure tied to authoritative evidence of the original submission.',
         'Missing/ambiguous/denied evidence or a legacy record without lifecycle receipts stays UNKNOWN; '
         'inventory/card lookup cannot reconstruct issuance.',
         '`reconcile_worker` is a runner-authorized continuation: after confirmed predecessor readback '
@@ -1178,6 +1182,20 @@ class RecoveryRunbookContract(unittest.TestCase):
             ("protected targets", "Templates, VM101, LXC210 and persistent Sessions 4000-4999 are not disposable recovery targets.",
              "Templates, VM101, LXC210 and persistent Sessions 4000-4999 are disposable recovery targets."),
             ("activation", "Activation remains blocked.", "Activation may proceed."),
+            ("config acknowledgement", "its original synchronous null acknowledgement saved as `ack`",
+             "an inferred synchronous acknowledgement"),
+            ("config task", "its original exact `vzconfig` UPID observed stopped with exit status `OK`",
+             "any `vzconfig` task for the same VMID"),
+            ("config observation", "plus exact metadata/tag readback.",
+             "without metadata/tag readback."),
+            ("lost config receipt", "A config step without its original receipt stays UNKNOWN even if matching metadata, tags or a running guest are visible.",
+             "A lost config acknowledgement can settle by exact configuration readback."),
+            ("legacy config marker", "Legacy `readback` config markers cannot authorize continuation.",
+             "Legacy `readback` config markers authorize continuation."),
+            ("config reservation", "Preserve the original journal and reservation; never manufacture a receipt or replay the mutation.",
+             "Release the reservation and replay the mutation to obtain a receipt."),
+            ("config recovery", "Restoring a missing receipt requires a separately reviewed, owner-authorized recovery procedure tied to authoritative evidence of the original submission.",
+             "Restore a missing receipt from a task listing filtered only by VMID."),
             ("live cells", "All cells below are **OPEN**. Offline passes do not close them.",
              "All cells below may be closed by offline passes."),
         )

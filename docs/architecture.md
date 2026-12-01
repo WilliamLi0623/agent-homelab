@@ -27,8 +27,12 @@ end-to-end execution. See the [source overview](../README.md) and
 
 LXC210 and its database are preserved. Before connection, the designated D39
 revival lane alone operates LXC210 and submits only its own test tasks.
-An unknown outcome is settled by reading the platform's own record (Proxmox tags or
-run-agent records); it is never permission to repeat a mutation. See [current state](CURRENT_STATE.md)
+On the frozen D38 worker path, settle UNKNOWN only from the original operation's
+receipts and authoritative platform records, with the required guest/run and
+custody observations. Matching tags alone cannot replace a missing lifecycle
+receipt; uncertainty never permits repeating a submitted mutation. See the
+[lifecycle contract](../cmd/homelab-ops-mcp/README.md#lxc-lifecycle-contract-w4a-source-and-fakes)
+for per-step evidence requirements and [current state](CURRENT_STATE.md)
 for D39 and D40 gates. The [Hermes template guide](../deploy/hermes/README.md) names the
 pinned capability evidence, profile restrictions and outstanding live probes.
 
