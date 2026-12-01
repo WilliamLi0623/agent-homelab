@@ -23,6 +23,11 @@ const (
 
 type ReleaseCheckpoint func(context.Context, Node, ReleaseStep, error) error
 
+// ReleaseIntent durably records, before a step is submitted, that the step is
+// about to run. When it fails the step is not submitted. A step with a
+// recorded intent and no recorded outcome has an unknown external result.
+type ReleaseIntent func(context.Context, Node, ReleaseStep) error
+
 // WorkerReleaseOperations is the narrow, injectable boundary for removing a
 // dynamic worker. Implementations must make each operation idempotent and
 // return ErrUnknown when its external outcome cannot be established.
@@ -48,6 +53,13 @@ func ReleaseWorker(ctx context.Context, node Node, operations WorkerReleaseOpera
 // step. An UNKNOWN step must be explicitly reconciled by the caller before it
 // is passed here; this function never infers external progress.
 func ReleaseWorkerFromStep(ctx context.Context, node Node, operations WorkerReleaseOperations, start ReleaseStep, checkpoint ReleaseCheckpoint) error {
+	return ReleaseWorkerFromStepWithIntent(ctx, node, operations, start, nil, checkpoint)
+}
+
+// ReleaseWorkerFromStepWithIntent is ReleaseWorkerFromStep that calls intent
+// before it submits each step, so a lost checkpoint leaves the in-flight step
+// durable instead of the previous one.
+func ReleaseWorkerFromStepWithIntent(ctx context.Context, node Node, operations WorkerReleaseOperations, start ReleaseStep, intent ReleaseIntent, checkpoint ReleaseCheckpoint) error {
 	if operations == nil || node.VMID < 3000 || node.VMID > 3899 || node.Generation == "" || node.TaskID == "" || node.AttemptID == "" || node.KubeNode == "" || node.State == NodeUnknown {
 		return ErrReleaseInvalid
 	}
@@ -77,6 +89,11 @@ func ReleaseWorkerFromStep(ctx context.Context, node Node, operations WorkerRele
 	for _, step := range steps[startIndex:] {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if intent != nil {
+			if err := intent(ctx, node, step.step); err != nil {
+				return fmt.Errorf("release step %s intent: %w", step.step, err)
+			}
 		}
 		if err := step.call(ctx, node); err != nil {
 			if checkpoint != nil {

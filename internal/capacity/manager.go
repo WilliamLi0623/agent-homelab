@@ -124,6 +124,35 @@ func (m *Manager) Reconcile(ctx context.Context, node Node) (Node, error) {
 	return observed, nil
 }
 
+// VerifyReady observes an existing reservation without replaying creation or
+// start. CLAIMED alone is not proof that the owned worker exists and is running.
+func (m *Manager) VerifyReady(ctx context.Context, node Node) error {
+	if err := m.validate(node.VMID); err != nil {
+		return err
+	}
+	hostname, err := DynamicHostname(node.VMID, node.Generation)
+	if err != nil || node.TaskID == "" || node.KubeNode != hostname {
+		return ErrIdentityInvalid
+	}
+	verifier, ok := m.runtime.(interface {
+		VerifyIdentity(context.Context, Node) error
+	})
+	if !ok {
+		return ErrIdentityInvalid
+	}
+	observed, err := m.runtime.Observe(ctx, node.VMID)
+	if err != nil {
+		return fmt.Errorf("observe reserved worker: %w", err)
+	}
+	if observed.VMID != node.VMID || observed.KubeNode != node.KubeNode {
+		return ErrIdentityInvalid
+	}
+	if observed.State != NodeRunning {
+		return ErrLifecycleNotReady
+	}
+	return verifier.VerifyIdentity(ctx, node)
+}
+
 // TargetAvailable performs a read-only preflight for a VMID before a clone.
 func (m *Manager) TargetAvailable(ctx context.Context, vmid int) (bool, error) {
 	if err := m.validate(vmid); err != nil {

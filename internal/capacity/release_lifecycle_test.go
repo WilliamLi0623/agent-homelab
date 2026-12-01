@@ -121,3 +121,28 @@ func TestReleaseWorkerCheckpointRecordsSuccessAndUnknown(t *testing.T) {
 		t.Fatalf("checkpoints = %v, want %v", checkpoints, want)
 	}
 }
+
+func TestReleaseWorkerIntentIsRecordedBeforeEachSubmissionAndGatesIt(t *testing.T) {
+	operations := &releaseOps{}
+	record := func(_ context.Context, _ Node, step ReleaseStep) error {
+		operations.order = append(operations.order, "intent:"+string(step))
+		return nil
+	}
+	if err := ReleaseWorkerFromStepWithIntent(context.Background(), validReleaseNode(), operations, ReleaseStepStop, record, nil); err != nil {
+		t.Fatalf("ReleaseWorkerFromStepWithIntent() error = %v", err)
+	}
+	want := []string{"intent:STOP", "stop", "intent:VERIFY_STOPPED", "verify-stopped", "intent:DESTROY", "destroy"}
+	if !reflect.DeepEqual(operations.order, want) {
+		t.Fatalf("order = %v, want %v", operations.order, want)
+	}
+
+	operations = &releaseOps{}
+	refused := errors.New("ledger unavailable")
+	err := ReleaseWorkerFromStepWithIntent(context.Background(), validReleaseNode(), operations, ReleaseStepStop, func(context.Context, Node, ReleaseStep) error { return refused }, nil)
+	if !errors.Is(err, refused) {
+		t.Fatalf("error = %v, want the intent failure", err)
+	}
+	if len(operations.order) != 0 {
+		t.Fatalf("submitted %v although its intent was not recorded", operations.order)
+	}
+}
