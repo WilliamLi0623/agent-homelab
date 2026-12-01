@@ -71,7 +71,7 @@ func (s *Store) RecordCapacityMutation(ctx context.Context, task, attempt, from,
 
 // A definitive clone refusal permits a new capacity target. Unknown never does.
 func (s *Store) ClearRefusedCapacityAdmission(ctx context.Context, task, attempt string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM execution_capacity_admissions WHERE task_id=? AND attempt_id=? AND phase IN ('CLONE','RESERVED') AND NOT EXISTS(SELECT 1 FROM capacity_nodes WHERE task_id=? AND attempt_id=?)`, task, attempt, task, attempt)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM execution_capacity_admissions WHERE task_id=? AND attempt_id=? AND phase IN ('CLONE','RESERVED') AND NOT EXISTS(SELECT 1 FROM capacity_nodes WHERE task_id=? AND attempt_id=?) AND NOT EXISTS(SELECT 1 FROM release_progress WHERE task_id=? AND attempt_id=?)`, task, attempt, task, attempt, task, attempt)
 	return err
 }
 func (s *Store) CapacityAdmissionPhase(ctx context.Context, task, attempt string) (string, error) {

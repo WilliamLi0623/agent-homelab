@@ -26,7 +26,7 @@ func (s *Store) BeginMaintenanceStop(ctx context.Context, id string) (wp.StopReq
 		return wp.StopRequest{}, false, ErrExecutionProtocolConflict
 	}
 	in, err := readExecutionInput(ctx, c, m.TaskID, m.AttemptID)
-	if err != nil || !in.CancelRequested || in.CancellationID != id || in.Revision != m.Revision || in.Binding.Validate() != nil {
+	if err != nil || !in.CancelRequested || in.CancellationID != id || in.Revision != m.Revision || in.Binding.Validate() != nil || !maintenanceBindingExtends(m.Binding, in.Binding) {
 		return wp.StopRequest{}, false, ErrExecutionProtocolConflict
 	}
 	req := wp.StopRequest{Version: wp.Version, Binding: in.Binding, OperationID: id, PreviousRevision: m.PreviousRevision, Revision: m.Revision}
@@ -286,7 +286,7 @@ func checkCleanupAcquire(ctx context.Context, q protocolQuery, attempt, kind str
 // handled before reaching this check. This preserves a lost cleanup ACK's owner.
 func rejectAdmittedCleanup(ctx context.Context, q protocolQuery, task, attempt string) error {
 	var owned int
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_handles WHERE attempt_id=? AND (state='RELEASED' OR (op_id!='' AND op_kind IN ('CANCEL','RELEASE')))) OR EXISTS(SELECT 1 FROM release_progress WHERE task_id=? AND attempt_id=? AND step='DONE' AND state='COMPLETED')`, attempt, task, attempt).Scan(&owned)
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM execution_handles WHERE attempt_id=? AND (state='RELEASED' OR (op_id!='' AND op_kind IN ('CANCEL','RELEASE')))) OR EXISTS(SELECT 1 FROM release_progress WHERE task_id=? AND attempt_id=? AND NOT(step='NONE' AND state='PENDING'))`, attempt, task, attempt).Scan(&owned)
 	if err != nil {
 		return err
 	}
@@ -313,7 +313,7 @@ func (s *Store) RecordMaintenanceAbsence(ctx context.Context, id string, binding
 		return err
 	}
 	in, err := readExecutionInput(ctx, c, m.TaskID, m.AttemptID)
-	if err != nil || !in.CancelRequested || in.CancellationID != id || in.Revision != m.Revision || in.Binding != binding {
+	if err != nil || !in.CancelRequested || in.CancellationID != id || in.Revision != m.Revision || in.Binding != binding || !maintenanceBindingExtends(m.Binding, binding) {
 		return ErrExecutionProtocolConflict
 	}
 	if m.AbsenceBinding != nil {
@@ -333,7 +333,7 @@ func (s *Store) RecordMaintenanceAbsence(ctx context.Context, id string, binding
 		return err
 	}
 	raw, _ := json.Marshal(binding)
-	if _, err = c.ExecContext(ctx, `UPDATE execution_maintenance SET absence_binding_json=?,state='QUIESCENT' WHERE id=?`, string(raw), id); err != nil {
+	if _, err = c.ExecContext(ctx, `UPDATE execution_maintenance SET absence_binding_json=?,binding_json=?,state='QUIESCENT' WHERE id=?`, string(raw), string(raw), id); err != nil {
 		return err
 	}
 	if err = settleMaintenanceTerminal(ctx, c, &m, true); err != nil {

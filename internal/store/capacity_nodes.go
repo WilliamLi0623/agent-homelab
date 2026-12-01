@@ -105,11 +105,11 @@ func (s *Store) claimCapacityOnce(ctx context.Context, request CapacityClaimRequ
 	s.capacityMu.Lock()
 	defer s.capacityMu.Unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := s.beginImmediate(ctx)
 	if err != nil {
 		return CapacityClaim{}, false, fmt.Errorf("begin capacity claim: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer finish(false)
 
 	if err := checkExecutionAdmission(ctx, tx, request.TaskID, request.AttemptID); err != nil {
 		return CapacityClaim{}, false, err
@@ -153,7 +153,7 @@ func (s *Store) claimCapacityOnce(ctx context.Context, request CapacityClaimRequ
 		return CapacityClaim{}, false, fmt.Errorf("record local capacity reservation: %w", err)
 	}
 	claim := CapacityClaim{ID: id, TaskID: request.TaskID, AttemptID: request.AttemptID, VMID: vmid, Generation: request.Generation, Priority: request.Priority, State: CapacityClaimed, CreatedAt: createdAt}
-	if err := tx.Commit(); err != nil {
+	if err := finish(true); err != nil {
 		return CapacityClaim{}, false, fmt.Errorf("commit capacity claim: %w", err)
 	}
 	return claim, true, nil
@@ -184,7 +184,7 @@ func (s *Store) validateCapacityRequest(request CapacityClaimRequest) error {
 	return nil
 }
 
-func (s *Store) nextCapacityVMID(ctx context.Context, tx *sql.Tx, requested int, excluded map[int]struct{}) (int, error) {
+func (s *Store) nextCapacityVMID(ctx context.Context, tx *sql.Conn, requested int, excluded map[int]struct{}) (int, error) {
 	if requested != 0 {
 		var exists int
 		err := tx.QueryRowContext(ctx, "SELECT 1 FROM capacity_nodes WHERE vmid = ?", requested).Scan(&exists)
@@ -235,7 +235,12 @@ func (s *Store) DeleteCapacityClaimIfState(ctx context.Context, taskID, attemptI
 	}
 	s.capacityMu.Lock()
 	defer s.capacityMu.Unlock()
-	result, err := s.db.ExecContext(ctx, "DELETE FROM capacity_nodes WHERE task_id = ? AND attempt_id = ? AND vmid = ? AND state = ?", taskID, attemptID, vmid, state)
+	c, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer finish(false)
+	result, err := c.ExecContext(ctx, "DELETE FROM capacity_nodes WHERE task_id = ? AND attempt_id = ? AND vmid = ? AND state = ?", taskID, attemptID, vmid, state)
 	if err != nil {
 		return fmt.Errorf("delete capacity claim: %w", err)
 	}
@@ -246,7 +251,16 @@ func (s *Store) DeleteCapacityClaimIfState(ctx context.Context, taskID, attemptI
 	if count == 0 {
 		return ErrCapacityClaimConflict
 	}
-	return nil
+	// The caller has established a definite refusal (or completed release).
+	// Retire only the refused reservation, with its exact claim, so a crash
+	// cannot strand the attempt's unique admission. Keep release and later
+	// provisioning evidence; neither is permission to provision this attempt again.
+	if _, err := c.ExecContext(ctx, `DELETE FROM execution_capacity_admissions
+ WHERE task_id=? AND attempt_id=? AND phase IN ('RESERVED','CLONE')
+ AND NOT EXISTS(SELECT 1 FROM release_progress WHERE task_id=? AND attempt_id=?)`, taskID, attemptID, taskID, attemptID); err != nil {
+		return fmt.Errorf("retire refused capacity admission: %w", err)
+	}
+	return finish(true)
 }
 
 func (s *Store) GetCapacityClaim(ctx context.Context, taskID, attemptID string) (CapacityClaim, error) {

@@ -52,28 +52,56 @@ func readMaintenance(ctx context.Context, q protocolQuery, clause string, args .
 		return m, err
 	}
 	m.TerminalRecorded = terminal == 1
-	if binding != "" && json.Unmarshal([]byte(binding), &m.Binding) != nil {
-		return m, ErrExecutionProtocol
+	if binding != "" {
+		if wp.DecodeCanonical([]byte(binding), &m.Binding) != nil ||
+			m.Binding.TaskID != m.TaskID || m.Binding.AttemptID != m.AttemptID ||
+			!wp.ValidID(m.Binding.TaskID) || !wp.ValidID(m.Binding.AttemptID) ||
+			!wp.ValidDigest(m.Binding.SpecSHA256) || !wp.ValidID(m.Binding.KeyID) ||
+			(m.Binding.JobUID != "" && !wp.ValidID(m.Binding.JobUID)) ||
+			(m.Binding.PodUID != "" && !wp.ValidID(m.Binding.PodUID)) {
+			return ExecutionMaintenance{}, ErrExecutionProtocol
+		}
 	}
 	if request != "" {
 		m.StopRequest = &wp.StopRequest{}
-		if wp.DecodeCanonical([]byte(request), m.StopRequest) != nil || m.StopRequest.Validate() != nil {
-			return m, ErrExecutionProtocol
+		if wp.DecodeCanonical([]byte(request), m.StopRequest) != nil || m.StopRequest.Validate() != nil ||
+			m.StopRequest.OperationID != m.ID || m.StopRequest.PreviousRevision != m.PreviousRevision ||
+			m.StopRequest.Revision != m.Revision || m.StopRequest.Binding != m.Binding {
+			return ExecutionMaintenance{}, ErrExecutionProtocol
 		}
 	}
 	if receipt != "" {
 		m.StopReceipt = &wp.StopReceipt{}
-		if m.StopRequest == nil || wp.DecodeCanonical([]byte(receipt), m.StopReceipt) != nil || m.StopReceipt.ValidateFor(*m.StopRequest) != nil {
-			return m, ErrExecutionProtocol
+		if m.StopRequest == nil || wp.DecodeCanonical([]byte(receipt), m.StopReceipt) != nil || m.StopReceipt.ValidateFor(*m.StopRequest) != nil || m.StopReceipt.State != wp.StopQuiescent {
+			return ExecutionMaintenance{}, ErrExecutionProtocol
 		}
 	}
 	if absence != "" {
 		m.AbsenceBinding = &wp.Binding{}
-		if wp.DecodeCanonical([]byte(absence), m.AbsenceBinding) != nil || m.AbsenceBinding.Validate() != nil {
-			return m, ErrExecutionProtocol
+		if wp.DecodeCanonical([]byte(absence), m.AbsenceBinding) != nil || m.AbsenceBinding.Validate() != nil || !maintenanceBindingExtends(m.Binding, *m.AbsenceBinding) {
+			return ExecutionMaintenance{}, ErrExecutionProtocol
+		}
+	}
+	// Bind persisted evidence to the authoritative cancellation fence, including
+	// on replay. A valid envelope for some other operation is not our proof.
+	if m.StopRequest != nil || m.AbsenceBinding != nil {
+		in, err := readExecutionInput(ctx, q, m.TaskID, m.AttemptID)
+		if err != nil || !in.CancelRequested || in.CancellationID != m.ID || in.Revision != m.Revision ||
+			(m.StopRequest != nil && m.StopRequest.Binding != in.Binding) ||
+			(m.AbsenceBinding != nil && *m.AbsenceBinding != in.Binding) {
+			return ExecutionMaintenance{}, ErrExecutionProtocol
 		}
 	}
 	return m, nil
+}
+
+// Maintenance may capture identity before Job/Pod readback pins arrive. Only
+// those missing pins may be completed; every established component is sticky.
+func maintenanceBindingExtends(old, next wp.Binding) bool {
+	return old.TaskID == next.TaskID && old.AttemptID == next.AttemptID &&
+		old.SpecSHA256 == next.SpecSHA256 && old.KeyID == next.KeyID &&
+		(old.JobUID == "" || old.JobUID == next.JobUID) &&
+		(old.PodUID == "" || old.PodUID == next.PodUID)
 }
 func (s *Store) GetExecutionMaintenance(ctx context.Context, task, attempt string) (ExecutionMaintenance, error) {
 	return readMaintenance(ctx, s.db, "task_id=? AND attempt_id=?", task, attempt)
@@ -247,6 +275,15 @@ func settleMaintenanceTerminal(ctx context.Context, c *sql.Conn, m *ExecutionMai
 		a, err := getAttempt(ctx, c, m.TaskID, m.AttemptID)
 		if err != nil {
 			return err
+		}
+		if a.State == domain.AttemptUnknown {
+			proof, err := readMaintenance(ctx, c, "id=?", m.ID)
+			if err != nil {
+				return err
+			}
+			if proof.StopReceipt == nil && proof.AbsenceBinding == nil {
+				return ErrAttemptRequiresReconciliation
+			}
 		}
 		if a.State == domain.AttemptCompleted || a.State == domain.AttemptCancelled || a.State == domain.AttemptProviderFailed || a.State == domain.AttemptExecutionFailed || a.State == domain.AttemptValidationFailed {
 			if string(a.State) != m.Outcome {
