@@ -133,7 +133,7 @@ func boundedText(v string, n int) bool {
 }
 func ExpectedBranch(task, attempt string) string { return "refs/heads/codex/" + task + "/" + attempt }
 func (s Spec) Validate() error {
-	if s.Version != Version || !ValidID(s.TaskID) || !ValidID(s.AttemptID) || len(s.TaskID) > 63 || len(s.AttemptID) > 63 || !boundedText(s.Repository, 1024) || !ValidRepositoryIdentity(s.RepositoryIdentity) || !boundedText(s.RequestedRef, 1024) || !boundedText(s.CanonicalRef, 1024) || !ValidObjectID(s.BaseCommit, s.ObjectFormat) || s.Branch != ExpectedBranch(s.TaskID, s.AttemptID) || strings.Contains(s.Branch, "..") || strings.Contains(s.Branch, ".lock") || !ValidDigest(s.InitialPromptSHA256) || !ValidDigest(s.RouteSHA256) {
+	if s.Version != Version || !ValidID(s.TaskID) || !ValidID(s.AttemptID) || len(s.TaskID) > 63 || len(s.AttemptID) > 63 || !boundedText(s.Repository, 1024) || !ValidRepositoryIdentity(s.RepositoryIdentity) || !boundedText(s.RequestedRef, 1024) || !boundedText(s.CanonicalRef, 1024) || !ValidObjectID(s.BaseCommit, s.ObjectFormat) || s.Branch != ExpectedBranch(s.TaskID, s.AttemptID) || !validBranch(s.Branch) || strings.Contains(s.Branch, ".lock") || !ValidDigest(s.InitialPromptSHA256) || !ValidDigest(s.RouteSHA256) {
 		return ErrProtocol
 	}
 	if len(s.ValidationCommand) == 0 || len(s.ValidationCommand) > 64 {
@@ -195,15 +195,21 @@ func (b Binding) MatchesSpec(s Spec) bool {
 	return e == nil && b.Validate() == nil && b.TaskID == s.TaskID && b.AttemptID == s.AttemptID && b.SpecSHA256 == d
 }
 func (a Artifact) Validate() error {
-	if !ValidObjectID(a.Base, a.ObjectFormat) || !ValidObjectID(a.Result, a.ObjectFormat) || !ValidDigest(a.SHA256) || a.Size <= 0 || a.Size > MaxBundleSize || !strings.HasPrefix(a.Ref, "refs/heads/") || len(a.Ref) > 256 || strings.Contains(a.Ref, "..") || strings.Contains(a.Ref, "@{") || strings.HasSuffix(a.Ref, ".") {
+	if !ValidObjectID(a.Base, a.ObjectFormat) || !ValidObjectID(a.Result, a.ObjectFormat) || !ValidDigest(a.SHA256) || a.Size <= 0 || a.Size > MaxBundleSize || !validBranch(a.Ref) {
 		return ErrProtocol
 	}
-	for _, part := range strings.Split(a.Ref, "/") {
+	return nil
+}
+func validBranch(ref string) bool {
+	if !strings.HasPrefix(ref, "refs/heads/") || len(ref) > 256 || strings.Contains(ref, "..") || strings.Contains(ref, "@{") || strings.HasSuffix(ref, ".") {
+		return false
+	}
+	for _, part := range strings.Split(ref, "/") {
 		if !ValidID(part) || strings.HasSuffix(part, ".lock") {
-			return ErrProtocol
+			return false
 		}
 	}
-	return nil
+	return true
 }
 func (r TurnRequest) Validate() error {
 	if r.Version != Version || !r.Binding.MatchesSpec(r.Spec) || !ValidID(r.OperationID) || r.Revision < 1 || r.Revision > MaxTurnRevision || strings.TrimSpace(r.Prompt) == "" || strings.ContainsRune(r.Prompt, 0) || len(r.Prompt) > MaxControlBody {
@@ -226,7 +232,7 @@ func (r TurnRequest) Digest() (string, error) {
 	return Hash(b), nil
 }
 func (r TurnReceipt) ValidateFor(b Binding, revision int64, op string) error {
-	if r.Version != Version || r.Binding != b || b.Validate() != nil || r.Revision != revision || revision < 1 || r.OperationID != op || !ValidID(op) {
+	if r.Version != Version || r.Binding != b || b.Validate() != nil || r.Revision != revision || revision < 1 || revision > MaxTurnRevision || r.OperationID != op || !ValidID(op) {
 		return ErrProtocol
 	}
 	switch r.State {
@@ -261,8 +267,10 @@ func (r SealRequest) Validate() error {
 	}
 	return nil
 }
-func (r SealedResult) ValidateFor(s Spec, b Binding, revision int64) error {
-	if r.Version != Version || !b.MatchesSpec(s) || r.Binding != b || revision < 1 || r.Revision != revision || !ValidID(r.TurnID) || !ValidID(r.SealID) || r.State != Succeeded || r.ValidationExitCode != 0 || r.ValidationSHA256 != s.ValidationDigest() || r.Artifact.Validate() != nil || r.Artifact.Base != s.BaseCommit || r.Artifact.ObjectFormat != s.ObjectFormat || r.Artifact.Ref != s.Branch {
+
+// ValidateFor accepts success only for the exact requested seal and turn.
+func (r SealedResult) ValidateFor(s Spec, request SealRequest) error {
+	if request.Validate() != nil || r.Version != Version || !request.Binding.MatchesSpec(s) || r.Binding != request.Binding || r.Revision != request.Revision || r.TurnID != request.TurnID || r.SealID != request.OperationID || r.State != Succeeded || r.ValidationExitCode != 0 || r.ValidationSHA256 != s.ValidationDigest() || r.Artifact.Validate() != nil || r.Artifact.Base != s.BaseCommit || r.Artifact.ObjectFormat != s.ObjectFormat || r.Artifact.Ref != s.Branch {
 		return ErrProtocol
 	}
 	return nil

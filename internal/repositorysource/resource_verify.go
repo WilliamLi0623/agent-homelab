@@ -76,11 +76,12 @@ type resourceSink struct {
 	writer io.Writer
 	cancel context.CancelFunc
 	bytes  int64
+	limit  int64
 }
 
 func (w *resourceSink) Write(data []byte) (int, error) {
 	w.bytes += int64(len(data))
-	if w.bytes > 64<<20 {
+	if w.bytes > w.limit {
 		w.cancel()
 		return 0, errResource
 	}
@@ -92,10 +93,17 @@ func (w *resourceSink) Write(data []byte) (int, error) {
 }
 
 type checkoutBudget struct {
-	limits  ResourceLimits
-	pending []byte
-	entries uint32
-	size    int64
+	limits     ResourceLimits
+	pending    []byte
+	entries    uint32
+	size       int64
+	blobs      []checkoutBlob
+	attributes bool
+}
+
+type checkoutBlob struct {
+	path, oid, mode string
+	size            int64
 }
 
 func (w *checkoutBudget) Write(data []byte) (int, error) {
@@ -141,6 +149,13 @@ func (w *checkoutBudget) record(record []byte) error {
 			return errResource
 		}
 		w.size += size
+		if (fields[0] != "100644" && fields[0] != "100755" && fields[0] != "120000") || !fullSHA(fields[2]) {
+			return errResource
+		}
+		w.blobs = append(w.blobs, checkoutBlob{string(path), fields[2], fields[0], size})
+		if fields[0] != "120000" && filepath.Base(string(path)) == ".gitattributes" {
+			w.attributes = true
+		}
 	case "tree", "commit":
 		if fields[3] != "-" {
 			return errResource
@@ -150,10 +165,47 @@ func (w *checkoutBudget) record(record []byte) error {
 	}
 	return nil
 }
-func (r *Resolver) verifyCheckoutBudget(ctx context.Context, scratch string, source Source, repo string, pin Pin) error {
+func (r *Resolver) verifyCheckoutBudget(ctx context.Context, scratch string, source Source, repo string, pin Pin) (bool, error) {
 	output := &checkoutBudget{limits: r.policy.Limits}
 	if _, err := r.runTo(ctx, scratch, source, repo, output, "ls-tree", "-r", "-t", "-l", "-z", "--full-tree", pin.CommitSHA); err != nil || len(output.pending) != 0 {
-		return errResource
+		return false, errResource
 	}
-	return nil
+	if !output.attributes {
+		return output.attributes, nil
+	}
+	// Count Git's actual checkout representation without writing an expanded
+	// worktree. Pin attribute lookup to the same tree used by checkout, including
+	// nested attributes. Unsupported Git versions fail closed (Git >= 2.41).
+	// Keep the existing raw-object bounds as well as these materialized bounds.
+	materialized := &checkoutContentBudget{limits: r.policy.Limits}
+	for _, blob := range output.blobs {
+		materialized.fileSize = 0
+		if blob.mode == "120000" {
+			// Git does not apply content conversions to symlink targets.
+			if blob.size > materialized.limits.MaxCheckoutBytes-materialized.size {
+				return false, errResource
+			}
+			materialized.size += blob.size
+			continue
+		}
+		if _, err := r.runToLimit(ctx, scratch, source, repo, materialized, r.policy.Limits.MaxCheckoutBytes, "--attr-source="+pin.CommitSHA, "cat-file", "--filters", "--path="+blob.path, blob.oid); err != nil {
+			return false, errResource
+		}
+	}
+	return output.attributes, nil
+}
+
+type checkoutContentBudget struct {
+	limits         ResourceLimits
+	size, fileSize int64
+}
+
+func (w *checkoutContentBudget) Write(data []byte) (int, error) {
+	size := int64(len(data))
+	if size > w.limits.MaxCheckoutBytes-w.size || size > w.limits.MaxPackBytes-w.fileSize {
+		return 0, errResource
+	}
+	w.size += size
+	w.fileSize += size
+	return len(data), nil
 }

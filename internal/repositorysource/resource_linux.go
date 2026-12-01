@@ -9,6 +9,7 @@ import (
 	"errors"
 	"golang.org/x/sys/unix"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -236,38 +237,139 @@ func (r *Resolver) releaseScratch(path string) {
 	}
 }
 func resourceGroupStopped(pgid int) bool {
-	entries, err := os.ReadDir("/proc")
+	return resourceGroupStoppedIn(os.DirFS("/proc"), pgid)
+}
+
+type resourceProcess struct {
+	pid, group, threads int
+	start               uint64
+	state               string
+}
+
+func readResourceProcess(proc fs.FS, path string, pid int) (resourceProcess, error) {
+	data, err := fs.ReadFile(proc, path+"/stat")
 	if err != nil {
+		return resourceProcess{}, err
+	}
+	begin, end := bytes.IndexByte(data, '('), bytes.LastIndexByte(data, ')')
+	if begin < 1 || end < begin || string(data[:begin]) != strconv.Itoa(pid)+" " {
+		return resourceProcess{}, errResource
+	}
+	fields := strings.Fields(string(data[end+1:]))
+	if len(fields) < 20 || len(fields[0]) != 1 {
+		return resourceProcess{}, errResource
+	}
+	group, ge := strconv.Atoi(fields[2])
+	threads, te := strconv.Atoi(fields[17])
+	start, se := strconv.ParseUint(fields[19], 10, 64)
+	if ge != nil || group < 0 || te != nil || threads < 1 || se != nil {
+		return resourceProcess{}, errResource
+	}
+	return resourceProcess{pid, group, threads, start, fields[0]}, nil
+}
+
+func (p resourceProcess) terminal() bool {
+	return p.state == "Z" || p.state == "X" || p.state == "x"
+}
+
+// Two complete snapshots bind terminal tasks to their process identities. A
+// zombie leader alone proves nothing about its siblings. Missing, malformed or
+// changing evidence is uncertainty; confirmResourceCleanup may only read again.
+func resourceGroupStoppedIn(proc fs.FS, pgid int) bool {
+	if pgid <= 0 {
 		return false
 	}
-	for _, entry := range entries {
-		if _, err := strconv.Atoi(entry.Name()); err != nil {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return false
-		}
-		end := bytes.LastIndexByte(data, ')')
-		if end < 0 {
-			return false
-		}
-		fields := strings.Fields(string(data[end+1:]))
-		if len(fields) < 3 {
-			return false
-		}
-		group, err := strconv.Atoi(fields[2])
-		if err != nil {
-			return false
-		}
-		if group == pgid && fields[0] != "Z" && fields[0] != "X" {
+	first, ok := resourceGroupSnapshot(proc, pgid)
+	if !ok {
+		return false
+	}
+	again, ok := resourceGroupSnapshot(proc, pgid)
+	if !ok || len(first) != len(again) {
+		return false
+	}
+	for path, process := range first {
+		if current, ok := again[path]; !ok || current != process {
 			return false
 		}
 	}
 	return true
+}
+
+func resourceGroupSnapshot(proc fs.FS, pgid int) (map[string]resourceProcess, bool) {
+	entries, err := fs.ReadDir(proc, ".")
+	if err != nil {
+		return nil, false
+	}
+	snapshot := make(map[string]resourceProcess)
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		if pid <= 0 || strconv.Itoa(pid) != entry.Name() || !entry.IsDir() {
+			return nil, false
+		}
+		leader, err := readResourceProcess(proc, entry.Name(), pid)
+		if errors.Is(err, os.ErrNotExist) {
+			// A missing stat only proves absence after the directory disappears.
+			// A still-listed process without its identity remains uncertain.
+			if _, err := fs.Stat(proc, entry.Name()); !errors.Is(err, os.ErrNotExist) {
+				return nil, false
+			}
+			continue
+		}
+		if err != nil {
+			return nil, false
+		}
+		if leader.group != pgid {
+			continue
+		}
+		if !leader.terminal() {
+			return nil, false
+		}
+		snapshot[entry.Name()] = leader
+		taskDir := entry.Name() + "/task"
+		tasks, err := fs.ReadDir(proc, taskDir)
+		if err != nil || len(tasks) != leader.threads {
+			return nil, false
+		}
+		leaderSeen := false
+		for _, task := range tasks {
+			tid, err := strconv.Atoi(task.Name())
+			if err != nil || tid <= 0 || strconv.Itoa(tid) != task.Name() || !task.IsDir() {
+				return nil, false
+			}
+			path := taskDir + "/" + task.Name()
+			thread, err := readResourceProcess(proc, path, tid)
+			if err != nil || thread.group != pgid || thread.threads != leader.threads || !thread.terminal() {
+				return nil, false
+			}
+			if tid == pid {
+				if thread != leader {
+					return nil, false
+				}
+				leaderSeen = true
+			}
+			snapshot[path] = thread
+		}
+		if !leaderSeen {
+			return nil, false
+		}
+		again, err := fs.ReadDir(proc, taskDir)
+		if err != nil || len(again) != len(tasks) {
+			return nil, false
+		}
+		for i := range tasks {
+			if tasks[i].Name() != again[i].Name() || !again[i].IsDir() {
+				return nil, false
+			}
+		}
+		current, err := readResourceProcess(proc, entry.Name(), pid)
+		if err != nil || current != leader {
+			return nil, false
+		}
+	}
+	return snapshot, true
 }
 func confirmResourceCleanup(pgid int) bool {
 	if pgid <= 0 {

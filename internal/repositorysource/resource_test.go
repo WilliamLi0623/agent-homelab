@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,190 @@ import (
 	"testing"
 	"time"
 )
+
+func TestCheckoutAttributesRespectMaterializedBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name, attributes, payload, materialized string
+		limit                                   int64
+	}{
+		{"crlf_overflow", "payload.txt text eol=crlf\n", strings.Repeat("x\n", 3000), strings.Repeat("x\r\n", 3000), 8192},
+		{"lf_control", "payload.txt text eol=lf\n", strings.Repeat("x\n", 3000), strings.Repeat("x\n", 3000), 8192},
+		{"crlf_control", "payload.txt text eol=crlf\n", strings.Repeat("x\n", 3000), strings.Repeat("x\r\n", 3000), 10000},
+		{"nested_crlf_overflow", "payload.txt text eol=crlf\n", strings.Repeat("x\n", 3000), "", 8192},
+		{"nested_lf_control", "payload.txt text eol=lf\n", strings.Repeat("x\n", 3000), strings.Repeat("x\n", 3000), 8192},
+		{"ident_control", "payload.txt ident\n", "$Id$\n", "", 8192},
+		{"encoding_control", "payload.txt working-tree-encoding=UTF-16LE\n", "xx", "x\x00x\x00", 8192},
+		{"ident_overflow", "payload.txt ident\n", strings.Repeat("$Id$\n", 200), "", 8192},
+		{"encoding_overflow", "payload.txt working-tree-encoding=UTF-16LE\n", strings.Repeat("x", 5000), "", 8192},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, policy, repo, _ := setupSource(t)
+			gitFixture(t, repo, "read-tree", "--empty")
+			prefix := ""
+			if strings.HasPrefix(tc.name, "nested_") {
+				prefix = "nested/"
+			}
+			for _, file := range []struct{ name, data string }{{".gitattributes", tc.attributes}, {"payload.txt", tc.payload}} {
+				path := filepath.Join(t.TempDir(), "blob")
+				if err := os.WriteFile(path, []byte(file.data), 0600); err != nil {
+					t.Fatal(err)
+				}
+				blob := gitFixture(t, repo, "hash-object", "-w", "--no-filters", path)
+				gitFixture(t, repo, "update-index", "--add", "--cacheinfo", "100644,"+blob+","+prefix+file.name)
+				if tc.name == "ident_control" && file.name == "payload.txt" {
+					tc.materialized = "$Id: " + blob + " $\n"
+				}
+			}
+			tree := gitFixture(t, repo, "write-tree")
+			commit := gitFixture(t, repo, "commit-tree", tree, "-m", "checkout conversion fixture")
+			gitFixture(t, repo, "update-ref", "refs/heads/main", commit)
+			policy.ScratchRoot = privateScratchRoot(t)
+			policy.Limits.MaxCheckoutBytes = tc.limit
+			resolver, err := New(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantRefusal := strings.HasSuffix(tc.name, "overflow")
+			pin, err := resolver.Resolve(context.Background(), "example/repository", "main")
+			if wantRefusal {
+				if !errors.Is(err, errResource) || pin != (Pin{}) {
+					t.Error("materialized overflow received a pre-capacity pin", err)
+				}
+			} else if err != nil {
+				t.Fatal("bounded representation refused", err)
+			}
+			// Recheck a previously approved pin under the current resource policy.
+			pin = Pin{Repository: "example/repository", RepositoryIdentity: identity(policy.Repositories["example/repository"]), CanonicalRef: "refs/heads/main", CommitSHA: commit, ObjectFormat: "sha1"}
+			dest := filepath.Join(t.TempDir(), "checkout")
+			err = resolver.Checkout(context.Background(), pin, dest)
+			if wantRefusal {
+				if !errors.Is(err, errResource) {
+					t.Error("materialized overflow published a workspace", err)
+				}
+				if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+					t.Error("oversized checkout created a destination")
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload, err := os.ReadFile(filepath.Join(dest, prefix, "payload.txt"))
+				if err != nil || string(payload) != tc.materialized {
+					t.Error("checkout did not preserve the bounded conversion")
+				}
+				attributes, err := os.ReadFile(filepath.Join(dest, prefix, ".gitattributes"))
+				if err != nil || int64(len(payload)+len(attributes)) > tc.limit {
+					t.Error("bounded checkout exceeded its materialized budget")
+				}
+			}
+			assertNoSourceReservations(t, policy.ScratchRoot)
+		})
+	}
+}
+
+func TestCheckoutBudgetCountsPathConversionsAndRawSymlinks(t *testing.T) {
+	_, base, repo, _ := setupSource(t)
+	const attributes = "*.txt text eol=crlf\nlink ident text eol=crlf\n"
+	const nested = "*.txt text eol=lf\n"
+	const target = "$Id$\n"
+	payload := strings.Repeat("x\n", 100)
+	for _, file := range []struct{ name, mode, data string }{
+		{".gitattributes", "100644", attributes},
+		{"nested/.gitattributes", "100644", nested},
+		{"a.txt", "100644", payload},
+		{"nested/b.txt", "100755", payload},
+		{"link", "120000", target},
+	} {
+		path := filepath.Join(t.TempDir(), "blob")
+		if err := os.WriteFile(path, []byte(file.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		blob := gitFixture(t, repo, "hash-object", "-w", "--no-filters", path)
+		gitFixture(t, repo, "update-index", "--add", "--cacheinfo", file.mode+","+blob+","+file.name)
+	}
+	tree := gitFixture(t, repo, "write-tree")
+	commit := gitFixture(t, repo, "commit-tree", tree, "-m", "path-specific conversion fixture")
+	gitFixture(t, repo, "update-ref", "refs/heads/main", commit)
+	exact := int64(len(attributes) + len(nested) + len(target) + 500)
+	for _, limit := range []int64{exact, exact - 1} {
+		policy := base
+		policy.ScratchRoot = privateScratchRoot(t)
+		policy.Limits.MaxCheckoutBytes = limit
+		resolver, err := New(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin, err := resolver.Resolve(context.Background(), "example/repository", "main")
+		if limit < exact {
+			if !errors.Is(err, errResource) || pin != (Pin{}) {
+				t.Fatal("per-path expansion bypassed budget", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal("exact budget refused", err)
+		}
+		dest := filepath.Join(t.TempDir(), "checkout")
+		if err := resolver.Checkout(context.Background(), pin, dest); err != nil {
+			t.Fatal(err)
+		}
+		for path, want := range map[string]string{"a.txt": strings.Repeat("x\r\n", 100), "nested/b.txt": payload} {
+			got, err := os.ReadFile(filepath.Join(dest, path))
+			if err != nil || string(got) != want {
+				t.Fatal("wrong path conversion", path, err)
+			}
+		}
+		if got, err := os.Readlink(filepath.Join(dest, "link")); err != nil || got != target {
+			t.Fatal("symlink target was converted", err)
+		}
+		assertNoSourceReservations(t, policy.ScratchRoot)
+	}
+}
+
+func TestCheckoutIgnoresInstalledTemplateAttributes(t *testing.T) {
+	_, policy, repo, _ := setupSource(t)
+	payload := strings.Repeat("x\n", 3000)
+	path := filepath.Join(t.TempDir(), "blob")
+	if err := os.WriteFile(path, []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	blob := gitFixture(t, repo, "hash-object", "-w", "--no-filters", path)
+	gitFixture(t, repo, "update-index", "--add", "--cacheinfo", "100644,"+blob+",payload.txt")
+	tree := gitFixture(t, repo, "write-tree")
+	commit := gitFixture(t, repo, "commit-tree", tree, "-m", "template attribute fixture")
+	gitFixture(t, repo, "update-ref", "refs/heads/main", commit)
+	template := t.TempDir()
+	if err := os.Mkdir(filepath.Join(template, "info"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(template, "info", "attributes"), []byte("payload.txt text eol=crlf\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+	policy.GitBinary = fakeBinary(t, "exec "+quote(policy.GitBinary)+" -c "+quote("init.templateDir="+template)+" \"$@\"")
+	policy.ScratchRoot = privateScratchRoot(t)
+	policy.Limits.MaxCheckoutBytes = 8192
+	resolver, err := New(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := resolver.Resolve(context.Background(), "example/repository", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "checkout")
+	if err := resolver.Checkout(context.Background(), pin, dest); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "payload.txt"))
+	if err != nil || string(got) != payload || int64(len(got)) > policy.Limits.MaxCheckoutBytes {
+		t.Error("installed templates changed the verified checkout representation")
+	}
+	if _, err := os.Lstat(filepath.Join(dest, ".git", "info", "attributes")); !os.IsNotExist(err) {
+		t.Error("clone imported unverified template attributes")
+	}
+	assertNoSourceReservations(t, policy.ScratchRoot)
+}
 
 func resourcePayload(t *testing.T, compressible bool) SourcePolicy {
 	t.Helper()

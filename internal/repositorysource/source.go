@@ -278,7 +278,7 @@ func (r *Resolver) Resolve(ctx context.Context, repository, requestedRef string)
 	if err != nil {
 		return Pin{}, err
 	}
-	if err := r.verifyCheckoutBudget(ctx, scratch, source, repo, pin); err != nil {
+	if _, err := r.verifyCheckoutBudget(ctx, scratch, source, repo, pin); err != nil {
 		return Pin{}, err
 	}
 	return pin, nil
@@ -371,7 +371,8 @@ func (r *Resolver) Checkout(ctx context.Context, pin Pin, destination string) er
 	if err != nil {
 		return err
 	}
-	if err := r.verifyCheckoutBudget(ctx, scratch, source, repo, pin); err != nil {
+	attributes, err := r.verifyCheckoutBudget(ctx, scratch, source, repo, pin)
+	if err != nil {
 		return err
 	}
 	// Reserve only after verification; mkdir is exclusive even if another caller races.
@@ -379,10 +380,14 @@ func (r *Resolver) Checkout(ctx context.Context, pin Pin, destination string) er
 		return errors.New("checkout destination cannot be created")
 	}
 	local := Source{Transport: "file", Location: repo, AllowFile: true}
-	if _, err := r.run(ctx, scratch, local, scratch, "clone", "--no-checkout", "--no-hardlinks", "--", repo, destination); err != nil {
+	if _, err := r.run(ctx, scratch, local, scratch, "clone", "--template=", "--no-checkout", "--no-hardlinks", "--", repo, destination); err != nil {
 		return err
 	}
-	if _, err := r.run(ctx, scratch, local, destination, "checkout", "--detach", pin.CommitSHA, "--"); err != nil {
+	checkout := []string{"checkout", "--detach", pin.CommitSHA, "--"}
+	if attributes {
+		checkout = append([]string{"--attr-source=" + pin.CommitSHA}, checkout...)
+	}
+	if _, err := r.run(ctx, scratch, local, destination, checkout...); err != nil {
 		return err
 	}
 	actual, err := r.run(ctx, scratch, local, destination, "rev-parse", "--verify", "HEAD")
@@ -436,6 +441,10 @@ func (r *Resolver) run(ctx context.Context, scratch string, source Source, dir s
 }
 
 func (r *Resolver) runTo(ctx context.Context, scratch string, source Source, dir string, sink io.Writer, args ...string) (string, error) {
+	return r.runToLimit(ctx, scratch, source, dir, sink, 64<<20, args...)
+}
+
+func (r *Resolver) runToLimit(ctx context.Context, scratch string, source Source, dir string, sink io.Writer, streamLimit int64, args ...string) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	options := []string{"-c", "protocol.allow=never", "-c", "protocol." + source.Transport + ".allow=always", "-c", "credential.helper=", "-c", "core.hooksPath=" + filepath.Join(scratch, "no-hooks"), "-c", "http.followRedirects=false", "-c", "core.askPass=", "-c", "submodule.recurse=false", "-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false", "-c", "pack.writeReverseIndex=false", "-c", "pack.threads=1", "-c", "pack.windowMemory=16m", "-c", "core.deltaBaseCacheLimit=16m", "-c", "core.packedGitLimit=64m", "-c", "fetch.fsckObjects=true"}
@@ -459,7 +468,7 @@ func (r *Resolver) runTo(ctx context.Context, scratch string, source Source, dir
 	diagnostic := &boundedOutput{cancel: cancel}
 	cmd.Stdout = output
 	if sink != nil {
-		cmd.Stdout = &resourceSink{writer: sink, cancel: cancel}
+		cmd.Stdout = &resourceSink{writer: sink, cancel: cancel, limit: streamLimit}
 	}
 	cmd.Stderr = diagnostic
 	configureProcess(cmd)
