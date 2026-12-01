@@ -205,8 +205,9 @@ else
     rc=$?
     [[ $rc == 10 ]] || exit 2
     printf absent
-fi' _ "$RUNNER_DIR" "$RUNNER_UID" 2>/dev/null) || { admission_close; refuse 'Worker probe unknown'; }
-    case "$result" in busy) return 1 ;; absent) return 0 ;; *) admission_close; refuse 'Worker probe unknown' ;; esac
+fi' _ "$RUNNER_DIR" "$RUNNER_UID" 2>/dev/null) || { probe_transport=$?; admission_close; log "diagnostic read=worker-probe transport=$probe_transport" || true; refuse 'Worker probe unknown'; }
+    # Diagnostics only (above and below): after the closure, status discarded.
+    case "$result" in busy) return 1 ;; absent) return 0 ;; *) admission_close; log 'diagnostic read=worker-probe transport=0' || true; refuse 'Worker probe unknown' ;; esac
 }
 dirty_state() {
     local result

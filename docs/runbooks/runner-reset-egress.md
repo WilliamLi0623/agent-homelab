@@ -614,6 +614,33 @@ systemctl show homelab-runner-witness.service -p ActiveState -p Result -p NResta
 journalctl -u homelab-runner-witness.service --since '-10min'
 ```
 
+**Inconclusive Worker-probe diagnostic (diagnostics only).** When the Worker
+probe is inconclusive and the admission closure has returned, the host logs one
+extra line immediately before the existing `ALERT`/`REFUSE` lines:
+
+```text
+... runner-reset vmid=<vmid> diagnostic read=worker-probe transport=<n>
+```
+
+`<n>` is the exit status of the bounded guest exec (`timeout 30 pct exec`) as
+observed by the host; 0 means the exec succeeded but its reply was neither
+`busy` nor `absent`. `pct exec` normally passes the guest command's status
+through, and the inline probe wrapper exits 2 on any helper error other than
+"absent", so `transport=2` normally points at the guest helper. Statuses such as
+1, 124 (consistent with the host timeout, which it does not prove) or 255
+normally point at the exec/transport layer. These are indications, not proof of
+a root cause. The line carries no guest output.
+
+No line is written when the admission closure itself refuses or exits before
+returning. In `--dry-run`/`--status` the closure returns without closing
+admission, and the line still precedes `ALERT`/`REFUSE`. The witness-counter
+read, the inline guest script and the parsing of its reply are unchanged.
+The call's status is discarded, so a journal sink that returns failure for this
+line is ignored. A stderr reader or journal sink that is closed or blocks at
+this point affects the script as the immediately following existing
+`ALERT`/`REFUSE` lines would. The offline tests compare these cases against the
+reconstructed 999b222 resetter.
+
 On the host, inspect `journalctl -t homelab-runner-reset --since '-10min'`
 and `systemctl show homelab-runner-reset.service -p Result -p ExecMainStatus`.
 Confirm monitored alert delivery for a sustained refusal in a separately
