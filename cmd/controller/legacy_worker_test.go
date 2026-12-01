@@ -15,6 +15,7 @@ import (
 
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
 )
 
 type legacyWorkerTransport func(*http.Request) (*http.Response, error)
@@ -123,8 +124,18 @@ func TestLegacyWorkerOptInPropagatesOnlyExplicitControllerConfiguration(t *testi
 						t.Fatal(err)
 					}
 					route.Generation = 1
+					config.Kubernetes.WorkerControlRoot = "/var/lib/codex-worker/control"
+					config.Kubernetes.WorkerPolicyPath = "/etc/codex-worker/source.json"
+					config.Kubernetes.WorkerPolicySecretName = "worker-source"
+					config.Kubernetes.WorkerPolicySecretKey = "policy.json"
+					config.Kubernetes.WorkerResultAuthorName = "Test Worker"
+					config.Kubernetes.WorkerResultAuthorEmail = "worker@users.noreply.github.com"
+					prompt := "synthetic initial turn"
+					routeJSON, _ := json.Marshal(route)
+					spec := workerprotocol.Spec{Version: workerprotocol.Version, TaskID: "test-task", AttemptID: "test-attempt", Repository: "owner/repo", RepositoryIdentity: "sha256:" + strings.Repeat("b", 64), RequestedRef: "main", CanonicalRef: "refs/heads/main", BaseCommit: strings.Repeat("a", 40), ObjectFormat: "sha1", Branch: workerprotocol.ExpectedBranch("test-task", "test-attempt"), ValidationCommand: []string{"true"}, InitialPromptSHA256: workerprotocol.Hash([]byte(prompt)), RouteSHA256: workerprotocol.Hash(routeJSON)}
 					runtime := k3s.NewProductionKubernetesRuntime(config.Kubernetes)
-					if _, err := runtime.CreateJob(context.Background(), k3s.JobRequest{TaskID: "test-task", AttemptID: "test-attempt", Route: &route}); err != nil {
+					request := k3s.JobRequest{CreationOperationID: "fixture-create", TaskID: spec.TaskID, AttemptID: spec.AttemptID, Route: &route, Repository: spec.Repository, BaseRef: spec.BaseCommit, Prompt: prompt, ValidationCommand: spec.ValidationCommand, Protocol: &k3s.ProtocolLaunch{Spec: spec, VerifierSHA256: strings.Repeat("c", 64), KeyID: "test-key"}}
+					if _, err := runtime.CreateJob(context.Background(), request); err != nil {
 						t.Fatal(err)
 					}
 					if strings.Join(methods, ",") != "GET,POST" || len(pod.Spec.Template.Spec.Containers) != 1 {

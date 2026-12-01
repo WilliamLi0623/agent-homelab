@@ -1,0 +1,599 @@
+package k3s
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/WilliamLi0623/agent-homelab/internal/controllercustody"
+	"github.com/WilliamLi0623/agent-homelab/internal/modelrouter"
+	"github.com/WilliamLi0623/agent-homelab/internal/repositorysource"
+	"github.com/WilliamLi0623/agent-homelab/internal/store"
+	"github.com/WilliamLi0623/agent-homelab/internal/workercontrol"
+	wp "github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
+)
+
+var ErrWorkerControl = errors.New("worker control unavailable or unverified")
+
+const headerWorkerPodUID = "X-Homelab-Pod-UID"
+const headerWorkerJobUID = "X-Homelab-Job-UID"
+
+type RepositoryResolver interface {
+	Resolve(context.Context, string, string) (repositorysource.Pin, error)
+	ValidatePin(repositorysource.Pin) error
+}
+
+// WorkerCoordinator binds platform identity, permanent execution revisions and
+// independent local object custody. It never treats a SHA-only result as custody.
+type WorkerCoordinator struct {
+	runtime  *KubernetesRuntime
+	database *store.Store
+	resolver RepositoryResolver
+	objects  *controllercustody.Store
+	signer   *workercontrol.Signer
+	keyID    string
+}
+
+func NewWorkerCoordinator(runtime *KubernetesRuntime, database *store.Store, resolver RepositoryResolver, objects *controllercustody.Store, signer *workercontrol.Signer, keyID string) (*WorkerCoordinator, error) {
+	if runtime == nil || database == nil || resolver == nil || objects == nil || signer == nil || !wp.ValidID(keyID) {
+		return nil, ErrWorkerControl
+	}
+	if _, err := signer.Verifier(workercontrol.Identity{TaskID: "preflight", AttemptID: "preflight", SpecSHA256: strings.Repeat("0", 64), KeyID: keyID}); err != nil {
+		return nil, ErrWorkerControl
+	}
+	c := runtime.config
+	if c.ValidateConfig() != nil || !privateContainerPath(c.WorkerControlRoot) || !privateContainerPath(c.WorkerPolicyPath) || !secretNameValid(c.WorkerPolicySecretName) || !secretKeyValid(c.WorkerPolicySecretKey) {
+		return nil, ErrWorkerControl
+	}
+	return &WorkerCoordinator{runtime: runtime, database: database, resolver: resolver, objects: objects, signer: signer, keyID: keyID}, nil
+}
+func protocolIdentity(b wp.Binding) workercontrol.Identity {
+	return workercontrol.Identity{TaskID: b.TaskID, AttemptID: b.AttemptID, SpecSHA256: b.SpecSHA256, KeyID: b.KeyID}
+}
+func sourcePin(s wp.Spec) repositorysource.Pin {
+	return repositorysource.Pin{Repository: s.Repository, RepositoryIdentity: s.RepositoryIdentity, CanonicalRef: s.CanonicalRef, CommitSHA: s.BaseCommit, ObjectFormat: s.ObjectFormat}
+}
+func (c *WorkerCoordinator) verifyKey(in store.ExecutionInput) error {
+	v, e := c.signer.Verifier(protocolIdentity(in.Binding))
+	if e != nil || v != in.VerifierSHA256 {
+		return ErrWorkerControl
+	}
+	return nil
+}
+func (c *WorkerCoordinator) PrepareJob(ctx context.Context, request JobRequest) (JobRequest, error) {
+	if c == nil || strings.TrimSpace(request.Prompt) == "" || strings.ContainsRune(request.Prompt, 0) || len(request.Prompt) > wp.MaxControlBody || request.Route == nil || modelrouter.ValidateResolvedRoute(*request.Route) != nil || request.Route.Role != modelrouter.RoleWorker || request.WorkspacePath != "/workspace/"+request.AttemptID {
+		return JobRequest{}, ErrWorkerControl
+	}
+	wanted, err := ExpectedRouteLabels(ctx, c.database, request.TaskID, request.AttemptID)
+	if err != nil || wanted == nil || sameRoute(wanted, routeLabels(*request.Route)) != nil {
+		return JobRequest{}, ErrRouteMismatch
+	}
+	routeRaw, _ := json.Marshal(request.Route)
+	var spec wp.Spec
+	existing, err := c.database.GetExecutionInput(ctx, request.TaskID, request.AttemptID)
+	if err == nil {
+		spec = existing.Spec
+		if spec.Repository != request.Repository || spec.RequestedRef != request.BaseRef || spec.InitialPromptSHA256 != wp.Hash([]byte(request.Prompt)) || spec.RouteSHA256 != wp.Hash(routeRaw) || !store.ProtocolCommandMatches(spec.ValidationCommand, request.ValidationCommand) || c.resolver.ValidatePin(sourcePin(spec)) != nil || c.verifyKey(existing) != nil {
+			return JobRequest{}, ErrWorkerControl
+		}
+	} else if errors.Is(err, store.ErrExecutionProtocolNotFound) {
+		pin, e := c.resolver.Resolve(ctx, request.Repository, request.BaseRef)
+		if e != nil {
+			return JobRequest{}, ErrWorkerControl
+		}
+		spec = wp.Spec{Version: wp.Version, TaskID: request.TaskID, AttemptID: request.AttemptID, Repository: pin.Repository, RepositoryIdentity: pin.RepositoryIdentity, RequestedRef: request.BaseRef, CanonicalRef: pin.CanonicalRef, BaseCommit: pin.CommitSHA, ObjectFormat: pin.ObjectFormat, Branch: wp.ExpectedBranch(request.TaskID, request.AttemptID), ValidationCommand: append([]string(nil), request.ValidationCommand...), InitialPromptSHA256: wp.Hash([]byte(request.Prompt)), RouteSHA256: wp.Hash(routeRaw)}
+	} else {
+		return JobRequest{}, ErrWorkerControl
+	}
+	digest, err := spec.Digest()
+	if err != nil || wp.ValidateInitialEnvelopeBudget(spec, request.Prompt, c.keyID) != nil {
+		return JobRequest{}, ErrWorkerControl
+	}
+	verifier, err := c.signer.Verifier(workercontrol.Identity{TaskID: spec.TaskID, AttemptID: spec.AttemptID, SpecSHA256: digest, KeyID: c.keyID})
+	if err != nil {
+		return JobRequest{}, ErrWorkerControl
+	}
+	if _, _, err = c.database.EnsureAttemptExecutionSpec(ctx, store.AttemptExecutionSpec{TaskID: spec.TaskID, AttemptID: spec.AttemptID, Branch: spec.Branch, ValidationCommand: spec.ValidationCommand}); err != nil {
+		return JobRequest{}, err
+	}
+	in, _, err := c.database.PinExecutionInput(ctx, spec, request.Prompt, c.keyID, verifier)
+	if err != nil {
+		return JobRequest{}, err
+	}
+	request.BaseRef = in.Spec.BaseCommit
+	request.Protocol = &ProtocolLaunch{Spec: in.Spec, VerifierSHA256: in.VerifierSHA256, KeyID: in.Binding.KeyID}
+	if err = c.runtime.validateProtocolLaunch(request); err != nil {
+		return JobRequest{}, err
+	}
+	return request, nil
+}
+func (c *WorkerCoordinator) PinCreated(ctx context.Context, job Job) error {
+	if job.ID == "" || job.UID == "" {
+		return ErrWorkerControl
+	}
+	in, err := c.database.GetExecutionInput(ctx, job.TaskID, job.AttemptID)
+	if err != nil {
+		return err
+	}
+	h, err := c.database.GetExecutionHandle(ctx, job.AttemptID)
+	if err != nil {
+		return err
+	}
+	if h.OperationKind != store.ExecutionOperationCreate || h.OperationID == "" || job.CreationOperationID != h.OperationID || job.SpecLabel != controlDigestLabel(in.Binding.SpecSHA256) {
+		return ErrWorkerControl
+	}
+	_, err = c.database.PinExecutionJob(ctx, job.TaskID, job.AttemptID, job.ID, job.UID)
+	return err
+}
+func (c *WorkerCoordinator) route(ctx context.Context, in store.ExecutionInput) (map[string]string, error) {
+	labels, err := ExpectedRouteLabels(ctx, c.database, in.Spec.TaskID, in.Spec.AttemptID)
+	if err != nil || labels == nil || labels[routeLabelPrefix+"fingerprint"] != controlDigestLabel(in.Spec.RouteSHA256) {
+		return nil, ErrRouteMismatch
+	}
+	return labels, nil
+}
+func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.ExecutionInput, route map[string]string, initial bool) (ProtocolTarget, error) {
+	job, err := r.executionJobBound(ctx, in.JobID, in.Spec.TaskID, in.Spec.AttemptID, route, true)
+	if err != nil {
+		return ProtocolTarget{}, err
+	}
+	if job.Metadata.Labels[controlSpecLabel] != controlDigestLabel(in.Binding.SpecSHA256) || (in.Binding.JobUID != "" && job.Metadata.UID != in.Binding.JobUID) {
+		return ProtocolTarget{}, ErrWorkerControl
+	}
+	target := ProtocolTarget{JobID: job.Metadata.Name, JobUID: job.Metadata.UID}
+	var pods kPodList
+	if initial {
+		selector := url.QueryEscape("job-name=" + in.JobID + ",task_id=" + in.Spec.TaskID + ",attempt_id=" + in.Spec.AttemptID)
+		if err = r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
+			return target, err
+		}
+		if len(pods.Items) == 0 {
+			return target, ErrWorkerNotReady
+		}
+		if len(pods.Items) != 1 {
+			return target, ErrWorkerControl
+		}
+	} else {
+		if in.PodName == "" || in.Binding.PodUID == "" {
+			return target, ErrWorkerControl
+		}
+		pods.Items = make([]struct {
+			Metadata struct {
+				Name            string            `json:"name"`
+				UID             string            `json:"uid"`
+				Namespace       string            `json:"namespace"`
+				Labels          map[string]string `json:"labels"`
+				OwnerReferences []struct {
+					Kind string `json:"kind"`
+					Name string `json:"name"`
+					UID  string `json:"uid"`
+				} `json:"ownerReferences"`
+			} `json:"metadata"`
+		}, 1)
+		if err = r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods/"+url.PathEscape(in.PodName)), nil, &pods.Items[0], true); err != nil {
+			return target, err
+		}
+	}
+	pod := pods.Items[0]
+	if pod.Metadata.Name == "" || !wp.ValidID(pod.Metadata.UID) || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": in.Spec.TaskID, "attempt_id": in.Spec.AttemptID, "executor": executorName, controlSpecLabel: controlDigestLabel(in.Binding.SpecSHA256)}) || sameRoute(observedRouteLabels(pod.Metadata.Labels), route) != nil {
+		return target, ErrWorkerControl
+	}
+	owned := false
+	for _, owner := range pod.Metadata.OwnerReferences {
+		if owner.Kind == "Job" && owner.Name == in.JobID && owner.UID == job.Metadata.UID {
+			owned = true
+		}
+	}
+	if !owned || (!initial && (pod.Metadata.UID != in.Binding.PodUID || pod.Metadata.Name != in.PodName)) {
+		return target, ErrWorkerControl
+	}
+	target.PodName, target.PodUID = pod.Metadata.Name, pod.Metadata.UID
+	return target, nil
+}
+
+// workerRequest uses independent inner credentials. The outer bearer is only
+// for the Kubernetes API; the deployment must prove API auth strips it before
+// Pod forwarding. No upgrade, redirect or arbitrary endpoint is accepted.
+func (c *WorkerCoordinator) workerRequest(ctx context.Context, in store.ExecutionInput, method, endpoint string, input any) (*http.Response, error) {
+	if c.verifyKey(in) != nil || in.Binding.Validate() != nil || in.PodName == "" {
+		return nil, ErrWorkerControl
+	}
+	labels, err := c.route(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = c.runtime.protocolTarget(ctx, in, labels, false); err != nil {
+		return nil, err
+	}
+	var body io.Reader
+	if input != nil {
+		b, e := json.Marshal(input)
+		if e != nil || len(b) > wp.MaxControlBody {
+			return nil, ErrWorkerControl
+		}
+		body = bytes.NewReader(b)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, c.runtime.podProxyPath(in.PodName, endpoint), body)
+	if err != nil {
+		return nil, ErrWorkerControl
+	}
+	request.Header.Set("Authorization", "Bearer "+c.runtime.config.Token)
+	if err = c.signer.AuthorizeRequest(request, protocolIdentity(in.Binding)); err != nil {
+		return nil, ErrWorkerControl
+	}
+	request.Header.Set(headerWorkerPodUID, in.Binding.PodUID)
+	request.Header.Set(headerWorkerJobUID, in.Binding.JobUID)
+	request.Header.Set("Accept", "application/json")
+	if input != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	client := *c.runtime.config.HTTPClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, ErrUnknown
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		response.Body.Close()
+		return nil, ErrUnknown
+	}
+	return response, nil
+}
+func (c *WorkerCoordinator) workerJSON(ctx context.Context, in store.ExecutionInput, method, endpoint string, input, output any) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	response, err := c.workerRequest(ctx, in, method, endpoint, input)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(response.Body, wp.MaxMetadata+1))
+	if err != nil || len(b) > wp.MaxMetadata || wp.DecodeCanonical(bytes.TrimSpace(b), output) != nil {
+		return ErrUnknown
+	}
+	return nil
+}
+func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt string) (store.ExecutionInput, error) {
+	in, err := c.database.GetExecutionInput(ctx, task, attempt)
+	if err != nil || in.CancelRequested {
+		return in, ErrWorkerControl
+	}
+	if in.Revision > 0 {
+		return in, nil
+	}
+	handle, err := c.database.GetExecutionHandle(ctx, attempt)
+	if err != nil || handle.Unresolved() || released(handle) {
+		return in, ErrUnknownUnresolved
+	}
+	if in.JobID == "" {
+		return in, ErrWorkerControl
+	}
+	labels, err := c.route(ctx, in)
+	if err != nil {
+		return in, err
+	}
+	target, err := c.runtime.protocolTarget(ctx, in, labels, true)
+	if err != nil {
+		return in, err
+	}
+	// A Pod object may exist while its image/control endpoint is not ready.
+	// Probe without a mutation intent; only then pin and submit start once.
+	candidate := in
+	candidate.PodName = target.PodName
+	candidate.Binding.JobUID, candidate.Binding.PodUID = target.JobUID, target.PodUID
+	var health wp.Health
+	if err = c.workerJSON(ctx, candidate, http.MethodGet, "healthz", nil, &health); err != nil || health.ValidateFor(candidate.Binding) != nil {
+		return in, ErrWorkerNotReady
+	}
+	in, err = c.database.PinExecutionTarget(ctx, task, attempt, target.JobID, target.JobUID, target.PodName, target.PodUID)
+	if err != nil {
+		return in, err
+	}
+	turn, created, err := c.database.BeginInitialTurn(ctx, task, attempt)
+	if err != nil {
+		return in, err
+	}
+	if created {
+		var receipt wp.TurnReceipt
+		err = c.workerJSON(ctx, in, http.MethodPost, "start", turn.Request, &receipt)
+		if err != nil {
+			return in, ErrUnknown
+		}
+		if receipt.ValidateFor(in.Binding, turn.Request.Revision, turn.Request.OperationID) != nil {
+			return in, ErrUnknown
+		}
+		if err = c.database.SettleExecutionTurn(ctx, receipt); err != nil {
+			return in, ErrUnknown
+		}
+	}
+	return c.database.GetExecutionInput(ctx, task, attempt)
+}
+func (c *WorkerCoordinator) readTurn(ctx context.Context, in store.ExecutionInput) (wp.TurnReceipt, error) {
+	turn, err := c.database.GetExecutionTurn(ctx, in.Spec.TaskID, in.Spec.AttemptID, in.Revision)
+	if err != nil {
+		return wp.TurnReceipt{}, err
+	}
+	if turn.Receipt != nil && (turn.Receipt.State == wp.Succeeded || turn.Receipt.State == wp.Failed || turn.Receipt.State == wp.Cancelled) {
+		return *turn.Receipt, nil
+	}
+	var receipt wp.TurnReceipt
+	if err = c.workerJSON(ctx, in, http.MethodGet, "operations/"+url.PathEscape(turn.Request.OperationID), nil, &receipt); err != nil {
+		return receipt, err
+	}
+	if receipt.ValidateFor(in.Binding, in.Revision, turn.Request.OperationID) != nil {
+		return receipt, ErrUnknown
+	}
+	if err = c.database.SettleExecutionTurn(ctx, receipt); err != nil {
+		return receipt, err
+	}
+	return receipt, nil
+}
+func (c *WorkerCoordinator) Observe(ctx context.Context, task, attempt string) (Job, error) {
+	in, err := c.ensureStarted(ctx, task, attempt)
+	if err != nil {
+		return Job{}, err
+	}
+	if in.SealID != "" && in.Sealed == nil {
+		turn, e := c.database.GetExecutionTurn(ctx, task, attempt, in.Revision)
+		if e != nil {
+			return Job{}, e
+		}
+		var sealed wp.SealedResult
+		if e = c.workerJSON(ctx, in, http.MethodGet, "seals/"+url.PathEscape(in.SealID), nil, &sealed); e != nil || sealed.ValidateFor(in.Spec, wp.SealRequest{Version: wp.Version, Binding: in.Binding, Revision: in.Revision, TurnID: turn.Request.OperationID, OperationID: in.SealID}) != nil || sealed.SealID != in.SealID || sealed.TurnID != turn.Request.OperationID {
+			return Job{}, ErrUnknown
+		}
+		if e = c.database.SettleExecutionSeal(ctx, sealed); e != nil {
+			return Job{}, e
+		}
+		in, e = c.database.GetExecutionInput(ctx, task, attempt)
+		if e != nil {
+			return Job{}, e
+		}
+	}
+	if in.CustodyReference != "" {
+		if _, err = c.Verify(ctx, task, attempt); err != nil {
+			return Job{}, err
+		}
+		return Job{ID: in.JobID, UID: in.Binding.JobUID, TaskID: task, AttemptID: attempt, State: JobSucceeded}, nil
+	}
+	receipt, err := c.readTurn(ctx, in)
+	if err != nil {
+		return Job{}, err
+	}
+	state := JobRunning
+	switch receipt.State {
+	case wp.Failed:
+		state = JobFailed
+	case wp.Cancelled:
+		state = JobCancelled
+	case wp.Unknown:
+		return Job{}, ErrUnknown
+	}
+	return Job{ID: in.JobID, UID: in.Binding.JobUID, TaskID: task, AttemptID: attempt, State: state}, nil
+}
+func (c *WorkerCoordinator) SendMessage(ctx context.Context, task, attempt, message string) error {
+	in, err := c.database.GetExecutionInput(ctx, task, attempt)
+	if err != nil {
+		return err
+	}
+	if in.Revision < 1 || in.CancelRequested {
+		return ErrWorkerControl
+	}
+	if _, err = c.readTurn(ctx, in); err != nil {
+		return err
+	}
+	turn, err := c.database.BeginExecutionTurn(ctx, task, attempt, in.Revision, message)
+	if err != nil {
+		return err
+	}
+	var receipt wp.TurnReceipt
+	if err = c.workerJSON(ctx, in, http.MethodPost, "messages", turn.Request, &receipt); err != nil {
+		return ErrUnknown
+	}
+	if receipt.ValidateFor(in.Binding, turn.Request.Revision, turn.Request.OperationID) != nil {
+		return ErrUnknown
+	}
+	if err = c.database.SettleExecutionTurn(ctx, receipt); err != nil {
+		return ErrUnknown
+	}
+	if receipt.State == wp.Unknown {
+		return ErrUnknown
+	}
+	if receipt.State == wp.Failed {
+		return ErrWorkerControl
+	}
+	return nil
+}
+func (c *WorkerCoordinator) Collect(ctx context.Context, task, attempt string) (Result, error) {
+	in, err := c.database.GetExecutionInput(ctx, task, attempt)
+	if err != nil || in.CancelRequested || in.Revision < 1 {
+		return Result{}, ErrWorkerControl
+	}
+	if in.CustodyReference != "" {
+		receipt, e := c.Verify(ctx, task, attempt)
+		if e != nil {
+			return Result{}, e
+		}
+		return Result{CommitSHA: receipt.Sealed.Artifact.Result, CustodyReference: receipt.Reference}, nil
+	}
+	if in.Sealed == nil {
+		turn, e := c.readTurn(ctx, in)
+		if e != nil {
+			return Result{}, e
+		}
+		if turn.State != wp.Succeeded {
+			return Result{}, ErrWorkerNotReady
+		}
+		seal, created, e := c.database.BeginExecutionSeal(ctx, task, attempt, in.Revision)
+		if e != nil {
+			return Result{}, e
+		}
+		var sealed wp.SealedResult
+		if created {
+			e = c.workerJSON(ctx, in, http.MethodPost, "seal", seal, &sealed)
+		} else {
+			e = c.workerJSON(ctx, in, http.MethodGet, "seals/"+url.PathEscape(seal.OperationID), nil, &sealed)
+		}
+		if e != nil || seal.Revision != in.Revision || sealed.ValidateFor(in.Spec, seal) != nil || sealed.TurnID != seal.TurnID || sealed.SealID != seal.OperationID {
+			return Result{}, ErrUnknown
+		}
+		if e = c.database.SettleExecutionSeal(ctx, sealed); e != nil {
+			return Result{}, ErrUnknown
+		}
+		in, e = c.database.GetExecutionInput(ctx, task, attempt)
+		if e != nil {
+			return Result{}, e
+		}
+	}
+	receipt, err := c.objects.Read(ctx, in.Spec, in.Binding, in.Revision)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		receipt, err = c.objects.Recover(ctx, in.Spec, in.Binding, in.Revision)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		downloadCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		response, e := c.workerRequest(downloadCtx, in, http.MethodGet, "bundle/"+in.Sealed.Artifact.SHA256, nil)
+		if e != nil {
+			return Result{}, e
+		}
+		defer response.Body.Close()
+		if response.ContentLength != in.Sealed.Artifact.Size {
+			return Result{}, ErrUnknown
+		}
+		receipt, err = c.objects.Retain(downloadCtx, in.Spec, in.Binding, *in.Sealed, response.Body)
+	}
+	if err != nil || receipt.ValidateFor(in.Spec, in.Binding, in.Revision) != nil || receipt.Sealed != *in.Sealed {
+		return Result{}, ErrWorkerControl
+	}
+	if err = c.database.RecordExecutionCustody(ctx, receipt.Sealed, receipt.Reference); err != nil {
+		return Result{}, ErrUnknown
+	}
+	return Result{CommitSHA: receipt.Sealed.Artifact.Result, CustodyReference: receipt.Reference}, nil
+}
+
+// Verify has no worker or platform dependency: cold readback can succeed after
+// the original Pod and repository source have become unreachable.
+func (c *WorkerCoordinator) Verify(ctx context.Context, task, attempt string) (controllercustody.Receipt, error) {
+	in, err := c.database.GetExecutionInput(ctx, task, attempt)
+	if err != nil || in.CancelRequested || in.Sealed == nil || in.Sealed.Revision != in.Revision || in.CustodyReference == "" {
+		return controllercustody.Receipt{}, ErrWorkerControl
+	}
+	receipt, err := c.objects.Read(ctx, in.Spec, in.Binding, in.Revision)
+	if err != nil || receipt.Reference != in.CustodyReference || receipt.Sealed != *in.Sealed || receipt.ValidateFor(in.Spec, in.Binding, in.Revision) != nil {
+		return controllercustody.Receipt{}, ErrWorkerControl
+	}
+	return receipt, nil
+}
+
+// MayRelease refuses started, unverified attempts. A never-submitted idle Job
+// can be cleaned up without inventing a successful result.
+func (c *WorkerCoordinator) MayRelease(ctx context.Context, task, attempt string) error {
+	in, err := c.database.GetExecutionInput(ctx, task, attempt)
+	if err != nil {
+		return ErrWorkerControl
+	}
+	if in.Revision == 0 {
+		return nil
+	}
+	if in.CancelRequested {
+		if _, e := c.database.GetExecutionTurn(ctx, task, attempt, 1); errors.Is(e, store.ErrExecutionProtocolNotFound) {
+			return nil
+		}
+	}
+	receipt, err := c.Verify(ctx, task, attempt)
+	if err != nil {
+		return err
+	}
+	validation, err := c.database.GetValidationResult(ctx, "completion-"+attempt)
+	if err != nil || validation.State != "PASSED" || validation.OutputRef != receipt.Reference {
+		return ErrWorkerControl
+	}
+	ref, err := c.database.GetGitRef(ctx, task, attempt)
+	if err != nil || ref.CommitSHA != receipt.Sealed.Artifact.Result || ref.Branch != in.Spec.Branch {
+		return ErrWorkerControl
+	}
+	return nil
+}
+
+func (c *WorkerCoordinator) cancelOriginalJob(ctx context.Context, h store.ExecutionHandle, route map[string]string) error {
+	in, err := c.database.GetExecutionInput(ctx, h.TaskID, h.AttemptID)
+	if err != nil || in.JobID != h.ExternalID || in.Binding.JobUID == "" {
+		return ErrWorkerControl
+	}
+	job, err := c.runtime.executionJobBound(ctx, h.ExternalID, h.TaskID, h.AttemptID, route, true)
+	if errors.Is(err, ErrExecutionNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if job.Metadata.UID != in.Binding.JobUID || job.Metadata.Labels[controlSpecLabel] != controlDigestLabel(in.Binding.SpecSHA256) {
+		return ErrWorkerControl
+	}
+	return c.runtime.deleteWithUID(ctx, c.runtime.path("apis/batch/v1/namespaces/"+url.PathEscape(c.runtime.config.Namespace)+"/jobs/"+url.PathEscape(in.JobID)), "Job", c.runtime.config.Namespace, in.JobID, in.Binding.JobUID, "Foreground")
+}
+
+func (e *Executor) VerifyResultCustody(ctx context.Context, task, attempt, branch string, argv []string, commit string) error {
+	if e.control == nil {
+		return ErrWorkerControl
+	}
+	receipt, err := e.control.Verify(ctx, task, attempt)
+	if err != nil {
+		return err
+	}
+	in, err := e.control.database.GetExecutionInput(ctx, task, attempt)
+	if err != nil || in.Spec.Branch != branch || !store.ProtocolCommandMatches(in.Spec.ValidationCommand, argv) || receipt.Sealed.Artifact.Result != commit {
+		return ErrWorkerControl
+	}
+	validation, err := e.control.database.GetValidationResult(ctx, "completion-"+attempt)
+	if err == nil && validation.OutputRef != receipt.Reference {
+		return ErrWorkerControl
+	}
+	if err != nil && !errors.Is(err, store.ErrValidationResultNotFound) {
+		return ErrWorkerControl
+	}
+	return nil
+}
+func (e *Executor) RecordCustodiedCompletion(ctx context.Context, task, attempt, branch string, argv []string, commit string) (store.CompletionRecord, error) {
+	if err := e.VerifyResultCustody(ctx, task, attempt, branch, argv, commit); err != nil {
+		return store.CompletionRecord{}, err
+	}
+	receipt, err := e.control.Verify(ctx, task, attempt)
+	if err != nil {
+		return store.CompletionRecord{}, err
+	}
+	return e.control.database.RecordVerifiedCompletion(ctx, task, attempt, branch, argv, commit, receipt.Reference)
+}
+
+// A lost creation reply can establish its first UID only from the exact durable
+// CREATE operation's platform label, before any initial turn was submitted.
+func (c *WorkerCoordinator) reconcileCreatedIdentity(ctx context.Context, h store.ExecutionHandle, job Job) error {
+	in, err := c.database.GetExecutionInput(ctx, h.TaskID, h.AttemptID)
+	if err != nil {
+		return err
+	}
+	if in.Binding.JobUID != "" {
+		if in.JobID != job.ID || in.Binding.JobUID != job.UID {
+			return ErrWorkerControl
+		}
+		return nil
+	}
+	if h.OperationKind != store.ExecutionOperationCreate || h.OperationID == "" || job.CreationOperationID != h.OperationID || job.SpecLabel != controlDigestLabel(in.Binding.SpecSHA256) {
+		return ErrWorkerControl
+	}
+	if _, err = c.database.GetExecutionTurn(ctx, h.TaskID, h.AttemptID, 1); !errors.Is(err, store.ErrExecutionProtocolNotFound) {
+		return ErrWorkerControl
+	}
+	wanted, err := c.route(ctx, in)
+	if err != nil || sameRoute(job.RouteLabels, wanted) != nil {
+		return ErrRouteMismatch
+	}
+	return c.PinCreated(ctx, job)
+}

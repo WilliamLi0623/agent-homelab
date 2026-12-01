@@ -16,12 +16,12 @@ func TestControllerProductionLifetimeLockSurvivesStoreClose(t *testing.T) {
 	t.Setenv("KUBERNETES_BASE_URL", "")
 	t.Setenv("CODEX_SESSION_OPERATOR_TOKEN", "")
 	path := filepath.Join(t.TempDir(), "controller.sqlite")
-	_, closeStore, err := newHandlerFromEnvironment(path)
+	_, closeStore, err := newHandlerFromEnvironmentWithInstanceLock(path, sessionadmission.AcquireInstanceLock, legacyControllerTestAssembly())
 	if err != nil {
 		t.Fatal(err)
 	}
 	closeStore()
-	if _, _, err := newHandlerFromEnvironment(path); !errors.Is(err, sessionadmission.ErrInstanceBusy) {
+	if _, _, err := newHandlerFromEnvironmentWithInstanceLock(path, sessionadmission.AcquireInstanceLock, legacyControllerTestAssembly()); !errors.Is(err, sessionadmission.ErrInstanceBusy) {
 		t.Fatalf("second controller escaped lifetime lock after store close: %v", err)
 	}
 }

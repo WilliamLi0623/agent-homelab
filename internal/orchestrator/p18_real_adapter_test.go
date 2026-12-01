@@ -107,7 +107,7 @@ func TestP18DuplicateCompleteAfterRealReleaseReturnsTheDurableCompletion(t *test
 			}
 			p18Spec(t, database, task, attempt)
 			input := CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/codex/" + task.ID + "/" + attempt.ID, ValidationCommand: []string{"go", "test"}}
-			first, err := NewResultConsumer(database, k3s.New(kubernetes, database), adapter).Complete(ctx, input)
+			first, err := NewLegacyResultConsumer(database, k3s.New(kubernetes, database), adapter).Complete(ctx, input)
 			if err != nil {
 				t.Fatalf("setup: first Complete() = %v", err)
 			}
@@ -119,9 +119,9 @@ func TestP18DuplicateCompleteAfterRealReleaseReturnsTheDurableCompletion(t *test
 			if restart {
 				database = p18Reopen(t, database, path)
 				adapter = p18RealCapacity(database, proxmox, teardown)
-				_, second, err = NewResultConsumer(database, k3s.New(kubernetes, database), adapter).ObserveAndCompleteStored(ctx, task.ID, attempt.ID)
+				_, second, err = NewLegacyResultConsumer(database, k3s.New(kubernetes, database), adapter).ObserveAndCompleteStored(ctx, task.ID, attempt.ID)
 			} else {
-				second, err = NewResultConsumer(database, k3s.New(kubernetes, database), adapter).Complete(ctx, input)
+				second, err = NewLegacyResultConsumer(database, k3s.New(kubernetes, database), adapter).Complete(ctx, input)
 			}
 			if err != nil || second != first {
 				t.Fatalf("duplicate completion = %+v, err = %v; want the identical durable completion and no error (first=%+v)", second, err, first)

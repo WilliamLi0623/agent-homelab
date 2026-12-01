@@ -76,6 +76,12 @@ except (OSError, ValueError):
 # literals keep the allowlist's source from itself triggering the heuristics.
 exact_site_limit = 16
 exact_sites = (
+    # Exact Go expressions, not deployment hosts: noreply-domain validation and
+    # Unix stat device identity. Keep these narrow and reviewed with the code.
+    ('non-example hostname', 'cmd/controller/execution_runtime.go',
+     'return err == nil && address.Address == worker.AuthorEmail && strings.HasSuffix(worker.AuthorEmail, "@users.noreply.' 'github.com")'),
+    ('non-example hostname', 'internal/workercontrol/key_linux.go',
+     'return a.' 'Dev == b.' 'Dev && a.Ino == b.Ino && a.Mode == b.Mode && a.Uid == b.Uid && a.Gid == b.Gid && a.Nlink == b.Nlink && a.Size == b.Size && a.Mtim == b.Mtim && a.Ctim == b.Ctim'),
     ('private home key or credential path', 'deploy/proxmox/Inject-AuthorizedKey.ps1',
      'backup=/root/' '.ssh/authorized_keys.pre-codex-key-$stamp'),
     ('private home key or credential path', 'deploy/proxmox/Inject-AuthorizedKey.ps1',

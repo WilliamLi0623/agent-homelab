@@ -115,7 +115,7 @@ func (f doneFixture) open(t *testing.T) doneRecovery {
 
 func (r doneRecovery) observe(t *testing.T) ObservationReport {
 	t.Helper()
-	report, err := NewObservationLoop(r.db, NewResultConsumer(r.db, k3s.New(r.kubernetes, r.db), r.adapter)).RunOnce(context.Background())
+	report, err := NewObservationLoop(r.db, NewLegacyResultConsumer(r.db, k3s.New(r.kubernetes, r.db), r.adapter)).RunOnce(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

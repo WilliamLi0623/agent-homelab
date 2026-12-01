@@ -27,7 +27,7 @@ func TestP18CancelDuringExecutionThenWorkerFinishesReleasesCapacity(t *testing.T
 	}
 	releaser := &releaseCapacity{}
 	results := observingResults{result: k3s.Result{CommitSHA: resultTestCommitSHA}, job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}
-	loop := NewObservationLoop(database, NewResultConsumer(database, results, releaser))
+	loop := NewObservationLoop(database, NewLegacyResultConsumer(database, results, releaser))
 	for pass := 0; pass < 3; pass++ {
 		if _, err := loop.RunOnce(ctx); err != nil {
 			t.Fatal(err)
@@ -56,7 +56,7 @@ func TestP18LateCompletionNeverPromotesCancelledTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	results := observingResults{result: k3s.Result{CommitSHA: resultTestCommitSHA}, job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobSucceeded}}
-	loop := NewObservationLoop(database, NewResultConsumer(database, results, &releaseCapacity{}))
+	loop := NewObservationLoop(database, NewLegacyResultConsumer(database, results, &releaseCapacity{}))
 	if _, err := loop.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}

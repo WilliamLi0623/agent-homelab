@@ -74,11 +74,11 @@ func (o observingResults) Observe(context.Context, string) (k3s.Job, error) { re
 func TestResultConsumerObserveAndCompleteRequiresSucceededJob(t *testing.T) {
 	database, task, attempt := resultConsumerFixture(t)
 	input := CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test"}}
-	consumer := NewResultConsumer(database, observingResults{job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobPending}}, &releaseCapacity{})
+	consumer := NewLegacyResultConsumer(database, observingResults{job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobPending}}, &releaseCapacity{})
 	if _, _, err := consumer.ObserveAndComplete(context.Background(), input); !errors.Is(err, ErrCompletionNotReady) {
 		t.Fatalf("pending error = %v", err)
 	}
-	consumer = NewResultConsumer(database, observingResults{job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}, &releaseCapacity{})
+	consumer = NewLegacyResultConsumer(database, observingResults{job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}, &releaseCapacity{})
 	if _, _, err := consumer.ObserveAndComplete(context.Background(), input); !errors.Is(err, ErrCompletionNotReady) {
 		t.Fatalf("running without result error = %v", err)
 	}
@@ -88,7 +88,7 @@ func TestResultConsumerCompletesRunningJobWhenResultIsReady(t *testing.T) {
 	database, task, attempt := resultConsumerFixture(t)
 	input := CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test"}}
 	releaser := &releaseCapacity{}
-	consumer := NewResultConsumer(database, observingResults{result: k3s.Result{CommitSHA: resultTestCommitSHA}, job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}, releaser)
+	consumer := NewLegacyResultConsumer(database, observingResults{result: k3s.Result{CommitSHA: resultTestCommitSHA}, job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}, releaser)
 	_, completion, err := consumer.ObserveAndComplete(context.Background(), input)
 	if err != nil {
 		t.Fatalf("running ready result error = %v", err)
@@ -100,7 +100,7 @@ func TestResultConsumerCompletesRunningJobWhenResultIsReady(t *testing.T) {
 
 func TestResultConsumerObserveAndCompleteStoredRequiresPersistedSpec(t *testing.T) {
 	database, task, attempt := resultConsumerFixture(t)
-	consumer := NewResultConsumer(database, observingResults{job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}, &releaseCapacity{})
+	consumer := NewLegacyResultConsumer(database, observingResults{job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}, &releaseCapacity{})
 	if _, _, err := consumer.ObserveAndCompleteStored(context.Background(), task.ID, attempt.ID); !errors.Is(err, store.ErrExecutionSpecNotFound) {
 		t.Fatalf("missing spec error = %v", err)
 	}
@@ -126,7 +126,7 @@ func TestResultConsumerPersistsCompletionBeforeReleasingCapacity(t *testing.T) {
 	events := []string{}
 	collector := &cancellableResultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}, events: &events}
 	releaser := &releaseCapacity{events: &events}
-	consumer := NewResultConsumer(database, collector, releaser)
+	consumer := NewLegacyResultConsumer(database, collector, releaser)
 
 	got, err := consumer.Complete(context.Background(), CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test", "./..."}})
 	if err != nil {
@@ -148,7 +148,7 @@ func TestResultConsumerFailsClosedWhenCancellingExecutionFails(t *testing.T) {
 	events := []string{}
 	collector := &cancellableResultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}, events: &events, err: errors.New("cancel failed")}
 	releaser := &releaseCapacity{events: &events}
-	consumer := NewResultConsumer(database, collector, releaser)
+	consumer := NewLegacyResultConsumer(database, collector, releaser)
 
 	_, err := consumer.Complete(context.Background(), CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test"}})
 	if !errors.Is(err, ErrCompletionReleasePending) {
@@ -166,7 +166,7 @@ func TestResultConsumerDoesNotRecollectAfterDurableCompletionWhenReleaseWasUnkno
 	database, task, attempt := resultConsumerFixture(t)
 	collector := &resultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}}
 	releaser := &releaseCapacity{err: errors.New("release outcome unknown")}
-	consumer := NewResultConsumer(database, collector, releaser)
+	consumer := NewLegacyResultConsumer(database, collector, releaser)
 	input := CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test"}}
 	if _, err := consumer.Complete(context.Background(), input); !errors.Is(err, ErrCompletionReleasePending) {
 		t.Fatalf("first Complete() error = %v, want release pending", err)
@@ -190,14 +190,14 @@ func TestObserveAndCompleteStoredRetriesOnlyReleaseAfterDurableCompletion(t *tes
 	}
 	collector := &resultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}}
 	releaser := &releaseCapacity{err: errors.New("release outcome unknown")}
-	consumer := NewResultConsumer(database, collector, releaser)
+	consumer := NewLegacyResultConsumer(database, collector, releaser)
 	input := CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test"}}
 	if _, err := consumer.Complete(context.Background(), input); !errors.Is(err, ErrCompletionReleasePending) {
 		t.Fatalf("initial Complete() error = %v, want release pending", err)
 	}
 	observer := &countingObservingResults{job: k3s.Job{State: k3s.JobUnknown}}
 	releaser.err = nil
-	consumer = NewResultConsumer(database, observer, releaser)
+	consumer = NewLegacyResultConsumer(database, observer, releaser)
 	if _, _, err := consumer.ObserveAndCompleteStored(context.Background(), task.ID, attempt.ID); err != nil {
 		t.Fatalf("stored release retry error = %v", err)
 	}
@@ -213,7 +213,7 @@ func TestResultConsumerRejectsMissingCommitAndUnknownHandle(t *testing.T) {
 	database, task, attempt := resultConsumerFixture(t)
 	collector := &resultCollector{}
 	releaser := &releaseCapacity{}
-	consumer := NewResultConsumer(database, collector, releaser)
+	consumer := NewLegacyResultConsumer(database, collector, releaser)
 	input := CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "main", ValidationCommand: []string{"go", "test"}}
 	if _, err := consumer.Complete(context.Background(), input); !errors.Is(err, ErrCompletionResultMissing) {
 		t.Fatalf("missing commit error = %v", err)

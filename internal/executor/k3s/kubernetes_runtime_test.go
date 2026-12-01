@@ -91,7 +91,7 @@ func TestKubernetesRuntimeCreateJobIsDeterministicAndIdempotent(t *testing.T) {
 		t.Fatalf("secret env=%v", envs)
 	}
 	command := container["command"].([]any)[2].(string)
-	if !strings.Contains(command, "chmod 0755") || !strings.Contains(command, "GIT_AUTHOR_NAME=codex-agent") || !strings.Contains(command, "GIT_COMMITTER_EMAIL=codex-agent@localhost") || !strings.Contains(command, "codex login --with-api-key") || !strings.Contains(command, "/usr/local/bin/codex-agentd --listen 0.0.0.0:8080") || !strings.Contains(command, "exec") {
+	if command != "exec /usr/local/bin/codex-agentd --listen 0.0.0.0:8080" {
 		t.Fatalf("command=%q", command)
 	}
 }
@@ -220,7 +220,7 @@ func TestKubernetesRuntimeDoesNotReuseJobWithDifferentRouteFingerprint(t *testin
 	}
 }
 
-func TestKubernetesRuntimeRouteCommandUsesProviderTransport(t *testing.T) {
+func TestKubernetesRuntimeRouteCommandsDeferProviderInitialization(t *testing.T) {
 	tests := []struct {
 		name  string
 		route modelrouter.ResolvedRoute
@@ -228,7 +228,7 @@ func TestKubernetesRuntimeRouteCommandUsesProviderTransport(t *testing.T) {
 	}{
 		{name: "spark responses", route: modelrouter.ResolvedRoute{Mode: modelrouter.ModeQuotaFallback, Generation: 1, Role: modelrouter.RoleOrchestrator, Provider: "cch", Model: "muse-spark-1.3-contributor", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "xhigh"}},
 		{name: "glm chat", route: modelrouter.ResolvedRoute{Mode: modelrouter.ModeQuotaFallback, Generation: 1, Role: modelrouter.RoleWorker, Provider: "cch", Model: "glm-5.3-flash", WireAPI: modelrouter.WireAPIChatCompletions, ReasoningEffort: "max"}},
-		{name: "openai responses", route: modelrouter.ResolvedRoute{Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "high"}, login: true},
+		{name: "openai responses", route: modelrouter.ResolvedRoute{Mode: modelrouter.ModeNormal, Generation: 1, Role: modelrouter.RoleWorker, Provider: "openai", Model: "gpt-6-luna", WireAPI: modelrouter.WireAPIResponses, ReasoningEffort: "high"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -281,7 +281,7 @@ func TestProductionKubernetesRuntimeRejectsNilRouteBeforeKubernetesAPI(t *testin
 	}
 }
 
-func TestProductionKubernetesRuntimeCreatesJobWithFrozenRoute(t *testing.T) {
+func TestArchivedRouteRuntimeCreatesJobWithFrozenRoute(t *testing.T) {
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
@@ -297,7 +297,7 @@ func TestProductionKubernetesRuntimeCreatesJobWithFrozenRoute(t *testing.T) {
 	}))
 	defer server.Close()
 
-	r := NewProductionKubernetesRuntime(KubernetesConfig{
+	r := newArchivedRouteRuntime(KubernetesConfig{
 		BaseURL: server.URL, Namespace: "default", Token: "secret",
 		WorkerImage: "worker:latest", ServiceAccount: "sa", HTTPClient: server.Client(),
 	})

@@ -95,7 +95,7 @@ func TestP18RestartWithUnknownCreateNeverReplaysAndObservationReportsUnknown(t *
 	}
 	p18Spec(t, database, task, attempt)
 	executor := k3s.New(kubernetes, database)
-	loop := NewObservationLoop(database, NewResultConsumer(database, executor, &releaseCapacity{}))
+	loop := NewObservationLoop(database, NewLegacyResultConsumer(database, executor, &releaseCapacity{}))
 	report, err := loop.RunOnce(context.Background())
 	if err != nil || report.Unknown != 1 || report.Completed != 0 {
 		t.Fatalf("report=%+v err=%v; want one UNKNOWN and no completion", report, err)
@@ -125,7 +125,7 @@ func TestP18ExecutorLossBecomesUnknownWithoutReplayCompletionOrRelease(t *testin
 		t.Fatal(err)
 	}
 	kubernetes.observeErr = k3s.ErrUnknown
-	loop := NewObservationLoop(database, NewResultConsumer(database, k3s.New(kubernetes, database), releaser))
+	loop := NewObservationLoop(database, NewLegacyResultConsumer(database, k3s.New(kubernetes, database), releaser))
 	for pass := 0; pass < 3; pass++ {
 		report, err := loop.RunOnce(ctx)
 		if err != nil || report.Unknown != 1 || report.Completed != 0 {
@@ -157,7 +157,7 @@ func TestP18DuplicateCompleteCollectsOnceAndRecordsOneCompletion(t *testing.T) {
 	database, task, attempt := resultConsumerFixture(t)
 	ctx := context.Background()
 	collector := &resultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}}
-	consumer := NewResultConsumer(database, collector, &releaseCapacity{})
+	consumer := NewLegacyResultConsumer(database, collector, &releaseCapacity{})
 	input := CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test"}}
 	first, err := consumer.Complete(ctx, input)
 	if err != nil {
@@ -191,7 +191,7 @@ func TestP18DuplicateCompleteCollectsOnceAndRecordsOneCompletion(t *testing.T) {
 func TestP18DuplicateCompleteWithDifferentCommandConflicts(t *testing.T) {
 	database, task, attempt := resultConsumerFixture(t)
 	ctx := context.Background()
-	consumer := NewResultConsumer(database, &resultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}}, &releaseCapacity{})
+	consumer := NewLegacyResultConsumer(database, &resultCollector{result: k3s.Result{CommitSHA: resultTestCommitSHA}}, &releaseCapacity{})
 	if _, err := consumer.Complete(ctx, CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: "refs/heads/task-1", ValidationCommand: []string{"go", "test"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestP18FailedWorkerJobIsRecordedOnTheAttempt(t *testing.T) {
 	}
 	p18Spec(t, database, task, attempt)
 	kubernetes.observed = k3s.JobFailed
-	loop := NewObservationLoop(database, NewResultConsumer(database, k3s.New(kubernetes, database), &releaseCapacity{}))
+	loop := NewObservationLoop(database, NewLegacyResultConsumer(database, k3s.New(kubernetes, database), &releaseCapacity{}))
 	if report, err := loop.RunOnce(ctx); err != nil || report.Failed != 1 {
 		t.Fatalf("report=%+v err=%v; want one failed worker", report, err)
 	}

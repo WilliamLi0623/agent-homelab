@@ -556,7 +556,13 @@ main_sites = [
     ('non-example hostname', 'internal/responsesbridge/handler_test.go',
      'testBridgeCredentialsNeverReachLogsOrResponses(t, fixture.' + 'local, fixture.provider)'),
 ]
-expected_sites = [(category, path, line) for path, line in sites] + main_sites
+revival_sites = [
+    ('non-example hostname', 'cmd/controller/execution_runtime.go',
+     'return err == nil && address.Address == worker.AuthorEmail && strings.HasSuffix(worker.AuthorEmail, "@users.noreply.' + 'github.com")'),
+    ('non-example hostname', 'internal/workercontrol/key_linux.go',
+     'return a.' + 'Dev == b.' + 'Dev && a.Ino == b.Ino && a.Mode == b.Mode && a.Uid == b.Uid && a.Gid == b.Gid && a.Nlink == b.Nlink && a.Size == b.Size && a.Mtim == b.Mtim && a.Ctim == b.Ctim'),
+]
+expected_sites = [(category, path, line) for path, line in sites] + main_sites + revival_sites
 
 
 def verify(name, condition):
@@ -566,7 +572,7 @@ def verify(name, condition):
 
 
 def valid_sites(entries, limit, contents):
-    return (limit == 16 and len(entries) == 10 and len(entries) <= limit
+    return (limit == 16 and len(entries) == 12 and len(entries) <= limit
             and len(set(entries)) == len(entries) and set(entries) == set(expected_sites)
             and all(line == line.strip() and
                     sum(candidate.strip() == line for candidate in contents.get(path, [])) == 1
@@ -612,7 +618,7 @@ for mode in ('tree', 'index'):
                 == premerge_handler_sha256)
     merged_files = {**real_files, **main_files} if premerge else real_files
     context = 'synthetic main' if premerge else 'real main'
-    verify(f'allowlist has ten unique live entries and a hard cap ({mode}, {context})',
+    verify(f'allowlist has twelve unique live entries and a hard cap ({mode}, {context})',
            valid_sites(entries, limit, merged_files))
     # Exercise the same liveness check on damaged copies, without touching sources.
     for kind, path, line in expected_sites:
@@ -676,6 +682,16 @@ def check(name, contents, expected):
         scan(name, mode, expected)
     clear(contents)
 
+
+for kind, path, line in revival_sites:
+    check('restoration exact public expression', {path: [line]}, set())
+    other = 'elsewhere/' + path
+    check('restoration expression at another path', {other: [line]}, {(other, 1, kind)})
+    check('restoration expression changed', {path: [line + 'x']}, {(path, 1, kind)})
+    check('restoration expression duplicated', {path: [line, line]}, {(path, 1, kind), (path, 2, kind)})
+    token = 'ghp_' + '8' * 36
+    check('restoration expression does not hide appended credential', {path: [line + ' ' + token]},
+          {(path, 1, kind), (path, 1, 'credential-shaped token')})
 
 check('main sites at reported lines in plausible files', main_files, set())
 for kind, path, line in main_sites:

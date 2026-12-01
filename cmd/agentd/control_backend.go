@@ -1,0 +1,318 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/WilliamLi0623/agent-homelab/internal/agentd"
+	"github.com/WilliamLi0623/agent-homelab/internal/repositorysource"
+	"github.com/WilliamLi0623/agent-homelab/internal/workerartifact"
+	"github.com/WilliamLi0623/agent-homelab/internal/workercontrol"
+	wp "github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
+	"github.com/WilliamLi0623/agent-homelab/internal/workspace"
+)
+
+var errValidation = errors.New("worker validation failed")
+var errExecutionFailed = errors.New("worker model terminal failure")
+var errOutcomeUnknown = errors.New("worker model outcome unknown")
+
+func loadControlConfig(codex string, environment []string) (controlConfig, error) {
+	values := environmentValues(environment)
+	id := workercontrol.Identity{TaskID: values["CODEX_TASK_ID"], AttemptID: values["CODEX_ATTEMPT_ID"], SpecSHA256: values["CODEX_SPEC_SHA256"], KeyID: values["CODEX_AUTH_KEY_ID"]}
+	if _, e := workercontrol.NewGuard(id, values["CODEX_WORKER_VERIFIER"]); e != nil || !wp.ValidID(values["CODEX_POD_UID"]) || validateEnvironment(environment) != nil {
+		return controlConfig{}, errControl
+	}
+	work := values["CODEX_WORKSPACE"]
+	if !filepath.IsAbs(work) || filepath.Clean(work) != work || filepath.Base(work) != id.AttemptID {
+		return controlConfig{}, errControl
+	}
+	raw, e := workerartifact.ReadOwnedFile(values["CODEX_REPOSITORY_POLICY_FILE"], 0, wp.MaxControlBody)
+	if e != nil {
+		return controlConfig{}, errControl
+	}
+	var policy repositorysource.SourcePolicy
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&policy) != nil {
+		return controlConfig{}, errControl
+	}
+	var extra any
+	if decoder.Decode(&extra) != io.EOF {
+		return controlConfig{}, errControl
+	}
+	if !filepath.IsAbs(policy.GitBinary) || filepath.Clean(policy.GitBinary) != policy.GitBinary || !filepath.IsAbs(policy.ScratchRoot) || len(policy.Repositories) == 0 {
+		return controlConfig{}, errControl
+	}
+	cfg := controlConfig{identity: id, verifier: values["CODEX_WORKER_VERIFIER"], podUID: values["CODEX_POD_UID"], root: values["CODEX_CONTROL_ROOT"], workspace: work, gitBinary: policy.GitBinary}
+	cfg.factory = productionFactory(codex, environment, policy)
+	return cfg, nil
+}
+
+func productionFactory(codex string, environment []string, policy repositorysource.SourcePolicy) backendFactory {
+	values := environmentValues(environment)
+	work := values["CODEX_WORKSPACE"]
+	return func(ctx context.Context, req wp.TurnRequest) (controlBackend, error) {
+		resolver, e := repositorysource.New(policy)
+		if e != nil {
+			return nil, errControl
+		}
+		pin := repositorysource.Pin{Repository: req.Spec.Repository, RepositoryIdentity: req.Spec.RepositoryIdentity, CanonicalRef: req.Spec.CanonicalRef, CommitSHA: req.Spec.BaseCommit, ObjectFormat: req.Spec.ObjectFormat}
+		if workspace.PreparePinned(ctx, pin, work, req.Binding.AttemptID, resolver) != nil {
+			return nil, errControl
+		}
+		var configured runner
+		var process *agentd.Process
+		var runnerErr error
+		if isToolLoopEnvironment(environment) {
+			configured, runnerErr = newConfiguredRunner(environment)
+		} else {
+			if ensureCodexConfig(environment) != nil {
+				return nil, errControl
+			}
+			modelEnv := nativeModelEnvironment(values)
+			if loginCodex(ctx, codex, modelEnv, values["CODEX_API_KEY"]) != nil {
+				return nil, errControl
+			}
+			process, runnerErr = agentd.StartIsolatedCodexAppServer(ctx, codex, modelEnv)
+			if runnerErr == nil {
+				configured = &boundClientRunner{client: process.Client}
+			}
+		}
+		if runnerErr != nil {
+			return nil, errControl
+		}
+		return &productionBackend{runner: configured, process: process, toolLoop: isToolLoopEnvironment(environment), commit: func(ctx context.Context) (string, error) {
+			return commitControlled(ctx, work, policy.GitBinary, req.Spec, values)
+		}}, nil
+	}
+}
+
+func nativeModelEnvironment(values map[string]string) []string {
+	env := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + values["CODEX_HOME"], "LANG=C", "LC_ALL=C"}
+	for _, name := range []string{"CODEX_HOME", "CODEX_WORKSPACE", "CODEX_ATTEMPT_ID", "CODEX_MODEL", "CODEX_MODEL_PROFILE", "CODEX_MODEL_REASONING_EFFORT", "CODEX_OPENAI_BASE_URL", "CODEX_WIRE_API", "CODEX_CLI_VERSION"} {
+		if value := values[name]; value != "" {
+			env = append(env, name+"="+value)
+		}
+	}
+	return env
+}
+func loginCodex(parent context.Context, executable string, environment []string, key string) error {
+	if key == "" || strings.ContainsAny(key, "\x00\r\n") {
+		return errControl
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "login", "--with-api-key")
+	cmd.Env = append([]string(nil), environment...)
+	cmd.Stdin = strings.NewReader(key + "\n")
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	configureControlProcess(cmd)
+	if cmd.Run() != nil {
+		return errControl
+	}
+	return nil
+}
+
+type productionBackend struct {
+	runner   runner
+	process  *agentd.Process
+	thread   string
+	toolLoop bool
+	commit   func(context.Context) (string, error)
+}
+
+func (b *productionBackend) Close() error {
+	if b.process != nil {
+		return b.process.Close()
+	}
+	return nil
+}
+
+// boundClientRunner retains the native turn ID returned by turn/start. A late
+// terminal event for another thread or an older turn cannot settle this turn.
+type boundClientRunner struct {
+	client *agentd.Client
+	turn   string
+}
+
+func (r *boundClientRunner) expectedTurnID() string { return r.turn }
+func (r *boundClientRunner) StartNewTurn(ctx context.Context, prompt string) (string, []agentd.Event, error) {
+	if e := r.client.Initialize(ctx); e != nil {
+		return "", nil, e
+	}
+	thread, e := r.client.StartThread(ctx)
+	if e != nil {
+		return "", nil, e
+	}
+	if _, e = r.StartTurn(ctx, thread, prompt); e != nil {
+		return thread, nil, e
+	}
+	events, e := r.client.CollectTurnEvents(ctx)
+	return thread, events, e
+}
+func (r *boundClientRunner) ResumeThread(ctx context.Context, thread string) error {
+	return r.client.ResumeThread(ctx, thread)
+}
+func (r *boundClientRunner) StartTurn(ctx context.Context, thread, prompt string) (string, error) {
+	r.turn = ""
+	turn, e := r.client.StartTurn(ctx, thread, prompt)
+	if e == nil {
+		r.turn = turn
+	}
+	return turn, e
+}
+func (r *boundClientRunner) CollectTurnEvents(ctx context.Context) ([]agentd.Event, error) {
+	return r.client.CollectTurnEvents(ctx)
+}
+
+func (b *productionBackend) Run(ctx context.Context, prompt string) (string, string, error) {
+	var events []agentd.Event
+	var e error
+	if b.thread == "" {
+		b.thread, events, e = b.runner.StartNewTurn(ctx, prompt)
+	} else {
+		if e = b.runner.ResumeThread(ctx, b.thread); e == nil {
+			var id string
+			id, e = b.runner.StartTurn(ctx, b.thread, prompt)
+			if e == nil && b.toolLoop {
+				b.thread = id
+			}
+		}
+		if e == nil {
+			events, e = b.runner.CollectTurnEvents(ctx)
+		}
+	}
+	if e != nil || b.thread == "" {
+		return "", "", errOutcomeUnknown
+	}
+	turnID := ""
+	if identity, ok := b.runner.(interface{ expectedTurnID() string }); ok {
+		turnID = identity.expectedTurnID()
+	}
+	if e = terminalOutcome(events, b.toolLoop, b.thread, turnID); e != nil {
+		return "", "", e
+	}
+	commit, e := b.commit(ctx)
+	if e != nil {
+		return "", "", e
+	}
+	return b.thread, commit, nil
+}
+func terminalOutcome(events []agentd.Event, toolLoop bool, thread, turnID string) error {
+	if len(events) == 0 {
+		return errOutcomeUnknown
+	}
+	last := events[len(events)-1]
+	if toolLoop {
+		var end struct {
+			ID string `json:"id"`
+		}
+		if last.Method != "muse.completed" || !containsEvent(events, "muse.tool_call") || json.Unmarshal(last.Params, &end) != nil || end.ID != thread || thread == "" {
+			return errOutcomeUnknown
+		}
+		return nil
+	}
+	if last.Method != "turn/completed" || turnID == "" {
+		return errOutcomeUnknown
+	}
+	var end struct {
+		ThreadID string `json:"threadId"`
+		Turn     struct {
+			ID     string          `json:"id"`
+			Status string          `json:"status"`
+			Error  json.RawMessage `json:"error"`
+		} `json:"turn"`
+	}
+	if json.Unmarshal(last.Params, &end) != nil || end.ThreadID != thread || end.Turn.ID != turnID {
+		return errOutcomeUnknown
+	}
+	switch end.Turn.Status {
+	case "failed", "cancelled", "interrupted":
+		return errExecutionFailed
+	case "completed":
+		if len(end.Turn.Error) == 0 || string(end.Turn.Error) == "null" {
+			return nil
+		}
+	}
+	return errOutcomeUnknown
+}
+
+// Validation and commit diagnostics stay in the child and are discarded. The
+// receipt carries only a fixed code, a successful exit marker, and the exact OID.
+func commitControlled(ctx context.Context, work, gitBinary string, spec wp.Spec, values map[string]string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	env := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + work, "LANG=C", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1"}
+	if name, email := values["CODEX_RESULT_AUTHOR_NAME"], values["CODEX_RESULT_AUTHOR_EMAIL"]; name != "" && email != "" && !strings.ContainsAny(name+email, "\x00\r\n") {
+		env = append(env, "GIT_AUTHOR_NAME="+name, "GIT_COMMITTER_NAME="+name, "GIT_AUTHOR_EMAIL="+email, "GIT_COMMITTER_EMAIL="+email)
+	}
+	runGit := func(capture bool, args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, gitBinary, append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)...)
+		cmd.Dir = work
+		cmd.Env = env
+		configureControlProcess(cmd)
+		if !capture {
+			return "", cmd.Run()
+		}
+		var output boundedControlOutput
+		cmd.Stdout = &output
+		e := cmd.Run()
+		if e != nil || output.full {
+			return "", errControl
+		}
+		return strings.TrimSpace(output.String()), nil
+	}
+	top, e := runGit(true, "rev-parse", "--show-toplevel")
+	if e != nil || top != work {
+		return "", errControl
+	}
+	validation := exec.CommandContext(ctx, spec.ValidationCommand[0], spec.ValidationCommand[1:]...)
+	validation.Dir = work
+	validation.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + work, "LANG=C", "LC_ALL=C"}
+	configureControlProcess(validation)
+	if validation.Run() != nil {
+		return "", errValidation
+	}
+	if _, e = runGit(false, "add", "--all"); e != nil {
+		return "", errControl
+	}
+	_, e = runGit(false, "diff", "--cached", "--quiet", "--exit-code")
+	if e != nil {
+		var exit *exec.ExitError
+		if !errors.As(e, &exit) || exit.ExitCode() != 1 {
+			return "", errControl
+		}
+		if _, e = runGit(false, "commit", "-m", "worker: complete authorized turn"); e != nil {
+			return "", errControl
+		}
+	}
+	oid, e := runGit(true, "rev-parse", "--verify", "HEAD^{commit}")
+	if e != nil || !wp.ValidObjectID(oid, spec.ObjectFormat) {
+		return "", errControl
+	}
+	if _, e = runGit(false, "merge-base", "--is-ancestor", spec.BaseCommit, oid); e != nil {
+		return "", errControl
+	}
+	return oid, nil
+}
+
+type boundedControlOutput struct {
+	bytes.Buffer
+	full bool
+}
+
+func (b *boundedControlOutput) Write(p []byte) (int, error) {
+	if len(p) > 4096-b.Len() {
+		b.full = true
+		return 0, errControl
+	}
+	return b.Buffer.Write(p)
+}

@@ -12,13 +12,14 @@ import (
 )
 
 var (
-	ErrCompletionInput          = errors.New("completion input is invalid")
-	ErrCompletionResultMissing  = errors.New("worker result has no commit SHA")
-	ErrCompletionReleasePending = errors.New("completion is durable but capacity release is pending")
-	ErrCompletionNotReady       = errors.New("worker execution is not complete")
-	ErrWorkerFailed             = errors.New("worker execution failed")
-	ErrWorkerCancelled          = errors.New("worker execution was cancelled")
-	ErrObservationUnavailable   = errors.New("worker observation is unavailable")
+	ErrCompletionCustodyUnavailable = errors.New("independent result custody is required")
+	ErrCompletionInput              = errors.New("completion input is invalid")
+	ErrCompletionResultMissing      = errors.New("worker result has no commit SHA")
+	ErrCompletionReleasePending     = errors.New("completion is durable but capacity release is pending")
+	ErrCompletionNotReady           = errors.New("worker execution is not complete")
+	ErrWorkerFailed                 = errors.New("worker execution failed")
+	ErrWorkerCancelled              = errors.New("worker execution was cancelled")
+	ErrObservationUnavailable       = errors.New("worker observation is unavailable")
 )
 
 type ResultCollector interface {
@@ -46,14 +47,29 @@ type CompletionInput struct {
 	ValidationCommand []string
 }
 
+type CustodiedResults interface {
+	VerifyResultCustody(context.Context, string, string, string, []string, string) error
+	RecordCustodiedCompletion(context.Context, string, string, string, []string, string) (store.CompletionRecord, error)
+}
 type ResultConsumer struct {
-	store    *store.Store
-	results  ResultCollector
-	capacity Capacity
-	observer ResultObserver
+	requireCustody bool
+	store          *store.Store
+	results        ResultCollector
+	capacity       Capacity
+	observer       ResultObserver
 }
 
+// NewResultConsumer requires independently verified local Git objects in every
+// completion and recovery path. It is the production constructor.
 func NewResultConsumer(database *store.Store, results ResultCollector, capacity Capacity) *ResultConsumer {
+	c := NewLegacyResultConsumer(database, results, capacity)
+	c.requireCustody = true
+	return c
+}
+
+// NewLegacyResultConsumer preserves archived metadata-only unit seams. It must
+// not be wired into a production Controller.
+func NewLegacyResultConsumer(database *store.Store, results ResultCollector, capacity Capacity) *ResultConsumer {
 	consumer := &ResultConsumer{store: database, results: results, capacity: capacity}
 	if observer, ok := results.(ResultObserver); ok {
 		consumer.observer = observer
@@ -126,6 +142,20 @@ func (c *ResultConsumer) ObserveAndCompleteStored(ctx context.Context, taskID, a
 // completion. It must not observe or recollect the worker result: the worker
 // Job may already have been removed while release was in an UNKNOWN state.
 func (c *ResultConsumer) releaseCompletedAttempt(ctx context.Context, input CompletionInput) error {
+	if c.requireCustody {
+		ref, err := c.store.GetGitRef(ctx, input.TaskID, input.AttemptID)
+		if err != nil {
+			return err
+		}
+		v, ok := c.results.(CustodiedResults)
+		if !ok {
+			return ErrCompletionCustodyUnavailable
+		}
+		if err = v.VerifyResultCustody(ctx, input.TaskID, input.AttemptID, input.Branch, input.ValidationCommand, ref.CommitSHA); err != nil {
+			return err
+		}
+	}
+
 	if err := c.settleExecutionBeforeRelease(ctx, input); err != nil {
 		return fmt.Errorf("%w: %v", ErrCompletionReleasePending, err)
 	}
@@ -208,6 +238,11 @@ func (c *ResultConsumer) Complete(ctx context.Context, input CompletionInput) (s
 			return store.CompletionRecord{}, ErrCompletionInput
 		}
 	}
+	if c.requireCustody {
+		if _, ok := c.results.(CustodiedResults); !ok {
+			return store.CompletionRecord{}, ErrCompletionCustodyUnavailable
+		}
+	}
 	command := strings.Join(input.ValidationCommand, " ")
 	completionID := "completion-" + input.AttemptID
 
@@ -246,9 +281,18 @@ func (c *ResultConsumer) Complete(ctx context.Context, input CompletionInput) (s
 	if result.CommitSHA == "" {
 		return store.CompletionRecord{}, ErrCompletionResultMissing
 	}
-	completion, err = c.store.RecordAttemptCompletion(ctx, store.CompletionRecord{ID: completionID, TaskID: input.TaskID, AttemptID: input.AttemptID, Command: command, ValidationState: "PASSED", Branch: input.Branch, CommitSHA: result.CommitSHA})
+	if c.requireCustody {
+		completion, err = c.results.(CustodiedResults).RecordCustodiedCompletion(ctx, input.TaskID, input.AttemptID, input.Branch, input.ValidationCommand, result.CommitSHA)
+	} else {
+		completion, err = c.store.RecordAttemptCompletion(ctx, store.CompletionRecord{ID: completionID, TaskID: input.TaskID, AttemptID: input.AttemptID, Command: command, ValidationState: "PASSED", Branch: input.Branch, CommitSHA: result.CommitSHA})
+	}
 	if err != nil {
 		return store.CompletionRecord{}, fmt.Errorf("record completion: %w", err)
+	}
+	if c.requireCustody {
+		if err := c.results.(CustodiedResults).VerifyResultCustody(ctx, input.TaskID, input.AttemptID, input.Branch, input.ValidationCommand, result.CommitSHA); err != nil {
+			return completion, err
+		}
 	}
 	// A release that already holds the admission has deleted (or is deleting)
 	// the Job itself; the executor is refused for its lifetime and a second
@@ -285,6 +329,15 @@ func (c *ResultConsumer) loadExistingCompletion(ctx context.Context, input Compl
 	}
 	if validation.AttemptID != input.AttemptID || validation.Command != command || validation.State != "PASSED" {
 		return store.CompletionRecord{}, store.ErrCompletionConflict
+	}
+	if c.requireCustody {
+		verifier, ok := c.results.(CustodiedResults)
+		if !ok {
+			return store.CompletionRecord{}, ErrCompletionCustodyUnavailable
+		}
+		if err := verifier.VerifyResultCustody(ctx, input.TaskID, input.AttemptID, input.Branch, input.ValidationCommand, ref.CommitSHA); err != nil {
+			return store.CompletionRecord{}, err
+		}
 	}
 	return store.CompletionRecord{ID: id, TaskID: input.TaskID, AttemptID: input.AttemptID, Command: command, ValidationState: validation.State, Branch: ref.Branch, CommitSHA: ref.CommitSHA}, nil
 }

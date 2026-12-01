@@ -53,29 +53,35 @@ const (
 )
 
 type JobRequest struct {
-	TaskID            string
-	AttemptID         string
-	ModelProfile      string
-	NodeName          string
-	Prompt            string
-	Repository        string
-	BaseRef           string
-	WorkspacePath     string
-	ValidationCommand []string
-	Route             *modelrouter.ResolvedRoute
+	CreationOperationID string
+	Protocol            *ProtocolLaunch
+	TaskID              string
+	AttemptID           string
+	ModelProfile        string
+	NodeName            string
+	Prompt              string
+	Repository          string
+	BaseRef             string
+	WorkspacePath       string
+	ValidationCommand   []string
+	Route               *modelrouter.ResolvedRoute
 }
 type Job struct {
-	ID        string
-	TaskID    string
-	AttemptID string
-	State     JobState
+	CreationOperationID string
+	SpecLabel           string
+	UID                 string
+	ID                  string
+	TaskID              string
+	AttemptID           string
+	State               JobState
 	// RouteLabels are the frozen-route labels an observed Job carries, nil
 	// when it carries none.
 	RouteLabels map[string]string
 }
 type Result struct {
-	Output    string
-	CommitSHA string
+	CustodyReference string
+	Output           string
+	CommitSHA        string
 }
 
 type Runtime interface {
@@ -144,6 +150,7 @@ type AttemptRouteReader interface {
 var ErrRouteMismatch = errors.New("Kubernetes execution does not carry the attempt's frozen route")
 
 type Executor struct {
+	control *WorkerCoordinator
 	runtime Runtime
 	handles HandleStore
 	mu      sync.Mutex
@@ -154,6 +161,15 @@ type Executor struct {
 
 func New(runtime Runtime, handles HandleStore) *Executor {
 	return &Executor{runtime: runtime, handles: handles}
+}
+
+func NewControlled(runtime *KubernetesRuntime, database *store.Store, control *WorkerCoordinator) (*Executor, error) {
+	if runtime == nil || database == nil || control == nil || control.runtime != runtime || control.database != database {
+		return nil, ErrWorkerControl
+	}
+	e := New(runtime, database)
+	e.control = control
+	return e, nil
 }
 
 func (e *Executor) CreateJob(ctx context.Context, request JobRequest) (Job, error) {
@@ -204,6 +220,9 @@ func (e *Executor) CreateJob(ctx context.Context, request JobRequest) (Job, erro
 	} else {
 		e.submitted[request.AttemptID] = nil
 	}
+	if e.control != nil {
+		request.CreationOperationID = handle.OperationID
+	}
 	job, err := e.runtime.CreateJob(ctx, request)
 	// The submission has been made: persisting its outcome must not depend
 	// on the caller's context, which a cancelled caller has already lost.
@@ -233,6 +252,11 @@ func (e *Executor) CreateJob(ctx context.Context, request JobRequest) (Job, erro
 		// The runtime could not say what it created: the intent stays open.
 		return Job{}, ErrUnknown
 	}
+	if e.control != nil {
+		if err := e.control.PinCreated(fenceCtx, job); err != nil {
+			return Job{}, fmt.Errorf("%w: original Job identity could not be pinned", ErrUnknown)
+		}
+	}
 	if err := e.handles.ResolveExecutionOperation(fenceCtx, request.AttemptID, handle.OperationID, job.ID, handleState(job.State)); err != nil {
 		// The Job was created but the ledger still says UNKNOWN: report
 		// that, so the caller keeps the claim and nothing is replayed.
@@ -242,6 +266,17 @@ func (e *Executor) CreateJob(ctx context.Context, request JobRequest) (Job, erro
 }
 
 func (e *Executor) Observe(ctx context.Context, attemptID string) (Job, error) {
+	if e.control != nil {
+		h, err := e.handles.GetExecutionHandle(ctx, attemptID)
+		if err != nil {
+			return Job{}, err
+		}
+		if released(h) {
+			return Job{}, store.ErrExecutionReleased
+		}
+		return e.control.Observe(ctx, h.TaskID, h.AttemptID)
+	}
+
 	handle, err := e.handle(ctx, attemptID)
 	if err != nil {
 		return Job{}, err
@@ -305,6 +340,11 @@ func (e *Executor) reconcileCreate(ctx context.Context, handle store.ExecutionHa
 	if job.ID != id || job.TaskID != handle.TaskID || job.AttemptID != handle.AttemptID {
 		return Job{}, fmt.Errorf("Kubernetes execution identity mismatch for %q", id)
 	}
+	if e.control != nil {
+		if err := e.control.reconcileCreatedIdentity(ctx, handle, job); err != nil {
+			return Job{}, err
+		}
+	}
 	if err := e.verifyFrozenRoute(ctx, handle, job); err != nil {
 		return Job{}, err
 	}
@@ -335,6 +375,14 @@ func (e *Executor) reconcileCancel(ctx context.Context, handle store.ExecutionHa
 }
 
 func (e *Executor) SendMessage(ctx context.Context, jobID, message string) error {
+	if e.control != nil {
+		h, err := e.handles.GetExecutionHandleByExternalID(ctx, jobID)
+		if err != nil {
+			return err
+		}
+		return e.SendMessageForAttempt(ctx, h.AttemptID, message)
+	}
+
 	return e.mutate(ctx, jobID, store.ExecutionOperationMessage, func(handle store.ExecutionHandle, route map[string]string) error {
 		return e.sendMessage(ctx, handle, message, route)
 	})
@@ -345,6 +393,20 @@ func (e *Executor) SendMessage(ctx context.Context, jobID, message string) error
 // fails after accepting the request, so every runtime failure is surfaced as
 // an unknown delivery rather than being retried by the controller.
 func (e *Executor) SendMessageForAttempt(ctx context.Context, attemptID, message string) error {
+	if e.control != nil {
+		h, err := e.handles.GetExecutionHandle(ctx, attemptID)
+		if err != nil {
+			return err
+		}
+		if released(h) {
+			return store.ErrExecutionReleased
+		}
+		if err = e.control.SendMessage(ctx, h.TaskID, h.AttemptID, message); err != nil {
+			return fmt.Errorf("%w: worker operation not acknowledged", store.ErrContinuationDeliveryUnknown)
+		}
+		return nil
+	}
+
 	handle, err := e.handle(ctx, attemptID)
 	if err != nil {
 		if errors.Is(err, store.ErrExecutionHandleNotFound) {
@@ -367,7 +429,21 @@ func (e *Executor) SendMessageForAttempt(ctx context.Context, attemptID, message
 }
 
 func (e *Executor) Cancel(ctx context.Context, jobID string) error {
+	if e.control != nil {
+		h, err := e.handles.GetExecutionHandleByExternalID(ctx, jobID)
+		if err != nil {
+			return err
+		}
+		if err = e.control.MayRelease(ctx, h.TaskID, h.AttemptID); err != nil {
+			return err
+		}
+	}
+
 	return e.mutate(ctx, jobID, store.ExecutionOperationCancel, func(handle store.ExecutionHandle, route map[string]string) error {
+		if e.control != nil {
+			return e.control.cancelOriginalJob(ctx, handle, route)
+		}
+
 		if bound, ok := e.runtime.(RouteBoundRuntime); ok {
 			return bound.CancelBound(ctx, jobID, handle.TaskID, handle.AttemptID, route)
 		}
@@ -383,6 +459,14 @@ func (e *Executor) sendMessage(ctx context.Context, handle store.ExecutionHandle
 }
 
 func (e *Executor) CollectResult(ctx context.Context, jobID string) (Result, error) {
+	if e.control != nil {
+		h, err := e.handles.GetExecutionHandleByExternalID(ctx, jobID)
+		if err != nil {
+			return Result{}, err
+		}
+		return e.control.Collect(ctx, h.TaskID, h.AttemptID)
+	}
+
 	handle, err := e.handles.GetExecutionHandleByExternalID(ctx, jobID)
 	if err != nil {
 		return Result{}, err
@@ -549,6 +633,13 @@ func (e *Executor) expectedRoute(ctx context.Context, handle store.ExecutionHand
 // complete route frozen for the attempt. A Job whose route cannot be verified
 // is not accepted.
 func (e *Executor) verifyFrozenRoute(ctx context.Context, handle store.ExecutionHandle, job Job) error {
+	if e.control != nil {
+		in, err := e.control.database.GetExecutionInput(ctx, handle.TaskID, handle.AttemptID)
+		if err != nil || in.Binding.JobUID == "" || job.UID != in.Binding.JobUID {
+			return ErrRouteMismatch
+		}
+	}
+
 	expected, err := e.expectedRoute(ctx, handle)
 	if err != nil {
 		return err

@@ -21,7 +21,7 @@ func TestRequestAuthConfigurationRejectedBeforeSQLite(t *testing.T) {
 			t.Setenv("CODEX_CONTROLLER_AUTH_EXEMPT_UNTIL", "")
 			path := filepath.Join(t.TempDir(), "controller.sqlite")
 			acquired := false
-			_, closeStore, err := newHandlerFromEnvironmentWithLock(path, func(string) error { acquired = true; return nil })
+			_, closeStore, err := newHandlerFromEnvironmentWithLock(path, func(string) error { acquired = true; return nil }, legacyControllerTestAssembly())
 			if closeStore != nil {
 				closeStore()
 			}
@@ -87,7 +87,7 @@ func TestRequestAuthEnvironmentFilesAndCollisionsBeforeSQLite(t *testing.T) {
 			}
 			path := filepath.Join(t.TempDir(), "controller.sqlite")
 			acquired := false
-			_, closeStore, err := newHandlerFromEnvironmentWithLock(path, func(string) error { acquired = true; return nil })
+			_, closeStore, err := newHandlerFromEnvironmentWithLock(path, func(string) error { acquired = true; return nil }, legacyControllerTestAssembly())
 			if closeStore != nil {
 				closeStore()
 			}
@@ -112,7 +112,7 @@ func TestRequestAuthMountedOnEveryEnvironmentHandler(t *testing.T) {
 				t.Setenv("KUBERNETES_BASE_URL", "")
 			}
 			t.Setenv("CODEX_CONTROLLER_AUTH_MODE", "") // file without mode implies enforce
-			handler, closeStore, err := newHandlerFromEnvironmentWithLock(filepath.Join(t.TempDir(), "controller.sqlite"), func(string) error { return nil })
+			handler, closeStore, err := newHandlerFromEnvironmentWithLock(filepath.Join(t.TempDir(), "controller.sqlite"), func(string) error { return nil }, legacyControllerTestAssembly())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -152,7 +152,7 @@ func TestRequestAuthInvalidSpecialConfigurationBeforeSQLite(t *testing.T) {
 			}
 			path := filepath.Join(t.TempDir(), "controller.sqlite")
 			called := false
-			_, closeStore, err := newHandlerFromEnvironmentWithLock(path, func(string) error { called = true; return nil })
+			_, closeStore, err := newHandlerFromEnvironmentWithLock(path, func(string) error { called = true; return nil }, legacyControllerTestAssembly())
 			if closeStore != nil {
 				closeStore()
 			}
@@ -174,7 +174,7 @@ func TestRequestAuthRejectsInternalWhitespaceBeforeSQLite(t *testing.T) {
 				t.Setenv(key, strings.Repeat("a", 32)+separator+strings.Repeat("b", 32))
 				path := filepath.Join(t.TempDir(), "controller.sqlite")
 				called := false
-				_, closeStore, err := newHandlerFromEnvironmentWithLock(path, func(string) error { called = true; return nil })
+				_, closeStore, err := newHandlerFromEnvironmentWithLock(path, func(string) error { called = true; return nil }, legacyControllerTestAssembly())
 				if closeStore != nil {
 					closeStore()
 				}
@@ -196,7 +196,7 @@ func TestRequestAuthRawRoutingTokenRejectedBeforeSQLite(t *testing.T) {
 			t.Setenv("CODEX_ROUTING_STATE_TOKEN", token)
 			path := filepath.Join(t.TempDir(), "controller.sqlite")
 			acquired := false
-			_, closeStore, err := newHandlerFromEnvironmentWithLock(path, func(string) error { acquired = true; return nil })
+			_, closeStore, err := newHandlerFromEnvironmentWithLock(path, func(string) error { acquired = true; return nil }, legacyControllerTestAssembly())
 			if closeStore != nil {
 				closeStore()
 			}

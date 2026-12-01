@@ -46,13 +46,24 @@ type Executor interface {
 	Cancel(context.Context, string) error
 	CollectResult(context.Context, string) (k3s.Result, error)
 }
+type JobPreparer interface {
+	PrepareJob(context.Context, k3s.JobRequest) (k3s.JobRequest, error)
+}
+
 type Broker struct {
+	preparer JobPreparer
 	capacity Capacity
 	executor Executor
 }
 
 func New(capacity Capacity, executor Executor) *Broker {
 	return &Broker{capacity: capacity, executor: executor}
+}
+func NewPrepared(capacity Capacity, executor Executor, preparer JobPreparer) (*Broker, error) {
+	if capacity == nil || executor == nil || preparer == nil {
+		return nil, errors.New("production execution preparation is required")
+	}
+	return &Broker{capacity: capacity, executor: executor, preparer: preparer}, nil
 }
 func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 	if r.TaskID == "" || r.AttemptID == "" {
@@ -67,11 +78,20 @@ func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 	if r.Route.Role != modelrouter.RoleWorker {
 		return Dispatch{}, fmt.Errorf("invalid resolved route: role %q cannot be dispatched to a worker", r.Route.Role)
 	}
+	jobRequest := k3s.JobRequest{TaskID: r.TaskID, AttemptID: r.AttemptID, ModelProfile: r.ModelProfile, Route: r.Route, Prompt: r.Prompt, Repository: r.Repository, BaseRef: r.BaseRef, WorkspacePath: r.WorkspacePath, ValidationCommand: r.ValidationCommand}
+	if b.preparer != nil {
+		var err error
+		jobRequest, err = b.preparer.PrepareJob(ctx, jobRequest)
+		if err != nil {
+			return Dispatch{}, err
+		}
+	}
 	claim, err := b.capacity.Create(ctx, ClaimRequest{TaskID: r.TaskID, AttemptID: r.AttemptID})
 	if err != nil {
 		return Dispatch{}, err
 	}
-	job, err := b.executor.CreateJob(ctx, k3s.JobRequest{TaskID: r.TaskID, AttemptID: r.AttemptID, ModelProfile: r.ModelProfile, Route: r.Route, NodeName: claim.KubeNode, Prompt: r.Prompt, Repository: r.Repository, BaseRef: r.BaseRef, WorkspacePath: r.WorkspacePath, ValidationCommand: r.ValidationCommand})
+	jobRequest.NodeName = claim.KubeNode
+	job, err := b.executor.CreateJob(ctx, jobRequest)
 	if errors.Is(err, k3s.ErrUnknown) || errors.Is(err, k3s.ErrUnknownUnresolved) {
 		// A Job may exist: the worker it runs on is not torn down until the
 		// operation is reconciled.

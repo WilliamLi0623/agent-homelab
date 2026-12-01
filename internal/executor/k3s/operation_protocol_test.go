@@ -311,7 +311,7 @@ func TestUnknownCreateIsDurableBeforeSubmission(t *testing.T) {
 	}
 	var posts int
 	durableAtSubmission := false
-	runtime := NewProductionKubernetesRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	runtime := newArchivedRouteRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
 			return ambiguousReply(404, `{}`), nil
 		}
@@ -376,7 +376,7 @@ func (f protocolFixture) createFixture(t *testing.T) JobRequest {
 }
 
 func productionRuntime(rt roundTripFunc) *KubernetesRuntime {
-	return NewProductionKubernetesRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: &http.Client{Transport: rt}})
+	return newArchivedRouteRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: &http.Client{Transport: rt}})
 }
 
 type refusingCreateIntent struct{ *store.Store }
