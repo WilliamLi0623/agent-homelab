@@ -46,6 +46,10 @@ type KubernetesConfig struct {
 	HTTPClient        *http.Client
 	DrainTimeout      time.Duration
 	DrainPollInterval time.Duration
+
+	// LegacyAgentdUnfreeze forwards the owner's explicit retained-line opt-in
+	// to this runtime's workers. The runtime never reads process environment.
+	LegacyAgentdUnfreeze bool
 }
 
 type KubernetesRuntime struct {
@@ -216,6 +220,9 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	}
 	requestJSON, _ := json.Marshal(map[string]string{"prompt": request.Prompt})
 	env := []any{map[string]string{"name": "CODEX_AGENTD_REQUEST", "value": string(requestJSON)}, map[string]string{"name": "CODEX_ATTEMPT_ID", "value": request.AttemptID}, map[string]string{"name": "CODEX_HOME", "value": "/work/" + request.AttemptID}}
+	if r.config.LegacyAgentdUnfreeze {
+		env = append(env, map[string]string{"name": "HOMELAB_LEGACY_EXECUTABLE_UNFREEZE", "value": "owner-break-glass-retained-line"})
+	}
 	if modelProfile != "" {
 		env = append(env, map[string]string{"name": "CODEX_MODEL_PROFILE", "value": modelProfile})
 	}

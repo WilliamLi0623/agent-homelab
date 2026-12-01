@@ -126,6 +126,9 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 			MemoryRequest:   memoryRequest,
 			CPULimit:        cpuLimit,
 			MemoryLimit:     memoryLimit,
+
+			// Match the entry-point guard exactly; do not trim or case-fold.
+			LegacyAgentdUnfreeze: os.Getenv("HOMELAB_LEGACY_EXECUTABLE_UNFREEZE") == "owner-break-glass-retained-line",
 		},
 		CapacityConfig: orchestrator.CapacityAdapterConfig{
 			TemplateVMID: templateVMID,

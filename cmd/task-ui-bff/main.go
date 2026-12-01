@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/WilliamLi0623/agent-homelab/internal/safehttp"
 )
 
 const defaultUIListenAddress = "127.0.0.1:8081"
@@ -186,12 +188,16 @@ func proxyController(writer http.ResponseWriter, request *http.Request, config u
 	if config.ControllerServiceToken != "" {
 		upstreamRequest.Header.Set("Authorization", "Bearer "+config.ControllerServiceToken)
 	}
-	response, err := http.DefaultClient.Do(upstreamRequest)
+	response, err := safehttp.NoRedirect(http.DefaultClient).Do(upstreamRequest)
 	if err != nil {
 		writeUIError(writer, http.StatusBadGateway, "Controller is unavailable")
 		return
 	}
 	defer response.Body.Close()
+	if response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest {
+		writeUIError(writer, http.StatusBadGateway, "Controller redirected the request")
+		return
+	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		writeUIError(writer, response.StatusCode, "Controller operation failed")
 		return
