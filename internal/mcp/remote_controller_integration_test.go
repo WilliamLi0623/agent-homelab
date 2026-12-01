@@ -50,6 +50,9 @@ func TestRemoteControllerUsesSingleAuthenticatedContinuationLedger(t *testing.T)
 	}
 	sender, dispatcher := &remoteIntegrationSender{}, &remoteIntegrationDispatcher{}
 	controller := api.NewServerWithDispatcherCompletionReleaseAndMessageSender(db, dispatcher, nil, nil, sender)
+	if err := controller.EnableTaskCancellation(remoteIntegrationCancellation{db}); err != nil {
+		t.Fatal(err)
+	}
 	if err := controller.EnableRequestAuth(auth, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -108,4 +111,10 @@ func TestRemoteControllerUsesSingleAuthenticatedContinuationLedger(t *testing.T)
 	if _, err := wrong.CallTool(ctx, "list_tasks", json.RawMessage(`{}`)); err == nil {
 		t.Fatal("wrong Controller credential accepted")
 	}
+}
+
+type remoteIntegrationCancellation struct{ db *store.Store }
+
+func (c remoteIntegrationCancellation) RequestCancellation(ctx context.Context, task string, in store.CancellationRequest) (store.ExecutionMaintenance, error) {
+	return c.db.RequestTaskCancellation(ctx, task, in)
 }

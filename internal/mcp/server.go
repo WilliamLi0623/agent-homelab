@@ -44,8 +44,9 @@ type ToolAnnotations struct {
 	OpenWorldHint   bool `json:"openWorldHint"`
 }
 
-// toolAnnotations classifies every tool. None deletes data and none reaches
-// outside the Controller, so destructiveHint and openWorldHint are false.
+// toolAnnotations describes production effects. Cancellation can stop external
+// work and discard its unsealed workspace during cleanup; its durable request
+// identity makes an exact replay idempotent.
 var toolAnnotations = map[string]ToolAnnotations{
 	"get_task":        {ReadOnlyHint: true, IdempotentHint: true},
 	"list_tasks":      {ReadOnlyHint: true, IdempotentHint: true},
@@ -53,7 +54,7 @@ var toolAnnotations = map[string]ToolAnnotations{
 	"submit_task":     {IdempotentHint: true},
 	"continue_task":   {IdempotentHint: true},
 	"send_message":    {},
-	"cancel_task":     {},
+	"cancel_task":     {DestructiveHint: true, IdempotentHint: true, OpenWorldHint: true},
 	"retry_task":      {},
 	"start_attempt":   {},
 	"dispatch_task":   {},
@@ -117,9 +118,19 @@ type ContinueTaskResult struct {
 	ErrorSummary   string `json:"error_summary,omitempty"`
 }
 
+type CancellationIdentity struct {
+	ID           string `json:"id"`
+	TaskID       string `json:"task_id"`
+	AttemptID    string `json:"attempt_id,omitempty"`
+	Outcome      string `json:"outcome"`
+	State        string `json:"state"`
+	CleanupState string `json:"cleanup_state"`
+}
+
 type CancelTaskResult struct {
-	Task    Task `json:"task"`
-	Pending bool `json:"pending,omitempty"`
+	Cancellation *CancellationIdentity `json:"cancellation,omitempty"`
+	Task         Task                  `json:"task"`
+	Pending      bool                  `json:"pending,omitempty"`
 }
 
 type RetryTaskResult struct {
@@ -194,7 +205,7 @@ func (s *Server) Tools() []Tool {
 		tool("continue_task", "Deliver an idempotent follow-up to the existing active worker.", objectSchema(
 			[]string{"task_id", "attempt_id", "body", "idempotency_key"}, map[string]any{"task_id": stringSchema(), "attempt_id": stringSchema(), "body": stringSchema(), "idempotency_key": stringSchema()},
 		)),
-		tool("cancel_task", "Persist cancellation intent for a task.", taskIDSchema()),
+		tool("cancel_task", "Request cancellation of the specified attempt. Keep expected_attempt_id and idempotency_key stable when retrying; pending means stopping is not yet proven. Stopping can discard unsealed work during cleanup.", objectSchema([]string{"task_id"}, map[string]any{"task_id": stringSchema(), "expected_attempt_id": stringSchema(), "idempotency_key": stringSchema()})),
 		tool("retry_task", "Create a new append-only attempt. The Controller rejects unresolved UNKNOWN outcomes.", taskIDSchema()),
 		tool("get_task_events", "List observable task events without hidden chain-of-thought.", taskIDSchema()),
 		tool("dispatch_task", "Dispatch a task attempt to the configured executor with its explicit validation command.", objectSchema([]string{"task_id", "attempt_id", "prompt", "validation_command"}, map[string]any{"task_id": stringSchema(), "attempt_id": stringSchema(), "prompt": stringSchema(), "validation_command": stringArraySchema()})),
@@ -412,6 +423,12 @@ type startAttemptArguments struct {
 	TaskID  string `json:"task_id"`
 	Profile string `json:"profile"`
 }
+type cancelTaskArguments struct {
+	TaskID            string `json:"task_id"`
+	ExpectedAttemptID string `json:"expected_attempt_id,omitempty"`
+	IdempotencyKey    string `json:"idempotency_key,omitempty"`
+}
+
 type taskArguments struct {
 	TaskID string `json:"task_id"`
 }

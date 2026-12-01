@@ -145,8 +145,16 @@ func TestCancellationReceiptRequiresMatchingPostcondition(t *testing.T) {
 				var calls []string
 				c := receiptClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					calls = append(calls, r.Method+" "+r.URL.Path)
+					// Restack adaptation (CTL-PR12): the tool now posts to the
+					// cancellations route, whose reply also carries a
+					// cancellation identity consistent with the status; the
+					// task-state postcondition under test is unchanged.
+					cancellation := `{"id":"cancel-a","task_id":"task-a","outcome":"CANCELLED","state":"REQUESTED","cleanup_state":"PENDING"}`
+					if status == http.StatusOK {
+						cancellation = `{"id":"cancel-a","task_id":"task-a","outcome":"CANCELLED","state":"SETTLED","cleanup_state":"DONE"}`
+					}
 					w.WriteHeader(status)
-					_, _ = w.Write([]byte(`{"task":` + strings.Replace(remoteTaskFixture, "PLANNED", state, 1) + `}`))
+					_, _ = w.Write([]byte(`{"task":` + strings.Replace(remoteTaskFixture, "PLANNED", state, 1) + `,"cancellation":` + cancellation + `}`))
 				}))
 				args := json.RawMessage(`{"task_id":"task-a"}`)
 				out, err := c.CallTool(context.Background(), "cancel_task", args)
@@ -166,7 +174,7 @@ func TestCancellationReceiptRequiresMatchingPostcondition(t *testing.T) {
 						t.Error("MCP receipt lost state/pending")
 					}
 				}
-				if !reflect.DeepEqual(calls, []string{"POST /v1/tasks/task-a/cancel", "POST /v1/tasks/task-a/cancel"}) {
+				if !reflect.DeepEqual(calls, []string{"POST /v1/tasks/task-a/cancellations", "POST /v1/tasks/task-a/cancellations"}) {
 					t.Fatalf("unexpected call sequence: %v", calls)
 				}
 			})

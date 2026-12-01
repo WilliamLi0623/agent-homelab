@@ -15,7 +15,7 @@ func TestToolAnnotationsExactContent(t *testing.T) {
 		"submit_task":     {idempotent: true},
 		"continue_task":   {idempotent: true},
 		"send_message":    {},
-		"cancel_task":     {},
+		"cancel_task":     {destructive: true, idempotent: true, openWorld: true},
 		"retry_task":      {},
 		"start_attempt":   {},
 		"dispatch_task":   {},
@@ -75,8 +75,9 @@ func TestToolAnnotationsWireShapeFollowsMCP20250618(t *testing.T) {
 				t.Errorf("%s: unexpected annotation key %s", name, key)
 			}
 		}
-		if annotations["destructiveHint"] != false || annotations["openWorldHint"] != false {
-			t.Errorf("%s: destructiveHint/openWorldHint must be false: %v", name, annotations)
+		externalStop := name == "cancel_task"
+		if annotations["destructiveHint"] != externalStop || annotations["openWorldHint"] != externalStop {
+			t.Errorf("%s: external destructive effect hints differ: %v", name, annotations)
 		}
 	}
 }
