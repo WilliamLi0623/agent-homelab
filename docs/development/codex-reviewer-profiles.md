@@ -1,29 +1,41 @@
 # Current implementation and reviewer profiles
 
-Implementation follows the owner's 2026-11-18 decision. The owner's 2026-11-30
-decision supersedes the reviewer model from 2026-11-18. The policy section of
+Orchestration and implementation follow the owner's 2026-11-30 decisions.
+Review follows the owner's 2026-12-01 decision. The policy section of
 [AGENTS.md](../../AGENTS.md#current-implementation-and-reviewer-policy) is the
 routing authority. The task assignment selects the sole writer for each write
 surface.
 
-| Role | Session | Model | Reasoning effort |
-| --- | --- | --- | --- |
-| Implementer | Implementation session on `<impl-guest>` | `gpt-6.2-sol` | `medium` |
-| Reviewer | Separate non-author session on `<impl-guest>` | `gpt-6-astra` | `ultra` |
-| Second reviewer for non-trivial code | `codex-b` via the fixed entry below | `gpt-6-astra` | `ultra` |
+| Role | Session | Model | Reasoning effort | Service tier |
+| --- | --- | --- | --- | --- |
+| Orchestrator | Whole-project orchestrator | Fable 5.2 | medium | Not specified by this decision |
+| Default implementer | Orchestrator-started subagent, each in its own worktree with signed commits | Claude Opus | Not specified by this decision | Not specified by this decision |
+| Reviewer | Separate non-author session on `<impl-guest>` | `gpt-6-astra` | `ultra` | fast |
+| Repair implementer | Separately assigned session on `<impl-guest>`, in its own worktree; patch for signed import | `gpt-6-astra` | `ultra` | fast |
 
-A documentation-only change needs one approving `<impl-guest>` review.
-Non-trivial code needs both reviewers to approve the same frozen SHA. Reviewers
-keep the primary tree read-only and use an exact separate scratch copy for tests
-that write files.
+Fable 5.2 may decide on the owner's behalf. Routine live operational steps that
+follow an established or reviewed procedure no longer need per-step owner
+confirmation: durable intent first, one submission, read-back, stop on anomaly,
+never replay UNKNOWN. The owner still confirms irreversible deletions (guests,
+snapshots, backups, branches and worktrees), history rewrites, visibility
+changes and release tags. Credentials and tokens remain owner-only. The full
+safety and task-specific deployment gates in AGENTS.md remain in force.
 
-Run `/usr/local/bin/homelab-codex-batch` with no arguments for the codex-b
-review. The entry is B-only, with no account, model or effort fallback. If
-quota, authentication or network access fails, record a pending review gate.
-Configured logins alone do not establish quota recovery or the installed
-launcher configuration. Never resume a thread under another account or provider.
-The [handoff decision record](handoff-decisions-20261031.md) records the earlier
-B-only decision.
+One approving non-author `<impl-guest>` review on the exact frozen SHA is the
+review gate for both documentation and code. CI and the other acceptance gates
+remain required. codex-b is no longer used for reviews, and the
+`gpt-6.2-sol`/`medium` implementation-guest lane is no longer the default
+implementer. Many guest sessions may run in parallel, including repair
+implementers, but each surface has exactly one writer. An implementer's work
+requires review by a different session that did not author it. The implementation
+guest has no GitHub credentials and returns a patch for the orchestrator to
+import as a signed commit.
+
+Reviewers keep the primary tree read-only and use an exact separate scratch
+copy for tests that write files. If quota, authentication or network access
+prevents the authorized review, record a pending gate; do not invent approval
+to close it. Configured logins alone do not establish quota recovery or installed
+configuration. Never resume a thread under another account or provider.
 
 This page records deployment-specific routing, not a prerequisite for a public
 source build. See [CONTRIBUTING.md](../../CONTRIBUTING.md) for generic roles and
@@ -31,13 +43,16 @@ exact-SHA non-author review, and [bootstrap.md](bootstrap.md) for local checks
 without model credentials or inherited personal profiles. These clarifications
 do not change the current routing, signer, no-bypass rules or owner authority.
 
-All launchers/helpers named here are **DEPLOYMENT-LOCAL** dependencies:
+## Historical routing since 2026-10-08
+
+The historical launchers/helpers below are **DEPLOYMENT-LOCAL** dependencies;
+their presence does not authorize their use for current reviews:
 
 | Name | Availability |
 | --- | --- |
-| `homelab-codex-batch` | Fixed reviewer entry; implementation/installer not supplied here. |
-| `codex-a`, `codex-b` | Account launchers; implementation/installer not supplied here. |
-| `homelab-review` | Interactive session helper; implementation/installer not supplied here. |
+| `homelab-codex-batch` | Historical fixed reviewer entry; implementation/installer not supplied here. |
+| `codex-a`, `codex-b` | Historical account launchers; implementation/installer not supplied here. |
+| `homelab-review` | Historical interactive session helper; implementation/installer not supplied here. |
 
 These are not installable public commands. The installed Codex CLI and tmux are
 external tools, not supplied by this repository; the deployment's default-account
@@ -47,9 +62,7 @@ accounts, sudo, hooks or permissions to reproduce this setup. Source checks do
 not need these dependencies. A required authenticated review remains pending
 when its authorized tooling or independently enrolled credentials are unavailable.
 
-The profiles remain separate credential/session homes, all running as `<user>`.
-
-## Historical routing since 2026-10-08
+The historical profiles use separate credential/session homes, all running as `<user>`.
 
 On 2026-10-08 the owner temporarily chose OpenCode Muse Spark 1.3 Contributor
 at max effort for implementation and codex-b with `gpt-6.1-sol` at `high` for
@@ -59,6 +72,24 @@ records reported quota recovery, `gpt-6-astra` implementation and independent
 `gpt-6.1-sol` review in separate sessions. The 2026-11-18 decisions
 superseded those model and effort settings and set both reviewers to
 `gpt-6.2-astra` at `ultra` until the 2026-11-30 decision.
+
+The 2026-11-18 implementation default was `gpt-6.2-sol` at `medium` on
+`<impl-guest>`, returning a patch for the orchestrator to import as a signed
+commit. On 2026-11-30 the reviewer model changed to `gpt-6-astra` at `ultra`
+for both the non-author guest session and codex-b. Documentation needed one
+guest approval; non-trivial code needed both approvals on the same frozen SHA.
+The codex-b entry was `/usr/local/bin/homelab-codex-batch` with no arguments,
+B-only, with no account, model or effort fallback. Quota, authentication or
+network failure left that gate pending. The
+[handoff decision record](handoff-decisions-20261031.md) records that earlier
+B-only policy.
+
+The owner's other 2026-11-30 decisions assigned whole-project orchestration
+to Fable 5.2 at medium effort and default implementation to orchestrator-started
+Claude Opus subagents in separate worktrees with signed commits. The
+2026-12-01 decision retired codex-b review and the two-review requirement in
+favor of the single non-author guest review above. The B-only entry and all
+A-first/fallback instructions below are historical, not current routing.
 
 ---
 

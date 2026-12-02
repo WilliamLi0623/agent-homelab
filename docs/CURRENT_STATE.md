@@ -1,6 +1,97 @@
 # Current state (canonical)
 
+## Checkpoint: 2026-12-01
+
+The merge, operational and review status below comes from the supplied
+orchestrator checkpoint report; it is not a fresh live or GitHub verification.
+Owner decisions are dated individually below. This checkpoint supersedes
+conflicting current-status and routing statements in the earlier dated
+checkpoints and numbered historical board sections; those retain the history.
+
+### Owner decisions on authority and implementation (2026-11-30)
+
+- Fable 5.2 at medium effort is the orchestrator for the whole project and may
+  decide on the owner's behalf. Routine live operational steps following an
+  established or reviewed procedure no longer need per-step owner confirmation:
+  record durable intent first, make one submission, read back, stop on anomaly
+  and never replay UNKNOWN. The designated runtime operator and task-specific
+  deployment gates still apply.
+- The owner still confirms irreversible deletions of guests, snapshots,
+  backups, branches and worktrees, history rewrites, visibility changes and
+  release tags. Credentials and tokens remain owner-only.
+- Claude Opus subagents started by the orchestrator implement, each in its
+  own worktree with signed commits. The implementation guest's
+  `gpt-6.2-sol`/`medium` lane is no longer the default implementer. Each write
+  surface still has exactly one writer.
+
+### Reviewer policy (owner decision, 2026-12-01)
+
+codex-b is no longer used for reviews. Every review is a separate non-author
+session on `<impl-guest>` using `gpt-6-astra` at `ultra`, fast service tier,
+on an exact frozen SHA. One approving review is the gate for documentation
+and for code; CI and other acceptance gates remain required. The owner also
+allowed many such sessions in parallel, including as implementers for repair
+work. Separate worktrees, one writer per surface, signed commit/import
+requirements and non-author review still apply. This supersedes the dual-review and
+B-only policies, including the two reviews previously required for Controller
+convergence. Current instructions are in [AGENTS.md](../AGENTS.md#current-implementation-and-reviewer-policy)
+and the [reviewer-profile guide](development/codex-reviewer-profiles.md).
+
+### Merged source and runner state
+
+| PR | Commit | Change / deployment boundary |
+| --- | --- | --- |
+| #183 | `4d3542b` | Board checkpoint. |
+| #184 | `6ddee83` | D40 card-to-task mapping design. |
+| #185 | `5d91d6e` | Bytes-only stat parsing in the runner identity helper. Merged source; not yet in the guest baseline. |
+| #186 | `5ad422e` | Transport-status diagnostic for an inconclusive Worker probe. Deployed on the host on 2026-12-01; guest baseline unchanged. |
+
+- The idle latch occurred a fourth and fifth time on 2026-11-30, at 01:16Z
+  and 21:44Z. Both incidents recovered. The root cause is not yet proven;
+  the parsing fix and transport diagnostic do not establish it.
+- A new guest baseline incorporating #185 needs the owner's go. The routine
+  operational delegation does not close that gate.
+- The JIT scratch pilot was parked on 2026-12-01 after six review rounds,
+  with nothing run live. Redesign is under way as a separate task.
+- BYTECAP-TESTS stopped after 14 rounds. Its branch is kept unmerged.
+
+### Cluster and implementation guest
+
+- Cluster DNS was restored on 2026-11-30 by re-adding the addon toleration
+  live. The durable fix is in progress; the live repair does not establish
+  that the fix is durable.
+- The implementation guest's root disk grew from 60G to 90G and its memory
+  to 40G.
+
+### Controller convergence and legacy UNKNOWN rows (D39/D40)
+
+- PR01 (#187) is in CI. PR02–PR04 are approved and queued; PR06–PR13 are
+  being carved.
+- PR04 carries plan rows PR04+PR05 and deliberate review-fix deviations:
+  typed kind/apiVersion/namespace evidence, a released attempt cannot be
+  provisioned again, and write-first handle updates.
+- The 18 legacy `UNKNOWN` rows have clear present-state evidence but still
+  need a record-only reconciliation tool, scheduled after convergence. They
+  are not settled by this checkpoint, and UNKNOWN is never permission to
+  replay a mutation.
+- The running Controller build remains untouched during source convergence.
+  Hermes connection gates remain reviewed source, legacy-row settlement and
+  checking the scope of the Controller's Proxmox token. Neither queued
+  approvals nor this checkpoint establishes deployment or connection readiness.
+
+### Outstanding gates and work
+
+The owner's go for a new guest baseline and owner-only credential/token
+decisions remain open. Controller convergence precedes the record-only legacy
+reconciliation tool; the durable DNS fix and separate JIT redesign are in
+progress. The idle-latch root cause remains unproven. Unresolved acceptance
+and owner-only gates from earlier checkpoints remain open unless explicitly
+superseded above; routine procedural operations now use the delegated authority.
+
 ## Checkpoint: 2026-11-30
+
+Historical snapshot: later authority, routing, source and operational updates
+are recorded in the [2026-12-01 checkpoint](#checkpoint-2026-12-01).
 
 Source reference `main` at `999b222`. The live state below comes from the
 orchestrator's reported read-only observations. Owner decisions and review
@@ -1837,6 +1928,11 @@ ABANDONED. "ACTIVE" only when a live agent or worktree is verifiable.
 
 ## 1. Summary
 
+The numbered sections below retain the historical board and its later
+annotations. Their old milestones, routing and active-session labels are not
+current assignments; the [2026-12-01 checkpoint](#checkpoint-2026-12-01)
+controls where it supersedes them. Retained safety invariants still apply.
+
 - **Product.** The V3 task control plane (P0-P30) was built and exercised with
   historical evidence in `docs/migration/`. The V3-ACC record (`4768d1b`, approved after
   three non-author review rounds, merged as `7423de4`) rates 28 of 34 rows HISTORICAL and 6 OPEN
@@ -2068,19 +2164,19 @@ V2 bootstrap defects on old `main` are SUPERSEDED; V2 is frozen (`Freeze-V2.ps1`
 | D1 | Publication hygiene: tree sanitized, history rewritten. | Done 2026-10-05 |
 | D2 | `main` fast-forwarded to v3 (published line). | Done |
 | D3 | This file replaces ad hoc status documents; no `STATUS`/`PLAN`/`TASKS` siblings. | In force |
-| D4 | Destructive operations need immediate exact owner confirmation (see `AGENTS.md`). | In force |
+| D4 | Reserved destructive operations need immediate exact owner confirmation (see `AGENTS.md`). Routine live steps under established or reviewed procedures use the orchestrator's 2026-11-30 delegation, with intent, one submission, read-back, stop on anomaly and no UNKNOWN replay. | Reserved owner gates remain in force; operational delegation recorded in the [2026-12-01 checkpoint](#checkpoint-2026-12-01). |
 | D5 | GLM replaces MiMo; Spark `xhigh`; VMID ranges 3000-3899 / 3900-3902 / 3990 / 4000-4999; no VM101/LXC210 destroy; automatic and cross-account switching disabled; Windows is client only. | In force |
 | D6 | Infra-touching slices only in a local worktree with PVE access. | In force |
 | D7 | Exact owner confirmations covered the isolated 32-ref / 428-commit rewrite and later shared local adoption. Graph, content, identity and 16 Windows snapshots verified; codex-b independent APPROVE. 29 replay refs are now local. Restored B1 values were included. Root main, 41 old refs and all backups retained. | LOCAL DONE; publication and CI gates pending |
 | D8 | One writer per write surface. | In force |
 | D9, D10 | R5 cherry-pick on the old line; WP-01B lease handoff. | Superseded by D11/D7 |
 | D11 | Old agent worktrees and branches removed after a verified backup; leases void; plan re-executed from this board. | Done |
-| D12 | Board carrier remains `claude/repo-status-audit-da0af8`. Orchestrator: Claude until 15:10, codex-a for cleanup and publication, Claude (Opus 5.5) again from 16:52. | In force (owner handovers, 2026-10-05) |
-| D14 | Model routing (owner, 22:00, supersedes the 16:52 and 18:20 versions): the Claude planner plans only; WORKERS (implementation, search, test runs, logs) run through `ccr` on GLM 5.3 at maximum reasoning (`--model cch,glm-5.3-flash`, router `reasoning_effort` max); REVIEWERS are Muse Spark (`ccr`) and Antigravity (`gemini-3.8-flash-high`) in parallel until codex-b returns, Muse dropped on an inactivity watchdog if it stays silent; codex-b is used again for reviews as Sol 6.1 at medium effort, no higher. Sonnet 5.5 stays the native fallback. | In force |
-| D16 | Goal (owner, 22:00): complete the plan from the board in dependency order with the D14 routing, stopping only at the owner gates in `AGENTS.md`. A2 accepted under D29; PRs #2 and #3 merged by the orchestrator through gh. | In force |
+| D12 | Historical board carrier and orchestration: `claude/repo-status-audit-da0af8`; Claude until 15:10, codex-a for cleanup and publication, Claude (Opus 5.5) again from 16:52 on 2026-10-05. | Orchestration superseded by Fable 5.2 at medium effort on 2026-11-30; use the task-assigned carrier, not this historical assignment. |
+| D14 | Historical model routing (owner, 22:00, supersedes the 16:52 and 18:20 versions): the Claude planner plans only; WORKERS (implementation, search, test runs, logs) run through `ccr` on GLM 5.3 at maximum reasoning (`--model cch,glm-5.3-flash`, router `reasoning_effort` max); REVIEWERS are Muse Spark (`ccr`) and Antigravity (`gemini-3.8-flash-high`) in parallel until codex-b returns, Muse dropped on an inactivity watchdog if it stays silent; codex-b is used again for reviews as Sol 6.1 at medium effort, no higher. Sonnet 5.5 stays the native fallback. | Project implementation and review routing superseded by the 2026-11-30 and 2026-12-01 decisions; current role routing is in `AGENTS.md`. |
+| D16 | Goal (owner, 22:00): complete the plan from the board in dependency order, stopping at the owner gates in `AGENTS.md`. A2 accepted under D29; PRs #2 and #3 merged by the orchestrator through gh. | Goal retained; old D14 routing superseded by the [2026-12-01 checkpoint](#checkpoint-2026-12-01). |
 | D38 | No-Controller scheduler scheme: owner decision 2026-10-12/13; O1 delegated to the dispatcher 2026-10-13. Hermes Kanban owns scheduling decisions; `homelab-ops-mcp` and forced-command `homelab-run-agent` are the documented worker action path, with platform restrictions enforcing scope. Legacy Controller LXC210 accepts no new tasks and is preserved. Lane-specific freeze/keep decisions are recorded in the 2026-10-13 checkpoint above. | Decision recorded; implementation and deployment not established. Amended by D39 (the Controller freeze is lifted) and by D40 (the Controller, not `homelab-ops-mcp` and `homelab-run-agent`, is the executor; that worker path is frozen and preserved). Kanban's ownership of scheduling stands |
-| D39 | Owner, 2026-11-10: the freeze of the legacy Controller (LXC210) is lifted and a revival lane, started by the owner on the implementation guest, restores it; that guest keeps the root access to the host given for this work; the orchestrator keeps the lane's edits to the codex-b entry point (effort `high`, as the written policy says) and to the review lane registry. LXC210 is still not destroyed, `UNKNOWN` is still never replayed, and source still reaches `main` only through the ordinary gate. The division of scheduling between the Controller and Hermes Kanban was not decided here. [Record](design/controller-revival-owner-decisions-20261110.md). | Scheduling boundary decided by D40. The revival lane's source assignment, the historical codex-b effort and the earlier status (“nothing deployed”) are superseded by the [2026-11-30 checkpoint](#checkpoint-2026-11-30). |
-| D40 | Owner, 2026-11-10: Hermes Kanban keeps the record, priority and control of every task; the Controller (LXC210) alone executes (creates and removes workers, starts, cancels and collects runs). Hermes instructs it at task level through the existing MCP gateway, one Controller task per card attempt, the card attempt's identifier as the idempotency key, execution state authoritative in the Controller. Conditions: the Controller's Proxmox token scope is checked and narrowed if too wide; Hermes is connected only after R1 to R5 pass the gate and the legacy `UNKNOWN` rows are settled; the D38 worker path and the W12 documents are frozen and preserved, nothing deleted. A Controller interface that only creates and removes workers is not adopted. [Record](design/controller-kanban-boundary-owner-decision-20261110.md). | Direction decided. Earlier status: “nothing connected or deployed; mapping design not written”. The deployment and mapping status are superseded by the [2026-11-30 checkpoint](#checkpoint-2026-11-30). The Hermes connection gates and W12 hold remain in force. |
+| D39 | Owner, 2026-11-10: the freeze of the legacy Controller (LXC210) is lifted and a revival lane, started by the owner on the implementation guest, restores it; that guest keeps the root access to the host given for this work; the orchestrator keeps the lane's edits to the codex-b entry point (effort `high`, as the written policy says) and to the review lane registry. LXC210 is still not destroyed, `UNKNOWN` is still never replayed, and source still reaches `main` only through the ordinary gate. The division of scheduling between the Controller and Hermes Kanban was not decided here. [Record](design/controller-revival-owner-decisions-20261110.md). | Scheduling boundary decided by D40. The revival lane's source assignment and earlier status (“nothing deployed”) are superseded by the [2026-11-30 checkpoint](#checkpoint-2026-11-30); current review routing and convergence status are in the [2026-12-01 checkpoint](#checkpoint-2026-12-01). |
+| D40 | Owner, 2026-11-10: Hermes Kanban keeps the record, priority and control of every task; the Controller (LXC210) alone executes (creates and removes workers, starts, cancels and collects runs). Hermes instructs it at task level through the existing MCP gateway, one Controller task per card attempt, the card attempt's identifier as the idempotency key, execution state authoritative in the Controller. Conditions: the Controller's Proxmox token scope is checked and narrowed if too wide; Hermes is connected only after R1 to R5 pass the gate and the legacy `UNKNOWN` rows are settled; the D38 worker path and the W12 documents are frozen and preserved, nothing deleted. A Controller interface that only creates and removes workers is not adopted. [Record](design/controller-kanban-boundary-owner-decision-20261110.md). | Direction decided. Earlier status: “nothing connected or deployed; mapping design not written”. The deployment status is recorded in the [2026-11-30 checkpoint](#checkpoint-2026-11-30); the merged mapping design and convergence status are in the [2026-12-01 checkpoint](#checkpoint-2026-12-01). The Hermes connection gates and W12 hold remain in force. |
 | D15 | The 2026-10-05 consolidated plan's Sign in with ChatGPT plan-usage amendments M1-M7 are assessed, not adopted. They stay optional additions that keep Controller authority, epoch identity pins, the C6/C8 fences, UNKNOWN settlement and single writers; a Plus worker adds no allowance and model availability needs real admission checks. D14 routing is unchanged. | Proposed; owner decision pending |
 | D13 | Round-2 multi-agent plan (section 7): work that does not depend on D7 starts now; the critical path waits for D7. | In force (orchestrator, owner request 13:25) |
 
@@ -2089,6 +2185,9 @@ Full D7/D9-D11 text: [worktree audit record](migration/worktree-audit-2026-10-05
 ## 7. Multi-agent plan (round 2, 2026-10-05)
 
 ### 7.1 Roster
+
+Historical roster for this round. Current orchestration, implementation and
+review assignments follow the [2026-12-01 checkpoint](#checkpoint-2026-12-01).
 
 | Agent | Launch | Best at | Lane |
 | --- | --- | --- | --- |
@@ -2151,7 +2250,8 @@ note grants no publication, visibility-change or release-tag authority.
 | codex-a | GOV-SYNC cleanup, adoption, main/v3 publication | DONE; handed back 16:52 | former board carrier | `9abbef9`; publication `06c57bf` read back by Claude 16:54 |
 | Owner-started interactive Codex CLI session on `<impl-guest>` (2026-11-10) | Legacy Controller revival (D39, D40); orchestrator took over source work on 2026-11-30 | IDLE from 2026-11-10 16:35Z; process ended with the 2026-11-19 reboot. Formal closure and runtime operator and verifier assignments are pending. | Private revival source on `<impl-guest>`, base `f7a636a` | Deployed build from signed `08b2030` (tree `b5fe833`), preserved privately. See the [2026-11-30 checkpoint](#checkpoint-2026-11-30). |
 | Session on the implementation guest (`gpt-6-astra`, dispatched by the orchestrator, 2026-11-10) | WITTEAR: narrow teardown retry in the runner witness, source only | DONE: patch imported as signed `f8f7ef8`; both non-author reviews APPROVE on that commit; merged as #170 (`0d4aed7`) on 2026-11-11; no deployment | `.worktrees/wittear-20261110` / `agent/wittear-20261110`, base `022544e` | `f8f7ef8` |
-| Claude orchestrator | board, integration; A2 author | ACTIVE | `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8`; `wp01a-a2-20261005` / `claude/wp01a-a2-20261005` | board PR #2; GOV-CI PR #3; negative controls PR #4; A2 `b4982ce` |
+| Claude orchestrator (historical) | board, integration; A2 author | Historical assignment; whole-project orchestration superseded on 2026-11-30 | Historical: `worktree-status-review-57e543` / `claude/repo-status-audit-da0af8`; `wp01a-a2-20261005` / `claude/wp01a-a2-20261005` | board PR #2; GOV-CI PR #3; negative controls PR #4; A2 `b4982ce` |
+| Fable 5.2, medium effort | whole-project orchestration, board and integration | Assigned by the owner on 2026-11-30; may decide on the owner's behalf within the reserved gates | Task-assigned carrier; no new deployment worktree or live-session observation supplied | [2026-12-01 checkpoint](#checkpoint-2026-12-01) |
 
 Task files for the dispatched runs are in the ignored `.worktrees/_inputs/<task>/TASK.md`.
 
