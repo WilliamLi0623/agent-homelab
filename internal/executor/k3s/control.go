@@ -174,7 +174,9 @@ func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.Executi
 		}
 	}
 	pod := pods.Items[0]
-	if (!initial && (pod.Kind != "Pod" || pod.APIVersion != "v1")) || (pod.Kind != "" && pod.Kind != "Pod") || (pod.APIVersion != "" && pod.APIVersion != "v1") {
+	// A list item may omit TypeMeta (the shared foreignType rule); a directly
+	// read Pod must name core/v1 Pod.
+	if (!initial && (pod.Kind != "Pod" || pod.APIVersion != "v1")) || pod.foreignType() {
 		return target, ErrWorkerControl
 	}
 	if pod.Metadata.Name == "" || !wp.ValidID(pod.Metadata.UID) || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": in.Spec.TaskID, "attempt_id": in.Spec.AttemptID, "executor": executorName, controlSpecLabel: controlDigestLabel(in.Binding.SpecSHA256)}) || sameRoute(observedRouteLabels(pod.Metadata.Labels), route) != nil {

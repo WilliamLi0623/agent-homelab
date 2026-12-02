@@ -158,10 +158,17 @@ type kJob struct {
 		Failed    int `json:"failed"`
 	} `json:"status"`
 }
-type kPod struct {
+
+// podTypeMeta is a Pod object's own type metadata. List items may omit it;
+// foreignType is the single item rule every Pod list consumer applies.
+type podTypeMeta struct {
 	Kind       string `json:"kind"`
 	APIVersion string `json:"apiVersion"`
-	Metadata   struct {
+}
+
+type kPod struct {
+	podTypeMeta
+	Metadata struct {
 		Name            string            `json:"name"`
 		UID             string            `json:"uid"`
 		Namespace       string            `json:"namespace"`
@@ -176,7 +183,7 @@ type kPod struct {
 
 // foreignType reports a Pod object that explicitly names another kind or API
 // version. List items may omit TypeMeta; an explicit foreign one is no evidence.
-func (p kPod) foreignType() bool {
+func (p podTypeMeta) foreignType() bool {
 	return (p.Kind != "" && p.Kind != "Pod") || (p.APIVersion != "" && p.APIVersion != "v1")
 }
 

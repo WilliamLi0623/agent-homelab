@@ -53,6 +53,11 @@ func TestUnprovenPodListKeepsReleaseIntentAndClaimAcrossReopen(t *testing.T) {
 		{"empty", ""}, {"null", "null"}, {"missing_items", `{}`}, {"null_items", `{"kind":"PodList","apiVersion":"v1","items":null}`},
 		{"duplicate", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}],"items":[]}`},
 		{"unicode_alias", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}],"itemſ":[]}`},
+		// R2-B1: an item that explicitly names another kind or API version is
+		// not a Pod, with or without a DaemonSet exemption.
+		{"foreign_item_kind", `{"kind":"PodList","apiVersion":"v1","items":[{"kind":"Node","apiVersion":"v1","metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}]}`},
+		{"foreign_item_version", `{"kind":"PodList","apiVersion":"v1","items":[{"kind":"Pod","apiVersion":"batch/v1","metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}]}`},
+		{"foreign_item_daemonset", `{"kind":"PodList","apiVersion":"v1","items":[{"kind":"Node","apiVersion":"v1","metadata":{"name":"pod","namespace":"default","uid":"uid","ownerReferences":[{"kind":"DaemonSet","name":"ds","uid":"ds-uid"}]},"status":{"phase":"Running"}}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, path, task, attempt := p18Fixture(t)

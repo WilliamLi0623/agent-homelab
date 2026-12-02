@@ -75,6 +75,9 @@ func (e podListEvidence) complete(itemsPresent bool) bool {
 type podListResponse struct {
 	podListEvidence
 	Items []struct {
+		// Retained so an item that explicitly names another kind or API
+		// version is refused instead of being read as a Pod.
+		podTypeMeta
 		Metadata struct {
 			Name            string            `json:"name"`
 			Namespace       string            `json:"namespace"`
@@ -421,6 +424,11 @@ func (r *KubernetesRuntime) podsOnNode(ctx context.Context, node string) ([]podR
 	}
 	pods := make([]podReference, 0, len(response.Items))
 	for _, item := range response.Items {
+		// Checked before any reference or exemption is derived: an explicit
+		// non-Pod item is no evidence, so the drain stays unresolved.
+		if item.foreignType() {
+			return nil, fmt.Errorf("%w: drain Pod list contains an item of another kind or API version", ErrUnknown)
+		}
 		pod := podReference{Namespace: item.Metadata.Namespace, Name: item.Metadata.Name, UID: item.Metadata.UID, Phase: item.Status.Phase}
 		_, pod.Mirror = item.Metadata.Annotations["kubernetes.io/config.mirror"]
 		for _, owner := range item.Metadata.OwnerReferences {
