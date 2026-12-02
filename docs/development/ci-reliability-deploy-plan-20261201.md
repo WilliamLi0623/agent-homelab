@@ -257,3 +257,35 @@ old code restores its limitations and also requires reverting the new workflow
 cache prerequisite if incompatible.
 Never delete snapshots, rewrite history, replay UNKNOWN, weaken witness timing,
 or automatically clear an old veto to complete this rollout.
+
+## RELBIND addendum, 2026-12-02 — not executed
+
+Include the reviewed `admission.py`, `host-admission.sh` and `runner-reset.sh`
+as one coherent bundle in steps 5–10. The guest now persists RELEASING before
+marker publication and RELEASED only afterwards, retains revocation reasons,
+and records start permission before the privileged precheck succeeds. The host
+uses a bound read-only unused-revocation proof and retains a veto directing the
+next full reset. Neither half of this protocol should be installed alone.
+The existing units/drop-in remain required, including the privileged `--check`,
+monitor timer and failure hold. Old records cannot prove an unused start;
+upgrading files does not grant them automatic settlement authority.
+
+The guest file is part of the baseline snapshot. Verify its exact hash in the
+new newest baseline and again after the first rollback; copying it only to the
+running guest loses the fix at the next reset. Keep all old snapshots and
+receipts. Step 7's separately reviewed baseline-transition gate still applies;
+this addendum does not authorize a snapshot change or renewed bootstrap.
+
+Before live acceptance, rehearse in the synthetic guest: monitor contention
+between consumed record and marker, interruption before final commit, legitimate
+hold/expiration between successful delivery and read-back, and clean next-cycle
+reset with distinct session/token. Require zero runner starts for the settled
+revocation, no duplicate release, retained veto before pending removal, and a
+new full cycle on the next invocation. Dirty/gapped/stale or changed-generation
+witness, started unit, wrong binding, UNKNOWN stop/delivery/start and old pending
+must stay latched. Positive clean release must still start exactly once.
+Retain correlated monitor/failure/reset journals and exact record/file hashes
+through the 20-run/seven-day acceptance period. A sandbox test pass is not live
+acceptance or evidence that either historical incident's precise predicate is
+known. Use the runbook's RELBIND recovery procedure for old latches; never replay
+the original release or clear a veto to force rollout.
