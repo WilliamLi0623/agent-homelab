@@ -2217,6 +2217,30 @@ else:
     print('held:synthetic')
 '''.replace('BUSY', repr(busy)), 0.65)
 
+    def test_worker_reprobe_bounds_escaped_stdout_holder(self):
+        self.prepare_observation("""
+import os, pathlib, signal, time
+base = pathlib.Path(os.environ['RUNNER_CASE'])
+if os.fork() == 0:
+    os.setsid()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    (base / 'escaped-pid').write_text(str(os.getpid()))
+    time.sleep(1.5)
+    os._exit(0)
+print('absent', flush=True)
+""", .65)
+        self.helper.write_text(self.helper.read_text().replace('budget_us=5000000', 'budget_us=650000'))
+        start = time.monotonic()
+        result = subprocess.run(self.observation_command(mode='--worker-probe'),
+            env=self.observation_env(RUNNER_DIR='/opt/runner', RUNNER_UID='1001'),
+            capture_output=True, timeout=3)
+        elapsed = time.monotonic() - start
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(result.stdout, b'')
+        self.assertLess(elapsed, 1.2)
+        pid = (self.base / 'escaped-pid').read_text()
+        self.assertFalse(Path('/proc', pid).exists(), 'escaped transport descendant survived')
+
     def test_busy_attempt_reaped_before_retry_and_stalled_retry_reaped_on_return(self):
         self.prepare_lingering_transport(busy=True)
         self.assert_lifecycle(self.measure_lifecycle(('earlier', 'retry')), 124, 2)

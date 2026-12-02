@@ -154,6 +154,10 @@ def incarnation(entry):
     return fields[1], fields[19]
 
 
+class ProcessChanged(ValueError):
+    """An executable retry crossed a process incarnation; never authenticate it."""
+
+
 class ExeReads:
     """Retry EACCES with one lazy deadline shared by every exe in a scan."""
 
@@ -179,7 +183,7 @@ class ExeReads:
                     raise error
                 time.sleep(min(0.005, remaining))
                 if before != incarnation(entry):
-                    raise ValueError('process identity changed during exe retry')
+                    raise ProcessChanged('process identity changed during exe retry')
                 try:
                     value = link.resolve(strict=True) if resolve else os.readlink(link)
                 except PermissionError as retry_error:
@@ -190,10 +194,10 @@ class ExeReads:
                 except (FileNotFoundError, ProcessLookupError):
                     # Missing exe still needs the caller's full exit proof.
                     if before != incarnation(entry):
-                        raise ValueError('process identity changed during exe retry')
+                        raise ProcessChanged('process identity changed during exe retry')
                     raise
                 if before != incarnation(entry):
-                    raise ValueError('process identity changed during exe retry')
+                    raise ProcessChanged('process identity changed during exe retry')
                 return value
 
 
@@ -349,7 +353,19 @@ def workers(expected=None, proc=None, expected_uid=None):
             # do not open/parse stat for every build subprocess. This is only a
             # prefilter, never the executable used to authenticate a Worker.
             try:
-                candidate = exe_reads.read(entry + '/exe')
+                try:
+                    candidate = exe_reads.read(entry + '/exe')
+                except ProcessChanged:
+                    # Only the unclassified prefilter may discard its old pin.
+                    # A fresh, stable non-runner executable proves this entry
+                    # unrelated; it never authenticates a Worker or its parent.
+                    current = Path(entry)
+                    fresh = incarnation(current)
+                    candidate = os.readlink(current / 'exe')
+                    if (fresh != incarnation(current) or
+                            Path(candidate.removesuffix(' (deleted)')).name in
+                            ('Runner.Worker', 'Runner.Listener')):
+                        raise
             except (FileNotFoundError, ProcessLookupError):
                 candidate = None  # Still requires a complete exit/group proof.
             if (candidate is not None and candidate.rsplit('/', 1)[-1]

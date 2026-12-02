@@ -191,6 +191,57 @@ class TransientExe(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'identity changed'):
                         module.workers()
 
+    def test_unrelated_identity_change_during_prefilter_can_be_reclassified(self):
+        for busy in (False, True):
+            with self.subTest(busy=busy):
+                case = self.fixture()
+                entry = case.process('101', case.binary)
+                found = {case.worker_pair()[1].name} if busy else set()
+                module = case.helper()
+                original = (entry / 'stat').read_text()
+                def reuse():
+                    (entry / 'stat').write_text(original.rstrip().rsplit(' ', 1)[0] + ' 999\n')
+                case.retry_clock(module, reuse)
+                self.denial(entry / 'exe', failures=1)
+                self.assertEqual(module.workers(), found)
+
+    def test_prefilter_reclassification_cannot_hide_worker_or_listener(self):
+        for name in ('Runner.Worker', 'Runner.Listener'):
+            with self.subTest(name=name):
+                case = self.fixture()
+                entry = case.process('101', case.binary)
+                module = case.helper()
+                original = (entry / 'stat').read_text()
+                def reuse():
+                    (entry / 'stat').write_text(original.rstrip().rsplit(' ', 1)[0] + ' 999\n')
+                    (entry / 'exe').unlink()
+                    (entry / 'exe').symlink_to(case.install / 'bin' / name)
+                case.retry_clock(module, reuse)
+                self.denial(entry / 'exe', failures=1)
+                with self.assertRaisesRegex(ValueError, 'identity changed'):
+                    module.workers()
+
+    def test_prefilter_fresh_read_rejects_second_identity_change(self):
+        for busy in (False, True):
+            with self.subTest(busy=busy):
+                case = self.fixture()
+                entry = case.process('101', case.binary)
+                if busy:
+                    case.worker_pair()
+                module = case.helper()
+                record = entry / 'stat'
+                prefix = record.read_text().rstrip().rsplit(' ', 1)[0]
+
+                # First change enters the unclassified prefilter's fresh-read
+                # path. The unrelated executable is then read across ANOTHER
+                # incarnation change; it cannot establish absence or busy.
+                case.retry_clock(module, lambda: record.write_text(prefix + ' 999\n'))
+                reads = self.denial(entry / 'exe', failures=1,
+                                    after_read=lambda: record.write_text(prefix + ' 1000\n'))
+                with self.assertRaisesRegex(module.ProcessChanged, 'identity changed'):
+                    module.workers()
+                self.assertEqual(len(reads), 2)
+
     def test_many_entries_share_one_deadline_and_new_scan_gets_its_own(self):
         case = self.fixture()
         entries = [case.process(str(400 + i), case.binary) for i in range(40)]

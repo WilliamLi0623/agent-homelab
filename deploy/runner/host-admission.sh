@@ -5,6 +5,7 @@ ADMISSION=$STATE_DIR/admission-veto
 admission_identity=$(printf 'vmid=%s\nsnapshot=%s\nhostname=%s\nservice=%s\nrunner_dir=%s\nrunner_uid=%s' "$VMID" "$SNAPSHOT" "$EXPECT_HOSTNAME" "$GUEST_SERVICE" "$RUNNER_DIR" "$RUNNER_UID")
 admission_session=''
 admission_stop=''
+admission_closed_now=''
 validated_rootfs=''
 
 admission_record() {
@@ -32,7 +33,7 @@ admission_save() {
 }
 admission_guest() {
     case "${1:-}" in
-        --status|--session|--bootstrap-status) ;;
+        --status|--session|--bootstrap-status|--worker-probe) ;;
         *)
             # Mutations, including hold's durable revocation request, remain
             # single submissions even if the transport returns exit 75.
@@ -40,6 +41,10 @@ admission_guest() {
             return $? ;;
     esac
     local budget_us=100000000
+    if [[ $1 == --worker-probe ]]; then
+        [[ $# == 1 ]] || return 2
+        budget_us=5000000
+    fi
     local start start_us deadline_us reply status=0
     # Sample the same uptime source the supervisor and watchdog will read.
     IFS=' ' read -r start _ </proc/uptime || return 1
@@ -59,6 +64,20 @@ admission_guest() {
 }
 admission_observe() {
     local reply_fd observation_pid
+    local -a observation_command=(/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@")
+    if [[ ${1:-} == --worker-probe ]]; then
+        # Internal fixed read-only protocol; never forward this to admission.py.
+        observation_command=(/bin/bash -p -c '
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1" "$2"; then
+    printf busy
+else
+    rc=$?
+    [[ $rc == 10 ]] || exit 2
+    printf absent
+fi' _ "$RUNNER_DIR" "$RUNNER_UID")
+    fi
     exec 9>&-
     # Keep the reply capture separate from the coprocess completion pipe.
     exec {reply_fd}>&1 || return 1
@@ -390,7 +409,7 @@ if status == 0 or (status == 75 and reply):
     if os.write(1, frame) != len(frame):
         sys.exit(1)
 sys.exit(status)
-'               "$start" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" \
+'               "$start" "$budget_us" "$VMID" -- "${observation_command[@]}" \
                 3>&1 >&"$reply_fd" {reply_fd}>&- {completion_fd}<&- </dev/null
         } &
         exec >&- {completion_fd}<&-
@@ -466,6 +485,7 @@ admission_close() {
     intent stop-runner
     stop_runner
     admission_confirm
+    admission_closed_now=yes
     log 'admission CLOSED: managed runner inactive; Worker absence not yet established'
     rm -- "$PENDING" || exit 1
     sync -f "$STATE_DIR" || exit 1

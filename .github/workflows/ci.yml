@@ -1,56 +1,60 @@
-name: CI
-
+# One runner acquisition per run; every repository step retains explicit trust prerequisites.
+name: 'CI'
 on:
   push:
-    branches: [main]
+    branches:
+      - 'main'
   pull_request:
   workflow_dispatch:
-
 permissions:
-  contents: read
-
+  contents: 'read'
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-# Each worker requires an allowlisted actor and rerun actor. PRs additionally
-# require the same repository and OWNER association. Empty allowlist denies all.
-# Owner runner isolation/settings remain prerequisites: docs/ci-runner-hardening.md.
+  group: 'ci-${{ github.workflow }}-${{ github.run_id }}'
+  cancel-in-progress: false
 jobs:
-  light:
-    if: >-
-      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-      github.event.pull_request.base.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'OWNER') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) }}
-    name: CI scope and light checks
-    runs-on: [self-hosted, Linux, X64]
+  required:
+    name: 'CI required result'
+    if: 'always()'
+    runs-on:
+      - 'self-hosted'
+      - 'Linux'
+      - 'X64'
     permissions:
-      contents: read
-    timeout-minutes: 45
-    outputs:
-      full: ${{ steps.decide.outputs.full }}
+      contents: 'read'
+    timeout-minutes: 180
+    env:
+      GOFLAGS: '-mod=readonly'
+      GOTOOLCHAIN: 'local'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check self-hosted runner trust policy
-        id: trust
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: /bin/bash -p scripts/check-ci-runner-policy.sh
-      - name: Decide full or light suite
-        id: decide
+          ref: '${{ github.event.pull_request.head.sha || github.sha }}'
+          fetch-depth: '0'
+          persist-credentials: 'false'
+        id: 'submitted'
+        if: |
+          ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
+          contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
+          ((github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
+          github.event.pull_request.base.repo.full_name == github.repository &&
+          github.event.pull_request.author_association == 'OWNER') ||
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          github.event_name == 'workflow_dispatch')) }}
+        timeout-minutes: 5
+      - name: 'Check self-hosted runner trust policy'
+        id: 'trust'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
+        if: 'always() && steps.submitted.outcome == ''success'''
+        timeout-minutes: 3
+      - name: 'Decide full or light suite'
+        id: 'decide'
         timeout-minutes: 3
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+          EVENT_NAME: '${{ github.event_name }}'
+          BASE_REF: '${{ github.base_ref }}'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           # Remember graft overrides before clearing every inherited Git setting.
           inherited_grafts=${GIT_GRAFT_FILE+x}
@@ -124,29 +128,39 @@ jobs:
             *) exit 1 ;;
           esac
           printf 'full=%s\n' "$full" >> "$GITHUB_OUTPUT"
-      # Each independent check uses its own prerequisite after trust validation.
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        id: scanner_go
-        if: always() && steps.trust.outcome == 'success'
+        if: 'always() && steps.trust.outcome == ''success'''
+      - name: 'Require baked Go toolchain'
+        id: 'toolchain'
+        if: 'always() && steps.trust.outcome == ''success'''
+        timeout-minutes: 1
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: |
+          # The baseline must contain the exact toolcache entry; never fall back to download.
+          cache=${RUNNER_TOOL_CACHE:?runner toolcache required}
+          [ -f "$cache/go/1.24.11/x64.complete" ]
+          [ "$("$cache/go/1.24.11/x64/bin/go" version)" = 'go version go1.24.11 linux/amd64' ]
+      - uses: 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff'
+        id: 'scanner_go'
+        if: 'always() && steps.toolchain.outcome == ''success'''
         timeout-minutes: 3
         with:
-          # Match the Go toolchain in the Go build, vet and test job.
           go-version: '1.24.11'
-          cache: false
-      - name: Install pinned secret scanner
-        id: scanner_install
-        if: always() && steps.scanner_go.outcome == 'success'
+          cache: 'true'
+          check-latest: 'false'
+      - name: 'Install pinned secret scanner'
+        id: 'scanner_install'
+        if: 'always() && steps.scanner_go.outcome == ''success'''
         timeout-minutes: 8
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
-      - name: Scan submitted commit range
-        if: always() && steps.scanner_install.outcome == 'success'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: 'go install github.com/zricethezav/gitleaks/v8@v8.30.1'
+      - name: 'Scan submitted commit range'
+        if: 'always() && steps.scanner_install.outcome == ''success'''
         timeout-minutes: 5
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          BASE_REF: ${{ github.base_ref }}
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+          EVENT_NAME: '${{ github.event_name }}'
+          PUSH_BEFORE: '${{ github.event.before }}'
+          BASE_REF: '${{ github.base_ref }}'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           # Remember graft overrides before clearing every inherited Git setting.
           inherited_grafts=${GIT_GRAFT_FILE+x}
@@ -204,17 +218,19 @@ jobs:
             *) exit 1 ;;
           esac
           gitleaks git --redact --no-banner --log-opts="$range" --gitleaks-ignore-path=.github/workflows/.gitleaksignore .
-      - name: Check repository public hygiene
-        if: always() && steps.trust.outcome == 'success'
+        id: 'scan'
+      - name: 'Check repository public hygiene'
+        if: 'always() && steps.trust.outcome == ''success'''
         timeout-minutes: 3
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: bash scripts/check-public-hygiene.sh
-      - name: Check pull request commit identity
-        if: always() && steps.trust.outcome == 'success' && github.event_name == 'pull_request'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: 'bash scripts/check-public-hygiene.sh'
+        id: 'hygiene'
+      - name: 'Check pull request commit identity'
+        if: 'always() && steps.trust.outcome == ''success'' && github.event_name == ''pull_request'''
         timeout-minutes: 3
         env:
-          BASE_REF: ${{ github.base_ref }}
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+          BASE_REF: '${{ github.base_ref }}'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           # Remember graft overrides before clearing every inherited Git setting.
           inherited_grafts=${GIT_GRAFT_FILE+x}
@@ -251,105 +267,41 @@ jobs:
           head_id=$(commit_id HEAD) || exit 1
           range="$base_id..$head_id"
           bash scripts/check-commit-identity.sh "$range"
-
-  event:
-    if: >-
-      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-      github.event.pull_request.base.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'OWNER') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) }}
-    name: Hermes profile structure and UI
-    runs-on: [self-hosted, Linux, X64]
-    permissions:
-      contents: read
-    timeout-minutes: 30
-    steps:
-      # The default checkout selects the synthetic merge commit on pull_request.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: 'identity'
+      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
         timeout-minutes: 5
         with:
-          persist-credentials: false
-      - name: Check self-hosted runner trust policy
-        id: trust
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: /bin/bash -p scripts/check-ci-runner-policy.sh
-      - name: 'Install pinned test parser'
-        id: profile_parser
-        if: always() && steps.trust.outcome == 'success'
-        timeout-minutes: 3
+          persist-credentials: 'false'
+        id: 'merge_checkout'
+        if: 'always() && steps.trust.outcome == ''success'''
+      - name: 'Check self-hosted runner trust policy'
+        id: 'merge_trust'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
+        if: 'always() && steps.merge_checkout.outcome == ''success'''
+        timeout-minutes: 3
+      - name: 'Install pinned test parser'
+        id: 'profile_parser'
+        if: 'always() && steps.merge_trust.outcome == ''success'''
+        timeout-minutes: 3
         run: |
           python3 -m venv "$RUNNER_TEMP/wp9-python"
           "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check -r tests/requirements.txt
-      - name: 'Validate Hermes template structure and synthetic artifacts'
-        if: always() && steps.profile_parser.outcome == 'success'
-        timeout-minutes: 2
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+      - name: 'Validate Hermes template structure and synthetic artifacts'
+        if: 'always() && steps.profile_parser.outcome == ''success'''
+        timeout-minutes: 2
         run: '"$RUNNER_TEMP/wp9-python/bin/python" tests/profiles/validate_templates.py'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        id: ui_node
-        if: always() && steps.trust.outcome == 'success'
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        working-directory: ui
-        id: ui_dependencies
-        if: always() && steps.ui_node.outcome == 'success'
-        timeout-minutes: 5
-        run: npm ci --no-audit --no-fund
-      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        working-directory: ui
-        if: always() && steps.ui_dependencies.outcome == 'success'
-        timeout-minutes: 4
-        run: npm test -- --run
-      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        working-directory: ui
-        if: always() && steps.ui_dependencies.outcome == 'success'
-        timeout-minutes: 5
-        run: npm run build
-
-  go:
-    needs: light
-    if: >-
-      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-      github.event.pull_request.base.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'OWNER') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) && needs.light.outputs.full != 'false' }}
-    name: Go build, vet and test
-    runs-on: [self-hosted, Linux, X64]
-    permissions:
-      contents: read
-    # Include the supported-package run after the full Go suite.
-    timeout-minutes: 35
-    env:
-      GOFLAGS: -mod=readonly
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Check self-hosted runner trust policy
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: /bin/bash -p scripts/check-ci-runner-policy.sh
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        id: go_setup
-        with:
-          # go.mod requires 1.22; the last Linux pass used the 1.24 line (1.24.7).
-          # 1.24.11 also meets gitleaks v8.30.1's minimum without a toolchain upgrade.
-          # Local Windows Go 1.27.0 is not evidence for the Linux runner.
-          go-version: '1.24.11'
-          cache: true
-      - name: Check OpenSSH test dependencies
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        id: 'profile'
+      - name: 'Test ci contracts'
+        run: '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        id: 'python_contracts'
+        if: 'always() && steps.profile_parser.outcome == ''success'' && steps.decide.outputs.full != ''false'''
+        timeout-minutes: 30
+      - name: 'Check OpenSSH test dependencies'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           case "${GITHUB_WORKSPACE:-}" in
             *$'\n'*|*$'\r'*)
@@ -407,119 +359,128 @@ jobs:
                 ;;
             esac
           done
-      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: go build ./...
-      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
-        run: go vet ./...
-      # Limit full Go test CPU contention with the runner's job witness; measured effect pending.
-      - shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+        id: 'openssh'
+        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'''
+        timeout-minutes: 1
+      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: 'go build ./...'
+        id: 'go_build'
+        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'' && steps.openssh.outcome == ''success'''
+        timeout-minutes: 5
+      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        run: 'go vet ./...'
+        id: 'go_vet'
+        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'' && steps.openssh.outcome == ''success'''
+        timeout-minutes: 5
+      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         timeout-minutes: 20
         run: |
           umask 022
           go test -p 4 ./... -count=1
+        id: 'go_test'
+        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'' && steps.openssh.outcome == ''success'''
       - name: 'Test supported packages with umask 077'
-        if: always() && steps.go_setup.outcome == 'success'
+        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'' && steps.openssh.outcome == ''success'''
         timeout-minutes: 11
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: |
           umask 077
           go test ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=10m
-
-  # WP-9 covers the supported ops, bridge and scorer packages.
-  race:
-    needs: light
-    if: >-
-      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-      github.event.pull_request.base.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'OWNER') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) && needs.light.outputs.full != 'false' }}
-    name: 'Go race detector (ops, bridge and scorer packages)'
-    runs-on: [self-hosted, Linux, X64]
-    permissions:
-      contents: read
-    # 25m gives 150% headroom over the observed 600s timeout; allow 10m for setup.
-    timeout-minutes: 35
-    steps:
-      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
-        with:
-          persist-credentials: false
-      - name: 'Check self-hosted runner trust policy'
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
-      - uses: 'actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff'
-        with:
-          go-version: '1.24.11'
-          cache: true
+        id: 'go_umask'
       - name: 'Run bounded ops, bridge and scorer race suite'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
         run: 'go test -race ./internal/opsmcp ./cmd/homelab-ops-mcp ./internal/responsesbridge ./cmd/responses-bridge ./internal/evalscore ./cmd/homelab-eval-score -count=1 -timeout=25m'
-    env:
-      GOFLAGS: '-mod=readonly'
-
-  python-contracts:
-    needs: light
-    if: >-
-      ${{ always() && (contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.actor)) &&
-      contains(format(',{0},', vars.CI_TRUSTED_ACTORS), format(',{0},', github.triggering_actor)) &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
-      github.event.pull_request.base.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'OWNER') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')) && needs.light.outputs.full != 'false' }}
-    name: 'Python and offline provisioning contracts'
-    runs-on: [self-hosted, Linux, X64]
-    permissions:
-      contents: read
-    timeout-minutes: 25
-    steps:
-      - uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
+        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        id: 'race'
+        if: 'always() && steps.merge_trust.outcome == ''success'' && steps.scanner_go.outcome == ''success'' && steps.decide.outputs.full != ''false'' && steps.openssh.outcome == ''success'''
+        timeout-minutes: 30
+      - uses: 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020'
+        id: 'ui_node'
+        if: 'always() && steps.merge_trust.outcome == ''success'''
         with:
-          persist-credentials: false
-      - name: 'Check self-hosted runner trust policy'
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'ui/package-lock.json'
+        timeout-minutes: 5
+      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        working-directory: 'ui'
+        id: 'ui_dependencies'
+        timeout-minutes: 5
+        if: 'always() && steps.ui_node.outcome == ''success'''
+        run: 'npm ci --no-audit --no-fund'
+      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        working-directory: 'ui'
+        timeout-minutes: 4
+        if: 'always() && steps.ui_dependencies.outcome == ''success'''
+        run: 'npm test -- --run'
+        id: 'ui_test'
+      - shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
+        working-directory: 'ui'
+        timeout-minutes: 5
+        if: 'always() && steps.ui_dependencies.outcome == ''success'''
+        run: 'npm run build'
+        id: 'ui_build'
+      - name: 'Require all reviewed step results'
+        id: 'result'
+        if: 'always()'
+        timeout-minutes: 1
         shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '/bin/bash -p scripts/check-ci-runner-policy.sh'
-      - name: 'Install pinned test parser'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/wp9-python"
-          "$RUNNER_TEMP/wp9-python/bin/python" -m pip install --disable-pip-version-check -r tests/requirements.txt
-      - name: 'Test ci contracts'
-        shell: '/bin/bash --noprofile --norc -p -e -o pipefail {0}'
-        run: '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py'
-
-  # Status comparison only on the shared runner; no repository code.
-  # Keep this exact required-check name and report even when workers skip.
-  required:
-    name: CI required result
-    if: always()
-    needs: [light, event, go, race, python-contracts]
-    runs-on: [self-hosted, Linux, X64]
-    permissions:
-      contents: none
-    timeout-minutes: 2
-    steps:
-      - name: Require all reviewed job results
         env:
-          LIGHT_RESULT: ${{ needs.light.result }}
-          EVENT_RESULT: ${{ needs.event.result }}
-          FULL: ${{ needs.light.outputs.full }}
-          GO: ${{ needs.go.result }}
-          RACE: ${{ needs.race.result }}
-          PYTHON: ${{ needs.python-contracts.result }}
-        shell: /bin/bash --noprofile --norc -p -e -o pipefail {0}
+          SUBMITTED: '${{ steps.submitted.outcome }}'
+          TRUST: '${{ steps.trust.outcome }}'
+          DECIDE: '${{ steps.decide.outcome }}'
+          TOOLCHAIN: '${{ steps.toolchain.outcome }}'
+          SCANNER_GO: '${{ steps.scanner_go.outcome }}'
+          SCANNER_INSTALL: '${{ steps.scanner_install.outcome }}'
+          SCAN: '${{ steps.scan.outcome }}'
+          HYGIENE: '${{ steps.hygiene.outcome }}'
+          IDENTITY: '${{ steps.identity.outcome }}'
+          MERGE_CHECKOUT: '${{ steps.merge_checkout.outcome }}'
+          MERGE_TRUST: '${{ steps.merge_trust.outcome }}'
+          PROFILE_PARSER: '${{ steps.profile_parser.outcome }}'
+          PROFILE: '${{ steps.profile.outcome }}'
+          PYTHON_CONTRACTS: '${{ steps.python_contracts.outcome }}'
+          OPENSSH: '${{ steps.openssh.outcome }}'
+          GO_BUILD: '${{ steps.go_build.outcome }}'
+          GO_VET: '${{ steps.go_vet.outcome }}'
+          GO_TEST: '${{ steps.go_test.outcome }}'
+          GO_UMASK: '${{ steps.go_umask.outcome }}'
+          RACE: '${{ steps.race.outcome }}'
+          UI_NODE: '${{ steps.ui_node.outcome }}'
+          UI_DEPENDENCIES: '${{ steps.ui_dependencies.outcome }}'
+          UI_TEST: '${{ steps.ui_test.outcome }}'
+          UI_BUILD: '${{ steps.ui_build.outcome }}'
+          FULL: '${{ steps.decide.outputs.full }}'
+          EVENT_NAME: '${{ github.event_name }}'
         run: |
-          fail() {
-            printf '%s\n' 'Required CI work did not satisfy the scope/result contract.' >&2
-            exit 1
+          failed=0
+          check() {
+            local name=$1 value=$2 optional=$3
+            case "$value" in
+              success) return ;;
+              skipped) if [ "$optional" = yes ]; then return; fi ;;
+            esac
+            case "$value" in
+              failure) printf '%s: failed\n' "$name" >&2 ;;
+              cancelled) printf '%s: cancelled after job acquisition\n' "$name" >&2 ;;
+              skipped|'') printf '%s: not started or prerequisite unavailable\n' "$name" >&2 ;;
+              *) printf '%s: invalid result\n' "$name" >&2 ;;
+            esac
+            failed=1
           }
-          [ "$LIGHT_RESULT" = success ] || fail
-          [ "$EVENT_RESULT" = success ] || fail
-          case "$FULL" in true|false) ;; *) fail ;; esac
-          for r in "$GO" "$RACE" "$PYTHON"; do
-            [ "$r" = success ] || { [ "$FULL" = false ] && [ "$r" = skipped ]; } || fail
+          case "$FULL" in true|false) ;; *) failed=1 ;; esac
+          for name in SUBMITTED TRUST DECIDE TOOLCHAIN SCANNER_GO SCANNER_INSTALL SCAN HYGIENE MERGE_CHECKOUT MERGE_TRUST PROFILE_PARSER PROFILE UI_NODE UI_DEPENDENCIES UI_TEST UI_BUILD; do
+            check "$name" "${!name}" no
           done
+          optional=no
+          case "$EVENT_NAME" in
+            pull_request) ;;
+            push|workflow_dispatch) optional=yes ;;
+            *) failed=1 ;;
+          esac
+          check IDENTITY "$IDENTITY" "$optional"
+          optional=no
+          [ "$FULL" != false ] || optional=yes
+          for name in PYTHON_CONTRACTS OPENSSH GO_BUILD GO_VET GO_TEST GO_UMASK RACE; do
+            check "$name" "${!name}" "$optional"
+          done
+          [ "$failed" = 0 ]

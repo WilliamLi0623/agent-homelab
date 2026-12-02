@@ -114,22 +114,6 @@ NON_DEPENDENCIES = {'cmd/agentd/retirement_test.go': [('const refusal = "agentd 
                                      ('"  printf \'docs/partial.md\\\\0\'\\n  exit 37\\nfi\\n"',
                                       1,
                                       'Synthetic Git tree/path data; no repository document is read.')],
- 'tests/ci/test_workflow_policy.py': [("('path skip', lambda w: w['on'].update(pull_request={'paths': "
-                                       "['docs/**']})),",
-                                       1,
-                                       'Workflow mutation data; no document is read.'),
-                                      ("('path ignore', lambda w: "
-                                       "w['on'].update(pull_request={'paths-ignore': ['docs/**']})),",
-                                       1,
-                                       'Workflow mutation data; no document is read.'),
-                                      ("('push path skip', lambda w: "
-                                       "w['on']['push'].update(paths=['docs/**'])),",
-                                       1,
-                                       'Workflow mutation data; no document is read.'),
-                                      ("('push path ignore', lambda w: "
-                                       "w['on']['push'].update({'paths-ignore': ['docs/**']})),",
-                                       1,
-                                       'Workflow mutation data; no document is read.')],
  'tests/contracts/test_recovery_manifest.py': [("'templates](../../deploy/hermes/README.md) retain their "
                                                 "independent gates.',",
                                                 1,
@@ -185,7 +169,7 @@ NON_DEPENDENCIES = {'cmd/agentd/retirement_test.go': [('const refusal = "agentd 
 
 
 def inert_contract():
-    steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['light']['steps']
+    steps = parse((ROOT / '.github/workflows/ci.yml').read_text())['jobs']['required']['steps']
     script = next(step for step in steps if step.get('id') == 'decide')['run']
     body = script.split('inert() {\n', 1)[1].split('\n}', 1)[0]
     rows = re.findall(r'^\s+([^\n]+)\) return ([01]) ;;$', body, flags=re.M)
