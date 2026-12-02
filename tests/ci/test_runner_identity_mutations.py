@@ -14,6 +14,8 @@ import test_runner_scan_cost as scan_cost
 # Each entry alters one safety decision and names a behavioral oracle. No source
 # substring assertion or syntax/runtime error is accepted as a mutant kill.
 IDENTITY_MUTANTS = [
+    ('prefilter-fresh-incarnation', 'fresh != incarnation(current) or', '',
+     'TransientExe', 'test_prefilter_fresh_read_rejects_second_identity_change'),
     ('decode-process-stat', "record = (entry / 'stat').read_bytes()",
      "record = (entry / 'stat').read_text(encoding='utf-8').encode('utf-8')",
      'WorkerIdentity', 'test_probe_identifies_worker_with_non_utf8_comm'),

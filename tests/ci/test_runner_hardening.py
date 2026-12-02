@@ -1292,7 +1292,7 @@ exit 99
         self.assertLess(closed, diag)
         self.assertIn('ALERT: Worker probe unknown', lines[diag + 1])
 
-    def test_probe_transport_status_matches_preimage(self):
+    def assert_probe_transport_status_matches_preimage(self, scenario, mode):
         # Host-observed status of the bounded guest exec, for every class of
         # reply; conclusive replies log nothing.
         cases = [('0-busy', "        print('busy'); sys.exit(0)\n", []),
@@ -1303,18 +1303,31 @@ exit 99
         cases += [('absent-then-1', "        print('absent'); sys.exit(1)\n", ['1'])]
         cases += [(f'helper-{code}', code, [] if code in (0, 10) else ['2']) for code in (0, 10, 1, 2, 126)]
         for label, probe, expected in cases:
-            for scenario in ('', 'clean'):
-                for mode in ('--live', '--dry-run'):
-                    with self.subTest(case=label, witness=scenario or 'dirty', mode=mode):
-                        body = self.guest_helper(probe) if isinstance(probe, int) else probe
-                        self.diagnostic_pct(probe=body)
-                        result, calls, events, state = self.assert_matches_preimage(expected, mode, scenario)
-                        if expected:
-                            self.assertEqual(result.returncode, 1, result.stderr)
-                            self.assertIn('REFUSE: Worker probe unknown', result.stderr)
-                            if mode == '--live':
-                                self.assertIn('admission-veto', state)
-                                self.assert_diagnostic_after_closure(events)
+            with self.subTest(case=label, witness=scenario or 'dirty', mode=mode):
+                body = self.guest_helper(probe) if isinstance(probe, int) else probe
+                self.diagnostic_pct(probe=body)
+                result, calls, events, state = self.assert_matches_preimage(expected, mode, scenario)
+                if expected:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn('REFUSE: Worker probe unknown', result.stderr)
+                    if mode == '--live':
+                        self.assertIn('admission-veto', state)
+                        self.assert_diagnostic_after_closure(events)
+
+    # Keep all 16 replies x 2 witness states x 2 modes x 2 source arms.
+    # Four independently scheduled fixtures avoid a 128-invocation serial tail
+    # in the two-worker contract pool. The watchdog and worker budget stay fixed.
+    def test_probe_transport_status_matches_preimage_dirty_live(self):
+        self.assert_probe_transport_status_matches_preimage('', '--live')
+
+    def test_probe_transport_status_matches_preimage_clean_live(self):
+        self.assert_probe_transport_status_matches_preimage('clean', '--live')
+
+    def test_probe_transport_status_matches_preimage_dirty_dry_run(self):
+        self.assert_probe_transport_status_matches_preimage('', '--dry-run')
+
+    def test_probe_transport_status_matches_preimage_clean_dry_run(self):
+        self.assert_probe_transport_status_matches_preimage('clean', '--dry-run')
 
     def test_witness_reads_add_no_diagnostic(self):
         # dirty_state is byte-identical to the base: no line, same behavior.

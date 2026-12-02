@@ -222,3 +222,24 @@ missed witness coverage, prove what an unknown mutation did, or renew a consumed
 release. This patch prevents a narrowly bounded transient observation from creating
 that outcome during a known closure; it does not heal old latches. Remaining
 latches follow owner reconciliation, with original records preserved.
+
+## Evidence since writing
+
+The owner supplied a later host-journal observation after the PR #186 diagnostic
+was deployed: at **2026-12-01 22:47:53Z** the resetter logged
+`diagnostic read=worker-probe transport=2`, followed by `Worker probe unknown`.
+For this incident the guest helper itself exited 2; this was not a transport
+failure. The next timer tick, three minutes later, proceeded with a normal dirty
+reset without manual recovery. These are supplied observations, not fresh live
+probes from this offline follow-up.
+
+This confirms a helper-side inconclusive probe occurred and that this particular
+refusal did not become a persistent manual-recovery latch. It narrows the failure
+layer but does not identify the helper exception, prove the unrelated-process
+identity race caused it, or explain which retained state allowed the next tick.
+PR #186's diagnostic deployment does not establish deployment or effectiveness of
+the CIFIX1 re-observation/helper changes. A later ordinary reset is not evidence
+of an in-invocation re-observation, automatic clearing of an old veto, or safe
+replay of UNKNOWN. Exact installed hashes, original task/receipt state and guest
+exception traces remain necessary; A01/C-01 and the 20-run/seven-day acceptance
+gates stay open.

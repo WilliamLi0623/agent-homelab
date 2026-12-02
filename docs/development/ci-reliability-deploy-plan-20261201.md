@@ -79,7 +79,12 @@ Before step 3, the owner pauses workflow submissions and verifies the guest
    progress and observer marker records before any baseline preparation.
    Abort on a continuing job or an unclean observer exit that is unexplained.
 
-5. **Install one coherent reviewed stack while held.** Stage files and SHA-256
+5. **Install one coherent reviewed stack while held.** Before replacement,
+   preserve hash-verified copies of every affected host/guest file outside the
+   guest's rollback disk, including scripts, configurations, units and drop-ins.
+   Record original absent paths, ownership/modes/ACLs and unit enablement. Missing
+   or mismatched backups block installation and the nondeleting recovery path.
+   Stage files and SHA-256
    manifest outside the guest's rollback disk and verify them against the
    reviewed export. The host bundle is `common.sh`, `host-admission.sh`,
    `runner-reset.sh`; the guest bundle is `common.sh`, `worker_identity.py`,
@@ -232,7 +237,23 @@ unknown mutation stops acceptance and leaves admission held. Capture the traces
 listed in the analysis. Timer-disable and any restorative action get their own
 owner confirmation, durable intent and authoritative read-back. Recovery may
 select the retained old snapshot and matched old host/guest bundle only after
-all unknown operations are settled; that restores old limitations and also
-requires rolling back the new workflow cache prerequisite if incompatible.
+all unknown operations are settled **and only while that snapshot is newest**.
+After step 8 creates NEW_BASELINE, this ZFS rootfs refuses rollback to the older
+snapshot. Returning directly to it would require deleting the newer snapshot(s),
+which requires the owner's immediate explicit confirmation of each exact deletion;
+this plan grants none and does not propose deletion or forced rollback.
+
+The fix-forward path is the coherent-stack runbook's
+[nondeleting recovery procedure](../runbooks/runner-main-stack-deploy.md#nondeleting-recovery-of-the-pre-b-stack-onto-a-new-baseline):
+preserve the failed rollout's evidence and every snapshot, keep admission closed,
+settle original operations, restore the matched host/guest files and metadata from
+verified external backups, then capture a distinct **new newest recovery baseline**
+and bind configuration to it. Prepare the reviewed recovery record for this
+installation before acting; that historical procedure's pre-B service layout is
+not permission to remove this installation's admission controls. The baseline
+transition gate in step 7 still applies. Each live restoration/capture/release
+requires its own intent, single submission and authoritative read-back. Restoring
+old code restores its limitations and also requires reverting the new workflow
+cache prerequisite if incompatible.
 Never delete snapshots, rewrite history, replay UNKNOWN, weaken witness timing,
 or automatically clear an old veto to complete this rollout.
