@@ -499,7 +499,7 @@ class AdmissionGuest(AdmissionTestCase):
         original = self.gate.write
         def crash(path, value):
             if path == self.marker:
-                self.assertEqual(self.record()['phase'], 'RELEASED')
+                self.assertEqual(self.record()['phase'], 'RELEASING')
                 raise OSError('synthetic delivery crash')
             original(path, value)
         with mock.patch.object(self.gate, 'write', crash):

@@ -301,6 +301,12 @@ fi
 validate_target
 [[ $(guest_state) == running ]] || refuse 'container must already be running'
 dirty=$(dirty_state)
+# A proven unused revocation consumes this boot even when the counter is zero.
+# Historical CLOSED records have no unused binding and keep their old behavior.
+if [[ $dirty == clean && -n $admission_unused ]]; then
+    if [[ $mode == --live ]]; then admission_confirm; fi
+    dirty=dirty
+fi
 if [[ $dirty != clean && $dirty != authorized ]]; then admission_close; fi
 [[ $dirty != mismatch ]] || refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline'
 idle=yes
