@@ -1708,5 +1708,812 @@ class TmpfsMountTests(unittest.TestCase):
         opened.assert_not_called()
 
 
+class MinimalJITTests(unittest.TestCase):
+    """JIT2: real parser/policy/journal with a separately tracked remote world."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('jit2_driver', ROOT / 'deploy/runner/runner_jit_minimal.py')
+        self.m = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = self.m
+        spec.loader.exec_module(self.m)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'slot.jsonl'
+        m = self.m
+        self.cert = m.Certificate('fixture/scratch', 19, 20, 242,
+                                  '00000000-0000-4000-8000-000000000001',
+                                  m.Target(241, 'pve-node', 'pool:subvol-241-disk-0',
+                                           'a' * 64, 'jit-scratch-baseline', 1234,
+                                           'jit-scratch-' + 'b' * 32, 'c' * 64,
+                                           'd' * 64, 'e' * 64), '100:1:101', 'f' * 40, 7, 9)
+        m.Journal.initialize(self.path, self.cert)
+        # Bulk combinatorial tests exercise actual append/read and injected
+        # persistence outcomes. Dedicated syscall tests cover real fsync below.
+        sync = mock.patch.object(m, 'fsync', return_value=None)
+        sync.start()
+        self.addCleanup(sync.stop)
+        self.world = self.World(self)
+
+    class ModelInvariant(BaseException):
+        pass
+
+    class World:
+        def __init__(self, case):
+            self.case, self.calls, self.approvals = case, [], []
+            self.outstanding, self.created, self.dispatched = set(), set(), []
+            self.inject = lambda request, reply: reply
+            self.before = lambda request: None
+            self.after_approval = lambda phase: None
+            self.boot = case.cert.boot
+            self.started = self.delivered = self.released = self.exited = self.restored = False
+            self.power = 'running'
+            self.max_outstanding = 0
+            self.bad_before_dispatch = False
+
+        def approve(self, request):
+            self.approvals.append(request.phase)
+            self.after_approval(request.phase)
+            return True
+
+        def __call__(self, request):
+            try:
+                return self.perform(request)
+            except AssertionError:
+                raise self.case.ModelInvariant('remote model invariant') from None
+
+        def perform(self, request):
+            m, case = self.case.m, self.case
+            p, op = request.phase, request.operation
+            # The model inspects disk independently, before *every* remote call.
+            rows = [json.loads(line) for line in case.path.read_text().splitlines()]
+            self.case.assertEqual(rows[-1]['state'], 'acting' if request.mutation else 'observing')
+            self.case.assertEqual(rows[-1]['nonce'], request.nonce)
+            self.before(request)
+            self.calls.append(request)
+            status = 200
+            data = None
+            target = dict(vars(case.cert.target))
+            target['snapshot_config_time'] = case.cert.target.snapshot_time
+            target['attachments'] = []
+            target['unprivileged'] = True
+            local = dict(target=target, boot=self.boot, generation=request.generation,
+                         runner_id=request.runner, worker=False, witness=0,
+                         unit='stopped', listener=False, delivered=False, exit=False,
+                         job=case.cert.job, head=case.cert.head)
+            if op == 'local':
+                local['delivered'] = self.delivered
+                if self.started and not self.released:
+                    local.update(unit='running', listener=True)
+                if self.released:
+                    self.exited = True  # independent remote completion after release
+                    local.update(exit=True, witness=1, delivered=True)
+                data = local
+            elif op == 'scope':
+                data = dict(id=case.cert.repository_id, full_name=case.cert.repository, private=True)
+            elif op == 'token':
+                status = 201
+                data = dict(token='synthetic-token', expires_in=3600,
+                            repository_ids=[case.cert.repository_id], permissions={'administration': 'write'})
+            elif op == 'list':
+                data = dict(total_count=len(self.outstanding), runners=[
+                    dict(id=rid, name=request.name, status='offline', busy=False)
+                    for rid in sorted(self.outstanding)])
+            elif op == 'register':
+                case.assertEqual(self.outstanding, set(), 'second outstanding registration')
+                rid = 100 + request.generation
+                self.restored = False
+                self.created.add((request.generation, rid))
+                self.outstanding.add(rid)
+                self.max_outstanding = max(self.max_outstanding, len(self.outstanding))
+                status = 201
+                data = dict(runner=dict(id=rid, name=request.name, status='offline', busy=False),
+                            encoded_jit_config='c3ludGhldGlj')
+            elif op == 'runner':
+                if request.runner not in self.outstanding:
+                    status, data = 404, {}
+                else:
+                    data = dict(id=request.runner, name=request.name, busy=False,
+                                status='online' if p in (m.Phase.QUALIFY_ID, m.Phase.RELEASE_ID) else 'offline')
+            elif op in ('deliver', 'start', 'release', 'shutdown', 'boot'):
+                case.assertIn((request.generation, request.runner), self.created)
+                if op == 'release':
+                    case.assertTrue(self.started and self.delivered and not self.released)
+                    self.released = True
+                    case.assertFalse(self.bad_before_dispatch)
+                    self.dispatched.append(request.generation)
+                if op == 'deliver':
+                    case.assertFalse(self.started)
+                    self.delivered = True
+                if op == 'start':
+                    case.assertTrue(self.delivered)
+                    self.started = True
+                if op == 'shutdown':
+                    case.assertTrue(self.started and self.exited)
+                    self.power = 'stopped'
+                if op == 'boot':
+                    case.assertTrue(self.restored and self.power == 'stopped')
+                    self.started = self.delivered = self.released = self.exited = False
+                    self.power = 'running'
+                    self.boot = f'00000000-0000-4000-8000-{request.generation + 1:012x}'
+                data = dict(generation=request.generation, runner_id=request.runner,
+                            nonce=request.nonce, target=target, boot=request.boot,
+                            job=case.cert.job, head=case.cert.head)
+            elif op == 'stopped':
+                data = dict(target=target, power=self.power)
+            elif op == 'rollback':
+                case.assertTrue(self.power == 'stopped' and self.started and self.exited)
+                self.restored = True
+                case.assertIn((request.generation, request.runner), self.created)
+                data = dict(task='fixture-task-' + str(request.generation), target=target,
+                            generation=request.generation, nonce=request.nonce)
+            elif op == 'task':
+                data = dict(task=request.task, target=target, generation=request.generation,
+                            status='stopped', exitstatus='OK')
+            elif op == 'delete':
+                case.assertTrue(self.restored and not self.started and not self.delivered)
+                case.assertIn((request.generation, request.runner), self.created)
+                self.outstanding.remove(request.runner)
+                status, data = 204, None
+            elif op == 'revoke':
+                status, data = 204, None
+            else:
+                raise AssertionError('unmodeled operation ' + op)
+            reply = m.Reply(request.nonce, status, b'' if status == 204 else json.dumps(data).encode(), True)
+            return self.inject(request, reply)
+
+    def run_driver(self, **kwargs):
+        return self.m.Driver(self.path, self.cert, self.world, self.world.approve, **kwargs).run()
+
+    def assert_fenced(self):
+        before = len(self.world.calls)
+        for _ in range(2):
+            with self.assertRaises(self.m.Halt):
+                self.run_driver()
+        self.assertEqual(len(self.world.calls), before)
+
+    def test_full_cycle_and_successor_have_one_registration_and_owned_cleanup(self):
+        self.assertEqual(self.run_driver(), 'idle')
+        self.assertEqual(self.world.outstanding, set())
+        self.cert = self.m.replace(self.cert, job='100:2:102')
+        # The certificate pins the baseline, not a new file per generation;
+        # its initial boot is used only for generation one.
+        self.assertEqual(self.run_driver(), 'idle')
+        self.assertEqual(self.world.max_outstanding, 1)
+        self.assertEqual(self.world.dispatched, [1, 2])
+        self.assertEqual(sum(r.operation == 'register' for r in self.world.calls), 2)
+        raw = self.path.read_text()
+        for secret in ('synthetic-token', 'c3ludGhldGlj'):
+            self.assertNotIn(secret, raw)
+            self.assertNotIn(secret, repr(self.world.calls))
+
+    def test_null_plural_truncated_and_wrong_types_at_every_read(self):
+        self.run_driver()
+        phases = list(dict.fromkeys(r.phase.name for r in self.world.calls if not r.mutation))
+        for phase in phases:
+            for payload in (None, [], [None], {}, {'total_count': 1, 'runners': [None]},
+                            {'total_count': 2, 'runners': []},
+                            {'total_count': 0, 'runners': [None]}):
+                with self.subTest(phase=phase, payload=payload):
+                    self.setUp()
+                    hits = []
+                    def inject(req, rep):
+                        if req.phase.name == phase:
+                            hits.append(req)
+                            return self.m.replace(rep, status=200, body=json.dumps(payload).encode())
+                        return rep
+                    self.world.inject = inject
+                    with self.assertRaises(self.m.Halt):
+                        self.run_driver()
+                    self.assertEqual(len(hits), 1)
+                    self.assertEqual(self.world.calls[-1].phase.name, phase)
+                    self.assert_fenced()
+
+    def test_populated_name_listing_never_adopted_or_retried(self):
+        for entries in (1, 2):
+            self.setUp()
+            def inject(req, rep):
+                if req.operation == 'list':
+                    row = dict(id=777, name=req.name, status='online', busy=True)
+                    return self.m.replace(rep, body=json.dumps(dict(total_count=entries,
+                                                                   runners=[row] * entries)).encode())
+                return rep
+            self.world.inject = inject
+            with self.assertRaises(self.m.Halt):
+                self.run_driver()
+            self.assertFalse(self.world.created)
+            self.assert_fenced()
+
+    def test_busy_and_online_are_not_overridden_by_later_idle_or_local_state(self):
+        for phase in ('REGISTER', 'DELIVER_ID', 'START_ID', 'QUALIFY_ID', 'RELEASE_ID', 'CLEANUP_ID', 'DELETE_ID'):
+            for status, busy in (('offline', True), ('online', True), ('online', False)):
+                if phase in ('QUALIFY_ID', 'RELEASE_ID') and not busy:
+                    continue
+                with self.subTest(phase=phase, status=status, busy=busy):
+                    self.setUp()
+                    def inject(req, rep):
+                        if req.phase.name == phase:
+                            data = json.loads(rep.body)
+                            row = data['runner'] if phase == 'REGISTER' else data
+                            row.update(status=status, busy=busy)
+                            return self.m.replace(rep, body=json.dumps(data).encode())
+                        return rep
+                    self.world.inject = inject
+                    with self.assertRaises(self.m.Halt):
+                        self.run_driver()
+                    self.assertEqual(self.world.calls[-1].phase.name, phase)
+                    self.assert_fenced()
+
+    def test_http_classes_truncation_duplicate_keys_and_wrong_request_at_every_call(self):
+        self.run_driver()
+        phases = list(dict.fromkeys(r.phase.name for r in self.world.calls))
+        for phase in phases:
+            for fault in (0, 301, 400, 401, 403, 404, 409, 429, 500, 503, 'nonce', 'partial', 'duplicate', 'bytes'):
+                if fault == 404 and phase in ('CLEANUP_ID', 'DELETE_ID', 'DELETED_ID'):
+                    continue  # The separate exact-ID+scope controls exercise this path.
+                with self.subTest(phase=phase, fault=fault):
+                    self.setUp()
+                    def inject(req, rep):
+                        if req.phase.name == phase:
+                            if isinstance(fault, int):
+                                return self.m.replace(rep, status=fault)
+                            if fault == 'nonce':
+                                return self.m.replace(rep, nonce='foreign')
+                            if fault == 'partial':
+                                return self.m.replace(rep, complete=False)
+                            if fault == 'duplicate':
+                                return self.m.replace(rep, status=200, body=b'{"id":1,"id":1}')
+                            return self.m.replace(rep, body=b'x' * (self.m.LIMIT + 1))
+                        return rep
+                    self.world.inject = inject
+                    with self.assertRaises(self.m.Halt):
+                        self.run_driver()
+                    self.assertEqual(self.world.calls[-1].phase.name, phase)
+                    self.assert_fenced()
+
+    def test_scoped_404_is_separate_read_and_scope_failure_never_absence(self):
+        for phase in ('CLEANUP_ID', 'DELETE_ID', 'DELETED_ID'):
+            for scope_ok in (False, True):
+                with self.subTest(phase=phase, scope_ok=scope_ok):
+                    self.setUp()
+                    def inject(req, rep):
+                        if req.phase.name == phase:
+                            self.world.outstanding.discard(req.runner)
+                            return self.m.replace(rep, status=404, body=b'{}')
+                        if req.phase.name.endswith('_SCOPE') and req.phase.name != 'TOKEN_SCOPE' and not scope_ok:
+                            return self.m.replace(rep, status=404)
+                        return rep
+                    self.world.inject = inject
+                    if scope_ok:
+                        self.assertEqual(self.run_driver(), 'idle')
+                    else:
+                        with self.assertRaises(self.m.Halt):
+                            self.run_driver()
+                        self.assert_fenced()
+
+    def test_target_boot_witness_and_launch_changes_after_approval(self):
+        for field, value in (('boot', 'foreign'), ('worker', True), ('witness', 2),
+                             ('listener', True), ('target', {})):
+            self.setUp()
+            def inject(req, rep):
+                if req.phase == self.m.Phase.MINT_CLEAN:
+                    data = json.loads(rep.body)
+                    data[field] = value
+                    return self.m.replace(rep, body=json.dumps(data).encode())
+                return rep
+            self.world.inject = inject
+            with self.assertRaises(self.m.Halt):
+                self.run_driver()
+            self.assertEqual(self.world.approvals, [self.m.Phase.MINT_CLEAN])
+            self.assertEqual([r.operation for r in self.world.calls], ['local'])
+            self.assert_fenced()
+
+    def test_every_journal_write_failure_stops_calls_and_preserves_restart_fence(self):
+        self.run_driver()
+        count = len(self.path.read_text().splitlines()) - 1
+        for index in range(1, count + 1):
+            for after in (False, True):
+                with self.subTest(index=index, after=after):
+                    self.setUp()
+                    writes, calls_at_fault = [], []
+                    original = self.m.Journal.append
+                    def append(journal, *args, **kwargs):
+                        writes.append(1)
+                        if len(writes) == index:
+                            calls_at_fault.append(len(self.world.calls))
+                            if after:
+                                original(journal, *args, **kwargs)
+                            journal.poisoned = True
+                            raise self.m.JournalError('synthetic-write')
+                        return original(journal, *args, **kwargs)
+                    with mock.patch.object(self.m.Journal, 'append', append):
+                        with self.assertRaises(self.m.Halt):
+                            self.run_driver()
+                    self.assertEqual(len(calls_at_fault), 1)
+                    self.assertEqual(len(self.world.calls), calls_at_fault[0])
+                    state = json.loads(self.path.read_text().splitlines()[-1])['state']
+                    if state == 'idle':
+                        self.assertFalse(self.world.outstanding)
+                    else:
+                        self.assert_fenced()
+
+    def test_failed_halt_write_after_conflict_cannot_leave_idle(self):
+        self.world.inject = lambda req, rep: self.m.replace(rep, body=b'null') if req.operation == 'list' else rep
+        original = self.m.Journal.append
+        def append(journal, state, *args, **kwargs):
+            if state == 'halted':
+                journal.poisoned = True
+                raise self.m.JournalError('synthetic-full-disk')
+            return original(journal, state, *args, **kwargs)
+        with mock.patch.object(self.m.Journal, 'append', append), self.assertRaises(self.m.Halt):
+            self.run_driver()
+        self.assertEqual(json.loads(self.path.read_text().splitlines()[-1])['state'], 'observing')
+        self.assert_fenced()
+
+    def test_restart_at_every_remote_boundary_never_calls_platform(self):
+        self.run_driver()
+        phases = list(dict.fromkeys(r.phase.name for r in self.world.calls))
+        class Crash(BaseException):
+            pass
+        for phase in phases:
+            for after in (False, True):
+                self.setUp()
+                def crash(req, rep=None):
+                    if req.phase.name == phase:
+                        raise Crash()
+                    return rep
+                if after:
+                    self.world.inject = crash
+                else:
+                    self.world.before = crash
+                with self.assertRaises(Crash):
+                    self.run_driver()
+                self.world.before = lambda req: None
+                self.world.inject = lambda req, rep: rep
+                self.assert_fenced()
+
+    def test_missing_torn_nonidle_foreign_journals_and_lock_contention(self):
+        original = self.path.read_bytes()
+        for data in (b'', b'null\n', b'{}\n', original + b'{', original.replace(b'idle', b'acting')):
+            self.path.write_bytes(data)
+            with self.assertRaises(self.m.Halt):
+                self.run_driver()
+            self.assertEqual(self.world.calls, [])
+        self.path.write_bytes(original)
+        with self.m.Journal(self.path, self.cert):
+            with self.assertRaises(self.m.Halt):
+                self.run_driver()
+        self.path.unlink()
+        with self.assertRaises(self.m.Halt):
+            self.run_driver()
+        self.assertEqual(self.world.calls, [])
+
+    def test_total_policy_and_source_boundary(self):
+        import ast
+        m = self.m
+        # Independent allow-list, rather than a table derived from implementation.
+        allowed = {
+            'MINT_CLEAN': {'CLEAN'}, 'TOKEN': {'TOKEN'}, 'TOKEN_SCOPE': {'SCOPE'},
+            'NAME': {'ABSENT'}, 'REGISTER_CLEAN': {'CLEAN'}, 'REGISTER': {'OFFLINE'},
+            'DELIVER_ID': {'OFFLINE'}, 'DELIVER_CLEAN': {'CLEAN'}, 'DELIVER': {'ACK'},
+            'DELIVERY': {'DELIVERED'}, 'START_ID': {'OFFLINE'}, 'START_LOCAL': {'DELIVERED'},
+            'START': {'ACK'}, 'QUALIFY_ID': {'ONLINE', 'OFFLINE'},
+            'QUALIFY_LOCAL': {'RUNNING', 'WAIT'}, 'RELEASE_ID': {'ONLINE'},
+            'RELEASE_LOCAL': {'RUNNING'}, 'RELEASE': {'ACK'}, 'EXIT': {'EXITED', 'RUNNING'},
+            'CLEANUP_ID': {'OFFLINE', 'MISSING'}, 'CLEANUP_SCOPE': {'ABSENT'},
+            'SHUTDOWN_EXIT': {'EXITED'}, 'SHUTDOWN': {'ACK'}, 'STOPPED': {'STOPPED'},
+            'TARGET': {'STOPPED'}, 'ROLLBACK': {'TASK'}, 'TASK': {'DONE', 'WAIT'},
+            'BOOT_CHECK': {'STOPPED'}, 'BOOT': {'ACK'}, 'RESTORED': {'RESTORED'},
+            'DELETE_ID': {'OFFLINE', 'MISSING'}, 'DELETE_LOCAL': {'CLEAN'}, 'DELETE_SCOPE': {'ABSENT'},
+            'DELETE': {'ACK'}, 'DELETED_ID': {'MISSING'}, 'DELETED_SCOPE': {'ABSENT'},
+            'REVOKE': {'ACK'}, 'HALTED': set(), 'IDLE': set(),
+        }
+        self.assertEqual(set(allowed), {p.name for p in m.Phase})
+        normal = ('MINT_CLEAN TOKEN TOKEN_SCOPE NAME REGISTER_CLEAN REGISTER DELIVER_ID DELIVER_CLEAN '
+                  'DELIVER DELIVERY START_ID START_LOCAL START QUALIFY_ID QUALIFY_LOCAL RELEASE_ID RELEASE_LOCAL '
+                  'RELEASE EXIT CLEANUP_ID SHUTDOWN_EXIT SHUTDOWN STOPPED TARGET ROLLBACK TASK BOOT_CHECK BOOT '
+                  'RESTORED DELETE_ID DELETE_LOCAL DELETE DELETED_ID DELETED_SCOPE REVOKE IDLE').split()
+        expected_next = dict(zip(normal, normal[1:]))
+        expected_next.update(CLEANUP_SCOPE='SHUTDOWN_EXIT', DELETE_SCOPE='REVOKE')
+        branches = {('QUALIFY_ID', 'OFFLINE'): 'QUALIFY_ID', ('QUALIFY_LOCAL', 'WAIT'): 'QUALIFY_ID',
+                    ('EXIT', 'RUNNING'): 'EXIT', ('TASK', 'WAIT'): 'TASK',
+                    ('CLEANUP_ID', 'MISSING'): 'CLEANUP_SCOPE', ('DELETE_ID', 'MISSING'): 'DELETE_SCOPE'}
+        for phase in m.Phase:
+            for kind in m.Kind:
+                self.assertEqual(m.decide(phase, kind) != m.Phase.HALTED, kind.name in allowed[phase.name],
+                                 (phase, kind))
+                expected = (branches.get((phase.name, kind.name), expected_next.get(phase.name))
+                            if kind.name in allowed[phase.name] else 'HALTED')
+                self.assertEqual(m.decide(phase, kind).name, expected, (phase, kind))
+        self.assertEqual(m.decide(None, None), m.Phase.HALTED)
+        source = (ROOT / 'deploy/runner/runner_jit_minimal.py').read_text()
+        self.assertLessEqual(len(source.splitlines()), 700)
+        tree = ast.parse(source)
+        calls, raw_access, creations = [], [], []
+        for node in tree.body:
+            for item in ast.walk(node):
+                if isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute) and item.func.attr == 'transport':
+                    calls.append(node.name)
+                if isinstance(item, ast.Attribute) and isinstance(item.value, ast.Name) and item.value.id == 'reply':
+                    raw_access.append(node.name)
+                if isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id == 'Observation':
+                    creations.append(node.name)
+        self.assertEqual(calls, ['Driver'])
+        self.assertEqual(set(raw_access), {'parse'})
+        for node in tree.body:
+            for item in ast.walk(node):
+                if isinstance(item, ast.Attribute) and item.attr in ('body', 'status', 'complete'):
+                    self.assertEqual(node.name, 'parse')
+        transport = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Attribute) and n.func.attr == 'transport'][0]
+        self.assertTrue(any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'parse'
+                            and len(n.args) == 3 and n.args[1] is transport for n in ast.walk(tree)))
+        self.assertEqual(set(creations), {'parse'})
+        # Interpreter receives raw bytes solely at parse(call(...)); it cannot inspect them.
+        driver = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Driver')
+        self.assertFalse(any(isinstance(n, ast.Subscript) for n in ast.walk(driver)))
+
+    def test_random_fault_interleavings_against_independent_world(self):
+        import random
+        rng = random.Random(61201)
+        for trial in range(120):
+            self.setUp()
+            limit, mode = rng.randrange(1, 55), rng.choice(('lost', 'null', 'busy', 'journal', 'clean'))
+            seen = []
+            def inject(req, rep):
+                seen.append(req)
+                if len(seen) == limit:
+                    if mode == 'lost':
+                        raise OSError('synthetic lost response')
+                    if mode == 'null':
+                        return self.m.replace(rep, body=b'null')
+                    if mode == 'busy' and req.operation in ('runner', 'register'):
+                        data = json.loads(rep.body)
+                        if isinstance(data, dict) and rep.status != 404:
+                            (data['runner'] if req.operation == 'register' else data)['busy'] = True
+                            self.world.bad_before_dispatch = not bool(self.world.dispatched)
+                            return self.m.replace(rep, body=json.dumps(data).encode())
+                    if mode == 'journal':
+                        raise self.m.JournalError('synthetic storage lost')
+                return rep
+            self.world.inject = inject
+            try:
+                self.run_driver()
+            except self.m.Halt:
+                self.assert_fenced()
+            self.assertLessEqual(self.world.max_outstanding, 1)
+            self.assertTrue(all((r.generation, r.runner) in self.world.created for r in self.world.calls
+                                if r.operation in ('delete', 'rollback', 'shutdown')))
+
+
+    def test_real_fsync_order_partial_writes_and_fsync_failure_poison(self):
+        # Keep a real successful control: every remote operation observes a
+        # completed real fsync for its current intent, not just a write call.
+        synced = []
+        def sync(fd):
+            os.fsync(fd)
+            synced.append(self.path.read_bytes())
+        previous = self.world.before
+        def before(req):
+            previous(req)
+            self.assertIn(req.nonce.encode(), synced[-1])
+        self.world.before = before
+        with mock.patch.object(self.m, 'fsync', side_effect=sync):
+            self.assertEqual(self.run_driver(), 'idle')
+        self.assertGreater(len(synced), len(self.world.calls))
+        for stage in ('short', 'write', 'fsync'):
+            self.setUp()
+            with self.m.Journal(self.path, self.cert) as journal:
+                req = self.m.Request(self.m.Phase.MINT_CLEAN, 'local', False, 'fixture-nonce',
+                                     1, 'jit-scratch-g1', 0, self.cert.boot, '', self.cert)
+                original = os.write
+                calls = []
+                def write(fd, data):
+                    calls.append(1)
+                    if stage == 'short' and len(calls) == 1:
+                        return original(fd, data[:13])
+                    raise OSError('synthetic ENOSPC')
+                if stage == 'fsync':
+                    patch = mock.patch.object(self.m, 'fsync', side_effect=OSError('synthetic EIO'))
+                else:
+                    patch = mock.patch.object(self.m.os, 'write', side_effect=write)
+                with patch, self.assertRaises(self.m.JournalError):
+                    journal.append('observing', req)
+                self.assertTrue(journal.poisoned)
+                with self.assertRaises(self.m.JournalError):
+                    journal.append('observing', req)
+            if stage != 'write':
+                self.assert_fenced()
+            else:
+                self.assertEqual(self.world.calls, [])  # no bytes/call; original idle remains safe
+
+    def test_initialization_is_exclusive_and_directory_fsync_is_required(self):
+        before = self.path.read_bytes()
+        with self.assertRaises(FileExistsError):
+            self.m.Journal.initialize(self.path, self.cert)
+        self.assertEqual(self.path.read_bytes(), before)
+        path = self.path.parent / 'other.jsonl'
+        synced = []
+        def sync(fd):
+            synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+            if synced[-1]:
+                raise OSError('synthetic directory fsync failure')
+        with mock.patch.object(self.m, 'fsync', side_effect=sync), self.assertRaises(OSError):
+            self.m.Journal.initialize(path, self.cert)
+        self.assertEqual(synced, [False, True])
+        self.assertEqual(self.world.calls, [])
+
+    def test_every_identity_field_and_registration_field_type_is_checked(self):
+        for phase in ('MINT_CLEAN', 'DELIVER_CLEAN', 'START_LOCAL', 'SHUTDOWN_EXIT', 'TARGET', 'TASK', 'RESTORED'):
+            for field in (*vars(self.cert.target), 'snapshot_config_time', 'attachments', 'unprivileged'):
+                with self.subTest(phase=phase, field=field):
+                    self.setUp()
+                    def inject(req, rep):
+                        if req.phase.name == phase:
+                            data = json.loads(rep.body)
+                            data['target'][field] = None
+                            return self.m.replace(rep, body=json.dumps(data).encode())
+                        return rep
+                    self.world.inject = inject
+                    with self.assertRaises(self.m.Halt):
+                        self.run_driver()
+                    self.assertEqual(self.world.calls[-1].phase.name, phase)
+                    self.assert_fenced()
+        for field in ('id', 'name', 'status', 'busy'):
+            for value in (None, [], {}, 0, 1.0, 'false'):
+                self.setUp()
+                def inject(req, rep):
+                    if req.operation == 'register':
+                        data = json.loads(rep.body)
+                        data['runner'][field] = value
+                        return self.m.replace(rep, body=json.dumps(data).encode())
+                    return rep
+                self.world.inject = inject
+                with self.assertRaises(self.m.Halt):
+                    self.run_driver()
+                self.assertEqual(self.world.calls[-1].operation, 'register')
+                self.assert_fenced()
+
+    def test_declined_approval_expired_token_and_poll_exhaustion_are_absorbing(self):
+        for phase in tuple(p.name for p in self.m.APPROVALS):
+            self.setUp()
+            original = self.world.approve
+            def approve(req):
+                return False if req.phase.name == phase else original(req)
+            self.world.approve = approve
+            with self.assertRaises(self.m.Halt):
+                self.run_driver()
+            self.assertNotEqual(self.world.calls[-1].phase.name if self.world.calls else None, phase)
+            self.assert_fenced()
+        self.setUp()
+        now = [0]
+        def expire(phase):
+            if phase == self.m.Phase.NAME:
+                now[0] = 3601
+        self.world.after_approval = expire
+        with self.assertRaises(self.m.Halt):
+            self.run_driver(clock=lambda: now[0])
+        self.assertEqual(self.world.calls[-1].phase, self.m.Phase.TOKEN_SCOPE)
+        self.assert_fenced()
+        self.setUp()
+        def pending(req, rep):
+            if req.phase == self.m.Phase.QUALIFY_ID:
+                data = json.loads(rep.body)
+                data['status'] = 'offline'
+                return self.m.replace(rep, body=json.dumps(data).encode())
+            return rep
+        self.world.inject = pending
+        with self.assertRaises(self.m.Halt):
+            self.run_driver(polls=2, sleep=lambda _: None)
+        self.assert_fenced()
+
+    def test_behavioral_mutation_controls_fail_at_safety_assertions(self):
+        # Seed the two reviewed bug classes into policy, preserving fixture API.
+        # A survivor or fixture error fails this test. Each unsafe mutant makes
+        # the same safety assertion fail; the ordinary implementation passes.
+        for phase, bad_kind, permissive in (('NAME', 'MALFORMED', 'REGISTER_CLEAN'),
+                                            ('REGISTER', 'BUSY', 'DELIVER_ID')):
+            for mutate in (False, True):
+                self.setUp()
+                def inject(req, rep):
+                    if req.phase.name == phase:
+                        if phase == 'NAME':
+                            return self.m.replace(rep, body=b'null')
+                        data = json.loads(rep.body)
+                        data['runner']['busy'] = True
+                        return self.m.replace(rep, body=json.dumps(data).encode())
+                    return rep
+                self.world.inject = inject
+                original = self.m.decide
+                def decide(p, observation):
+                    if mutate and p.name == phase and observation.kind.name == bad_kind:
+                        return self.m.Phase[permissive]
+                    return original(p, observation)
+                def safety_assertion():
+                    with self.assertRaises(self.m.Halt):
+                        self.run_driver()
+                with mock.patch.object(self.m, 'decide', side_effect=decide):
+                    if mutate:
+                        with self.assertRaises(AssertionError):
+                            safety_assertion()
+                        self.assertEqual(self.world.dispatched, [1])
+                    else:
+                        safety_assertion()
+                        self.assertFalse(self.world.dispatched)
+                self.assertTrue(any(r.phase.name == phase for r in self.world.calls))
+
+
+    def test_completed_journal_cannot_omit_or_reorder_receipts(self):
+        self.run_driver()
+        original = [json.loads(line) for line in self.path.read_text().splitlines()]
+        self.cert = self.m.replace(self.cert, job='100:2:102')
+        for omitted in ('REGISTER', 'START', 'RELEASE', 'EXIT', 'ROLLBACK', 'TASK', 'RESTORED', 'DELETED_SCOPE'):
+            rows = [dict(row) for row in original if row['phase'] != omitted]
+            for index, row in enumerate(rows):
+                row['sequence'] = index
+            self.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            with self.subTest(omitted=omitted):
+                self.assert_fenced()
+        self.path.write_text(''.join(json.dumps(row) + '\n' for row in original))
+        self.assertEqual(self.run_driver(), 'idle')
+
+    def test_initial_boot_is_pinned_and_completed_job_is_not_released_twice(self):
+        self.cert = self.m.replace(self.cert, boot='00000000-0000-4000-8000-000000000099')
+        with self.assertRaises(self.m.Halt):
+            self.run_driver()
+        self.assertEqual(self.world.calls, [])
+        self.setUp()
+        self.run_driver()
+        self.assert_fenced()  # same immutable run:attempt:job, even though idle
+
+    def test_delete_prompt_rechecks_boot_worker_witness_and_exit_job_is_bound(self):
+        for phase, field, value in (('DELETE_LOCAL', 'boot', 'foreign'),
+                                    ('DELETE_LOCAL', 'worker', True),
+                                    ('DELETE_LOCAL', 'witness', 1),
+                                    ('SHUTDOWN_EXIT', 'job', '100:2:102'),
+                                    ('EXIT', 'head', '0' * 40)):
+            self.setUp()
+            def inject(req, rep):
+                if req.phase.name == phase:
+                    data = json.loads(rep.body)
+                    data[field] = value
+                    return self.m.replace(rep, body=json.dumps(data).encode())
+                return rep
+            self.world.inject = inject
+            with self.assertRaises(self.m.Halt):
+                self.run_driver()
+            self.assertEqual(self.world.calls[-1].phase.name, phase)
+            self.assert_fenced()
+
+    def test_absence_cannot_be_constructed_from_null_and_mutation_null_is_not_ack(self):
+        with self.assertRaises(self.m.Halt):
+            self.m.Observation(self.m.Kind.ABSENT)
+        for operation in ('register', 'deliver', 'start', 'release', 'shutdown', 'rollback', 'boot', 'delete', 'revoke'):
+            self.setUp()
+            def inject(req, rep):
+                return self.m.replace(rep, body=b'null') if req.operation == operation else rep
+            self.world.inject = inject
+            with self.assertRaises(self.m.Halt):
+                self.run_driver()
+            self.assertEqual(self.world.calls[-1].operation, operation)
+            self.assert_fenced()
+
+    def test_callback_exception_text_never_reaches_journal(self):
+        def approve(req):
+            raise self.m.Halt('synthetic-secret-marker')
+        self.world.approve = approve
+        with self.assertRaises(self.m.Halt) as error:
+            self.run_driver()
+        self.assertNotIn('synthetic-secret-marker', str(error.exception) + self.path.read_text())
+        self.assert_fenced()
+
+    def test_random_multi_generation_storage_transport_and_restart_campaigns(self):
+        import random
+        rng = random.Random(12061201)
+        exercised = set()
+        for campaign in range(60):
+            self.setUp()
+            for attempt in range(4):
+                self.cert = self.m.replace(self.cert, job=f'100:{campaign + 1}:{attempt + 1}')
+                call_fault = rng.randrange(1, 45)
+                write_fault = rng.randrange(1, 140)
+                mode = rng.choice(('lost', 'null', 'clean'))
+                calls, writes = [], []
+                original = self.m.Journal.append
+                def append(journal, *args, **kwargs):
+                    writes.append(1)
+                    if len(writes) == write_fault:
+                        exercised.add('storage')
+                        if rng.choice((False, True)):
+                            original(journal, *args, **kwargs)
+                        journal.poisoned = True
+                        raise self.m.JournalError('synthetic EIO')
+                    return original(journal, *args, **kwargs)
+                def inject(req, rep):
+                    calls.append(req)
+                    if len(calls) == call_fault and mode != 'clean':
+                        exercised.add(mode)
+                        if mode == 'lost':
+                            raise OSError('synthetic transport loss')
+                        return self.m.replace(rep, status=200, body=b'null')
+                    return rep
+                self.world.inject = inject
+                with mock.patch.object(self.m.Journal, 'append', append):
+                    try:
+                        self.run_driver()
+                    except self.m.Halt:
+                        pass
+                self.assertLessEqual(self.world.max_outstanding, 1)
+                state = json.loads(self.path.read_text().splitlines()[-1])['state']
+                if state != 'idle':
+                    self.assert_fenced()
+                    exercised.add('restart')
+                    break
+                self.assertFalse(self.world.outstanding)
+        self.assertEqual(exercised, {'storage', 'lost', 'null', 'restart'})
+
+
+    def test_idle_boot_tampering_refuses_before_any_remote_call(self):
+        self.run_driver()
+        self.cert = self.m.replace(self.cert, job='100:2:102')
+        rows = [json.loads(line) for line in self.path.read_text().splitlines()]
+        rows[-1]['boot'] = '00000000-0000-4000-8000-000000000099'
+        self.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.assert_fenced()
+
+    def test_past_generation_rollback_task_cannot_authorize_boot(self):
+        self.run_driver()
+        self.cert = self.m.replace(self.cert, job='100:2:102')
+        def stale(req, rep):
+            if req.operation in ('rollback', 'task'):
+                data = json.loads(rep.body)
+                data['task'] = 'fixture-task-1'
+                return self.m.replace(rep, body=json.dumps(data).encode())
+            return rep
+        self.world.inject = stale
+        with self.assertRaises(self.m.Halt):
+            self.run_driver()
+        self.assertEqual(self.world.calls[-1].operation, 'rollback')
+        self.assert_fenced()
+
+    def test_model_invariant_failures_cannot_be_swallowed_as_transport_faults(self):
+        def violate(req):
+            self.assertTrue(False, 'synthetic model invariant violation')
+        self.world.before = violate
+        with self.assertRaises(self.ModelInvariant):
+            try:
+                self.run_driver()
+            except self.m.Halt:
+                pass
+
+
+    def test_attributed_running_job_waits_but_worker_at_exit_never_resets(self):
+        for running in (True, False):
+            self.setUp()
+            seen = []
+            def worker(req, rep):
+                if req.phase == self.m.Phase.EXIT and not seen:
+                    seen.append(req)
+                    data = json.loads(rep.body)
+                    data['worker'] = True
+                    if running:
+                        data.update(unit='running', listener=True, exit=False)
+                    return self.m.replace(rep, body=json.dumps(data).encode())
+                return rep
+            self.world.inject = worker
+            if running:
+                try:
+                    result = self.run_driver(sleep=lambda _: None)
+                except self.m.Halt:
+                    self.fail('the attributed running job must wait for exit')
+                self.assertEqual(result, 'idle')
+                self.assertEqual(sum(r.phase == self.m.Phase.EXIT for r in self.world.calls), 2)
+            else:
+                with self.assertRaises(self.m.Halt):
+                    self.run_driver()
+                self.assertEqual(self.world.calls[-1].phase, self.m.Phase.EXIT)
+                self.assert_fenced()
+
+
+
 if __name__ == '__main__':
     unittest.main()
