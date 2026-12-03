@@ -10,7 +10,7 @@ The preserved D38 Hermes configuration uses an **origin-only**
 `HOMELAB_OPS_MCP_PVE_BASE_URL`, e.g. `https://pve-node.example.invalid:8006`.
 Do not append `/api2/json`: the HTTP adapter appends it when building each
 request. The offline Hermes contract rejects path prefixes (the lower-level
-loader does not). See the [complete input and shared-state contract](../../deploy/hermes/README.md#checked-ops-configuration-w8-offline-only)
+loader does not). See the [complete input and shared-state contract](../../deploy/hermes/README.md#single-opsenv-bundle-w12-pr-d2-source-only)
 for the required environment names, private path checks and value-free
 prelaunch validation. All profiles must resolve the same journal/audit paths;
 separate stdio processes do not imply separate logical services.
@@ -170,13 +170,11 @@ submissions and records no synchronous-only contract before issuance. Therefore
 even a lost reply from a synchronous endpoint cannot settle by readback alone.
 A future synchronous-only adapter would need to persist that established
 contract with the intent before submission. It must never infer it from later
-inventory. This rule supersedes the sentence in the frozen
-[recovery contract](../../docs/runbooks/noncontroller-recovery.md) that a lost
-config acknowledgement can settle by exact configuration readback: that clause
-is obsolete, the runbook keeps its wording only because the document is frozen,
-and a config step without its original receipt stays UNKNOWN. Legacy `readback` config markers establish neither a synchronous
-acknowledgement nor an original task: pending operations cannot advance on them,
-and journals marking them observed fail validation and require owner recovery.
+inventory. See the [recovery contract](../../docs/runbooks/noncontroller-recovery.md#restore-and-read-back-before-any-scheduling)
+for the same receipt requirements during recovery. Legacy `readback` config
+markers establish neither a synchronous acknowledgement nor an original task:
+pending operations cannot advance on them, and journals marking them observed
+fail validation and require owner recovery.
 There is no automatic conversion of these records. With a saved UPID, restart
 and reconciliation read that same task; they never repeat the submitted mutation.
 `reconcile_run` accepts only run-step keys and cannot advance worker creation.
