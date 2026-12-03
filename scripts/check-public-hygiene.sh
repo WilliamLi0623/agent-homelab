@@ -204,6 +204,9 @@ public_hosts = {
     "golang.org", "modernc.org", "rsc.io", "k8s.io", "kubernetes.io", "kueue.x-k8s.io",
     "rbac.authorization.k8s.io", "node.kubernetes.io", "batch.kubernetes.io",
     "wrangler.cattle.io",
+    # Public K3s documentation and exact Kubernetes API/label identifiers.
+    "docs.k3s.io", "addons.k3s.cattle.io", "helmcharts.helm.cattle.io",
+    "node-role.kubernetes.io", "storage.k8s.io", "apiregistration.k8s.io",
 }
 # Bare DNS names: common public suffixes and private DNS suffixes. Arbitrary
 # suffixes in URLs/configuration are caught separately. This remains a heuristic.
