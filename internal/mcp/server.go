@@ -91,8 +91,9 @@ type Event struct {
 }
 
 type SubmitTaskResult struct {
-	Task    Task `json:"task"`
-	Created bool `json:"created"`
+	Task           Task   `json:"task"`
+	Created        bool   `json:"created"`
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 type GetTaskResult struct {
@@ -117,7 +118,8 @@ type ContinueTaskResult struct {
 }
 
 type CancelTaskResult struct {
-	Task Task `json:"task"`
+	Task    Task `json:"task"`
+	Pending bool `json:"pending,omitempty"`
 }
 
 type RetryTaskResult struct {
@@ -152,6 +154,7 @@ type AttemptCreator interface {
 }
 
 type Server struct {
+	remote         *RemoteController
 	store          *store.Store
 	dispatcher     Dispatcher
 	messageSender  AttemptMessageSender
@@ -209,6 +212,9 @@ func (s *Server) ToolNames() []string {
 }
 
 func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMessage) (any, error) {
+	if s.remote != nil {
+		return s.remote.CallTool(ctx, name, arguments)
+	}
 	switch name {
 	case "submit_task":
 		var input submitTaskArguments
@@ -223,7 +229,7 @@ func (s *Server) CallTool(ctx context.Context, name string, arguments json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		return SubmitTaskResult{Task: taskView(persisted), Created: created}, nil
+		return SubmitTaskResult{Task: taskView(persisted), Created: created, IdempotencyKey: persisted.IdempotencyKey}, nil
 
 	case "start_attempt":
 		var input startAttemptArguments

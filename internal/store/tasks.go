@@ -18,14 +18,17 @@ var ErrTaskNotFound = errors.New("task not found")
 
 func (s *Store) CreateTask(ctx context.Context, task domain.Task) (domain.Task, bool, error) {
 	requestHash := taskRequestHash(task)
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Acquire the writer before reading the intake record so a concurrent
+	// submission waits for the authoritative binding instead of upgrading a
+	// stale read transaction with SQLITE_BUSY.
+	tx, finish, err := s.beginImmediate(ctx)
 	if err != nil {
 		return domain.Task{}, false, fmt.Errorf("begin task creation: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = finish(false) }()
 
-	var existingID, existingHash string
-	err = tx.QueryRowContext(ctx, "SELECT task_id, request_hash FROM task_intake WHERE idempotency_key = ?", task.IdempotencyKey).Scan(&existingID, &existingHash)
+	var existingKey, existingID, existingHash string
+	err = tx.QueryRowContext(ctx, "SELECT idempotency_key, task_id, request_hash FROM task_intake WHERE idempotency_key = ?", task.IdempotencyKey).Scan(&existingKey, &existingID, &existingHash)
 	if err == nil {
 		if existingHash != requestHash {
 			return domain.Task{}, false, ErrIdempotencyConflict
@@ -34,10 +37,32 @@ func (s *Store) CreateTask(ctx context.Context, task domain.Task) (domain.Task, 
 		if err != nil {
 			return domain.Task{}, false, err
 		}
+		// Compare fields as well as the historical hash: its delimiter encoding
+		// alone cannot distinguish arbitrary strings containing NUL bytes.
+		if existing.Repository != task.Repository || existing.BaseRef != task.BaseRef || existing.Objective != task.Objective || existing.ExecutionClass != task.ExecutionClass {
+			return domain.Task{}, false, ErrIdempotencyConflict
+		}
+		var bindings int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM task_intake WHERE task_id = ?", existingID).Scan(&bindings); err != nil {
+			return domain.Task{}, false, fmt.Errorf("check task intake binding: %w", err)
+		}
+		if bindings != 1 {
+			return domain.Task{}, false, ErrIdempotencyConflict
+		}
+		existing.IdempotencyKey = existingKey
 		return existing, false, nil
 	}
 	if err != sql.ErrNoRows {
 		return domain.Task{}, false, fmt.Errorf("query idempotency key: %w", err)
+	}
+	// task_intake has no foreign key. An orphaned intake must
+	// not acquire a second caller's newly created task with the same ID.
+	var bindings int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM task_intake WHERE task_id = ?", task.ID).Scan(&bindings); err != nil {
+		return domain.Task{}, false, fmt.Errorf("check new task intake binding: %w", err)
+	}
+	if bindings != 0 {
+		return domain.Task{}, false, ErrIdempotencyConflict
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -53,7 +78,7 @@ func (s *Store) CreateTask(ctx context.Context, task domain.Task) (domain.Task, 
 	if _, err := tx.ExecContext(ctx, "INSERT INTO task_events(id, task_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)", task.ID+":received", task.ID, "task.received", "{}", now); err != nil {
 		return domain.Task{}, false, fmt.Errorf("record task event: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := finish(true); err != nil {
 		return domain.Task{}, false, fmt.Errorf("commit task creation: %w", err)
 	}
 	return task, true, nil

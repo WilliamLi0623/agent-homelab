@@ -53,11 +53,11 @@ func (s *Store) SetRoutingState(ctx context.Context, state RoutingState) error {
 	if err := validateRoutingState(state); err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, finish, err := s.beginImmediate(ctx)
 	if err != nil {
 		return fmt.Errorf("begin routing state update: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = finish(false) }()
 
 	var current RoutingState
 	var observed string
@@ -77,13 +77,13 @@ func (s *Store) SetRoutingState(ctx context.Context, state RoutingState) error {
 			return ErrStaleRoutingState
 		}
 		if state == current {
-			return tx.Commit()
+			return finish(true)
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE routing_state SET mode = ?, observed_at = ?, generation = ? WHERE id = 1", state.Mode, state.ObservedAt.Format(time.RFC3339Nano), state.Generation); err != nil {
 			return fmt.Errorf("update routing state: %w", err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := finish(true); err != nil {
 		return fmt.Errorf("commit routing state: %w", err)
 	}
 	return nil
@@ -106,6 +106,9 @@ func (s *Store) GetRoutingState(ctx context.Context) (RoutingState, error) {
 		return RoutingState{}, fmt.Errorf("parse routing state observed_at: %w", err)
 	}
 	state.ObservedAt = parsed
+	if err := validateRoutingState(state); err != nil {
+		return RoutingState{}, err
+	}
 	return state, nil
 }
 
@@ -120,8 +123,11 @@ func validateRoutingState(state RoutingState) error {
 }
 
 func validateAttemptRoute(route AttemptRouteSnapshot) error {
-	if route.Mode != "normal" && route.Mode != "quota_fallback" {
+	if route.Mode != "normal" && route.Mode != "quota_fallback" && route.Mode != "fixed_glm" {
 		return fmt.Errorf("%w: unsupported mode %q", ErrInvalidRoutingState, route.Mode)
+	}
+	if route.Mode == "fixed_glm" && (route.Role != "worker" || route.Provider != "cch" || route.Model != "glm-5.3-flash" || route.WireAPI != "chat-completions" || route.ReasoningEffort != "max") {
+		return fmt.Errorf("%w: invalid fixed GLM worker policy", ErrInvalidRoutingState)
 	}
 	if route.Generation < 1 || route.Role == "" || route.Provider == "" || route.Model == "" || route.WireAPI == "" || route.ReasoningEffort == "" {
 		return fmt.Errorf("%w: incomplete route snapshot", ErrInvalidRoutingState)
