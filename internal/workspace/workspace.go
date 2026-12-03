@@ -3,19 +3,38 @@ package workspace
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/git"
+	"github.com/WilliamLi0623/agent-homelab/internal/repositorysource"
 )
 
 type commandRunner struct{}
 
 // Runner executes a command with separated arguments in dir.
 type Runner = git.Runner
+
+// PreparePinned prepares the exact source approved by the Controller.
+func PreparePinned(ctx context.Context, pin repositorysource.Pin, workspace, attemptID string, resolver *repositorysource.Resolver) error {
+	if ctx == nil || resolver == nil || !safeAttemptID(attemptID) || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace || filepath.Base(workspace) != attemptID {
+		return errors.New("invalid pinned workspace request")
+	}
+	// Parents must already belong to the attempt manager. Refuse symlinks,
+	// including dangling links, rather than following a substituted workspace.
+	for path := filepath.Dir(workspace); ; path = filepath.Dir(path) {
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("unsafe pinned workspace parent")
+		}
+		if path == filepath.Dir(path) {
+			break
+		}
+	}
+	return resolver.Checkout(ctx, pin, workspace)
+}
 
 func (commandRunner) Run(ctx context.Context, dir, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -57,11 +76,18 @@ func Prepare(ctx context.Context, repository, baseRef, workspace, attemptID stri
 		runner = commandRunner{}
 	}
 
-	if output, err := runner.Run(ctx, filepath.Dir(workspace), "git", "clone", "--no-checkout", "--branch", baseRef, "--", cloneSource(repository), workspace); err != nil {
-		return fmt.Errorf("workspace clone failed: %w%s", err, diagnosticSuffix(output))
+	cloneArgs := []string{"clone", "--no-checkout"}
+	// clone --branch accepts a short branch/tag name, not refs/heads/main.
+	// HEAD and exact object IDs are resolved by the checkout after cloning.
+	if baseRef != "HEAD" && !isFullObjectID(baseRef) {
+		cloneArgs = append(cloneArgs, "--branch", strings.TrimPrefix(baseRef, "refs/heads/"))
 	}
-	if output, err := runner.Run(ctx, workspace, "git", "-C", workspace, "checkout", "--detach", baseRef); err != nil {
-		return fmt.Errorf("workspace checkout failed: %w%s", err, diagnosticSuffix(output))
+	cloneArgs = append(cloneArgs, "--", cloneSource(repository), workspace)
+	if _, err := runner.Run(ctx, filepath.Dir(workspace), "git", cloneArgs...); err != nil {
+		return errors.New("workspace clone failed")
+	}
+	if _, err := runner.Run(ctx, workspace, "git", "-C", workspace, "checkout", "--detach", baseRef, "--"); err != nil {
+		return errors.New("workspace checkout failed")
 	}
 	return nil
 }
@@ -88,15 +114,16 @@ func validRepositoryPart(value string) bool {
 	return true
 }
 
-func diagnosticSuffix(output string) string {
-	output = strings.TrimSpace(output)
-	if output == "" || strings.Contains(strings.ToLower(output), "token") || strings.Contains(strings.ToLower(output), "password") || strings.Contains(strings.ToLower(output), "secret") {
-		return ""
+func isFullObjectID(value string) bool {
+	if len(value) != 40 && len(value) != 64 {
+		return false
 	}
-	if len(output) > 512 {
-		output = output[:512]
+	for _, char := range value {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') && (char < 'A' || char > 'F') {
+			return false
+		}
 	}
-	return ": " + output
+	return true
 }
 
 func safeAttemptID(value string) bool {
