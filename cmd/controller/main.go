@@ -45,7 +45,10 @@ func main() {
 	defer closeStore()
 
 	log.Printf("controller listening on %s", *listenAddress)
-	if err := http.ListenAndServe(*listenAddress, handler); err != nil {
+	server := &http.Server{Addr: *listenAddress, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
+	// SSE owns its response lifetime; request headers/body and idle connections
+	// remain bounded without a global write deadline cutting an event stream.
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -58,22 +61,43 @@ func newHandlerFromEnvironment(databasePath string) (http.Handler, func(), error
 	return newHandlerFromEnvironmentWithInstanceLock(databasePath, sessionadmission.AcquireInstanceLock)
 }
 
-func newHandlerFromEnvironmentWithLock(databasePath string, acquire func(string) error) (http.Handler, func(), error) {
+func newHandlerFromEnvironmentWithLock(databasePath string, acquire func(string) error, options ...controllerAssemblyOptions) (http.Handler, func(), error) {
 	if acquire == nil {
 		return nil, nil, errors.New("controller instance lock is required")
 	}
 	return newHandlerFromEnvironmentWithInstanceLock(databasePath, func(path string) (*sessionadmission.InstanceLock, error) {
 		return nil, acquire(path)
-	})
+	}, options...)
 }
 
-func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func(string) (*sessionadmission.InstanceLock, error)) (http.Handler, func(), error) {
+func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func(string) (*sessionadmission.InstanceLock, error), options ...controllerAssemblyOptions) (http.Handler, func(), error) {
 	requestAuth, err := requestAuthFromEnvironment()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure Controller request authentication: %w", err)
 	}
 	if acquire == nil {
 		return nil, nil, errors.New("controller instance lock is required")
+	}
+	assembly := productionControllerAssembly()
+	if len(options) > 1 {
+		return nil, nil, errors.New("invalid Controller assembly dependencies")
+	}
+	if len(options) == 1 {
+		assembly = options[0]
+	}
+	config, configErr := loadEnvironmentConfig()
+	if configErr != nil && (!assembly.allowUnavailable || os.Getenv("CODEX_SESSION_OPERATOR_TOKEN") != "" || os.Getenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN") != "") {
+		return nil, nil, fmt.Errorf("configure Controller runtime before startup: %w", configErr)
+	}
+	var prepared *preparedExecution
+	if configErr == nil {
+		if assembly.prepare == nil {
+			return nil, nil, errExecutionConfiguration
+		}
+		prepared, err = assembly.prepare(databasePath, &config)
+		if err != nil || prepared == nil {
+			return nil, nil, errExecutionConfiguration
+		}
 	}
 	instanceLock, err := acquire(databasePath)
 	if err != nil {
@@ -112,11 +136,6 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		}
 	}
 
-	config, configErr := loadEnvironmentConfig()
-	if configErr != nil && (os.Getenv("CODEX_SESSION_OPERATOR_TOKEN") != "" || os.Getenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN") != "") {
-		closeStore()
-		return nil, nil, fmt.Errorf("operator tokens are set but the Controller environment is invalid: %w", configErr)
-	}
 	if configErr != nil {
 		server := api.NewServerWithRoutingStateAndRoutes(database, nil, nil, nil, nil, routingStateTokenFromEnvironment(), modelrouter.RouteConfig{}, true)
 		if err := server.EnableRequestAuth(requestAuth, log.Default()); err != nil {
@@ -130,10 +149,41 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 	manager := capacity.NewManager(proxmoxRuntime, capacity.VMIDRange{Min: controllerVMIDMin, Max: controllerVMIDMax})
 	kubernetesRuntime := k3s.NewProductionKubernetesRuntime(config.Kubernetes)
 	config.CapacityConfig.ReleaseOperations = orchestrator.NewReleaseOperations(kubernetesRuntime, proxmoxRuntime).WithRouteSource(database)
-	capacityAdapter := orchestrator.NewCapacityAdapterWithConfig(database, manager, config.CapacityConfig)
-	executor := k3s.New(kubernetesRuntime, database)
-	dispatcher := orchestrator.New(capacityAdapter, executor)
-	completer := orchestrator.NewResultConsumer(database, executor, capacityAdapter)
+	if !prepared.archivalForTest {
+		config.CapacityConfig.ReleaseOperations.(*orchestrator.ReleaseOperations).WithExecutionSource(database)
+	}
+	var capacityAdapter *orchestrator.CapacityAdapter
+	var executor *k3s.Executor
+	var dispatcher *orchestrator.Broker
+	var completer *orchestrator.ResultConsumer
+	if prepared.archivalForTest {
+		capacityAdapter = orchestrator.NewCapacityAdapterWithConfig(database, manager, config.CapacityConfig)
+		executor = k3s.New(kubernetesRuntime, database)
+		dispatcher = orchestrator.New(capacityAdapter, executor)
+		completer = orchestrator.NewLegacyResultConsumer(database, executor, capacityAdapter)
+	} else {
+		coordinator, err := k3s.NewWorkerCoordinator(kubernetesRuntime, database, prepared.resolver, prepared.objects, prepared.signer, prepared.keyID)
+		if err != nil {
+			closeStore()
+			return nil, nil, fmt.Errorf("configure worker coordinator: %w", err)
+		}
+		capacityAdapter, err = orchestrator.NewControlledCapacityAdapter(database, manager, config.CapacityConfig, coordinator)
+		if err != nil {
+			closeStore()
+			return nil, nil, err
+		}
+		executor, err = k3s.NewControlled(kubernetesRuntime, database, coordinator)
+		if err != nil {
+			closeStore()
+			return nil, nil, err
+		}
+		dispatcher, err = orchestrator.NewPrepared(capacityAdapter, executor, coordinator)
+		if err != nil {
+			closeStore()
+			return nil, nil, err
+		}
+		completer = orchestrator.NewResultConsumer(database, executor, capacityAdapter)
+	}
 	var sessionManager *sessionruntime.Manager
 	var accountService *sessionaccount.Service
 	var threadService *sessionthread.Service
@@ -245,9 +295,8 @@ func startObservationLoop(ctx context.Context, loop *orchestrator.ObservationLoo
 	return done
 }
 
-// newHandlerWithDispatcher is the explicit assembly seam for production
-// dependencies. A nil dispatcher is intentionally retained as an unconfigured
-// state so readiness stays fail-closed until a validated broker is injected.
+// newHandlerWithDispatcher is an isolated handler seam for archival tests.
+// The executable uses the controlled production assembly above.
 func newHandlerWithDispatcher(databasePath string, dispatcher api.Dispatcher) (http.Handler, func(), error) {
 	database, err := store.Open(databasePath)
 	if err != nil {

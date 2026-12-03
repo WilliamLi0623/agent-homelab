@@ -17,7 +17,7 @@ func TestObservationLoopSkipsRunningAndCompletesSucceededOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	results := observingResults{job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}
-	consumer := NewResultConsumer(database, results, &releaseCapacity{})
+	consumer := NewLegacyResultConsumer(database, results, &releaseCapacity{})
 	loop := NewObservationLoop(database, consumer)
 	report, err := loop.RunOnce(context.Background())
 	if err != nil || report.Inspected != 1 || report.NotReady != 1 || report.Completed != 0 {
@@ -26,7 +26,7 @@ func TestObservationLoopSkipsRunningAndCompletesSucceededOnce(t *testing.T) {
 	results = observingResults{result: k3s.Result{CommitSHA: resultTestCommitSHA}, job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobRunning}}
 	// A successful release must leave durable DONE evidence, as production does.
 	adapter := NewCapacityAdapterWithConfig(database, capacity.NewManager(&adapterRuntime{}, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{TemplateVMID: 3900, Priority: 1, ReleaseOperations: &adapterReleaseOps{}})
-	consumer = NewResultConsumer(database, results, adapter)
+	consumer = NewLegacyResultConsumer(database, results, adapter)
 	loop = NewObservationLoop(database, consumer)
 	report, err = loop.RunOnce(context.Background())
 	if err != nil || report.Completed != 1 || report.Inspected != 1 {
@@ -44,7 +44,7 @@ func TestObservationLoopCountsUnknownWithoutAdvancing(t *testing.T) {
 		t.Fatal(err)
 	}
 	results := observingResults{job: k3s.Job{AttemptID: attempt.ID, State: k3s.JobUnknown}}
-	loop := NewObservationLoop(database, NewResultConsumer(database, results, &releaseCapacity{}))
+	loop := NewObservationLoop(database, NewLegacyResultConsumer(database, results, &releaseCapacity{}))
 	report, err := loop.RunOnce(context.Background())
 	if err != nil || report.Unknown != 1 || len(report.Errors) != 1 {
 		t.Fatalf("unknown report = (%+v, %v)", report, err)

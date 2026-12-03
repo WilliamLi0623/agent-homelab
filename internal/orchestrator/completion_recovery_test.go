@@ -9,7 +9,7 @@ import (
 func TestFreshReviewStoredCompletionMustFinalizeBeforeRelease(t *testing.T) {
 	db, _, executor, task, attempt, _ := storedCompletionFixture(t, func(int) int { return 500 }, func(n int) bool { return n > 0 })
 	a := NewCapacityAdapterWithConfig(db, capacity.NewManager(&adapterRuntime{}, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{Priority: 1, TemplateVMID: 3900, ReleaseOperations: &adapterReleaseOps{}})
-	_, _, err := NewResultConsumer(db, executor, a).ObserveAndCompleteStored(context.Background(), task, attempt)
+	_, _, err := NewLegacyResultConsumer(db, executor, a).ObserveAndCompleteStored(context.Background(), task, attempt)
 	ts, te := db.GetTask(context.Background(), task)
 	as, ae := db.GetAttempt(context.Background(), task, attempt)
 	_, ce := db.GetCapacityClaim(context.Background(), task, attempt)
@@ -31,7 +31,7 @@ func TestFreshReviewCompletionBeforeFirstReleaseRemainsInObservationQueue(t *tes
 		t.Fatal(err)
 	}
 	a := NewCapacityAdapterWithConfig(db, capacity.NewManager(&adapterRuntime{}, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{Priority: 1, TemplateVMID: 3900, ReleaseOperations: &adapterReleaseOps{}})
-	report, err := NewObservationLoop(db, NewResultConsumer(db, executor, a)).RunOnce(ctx)
+	report, err := NewObservationLoop(db, NewLegacyResultConsumer(db, executor, a)).RunOnce(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

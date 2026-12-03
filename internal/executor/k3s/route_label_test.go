@@ -49,7 +49,7 @@ func TestAOnlyFrozenRouteFingerprintFitsProductionLabel(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": manifest.Metadata.Name, "uid": "created-uid", "labels": manifest.Metadata.Labels}})
 	}))
 	defer server.Close()
-	rt := NewProductionKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: server.Client()})
+	rt := newArchivedRouteRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: server.Client()})
 	_, err := New(rt, f.db).CreateJob(context.Background(), request)
 	if bad != "" || err != nil || posts != 1 {
 		t.Fatalf("actual production manifest rejected by label syntax: key=%s length=%d POSTs=%d create=%v", bad, len(routeFingerprint(*request.Route)), posts, err)

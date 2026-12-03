@@ -104,7 +104,26 @@ func (s *Store) GetExecutionHandle(ctx context.Context, attemptID string) (Execu
 }
 
 func (s *Store) GetExecutionHandleByExternalID(ctx context.Context, externalID string) (ExecutionHandle, error) {
-	return s.getExecutionHandle(ctx, "WHERE external_id = ?", externalID)
+	// Resolve in one read snapshot. External IDs are unique only per executor.
+	rows, err := s.db.QueryContext(ctx, `SELECT h.id, a.task_id, h.attempt_id, h.executor, h.external_id, h.state, h.op_id, h.op_kind FROM execution_handles h JOIN task_attempts a ON a.id=h.attempt_id WHERE external_id=? LIMIT 2`, externalID)
+	if err != nil {
+		return ExecutionHandle{}, err
+	}
+	defer rows.Close()
+	var handle ExecutionHandle
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return ExecutionHandle{}, err
+		}
+		return ExecutionHandle{}, ErrExecutionHandleNotFound
+	}
+	if err := rows.Scan(&handle.ID, &handle.TaskID, &handle.AttemptID, &handle.Executor, &handle.ExternalID, &handle.State, &handle.OperationID, &handle.OperationKind); err != nil {
+		return ExecutionHandle{}, err
+	}
+	if rows.Next() {
+		return ExecutionHandle{}, ErrExecutionHandleConflict
+	}
+	return handle, rows.Err()
 }
 
 func (s *Store) getExecutionHandle(ctx context.Context, clause, value string) (ExecutionHandle, error) {
@@ -402,11 +421,34 @@ const releasePlaceholderPrefix = "release:"
 // be settled by observing its own effect first. An attempt that has no handle
 // yet gets a placeholder, so that a creation cannot start under a release.
 func (s *Store) BeginExecutionRelease(ctx context.Context, taskID, attemptID string) (ExecutionAdmission, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	return s.beginExecutionRelease(ctx, taskID, attemptID, nil)
+}
+
+// BeginExecutionReleaseAtRevision binds the custody/idle proof to the revision
+// checked before admission. The writer lock serializes this comparison with
+// initial and subsequent turns; a stale proof creates no admission.
+func (s *Store) BeginExecutionReleaseAtRevision(ctx context.Context, taskID, attemptID string, revision int64) (ExecutionAdmission, error) {
+	if revision < 0 {
+		return ExecutionAdmission{}, ErrExecutionProtocolConflict
+	}
+	return s.beginExecutionRelease(ctx, taskID, attemptID, &revision)
+}
+
+func (s *Store) beginExecutionRelease(ctx context.Context, taskID, attemptID string, revision *int64) (ExecutionAdmission, error) {
+	tx, finish, err := s.beginImmediate(ctx)
 	if err != nil {
 		return ExecutionAdmission{}, fmt.Errorf("begin execution release admission: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer finish(false)
+	if revision != nil {
+		in, err := readExecutionInput(ctx, tx, taskID, attemptID)
+		if err != nil {
+			return ExecutionAdmission{}, err
+		}
+		if in.Revision != *revision {
+			return ExecutionAdmission{}, ErrExecutionProtocolConflict
+		}
+	}
 	var exists int
 	if err := tx.QueryRowContext(ctx, "SELECT 1 FROM task_attempts WHERE id = ? AND task_id = ?", attemptID, taskID).Scan(&exists); err == sql.ErrNoRows {
 		return ExecutionAdmission{}, nil
@@ -439,7 +481,7 @@ func (s *Store) BeginExecutionRelease(ctx context.Context, taskID, attemptID str
 			return ExecutionAdmission{}, ErrExecutionOperationInFlight
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := finish(true); err != nil {
 		return ExecutionAdmission{}, fmt.Errorf("commit release admission: %w", err)
 	}
 	return ExecutionAdmission{OperationID: operationID, Held: true}, nil

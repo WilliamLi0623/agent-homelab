@@ -28,26 +28,32 @@ var labelValuePattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[
 var resourceQuantityPattern = regexp.MustCompile(`^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|n|u|m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$`)
 
 type KubernetesConfig struct {
-	BaseURL           string
-	Namespace         string
-	Token             string
-	WorkerImage       string
-	ServiceAccount    string
-	Model             string
-	ModelProfile      string
-	WireAPI           string
-	ReasoningEffort   string
-	OpenAIBaseURL     string
-	ModelSecretName   string
-	ModelSecretKey    string
-	QueueName         string
-	CPURequest        string
-	MemoryRequest     string
-	CPULimit          string
-	MemoryLimit       string
-	HTTPClient        *http.Client
-	DrainTimeout      time.Duration
-	DrainPollInterval time.Duration
+	WorkerControlRoot       string
+	WorkerPolicyPath        string
+	WorkerPolicySecretName  string
+	WorkerPolicySecretKey   string
+	WorkerResultAuthorName  string
+	WorkerResultAuthorEmail string
+	BaseURL                 string
+	Namespace               string
+	Token                   string
+	WorkerImage             string
+	ServiceAccount          string
+	Model                   string
+	ModelProfile            string
+	WireAPI                 string
+	ReasoningEffort         string
+	OpenAIBaseURL           string
+	ModelSecretName         string
+	ModelSecretKey          string
+	QueueName               string
+	CPURequest              string
+	MemoryRequest           string
+	CPULimit                string
+	MemoryLimit             string
+	HTTPClient              *http.Client
+	DrainTimeout            time.Duration
+	DrainPollInterval       time.Duration
 
 	// LegacyAgentdUnfreeze forwards the owner's explicit retained-line opt-in
 	// to this runtime's workers. The runtime never reads process environment.
@@ -55,8 +61,9 @@ type KubernetesConfig struct {
 }
 
 type KubernetesRuntime struct {
-	config       KubernetesConfig
-	requireRoute bool
+	config         KubernetesConfig
+	requireRoute   bool
+	requireControl bool
 }
 
 // NewKubernetesRuntime is the compatibility constructor used by isolated
@@ -70,7 +77,9 @@ func NewKubernetesRuntime(config KubernetesConfig) *KubernetesRuntime {
 // the controller. Every Job must carry a validated, attempt-frozen worker
 // route before this runtime will contact Kubernetes.
 func NewProductionKubernetesRuntime(config KubernetesConfig) *KubernetesRuntime {
-	return newKubernetesRuntime(config, true)
+	runtime := newKubernetesRuntime(config, true)
+	runtime.requireControl = true
+	return runtime
 }
 
 func newKubernetesRuntime(config KubernetesConfig, requireRoute bool) *KubernetesRuntime {
@@ -149,20 +158,21 @@ type kJob struct {
 		Failed    int `json:"failed"`
 	} `json:"status"`
 }
+type kPod struct {
+	Metadata struct {
+		Name            string            `json:"name"`
+		UID             string            `json:"uid"`
+		Namespace       string            `json:"namespace"`
+		Labels          map[string]string `json:"labels"`
+		OwnerReferences []struct {
+			Kind string `json:"kind"`
+			Name string `json:"name"`
+			UID  string `json:"uid"`
+		} `json:"ownerReferences"`
+	} `json:"metadata"`
+}
 type kPodList struct {
-	Items []struct {
-		Metadata struct {
-			Name            string            `json:"name"`
-			UID             string            `json:"uid"`
-			Namespace       string            `json:"namespace"`
-			Labels          map[string]string `json:"labels"`
-			OwnerReferences []struct {
-				Kind string `json:"kind"`
-				Name string `json:"name"`
-				UID  string `json:"uid"`
-			} `json:"ownerReferences"`
-		} `json:"metadata"`
-	} `json:"items"`
+	Items []kPod `json:"items"`
 }
 
 // localCreateRefusal marks a CreateJob failure found before the first request
@@ -201,6 +211,12 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		model, modelProfile, wireAPI, reasoningEffort, baseURL = route.Model, route.Model, string(route.WireAPI), route.ReasoningEffort, route.BaseURL
 		secretName, secretKey = route.SecretName, route.SecretKey
 	}
+	if err := r.validateProtocolLaunch(request); err != nil {
+		return Job{}, localCreateRefusal(err)
+	}
+	if request.Protocol != nil && !validLabelValue(request.CreationOperationID) {
+		return Job{}, localCreateRefusal(errors.New("durable create operation identity is required"))
+	}
 	name := jobName(request.TaskID, request.AttemptID)
 	workspacePath := "/workspace/" + request.AttemptID
 	if request.WorkspacePath != "" && request.WorkspacePath != workspacePath {
@@ -218,6 +234,11 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 			labels[key] = value
 			expectedRoute[key] = value
 		}
+	}
+	if request.Protocol != nil {
+		digest, _ := request.Protocol.Spec.Digest()
+		labels[controlSpecLabel] = controlDigestLabel(digest)
+		labels[controlCreateLabel] = request.CreationOperationID
 	}
 	if !validLabelValue(request.TaskID) || !validLabelValue(request.AttemptID) {
 		return Job{}, localCreateRefusal(errors.New("task_id and attempt_id must be valid Kubernetes label values of at most 63 characters"))
@@ -238,13 +259,25 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		if !sameLabels(existing.Metadata.Labels, labels) || sameRoute(observedRouteLabels(existing.Metadata.Labels), expectedRoute) != nil {
 			return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: existing Kubernetes Job %q has mismatched labels", ErrUnknown, name)
 		}
-		return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: jobState(existing.Status.Active, existing.Status.Succeeded, existing.Status.Failed)}, nil
+		return Job{ID: name, UID: existing.Metadata.UID, CreationOperationID: existing.Metadata.Labels[controlCreateLabel], SpecLabel: existing.Metadata.Labels[controlSpecLabel], TaskID: request.TaskID, AttemptID: request.AttemptID, State: jobState(existing.Status.Active, existing.Status.Succeeded, existing.Status.Failed)}, nil
 	}
 	if !isNotFound(err) {
 		return Job{}, err
 	}
 	requestJSON, _ := json.Marshal(map[string]string{"prompt": request.Prompt})
-	env := []any{map[string]string{"name": "CODEX_AGENTD_REQUEST", "value": string(requestJSON)}, map[string]string{"name": "CODEX_ATTEMPT_ID", "value": request.AttemptID}, map[string]string{"name": "CODEX_HOME", "value": "/work/" + request.AttemptID}}
+	env := []any{map[string]string{"name": "CODEX_ATTEMPT_ID", "value": request.AttemptID}, map[string]string{"name": "CODEX_HOME", "value": "/work/" + request.AttemptID}}
+	if request.Protocol == nil {
+		env = append(env, map[string]string{"name": "CODEX_AGENTD_REQUEST", "value": string(requestJSON)})
+	} else {
+		p := request.Protocol
+		digest, _ := p.Spec.Digest()
+		for _, entry := range [][2]string{{"CODEX_TASK_ID", p.Spec.TaskID}, {"CODEX_SPEC_SHA256", digest}, {"CODEX_AUTH_KEY_ID", p.KeyID}, {"CODEX_WORKER_VERIFIER", p.VerifierSHA256}, {"CODEX_CONTROL_ROOT", r.config.WorkerControlRoot}, {"CODEX_REPOSITORY_POLICY_FILE", r.config.WorkerPolicyPath}, {"CODEX_WORKSPACE", workspacePath}, {"CODEX_RESULT_AUTHOR_NAME", r.config.WorkerResultAuthorName}, {"CODEX_RESULT_AUTHOR_EMAIL", r.config.WorkerResultAuthorEmail}} {
+			if entry[1] != "" {
+				env = append(env, map[string]string{"name": entry[0], "value": entry[1]})
+			}
+		}
+		env = append(env, map[string]any{"name": "CODEX_POD_UID", "valueFrom": map[string]any{"fieldRef": map[string]string{"fieldPath": "metadata.uid"}}})
+	}
 	if r.config.LegacyAgentdUnfreeze {
 		env = append(env, map[string]string{"name": "HOMELAB_LEGACY_EXECUTABLE_UNFREEZE", "value": "owner-break-glass-retained-line"})
 	}
@@ -263,16 +296,16 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	if baseURL != "" {
 		env = append(env, map[string]string{"name": "CODEX_OPENAI_BASE_URL", "value": baseURL})
 	}
-	if request.Repository != "" {
+	if request.Repository != "" && request.Protocol == nil {
 		env = append(env, map[string]string{"name": "CODEX_REPOSITORY", "value": request.Repository})
 	}
-	if request.BaseRef != "" {
+	if request.BaseRef != "" && request.Protocol == nil {
 		env = append(env, map[string]string{"name": "CODEX_BASE_REF", "value": request.BaseRef})
 	}
-	if request.WorkspacePath != "" {
+	if request.WorkspacePath != "" && request.Protocol == nil {
 		env = append(env, map[string]string{"name": "CODEX_WORKSPACE", "value": request.WorkspacePath})
 	}
-	if len(request.ValidationCommand) != 0 {
+	if len(request.ValidationCommand) != 0 && request.Protocol == nil {
 		validationJSON, err := json.Marshal(request.ValidationCommand)
 		if err != nil {
 			return Job{}, errors.New("validation command is invalid")
@@ -289,6 +322,10 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 			"mountPath": "/workspace",
 		}},
 	}
+	if request.Protocol != nil {
+		container["command"] = []string{"/usr/local/bin/codex-agentd", "--listen", "0.0.0.0:8080"}
+		container["volumeMounts"] = append(container["volumeMounts"].([]any), map[string]any{"name": "worker-repository-policy", "mountPath": r.config.WorkerPolicyPath, "subPath": "policy.json", "readOnly": true})
+	}
 	resources := map[string]any{
 		"requests": map[string]string{"cpu": r.config.CPURequest, "memory": r.config.MemoryRequest},
 	}
@@ -299,13 +336,17 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 		container["resources"] = resources
 	}
 	podSpec := map[string]any{
-		"restartPolicy":      "Never",
-		"serviceAccountName": r.config.ServiceAccount,
+		"restartPolicy":                "Never",
+		"automountServiceAccountToken": false,
+		"serviceAccountName":           r.config.ServiceAccount,
 		"volumes": []any{map[string]any{
 			"name":     "attempt-workspace",
 			"emptyDir": map[string]any{},
 		}},
 		"containers": []any{container},
+	}
+	if request.Protocol != nil {
+		podSpec["volumes"] = append(podSpec["volumes"].([]any), map[string]any{"name": "worker-repository-policy", "secret": map[string]any{"secretName": r.config.WorkerPolicySecretName, "defaultMode": 0600, "items": []any{map[string]any{"key": r.config.WorkerPolicySecretKey, "path": "policy.json", "mode": 0600}}}})
 	}
 	if request.NodeName != "" {
 		podSpec["nodeName"] = request.NodeName
@@ -356,7 +397,7 @@ func (r *KubernetesRuntime) CreateJob(ctx context.Context, request JobRequest) (
 	if !r.jobEvidence(created) || created.Metadata.Name != name || created.Metadata.UID == "" || !sameLabels(created.Metadata.Labels, labels) || sameRoute(observedRouteLabels(created.Metadata.Labels), expectedRoute) != nil {
 		return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobUnknown}, fmt.Errorf("%w: the creation reply does not identify Job %q", ErrUnknown, name)
 	}
-	return Job{ID: name, TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobPending}, nil
+	return Job{ID: name, UID: created.Metadata.UID, CreationOperationID: created.Metadata.Labels[controlCreateLabel], SpecLabel: created.Metadata.Labels[controlSpecLabel], TaskID: request.TaskID, AttemptID: request.AttemptID, State: JobPending}, nil
 }
 
 // isBatchJob reports whether a reply declares itself a batch/v1 Job. Only
@@ -416,21 +457,13 @@ func routeFingerprint(route modelrouter.ResolvedRoute) string {
 	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:])
 }
 
-func workerCommand(config KubernetesConfig) string {
-	if config.Model == "muse-spark-1.3-contributor" || config.ModelProfile == "muse-spark-1.3-contributor" {
-		return "chmod 0755 /usr/local/bin/codex-agentd && export GIT_AUTHOR_NAME=codex-agent GIT_AUTHOR_EMAIL=codex-agent@localhost GIT_COMMITTER_NAME=codex-agent GIT_COMMITTER_EMAIL=codex-agent@localhost && mkdir -p \"$CODEX_HOME\" && exec /usr/local/bin/codex-agentd --listen 0.0.0.0:8080"
-	}
-	return "chmod 0755 /opt/codex/vendor/x86_64-unknown-linux-musl/bin/codex /usr/local/bin/codex /usr/local/bin/codex-agentd && export GIT_AUTHOR_NAME=codex-agent GIT_AUTHOR_EMAIL=codex-agent@localhost GIT_COMMITTER_NAME=codex-agent GIT_COMMITTER_EMAIL=codex-agent@localhost && mkdir -p \"$CODEX_HOME\" && printf '%s\\n' \"$CODEX_API_KEY\" | /usr/local/bin/codex login --with-api-key >/dev/null && exec /usr/local/bin/codex-agentd --listen 0.0.0.0:8080"
+// HTTP workers must reach authenticated admission before provider login, home
+// creation, repository preparation or harness startup. Stdio is a separate path.
+func workerCommand(_ KubernetesConfig) string {
+	return "exec /usr/local/bin/codex-agentd --listen 0.0.0.0:8080"
 }
-
-func workerCommandForRoute(config KubernetesConfig, route *modelrouter.ResolvedRoute) string {
-	if route == nil {
-		return workerCommand(config)
-	}
-	if route.Provider == "cch" || route.WireAPI == modelrouter.WireAPIChatCompletions {
-		return "chmod 0755 /usr/local/bin/codex-agentd && export GIT_AUTHOR_NAME=codex-agent GIT_AUTHOR_EMAIL=codex-agent@localhost GIT_COMMITTER_NAME=codex-agent GIT_COMMITTER_EMAIL=codex-agent@localhost && mkdir -p \"$CODEX_HOME\" && exec /usr/local/bin/codex-agentd --listen 0.0.0.0:8080"
-	}
-	return "chmod 0755 /opt/codex/vendor/x86_64-unknown-linux-musl/bin/codex /usr/local/bin/codex /usr/local/bin/codex-agentd && export GIT_AUTHOR_NAME=codex-agent GIT_AUTHOR_EMAIL=codex-agent@localhost GIT_COMMITTER_NAME=codex-agent GIT_COMMITTER_EMAIL=codex-agent@localhost && mkdir -p \"$CODEX_HOME\" && printf '%s\\n' \"$CODEX_API_KEY\" | /usr/local/bin/codex login --with-api-key >/dev/null && exec /usr/local/bin/codex-agentd --listen 0.0.0.0:8080"
+func workerCommandForRoute(config KubernetesConfig, _ *modelrouter.ResolvedRoute) string {
+	return workerCommand(config)
 }
 
 func (r *KubernetesRuntime) Observe(ctx context.Context, id, taskID, attemptID string) (Job, error) {
@@ -444,7 +477,7 @@ func (r *KubernetesRuntime) Observe(ctx context.Context, id, taskID, attemptID s
 	if err != nil {
 		return Job{}, err
 	}
-	return Job{ID: id, TaskID: taskID, AttemptID: attemptID, State: jobState(job.Status.Active, job.Status.Succeeded, job.Status.Failed), RouteLabels: observedRouteLabels(job.Metadata.Labels)}, nil
+	return Job{ID: id, UID: job.Metadata.UID, CreationOperationID: job.Metadata.Labels[controlCreateLabel], SpecLabel: job.Metadata.Labels[controlSpecLabel], TaskID: taskID, AttemptID: attemptID, State: jobState(job.Status.Active, job.Status.Succeeded, job.Status.Failed), RouteLabels: observedRouteLabels(job.Metadata.Labels)}, nil
 }
 
 // JobName is the deterministic identity of the Job created for an attempt.
@@ -466,7 +499,7 @@ func (r *KubernetesRuntime) Inspect(ctx context.Context, id, taskID, attemptID s
 	if err != nil {
 		return Job{}, false, err
 	}
-	return Job{ID: id, TaskID: taskID, AttemptID: attemptID, State: jobState(job.Status.Active, job.Status.Succeeded, job.Status.Failed), RouteLabels: observedRouteLabels(job.Metadata.Labels)}, true, nil
+	return Job{ID: id, UID: job.Metadata.UID, CreationOperationID: job.Metadata.Labels[controlCreateLabel], SpecLabel: job.Metadata.Labels[controlSpecLabel], TaskID: taskID, AttemptID: attemptID, State: jobState(job.Status.Active, job.Status.Succeeded, job.Status.Failed), RouteLabels: observedRouteLabels(job.Metadata.Labels)}, true, nil
 }
 
 func (r *KubernetesRuntime) SendMessage(ctx context.Context, id, taskID, attemptID, message string) error {

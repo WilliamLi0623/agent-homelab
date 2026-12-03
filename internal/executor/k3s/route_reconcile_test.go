@@ -66,7 +66,7 @@ func lostCreateRuntime(t *testing.T, tamper func(labels map[string]string)) (*Ku
 		}
 		return ambiguousReply(200, string(body)), nil
 	})}
-	return NewProductionKubernetesRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: client}), &posts
+	return newArchivedRouteRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: client}), &posts
 }
 
 func TestReconcileAcceptsAJobCarryingTheFrozenRoute(t *testing.T) {

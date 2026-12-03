@@ -18,7 +18,7 @@ func TestControllerInstanceLockRefusesBeforeDatabaseOpen(t *testing.T) {
 			t.Fatal("wrong database lock path")
 		}
 		return sessionadmission.ErrInstanceBusy
-	})
+	}, legacyControllerTestAssembly())
 	if !errors.Is(err, sessionadmission.ErrInstanceBusy) {
 		t.Fatalf("startup=%v", err)
 	}
@@ -31,5 +31,13 @@ func TestControllerInstanceLockRefusesBeforeDatabaseOpen(t *testing.T) {
 // real Linux primitive is exercised separately in sessionadmission tests.
 func newTestHandlerFromEnvironment(t *testing.T, path string) (http.Handler, func(), error) {
 	setRequestAuthTestEnvironment(t)
-	return newHandlerFromEnvironmentWithLock(path, func(string) error { return nil })
+	return newHandlerFromEnvironmentWithLock(path, func(string) error { return nil }, legacyControllerTestAssembly())
+}
+
+// Existing authentication/Session assembly tests use an explicit in-process
+// archival backend; the real executable never selects these dependencies.
+func legacyControllerTestAssembly() controllerAssemblyOptions {
+	return controllerAssemblyOptions{allowUnavailable: true, prepare: func(string, *environmentConfig) (*preparedExecution, error) {
+		return &preparedExecution{archivalForTest: true}, nil
+	}}
 }

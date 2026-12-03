@@ -9,6 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
+
+	"github.com/WilliamLi0623/agent-homelab/internal/jsonstrict"
 )
 
 type Event struct {
@@ -94,8 +97,15 @@ func (c *Client) ResumeThread(ctx context.Context, threadID string) error {
 	if !c.initialized {
 		return fmt.Errorf("app server client is not initialized")
 	}
-	_, err := c.call(ctx, "thread/resume", map[string]any{"threadId": threadID})
-	return err
+	result, err := c.call(ctx, "thread/resume", map[string]any{"threadId": threadID})
+	if err != nil {
+		return err
+	}
+	returned, err := nestedID(result, "thread")
+	if err != nil || returned != threadID {
+		return fmt.Errorf("app server resume identity mismatch")
+	}
+	return nil
 }
 
 func (c *Client) StartTurn(ctx context.Context, threadID, prompt string) (string, error) {
@@ -124,6 +134,13 @@ func (c *Client) InterruptTurn(ctx context.Context, threadID, turnID string) err
 func (c *Client) CollectTurnEvents(ctx context.Context) ([]Event, error) {
 	events := append([]Event(nil), c.pending...)
 	c.pending = nil
+	// A terminal notification may precede its turn/start ACK. Return the
+	// whole queued batch so the caller can reject contradictory terminals.
+	for _, event := range events {
+		if event.Method == "turn/completed" {
+			return events, nil
+		}
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -135,7 +152,7 @@ func (c *Client) CollectTurnEvents(ctx context.Context) ([]Event, error) {
 			return nil, io.EOF
 		}
 		var message wireMessage
-		if err := json.Unmarshal(c.reader.Bytes(), &message); err != nil {
+		if err := decodeWireMessage(c.reader.Bytes(), &message); err != nil {
 			return nil, fmt.Errorf("decode app server event: %w", err)
 		}
 		if message.Method == "" {
@@ -166,7 +183,7 @@ func (c *Client) call(ctx context.Context, method string, params any) (map[strin
 			return nil, io.EOF
 		}
 		var message wireMessage
-		if err := json.Unmarshal(c.reader.Bytes(), &message); err != nil {
+		if err := decodeWireMessage(c.reader.Bytes(), &message); err != nil {
 			return nil, fmt.Errorf("decode app server response: %w", err)
 		}
 		if message.Method != "" {
@@ -180,7 +197,7 @@ func (c *Client) call(ctx context.Context, method string, params any) (map[strin
 			return nil, fmt.Errorf("app server %s: %s", method, message.Error.Message)
 		}
 		var result map[string]json.RawMessage
-		if err := json.Unmarshal(message.Result, &result); err != nil {
+		if err := json.Unmarshal(message.Result, &result); err != nil || result == nil {
 			return nil, fmt.Errorf("decode app server %s result: %w", method, err)
 		}
 		return result, nil
@@ -215,14 +232,56 @@ type wireError struct {
 }
 
 func nestedID(result map[string]json.RawMessage, key string) (string, error) {
-	var object struct {
-		ID string `json:"id"`
+	var object map[string]json.RawMessage
+	if json.Unmarshal(result[key], &object) != nil {
+		return "", fmt.Errorf("invalid app server identity")
 	}
-	if err := json.Unmarshal(result[key], &object); err != nil {
-		return "", fmt.Errorf("decode %s result: %w", key, err)
+	var id string
+	if json.Unmarshal(object["id"], &id) != nil || id == "" {
+		return "", fmt.Errorf("app server returned invalid identity")
 	}
-	if object.ID == "" {
-		return "", fmt.Errorf("app server returned empty %s ID", key)
+	return id, nil
+}
+
+func decodeWireMessage(raw []byte, message *wireMessage) error {
+	invalid := fmt.Errorf("ambiguous or malformed app server message")
+	if jsonstrict.Check(raw) != nil {
+		return invalid
 	}
-	return object.ID, nil
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return invalid
+	}
+	for key := range fields {
+		for _, name := range []string{"id", "method", "params", "result", "error"} {
+			if strings.EqualFold(key, name) && key != name {
+				return invalid
+			}
+		}
+	}
+	if json.Unmarshal(raw, message) != nil {
+		return invalid
+	}
+	_, method := fields["method"]
+	_, id := fields["id"]
+	_, result := fields["result"]
+	_, failure := fields["error"]
+	if method {
+		if message.Method == "" || id || result || failure {
+			return invalid
+		}
+	} else {
+		if !id || message.ID <= 0 || result == failure || fields["params"] != nil {
+			return invalid
+		}
+		if result {
+			var object map[string]json.RawMessage
+			if json.Unmarshal(message.Result, &object) != nil || object == nil {
+				return invalid
+			}
+		} else if message.Error == nil {
+			return invalid
+		}
+	}
+	return nil
 }

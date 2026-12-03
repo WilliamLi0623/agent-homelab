@@ -145,7 +145,7 @@ func TestStoredCompletionCannotReplayAnUnknownCancelThroughDrain(t *testing.T) {
 		func(int) int { return 500 }, func(int) bool { return false })
 	ctx := context.Background()
 	adapter := NewCapacityAdapterWithConfig(db, capacity.NewManager(&adapterRuntime{}, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{Priority: 1, TemplateVMID: 3900, ReleaseOperations: &cleanupDrainOps{runtime: runtime}})
-	_, _, recoverErr := NewResultConsumer(db, executor, adapter).ObserveAndCompleteStored(ctx, task, attempt)
+	_, _, recoverErr := NewLegacyResultConsumer(db, executor, adapter).ObserveAndCompleteStored(ctx, task, attempt)
 	handle, err := db.GetExecutionHandle(ctx, attempt)
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +161,7 @@ func TestStoredCompletionSettlesAnAbsentCancelThenReleases(t *testing.T) {
 	ctx := context.Background()
 	ops := &adapterReleaseOps{}
 	adapter := NewCapacityAdapterWithConfig(db, capacity.NewManager(&adapterRuntime{}, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{Priority: 1, TemplateVMID: 3900, ReleaseOperations: ops})
-	if _, _, err := NewResultConsumer(db, executor, adapter).ObserveAndCompleteStored(ctx, task, attempt); err != nil {
+	if _, _, err := NewLegacyResultConsumer(db, executor, adapter).ObserveAndCompleteStored(ctx, task, attempt); err != nil {
 		t.Fatalf("ObserveAndCompleteStored() = %v, want the observed removal to settle the cancellation and release to proceed", err)
 	}
 	// The CANCEL was settled by observation, then the completed release took

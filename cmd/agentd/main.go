@@ -296,6 +296,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	environment := os.Environ()
+	if strings.TrimSpace(*listen) != "" {
+		if err := serveControl(ctx, *listen, *codex, environment); err != nil {
+			fatal(errControl)
+		}
+		return
+	}
 	if err := validateEnvironment(environment); err != nil {
 		fatal(err)
 	}
@@ -329,21 +335,6 @@ func main() {
 		configuredRunner = clientRunner{client: process.Client}
 	}
 	session := newSession(configuredRunner)
-	server := startHTTPServer(ctx, *listen, session)
-	if server != nil {
-		if raw := os.Getenv("CODEX_AGENTD_REQUEST"); raw != "" {
-			input, err := decodeEnvironmentRequest(raw)
-			if err != nil {
-				fatal(errors.New("invalid CODEX_AGENTD_REQUEST"))
-			}
-			if _, err := session.run(ctx, input); err != nil {
-				fatal(fmt.Errorf("initial agentd request failed: %w", err))
-			}
-		}
-		defer func() { _ = server.Shutdown(context.Background()) }()
-		waitForHTTPServer(ctx)
-		return
-	}
 	output := bufio.NewWriter(os.Stdout)
 	encoder := json.NewEncoder(output)
 	reader := bufio.NewReader(os.Stdin)
@@ -405,86 +396,20 @@ func waitForHTTPServer(ctx context.Context) {
 	<-ctx.Done()
 }
 
-func newHTTPHandler(session *session) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			writeHTTPError(w, http.StatusMethodNotAllowed, "method not allowed")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+// Retained callers cannot construct an unauthenticated production listener.
+func newHTTPHandler(_ *session) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeHTTPError(w, http.StatusUnauthorized, "unauthorized")
 	})
-	mux.HandleFunc("/v1/result", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			writeHTTPError(w, http.StatusMethodNotAllowed, "method not allowed")
-			return
-		}
-		result, ok := session.lastResult()
-		if !ok {
-			writeHTTPError(w, http.StatusNotFound, "result not found")
-			return
-		}
-		writeJSON(w, http.StatusOK, result)
-	})
-	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeHTTPError(w, http.StatusMethodNotAllowed, "method not allowed")
-			return
-		}
-		reader := http.MaxBytesReader(w, r.Body, maxRequestLine)
-		defer r.Body.Close()
-		decoder := json.NewDecoder(reader)
-		decoder.DisallowUnknownFields()
-		var input request
-		if err := decoder.Decode(&input); err != nil {
-			writeHTTPError(w, http.StatusBadRequest, "invalid request")
-			return
-		}
-		if err := decoder.Decode(&struct{}{}); err != io.EOF {
-			writeHTTPError(w, http.StatusBadRequest, "invalid request")
-			return
-		}
-		if strings.TrimSpace(input.Prompt) == "" {
-			writeHTTPError(w, http.StatusBadRequest, "invalid request")
-			return
-		}
-		result, err := session.run(r.Context(), input)
-		if err != nil {
-			if strings.Contains(err.Error(), "already in progress") {
-				writeHTTPError(w, http.StatusConflict, "request already in progress")
-				return
-			}
-			writeHTTPError(w, http.StatusInternalServerError, "runner error")
-			return
-		}
-		writeJSON(w, http.StatusOK, result)
-	})
-	return mux
-}
-
-func startHTTPServer(ctx context.Context, address string, session *session) *http.Server {
-	if strings.TrimSpace(address) == "" {
-		return nil
-	}
-	server := &http.Server{Addr: address, Handler: newHTTPHandler(session)}
-	go func() {
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			_, _ = fmt.Fprintln(os.Stderr, "agentd HTTP server stopped")
-		}
-	}()
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
-	}()
-	return server
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+	data, err := json.Marshal(value)
+	if err == nil {
+		_, _ = w.Write(data)
+	}
 }
 
 func writeHTTPError(w http.ResponseWriter, status int, message string) {

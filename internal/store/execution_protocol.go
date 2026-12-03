@@ -127,6 +127,20 @@ func protocolHandle(ctx context.Context, q protocolQuery, attempt string) (Execu
 	}
 	return h, nil
 }
+
+// Called while the immediate writer is held: a collision inserted after an
+// external-ID lookup cannot authorize a turn or seal for a selected row.
+func unambiguousProtocolHandle(ctx context.Context, q protocolQuery, h ExecutionHandle) error {
+	var count int
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM execution_handles WHERE external_id=?`, h.ExternalID).Scan(&count); err != nil {
+		return err
+	}
+	if count != 1 {
+		return ErrExecutionHandleConflict
+	}
+	return nil
+}
+
 func (s *Store) PinExecutionInput(ctx context.Context, spec workerprotocol.Spec, prompt, key, verifier string) (ExecutionInput, bool, error) {
 	digest, err := spec.Digest()
 	if err != nil || workerprotocol.ValidateInitialEnvelopeBudget(spec, prompt, key) != nil || !workerprotocol.ValidID(key) || !workerprotocol.ValidDigest(verifier) || workerprotocol.Hash([]byte(prompt)) != spec.InitialPromptSHA256 || len(prompt) > workerprotocol.MaxControlBody {
@@ -221,6 +235,9 @@ func (s *Store) pinExecutionTarget(ctx context.Context, task, attempt, jobID, jo
 	if h.State == ExecutionHandleReleased {
 		return in, ErrExecutionReleased
 	}
+	if h.Unresolved() && h.OperationKind != ExecutionOperationCreate {
+		return in, ErrExecutionOperationInFlight
+	}
 	if h.ExternalID != jobID && h.OperationKind != ExecutionOperationCreate {
 		return in, ErrExecutionProtocolConflict
 	}
@@ -302,6 +319,9 @@ func (s *Store) beginProtocolTurn(ctx context.Context, task, attempt string, exp
 	}
 	h, err := protocolHandle(ctx, c, attempt)
 	if err != nil {
+		return ExecutionTurn{}, false, err
+	}
+	if err := unambiguousProtocolHandle(ctx, c, h); err != nil {
 		return ExecutionTurn{}, false, err
 	}
 	if h.Unresolved() || h.State == ExecutionHandleReleased || h.ExternalID != in.JobID {
@@ -414,6 +434,9 @@ func (s *Store) BeginExecutionSeal(ctx context.Context, task, attempt string, ex
 	}
 	h, err := protocolHandle(ctx, c, attempt)
 	if err != nil {
+		return req, false, err
+	}
+	if err := unambiguousProtocolHandle(ctx, c, h); err != nil {
 		return req, false, err
 	}
 	if h.Unresolved() || h.State == ExecutionHandleReleased {

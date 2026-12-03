@@ -39,11 +39,16 @@ type CapacityClaimRequest struct {
 	DiskGiB      int
 }
 
+type WorkerReleaseGate interface {
+	MayRelease(context.Context, string, string) error
+}
+
 type CapacityAdapter struct {
-	store      *store.Store
-	manager    *capacity.Manager
-	config     CapacityAdapterConfig
-	releaseOps capacity.WorkerReleaseOperations
+	releaseGate WorkerReleaseGate
+	store       *store.Store
+	manager     *capacity.Manager
+	config      CapacityAdapterConfig
+	releaseOps  capacity.WorkerReleaseOperations
 	// releasing holds the attempts whose release this adapter is running, so a
 	// second caller on the same adapter does not mistake the live owner's
 	// in-flight step for a lost one.
@@ -71,6 +76,16 @@ func NewCapacityAdapter(database *store.Store, manager *capacity.Manager, templa
 	return NewCapacityAdapterWithConfig(database, manager, CapacityAdapterConfig{TemplateVMID: templateVMID, Priority: 1})
 }
 
+// NewControlledCapacityAdapter requires a custody/never-started proof on every
+// release entry, including historical DONE and missing-claim shortcuts.
+func NewControlledCapacityAdapter(database *store.Store, manager *capacity.Manager, config CapacityAdapterConfig, gate WorkerReleaseGate) (*CapacityAdapter, error) {
+	if database == nil || manager == nil || gate == nil {
+		return nil, ErrCapacityReleaseUnsafe
+	}
+	adapter := NewCapacityAdapterWithConfig(database, manager, config)
+	adapter.releaseGate = gate
+	return adapter, nil
+}
 func NewCapacityAdapterWithConfig(database *store.Store, manager *capacity.Manager, config CapacityAdapterConfig) *CapacityAdapter {
 	return &CapacityAdapter{store: database, manager: manager, config: config, releaseOps: config.ReleaseOperations}
 }
@@ -231,6 +246,17 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 	if a == nil || a.store == nil || a.manager == nil || a.releaseOps == nil || claim.ID == "" || claim.TaskID == "" || claim.AttemptID == "" || claim.Generation == "" || claim.KubeNode == "" {
 		return ErrCapacityReleaseUnsafe
 	}
+	var releaseRevision int64
+	if a.releaseGate != nil {
+		in, err := a.store.GetExecutionInput(ctx, claim.TaskID, claim.AttemptID)
+		if err != nil {
+			return ErrCapacityReleaseUnsafe
+		}
+		releaseRevision = in.Revision
+		if err := a.releaseGate.MayRelease(ctx, claim.TaskID, claim.AttemptID); err != nil {
+			return ErrCapacityReleaseUnsafe
+		}
+	}
 	stored, err := a.store.GetCapacityClaim(ctx, claim.TaskID, claim.AttemptID)
 	if errors.Is(err, store.ErrCapacityClaimNotFound) {
 		progress, progressErr := a.store.GetReleaseProgress(ctx, claim.TaskID, claim.AttemptID)
@@ -268,7 +294,13 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 	// delivery) refuses it, and while it is held every executor operation is
 	// refused, so DRAIN can never repeat a deletion the executor may have
 	// submitted. It is released only when the release completes.
-	if _, admitErr := a.store.BeginExecutionRelease(ctx, claim.TaskID, claim.AttemptID); admitErr != nil {
+	var admitErr error
+	if a.releaseGate != nil {
+		_, admitErr = a.store.BeginExecutionReleaseAtRevision(ctx, claim.TaskID, claim.AttemptID, releaseRevision)
+	} else {
+		_, admitErr = a.store.BeginExecutionRelease(ctx, claim.TaskID, claim.AttemptID)
+	}
+	if admitErr != nil {
 		return fmt.Errorf("%w: execution admission: %w", ErrCapacityReleaseUnsafe, admitErr)
 	}
 	// Every decision below was taken from this occurrence of the progress row.
