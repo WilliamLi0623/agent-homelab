@@ -127,7 +127,80 @@ and S05/S06 then fence it.
   release rows.
 - 18 new ledger rows and 18 `*.legacy_settled` events; every other table
   unchanged except the settled rows.
-- The settled attempts' tasks are unchanged (the legacy PLANNED tasks stay
-  PLANNED). A `LEGACY_CAPACITY` step leaves its attempt without a claim or
-  admission; cancelling those tasks is the separate owner decision on the
-  legacy PLANNED tasks.
+- The settled attempts' tasks are unchanged by S01-S18 (the legacy PLANNED
+  tasks stay PLANNED). A `LEGACY_CAPACITY` step leaves its attempt without a
+  claim or admission; close the tasks right after S18 (next section), while
+  the dispatch-capable surfaces are still closed.
+
+## Per-task closure after S18 (T01-T13)
+
+S01-S18 fence the attempts but leave 13 legacy tasks PLANNED: E1-E7 and R1
+(their attempt's handle is `RELEASED`, so the normal cancellation route
+refuses them with 409) and C1-C5. One record-only operation closes all 13 the
+same way:
+
+| Kind | Precondition | Recorded change | Outcome |
+| --- | --- | --- | --- |
+| `LEGACY_TASK_CLOSE` | task `PLANNED`; every attempt `CREATED` or already terminal and fenced by at least one completed legacy settlement (ledger row of kind `LEGACY_EXECUTION`, `LEGACY_CAPACITY` or `ORPHANED_RELEASE` whose `*.legacy_settled` event validates); no claim, admission, non-`RELEASED` handle, unfinished release, maintenance record, execution pin or turn for the attempt | task `PLANNED -> CANCELLED`; each `CREATED` attempt `-> CANCELLED`; ledger row (`step` = `LEGACY_TASK_CLOSE`, `resolution` = `closed_by_legacy_settlement`); `task.legacy_closed` event naming the settlement nonces (`settled_by`), the reason "closed by legacy settlement", the operator's `evidence_ref` and a snapshot of the task as it was | `closed_by_legacy_settlement` |
+
+`CANCELLED` is the existing terminal state for never-executed work; the
+reason lives in the ledger and the event. A task closed this way is final:
+`POST /v1/tasks/{id}/retry` is refused (409) by its ledger row, and dispatch,
+capacity, execution and cancellation admission refuse a terminal task. No
+platform call is made and no work is created.
+
+Additional refusals: `not_planned` (the task is not `PLANNED`; also the
+answer to a resubmission after a committed closure), `not_fenced` (an
+attempt has no completed settlement, or something could still act for it),
+`fence_mismatch` (the settlements fencing an attempt are not the ones in
+`expected`: another nonce or another set); plus `wrong_identity`,
+`row_changed`, `nonce_used`, `not_found` and 400 as above.
+
+```sh
+# 1. list (read-only): PLANNED tasks with a legacy settlement, the exact
+#    values to echo, and "closable"/"refusal"
+curl -fsS -H "$auth" "<controller-url>/v1/recovery/legacy-unknown/tasks"
+# 2. dry-run and 3. submit: same body, dry_run true or false (required)
+curl -sS -H "$auth" -X POST --data @close.json "<controller-url>/v1/recovery/legacy-unknown/closures"
+# 4. read back by nonce through the settlements route (shared ledger)
+curl -sS -H "$auth" "<controller-url>/v1/recovery/legacy-unknown/settlements/<nonce>"
+```
+
+`close.json`:
+
+```json
+{
+  "expected": { "...": "the task object exactly as listed, attempts and fences included" },
+  "nonce": "<16-128 chars of [A-Za-z0-9._:-], new per task>",
+  "confirmation": "<owner confirmation reference for this task>",
+  "evidence_ref": "<reference naming the step's settlement nonce(s) and the post-S18 checks>",
+  "dry_run": true
+}
+```
+
+Per task, the same discipline as a settlement step:
+
+1. List the tasks; the 13 sheet tasks are listed, each `closable: true`, and
+   nothing else is listed. Check each attempt's `fences` names the nonce of
+   its own sheet step (E1 -> S07, ..., R1 -> S01, C2 -> S14, C1 -> S15, ...).
+   Any extra, missing or non-closable task stops the sequence.
+2. Record intent (task id, the expected task's SHA-256, nonce, fence nonces).
+3. Dry-run; check `changes` (attempt `CREATED -> CANCELLED`, task
+   `PLANNED -> CANCELLED`, ledger, event).
+4. Owner confirmation of exactly that task and the dry-run's `before_sha256`.
+5. Submit once with `"dry_run": false`.
+6. Read back by nonce (`kind` `LEGACY_TASK_CLOSE`, `outcome`
+   `closed_by_legacy_settlement`, `task` snapshot), and the task's state
+   `CANCELLED` through `GET /v1/tasks/{id}`. It is no longer listed.
+7. Lost or unclear reply: read back by nonce; never resubmit blindly (a
+   resubmission after a commit is refused `not_planned` and writes nothing).
+   Nonce not consumed and the task still listed unchanged: the owner may
+   confirm one new submission with the same nonce.
+
+Order: any, one task per step; doing it in the sheet's order (R1, E1-E7,
+C2, C1, C3-C5) keeps the receipts next to their settlements.
+
+After T13: the task listing is empty; 13 more ledger rows and 13
+`task.legacy_closed` events; the 13 tasks and their attempts are
+`CANCELLED`; E8, E9 and E10 (already `SUCCEEDED`) are unchanged; no claim,
+admission or non-`RELEASED` handle exists for any of them.

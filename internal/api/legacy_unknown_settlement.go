@@ -96,6 +96,9 @@ func writeLegacyRefusal(writer http.ResponseWriter, err error) {
 		{store.ErrLegacySettlementChanged, http.StatusConflict, "row_changed"},
 		{store.ErrLegacySettlementNonceUsed, http.StatusConflict, "nonce_used"},
 		{store.ErrLegacySettlementBlocked, http.StatusConflict, "blocked"},
+		{store.ErrLegacyCloseNotPlanned, http.StatusConflict, "not_planned"},
+		{store.ErrLegacyCloseNotFenced, http.StatusConflict, "not_fenced"},
+		{store.ErrLegacyCloseFenceMismatch, http.StatusConflict, "fence_mismatch"},
 	} {
 		if errors.Is(err, refusal.err) {
 			body := map[string]string{"error": refusal.err.Error()}
@@ -109,4 +112,56 @@ func writeLegacyRefusal(writer http.ResponseWriter, err error) {
 	// Anything else (a failed write or commit) left no committed change
 	// that the caller can rely on; the outcome is read back by nonce.
 	writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "legacy settlement failed; read back by nonce before any new submission"})
+}
+
+// Legacy task closure (see store.CloseLegacyTask): after S01-S18, a PLANNED
+// legacy task whose every attempt is fenced by a completed settlement is
+// recorded CANCELLED with the outcome closed_by_legacy_settlement. Same gate,
+// same dry-run/submit/read-back discipline; read back by nonce through the
+// settlements/{nonce} route.
+
+type legacyClosureRequest struct {
+	Expected     *store.LegacyTaskRow `json:"expected"`
+	Nonce        string               `json:"nonce"`
+	Confirmation string               `json:"confirmation"`
+	EvidenceRef  string               `json:"evidence_ref"`
+	DryRun       *bool                `json:"dry_run"`
+}
+
+func (s *Server) listLegacyTasks(writer http.ResponseWriter, request *http.Request) {
+	tasks, err := s.store.ListLegacyClosableTasks(request.Context())
+	if err != nil {
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "list legacy tasks failed"})
+		return
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func (s *Server) closeLegacyTask(writer http.ResponseWriter, request *http.Request) {
+	var input legacyClosureRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decodeSingleJSONObject(decoder, &input); err != nil || input.Expected == nil || input.DryRun == nil {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "expected, nonce, confirmation, evidence_ref and dry_run are required"})
+		return
+	}
+	closure := store.LegacyTaskClosure{
+		Expected: *input.Expected, Nonce: input.Nonce,
+		Audit: store.ReconcileAudit{Operator: store.LegacySettlementOperator, Confirmation: strings.TrimSpace(input.Confirmation), EvidenceRef: strings.TrimSpace(input.EvidenceRef)},
+	}
+	if *input.DryRun {
+		plan, err := s.store.PlanLegacyTaskClosure(request.Context(), closure)
+		if err != nil {
+			writeLegacyRefusal(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"dry_run": true, "plan": plan})
+		return
+	}
+	receipt, err := s.store.CloseLegacyTask(request.Context(), closure)
+	if err != nil {
+		writeLegacyRefusal(writer, err)
+		return
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{"dry_run": false, "receipt": receipt})
 }

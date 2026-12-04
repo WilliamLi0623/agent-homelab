@@ -177,6 +177,13 @@ func (s *Store) retryTask(ctx context.Context, id string, route *AttemptRouteSna
 	if err != nil {
 		return domain.Task{}, domain.Attempt{}, err
 	}
+	// A task closed by legacy settlement is final: it was never executed and
+	// its legacy rows were settled by observation; no new attempt is created.
+	if closed, err := closedByLegacySettlement(ctx, tx, task.ID); err != nil {
+		return domain.Task{}, domain.Attempt{}, err
+	} else if closed {
+		return domain.Task{}, domain.Attempt{}, ErrTaskClosedByLegacySettlement
+	}
 	var latestState string
 	err = tx.QueryRowContext(ctx, "SELECT state FROM task_attempts WHERE task_id = ? ORDER BY attempt_number DESC LIMIT 1", task.ID).Scan(&latestState)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

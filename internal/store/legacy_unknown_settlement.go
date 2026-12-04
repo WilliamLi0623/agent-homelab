@@ -145,8 +145,10 @@ type LegacySettlementReceipt struct {
 	EventID      string            `json:"event_id,omitempty"`
 	EventType    string            `json:"event_type,omitempty"`
 	Before       *LegacyUnknownRow `json:"before,omitempty"`
-	BeforeSHA256 string            `json:"before_sha256,omitempty"`
-	Changes      []string          `json:"changes,omitempty"`
+	// Task is the closed task as it was, for a LEGACY_TASK_CLOSE receipt.
+	Task         *LegacyTaskRow `json:"task,omitempty"`
+	BeforeSHA256 string         `json:"before_sha256,omitempty"`
+	Changes      []string       `json:"changes,omitempty"`
 	// Foreign is true when the nonce was consumed by another recovery
 	// path (a release-step reconciliation); only the ledger row is shown.
 	Foreign bool `json:"foreign,omitempty"`
@@ -162,6 +164,7 @@ var legacyEventTypes = map[string]string{
 	LegacySettleExecution: "execution.legacy_settled",
 	LegacySettleCapacity:  "capacity.legacy_settled",
 	LegacySettleRelease:   "release.legacy_settled",
+	LegacyCloseTask:       "task.legacy_closed",
 }
 
 func validLegacyNonce(nonce string) bool {
@@ -582,8 +585,15 @@ func (s *Store) GetLegacySettlement(ctx context.Context, nonce string) (LegacySe
 		return LegacySettlementReceipt{}, false, fmt.Errorf("begin legacy read-back: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	return readLegacyReceipt(ctx, tx, nonce)
+}
+
+// readLegacyReceipt reads and validates the receipt of one consumed nonce
+// inside the caller's transaction (GetLegacySettlement, and the fence check of
+// a legacy task closure).
+func readLegacyReceipt(ctx context.Context, q legacyQuery, nonce string) (LegacySettlementReceipt, bool, error) {
 	var r LegacySettlementReceipt
-	err = tx.QueryRowContext(ctx, `SELECT nonce, step, task_id, attempt_id, resolution, operator, confirmation, evidence_ref, consumed_at FROM release_recovery_confirmations WHERE nonce=?`, nonce).
+	err := q.QueryRowContext(ctx, `SELECT nonce, step, task_id, attempt_id, resolution, operator, confirmation, evidence_ref, consumed_at FROM release_recovery_confirmations WHERE nonce=?`, nonce).
 		Scan(&r.Nonce, &r.Kind, &r.TaskID, &r.AttemptID, &r.Outcome, &r.Operator, &r.Confirmation, &r.EvidenceRef, &r.ConsumedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LegacySettlementReceipt{}, false, nil
@@ -601,7 +611,7 @@ func (s *Store) GetLegacySettlement(ctx context.Context, nonce string) (LegacySe
 	}
 	var eventTask, eventAttempt, gotType, payload, createdAt string
 	r.EventID = legacyEventID(nonce)
-	err = tx.QueryRowContext(ctx, `SELECT task_id, COALESCE(attempt_id,''), event_type, payload_json, created_at FROM task_events WHERE id=?`, r.EventID).Scan(&eventTask, &eventAttempt, &gotType, &payload, &createdAt)
+	err = q.QueryRowContext(ctx, `SELECT task_id, COALESCE(attempt_id,''), event_type, payload_json, created_at FROM task_events WHERE id=?`, r.EventID).Scan(&eventTask, &eventAttempt, &gotType, &payload, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LegacySettlementReceipt{}, false, invalid("has no audit event")
 	}
@@ -619,14 +629,25 @@ func (s *Store) GetLegacySettlement(ctx context.Context, nonce string) (LegacySe
 		audit["nonce"] != nonce || audit["outcome"] != r.Outcome || audit["operator"] != r.Operator || audit["confirmation"] != r.Confirmation || audit["evidence_ref"] != r.EvidenceRef {
 		return LegacySettlementReceipt{}, false, invalid("disagrees with its consumed confirmation")
 	}
-	var before LegacyUnknownRow
-	if err := json.Unmarshal([]byte(audit["before"]), &before); err != nil {
-		return LegacySettlementReceipt{}, false, invalid("has no readable row snapshot")
+	if r.Kind == LegacyCloseTask {
+		var before LegacyTaskRow
+		if err := json.Unmarshal([]byte(audit["before"]), &before); err != nil {
+			return LegacySettlementReceipt{}, false, invalid("has no readable task snapshot")
+		}
+		if _, digest := legacyTaskDigest(before); digest != audit["before_sha256"] || before.TaskID != r.TaskID || before.TaskID != audit["row_id"] || audit["settled_by"] != strings.Join(before.fenceNonces(), ",") {
+			return LegacySettlementReceipt{}, false, invalid("task snapshot disagrees with its digest")
+		}
+		r.EventType, r.Task, r.BeforeSHA256 = gotType, &before, audit["before_sha256"]
+	} else {
+		var before LegacyUnknownRow
+		if err := json.Unmarshal([]byte(audit["before"]), &before); err != nil {
+			return LegacySettlementReceipt{}, false, invalid("has no readable row snapshot")
+		}
+		if _, digest := legacyRowDigest(before); digest != audit["before_sha256"] || before.Kind != r.Kind || before.TaskID != r.TaskID || before.AttemptID != r.AttemptID || before.RowID != audit["row_id"] {
+			return LegacySettlementReceipt{}, false, invalid("row snapshot disagrees with its digest")
+		}
+		r.EventType, r.Before, r.BeforeSHA256 = gotType, &before, audit["before_sha256"]
 	}
-	if _, digest := legacyRowDigest(before); digest != audit["before_sha256"] || before.Kind != r.Kind || before.TaskID != r.TaskID || before.AttemptID != r.AttemptID || before.RowID != audit["row_id"] {
-		return LegacySettlementReceipt{}, false, invalid("row snapshot disagrees with its digest")
-	}
-	r.EventType, r.Before, r.BeforeSHA256 = gotType, &before, audit["before_sha256"]
 	if audit["changes"] != "" {
 		r.Changes = strings.Split(audit["changes"], "\n")
 	}
