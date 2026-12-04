@@ -78,7 +78,8 @@ func (s *Store) RecordSessionEpochThreadIntent(ctx context.Context, sessionID, e
 		return fmt.Errorf("%w: session ID, epoch ID, model pin and time are required", ErrSessionInvalid)
 	}
 	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET revision = revision + 1, thread_model_provider = ?, thread_model = ?, thread_effort = ?, thread_start_intent_at = ?
-		WHERE session_id = ? AND id = ? AND state = 'STARTING' AND COALESCE(provider_thread_id, '') = '' AND thread_start_intent_at IS NULL`,
+		WHERE session_id = ? AND id = ? AND state = 'STARTING' AND COALESCE(provider_thread_id, '') = '' AND thread_start_intent_at IS NULL
+		AND foreign_write = 0 AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = session_epochs.session_id AND s.foreign_write = 0)`,
 		pin.ModelProvider, pin.Model, pin.Effort, formatSessionTime(at), sessionID, epochID)
 	return s.expectEpochThreadUpdate(ctx, result, err, sessionID, epochID, "record Session epoch thread intent")
 }
@@ -94,6 +95,7 @@ func (s *Store) ActivateSessionEpochThread(ctx context.Context, sessionID, epoch
 	}
 	result, err := s.db.ExecContext(ctx, `UPDATE session_epochs SET revision = revision + 1, provider_thread_id = ?, state = 'ACTIVE'
 		WHERE session_id = ? AND id = ? AND thread_start_intent_at IS NOT NULL
+		AND foreign_write = 0 AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = session_epochs.session_id AND s.foreign_write = 0)
 		AND ((state IN ('STARTING', 'UNKNOWN') AND COALESCE(provider_thread_id, '') = '') OR (state = 'ACTIVE' AND provider_thread_id = ?))`,
 		threadID, sessionID, epochID, threadID)
 	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
@@ -134,11 +136,14 @@ func (s *Store) expectEpochThreadUpdate(ctx context.Context, result sql.Result, 
 	if updated == 1 {
 		return nil
 	}
-	var exists int
-	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM session_epochs WHERE session_id = ? AND id = ?", sessionID, epochID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+	var quarantined int
+	if err := s.db.QueryRowContext(ctx, "SELECT e.foreign_write != 0 OR COALESCE((SELECT s.foreign_write FROM sessions s WHERE s.id = e.session_id), 1) != 0 FROM session_epochs e WHERE e.session_id = ? AND e.id = ?", sessionID, epochID).Scan(&quarantined); errors.Is(err, sql.ErrNoRows) {
 		return ErrSessionNotFound
 	} else if err != nil {
 		return fmt.Errorf("%s: %w", operation, err)
+	}
+	if quarantined != 0 {
+		return ErrIssuanceQuarantined
 	}
 	return ErrSessionThreadState
 }

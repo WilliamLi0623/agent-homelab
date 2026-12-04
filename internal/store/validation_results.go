@@ -50,7 +50,10 @@ func (s *Store) RecordValidationResult(ctx context.Context, result ValidationRes
 		if err != nil {
 			return ValidationResult{}, fmt.Errorf("parse existing validation timestamp: %w", err)
 		}
-		if existing == result {
+		// Persistence normalizes the timestamp to UTC text, dropping location
+		// and monotonic metadata: compare the instant, not its representation.
+		if existing.ID == result.ID && existing.AttemptID == result.AttemptID && existing.Command == result.Command &&
+			existing.State == result.State && existing.OutputRef == result.OutputRef && existing.CreatedAt.Equal(result.CreatedAt) {
 			if err := tx.Commit(); err != nil {
 				return ValidationResult{}, fmt.Errorf("commit validation replay: %w", err)
 			}

@@ -43,6 +43,18 @@ func (s *Store) RecordAttemptCompletion(ctx context.Context, record CompletionRe
 		return CompletionRecord{}, fmt.Errorf("check completion ownership: %w", err)
 	}
 
+	// The attempt's Git binding exists independently of this completion ID.
+	// Inspect every row for the attempt under the writer lock (git_refs does
+	// not make attempt_id unique): a contradictory or ambiguous binding is a
+	// conflict, and exactly one matching binding is reused, never duplicated.
+	var refs, matchingRefs int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*), COALESCE(sum(CASE WHEN task_id = ? AND branch = ? AND commit_sha = ? THEN 1 ELSE 0 END), 0) FROM git_refs WHERE attempt_id = ?", record.TaskID, record.Branch, record.CommitSHA, record.AttemptID).Scan(&refs, &matchingRefs); err != nil {
+		return CompletionRecord{}, fmt.Errorf("check completion git binding: %w", err)
+	}
+	if refs > 1 || refs != matchingRefs {
+		return CompletionRecord{}, ErrCompletionConflict
+	}
+
 	var existing CompletionRecord
 	err = tx.QueryRowContext(ctx, "SELECT id, attempt_id, command, state FROM validation_results WHERE id = ?", record.ID).
 		Scan(&existing.ID, &existing.AttemptID, &existing.Command, &existing.ValidationState)
@@ -62,8 +74,10 @@ func (s *Store) RecordAttemptCompletion(ctx context.Context, record CompletionRe
 	if _, err := tx.ExecContext(ctx, "INSERT INTO validation_results(id, attempt_id, command, state, output_ref, created_at) VALUES (?, ?, ?, ?, NULL, ?)", record.ID, record.AttemptID, record.Command, record.ValidationState, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return CompletionRecord{}, fmt.Errorf("insert completion validation: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO git_refs(id, task_id, attempt_id, branch, commit_sha, remote_state) VALUES (?, ?, ?, ?, ?, ?)", newStoreID("git-ref"), record.TaskID, record.AttemptID, record.Branch, record.CommitSHA, "LOCAL"); err != nil {
-		return CompletionRecord{}, fmt.Errorf("insert completion git ref: %w", err)
+	if refs == 0 {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO git_refs(id, task_id, attempt_id, branch, commit_sha, remote_state) VALUES (?, ?, ?, ?, ?, ?)", newStoreID("git-ref"), record.TaskID, record.AttemptID, record.Branch, record.CommitSHA, "LOCAL"); err != nil {
+			return CompletionRecord{}, fmt.Errorf("insert completion git ref: %w", err)
+		}
 	}
 	payload, err := json.Marshal(map[string]string{"summary": "validation passed and local commit recorded", "state": record.ValidationState, "branch": record.Branch, "commit_sha": record.CommitSHA})
 	if err != nil {

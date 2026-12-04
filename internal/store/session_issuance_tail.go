@@ -73,7 +73,7 @@ func (s *Store) FinishBindingTail(ctx context.Context, expect BindingTuple, newS
 		if _, err := conn.ExecContext(ctx, `INSERT INTO session_runtime_binding_history(runtime_binding_id,session_id,epoch_id,runtime_id,vmid,generation,final_state,created_at,deleted_at) SELECT id,session_id,epoch_id,runtime_id,vmid,generation,'DELETED',created_at,? FROM session_runtime_bindings WHERE id=? AND revision=?`, formatSessionTime(now), current.ID, current.Revision); err != nil {
 			return BindingTuple{}, fmt.Errorf("archive deletion tail: %w", err)
 		}
-		result, err := conn.ExecContext(ctx, `UPDATE sessions SET workspace_volume_id='',revision=revision+1,updated_at=? WHERE id=? AND foreign_write=0`, formatSessionTime(now), current.SessionID)
+		result, err := conn.ExecContext(ctx, `UPDATE sessions SET workspace_volume_id=NULL,revision=revision+1,updated_at=? WHERE id=? AND foreign_write=0`, formatSessionTime(now), current.SessionID)
 		if err != nil {
 			return BindingTuple{}, err
 		}

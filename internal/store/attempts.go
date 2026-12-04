@@ -21,6 +21,10 @@ var ErrAttemptStillActive = errors.New("attempt is still active")
 // fail closed on it; it never carries stored values.
 var ErrReconcileAuditInvalid = errors.New("persisted reconciliation audit is invalid")
 
+// ErrReconcileAuditRequired refuses a settlement whose audit the reader would
+// reject; nothing is written.
+var ErrReconcileAuditRequired = errors.New("reconciliation audit requires operator, confirmation and evidence reference")
+
 // ReconcileAudit attributes a recovery settlement: which operator confirmed
 // it and which evidence reference backs it. It is recorded in the same
 // transaction as the settlement.
@@ -33,6 +37,13 @@ type ReconcileAudit struct {
 // ReconcileUnknownAttempt persists a verified terminal result for an attempt
 // that was previously UNKNOWN. It intentionally cannot resume an attempt.
 func (s *Store) ReconcileUnknownAttempt(ctx context.Context, taskID, attemptID string, outcome domain.AttemptState, audit ReconcileAudit) (domain.Attempt, error) {
+	// Refuse, before any state change, an audit that GetAttemptReconcileAudit
+	// would reject: a settled UNKNOWN must leave a readable receipt.
+	for _, value := range []string{audit.Operator, audit.Confirmation, audit.EvidenceRef} {
+		if strings.TrimSpace(value) == "" {
+			return domain.Attempt{}, ErrReconcileAuditRequired
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Attempt{}, fmt.Errorf("begin attempt reconciliation: %w", err)

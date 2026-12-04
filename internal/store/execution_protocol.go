@@ -102,8 +102,20 @@ func executionCustodyMatches(in ExecutionInput, reference string) bool {
 func (s *Store) GetExecutionInput(ctx context.Context, task, attempt string) (ExecutionInput, error) {
 	return readExecutionInput(ctx, s.db, task, attempt)
 }
+
+// protocolActive admits a fresh protocol effect (pin, turn, seal).
 func protocolActive(ctx context.Context, q protocolQuery, task, attempt string) error {
-	if err := checkExecutionAdmission(ctx, q, task, attempt); err != nil {
+	if err := protocolSettleable(ctx, q, task, attempt); err != nil {
+		return err
+	}
+	return checkAttemptNotUnknown(ctx, q, task, attempt)
+}
+
+// protocolSettleable admits only evidence for an operation already issued
+// (turn/seal receipts, custody) and the cancellation stop request. It does not
+// refuse an UNKNOWN attempt: evidence-only recovery stays available.
+func protocolSettleable(ctx context.Context, q protocolQuery, task, attempt string) error {
+	if err := checkExecutionEvidence(ctx, q, task, attempt); err != nil {
 		return err
 	}
 	var state string
@@ -471,7 +483,7 @@ func (s *Store) SettleExecutionSeal(ctx context.Context, r workerprotocol.Sealed
 	if err != nil {
 		return err
 	}
-	if err = protocolActive(ctx, c, r.Binding.TaskID, r.Binding.AttemptID); err != nil {
+	if err = protocolSettleable(ctx, c, r.Binding.TaskID, r.Binding.AttemptID); err != nil {
 		return err
 	}
 	if in.CancelRequested || in.Revision != r.Revision {
@@ -536,7 +548,7 @@ func (s *Store) RecordExecutionCustody(ctx context.Context, r workerprotocol.Sea
 		}
 		return ErrExecutionProtocolConflict
 	}
-	if err = protocolActive(ctx, c, r.Binding.TaskID, r.Binding.AttemptID); err != nil {
+	if err = protocolSettleable(ctx, c, r.Binding.TaskID, r.Binding.AttemptID); err != nil {
 		return err
 	}
 	if _, err = c.ExecContext(ctx, `UPDATE execution_inputs SET custody_ref=?,seal_state='CUSTODY_READY' WHERE attempt_id=? AND revision=? AND seal_id=? AND cancel_requested=0`, reference, r.Binding.AttemptID, r.Revision, r.SealID); err != nil {
@@ -569,7 +581,7 @@ func (s *Store) RequestExecutionCancellation(ctx context.Context, task, attempt 
 	if in.Revision != expected || expected < 0 || expected >= 2147483647 {
 		return ExecutionCancellation{}, ErrExecutionProtocolConflict
 	}
-	if err = protocolActive(ctx, c, task, attempt); err != nil {
+	if err = protocolSettleable(ctx, c, task, attempt); err != nil {
 		return ExecutionCancellation{}, err
 	}
 	if _, err = c.ExecContext(ctx, `UPDATE execution_inputs SET cancel_requested=1,cancellation_id=?,revision=revision+1 WHERE task_id=? AND attempt_id=? AND revision=? AND cancel_requested=0`, id, task, attempt, expected); err != nil {

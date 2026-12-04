@@ -295,9 +295,24 @@ func (s *Store) OpenBindingIssuance(ctx context.Context, in OpenIssuanceInput) (
 		current.PendingOperation != in.Expect.PendingOperation ||
 		current.Revision != in.Expect.Revision ||
 		current.OpID != "" ||
+		current.TailOpID != in.Expect.TailOpID ||
 		in.Expect.OpID != "" ||
 		in.Expect.ForeignWrite {
 		return BindingTuple{}, ErrIssuanceConflict
+	}
+
+	// A settled tail retains the identity of a successful operation whose
+	// post-settlement work is unfinished. No new issuance may discard it so
+	// that the same mutation could be issued again; it is consumed only by
+	// FinishBindingTail. The one exception is the Manager's stop over a
+	// validated successful start tail (the guest is running either way).
+	if current.TailOpID != "" {
+		if in.Kind != "stop" || current.PendingOperation != "start" {
+			return BindingTuple{}, fmt.Errorf("%w: kind %q cannot open over the settled %s tail %s of binding %s", ErrIssuanceInvalid, in.Kind, current.PendingOperation, current.TailOpID, current.ID)
+		}
+		if err := validateBindingTail(ctx, conn, current); err != nil {
+			return BindingTuple{}, err
+		}
 	}
 
 	if err := checkBindingIssuanceChain(ctx, conn, current, in.Kind, "", ""); err != nil {
@@ -328,7 +343,7 @@ func (s *Store) OpenBindingIssuance(ctx context.Context, in OpenIssuanceInput) (
 		tail_op_id = NULL,
 		revision = ?,
 		updated_at = ?
-		WHERE id = ? AND revision = ? AND pending_op_id IS NULL AND foreign_write = 0`,
+		WHERE id = ? AND revision = ? AND pending_op_id IS NULL AND foreign_write = 0 AND tail_op_id IS ?`,
 		in.NewState,
 		in.NewPendingOperation,
 		opID,
@@ -340,6 +355,7 @@ func (s *Store) OpenBindingIssuance(ctx context.Context, in OpenIssuanceInput) (
 		formatSessionTime(in.Now),
 		in.BindingID,
 		current.Revision,
+		nullableString(current.TailOpID),
 	)
 	if err != nil {
 		return BindingTuple{}, fmt.Errorf("update open binding issuance: %w", err)
