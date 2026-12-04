@@ -41,13 +41,32 @@ func (r *readinessRuntime) VerifyIdentity(_ context.Context, expected capacity.N
 // A durable reservation alone must never authorize a Job, a clone replay, or
 // a start replay. Only an owned RUNNING observation may reuse an existing claim.
 func TestExistingCapacityClaimRequiresOwnedRunningWorkerAcrossReopen(t *testing.T) {
-	for _, name := range []string{"absent", "stopped", "unknown", "foreign_vmid", "missing_vmid", "foreign_name", "missing_name", "foreign_owner", "uncertain_owner", "unreadable", "no_verifier", "owned_running"} {
+	for _, name := range []string{"absent", "stopped", "unknown", "foreign_vmid", "missing_vmid", "foreign_name", "missing_name", "foreign_owner", "uncertain_owner", "unreadable", "no_verifier", "owned_running", "owned_running_reserved"} {
 		t.Run(name, func(t *testing.T) {
 			db, path, task, attempt := p18Fixture(t)
 			ctx := context.Background()
 			before, _, err := db.ClaimCapacity(ctx, store.CapacityClaimRequest{TaskID: task.ID, AttemptID: attempt.ID, Generation: deterministicGeneration(task.ID, attempt.ID), Priority: 1})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if name != "owned_running_reserved" {
+				// Drive the reservation through the admitted provisioning
+				// phases to its durable READY checkpoint.
+				if err := db.BeginCapacityMutation(ctx, task.ID, attempt.ID, "CLONE"); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.RecordCapacityMutation(ctx, task.ID, attempt.ID, "CLONE", "CLONED"); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.BeginCapacityMutation(ctx, task.ID, attempt.ID, "START"); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.RecordCapacityMutation(ctx, task.ID, attempt.ID, "START", "READY"); err != nil {
+					t.Fatal(err)
+				}
+				if before, err = db.GetCapacityClaim(ctx, task.ID, attempt.ID); err != nil || before.State != store.CapacityClaimed {
+					t.Fatal("fixture did not reach READY", before, err)
+				}
 			}
 			db = p18Reopen(t, db, path)
 			hostname, err := capacity.DynamicHostname(before.VMID, before.Generation)
@@ -97,6 +116,8 @@ func TestExistingCapacityClaimRequiresOwnedRunningWorkerAcrossReopen(t *testing.
 					t.Fatalf("verified wrong ownership: %+v claim=%+v", runtime.verified, before)
 				}
 			} else if !errors.Is(err, ErrCapacityLedgerReconciliation) || kubernetes.created != 0 {
+				// owned_running_reserved: a running worker next to a claim whose
+				// admission never left RESERVED is not durable readiness.
 				t.Fatalf("unproven worker admitted: err=%v Jobs=%d", err, kubernetes.created)
 			}
 			if runtime.createCalls != 0 || runtime.startCalls != 0 || runtime.destroyCalls != 0 {

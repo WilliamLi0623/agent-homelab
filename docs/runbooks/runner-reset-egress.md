@@ -1,5 +1,142 @@
 # Runner snapshot reset and guest egress
 
+## RELBIND source update, 2026-12-02 (not deployed)
+
+Symptom: a normal reset reaches `intent=release`, then reports
+`REFUSE: release binding mismatch` and retains `pending` with `step=release`.
+A later `held:<session>` with the receipt's session does not by itself prove
+whether the release was applied, revoked, or ever used. Ordinary `--status`
+intentionally remains compatible: it reports both HELD and VETO as held when
+the managed unit is stopped and reconciled.
+
+The supplied second-incident journal records monitor exit 1, its OnFailure
+handler starting, and that handler reporting `closed` at 01:43:23, between
+host release intent at 01:43:21 and mismatch at 01:43:25. This proves failure
+handling ran in that window. The inferred trigger is a monitor lock timeout
+reading the old publication sequence between the durable RELEASED record and
+the matching marker. That unlocked check treated the missing marker as a
+safety failure. The journal does not identify the exact failed predicate;
+expired authority or another contention check failure remains possible.
+A capture of the failing contention predicate (record phase and marker
+presence/binding/age classification, without token values) would decide it.
+
+The new sequence durably consumes a release in **RELEASING**, persists its
+marker, then commits **RELEASED**. Neither RELEASING nor its marker authorizes
+a start. A contended monitor can defer during publication; a monitor that
+acquires the lock after an interrupted publication vetoes it. Genuine expired,
+dirty, malformed or revoked authority still fails closed. No freshness limit,
+stop rule or mutation retry changes. Both the first revocation reason and a
+`start_attempted` bit are durable; the privileged start precheck writes that
+bit before granting permission. Legacy records lack unused-start proof and
+cannot qualify for automatic settlement.
+
+After successful delivery followed by exactly the same session's held status,
+the live resetter can request the bounded, read-only operation
+`--release-status SESSION TOKEN GENERATION`. Its only successful reply is
+`revoked-clean:SESSION:TOKEN:GENERATION:REASON`, proving all of:
+
+- The consumed binding matches a durable VETO, stop CLOSED in that session,
+  a retained reason, no start permission and no consumed job.
+- The runtime marker is absent; the managed unit is disabled, inactive,
+  successful, with no pending job, PIDs or populated cgroup, and its main
+  start timestamp is zero.
+- Fresh witness admission and coherent observation agree on the release
+  generation, counter zero and no Workers. Witness gaps or stale evidence refuse.
+
+The host additionally requires both exact protected completion/release receipts
+and its current `step=release` intent. It saves the current session's veto with
+an `unused` release binding before clearing pending, and logs
+`release not in effect; guest held` with the fixed reason code. It does not
+start the runner. The next timer cycle performs the ordinary idle checks and
+full shutdown/rollback/start cycle even if the witness remains clean. An
+ordinary historical veto without this new binding keeps its previous behavior.
+This proof is bounded to the managed unit and audited privileged precheck; it
+does not establish absence of arbitrary root-started processes or remote jobs.
+
+Lost delivery replies, unavailable read-back, dirty/stale witness, different
+binding, incomplete stop, any start permission, pre-existing pending, bootstrap
+release and UNKNOWN runner start retain the pending latch. A clean counter
+alone never clears it. A revocation occurring after confirmed release but
+before the separate start can still fail that start and require reconciliation.
+
+### RELBIND read-back and manual recovery
+
+Use audited private variables `RUNNER_VMID`, `RUNNER_SERVICE`, `SNAPSHOT`,
+`RUNNER_DIR` and `RUNNER_UID`. Keep receipts and token-bearing output private.
+Read the original host pending, admission-veto, completion and release records
+under `/var/lib/homelab-runner-reset/`; compare every identity field, not just
+the session. On the host, these commands are observations:
+
+```sh
+pct status "$RUNNER_VMID"
+pct exec "$RUNNER_VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py --status
+pct exec "$RUNNER_VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-admission "$SNAPSHOT"
+pct exec "$RUNNER_VMID" -- /usr/local/lib/homelab-runner/job-witness.sh --read-observation "$SNAPSHOT"
+pct exec "$RUNNER_VMID" -- systemctl show "$RUNNER_SERVICE" -p ActiveState -p Job -p MainPID -p ControlPID -p ControlGroup -p UnitFileState -p Result -p ExecMainStartTimestampMonotonic
+pct exec "$RUNNER_VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$RUNNER_DIR" "$RUNNER_UID"
+pct exec "$RUNNER_VMID" -- journalctl -b -u homelab-runner-admission-monitor.service -u homelab-runner-admission-failure.service -u "$RUNNER_SERVICE"
+```
+
+Also inspect the protected guest `admission.json`, boot session and marker
+presence locally; never paste their token values into an incident report.
+Confirm canonical cgroup emptiness and authoritative original PVE/systemd
+operation outcomes. On the new bundle, the bound `--release-status` query can
+corroborate unused revocation, using the exact private receipt fields.
+
+The supplied incident report describes this manual recovery sequence; it was
+not performed or independently verified by this source change. Each live
+mutation still needs the owner's exact confirmation and a durable intent:
+
+1. Stop `homelab-runner-reset.timer`; confirm it is inactive and no reset
+   service or platform action remains in flight. Stopping the timer alone
+   does not settle an outstanding action.
+2. Confirm the same session/generation by read-back, held admission, runner
+   never started in that boot, clean witness and no Worker. Preserve original
+   journals and receipts. Any uncertainty stops recovery; never resend release.
+3. Run `runner-reset.sh --clear-pending --confirm-reconciled` once. This clears
+   only the reconciled latch. **Retain `admission-veto` and all receipts.**
+4. Run one authorized `runner-reset.sh --live` full reset and read back its
+   original completion, new session/generation and managed unit state. On an
+   older bundle a clean held counter may cause a no-op: that is not a completed
+   reset. Keep the veto and obtain the existing separately authorized witness
+   quiescence/full-reset procedure rather than altering counters or receipts.
+5. Restart `homelab-runner-reset.timer` only after successful reconciliation
+   and reset read-back; confirm its active state and subsequent observations.
+
+The fix removes manual pending-clear only for the narrowly proven current
+unused revocation above. Existing incident latches still need manual recovery.
+Guest `admission.py` is in the rollback snapshot: install the coherent bundle
+and create/verify a new baseline through the
+[deployment plan](../development/ci-reliability-deploy-plan-20261201.md).
+
+## CIFIX source update, 2026-12-01 (not deployed)
+
+The [reliability analysis](../development/ci-reliability-20261201.md) and
+[ordered deployment plan](../development/ci-reliability-deploy-plan-20261201.md)
+record the new source contracts and current evidence limits. Dated operational
+claims below are historical, not a statement of the installed version today.
+The workflow now needs one acquisition and a baseline containing Go 1.24.11's
+complete toolcache entry. Deploy and verify that new snapshot before publishing
+the workflow. Hosted-runner and actor restrictions remain in force.
+
+During a closure completed in the current invocation, a Worker probe transport
+status 2 may receive at most two additional read-only observations. Each requires
+the same session's terminal, empty unit/cgroup proof first. The additional
+observation budget is at most 212.2 seconds; persistent uncertainty refuses.
+A newly closed clean boot must pass the full idle/reset path before release.
+This is not automatic recovery of an existing veto: UNKNOWN pending operations,
+STUCK, old admission vetoes and witness gaps retain their reconciliation rules.
+No stop, shutdown, rollback, release or start is retried. Read-only probe
+transport timeout cleanup never permits killing a Worker.
+
+The process prefilter now tolerates an incarnation change only when a fresh,
+stable executable observation proves an unrelated process. Worker/Listener
+ambiguity, bad layout, denied reads and incomplete exit proofs remain unknown.
+The same helper serves the witness; historical teardown cuts still need correlated
+guest journals and scan timing before claiming resolution. Do not relax the
+one-second coverage budget. Use the deployment plan's 20-run/seven-day acceptance
+record; offline passes alone do not close A01/C-01.
+
 > **NOT INSTALLED — source only.** Following the owner's 2026-10-27 rollback
 > decision, the live runner runs the pre-W11 witness. These reviewed witness
 > liveness and scan-cost changes are merged as source for a possible future
@@ -155,7 +292,7 @@ not UNKNOWN from a transport timeout. The monitor unit treats 75 as a skipped
 observation and tries at its next scheduled tick, avoiding a spurious
 OnFailure -> hold -> VETO. Startup still refuses on 75.
 
-The host retries only read-only `--status`, `--session` and `--bootstrap-status`
+The host retries only read-only `--status`, `--session`, `--bootstrap-status` and `--release-status`
 queries returning 75 **and** exactly `lock-busy:no-submission` (with an optional
 single terminating newline). It makes at most four attempts, separated by
 100 ms: up to 1.3 seconds of guest lock waiting plus backoff, excluding command
@@ -196,7 +333,7 @@ its surrounding Bash command substitutions retain the reset lock. The
 reply capture shell permanently closes fd 9 before launching the coprocess,
 so the watchdog, supervisor and observation children hold no descriptor on
 the lock. Replies are capped at 4096 bytes (the largest current
-`admission.py` reply is 160 bytes).
+`admission.py` replies fit within 256 bytes).
 The validator reads at most 4097 bytes from the pipe and rejects oversize or
 NUL-containing replies. Watchdog setup uses Bash builtins, with the supervisor
 as the only external command. The shell captures the supervisor's bounded,

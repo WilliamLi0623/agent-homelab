@@ -14,6 +14,8 @@ import test_runner_scan_cost as scan_cost
 # Each entry alters one safety decision and names a behavioral oracle. No source
 # substring assertion or syntax/runtime error is accepted as a mutant kill.
 IDENTITY_MUTANTS = [
+    ('prefilter-fresh-incarnation', 'fresh != incarnation(current) or', '',
+     'TransientExe', 'test_prefilter_fresh_read_rejects_second_identity_change'),
     ('decode-process-stat', "record = (entry / 'stat').read_bytes()",
      "record = (entry / 'stat').read_text(encoding='utf-8').encode('utf-8')",
      'WorkerIdentity', 'test_probe_identifies_worker_with_non_utf8_comm'),
@@ -300,8 +302,8 @@ STATE_MUTANTS = [
      ':', 'test_dirty_busy_threshold_validation'),
     ('default-bound', 'DIRTY_BUSY_TICKS=${settings[DIRTY_BUSY_TICKS]:-60}',
      'DIRTY_BUSY_TICKS=${settings[DIRTY_BUSY_TICKS]:-61}', 'test_dirty_busy_threshold_validation'),
-    ('unknown-preserves-streak', "|| { probe_transport=$?; admission_close; log",
-     "|| { probe_transport=$?; admission_close; rm -f -- \"$BUSY\"; log",
+    ('unknown-preserves-streak', '        admission_close\n        if [[ $probe_transport',
+     '        admission_close; rm -f -- "$BUSY"\n        if [[ $probe_transport',
      'test_dirty_busy_unknown_preserves_streak_and_lower_limit_saturates'),
     ('stuck-nonzero', "refuse 'STUCK: dirty/busy limit reached; owner reconciliation required; no automatic retry, reset or runner restart'",
      "log 'STUCK: mutant accepted'", 'test_dirty_busy_records_and_bound'),

@@ -111,6 +111,10 @@ func (o *ReleaseOperations) Drain(ctx context.Context, node capacity.Node) error
 		if err != nil {
 			return err
 		}
+		in, err = o.neverStartedCleanupPin(ctx, in)
+		if err != nil {
+			return err
+		}
 		route, err := k3s.ExpectedRouteLabels(ctx, o.routes, node.TaskID, node.AttemptID)
 		if err != nil {
 			return err
@@ -122,6 +126,39 @@ func (o *ReleaseOperations) Drain(ctx context.Context, node capacity.Node) error
 	}
 	return o.k3s.Drain(ctx, node.KubeNode)
 }
+
+// neverStartedCleanupPin returns the pin cleanup is bound to. A cancellation
+// advances the input revision, which the pinned cleanup otherwise reads as a
+// possibly started turn that needs a Pod identity. When the durable ledger
+// proves that no execution was ever admitted (the settled cancellation is the
+// one recorded on the input, it advanced revision 0 to 1, no turn exists, no
+// Job or Pod is pinned and the settled maintenance allows release), the pin is
+// presented at the revision the cancellation recorded as its predecessor, so
+// cleanup still demands complete platform absence evidence for the
+// deterministic Job and its Pods without inventing a Pod identity. Every other
+// input is returned unchanged and keeps the strict pin rules.
+func (o *ReleaseOperations) neverStartedCleanupPin(ctx context.Context, in store.ExecutionInput) (store.ExecutionInput, error) {
+	if !in.CancelRequested || in.Revision != 1 || in.JobID != "" || in.Binding.JobUID != "" || in.PodName != "" || in.Binding.PodUID != "" || in.SealID != "" || in.Sealed != nil {
+		return in, nil
+	}
+	m, err := o.inputs.GetExecutionMaintenance(ctx, in.Spec.TaskID, in.Spec.AttemptID)
+	if err != nil {
+		return in, nil
+	}
+	if m.ID != in.CancellationID || m.State != "SETTLED" || !m.TerminalRecorded || m.Revision != in.Revision || m.PreviousRevision != 0 || m.StopRequest != nil || m.AbsenceBinding != nil {
+		return in, nil
+	}
+	if _, err := o.inputs.GetExecutionTurn(ctx, in.Spec.TaskID, in.Spec.AttemptID, 1); !errors.Is(err, store.ErrExecutionProtocolNotFound) {
+		return in, nil
+	}
+	if err := o.inputs.MaintenanceAllowsRelease(ctx, in.Spec.TaskID, in.Spec.AttemptID); err != nil {
+		return in, nil
+	}
+	pin := in
+	pin.Revision = m.PreviousRevision
+	return pin, nil
+}
+
 func (o *ReleaseOperations) RemoveNode(ctx context.Context, node capacity.Node) error {
 	if err := o.validate(); err != nil {
 		return err
@@ -183,6 +220,12 @@ func (o *ReleaseOperations) VerifyStopped(ctx context.Context, node capacity.Nod
 		}
 		if observed.VMID != node.VMID {
 			return fmt.Errorf("Proxmox returned VMID %d while verifying worker VMID %d", observed.VMID, node.VMID)
+		}
+		// The status must name the expected worker: an earlier ownership
+		// check cannot make a reply for another (or no) worker name evidence
+		// that this worker stopped.
+		if node.KubeNode == "" || observed.KubeNode != node.KubeNode {
+			return fmt.Errorf("%w: Proxmox status for VMID %d does not name the expected worker", capacity.ErrIdentityInvalid, node.VMID)
 		}
 		if observed.State == capacity.NodeStopped {
 			return nil

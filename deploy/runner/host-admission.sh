@@ -5,6 +5,9 @@ ADMISSION=$STATE_DIR/admission-veto
 admission_identity=$(printf 'vmid=%s\nsnapshot=%s\nhostname=%s\nservice=%s\nrunner_dir=%s\nrunner_uid=%s' "$VMID" "$SNAPSHOT" "$EXPECT_HOSTNAME" "$GUEST_SERVICE" "$RUNNER_DIR" "$RUNNER_UID")
 admission_session=''
 admission_stop=''
+admission_unused=''
+admission_generation=''
+admission_closed_now=''
 validated_rootfs=''
 
 admission_record() {
@@ -23,16 +26,23 @@ admission_load() {
     [[ -f $ADMISSION && $(stat -c '%a' -- "$ADMISSION") == 600 ]] || refuse 'admission record must be root-only regular state'
     content=$(cat -- "$ADMISSION")
     suffix=${content#"$admission_identity"$'\n'}
-    [[ $content != "$suffix" && $suffix =~ ^session=([0-9a-f]{64})$'\n'stop=(UNKNOWN|CLOSED)$ ]] || refuse 'admission identity or record changed; reconcile'
+    [[ $content != "$suffix" && $suffix =~ ^session=([0-9a-f]{64})$'\n'stop=(UNKNOWN|CLOSED)($'\n'unused=([0-9a-f]{64})$'\n'generation=([1-9][0-9]{0,19}))?$ ]] || refuse 'admission identity or record changed; reconcile'
     admission_session=${BASH_REMATCH[1]}
     admission_stop=${BASH_REMATCH[2]}
+    admission_unused=${BASH_REMATCH[4]}
+    admission_generation=${BASH_REMATCH[5]}
+    [[ -z $admission_unused || $admission_stop == CLOSED ]] || refuse 'unused release requires settled veto'
 }
 admission_save() {
-    admission_record "$ADMISSION" "$admission_identity"$'\n'"session=$admission_session"$'\n'"stop=$admission_stop"
+    local value="$admission_identity"$'\n'"session=$admission_session"$'\n'"stop=$admission_stop"
+    if [[ -n $admission_unused ]]; then
+        value+=$'\n'"unused=$admission_unused"$'\n'"generation=$admission_generation"
+    fi
+    admission_record "$ADMISSION" "$value"
 }
 admission_guest() {
     case "${1:-}" in
-        --status|--session|--bootstrap-status) ;;
+        --status|--session|--bootstrap-status|--release-status|--worker-probe) ;;
         *)
             # Mutations, including hold's durable revocation request, remain
             # single submissions even if the transport returns exit 75.
@@ -40,6 +50,10 @@ admission_guest() {
             return $? ;;
     esac
     local budget_us=100000000
+    if [[ $1 == --worker-probe ]]; then
+        [[ $# == 1 ]] || return 2
+        budget_us=5000000
+    fi
     local start start_us deadline_us reply status=0
     # Sample the same uptime source the supervisor and watchdog will read.
     IFS=' ' read -r start _ </proc/uptime || return 1
@@ -59,6 +73,20 @@ admission_guest() {
 }
 admission_observe() {
     local reply_fd observation_pid
+    local -a observation_command=(/usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@")
+    if [[ ${1:-} == --worker-probe ]]; then
+        # Internal fixed read-only protocol; never forward this to admission.py.
+        observation_command=(/bin/bash -p -c '
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1" "$2"; then
+    printf busy
+else
+    rc=$?
+    [[ $rc == 10 ]] || exit 2
+    printf absent
+fi' _ "$RUNNER_DIR" "$RUNNER_UID")
+    fi
     exec 9>&-
     # Keep the reply capture separate from the coprocess completion pipe.
     exec {reply_fd}>&1 || return 1
@@ -105,8 +133,8 @@ import signal
 import sys
 import time
 
-# admission.py emits at most 160 bytes: an 8-byte phase, two 64-hex
-# tokens, a 20-digit generation, three colons and a newline.
+# Admission replies (including bound revocation proofs) fit within 256 bytes.
+# Keep the existing 4096-byte defensive transport cap.
 validator = """
 import os
 import sys
@@ -390,7 +418,7 @@ if status == 0 or (status == 75 and reply):
     if os.write(1, frame) != len(frame):
         sys.exit(1)
 sys.exit(status)
-'               "$start" "$budget_us" "$VMID" -- /usr/bin/python3 -I -S /usr/local/lib/homelab-runner/admission.py "$@" \
+'               "$start" "$budget_us" "$VMID" -- "${observation_command[@]}" \
                 3>&1 >&"$reply_fd" {reply_fd}>&- {completion_fd}<&- </dev/null
         } &
         exec >&- {completion_fd}<&-
@@ -466,6 +494,7 @@ admission_close() {
     intent stop-runner
     stop_runner
     admission_confirm
+    admission_closed_now=yes
     log 'admission CLOSED: managed runner inactive; Worker absence not yet established'
     rm -- "$PENDING" || exit 1
     sync -f "$STATE_DIR" || exit 1
@@ -576,6 +605,10 @@ admission_deliver() {
     intent release
     admission_guest --release "$session" "$token" "$generation" >/dev/null || refuse 'release delivery UNKNOWN; do not resend'
     result=$(admission_guest --status) || refuse 'release read-back UNKNOWN'
+    if [[ $mode == --live && $result == "held:$session" ]]; then
+        admission_settle_unused "$session" "$token" "$generation"
+        return
+    fi
     [[ $result == "released:$session:$token:$generation" ]] || refuse 'release binding mismatch'
     # Delivery alone never starts the service. Only confirmed matching release
     # permits this distinct, once-only start with its own durable intent.
@@ -585,6 +618,33 @@ admission_deliver() {
     log 'validated admission released and managed runner active (GitHub online state not established)'
     rm -- "$PENDING" "$ADMISSION" || exit 1
     sync -f "$STATE_DIR" || exit 1
+}
+
+admission_settle_unused() {
+    local session=$1 token=$2 generation=$3 result reason file release_receipt
+    # Only this invocation's successful delivery, before ANY start intent, can
+    # reach here. A lost delivery reply and pre-existing pending remain UNKNOWN.
+    trusted_path "$PENDING"
+    [[ -f $PENDING && $(stat -c '%a' -- "$PENDING") == 600 && $(cat -- "$PENDING") == "$busy_identity"$'\n''step=release' ]] || refuse 'release pending identity changed'
+    release_receipt="$admission_identity"$'\n'"session=$session"$'\n'"generation=$generation"$'\n'"release=$token"
+    for file in "$STATE_DIR/release-$token" "$STATE_DIR/completed-$token"; do
+        trusted_path "$file"
+        [[ -f $file && $(stat -c '%a' -- "$file") == 600 && $(cat -- "$file") == "$release_receipt" ]] || refuse 'release receipt changed'
+    done
+    result=$(admission_guest --release-status "$session" "$token" "$generation") || refuse 'release revocation unproven; pending retained'
+    reason=${result#"revoked-clean:$session:$token:$generation:"}
+    [[ $reason != "$result" ]] || refuse 'release revocation binding mismatch'
+    case "$reason" in hold|marker-stale|monitor-invalid|revocation-pending|job-finished|precheck) ;;
+        *) refuse 'release revocation reason invalid' ;;
+    esac
+    # Persist the NEW session's veto before clearing pending. Its consumed
+    # release remains unusable; only the next ordinary full reset can progress.
+    admission_session=$session admission_stop=CLOSED
+    admission_unused=$token admission_generation=$generation
+    admission_save
+    rm -- "$PENDING" || exit 1
+    sync -f "$STATE_DIR" || exit 1
+    log "release not in effect; guest held; reason=$reason; next full reset required"
 }
 
 admission_reconcile() {

@@ -142,6 +142,7 @@ func TestKubernetesPrivateDiagnosticsNeverReachReleaseLedger(t *testing.T) {
 type listEvidencePlatform struct {
 	calls *[]string
 	vmid  int
+	node  string
 }
 
 func (p listEvidencePlatform) VerifyIdentity(context.Context, capacity.Node) error {
@@ -158,7 +159,7 @@ func (p listEvidencePlatform) Destroy(context.Context, int) error {
 }
 func (p listEvidencePlatform) Observe(context.Context, int) (capacity.Node, error) {
 	*p.calls = append(*p.calls, "observe-worker")
-	return capacity.Node{VMID: p.vmid, State: capacity.NodeStopped}, nil
+	return capacity.Node{VMID: p.vmid, KubeNode: p.node, State: capacity.NodeStopped}, nil
 }
 
 func TestPodListEvidenceAndDeleteDiagnosticsAtReleaseBoundary(t *testing.T) {
@@ -194,10 +195,10 @@ func TestPodListEvidenceAndDeleteDiagnosticsAtReleaseBoundary(t *testing.T) {
 					switch {
 					case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/"+claim.KubeNode:
 						calls = append(calls, "cordon")
-						return syntheticReply(200, `{"kind":"Node","metadata":{"name":"`+claim.KubeNode+`"},"spec":{"unschedulable":true}}`)
+						return syntheticReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"`+claim.KubeNode+`"},"spec":{"unschedulable":true}}`)
 					case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/jobs/"):
 						calls = append(calls, "read-job")
-						return syntheticReply(404, `{}`)
+						return kubeNotFoundReply(r)
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/codex/pods":
 						calls = append(calls, "cleanup-list")
 						if phase == "cleanup" {
@@ -208,7 +209,7 @@ func TestPodListEvidenceAndDeleteDiagnosticsAtReleaseBoundary(t *testing.T) {
 						calls = append(calls, "drain-list")
 						lists++
 						if phase == "post-delete" && lists == 1 {
-							return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"`+marker+`","namespace":"codex","uid":"pod-uid"},"status":{"phase":"Running"}}]}`)
+							return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"`+marker+`","namespace":"codex","uid":"pod-uid"},"spec":{"nodeName":"`+claim.KubeNode+`"},"status":{"phase":"Running"}}]}`)
 						}
 						return syntheticReply(200, tc.body)
 					case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/codex/pods/"+marker:
@@ -221,20 +222,20 @@ func TestPodListEvidenceAndDeleteDiagnosticsAtReleaseBoundary(t *testing.T) {
 						if tc.name == "foreign-delete" {
 							kind = "Node"
 						}
-						return syntheticReply(200, `{"kind":"`+kind+`","metadata":{"name":"`+marker+`","namespace":"codex","uid":"pod-uid"}}`)
+						return syntheticReply(200, `{"kind":"`+kind+`","apiVersion":"v1","metadata":{"name":"`+marker+`","namespace":"codex","uid":"pod-uid"}}`)
 					case r.URL.Path == "/api/v1/nodes/"+claim.KubeNode:
 						calls = append(calls, r.Method+"-node")
 						if r.Method == http.MethodDelete {
-							return syntheticReply(200, `{"kind":"Node","metadata":{"name":"`+claim.KubeNode+`"}}`)
+							return syntheticReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"`+claim.KubeNode+`"}}`)
 						}
-						return syntheticReply(404, `{}`)
+						return kubeNotFoundReply(r)
 					default:
 						t.Fatalf("unexpected platform call %s %s", r.Method, r.URL.Path)
 						return nil, nil
 					}
 				})}})
 				assemble := func() *CapacityAdapter {
-					config.ReleaseOperations = NewReleaseOperations(runtime, listEvidencePlatform{&calls, claim.VMID}).WithRouteSource(db)
+					config.ReleaseOperations = NewReleaseOperations(runtime, listEvidencePlatform{&calls, claim.VMID, claim.KubeNode}).WithRouteSource(db)
 					return NewCapacityAdapterWithConfig(db, manager, config)
 				}
 				first := assemble().Release(ctx, claim)

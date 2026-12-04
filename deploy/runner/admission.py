@@ -33,6 +33,8 @@ CHECK_LOCK_WAIT_SECONDS = 5.0  # Outwait 0.5-1 s monitor runs within the 60 s un
 CGROUP_ROOT = Path('/sys/fs/cgroup')
 TOKEN = re.compile(r'[0-9a-f]{64}')
 GENERATION = re.compile(r'[1-9][0-9]{0,19}')
+REASONS = {'hold', 'marker-stale', 'monitor-invalid', 'revocation-pending',
+           'job-finished', 'precheck'}
 
 
 class StaleMarker(ValueError):
@@ -184,9 +186,9 @@ def observation(snapshot):
 def record(*, require_session=True):
     data = read(STATE / 'admission.json')
     fields = {'session', 'phase', 'token', 'generation', 'stop'}
-    if (not isinstance(data, dict) or not fields <= set(data) or set(data) - fields - {'stop_session', 'job', 'revoke'} or
+    if (not isinstance(data, dict) or not fields <= set(data) or set(data) - fields - {'stop_session', 'job', 'revoke', 'reason', 'start_attempted'} or
             not isinstance(data['session'], str) or not TOKEN.fullmatch(data['session']) or
-            data['phase'] not in ('HELD', 'RELEASED', 'VETO') or
+            data['phase'] not in ('HELD', 'RELEASING', 'RELEASED', 'VETO') or
             data['stop'] not in ('NONE', 'UNKNOWN', 'CLOSED')):
         raise ValueError('invalid admission record')
     # Upgrade the original schema without discarding an outstanding intent.
@@ -194,6 +196,12 @@ def record(*, require_session=True):
     data.setdefault('stop_session', data['session'] if data['stop'] != 'NONE' else '')
     data.setdefault('job', 0)
     data.setdefault('revoke', '')
+    data.setdefault('reason', '')
+    # Old records cannot prove that no start was authorized in this session.
+    data.setdefault('start_attempted', True)
+    if (type(data['start_attempted']) is not bool or
+            not isinstance(data['reason'], str) or data['reason'] not in REASONS | {''}):
+        raise ValueError('invalid admission history')
     if not isinstance(data['revoke'], str) or (data['revoke'] and not TOKEN.fullmatch(data['revoke'])):
         raise ValueError('invalid revocation fence')
     if type(data['job']) is not int or data['job'] not in (0, 1):
@@ -259,7 +267,8 @@ def boot():
     write(RUNTIME / 'session', session)
     write(STATE / 'admission.json', dict(session=session, phase='HELD',
                                       token='', generation='', stop=previous['stop'],
-                                      stop_session=previous['stop_session'], job=0, revoke=revoke))
+                                      stop_session=previous['stop_session'], job=0, revoke=revoke,
+                                      reason='', start_attempted=False))
     remove_marker()
 
 
@@ -300,10 +309,12 @@ def check():
     return marker
 
 
-def close(boot_hold=False):
+def close(boot_hold=False, reason='hold'):
     service, _ = config()
     data = record()
     data['phase'] = 'HELD' if boot_hold and data['phase'] == 'HELD' else 'VETO'
+    if data['phase'] == 'VETO' and not data['reason']:
+        data['reason'] = reason  # Keep the first cause through reconciliation.
     submit = data['stop'] == 'NONE'
     if submit:
         data['stop_session'] = data['session']
@@ -332,15 +343,17 @@ def monitor():
     try:
         pending = revocation_pending(data)
         data, marker, sample = checked_observation()
-    except (ValueError, OSError, subprocess.SubprocessError):
-        close(boot_hold=data['phase'] == 'HELD' and not pending)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        reason = ('revocation-pending' if pending else
+                  'marker-stale' if isinstance(error, StaleMarker) else 'monitor-invalid')
+        close(boot_hold=data['phase'] == 'HELD' and not pending, reason=reason)
         return
     if sample['count'] == 1:
         if data['job'] == 0:
             data['job'] = 1
             write(STATE / 'admission.json', data)
         if not sample['workers']:
-            close()  # Finished job; stop any Listener still polling, once.
+            close(reason='job-finished')  # Stop any Listener still polling, once.
             return
     marker['issued'] = time.monotonic_ns()
     write(RUNTIME / 'admissible', marker)
@@ -361,10 +374,44 @@ def release(session, token, generation):
     # Consume FIRST. A crash loses availability, never renews a release. This
     # command never starts the runner; the host must read it back before the
     # separately journaled start. Lost delivery therefore leaves it inactive.
-    data.update(phase='RELEASED', token=token, generation=generation, stop='NONE', stop_session='', job=0)
+    # A contended monitor reads without the lock. Publish consumption separately
+    # from authority so it cannot mistake the not-yet-written marker for a broken
+    # RELEASED pair and trigger OnFailure. RELEASING never permits a start; after
+    # a crash the next locked monitor vetoes it, and release cannot be replayed.
+    data.update(phase='RELEASING', token=token, generation=generation, stop='NONE', stop_session='', job=0)
     write(STATE / 'admission.json', data)
     write(RUNTIME / 'admissible', dict(session=session, token=token,
                                      generation=generation, issued=time.monotonic_ns()))
+    data['phase'] = 'RELEASED'
+    write(STATE / 'admission.json', data)
+
+
+def release_status(session, token, generation):
+    """Read-only settlement proof, never a replacement release or start permit."""
+    if not TOKEN.fullmatch(session) or not TOKEN.fullmatch(token) or not GENERATION.fullmatch(generation):
+        raise ValueError('invalid release binding')
+    data = record()
+    if (any(data[key] != value for key, value in
+            (('session', session), ('token', token), ('generation', generation))) or
+            data['phase'] != 'VETO' or data['stop'] != 'CLOSED' or
+            data['stop_session'] != session or data['start_attempted'] or
+            data['job'] != 0 or not data['reason']):
+        raise ValueError('unused release revocation unproven')
+    marker = RUNTIME / 'admissible'
+    if marker.exists() or marker.is_symlink():
+        raise ValueError('revoked marker remains')
+    service, snapshot = config()
+    if not releasable(unit_state(service)):
+        raise ValueError('revoked runner not settled')
+    # Current inactivity alone does not establish that this unit never ran.
+    # The durable precheck bit also survives systemd forgetting unit history.
+    if systemctl('show', '-p', 'ExecMainStartTimestampMonotonic', '--', service) != 'ExecMainStartTimestampMonotonic=0\n':
+        raise ValueError('runner has started or history unavailable')
+    if (witness(snapshot) != generation or
+            observation(snapshot) != dict(generation=generation, count=0, workers=[]) or
+            witness(snapshot) != generation):
+        raise ValueError('revoked witness not clean in release generation')
+    print('revoked-clean:' + session + ':' + token + ':' + generation + ':' + data['reason'])
 
 
 def bootstrap_status(service, snapshot):
@@ -427,7 +474,7 @@ def main(args):
             boot()
         return
     if args not in (['--check'], ['--monitor'], ['--hold'], ['--status']) and not (len(args) == 3 and args[0] in ('--session', '--bootstrap-status')) and not (
-            len(args) == 4 and args[0] == '--release'):
+            len(args) == 4 and args[0] in ('--release', '--release-status')):
         raise ValueError('invalid admission operation')
     if args == ['--hold']:
         # Atomic, root-only and file+directory synced before any lock wait.
@@ -438,6 +485,13 @@ def main(args):
     with locked(hold=args == ['--hold'], check=args == ['--check']):
         if args == ['--check']:
             try:
+                # Persist before the FINAL freshness/revocation check: fsync
+                # may stall or overlap a lock-free hold request. A crash or
+                # failed write cannot establish an unused release.
+                data = record()
+                if data['phase'] == 'RELEASED':
+                    data['start_attempted'] = True
+                    write(STATE / 'admission.json', data)
                 check()
             except (ValueError, OSError, subprocess.SubprocessError):
                 # Precheck must only veto; invoking stop synchronously from a
@@ -445,6 +499,8 @@ def main(args):
                 data = record()
                 if data['phase'] == 'RELEASED':
                     data['phase'] = 'VETO'
+                    if not data['reason']:
+                        data['reason'] = 'precheck'
                     write(STATE / 'admission.json', data)
                     remove_marker()
                 raise
@@ -455,6 +511,8 @@ def main(args):
             print('closed')
         elif args[0] == '--bootstrap-status':
             bootstrap_status(*args[1:])
+        elif args[0] == '--release-status':
+            release_status(*args[1:])
         elif args[0] == '--session':
             if tuple(args[1:]) != config():
                 raise ValueError('host/guest admission binding mismatch')
@@ -484,6 +542,8 @@ def contention_status(args):
             data = record()
             if revocation_pending(data):
                 return 1
+            # RELEASING has consumed a token but grants no start authority.
+            # Its locked publisher may not have installed the marker yet.
             if data['phase'] == 'RELEASED':
                 marker = read(RUNTIME / 'admissible')
                 age = time.monotonic_ns() - marker['issued']

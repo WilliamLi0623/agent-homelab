@@ -117,7 +117,7 @@ func TestCreateJobIsRefusedForAnAttemptWhoseReleaseCompleted(t *testing.T) {
 			posts := 0
 			runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
 				if r.Method == http.MethodGet {
-					return ambiguousReply(404, `{}`), nil
+					return notFoundFor(r), nil
 				}
 				posts++
 				return createdReply(t, r)
@@ -224,7 +224,7 @@ func TestDrainDeletesEachPodUIDOnceAndOnlyPolls(t *testing.T) {
 		if lists.Add(1) > 3 {
 			return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 		}
-		return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}]}`), nil
+		return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"spec":{"nodeName":"node"},"status":{"phase":"Running"}}]}`), nil
 	})
 	rt.config.DrainPollInterval = time.Millisecond
 	rt.config.DrainTimeout = time.Second
@@ -256,7 +256,7 @@ func TestCleanupDeletesEachPodUIDOnceAndOnlyPolls(t *testing.T) {
 			}
 			return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"`+job+`","uid":"job-uid"}]}}]}`), nil
 		case jobDeleted:
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		return ambiguousReply(200, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+job+`","uid":"job-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`), nil
 	})

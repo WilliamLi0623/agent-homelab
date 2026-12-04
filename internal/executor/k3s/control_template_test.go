@@ -28,7 +28,7 @@ func TestR4ProductionJobStartsOnlyAuthenticatedControlEndpoint(t *testing.T) {
 			var manifest map[string]any
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
-					w.WriteHeader(404)
+					writeNotFound(w, r)
 					return
 				}
 				if json.NewDecoder(r.Body).Decode(&manifest) != nil {
@@ -81,7 +81,7 @@ func TestR4ProductionJobStartsOnlyAuthenticatedControlEndpoint(t *testing.T) {
 }
 func TestR4ProductionJobRefusesMissingProtocolBeforeKubernetes(t *testing.T) {
 	calls := 0
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.WriteHeader(404) }))
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; writeNotFound(w, r) }))
 	defer s.Close()
 	route := frozenTestRoute()
 	_, err := NewProductionKubernetesRuntime(controlTemplateConfig(s.URL)).CreateJob(context.Background(), JobRequest{TaskID: "task", AttemptID: "attempt", Route: &route})

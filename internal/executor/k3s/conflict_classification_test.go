@@ -14,7 +14,7 @@ func TestConflictRequiresTransportStatus(t *testing.T) {
 	for _, text := range []string{"", "HTTP 409"} {
 		for _, code := range []int{200, 307, 403, 404, 409, 500} {
 			t.Run(fmt.Sprintf("%d/%s", code, text), func(t *testing.T) {
-				err := statusError(code, []byte(text))
+				err := (&KubernetesRuntime{}).statusError(code, []byte(text), "")
 				if isConflict(err) != (code == http.StatusConflict) {
 					t.Fatalf("status %d: %v", code, err)
 				}
@@ -68,9 +68,11 @@ func TestTypedStatusAloneAuthorizesIntentClearance(t *testing.T) {
 	for _, code := range []int{307, 403, 404, 409, 500, 503} {
 		for _, body := range []string{"", "HTTP 403 HTTP 404 HTTP 409"} {
 			t.Run(fmt.Sprintf("%d/%s", code, body), func(t *testing.T) {
-				err := statusError(code, []byte(body))
+				err := (&KubernetesRuntime{}).statusError(code, []byte(body), "")
 				refused := code >= 400 && code < 500
-				if definitiveRefusal(err) != refused || isNotFound(err) != (code == 404) {
+				// A 404 whose body is not the API server's NotFound Status for a
+				// named object is a refusal, never absence evidence.
+				if definitiveRefusal(err) != refused || isNotFound(err) || httpStatus(err) != code {
 					t.Fatalf("incorrect typed conversion: %v", err)
 				}
 				if definitiveRefusal(fmt.Errorf("%w: %w", ErrUnknown, err)) {
@@ -94,7 +96,7 @@ func TestTypedStatusAloneAuthorizesIntentClearance(t *testing.T) {
 func TestDrainUnprovenReplyCannotMasqueradeAsConflict(t *testing.T) {
 	for _, body := range []string{"", `{"HTTP 409":0,"HTTP 409":1}`} {
 		t.Run(body, func(t *testing.T) {
-			state := &drainServer{deleteStatus: 200, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"status":{"phase":"Running"}}]}`}
+			state := &drainServer{deleteStatus: 200, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`}
 			handler := state.handler(t)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodDelete {

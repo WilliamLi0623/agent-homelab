@@ -172,11 +172,11 @@ func (c *reviewCluster) roundTrip(r *http.Request) (*http.Response, error) {
 	case c.cleanup && strings.Contains(path, "/nodes/"):
 		name := path[strings.LastIndex(path, "/")+1:]
 		if r.Method == http.MethodPatch {
-			write(map[string]any{"kind": "Node", "metadata": map[string]string{"name": name}, "spec": map[string]bool{"unschedulable": true}})
+			write(map[string]any{"kind": "Node", "apiVersion": "v1", "metadata": map[string]string{"name": name}, "spec": map[string]bool{"unschedulable": true}})
 		} else if r.Method == http.MethodDelete {
-			write(map[string]any{"kind": "Node", "metadata": map[string]string{"name": name}})
+			write(map[string]any{"kind": "Node", "apiVersion": "v1", "metadata": map[string]string{"name": name}})
 		} else {
-			w.WriteHeader(404)
+			writeKubeNotFound(w, r)
 		}
 	case c.cleanup && path == "/api/v1/pods":
 		items := []any{}
@@ -194,14 +194,14 @@ func (c *reviewCluster) roundTrip(r *http.Request) (*http.Response, error) {
 			break
 		}
 		c.jobGone = true
-		write(map[string]any{"kind": "Status", "status": "Success", "details": map[string]any{"name": m["name"], "uid": m["uid"]}})
+		write(map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Success", "details": map[string]any{"name": m["name"], "uid": m["uid"]}})
 	case c.cleanup && c.jobGone && strings.Contains(path, "/jobs/"):
-		w.WriteHeader(404)
+		writeKubeNotFound(w, r)
 	case c.cleanup && strings.Contains(path, "/pods/") && r.Method == http.MethodDelete:
 		c.podGone = true
-		write(map[string]any{"kind": "Pod", "metadata": map[string]string{"name": path[strings.LastIndex(path, "/")+1:], "uid": c.podUID, "namespace": "test"}})
+		write(map[string]any{"kind": "Pod", "apiVersion": "v1", "metadata": map[string]string{"name": path[strings.LastIndex(path, "/")+1:], "uid": c.podUID, "namespace": "test"}})
 	case c.cleanup && c.podGone && strings.Contains(path, "/pods/"):
-		w.WriteHeader(404)
+		writeKubeNotFound(w, r)
 	case c.cleanup && c.podGone && strings.HasSuffix(path, "/pods"):
 		write(map[string]any{"kind": "PodList", "apiVersion": "v1", "items": []any{}})
 	default:
@@ -230,7 +230,10 @@ func (c *reviewCluster) roundTrip(r *http.Request) (*http.Response, error) {
 	return w.Result(), nil
 }
 
-type reviewPlatform struct{ calls *[]string }
+type reviewPlatform struct {
+	calls *[]string
+	node  string
+}
 
 func (p reviewPlatform) VerifyIdentity(context.Context, capacity.Node) error {
 	*p.calls = append(*p.calls, "PVE verify")
@@ -246,7 +249,7 @@ func (p reviewPlatform) Destroy(context.Context, int) error {
 }
 func (p reviewPlatform) Observe(_ context.Context, id int) (capacity.Node, error) {
 	*p.calls = append(*p.calls, "PVE observe")
-	return capacity.Node{VMID: id, State: capacity.NodeStopped}, nil
+	return capacity.Node{VMID: id, KubeNode: p.node, State: capacity.NodeStopped}, nil
 }
 
 type interleavingReleaseGate struct {
@@ -359,7 +362,7 @@ func TestCompletionRestartDrainPreservesOriginalResourcePins(t *testing.T) {
 				f.cluster.jobGone = true
 				f.cluster.podUID = "replacement-pod"
 			}
-			ops := NewReleaseOperations(f.runtime, reviewPlatform{calls: &f.cluster.calls}).WithRouteSource(f.db).WithExecutionSource(f.db)
+			ops := NewReleaseOperations(f.runtime, reviewPlatform{calls: &f.cluster.calls, node: f.claim.KubeNode}).WithRouteSource(f.db).WithExecutionSource(f.db)
 			adapter, err := NewControlledCapacityAdapter(f.db, capacity.NewManager(&adapterRuntime{}, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{ReleaseOperations: ops}, f.control)
 			if err != nil {
 				t.Fatal(err)

@@ -476,6 +476,17 @@ func (e *Executor) CollectResult(ctx context.Context, jobID string) (Result, err
 	if err != nil {
 		return Result{}, err
 	}
+	// The result read holds an OBSERVE admission on the handle. A continuation
+	// or cancellation cannot be admitted, let alone complete and restore the
+	// same state, while an older result is in flight: the state comparison
+	// alone could not see such a completed mutation.
+	operationID, err := e.handles.BeginExecutionOperation(ctx, jobID, store.ExecutionOperationObserve, handle.State)
+	if errors.Is(err, store.ErrExecutionOperationInFlight) {
+		return Result{}, ErrUnknownUnresolved
+	}
+	if err != nil {
+		return Result{}, err
+	}
 	var result Result
 	if bound, ok := e.runtime.(RouteBoundResultRuntime); ok {
 		result, err = bound.CollectResultBound(ctx, jobID, handle.TaskID, handle.AttemptID, route)
@@ -494,15 +505,22 @@ func (e *Executor) CollectResult(ctx context.Context, jobID string) (Result, err
 		}
 	}
 	if errors.Is(err, ErrUnknown) {
-		e.fenceObservation(ctx, handle)
+		// The handle keeps the OBSERVE operation: it is reconciled by a later
+		// observation, never settled from this read.
 		return Result{}, ErrUnknown
 	}
-	if err != nil {
-		return Result{}, err
+	// Settle exactly this admission: SUCCEEDED on a result, the observed
+	// state on a definitive failure. A failed settlement leaves it UNKNOWN.
+	settle := handle.State
+	if err == nil {
+		settle = string(HandleSucceeded)
 	}
-	// Conditional on the handle still being what it was when the result was
-	// read: a mutation that recorded its intent since keeps its fence.
-	if err := e.handles.UpdateExecutionHandleStateIf(ctx, jobID, handle.State, string(HandleSucceeded)); err != nil {
+	settleCtx, cancel := fenceContext(ctx)
+	defer cancel()
+	if settleErr := e.handles.ResolveExecutionOperation(settleCtx, handle.AttemptID, operationID, handle.ExternalID, settle); settleErr != nil {
+		return Result{}, fmt.Errorf("%w: execution handle stays UNKNOWN, collection settlement failed: %w", ErrUnknown, settleErr)
+	}
+	if err != nil {
 		return Result{}, err
 	}
 	return result, nil

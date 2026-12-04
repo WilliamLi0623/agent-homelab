@@ -83,14 +83,86 @@ type podListResponse struct {
 			Namespace       string            `json:"namespace"`
 			UID             string            `json:"uid"`
 			Annotations     map[string]string `json:"annotations"`
-			OwnerReferences []struct {
-				Kind string `json:"kind"`
-			} `json:"ownerReferences"`
+			OwnerReferences []ownerReference  `json:"ownerReferences"`
 		} `json:"metadata"`
+		// The Node the Pod is bound to. The field selector is the request;
+		// this is the object's own statement, and it must agree.
+		Spec struct {
+			NodeName string `json:"nodeName"`
+		} `json:"spec"`
 		Status struct {
 			Phase string `json:"phase"`
 		} `json:"status"`
 	} `json:"items"`
+}
+
+// ownerReference is a complete Kubernetes owner reference. An exemption is
+// derived only from the reference that is the object's controller.
+type ownerReference struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	UID        string `json:"uid"`
+	Controller *bool  `json:"controller"`
+}
+
+func (o ownerReference) isController() bool { return o.Controller != nil && *o.Controller }
+
+// drainExemption classifies a listed Pod from its own fields. A DaemonSet Pod
+// is one whose single controller reference is an apps/v1 DaemonSet with a name
+// and UID; any other reference to a DaemonSet proves nothing. A mirror Pod
+// carries a non-empty mirror annotation and, when it names a controller, that
+// controller is this v1 Node. More than one controller reference is
+// contradictory evidence and leaves the drain UNKNOWN.
+func drainExemption(annotations map[string]string, owners []ownerReference, node string) (mirror, daemonSet bool, err error) {
+	var controller *ownerReference
+	for i := range owners {
+		if !owners[i].isController() {
+			continue
+		}
+		if controller != nil {
+			return false, false, fmt.Errorf("%w: drain Pod list contains a Pod with more than one controller", ErrUnknown)
+		}
+		controller = &owners[i]
+	}
+	if controller != nil && controller.APIVersion == "apps/v1" && controller.Kind == "DaemonSet" && controller.Name != "" && controller.UID != "" {
+		daemonSet = true
+	}
+	if value, annotated := annotations["kubernetes.io/config.mirror"]; annotated && value != "" {
+		mirror = controller == nil || controller.APIVersion == "v1" && controller.Kind == "Node" && controller.Name == node && controller.UID != ""
+	}
+	return mirror, daemonSet, nil
+}
+
+// lifecycle bounds one complete lifecycle operation (every request it makes,
+// from the first, and every wait between them) by DrainTimeout.
+func (r *KubernetesRuntime) lifecycle(ctx context.Context) (context.Context, context.CancelFunc, time.Duration) {
+	timeout := r.config.DrainTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	interval := r.config.DrainPollInterval
+	if interval <= 0 {
+		interval = 100 * time.Millisecond
+	}
+	bounded, cancel := context.WithTimeout(ctx, timeout)
+	return bounded, cancel, interval
+}
+
+// lifecycleError reports an operation stopped by its own budget as the
+// operation's timeout, keeping the cause (an UNKNOWN mutation stays UNKNOWN).
+// A cancelled caller context is returned as it is.
+func lifecycleError(parent, bounded context.Context, err, timeout error) error {
+	if parent.Err() != nil || bounded.Err() == nil {
+		if err == nil {
+			return parent.Err()
+		}
+		return err
+	}
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		return timeout
+	}
+	return fmt.Errorf("%w: %w", timeout, err)
 }
 
 // Cordon marks a worker Node unschedulable. It is idempotent because the
@@ -113,7 +185,7 @@ func (r *KubernetesRuntime) Cordon(ctx context.Context, node string) error {
 	if err != nil {
 		return err
 	}
-	if reply.Kind != "Node" || !sameNamespace(reply.Metadata.Namespace, "") || reply.Metadata.Name != node || reply.Spec.Unschedulable == nil || !*reply.Spec.Unschedulable {
+	if reply.Kind != "Node" || reply.APIVersion != "v1" || !sameNamespace(reply.Metadata.Namespace, "") || reply.Metadata.Name != node || reply.Spec.Unschedulable == nil || !*reply.Spec.Unschedulable {
 		return fmt.Errorf("%w: the reply does not show Node %q cordoned", ErrUnknown, node)
 	}
 	return nil
@@ -121,20 +193,12 @@ func (r *KubernetesRuntime) Cordon(ctx context.Context, node string) error {
 
 // Drain cordons first, then deletes only ordinary non-terminal Pods assigned
 // to the Node. Mirror and DaemonSet Pods are left for the cluster to manage.
-func (r *KubernetesRuntime) Drain(ctx context.Context, node string) error {
+func (r *KubernetesRuntime) Drain(parent context.Context, node string) error {
+	ctx, cancel, interval := r.lifecycle(parent)
+	defer cancel()
 	if err := r.Cordon(ctx, node); err != nil {
-		return err
+		return lifecycleError(parent, ctx, err, ErrDrainTimeout)
 	}
-	timeout := r.config.DrainTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	interval := r.config.DrainPollInterval
-	if interval <= 0 {
-		interval = 100 * time.Millisecond
-	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
 	// A DELETE is submitted once per Pod identity under this intent. A Pod that
 	// is still listed after an accepted DELETE is terminating: the loop only
 	// reads. A Pod that replaces it has another UID and is a distinct target.
@@ -142,7 +206,7 @@ func (r *KubernetesRuntime) Drain(ctx context.Context, node string) error {
 	for {
 		pods, err := r.podsOnNode(ctx, node)
 		if err != nil {
-			return err
+			return lifecycleError(parent, ctx, err, ErrDrainTimeout)
 		}
 		remaining := 0
 		for _, pod := range pods {
@@ -166,17 +230,18 @@ func (r *KubernetesRuntime) Drain(ctx context.Context, node string) error {
 			// Bound to the listed Pod's UID: a Pod that replaced it under the
 			// same name is not deleted, and the next listing decides.
 			if err := r.deleteWithUID(ctx, podPath, "Pod", pod.Namespace, pod.Name, pod.UID, ""); err != nil && !isNotFound(err) && !isConflict(err) {
-				return err
+				return lifecycleError(parent, ctx, err, ErrDrainTimeout)
 			}
 		}
 		if remaining == 0 {
+			if ctx.Err() != nil {
+				return lifecycleError(parent, ctx, nil, ErrDrainTimeout)
+			}
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			return ErrDrainTimeout
+			return lifecycleError(parent, ctx, nil, ErrDrainTimeout)
 		case <-time.After(interval):
 		}
 	}
@@ -212,7 +277,21 @@ func (r *KubernetesRuntime) RequiresOriginalExecutionIdentity() bool { return r.
 func (r *KubernetesRuntime) CleanupOriginalExecution(ctx context.Context, taskID, attemptID string, route map[string]string, jobID, jobUID string) error {
 	return r.cleanupOriginalExecution(ctx, taskID, attemptID, route, true, nil, jobID, jobUID, true)
 }
-func (r *KubernetesRuntime) cleanupOriginalExecution(ctx context.Context, taskID, attemptID string, route map[string]string, bound bool, pin *store.ExecutionInput, originalID, originalUID string, strict bool) error {
+func (r *KubernetesRuntime) cleanupOriginalExecution(parent context.Context, taskID, attemptID string, route map[string]string, bound bool, pin *store.ExecutionInput, originalID, originalUID string, strict bool) error {
+	ctx, cancel, interval := r.lifecycle(parent)
+	defer cancel()
+	remain := fmt.Errorf("Kubernetes execution resources remain for task %s attempt %s", taskID, attemptID)
+	err := r.cleanupWithin(ctx, interval, taskID, attemptID, route, bound, pin, originalID, originalUID, strict)
+	if err == nil && ctx.Err() != nil {
+		return lifecycleError(parent, ctx, nil, remain)
+	}
+	if err != nil {
+		return lifecycleError(parent, ctx, err, remain)
+	}
+	return nil
+}
+
+func (r *KubernetesRuntime) cleanupWithin(ctx context.Context, interval time.Duration, taskID, attemptID string, route map[string]string, bound bool, pin *store.ExecutionInput, originalID, originalUID string, strict bool) error {
 	if r.requireControl && pin == nil || pin != nil && !validCleanupPin(*pin) {
 		return ErrWorkerControl
 	}
@@ -264,16 +343,6 @@ func (r *KubernetesRuntime) cleanupOriginalExecution(ctx context.Context, taskID
 		return err
 	}
 
-	timeout := r.config.DrainTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	interval := r.config.DrainPollInterval
-	if interval <= 0 {
-		interval = 100 * time.Millisecond
-	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	selector := url.QueryEscape("job-name=" + id + ",task_id=" + taskID + ",attempt_id=" + attemptID)
@@ -354,8 +423,6 @@ func (r *KubernetesRuntime) cleanupOriginalExecution(ctx context.Context, taskID
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-deadline.C:
-			return fmt.Errorf("Kubernetes execution resources remain for task %s attempt %s", taskID, attemptID)
 		case <-ticker.C:
 		}
 	}
@@ -375,39 +442,35 @@ func (r *KubernetesRuntime) RemoveNode(ctx context.Context, node string) error {
 	return err
 }
 
-func (r *KubernetesRuntime) VerifyNodeRemoved(ctx context.Context, node string) error {
+func (r *KubernetesRuntime) VerifyNodeRemoved(parent context.Context, node string) error {
 	if err := r.config.ValidateConfig(); err != nil {
 		return err
 	}
-	timeout := r.config.DrainTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	interval := r.config.DrainPollInterval
-	if interval <= 0 {
-		interval = 100 * time.Millisecond
-	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+	ctx, cancel, interval := r.lifecycle(parent)
+	defer cancel()
+	stillPresent := fmt.Errorf("%w: %s", ErrNodeStillPresent, node)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		// A bounded, strict read: an oversized or malformed reply is no
+		// evidence, and only the NotFound Status for this Node is absence.
 		var response map[string]any
-		err := r.doJSON(ctx, http.MethodGet, r.path("api/v1/nodes/"+url.PathEscape(node)), nil, &response)
+		err := r.exchange(ctx, http.MethodGet, r.path("api/v1/nodes/"+url.PathEscape(node)), nil, &response, true)
 		if isNotFound(err) {
+			if ctx.Err() != nil {
+				return lifecycleError(parent, ctx, nil, stillPresent)
+			}
 			return nil
 		}
 		if err != nil {
-			return err
+			return lifecycleError(parent, ctx, err, stillPresent)
 		}
 		// Verification only observes. The Node's deletion belongs to
 		// REMOVE_NODE's own intent; a mutation repeated here would be
 		// replayed by a restart that re-enters this step.
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			return fmt.Errorf("%w: %s", ErrNodeStillPresent, node)
+			return lifecycleError(parent, ctx, nil, stillPresent)
 		case <-ticker.C:
 		}
 	}
@@ -429,13 +492,15 @@ func (r *KubernetesRuntime) podsOnNode(ctx context.Context, node string) ([]podR
 		if item.foreignType() {
 			return nil, fmt.Errorf("%w: drain Pod list contains an item of another kind or API version", ErrUnknown)
 		}
+		// The selector asked for this Node; a Pod that states another (or no)
+		// Node is contradictory evidence, never a target or an exemption.
+		if item.Spec.NodeName != node {
+			return nil, fmt.Errorf("%w: drain Pod list contains a Pod not assigned to the Node", ErrUnknown)
+		}
 		pod := podReference{Namespace: item.Metadata.Namespace, Name: item.Metadata.Name, UID: item.Metadata.UID, Phase: item.Status.Phase}
-		_, pod.Mirror = item.Metadata.Annotations["kubernetes.io/config.mirror"]
-		for _, owner := range item.Metadata.OwnerReferences {
-			if owner.Kind == "DaemonSet" {
-				pod.DaemonSet = true
-				break
-			}
+		var err error
+		if pod.Mirror, pod.DaemonSet, err = drainExemption(item.Metadata.Annotations, item.Metadata.OwnerReferences, node); err != nil {
+			return nil, err
 		}
 		if pod.Namespace == "" || pod.Name == "" || pod.UID == "" {
 			return nil, errors.New("Kubernetes Pod list contained an incomplete identity")

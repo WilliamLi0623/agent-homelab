@@ -103,10 +103,15 @@ func newCreateRecoveryFixture(t *testing.T) *createRecoveryFixture {
 			f.jobReads.Add(1)
 			switch f.mode.Load().(string) {
 			case "absent":
-				w.WriteHeader(404)
+				writeKubeNotFound(w, r)
 				return
 			case "malformed":
 				_, _ = w.Write([]byte(`{"metadata":`))
+				return
+			case "forbidden":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(403)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`))
 				return
 			}
 			if f.cancelOnRead.CompareAndSwap(true, false) {

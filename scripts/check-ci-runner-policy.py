@@ -536,26 +536,99 @@ bash scripts/check-commit-identity.sh "$range"'''}],
                        'run': '"$RUNNER_TEMP/wp9-python/bin/python" scripts/run-python-contracts.py',
                        'shell': '/bin/bash --noprofile --norc -p -e -o pipefail {0}'}]}
 
-TIMEOUTS = {"light": "45", "event": "30", "go": "35", "race": "35", "python-contracts": "25"}
-JOB_ENVS = {job: {"GOFLAGS": "-mod=readonly"} for job in ("go", "race")}
-REQUIRED_SCRIPT = r'''fail() {
-  printf '%s\n' 'Required CI work did not satisfy the scope/result contract.' >&2
-  exit 1
+# One acquisition carries the entire run. These logical stage templates retain
+# the reviewed scripts; composition below pins every guard, action and outcome.
+TOOLCHAIN_SCRIPT = r'''# The baseline must contain the exact toolcache entry; never fall back to download.
+cache=${RUNNER_TOOL_CACHE:?runner toolcache required}
+[ -f "$cache/go/1.24.11/x64.complete" ]
+[ "$("$cache/go/1.24.11/x64/bin/go" version)" = 'go version go1.24.11 linux/amd64' ]'''
+HEAVY_STEP = " && steps.decide.outputs.full != 'false'"
+
+
+def single_run_steps():
+    from copy import deepcopy
+    steps = []
+    def add(stage, index, ident, guard, timeout=None):
+        step = deepcopy(REVIEWED_STEPS[stage][index])
+        step.update(id=ident, **{'if': guard})
+        if timeout is not None:
+            step['timeout-minutes'] = str(timeout)
+        steps.append(step)
+        return step
+
+    add('light', 0, 'submitted', '${{ ' + ACTIVE_GUARD + ' }}', 5)
+    add('light', 1, 'trust', after_success('submitted'), 3)
+    add('light', 2, 'decide', after_success('trust'))
+    steps.append({'name': 'Require baked Go toolchain', 'id': 'toolchain',
+                  'if': after_success('trust'), 'timeout-minutes': '1',
+                  'shell': SHELL, 'run': TOOLCHAIN_SCRIPT})
+    setup = add('light', 3, 'scanner_go', after_success('toolchain'))
+    setup['with'].update({'cache': 'true', 'check-latest': 'false'})
+    add('light', 4, 'scanner_install', after_success('scanner_go'))
+    add('light', 5, 'scan', after_success('scanner_install'))
+    add('light', 6, 'hygiene', after_success('trust'))
+    add('light', 7, 'identity', after_success('trust') + " && github.event_name == 'pull_request'")
+    # Head-only history checks precede a fresh checkout of the event merge.
+    add('event', 0, 'merge_checkout', after_success('trust'), 5)
+    add('event', 1, 'merge_trust', after_success('merge_checkout'), 3)
+    add('event', 2, 'profile_parser', after_success('merge_trust'))
+    add('event', 3, 'profile', after_success('profile_parser'))
+    # Longest suite first; all remaining work is in-process step scheduling.
+    add('python-contracts', 3, 'python_contracts', after_success('profile_parser') + HEAVY_STEP, 30)
+    go_guard = after_success('merge_trust') + " && steps.scanner_go.outcome == 'success'" + HEAVY_STEP
+    add('go', 3, 'openssh', go_guard, 1)
+    build_guard = go_guard + " && steps.openssh.outcome == 'success'"
+    for index, ident, timeout in ((4, 'go_build', 5), (5, 'go_vet', 5),
+                                  (6, 'go_test', 20), (7, 'go_umask', 11)):
+        add('go', index, ident, build_guard, timeout)
+    add('race', 3, 'race', build_guard, 30)
+    add('event', 4, 'ui_node', after_success('merge_trust'), 5)
+    add('event', 5, 'ui_dependencies', after_success('ui_node'))
+    add('event', 6, 'ui_test', after_success('ui_dependencies'))
+    add('event', 7, 'ui_build', after_success('ui_dependencies'))
+    return steps
+
+
+CI_STEPS = single_run_steps()
+HEAVY_IDS = ('python_contracts', 'openssh', 'go_build', 'go_vet', 'go_test', 'go_umask', 'race')
+RESULT_ENV = {step['id'].upper(): '${{ steps.' + step['id'] + '.outcome }}' for step in CI_STEPS}
+RESULT_ENV.update(FULL='${{ steps.decide.outputs.full }}', EVENT_NAME='${{ github.event_name }}')
+RESULT_SCRIPT = r'''failed=0
+check() {
+  local name=$1 value=$2 optional=$3
+  case "$value" in
+    success) return ;;
+    skipped) if [ "$optional" = yes ]; then return; fi ;;
+  esac
+  case "$value" in
+    failure) printf '%s: failed\n' "$name" >&2 ;;
+    cancelled) printf '%s: cancelled after job acquisition\n' "$name" >&2 ;;
+    skipped|'') printf '%s: not started or prerequisite unavailable\n' "$name" >&2 ;;
+    *) printf '%s: invalid result\n' "$name" >&2 ;;
+  esac
+  failed=1
 }
-[ "$LIGHT_RESULT" = success ] || fail
-[ "$EVENT_RESULT" = success ] || fail
-case "$FULL" in true|false) ;; *) fail ;; esac
-for r in "$GO" "$RACE" "$PYTHON"; do
-  [ "$r" = success ] || { [ "$FULL" = false ] && [ "$r" = skipped ]; } || fail
-done'''
-REQUIRED_ENV = {
-    'LIGHT_RESULT': '${{ needs.light.result }}', 'EVENT_RESULT': '${{ needs.event.result }}',
-    'FULL': '${{ needs.light.outputs.full }}',
-    'GO': '${{ needs.go.result }}', 'RACE': '${{ needs.race.result }}',
-    'PYTHON': '${{ needs.python-contracts.result }}',
-}
-REQUIRED_STEP = {"name": "Require all reviewed job results", "shell": SHELL,
-                 "env": REQUIRED_ENV, "run": REQUIRED_SCRIPT}
+case "$FULL" in true|false) ;; *) failed=1 ;; esac
+for name in SUBMITTED TRUST DECIDE TOOLCHAIN SCANNER_GO SCANNER_INSTALL SCAN HYGIENE MERGE_CHECKOUT MERGE_TRUST PROFILE_PARSER PROFILE UI_NODE UI_DEPENDENCIES UI_TEST UI_BUILD; do
+  check "$name" "${!name}" no
+done
+optional=no
+case "$EVENT_NAME" in
+  pull_request) ;;
+  push|workflow_dispatch) optional=yes ;;
+  *) failed=1 ;;
+esac
+check IDENTITY "$IDENTITY" "$optional"
+optional=no
+[ "$FULL" != false ] || optional=yes
+for name in PYTHON_CONTRACTS OPENSSH GO_BUILD GO_VET GO_TEST GO_UMASK RACE; do
+  check "$name" "${!name}" "$optional"
+done
+[ "$failed" = 0 ]'''
+CI_STEPS.append({'name': 'Require all reviewed step results', 'id': 'result',
+                 'if': 'always()', 'timeout-minutes': '1', 'shell': SHELL,
+                 'env': RESULT_ENV, 'run': RESULT_SCRIPT})
+
 UNSAFE_ENV = frozenset({"SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "PS4",
                         "PROMPT_COMMAND", "IFS", "LD_PRELOAD", "LD_LIBRARY_PATH"})
 
@@ -583,22 +656,6 @@ def normalized_steps(steps):
             normalized["run"] = step["run"].strip()
         result.append(normalized)
     return result
-
-
-def check_required(fields, jobs):
-    require(isinstance(fields, dict), "required job must be a mapping")
-    require(set(fields) == {"name", "if", "needs", "runs-on", "permissions", "timeout-minutes", "steps"},
-            "result job must have only the status contract fields")
-    require(fields["name"] == "CI required result", "required check name must remain stable")
-    require(expression(fields["if"]) == expression("always()"), "required result must always run")
-    check_runner(fields)
-    require(fields["permissions"] == {"contents": "none"}, "status-only job must have no permissions")
-    require(fields["timeout-minutes"] == "2", "status-only job timeout must be two minutes")
-    # Compute from the actual inventory, never just check a fixed subset.
-    require(set(needs_list(fields["needs"])) == set(jobs) - {"required"},
-            "required result needs must equal ALL other jobs")
-    require(normalized_steps(fields["steps"]) == [REQUIRED_STEP],
-            "status-only job must have exactly the pinned inline result script")
 
 
 def require(condition, message):
@@ -674,51 +731,27 @@ def check_steps(job, fields):
 
 def check_ci(workflow):
     check_run_scripts(workflow)
-    require(isinstance(workflow, dict) and not set(workflow) - ROOT_KEYS, "unsupported workflow mapping")
-    require(workflow.get("permissions") == {"contents": "read"}, "workflow needs only contents: read")
-    require(workflow.get("name") == "CI", "workflow name must remain CI")
-    require(workflow.get("concurrency") == {
-        "group": "ci-${{ github.workflow }}-${{ github.ref }}", "cancel-in-progress": "true"},
-        "unreviewed cancellation grouping")
-    events = workflow.get("on")
-    require(events == {"push": {"branches": ["main"]}, "pull_request": None, "workflow_dispatch": None},
-            "triggers must be main push, pull_request and workflow_dispatch only; no filters or chaining")
-    approved_expressions = [expression(value) for value in (
-        ACTIVE_GUARD, HEAVY_GUARD, "steps.decide.outputs.full",
-        "needs.light.outputs.full", "needs.light.result", "always()", "github.workflow", "github.ref",
-        "github.event_name", "github.event.before", "github.base_ref",
-        SUBMITTED_REF, "needs.event.result",
-        "needs.go.result", "needs.race.result", "needs.python-contracts.result",
-    )]
-    for text in strings(workflow):
-        # Reject unreviewed expressions instead of trying to blacklist secret
-        # spellings, context dumps, parentheses and alternate property syntax.
-        for value in re.findall(r"\$\{\{(.*?)\}\}", text, flags=re.S):
-            require(expression(value) in approved_expressions, "unreviewed Actions expression or credential context")
-        require("${{" not in re.sub(r"\$\{\{.*?\}\}", "", text, flags=re.S), "unterminated Actions expression")
-    jobs = workflow.get("jobs")
-    require(isinstance(jobs, dict) and set(jobs) == WORKERS | {"required"},
-            "job inventory changed: every job needs explicit policy coverage")
-    check_required(jobs["required"], jobs)
-    for job, fields in jobs.items():
-        if job == "required":
-            continue
-        allowed_keys = JOB_KEYS | {"outputs"} if job == "light" else JOB_KEYS
-        require(isinstance(fields, dict) and not set(fields) - allowed_keys,
-                "unsupported job mapping or fields")
-        require(fields.get("permissions") == {"contents": "read"},
-                "job permissions must explicitly declare contents: read")
-        require(guarded(fields.get("if"), job),
-                "job {}: missing exact trusted actor, rerun actor, same-repo OWNER and event guards".format(job))
-        require(fields.get("name") == JOB_NAMES[job], "job name must match the reviewed execution scope")
-        require(set(needs_list(fields.get("needs", []))) == ({"light"} if job in HEAVY else set()),
-                "job {}: unexpected dependency graph".format(job))
-        require(fields.get("timeout-minutes") == TIMEOUTS[job], "unreviewed job timeout")
-        require(fields.get("env", {}) == JOB_ENVS.get(job, {}), "unreviewed job environment")
-        if job == "light":
-            require(fields.get("outputs") == SCOPE_OUTPUTS, "scope outputs must match the exact contract")
-        check_runner(fields)
-        check_steps(job, fields)
+    require(isinstance(workflow, dict) and set(workflow) == ROOT_KEYS, "unsupported workflow mapping")
+    require(workflow['name'] == 'CI', 'workflow name must remain CI')
+    require(workflow['permissions'] == {'contents': 'read'}, 'workflow needs only contents: read')
+    require(workflow['on'] == {'push': {'branches': ['main']}, 'pull_request': None, 'workflow_dispatch': None},
+            'triggers must remain main push, pull_request and workflow_dispatch')
+    require(workflow['concurrency'] == {
+        'group': 'ci-${{ github.workflow }}-${{ github.run_id }}', 'cancel-in-progress': 'false'},
+        'unreviewed cancellation grouping')
+    jobs = workflow['jobs']
+    require(isinstance(jobs, dict) and set(jobs) == {'required'}, 'one job per run is required')
+    job = jobs['required']
+    require(set(job) == {'name', 'if', 'runs-on', 'permissions', 'timeout-minutes', 'env', 'steps'},
+            'unreviewed job contract fields')
+    require(job['name'] == 'CI required result' and job['if'] == 'always()', 'required result must always run')
+    check_runner(job)
+    require(job['permissions'] == {'contents': 'read'}, 'job needs only contents: read')
+    require(job['timeout-minutes'] == '180', 'unreviewed job timeout')
+    require(job['env'] == {'GOFLAGS': '-mod=readonly', 'GOTOOLCHAIN': 'local'}, 'unreviewed job environment')
+    # Exact equality covers expressions as well as commands; no submitted
+    # expression, environment value, new step or outcome can escape this pin.
+    require(normalized_steps(job['steps']) == CI_STEPS, 'steps must match the reviewed execution/environment contract')
 
 
 def check_manual(workflow):
@@ -790,7 +823,7 @@ def check_file(path):
 
 # Hash pins the complete launcher: selection, concurrency, environment, waiting
 # and failure propagation require the same review as the workflow's inline text.
-PYTHON_CONTRACTS_SHA256 = 'f077981fca24f366afb7dde3e1368de55fd9cb7f6a358014d8df08a63ae22d98'
+PYTHON_CONTRACTS_SHA256 = 'def2f806f748cd8b6afadcf1db4244adb7ca2ab2317d0c88c2e7541bcd046f37'
 
 
 def check_python_contracts(root):

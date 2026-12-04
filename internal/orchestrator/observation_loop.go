@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
@@ -71,6 +72,9 @@ func (l *ObservationLoop) RunOnce(ctx context.Context) (ObservationReport, error
 			report.Errors = append(report.Errors, fmt.Errorf("attempt %s: %w", spec.AttemptID, err))
 		case errors.Is(err, k3s.ErrIntakePaused):
 			report.Paused++
+		case errors.Is(err, ErrWorkerNeverStarted):
+			report.Failed++
+			report.Errors = append(report.Errors, err)
 		case errors.Is(err, k3s.ErrUnknown), errors.Is(err, k3s.ErrUnknownUnresolved):
 			report.Unknown++
 			report.Errors = append(report.Errors, fmt.Errorf("attempt %s: %w", spec.AttemptID, err))
@@ -85,17 +89,24 @@ func (l *ObservationLoop) RunOnce(ctx context.Context) (ObservationReport, error
 }
 
 // Run keeps polling until cancellation. Per-attempt errors are returned in
-// the report and do not stop unrelated attempts in the same pass.
+// the report and do not stop unrelated attempts in the same pass. A failed
+// pass (for example a store that stayed busy past its wait) is logged and
+// retried after the interval: every pass only reads back durable records and
+// resumes them, so retrying it never replays an UNKNOWN mutation, and the
+// recovery loop must outlive a transient failure of its database.
 func (l *ObservationLoop) Run(ctx context.Context, interval time.Duration) error {
 	if interval <= 0 {
 		return errors.New("observation interval must be positive")
+	}
+	if l == nil || l.store == nil || l.consumer == nil {
+		return ErrObservationUnavailable
 	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := l.RunOnce(ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			return err
+		if _, err := l.RunOnce(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("observation pass failed; retrying in %s: %v", interval, err)
 		}
 		select {
 		case <-ctx.Done():

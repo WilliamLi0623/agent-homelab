@@ -121,7 +121,7 @@ func storedCompletionFixture(t *testing.T, deleteStatus func(deletes int) int, j
 		case strings.Contains(r.URL.Path, "/pods"):
 			return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`)
 		case jobGone(deletes):
-			return syntheticReply(404, `{}`)
+			return kubeNotFoundReply(r)
 		}
 		return syntheticReply(200, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]+`","uid":"original-uid","labels":{"task_id":"`+task.ID+`","attempt_id":"`+attempt.ID+`","executor":"k3s"}},"status":{"active":1}}`)
 	})}})

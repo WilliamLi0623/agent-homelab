@@ -1,5 +1,7 @@
 """Failure holds use the real CLI/flock; only platform boundaries are faked."""
 import configparser
+import contextlib
+import io
 import fcntl
 import json
 import os
@@ -394,18 +396,19 @@ class StartLock(unittest.TestCase):
         self.assertFalse(any(call[0] == 'stop' for call in self.calls()), 'precheck submitted stop')
 
     def test_once_only_start_outwaits_normal_monitor_collision(self):
-        before = self.fixture.state.read_bytes()
+        before = self.fixture.record()
         marker = self.marker.read_bytes()
         with (self.case.guest / 'state/lock').open('r+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             process = self.start()
             waiting = self.fixture.advance_waiter(process, 1_250_000_000)
             self.assertFalse(self.fixture.active.exists())
+            self.assertEqual(self.fixture.record(), before)
         stdout, stderr = process.communicate(timeout=30)
         self.assertTrue(waiting, 'precheck abandoned an ordinary 1.25 s lock collision')
         self.assertEqual((process.returncode, stdout, stderr), (0, '', ''))
         self.assertTrue(self.fixture.active.exists())
-        self.assertEqual(self.fixture.state.read_bytes(), before)
+        self.assertEqual(self.fixture.record(), dict(before, start_attempted=True))
         self.assertEqual(self.marker.read_bytes(), marker, 'precheck renewed the marker')
         self.assertEqual(sum(call[0] == 'start' for call in self.calls()), 1)
         self.assertFalse(any(call[0] == 'stop' for call in self.calls()))
@@ -535,6 +538,309 @@ class StartLockMutations(unittest.TestCase):
                     StartLock(method).run(result)
                 self.assertEqual(result.errors, [], 'harness errors do not kill mutants')
                 self.assertTrue(result.failures, 'start-lock mutant survived')
+
+
+# RELBIND: publication and unused-release settlement in the existing fake guest.
+class ReleasePublication(admission.AdmissionTestCase):
+    def setUp(self):
+        self.case = admission.AdmissionGuest()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.case.unit_overrides['ExecMainStartTimestampMonotonic'] = '0'
+
+    def test_monitor_collision_during_marker_publication_is_not_a_safety_failure(self):
+        case = self.case
+        original = case.gate.write
+        outcomes = []
+
+        def publish(path, value):
+            if path == case.marker:
+                # Real flock collision after the first durable record, before
+                # the marker exists; logical time crosses the ordinary deadline.
+                def advance(seconds):
+                    case.now += round(seconds * 1_000_000_000)
+                with mock.patch.object(case.gate.time, 'sleep', advance):
+                    with self.assertRaises(case.gate.LockBusy):
+                        with case.gate.locked():
+                            self.fail('monitor acquired the release lock')
+                outcomes.append(case.gate.contention_status(['--monitor']))
+            original(path, value)
+
+        with mock.patch.object(case.gate, 'write', publish):
+            case.invoke('--release', case.session, case.token, case.generation)
+        self.assertEqual(outcomes, [75], 'partial publication triggered OnFailure hold')
+        case.invoke('--monitor')
+        case.gate.check()
+        self.assertEqual(case.record()['phase'], 'RELEASED')
+        self.assertFalse(any(action == 'stop' for action, in case.commands))
+
+    def test_crash_before_commit_never_releases_or_renews(self):
+        case = self.case
+        original = case.gate.write
+        def crash(path, value):
+            if path == case.gate.STATE / 'admission.json' and value['phase'] == 'RELEASED':
+                raise OSError('synthetic commit failure')
+            original(path, value)
+        with mock.patch.object(case.gate, 'write', crash):
+            with self.assertRaises(OSError):
+                case.invoke('--release', case.session, case.token, case.generation)
+        self.assertEqual(case.record()['phase'], 'RELEASING')
+        with self.assertRaises(ValueError): case.release()
+        with self.assertRaises(ValueError): case.gate.check()
+        case.invoke('--monitor')
+        self.assertEqual(case.record()['phase'], 'VETO')
+        self.assertFalse(case.marker.exists())
+
+    def test_pending_hold_and_expired_committed_marker_still_alert_on_contention(self):
+        case = self.case
+        case.release()
+        case.now += 3_000_000_000
+        self.assertEqual(case.gate.contention_status(['--monitor']), 1)
+        case.gate.write(case.gate.STATE / 'revoke-request', 'b' * 64)
+        self.assertEqual(case.gate.contention_status(['--monitor']), 1)
+
+    def proof(self):
+        case = self.case
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            case.invoke('--release-status', case.session, case.token, case.generation)
+        return output.getvalue()
+
+    def test_revocation_proof_is_bound_read_only_and_preserves_first_reason(self):
+        case = self.case
+        case.release()
+        case.now += 3_000_000_000
+        case.invoke('--monitor')
+        before = case.record()
+        self.assertEqual(self.proof(),
+                         f'revoked-clean:{case.session}:{case.token}:1:marker-stale\n')
+        self.assertEqual(case.record(), before)
+        case.invoke('--monitor')
+        self.assertEqual(case.record()['reason'], 'marker-stale')
+        with self.assertRaises(ValueError): case.release()
+        with self.assertRaises(ValueError): case.gate.check()
+
+    def test_every_unused_release_proof_guard_fails_closed(self):
+        case = self.case
+        case.release()
+        case.invoke('--hold')
+        original = case.record()
+        damages = ('session', 'token', 'generation', 'phase', 'stop', 'stop-session',
+                   'job', 'started', 'legacy', 'reason', 'marker', 'dirty', 'workers',
+                   'witness', 'witness-generation', 'active', 'pending-job', 'main-pid',
+                   'control-pid', 'enabled', 'failed', 'unit-started', 'unit-history-missing')
+        for damage in damages:
+            with self.subTest(damage=damage):
+                record = dict(original)
+                case.count, case.workers = 0, []
+                case.clean, case.active, case.pending_job = True, False, False
+                case.generation = '1'
+                case.unit_overrides = {'ExecMainStartTimestampMonotonic': '0'}
+                case.marker.unlink(missing_ok=True)
+                if damage in ('session', 'token'): record[damage] = 'b' * 64
+                elif damage == 'generation': record['generation'] = '2'
+                elif damage == 'phase': record['phase'] = 'RELEASING'
+                elif damage == 'stop': record['stop'] = 'UNKNOWN'
+                elif damage == 'stop-session': record['stop_session'] = 'b' * 64
+                elif damage == 'job': record['job'] = 1
+                elif damage == 'started': record['start_attempted'] = True
+                elif damage == 'legacy': record.pop('start_attempted', None)
+                elif damage == 'reason': record['reason'] = ''
+                elif damage == 'marker': case.gate.write(case.marker, {})
+                elif damage == 'dirty': case.count = 1
+                elif damage == 'workers': case.count, case.workers = 1, ['301']
+                elif damage == 'witness': case.clean = False
+                elif damage == 'witness-generation': case.generation = '2'
+                elif damage == 'active': case.active = True
+                elif damage == 'pending-job': case.pending_job = True
+                elif damage == 'main-pid': case.unit_overrides['MainPID'] = '301'
+                elif damage == 'control-pid': case.unit_overrides['ControlPID'] = '302'
+                elif damage == 'enabled': case.unit_overrides['UnitFileState'] = 'enabled'
+                elif damage == 'failed': case.unit_overrides['Result'] = 'exit-code'
+                elif damage == 'unit-started': case.unit_overrides['ExecMainStartTimestampMonotonic'] = '123'
+                elif damage == 'unit-history-missing': case.unit_overrides = {}
+                case.gate.write(case.gate.STATE / 'admission.json', record)
+                with self.assertRaises((ValueError, OSError)):
+                    self.proof()
+        case.gate.write(case.gate.STATE / 'admission.json', original)
+        case.unit_overrides = {'ExecMainStartTimestampMonotonic': '0'}
+        self.assertTrue(self.proof().startswith('revoked-clean:'))
+
+    def test_start_attempt_is_durable_before_permission_and_cannot_be_settled(self):
+        case = self.case
+        case.release()
+        case.invoke('--check')
+        self.assertTrue(case.record()['start_attempted'])
+        case.invoke('--hold')
+        case.unit_overrides['ExecMainStartTimestampMonotonic'] = '0'
+        with self.assertRaises(ValueError): self.proof()
+
+    def test_start_receipt_stall_cannot_extend_marker_authority(self):
+        self.refuse_during_start_receipt('expiry')
+
+    def test_hold_during_start_receipt_still_denies_start(self):
+        self.refuse_during_start_receipt('hold')
+
+    def refuse_during_start_receipt(self, fault):
+        case = self.case
+        case.release()
+        original = case.gate.write
+        def publish(path, value):
+            original(path, value)
+            if value.get('start_attempted') and value.get('phase') == 'RELEASED':
+                if fault == 'expiry': case.now += 3_000_000_000
+                else: original(case.gate.STATE / 'revoke-request', 'b' * 64)
+        with mock.patch.object(case.gate, 'write', publish):
+            with self.assertRaises(ValueError): case.invoke('--check')
+        self.assertEqual(case.record()['phase'], 'VETO')
+        self.assertFalse(case.marker.exists())
+
+    def test_start_receipt_write_failure_denies_start(self):
+        case = self.case
+        case.release()
+        original = case.gate.write
+        def fail(path, value):
+            if value.get('start_attempted') and value.get('phase') == 'RELEASED':
+                raise OSError('synthetic start receipt failure')
+            original(path, value)
+        with mock.patch.object(case.gate, 'write', fail):
+            with self.assertRaises(OSError): case.invoke('--check')
+        self.assertEqual(case.record()['phase'], 'VETO')
+        self.assertFalse(case.marker.exists())
+
+
+class ReleaseSettlement(admission.AdmissionTestCase):
+    def setUp(self):
+        self.timeline = drain.DrainTimeline()
+        self.timeline.setUp()
+        self.addCleanup(self.timeline.doCleanups)
+        self.case = self.timeline.case
+        # Model actual systemd's boot-scoped main-process history separately
+        # from current ActiveState. No fixture unit has started at setup.
+        ctl = self.timeline.ctl
+        self.assertTrue(admission.rewrite_fixture(ctl,
+            ("ControlGroup='', UnitFileState='disabled', Result='success')",
+             "ControlGroup='', UnitFileState='disabled', Result='success', "
+             "ExecMainStartTimestampMonotonic='0')")))
+        self.timeline.sample(1, [])  # A normal dirty reset starts the scenario.
+
+    def inject_revocation(self, kind):
+        guest = self.timeline.guest
+        (guest / 'race').write_text(kind)
+        pct = self.case.bin / 'pct'
+        needle = "        sys.exit(subprocess.run(['/usr/bin/python3', '-I', '-S', "
+        body = pct.read_text()
+        start = body.index(needle)
+        end = body.index('\n', start)
+        original = body[start:end]
+        replacement = original.replace('sys.exit(subprocess.run(', 'result = subprocess.run(').replace('.returncode)', '.returncode')
+        replacement += f'''
+        race = guest / 'race'
+        if sub[4] == '--release' and result == 0 and race.exists():
+            kind = race.read_text()
+            race.unlink()
+            command = ['/usr/bin/python3', '-I', '-S', {str(self.timeline.gate)!r}]
+            if kind == 'started': subprocess.run(command + ['--check'], check=True)
+            if kind == 'stale':
+                (guest / 'clock').write_text('13000000000')
+                subprocess.run(command + ['--monitor'], check=True)
+            else:
+                subprocess.run(command + ['--hold'], check=True)
+            if kind == 'dirty':
+                (guest / 'sample').write_text(json.dumps(dict(generation='1', count=1, workers=[])))
+            if kind == 'witness': (guest / 'witness-fault').touch()
+            if kind == 'generation':
+                (guest / 'sample').write_text(json.dumps(dict(generation='2', count=0, workers=[])))
+            if kind == 'lost-reply': result = 124
+        sys.exit(result)'''
+        pct.write_text(body[:start] + replacement + body[end:])
+
+    def test_successful_release_revoked_before_readback_settles_without_start(self):
+        self.inject_revocation('hold')
+        result = admission.measure_reset(self.case)
+        self.assertEqual(result.status, 0, 'known unused revocation left pending')
+        self.assertEqual((result.releases, result.starts), (1, 0))
+        self.assertFalse((self.case.state / 'pending').exists())
+        self.assertTrue((self.case.state / 'admission-veto').exists())
+        record = admission.read_fixture_value(self.timeline.guest / 'state/admission.json', json.loads)
+        self.assertEqual(record['phase'], 'VETO')
+        self.assertIn('session=' + record['session'], (self.case.state / 'admission-veto').read_text())
+        # Status/dry-run remain observational even for this new veto schema.
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+                  for p in self.case.state.iterdir() if p.name != 'reset.lock'}
+        for mode in ('--status', '--dry-run'):
+            observed = admission.measure_reset(self.case, mode=mode)
+            self.assertEqual((observed.releases, observed.starts), (1, 0))
+            after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+                     for p in self.case.state.iterdir() if p.name != 'reset.lock'}
+            self.assertEqual(after, before, 'observer rewrote retained veto')
+        # Counter is still zero. Retained veto must force a full NEW reset,
+        # not strand this held guest or resend the consumed release.
+        again = admission.measure_reset(self.case)
+        self.assertEqual(again.status, 0, 'held clean cycle did not progress')
+        self.assertEqual((again.releases, again.starts), (2, 1))
+        latest = admission.read_fixture_value(self.timeline.guest / 'state/admission.json', json.loads)
+        self.assertNotEqual(latest['session'], record['session'])
+        self.assertFalse((self.case.state / 'admission-veto').exists())
+
+    def test_stale_marker_revocation_settles_only_when_witness_is_clean(self):
+        self.inject_revocation('stale')
+        result = admission.measure_reset(self.case)
+        self.assertEqual(result.status, 0)
+        self.assertEqual((result.releases, result.starts), (1, 0))
+        self.assertFalse((self.case.state / 'pending').exists())
+
+    def test_dirty_witness_keeps_pending_and_never_retries(self):
+        self.inject_revocation('dirty')
+        self.assert_unresolved()
+
+    def test_changed_generation_keeps_pending(self):
+        self.inject_revocation('generation')
+        self.assert_unresolved()
+
+    def test_unavailable_witness_keeps_pending(self):
+        self.inject_revocation('witness')
+        self.assert_unresolved()
+
+    def test_started_unit_keeps_pending_even_with_zero_counter(self):
+        self.inject_revocation('started')
+        self.assert_unresolved()
+
+    def test_lost_delivery_reply_is_still_unknown(self):
+        self.inject_revocation('lost-reply')
+        self.assert_unresolved()
+
+    def assert_unresolved(self):
+        result = admission.measure_reset(self.case)
+        self.assertNotEqual(result.status, 0)
+        self.assertEqual((result.releases, result.starts), (1, 0))
+        self.assertTrue((self.case.state / 'pending').read_text().endswith('step=release\n'))
+        again = admission.measure_reset(self.case)
+        self.assertEqual(again.calls, result.calls, 'pending permitted another guest call')
+
+    def test_host_rejects_wrong_revocation_binding_and_reason(self):
+        self.inject_revocation('hold')
+        pct = self.case.bin / 'pct'
+        needle = "    if sub[0] == '/usr/bin/python3':"
+        # A mismatching successful proof must not reach latch removal.
+        injected = """    if sub[0] == '/usr/bin/python3' and sub[4] == '--release-status':
+        print('revoked-clean:' + ':'.join([sub[5], 'c' * 64, sub[7], 'hold']))
+        sys.exit(0)
+"""
+        self.assertTrue(admission.rewrite_fixture(pct, (needle, injected + needle)))
+        self.assert_unresolved()
+
+    def test_host_veto_sync_failure_retains_pending(self):
+        self.inject_revocation('hold')
+        sync = self.case.bin / 'sync'
+        sync.write_text(sync.read_text() +
+            '\nif [[ -e "$RUNNER_CASE/restored" && $2 == "$RUNNER_CASE/state-dir/admission-veto" ]]; then exit 1; fi\n')
+        self.assert_unresolved()
+
+    def test_positive_control_starts_once_after_release(self):
+        result = admission.measure_reset(self.case)
+        self.assertEqual(result.status, 0)
+        self.assertEqual((result.releases, result.starts), (1, 1))
+        self.assertFalse((self.case.state / 'pending').exists())
 
 
 if __name__ == '__main__':

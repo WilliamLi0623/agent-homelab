@@ -49,11 +49,11 @@ func drainItemRuntime(t *testing.T, controlled bool, items string) (*KubernetesR
 }
 
 func drainItem(typeMeta, metadataExtra, phase string) string {
-	return `{` + typeMeta + `"metadata":{"namespace":"default","name":"work","uid":"work-uid"` + metadataExtra + `},"status":{"phase":"` + phase + `"}}`
+	return `{` + typeMeta + `"metadata":{"namespace":"default","name":"work","uid":"work-uid"` + metadataExtra + `},"spec":{"nodeName":"node"},"status":{"phase":"` + phase + `"}}`
 }
 
 const (
-	daemonSetOwner = `,"ownerReferences":[{"kind":"DaemonSet","name":"agent","uid":"ds-uid"}]`
+	daemonSetOwner = `,"ownerReferences":[{"apiVersion":"apps/v1","kind":"DaemonSet","name":"agent","uid":"ds-uid","controller":true}]`
 	mirrorPod      = `,"annotations":{"kubernetes.io/config.mirror":"hash"}`
 )
 

@@ -214,19 +214,48 @@ func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.Executi
 	return target, nil
 }
 
+// workerRequestTimeout bounds one worker exchange, and separately the
+// read-only target verification that precedes a durable admission.
+const workerRequestTimeout = 5 * time.Second
+
+// verifyTarget performs every fallible read-only check a worker request
+// depends on: the frozen route and the pinned Job and Pod. A caller that is
+// about to acquire durable submission ownership runs it first, so a failed
+// read leaves nothing admitted.
+func (c *WorkerCoordinator) verifyTarget(ctx context.Context, in store.ExecutionInput) error {
+	if c.verifyKey(in) != nil || in.Binding.Validate() != nil || in.PodName == "" {
+		return ErrWorkerControl
+	}
+	labels, err := c.route(ctx, in)
+	if err != nil {
+		return err
+	}
+	_, err = c.runtime.protocolTarget(ctx, in, labels, false)
+	return err
+}
+
+// preflight is verifyTarget under its own bound, for use before admission.
+func (c *WorkerCoordinator) preflight(ctx context.Context, in store.ExecutionInput) error {
+	ctx, cancel := context.WithTimeout(ctx, workerRequestTimeout)
+	defer cancel()
+	return c.verifyTarget(ctx, in)
+}
+
 // prepareWorkerRequest uses independent inner credentials. The outer bearer is only
 // for the Kubernetes API; the deployment must prove API auth strips it before
 // Pod forwarding. No upgrade, redirect or arbitrary endpoint is accepted.
 func (c *WorkerCoordinator) prepareWorkerRequest(ctx context.Context, in store.ExecutionInput, method, endpoint string, input any) (*http.Request, error) {
+	if err := c.verifyTarget(ctx, in); err != nil {
+		return nil, err
+	}
+	return c.buildWorkerRequest(ctx, in, method, endpoint, input)
+}
+
+// buildWorkerRequest makes no platform request: after an admission the only
+// remaining step is local construction of the signed request.
+func (c *WorkerCoordinator) buildWorkerRequest(ctx context.Context, in store.ExecutionInput, method, endpoint string, input any) (*http.Request, error) {
 	if c.verifyKey(in) != nil || in.Binding.Validate() != nil || in.PodName == "" {
 		return nil, ErrWorkerControl
-	}
-	labels, err := c.route(ctx, in)
-	if err != nil {
-		return nil, err
-	}
-	if _, err = c.runtime.protocolTarget(ctx, in, labels, false); err != nil {
-		return nil, err
 	}
 	var body io.Reader
 	if input != nil {
@@ -276,9 +305,27 @@ func (c *WorkerCoordinator) workerRequest(ctx context.Context, in store.Executio
 	return c.sendWorkerRequest(request)
 }
 func (c *WorkerCoordinator) workerJSON(ctx context.Context, in store.ExecutionInput, method, endpoint string, input, output any) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, workerRequestTimeout)
 	defer cancel()
 	response, err := c.workerRequest(ctx, in, method, endpoint, input)
+	if err != nil {
+		return err
+	}
+	return decodeWorkerJSON(response, output)
+}
+
+// submitWorkerJSON sends the one request a durable admission owns. Its target
+// was verified by the caller before the admission; nothing fallible and
+// read-only is repeated here, so a transient read can no longer strand an
+// admitted operation that was never sent.
+func (c *WorkerCoordinator) submitWorkerJSON(ctx context.Context, in store.ExecutionInput, method, endpoint string, input, output any) error {
+	ctx, cancel := context.WithTimeout(ctx, workerRequestTimeout)
+	defer cancel()
+	request, err := c.buildWorkerRequest(ctx, in, method, endpoint, input)
+	if err != nil {
+		return err
+	}
+	response, err := c.sendWorkerRequest(request)
 	if err != nil {
 		return err
 	}
@@ -369,6 +416,8 @@ func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt str
 	if err != nil {
 		return in, err
 	}
+	// The health read verifies the target; the admitted start below repeats
+	// no read-only preparation.
 	var health wp.Health
 	if err = c.workerJSON(ctx, in, http.MethodGet, "healthz", nil, &health); err != nil || health.ValidateFor(in.Binding) != nil {
 		return in, ErrWorkerNotReady
@@ -379,7 +428,7 @@ func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt str
 	}
 	if created {
 		var receipt wp.TurnReceipt
-		err = c.workerJSON(ctx, in, http.MethodPost, "start", turn.Request, &receipt)
+		err = c.submitWorkerJSON(ctx, in, http.MethodPost, "start", turn.Request, &receipt)
 		if err != nil {
 			return in, ErrUnknown
 		}
@@ -466,12 +515,16 @@ func (c *WorkerCoordinator) SendMessage(ctx context.Context, task, attempt, mess
 	if _, err = c.readTurn(ctx, in); err != nil {
 		return err
 	}
+	// Read-only preparation completes before the revision is consumed.
+	if err = c.preflight(ctx, in); err != nil {
+		return err
+	}
 	turn, err := c.database.BeginExecutionTurn(ctx, task, attempt, in.Revision, message)
 	if err != nil {
 		return err
 	}
 	var receipt wp.TurnReceipt
-	if err = c.workerJSON(ctx, in, http.MethodPost, "messages", turn.Request, &receipt); err != nil {
+	if err = c.submitWorkerJSON(ctx, in, http.MethodPost, "messages", turn.Request, &receipt); err != nil {
 		return ErrUnknown
 	}
 	if receipt.ValidateFor(in.Binding, turn.Request.Revision, turn.Request.OperationID) != nil {
@@ -508,13 +561,17 @@ func (c *WorkerCoordinator) Collect(ctx context.Context, task, attempt string) (
 		if turn.State != wp.Succeeded {
 			return Result{}, ErrWorkerNotReady
 		}
+		// Read-only preparation completes before a seal identity is allocated.
+		if e := c.preflight(ctx, in); e != nil {
+			return Result{}, e
+		}
 		seal, created, e := c.database.BeginExecutionSeal(ctx, task, attempt, in.Revision)
 		if e != nil {
 			return Result{}, e
 		}
 		var sealed wp.SealedResult
 		if created {
-			e = c.workerJSON(ctx, in, http.MethodPost, "seal", seal, &sealed)
+			e = c.submitWorkerJSON(ctx, in, http.MethodPost, "seal", seal, &sealed)
 		} else {
 			e = c.workerJSON(ctx, in, http.MethodGet, "seals/"+url.PathEscape(seal.OperationID), nil, &sealed)
 		}

@@ -193,10 +193,11 @@ guest_state() {
     state=$(timeout 30 pct status "$VMID" 2>/dev/null) || refuse 'container state unknown'
     case "$state" in 'status: running') printf running ;; 'status: stopped') printf stopped ;; *) refuse 'container state unknown' ;; esac
 }
-worker_absent() {
-    local result
-    # pct itself can fail with exit 1: never confuse it with authenticated absence.
-    result=$(timeout 30 pct exec "$VMID" -- /bin/bash -p -c '
+# One allowance for the entire invocation, including all idle samples.
+worker_reobservations=0
+worker_probe() {
+    # Result is accepted only with successful transport and the exact protocol.
+    worker_reply=$(timeout "$@" pct exec "$VMID" -- /bin/bash -p -c '
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 if python3 -I -S /usr/local/lib/homelab-runner/worker_identity.py --probe "$1" "$2"; then
@@ -205,9 +206,46 @@ else
     rc=$?
     [[ $rc == 10 ]] || exit 2
     printf absent
-fi' _ "$RUNNER_DIR" "$RUNNER_UID" 2>/dev/null) || { probe_transport=$?; admission_close; log "diagnostic read=worker-probe transport=$probe_transport" || true; refuse 'Worker probe unknown'; }
-    # Diagnostics only (above and below): after the closure, status discarded.
-    case "$result" in busy) return 1 ;; absent) return 0 ;; *) admission_close; log 'diagnostic read=worker-probe transport=0' || true; refuse 'Worker probe unknown' ;; esac
+fi' _ "$RUNNER_DIR" "$RUNNER_UID" 2>/dev/null)
+}
+worker_absent() {
+    local worker_reply probe_transport=0 attempt result
+    # Keep the first observation and every conclusive path unchanged.
+    worker_probe 30 || probe_transport=$?
+    if (( probe_transport != 0 )); then
+        admission_close
+        if [[ $probe_transport == 2 && $mode == --live && $admission_stop == CLOSED && $admission_closed_now == yes ]]; then
+            # Two read-only re-observations, never another hold/stop submission.
+            # --status proves terminal unit, empty job/PIDs and empty cgroup.
+            # Each status read is bounded by admission_guest (100.5s); each
+            # probe by 5s plus 0.5s supervised cleanup. Added wait <=212.2s.
+            for attempt in 1 2; do
+                (( worker_reobservations < 2 )) || break
+                worker_reobservations=$((worker_reobservations + 1))
+                result=$(admission_guest --status) || break
+                [[ $result == "held:$admission_session" || $result == "held-unreconciled:$admission_session" ]] || break
+                sleep 0.1
+                probe_transport=0
+                worker_reply=$(admission_guest --worker-probe) || probe_transport=$?
+                if (( probe_transport == 0 )); then
+                    case "$worker_reply" in
+                        busy|absent)
+                            # A clean-origin closure consumes this boot too.
+                            # Only the ordinary full idle/reset proof can reopen it.
+                            dirty=dirty
+                            log "Worker probe re-observation conclusive attempt=$attempt result=$worker_reply"
+                            break ;;
+                    esac
+                fi
+                [[ $probe_transport == 2 ]] || break
+            done
+        fi
+        if (( probe_transport != 0 )); then
+            log "diagnostic read=worker-probe transport=$probe_transport" || true
+            refuse 'Worker probe unknown'
+        fi
+    fi
+    case "$worker_reply" in busy) return 1 ;; absent) return 0 ;; *) admission_close; log 'diagnostic read=worker-probe transport=0' || true; refuse 'Worker probe unknown' ;; esac
 }
 dirty_state() {
     local result
@@ -263,6 +301,12 @@ fi
 validate_target
 [[ $(guest_state) == running ]] || refuse 'container must already be running'
 dirty=$(dirty_state)
+# A proven unused revocation consumes this boot even when the counter is zero.
+# Historical CLOSED records have no unused binding and keep their old behavior.
+if [[ $dirty == clean && -n $admission_unused ]]; then
+    if [[ $mode == --live ]]; then admission_confirm; fi
+    dirty=dirty
+fi
 if [[ $dirty != clean && $dirty != authorized ]]; then admission_close; fi
 [[ $dirty != mismatch ]] || refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline'
 idle=yes

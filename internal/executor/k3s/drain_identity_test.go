@@ -49,7 +49,7 @@ func (s *drainServer) handler(t *testing.T) http.Handler {
 			}
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
-			w.WriteHeader(http.StatusNotFound)
+			writeNotFound(w, r)
 		}
 	})
 }
@@ -59,7 +59,7 @@ func drainRuntime(server *httptest.Server) *KubernetesRuntime {
 }
 
 func TestDrainDeletesPodsOnlyWithTheirListedUIDPrecondition(t *testing.T) {
-	state := &drainServer{deleteStatus: http.StatusOK, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"status":{"phase":"Running"}}]}`}
+	state := &drainServer{deleteStatus: http.StatusOK, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`}
 	server := httptest.NewServer(state.handler(t))
 	defer server.Close()
 	if err := drainRuntime(server).Drain(context.Background(), "codex-node"); err != nil {
@@ -73,7 +73,7 @@ func TestDrainDeletesPodsOnlyWithTheirListedUIDPrecondition(t *testing.T) {
 func TestDrainDoesNotFailWhenAListedPodWasReplacedBeforeItsDelete(t *testing.T) {
 	// The precondition fails: the Pod at that name is no longer the listed
 	// one. It is not deleted, and the next listing decides what remains.
-	state := &drainServer{deleteStatus: http.StatusConflict, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"status":{"phase":"Running"}}]}`}
+	state := &drainServer{deleteStatus: http.StatusConflict, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`}
 	server := httptest.NewServer(state.handler(t))
 	defer server.Close()
 	if err := drainRuntime(server).Drain(context.Background(), "codex-node"); err != nil {
@@ -85,7 +85,7 @@ func TestDrainDoesNotFailWhenAListedPodWasReplacedBeforeItsDelete(t *testing.T) 
 }
 
 func TestDrainRefusesAPodListedWithoutAUID(t *testing.T) {
-	state := &drainServer{deleteStatus: http.StatusOK, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default"},"status":{"phase":"Running"}}]}`}
+	state := &drainServer{deleteStatus: http.StatusOK, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`}
 	server := httptest.NewServer(state.handler(t))
 	defer server.Close()
 	if err := drainRuntime(server).Drain(context.Background(), "codex-node"); err == nil {
