@@ -27,20 +27,24 @@ func TestUnprovenInventoryKeepsCapacityReservationAcrossReopen(t *testing.T) {
 			manager := capacity.NewManager(runtime, capacity.VMIDRange{Min: 3000, Max: 3899})
 			request := ClaimRequest{TaskID: task.ID, AttemptID: attempt.ID}
 			ctx := context.Background()
-			if _, err := NewCapacityAdapter(db, manager, 3900).Create(ctx, request); !errors.Is(err, capacity.ErrUnknown) {
+			// Unproven inventory is a failed READ: nothing was mutated, so it is
+			// a refusal to proceed for now (audit P3), not an UNKNOWN claim. The
+			// reservation is withdrawn and no clone is ever submitted.
+			_, err := NewCapacityAdapter(db, manager, 3900).Create(ctx, request)
+			if !errors.Is(err, ErrCapacityPreflightUnavailable) || errors.Is(err, capacity.ErrUnknown) || errors.Is(err, ErrCapacityUnknown) {
 				t.Fatalf("unproven inventory=%v", err)
 			}
-			before, err := db.GetCapacityClaim(ctx, task.ID, attempt.ID)
-			if err != nil || before.State != store.CapacityUnknown || mutations != 0 {
-				t.Fatalf("reservation=%+v err=%v mutations=%d", before, err, mutations)
+			if _, err := db.GetCapacityClaim(ctx, task.ID, attempt.ID); !errors.Is(err, store.ErrCapacityClaimNotFound) || mutations != 0 {
+				t.Fatalf("reservation kept: err=%v mutations=%d", err, mutations)
 			}
 			db = p18Reopen(t, db, path)
-			if _, err := NewCapacityAdapter(db, manager, 3900).Create(ctx, request); !errors.Is(err, ErrCapacityUnknown) {
+			// A later dispatch repeats the read and, still unproven, still
+			// submits nothing.
+			if _, err := NewCapacityAdapter(db, manager, 3900).Create(ctx, request); !errors.Is(err, ErrCapacityPreflightUnavailable) {
 				t.Fatalf("recovery=%v", err)
 			}
-			after, err := db.GetCapacityClaim(ctx, task.ID, attempt.ID)
-			if err != nil || after != before || reads != 1 || mutations != 0 {
-				t.Fatalf("recovery changed reservation: %+v err=%v reads=%d mutations=%d", after, err, reads, mutations)
+			if _, err := db.GetCapacityClaim(ctx, task.ID, attempt.ID); !errors.Is(err, store.ErrCapacityClaimNotFound) || reads != 2 || mutations != 0 {
+				t.Fatalf("recovery: err=%v reads=%d mutations=%d", err, reads, mutations)
 			}
 		})
 	}

@@ -153,6 +153,38 @@ func (m *Manager) VerifyReady(ctx context.Context, node Node) error {
 	return verifier.VerifyIdentity(ctx, node)
 }
 
+// VerifyStoppedOwned reads back an owned worker after a start whose outcome
+// was not proven, without submitting anything. It succeeds only when the guest
+// is observed with the expected VMID and hostname, is STOPPED, and its full
+// ownership identity (hostname and metadata) verifies. Any other observation,
+// including a failed or ambiguous read, is an error and settles nothing.
+func (m *Manager) VerifyStoppedOwned(ctx context.Context, node Node) error {
+	if err := m.validate(node.VMID); err != nil {
+		return err
+	}
+	hostname, err := DynamicHostname(node.VMID, node.Generation)
+	if err != nil || node.TaskID == "" || node.KubeNode != hostname {
+		return ErrIdentityInvalid
+	}
+	verifier, ok := m.runtime.(interface {
+		VerifyIdentity(context.Context, Node) error
+	})
+	if !ok {
+		return ErrIdentityInvalid
+	}
+	observed, err := m.runtime.Observe(ctx, node.VMID)
+	if err != nil {
+		return fmt.Errorf("observe started worker: %w", err)
+	}
+	if observed.VMID != node.VMID || observed.KubeNode != node.KubeNode {
+		return ErrIdentityInvalid
+	}
+	if observed.State != NodeStopped {
+		return ErrLifecycleNotReady
+	}
+	return verifier.VerifyIdentity(ctx, node)
+}
+
 // TargetAvailable performs a read-only preflight for a VMID before a clone.
 func (m *Manager) TargetAvailable(ctx context.Context, vmid int) (bool, error) {
 	if err := m.validate(vmid); err != nil {

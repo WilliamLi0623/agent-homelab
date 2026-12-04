@@ -127,6 +127,41 @@ func (s *Store) RecordCapacityReady(ctx context.Context, expected CapacityClaim)
 	return finish(true)
 }
 
+// RecordCapacityStartFailed records that an admitted START did not leave a
+// running worker: either the start was definitely refused (typed platform
+// refusal, recorded by the provisioning owner with the claim still CREATING),
+// or an attributable read-back observed the owned guest stopped after an
+// unproven start (claim CREATING or UNKNOWN). The claim returns to CLAIMED with
+// admission phase START_FAILED. That phase never admits another START
+// (BeginCapacityMutation requires CLONED) and is never READY; cancellation
+// settles it like CLONED, so the cloned guest goes through the normal release
+// path. Nothing external is inferred or replayed here.
+func (s *Store) RecordCapacityStartFailed(ctx context.Context, expected CapacityClaim) error {
+	if expected.State != CapacityCreating && expected.State != CapacityUnknown {
+		return ErrCapacityClaimConflict
+	}
+	c, finish, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer finish(false)
+	if err = matchCapacityAdmission(ctx, c, expected, "START"); err != nil {
+		return err
+	}
+	if s.capacityStateUpdateHook != nil {
+		if err = s.capacityStateUpdateHook(ctx, expected.TaskID, expected.AttemptID, CapacityClaimed); err != nil {
+			return err
+		}
+	}
+	if _, err = c.ExecContext(ctx, `UPDATE capacity_nodes SET state='CLAIMED' WHERE id=?`, expected.ID); err != nil {
+		return err
+	}
+	if _, err = c.ExecContext(ctx, `UPDATE execution_capacity_admissions SET phase='START_FAILED' WHERE task_id=? AND attempt_id=? AND phase='START'`, expected.TaskID, expected.AttemptID); err != nil {
+		return err
+	}
+	return finish(true)
+}
+
 // A durable REFUSED phase records a definite pre-effect refusal. If local
 // deletion fails, restart may finish it without inferring an external outcome.
 func (s *Store) RefuseCapacityClaim(ctx context.Context, expected CapacityClaim) error {
