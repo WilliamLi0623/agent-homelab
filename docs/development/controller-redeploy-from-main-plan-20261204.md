@@ -14,13 +14,22 @@ rows (section 5) and a rehearsal on a copy of the database (section 6), deploys
 with the Controller's intake pause switch on, replaces journal-based evidence
 by read-back of the platform's own records (section 4.4), and adds the
 cluster-DNS, template, token-scope and credential-inventory gates.
+Revision 3 replaces the placeholders for the three follow-ups with their
+implemented behaviour: migration 25 (exact read-backs), the intake pause
+switch (`"intake":"paused"`, typed refusal), and the record-only closure of
+the 13 legacy PLANNED tasks (T01-T13) in place of their cancellation; it also
+fixes the merge order before the redeploy.
 
 Sources: the source tree at `28ceb73` (main plus the complete reviewed
 Controller convergence stack plus the approved store audit fix); the three
 approved sibling fixes that merge next to it (orchestrator `442e3dd`, k3s
-`2d2236a`, gateway/API `d872681`); the follow-ups being implemented in
-parallel (record-only `UNKNOWN` settlement tool, migration-23 guard migration,
-intake pause switch); the settlement sheet for the 18 legacy `UNKNOWN` rows
+`2d2236a`, gateway/API `d872681`); the follow-ups that were implemented in
+parallel (record-only `UNKNOWN` settlement tool with its
+legacy task closure, migration 25, intake pause switch, whose implementation
+notes are `GUARDMIG-NOTES.md`, `INTAKEPAUSE-NOTES.md` and
+`LEGACYCLOSE-NOTES.md` in the orchestrator's inputs, and the runbook
+`docs/runbooks/legacy-unknown-settlement.md` of the settlement tool); the
+settlement sheet for the 18 legacy `UNKNOWN` rows
 (owner decision 4A, 2026-11-30); and read-only observations of the live
 Controller guest, Proxmox host and K3s guest on 2026-12-04 (section 1.2).
 Values that are deployment configuration are written as placeholders:
@@ -37,14 +46,19 @@ Values that are deployment configuration are written as placeholders:
 | `<config-dir>` | the private directory that holds the Controller's live environment, execution config, principals file and per-principal credential files (named by `CODEX_CONTROLLER_EXECUTION_CONFIG` and `CODEX_CONTROLLER_PRINCIPALS_FILE`) |
 | `<install-root>` | the versioned executable root; one directory per source tree, each with `bin/`, `ui/` and `manifest.json` |
 | `<old-tree>` | the running tree, `b5fe833…` (full 40-hex tree ID, read from the drop-ins) |
-| `<new-commit>`, `<new-tree>` | the deploy commit and its tree (section 3) |
+| `<new-commit>`, `<new-tree>` | the reviewed `main` commit recorded at deploy time, and its tree (G1, section 3) |
 | `<record-dir>` | a new root-only directory on the Controller guest for this redeploy's intents, receipts, snapshots, platform listings and the database backup, next to the database (`/var/lib/codex-controller/redeploy-<date>/`) |
 | `<t8>` | the UTC start time of L8, as a Unix epoch |
 | `<operator>` | the owner-named runtime operator for the Controller guest |
 
 `DB` below means `/var/lib/codex-controller/controller.sqlite`, the
-`--database` value of the Controller unit. `PAUSE` means
-`CODEX_CONTROLLER_INTAKE_PAUSED=1`.
+`--database` value of the Controller unit. `PAUSE` means the line
+`Environment=CODEX_CONTROLLER_INTAKE_PAUSED=1` in the Controller's
+`zz-controller-revival.conf` drop-in (a drop-in line, not an environment-file
+key, so `systemctl show -p Environment` displays it; the value is not a
+secret). The switch accepts exactly `1`/`true` (paused) and
+unset/empty/`0`/`false` (open); any other value makes the Controller refuse to
+start before its lock and SQLite.
 
 ## 1. Starting point
 
@@ -62,9 +76,10 @@ revival lane did not replace the units; it overrode them with drop-ins:
 | `cloudflared.service` | none (not part of the build); remotely managed ingress | per its unit | its connector credential only |
 
 This plan changes the build directory that the Controller and gateway
-drop-ins name, adds one key (`PAUSE`) to `controller-live.env`, and, if the
+drop-ins name, adds the `PAUSE` line to the Controller drop-in, and, if the
 owner chooses containment option (a) in G8, the Controller's
-`<controller-listen>`. It changes no unit file, no principal and no credential.
+`<controller-listen>`. It changes no unit file, no environment file, no
+principal and no credential.
 
 ### 1.2 Facts read live on 2026-12-04 (read-only)
 
@@ -155,11 +170,24 @@ owner chooses containment option (a) in G8, the Controller's
   `created_at`; request bodies are parsed strictly; the gateway refuses every
   unspecified or ambiguous numeric listen address. **The gateway and the
   Controller are replaced together and rolled back together.**
-- Intake pause switch (G7, implemented in parallel): with `PAUSE`, every route
-  and loop that would create or dispatch work refuses (task submission,
-  dispatch, retry, turn-starting messages, Session creation); read-only
-  routes, the task-recovery and settlement operator routes and cancellation
-  keep working.
+- Intake pause switch (G7): with `PAUSE`, these routes answer
+  `503 {"error":"intake_paused"}` (with `Cache-Control: no-store`) after
+  authentication and before the body is read, so nothing is recorded and no
+  idempotency key is consumed: `POST /v1/tasks`, `/v1/tasks/{id}/messages`,
+  `/turns`, `/attempts`, `/dispatch`, `/retry`, and the Session operator
+  routes create, `resume`, `replace`, `account/login` and `thread`. In the
+  observation pass, the worker coordinator refuses to start an attempt at
+  revision 0 (no target pin, health request, initial turn or `/start`); such
+  attempts are counted as paused, not as errors. Still open: all reads
+  (health, ready, status, task reads and the events stream), cancellation,
+  attempt completion, the recovery, settlement and closure routes, routing
+  state, Session stop/delete/reconcile and reads, and the observation pass's
+  maintenance, collection and release of already started work. `GET
+  /v1/health` reports `"intake":"paused"` or `"open"`; `GET /v1/status`
+  (`read`) reports `"intake_paused"`; the start writes exactly one
+  `controller intake PAUSED (...)` journal line. The gateway maps exactly that
+  refusal to the tool error `intake_paused: Controller intake is paused;
+  nothing was recorded` and never retries the POST.
 - Worker side (`cmd/agentd`, `internal/agentd`, `internal/workerprotocol`,
   `internal/workerartifact`, `internal/repositorysource`,
   `internal/controllercustody`) changed since `b5fe833`. The worker image named
@@ -175,13 +203,13 @@ board.
 
 | Gate | Condition | Who |
 | --- | --- | --- |
-| G1 Deploy commit | One signed `main` commit (`<new-commit>`) that contains `28ceb73`, the three sibling fixes `442e3dd`, `2d2236a`, `d872681`, the intake pause switch (G7) and, if chosen, the guard migration (G2-B), with both non-author reviews and green CI on that exact commit, on GitHub with the Verified label. If the record-only settlement tool is merged before G1 closes it is part of this commit; otherwise section 10 needs a second redeploy by this plan. | orchestrator |
-| G2 Migration 23 divergence | **OWNER decision.** (A) Redeploy as is: the rowid clause and `execution_maintenance_binding` stay absent from the live schema. (B, recommended, being implemented as FU-guardmig; its notes will be `GUARDMIG-NOTES.md` in the orchestrator's inputs) An additive migration installs the hardened guards when they are absent; the expected migration set and read-backs in 4.2 then include that version. No row is rewritten either way. | owner |
+| G1 Deploy commit | The changes merge to `main` in this order, each reviewed and with green CI: the store fix (#206, `28ceb73`), the orchestrator fix, the k3s fix, the gateway/API fix, the intake pause switch, the settlement tool with its legacy task closure, migration 25 (after its review), then this plan. `<new-commit>` is the reviewed `main` commit recorded at deploy time: signed, green CI on that exact commit, on GitHub with the Verified label, and containing every item of that list. If an item is missing, the redeploy waits; S1 exists only for the case the owner explicitly decides to deploy without the settlement tool. | orchestrator |
+| G2 Migration 23 divergence | **OWNER decision**, recommended (B): migration 25 (implemented, in review; `GUARDMIG-NOTES.md`) drops and recreates `execution_maintenance_identity` with the rowid clause and creates `execution_maintenance_binding`, with the exact text of the current migration 23, reading and writing no row. 4.2 lists its read-backs. (A) deploying without it leaves both guards absent from the live schema. | owner |
 | G3 Worker naming (F6) | P6 passes. A guest that a claim or release row names with a `status/current` name different from its expected hostname blocks the redeploy: every release of it would stop at `VERIFY_STOPPED`. | operator, read-only |
 | G4 Worker image and template | **OWNER decision** on the order. The redeploy itself starts no worker. Before S9 (first execution): a worker image built from `<new-commit>` is activated by digest (`KUBERNETES_WORKER_IMAGE`) as its own live step, and the template `<template-id>` is read back (template flag, one root disk, the disk the image activation expects). The board's rule stands: the template is not rebuilt while it is unknown which template the Controller clones; this plan confirms it is `<template-id>` by configuration but does not rebuild it. | owner |
 | G5 Runtime operator and window | The owner names `<operator>`, confirms nothing else touches the Controller guest, the gateway, the UI or K3s during the window (no K3s restart or upgrade in the window), and confirms the steps one by one. | owner |
 | G6 Credentials for verification | **OWNER.** L9-L12 use the read-only principal, the `live-verifier` principal (probe submission only) and the gateway bearer credential, all already on the guest, without printing them; P8b uses the Controller's Kubernetes credential for read-only GETs. | owner |
-| G7 Intake pause switch | `<new-commit>` contains the switch, and its tests show every creating or dispatching route and loop refusing with `PAUSE`, and read-only, recovery/settlement and cancellation routes working. The rehearsal (section 6) re-proves it on a copy of the live database. | orchestrator |
+| G7 Intake pause switch | `<new-commit>` contains the approved switch (`INTAKEPAUSE-NOTES.md`): its route classification test fails on any unclassified mutating route, and its tests show each gated route refusing with no state change and the open routes working while paused. The rehearsal (section 6) re-proves it on a copy of the live database. | orchestrator |
 | G8 Hold containment and credential inventory | **OWNER.** (1) The owner reads the Cloudflare connector's remotely managed ingress (Cloudflare Zero Trust tunnel configuration) and confirms it maps only to the UI BFF's loopback port; the operator may cross-check privately with `journalctl -u cloudflared -o cat \| grep -m1 'Updated to new configuration'` and record only the list of local ports, never names. (2) The owner confirms the credential inventory in 7.2 and states whether any off-guest holder of a task-write or Session-operator credential exists. (3) The owner chooses one containment for the Controller listener while `PAUSE` is the main control: (a, recommended) bind `<controller-listen>` to loopback in the L7 drop-in (the gateway and UI BFF already use loopback URLs); (b) a temporary guest firewall rule; (c) a written statement that no off-guest holder exists. | owner |
 | G9 Cluster DNS | **OWNER-informed.** Either the durable addon manifests of #196 are rolled out first as their own step (with that runbook's rehearsal), or P14 reads back the live toleration on all three addons immediately before L8 and again before S9. | owner |
 | G10 Rehearsal | Section 6 passes: the new build, run for a fixed time on a copy of the backed-up database with no reachable platform, writes nothing except the migrations, attempts no platform connection, and refuses every intake probe. | operator |
@@ -269,28 +297,48 @@ version.
   `session_bootstrap_checkpoints` (3), `session_op_settlements` (1),
   `session_runtime_binding_history` (1) and `task_events` (3). No table,
   column or row changes. Version 21 does not exist; version 23 is not re-run.
-- With G2-B, the guard migration's version also runs. Derive the expected set
-  from the deploy commit, not from this document:
-  `grep -o 'Version: [0-9]*' internal/store/sqlite.go`. Take the expected
-  trigger names and count from `GUARDMIG-NOTES.md` and the migration source.
+- With G2-B, **version 25** runs next in the same transaction: `DROP TRIGGER
+  IF EXISTS` and `CREATE TRIGGER` for `execution_maintenance_identity` (now
+  with the rowid clause) and `execution_maintenance_binding` (new). Net effect
+  on the live database: one more trigger, one trigger text replaced, no row
+  read or written.
+- Confirm the set from `<new-commit>` before the window:
+  `grep -o 'Version: [0-9]*' internal/store/sqlite.go` must end with `24`,
+  `25`. If the number was changed at integration, use that number below.
 
-Read-back after the first start (L8):
+Read-back before the stop (P5) and after the first start (L8, and on the
+rehearsal copy); the values before deployment are the live values of
+2026-12-04, the digests are from `GUARDMIG-NOTES.md` (sqlite3 3.46.1, which
+the guest runs; each digest covers the stored text plus the newline sqlite3
+prints):
 
 ```sh
 sqlite3 -readonly DB "SELECT group_concat(version) FROM (SELECT version FROM schema_migrations ORDER BY version);"
-# expect 1,...,20,22,23,24 (plus the G2-B version, if any)
+# before: 1,...,20,22,23            after: 1,...,20,22,23,24,25
 sqlite3 -readonly DB "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND sql LIKE '%schema24%';"
-# expect 18
+# before: 0                         after: 18
+sqlite3 -readonly DB "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='execution_maintenance' ORDER BY name;"
+# before: identity, no_delete, no_replace (3 lines)
+# after:  execution_maintenance_binding, execution_maintenance_identity,
+#         execution_maintenance_no_delete, execution_maintenance_no_replace (4 lines)
+sqlite3 -readonly DB "SELECT instr(sql,'NEW.rowid IS NOT OLD.rowid')>0 FROM sqlite_master WHERE type='trigger' AND name='execution_maintenance_identity';"
+# before: 0                         after: 1
+sqlite3 -readonly DB "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='execution_maintenance_identity';" | sha256sum
+# before: 55d6d78d5891ae09be586972022b93f01091e1e8bf0b126206e4f59e9569becd
+# after:  527fae04a08aa73299c59e60668b5172d3ad7904771edd667dbcf995ed431eb4
+sqlite3 -readonly DB "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='execution_maintenance_binding';" | sha256sum
+# before: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 (absent)
+# after:  49ebca50f7ae2f966d12f375c4ccd8e8cab2a23582e24c45b7d50c36b1258b50
 sqlite3 -readonly DB "SELECT count(*) FROM sqlite_master WHERE type='trigger';"
-# expect 98 + 18 = 116, plus the triggers G2-B adds
-# only with G2-B:
-sqlite3 -readonly DB "SELECT instr(sql,'NEW.rowid IS NOT OLD.rowid')>0 FROM sqlite_master WHERE name='execution_maintenance_identity';"   # expect 1
-sqlite3 -readonly DB "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='execution_maintenance_binding';"                 # expect 1
+# before: 98                        after: 98 + 18 (v24) + 1 (v25 binding) = 117
+sqlite3 -readonly DB "SELECT state, cleanup_state, count(*) FROM execution_maintenance GROUP BY 1,2;"
+# before and after: SETTLED|DONE|4
+sqlite3 -readonly DB "PRAGMA integrity_check;"
+# ok
 ```
 
-(If G2-B installs the guards under other names, use the names in
-`GUARDMIG-NOTES.md`; the assertion is that the rowid clause and the binding
-guard are present.)
+Without G2-B (option A) the expected values are: ledger ending `23,24`, 3
+maintenance triggers, `instr` 0, the "before" digests, and 116 triggers.
 
 ### 4.3 Table snapshot
 
@@ -352,10 +400,13 @@ then one goroutine: `ObservationLoop.Run` every 5 s, whose pass is
 every pending maintenance row) followed by `ObserveAndCompleteStored` for each
 pending execution spec. There is no separate release or capacity loop:
 release steps, `settleExecutionBeforeRelease` and the released-unstarted path
-of `442e3dd` run only inside that pass or inside API handlers. Per-attempt
+of `442e3dd` run only inside that pass or inside API handlers. With `PAUSE`,
+the pass's only path that starts worker work (the coordinator's initial turn
+for an attempt at revision 0) is refused and counted as paused; none of the
+17 current specs reaches it (no `execution_inputs` row). Per-attempt
 errors of a pass go into its report and are **not logged**; only a failure of
-the whole pass is logged (and, with `442e3dd`, retried). The settlement tool
-runs only when its operator route is called (S3). Session runtime code runs
+the whole pass is logged (and, with `442e3dd`, retried). The settlement and
+closure operations run only when their operator routes are called (S3, S4). Session runtime code runs
 only from operator routes.
 
 | Work | Condition to act (write or platform call) | Current live input | Outcome on current rows |
@@ -387,10 +438,11 @@ old build has run the same pass for 15 days without a row change. The
 This argument holds only for these categories: P12 must show exactly them,
 and the rehearsal (section 6) is the evidence that decides.
 
-After S3 (settlement) and S4 (cancellation), K1-K5 change: the settled
+After S3 (settlement) and S4 (closure), K1-K5 change: the settled
 handles become RELEASED, the claims and LEGACY admissions disappear, the
-release rows become DONE/COMPLETED, and the cancelled attempts become
-terminal. Each S step re-runs P12 and the 5.1 predicates and records the new
+release rows become DONE/COMPLETED, and the 13 closed tasks' attempts become
+CANCELLED (no longer pending). K5's two bare PLANNED tasks have no legacy row,
+are not closable by the tool and stay PLANNED (Q8). Each S step re-runs P12 and the 5.1 predicates and records the new
 categories before the next step.
 
 ## 6. Rehearsal on a copy (L6b, before L7)
@@ -419,7 +471,8 @@ changed), while the old services are stopped. It uses no live credential.
      `SESSION_BOOTSTRAP_ENABLED=false`, a fresh random
      `CODEX_SESSION_OPERATOR_TOKEN` (held only in the run script),
      `CODEX_CONTROLLER_EXECUTION_CONFIG` and `CODEX_CONTROLLER_PRINCIPALS_FILE`
-     pointing at the rehearsal files, and `PAUSE`.
+     pointing at the rehearsal files, and
+     `CODEX_CONTROLLER_INTAKE_PAUSED=1`.
    - `execution.json`: the live execution config's shape with every path
      moved into the rehearsal directory, a fresh 32-byte master key file
      (`head -c 32 /dev/urandom`), the live `key_id`, and a source policy that
@@ -445,20 +498,24 @@ changed), while the old services are stopped. It uses no live credential.
      wait'
    ```
 
-5. `probes.sh` (inside the namespace, tokens from the run script): health and
-   ready 200; `rehearsal-reader` `GET /v1/tasks` returns 33 tasks; with
-   `rehearsal-writer`: `POST /v1/tasks` (complete valid body, new
-   idempotency key), `POST /v1/tasks/<legacy PLANNED task>/dispatch`,
-   `POST /v1/tasks/<same>/retry`, `POST /v1/tasks/<same>/messages`; with the
-   rehearsal Session operator token: `POST /internal/v1/session-runtimes`
-   (valid body). Expected: each creating or dispatching call is refused with
-   the switch's typed refusal. The legacy task is chosen from the copy at run
-   time and named only in the private log.
+5. `probes.sh` (inside the namespace, tokens from the run script):
+   `GET /v1/health` 200 with `"intake":"paused"`; ready 200;
+   `rehearsal-reader` `GET /v1/status` has `"intake_paused":true` and
+   `GET /v1/tasks` returns 33 tasks; with `rehearsal-writer`, each with a
+   complete valid body: `POST /v1/tasks` (new idempotency key),
+   `POST /v1/tasks/<legacy PLANNED task>/dispatch`, `/retry`, `/attempts`,
+   `/messages`, `/turns`; with the rehearsal Session operator token:
+   `POST /internal/v1/session-runtimes`. Expected: each answers
+   `503 {"error":"intake_paused"}`; the reader's `POST /v1/tasks` answers 403
+   (authentication before the pause). The legacy task is chosen from the copy
+   at run time and named only in the private log.
 6. Evaluation after `timeout` ends the run (180 s, about 36 passes):
    `snap <record-dir>/rehearsal/db/controller.sqlite rehearsal` against
    `pre-stop`: only the migrations (4.3); 4.2 read-backs on the copy;
-   `connections.log` empty; `controller.log` shows the listen line and no
-   `open controller store` error; every probe as expected.
+   `connections.log` empty; `controller.log` shows the listen line, exactly
+   one `controller intake PAUSED (...)` line and no `open controller store`
+   error; every probe as expected; the new idempotency key appears in no
+   table of the copy.
 
 Pass: all of step 6. Fail: the window stops here (R0); the rehearsal
 directory is kept for analysis. The copy is never used for anything else.
@@ -482,7 +539,7 @@ window before L1.
 | --- | --- | --- | --- |
 | P1 | Running build is the recorded one | `pct exec <controller-ctid> -- systemctl show codex-controller-v3 codex-mcp-gateway codex-task-ui-bff -p MainPID -p NRestarts -p ActiveState`; `sha256sum /proc/<pid>/exe` per service | active; hashes `769ce79f…`, `9769188…`, `fd72c8c3…` |
 | P2 | Drop-ins as in 1.1 | `systemctl cat` for the three units; `stat -c '%U:%G %a'` on each drop-in | `ExecStart` under `<install-root>/<old-tree>/bin/`; modes as in 1.1 |
-| P3 | Environment keys unchanged | for each environment file in 1.1: `sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' <file> \| sort` (names only) | same key sets as on 2026-12-04; `PAUSE` not yet present |
+| P3 | Environment keys unchanged | for each environment file in 1.1: `sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' <file> \| sort` (names only) | same key sets as on 2026-12-04; `CODEX_CONTROLLER_INTAKE_PAUSED` in none of them |
 | P4 | Execution config files | `stat -c '%U:%G %a %h'` on the files named by `CODEX_CONTROLLER_EXECUTION_CONFIG` and `CODEX_CONTROLLER_PRINCIPALS_FILE` and on the files the execution config names | root:root 0600, one link |
 | P5 | Database state | `sqlite3 -readonly DB` with the ledger and count queries of 1.2, plus `SELECT instr(sql,'NEW.rowid IS NOT OLD.rowid') FROM sqlite_master WHERE name='execution_maintenance_identity'` and `SELECT count(*) FROM sqlite_master WHERE name='execution_maintenance_binding'` | ledger 1-20,22,23; counts as in 1.2; `0` and `0` |
 | P6 | F6 worker naming | below | all `yes`; every stored name matches |
@@ -574,13 +631,13 @@ owner confirms each step before it is submitted.
 | L5 | Back up the database | 4.1; then `snap <record-dir>/pre-redeploy.sqlite pre-stop` | equal sha256, `ok`, no FK rows | restart old services (undo L4-L1); stop |
 | L6 | Stage the new build (no activation) | unpack into `<install-root>/<new-tree>/` (root:root, dirs 0755, binaries 0755, `manifest.json` 0644) | each file's sha256 equals the build record | leave the directory inert; undo L4-L1 |
 | L6b | Rehearsal (G10) | section 6 | section 6, step 6 | the window ends: R0 |
-| L7 | Point the Controller and gateway drop-ins at the new build and set `PAUSE` | copy both `zz-controller-revival.conf` files and `controller-live.env` to `<record-dir>/before/`; write the drop-ins, which differ only in the tree component of `ExecStart` (and, with G8 option (a), `<controller-listen>` set to a loopback address); append `PAUSE` to `controller-live.env` preserving root:root 0600; `systemctl daemon-reload` | `systemctl cat` shows the new path; `diff` against the saved copies shows only those changes; key-name listing of `controller-live.env` = previous set plus `CODEX_CONTROLLER_INTAKE_PAUSED` | restore the three files, `daemon-reload`, read back; undo L4-L1 |
-| L8 | Start the new Controller once (migrations run), paused | P14 again; `systemctl start codex-controller-v3`; record `<t8>` | active; `sha256sum /proc/<pid>/exe` = new hash; journal shows `controller listening`, no `open controller store` error; 4.2 read-backs; health/ready 200; after 60 s `snap DB post-start`: only the migrations; 4.4 (`post-start`): unchanged | stop the Controller; then R1 (section 9) if its conditions hold, else stop and assess (R2) |
-| L9 | **OWNER (G6)**: authentication and intake read-back | from the guest, without echoing credentials: anonymous `GET /v1/tasks`; read-only principal `GET /v1/tasks` and `POST /v1/tasks` (empty body); `live-verifier` `POST /v1/tasks` with a complete valid body and a fresh idempotency key | 401; 200 with 33 tasks; 403; the switch's typed refusal, and afterwards `SELECT count(*) FROM tasks` = 33 and no row with that idempotency key in `tasks` or `task_intake`; `snap` unchanged | stop the Controller; R1 |
+| L7 | Point the Controller and gateway drop-ins at the new build and set `PAUSE` | copy both `zz-controller-revival.conf` files to `<record-dir>/before/`; write the drop-ins, which differ only in the tree component of `ExecStart` plus, in the Controller drop-in, the `PAUSE` line (and, with G8 option (a), `<controller-listen>` set to a loopback address); `systemctl daemon-reload` | `systemctl cat` shows the new path; `diff` against the saved copies shows only those changes; `systemctl show codex-controller-v3 -p Environment` contains `CODEX_CONTROLLER_INTAKE_PAUSED=1`; drop-in modes root:root 0644 | restore both files, `daemon-reload`, read back; undo L4-L1 |
+| L8 | Start the new Controller once (migrations run), paused | P14 again; `systemctl start codex-controller-v3`; record `<t8>` | active; `sha256sum /proc/<pid>/exe` = new hash; `journalctl -u codex-controller-v3 -b \| grep 'controller intake'` shows exactly one `controller intake PAUSED (...)` line; `controller listening`, no `open controller store` error; 4.2 read-backs; `GET /v1/health` 200 with `"intake":"paused"`; ready 200; after 60 s `snap DB post-start`: only the migrations; 4.4 (`post-start`): unchanged | stop the Controller; then R1 (section 9) if its conditions hold, else stop and assess (R2) |
+| L9 | **OWNER (G6)**: authentication and intake read-back | from the guest, without echoing credentials, in this order: anonymous `GET /v1/tasks`; read-only principal `GET /v1/status`, `GET /v1/tasks` and `POST /v1/tasks` (empty body); only if L8 confirmed the new hash and `"intake":"paused"` (on a build without the switch this request would create a task): `live-verifier` `POST /v1/tasks` with a complete valid body and a fresh idempotency key | 401; `"intake_paused":true`; 200 with 33 tasks; 403; `503 {"error":"intake_paused"}`, and afterwards `GET /v1/tasks` and `SELECT count(*) FROM tasks` = 33 and the idempotency key in no table; `snap` unchanged | stop the Controller; R1 |
 | L10 | Start the new gateway | `systemctl start codex-mcp-gateway` | active; new hash; listens only on `<gateway-listen>`; `/proc/<pid>/environ` key names contain no `PROXMOX_*`, `KUBERNETES_TOKEN`, `CODEX_MODEL_SECRET_KEY`; the database path is not readable by the service user | stop the gateway; R1 |
-| L11 | **OWNER (G6)**: authenticated tool use through the gateway | from the guest, JSON-RPC `POST` to `<gateway-listen>` with the gateway bearer credential, in this order: `initialize` (`protocolVersion` `2025-06-18`, empty `capabilities`, a `clientInfo`), `notifications/initialized` (expect 202), `tools/list`, `tools/call` `list_tasks`, `tools/call` `get_task` on one legacy task; then one `initialize` without a credential. No session header is used by this transport | tool list includes the read-only tools; `list_tasks` returns 33 tasks; `get_task` returns the task with its state unchanged; the call without a credential is refused; Controller journal shows allowed reads by the gateway principal only; `snap` unchanged | stop the gateway; R1 |
+| L11 | **OWNER (G6)**: authenticated tool use through the gateway | from the guest, JSON-RPC `POST` to `<gateway-listen>` with the gateway bearer credential, in this order: `initialize` (`protocolVersion` `2025-06-18`, empty `capabilities`, a `clientInfo`), `notifications/initialized` (expect 202), `tools/list`, `tools/call` `list_tasks`, `tools/call` `get_task` on one legacy task, `tools/call` `submit_task` with a fresh idempotency key; then one `initialize` without a credential. No session header is used by this transport | tool list includes the read-only tools; `list_tasks` returns 33 tasks; `get_task` returns the task with its state unchanged; `submit_task` returns the tool error `intake_paused: Controller intake is paused; nothing was recorded` and the task count stays 33; the call without a credential is refused; Controller journal shows allowed reads by the gateway principal only; `snap` unchanged | stop the gateway; R1 |
 | L12 | Restart recovery during in-flight read-only work | `snap DB pre-restart`; open `GET /v1/tasks/<legacy task>/events/stream` with the read-only principal and keep it open; wait until at least one observation pass has run (5 s); `systemctl restart codex-controller-v3` | new PID; same hash; ledger unchanged (no migration re-applied); the stream ends without a partial event and a reconnect from the last cursor returns the same events; `snap DB post-restart` = `pre-restart`; health/ready 200; L9's refused probe and L11's `list_tasks` repeated with the same results; 4.4 (`post-restart`) unchanged | stop the Controller and gateway; R1 if its conditions still hold, else R2 assessment |
-| L13 | Hold | none: the UI BFF and the MCP tunnel stay stopped; `PAUSE` stays on | both inactive; `PAUSE` present by key name | — |
+| L13 | Hold | none: the UI BFF and the MCP tunnel stay stopped; `PAUSE` stays on | both inactive; `"intake":"paused"` | — |
 
 After L13 the redeploy is complete; the scheduler is not connected. A restart
 of a run in progress is not proven by L12 (no work is running); it is a
@@ -592,35 +649,35 @@ mandatory part of S9.
 than the migrations (a `snap` difference outside 4.3's allowance), (b) a
 platform effect after `<t8>` shown by 4.4 (a Proxmox task on a worker or
 Session VMID, or a change in the guest, Job, Pod or Node listings), (c) the
-first settlement step (S3), (d) the first cancellation (S4), (e) the first
-accepted task (S9). With G10 passed, none of (a)-(b) is expected before S3.
+first settlement step (S3), (d) the first legacy task closure (S4), (e) the
+first accepted task (S9). With G10 passed, none of (a)-(b) is expected before S3.
 Restoring the backup after that point would erase evidence of real effects;
 it is never done.
 
 | Class | When | Action | Result |
 | --- | --- | --- | --- |
-| R0 | Before L8 started the new Controller, or L8 failed before the migration committed (ledger still ends at 23) | restore the saved drop-ins and `controller-live.env` (if L7 ran), `daemon-reload`, start Controller, gateway, UI BFF, tunnel in that order; read back P1 | old build on the untouched database |
-| R1 | After L8, before the point of no return | stop gateway and Controller; **then** `snap DB pre-restore` and 4.4 (`pre-restore`). Only if `pre-restore` differs from `pre-stop` by the migrations alone and 4.4 shows no platform effect since `<t8>`: `cp --preserve` `<record-dir>/pre-redeploy.sqlite` over `DB` (no `-journal` present); `sha256sum DB` equals the backup hash; restore drop-ins and `controller-live.env`; `daemon-reload`; start Controller, verify P1 and P5 (ledger back to 23, 98 triggers); then gateway, UI BFF, tunnel. If either check fails, do not restore: R2 | old build on the pre-redeploy database; nothing lost because nothing else was written |
+| R0 | Before L8 started the new Controller, or L8 failed before the migration committed (ledger still ends at 23) | restore the saved drop-ins (if L7 ran), `daemon-reload`, start Controller, gateway, UI BFF, tunnel in that order; read back P1 | old build on the untouched database |
+| R1 | After L8, before the point of no return | stop gateway and Controller; **then** `snap DB pre-restore` and 4.4 (`pre-restore`). Only if `pre-restore` differs from `pre-stop` by the migrations alone and 4.4 shows no platform effect since `<t8>`: `cp --preserve` `<record-dir>/pre-redeploy.sqlite` over `DB` (no `-journal` present); `sha256sum DB` equals the backup hash; restore the saved drop-ins; `daemon-reload`; start Controller, verify P1 and P5 (ledger back to 23, 98 triggers); then gateway, UI BFF, tunnel. If either check fails, do not restore: R2 | old build on the pre-redeploy database; nothing lost because nothing else was written |
 | R2 | After the point of no return, or when R1's checks fail | no database restore. Default: fix forward with a reviewed change. A binary-only return to the old build on the migrated database is an **OWNER** decision taken on a read-only assessment of the rows written since `<t8>`. By source reading, the old build ignores extra ledger versions and never deletes from or replaces rows in the tables migration 24 guards; with G2-B the assessment must also check the old build's `execution_maintenance` writes (it sets `binding_json` only while `stop_request_json` is empty, and `absence_binding_json` separately) against the guard migration's triggers. The old gateway goes back together with the old Controller | — |
 
 ## 10. Order after the redeploy
 
 No new work is accepted until the 18 legacy `UNKNOWN` rows are settled and
-the stale tasks are cancelled. `PAUSE` enforces this in the Controller; the
+the 13 legacy PLANNED tasks are closed. `PAUSE` enforces this in the Controller; the
 closed tunnel and UI, the G8 containment and the unconnected scheduler are
 defence in depth. Each step keeps the per-step rule of section 8.
 
 | Step | What | Gate |
 | --- | --- | --- |
-| S0 | Hold read-back at the start of every working session: `SELECT count(*), max(created_at) FROM tasks`, `SELECT count(*), max(updated_at) FROM sessions`, the same for `session_epochs` and `session_runtime_bindings`, all unchanged since L12; `PAUSE` present; tunnel and UI BFF inactive; 4.4 unchanged | — |
-| S1 | If the settlement tool was not in `<new-commit>`: redeploy its merge commit with sections 3-9 (its own G1, rehearsal and `PAUSE`) | G1 for that commit |
-| S2 | **OWNER**: provision `CODEX_TASK_RECOVERY_OPERATOR_TOKEN` in the Controller's live environment, then one Controller restart with the L12 read-back. Until then the recovery and settlement routes answer 503 | owner credential |
-| S3 | Settle the 18 rows with the record-only tool, one owner-confirmed step per row, in the settlement sheet's order (three release rows, then the handles E10, E8, E9, E1-E5, E6/E7, then the capacity claims, C2 first), following the tool's runbook: fresh read-only evidence, intent, dry run, one submission with a single-use nonce, read-back by nonce; after each step P12, P13 and 4.4 | owner per row |
-| S4 | After the last row: `PRAGMA integrity_check`, `PRAGMA foreign_key_check`; zero `UNKNOWN` handles with empty `op_kind`, zero `UNKNOWN` capacity rows, zero `UNKNOWN` release rows; all other tables unchanged except the settled rows and their audit appends. Then cancel the five stale September PLANNED tasks whose capacity claims S3 released, through the normal cancellation API (`POST /v1/tasks/{id}/cancellations` with a fresh idempotency key), **one at a time**: intent; one submission; read-back of the task, attempt, maintenance row and receipt (`idempotency_key` equal to the request); 4.4 unchanged (no Proxmox task; Kubernetes reads only); P13 retention predicate still 0. Board updated (D40 condition 3, `UNKNOWN` part) | owner per task |
+| S0 | Hold read-back at the start of every working session: `SELECT count(*), max(created_at) FROM tasks`, `SELECT count(*), max(updated_at) FROM sessions`, the same for `session_epochs` and `session_runtime_bindings`, all unchanged since L12 (except the rows S2-S4 change, each recorded); `GET /v1/health` reports `"intake":"paused"`; tunnel and UI BFF inactive; 4.4 unchanged | — |
+| S1 | Only if the owner decided to deploy without the settlement tool: redeploy the `main` commit that contains it with sections 3-9 (its own G1, rehearsal and `PAUSE`) | **OWNER** |
+| S2 | **OWNER**: provision `CODEX_TASK_RECOVERY_OPERATOR_TOKEN` in the Controller's live environment, then one Controller restart with the L12 read-back (`"intake":"paused"` again). Until then the recovery, settlement and closure routes answer 503 | owner credential |
+| S3 | Settle the 18 rows with the record-only tool, one owner-confirmed step per row, in the settlement sheet's order (three release rows, then the handles E10, E8, E9, E1-E5, E6/E7, then the capacity claims, C2 first), following the tool's runbook (`docs/runbooks/legacy-unknown-settlement.md`, S01-S18): fresh read-only evidence, intent, dry run, one submission with a single-use nonce, read-back by nonce; after each step P12, P13 and 4.4. Intake stays paused | owner per row |
+| S4 | After S18: `PRAGMA integrity_check`, `PRAGMA foreign_key_check`; zero `UNKNOWN` handles with empty `op_kind`, zero `UNKNOWN` capacity rows, zero `UNKNOWN` release rows; all other tables unchanged except the settled rows and their audit appends. Then the record-only legacy task closure (runbook section "Per-task closure after S18 (T01-T13)"), intake still paused: list the tasks through the read-only `GET /v1/recovery/legacy-unknown/tasks`; **all 13 legacy PLANNED tasks (E1-E7, R1, C1-C5) must be listed, each `closable: true`, with each attempt's fences naming its own sheet step's nonce, and nothing else listed**; any missing, extra or non-closable task stops the sequence for an owner decision. Then T01-T13 **one at a time** (sheet order R1, E1-E7, C2, C1, C3-C5): intent (task id, expected task SHA-256, nonce, fence nonces); dry-run (`POST /v1/recovery/legacy-unknown/closures` with `"dry_run": true`; changes: attempt and task to CANCELLED, ledger, event); owner confirmation of that task and the dry-run's `before_sha256`; one submission; read-back by nonce (`GET /v1/recovery/legacy-unknown/settlements/<nonce>`: kind `LEGACY_TASK_CLOSE`, outcome `closed_by_legacy_settlement`) and `GET /v1/tasks/{id}` = CANCELLED; 4.4 unchanged. A lost reply is settled by read-back by nonce, never by resubmission. After T13: the listing is empty, 13 more ledger rows and `task.legacy_closed` events, E8-E10 unchanged, no claim, admission or non-RELEASED handle for any of them. Board updated (D40 condition 3, `UNKNOWN` part) | owner per task |
 | S5 | Check and narrow the Controller's Proxmox token scope (D40 condition 2), before any platform mutation by the new build | **OWNER** (token operations are owner-only) |
 | S6 | Worker image and template (G4): activate the image built from `<new-commit>` by digest; read back the template | **OWNER** |
 | S7 | Cluster DNS (G9): P14 again, or the durable addon rollout | **OWNER**-informed |
-| S8 | Turn `PAUSE` off: remove the key from `controller-live.env`, one Controller restart; read back by key name and by an L12-style read-back; the next submission is S9's | **OWNER** |
+| S8 | Only after all 13 tasks are closed and S5-S7 are done: turn the pause off. Remove the `PAUSE` line from the Controller drop-in (saved copy first), `daemon-reload`, one Controller restart; read back `systemctl show -p Environment` without the key, exactly one `controller intake` journal line for this start, not saying `PAUSED`, `GET /v1/health` `"intake":"open"`, `GET /v1/status` `"intake_paused":false`, and an L12-style snapshot (no row change from the restart). The next submission is S9's | **OWNER** |
 | S9 | One execution acceptance: the owner submits one small task through the gateway from the guest (tunnel still closed); observe worker creation, a **mandatory Controller restart while the run is in progress** with read-back of the durable task, attempt and operation state, completion, F6 release (`VERIFY_STOPPED` passes with the expected name), release DONE; 4.4 shows exactly the expected Proxmox tasks and Kubernetes objects. An acceptance cell that is not observed stays open | **OWNER** |
 | S10 | Re-run L9-L11 against the unpaused build | — |
 | S11 | Reopen the UI BFF (after checking that the unchanged UI's request bodies pass the stricter API parsing, and after the UI BFF branch of section 3 if its hash differs) and the MCP tunnel | **OWNER** |
@@ -632,18 +689,18 @@ G2 (migration 23 option), G4 (image and template), G5 (operator and window),
 G6 (on-guest credentials for verification, P8b), G8 (ingress, credential
 inventory, containment), G9 (DNS route); every live step L0-L12 (per-step
 confirmation); L1 and L2 (outward-facing); the off-guest backup copy (4.1);
-R2; S2 (credential), S3 (each of the 18 rows), S4 (each cancellation), S5,
+R2; S2 (credential), S3 (each of the 18 rows), S4 (each of the 13 closures and any non-closable task), S5,
 S6, S7, S8, S9, S11, S12.
 
 ## 12. Open questions
 
-- Q1 (G2): option A or B (B being implemented).
+- Q1 (G2): option A or B (B is implemented as migration 25 and in review).
 - Q2 (G4): where and how the worker image is built and made available to the
   workers (the image reference is a local digest; this repository holds no
   image recipe). The lane's activation record shows one Controller restart
   with a zero-active-task read-back for an image change.
-- Q3: whether the settlement tool is in `<new-commit>` (one redeploy) or
-  follows it (S1).
+- Q3: closed by the merge order in G1: the settlement tool and its closure
+  are in `<new-commit>`; S1 applies only if the owner decides otherwise.
 - Q4: the observation pass keeps per-attempt errors silent (5.1) and a
   persistent pass failure is only logged (deferred NB4); the hold relies on
   S0's read-backs, not on the journal.
@@ -652,3 +709,8 @@ S6, S7, S8, S9, S11, S12.
 - Q6: the unchanged UI sends request bodies that the stricter API parsing now
   checks (no unknown fields in messages); confirm before S11.
 - Q7: the rehearsal does not exercise Session bootstrap (section 6, limits).
+- Q8: two legacy PLANNED tasks (K5) have no execution handle, claim or
+  release row, so the settlement tool does not touch them and the closure
+  does not list them. No loop dispatches them; with the pause off they could
+  be dispatched only by an explicit API call. Whether to cancel them through
+  the normal cancellation route before S8 is an owner decision.
