@@ -85,7 +85,7 @@ func TestRevivalMigration23PreservesTenFiveThreeLegacyUnknownRows(t *testing.T) 
 	}
 	defer db.Close()
 	var latest int
-	if err := db.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&latest); err != nil || latest != 24 {
+	if err := db.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&latest); err != nil || latest != schemaMigrations[len(schemaMigrations)-1].Version {
 		t.Fatalf("migration boundary latest=%d err=%v", latest, err)
 	}
 	var reserved int
