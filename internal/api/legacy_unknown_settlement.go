@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -14,6 +13,18 @@ import (
 // task-recovery operator gate, no platform call. The operator lists the rows,
 // dry-runs one exact row, submits it once with a single-use nonce and reads
 // the result back by that nonce.
+//
+// Request bodies go through decodeRequestBody like every operator route: the
+// bounded body is read first (413 when over legacyRequestLimit), then exactly
+// one JSON object with the exact, unique field names below (nested rows
+// included), no unknown field and no top-level null. These routes record
+// settlement of existing work and create none, so the intake pause leaves
+// them open.
+
+// legacyRequestLimit bounds a settlement or closure body. A closure echoes a
+// whole task row with its attempts and fences, so it is larger than the
+// Session operator bodies.
+const legacyRequestLimit = 1 << 20
 
 type legacySettlementRequest struct {
 	Kind         string                  `json:"kind"`
@@ -41,10 +52,13 @@ func (s *Server) listLegacyUnknown(writer http.ResponseWriter, request *http.Req
 
 func (s *Server) settleLegacyUnknown(writer http.ResponseWriter, request *http.Request) {
 	var input legacySettlementRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decodeSingleJSONObject(decoder, &input); err != nil || input.Expected == nil || input.DryRun == nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "kind, expected, outcome, nonce, confirmation, evidence_ref and dry_run are required"})
+	const message = "kind, expected, outcome, nonce, confirmation, evidence_ref and dry_run are required"
+	if err := decodeRequestBody(writer, request, legacyRequestLimit, &input, bodyRules{rejectNull: true}); err != nil {
+		writeBodyError(writer, err, message)
+		return
+	}
+	if input.Expected == nil || input.DryRun == nil {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": message})
 		return
 	}
 	settlement := store.LegacySettlement{
@@ -139,10 +153,13 @@ func (s *Server) listLegacyTasks(writer http.ResponseWriter, request *http.Reque
 
 func (s *Server) closeLegacyTask(writer http.ResponseWriter, request *http.Request) {
 	var input legacyClosureRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decodeSingleJSONObject(decoder, &input); err != nil || input.Expected == nil || input.DryRun == nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "expected, nonce, confirmation, evidence_ref and dry_run are required"})
+	const message = "expected, nonce, confirmation, evidence_ref and dry_run are required"
+	if err := decodeRequestBody(writer, request, legacyRequestLimit, &input, bodyRules{rejectNull: true}); err != nil {
+		writeBodyError(writer, err, message)
+		return
+	}
+	if input.Expected == nil || input.DryRun == nil {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": message})
 		return
 	}
 	closure := store.LegacyTaskClosure{

@@ -62,6 +62,12 @@ curl -sS -H "$auth" "<controller-url>/v1/recovery/legacy-unknown/settlements/<no
 }
 ```
 
+The body must be exactly one JSON object of at most 1 MiB (larger: 413) with
+exactly these field names, each once, spelled exactly (no case variants), no
+other field (also inside `expected`), and no `null` value (400). Echo the
+listed row unchanged. These routes stay available while
+`CODEX_CONTROLLER_INTAKE_PAUSED=1`: they settle existing rows and create no work.
+
 ## Before the first step
 
 1. The owner names the runtime operator; nobody else touches the Controller
@@ -177,6 +183,9 @@ curl -sS -H "$auth" "<controller-url>/v1/recovery/legacy-unknown/settlements/<no
   "dry_run": true
 }
 ```
+
+The same body rules apply as for `step.json`; the closure routes also stay
+available while intake is paused.
 
 Per task, the same discipline as a settlement step:
 

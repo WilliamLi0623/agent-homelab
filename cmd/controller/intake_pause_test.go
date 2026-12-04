@@ -148,3 +148,45 @@ func TestIntakePauseReachesControlledWorkerCoordinator(t *testing.T) {
 		}
 	}
 }
+
+// TestIntakePausedEnvironmentKeepsLegacySettlementRoutes: with
+// CODEX_CONTROLLER_INTAKE_PAUSED=1 the Controller built from the environment
+// still serves every legacy UNKNOWN settlement/closure route to the task
+// recovery operator (each answer comes from the route's handler, not the
+// intake refusal), while a task submission is refused.
+func TestIntakePausedEnvironmentKeepsLegacySettlementRoutes(t *testing.T) {
+	setControllerEnvironment(t)
+	writer := writerPrincipal(t)
+	const recovery = "task-recovery-operator-token-0123456789abcdef"
+	t.Setenv("CODEX_TASK_RECOVERY_OPERATOR_TOKEN", recovery)
+	t.Setenv(intakePausedEnvironment, "1")
+	handler, closeStore, err := newHandlerFromEnvironmentWithLock(filepath.Join(t.TempDir(), "controller.sqlite"), func(string) error { return nil }, legacyControllerTestAssembly())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeStore)
+	if w := submitTask(handler, writer); w.Code != http.StatusServiceUnavailable || w.Body.String() != "{\"error\":\"intake_paused\"}\n" {
+		t.Fatalf("paused submission = %d %s", w.Code, w.Body.String())
+	}
+	missingRow := `{"kind":"LEGACY_EXECUTION","expected":{"kind":"LEGACY_EXECUTION","row_id":"execution-missing","task_id":"task-missing","attempt_id":"attempt-missing","task_state":"PLANNED","attempt_state":"CREATED","state":"UNKNOWN"},"outcome":"execution_failed_observed","nonce":"settle-env-paused-0001","confirmation":"c","evidence_ref":"sha256:00","dry_run":true}`
+	missingTask := `{"expected":{"task_id":"task-missing","repository_id":"r","base_ref":"main","objective":"o","execution_class":"","state":"PLANNED","created_at":"2026-12-01T00:00:00Z","attempts":[]},"nonce":"close-env-paused-0001","confirmation":"c","evidence_ref":"settlement:x","dry_run":true}`
+	for _, c := range []struct {
+		method, path, body string
+		code               int
+		contains           string
+	}{
+		{http.MethodGet, "/v1/recovery/legacy-unknown", "", http.StatusOK, `"rows":[]`},
+		{http.MethodGet, "/v1/recovery/legacy-unknown/tasks", "", http.StatusOK, `"tasks"`},
+		{http.MethodPost, "/v1/recovery/legacy-unknown/settlements", missingRow, http.StatusNotFound, `"refusal":"not_found"`},
+		{http.MethodPost, "/v1/recovery/legacy-unknown/closures", missingTask, http.StatusNotFound, `"refusal":"not_found"`},
+		{http.MethodGet, "/v1/recovery/legacy-unknown/settlements/settle-env-paused-0001", "", http.StatusNotFound, "nonce not consumed"},
+	} {
+		r := httptest.NewRequest(c.method, c.path, strings.NewReader(c.body))
+		r.Header.Set("Authorization", "Bearer "+recovery)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != c.code || !strings.Contains(w.Body.String(), c.contains) || strings.Contains(w.Body.String(), "intake_paused") {
+			t.Fatalf("%s %s while paused = %d %s, want %d containing %s", c.method, c.path, w.Code, w.Body.String(), c.code, c.contains)
+		}
+	}
+}

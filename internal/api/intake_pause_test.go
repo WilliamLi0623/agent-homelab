@@ -325,6 +325,11 @@ func TestIntakeRouteClassificationIsExact(t *testing.T) {
 		"POST /internal/v1/session-runtimes/{session}/{epoch}/delete":           true,
 		"POST /internal/v1/session-runtimes/{session}/{epoch}/reconcile":        true,
 		"POST /internal/v1/session-runtimes/{session}/{epoch}/thread/reconcile": true,
+		// Legacy UNKNOWN settlement and closure record settlement of existing
+		// rows and create no work (their GET list/read-back routes are open
+		// as read-only routes).
+		"POST /v1/recovery/legacy-unknown/settlements": true,
+		"POST /v1/recovery/legacy-unknown/closures":    true,
 	}
 	s := allAuthRoutes(t)
 	got := s.IntakeRoutes()
@@ -346,6 +351,21 @@ func TestIntakeRouteClassificationIsExact(t *testing.T) {
 		}
 		if isGated[route.Pattern] == open[route.Pattern] {
 			t.Errorf("mutating route %s is not classified exactly once (gated=%v open=%v)", route.Pattern, isGated[route.Pattern], open[route.Pattern])
+		}
+	}
+	registered := map[string]bool{}
+	for _, route := range s.Routes() {
+		registered[route.Pattern] = true
+	}
+	for _, pattern := range []string{
+		"GET /v1/recovery/legacy-unknown",
+		"POST /v1/recovery/legacy-unknown/settlements",
+		"GET /v1/recovery/legacy-unknown/settlements/{nonce}",
+		"GET /v1/recovery/legacy-unknown/tasks",
+		"POST /v1/recovery/legacy-unknown/closures",
+	} {
+		if !registered[pattern] || isGated[pattern] {
+			t.Errorf("legacy settlement route %s registered=%v gated=%v, want registered and open", pattern, registered[pattern], isGated[pattern])
 		}
 	}
 	snapshot := s.IntakeRoutes()
