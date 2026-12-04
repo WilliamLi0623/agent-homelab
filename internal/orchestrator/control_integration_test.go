@@ -55,6 +55,7 @@ type controlAPI struct {
 	job                                          map[string]any
 	podUID                                       string
 	ready, dropStart, dropCreate                 bool
+	truncateBundles                              int
 	starts, seals, bundles, deletes, workerCalls int
 	results                                      map[string]wp.TurnReceipt
 	sealed                                       *wp.SealedResult
@@ -167,6 +168,13 @@ func (f *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.bundles++
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Length", stringInt(len(f.data)))
+			if f.truncateBundles > 0 {
+				// A download that drops after half the announced bytes.
+				f.truncateBundles--
+				_, _ = w.Write(f.data[:len(f.data)/2])
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler)
+			}
 			_, _ = w.Write(f.data)
 		default:
 			writeKubeNotFound(w, r)
@@ -241,15 +249,12 @@ func (f *controlledReleaseFixture) Release(ctx context.Context, c Claim) error {
 	return nil
 }
 func TestR4InitialAdmissionAndColdCustodyAfterWorkerLoss(t *testing.T) {
-	for _, lost := range []bool{false, true} {
-		name := "normal-create"
-		if lost {
-			name = "lost-create-ack"
-		}
-		t.Run(name, func(t *testing.T) { runControlCustodyIntegration(t, lost) })
+	for _, mode := range []string{"normal-create", "lost-create-ack", "interrupted-bundle-download", "digest-matching-invalid-bundle"} {
+		t.Run(mode, func(t *testing.T) { runControlCustodyIntegration(t, mode) })
 	}
 }
-func runControlCustodyIntegration(t *testing.T, dropCreate bool) {
+func runControlCustodyIntegration(t *testing.T, mode string) {
+	dropCreate := mode == "lost-create-ack"
 	ctx := context.Background()
 	source := privateFixtureDir(t)
 	controlFixtureGit(t, source, "", "init", "--bare", "--template=", "-b", "main")
@@ -282,6 +287,10 @@ func runControlCustodyIntegration(t *testing.T, dropCreate bool) {
 	data, err := os.ReadFile(bundlePath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode == "digest-matching-invalid-bundle" {
+		// The worker seals these exact bytes, so they match the sealed digest.
+		data = append(data, []byte("trailing")...)
 	}
 	sum := sha256.Sum256(data)
 	signer, err := workercontrol.NewSigner("key-1", bytes.Repeat([]byte{17}, 32))
@@ -395,6 +404,36 @@ func runControlCustodyIntegration(t *testing.T, dropCreate bool) {
 	}
 	release := &controlledReleaseFixture{coordinator: control}
 	consumer := NewResultConsumer(db, executor, release)
+	switch mode {
+	case "interrupted-bundle-download":
+		// Audit finding 1: the dropped download leaves no verified bytes; the
+		// next pass of the unchanged Collect sequence transfers again into the
+		// same custody key instead of failing forever.
+		f.mu.Lock()
+		f.truncateBundles = 1
+		f.mu.Unlock()
+		if _, err := consumer.Complete(ctx, CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: branch, ValidationCommand: []string{"true"}}); err == nil {
+			t.Fatal("interrupted download completed")
+		}
+		f.mu.Lock()
+		f.bundles = 0
+		f.mu.Unlock()
+	case "digest-matching-invalid-bundle":
+		// Audit finding 4: a typed terminal refusal, repeated without another
+		// download, a second custody key or a completion.
+		for i := 0; i < 3; i++ {
+			if _, err := consumer.Complete(ctx, CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: branch, ValidationCommand: []string{"true"}}); !errors.Is(err, controllercustody.ErrResultInvalid) || !errors.Is(err, k3s.ErrWorkerControl) {
+				t.Fatalf("pass %d: %v", i, err)
+			}
+		}
+		entries, err := os.ReadDir(custodyRoot)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if err != nil || len(entries) != 1 || f.bundles != 1 || release.calls != 0 {
+			t.Fatalf("invalid result effects: keys=%d bundles=%d releases=%d err=%v", len(entries), f.bundles, release.calls, err)
+		}
+		return
+	}
 	completed, err := consumer.Complete(ctx, CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: branch, ValidationCommand: []string{"true"}})
 	if err != nil {
 		t.Fatal("complete", err)

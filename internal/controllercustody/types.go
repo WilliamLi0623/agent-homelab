@@ -8,18 +8,55 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
+	"math"
+	"os"
 	"time"
 )
 
 var ErrCustody = errors.New("controller result custody unverified")
 
+// stateError is a typed custody outcome. Each one also matches ErrCustody, so
+// callers that only test for an unverified result keep their behaviour.
+type stateError struct {
+	text     string
+	notExist bool
+}
+
+func (e *stateError) Error() string { return e.text }
+func (e *stateError) Is(target error) bool {
+	return target == ErrCustody || (e.notExist && target == os.ErrNotExist)
+}
+
+// ErrIncomplete reports that no verified bytes of the sealed result exist yet:
+// the key is empty, holds only an unpublished intent, or holds no bundle bytes
+// matching the sealed digest. It matches os.ErrNotExist so that the Controller
+// transfers again; Retain then resumes the same key for the same sealed result.
+var ErrIncomplete error = &stateError{text: "controller result custody incomplete: no verified bundle is retained yet", notExist: true}
+
+// ErrResultInvalid is terminal for one sealed result: the retained bytes match
+// the sealed size and SHA-256 but fail local bundle inspection. It is never
+// returned for a deadline, an I/O error or bytes that do not match the digest,
+// and it never marks custody complete.
+var ErrResultInvalid error = &stateError{text: "sealed result bundle matches its digest but fails verification"}
+
 // Limits bound reservations, pack expansion and operation time independently.
 // Expanded bytes are the sum of object/result sizes, not a process-memory claim.
+//
+// Quota accounting: every live key (custody not yet settled by a published,
+// verified receipt, including failed and interrupted ones) holds one worst-case
+// reservation, and live reservations never exceed QuotaBytes. A settled key, or
+// a preserved interrupted-import archive, is charged its actual bytes instead.
+// A new key is admitted only while live reservations plus settled bytes stay
+// within QuotaBytes+RetainedQuotaBytes, so disk use never exceeds that sum.
+// Nothing is ever deleted automatically: once the retained total is used up,
+// new results are refused until an operator removes custody under a separate,
+// explicitly approved procedure. RetainedQuotaBytes 0 shares QuotaBytes.
 type Limits struct {
-	QuotaBytes       int64
-	MaxExpandedBytes int64
-	MaxObjects       uint32
-	Timeout          time.Duration
+	QuotaBytes         int64
+	RetainedQuotaBytes int64
+	MaxExpandedBytes   int64
+	MaxObjects         uint32
+	Timeout            time.Duration
 }
 
 // Receipt is a legacy Controller receipt; it is not a native worker receipt.
@@ -74,7 +111,7 @@ func limitsFor(values []Limits) (Limits, error) {
 	if l.Timeout == 0 {
 		l.Timeout = 60 * time.Second
 	}
-	if l.QuotaBytes < 1 || l.MaxExpandedBytes < 1 || l.MaxExpandedBytes > 1<<30 || l.MaxObjects > 1<<20 || l.Timeout < 0 || l.Timeout > 2*time.Minute {
+	if l.QuotaBytes < 1 || l.RetainedQuotaBytes < 0 || l.RetainedQuotaBytes > math.MaxInt64-l.QuotaBytes || l.MaxExpandedBytes < 1 || l.MaxExpandedBytes > 1<<30 || l.MaxObjects > 1<<20 || l.Timeout < 0 || l.Timeout > 2*time.Minute {
 		return Limits{}, ErrCustody
 	}
 	return l, nil

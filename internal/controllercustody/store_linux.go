@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
 	"golang.org/x/sys/unix"
 	"io"
@@ -75,55 +76,154 @@ func (s *Store) Retain(ctx context.Context, spec workerprotocol.Spec, binding wo
 		return Receipt{}, ErrCustody
 	}
 	defer root.Close()
-	if s.reserve(root, key) != nil {
-		return Receipt{}, ErrCustody
-	}
-	dir, err := openDirAt(root, key, s.owner)
+	dir, err := s.openOrReserve(root, key)
 	if err != nil {
 		return Receipt{}, ErrCustody
 	}
 	defer dir.Close()
 	canonical, _ := json.Marshal(receipt)
-	if s.publishBytes(dir, "intent.json", canonical) != nil {
-		return Receipt{}, ErrCustody
+	if err := s.ensureIntent(dir, canonical); err != nil {
+		return Receipt{}, err
 	}
-	bundle, err := openFileAt(dir, "artifact.bundle.pending", s.owner, true)
+	hasBundle, err := existsAt(dir, "artifact.bundle")
 	if err != nil {
 		return Receipt{}, ErrCustody
 	}
+	if !hasBundle {
+		// Only the intent and unverified transfer bytes may precede the bundle.
+		if only, e := onlyEntries(dir, "intent.json", "artifact.bundle.pending"); e != nil || !only {
+			return Receipt{}, ErrCustody
+		}
+		complete, err := s.resumablePending(ctx, dir, sealed.Artifact)
+		if err != nil {
+			return Receipt{}, err
+		}
+		if !complete {
+			if err := s.transfer(ctx, dir, sealed.Artifact, src); err != nil {
+				return Receipt{}, err
+			}
+		}
+		file, e := openFileAt(dir, "artifact.bundle.pending", s.owner, false)
+		if e != nil {
+			return Receipt{}, ErrCustody
+		}
+		e = s.sync(file, "artifact.bundle:file_synced")
+		file.Close()
+		if e != nil || renameExclusive(dir, "artifact.bundle.pending", "artifact.bundle") != nil || s.sync(dir, "artifact.bundle:dir_synced") != nil {
+			return Receipt{}, ErrCustody
+		}
+	}
+	// Inspection, import, publication and the receipt follow the same path as
+	// recovery, and success requires the full independent local readback.
+	// Verified custody is read back, never replaced.
+	return s.readLocked(ctx, root, dir, spec, binding, sealed.Revision, true)
+}
+
+// openOrReserve opens the existing key of this result (already charged) or
+// reserves a new one under the quota.
+func (s *Store) openOrReserve(root *os.File, key string) (*os.File, error) {
+	dir, err := openDirAt(root, key, s.owner)
+	if err == nil {
+		return dir, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) || s.reserve(root, key) != nil {
+		return nil, ErrCustody
+	}
+	return openDirAt(root, key, s.owner)
+}
+
+// ensureIntent requires a published intent byte-equal to this result's
+// canonical receipt, publishing it when the key holds no published intent. An
+// unpublished intent.json.pending (crash before its rename) is discarded first:
+// it never was durable evidence and is rewritten from the same receipt.
+func (s *Store) ensureIntent(dir *os.File, canonical []byte) error {
+	intent, err := readAt(dir, "intent.json", s.owner, workerprotocol.MaxMetadata)
+	if err == nil {
+		if !bytes.Equal(intent, canonical) {
+			return ErrCustody
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return ErrCustody
+	}
+	if only, e := onlyEntries(dir, "intent.json.pending"); e != nil || !only {
+		return ErrCustody
+	}
+	if err := s.discardFile(dir, "intent.json.pending", "intent.json:discard_dir_synced"); err != nil {
+		return ErrCustody
+	}
+	return s.publishBytes(dir, "intent.json", canonical)
+}
+
+// resumablePending classifies leftover transfer bytes. Bytes matching the
+// sealed size and digest are kept (they need no second transfer); any other
+// bytes were never verified and are discarded durably before a new transfer.
+func (s *Store) resumablePending(ctx context.Context, dir *os.File, a workerprotocol.Artifact) (bool, error) {
+	switch err := s.checkBundle(ctx, dir, "artifact.bundle.pending", a); {
+	case err == nil, errors.Is(err, ErrResultInvalid):
+		// Terminal classification happens after publication, from the same bytes.
+		return true, nil
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case errors.Is(err, errBundleMismatch):
+		if s.discardFile(dir, "artifact.bundle.pending", "artifact.bundle:discard_dir_synced") != nil {
+			return false, ErrCustody
+		}
+		return false, nil
+	default:
+		return false, ErrCustody
+	}
+}
+
+// transfer writes exactly the sealed bytes into artifact.bundle.pending. On
+// any failure the unverified bytes stay staged for the next attempt to discard.
+func (s *Store) transfer(ctx context.Context, dir *os.File, a workerprotocol.Artifact, src io.Reader) error {
+	bundle, err := openFileAt(dir, "artifact.bundle.pending", s.owner, true)
+	if err != nil {
+		return ErrCustody
+	}
 	digestWriter := sha256.New()
-	n, err := copyTransfer(ctx, io.MultiWriter(bundle, digestWriter), src, sealed.Artifact.Size)
-	if err == nil && n == sealed.Artifact.Size && hex.EncodeToString(digestWriter.Sum(nil)) == sealed.Artifact.SHA256 {
-		err = s.sync(bundle, "artifact.bundle:file_synced")
-	} else {
+	n, err := copyTransfer(ctx, io.MultiWriter(bundle, digestWriter), src, a.Size)
+	if err != nil || n != a.Size || hex.EncodeToString(digestWriter.Sum(nil)) != a.SHA256 {
 		err = ErrCustody
 	}
 	ce := bundle.Close()
 	if err != nil || ce != nil {
-		return Receipt{}, ErrCustody
+		return ErrCustody
 	}
-	if renameExclusive(dir, "artifact.bundle.pending", "artifact.bundle") != nil || s.sync(dir, "artifact.bundle:dir_synced") != nil {
-		return Receipt{}, ErrCustody
-	}
-	if s.inspect(ctx, dir, "artifact.bundle", sealed.Artifact) != nil || s.importBare(ctx, dir, "repo.pending", "artifact.bundle", sealed.Artifact) != nil {
-		return Receipt{}, ErrCustody
-	}
-	if s.publishBare(dir, "repo.pending") != nil {
-		return Receipt{}, ErrCustody
-	}
-	if s.publishBytes(dir, "receipt.json", canonical) != nil {
-		return Receipt{}, ErrCustody
-	}
-	// Return only after the same independent local readback required of cleanup.
-	return s.readLocked(ctx, root, dir, spec, binding, sealed.Revision, false)
+	return nil
 }
-func (s *Store) inspect(ctx context.Context, dir *os.File, name string, a workerprotocol.Artifact) error {
+
+var errBundleMismatch = errors.New("bundle bytes do not match the sealed digest")
+
+// checkBundle returns nil for verified bytes, errBundleMismatch for bytes that
+// are not the sealed result, ErrResultInvalid for sealed bytes that fail
+// inspection, os.ErrNotExist for a missing file and ErrCustody otherwise
+// (including any deadline, so a timeout never yields a terminal verdict).
+func (s *Store) checkBundle(ctx context.Context, dir *os.File, name string, a workerprotocol.Artifact) error {
 	f, err := openFileAt(dir, name, s.owner, false)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return os.ErrNotExist
+		}
 		return ErrCustody
 	}
 	defer f.Close()
-	return inspectBundle(ctx, f, a, s.limits)
+	match, err := bundleDigestMatches(ctx, f, a)
+	if err != nil {
+		return ErrCustody
+	}
+	if !match {
+		return errBundleMismatch
+	}
+	if inspectBundleStructure(ctx, f, a, s.limits) != nil {
+		if ctx.Err() != nil {
+			return ErrCustody
+		}
+		return ErrResultInvalid
+	}
+	return nil
 }
 func (s *Store) publishBare(dir *os.File, name string) error {
 	repo, err := openDirAt(dir, name, s.owner)
@@ -170,6 +270,13 @@ func (s *Store) read(ctx context.Context, spec workerprotocol.Spec, binding work
 }
 func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerprotocol.Spec, binding workerprotocol.Binding, revision int64, recover bool) (Receipt, error) {
 	intent, err := readAt(dir, "intent.json", s.owner, workerprotocol.MaxMetadata)
+	if errors.Is(err, os.ErrNotExist) {
+		// A reserved key without a published intent holds no evidence yet.
+		if only, e := onlyEntries(dir, "intent.json.pending"); e == nil && only {
+			return Receipt{}, ErrIncomplete
+		}
+		return Receipt{}, ErrCustody
+	}
 	if err != nil {
 		return Receipt{}, ErrCustody
 	}
@@ -199,7 +306,18 @@ func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerp
 	}
 	a := receipt.Sealed.Artifact
 	if !hasBundle {
-		if !recover || s.inspect(ctx, dir, "artifact.bundle.pending", a) != nil {
+		if !recover {
+			return Receipt{}, ErrCustody
+		}
+		if only, e := onlyEntries(dir, "intent.json", "artifact.bundle.pending"); e != nil || !only {
+			return Receipt{}, ErrCustody
+		}
+		switch e := s.checkBundle(ctx, dir, "artifact.bundle.pending", a); {
+		case e == nil, errors.Is(e, ErrResultInvalid):
+		case errors.Is(e, os.ErrNotExist), errors.Is(e, errBundleMismatch):
+			// No sealed bytes are on disk; Retain may transfer them again.
+			return Receipt{}, ErrIncomplete
+		default:
 			return Receipt{}, ErrCustody
 		}
 		file, e := openFileAt(dir, "artifact.bundle.pending", s.owner, false)
@@ -212,7 +330,11 @@ func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerp
 			return Receipt{}, ErrCustody
 		}
 	}
-	if s.inspect(ctx, dir, "artifact.bundle", a) != nil {
+	if e := s.checkBundle(ctx, dir, "artifact.bundle", a); e != nil {
+		// A published bundle is never discarded: a digest mismatch is corruption.
+		if errors.Is(e, ErrResultInvalid) {
+			return Receipt{}, ErrResultInvalid
+		}
 		return Receipt{}, ErrCustody
 	}
 	hasBare, err := existsAt(dir, "repo.git")
@@ -230,7 +352,7 @@ func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerp
 		if hasPending && s.verifyBare(ctx, dir, "repo.pending", "artifact.bundle", a) != nil {
 			// Only unpublished staging may be rebuilt, using the inspected local
 			// bundle above. Preserve and charge the interrupted tree first.
-			if ctx.Err() != nil || s.preserveInterruptedImport(root, dir, keyFor(receipt.SpecSHA256, revision)) != nil {
+			if ctx.Err() != nil || s.setAsideInterruptedImport(root, dir, keyFor(receipt.SpecSHA256, revision)) != nil {
 				return Receipt{}, ErrCustody
 			}
 			hasPending = false
@@ -305,61 +427,59 @@ func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerp
 	return receipt, nil
 }
 
-// Each interrupted import consumes a separate full reservation. Empty slots
-// left by an interrupted move are reusable, occupied ones are never overwritten.
+// setAsideInterruptedImport clears repo.pending for a rebuild without ever
+// taking more than one extra key per result. The first interrupted tree is
+// preserved in the key's single archive slot (index 0, charged by its actual
+// bytes once it holds the tree). Any later interrupted tree of the same key is
+// removed: it is unpublished, unverified staging derived only from the key's
+// retained, digest-verified bundle, so removing it loses no evidence. Archive
+// slots with other indices (written by earlier versions) are left untouched.
 // The root lock is held throughout; no worker or platform action is involved.
-func (s *Store) preserveInterruptedImport(root, dir *os.File, key string) error {
+func (s *Store) setAsideInterruptedImport(root, dir *os.File, key string) error {
 	pending, err := openDirAt(dir, "repo.pending", s.owner)
 	if err != nil {
 		return ErrCustody
 	}
 	pending.Close()
-	for i := int64(0); i < s.limits.QuotaBytes/reservation(s.limits); i++ {
-		name := digestBytes([]byte("controller-custody-interrupted-v1\x00" + key + "\x00" + strconv.FormatInt(i, 10)))
-		exists, err := existsAt(root, name)
-		if err != nil {
-			return ErrCustody
-		}
-		if !exists {
-			// reserve reads the directory; use a fresh offset for each census.
-			census, err := openDirAt(root, ".", s.owner)
-			if err != nil {
-				return ErrCustody
-			}
-			err = s.reserve(census, name)
-			census.Close()
-			if err != nil {
-				return ErrCustody
-			}
-		}
-		archive, err := openDirAt(root, name, s.owner)
-		if err != nil {
-			return ErrCustody
-		}
-		entries, err := archive.ReadDir(2)
-		if err != nil && err != io.EOF {
-			archive.Close()
-			return ErrCustody
-		}
-		if len(entries) == 1 && entries[0].Name() == "repo.pending" && entries[0].IsDir() {
-			archive.Close()
-			continue
-		}
-		if len(entries) != 0 || s.sync(root, "recover:reservation_dir_synced") != nil {
-			archive.Close()
-			return ErrCustody
-		}
-		err = unix.Renameat2(int(dir.Fd()), "repo.pending", int(archive.Fd()), "repo.pending", unix.RENAME_NOREPLACE)
-		if err == nil {
-			err = s.sync(archive, "recover:archive_dir_synced")
-		}
-		archive.Close()
-		if err != nil {
-			return ErrCustody
-		}
-		return s.sync(dir, "recover:source_dir_synced")
+	name := digestBytes([]byte("controller-custody-interrupted-v1\x00" + key + "\x00" + strconv.FormatInt(0, 10)))
+	exists, err := existsAt(root, name)
+	if err != nil {
+		return ErrCustody
 	}
-	return ErrCustody
+	if !exists {
+		// reserve reads the directory; use a fresh offset for each census.
+		census, err := openDirAt(root, ".", s.owner)
+		if err != nil {
+			return ErrCustody
+		}
+		err = s.reserve(census, name)
+		census.Close()
+		if err != nil {
+			return ErrCustody
+		}
+	}
+	archive, err := openDirAt(root, name, s.owner)
+	if err != nil {
+		return ErrCustody
+	}
+	defer archive.Close()
+	entries, err := archive.ReadDir(2)
+	if err != nil && err != io.EOF {
+		return ErrCustody
+	}
+	if len(entries) == 1 && entries[0].Name() == "repo.pending" && entries[0].IsDir() {
+		if s.removeTree(dir, "repo.pending") != nil {
+			return ErrCustody
+		}
+		return s.sync(dir, "recover:discard_dir_synced")
+	}
+	if len(entries) != 0 || s.sync(root, "recover:reservation_dir_synced") != nil {
+		return ErrCustody
+	}
+	if unix.Renameat2(int(dir.Fd()), "repo.pending", int(archive.Fd()), "repo.pending", unix.RENAME_NOREPLACE) != nil || s.sync(archive, "recover:archive_dir_synced") != nil {
+		return ErrCustody
+	}
+	return s.sync(dir, "recover:source_dir_synced")
 }
 
 func (s *Store) OpenBundle(ctx context.Context, spec workerprotocol.Spec, binding workerprotocol.Binding, revision int64) (io.ReadCloser, error) {

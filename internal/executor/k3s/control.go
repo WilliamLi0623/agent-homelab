@@ -581,6 +581,11 @@ func (c *WorkerCoordinator) Collect(ctx context.Context, task, attempt string) (
 		}
 		receipt, err = c.objects.Retain(downloadCtx, in.Spec, in.Binding, *in.Sealed, response.Body)
 	}
+	if errors.Is(err, controllercustody.ErrResultInvalid) {
+		// Terminal for this sealed result: its retained bytes match the seal but
+		// fail verification. Surface the type; no transfer is repeated.
+		return Result{}, fmt.Errorf("%w: %w", ErrWorkerControl, controllercustody.ErrResultInvalid)
+	}
 	if err != nil || receipt.ValidateFor(in.Spec, in.Binding, in.Revision) != nil || receipt.Sealed != *in.Sealed {
 		return Result{}, ErrWorkerControl
 	}

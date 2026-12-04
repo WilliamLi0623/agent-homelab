@@ -204,8 +204,15 @@ func TestEveryPersistenceCutIsLocallyReconciledOrRemainsUnknown(t *testing.T) {
 			if !early && err != nil {
 				t.Fatalf("complete local bytes not recoverable at %s: %v", stage, err)
 			}
-			if _, err := restarted.Retain(context.Background(), spec, binding, sealed, bytes.NewReader(data)); err == nil {
-				t.Fatal("crash key was overwritten")
+			// Audit finding 1: the crash key is resumed for the same sealed
+			// result, never overwritten and never replaced by a second key.
+			if _, err := restarted.Retain(context.Background(), spec, binding, sealed, bytes.NewReader(data)); err != nil {
+				t.Fatalf("crash key not resumed: %v", err)
+			}
+			retained, err := os.ReadFile(filepath.Join(store.root, keyFor(binding.SpecSHA256, 1), "artifact.bundle"))
+			entries, e := os.ReadDir(store.root)
+			if err != nil || !bytes.Equal(retained, data) || e != nil || len(entries) != 1 {
+				t.Fatal("crash key was overwritten or duplicated")
 			}
 		})
 	}

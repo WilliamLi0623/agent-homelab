@@ -173,3 +173,20 @@ func contains(args []string, value string) bool {
 	}
 	return false
 }
+
+// Audit finding 6 (legacy path): a base ref that git would parse as an option
+// before the "--" separator is refused before any command runs.
+func TestPrepareRejectsOptionShapedBaseRef(t *testing.T) {
+	for _, baseRef := range []string{"-b", "--orphan=x", "--detach", " -x", "main\n--force", "main\x00"} {
+		t.Run(baseRef, func(t *testing.T) {
+			root := t.TempDir()
+			runner := &recordingRunner{}
+			if err := Prepare(context.Background(), "example-owner/repo", baseRef, filepath.Join(root, "attempt-123"), "attempt-123", runner); err == nil {
+				t.Fatal("option-shaped base ref accepted")
+			}
+			if len(runner.calls) != 0 {
+				t.Fatalf("runner calls = %d, want 0", len(runner.calls))
+			}
+		})
+	}
+}
