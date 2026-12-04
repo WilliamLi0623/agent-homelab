@@ -31,6 +31,7 @@ type releaseProxmoxFake struct {
 	state            capacity.NodeState
 	states           []capacity.NodeState
 	observedDeadline bool
+	name             string
 }
 
 func (f *releaseProxmoxFake) call(name string) error { f.calls = append(f.calls, name); return nil }
@@ -44,14 +45,14 @@ func (f *releaseProxmoxFake) Observe(ctx context.Context, _ int) (capacity.Node,
 		f.state = f.states[0]
 		f.states = f.states[1:]
 	}
-	return capacity.Node{VMID: 3010, State: f.state}, nil
+	return capacity.Node{VMID: 3010, KubeNode: f.name, State: f.state}, nil
 }
 func (f *releaseProxmoxFake) Stop(context.Context, int) error    { return f.call("stop") }
 func (f *releaseProxmoxFake) Destroy(context.Context, int) error { return f.call("destroy") }
 
 func TestReleaseOperationsComposesK3sAndProxmoxBoundaries(t *testing.T) {
 	k3s := &releaseK3sFake{}
-	proxmox := &releaseProxmoxFake{state: capacity.NodeStopped}
+	proxmox := &releaseProxmoxFake{state: capacity.NodeStopped, name: "codex-node"}
 	operations := NewReleaseOperations(k3s, proxmox)
 	node := capacity.Node{VMID: 3010, Generation: "gen-1", TaskID: "task-1", AttemptID: "attempt-1", KubeNode: "codex-node", State: capacity.NodeStopped}
 	if err := capacity.ReleaseWorker(context.Background(), node, operations); err != nil {
@@ -80,7 +81,7 @@ func TestReleaseOperationsQuiescesBeforeNodeDeletion(t *testing.T) {
 
 func TestReleaseOperationsWaitsForStoppedStatePropagation(t *testing.T) {
 	k3s := &releaseK3sFake{}
-	proxmox := &releaseProxmoxFake{states: []capacity.NodeState{capacity.NodeRunning, capacity.NodeRunning, capacity.NodeStopped}}
+	proxmox := &releaseProxmoxFake{states: []capacity.NodeState{capacity.NodeRunning, capacity.NodeRunning, capacity.NodeStopped}, name: "codex-node"}
 	operations := NewReleaseOperations(k3s, proxmox)
 	operations.stopPollInterval = time.Millisecond
 	operations.stopTimeout = 100 * time.Millisecond
@@ -95,7 +96,7 @@ func TestReleaseOperationsWaitsForStoppedStatePropagation(t *testing.T) {
 
 func TestReleaseOperationsBoundsProxmoxObserveWithDeadline(t *testing.T) {
 	k3s := &releaseK3sFake{}
-	proxmox := &releaseProxmoxFake{state: capacity.NodeStopped}
+	proxmox := &releaseProxmoxFake{state: capacity.NodeStopped, name: "codex-node"}
 	operations := NewReleaseOperations(k3s, proxmox)
 	operations.stopTimeout = time.Second
 	node := capacity.Node{VMID: 3010, Generation: "gen-1", TaskID: "task-1", AttemptID: "attempt-1", KubeNode: "codex-node", State: capacity.NodeStopped}

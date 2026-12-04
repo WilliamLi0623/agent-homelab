@@ -142,6 +142,7 @@ func TestKubernetesPrivateDiagnosticsNeverReachReleaseLedger(t *testing.T) {
 type listEvidencePlatform struct {
 	calls *[]string
 	vmid  int
+	node  string
 }
 
 func (p listEvidencePlatform) VerifyIdentity(context.Context, capacity.Node) error {
@@ -158,7 +159,7 @@ func (p listEvidencePlatform) Destroy(context.Context, int) error {
 }
 func (p listEvidencePlatform) Observe(context.Context, int) (capacity.Node, error) {
 	*p.calls = append(*p.calls, "observe-worker")
-	return capacity.Node{VMID: p.vmid, State: capacity.NodeStopped}, nil
+	return capacity.Node{VMID: p.vmid, KubeNode: p.node, State: capacity.NodeStopped}, nil
 }
 
 func TestPodListEvidenceAndDeleteDiagnosticsAtReleaseBoundary(t *testing.T) {
@@ -234,7 +235,7 @@ func TestPodListEvidenceAndDeleteDiagnosticsAtReleaseBoundary(t *testing.T) {
 					}
 				})}})
 				assemble := func() *CapacityAdapter {
-					config.ReleaseOperations = NewReleaseOperations(runtime, listEvidencePlatform{&calls, claim.VMID}).WithRouteSource(db)
+					config.ReleaseOperations = NewReleaseOperations(runtime, listEvidencePlatform{&calls, claim.VMID, claim.KubeNode}).WithRouteSource(db)
 					return NewCapacityAdapterWithConfig(db, manager, config)
 				}
 				first := assemble().Release(ctx, claim)

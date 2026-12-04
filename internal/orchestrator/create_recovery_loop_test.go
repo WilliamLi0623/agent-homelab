@@ -108,6 +108,11 @@ func newCreateRecoveryFixture(t *testing.T) *createRecoveryFixture {
 			case "malformed":
 				_, _ = w.Write([]byte(`{"metadata":`))
 				return
+			case "forbidden":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(403)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`))
+				return
 			}
 			if f.cancelOnRead.CompareAndSwap(true, false) {
 				_, err := f.db.RequestTaskCancellation(r.Context(), f.task.ID, store.CancellationRequest{ExpectedAttemptID: f.attempt.ID, IdempotencyKey: "cancel-during-read"})

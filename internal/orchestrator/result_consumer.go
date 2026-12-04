@@ -20,6 +20,9 @@ var (
 	ErrWorkerFailed                 = errors.New("worker execution failed")
 	ErrWorkerCancelled              = errors.New("worker execution was cancelled")
 	ErrObservationUnavailable       = errors.New("worker observation is unavailable")
+	// ErrWorkerNeverStarted reports an attempt whose worker was released
+	// before any execution was admitted; it is recorded EXECUTION_FAILED.
+	ErrWorkerNeverStarted = errors.New("worker was released before any execution")
 )
 
 type ResultCollector interface {
@@ -135,7 +138,73 @@ func (c *ResultConsumer) ObserveAndCompleteStored(ctx context.Context, taskID, a
 	if !errors.Is(completionErr, store.ErrValidationResultNotFound) {
 		return k3s.Job{}, store.CompletionRecord{}, completionErr
 	}
+	if handled, err := c.settleReleasedWithoutExecution(ctx, input); handled {
+		return k3s.Job{}, store.CompletionRecord{}, err
+	}
 	return c.ObserveAndComplete(ctx, input)
+}
+
+// settleReleasedWithoutExecution finishes an attempt whose release began
+// with no completion, no cancellation record and no execution ever pinned:
+// the release after a definitely refused Job create. Observing a Job is
+// meaningless there and is refused while the release holds the admission, so
+// the observer resumes the release from its own durable progress (a step
+// whose outcome is UNKNOWN stays refused until read back; nothing completed
+// is repeated), settles the admission from the durable DONE record when only
+// that last write was lost, and then records the terminal outcome from the
+// ledger's proof. It reports handled=false, leaving the ordinary path
+// untouched, whenever that evidence is absent.
+func (c *ResultConsumer) settleReleasedWithoutExecution(ctx context.Context, input CompletionInput) (bool, error) {
+	progress, err := c.store.GetReleaseProgress(ctx, input.TaskID, input.AttemptID)
+	if errors.Is(err, store.ErrReleaseProgressNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return true, fmt.Errorf("load release progress: %w", err)
+	}
+	if progress.Step == store.ReleaseStepNone {
+		return false, nil
+	}
+	in, err := c.store.GetExecutionInput(ctx, input.TaskID, input.AttemptID)
+	if err != nil || in.CancelRequested || in.Revision != 0 || in.JobID != "" || in.Binding.JobUID != "" || in.PodName != "" || in.SealID != "" || in.Sealed != nil {
+		return false, nil
+	}
+	if _, err := c.store.GetExecutionMaintenance(ctx, input.TaskID, input.AttemptID); !errors.Is(err, store.ErrExecutionProtocolNotFound) {
+		// A cancellation or failure record owns this attempt's cleanup.
+		return false, nil
+	}
+	claim, err := c.store.GetCapacityClaim(ctx, input.TaskID, input.AttemptID)
+	switch {
+	case err == nil:
+		kubeNode, identityErr := capacity.DynamicHostname(claim.VMID, claim.Generation)
+		if identityErr != nil {
+			return true, fmt.Errorf("derive worker identity for unstarted release: %w", identityErr)
+		}
+		if err := c.capacity.Release(ctx, Claim{ID: claim.ID, VMID: claim.VMID, TaskID: claim.TaskID, AttemptID: claim.AttemptID, Generation: claim.Generation, KubeNode: kubeNode}); err != nil {
+			return true, fmt.Errorf("%w: resume unstarted release: %v", ErrCompletionReleasePending, err)
+		}
+	case errors.Is(err, store.ErrCapacityClaimNotFound):
+		if progress.Step != store.ReleaseStepDone || progress.State != store.ReleaseStateCompleted {
+			return true, fmt.Errorf("%w: unstarted release has no claim and no completed record", ErrCompletionReleasePending)
+		}
+		handle, err := c.store.GetExecutionHandle(ctx, input.AttemptID)
+		if err != nil {
+			return true, fmt.Errorf("load execution handle: %w", err)
+		}
+		if handle.State != store.ExecutionHandleReleased {
+			// Only the final admission settlement was lost: settle it from
+			// the completed-release record, without any platform call.
+			if err := c.store.EndExecutionRelease(ctx, input.TaskID, input.AttemptID); err != nil {
+				return true, fmt.Errorf("%w: settle unstarted release admission: %v", ErrCompletionReleasePending, err)
+			}
+		}
+	default:
+		return true, fmt.Errorf("load capacity claim: %w", err)
+	}
+	if err := c.store.FailReleasedUnstartedAttempt(ctx, input.TaskID, input.AttemptID); err != nil {
+		return true, fmt.Errorf("record unstarted attempt outcome: %w", err)
+	}
+	return true, fmt.Errorf("attempt %s: %w", input.AttemptID, ErrWorkerNeverStarted)
 }
 
 // releaseCompletedAttempt resumes only the cleanup half of a durable

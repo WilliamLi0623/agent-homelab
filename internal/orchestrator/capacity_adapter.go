@@ -157,6 +157,13 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			}); err != nil {
 				return claim, fmt.Errorf("%w: reserved worker readiness: %w", ErrCapacityLedgerReconciliation, err)
 			}
+			// A running worker is not a durable provisioning checkpoint: the
+			// snapshot above may be a reservation whose owner has since cloned
+			// and started the worker without recording READY. Only the same
+			// claim, durably READY after the observation, authorizes execution.
+			if err := a.durablyReady(ctx, claim); err != nil {
+				return claim, err
+			}
 			return claim, nil
 		}
 
@@ -246,6 +253,30 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		return claim, nil
 	}
 	return store.CapacityClaim{}, fmt.Errorf("%w: no externally available dynamic VMID", store.ErrCapacityClaimConflict)
+}
+
+// durablyReady re-reads the claim and its admission after a readiness
+// observation. READY is the last provisioning phase and never regresses; a
+// later release is fenced by its own records.
+func (a *CapacityAdapter) durablyReady(ctx context.Context, claim store.CapacityClaim) error {
+	current, err := a.store.GetCapacityClaim(ctx, claim.TaskID, claim.AttemptID)
+	if err != nil {
+		return fmt.Errorf("%w: re-read claim after readiness: %w", ErrCapacityLedgerReconciliation, err)
+	}
+	if current.ID != claim.ID || current.VMID != claim.VMID || current.Generation != claim.Generation || current.State != store.CapacityClaimed {
+		return fmt.Errorf("%w: claim changed to %s while its readiness was observed", ErrCapacityLedgerReconciliation, current.State)
+	}
+	phase, err := a.store.CapacityAdmissionPhase(ctx, claim.TaskID, claim.AttemptID)
+	if err != nil {
+		return fmt.Errorf("%w: re-read capacity admission after readiness: %w", ErrCapacityLedgerReconciliation, err)
+	}
+	// LEGACY marks a claim recorded before admissions existed (migration 23):
+	// no provisioning owner can advance it, so its observed readiness stands
+	// as before.
+	if phase != "READY" && phase != "LEGACY" {
+		return fmt.Errorf("%w: capacity admission is %s, not durably READY", ErrCapacityLedgerReconciliation, phase)
+	}
+	return nil
 }
 
 func workerHostname(vmid int, generation string) string {
@@ -372,19 +403,13 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 	if releaseResumeNeedsIdentity(start) {
 		// A resumed run no longer holds the identity verification of the run
 		// that checkpointed it: the VMID may have been reused since. Observe
-		// ownership again before anything is submitted; failing or ambiguous
-		// verification leaves the resumed step UNKNOWN and submits nothing.
+		// ownership again before anything is submitted. The check is a read:
+		// when it fails or is ambiguous nothing was submitted, so the last
+		// completed checkpoint stays as it is (an UNKNOWN here would invent an
+		// uncertain mutation) and a later call repeats the read before it may
+		// acquire and submit the step.
 		if err := a.releaseOps.VerifyIdentity(ctx, node); err != nil {
-			summary := fmt.Sprintf("identity re-verification before resumed %s failed; external outcome is unknown: %v", start, err)
-			if len(summary) > 2048 {
-				summary = summary[:2048]
-			}
-			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseCheckpointTimeout)
-			defer cancel()
-			if _, persistErr := a.store.AdvanceReleaseProgress(persistCtx, claim.TaskID, claim.AttemptID, occurrence, string(start), store.ReleaseStateUnknown, summary); persistErr != nil {
-				return fmt.Errorf("%w: identity re-verification before resumed %s failed: %w; persist UNKNOWN: %w", ErrCapacityReleaseUnsafe, start, err, persistErr)
-			}
-			return fmt.Errorf("%w: identity re-verification before resumed %s failed: %w", ErrCapacityReleaseUnsafe, start, err)
+			return fmt.Errorf("%w: identity re-verification before resumed %s failed; nothing was submitted: %w", ErrCapacityReleaseUnsafe, start, err)
 		}
 	}
 	if a.beforeReleaseIntent != nil {
@@ -434,6 +459,17 @@ func (a *CapacityAdapter) Release(ctx context.Context, claim Claim) error {
 		return err
 	}
 	return a.finishRelease(ctx, claim)
+}
+
+// SettleRefusedDispatch releases the worker of an attempt whose Job create
+// was definitely refused, then records the attempt's terminal outcome from the
+// ledger's own proof (store.FailReleasedUnstartedAttempt). A failure of either
+// step leaves the durable release record from which observation resumes.
+func (a *CapacityAdapter) SettleRefusedDispatch(ctx context.Context, claim Claim) error {
+	if err := a.Release(ctx, claim); err != nil {
+		return err
+	}
+	return a.store.FailReleasedUnstartedAttempt(ctx, claim.TaskID, claim.AttemptID)
 }
 
 // finishRelease removes the released claim and then settles the admission.
