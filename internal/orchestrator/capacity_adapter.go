@@ -59,15 +59,19 @@ type CapacityAdapter struct {
 	// in-flight step for a lost one.
 	releasingMu sync.Mutex
 	releasing   map[string]struct{}
-	// provisioning holds the attempts whose provisioning this adapter is
-	// running, so a stopped read-back is never taken while this adapter's own
-	// start of the same worker may still be in flight.
+	// provisioning holds the attempts whose start this adapter has admitted
+	// or is about to admit and whose outcome is not yet persisted, so a
+	// stopped read-back is never taken while this adapter's own start of the
+	// same worker may still be submitted or in flight.
 	provisioningMu sync.Mutex
 	provisioning   map[string]struct{}
 	// beforeReleaseIntent is a test seam called after a Release decided what
 	// to submit and before its first intent is written. Production leaves it
 	// nil.
 	beforeReleaseIntent func()
+	// afterStartAdmission is a test seam called after the START admission
+	// committed and before the start is submitted. Production leaves it nil.
+	afterStartAdmission func()
 }
 
 type CapacityAdapterConfig struct {
@@ -251,16 +255,24 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 		if err := a.store.RecordCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "CLONE", "CLONED"); err != nil {
 			return claim, err
 		}
+		// Mark this attempt's start as in flight BEFORE the START admission
+		// commits and keep it until the start outcome is persisted (every
+		// path below returns). A cancellation's read-back (ReconcileProvisioning)
+		// therefore can never observe the clone stopped and record
+		// START_FAILED between the admission and the owner's only start, or
+		// between the start and its recorded outcome.
+		a.beginProvisioning(claim)
+		defer a.endProvisioning(claim)
 		if err := a.store.BeginCapacityMutation(ctx, claim.TaskID, claim.AttemptID, "START"); err != nil {
 			if errors.Is(err, store.ErrCancellationRequested) {
 				return claim, err
 			}
 			return claim, fmt.Errorf("%w: admit capacity start after clone: %w", ErrCapacityLedgerReconciliation, err)
 		}
-		a.beginProvisioning(claim)
-		startErr := a.manager.Start(ctx, createdNode)
-		a.endProvisioning(claim)
-		if err := startErr; errors.Is(err, capacity.ErrUnknown) {
+		if a.afterStartAdmission != nil {
+			a.afterStartAdmission()
+		}
+		if err := a.manager.Start(ctx, createdNode); errors.Is(err, capacity.ErrUnknown) {
 			if persistErr := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityUnknown); persistErr != nil {
 				claim.State = store.CapacityCreating
 				return claim, fmt.Errorf("%w: %w: persist UNKNOWN claim: %w", capacity.ErrUnknown, ErrCapacityLedgerReconciliation, persistErr)

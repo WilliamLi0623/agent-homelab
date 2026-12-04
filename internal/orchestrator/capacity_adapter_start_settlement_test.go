@@ -353,3 +353,104 @@ func TestPreflightRefusalCannotClearARealUnknown(t *testing.T) {
 		t.Fatalf("phase=%s, want CLONE", phase)
 	}
 }
+
+// gapRuntime records the order of the owner's start and the release steps,
+// and models the guest: stopped until a successful start, then running.
+type gapRuntime struct {
+	startSettlementRuntime
+	order *[]string
+}
+
+func (r *gapRuntime) Start(ctx context.Context, vmid int) error {
+	*r.order = append(*r.order, "start")
+	r.calls = append(r.calls, "start")
+	r.startCalls++
+	if r.startErr == nil {
+		r.readState = capacity.NodeRunning
+	}
+	return r.startErr
+}
+
+type orderedReleaseOps struct {
+	adapterReleaseOps
+	order *[]string
+}
+
+func (o *orderedReleaseOps) Destroy(ctx context.Context, node capacity.Node) error {
+	*o.order = append(*o.order, "destroy")
+	return o.adapterReleaseOps.Destroy(ctx, node)
+}
+
+// TestCancellationBetweenStartAdmissionAndStartCannotReleaseTheClone is the R2
+// regression for the review's non-blocking P2: a cancellation whose
+// maintenance pass runs after the START admission committed and before the
+// owner submits its start must not read the not-yet-started clone back as
+// START_FAILED and release it. The owner's one start and the cancellation's
+// read-back are mutually exclusive; the worker is released once, after the
+// start outcome is recorded.
+func TestCancellationBetweenStartAdmissionAndStartCannotReleaseTheClone(t *testing.T) {
+	for _, mode := range []string{"start-succeeds", "start-unknown-stays-stopped"} {
+		t.Run(mode, func(t *testing.T) {
+			db, _, _, _, req := preparationReviewFixture(t)
+			ctx := context.Background()
+			var order []string
+			runtime := &gapRuntime{startSettlementRuntime: startSettlementRuntime{readState: capacity.NodeStopped}, order: &order}
+			if mode == "start-unknown-stays-stopped" {
+				runtime.startErr = fmt.Errorf("%w: task failed", capacity.ErrUnknown)
+			}
+			ops := &orderedReleaseOps{order: &order}
+			adapter, err := NewControlledCapacityAdapter(db, capacity.NewManager(runtime, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{TemplateVMID: 3900, Priority: 1, ReleaseOperations: ops}, maintenanceReleaseGate{db})
+			if err != nil {
+				t.Fatal(err)
+			}
+			service, err := NewExecutionMaintenance(db, &neverStartedReviewWorker{db: db}, adapter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m store.ExecutionMaintenance
+			adapter.afterStartAdmission = func() {
+				// The cancellation lands exactly in the gap and maintenance runs.
+				var e error
+				if m, e = db.RequestTaskCancellation(ctx, req.TaskID, store.CancellationRequest{IdempotencyKey: "start-gap"}); e != nil {
+					t.Fatal(e)
+				}
+				for i := 0; i < 3; i++ {
+					if e = service.RunOnce(ctx); e != nil {
+						t.Fatal(e)
+					}
+				}
+				if phase, _ := db.CapacityAdmissionPhase(ctx, req.TaskID, req.AttemptID); phase != "START" {
+					t.Errorf("read-back settled phase %s while the owner's start was pending", phase)
+				}
+			}
+			_, createErr := adapter.Create(ctx, ClaimRequest{TaskID: req.TaskID, AttemptID: req.AttemptID})
+			if (createErr == nil) != (mode == "start-succeeds") {
+				t.Fatalf("create err=%v", createErr)
+			}
+			if got := strings.Join(order, ","); got != "start" {
+				t.Fatalf("order at owner return=%s, want only the owner's start (no release before or around it)", got)
+			}
+			for i := 0; i < 5; i++ {
+				if err = service.RunOnce(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after, err := db.GetCancellation(ctx, m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.State != "SETTLED" || after.CleanupState != "DONE" {
+				t.Errorf("cancellation stranded: state=%s cleanup=%s", after.State, after.CleanupState)
+			}
+			if got := strings.Join(order, ","); got != "start,destroy" {
+				t.Errorf("order=%s, want start,destroy", got)
+			}
+			if got := strings.Join(ops.adapterReleaseOps.order, ","); got != "cordon,drain,remove-node,verify-node-removed,verify-identity,stop,verify-stopped,destroy" {
+				t.Errorf("release calls=%s, want one full release", got)
+			}
+			if runtime.startCalls != 1 || countCalls(runtime.calls, "clone") != 1 {
+				t.Errorf("calls=%v", runtime.calls)
+			}
+		})
+	}
+}
