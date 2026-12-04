@@ -91,7 +91,7 @@ func TestCancellationAPIColdReplayRemainsBoundAcrossRetry(t *testing.T) {
 func TestCancellationAPICompletionAndPendingAreDifferent(t *testing.T) {
 	s := newTestServer(t)
 	id := createTestTask(t, s)
-	spy := &apiCancellationSpy{result: store.ExecutionMaintenance{ID: "cancel-one", TaskID: id, AttemptID: "attempt-one", Outcome: "CANCELLED", State: "REQUESTED", CleanupState: "PENDING"}}
+	spy := &apiCancellationSpy{result: store.ExecutionMaintenance{ID: "cancel-one", TaskID: id, AttemptID: "attempt-one", RequestKey: "stable-key", Outcome: "CANCELLED", State: "REQUESTED", CleanupState: "PENDING"}}
 	if err := s.EnableTaskCancellation(spy); err != nil {
 		t.Fatal(err)
 	}

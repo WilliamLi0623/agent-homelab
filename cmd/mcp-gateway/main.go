@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -116,9 +117,23 @@ func validatePrivateListenAddress(address string) error {
 	if err != nil || strings.TrimSpace(host) == "" {
 		return fmt.Errorf("MCP gateway listen address must include a private host and port")
 	}
-	switch strings.Trim(host, "[]") {
-	case "0.0.0.0", "::", "*":
+	host = strings.Trim(host, "[]")
+	if host == "*" {
 		return fmt.Errorf("MCP gateway must not listen on all interfaces")
+	}
+	// Compare parsed addresses, not spellings: [::0], [0:0:0:0:0:0:0:0],
+	// [::ffff:0.0.0.0] and a zoned [::%eth0] all bind every interface.
+	if address, err := netip.ParseAddr(host); err == nil {
+		if address.WithZone("").Unmap().IsUnspecified() {
+			return fmt.Errorf("MCP gateway must not listen on all interfaces")
+		}
+		return nil
+	}
+	// A host that is not a canonical address but starts like a number (0,
+	// 0x0, 00.0.0.0, 0.0) is a legacy numeric form the system resolver may
+	// read as an address, including the wildcard. Refuse it as ambiguous.
+	if host[0] >= '0' && host[0] <= '9' && strings.Trim(strings.ToLower(host), "0123456789abcdefx.") == "" {
+		return fmt.Errorf("MCP gateway listen address must be a canonical address or a host name")
 	}
 	return nil
 }

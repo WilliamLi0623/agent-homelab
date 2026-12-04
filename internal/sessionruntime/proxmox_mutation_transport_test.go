@@ -37,12 +37,13 @@ func TestMutationTransportRejectsRedirectWithoutSecondArrival(t *testing.T) {
 				if !errors.Is(err, ErrOutcomeUnknown) || arrivals.Load() != 1 || callbackCalls.Load() != 0 {
 					t.Fatalf("redirect must remain ambiguous with one arrival and no caller redirect callback: err=%v arrivals=%d callbacks=%d", err, arrivals.Load(), callbackCalls.Load())
 				}
-				// Read policy and caller-owned client remain intact.
-				if err := runtime.request(context.Background(), http.MethodGet, "/mutation", nil, nil); err != nil {
-					t.Fatal(err)
+				// Reads refuse redirects too (no credential is resent), and the
+				// caller-owned client's callback is never consulted.
+				if err := runtime.request(context.Background(), http.MethodGet, "/mutation", nil, nil); err == nil || arrivals.Load() != 2 {
+					t.Fatalf("redirected read = %v arrivals=%d, want refusal after one more arrival", err, arrivals.Load())
 				}
-				if callbackCalls.Load() != 1 {
-					t.Fatal("read redirect policy changed")
+				if callbackCalls.Load() != 0 || client.CheckRedirect == nil {
+					t.Fatal("caller redirect callback was consulted or cleared")
 				}
 			})
 		}

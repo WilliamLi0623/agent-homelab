@@ -202,10 +202,11 @@ func (c *RemoteController) CallTool(ctx context.Context, name string, args json.
 		if err != nil {
 			return nil, err
 		}
-		if status != http.StatusCreated || !remoteID(message.ID) || message.Role != "user" || (message.TaskID != "" && message.TaskID != in.TaskID) {
+		// The receipt must itself name this task: ownership is never filled
+		// in from the caller's input.
+		if status != http.StatusCreated || !remoteID(message.ID) || message.Role != "user" || message.TaskID != in.TaskID || empty(message.CreatedAt) {
 			return nil, invalidRemoteReply()
 		}
-		message.TaskID = in.TaskID
 		return SendMessageResult{Message: message}, nil
 	case "continue_task":
 		var in continueTaskArguments
@@ -307,6 +308,11 @@ func (c *RemoteController) exchange(ctx context.Context, method, path string, in
 
 func validCancellationReply(c *CancellationIdentity, in cancelTaskArguments, status int) bool {
 	if c == nil || !remoteID(c.ID) || c.TaskID != in.TaskID || c.Outcome != "CANCELLED" || (c.AttemptID != "" && !remoteID(c.AttemptID)) || (in.ExpectedAttemptID != "" && c.AttemptID != in.ExpectedAttemptID) {
+		return false
+	}
+	// A keyed request is answered only by the receipt recorded under that key.
+	// A keyless request (compatibility) accepts the key the Controller assigned.
+	if (c.IdempotencyKey != "" && !remoteID(c.IdempotencyKey)) || (in.IdempotencyKey != "" && c.IdempotencyKey != in.IdempotencyKey) {
 		return false
 	}
 	if c.CleanupState != "PENDING" && c.CleanupState != "UNKNOWN" && c.CleanupState != "DONE" {

@@ -2,9 +2,11 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
@@ -29,6 +31,10 @@ type environmentConfig struct {
 	SessionBootstrap    *sessionruntime.BootstrapDriverConfig
 	SessionProxmoxToken string
 }
+
+// proxmoxExchangeTimeout bounds one worker Proxmox request and its reply. Task
+// completion is observed separately by polling, so one exchange is short.
+const proxmoxExchangeTimeout = 60 * time.Second
 
 func loadEnvironmentConfig() (environmentConfig, error) {
 	values := map[string]string{}
@@ -107,6 +113,11 @@ func loadEnvironmentConfig() (environmentConfig, error) {
 			Token:   values["PROXMOX_TOKEN"],
 			Pool:    strings.TrimSpace(os.Getenv("PROXMOX_POOL")),
 			Range:   capacity.VMIDRange{Min: controllerVMIDMin, Max: controllerVMIDMax},
+			// A finite deadline for every exchange, covering response headers
+			// and body: a stalled clone reply would otherwise hold the clone
+			// gate indefinitely. A deadline after submission is reported by
+			// the runtime as an unknown outcome, never as success.
+			Client: &http.Client{Timeout: proxmoxExchangeTimeout},
 		},
 		Kubernetes: k3s.KubernetesConfig{
 			BaseURL:         values["KUBERNETES_BASE_URL"],
