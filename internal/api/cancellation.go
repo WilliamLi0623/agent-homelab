@@ -97,6 +97,13 @@ func (s *Server) requestCancellation(w http.ResponseWriter, r *http.Request, com
 		writeJSON(w, 503, map[string]string{"error": "task cancellation is unavailable"})
 		return
 	}
+	// The receipt is attributable to this request only through its recorded
+	// key: a caller-supplied key must be the one the Controller recorded, and
+	// a receipt without a recorded key proves nothing.
+	if cancellation.RequestKey == "" || (input.IdempotencyKey != "" && cancellation.RequestKey != input.IdempotencyKey) {
+		writeJSON(w, 503, map[string]string{"error": "task cancellation readback is unavailable"})
+		return
+	}
 	if cancellation.ID == "" || cancellation.TaskID != r.PathValue("id") || cancellation.Outcome != "CANCELLED" || (input.ExpectedAttemptID != "" && cancellation.AttemptID != input.ExpectedAttemptID) || (cancellation.State == "SETTLED" && !cancellation.TerminalRecorded) {
 		writeJSON(w, 503, map[string]string{"error": "task cancellation readback is unavailable"})
 		return
@@ -112,7 +119,15 @@ func (s *Server) requestCancellation(w http.ResponseWriter, r *http.Request, com
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, status, struct {
-		Task         taskResponse               `json:"task"`
-		Cancellation store.ExecutionMaintenance `json:"cancellation"`
-	}{Task: toTaskResponse(task), Cancellation: cancellation})
+		Task         taskResponse        `json:"task"`
+		Cancellation cancellationReceipt `json:"cancellation"`
+	}{Task: toTaskResponse(task), Cancellation: cancellationReceipt{ExecutionMaintenance: cancellation, IdempotencyKey: cancellation.RequestKey}})
+}
+
+// cancellationReceipt is the public cancellation identity plus the request key
+// the Controller recorded for it (a caller's key, or the compatibility key it
+// assigned when the caller sent none), so a client can attribute the receipt.
+type cancellationReceipt struct {
+	store.ExecutionMaintenance
+	IdempotencyKey string `json:"idempotency_key"`
 }

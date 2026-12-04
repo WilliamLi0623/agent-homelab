@@ -2,10 +2,8 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -379,19 +377,15 @@ func classifySessionRuntimeError(err error) (int, string) {
 	}
 }
 
+// decodeOperatorBody accepts one strict object: exact, unique field names, no
+// nulls and exact types, so a destructive opt-in such as discard_workspace is
+// read only from one explicit Boolean.
 func decodeOperatorBody(writer http.ResponseWriter, request *http.Request, target any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 4<<10))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+	if err := decodeRequestBody(writer, request, 4<<10, target, bodyRules{rejectNull: true}); err != nil {
+		if errors.Is(err, errRequestBodyTooLarge) {
 			writeJSON(writer, http.StatusRequestEntityTooLarge, map[string]string{"error": "request_too_large"})
 			return false
 		}
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
-		return false
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return false
 	}

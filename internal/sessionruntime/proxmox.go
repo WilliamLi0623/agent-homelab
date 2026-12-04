@@ -48,8 +48,11 @@ type proxmoxHTTPError struct {
 	Body       string
 }
 
+// Error names the status only. Body is kept for internal classification and
+// never becomes printable text: an upstream reply can carry private
+// diagnostics that would otherwise reach Controller logs.
 func (e *proxmoxHTTPError) Error() string {
-	return fmt.Sprintf("Proxmox returned %s: %s", e.Status, e.Body)
+	return fmt.Sprintf("Proxmox returned HTTP %d", e.StatusCode)
 }
 
 func NewProxmoxRuntime(config ProxmoxConfig) (*ProxmoxRuntime, error) {
@@ -785,7 +788,14 @@ func (r *ProxmoxRuntime) request(ctx context.Context, method, path string, form 
 	if form != nil {
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	client := r.client
+	// No Session platform request follows a redirect, whatever its method: a
+	// redirect would resend the credential (possibly to another origin or over
+	// plain HTTP), and the second reply is not evidence from the configured
+	// endpoint. The 3xx reply is returned as it is and treated as a failure.
+	// The caller's client is copied, never modified.
+	refusing := *r.client
+	refusing.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := &refusing
 	if method != http.MethodGet {
 		// A caller-supplied RoundTripper may retry invisibly. Only the standard
 		// transport has a policy we can constrain before sending a mutation.
@@ -807,7 +817,6 @@ func (r *ProxmoxRuntime) request(ctx context.Context, method, path string, form 
 		}
 		mutationClient := *client
 		mutationClient.Transport = mutationTransport
-		mutationClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		client = &mutationClient
 		request.GetBody = nil
 	}
@@ -822,7 +831,7 @@ func (r *ProxmoxRuntime) request(ctx context.Context, method, path string, form 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 		if method != http.MethodGet && (response.StatusCode >= http.StatusInternalServerError || response.StatusCode < http.StatusBadRequest) {
-			return fmt.Errorf("%w: Proxmox %s %s returned %s: %s", ErrOutcomeUnknown, method, path, response.Status, strings.TrimSpace(string(message)))
+			return fmt.Errorf("%w: Proxmox %s %s returned HTTP %d", ErrOutcomeUnknown, method, path, response.StatusCode)
 		}
 		return &proxmoxHTTPError{StatusCode: response.StatusCode, Status: response.Status, Body: strings.TrimSpace(string(message))}
 	}

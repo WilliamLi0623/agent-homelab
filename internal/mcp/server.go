@@ -125,6 +125,9 @@ type CancellationIdentity struct {
 	Outcome      string `json:"outcome"`
 	State        string `json:"state"`
 	CleanupState string `json:"cleanup_state"`
+	// IdempotencyKey is the request key the Controller recorded for this
+	// cancellation; a keyed request accepts only a receipt that names it.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 type CancelTaskResult struct {

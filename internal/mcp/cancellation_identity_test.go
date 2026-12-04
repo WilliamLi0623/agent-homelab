@@ -21,7 +21,7 @@ func TestRemoteCancellationPreservesIdentityOnNewEndpoint(t *testing.T) {
 			t.Error("lost cancellation identity")
 		}
 		w.WriteHeader(202)
-		_, _ = w.Write([]byte(`{"task":` + remoteTaskFixture + `,"cancellation":{"id":"cancel-id","task_id":"task-a","attempt_id":"attempt-a","outcome":"CANCELLED","state":"REQUESTED","cleanup_state":"PENDING"}}`))
+		_, _ = w.Write([]byte(`{"task":` + remoteTaskFixture + `,"cancellation":{"id":"cancel-id","task_id":"task-a","attempt_id":"attempt-a","outcome":"CANCELLED","state":"REQUESTED","cleanup_state":"PENDING","idempotency_key":"cancel-a"}}`))
 	}))
 	defer upstream.Close()
 	client, err := NewRemoteController(upstream.URL, strings.Repeat("synthetic-", 5))
