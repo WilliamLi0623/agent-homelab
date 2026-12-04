@@ -145,6 +145,9 @@ func (c *ControllerClient) postJSON(ctx context.Context, path string, input, out
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		if controllerIntakePaused(response) {
+			return ErrIntakePaused
+		}
 		return fmt.Errorf("Controller request returned HTTP %d", response.StatusCode)
 	}
 	limited := io.LimitReader(response.Body, 1<<20)

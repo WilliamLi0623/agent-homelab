@@ -15,6 +15,9 @@ import (
 const (
 	defaultProtocolVersion = "2025-06-18"
 	maxTransportPayload    = 1 << 20
+	// maxRequestIDBytes bounds the client's JSON-RPC id, which every reply
+	// echoes, so that a reply's size budget does not depend on it.
+	maxRequestIDBytes = 256
 )
 
 var ErrUnauthorized = errors.New("MCP authentication failed")
@@ -153,6 +156,10 @@ func (t *Transport) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 		writeRPCError(writer, http.StatusBadRequest, input.ID, -32700, "Parse error")
 		return
 	}
+	if len(input.ID) > maxRequestIDBytes {
+		writeRPCError(writer, http.StatusOK, nil, -32600, "Invalid Request")
+		return
+	}
 	if input.JSONRPC != "2.0" || strings.TrimSpace(input.Method) == "" {
 		writeRPCError(writer, http.StatusOK, input.ID, -32600, "Invalid Request")
 		return
@@ -225,6 +232,12 @@ func (t *Transport) handle(request *http.Request, input rpcRequest, principal *P
 		if len(arguments) == 0 || string(arguments) == "null" {
 			arguments = json.RawMessage(`{}`)
 		}
+		if !receiptFitsEnvelope(params.Name, arguments, input.ID) {
+			// Refused before any effect: the receipt of this mutation could
+			// not be returned, and a lost receipt cannot be recovered by replay.
+			t.audit(principal, params.Name, auditError)
+			return toolCallResult{IsError: true, Content: []toolContent{{Type: "text", Text: "tool result would exceed the response size limit"}}}, nil
+		}
 		value, err := t.Server.CallTool(request.Context(), params.Name, arguments)
 		if err != nil {
 			t.audit(principal, params.Name, auditError)
@@ -276,6 +289,8 @@ func toolErrorText(err error) string {
 		return "invalid tool arguments"
 	case errors.Is(err, ErrUnknownTool):
 		return "unknown tool"
+	case errors.Is(err, ErrIntakePaused):
+		return "intake_paused: Controller intake is paused; nothing was recorded"
 	case errors.Is(err, ErrDispatcherUnavailable):
 		return "dispatcher unavailable"
 	case errors.Is(err, ErrContinuationUnavailable), errors.Is(err, store.ErrContinuationSenderUnavailable):
@@ -304,7 +319,12 @@ func writeRPCError(writer http.ResponseWriter, status int, id json.RawMessage, c
 
 func writeRPC(writer http.ResponseWriter, status int, response rpcResponse) {
 	encoded, err := json.Marshal(response)
-	if err != nil || len(encoded) > maxTransportPayload {
+	if err == nil && len(encoded)+1 > maxTransportPayload && response.Error == nil {
+		// A read whose reply is too large gets a bounded, explicit error
+		// rather than an empty server error.
+		encoded, err = json.Marshal(rpcResponse{JSONRPC: "2.0", ID: response.ID, Error: &rpcError{Code: -32603, Message: "Response exceeds the size limit"}})
+	}
+	if err != nil || len(encoded)+1 > maxTransportPayload {
 		writer.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -324,4 +344,31 @@ func responseID(id json.RawMessage) json.RawMessage {
 		return json.RawMessage("null")
 	}
 	return id
+}
+
+// receiptFitsEnvelope reports whether the receipt of a mutation that echoes its
+// input can be returned inside one MCP response. Only submit_task echoes
+// caller text (the objective, repository, base ref and key, escaped once in
+// the receipt and again as tool text). Server-assigned fields are budgeted at
+// their maximum accepted length. Arguments that do not decode are left to the
+// tool, which refuses them.
+func receiptFitsEnvelope(name string, arguments, id json.RawMessage) bool {
+	if name != "submit_task" {
+		return true
+	}
+	var in submitTaskArguments
+	if json.Unmarshal(arguments, &in) != nil {
+		return true
+	}
+	placeholder := strings.Repeat("x", 128)
+	receipt, err := json.Marshal(SubmitTaskResult{Task: Task{ID: placeholder, Repository: in.Repository, BaseRef: in.BaseRef, Objective: in.Objective, ExecutionClass: placeholder, State: placeholder}, Created: true, IdempotencyKey: in.IdempotencyKey})
+	if err != nil {
+		return false
+	}
+	result, err := json.Marshal(toolCallResult{Content: []toolContent{{Type: "text", Text: string(receipt)}}})
+	if err != nil {
+		return false
+	}
+	response, err := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: responseID(id), Result: result})
+	return err == nil && len(response)+1 <= maxTransportPayload
 }

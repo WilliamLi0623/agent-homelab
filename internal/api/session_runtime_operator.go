@@ -2,10 +2,8 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -89,20 +87,20 @@ func (s *Server) EnableSessionRuntimeOperator(token string) error {
 		return errors.New("Session operator token must differ from Controller principal tokens")
 	}
 	s.sessionOperatorToken = token
-	s.route("POST /internal/v1/session-runtimes", authSessionOperator, "", s.operatorOnly(s.createSessionRuntime))
+	s.intakeRoute("POST /internal/v1/session-runtimes", authSessionOperator, "", s.createSessionRuntime)
 	s.route("GET /internal/v1/session-runtimes/{session}/{epoch}", authSessionOperator, "", s.operatorOnly(s.readSessionRuntime))
 	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/stop", authSessionOperator, "", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		return s.sessionRuntime.Stop(ctx, sessionID, epochID)
 	})))
-	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/resume", authSessionOperator, "", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
+	s.intakeRoute("POST /internal/v1/session-runtimes/{session}/{epoch}/resume", authSessionOperator, "", s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		return s.sessionRuntime.Resume(ctx, sessionID, epochID)
-	})))
+	}))
 	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/delete", authSessionOperator, "", s.operatorOnly(s.deleteSessionRuntime))
 	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/reconcile", authSessionOperator, "", s.operatorOnly(s.sessionRuntimeAction(func(ctx context.Context, sessionID, epochID string) error {
 		_, err := s.sessionRuntime.Reconcile(ctx, sessionID, epochID)
 		return err
 	})))
-	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/replace", authSessionOperator, "", s.operatorOnly(s.replaceSessionRuntime))
+	s.intakeRoute("POST /internal/v1/session-runtimes/{session}/{epoch}/replace", authSessionOperator, "", s.replaceSessionRuntime)
 	return nil
 }
 
@@ -379,19 +377,15 @@ func classifySessionRuntimeError(err error) (int, string) {
 	}
 }
 
+// decodeOperatorBody accepts one strict object: exact, unique field names, no
+// nulls and exact types, so a destructive opt-in such as discard_workspace is
+// read only from one explicit Boolean.
 func decodeOperatorBody(writer http.ResponseWriter, request *http.Request, target any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 4<<10))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+	if err := decodeRequestBody(writer, request, 4<<10, target, bodyRules{rejectNull: true}); err != nil {
+		if errors.Is(err, errRequestBodyTooLarge) {
 			writeJSON(writer, http.StatusRequestEntityTooLarge, map[string]string{"error": "request_too_large"})
 			return false
 		}
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
-		return false
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return false
 	}

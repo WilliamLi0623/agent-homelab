@@ -22,7 +22,7 @@ func TestRemoteControllerRoutesEveryToolWithoutLocalState(t *testing.T) {
 		{"get_task", `{"task_id":"task-a"}`, "GET", "/v1/tasks/task-a", `{"task":` + remoteTaskFixture + `}`, 200},
 		{"start_attempt", `{"task_id":"task-a","profile":"worker"}`, "POST", "/v1/tasks/task-a/attempts", `{"task":` + remoteTaskFixture + `,"attempt":{"id":"attempt-a","number":1,"model_profile":"worker","state":"CREATED"}}`, 201},
 		{"retry_task", `{"task_id":"task-a"}`, "POST", "/v1/tasks/task-a/retry", `{"task":` + remoteTaskFixture + `,"attempt":{"id":"attempt-b","number":2,"model_profile":"worker","state":"CREATED"}}`, 201},
-		{"send_message", `{"task_id":"task-a","body":"hello"}`, "POST", "/v1/tasks/task-a/messages", `{"id":"message-a","role":"user","created_at":"2026-11-10T00:00:00Z"}`, 201},
+		{"send_message", `{"task_id":"task-a","body":"hello"}`, "POST", "/v1/tasks/task-a/messages", `{"id":"message-a","task_id":"task-a","role":"user","created_at":"2026-11-10T00:00:00Z"}`, 201},
 		{"continue_task", `{"task_id":"task-a","attempt_id":"attempt-a","body":"continue","idempotency_key":"same-key"}`, "POST", "/v1/tasks/task-a/turns", `{"id":"turn-a","task_id":"task-a","attempt_id":"attempt-a","idempotency_key":"same-key","state":"DELIVERED"}`, 202},
 		{"cancel_task", `{"task_id":"task-a"}`, "POST", "/v1/tasks/task-a/cancellations", `{"task":` + remoteTaskFixture + `,"cancellation":{"id":"cancel-a","task_id":"task-a","outcome":"CANCELLED","state":"REQUESTED","cleanup_state":"PENDING"}}`, 202},
 		{"get_task_events", `{"task_id":"task-a"}`, "GET", "/v1/tasks/task-a/events", `{"events":[{"id":"event-a","type":"task.created","created_at":"2026-11-10T00:00:00Z","payload":"do-not-forward"}]}`, 200},

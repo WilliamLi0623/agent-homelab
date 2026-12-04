@@ -8,10 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/controllerauth"
@@ -83,6 +83,10 @@ type Server struct {
 	mux                    *routeMux
 	requestAuth            *controllerauth.Authenticator
 	authAudit              *requestAuthAudit
+	// intakePaused refuses every work-creating route (see intakeRoute). It
+	// is set from deployment configuration before serving and never cleared.
+	intakePaused atomic.Bool
+	intakeRoutes []string
 }
 
 type createTaskRequest struct {
@@ -113,8 +117,9 @@ type listTasksResponse struct {
 }
 
 type statusResponse struct {
-	Controller string `json:"controller"`
-	Tasks      int    `json:"tasks"`
+	Controller   string `json:"controller"`
+	Tasks        int    `json:"tasks"`
+	IntakePaused bool   `json:"intake_paused"`
 }
 
 type messageRequest struct {
@@ -249,21 +254,21 @@ func NewServerWithRoutingStateAndRoutesAndSessionRuntime(database *store.Store, 
 	server.route("GET /v1/health", authPublic, "", server.health)
 	server.route("GET /v1/ready", authPublic, "", server.ready)
 	server.route("GET /v1/status", authPrincipal, "read", server.status)
-	server.route("POST /v1/tasks", authPrincipal, "task-write", server.createTask)
+	server.intakeRoute("POST /v1/tasks", authPrincipal, "task-write", server.createTask)
 	server.route("GET /v1/tasks", authPrincipal, "read", server.listTasks)
 	server.route("GET /v1/tasks/{id}", authPrincipal, "read", server.getTask)
 	server.route("GET /v1/tasks/{id}/attempts", authPrincipal, "read", server.listAttempts)
-	server.route("POST /v1/tasks/{id}/messages", authPrincipal, "task-write", server.appendMessage)
-	server.route("POST /v1/tasks/{id}/turns", authPrincipal, "turn", server.continueTask)
+	server.intakeRoute("POST /v1/tasks/{id}/messages", authPrincipal, "task-write", server.appendMessage)
+	server.intakeRoute("POST /v1/tasks/{id}/turns", authPrincipal, "turn", server.continueTask)
 	server.route("GET /v1/tasks/{id}/messages", authPrincipal, "read", server.listMessages)
 	server.route("GET /v1/tasks/{id}/events", authPrincipal, "read", server.listEvents)
 	server.route("GET /v1/tasks/{id}/events/stream", authPrincipal, "read", server.streamEvents)
 	server.route("POST /v1/tasks/{id}/cancel", authPrincipal, "task-cancel", server.cancelTask)
 	server.route("POST /v1/tasks/{id}/cancellations", authPrincipal, "task-cancel", server.createCancellation)
-	server.route("POST /v1/tasks/{id}/attempts", authPrincipal, "attempt-write", server.startAttempt)
-	server.route("POST /v1/tasks/{id}/dispatch", authPrincipal, "dispatch", server.dispatchTask)
+	server.intakeRoute("POST /v1/tasks/{id}/attempts", authPrincipal, "attempt-write", server.startAttempt)
+	server.intakeRoute("POST /v1/tasks/{id}/dispatch", authPrincipal, "dispatch", server.dispatchTask)
 	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/complete", authPrincipal, "complete", server.completeAttempt)
-	server.route("POST /v1/tasks/{id}/retry", authPrincipal, "attempt-write", server.retryTask)
+	server.intakeRoute("POST /v1/tasks/{id}/retry", authPrincipal, "attempt-write", server.retryTask)
 	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/reconcile", authTaskRecovery, "", server.taskRecoveryOnly(server.reconcileAttempt))
 	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/release/reconcile", authTaskRecovery, "", server.taskRecoveryOnly(server.reconcileRelease))
 	server.route("GET /v1/tasks/{id}/attempts/{attemptID}/recovery", authTaskRecovery, "", server.taskRecoveryOnly(server.observeRecovery))
@@ -323,9 +328,11 @@ func (s *Server) completeAttempt(writer http.ResponseWriter, request *http.Reque
 		return
 	}
 	var input completeRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil || len(input.ValidationCommand) == 0 {
+	if err := decodeRequestBody(writer, request, 1<<20, &input, bodyRules{}); err != nil {
+		writeBodyError(writer, err, "validation_command is required")
+		return
+	}
+	if len(input.ValidationCommand) == 0 {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "validation_command is required"})
 		return
 	}
@@ -354,20 +361,9 @@ func (s *Server) setRoutingState(writer http.ResponseWriter, request *http.Reque
 		return
 	}
 
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 4<<10))
-	decoder.DisallowUnknownFields()
 	var input routingStateRequest
-	if err := decoder.Decode(&input); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeJSON(writer, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
-			return
-		}
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid routing state request"})
-		return
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid routing state request"})
+	if err := decodeRequestBody(writer, request, 4<<10, &input, bodyRules{}); err != nil {
+		writeBodyError(writer, err, "invalid routing state request")
 		return
 	}
 	observedAt, err := time.Parse(time.RFC3339Nano, input.ObservedAt)
@@ -412,9 +408,11 @@ func (s *Server) dispatchTask(writer http.ResponseWriter, request *http.Request)
 		return
 	}
 	var input dispatchRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil || strings.TrimSpace(input.AttemptID) == "" || strings.TrimSpace(input.Prompt) == "" || len(input.ValidationCommand) == 0 {
+	if err := decodeRequestBody(writer, request, 1<<20, &input, bodyRules{}); err != nil {
+		writeBodyError(writer, err, "attempt_id, prompt, and validation_command are required")
+		return
+	}
+	if strings.TrimSpace(input.AttemptID) == "" || strings.TrimSpace(input.Prompt) == "" || len(input.ValidationCommand) == 0 {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "attempt_id, prompt, and validation_command are required"})
 		return
 	}
@@ -562,24 +560,9 @@ func (s *Server) observeRecovery(writer http.ResponseWriter, request *http.Reque
 	writeJSON(writer, http.StatusOK, response)
 }
 
-// decodeSingleJSONObject decodes exactly one JSON value from a privileged
-// request body. Only whitespace may follow it: trailing garbage, a second
-// value or over-limit trailing data fail before any state is written.
-func decodeSingleJSONObject(decoder *json.Decoder, target any) error {
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return errors.New("request body must be a single JSON object")
-	}
-	return nil
-}
-
 func (s *Server) reconcileAttempt(writer http.ResponseWriter, request *http.Request) {
 	var input reconcileAttemptRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decodeSingleJSONObject(decoder, &input); err != nil {
+	if err := decodeRequestBody(writer, request, 1<<20, &input, bodyRules{}); err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid reconciliation request"})
 		return
 	}
@@ -614,9 +597,7 @@ func (s *Server) reconcileRelease(writer http.ResponseWriter, request *http.Requ
 		return
 	}
 	var input reconcileReleaseRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decodeSingleJSONObject(decoder, &input); err != nil || input.VMID < 3000 || input.VMID > 3899 || strings.TrimSpace(input.Generation) == "" || strings.TrimSpace(input.KubeNode) == "" || strings.TrimSpace(input.Proof) == "" || len(input.Proof) > 2048 {
+	if err := decodeRequestBody(writer, request, 1<<20, &input, bodyRules{}); err != nil || input.VMID < 3000 || input.VMID > 3899 || strings.TrimSpace(input.Generation) == "" || strings.TrimSpace(input.KubeNode) == "" || strings.TrimSpace(input.Proof) == "" || len(input.Proof) > 2048 {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "vmid, generation, kube_node, and proof are required and valid"})
 		return
 	}
@@ -698,13 +679,9 @@ func (s *Server) reconcileRelease(writer http.ResponseWriter, request *http.Requ
 
 func (s *Server) startAttempt(writer http.ResponseWriter, request *http.Request) {
 	var input startAttemptRequest
-	if request.Body != nil {
-		decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid attempt request"})
-			return
-		}
+	if err := decodeRequestBody(writer, request, 1<<20, &input, bodyRules{allowEmpty: true}); err != nil {
+		writeBodyError(writer, err, "invalid attempt request")
+		return
 	}
 	profile, err := workerRoleMarker(input.Profile, input.ModelProfile)
 	if err != nil {
@@ -735,13 +712,9 @@ func (s *Server) startAttempt(writer http.ResponseWriter, request *http.Request)
 }
 func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 	var input startAttemptRequest
-	if request.Body != nil {
-		decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid retry request"})
-			return
-		}
+	if err := decodeRequestBody(writer, request, 1<<20, &input, bodyRules{allowEmpty: true}); err != nil {
+		writeBodyError(writer, err, "invalid retry request")
+		return
 	}
 	if _, err := workerRoleMarker(input.Profile, input.ModelProfile); err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "unsupported worker role"})
@@ -793,9 +766,11 @@ func (s *Server) continueTask(writer http.ResponseWriter, request *http.Request)
 		return
 	}
 	var input continuationRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil || strings.TrimSpace(input.AttemptID) == "" || strings.TrimSpace(input.Body) == "" || strings.TrimSpace(input.IdempotencyKey) == "" {
+	if err := decodeRequestBody(writer, request, 1<<20, &input, bodyRules{}); err != nil {
+		writeBodyError(writer, err, "attempt_id, body, and idempotency_key are required")
+		return
+	}
+	if strings.TrimSpace(input.AttemptID) == "" || strings.TrimSpace(input.Body) == "" || strings.TrimSpace(input.IdempotencyKey) == "" {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "attempt_id, body, and idempotency_key are required"})
 		return
 	}
@@ -845,7 +820,11 @@ func toContinuationResponse(continuation store.TaskContinuation) continuationRes
 
 func (s *Server) appendMessage(writer http.ResponseWriter, request *http.Request) {
 	var input messageRequest
-	if err := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20)).Decode(&input); err != nil || strings.TrimSpace(input.Body) == "" {
+	if err := decodeRequestBody(writer, request, 1<<20, &input, bodyRules{}); err != nil {
+		writeBodyError(writer, err, "message body is required")
+		return
+	}
+	if strings.TrimSpace(input.Body) == "" {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "message body is required"})
 		return
 	}
@@ -1026,7 +1005,7 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 }
 
 func (s *Server) health(writer http.ResponseWriter, _ *http.Request) {
-	writeJSON(writer, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(writer, http.StatusOK, map[string]string{"status": "ok", "intake": s.intakeState()})
 }
 
 func (s *Server) ready(writer http.ResponseWriter, _ *http.Request) {
@@ -1043,15 +1022,13 @@ func (s *Server) status(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "read controller status failed"})
 		return
 	}
-	writeJSON(writer, http.StatusOK, statusResponse{Controller: "ok", Tasks: len(tasks)})
+	writeJSON(writer, http.StatusOK, statusResponse{Controller: "ok", Tasks: len(tasks), IntakePaused: s.IntakePaused()})
 }
 
 func (s *Server) createTask(writer http.ResponseWriter, request *http.Request) {
 	var input createTaskRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid task request"})
+	if err := decodeRequestBody(writer, request, 1<<20, &input, bodyRules{}); err != nil {
+		writeBodyError(writer, err, "invalid task request")
 		return
 	}
 	if _, err := workerRoleMarker(input.Profile, input.ModelProfile); err != nil {

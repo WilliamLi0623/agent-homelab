@@ -16,7 +16,10 @@ type ObservationReport struct {
 	Completed int
 	Failed    int
 	Unknown   int
-	Errors    []error
+	// Paused counts attempts whose initial worker turn was withheld because
+	// Controller intake is paused. It is not an error: nothing was sent.
+	Paused int
+	Errors []error
 }
 
 // ObservationLoop polls durable dispatch specifications. It is deliberately
@@ -66,6 +69,8 @@ func (l *ObservationLoop) RunOnce(ctx context.Context) (ObservationReport, error
 			}
 			report.Failed++
 			report.Errors = append(report.Errors, fmt.Errorf("attempt %s: %w", spec.AttemptID, err))
+		case errors.Is(err, k3s.ErrIntakePaused):
+			report.Paused++
 		case errors.Is(err, k3s.ErrUnknown), errors.Is(err, k3s.ErrUnknownUnresolved):
 			report.Unknown++
 			report.Errors = append(report.Errors, fmt.Errorf("attempt %s: %w", spec.AttemptID, err))
