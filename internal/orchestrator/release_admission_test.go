@@ -57,7 +57,7 @@ func newAdmissionFixture(t *testing.T, deleteReply func(deletes int, jobID strin
 			}
 			return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"`+task.ID+`","attempt_id":"`+attempt.ID+`","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"`+jobID+`","uid":"original-uid"}]}}]}`)
 		case jobGone(int(deletes.Load())):
-			return syntheticReply(404, `{}`)
+			return kubeNotFoundReply(r)
 		}
 		return syntheticReply(200, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+name+`","uid":"original-uid","labels":{"task_id":"`+task.ID+`","attempt_id":"`+attempt.ID+`","executor":"k3s"}},"status":{"active":1}}`)
 	})}})
@@ -279,7 +279,7 @@ func TestNativeReleaseDeletesAPodOncePerDrainIntent(t *testing.T) {
 		if lists.Add(1) > 3 {
 			return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`)
 		}
-		return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}]}`)
+		return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"spec":{"nodeName":"`+f.claim.KubeNode+`"},"status":{"phase":"Running"}}]}`)
 	})}})
 	err := f.adapter(&podDrainOps{runtime: runtime}).Release(context.Background(), f.claim)
 	if deletes.Load() != 1 || err != nil {
@@ -329,7 +329,7 @@ func TestCompletedReleaseWithoutAJobKeepsCreationClosed(t *testing.T) {
 	var posts atomic.Int32
 	runtime := k3s.NewKubernetesRuntime(k3s.KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", WorkerImage: "worker", ServiceAccount: "worker", Token: "synthetic", HTTPClient: &http.Client{Transport: syntheticTransport(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
-			return syntheticReply(404, `{}`)
+			return kubeNotFoundReply(r)
 		}
 		posts.Add(1)
 		return syntheticReply(201, `{}`)

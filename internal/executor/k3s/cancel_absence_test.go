@@ -22,7 +22,7 @@ func TestCancelMalformedReplyCannotMasqueradeAsNotFound(t *testing.T) {
 				if r.Method == http.MethodDelete {
 					deletes.Add(1)
 					if phase == "cancel-reply" {
-						w.Write([]byte(`{"kind":"Status","status":"Success","details":{"name":"job","uid":"original-uid"},"HTTP 404":0,"HTTP 404":1}`))
+						w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Success","details":{"name":"job","uid":"original-uid"},"HTTP 404":0,"HTTP 404":1}`))
 						return
 					}
 					w.WriteHeader(500)
@@ -31,8 +31,7 @@ func TestCancelMalformedReplyCannotMasqueradeAsNotFound(t *testing.T) {
 				}
 				if badRead.Load() {
 					if phase == "actual-404-control" {
-						w.WriteHeader(404)
-						w.Write([]byte(`{}`))
+						writeNotFound(w, r)
 						return
 					}
 					w.Write([]byte(`{"HTTP 404":0,"HTTP 404":1}`))

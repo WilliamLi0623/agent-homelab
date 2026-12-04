@@ -70,7 +70,7 @@ func TestCreateJobMalformedSuccessBodyFencesAttemptAndIsNotReplayed(t *testing.T
 	handles := &fakeHandles{}
 	e := New(ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		posts++
 		return ambiguousReply(201, `{"metadata":`), nil

@@ -29,7 +29,7 @@ func TestP18CreateJobLostResponseIsUnknownAndRetryDoesNotPostAgain(t *testing.T)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			if !created.Load() {
-				w.WriteHeader(http.StatusNotFound)
+				writeNotFound(w, r)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -109,7 +109,7 @@ func TestP18CrashBetweenJobCreateAndHandleRecordAdoptsExistingJob(t *testing.T) 
 		defer mu.Unlock()
 		if r.Method == http.MethodGet {
 			if accepted == nil {
-				w.WriteHeader(http.StatusNotFound)
+				writeNotFound(w, r)
 				return
 			}
 			_, _ = w.Write(accepted)

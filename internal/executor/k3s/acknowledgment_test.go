@@ -152,7 +152,7 @@ func TestAnIdentityFreeCreationReplyKeepsTheIntentUnknown(t *testing.T) {
 			posts := 0
 			runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
 				if r.Method == http.MethodGet {
-					return ambiguousReply(404, `{}`), nil
+					return notFoundFor(r), nil
 				}
 				posts++
 				return ambiguousReply(201, strings.ReplaceAll(body, "NAME", jobName(request.TaskID, request.AttemptID))), nil
@@ -171,7 +171,7 @@ func TestACompleteCreationReplyResolvesTheIntent(t *testing.T) {
 	request := f.createFixture(t)
 	runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		labels := routeLabels(*request.Route)
 		labels["task_id"], labels["attempt_id"], labels["executor"] = request.TaskID, request.AttemptID, executorName
@@ -193,7 +193,7 @@ func TestVerifyNodeRemovedOnlyObserves(t *testing.T) {
 		if r.Method == http.MethodGet {
 			gets++
 			if gets > 2 {
-				return ambiguousReply(404, `{}`), nil
+				return notFoundFor(r), nil
 			}
 			return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node"}}`), nil
 		}

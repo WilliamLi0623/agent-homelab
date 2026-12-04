@@ -172,11 +172,11 @@ func (c *reviewCluster) roundTrip(r *http.Request) (*http.Response, error) {
 	case c.cleanup && strings.Contains(path, "/nodes/"):
 		name := path[strings.LastIndex(path, "/")+1:]
 		if r.Method == http.MethodPatch {
-			write(map[string]any{"kind": "Node", "metadata": map[string]string{"name": name}, "spec": map[string]bool{"unschedulable": true}})
+			write(map[string]any{"kind": "Node", "apiVersion": "v1", "metadata": map[string]string{"name": name}, "spec": map[string]bool{"unschedulable": true}})
 		} else if r.Method == http.MethodDelete {
-			write(map[string]any{"kind": "Node", "metadata": map[string]string{"name": name}})
+			write(map[string]any{"kind": "Node", "apiVersion": "v1", "metadata": map[string]string{"name": name}})
 		} else {
-			w.WriteHeader(404)
+			writeKubeNotFound(w, r)
 		}
 	case c.cleanup && path == "/api/v1/pods":
 		items := []any{}
@@ -194,14 +194,14 @@ func (c *reviewCluster) roundTrip(r *http.Request) (*http.Response, error) {
 			break
 		}
 		c.jobGone = true
-		write(map[string]any{"kind": "Status", "status": "Success", "details": map[string]any{"name": m["name"], "uid": m["uid"]}})
+		write(map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Success", "details": map[string]any{"name": m["name"], "uid": m["uid"]}})
 	case c.cleanup && c.jobGone && strings.Contains(path, "/jobs/"):
-		w.WriteHeader(404)
+		writeKubeNotFound(w, r)
 	case c.cleanup && strings.Contains(path, "/pods/") && r.Method == http.MethodDelete:
 		c.podGone = true
-		write(map[string]any{"kind": "Pod", "metadata": map[string]string{"name": path[strings.LastIndex(path, "/")+1:], "uid": c.podUID, "namespace": "test"}})
+		write(map[string]any{"kind": "Pod", "apiVersion": "v1", "metadata": map[string]string{"name": path[strings.LastIndex(path, "/")+1:], "uid": c.podUID, "namespace": "test"}})
 	case c.cleanup && c.podGone && strings.Contains(path, "/pods/"):
-		w.WriteHeader(404)
+		writeKubeNotFound(w, r)
 	case c.cleanup && c.podGone && strings.HasSuffix(path, "/pods"):
 		write(map[string]any{"kind": "PodList", "apiVersion": "v1", "items": []any{}})
 	default:

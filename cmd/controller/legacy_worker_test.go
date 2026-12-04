@@ -97,7 +97,7 @@ func TestLegacyWorkerOptInPropagatesOnlyExplicitControllerConfiguration(t *testi
 					var methods []string
 					config.Kubernetes.HTTPClient = &http.Client{Transport: legacyWorkerTransport(func(r *http.Request) (*http.Response, error) {
 						methods = append(methods, r.Method)
-						status, body := http.StatusNotFound, "{}"
+						status, body := http.StatusNotFound, legacyNotFoundBody(r.URL.Path)
 						switch r.Method {
 						case http.MethodGet:
 						case http.MethodPost:
@@ -186,4 +186,12 @@ func TestLegacyWorkerOptInPropagatesOnlyExplicitControllerConfiguration(t *testi
 			}
 		})
 	}
+}
+
+// legacyNotFoundBody is the API server's NotFound Status for the Job a
+// request path names; the k3s runtime accepts a 404 as absence only with it.
+func legacyNotFoundBody(path string) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	encoded, _ := json.Marshal(map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404, "details": map[string]any{"name": parts[len(parts)-1], "group": "batch", "kind": "jobs"}})
+	return string(encoded)
 }

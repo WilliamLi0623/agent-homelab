@@ -611,9 +611,10 @@ func (r *KubernetesRuntime) cancel(ctx context.Context, id, taskID, attemptID st
 // objectReply is the part of a Kubernetes reply to a mutation that carries
 // identity: the object itself, or the Status of a deletion.
 type objectReply struct {
-	Kind     string          `json:"kind"`
-	Status   json.RawMessage `json:"status"`
-	Metadata struct {
+	Kind       string          `json:"kind"`
+	APIVersion string          `json:"apiVersion"`
+	Status     json.RawMessage `json:"status"`
+	Metadata   struct {
 		Name      string `json:"name"`
 		UID       string `json:"uid"`
 		Namespace string `json:"namespace"`
@@ -627,15 +628,29 @@ type objectReply struct {
 	} `json:"spec"`
 }
 
+// kindAPIVersion is the only API version whose objects of kind this runtime
+// accepts as evidence: core/v1 Pods and Nodes, batch/v1 Jobs.
+func kindAPIVersion(kind string) string {
+	switch kind {
+	case "Pod", "Node":
+		return "v1"
+	case "Job":
+		return "batch/v1"
+	}
+	return ""
+}
+
 // acknowledgesDeletion reports whether reply identifies the deletion of the
 // object name of the given kind (and uid, when the request was bound to one):
-// the deleted object itself, of exactly that kind, or a successful Status that
-// names it. An object of another kind proves nothing about this deletion.
+// the deleted object itself, of exactly that kind and API version, or a
+// successful v1 Status that names it. An object of another kind or version, or
+// one that omits its version, proves nothing about this deletion.
 func (reply objectReply) acknowledgesDeletion(kind, namespace, name, uid string) bool {
 	if reply.Kind == "Status" {
-		return string(reply.Status) == `"Success"` && reply.Details.Name == name && (uid == "" || reply.Details.UID == uid)
+		return reply.APIVersion == "v1" && string(reply.Status) == `"Success"` && reply.Details.Name == name && (uid == "" || reply.Details.UID == uid)
 	}
-	return kind != "" && reply.Kind == kind && sameNamespace(reply.Metadata.Namespace, namespace) && reply.Metadata.Name == name && (uid == "" || reply.Metadata.UID == uid)
+	version := kindAPIVersion(kind)
+	return version != "" && reply.Kind == kind && reply.APIVersion == version && sameNamespace(reply.Metadata.Namespace, namespace) && reply.Metadata.Name == name && (uid == "" || reply.Metadata.UID == uid)
 }
 
 // deleteWithUID deletes the object name, bound to uid, and succeeds only when
@@ -688,7 +703,9 @@ func (r *KubernetesRuntime) collectResult(ctx context.Context, id, taskID, attem
 	// A successful result requires worker stdout to contain commit_sha; this adapter never fabricates it.
 	data, err := r.read(ctx, http.MethodGet, r.podProxyPath(pod, "result"))
 	if err != nil {
-		if isNotFound(err) {
+		// The worker's own 404 (no result yet) is not Kubernetes absence
+		// evidence; it only reports that the result is not available.
+		if httpStatus(err) == http.StatusNotFound {
 			return Result{}, ErrWorkerNotReady
 		}
 		return Result{}, err
@@ -803,6 +820,8 @@ func (r *KubernetesRuntime) path(p string) string {
 	return strings.TrimRight(r.config.BaseURL, "/") + "/" + strings.TrimLeft(p, "/")
 }
 func (r *KubernetesRuntime) read(ctx context.Context, method, endpoint string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, kubernetesRequestTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
 	if err != nil {
 		return nil, unknown(err)
@@ -819,6 +838,10 @@ func (r *KubernetesRuntime) read(ctx context.Context, method, endpoint string) (
 	if readErr != nil {
 		return nil, unknown(readErr)
 	}
+	if ctx.Err() != nil {
+		// A reply completed after the request's deadline is not evidence.
+		return nil, unknown(ctx.Err())
+	}
 	if len(body) > maxMutationReplyBytes {
 		return nil, fmt.Errorf("%w: Kubernetes read reply exceeds the bound", ErrUnknown)
 	}
@@ -826,14 +849,22 @@ func (r *KubernetesRuntime) read(ctx context.Context, method, endpoint string) (
 		return nil, fmt.Errorf("%w: Kubernetes redirect refused", ErrUnknown)
 	}
 	if resp.StatusCode >= 400 {
-		return nil, statusError(resp.StatusCode, body)
+		// A worker proxy reply is never Kubernetes absence evidence.
+		return nil, &kubernetesHTTPError{code: resp.StatusCode}
 	}
 	return body, nil
 }
 
-// maxMutationReplyBytes bounds the reply to a mutation: the replies that carry
-// identity are a few kilobytes, and an oversized body proves nothing.
+// maxMutationReplyBytes bounds every Kubernetes reply, success or error: the
+// replies that carry identity are a few kilobytes, and an oversized body
+// proves nothing.
 const maxMutationReplyBytes = 1 << 20
+
+// kubernetesRequestTimeout bounds one Kubernetes API request including its
+// reply body, whatever deadline the caller supplied (a shorter caller
+// deadline still wins). Without it a stalled API server holds the caller,
+// and every serial observation behind it, forever.
+const kubernetesRequestTimeout = 30 * time.Second
 
 func (r *KubernetesRuntime) doJSON(ctx context.Context, method, endpoint string, input any, output any) error {
 	return r.exchange(ctx, method, endpoint, input, output, method != http.MethodGet)
@@ -844,6 +875,8 @@ func (r *KubernetesRuntime) doJSON(ctx context.Context, method, endpoint string,
 // key: a reply used as evidence of identity or of an effect must not be
 // readable two ways. Mutations are always strict.
 func (r *KubernetesRuntime) exchange(ctx context.Context, method, endpoint string, input any, output any, strict bool) error {
+	ctx, cancel := context.WithTimeout(ctx, kubernetesRequestTimeout)
+	defer cancel()
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -872,24 +905,15 @@ func (r *KubernetesRuntime) exchange(ctx context.Context, method, endpoint strin
 	}
 	defer resp.Body.Close()
 	mutation := method != http.MethodGet
-	reader := io.Reader(resp.Body)
-	if mutation || strict {
-		reader = io.LimitReader(resp.Body, maxMutationReplyBytes+1)
-	}
-	data, err := io.ReadAll(reader)
+	// Every reply is read through the bound, including error replies and
+	// non-strict reads: the bound is checked before the status is used.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMutationReplyBytes+1))
 	if err != nil {
 		return unknown(err)
 	}
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return fmt.Errorf("%w: Kubernetes redirect refused", ErrUnknown)
-	}
-	// A mutation whose response is a server error or an undecodable success
-	// may have been applied: its outcome is unknown, not a rejection.
-	if resp.StatusCode >= 400 {
-		if mutation && resp.StatusCode >= 500 {
-			return fmt.Errorf("%w: %w", ErrUnknown, statusError(resp.StatusCode, data))
-		}
-		return statusError(resp.StatusCode, data)
+	if ctx.Err() != nil {
+		// A reply completed after the request's deadline is not evidence.
+		return unknown(ctx.Err())
 	}
 	// Parser and decoder errors can contain upstream field names or values.
 	// Return only fixed diagnostics, without retaining a raw cause to unwrap.
@@ -899,8 +923,19 @@ func (r *KubernetesRuntime) exchange(ctx context.Context, method, endpoint strin
 		}
 		return fmt.Errorf("Kubernetes %s reply %s", method, reason)
 	}
-	if (strict || mutation) && len(data) > maxMutationReplyBytes {
+	if len(data) > maxMutationReplyBytes {
 		return unproven("is oversized")
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w: Kubernetes redirect refused", ErrUnknown)
+	}
+	// A mutation whose response is a server error or an undecodable success
+	// may have been applied: its outcome is unknown, not a rejection.
+	if resp.StatusCode >= 400 {
+		if mutation && resp.StatusCode >= 500 {
+			return fmt.Errorf("%w: %w", ErrUnknown, r.statusError(resp.StatusCode, data, endpoint))
+		}
+		return r.statusError(resp.StatusCode, data, endpoint)
 	}
 	if strict && len(data) != 0 {
 		if err := jsonstrict.Check(data); err != nil {
@@ -916,22 +951,94 @@ func (r *KubernetesRuntime) exchange(ctx context.Context, method, endpoint strin
 }
 func unknown(err error) error { return fmt.Errorf("%w: transport failure", ErrUnknown) }
 
-// kubernetesHTTPError records the transport's status, rather than trusting
-// text from a response body or a decoding error as evidence of absence.
+// kubernetesHTTPError records the transport's status. absent is set only for
+// a 404 whose body is the API server's NotFound Status for exactly the
+// resource the request named; no other text is retained.
 type kubernetesHTTPError struct {
-	code int
+	code   int
+	absent bool
 }
 
 func (err *kubernetesHTTPError) Error() string {
 	return fmt.Sprintf("Kubernetes API returned HTTP %d", err.code)
 }
 
-func statusError(code int, body []byte) error {
-	return &kubernetesHTTPError{code: code}
+func (r *KubernetesRuntime) statusError(code int, body []byte, endpoint string) error {
+	return &kubernetesHTTPError{code: code, absent: code == http.StatusNotFound && r.notFoundStatusFor(endpoint, body)}
 }
+
+// namedResource maps a request URL built by path() to the single named object
+// it addresses: its resource (plural, as a Status names it), API group and
+// name. Lists, sub-resources and proxy paths name no single object.
+func (r *KubernetesRuntime) namedResource(endpoint string) (resource, group, name string, ok bool) {
+	prefix := strings.TrimRight(r.config.BaseURL, "/") + "/"
+	if !strings.HasPrefix(endpoint, prefix) {
+		return "", "", "", false
+	}
+	relative := strings.TrimPrefix(endpoint, prefix)
+	if strings.ContainsAny(relative, "?#") {
+		return "", "", "", false
+	}
+	parts := strings.Split(relative, "/")
+	for i, part := range parts {
+		unescaped, err := url.PathUnescape(part)
+		if err != nil || unescaped == "" {
+			return "", "", "", false
+		}
+		parts[i] = unescaped
+	}
+	switch {
+	case len(parts) == 4 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "nodes":
+		return "nodes", "", parts[3], true
+	case len(parts) == 6 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "namespaces" && parts[4] == "pods":
+		return "pods", "", parts[5], true
+	case len(parts) == 7 && parts[0] == "apis" && parts[1] == "batch" && parts[2] == "v1" && parts[3] == "namespaces" && parts[5] == "jobs":
+		return "jobs", "batch", parts[6], true
+	}
+	return "", "", "", false
+}
+
+// notFoundStatusFor reports whether body is the Kubernetes NotFound Status for
+// the object endpoint names. A 404 from anything else (a proxy, an ingress,
+// an empty or foreign body) is not evidence that the object is absent.
+func (r *KubernetesRuntime) notFoundStatusFor(endpoint string, body []byte) bool {
+	resource, group, name, ok := r.namedResource(endpoint)
+	if !ok || len(body) == 0 || jsonstrict.Check(body) != nil {
+		return false
+	}
+	var status struct {
+		Kind       string `json:"kind"`
+		APIVersion string `json:"apiVersion"`
+		Status     string `json:"status"`
+		Reason     string `json:"reason"`
+		Code       int    `json:"code"`
+		Details    struct {
+			Name  string `json:"name"`
+			Group string `json:"group"`
+			Kind  string `json:"kind"`
+		} `json:"details"`
+	}
+	if json.Unmarshal(body, &status) != nil {
+		return false
+	}
+	return status.Kind == "Status" && status.APIVersion == "v1" && status.Status == "Failure" && status.Reason == "NotFound" && status.Code == http.StatusNotFound &&
+		status.Details.Name == name && status.Details.Kind == resource && status.Details.Group == group
+}
+
+// isNotFound is absence evidence: a 404 that carried the NotFound Status for
+// the requested object. A bare 404 is an ordinary refusal and proves nothing.
 func isNotFound(err error) bool {
 	var status *kubernetesHTTPError
-	return errors.As(err, &status) && status.code == http.StatusNotFound
+	return errors.As(err, &status) && status.code == http.StatusNotFound && status.absent
+}
+
+// httpStatus is the HTTP status a runtime error carries, 0 when none.
+func httpStatus(err error) int {
+	var status *kubernetesHTTPError
+	if errors.As(err, &status) {
+		return status.code
+	}
+	return 0
 }
 func sameLabels(got, want map[string]string) bool {
 	for k, v := range want {

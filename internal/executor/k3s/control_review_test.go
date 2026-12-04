@@ -34,6 +34,8 @@ type reviewControl struct {
 	job             map[string]any
 	podName, podUID string
 	calls           []string
+	// inject, when set, may answer a request before the fixture does.
+	inject func(*http.Request) (*http.Response, bool)
 }
 
 func newReviewControl(t *testing.T) *reviewControl {
@@ -81,6 +83,11 @@ func newReviewControl(t *testing.T) *reviewControl {
 }
 func (f *reviewControl) roundTrip(r *http.Request) (*http.Response, error) {
 	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+	if f.inject != nil {
+		if response, ok := f.inject(r); ok {
+			return response, nil
+		}
+	}
 	reply := func(v any) (*http.Response, error) {
 		raw, _ := json.Marshal(v)
 		return ambiguousReply(200, string(raw)), nil
@@ -113,10 +120,10 @@ func (f *reviewControl) roundTrip(r *http.Request) (*http.Response, error) {
 			f.job["metadata"].(map[string]any)["uid"] = "job-uid"
 		}
 		if f.job == nil {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		if r.Method == http.MethodDelete {
-			return reply(map[string]any{"kind": "Status", "status": "Success", "details": map[string]any{"name": f.job["metadata"].(map[string]any)["name"], "uid": "job-uid"}})
+			return reply(map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Success", "details": map[string]any{"name": f.job["metadata"].(map[string]any)["name"], "uid": "job-uid"}})
 		}
 		return reply(f.job)
 	}
@@ -131,7 +138,7 @@ func (f *reviewControl) roundTrip(r *http.Request) (*http.Response, error) {
 		pod["kind"], pod["apiVersion"] = "Pod", "v1"
 		return reply(pod)
 	}
-	return ambiguousReply(404, `{}`), nil
+	return notFoundFor(r), nil
 }
 func (f *reviewControl) reopenControl(t *testing.T) {
 	t.Helper()
@@ -185,7 +192,9 @@ func TestPinnedPodBeforeInitialTurnSurvivesColdRestart(t *testing.T) {
 			if change == "original" {
 				jobRead := "GET /apis/batch/v1/namespaces/test/jobs/" + h.ExternalID
 				podRead := "GET /api/v1/namespaces/test/pods/pod-original"
-				want := []string{jobRead, podRead, jobRead, podRead, "GET /api/v1/namespaces/test/pods/pod-original:8080/proxy/v1/healthz", jobRead, podRead, "POST /api/v1/namespaces/test/pods/pod-original:8080/proxy/v1/start"}
+				// The health read verifies the target; the admitted start repeats
+				// no read-only preparation (audit finding 3).
+				want := []string{jobRead, podRead, jobRead, podRead, "GET /api/v1/namespaces/test/pods/pod-original:8080/proxy/v1/healthz", "POST /api/v1/namespaces/test/pods/pod-original:8080/proxy/v1/start"}
 				if !reflect.DeepEqual(f.calls, want) {
 					t.Errorf("calls=%v want=%v", f.calls, want)
 				}
@@ -406,7 +415,10 @@ func TestControlledAdmissionRechecksConcurrentExternalIDCollision(t *testing.T) 
 			if e != nil {
 				t.Fatal(e)
 			}
-			if err == nil || len(f.calls) != 0 || in.Revision != 1 || in.SealID != "" || f.handle(t).Unresolved() {
+			// Read-only target verification precedes the admission (audit
+			// finding 3); the admission refuses the collision and nothing is sent.
+			reads := []string{"GET /apis/batch/v1/namespaces/test/jobs/" + selected.ExternalID, "GET /api/v1/namespaces/test/pods/pod-original"}
+			if err == nil || !reflect.DeepEqual(f.calls, reads) || in.Revision != 1 || in.SealID != "" || f.handle(t).Unresolved() {
 				t.Errorf("concurrent collision admitted: %v calls=%v revision=%d seal=%t", err, f.calls, in.Revision, in.SealID != "")
 			}
 		})
@@ -465,14 +477,14 @@ func TestControlledDrainRefusesUnexpectedOrdinaryPod(t *testing.T) {
 			cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				calls = append(calls, r.Method+" "+r.URL.Path)
 				if r.Method == http.MethodPatch {
-					return ambiguousReply(200, `{"kind":"Node","metadata":{"name":"worker-test"},"spec":{"unschedulable":true}}`), nil
+					return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"worker-test"},"spec":{"unschedulable":true}}`), nil
 				}
 				if r.Method == http.MethodDelete {
 					deleted = true
-					return ambiguousReply(200, `{"kind":"Pod","metadata":{"namespace":"test","name":"replacement","uid":"replacement-uid"}}`), nil
+					return ambiguousReply(200, `{"kind":"Pod","apiVersion":"v1","metadata":{"namespace":"test","name":"replacement","uid":"replacement-uid"}}`), nil
 				}
 				if present && !deleted {
-					return ambiguousReply(200, strings.Replace(`{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"namespace":"test","name":"replacement","uid":"replacement-uid"},"status":{"phase":"Running"}}]}`, "Running", phase, 1)), nil
+					return ambiguousReply(200, strings.Replace(`{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"namespace":"test","name":"replacement","uid":"replacement-uid"},"spec":{"nodeName":"worker-test"},"status":{"phase":"Running"}}]}`, "Running", phase, 1)), nil
 				}
 				return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 			})}

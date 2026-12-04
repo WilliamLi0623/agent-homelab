@@ -64,7 +64,7 @@ func TestCreateRefusedByLocalValidationClearsItsIntent(t *testing.T) {
 	runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
 		requests.Add(1)
 		if r.Method == http.MethodGet {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		posts.Add(1)
 		var manifest struct {
@@ -104,7 +104,7 @@ func TestJobDeleteReplyOfAnotherKindIsNotAnAcknowledgment(t *testing.T) {
 			runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
 				if r.Method == http.MethodDelete {
 					deletes.Add(1)
-					return ambiguousReply(200, `{"kind":"`+kind+`","apiVersion":"v1","metadata":{"name":"job","uid":"original-uid"}}`), nil
+					return ambiguousReply(200, `{"kind":"`+kind+`","apiVersion":"`+kindAPIVersion(kind)+`","metadata":{"name":"job","uid":"original-uid"}}`), nil
 				}
 				return ambiguousReply(200, f.jobBody(nil)), nil
 			})
@@ -134,15 +134,15 @@ func TestPodAndNodeDeleteRepliesMustNameTheirKind(t *testing.T) {
 			runtime := NewKubernetesRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "default", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "sa", DrainTimeout: 200 * time.Millisecond, DrainPollInterval: time.Millisecond, HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				switch {
 				case r.Method == http.MethodPatch:
-					return ambiguousReply(200, `{"kind":"Node","metadata":{"name":"codex-node"},"spec":{"unschedulable":true}}`), nil
+					return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"codex-node"},"spec":{"unschedulable":true}}`), nil
 				case r.Method == http.MethodGet:
 					if kind == "Pod" && deletes.Load() > 0 {
 						return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 					}
-					return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"namespace":"default","name":"work","uid":"work-uid"},"status":{"phase":"Running"}}]}`), nil
+					return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"namespace":"default","name":"work","uid":"work-uid"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`), nil
 				case r.Method == http.MethodDelete:
 					deletes.Add(1)
-					return ambiguousReply(200, `{"kind":"`+kind+`","metadata":{"name":"work","uid":"work-uid"}}`), nil
+					return ambiguousReply(200, `{"kind":"`+kind+`","apiVersion":"`+kindAPIVersion(kind)+`","metadata":{"name":"work","uid":"work-uid"}}`), nil
 				}
 				return ambiguousReply(500, `{}`), nil
 			})}})
@@ -159,7 +159,7 @@ func TestPodAndNodeDeleteRepliesMustNameTheirKind(t *testing.T) {
 		})
 		t.Run("node_reply_"+kind, func(t *testing.T) {
 			runtime := NewKubernetesRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "default", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "sa", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				return ambiguousReply(200, `{"kind":"`+kind+`","metadata":{"name":"codex-node"}}`), nil
+				return ambiguousReply(200, `{"kind":"`+kind+`","apiVersion":"`+kindAPIVersion(kind)+`","metadata":{"name":"codex-node"}}`), nil
 			})}})
 			err := runtime.RemoveNode(context.Background(), "codex-node")
 			if kind == "Node" {
@@ -194,7 +194,7 @@ func TestInitialJobEvidenceRejectsAnExtraRouteLabel(t *testing.T) {
 					if phase == "existing" {
 						return ambiguousReply(200, string(body)), nil
 					}
-					return ambiguousReply(404, `{}`), nil
+					return notFoundFor(r), nil
 				}
 				posts.Add(1)
 				return ambiguousReply(201, string(body)), nil

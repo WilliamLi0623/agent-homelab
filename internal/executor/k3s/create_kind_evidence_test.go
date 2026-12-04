@@ -80,7 +80,7 @@ func runCreateEvidence(t *testing.T, cases map[string]createEvidence) {
 						if phase == "existing_adoption" || readback.Load() {
 							return ambiguousReply(200, evidence.body(request)), nil
 						}
-						return ambiguousReply(404, `{}`), nil
+						return notFoundFor(r), nil
 					}
 					posts.Add(1)
 					if phase == "lost_reply_readback" {
@@ -129,6 +129,7 @@ func TestCordonEvidenceMustBeTheNode(t *testing.T) {
 				object := map[string]any{"metadata": map[string]string{"name": "codex-node"}, "spec": map[string]bool{"unschedulable": true}}
 				if kind != "" {
 					object["kind"] = kind
+					object["apiVersion"] = "v1"
 				}
 				encoded, _ := json.Marshal(object)
 				return ambiguousReply(200, string(encoded)), nil

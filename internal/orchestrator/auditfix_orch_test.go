@@ -204,26 +204,27 @@ func TestDuplicateCapacityRequestRevalidatesDurableReadiness(t *testing.T) {
 }
 
 // auditfixCleanupTransport serves a complete, empty Kubernetes namespace and a
-// Node that disappears after deletion.
+// Node that disappears after deletion, in the shapes a real API server sends:
+// typed v1 Node replies and NotFound Status bodies for absent objects.
 func auditfixCleanupTransport(t *testing.T, node string, calls *[]string) *http.Client {
 	const complete = `{"kind":"PodList","apiVersion":"v1","items":[]}`
 	return &http.Client{Transport: syntheticTransport(func(r *http.Request) (*http.Response, error) {
 		switch {
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/"+node:
 			*calls = append(*calls, "cordon")
-			return syntheticReply(200, `{"kind":"Node","metadata":{"name":"`+node+`"},"spec":{"unschedulable":true}}`)
+			return syntheticReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"`+node+`"},"spec":{"unschedulable":true}}`)
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/jobs/"):
 			*calls = append(*calls, "read-job")
-			return syntheticReply(404, `{}`)
+			return kubeNotFoundReply(r)
 		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/namespaces/codex/pods" || r.URL.Path == "/api/v1/pods"):
 			*calls = append(*calls, "list-pods")
 			return syntheticReply(200, complete)
 		case r.URL.Path == "/api/v1/nodes/"+node:
 			*calls = append(*calls, r.Method+"-node")
 			if r.Method == http.MethodDelete {
-				return syntheticReply(200, `{"kind":"Node","metadata":{"name":"`+node+`"}}`)
+				return syntheticReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"`+node+`"}}`)
 			}
-			return syntheticReply(404, `{}`)
+			return kubeNotFoundReply(r)
 		default:
 			t.Errorf("unexpected platform call %s %s", r.Method, r.URL.Path)
 			return syntheticReply(500, `{}`)

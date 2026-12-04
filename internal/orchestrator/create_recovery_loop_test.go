@@ -103,7 +103,7 @@ func newCreateRecoveryFixture(t *testing.T) *createRecoveryFixture {
 			f.jobReads.Add(1)
 			switch f.mode.Load().(string) {
 			case "absent":
-				w.WriteHeader(404)
+				writeKubeNotFound(w, r)
 				return
 			case "malformed":
 				_, _ = w.Write([]byte(`{"metadata":`))
