@@ -21,6 +21,10 @@ var (
 )
 
 const (
+	// WorkerVMIDMin and WorkerVMIDMax bound every guest this runtime may touch,
+	// whatever range it was constructed with.
+	WorkerVMIDMin   = 3000
+	WorkerVMIDMax   = 3899
 	TemplateVMIDMin = 3900
 	TemplateVMIDMax = 3902
 )
@@ -58,8 +62,11 @@ func (config ProxmoxConfig) ValidateConfig() error {
 	if strings.TrimSpace(config.Token) == "" {
 		return errors.New("proxmox token must not be empty")
 	}
-	if config.Range.Min > config.Range.Max || config.Range.Min > 3000 || config.Range.Max < 3899 {
-		return errors.New("proxmox dynamic VMID range must be valid and cover 3000-3899")
+	// The store allocates the whole worker range, so the runtime range must be
+	// exactly it: a narrower range strands allocations, a wider one lets the
+	// runtime's own guard admit non-worker VMIDs.
+	if config.Range.Min != WorkerVMIDMin || config.Range.Max != WorkerVMIDMax {
+		return errors.New("proxmox dynamic VMID range must be exactly the worker range 3000-3899")
 	}
 	return nil
 }
@@ -90,7 +97,7 @@ func defaultPool(pool string) string {
 }
 
 func (r *ProxmoxRuntime) validate(vmid int) error {
-	if !r.range_.Contains(vmid) {
+	if vmid < WorkerVMIDMin || vmid > WorkerVMIDMax || !r.range_.Contains(vmid) {
 		return fmt.Errorf("%w: %d not in %d-%d", ErrVMIDOutsideRange, vmid, r.range_.Min, r.range_.Max)
 	}
 	return nil

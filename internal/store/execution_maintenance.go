@@ -161,7 +161,11 @@ func (s *Store) SettleNeverStarted(ctx context.Context, id string) (bool, error)
 			if _, err = c.ExecContext(ctx, `DELETE FROM execution_capacity_admissions WHERE task_id=? AND attempt_id=?`, m.TaskID, m.AttemptID); err != nil {
 				return false, err
 			}
-		} else if e != nil || (phase != "CLONED" && phase != "READY") || capacityState == CapacityUnknown {
+		} else if e != nil || (phase != "CLONED" && phase != "READY" && !(phase == "START_FAILED" && capacityState == CapacityClaimed)) || capacityState == CapacityUnknown {
+			// Not settleable here. START_FAILED (a recorded start refusal or a
+			// stopped read-back of the owned clone, claim CLAIMED) is accepted
+			// like CLONED: the worker never ran an execution and goes through
+			// the normal release path.
 			return false, nil
 		} else if capacityState == CapacityCreating && phase == "CLONED" {
 			if _, err = c.ExecContext(ctx, `UPDATE capacity_nodes SET state='CLAIMED' WHERE task_id=? AND attempt_id=? AND state='CREATING'`, m.TaskID, m.AttemptID); err != nil {

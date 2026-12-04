@@ -16,6 +16,11 @@ var (
 	ErrCapacityUnknown              = errors.New("capacity claim has unknown external outcome")
 	ErrCapacityLedgerReconciliation = errors.New("capacity ledger requires reconciliation")
 	ErrCapacityReleaseUnsafe        = errors.New("capacity release is not safe to perform")
+	// ErrCapacityPreflightUnavailable reports that the read-only target VMID
+	// check could not be completed. Nothing was submitted and the reservation
+	// was withdrawn through a recorded refusal, so the attempt may be
+	// dispatched again later. It is not an UNKNOWN outcome.
+	ErrCapacityPreflightUnavailable = errors.New("capacity target VMID preflight unavailable; nothing was submitted")
 )
 
 // releaseCheckpointTimeout bounds persisting one release outcome after its
@@ -54,6 +59,11 @@ type CapacityAdapter struct {
 	// in-flight step for a lost one.
 	releasingMu sync.Mutex
 	releasing   map[string]struct{}
+	// provisioning holds the attempts whose provisioning this adapter is
+	// running, so a stopped read-back is never taken while this adapter's own
+	// start of the same worker may still be in flight.
+	provisioningMu sync.Mutex
+	provisioning   map[string]struct{}
 	// beforeReleaseIntent is a test seam called after a Release decided what
 	// to submit and before its first intent is written. Production leaves it
 	// nil.
@@ -143,6 +153,11 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			if claim.State == store.CapacityUnknown {
 				return claim, ErrCapacityUnknown
 			}
+			if phase == "START_FAILED" {
+				// The start was refused or read back stopped; the clone is
+				// waiting for release and is never started again.
+				return claim, fmt.Errorf("%w: worker start failed; awaiting release", ErrCapacityLedgerReconciliation)
+			}
 			if claim.State == store.CapacityCreating {
 				return claim, fmt.Errorf("%w: claim remains CREATING", ErrCapacityLedgerReconciliation)
 			}
@@ -169,11 +184,17 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 
 		available, err := a.manager.TargetAvailable(ctx, claim.VMID)
 		if err != nil {
-			// Preserve the uncertain inventory observation. RESERVED separately
-			// proves no clone was admitted, so cancellation can discard it locally.
-			_ = a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityClaimed, store.CapacityUnknown)
-			claim.State = store.CapacityUnknown
-			return claim, fmt.Errorf("%w: target VMID preflight: %v", capacity.ErrUnknown, err)
+			// The inventory read mutates nothing, so its failure is not an
+			// uncertain outcome: refuse to proceed for now. This caller just
+			// inserted the claim and its admission is still RESERVED (no clone
+			// was admitted); RefuseCapacityClaim checks exactly that under the
+			// writer lock and withdraws both through the durable REFUSED record,
+			// so a later dispatch of the attempt starts from a fresh claim. A
+			// claim with any admitted mutation never reaches this branch.
+			if refuseErr := a.store.RefuseCapacityClaim(ctx, claim); refuseErr != nil {
+				return claim, fmt.Errorf("%w: %w: withdraw reservation after failed preflight: %w", ErrCapacityPreflightUnavailable, ErrCapacityLedgerReconciliation, refuseErr)
+			}
+			return store.CapacityClaim{}, fmt.Errorf("%w: %v", ErrCapacityPreflightUnavailable, err)
 		}
 		if !available {
 			if err := a.store.RefuseCapacityClaim(ctx, claim); err != nil {
@@ -236,14 +257,30 @@ func (a *CapacityAdapter) claim(ctx context.Context, request CapacityClaimReques
 			}
 			return claim, fmt.Errorf("%w: admit capacity start after clone: %w", ErrCapacityLedgerReconciliation, err)
 		}
-		if err := a.manager.Start(ctx, createdNode); errors.Is(err, capacity.ErrUnknown) {
+		a.beginProvisioning(claim)
+		startErr := a.manager.Start(ctx, createdNode)
+		a.endProvisioning(claim)
+		if err := startErr; errors.Is(err, capacity.ErrUnknown) {
 			if persistErr := a.store.TransitionCapacityClaimState(ctx, claim.TaskID, claim.AttemptID, store.CapacityCreating, store.CapacityUnknown); persistErr != nil {
 				claim.State = store.CapacityCreating
 				return claim, fmt.Errorf("%w: %w: persist UNKNOWN claim: %w", capacity.ErrUnknown, ErrCapacityLedgerReconciliation, persistErr)
 			}
 			claim.State = store.CapacityUnknown
 			return claim, err
+		} else if errors.Is(err, capacity.ErrRejected) {
+			// A typed, attributable refusal of the start: no start task exists
+			// and the clone is stopped. Record it so the clone goes through the
+			// normal release path; nothing is started again. If this write
+			// fails the claim stays CREATING/START and only a stopped read-back
+			// (ReconcileProvisioning) can settle it.
+			if persistErr := a.store.RecordCapacityStartFailed(ctx, claim); persistErr != nil {
+				return claim, fmt.Errorf("%w: %w: persist refused start: %w", err, ErrCapacityLedgerReconciliation, persistErr)
+			}
+			claim.State = store.CapacityClaimed
+			return claim, err
 		} else if err != nil {
+			// Untyped: not evidence of refusal. The claim stays CREATING/START
+			// until a read-back settles it.
 			return claim, err
 		}
 		if err := a.store.RecordCapacityReady(ctx, claim); err != nil {
@@ -514,6 +551,28 @@ func (a *CapacityAdapter) settleAdmission(ctx context.Context, claim Claim) erro
 	return nil
 }
 
+func (a *CapacityAdapter) beginProvisioning(claim store.CapacityClaim) {
+	a.provisioningMu.Lock()
+	defer a.provisioningMu.Unlock()
+	if a.provisioning == nil {
+		a.provisioning = map[string]struct{}{}
+	}
+	a.provisioning[claim.TaskID+"\x00"+claim.AttemptID] = struct{}{}
+}
+
+func (a *CapacityAdapter) endProvisioning(claim store.CapacityClaim) {
+	a.provisioningMu.Lock()
+	defer a.provisioningMu.Unlock()
+	delete(a.provisioning, claim.TaskID+"\x00"+claim.AttemptID)
+}
+
+func (a *CapacityAdapter) provisioningInFlight(task, attempt string) bool {
+	a.provisioningMu.Lock()
+	defer a.provisioningMu.Unlock()
+	_, running := a.provisioning[task+"\x00"+attempt]
+	return running
+}
+
 func releaseKey(claim Claim) string { return claim.TaskID + "\x00" + claim.AttemptID }
 
 func (a *CapacityAdapter) beginRelease(claim Claim) bool {
@@ -635,7 +694,11 @@ func releaseStepFromStore(step string) (capacity.ReleaseStep, error) {
 }
 
 // ReconcileProvisioning reads back an admitted START, never resubmits it. A
-// cancellation with no Job can then use the durable READY checkpoint for cleanup.
+// cancellation with no Job can then use the durable READY checkpoint for
+// cleanup. When the owned guest instead reads back STOPPED with its full
+// identity verified, the start did not leave a running worker: START_FAILED is
+// recorded and cancellation releases the clone through the normal path. Any
+// other observation settles nothing.
 func (a *CapacityAdapter) ReconcileProvisioning(ctx context.Context, task, attempt string) error {
 	in, err := a.store.GetExecutionInput(ctx, task, attempt)
 	if err != nil {
@@ -664,8 +727,24 @@ func (a *CapacityAdapter) ReconcileProvisioning(ctx context.Context, task, attem
 	if phase != "START" {
 		return nil
 	}
-	if err = a.manager.VerifyReady(ctx, capacity.Node{VMID: claim.VMID, Generation: claim.Generation, TaskID: task, AttemptID: attempt, KubeNode: workerHostname(claim.VMID, claim.Generation)}); err != nil {
+	node := capacity.Node{VMID: claim.VMID, Generation: claim.Generation, TaskID: task, AttemptID: attempt, KubeNode: workerHostname(claim.VMID, claim.Generation)}
+	readyErr := a.manager.VerifyReady(ctx, node)
+	if readyErr == nil {
+		return a.store.RecordCapacityReady(ctx, claim)
+	}
+	if !errors.Is(readyErr, capacity.ErrLifecycleNotReady) {
+		return readyErr
+	}
+	if claim.State != store.CapacityCreating && claim.State != store.CapacityUnknown {
+		return readyErr
+	}
+	if a.provisioningInFlight(task, attempt) {
+		// This adapter's own start may still be running: a stopped guest now
+		// does not prove the start left it stopped.
+		return readyErr
+	}
+	if err := a.manager.VerifyStoppedOwned(ctx, node); err != nil {
 		return err
 	}
-	return a.store.RecordCapacityReady(ctx, claim)
+	return a.store.RecordCapacityStartFailed(ctx, claim)
 }
