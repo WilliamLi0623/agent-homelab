@@ -208,7 +208,7 @@ board.
 | G3 Worker naming (F6) | P6 passes. A guest that a claim or release row names with a `status/current` name different from its expected hostname blocks the redeploy: every release of it would stop at `VERIFY_STOPPED`. | operator, read-only |
 | G4 Worker image and template | **OWNER decision** on the order. The redeploy itself starts no worker. Before S9 (first execution): a worker image built from `<new-commit>` is activated by digest (`KUBERNETES_WORKER_IMAGE`) as its own live step, and the template `<template-id>` is read back (template flag, one root disk, the disk the image activation expects). The board's rule stands: the template is not rebuilt while it is unknown which template the Controller clones; this plan confirms it is `<template-id>` by configuration but does not rebuild it. | owner |
 | G5 Runtime operator and window | The owner names `<operator>`, confirms nothing else touches the Controller guest, the gateway, the UI or K3s during the window (no K3s restart or upgrade in the window), and confirms the steps one by one. | owner |
-| G6 Credentials for verification | **OWNER.** L9-L12 use the read-only principal, the `live-verifier` principal (probe submission only) and the gateway bearer credential, all already on the guest, without printing them; P8b uses the Controller's Kubernetes credential for read-only GETs. | owner |
+| G6 Credentials for verification | **OWNER.** L9-L12 use the read-only principal, the `live-verifier` principal (probe submission only) and the gateway bearer credential, all already on the guest, without printing them; P8b uses the Controller's Kubernetes credential and P16 the Controller's Proxmox token, both for read-only GETs on the Controller guest. | owner |
 | G7 Intake pause switch | `<new-commit>` contains the approved switch (`INTAKEPAUSE-NOTES.md`): its route classification test fails on any unclassified mutating route, and its tests show each gated route refusing with no state change and the open routes working while paused. The rehearsal (section 6) re-proves it on a copy of the live database. | orchestrator |
 | G8 Hold containment and credential inventory | **OWNER.** (1) The owner reads the Cloudflare connector's remotely managed ingress (Cloudflare Zero Trust tunnel configuration) and confirms it maps only to the UI BFF's loopback port; the operator may cross-check privately with `journalctl -u cloudflared -o cat \| grep -m1 'Updated to new configuration'` and record only the list of local ports, never names. (2) The owner confirms the credential inventory in 7.2 and states whether any off-guest holder of a task-write or Session-operator credential exists. (3) The owner chooses one containment for the Controller listener while `PAUSE` is the main control: (a, recommended) bind `<controller-listen>` to loopback in the L7 drop-in (the gateway and UI BFF already use loopback URLs); (b) a temporary guest firewall rule; (c) a written statement that no off-guest holder exists. | owner |
 | G9 Cluster DNS | **OWNER-informed.** Either the durable addon manifests of #196 are rolled out first as their own step (with that runbook's rehearsal), or P14 reads back the live toleration on all three addons immediately before L8 and again before S9. | owner |
@@ -641,51 +641,104 @@ refuses any other range at startup (`invalid Proxmox configuration: proxmox
 dynamic VMID range must be exactly the worker range 3000-3899`), and the
 Proxmox runtime refuses every VMID outside 3000-3899 before any request. No
 environment key sets a range (P3's key sets hold `PROXMOX_TEMPLATE_VMID`,
-`PROXMOX_POOL` and `SESSION_RUNTIME_TEMPLATE_VMID`, none of them a range).
+`PROXMOX_POOL` and `SESSION_RUNTIME_TEMPLATE_VMID`, none of them a range;
+two of them have `VMID` in their name).
 Check before the window, on `<new-commit>`:
 `grep -n -E 'controllerVMID(Min|Max) += (3000|3899)' cmd/controller/config.go`
 prints two lines and
 `grep -n 'WorkerVMIDMin   = 3000\|WorkerVMIDMax   = 3899' internal/capacity/proxmox.go`
 prints two lines; and on the guest, the P3 key-name listings contain no key
-other than these three with `VMID` in its name. Anything else stops the
+other than these two with `VMID` in its name. Anything else stops the
 window before L1: the new build would refuse to start.
 
 **P16, operator read-only Proxmox checks (OWNER, G6: uses the Controller's
-restricted token).** On the Proxmox host, in a root shell that sources the
-Controller's `proxmox.env` without echoing it, GET requests only, outputs in
-`<host-private-dir>`. `<free-vmid>` is a worker VMID that does not exist,
-`<foreign-vmid>` is an existing guest outside `PROXMOX_POOL` (the template
-`<template-id>`), `<worker-vmid>` an existing pool worker (none exists today;
-then step 4 is replaced by P6).
+restricted token).** These commands are written for the owner, or for the
+operator on the owner's explicit go; nobody runs them while preparing the
+plan. All requests are GETs.
+
+- Where: the token requests run **on the Controller guest**, where
+  `proxmox.env` already is; only the root `pvesh` inventory runs on the
+  Proxmox host. The token is read inside the Python process from the
+  environment file and sent verbatim as the `Authorization` header, as the
+  runtime does; it never appears on a command line, in `ps` or in output.
+- Certificate verification stays on, with the trust the Controller itself
+  uses: the guest's system CA store, which holds the Proxmox cluster root CA
+  (`/etc/pve/pve-root-ca.pem` on the host, installed on the guest under
+  `/usr/local/share/ca-certificates/`). Step 0 proves that before any token
+  request. Never `-k` or an unverified context. The host itself does not
+  trust its own API certificate without `--cacert`, which is one reason the
+  token requests do not run there.
+- Every transport failure (DNS, connection, TLS handshake, timeout) is
+  printed as `TRANSPORT_FAILURE` and makes the script exit 2; only a real
+  HTTP reply is recorded as a status code.
 
 ```sh
-# 1. Inventory: what the restricted token sees versus root
-curl -sS -H "Authorization: $PROXMOX_TOKEN" "$PROXMOX_BASE_URL/api2/json/cluster/resources?type=vm" \
-  | jq -r '.data[].vmid' | sort -n > <host-private-dir>/token-vmids.txt
-pvesh get /cluster/resources --type vm --output-format json | jq -r '.[].vmid' | sort -n > <host-private-dir>/root-vmids.txt
+# 0. CA: the guest trusts the cluster root CA (fingerprints must match one line)
+openssl x509 -noout -fingerprint -sha256 -in /etc/pve/pve-root-ca.pem            # on the host
+pct exec <controller-ctid> -- sh -c 'for f in /usr/local/share/ca-certificates/*.crt; do openssl x509 -noout -fingerprint -sha256 -in "$f"; done'
+# 1-4 on the guest: install the script below as root 0700 in <guest-private-dir>, then
+pct exec <controller-ctid> -- python3 <guest-private-dir>/p16.py /etc/codex-controller/proxmox.env \
+  <free-vmid> <foreign-vmid> <worker-vmid> > <host-private-dir>/p16.txt; echo "exit=$?"
+pct pull <controller-ctid> <guest-private-dir>/token-vmids.txt <host-private-dir>/token-vmids.txt
+# 1 (host side): root inventory, then the worker-range VMIDs the token cannot see
+pvesh get /cluster/resources --type vm --output-format json \
+  | python3 -c 'import json,sys; [print(r["vmid"]) for r in json.load(sys.stdin)]' | sort -n > <host-private-dir>/root-vmids.txt
 comm -13 <host-private-dir>/token-vmids.txt <host-private-dir>/root-vmids.txt | awk '$1>=3000 && $1<=3899'
-# 2. Per-guest reads: status code for a free, a foreign and an owned VMID
-for v in <free-vmid> <foreign-vmid> <worker-vmid>; do
-  curl -sS -o /dev/null -w "$v status/current -> %{http_code}\n" -H "Authorization: $PROXMOX_TOKEN" \
-    "$PROXMOX_BASE_URL/api2/json/nodes/$PROXMOX_NODE/lxc/$v/status/current"
-  curl -sS -o /dev/null -w "$v config -> %{http_code}\n" -H "Authorization: $PROXMOX_TOKEN" \
-    "$PROXMOX_BASE_URL/api2/json/nodes/$PROXMOX_NODE/lxc/$v/config"
-done
-# 3. Token permissions on a foreign guest and on the worker pool
-curl -sS -H "Authorization: $PROXMOX_TOKEN" "$PROXMOX_BASE_URL/api2/json/access/permissions?path=/vms/<foreign-vmid>" | jq .
-curl -sS -H "Authorization: $PROXMOX_TOKEN" "$PROXMOX_BASE_URL/api2/json/access/permissions?path=/pool/$PROXMOX_POOL" | jq .
-# 4. Naming: status/current name equals the config hostname for an owned worker
-curl -sS -H "Authorization: $PROXMOX_TOKEN" "$PROXMOX_BASE_URL/api2/json/nodes/$PROXMOX_NODE/lxc/<worker-vmid>/status/current" | jq '.data | {vmid,name,status}'
-curl -sS -H "Authorization: $PROXMOX_TOKEN" "$PROXMOX_BASE_URL/api2/json/nodes/$PROXMOX_NODE/lxc/<worker-vmid>/config" | jq '.data | {hostname}'
 ```
 
-Expected: step 1 prints nothing (a worker-range VMID the token cannot see
-would look free to the preflight: stop); step 2's codes are recorded (a 403
-for the foreign VMID means "refused and not excluded", a 500 means
-"UNKNOWN, cancel-only"); step 3's permission maps are recorded and handed to
-S5 (token scope); step 4's `name` equals `hostname`. The reply of a clone
-onto an existing VMID can only be seen with a POST and is not part of this
-check. The token's values and the VMID lists stay private.
+`p16.py` (standard library only; `<worker-vmid>` may be `-` when no pool
+worker exists, then step 4 is skipped and P6 stands for it):
+
+```python
+import json, os, ssl, sys, urllib.error, urllib.request
+env = {}
+for line in open(sys.argv[1]):
+    k, sep, v = line.strip().partition("=")
+    if sep and k.startswith("PROXMOX_"):
+        env[k] = v.strip().strip('"').strip("'")
+base, node, pool = env["PROXMOX_BASE_URL"].rstrip("/"), env["PROXMOX_NODE"], env["PROXMOX_POOL"]
+ctx = ssl.create_default_context()          # system CA store, verification on
+free, foreign, worker = sys.argv[2:5]
+def get(path):
+    req = urllib.request.Request(base + "/api2/json" + path, headers={"Authorization": env["PROXMOX_TOKEN"]})
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=30) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except (urllib.error.URLError, ssl.SSLError, OSError) as e:
+        print("TRANSPORT_FAILURE", path.split("?")[0], type(e).__name__); sys.exit(2)
+st, body = get("/cluster/resources?type=vm")                          # step 1
+print("step1 status", st)
+if st != 200: sys.exit(3)
+os.umask(0o077)
+with open(os.path.join(os.path.dirname(sys.argv[0]), "token-vmids.txt"), "w") as f:
+    f.write("".join("%d\n" % v for v in sorted(r["vmid"] for r in body["data"])))
+for v in (free, foreign, worker):                                     # step 2
+    if v != "-":
+        for kind in ("status/current", "config"):
+            print("step2", v, kind, get("/nodes/%s/lxc/%s/%s" % (node, v, kind))[0])
+for path in ("/vms/" + foreign, "/pool/" + pool):                     # step 3
+    st, body = get("/access/permissions?path=" + path)
+    print("step3", path, st, json.dumps(body["data"] if body else None, sort_keys=True))
+if worker != "-":                                                     # step 4
+    s1, cur = get("/nodes/%s/lxc/%s/status/current" % (node, worker))
+    s2, cfg = get("/nodes/%s/lxc/%s/config" % (node, worker))
+    print("step4", s1, s2, "name_equals_hostname",
+          bool(cur and cfg) and cur["data"].get("name") == cfg["data"].get("hostname"))
+```
+
+Expected: the script exits 0 with `step1 status 200` (exit 2 is a transport
+failure, exit 3 an unexpected step-1 status: both stop and are reported,
+never recorded as results); the `comm` line prints nothing (a worker-range
+VMID the token cannot see would look free to the preflight: stop); step 2's
+codes are recorded (a 403 for the foreign VMID means "refused and not
+excluded", a 500 means "UNKNOWN, cancel-only"); step 3's permission maps are
+recorded and handed to S5 (token scope); step 4 prints
+`name_equals_hostname True`. The reply of a clone onto an existing VMID can
+only be seen with a POST and is not part of this check. The VMID lists and
+the output stay in the private directories; the script never prints the
+token.
 
 **P17, custody store.** The custody root is the execution config's
 `custody_root` key (read the key, not the master key file). Read-only:
@@ -697,8 +750,13 @@ filesystem, and the `custody_limits` keys `QuotaBytes`, `RetainedQuotaBytes`,
 `RetainedQuotaBytes` absent (0: settled bytes share `QuotaBytes`).
 
 - Rollback: from the custody fix on, each key records `limits.json`, and an
-  invalid result gets `invalid.json`; per the approved custody review, the
-  older binary refuses keys that hold these files. If the store is still
+  invalid result gets `invalid.json`; per the custody reviews, the older
+  binary refuses an unsettled key that holds `limits.json` and counts an
+  `invalid.json` key as live instead of refusing it; both fail closed. If
+  `RetainedQuotaBytes` was set in the execution config, the older binary
+  refuses the whole execution config (its limits have no such field and the
+  decoder rejects unknown fields), so any return to it must first revert
+  that key. If the store is still
   empty when a rollback happens (it stays empty until S9 produces the first
   result), rollback is unaffected; P17 is repeated before any R1/R2. If it is
   not empty, a rollback must first record the list of keys and their files,
@@ -774,7 +832,7 @@ defence in depth. Each step keeps the per-step rule of section 8.
 
 | Step | What | Gate |
 | --- | --- | --- |
-| S0 | Hold read-back at the start of every working session: `SELECT count(*), max(created_at) FROM tasks`, `SELECT count(*), max(updated_at) FROM sessions`, the same for `session_epochs` and `session_runtime_bindings`, all unchanged since L12 (except the rows S2-S4 change, each recorded); `GET /v1/health` reports `"intake":"paused"`; tunnel and UI BFF inactive; 4.4 unchanged | — |
+| S0 | Hold read-back at the start of every working session: `SELECT count(*), max(created_at) FROM tasks`, `SELECT count(*), max(updated_at) FROM sessions`, the same for `session_epochs` and `session_runtime_bindings`, all unchanged since L12 (except the rows S2-S4 change, each recorded); `GET /v1/health` reports `"intake":"paused"`; tunnel and UI BFF inactive; 4.4 unchanged; custody store entry count and bytes (P17) recorded | — |
 | S1 | Only if the owner decided to deploy without the settlement tool: redeploy the `main` commit that contains it with sections 3-9 (its own G1, rehearsal and `PAUSE`) | **OWNER** |
 | S2 | **OWNER**: provision `CODEX_TASK_RECOVERY_OPERATOR_TOKEN` in the Controller's live environment, then one Controller restart with the L12 read-back (`"intake":"paused"` again). Until then the recovery, settlement and closure routes answer 503 | owner credential |
 | S3 | Settle the 18 rows with the record-only tool, one owner-confirmed step per row, in the settlement sheet's order (three release rows, then the handles E10, E8, E9, E1-E5, E6/E7, then the capacity claims, C2 first), following the tool's runbook (`docs/runbooks/legacy-unknown-settlement.md`, S01-S18): fresh read-only evidence, intent, dry run, one submission with a single-use nonce, read-back by nonce; after each step P12, P13 and 4.4. Intake stays paused | owner per row |
@@ -792,7 +850,7 @@ defence in depth. Each step keeps the per-step rule of section 8.
 ## 11. Owner-gated steps (summary)
 
 G2 (migration 23 option), G4 (image and template), G5 (operator and window),
-G6 (on-guest credentials for verification, P8b), G8 (ingress, credential
+G6 (on-guest credentials for verification, P8b, P16), G8 (ingress, credential
 inventory, containment), G9 (DNS route); every live step L0-L12 (per-step
 confirmation); L1 and L2 (outward-facing); the off-guest backup copy (4.1);
 R2; S2 (credential), S3 (each of the 18 rows), S4 (each of the 13 closures and any non-closable task), S4b (each of the two cancellations), S5,
