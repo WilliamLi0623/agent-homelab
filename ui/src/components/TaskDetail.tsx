@@ -1,7 +1,8 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
-import { cancelTask, continueTask, ControllerError, getTask, getTaskAttempts, getTaskEvents, getTaskMessages, retryTask, startTaskAttempt } from "../api/controller";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { cancelTask, cancellationIntentFor, continueTask, ControllerError, getTask, getTaskAttempts, getTaskEvents, getTaskMessages, retryTask, startTaskAttempt } from "../api/controller";
 import { subscribeToTaskEvents } from "../api/events";
 import type { Task, TaskAttempt, TaskEvent, TaskMessage } from "../types";
+import type { CancellationIdentity } from "../api/controller";
 
 interface TaskDetailProps {
   taskID: string;
@@ -15,12 +16,34 @@ export function formatHistoricalAttemptProfile(profile: string): string {
   return profile;
 }
 
+export function formatCancellationNotice(cancellation: CancellationIdentity, pending: boolean): string {
+  const target = cancellation.attempt_id ? `Attempt ${cancellation.attempt_id}` : "The request made before an attempt existed";
+  if (pending) return `${target}: cancellation is pending; work is not yet confirmed stopped.`;
+  return cancellation.cleanup_state === "DONE"
+    ? `${target}: cancellation completed and resources were cleaned up.`
+    : `${target}: cancellation completed. Resource cleanup is pending.`;
+}
+
 function stateLabel(state: string): string {
   return state.replaceAll("_", " ").toLowerCase();
 }
 
 function makeIdempotencyKey(): string {
   return `ui-turn-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+export interface ContinuationIntent {
+  readonly taskID: string;
+  readonly attemptID: string;
+  readonly body: string;
+  readonly key: string;
+}
+
+// Keep drafts only in memory. A retry of an uncertain send must keep its ledger
+// identity; changing the task, attempt or draft is a new explicit operation.
+export function continuationIntentFor(current: ContinuationIntent | undefined, taskID: string, attemptID: string, body: string): ContinuationIntent {
+  if (current?.taskID === taskID && current.attemptID === attemptID && current.body === body) return current;
+  return { taskID, attemptID, body, key: makeIdempotencyKey() };
 }
 
 export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
@@ -33,8 +56,9 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<ControllerError>();
   const [notice, setNotice] = useState<string>();
+  const continuationIntent = useRef<ContinuationIntent | undefined>(undefined);
 
-  const latestAttempt = useMemo(() => attempts[attempts.length - 1], [attempts]);
+  const latestAttempt = useMemo(() => attempts.reduce<TaskAttempt | undefined>((latest, attempt) => !latest || attempt.number > latest.number ? attempt : latest, undefined), [attempts]);
   const canContinue = Boolean(latestAttempt && !terminalAttemptStates.has(latestAttempt.state) && body.trim());
 
   async function refresh() {
@@ -94,6 +118,24 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
     }
   }
 
+  async function cancelCurrentAttempt() {
+    const intent = cancellationIntentFor(taskID, latestAttempt?.id);
+    setWorking(true);
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const result = await cancelTask(intent.taskID, intent.expectedAttemptID, intent.idempotencyKey);
+      setTask(result.task);
+      onTaskChanged(result.task);
+      await refresh();
+      setNotice(formatCancellationNotice(result.cancellation, result.pending));
+    } catch (cause: unknown) {
+      setError(cause instanceof ControllerError ? cause : new ControllerError(0, "Cancellation could not be confirmed. Retry uses the same request identity."));
+    } finally {
+      setWorking(false);
+    }
+  }
+
   async function submitAttempt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setWorking(true);
@@ -118,10 +160,15 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
     setError(undefined);
     setNotice(undefined);
     const message = body.trim();
+    const intent = continuationIntentFor(continuationIntent.current, taskID, latestAttempt.id, message);
+    continuationIntent.current = intent;
     try {
-      const result = await continueTask(taskID, latestAttempt.id, message, makeIdempotencyKey());
-      setBody("");
-      setNotice(`Continuation ${stateLabel(result.state)}.`);
+      const result = await continueTask(intent.taskID, intent.attemptID, intent.body, intent.key);
+      if (result.state === "DELIVERED") {
+        if (continuationIntent.current === intent) continuationIntent.current = undefined;
+        setBody((current) => current.trim() === message ? "" : current);
+      }
+      setNotice(result.state === "UNKNOWN" ? "Continuation outcome is unknown. Retry checks the same request." : `Continuation ${stateLabel(result.state)}.`);
       await refresh();
     } catch (cause: unknown) {
       setError(cause instanceof ControllerError ? cause : new ControllerError(0, "The continuation could not be delivered."));
@@ -152,7 +199,7 @@ export default function TaskDetail({ taskID, onTaskChanged }: TaskDetailProps) {
 
       <section className="detail-section" aria-labelledby="events-title"><div className="subsection-heading"><h3 id="events-title">Event timeline</h3><span className="muted-label">live cursor</span></div><ol className="event-list">{events.length === 0 ? <li className="state-message">No events recorded.</li> : events.slice().reverse().map((event) => <li key={event.id}><span className="event-dot" aria-hidden="true" /><span><strong>{event.type}</strong><small>{new Date(event.created_at).toLocaleString()}</small></span></li>)}</ol></section>
 
-      <div className="guarded-actions"><button className="button button-quiet" disabled={working || terminalTaskStates.has(task.state)} onClick={() => void runOperation(() => cancelTask(taskID), "Task cancellation requested.")}>Cancel</button><button className="button button-quiet" disabled={working || !["FAILED", "BLOCKED", "CANCELLED"].includes(task.state)} onClick={() => void runOperation(() => retryTask(taskID).then((result) => result.task), "Retry attempt created.")}>Retry</button></div>
+      <div className="guarded-actions"><button className="button button-quiet" disabled={working || terminalTaskStates.has(task.state)} onClick={() => void cancelCurrentAttempt()}>Cancel</button><button className="button button-quiet" disabled={working || !["FAILED", "BLOCKED", "CANCELLED"].includes(task.state)} onClick={() => void runOperation(() => retryTask(taskID).then((result) => result.task), "Retry attempt created.")}>Retry</button></div>
     </aside>
   );
 }

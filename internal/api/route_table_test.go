@@ -39,7 +39,7 @@ func TestAuthRouteTableGolden(t *testing.T) {
 		{"POST /v1/tasks", authPrincipal, "task-write"}, {"GET /v1/tasks", authPrincipal, "read"}, {"GET /v1/tasks/{id}", authPrincipal, "read"},
 		{"GET /v1/tasks/{id}/attempts", authPrincipal, "read"}, {"POST /v1/tasks/{id}/messages", authPrincipal, "task-write"}, {"POST /v1/tasks/{id}/turns", authPrincipal, "turn"},
 		{"GET /v1/tasks/{id}/messages", authPrincipal, "read"}, {"GET /v1/tasks/{id}/events", authPrincipal, "read"}, {"GET /v1/tasks/{id}/events/stream", authPrincipal, "read"},
-		{"POST /v1/tasks/{id}/cancel", authPrincipal, "task-cancel"}, {"POST /v1/tasks/{id}/attempts", authPrincipal, "attempt-write"}, {"POST /v1/tasks/{id}/dispatch", authPrincipal, "dispatch"},
+		{"POST /v1/tasks/{id}/cancel", authPrincipal, "task-cancel"}, {"POST /v1/tasks/{id}/cancellations", authPrincipal, "task-cancel"}, {"POST /v1/tasks/{id}/attempts", authPrincipal, "attempt-write"}, {"POST /v1/tasks/{id}/dispatch", authPrincipal, "dispatch"},
 		{"POST /v1/tasks/{id}/attempts/{attemptID}/complete", authPrincipal, "complete"}, {"POST /v1/tasks/{id}/retry", authPrincipal, "attempt-write"},
 		{"POST /v1/tasks/{id}/attempts/{attemptID}/reconcile", authTaskRecovery, ""}, {"POST /v1/tasks/{id}/attempts/{attemptID}/release/reconcile", authTaskRecovery, ""}, {"GET /v1/tasks/{id}/attempts/{attemptID}/recovery", authTaskRecovery, ""},
 		{"POST /internal/v1/routing-state", authRoutingState, ""},

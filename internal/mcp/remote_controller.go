@@ -134,7 +134,7 @@ func (c *RemoteController) CallTool(ctx context.Context, name string, args json.
 			seen[task.ID] = true
 		}
 		return out, nil
-	case "get_task", "cancel_task", "get_task_events", "retry_task":
+	case "get_task", "get_task_events", "retry_task":
 		var in taskArguments
 		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) {
 			return nil, ErrInvalidArguments
@@ -150,17 +150,6 @@ func (c *RemoteController) CallTool(ctx context.Context, name string, args json.
 			if status != http.StatusOK || !remoteTask(out.Task, in.TaskID) {
 				return nil, invalidRemoteReply()
 			}
-			return out, nil
-		case "cancel_task":
-			var out CancelTaskResult
-			status, err := c.exchange(ctx, http.MethodPost, path+"/cancel", struct{}{}, &out)
-			if err != nil {
-				return nil, err
-			}
-			if (status != http.StatusOK && status != http.StatusAccepted) || !remoteTask(out.Task, in.TaskID) || !remoteCancellationState(out.Task.State, status == http.StatusAccepted) {
-				return nil, invalidRemoteReply()
-			}
-			out.Pending = status == http.StatusAccepted
 			return out, nil
 		case "get_task_events":
 			var out GetTaskEventsResult
@@ -182,6 +171,21 @@ func (c *RemoteController) CallTool(ctx context.Context, name string, args json.
 		default:
 			return c.attempt(ctx, path+"/retry", in.TaskID, struct{}{})
 		}
+	case "cancel_task":
+		var in cancelTaskArguments
+		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) || (in.ExpectedAttemptID != "" && !remoteID(in.ExpectedAttemptID)) || (in.IdempotencyKey != "" && !remoteID(in.IdempotencyKey)) {
+			return nil, ErrInvalidArguments
+		}
+		var out CancelTaskResult
+		status, err := c.exchange(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(in.TaskID)+"/cancellations", store.CancellationRequest{ExpectedAttemptID: in.ExpectedAttemptID, IdempotencyKey: in.IdempotencyKey}, &out)
+		if err != nil {
+			return nil, err
+		}
+		if (status != http.StatusOK && status != http.StatusAccepted) || !remoteTask(out.Task, in.TaskID) || !remoteCancellationState(out.Task.State, status == http.StatusAccepted) || !validCancellationReply(out.Cancellation, in, status) {
+			return nil, invalidRemoteReply()
+		}
+		out.Pending = status == http.StatusAccepted
+		return out, nil
 	case "start_attempt":
 		var in startAttemptArguments
 		if remoteArgs(args, &in) != nil || !remoteID(in.TaskID) {
@@ -299,4 +303,20 @@ func (c *RemoteController) exchange(ctx context.Context, method, path string, in
 		return resp.StatusCode, errors.New("invalid or oversized Controller response")
 	}
 	return resp.StatusCode, nil
+}
+
+func validCancellationReply(c *CancellationIdentity, in cancelTaskArguments, status int) bool {
+	if c == nil || !remoteID(c.ID) || c.TaskID != in.TaskID || c.Outcome != "CANCELLED" || (c.AttemptID != "" && !remoteID(c.AttemptID)) || (in.ExpectedAttemptID != "" && c.AttemptID != in.ExpectedAttemptID) {
+		return false
+	}
+	if c.CleanupState != "PENDING" && c.CleanupState != "UNKNOWN" && c.CleanupState != "DONE" {
+		return false
+	}
+	switch c.State {
+	case "REQUESTED", "SUBMITTING", "UNKNOWN", "QUIESCENT":
+		return status == http.StatusAccepted
+	case "SETTLED":
+		return status == http.StatusOK
+	}
+	return false
 }

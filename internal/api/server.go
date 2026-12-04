@@ -65,6 +65,7 @@ type Server struct {
 	completer         Completer
 	releaser          ReleaseReconciler
 	messageSender     AttemptMessageSender
+	canceller         TaskCancellationService
 	routingStateToken string
 	// sessionOperatorToken gates the operator-only Session runtime routes.
 	sessionOperatorToken string
@@ -258,6 +259,7 @@ func NewServerWithRoutingStateAndRoutesAndSessionRuntime(database *store.Store, 
 	server.route("GET /v1/tasks/{id}/events", authPrincipal, "read", server.listEvents)
 	server.route("GET /v1/tasks/{id}/events/stream", authPrincipal, "read", server.streamEvents)
 	server.route("POST /v1/tasks/{id}/cancel", authPrincipal, "task-cancel", server.cancelTask)
+	server.route("POST /v1/tasks/{id}/cancellations", authPrincipal, "task-cancel", server.createCancellation)
 	server.route("POST /v1/tasks/{id}/attempts", authPrincipal, "attempt-write", server.startAttempt)
 	server.route("POST /v1/tasks/{id}/dispatch", authPrincipal, "dispatch", server.dispatchTask)
 	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/complete", authPrincipal, "complete", server.completeAttempt)
@@ -426,6 +428,12 @@ func (s *Server) dispatchTask(writer http.ResponseWriter, request *http.Request)
 		return
 	} else if err != nil {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "load attempt failed"})
+		return
+	}
+	// This preflight rejects stale or cancelled HTTP dispatches before work.
+	// The capacity/CREATE/turn transactions still own the final atomic fence.
+	if err := s.store.CheckExecutionAdmission(request.Context(), task.ID, attempt.ID); err != nil {
+		writeJSON(writer, http.StatusConflict, map[string]string{"error": "attempt cannot be dispatched"})
 		return
 	}
 	var route *modelrouter.ResolvedRoute
@@ -761,7 +769,7 @@ func (s *Server) retryTask(writer http.ResponseWriter, request *http.Request) {
 	})
 }
 
-func (s *Server) cancelTask(writer http.ResponseWriter, request *http.Request) {
+func (s *Server) cancelLegacyTask(writer http.ResponseWriter, request *http.Request) {
 	task, err := s.store.CancelTask(request.Context(), request.PathValue("id"))
 	if errors.Is(err, store.ErrTaskNotFound) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "task not found"})

@@ -58,11 +58,11 @@ func TestProductionGatewayScopesAndCredentialSeparation(t *testing.T) {
 	gatewayToken := strings.Repeat("gateway-token-", 4)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/tasks/task-a/cancel" || r.Header.Get("Authorization") != "Bearer "+upstreamToken {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/tasks/task-a/cancellations" || r.Header.Get("Authorization") != "Bearer "+upstreamToken {
 			t.Error("wrong Controller request")
 		}
 		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte(`{"task":{"id":"task-a","repository":"owner/repo","base_ref":"main","objective":"change","execution_class":"dedicated-lxc","state":"RUNNING"}}`))
+		_, _ = w.Write([]byte(`{"task":{"id":"task-a","repository":"owner/repo","base_ref":"main","objective":"change","execution_class":"dedicated-lxc","state":"RUNNING"},"cancellation":{"id":"cancel-one","task_id":"task-a","attempt_id":"attempt-a","outcome":"CANCELLED","state":"REQUESTED","cleanup_state":"PENDING"}}`))
 	}))
 	defer upstream.Close()
 	config := gatewayConfig{AuthToken: gatewayToken, ControllerURL: upstream.URL, ControllerToken: upstreamToken, DatabasePath: filepath.Join(t.TempDir(), "never.sqlite")}

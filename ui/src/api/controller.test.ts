@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ControllerError, createTask, getTaskEvents, listTasks, retryTask, startTaskAttempt } from "./controller";
+import { ControllerError, cancelTask, cancellationIntentFor, createTask, getTaskEvents, listTasks, retryTask, startTaskAttempt } from "./controller";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -63,4 +63,48 @@ describe("controller client", () => {
 
     expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ model_profile: "worker" });
   });
+});
+
+it("sends cancellation through the identity-aware endpoint", async () => {
+  const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ task: { id: "task-1" }, cancellation: { id: "cancel-1", task_id: "task-1", outcome: "CANCELLED", state: "REQUESTED", cleanup_state: "PENDING" } }), { status: 202 }));
+  vi.stubGlobal("fetch", fetchMock);
+  await cancelTask("task-1");
+  expect(fetchMock).toHaveBeenCalledWith("/ui/api/tasks/task-1/cancellations", expect.objectContaining({ method: "POST" }));
+});
+
+it("keeps a cancellation identity through a failed request and session reload", async () => {
+  const values = new Map<string, string>();
+  const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); } };
+  const first = cancellationIntentFor("retry-task", "attempt-1", storage);
+  const fetchMock = vi.fn().mockRejectedValueOnce(new Error("connection lost")).mockResolvedValueOnce(new Response(JSON.stringify({ task: { id: "retry-task" }, cancellation: { id: "cancel-1", task_id: "retry-task", attempt_id: "attempt-1", outcome: "CANCELLED", state: "REQUESTED", cleanup_state: "PENDING" } }), { status: 202 }));
+  vi.stubGlobal("fetch", fetchMock);
+  await expect(cancelTask(first.taskID, first.expectedAttemptID, first.idempotencyKey)).rejects.toThrow("connection lost");
+  const restored = cancellationIntentFor("retry-task", "attempt-1", storage);
+  expect(restored).toEqual(first);
+  const result = await cancelTask(restored.taskID, restored.expectedAttemptID, restored.idempotencyKey);
+  expect(result.pending).toBe(true);
+  expect(fetchMock.mock.calls[0][1].body).toBe(fetchMock.mock.calls[1][1].body);
+  expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ expected_attempt_id: "attempt-1", idempotency_key: first.idempotencyKey });
+  const next = cancellationIntentFor("retry-task", "attempt-2", storage);
+  expect(next.expectedAttemptID).toBe("attempt-2");
+  expect(next.idempotencyKey).not.toBe(first.idempotencyKey);
+});
+
+it("does not call a new attempt stopped because an old request returned 200", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ task: { id: "task-identity", state: "PLANNED" }, cancellation: { id: "old-cancel", task_id: "task-identity", attempt_id: "attempt-old", outcome: "CANCELLED", state: "SETTLED", cleanup_state: "DONE" } }), { status: 200 })));
+  await expect(cancelTask("task-identity", "attempt-new", "new-key")).rejects.toMatchObject({ status: 502 });
+});
+
+it("distinguishes completed cancellation from pending resource cleanup", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ task: { id: "task-completed", state: "CANCELLED" }, cancellation: { id: "cancel-complete", task_id: "task-completed", attempt_id: "attempt-1", outcome: "CANCELLED", state: "SETTLED", cleanup_state: "PENDING" } }), { status: 200 })));
+  const result = await cancelTask("task-completed", "attempt-1", "same-key");
+  expect(result.pending).toBe(false);
+  expect(result.cancellation.cleanup_state).toBe("PENDING");
+});
+
+it("recovers a cancellation key from session storage without a prior component instance", () => {
+  const storage = { getItem: (key: string) => key === "homelab.cancel.v1:persisted-task:attempt-a" ? "persisted-cancel-key" : null, setItem: vi.fn() };
+  const intent = cancellationIntentFor("persisted-task", "attempt-a", storage);
+  expect(intent.idempotencyKey).toBe("persisted-cancel-key");
+  expect(storage.setItem).toHaveBeenCalledWith("homelab.cancel.v1:persisted-task:attempt-a", "persisted-cancel-key");
 });

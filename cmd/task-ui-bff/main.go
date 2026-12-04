@@ -160,7 +160,7 @@ func allowlistedControllerPath(method, path string) (string, bool) {
 	if len(parts) == 3 && parts[1] == "events" && parts[2] == "stream" && method == http.MethodGet {
 		return "/v1/tasks/" + parts[0] + "/events/stream", true
 	}
-	if len(parts) == 2 && method == http.MethodPost && (parts[1] == "attempts" || parts[1] == "turns" || parts[1] == "cancel" || parts[1] == "retry") {
+	if len(parts) == 2 && method == http.MethodPost && (parts[1] == "attempts" || parts[1] == "turns" || parts[1] == "cancel" || parts[1] == "cancellations" || parts[1] == "retry") {
 		return "/v1/tasks/" + parts[0] + "/" + parts[1], true
 	}
 	return "", false

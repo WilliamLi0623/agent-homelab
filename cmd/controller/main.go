@@ -156,6 +156,7 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 	var executor *k3s.Executor
 	var dispatcher *orchestrator.Broker
 	var completer *orchestrator.ResultConsumer
+	var maintenance *orchestrator.ExecutionMaintenance
 	if prepared.archivalForTest {
 		capacityAdapter = orchestrator.NewCapacityAdapterWithConfig(database, manager, config.CapacityConfig)
 		executor = k3s.New(kubernetesRuntime, database)
@@ -183,6 +184,11 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 			return nil, nil, err
 		}
 		completer = orchestrator.NewResultConsumer(database, executor, capacityAdapter)
+		maintenance, err = orchestrator.NewExecutionMaintenance(database, coordinator, capacityAdapter)
+		if err != nil {
+			closeStore()
+			return nil, nil, err
+		}
 	}
 	var sessionManager *sessionruntime.Manager
 	var accountService *sessionaccount.Service
@@ -236,6 +242,12 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		}
 	}
 	server := api.NewServerWithRoutingStateAndRoutesAndSessionRuntime(database, dispatcher, completer, capacityAdapter, executor, routingStateTokenFromEnvironment(), config.Routes, true, sessionManager)
+	if maintenance != nil {
+		if err := server.EnableTaskCancellation(maintenance); err != nil {
+			closeStore()
+			return nil, nil, err
+		}
+	}
 	if err := server.EnableRequestAuth(requestAuth, log.Default()); err != nil {
 		closeStore()
 		return nil, nil, err
@@ -272,7 +284,7 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 			return nil, nil, fmt.Errorf("configure task recovery operator routes: %w", err)
 		}
 	}
-	observationDone = startObservationLoop(runtimeContext, orchestrator.NewObservationLoop(database, completer))
+	observationDone = startObservationLoop(runtimeContext, orchestrator.NewObservationLoop(database, completer).WithMaintenance(maintenance))
 	return server, closeStore, nil
 }
 

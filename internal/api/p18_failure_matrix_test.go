@@ -34,7 +34,11 @@ func p18Server(t *testing.T, dispatcher Dispatcher) (*Server, *store.Store, stri
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	return NewServerWithRoutingStateAndRoutes(database, dispatcher, nil, nil, nil, testRoutingToken, testAPIroutes(), true), database, path
+	server := NewServerWithRoutingStateAndRoutes(database, dispatcher, nil, nil, nil, testRoutingToken, testAPIroutes(), true)
+	if err := server.EnableTaskCancellation(apiCancellationStore{database}); err != nil {
+		t.Fatal(err)
+	}
+	return server, database, path
 }
 
 func p18Post(server http.Handler, path string, body string) *httptest.ResponseRecorder {
@@ -68,9 +72,9 @@ func p18FailAttempt(t *testing.T, path, taskID, attemptID, state string) {
 // P18 cell (b) cancel before dispatch: a cancelled task must not reach the
 // dispatcher, which would claim capacity and submit a Job for it.
 //
-// KNOWN DEFECT P18-D4: dispatchTask never reads the task state.
+// The HTTP preflight rejects it, while the production dispatcher retains the
+// final transactional admission fence against a cancellation racing this read.
 func TestP18DispatchAfterCancelDoesNotReachDispatcher(t *testing.T) {
-	p18KnownDefect(t, "P18-D4")
 	dispatcher := &fakeDispatcher{}
 	server, _, _ := p18Server(t, dispatcher)
 	taskID := createTestTask(t, server)
