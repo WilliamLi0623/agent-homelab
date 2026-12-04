@@ -267,6 +267,9 @@ func NewServerWithRoutingStateAndRoutesAndSessionRuntime(database *store.Store, 
 	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/reconcile", authTaskRecovery, "", server.taskRecoveryOnly(server.reconcileAttempt))
 	server.route("POST /v1/tasks/{id}/attempts/{attemptID}/release/reconcile", authTaskRecovery, "", server.taskRecoveryOnly(server.reconcileRelease))
 	server.route("GET /v1/tasks/{id}/attempts/{attemptID}/recovery", authTaskRecovery, "", server.taskRecoveryOnly(server.observeRecovery))
+	server.route("GET /v1/recovery/legacy-unknown", authTaskRecovery, "", server.taskRecoveryOnly(server.listLegacyUnknown))
+	server.route("POST /v1/recovery/legacy-unknown/settlements", authTaskRecovery, "", server.taskRecoveryOnly(server.settleLegacyUnknown))
+	server.route("GET /v1/recovery/legacy-unknown/settlements/{nonce}", authTaskRecovery, "", server.taskRecoveryOnly(server.readLegacySettlement))
 	if routingStateToken != "" {
 		server.route("POST /internal/v1/routing-state", authRoutingState, "", server.setRoutingState)
 	}

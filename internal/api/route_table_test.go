@@ -42,6 +42,7 @@ func TestAuthRouteTableGolden(t *testing.T) {
 		{"POST /v1/tasks/{id}/cancel", authPrincipal, "task-cancel"}, {"POST /v1/tasks/{id}/cancellations", authPrincipal, "task-cancel"}, {"POST /v1/tasks/{id}/attempts", authPrincipal, "attempt-write"}, {"POST /v1/tasks/{id}/dispatch", authPrincipal, "dispatch"},
 		{"POST /v1/tasks/{id}/attempts/{attemptID}/complete", authPrincipal, "complete"}, {"POST /v1/tasks/{id}/retry", authPrincipal, "attempt-write"},
 		{"POST /v1/tasks/{id}/attempts/{attemptID}/reconcile", authTaskRecovery, ""}, {"POST /v1/tasks/{id}/attempts/{attemptID}/release/reconcile", authTaskRecovery, ""}, {"GET /v1/tasks/{id}/attempts/{attemptID}/recovery", authTaskRecovery, ""},
+		{"GET /v1/recovery/legacy-unknown", authTaskRecovery, ""}, {"POST /v1/recovery/legacy-unknown/settlements", authTaskRecovery, ""}, {"GET /v1/recovery/legacy-unknown/settlements/{nonce}", authTaskRecovery, ""},
 		{"POST /internal/v1/routing-state", authRoutingState, ""},
 		{"POST /internal/v1/session-runtimes", authSessionOperator, ""}, {"GET /internal/v1/session-runtimes/{session}/{epoch}", authSessionOperator, ""},
 		{"POST /internal/v1/session-runtimes/{session}/{epoch}/stop", authSessionOperator, ""}, {"POST /internal/v1/session-runtimes/{session}/{epoch}/resume", authSessionOperator, ""},
