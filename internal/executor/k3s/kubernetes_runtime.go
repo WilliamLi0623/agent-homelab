@@ -158,10 +158,17 @@ type kJob struct {
 		Failed    int `json:"failed"`
 	} `json:"status"`
 }
-type kPod struct {
+
+// podTypeMeta is a Pod object's own type metadata. List items may omit it;
+// foreignType is the single item rule every Pod list consumer applies.
+type podTypeMeta struct {
 	Kind       string `json:"kind"`
 	APIVersion string `json:"apiVersion"`
-	Metadata   struct {
+}
+
+type kPod struct {
+	podTypeMeta
+	Metadata struct {
 		Name            string            `json:"name"`
 		UID             string            `json:"uid"`
 		Namespace       string            `json:"namespace"`
@@ -174,7 +181,14 @@ type kPod struct {
 	} `json:"metadata"`
 }
 
+// foreignType reports a Pod object that explicitly names another kind or API
+// version. List items may omit TypeMeta; an explicit foreign one is no evidence.
+func (p podTypeMeta) foreignType() bool {
+	return (p.Kind != "" && p.Kind != "Pod") || (p.APIVersion != "" && p.APIVersion != "v1")
+}
+
 type kPodList struct {
+	podListEvidence
 	Items []kPod `json:"items"`
 }
 
@@ -650,7 +664,7 @@ func (r *KubernetesRuntime) deleteAcknowledged(ctx context.Context, resourcePath
 		return err
 	}
 	if !reply.acknowledgesDeletion(kind, namespace, name, uid) {
-		return fmt.Errorf("%w: the reply does not acknowledge the deletion of %q", ErrUnknown, name)
+		return fmt.Errorf("%w: the reply does not acknowledge the deletion", ErrUnknown)
 	}
 	return nil
 }
@@ -757,11 +771,14 @@ func (r *KubernetesRuntime) workerPod(ctx context.Context, id, taskID, attemptID
 	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
 		return "", err
 	}
+	if !pods.complete(pods.Items != nil) {
+		return "", ErrUnknown
+	}
 	if len(pods.Items) == 0 {
 		return "", ErrWorkerNotReady
 	}
 	for _, pod := range pods.Items {
-		if !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+		if pod.foreignType() || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 			return "", errors.New("Kubernetes worker Pod identity mismatch")
 		}
 		ownedByJob := false
@@ -874,26 +891,25 @@ func (r *KubernetesRuntime) exchange(ctx context.Context, method, endpoint strin
 		}
 		return statusError(resp.StatusCode, data)
 	}
-	unproven := func(reason string, cause error) error {
+	// Parser and decoder errors can contain upstream field names or values.
+	// Return only fixed diagnostics, without retaining a raw cause to unwrap.
+	unproven := func(reason string) error {
 		if mutation {
-			return fmt.Errorf("%w: Kubernetes %s reply %s: %v", ErrUnknown, method, reason, cause)
+			return fmt.Errorf("%w: Kubernetes %s reply %s", ErrUnknown, method, reason)
 		}
-		return fmt.Errorf("Kubernetes %s reply %s: %w", method, reason, cause)
+		return fmt.Errorf("Kubernetes %s reply %s", method, reason)
 	}
 	if (strict || mutation) && len(data) > maxMutationReplyBytes {
-		return unproven("is oversized", errors.New("reply exceeds the bound"))
+		return unproven("is oversized")
 	}
 	if strict && len(data) != 0 {
 		if err := jsonstrict.Check(data); err != nil {
-			return unproven("is malformed", err)
+			return unproven("is malformed")
 		}
 	}
 	if output != nil && len(data) != 0 {
 		if err := json.Unmarshal(data, output); err != nil {
-			if mutation {
-				return fmt.Errorf("%w: decode Kubernetes %s response: %v", ErrUnknown, method, err)
-			}
-			return fmt.Errorf("decode Kubernetes response: %w", err)
+			return unproven("cannot be decoded")
 		}
 	}
 	return nil

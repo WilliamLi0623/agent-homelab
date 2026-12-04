@@ -212,7 +212,7 @@ func TestCollectResultCannotEraseAnUnknownMutation(t *testing.T) {
 			<-release
 			return ambiguousReply(200, `{"thread_id":"thread","events":[{}],"commit_sha":"`+strings.Repeat("a", 40)+`"}`), nil
 		case strings.Contains(r.URL.Path, "/pods"):
-			return ambiguousReply(200, `{"items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"`+f.task+`","attempt_id":"`+f.attempt+`","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"job","uid":"original-uid"}]}}]}`), nil
+			return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"`+f.task+`","attempt_id":"`+f.attempt+`","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"job","uid":"original-uid"}]}}]}`), nil
 		default:
 			return ambiguousReply(200, f.jobBody(nil)), nil
 		}
@@ -535,7 +535,7 @@ func TestAmbiguousMessageIsNotSettledByTheJobExisting(t *testing.T) {
 			posts++
 			return ambiguousReply(500, `{}`), nil
 		case strings.Contains(r.URL.Path, "/pods"):
-			return ambiguousReply(200, `{"items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"`+f.task+`","attempt_id":"`+f.attempt+`","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"job","uid":"original-uid"}]}}]}`), nil
+			return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"`+f.task+`","attempt_id":"`+f.attempt+`","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"job","uid":"original-uid"}]}}]}`), nil
 		default:
 			return ambiguousReply(200, f.jobBody(nil)), nil
 		}

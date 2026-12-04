@@ -27,9 +27,9 @@ func TestMessageBeforeWorkerPodIsListedIsARefusalNotAnUnknownDelivery(t *testing
 			return ambiguousReply(200, f.jobBody(nil)), nil
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods"):
 			if !ready.Load() {
-				return ambiguousReply(200, `{"items":[]}`), nil
+				return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 			}
-			pod, _ := json.Marshal(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": "pod", "uid": "pod-uid", "labels": map[string]string{"task_id": f.task, "attempt_id": f.attempt, "executor": executorName}, "ownerReferences": []any{map[string]string{"kind": "Job", "name": "job", "uid": "original-uid"}}}}}})
+			pod, _ := json.Marshal(map[string]any{"kind": "PodList", "apiVersion": "v1", "items": []any{map[string]any{"metadata": map[string]any{"name": "pod", "uid": "pod-uid", "labels": map[string]string{"task_id": f.task, "attempt_id": f.attempt, "executor": executorName}, "ownerReferences": []any{map[string]string{"kind": "Job", "name": "job", "uid": "original-uid"}}}}}})
 			return ambiguousReply(200, string(pod)), nil
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/proxy/v1/messages"):
 			posts.Add(1)
@@ -137,9 +137,9 @@ func TestPodAndNodeDeleteRepliesMustNameTheirKind(t *testing.T) {
 					return ambiguousReply(200, `{"kind":"Node","metadata":{"name":"codex-node"},"spec":{"unschedulable":true}}`), nil
 				case r.Method == http.MethodGet:
 					if kind == "Pod" && deletes.Load() > 0 {
-						return ambiguousReply(200, `{"items":[]}`), nil
+						return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 					}
-					return ambiguousReply(200, `{"items":[{"metadata":{"namespace":"default","name":"work","uid":"work-uid"},"status":{"phase":"Running"}}]}`), nil
+					return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"namespace":"default","name":"work","uid":"work-uid"},"status":{"phase":"Running"}}]}`), nil
 				case r.Method == http.MethodDelete:
 					deletes.Add(1)
 					return ambiguousReply(200, `{"kind":"`+kind+`","metadata":{"name":"work","uid":"work-uid"}}`), nil

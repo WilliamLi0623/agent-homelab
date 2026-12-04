@@ -53,9 +53,9 @@ func newAdmissionFixture(t *testing.T, deleteReply func(deletes int, jobID strin
 			return syntheticReply(200, `{"thread_id":"t","events":[]}`)
 		case strings.Contains(r.URL.Path, "/pods"):
 			if podDeleted.Load() {
-				return syntheticReply(200, `{"items":[]}`)
+				return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`)
 			}
-			return syntheticReply(200, `{"items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"`+task.ID+`","attempt_id":"`+attempt.ID+`","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"`+jobID+`","uid":"original-uid"}]}}]}`)
+			return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"`+task.ID+`","attempt_id":"`+attempt.ID+`","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"`+jobID+`","uid":"original-uid"}]}}]}`)
 		case jobGone(int(deletes.Load())):
 			return syntheticReply(404, `{}`)
 		}
@@ -277,9 +277,9 @@ func TestNativeReleaseDeletesAPodOncePerDrainIntent(t *testing.T) {
 			return syntheticReply(200, jobStatusSuccess("pod", "uid"))
 		}
 		if lists.Add(1) > 3 {
-			return syntheticReply(200, `{"items":[]}`)
+			return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`)
 		}
-		return syntheticReply(200, `{"items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}]}`)
+		return syntheticReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}]}`)
 	})}})
 	err := f.adapter(&podDrainOps{runtime: runtime}).Release(context.Background(), f.claim)
 	if deletes.Load() != 1 || err != nil {

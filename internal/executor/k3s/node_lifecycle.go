@@ -2,6 +2,7 @@ package k3s
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -33,8 +34,50 @@ type podReference struct {
 	DaemonSet bool
 }
 
+// podListEvidence binds a list to core/v1 Pods and requires a complete page.
+// Metadata may be omitted, but explicit nulls and malformed pagination fields
+// are not absence evidence. Raw fields distinguish omission from JSON null.
+type podListEvidence struct {
+	Kind       string          `json:"kind"`
+	APIVersion string          `json:"apiVersion"`
+	Metadata   json.RawMessage `json:"metadata"`
+}
+
+func (e podListEvidence) complete(itemsPresent bool) bool {
+	if e.Kind != "PodList" || e.APIVersion != "v1" || !itemsPresent {
+		return false
+	}
+	if len(e.Metadata) == 0 {
+		return true
+	}
+	var metadata struct {
+		Continue           json.RawMessage `json:"continue"`
+		RemainingItemCount json.RawMessage `json:"remainingItemCount"`
+	}
+	if string(e.Metadata) == "null" || json.Unmarshal(e.Metadata, &metadata) != nil {
+		return false
+	}
+	if len(metadata.Continue) != 0 {
+		var token string
+		if string(metadata.Continue) == "null" || json.Unmarshal(metadata.Continue, &token) != nil || token != "" {
+			return false
+		}
+	}
+	if len(metadata.RemainingItemCount) != 0 {
+		var remaining int64
+		if string(metadata.RemainingItemCount) == "null" || json.Unmarshal(metadata.RemainingItemCount, &remaining) != nil || remaining != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 type podListResponse struct {
+	podListEvidence
 	Items []struct {
+		// Retained so an item that explicitly names another kind or API
+		// version is refused instead of being read as a Pod.
+		podTypeMeta
 		Metadata struct {
 			Name            string            `json:"name"`
 			Namespace       string            `json:"namespace"`
@@ -261,11 +304,13 @@ func (r *KubernetesRuntime) cleanupOriginalExecution(ctx context.Context, taskID
 		if podsErr != nil {
 			return podsErr
 		}
-		if pods.Items == nil {
+		// Validate the envelope before deleting Pods or accepting absence,
+		// including readback after a deletion submitted under this intent.
+		if !pods.complete(pods.Items != nil) {
 			return fmt.Errorf("%w: cleanup has no complete Pod list", ErrUnknown)
 		}
 		for _, pod := range pods.Items {
-			if pod.Metadata.Name == "" || pod.Metadata.UID == "" || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
+			if pod.foreignType() || pod.Metadata.Name == "" || pod.Metadata.UID == "" || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": taskID, "attempt_id": attemptID, "executor": executorName}) {
 				return errors.New("Kubernetes worker Pod identity mismatch during cleanup")
 			}
 			ownedByJob := false
@@ -374,11 +419,16 @@ func (r *KubernetesRuntime) podsOnNode(ctx context.Context, node string) ([]podR
 	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/pods?fieldSelector="+selector), nil, &response, true); err != nil {
 		return nil, err
 	}
-	if response.Items == nil {
+	if !response.complete(response.Items != nil) {
 		return nil, fmt.Errorf("%w: drain has no complete Pod list", ErrUnknown)
 	}
 	pods := make([]podReference, 0, len(response.Items))
 	for _, item := range response.Items {
+		// Checked before any reference or exemption is derived: an explicit
+		// non-Pod item is no evidence, so the drain stays unresolved.
+		if item.foreignType() {
+			return nil, fmt.Errorf("%w: drain Pod list contains an item of another kind or API version", ErrUnknown)
+		}
 		pod := podReference{Namespace: item.Metadata.Namespace, Name: item.Metadata.Name, UID: item.Metadata.UID, Phase: item.Status.Phase}
 		_, pod.Mirror = item.Metadata.Annotations["kubernetes.io/config.mirror"]
 		for _, owner := range item.Metadata.OwnerReferences {

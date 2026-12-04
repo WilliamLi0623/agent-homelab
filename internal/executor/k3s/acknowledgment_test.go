@@ -14,7 +14,7 @@ import (
 )
 
 func podListBody(f protocolFixture) string {
-	return `{"items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"` + f.task + `","attempt_id":"` + f.attempt + `","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"job","uid":"original-uid"}]}}]}`
+	return `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"` + f.task + `","attempt_id":"` + f.attempt + `","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"job","uid":"original-uid"}]}}]}`
 }
 
 // legacyUnknown rewrites the handle into the durable shape a pre-migration-20

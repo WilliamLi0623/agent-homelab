@@ -163,7 +163,7 @@ func TestPodAndDeleteEvidenceMustNotNameAnotherNamespace(t *testing.T) {
 					if namespace != "" {
 						metadata["namespace"] = namespace
 					}
-					encoded, _ := json.Marshal(map[string]any{"items": []any{map[string]any{"metadata": metadata}}})
+					encoded, _ := json.Marshal(map[string]any{"kind": "PodList", "apiVersion": "v1", "items": []any{map[string]any{"metadata": metadata}}})
 					return ambiguousReply(200, string(encoded)), nil
 				case r.Method == http.MethodPost:
 					posts.Add(1)

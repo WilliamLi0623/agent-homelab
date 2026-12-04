@@ -94,7 +94,7 @@ func TestTypedStatusAloneAuthorizesIntentClearance(t *testing.T) {
 func TestDrainUnprovenReplyCannotMasqueradeAsConflict(t *testing.T) {
 	for _, body := range []string{"", `{"HTTP 409":0,"HTTP 409":1}`} {
 		t.Run(body, func(t *testing.T) {
-			state := &drainServer{deleteStatus: 200, listed: `{"items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"status":{"phase":"Running"}}]}`}
+			state := &drainServer{deleteStatus: 200, listed: `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid-1"},"status":{"phase":"Running"}}]}`}
 			handler := state.handler(t)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodDelete {

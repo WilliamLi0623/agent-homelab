@@ -222,9 +222,9 @@ func TestDrainDeletesEachPodUIDOnceAndOnlyPolls(t *testing.T) {
 		}
 		// The Pod stays listed (terminating) for three listings, then goes.
 		if lists.Add(1) > 3 {
-			return ambiguousReply(200, `{"items":[]}`), nil
+			return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 		}
-		return ambiguousReply(200, `{"items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}]}`), nil
+		return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","namespace":"default","uid":"uid"},"status":{"phase":"Running"}}]}`), nil
 	})
 	rt.config.DrainPollInterval = time.Millisecond
 	rt.config.DrainTimeout = time.Second
@@ -252,9 +252,9 @@ func TestCleanupDeletesEachPodUIDOnceAndOnlyPolls(t *testing.T) {
 			return ambiguousReply(200, statusSuccess("pod", "pod-uid")), nil
 		case strings.Contains(r.URL.Path, "/pods"):
 			if listings.Add(1) > 3 {
-				return ambiguousReply(200, `{"items":[]}`), nil
+				return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 			}
-			return ambiguousReply(200, `{"items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"`+job+`","uid":"job-uid"}]}}]}`), nil
+			return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"`+job+`","uid":"job-uid"}]}}]}`), nil
 		case jobDeleted:
 			return ambiguousReply(404, `{}`), nil
 		}

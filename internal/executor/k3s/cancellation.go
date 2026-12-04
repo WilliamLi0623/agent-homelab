@@ -24,6 +24,11 @@ func (c *WorkerCoordinator) ReconcileMaintenance(ctx context.Context, m store.Ex
 	if m.State == "SETTLED" {
 		return nil
 	}
+	if m.OriginalOperationKind == store.ExecutionOperationCreate && m.OriginalOperationID != "" {
+		if err := c.reconcilePendingCreate(ctx, m.TaskID, m.AttemptID, m.OriginalOperationID); err != nil {
+			return err
+		}
+	}
 	if settled, err := c.database.SettleNeverStarted(ctx, m.ID); err != nil {
 		return err
 	} else if settled {
@@ -103,23 +108,18 @@ func (c *WorkerCoordinator) originalExecutionGone(ctx context.Context, in store.
 	// Enumerate the complete namespace, not a label-filtered subset: labels
 	// may change while an original owned Pod still exists.
 	var pods struct {
-		Kind       string `json:"kind"`
-		APIVersion string `json:"apiVersion"`
-		Metadata   struct {
-			Continue           string `json:"continue"`
-			RemainingItemCount int64  `json:"remainingItemCount"`
-		} `json:"metadata"`
+		podListEvidence
 		Items []json.RawMessage `json:"items"`
 	}
 	if err = c.runtime.exchange(ctx, http.MethodGet, c.runtime.path("api/v1/namespaces/"+url.PathEscape(c.runtime.config.Namespace)+"/pods"), nil, &pods, true); err != nil {
 		return false, err
 	}
-	if pods.Kind != "PodList" || pods.APIVersion != "v1" || pods.Items == nil || pods.Metadata.Continue != "" || pods.Metadata.RemainingItemCount != 0 {
+	if !pods.complete(pods.Items != nil) {
 		return false, ErrUnknown
 	}
 	for _, raw := range pods.Items {
 		var pod kPod
-		if json.Unmarshal(raw, &pod) != nil || pod.Metadata.Name == "" || pod.Metadata.UID == "" || !sameNamespace(pod.Metadata.Namespace, c.runtime.config.Namespace) || (pod.Kind != "" && pod.Kind != "Pod") || (pod.APIVersion != "" && pod.APIVersion != "v1") {
+		if json.Unmarshal(raw, &pod) != nil || pod.Metadata.Name == "" || pod.Metadata.UID == "" || !sameNamespace(pod.Metadata.Namespace, c.runtime.config.Namespace) || pod.foreignType() {
 			return false, ErrUnknown
 		}
 		if pod.Metadata.UID == in.Binding.PodUID || pod.Metadata.Name == in.PodName {

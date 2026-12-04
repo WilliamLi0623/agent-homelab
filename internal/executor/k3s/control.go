@@ -155,6 +155,9 @@ func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.Executi
 		if err = r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
 			return target, err
 		}
+		if !pods.complete(pods.Items != nil) {
+			return target, ErrUnknown
+		}
 		if len(pods.Items) == 0 {
 			return target, ErrWorkerNotReady
 		}
@@ -171,7 +174,9 @@ func (r *KubernetesRuntime) protocolTarget(ctx context.Context, in store.Executi
 		}
 	}
 	pod := pods.Items[0]
-	if (!initial && (pod.Kind != "Pod" || pod.APIVersion != "v1")) || (pod.Kind != "" && pod.Kind != "Pod") || (pod.APIVersion != "" && pod.APIVersion != "v1") {
+	// A list item may omit TypeMeta (the shared foreignType rule); a directly
+	// read Pod must name core/v1 Pod.
+	if (!initial && (pod.Kind != "Pod" || pod.APIVersion != "v1")) || pod.foreignType() {
 		return target, ErrWorkerControl
 	}
 	if pod.Metadata.Name == "" || !wp.ValidID(pod.Metadata.UID) || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": in.Spec.TaskID, "attempt_id": in.Spec.AttemptID, "executor": executorName, controlSpecLabel: controlDigestLabel(in.Binding.SpecSHA256)}) || sameRoute(observedRouteLabels(pod.Metadata.Labels), route) != nil {
@@ -268,8 +273,53 @@ func decodeWorkerJSON(response *http.Response, output any) error {
 	}
 	return nil
 }
+
+// reconcilePendingCreate is read-only at the platform boundary. It reuses the
+// exact original CREATE observation/CAS path; it never calls CreateJob, starts a
+// turn, or interprets another kind of UNKNOWN. expectedOperation binds a
+// cancellation to the operation captured when its request was admitted.
+func (c *WorkerCoordinator) reconcilePendingCreate(ctx context.Context, task, attempt, expectedOperation string) error {
+	h, err := c.database.GetExecutionHandle(ctx, attempt)
+	if errors.Is(err, store.ErrExecutionHandleNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if h.TaskID != task {
+		return ErrWorkerControl
+	}
+	if released(h) {
+		return store.ErrExecutionReleased
+	}
+	if !h.Unresolved() || h.OperationKind != store.ExecutionOperationCreate {
+		return nil
+	}
+	if h.OperationID == "" || (expectedOperation != "" && h.OperationID != expectedOperation) {
+		return ErrUnknownUnresolved
+	}
+	reader, err := NewControlled(c.runtime, c.database, c)
+	if err != nil {
+		return err
+	}
+	// Keep this exact snapshot's operation identity. Calling the broad Reconcile
+	// dispatcher after another read could select a newer, unrelated operation.
+	_, err = reader.reconcileCreate(ctx, h)
+	return err
+}
+
 func (c *WorkerCoordinator) ensureStarted(ctx context.Context, task, attempt string) (store.ExecutionInput, error) {
 	in, err := c.database.GetExecutionInput(ctx, task, attempt)
+	if err != nil || in.CancelRequested {
+		return in, ErrWorkerControl
+	}
+	if err = c.reconcilePendingCreate(ctx, task, attempt, ""); err != nil {
+		return in, err
+	}
+	// A cancellation may have committed during the platform read. Re-read the
+	// permanent fence before readiness/start; BeginInitialTurn checks it again
+	// atomically with its durable intent.
+	in, err = c.database.GetExecutionInput(ctx, task, attempt)
 	if err != nil || in.CancelRequested {
 		return in, ErrWorkerControl
 	}
@@ -559,7 +609,7 @@ func (r *KubernetesRuntime) validateCleanupPod(pod kPod, in store.ExecutionInput
 	id := jobName(in.Spec.TaskID, in.Spec.AttemptID)
 	// List items may omit TypeMeta; an explicitly foreign kind or version is
 	// never evidence for this Pod.
-	if (pod.Kind != "" && pod.Kind != "Pod") || (pod.APIVersion != "" && pod.APIVersion != "v1") {
+	if pod.foreignType() {
 		return ErrWorkerControl
 	}
 	if in.JobID != id || in.Binding.JobUID == "" || !wp.ValidID(pod.Metadata.Name) || !wp.ValidID(pod.Metadata.UID) || !sameNamespace(pod.Metadata.Namespace, r.config.Namespace) || !sameLabels(pod.Metadata.Labels, map[string]string{"task_id": in.Spec.TaskID, "attempt_id": in.Spec.AttemptID, "executor": executorName, controlSpecLabel: controlDigestLabel(in.Binding.SpecSHA256)}) || sameRoute(observedRouteLabels(pod.Metadata.Labels), route) != nil {
@@ -605,7 +655,8 @@ func (r *KubernetesRuntime) controlledCleanupPods(ctx context.Context, in store.
 	if err := r.exchange(ctx, http.MethodGet, r.path("api/v1/namespaces/"+url.PathEscape(r.config.Namespace)+"/pods?labelSelector="+selector), nil, &pods, true); err != nil {
 		return pods, err
 	}
-	if pods.Items == nil {
+	// The same complete core/v1 PodList rule as every other list reader.
+	if !pods.complete(pods.Items != nil) {
 		return pods, ErrUnknown
 	}
 	for _, pod := range pods.Items {

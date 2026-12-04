@@ -382,9 +382,9 @@ func TestKubernetesRuntimeNodeLifecycleCordonDrainRemoveAndVerify(t *testing.T) 
 			writeCordoned(w, "codex-node")
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/pods":
 			if activePodDeleted {
-				_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"daemon","namespace":"kube-system","uid":"daemon-uid","ownerReferences":[{"kind":"DaemonSet"}]},"status":{"phase":"Running"}}]}`)
+				_, _ = io.WriteString(w, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"daemon","namespace":"kube-system","uid":"daemon-uid","ownerReferences":[{"kind":"DaemonSet"}]},"status":{"phase":"Running"}}]}`)
 			} else {
-				_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid"},"status":{"phase":"Running"}},{"metadata":{"name":"daemon","namespace":"kube-system","uid":"daemon-uid","ownerReferences":[{"kind":"DaemonSet"}]},"status":{"phase":"Running"}},{"metadata":{"name":"mirror","namespace":"kube-system","uid":"mirror-uid","annotations":{"kubernetes.io/config.mirror":"hash"}},"status":{"phase":"Running"}}]}`)
+				_, _ = io.WriteString(w, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid"},"status":{"phase":"Running"}},{"metadata":{"name":"daemon","namespace":"kube-system","uid":"daemon-uid","ownerReferences":[{"kind":"DaemonSet"}]},"status":{"phase":"Running"}},{"metadata":{"name":"mirror","namespace":"kube-system","uid":"mirror-uid","annotations":{"kubernetes.io/config.mirror":"hash"}},"status":{"phase":"Running"}}]}`)
 			}
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/default/pods/work":
 			activePodDeleted = true
@@ -513,7 +513,7 @@ func serveExecutionJobFixture(w http.ResponseWriter) {
 
 func serveExecutionPodFixture(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"job","uid":"uid-1"}]}}]}`)
+	_, _ = io.WriteString(w, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"job","uid":"uid-1"}]}}]}`)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -707,7 +707,7 @@ func TestKubernetesRuntimeFollowUpUnsupportedAndCancelNotFound(t *testing.T) {
 			serveExecutionJobFixture(w)
 			return
 		}
-		w.Write([]byte(`{"items":[]}`))
+		w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","items":[]}`))
 	}))
 	defer server.Close()
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "ns", Token: "token", WorkerImage: "image", ServiceAccount: "sa", HTTPClient: server.Client()})
@@ -757,7 +757,7 @@ func TestKubernetesRuntimeSendMessageRejectsPodWithWrongOwner(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/api/v1/namespaces/ns/pods" {
-			w.Write([]byte(`{"items":[{"metadata":{"name":"pod","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"different-job","uid":"uid-1"}]}}]}`))
+			w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"different-job","uid":"uid-1"}]}}]}`))
 			return
 		}
 		proxied = true
@@ -873,10 +873,10 @@ func TestKubernetesRuntimeCleanupExecutionDeletesJobAndVerifiesPodsGone(t *testi
 				t.Errorf("Pod selector = %q", r.URL.Query().Get("labelSelector"))
 			}
 			if podDeleted {
-				w.Write([]byte(`{"items":[]}`))
+				w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","items":[]}`))
 				return
 			}
-			w.Write([]byte(`{"items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"` + jobID + `","uid":"uid-1"}]}}]}`))
+			w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"` + jobID + `","uid":"uid-1"}]}}]}`))
 		default:
 			t.Errorf("unexpected cleanup request %s %s", r.Method, r.URL.String())
 			w.WriteHeader(http.StatusNotFound)
@@ -911,7 +911,7 @@ func TestKubernetesRuntimeCleanupRejectsRecreatedJobUID(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"`+jobID+`","uid":"`+uid+`","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`)
 		case "/api/v1/namespaces/ns/pods":
-			w.Write([]byte(`{"items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"` + jobID + `","uid":"uid-2"}]}}]}`))
+			w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"` + jobID + `","uid":"uid-2"}]}}]}`))
 		case "/api/v1/namespaces/ns/pods/pod":
 			podDeletes++
 			writeDeleted(w, "pod", "pod-uid")
@@ -937,7 +937,7 @@ func TestKubernetesRuntimeCleanupDoesNotDeleteOrphanPodWithoutKnownJobUID(t *tes
 		case "/apis/batch/v1/namespaces/ns/jobs/" + jobID:
 			w.WriteHeader(http.StatusNotFound)
 		case "/api/v1/namespaces/ns/pods":
-			w.Write([]byte(`{"items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"` + jobID + `","uid":"unknown-original-uid"}]}}]}`))
+			w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"` + jobID + `","uid":"unknown-original-uid"}]}}]}`))
 		case "/api/v1/namespaces/ns/pods/pod":
 			podDeletes++
 			writeDeleted(w, "pod", "pod-uid")
