@@ -230,7 +230,10 @@ func (c *reviewCluster) roundTrip(r *http.Request) (*http.Response, error) {
 	return w.Result(), nil
 }
 
-type reviewPlatform struct{ calls *[]string }
+type reviewPlatform struct {
+	calls *[]string
+	node  string
+}
 
 func (p reviewPlatform) VerifyIdentity(context.Context, capacity.Node) error {
 	*p.calls = append(*p.calls, "PVE verify")
@@ -246,7 +249,7 @@ func (p reviewPlatform) Destroy(context.Context, int) error {
 }
 func (p reviewPlatform) Observe(_ context.Context, id int) (capacity.Node, error) {
 	*p.calls = append(*p.calls, "PVE observe")
-	return capacity.Node{VMID: id, State: capacity.NodeStopped}, nil
+	return capacity.Node{VMID: id, KubeNode: p.node, State: capacity.NodeStopped}, nil
 }
 
 type interleavingReleaseGate struct {
@@ -359,7 +362,7 @@ func TestCompletionRestartDrainPreservesOriginalResourcePins(t *testing.T) {
 				f.cluster.jobGone = true
 				f.cluster.podUID = "replacement-pod"
 			}
-			ops := NewReleaseOperations(f.runtime, reviewPlatform{calls: &f.cluster.calls}).WithRouteSource(f.db).WithExecutionSource(f.db)
+			ops := NewReleaseOperations(f.runtime, reviewPlatform{calls: &f.cluster.calls, node: f.claim.KubeNode}).WithRouteSource(f.db).WithExecutionSource(f.db)
 			adapter, err := NewControlledCapacityAdapter(f.db, capacity.NewManager(&adapterRuntime{}, capacity.VMIDRange{Min: 3000, Max: 3899}), CapacityAdapterConfig{ReleaseOperations: ops}, f.control)
 			if err != nil {
 				t.Fatal(err)
