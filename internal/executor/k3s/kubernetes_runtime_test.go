@@ -23,7 +23,7 @@ func TestKubernetesRuntimeCreateJobIsDeterministicAndIdempotent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			if !created {
-				w.WriteHeader(http.StatusNotFound)
+				writeNotFound(w, r)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -100,7 +100,7 @@ func TestKubernetesRuntimePropagatesReasoningEffort(t *testing.T) {
 	var manifest map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			w.WriteHeader(http.StatusNotFound)
+			writeNotFound(w, r)
 			return
 		}
 		if err := json.NewDecoder(r.Body).Decode(&manifest); err != nil {
@@ -125,7 +125,7 @@ func TestKubernetesRuntimeAppliesResolvedRouteToJob(t *testing.T) {
 	var manifest map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			w.WriteHeader(http.StatusNotFound)
+			writeNotFound(w, r)
 			return
 		}
 		if err := json.NewDecoder(r.Body).Decode(&manifest); err != nil {
@@ -178,7 +178,7 @@ func TestKubernetesRuntimeDoesNotReuseJobWithDifferentRouteFingerprint(t *testin
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			if !created {
-				w.WriteHeader(http.StatusNotFound)
+				writeNotFound(w, r)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": jobName("fingerprint-task", "fingerprint-attempt"), "uid": "created-uid", "labels": savedLabels}})
@@ -244,7 +244,7 @@ func TestKubernetesRuntimeValidatesResolvedRouteBeforeKubernetesAPI(t *testing.T
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
-		w.WriteHeader(http.StatusNotFound)
+		writeNotFound(w, r)
 	}))
 	defer server.Close()
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "default", Token: "secret", WorkerImage: "worker:latest", ServiceAccount: "sa", HTTPClient: server.Client()})
@@ -286,7 +286,7 @@ func TestArchivedRouteRuntimeCreatesJobWithFrozenRoute(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		if r.Method == http.MethodGet {
-			w.WriteHeader(http.StatusNotFound)
+			writeNotFound(w, r)
 			return
 		}
 		var submitted map[string]any
@@ -382,9 +382,9 @@ func TestKubernetesRuntimeNodeLifecycleCordonDrainRemoveAndVerify(t *testing.T) 
 			writeCordoned(w, "codex-node")
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/pods":
 			if activePodDeleted {
-				_, _ = io.WriteString(w, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"daemon","namespace":"kube-system","uid":"daemon-uid","ownerReferences":[{"kind":"DaemonSet"}]},"status":{"phase":"Running"}}]}`)
+				_, _ = io.WriteString(w, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"daemon","namespace":"kube-system","uid":"daemon-uid","ownerReferences":[{"apiVersion":"apps/v1","kind":"DaemonSet","name":"agent","uid":"ds-uid","controller":true}]},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`)
 			} else {
-				_, _ = io.WriteString(w, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid"},"status":{"phase":"Running"}},{"metadata":{"name":"daemon","namespace":"kube-system","uid":"daemon-uid","ownerReferences":[{"kind":"DaemonSet"}]},"status":{"phase":"Running"}},{"metadata":{"name":"mirror","namespace":"kube-system","uid":"mirror-uid","annotations":{"kubernetes.io/config.mirror":"hash"}},"status":{"phase":"Running"}}]}`)
+				_, _ = io.WriteString(w, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work","namespace":"default","uid":"work-uid"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}},{"metadata":{"name":"daemon","namespace":"kube-system","uid":"daemon-uid","ownerReferences":[{"apiVersion":"apps/v1","kind":"DaemonSet","name":"agent","uid":"ds-uid","controller":true}]},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}},{"metadata":{"name":"mirror","namespace":"kube-system","uid":"mirror-uid","annotations":{"kubernetes.io/config.mirror":"hash"}},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`)
 			}
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/default/pods/work":
 			activePodDeleted = true
@@ -392,7 +392,7 @@ func TestKubernetesRuntimeNodeLifecycleCordonDrainRemoveAndVerify(t *testing.T) 
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/nodes/codex-node":
 			writeDeleted(w, "codex-node", "node-uid")
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/codex-node":
-			w.WriteHeader(http.StatusNotFound)
+			writeNotFound(w, r)
 		default:
 			t.Fatalf("unexpected node lifecycle request: %s %s", r.Method, r.URL.String())
 		}
@@ -418,7 +418,7 @@ func TestKubernetesRuntimeCordonTreatsMissingNodeAsIdempotent(t *testing.T) {
 		if r.Method != http.MethodPatch || r.URL.Path != "/api/v1/nodes/codex-node" {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
-		http.Error(w, "node not found", http.StatusNotFound)
+		writeNotFound(w, r)
 	}))
 	defer server.Close()
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "default", Token: "secret", WorkerImage: "worker:latest", ServiceAccount: "sa", HTTPClient: server.Client()})
@@ -448,7 +448,7 @@ func TestKubernetesRuntimeVerifyNodeRemovedWaitsForDeletionPropagation(t *testin
 			_, _ = io.WriteString(w, "{\"metadata\":{\"name\":\"codex-node\"}}")
 			return
 		}
-		http.Error(w, "node not found", http.StatusNotFound)
+		writeNotFound(w, r)
 	}))
 	defer server.Close()
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "default", Token: "secret", WorkerImage: "worker:latest", ServiceAccount: "sa", HTTPClient: server.Client(), DrainTimeout: time.Second, DrainPollInterval: time.Millisecond})
@@ -551,7 +551,7 @@ func TestKubernetesRuntimeLongAndEmptyIdentifiersHaveDNS1123Names(t *testing.T) 
 }
 
 func TestKubernetesRuntimeObserveNotFoundIsUnknown(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeNotFound(w, r) }))
 	defer server.Close()
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "ns", WorkerImage: "image", ServiceAccount: "sa", Token: "token", HTTPClient: server.Client()})
 	_, err := r.Observe(context.Background(), "job", "task", "attempt")
@@ -572,7 +572,7 @@ func TestKubernetesRuntimeCancelTreatsExplicitNotFoundAsIdempotent(t *testing.T)
 	var methods []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		methods = append(methods, r.Method)
-		w.WriteHeader(http.StatusNotFound)
+		writeNotFound(w, r)
 	}))
 	defer server.Close()
 	r := NewKubernetesRuntime(KubernetesConfig{BaseURL: server.URL, Namespace: "ns", WorkerImage: "image", ServiceAccount: "sa", Token: "token", HTTPClient: server.Client()})
@@ -690,7 +690,7 @@ func TestKubernetesRuntimeCollectResultUsesPersistentResultProxy(t *testing.T) {
 			}
 			w.Write([]byte(`{"thread_id":"thread-1","events":["done"],"commit_sha":"0123456789abcdef0123456789abcdef01234567"}`))
 		default:
-			w.WriteHeader(http.StatusNotFound)
+			writeNotFound(w, r)
 		}
 	}))
 	defer server.Close()
@@ -846,7 +846,7 @@ func TestKubernetesRuntimeCleanupExecutionDeletesJobAndVerifiesPodsGone(t *testi
 				return
 			}
 			if jobDeleted {
-				w.WriteHeader(http.StatusNotFound)
+				writeNotFound(w, r)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -879,7 +879,7 @@ func TestKubernetesRuntimeCleanupExecutionDeletesJobAndVerifiesPodsGone(t *testi
 			w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"` + jobID + `","uid":"uid-1"}]}}]}`))
 		default:
 			t.Errorf("unexpected cleanup request %s %s", r.Method, r.URL.String())
-			w.WriteHeader(http.StatusNotFound)
+			writeNotFound(w, r)
 		}
 	}))
 	defer server.Close()
@@ -916,7 +916,7 @@ func TestKubernetesRuntimeCleanupRejectsRecreatedJobUID(t *testing.T) {
 			podDeletes++
 			writeDeleted(w, "pod", "pod-uid")
 		default:
-			w.WriteHeader(http.StatusNotFound)
+			writeNotFound(w, r)
 		}
 	}))
 	defer server.Close()
@@ -935,14 +935,14 @@ func TestKubernetesRuntimeCleanupDoesNotDeleteOrphanPodWithoutKnownJobUID(t *tes
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/apis/batch/v1/namespaces/ns/jobs/" + jobID:
-			w.WriteHeader(http.StatusNotFound)
+			writeNotFound(w, r)
 		case "/api/v1/namespaces/ns/pods":
 			w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"pod","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":"` + jobID + `","uid":"unknown-original-uid"}]}}]}`))
 		case "/api/v1/namespaces/ns/pods/pod":
 			podDeletes++
 			writeDeleted(w, "pod", "pod-uid")
 		default:
-			w.WriteHeader(http.StatusNotFound)
+			writeNotFound(w, r)
 		}
 	}))
 	defer server.Close()

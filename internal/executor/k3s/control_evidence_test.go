@@ -85,7 +85,7 @@ func TestWorkerPodNamingAnotherNamespaceIsNotTheControlTarget(t *testing.T) {
 					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods/pod-original"):
 						_ = json.NewEncoder(w).Encode(pod)
 					default:
-						w.WriteHeader(http.StatusNotFound)
+						writeNotFound(w, r)
 					}
 				}))
 				defer upstream.Close()

@@ -23,7 +23,7 @@ func TestLifecycleRequiresCompletePodLists(t *testing.T) {
 						return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
 					}
 					if strings.Contains(req.URL.Path, "/jobs/") {
-						return ambiguousReply(404, `{}`), nil
+						return notFoundFor(req), nil
 					}
 					if req.Method != http.MethodGet {
 						t.Fatalf("unproven list permitted %s", req.Method)
@@ -92,14 +92,14 @@ func TestPodListEvidenceBeforeAndAfterDeletion(t *testing.T) {
 					if method == "drain" {
 						listPath = "/api/v1/pods"
 					}
-					pod := fmt.Sprintf(`{"metadata":{"namespace":"codex","name":"work","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":%q,"uid":"job-uid"}]},"status":{"phase":"Running"}}`, id)
+					pod := fmt.Sprintf(`{"metadata":{"namespace":"codex","name":"work","uid":"pod-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":%q,"uid":"job-uid"}]},"spec":{"nodeName":"node"},"status":{"phase":"Running"}}`, id)
 					var calls []string
 					lists, jobReads := 0, 0
 					r := ambiguousRuntime(func(req *http.Request) (*http.Response, error) {
 						calls = append(calls, req.Method+" "+req.URL.Path)
 						switch {
 						case req.Method == http.MethodPatch && req.URL.Path == "/api/v1/nodes/node":
-							return ambiguousReply(200, `{"kind":"Node","metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
+							return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
 						case req.Method == http.MethodDelete:
 							name, uid := "work", "pod-uid"
 							if req.URL.Path == jobPath {
@@ -115,7 +115,7 @@ func TestPodListEvidenceBeforeAndAfterDeletion(t *testing.T) {
 							if afterDelete && jobReads == 1 {
 								return ambiguousReply(200, fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":%q,"uid":"job-uid","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`, id)), nil
 							}
-							return ambiguousReply(404, `{}`), nil
+							return notFoundFor(req), nil
 						case req.Method == http.MethodGet && req.URL.Path == listPath:
 							lists++
 							if afterDelete && lists == 1 {

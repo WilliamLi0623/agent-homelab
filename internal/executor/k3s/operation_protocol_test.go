@@ -225,11 +225,18 @@ func TestCollectResultCannotEraseAnUnknownMutation(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("CollectResult never read the result")
 	}
-	if err := e.Cancel(context.Background(), "job"); !errors.Is(err, ErrUnknown) {
-		t.Fatalf("Cancel() = %v, want ErrUnknown", err)
+	// The collection holds an OBSERVE admission while it reads (audit
+	// finding 6): a mutation is not admitted and nothing is submitted.
+	if err := e.Cancel(context.Background(), "job"); !errors.Is(err, ErrUnknownUnresolved) || deletes.Load() != 0 {
+		t.Fatalf("Cancel() during collection = %v with %d DELETEs, want ErrUnknownUnresolved and none", err, deletes.Load())
 	}
 	close(release)
 	collectErr := <-done
+	// After the collection settled, the cancellation is admitted once; its
+	// unknown outcome is not erased and not replayed.
+	if err := e.Cancel(context.Background(), "job"); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("Cancel() = %v, want ErrUnknown", err)
+	}
 	second := e.Cancel(context.Background(), "job")
 	if state := f.handle(t).State; state != string(HandleUnknown) || !errors.Is(second, ErrUnknownUnresolved) || deletes.Load() != 1 {
 		t.Fatalf("after the stale collection: state=%s collect=%v second Cancel=%v DELETE submissions=%d; want UNKNOWN, refused, 1", state, collectErr, second, deletes.Load())
@@ -272,7 +279,7 @@ func TestAbsentJobSettlesAnUnknownCancelByObservation(t *testing.T) {
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
 			if deletes > 0 {
-				return ambiguousReply(404, `{}`), nil
+				return notFoundFor(r), nil
 			}
 			return ambiguousReply(200, f.jobBody(nil)), nil
 		}
@@ -313,7 +320,7 @@ func TestUnknownCreateIsDurableBeforeSubmission(t *testing.T) {
 	durableAtSubmission := false
 	runtime := newArchivedRouteRuntime(KubernetesConfig{BaseURL: "https://example.invalid", Namespace: "codex", Token: "synthetic", WorkerImage: "worker", ServiceAccount: "worker", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		posts++
 		handle, err := f.db.GetExecutionHandle(ctx, attempt.ID)
@@ -391,7 +398,7 @@ func TestCreateIsNotSubmittedWhenItsIntentCannotBePersisted(t *testing.T) {
 	var posts int
 	runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		posts++
 		return createdReply(t, r)
@@ -411,7 +418,7 @@ func TestDefinitiveCreateRefusalClearsTheIntentSoALaterCreationCanProceed(t *tes
 	var posts int
 	runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		posts++
 		if posts == 1 {
@@ -447,7 +454,7 @@ func TestCreateReportsUnknownWhenTheCreatedJobCannotBeRecorded(t *testing.T) {
 	var posts int
 	runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		posts++
 		return createdReply(t, r)
@@ -484,7 +491,7 @@ func TestOverlappingCreatesFromSeparateControllersSubmitOnce(t *testing.T) {
 	var posts atomic.Int32
 	runtime := productionRuntime(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		posts.Add(1)
 		entered <- struct{}{}
@@ -562,7 +569,7 @@ func TestAmbiguousObservationIsSettledByObservingTheSameJobAgain(t *testing.T) {
 	runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 		gets++
 		if gets == 1 {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		return ambiguousReply(200, f.jobBody(nil)), nil
 	})

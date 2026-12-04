@@ -18,7 +18,7 @@ func TestAOnlyFrozenRouteFingerprintFitsProductionLabel(t *testing.T) {
 	posts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			w.WriteHeader(404)
+			writeNotFound(w, r)
 			return
 		}
 		posts++

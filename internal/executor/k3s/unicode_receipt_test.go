@@ -63,7 +63,7 @@ func TestUnicodeCancelReceiptKeepsExactIntentAcrossReopen(t *testing.T) {
 		runtime := ambiguousRuntime(func(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodDelete {
 				deletes++
-				return ambiguousReply(200, `{"kind":"Status",`+fields+`,"details":{"name":"job","uid":"original-uid"}}`), nil
+				return ambiguousReply(200, `{"kind":"Status","apiVersion":"v1",`+fields+`,"details":{"name":"job","uid":"original-uid"}}`), nil
 			}
 			return ambiguousReply(200, f.jobBody(nil)), nil
 		})

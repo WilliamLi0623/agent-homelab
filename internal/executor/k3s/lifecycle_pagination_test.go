@@ -17,7 +17,7 @@ func TestLifecycleRejectsPartialPodListBeforeAndAfterDelete(t *testing.T) {
 			for _, empty := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/after-delete=%t/empty=%t", method, afterDelete, empty), func(t *testing.T) {
 					job := jobName("task", "attempt")
-					pod := fmt.Sprintf(`{"metadata":{"namespace":"codex","name":"work","uid":"original-pod","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":%q,"uid":"original-job"}]},"status":{"phase":"Running"}}`, job)
+					pod := fmt.Sprintf(`{"metadata":{"namespace":"codex","name":"work","uid":"original-pod","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"},"ownerReferences":[{"kind":"Job","name":%q,"uid":"original-job"}]},"spec":{"nodeName":"node"},"status":{"phase":"Running"}}`, job)
 					full := `{"kind":"PodList","apiVersion":"v1","items":[` + pod + `]}`
 					partial := `{"kind":"PodList","apiVersion":"v1","metadata":{"continue":"remaining-owned-pods"},"items":[]}`
 					if !empty {
@@ -26,7 +26,7 @@ func TestLifecycleRejectsPartialPodListBeforeAndAfterDelete(t *testing.T) {
 					jobDeletes, podDeletes, lists := 0, 0, 0
 					r := ambiguousRuntime(func(req *http.Request) (*http.Response, error) {
 						if req.Method == http.MethodPatch {
-							return ambiguousReply(200, `{"kind":"Node","metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
+							return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
 						}
 						isJob := strings.Contains(req.URL.Path, "/jobs/")
 						if req.Method == http.MethodDelete {
@@ -52,7 +52,7 @@ func TestLifecycleRejectsPartialPodListBeforeAndAfterDelete(t *testing.T) {
 							if afterDelete && jobDeletes == 0 {
 								return ambiguousReply(200, fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":%q,"uid":"original-job","labels":{"task_id":"task","attempt_id":"attempt","executor":"k3s"}}}`, job)), nil
 							}
-							return ambiguousReply(404, `{}`), nil
+							return notFoundFor(req), nil
 						}
 						lists++
 						if afterDelete && lists == 1 {

@@ -55,7 +55,7 @@ func (p *stopPlatform) roundTrip(r *http.Request) (*http.Response, error) {
 		return ambiguousReply(200, p.podList), nil
 	case strings.Contains(r.URL.Path, "/jobs/"):
 		if p.gone {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		uid := p.input.Binding.JobUID
 		if p.replacement {
@@ -64,7 +64,7 @@ func (p *stopPlatform) roundTrip(r *http.Request) (*http.Response, error) {
 		return reply(200, map[string]any{"kind": "Job", "apiVersion": "batch/v1", "metadata": map[string]any{"name": p.input.JobID, "uid": uid, "labels": p.labels}, "status": map[string]int{"active": 1}})
 	case strings.Contains(r.URL.Path, "/pods/"):
 		if p.gone {
-			return ambiguousReply(404, `{}`), nil
+			return notFoundFor(r), nil
 		}
 		return reply(200, map[string]any{"kind": "Pod", "apiVersion": "v1", "metadata": map[string]any{"name": p.input.PodName, "uid": p.input.Binding.PodUID, "labels": p.labels, "ownerReferences": []any{map[string]string{"kind": "Job", "name": p.input.JobID, "uid": p.input.Binding.JobUID}}}})
 	default:
@@ -227,7 +227,7 @@ func TestOriginalReleaseCleanupNeverDeletesReplacementJobUID(t *testing.T) {
 					return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 				}
 				if gone {
-					return ambiguousReply(404, `{}`), nil
+					return notFoundFor(r), nil
 				}
 				uid := "original-job"
 				if replacement {

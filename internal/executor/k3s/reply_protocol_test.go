@@ -220,7 +220,7 @@ func TestMalformedReplyTableForJobMethods(t *testing.T) {
 						mutations++
 						return ambiguousReply(200, body), nil
 					case m.name == "create_job" && r.Method == http.MethodGet:
-						return ambiguousReply(404, `{}`), nil
+						return notFoundFor(r), nil
 					case strings.Contains(r.URL.Path, "/pods"):
 						return ambiguousReply(200, podListBody(f)), nil
 					}
@@ -255,7 +255,7 @@ func TestMalformedReplyTableForNodeLifecycle(t *testing.T) {
 	const node = "codex-node"
 	nodeReplies := k8sMalformedReplies(node, "node-uid")
 	nodeReplies["not_cordoned"] = `{"kind":"Node","apiVersion":"v1","metadata":{"name":"` + node + `"},"spec":{"unschedulable":false}}`
-	podList := `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work-a","namespace":"default","uid":"uid-a"},"status":{"phase":"Running"}},{"metadata":{"name":"work-b","namespace":"default","uid":"uid-b"},"status":{"phase":"Running"}}]}`
+	podList := `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"work-a","namespace":"default","uid":"uid-a"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}},{"metadata":{"name":"work-b","namespace":"default","uid":"uid-b"},"spec":{"nodeName":"codex-node"},"status":{"phase":"Running"}}]}`
 	type method struct {
 		name  string
 		build func(body string, mutations *atomic.Int32) *KubernetesRuntime

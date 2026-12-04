@@ -71,15 +71,15 @@ func TestPodDeletionDiagnosticDoesNotEchoListName(t *testing.T) {
 				calls = append(calls, req.Method+" "+req.URL.Path)
 				switch req.Method {
 				case http.MethodPatch:
-					return ambiguousReply(200, `{"kind":"Node","metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
+					return ambiguousReply(200, `{"kind":"Node","apiVersion":"v1","metadata":{"name":"node"},"spec":{"unschedulable":true}}`), nil
 				case http.MethodGet:
 					lists++
 					if lists == 1 {
-						return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"`+marker+`","namespace":"codex","uid":"pod-uid"},"status":{"phase":"Running"}}]}`), nil
+						return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"`+marker+`","namespace":"codex","uid":"pod-uid"},"spec":{"nodeName":"node"},"status":{"phase":"Running"}}]}`), nil
 					}
 					return ambiguousReply(200, `{"kind":"PodList","apiVersion":"v1","items":[]}`), nil
 				case http.MethodDelete:
-					return ambiguousReply(200, `{"kind":"`+kind+`","metadata":{"name":"`+marker+`","namespace":"codex","uid":"pod-uid"}}`), nil
+					return ambiguousReply(200, `{"kind":"`+kind+`","apiVersion":"v1","metadata":{"name":"`+marker+`","namespace":"codex","uid":"pod-uid"}}`), nil
 				default:
 					t.Fatal("unexpected platform method")
 					return nil, nil

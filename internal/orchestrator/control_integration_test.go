@@ -134,7 +134,7 @@ func (f *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case strings.HasPrefix(endpoint, "operations/"):
 			result, ok := f.results[strings.TrimPrefix(endpoint, "operations/")]
 			if !ok {
-				w.WriteHeader(404)
+				writeKubeNotFound(w, r)
 				return
 			}
 			write(result)
@@ -159,7 +159,7 @@ func (f *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			write(f.sealed)
 		case strings.HasPrefix(endpoint, "seals/"):
 			if f.sealed == nil {
-				w.WriteHeader(404)
+				writeKubeNotFound(w, r)
 				return
 			}
 			write(f.sealed)
@@ -169,7 +169,7 @@ func (f *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", stringInt(len(f.data)))
 			_, _ = w.Write(f.data)
 		default:
-			w.WriteHeader(404)
+			writeKubeNotFound(w, r)
 		}
 		return
 	}
@@ -201,10 +201,10 @@ func (f *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			f.deletes++
 			name := f.job["metadata"].(map[string]any)["name"]
-			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Status", "status": "Success", "details": map[string]any{"name": name, "uid": "job-uid"}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Success", "details": map[string]any{"name": name, "uid": "job-uid"}})
 		default:
 			if f.job == nil {
-				w.WriteHeader(404)
+				writeKubeNotFound(w, r)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(f.job)
@@ -221,7 +221,7 @@ func (f *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	w.WriteHeader(404)
+	writeKubeNotFound(w, r)
 }
 func stringInt(n int) string { b, _ := json.Marshal(n); return string(b) }
 
