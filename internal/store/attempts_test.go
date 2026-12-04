@@ -50,7 +50,11 @@ func TestRetryRejectsUnknownLatestAttemptUntilReconciled(t *testing.T) {
 
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
-	database, err := Open(filepath.Join(t.TempDir(), "controller.sqlite"))
+	path := filepath.Join(t.TempDir(), "controller.sqlite")
+	if legacyMigration23Fixture {
+		prepareLegacyMigration23Fixture(t, path)
+	}
+	database, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
 	}

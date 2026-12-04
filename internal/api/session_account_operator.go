@@ -59,7 +59,7 @@ func (s *Server) EnableSessionAccountOperator(service SessionAccountService) err
 		return errors.New("Session account operator routes are already enabled")
 	}
 	s.sessionAccount = service
-	s.route("POST /internal/v1/session-runtimes/{session}/{epoch}/account/login", authSessionOperator, "", s.operatorOnly(s.startSessionLogin))
+	s.intakeRoute("POST /internal/v1/session-runtimes/{session}/{epoch}/account/login", authSessionOperator, "", s.startSessionLogin)
 	s.route("GET /internal/v1/session-runtimes/{session}/{epoch}/account/login/{login}", authSessionOperator, "", s.operatorOnly(s.readSessionLogin))
 	s.route("GET /internal/v1/session-runtimes/{session}/{epoch}/account", authSessionOperator, "", s.operatorOnly(s.readSessionAccount))
 	s.route("GET /internal/v1/session-runtimes/{session}/{epoch}/account/default-model", authSessionOperator, "", s.operatorOnly(s.readSessionDefaultModel))

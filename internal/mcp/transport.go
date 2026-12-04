@@ -289,6 +289,8 @@ func toolErrorText(err error) string {
 		return "invalid tool arguments"
 	case errors.Is(err, ErrUnknownTool):
 		return "unknown tool"
+	case errors.Is(err, ErrIntakePaused):
+		return "intake_paused: Controller intake is paused; nothing was recorded"
 	case errors.Is(err, ErrDispatcherUnavailable):
 		return "dispatcher unavailable"
 	case errors.Is(err, ErrContinuationUnavailable), errors.Is(err, store.ErrContinuationSenderUnavailable):

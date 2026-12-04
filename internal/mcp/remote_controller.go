@@ -296,6 +296,9 @@ func (c *RemoteController) exchange(ctx context.Context, method, path string, in
 		accepted = accepted || resp.StatusCode == status
 	}
 	if !accepted {
+		if controllerIntakePaused(resp) {
+			return resp.StatusCode, ErrIntakePaused
+		}
 		return resp.StatusCode, fmt.Errorf("Controller returned HTTP %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, remoteReplyLimit+1))
@@ -325,4 +328,22 @@ func validCancellationReply(c *CancellationIdentity, in cancelTaskArguments, sta
 		return status == http.StatusOK
 	}
 	return false
+}
+
+// controllerIntakePaused recognises only the Controller's exact typed
+// refusal: HTTP 503 whose body is the single object {"error":"intake_paused"}.
+// Any other 503 remains an ordinary Controller failure.
+func controllerIntakePaused(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 256))
+	if err != nil || jsonstrict.Check(data) != nil {
+		return false
+	}
+	var body map[string]string
+	if json.Unmarshal(data, &body) != nil || len(body) != 1 {
+		return false
+	}
+	return body["error"] == "intake_paused"
 }

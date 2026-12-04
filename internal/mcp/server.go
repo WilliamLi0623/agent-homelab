@@ -25,6 +25,11 @@ var (
 	ErrUnknownTool             = errors.New("unknown tool")
 	ErrDispatcherUnavailable   = errors.New("dispatcher unavailable")
 	ErrContinuationUnavailable = errors.New("continuation sender unavailable")
+	// ErrIntakePaused is the Controller's typed refusal of a work-creating
+	// request while its intake is paused (HTTP 503 {"error":"intake_paused"}).
+	// The Controller wrote nothing, so the caller may resubmit the same
+	// request once intake reopens.
+	ErrIntakePaused = errors.New("intake_paused")
 )
 
 type Tool struct {

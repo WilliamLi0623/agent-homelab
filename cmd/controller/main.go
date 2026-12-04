@@ -71,6 +71,12 @@ func newHandlerFromEnvironmentWithLock(databasePath string, acquire func(string)
 }
 
 func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func(string) (*sessionadmission.InstanceLock, error), options ...controllerAssemblyOptions) (http.Handler, func(), error) {
+	// An unreadable pause switch fails closed before the lifetime lock,
+	// SQLite or any loop: the Controller refuses to start rather than guess.
+	intakePaused, err := intakePausedFromEnvironment()
+	if err != nil {
+		return nil, nil, err
+	}
 	requestAuth, err := requestAuthFromEnvironment()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure Controller request authentication: %w", err)
@@ -142,6 +148,7 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 			closeStore()
 			return nil, nil, err
 		}
+		applyIntakePause(intakePaused, server)
 		return server, closeStore, nil
 	}
 
@@ -167,6 +174,14 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 		if err != nil {
 			closeStore()
 			return nil, nil, fmt.Errorf("configure worker coordinator: %w", err)
+		}
+		// Set before the coordinator is shared with any handler or the
+		// observation loop: a paused Controller sends no initial worker turn.
+		if intakePaused {
+			coordinator.PauseIntake()
+		}
+		if assembly.observeCoordinator != nil {
+			assembly.observeCoordinator(coordinator)
 		}
 		capacityAdapter, err = orchestrator.NewControlledCapacityAdapter(database, manager, config.CapacityConfig, coordinator)
 		if err != nil {
@@ -284,6 +299,7 @@ func newHandlerFromEnvironmentWithInstanceLock(databasePath string, acquire func
 			return nil, nil, fmt.Errorf("configure task recovery operator routes: %w", err)
 		}
 	}
+	applyIntakePause(intakePaused, server)
 	observationDone = startObservationLoop(runtimeContext, orchestrator.NewObservationLoop(database, completer).WithMaintenance(maintenance))
 	return server, closeStore, nil
 }
@@ -319,6 +335,35 @@ func newHandlerWithDispatcher(databasePath string, dispatcher api.Dispatcher) (h
 			log.Printf("close controller store: %v", err)
 		}
 	}, nil
+}
+
+// intakePausedEnvironment names the deployment switch that pauses intake.
+const intakePausedEnvironment = "CODEX_CONTROLLER_INTAKE_PAUSED"
+
+// intakePausedFromEnvironment reads the intake pause switch. Only the exact
+// values "1" and "true" pause; empty (or unset), "0" and "false" leave intake
+// open. Any other value, including surrounding whitespace or another
+// spelling, is a configuration error so a typo cannot silently reopen intake.
+func intakePausedFromEnvironment() (bool, error) {
+	switch os.Getenv(intakePausedEnvironment) {
+	case "1", "true":
+		return true, nil
+	case "", "0", "false":
+		return false, nil
+	default:
+		return false, errors.New(intakePausedEnvironment + " must be 1, true, 0, false or empty")
+	}
+}
+
+// applyIntakePause pauses the server's work-creating routes when configured
+// and logs the intake state once at startup.
+func applyIntakePause(paused bool, server *api.Server) {
+	if !paused {
+		log.Printf("controller intake open (%s unset or false)", intakePausedEnvironment)
+		return
+	}
+	server.PauseIntake()
+	log.Printf("controller intake PAUSED (%s): work-creating routes refuse with 503 %s and initial worker turns are withheld; observation, cancellation, completion, release and recovery continue", intakePausedEnvironment, api.IntakePausedReason)
 }
 
 // sessionThreadPinFromEnvironment reads the per-epoch thread model pin

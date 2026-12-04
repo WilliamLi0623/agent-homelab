@@ -142,3 +142,59 @@ func (a *requestAuthAudit) record(principal, pattern, outcome string, r *http.Re
 	}
 	a.logger.Printf("controller auth principal=%s route=%q outcome=%s mode=enforce remote=%q", principal, pattern, outcome, host)
 }
+
+// IntakePausedReason is the fixed, machine-readable refusal a paused
+// Controller returns from every work-creating route.
+const IntakePausedReason = "intake_paused"
+
+// PauseIntake makes every work-creating route refuse with HTTP 503 and
+// IntakePausedReason before it reads the request body or writes any state.
+// Observation, cancellation, completion, release, recovery and settlement
+// routes are not intake routes and keep working. The executable calls this
+// from deployment configuration before serving; it is never cleared at run
+// time.
+func (s *Server) PauseIntake() { s.intakePaused.Store(true) }
+
+// IntakePaused reports whether work-creating routes are refused.
+func (s *Server) IntakePaused() bool { return s.intakePaused.Load() }
+
+// IntakeRoutes returns an independent snapshot of the patterns gated by
+// PauseIntake, for coverage checks.
+func (s *Server) IntakeRoutes() []string { return append([]string(nil), s.intakeRoutes...) }
+
+func (s *Server) intakeState() string {
+	if s.IntakePaused() {
+		return "paused"
+	}
+	return "open"
+}
+
+// intakeRoute registers a route that creates or starts work. The pause check
+// always runs after the route's own authentication (principal or Session
+// operator), so an unauthenticated caller still receives 401, and before
+// the handler decodes the body, consumes an idempotency key or touches the
+// store or infrastructure.
+func (s *Server) intakeRoute(pattern string, class authClass, scope string, next http.HandlerFunc) {
+	gated := s.intakeGate(next)
+	switch class {
+	case authPrincipal:
+		// route() authenticates the principal before calling gated.
+	case authSessionOperator:
+		gated = s.operatorOnly(gated)
+	default:
+		panic("intake route requires principal or Session operator authentication")
+	}
+	s.route(pattern, class, scope, gated)
+	s.intakeRoutes = append(s.intakeRoutes, pattern)
+}
+
+func (s *Server) intakeGate(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.IntakePaused() {
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": IntakePausedReason})
+			return
+		}
+		next(w, r)
+	}
+}

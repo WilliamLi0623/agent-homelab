@@ -86,3 +86,49 @@ the database's frozen route source and durable original Job/Pod identities.
 Controlled cleanup refuses replacement resources before deletion; node drain
 does not delete additional ordinary Pods. Local constructor tests do not establish live
 platform identity, caller access, worker termination or successful deployment.
+
+## Intake pause
+
+`CODEX_CONTROLLER_INTAKE_PAUSED` stops the Controller from accepting or starting new
+work while it keeps observing, cancelling, completing, releasing and settling what
+already exists. It is off by default.
+
+| Value | Effect |
+| --- | --- |
+| unset, empty, `0`, `false` | intake open (default) |
+| `1`, `true` | intake paused |
+| anything else (including `TRUE`, `yes` or surrounding whitespace) | configuration error: the Controller refuses to start, before the lifetime lock, SQLite or any loop |
+
+While paused:
+
+- Every work-creating route answers `503` with the body `{"error":"intake_paused"}`
+  and `Cache-Control: no-store`, after its own authentication (an unauthenticated or
+  unauthorized caller still gets `401`/`403`) and before the body is read. Nothing
+  is written and no idempotency key is consumed, so the same request can be sent
+  again after intake reopens. The routes are `POST /v1/tasks`,
+  `POST /v1/tasks/{id}/messages`, `POST /v1/tasks/{id}/turns`,
+  `POST /v1/tasks/{id}/attempts`, `POST /v1/tasks/{id}/dispatch`,
+  `POST /v1/tasks/{id}/retry` and the Session operator routes that create,
+  resume or replace a runtime, start a guest login or start an epoch thread.
+  The MCP gateway maps the refusal to the tool error text `intake_paused: ...`.
+- The observation loop does not send the initial worker turn of an attempt whose
+  worker has not started yet; it records nothing for that attempt and observes it
+  again on the next pass. Attempts already started keep being observed, sealed,
+  collected and released; cancellation, maintenance and release keep running.
+- Reads, health, cancellation, completion, routing-state publication, the
+  task-recovery observation and settlement routes, and the Session stop, delete,
+  reconcile, read and thread reconcile/verify routes keep working.
+- `GET /v1/health` reports `"intake":"paused"` (otherwise `"open"`), and
+  `GET /v1/status` reports `"intake_paused":true`. One startup log line states the
+  intake state.
+
+The switch is read only at startup; changing it needs a restart. It is not a
+replacement for network or credential restrictions. Example systemd drop-in
+(`systemctl edit` for the Controller unit), default off:
+
+```ini
+[Service]
+# Pause intake: refuse new work, keep settlement/cancellation/observation.
+# Exact values only: 1/true pause; 0/false/empty open; anything else fails startup.
+Environment=CODEX_CONTROLLER_INTAKE_PAUSED=0
+```
