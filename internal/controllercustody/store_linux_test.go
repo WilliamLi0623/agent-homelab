@@ -197,7 +197,7 @@ func TestEveryPersistenceCutIsLocallyReconciledOrRemainsUnknown(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err = restarted.Recover(context.Background(), spec, binding, 1)
-			early := stage == "key:dir_synced" || stage == "intent.json:file_synced" || stage == "intent.json:dir_synced"
+			early := stage == "key:dir_synced" || stage == "intent.json:file_synced" || stage == "intent.json:dir_synced" || stage == "limits.json:file_synced" || stage == "limits.json:dir_synced"
 			if early && err == nil {
 				t.Fatal("incomplete transfer became verified")
 			}

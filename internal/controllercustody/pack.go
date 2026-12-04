@@ -27,6 +27,55 @@ func inspectBundle(ctx context.Context, f *os.File, a workerprotocol.Artifact, l
 	return inspectBundleStructure(ctx, f, a, l)
 }
 
+// bundleSource is the read surface structure inspection needs.
+type bundleSource interface {
+	io.Reader
+	io.Seeker
+	io.ReaderAt
+}
+
+// trackedSource records whether any read of the underlying file failed, so a
+// failed inspection can be told apart from bytes that are themselves invalid.
+type trackedSource struct {
+	f      *os.File
+	fault  func() error
+	failed bool
+}
+
+func (t *trackedSource) check(err error) error {
+	if err != nil && err != io.EOF {
+		t.failed = true
+	}
+	return err
+}
+func (t *trackedSource) injected() error {
+	if t.fault != nil {
+		if err := t.fault(); err != nil {
+			t.failed = true
+			return err
+		}
+	}
+	return nil
+}
+func (t *trackedSource) Read(p []byte) (int, error) {
+	if err := t.injected(); err != nil {
+		return 0, err
+	}
+	n, err := t.f.Read(p)
+	return n, t.check(err)
+}
+func (t *trackedSource) ReadAt(p []byte, off int64) (int, error) {
+	if err := t.injected(); err != nil {
+		return 0, err
+	}
+	n, err := t.f.ReadAt(p, off)
+	return n, t.check(err)
+}
+func (t *trackedSource) Seek(off int64, whence int) (int64, error) {
+	n, err := t.f.Seek(off, whence)
+	return n, t.check(err)
+}
+
 // bundleDigestMatches reports whether f holds exactly the sealed size and
 // SHA-256. A mismatch is (false, nil); a read error or deadline is an error.
 func bundleDigestMatches(ctx context.Context, f *os.File, a workerprotocol.Artifact) (bool, error) {
@@ -53,7 +102,7 @@ func bundleDigestMatches(ctx context.Context, f *os.File, a workerprotocol.Artif
 
 // inspectBundleStructure parses bytes already matched to the sealed digest.
 // Apart from a deadline or read error its verdict depends only on those bytes.
-func inspectBundleStructure(ctx context.Context, f *os.File, a workerprotocol.Artifact, l Limits) error {
+func inspectBundleStructure(ctx context.Context, f bundleSource, a workerprotocol.Artifact, l Limits) error {
 	if !validArtifact(a) {
 		return ErrCustody
 	}

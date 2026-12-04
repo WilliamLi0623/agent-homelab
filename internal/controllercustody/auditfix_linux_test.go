@@ -180,7 +180,7 @@ func TestEveryRetainCutIsCollectableAfterRestart(t *testing.T) {
 			if err != nil || receipt.Sealed != sealed {
 				t.Fatalf("cut at %s is not collectable: %v", stage, err)
 			}
-			early := stage == "key:dir_synced" || stage == "intent.json:file_synced" || stage == "intent.json:dir_synced"
+			early := stage == "key:dir_synced" || stage == "intent.json:file_synced" || stage == "intent.json:dir_synced" || stage == "limits.json:file_synced" || stage == "limits.json:dir_synced"
 			if early && transfers.Load() != 1 || !early && transfers.Load() != 0 {
 				t.Fatalf("transfers=%d after cut at %s", transfers.Load(), stage)
 			}

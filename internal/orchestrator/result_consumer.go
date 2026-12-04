@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/capacity"
+	"github.com/WilliamLi0623/agent-homelab/internal/controllercustody"
 	"github.com/WilliamLi0623/agent-homelab/internal/executor/k3s"
 	"github.com/WilliamLi0623/agent-homelab/internal/store"
 )
@@ -344,6 +345,16 @@ func (c *ResultConsumer) Complete(ctx context.Context, input CompletionInput) (s
 		return store.CompletionRecord{}, k3s.ErrUnknownUnresolved
 	}
 	result, err := c.results.CollectResult(ctx, handle.ExternalID)
+	if errors.Is(err, controllercustody.ErrResultInvalid) {
+		// A deterministic custody verdict on the sealed bytes (never a read
+		// failure or timeout): record the attempt's terminal failure once. The
+		// maintenance path stops the worker and releases capacity exactly once;
+		// nothing is collected or downloaded again.
+		if _, qerr := c.store.QueueInvalidResult(ctx, input.TaskID, input.AttemptID); qerr != nil {
+			return store.CompletionRecord{}, fmt.Errorf("record %s outcome: %v: %w", store.ResultInvalidReason, qerr, err)
+		}
+		return store.CompletionRecord{}, fmt.Errorf("%w: %s: %w", ErrWorkerFailed, store.ResultInvalidReason, err)
+	}
 	if err != nil {
 		return store.CompletionRecord{}, err
 	}

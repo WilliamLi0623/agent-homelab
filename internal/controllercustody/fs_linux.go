@@ -198,8 +198,9 @@ func (s *Store) reserve(root *os.File, key string) error {
 			live++
 		}
 	}
-	per := reservation(s.limits)
-	if (live+1) > s.limits.QuotaBytes/per || settled > s.limits.QuotaBytes+s.limits.RetainedQuotaBytes-(live+1)*per {
+	// Admission always uses the configured limits, also from a key-scoped view.
+	per := reservation(s.admission)
+	if (live+1) > s.admission.QuotaBytes/per || settled > s.admission.QuotaBytes+s.admission.RetainedQuotaBytes-(live+1)*per {
 		return ErrCustody
 	}
 	if unix.Mkdirat(int(root.Fd()), key, 0700) != nil {
@@ -209,7 +210,7 @@ func (s *Store) reserve(root *os.File, key string) error {
 }
 
 // usage classifies one root entry. A key with a published receipt (written
-// only after full verification) and an archive holding exactly one preserved
+// only after full verification) or a recorded invalid verdict, and an archive holding exactly one preserved
 // repo.pending receive no further bytes; they are settled and charged their
 // actual bytes. Every other entry is live and keeps a worst-case reservation.
 func (s *Store) usage(root *os.File, name string) (int64, bool, error) {
@@ -224,7 +225,7 @@ func (s *Store) usage(root *os.File, name string) (int64, bool, error) {
 	}
 	settled := len(entries) == 1 && entries[0].Name() == "repo.pending" && entries[0].IsDir()
 	for _, e := range entries {
-		settled = settled || e.Name() == "receipt.json"
+		settled = settled || e.Name() == "receipt.json" || e.Name() == "invalid.json"
 	}
 	if !settled {
 		return 0, false, nil
@@ -238,7 +239,7 @@ func (s *Store) usage(root *os.File, name string) (int64, bool, error) {
 }
 
 // treeBytes sums regular-file sizes without following links. A tree beyond
-// the bounds a key can legitimately reach fails closed.
+// the bounds any key can reach under the package ceilings fails closed.
 func (s *Store) treeBytes(dir *os.File, total *int64, members *uint32) error {
 	if _, err := dir.Seek(0, io.SeekStart); err != nil {
 		return ErrCustody
@@ -249,7 +250,7 @@ func (s *Store) treeBytes(dir *os.File, total *int64, members *uint32) error {
 	}
 	for _, entry := range entries {
 		*members++
-		if *members > s.limits.MaxObjects*4+256 {
+		if *members > ceilingObjects*4+256 {
 			return ErrCustody
 		}
 		var st unix.Stat_t
@@ -258,7 +259,7 @@ func (s *Store) treeBytes(dir *os.File, total *int64, members *uint32) error {
 		}
 		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 			*total += st.Size
-			if *total > reservation(s.limits) {
+			if *total > reservation(Limits{MaxExpandedBytes: ceilingExpandedBytes, MaxObjects: ceilingObjects}) {
 				return ErrCustody
 			}
 			continue

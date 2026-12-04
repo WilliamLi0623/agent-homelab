@@ -21,9 +21,14 @@ type Store struct {
 	gitBinary string
 	owner     uint32
 	identity  os.FileInfo
+	// limits bound inspection; a key-scoped view replaces its bundle bounds
+	// with the ones recorded for that key. admission is the configured quota.
 	limits    Limits
+	admission Limits
 	// Deterministic fsync cuts for tests, never deployment configuration.
 	fault func(string) error
+	// Injected read failures during bundle inspection, tests only.
+	readFault func() error
 }
 
 func New(root, gitBinary string, ownerUID uint32, values ...Limits) (*Store, error) {
@@ -40,7 +45,7 @@ func New(root, gitBinary string, ownerUID uint32, values ...Limits) (*Store, err
 	if err != nil {
 		return nil, ErrCustody
 	}
-	return &Store{root: root, gitBinary: gitBinary, owner: ownerUID, identity: identity, limits: l}, nil
+	return &Store{root: root, gitBinary: gitBinary, owner: ownerUID, identity: identity, limits: l, admission: l}, nil
 }
 func keyFor(specSHA string, revision int64) string {
 	return digestBytes([]byte("controller-custody-v1\x00" + specSHA + "\x00" + strconv.FormatInt(revision, 10)))
@@ -85,21 +90,25 @@ func (s *Store) Retain(ctx context.Context, spec workerprotocol.Spec, binding wo
 	if err := s.ensureIntent(dir, canonical); err != nil {
 		return Receipt{}, err
 	}
+	ks, err := s.keyStore(dir, true)
+	if err != nil {
+		return Receipt{}, ErrCustody
+	}
 	hasBundle, err := existsAt(dir, "artifact.bundle")
 	if err != nil {
 		return Receipt{}, ErrCustody
 	}
 	if !hasBundle {
 		// Only the intent and unverified transfer bytes may precede the bundle.
-		if only, e := onlyEntries(dir, "intent.json", "artifact.bundle.pending"); e != nil || !only {
+		if only, e := onlyEntries(dir, "intent.json", "limits.json", "artifact.bundle.pending"); e != nil || !only {
 			return Receipt{}, ErrCustody
 		}
-		complete, err := s.resumablePending(ctx, dir, sealed.Artifact)
+		complete, err := ks.resumablePending(ctx, dir, sealed.Artifact)
 		if err != nil {
 			return Receipt{}, err
 		}
 		if !complete {
-			if err := s.transfer(ctx, dir, sealed.Artifact, src); err != nil {
+			if err := ks.transfer(ctx, dir, sealed.Artifact, src); err != nil {
 				return Receipt{}, err
 			}
 		}
@@ -217,11 +226,86 @@ func (s *Store) checkBundle(ctx context.Context, dir *os.File, name string, a wo
 	if !match {
 		return errBundleMismatch
 	}
-	if inspectBundleStructure(ctx, f, a, s.limits) != nil {
-		if ctx.Err() != nil {
+	source := &trackedSource{f: f, fault: s.readFault}
+	if inspectBundleStructure(ctx, source, a, s.limits) != nil {
+		// Only the bytes and the limits recorded with the result decide the
+		// verdict: a deadline or any read failure is retryable, never terminal.
+		if ctx.Err() != nil || source.failed {
 			return ErrCustody
 		}
 		return ErrResultInvalid
+	}
+	return nil
+}
+
+// recordedLimits is stored with each result at its first intent. Inspection of
+// that result always uses these bounds, so its verdict never changes when the
+// configured limits change later; new limits apply to new results.
+type recordedLimits struct {
+	Version          int    `json:"version"`
+	MaxExpandedBytes int64  `json:"max_expanded_bytes"`
+	MaxObjects       uint32 `json:"max_objects"`
+}
+
+// Package ceilings, enforced by limitsFor; used to read back custody settled
+// by a version that did not record its limits (it was verified then).
+const ceilingExpandedBytes, ceilingObjects = int64(1 << 30), uint32(1 << 20)
+
+var invalidMarker = []byte(`{"reason":"result_invalid","version":1}`)
+
+func (s *Store) scoped(maxExpanded int64, maxObjects uint32) *Store {
+	scoped := *s
+	scoped.limits.MaxExpandedBytes, scoped.limits.MaxObjects = maxExpanded, maxObjects
+	return &scoped
+}
+
+// keyStore returns the store view whose inspection limits are those recorded
+// with this key. During recovery or retention of an unsettled key that has a
+// published intent but no recorded limits (crash between the two, or a key
+// written by an earlier version), the current limits are recorded first.
+func (s *Store) keyStore(dir *os.File, recover bool) (*Store, error) {
+	data, err := readAt(dir, "limits.json", s.owner, workerprotocol.MaxMetadata)
+	if err == nil {
+		var rec recordedLimits
+		canonical := []byte(nil)
+		if json.Unmarshal(data, &rec) == nil {
+			canonical, _ = json.Marshal(rec)
+		}
+		if !bytes.Equal(canonical, data) || rec.Version != 1 || rec.MaxExpandedBytes < 1 || rec.MaxExpandedBytes > ceilingExpandedBytes || rec.MaxObjects < 1 || rec.MaxObjects > ceilingObjects {
+			return nil, ErrCustody
+		}
+		return s.scoped(rec.MaxExpandedBytes, rec.MaxObjects), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, ErrCustody
+	}
+	settled, err := existsAt(dir, "receipt.json")
+	if err != nil {
+		return nil, ErrCustody
+	}
+	if settled {
+		return s.scoped(ceilingExpandedBytes, ceilingObjects), nil
+	}
+	hasIntent, err := existsAt(dir, "intent.json")
+	if err != nil {
+		return nil, ErrCustody
+	}
+	if !hasIntent || !recover {
+		return s, nil
+	}
+	record, _ := json.Marshal(recordedLimits{Version: 1, MaxExpandedBytes: s.limits.MaxExpandedBytes, MaxObjects: s.limits.MaxObjects})
+	if s.discardFile(dir, "limits.json.pending", "limits.json:discard_dir_synced") != nil || s.publishBytes(dir, "limits.json", record) != nil {
+		return nil, ErrCustody
+	}
+	return s.scoped(s.limits.MaxExpandedBytes, s.limits.MaxObjects), nil
+}
+
+// recordInvalid makes the terminal verdict durable. The key then counts as
+// settled (actual bytes) instead of holding a live worst-case reservation. The
+// digest-matching bundle is kept for diagnostics; nothing is deleted.
+func (s *Store) recordInvalid(dir *os.File) error {
+	if s.discardFile(dir, "invalid.json.pending", "invalid.json:discard_dir_synced") != nil || s.publishBytes(dir, "invalid.json", invalidMarker) != nil {
+		return ErrCustody
 	}
 	return nil
 }
@@ -269,6 +353,13 @@ func (s *Store) read(ctx context.Context, spec workerprotocol.Spec, binding work
 	return s.readLocked(ctx, root, dir, spec, binding, revision, recover)
 }
 func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerprotocol.Spec, binding workerprotocol.Binding, revision int64, recover bool) (Receipt, error) {
+	ks, err := s.keyStore(dir, recover)
+	if err != nil {
+		return Receipt{}, ErrCustody
+	}
+	return ks.readKey(ctx, root, dir, spec, binding, revision, recover)
+}
+func (s *Store) readKey(ctx context.Context, root, dir *os.File, spec workerprotocol.Spec, binding workerprotocol.Binding, revision int64, recover bool) (Receipt, error) {
 	intent, err := readAt(dir, "intent.json", s.owner, workerprotocol.MaxMetadata)
 	if errors.Is(err, os.ErrNotExist) {
 		// A reserved key without a published intent holds no evidence yet.
@@ -292,6 +383,18 @@ func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerp
 	if err != nil {
 		return Receipt{}, ErrCustody
 	}
+	invalid, err := readAt(dir, "invalid.json", s.owner, workerprotocol.MaxMetadata)
+	if err == nil {
+		// A recorded verdict is reported only while the same bytes still
+		// produce it; anything else is corruption, not a verdict.
+		if hasReceipt || !bytes.Equal(invalid, invalidMarker) || !errors.Is(s.checkBundle(ctx, dir, "artifact.bundle", receipt.Sealed.Artifact), ErrResultInvalid) {
+			return Receipt{}, ErrCustody
+		}
+		return Receipt{}, ErrResultInvalid
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return Receipt{}, ErrCustody
+	}
 	if hasReceipt {
 		stored, e := readAt(dir, "receipt.json", s.owner, workerprotocol.MaxMetadata)
 		if e != nil || !bytes.Equal(stored, intent) {
@@ -309,7 +412,7 @@ func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerp
 		if !recover {
 			return Receipt{}, ErrCustody
 		}
-		if only, e := onlyEntries(dir, "intent.json", "artifact.bundle.pending"); e != nil || !only {
+		if only, e := onlyEntries(dir, "intent.json", "limits.json", "artifact.bundle.pending"); e != nil || !only {
 			return Receipt{}, ErrCustody
 		}
 		switch e := s.checkBundle(ctx, dir, "artifact.bundle.pending", a); {
@@ -332,10 +435,14 @@ func (s *Store) readLocked(ctx context.Context, root, dir *os.File, spec workerp
 	}
 	if e := s.checkBundle(ctx, dir, "artifact.bundle", a); e != nil {
 		// A published bundle is never discarded: a digest mismatch is corruption.
-		if errors.Is(e, ErrResultInvalid) {
-			return Receipt{}, ErrResultInvalid
+		// Settled custody is never re-judged: it passed under these same limits.
+		if !errors.Is(e, ErrResultInvalid) || hasReceipt {
+			return Receipt{}, ErrCustody
 		}
-		return Receipt{}, ErrCustody
+		if recover && s.recordInvalid(dir) != nil {
+			return Receipt{}, ErrCustody
+		}
+		return Receipt{}, ErrResultInvalid
 	}
 	hasBare, err := existsAt(dir, "repo.git")
 	if err != nil {
