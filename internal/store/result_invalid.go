@@ -31,8 +31,10 @@ func (s *Store) QueueInvalidResult(ctx context.Context, task, attempt string) (E
 	}
 	old, err := readMaintenance(ctx, c, "task_id=? AND attempt_id=?", task, attempt)
 	if err == nil {
-		if in.Sealed != nil && old.RequestKey == ResultInvalidReason+"-"+in.Sealed.SealID {
-			return old, nil
+		if in.Sealed != nil {
+			if expected := resultInvalidRequestKey(in.Sealed.SealID); old.RequestKey == expected {
+				return old, nil
+			}
 		}
 		return old, ErrExecutionProtocolConflict
 	}
@@ -42,7 +44,7 @@ func (s *Store) QueueInvalidResult(ctx context.Context, task, attempt string) (E
 	if in.CancelRequested || in.Sealed == nil || in.SealID != in.Sealed.SealID || in.CustodyReference != "" {
 		return ExecutionMaintenance{}, ErrExecutionProtocolConflict
 	}
-	m := ExecutionMaintenance{ID: newStoreID("failure"), TaskID: task, AttemptID: attempt, RequestKey: ResultInvalidReason + "-" + in.Sealed.SealID, Outcome: "EXECUTION_FAILED", State: "REQUESTED", CleanupState: "PENDING"}
+	m := ExecutionMaintenance{ID: newStoreID("failure"), TaskID: task, AttemptID: attempt, RequestKey: resultInvalidRequestKey(in.Sealed.SealID), Outcome: "EXECUTION_FAILED", State: "REQUESTED", CleanupState: "PENDING"}
 	if err = s.insertMaintenance(ctx, c, &m); err != nil {
 		return m, err
 	}
@@ -57,4 +59,10 @@ func (s *Store) QueueInvalidResult(ctx context.Context, task, attempt string) (E
 		return m, err
 	}
 	return m, nil
+}
+
+// resultInvalidRequestKey is the idempotency key of the terminal maintenance
+// for one seal: "result_invalid-<seal id>".
+func resultInvalidRequestKey(sealID string) string {
+	return ResultInvalidReason + "-" + sealID
 }
