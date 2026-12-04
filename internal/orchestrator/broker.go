@@ -47,6 +47,13 @@ type Executor interface {
 	Cancel(context.Context, string) error
 	CollectResult(context.Context, string) (k3s.Result, error)
 }
+
+// refusedDispatchSettler releases the worker of a definitely refused Job
+// create and records that the attempt ended before any execution.
+type refusedDispatchSettler interface {
+	SettleRefusedDispatch(context.Context, Claim) error
+}
+
 type JobPreparer interface {
 	PrepareJob(context.Context, k3s.JobRequest) (k3s.JobRequest, error)
 }
@@ -105,7 +112,15 @@ func (b *Broker) Dispatch(ctx context.Context, r Request) (Dispatch, error) {
 		return Dispatch{Claim: claim}, err
 	}
 	if err != nil {
-		_ = b.capacity.Release(ctx, claim)
+		// A definite refusal: no Job exists. Release the worker and, where the
+		// capacity can prove it, record the attempt's terminal outcome so a
+		// fresh attempt can be created. Either step that fails is resumed by
+		// the observation loop from the durable release record.
+		if settler, ok := b.capacity.(refusedDispatchSettler); ok {
+			_ = settler.SettleRefusedDispatch(ctx, claim)
+		} else {
+			_ = b.capacity.Release(ctx, claim)
+		}
 		return Dispatch{}, err
 	}
 	return Dispatch{Claim: claim, Job: job}, nil

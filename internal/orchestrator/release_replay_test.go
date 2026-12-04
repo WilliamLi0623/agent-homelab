@@ -283,8 +283,11 @@ func TestCapacityAdapterResumedDestructiveStepRechecksGuestIdentity(t *testing.T
 				if err != nil {
 					t.Fatal(err)
 				}
-				if progress.Step != tc.resumed || progress.State != store.ReleaseStateUnknown {
-					t.Fatalf("durable progress = %s/%s, want %s/UNKNOWN", progress.Step, progress.State, tc.resumed)
+				// The identity check is a read: nothing of the resumed step
+				// was submitted, so the completed checkpoint is kept and no
+				// UNKNOWN mutation is invented (AUDIT-ORCH finding 4).
+				if progress.Step != tc.boundary || progress.State != store.ReleaseStateCompleted || tc.resumed == "" {
+					t.Fatalf("durable progress = %s/%s, want the completed %s kept before %s", progress.Step, progress.State, tc.boundary, tc.resumed)
 				}
 			})
 		}
