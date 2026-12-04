@@ -307,6 +307,10 @@ if [[ $dirty == clean && -n $admission_unused ]]; then
     if [[ $mode == --live ]]; then admission_confirm; fi
     dirty=dirty
 fi
+# A clean counter with a closed, held or stopped guest is not availability.
+# Read back admission (read-only); conclusive "not released" takes the full
+# reset below, inconclusive refuses with an ALERT on every tick.
+if [[ $dirty == clean ]]; then admission_clean_check; fi
 if [[ $dirty != clean && $dirty != authorized ]]; then admission_close; fi
 [[ $dirty != mismatch ]] || refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline'
 idle=yes

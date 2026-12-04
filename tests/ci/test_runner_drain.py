@@ -145,7 +145,8 @@ class DrainGuest(unittest.TestCase):
 
     def test_all_operations_wait_for_short_lock_collision(self):
         case = self.case
-        operations = [('--session', 'runner-test.service', 'clean-synthetic'), ('--status',),
+        # --status is lock-free (audit F4); StatusLockFree covers it.
+        operations = [('--session', 'runner-test.service', 'clean-synthetic'),
                       ('--monitor',), ('--release', case.session, case.token, '1'),
                       ('--check',), ('--hold',)]
         for args in operations:
@@ -490,7 +491,9 @@ elif args[0] == 'start':
     result = subprocess.run(['/usr/bin/python3', '-I', '-S', str(base / 'admission.py'), '--check'])
     if result.returncode: sys.exit(result.returncode)
     active.touch()
-elif args[0] == 'is-active': sys.exit(0 if active.exists() else 1)
+elif args[0] == 'is-active':
+    if '--quiet' not in args: print('active' if active.exists() else 'inactive')
+    sys.exit(0 if active.exists() else 3)
 else: sys.exit(99)
 """)
         ctl.chmod(0o755)
@@ -715,7 +718,7 @@ if command in ('shutdown', 'rollback', 'start'):
                     self.assertIsNone(process.poll(), 'CLI exited before attempting its lock')
                     self.assertLess(time.monotonic(), deadline, 'no flock attempt')
                     time.sleep(.005)
-                wait_ns = 5_000_000_001 if args == ('--check',) else 250_000_001
+                wait_ns = 5_000_000_001 if args[0] in ('--check', '--release') else 250_000_001
                 self.set_admission_time(now + wait_ns)
                 stdout, stderr = process.communicate(timeout=10)
                 return process.returncode, stdout, stderr
@@ -732,7 +735,7 @@ if command in ('shutdown', 'rollback', 'start'):
         original_marker = marker.read_bytes()
         with (self.guest / 'state/lock').open('r+') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            for args in (('--monitor',), ('--check',), ('--status',),
+            for args in (('--monitor',), ('--check',),
                          ('--session', 'runner-test.service', 'clean-synthetic'),
                          ('--release', session, 'd' * 64, '1')):
                 self.assertEqual(exhaust(args, 10_000_000_000), (75, 'lock-busy:no-submission\n', ''))
@@ -741,7 +744,9 @@ if command in ('shutdown', 'rollback', 'start'):
                 self.assertFalse((self.guest / 'state/revoke-request').exists())
                 self.assertTrue((self.guest / 'active').exists())
         # The next tick retries successfully after ordinary contention; it
-        # neither consumes another release nor submits a stop.
+        # neither consumes another release nor submits a stop. (The release
+        # case waited 5 s on this shared clock; resume at the ordinary bound.)
+        self.set_admission_time(10_250_000_001)
         self.invoke('--monitor')
         self.assertEqual((self.guest / 'state/admission.json').read_bytes(), before)
         self.assertTrue((self.guest / 'active').exists())

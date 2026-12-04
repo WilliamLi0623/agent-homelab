@@ -164,6 +164,7 @@ class HostDiagnostic(Enum):
     OBSERVATION_DEFERRED = 'observation deferred'
     RELEASE_BINDING_MISMATCH = 'release binding mismatch'
     RELEASE_DELIVERY_UNKNOWN = 'release delivery UNKNOWN; do not resend'
+    RELEASE_NOT_SUBMITTED = 'release not submitted: guest admission lock busy'
     RELEASE_READBACK_UNKNOWN = 'release read-back UNKNOWN'
     RESTORED_NOT_HELD = 'restored runner is not held'
     RESTORED_STATE_UNKNOWN = 'restored admission state unknown'
@@ -1204,7 +1205,9 @@ elif args[0] == 'start':
     result = subprocess.run(['/usr/bin/python3', '-I', '-S', str(base / 'admission.py'), '--check'])
     if result.returncode: sys.exit(result.returncode)
     active.touch()
-elif args[0] == 'is-active': sys.exit(0 if active.exists() else 1)
+elif args[0] == 'is-active':
+    if '--quiet' not in args: print('active' if active.exists() else 'inactive')
+    sys.exit(0 if active.exists() else 3)
 else: sys.exit(99)
 ''')
         ctl.chmod(0o755)
@@ -2956,7 +2959,6 @@ def fixture_now():
     def test_mutations_and_runner_start_are_never_retried(self):
         for stage, message, step, hold, release, start in (
                 ('hold', HostDiagnostic.RUNNER_STOP_UNKNOWN, 'stop-runner', 1, 0, 0),
-                ('release', HostDiagnostic.RELEASE_DELIVERY_UNKNOWN, 'release', 1, 1, 0),
                 ('runner-start', HostDiagnostic.RUNNER_START_UNKNOWN, 'start-runner', 1, 1, 1)):
             with self.subTest(stage=stage):
                 self.new_case({stage: [(75, HOSTLOCK_BUSY)]})
@@ -2969,6 +2971,31 @@ def fixture_now():
                 again = self.run_host()
                 self.assertEqual(again.status, 1)
                 self.assertEqual(again.calls, result.calls)
+
+    def test_release_lock_busy_is_not_submitted_and_never_retried_in_tick(self):
+        # Audit F2: exactly exit 75 with the typed reply proves non-submission.
+        # Anything else from --release stays UNKNOWN and latched.
+        for label, reply, typed in (('typed', HOSTLOCK_BUSY, True),
+                                    ('typed-no-newline', HOSTLOCK_BUSY.rstrip('\n'), True),
+                                    ('extra-line', HOSTLOCK_BUSY + '\n', False),
+                                    ('other', 'lock-busy\n', False), ('empty', '', False)):
+            with self.subTest(case=label):
+                self.new_case({'release': [(75, reply)]})
+                result = self.run_host()
+                self.assertEqual(result.status, 1)
+                self.assert_mutations(result, hold=1, release=1, start=0)
+                self.assertEqual(self.trace().count('release'), 1)
+                if typed:
+                    self.assert_reported(result, HostDiagnostic.RELEASE_NOT_SUBMITTED)
+                    self.assertFalse((self.state / 'pending').exists())
+                    self.assertFalse(list(self.state.glob('release-*')))
+                    self.assertTrue((self.state / 'admission-veto').read_text().endswith('stop=CLOSED\n'))
+                else:
+                    self.assert_reported(result, HostDiagnostic.RELEASE_DELIVERY_UNKNOWN)
+                    self.assertIn('step=release\n', (self.state / 'pending').read_text())
+                    again = self.run_host()
+                    self.assertEqual(again.status, 1)
+                    self.assertEqual(again.calls, result.calls)
 
     def test_timer_still_defers_on_exhaustion_without_closure(self):
         for reply in (HOSTLOCK_BUSY, HOSTLOCK_BUSY.rstrip('\n')):

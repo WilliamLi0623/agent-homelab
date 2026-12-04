@@ -455,6 +455,11 @@ admission_authorized() {
         fi
         return 1
     fi
+    admission_release_bound "$result"
+}
+admission_release_bound() {
+    # A guest claim is accepted only when bound to BOTH host receipts.
+    local result=$1 session token generation receipt file
     [[ $result =~ ^(released|running):([0-9a-f]{64}):([0-9a-f]{64}):([1-9][0-9]{0,19})$ ]] || return 1
     session=${BASH_REMATCH[2]} token=${BASH_REMATCH[3]} generation=${BASH_REMATCH[4]}
     receipt="$admission_identity"$'\n'"session=$session"$'\n'"generation=$generation"$'\n'"release=$token"
@@ -463,6 +468,54 @@ admission_authorized() {
         trusted_path "$file"
         [[ $(stat -c '%a' -- "$file") == 600 && $(cat -- "$file") == "$receipt" ]] || return 1
     done
+}
+admission_clean_check() {
+    # A clean counter alone never proves the runner is available. Once this
+    # host has closed or released the guest, a clean tick must read back a
+    # bound released/running guest with an active runner, or take the full
+    # reset (a fresh rollback replays nothing), or refuse loudly every tick.
+    # Read-only: no hold, stop, release or start is submitted here.
+    local result status=0 receipts state
+    receipts=("$STATE_DIR"/completed-*)
+    if [[ -z $admission_stop && ! -e ${receipts[0]} && ! -L ${receipts[0]} ]]; then
+        # Never released by this host: installation bootstrap stays an
+        # explicit operator transition, so no automatic reset or release.
+        return 0
+    fi
+    [[ $admission_stop != UNKNOWN ]] || {
+        log 'ALERT: clean witness but host admission stop UNKNOWN; runner not available; reset refused'
+        refuse 'admission stop UNKNOWN; reconcile original action without resubmission'
+    }
+    result=$(admission_guest --status) || status=$?
+    if (( status == 0 )); then
+        if [[ -z $admission_stop ]] && admission_release_bound "$result"; then
+            # Released for this host's receipts. The Listener must still run.
+            # systemctl is-active: exit 0 only for active, 3 for inactive/failed.
+            state=$(timeout 30 pct exec "$VMID" -- systemctl is-active -- "$GUEST_SERVICE" 2>/dev/null) || status=$?
+            case "$status:$state" in
+                0:active) return 0 ;;
+                3:inactive|3:failed)
+                    log "WARNING: clean witness, admission released but runner $state; treating guest as DIRTY"
+                    dirty=dirty
+                    return 0 ;;
+            esac
+            log "ALERT: clean witness, admission released but runner state inconclusive (read status=$status); reset refused"
+            refuse 'released runner state unknown on clean witness'
+        fi
+        if [[ $result =~ ^(held|held-unreconciled):([0-9a-f]{64})$ ]]; then
+            state=${BASH_REMATCH[1]}
+            if [[ -n $admission_stop && ${BASH_REMATCH[2]} != "$admission_session" ]]; then
+                log 'ALERT: clean witness but guest held in a session other than the host-closed one; reset refused'
+                refuse 'admission is not held for the stopped generation'
+            fi
+            # Conclusively not released and the runner unit is stopped.
+            log "WARNING: clean witness but admission $state; runner not released; treating guest as DIRTY"
+            dirty=dirty
+            return 0
+        fi
+    fi
+    log "ALERT: clean witness but admission state inconclusive (read status=$status); runner availability unproven; reset refused"
+    refuse 'admission state unknown on clean witness'
 }
 admission_hold() {
     local result
@@ -603,7 +656,14 @@ admission_deliver() {
     sync -f "$STATE_DIR" || exit 1
     admission_record "$STATE_DIR/release-$token" "$release_identity"
     intent release
-    admission_guest --release "$session" "$token" "$generation" >/dev/null || refuse 'release delivery UNKNOWN; do not resend'
+    local delivery status
+    # Keep the exact reply bytes (including trailing newlines) and the status.
+    delivery=$(admission_guest --release "$session" "$token" "$generation" && printf '/0' || printf '/%s' "$?")
+    status=${delivery##*/} delivery=${delivery%/*}
+    if [[ $status == 75 && ( $delivery == lock-busy:no-submission || $delivery == lock-busy:no-submission$'\n' ) ]]; then
+        admission_release_busy "$session" "$token"
+    fi
+    [[ $status == 0 ]] || refuse 'release delivery UNKNOWN; do not resend'
     result=$(admission_guest --status) || refuse 'release read-back UNKNOWN'
     if [[ $mode == --live && $result == "held:$session" ]]; then
         admission_settle_unused "$session" "$token" "$generation"
@@ -618,6 +678,24 @@ admission_deliver() {
     log 'validated admission released and managed runner active (GitHub online state not established)'
     rm -- "$PENDING" "$ADMISSION" || exit 1
     sync -f "$STATE_DIR" || exit 1
+}
+
+admission_release_busy() {
+    local session=$1 token=$2
+    # The guest's typed lock-busy reply (exit 75) proves --release acquired no
+    # lock and changed nothing; any other failure remains UNKNOWN. Keep the
+    # guest held: record its session as closed (it was read back held before
+    # delivery), withdraw this undelivered authorization, then clear the
+    # release intent. The next tick takes the ordinary full reset.
+    trusted_path "$PENDING"
+    [[ -f $PENDING && $(stat -c '%a' -- "$PENDING") == 600 && $(cat -- "$PENDING") == "$busy_identity"$'\n''step=release' ]] || refuse 'release pending identity changed'
+    admission_session=$session admission_stop=CLOSED admission_unused='' admission_generation=''
+    admission_save
+    rm -- "$STATE_DIR/release-$token" || exit 1
+    sync -f "$STATE_DIR" || exit 1
+    rm -- "$PENDING" || exit 1
+    sync -f "$STATE_DIR" || exit 1
+    refuse 'release not submitted: guest admission lock busy (no-submission proof); guest held; next tick takes the full reset'
 }
 
 admission_settle_unused() {

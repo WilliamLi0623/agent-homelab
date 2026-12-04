@@ -1,5 +1,111 @@
 # Runner snapshot reset and guest egress
 
+## RUNNERFIX source update, 2026-12-04 (not deployed)
+
+Source fixes for the 2026-12-04 runner-stack audit (F1 P1; F2, F4 P2; F7, F9
+P3). Nothing here was deployed or run against a live guest.
+
+### Symptoms addressed
+
+- **Silent strand on a clean counter (F1).** The witness counter is 0, but
+  the guest is no longer released: the host closed it after a failed Worker
+  probe, the guest monitor vetoed it (`marker-stale`, `monitor-invalid`,
+  `revocation-pending`, OnFailure `--hold`), the guest or PVE host rebooted
+  (a new HELD session), or the Listener exited without a job. Before: every
+  later tick logged `dirty=clean idle=yes` and exited 0, with no admission read
+  and no ALERT, and the runner stayed down.
+- **`pending step=release` after ordinary lock contention (F2).** `--release`
+  lost the 0.25 s admission-lock wait and returned the typed
+  `lock-busy:no-submission` reply (exit 75), which the host treated as an
+  UNKNOWN delivery and latched.
+- **A read-only `--status` revoking a running job (F4).** `--status` held the
+  exclusive admission lock while it ran the witness observation, so the
+  monitor could not refresh the 2 s marker and then vetoed with
+  `marker-stale`, stopping the Listener mid-job.
+- **`__pycache__` under `/usr/local/lib/homelab-runner` (F7)** after
+  read-only witness calls from the host or the unsandboxed precheck.
+
+### What changed
+
+- Host (`runner-reset.sh`, `host-admission.sh`). On a clean tick, once this
+  host has released the guest at least once (a `completed-*` receipt exists)
+  or holds an `admission-veto` record, the resetter reads `--status`
+  (read-only) before the idle loop:
+  - `released:`/`running:` bound to both host receipts, with
+    `systemctl is-active` of the runner reporting `active` (exit 0): unchanged,
+    no mutation.
+  - `held:`/`held-unreconciled:` (the runner unit is stopped), or released but
+    the runner `inactive`/`failed` (exit 3): logged
+    `WARNING: clean witness ...; treating guest as DIRTY`, then the ordinary
+    dirty path: hold read-back, idle proof, shutdown, rollback, start, fresh
+    release. A fresh rollback replays nothing; it is the designed way to get a
+    clean released guest.
+  - Anything else (read failure, timeout, lock busy, `unknown:`, `finished:`,
+    unbound or malformed reply, inconclusive runner state, a host-closed
+    session differing from the guest's held session, host stop `UNKNOWN`):
+    `ALERT: clean witness ...` and `REFUSE`, exit 1, with no mutation, on every
+    tick. The repeated-refusal alert policy then fires.
+  - A host that never released the guest (no `completed-*`, no
+    `admission-veto`: before the explicit first release) is unchanged. The
+    first release stays the operator bootstrap transition.
+- Host. `--release` returning exactly exit 75 with
+  `lock-busy:no-submission` is a proven non-submission: the host records the
+  guest's (read-back held) session as `stop=CLOSED`, deletes the undelivered
+  `release-TOKEN` authorization (keeps `completed-TOKEN`), clears
+  `pending step=release` and refuses this tick. The next tick takes the full
+  reset above. Every other release failure, including exit 75 without that
+  reply, still latches `step=release` (UNKNOWN).
+- Guest (`admission.py`). `--release` waits up to 5 s for the lock
+  (`RELEASE_LOCK_WAIT_SECONDS`, was 0.25 s). `--status` takes no lock: it
+  reads the durable record and boot session before and after the read and
+  reports the typed `lock-busy:no-submission` (exit 75) if they changed. The
+  monitor's checks, freshness bound and stop rules are unchanged. A monitor
+  tick on an already `stop=CLOSED`, unchanged HELD/VETO record whose unit
+  reads back stopped no longer rewrites the record (F9); if the unit is no
+  longer stopped, the original durable UNKNOWN + ALERT path runs, still
+  without a second stop submission.
+- Guest (`job-witness.sh`). The `worker_identity.py` loader sets
+  `sys.dont_write_bytecode = True` before the import. The other Python
+  invocations run a script as `__main__` and import only the standard
+  library, so they write no bytecode into the installed tree.
+
+### What remains manual
+
+- A host `admission-veto` with `stop=UNKNOWN` and any existing `pending` latch
+  still need the manual read-back procedures in this runbook. They now raise
+  an ALERT on every clean tick instead of passing silently.
+- A host-closed session with a guest that has since rebooted into another
+  held session refuses with an ALERT on every tick. Reconcile it by
+  read-back; it is not reset automatically.
+- F3 (revocation between confirmed release and the runner start still
+  latches `step=start-runner`), F5 (a full guest state filesystem turns a
+  hold into UNKNOWN), F6 (100 ms witness publication window) and F8 (host
+  mutation timeout 100 s against a guest worst case of about 112 s) are
+  unchanged. See the 2026-12-04 RUNNERFIX notes for the recommendations.
+
+### Deployment note
+
+- Host files: `/usr/local/lib/homelab-runner/runner-reset.sh` and
+  `host-admission.sh` on the PVE host. `common.sh` is unchanged. Deploy them
+  with the usual procedure: stop `homelab-runner-reset.timer` and confirm
+  that no reset is in flight, back up the installed files, install atomically
+  (root-owned, not group/other writable), run `runner-reset.sh --dry-run` and
+  `--status` and read the output, then restart the timer.
+- Guest files: `admission.py` and `job-witness.sh` in
+  `/usr/local/lib/homelab-runner/` inside the runner guest. They are part of
+  the rollback snapshot, so they take effect only with a new baseline
+  `runner-filtered-18`, created and recorded through the
+  [deployment plan](../development/ci-reliability-deploy-plan-20261201.md).
+  Units, drop-ins and `worker_identity.py` are unchanged.
+- The host change works with the current guest files (baseline 17). Its
+  only guest contract is the existing `--status` replies and the `--release`
+  exit 75 + `lock-busy:no-submission` reply, which baseline 17 already
+  returns. Deploy the host files first. Until baseline 18, `--status` on
+  baseline 17 still takes the lock, now on every clean tick of a released
+  guest: an F4-style veto of an idle released runner is then reset by F1
+  rather than stranded, and a lock-busy status read refuses with an ALERT for
+  that tick.
+
 ## RELBIND source update, 2026-12-02 (not deployed)
 
 Symptom: a normal reset reaches `intent=release`, then reports

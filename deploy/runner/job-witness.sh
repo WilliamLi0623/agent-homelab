@@ -101,6 +101,8 @@ def write(name, value):
             os.unlink(temporary)
 
 
+# Read-only observations must never write __pycache__ into the installed tree.
+sys.dont_write_bytecode = True
 identity_spec = importlib.util.spec_from_file_location('worker_identity', '/usr/local/lib/homelab-runner/worker_identity.py')
 identity_module = importlib.util.module_from_spec(identity_spec)
 identity_spec.loader.exec_module(identity_module)
