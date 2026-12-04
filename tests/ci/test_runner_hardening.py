@@ -377,6 +377,10 @@ elif command == 'exec':
         if scenario == 'service-garbage': print('unknown'); sys.exit(0)
         print('active' if scenario == 'still-active' else 'inactive')
     elif sub[1] == 'start': pass
+    elif sub[1] == 'is-active' and '--quiet' not in sub:
+        inactive = base / 'runner-inactive'
+        print(inactive.read_text() if inactive.exists() else 'active')
+        sys.exit(3 if inactive.exists() else 0)
     elif sub[1] == 'is-active': sys.exit(1 if scenario == 'not-ready' else 0)
     else: sys.exit(99)
 elif command == 'shutdown':
@@ -819,10 +823,16 @@ exit 99
         self.assertTrue(record.read_text().endswith('\n1\n'))
         self.assertEqual(record.stat().st_mode & 0o777, 0o600)
         # A known clean/idle live observation breaks the consecutive streak;
-        # elapsed wall time and read-only observations do not.
+        # elapsed wall time and read-only observations do not. The host
+        # closed this guest, so the clean tick takes the full reset (F1).
         result, calls = self.run_case('clean')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(record.exists())
+        self.assertIn(['rollback', '900001', 'clean-synthetic'], calls)
+        # Model a later unreleased guest with a dirty counter again.
+        (self.base / 'restored').unlink()
+        (self.base / 'release-binding').unlink()
+        (self.base / 'calls').unlink()
         result, calls = self.run_case('busy')
         self.assertEqual(result.returncode, 0, result.stderr)
         result, calls = self.run_case('busy')

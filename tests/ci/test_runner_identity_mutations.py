@@ -313,7 +313,7 @@ STATE_MUTANTS = [
      'test_stuck_stop_once_after_durable_intent_and_before_readback'),
     ('stuck-stop', '    admission_hold', '    :',
      'test_stuck_stop_once_after_durable_intent_and_before_readback'),
-    ('stuck-clear-only', 'if [[ $mode != --clear-pending && $mode != --reconcile-admission ]]; then', 'if false; then',
+    ('stuck-clear-only', 'if [[ $mode != --clear-pending && $mode != --reconcile-admission && $mode != --reset-conversions ]]; then', 'if false; then',
      'test_stuck_stop_once_after_durable_intent_and_before_readback'),
 ]
 

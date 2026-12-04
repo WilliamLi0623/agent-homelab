@@ -5,7 +5,7 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/common.sh"
 require_root
 mode=${1:---dry-run}
-[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live || $mode == --reconcile-admission ) ) || ( $# == 2 && $mode == --clear-pending && $2 == --confirm-reconciled ) || ( $# == 3 && ( $mode == --record-baseline || $mode == --bootstrap-release ) && $2 == --confirm-baseline ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live|--reconcile-admission] | --clear-pending --confirm-reconciled | --record-baseline|--bootstrap-release --confirm-baseline SNAPSHOT'
+[[ ( $# -le 1 && ( $mode == --dry-run || $mode == --status || $mode == --live || $mode == --reconcile-admission ) ) || ( $# == 2 && ( $mode == --clear-pending || $mode == --reset-conversions ) && $2 == --confirm-reconciled ) || ( $# == 3 && ( $mode == --record-baseline || $mode == --bootstrap-release ) && $2 == --confirm-baseline ) ]] || die 'usage: runner-reset.sh [--dry-run|--status|--live|--reconcile-admission] | --clear-pending|--reset-conversions --confirm-reconciled | --record-baseline|--bootstrap-release --confirm-baseline SNAPSHOT'
 CONFIG=/etc/homelab-runner/reset.conf
 trusted_path "$CONFIG"
 [[ -f $CONFIG ]] || die 'config must be a regular file'
@@ -131,7 +131,7 @@ write_busy_record() {
 if [[ -e $BUSY || -L $BUSY ]]; then check_busy_record "$BUSY"; fi
 if [[ -e $STUCK || -L $STUCK ]]; then
     check_busy_record "$STUCK"
-    if [[ $mode != --clear-pending && $mode != --reconcile-admission ]]; then
+    if [[ $mode != --clear-pending && $mode != --reconcile-admission && $mode != --reset-conversions ]]; then
         refuse 'STUCK: dirty/busy limit reached; owner reconciliation required; no automatic retry, reset or runner restart'
     fi
 fi
@@ -280,6 +280,14 @@ if [[ $mode == --reconcile-admission ]]; then
     exit 0
 fi
 
+if [[ $mode == --reset-conversions ]]; then
+    # Owner-confirmed, host-local only: no PVE call. Pending was refused above.
+    if [[ -e $CONVERSIONS || -L $CONVERSIONS ]]; then trusted_path "$CONVERSIONS"; fi
+    log 'operator confirmed reconciliation; clean-tick conversion count set to 0; STUCK, if present, is cleared separately'
+    conversion_save 0 -
+    exit 0
+fi
+
 if [[ $mode == --clear-pending ]]; then
     [[ -f $PENDING && ! -L $PENDING ]] || refuse 'no regular pending record to clear'
     trusted_path "$PENDING"
@@ -305,8 +313,14 @@ dirty=$(dirty_state)
 # Historical CLOSED records have no unused binding and keep their old behavior.
 if [[ $dirty == clean && -n $admission_unused ]]; then
     if [[ $mode == --live ]]; then admission_confirm; fi
-    dirty=dirty
+    admission_convert 'unused release revoked; guest held'
 fi
+# A job admitted under a bound host release is positive evidence.
+if [[ $dirty == authorized ]]; then conversion_job; fi
+# A clean counter with a closed, held or stopped guest is not availability.
+# Read back admission (read-only); conclusive "not released" takes the full
+# reset below, inconclusive refuses with an ALERT on every tick.
+if [[ $dirty == clean ]]; then admission_clean_check; fi
 if [[ $dirty != clean && $dirty != authorized ]]; then admission_close; fi
 [[ $dirty != mismatch ]] || refuse 'witness baseline mismatch: prepare the configured snapshot with --set-clean-baseline'
 idle=yes

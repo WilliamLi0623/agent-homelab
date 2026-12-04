@@ -30,6 +30,9 @@ MAX_AGE_NS = 2_000_000_000
 LOCK_WAIT_SECONDS = 0.25  # Less than the monitor's 500 ms completion-relative period.
 HOLD_LOCK_WAIT_SECONDS = 2.0  # Safety holds outwait ordinary contention, but are bounded.
 CHECK_LOCK_WAIT_SECONDS = 5.0  # Outwait 0.5-1 s monitor runs within the 60 s unit start timeout.
+# A host release outwaits ordinary monitor runs too (host transport budget 100 s);
+# contention beyond it is still a typed no-submission reply, never UNKNOWN.
+RELEASE_LOCK_WAIT_SECONDS = 5.0
 CGROUP_ROOT = Path('/sys/fs/cgroup')
 TOKEN = re.compile(r'[0-9a-f]{64}')
 GENERATION = re.compile(r'[1-9][0-9]{0,19}')
@@ -312,7 +315,16 @@ def check():
 def close(boot_hold=False, reason='hold'):
     service, _ = config()
     data = record()
-    data['phase'] = 'HELD' if boot_hold and data['phase'] == 'HELD' else 'VETO'
+    phase = 'HELD' if boot_hold and data['phase'] == 'HELD' else 'VETO'
+    if (data['stop'] == 'CLOSED' and data['phase'] == phase and
+            (phase == 'HELD' or data['reason'])):
+        # Already durably closed and nothing to change: no write and no stop
+        # submission, only the marker removal and the read-back. A unit that is
+        # no longer stopped takes the original durable UNKNOWN path below.
+        remove_marker()
+        if stopped(service):
+            return
+    data['phase'] = phase
     if data['phase'] == 'VETO' and not data['reason']:
         data['reason'] = reason  # Keep the first cause through reconciliation.
     submit = data['stop'] == 'NONE'
@@ -439,15 +451,69 @@ class LockBusy(BlockingIOError):
     """No lock acquired; a safety hold has already published its request."""
 
 
+def status_state():
+    # Every admission writer replaces admission.json (and boot the session)
+    # before acting, so identical bytes around a read bracket no transition.
+    protected(STATE, 0o700)
+    return read_bytes(STATE / 'admission.json'), read_bytes(RUNTIME / 'session')
+
+
+def read_bytes(path):
+    protected(path, 0o600)
+    with path.open('rb') as stream:
+        raw = stream.read(4097)
+    if len(raw) > 4096:
+        raise ValueError('oversized admission record')
+    return raw
+
+
+def status_reply():
+    data = record()
+    if data['phase'] == 'RELEASED':
+        data, _, sample = checked_observation()
+        fields = unit_state(config()[0])
+        binding = ':' + data['session'] + ':' + data['token'] + ':' + data['generation']
+        if (data['start_attempted'] and not data['job'] and sample['count'] == 0 and
+                not sample['workers'] and fields['UnitFileState'] == 'disabled' and stopped_state(fields)):
+            # The once-only Listener ran (precheck passed) and stopped, inactive
+            # or failed, with no job seen and no unit process or cgroup left.
+            # Never reported before the start, so a release read-back still
+            # reads released.
+            return 'stopped' + binding
+        if fields['UnitFileState'] != 'disabled' or fields['Result'] != 'success':
+            raise ValueError('runner boot/failure state unreconciled')
+        phase = 'released' if sample['count'] == 0 else ('running' if sample['workers'] else 'finished')
+        return phase + binding
+    fields = unit_state(config()[0])
+    phase = ('held' if releasable(fields) else 'held-unreconciled') if stopped_state(fields) else 'unknown'
+    return phase + ':' + data['session']
+
+
+def status():
+    """Lock-free read-only status, valid only if no transition overlapped it."""
+    before = status_state()
+    try:
+        reply = status_reply()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        if status_state() != before:
+            raise LockBusy('admission changed during status') from None
+        raise
+    if status_state() != before:
+        # A concurrent transition: report the typed no-submission busy reply.
+        raise LockBusy('admission changed during status')
+    return reply
+
+
 @contextlib.contextmanager
-def locked(*, hold=False, check=False):
+def locked(*, hold=False, check=False, release=False):
     protected(STATE, 0o700)
     path = STATE / 'lock'
     if path.exists() or path.is_symlink():
         protected(path, 0o600)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        wait = CHECK_LOCK_WAIT_SECONDS if check else (HOLD_LOCK_WAIT_SECONDS if hold else LOCK_WAIT_SECONDS)
+        wait = (CHECK_LOCK_WAIT_SECONDS if check else RELEASE_LOCK_WAIT_SECONDS if release else
+                HOLD_LOCK_WAIT_SECONDS if hold else LOCK_WAIT_SECONDS)
         deadline = time.monotonic() + wait
         while True:
             try:
@@ -482,7 +548,12 @@ def main(args):
         # session can acknowledge it. Process death/cap exhaustion cannot lose
         # this request, and it is NOT evidence that a stop was submitted.
         write(STATE / 'revoke-request', secrets.token_hex(32))
-    with locked(hold=args == ['--hold'], check=args == ['--check']):
+    if args == ['--status']:
+        # Read-only: never take the admission lock, so a slow observation
+        # cannot starve the monitor's marker refresh and revoke a running job.
+        print(status())
+        return
+    with locked(hold=args == ['--hold'], check=args == ['--check'], release=args[0] == '--release'):
         if args == ['--check']:
             try:
                 # Persist before the FINAL freshness/revocation check: fsync
@@ -517,19 +588,6 @@ def main(args):
             if tuple(args[1:]) != config():
                 raise ValueError('host/guest admission binding mismatch')
             print(record()['session'])
-        elif args == ['--status']:
-            data = record()
-            if data['phase'] == 'RELEASED':
-                data, _, sample = checked_observation()
-                fields = unit_state(config()[0])
-                if fields['UnitFileState'] != 'disabled' or fields['Result'] != 'success':
-                    raise ValueError('runner boot/failure state unreconciled')
-                phase = 'released' if sample['count'] == 0 else ('running' if sample['workers'] else 'finished')
-                print(phase + ':' + data['session'] + ':' + data['token'] + ':' + data['generation'])
-            else:
-                fields = unit_state(config()[0])
-                phase = ('held' if releasable(fields) else 'held-unreconciled') if stopped_state(fields) else 'unknown'
-                print(phase + ':' + data['session'])
         else:
             release(*args[1:])
 
