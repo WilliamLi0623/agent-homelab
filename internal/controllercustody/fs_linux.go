@@ -181,19 +181,175 @@ func (s *Store) reserve(root *os.File, key string) error {
 	if err != nil {
 		return ErrCustody
 	}
-	if int64(len(entries)+1) > s.limits.QuotaBytes/reservation(s.limits) {
-		return ErrCustody
-	}
-	// Failed/partial keys consume the same reservation as successful keys.
+	// Failed, partial and empty keys consume the same reservation as an
+	// unfinished successful key until their custody is settled.
+	var live, settled int64
 	for _, e := range entries {
 		if !exactHex(e.Name(), 64) || !e.IsDir() {
 			return ErrCustody
 		}
+		used, done, err := s.usage(root, e.Name())
+		if err != nil {
+			return ErrCustody
+		}
+		if done {
+			settled += used
+		} else {
+			live++
+		}
+	}
+	// Admission always uses the configured limits, also from a key-scoped view.
+	per := reservation(s.admission)
+	if (live+1) > s.admission.QuotaBytes/per || settled > s.admission.QuotaBytes+s.admission.RetainedQuotaBytes-(live+1)*per {
+		return ErrCustody
 	}
 	if unix.Mkdirat(int(root.Fd()), key, 0700) != nil {
 		return ErrCustody
 	}
 	return s.sync(root, "key:dir_synced")
+}
+
+// usage classifies one root entry. A key with a published receipt (written
+// only after full verification) or a recorded invalid verdict, and an archive holding exactly one preserved
+// repo.pending receive no further bytes; they are settled and charged their
+// actual bytes. Every other entry is live and keeps a worst-case reservation.
+func (s *Store) usage(root *os.File, name string) (int64, bool, error) {
+	dir, err := openDirAt(root, name, s.owner)
+	if err != nil {
+		return 0, false, ErrCustody
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return 0, false, ErrCustody
+	}
+	settled := len(entries) == 1 && entries[0].Name() == "repo.pending" && entries[0].IsDir()
+	for _, e := range entries {
+		settled = settled || e.Name() == "receipt.json" || e.Name() == "invalid.json"
+	}
+	if !settled {
+		return 0, false, nil
+	}
+	var total int64
+	var members uint32
+	if s.treeBytes(dir, &total, &members) != nil {
+		return 0, false, ErrCustody
+	}
+	return total, true, nil
+}
+
+// treeBytes sums regular-file sizes without following links. A tree beyond
+// the bounds any key can reach under the package ceilings fails closed.
+func (s *Store) treeBytes(dir *os.File, total *int64, members *uint32) error {
+	if _, err := dir.Seek(0, io.SeekStart); err != nil {
+		return ErrCustody
+	}
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return ErrCustody
+	}
+	for _, entry := range entries {
+		*members++
+		if *members > ceilingObjects*4+256 {
+			return ErrCustody
+		}
+		var st unix.Stat_t
+		if unix.Fstatat(int(dir.Fd()), entry.Name(), &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+			return ErrCustody
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			*total += st.Size
+			if *total > reservation(Limits{MaxExpandedBytes: ceilingExpandedBytes, MaxObjects: ceilingObjects}) {
+				return ErrCustody
+			}
+			continue
+		}
+		fd, e := unix.Openat(int(dir.Fd()), entry.Name(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if e != nil {
+			return ErrCustody
+		}
+		child := os.NewFile(uintptr(fd), entry.Name())
+		e = s.treeBytes(child, total, members)
+		child.Close()
+		if e != nil {
+			return ErrCustody
+		}
+	}
+	return nil
+}
+
+// onlyEntries reports whether dir holds no names outside allowed.
+func onlyEntries(dir *os.File, allowed ...string) (bool, error) {
+	if _, err := dir.Seek(0, io.SeekStart); err != nil {
+		return false, ErrCustody
+	}
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return false, ErrCustody
+	}
+next:
+	for _, name := range names {
+		for _, a := range allowed {
+			if name == a {
+				continue next
+			}
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+// discardFile removes one unpublished, unverified regular file and makes the
+// removal durable. A missing file is already discarded.
+func (s *Store) discardFile(dir *os.File, name, stage string) error {
+	var st unix.Stat_t
+	err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err == unix.ENOENT {
+		return nil
+	}
+	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != s.owner || unix.Unlinkat(int(dir.Fd()), name, 0) != nil {
+		return ErrCustody
+	}
+	return s.sync(dir, stage)
+}
+
+// removeTree removes an unpublished staging tree without following links.
+// It is idempotent: a crash part way leaves a smaller tree removed next time.
+func (s *Store) removeTree(parent *os.File, name string) error {
+	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return ErrCustody
+	}
+	dir := os.NewFile(uintptr(fd), name)
+	// Staging made by Git before normalization may have wider modes; only the
+	// owner and the no-follow descriptor walk are required to remove it.
+	var self unix.Stat_t
+	if unix.Fstat(fd, &self) != nil || self.Uid != s.owner {
+		dir.Close()
+		return ErrCustody
+	}
+	names, err := dir.Readdirnames(-1)
+	if err == nil && len(names) > int(s.limits.MaxObjects)*4+256 {
+		err = ErrCustody
+	}
+	for _, child := range names {
+		if err != nil {
+			break
+		}
+		var st unix.Stat_t
+		if unix.Fstatat(fd, child, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Uid != s.owner {
+			err = ErrCustody
+		} else if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			err = s.removeTree(dir, child)
+		} else if unix.Unlinkat(fd, child, 0) != nil {
+			err = ErrCustody
+		}
+	}
+	dir.Close()
+	if err != nil || unix.Unlinkat(int(parent.Fd()), name, unix.AT_REMOVEDIR) != nil {
+		return ErrCustody
+	}
+	return nil
 }
 
 // walkBare never follows a peer-controlled member. New Git-created files are

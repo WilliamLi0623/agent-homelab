@@ -131,7 +131,8 @@ func TestConcurrentRetainHasOneTransferAndDurableWinner(t *testing.T) {
 	}
 	start.Done()
 	finished.Wait()
-	if successes.Load() != 1 || transfers.Load() != 1 {
+	// One transfer; the later Retain reads back the durable winner's custody.
+	if successes.Load() != 2 || transfers.Load() != 1 {
 		t.Fatalf("winners=%d transfers=%d", successes.Load(), transfers.Load())
 	}
 	if _, err := first.Read(context.Background(), spec, binding, 1); err != nil {

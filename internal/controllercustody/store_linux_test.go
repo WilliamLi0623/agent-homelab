@@ -197,15 +197,22 @@ func TestEveryPersistenceCutIsLocallyReconciledOrRemainsUnknown(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err = restarted.Recover(context.Background(), spec, binding, 1)
-			early := stage == "key:dir_synced" || stage == "intent.json:file_synced" || stage == "intent.json:dir_synced"
+			early := stage == "key:dir_synced" || stage == "intent.json:file_synced" || stage == "intent.json:dir_synced" || stage == "limits.json:file_synced" || stage == "limits.json:dir_synced"
 			if early && err == nil {
 				t.Fatal("incomplete transfer became verified")
 			}
 			if !early && err != nil {
 				t.Fatalf("complete local bytes not recoverable at %s: %v", stage, err)
 			}
-			if _, err := restarted.Retain(context.Background(), spec, binding, sealed, bytes.NewReader(data)); err == nil {
-				t.Fatal("crash key was overwritten")
+			// Audit finding 1: the crash key is resumed for the same sealed
+			// result, never overwritten and never replaced by a second key.
+			if _, err := restarted.Retain(context.Background(), spec, binding, sealed, bytes.NewReader(data)); err != nil {
+				t.Fatalf("crash key not resumed: %v", err)
+			}
+			retained, err := os.ReadFile(filepath.Join(store.root, keyFor(binding.SpecSHA256, 1), "artifact.bundle"))
+			entries, e := os.ReadDir(store.root)
+			if err != nil || !bytes.Equal(retained, data) || e != nil || len(entries) != 1 {
+				t.Fatal("crash key was overwritten or duplicated")
 			}
 		})
 	}

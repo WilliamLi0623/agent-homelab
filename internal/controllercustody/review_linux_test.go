@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/WilliamLi0623/agent-homelab/internal/workerprotocol"
@@ -92,8 +93,10 @@ func TestRecoverInterruptedLocalImportPreservesEvidence(t *testing.T) {
 			if err != nil || !bytes.Equal(retained, data) {
 				t.Fatal("retained bytes changed", err)
 			}
-			if _, err := restarted.Retain(context.Background(), spec, binding, sealed, bytes.NewReader(data)); err == nil {
-				t.Fatal("recovery permitted a second transfer")
+			// Retain of settled custody reads it back without a second transfer.
+			var reads atomic.Int32
+			if got, err := restarted.Retain(context.Background(), spec, binding, sealed, countReader{bytes.NewReader(data), &reads}); err != nil || got != receipt || reads.Load() != 0 {
+				t.Fatalf("recovery permitted a second transfer: err=%v reads=%d", err, reads.Load())
 			}
 		})
 	}
@@ -125,7 +128,9 @@ func snapshotFiles(t *testing.T, root string) map[string]string {
 	return files
 }
 
-func TestInterruptedRecoveryReservesEveryPreservedImport(t *testing.T) {
+// Audit finding 3: a key keeps at most one preserved interrupted import. The
+// first is charged in its own archive slot; later ones never take another.
+func TestInterruptedRecoveryReservesOnePreservedImportPerKey(t *testing.T) {
 	binary, _, artifact, data := bundleFixture(t)
 	spec, binding, sealed := identityFixture(t, artifact)
 	for _, slots := range []int64{1, 3} {
@@ -140,25 +145,48 @@ func TestInterruptedRecoveryReservesEveryPreservedImport(t *testing.T) {
 			if _, err := s.Retain(context.Background(), spec, binding, sealed, bytes.NewReader(data)); err == nil {
 				t.Fatal("import cut not reached")
 			}
-			for i := int64(1); i < slots; i++ {
+			if slots == 1 {
+				before := snapshotFiles(t, s.root)
+				restarted, err := New(s.root, binary, uint32(os.Geteuid()), limits)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := restarted.Recover(context.Background(), spec, binding, 1); err == nil {
+					t.Fatal("recovery bypassed quota")
+				}
+				if !reflect.DeepEqual(before, snapshotFiles(t, s.root)) {
+					t.Fatal("exhausted recovery changed evidence")
+				}
+				return
+			}
+			var archived map[string]string
+			for i := 0; i < 4; i++ {
 				if _, err := s.Recover(context.Background(), spec, binding, 1); err == nil {
 					t.Fatal("interrupted recovery certified")
 				}
 				entries, err := os.ReadDir(s.root)
-				if err != nil || int64(len(entries)) != i+1 {
-					t.Fatalf("recovery did not preserve and charge partial import: keys=%d err=%v", len(entries), err)
+				if err != nil || len(entries) != 2 {
+					t.Fatalf("recovery charged more than one preserved import: keys=%d err=%v", len(entries), err)
+				}
+				archive := ""
+				for _, entry := range entries {
+					if entry.Name() != keyFor(binding.SpecSHA256, 1) {
+						archive = filepath.Join(s.root, entry.Name())
+					}
+				}
+				snapshot := snapshotFiles(t, archive)
+				if archived == nil {
+					archived = snapshot
+				} else if !reflect.DeepEqual(archived, snapshot) {
+					t.Fatal("preserved interrupted import changed")
 				}
 			}
-			before := snapshotFiles(t, s.root)
 			restarted, err := New(s.root, binary, uint32(os.Geteuid()), limits)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := restarted.Recover(context.Background(), spec, binding, 1); err == nil {
-				t.Fatal("recovery bypassed quota")
-			}
-			if !reflect.DeepEqual(before, snapshotFiles(t, s.root)) {
-				t.Fatal("exhausted recovery changed evidence")
+			if _, err := restarted.Recover(context.Background(), spec, binding, 1); err != nil {
+				t.Fatalf("recovery after repeated cuts failed: %v", err)
 			}
 		})
 	}

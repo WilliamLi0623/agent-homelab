@@ -63,7 +63,12 @@ The source-policy file uses `repositorysource.SourcePolicy` JSON fields:
 ```
 
 Durations use Go duration nanoseconds. Resource and custody defaults and limits are
-validated by their packages. Set quotas against actual available storage. Source
+validated by their packages. Set quotas against actual available storage. Custody
+`QuotaBytes` bounds the worst-case reservations of results whose custody is not
+yet settled; settled results are charged their actual bytes against
+`QuotaBytes` plus the optional `RetainedQuotaBytes` (0 shares `QuotaBytes`).
+Custody is never deleted automatically: when that total is used up, new results
+are refused until custody is removed under a separately approved procedure. Source
 scratch and custody directories must already exist privately and must be disjoint;
 neither may contain the database or configuration/credential files. The source
 allowlist must contain at least one repository. Fetch credentials use the declared

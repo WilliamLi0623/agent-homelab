@@ -55,6 +55,11 @@ func Prepare(ctx context.Context, repository, baseRef, workspace, attemptID stri
 	if strings.TrimSpace(repository) == "" || strings.TrimSpace(baseRef) == "" || !safeAttemptID(attemptID) {
 		return errors.New("invalid workspace request")
 	}
+	// checkout receives baseRef before its "--" separator: refuse anything Git
+	// could parse as an option, and whitespace or control characters.
+	if strings.HasPrefix(baseRef, "-") || strings.IndexFunc(baseRef, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0 {
+		return errors.New("invalid workspace request")
+	}
 	if workspace == "" || !filepath.IsAbs(workspace) || filepath.Base(workspace) != attemptID {
 		return errors.New("invalid workspace request")
 	}

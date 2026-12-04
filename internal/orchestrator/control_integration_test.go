@@ -55,6 +55,8 @@ type controlAPI struct {
 	job                                          map[string]any
 	podUID                                       string
 	ready, dropStart, dropCreate                 bool
+	truncateBundles, stops                       int
+	stopped                                      map[string]wp.StopReceipt
 	starts, seals, bundles, deletes, workerCalls int
 	results                                      map[string]wp.TurnReceipt
 	sealed                                       *wp.SealedResult
@@ -163,10 +165,37 @@ func (f *controlAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			write(f.sealed)
+		case endpoint == "stop":
+			var req wp.StopRequest
+			b, _ := io.ReadAll(r.Body)
+			if wp.DecodeCanonical(b, &req) != nil || req.Validate() != nil {
+				w.WriteHeader(400)
+				return
+			}
+			f.stops++
+			if f.stopped == nil {
+				f.stopped = map[string]wp.StopReceipt{}
+			}
+			f.stopped[req.OperationID] = wp.StopReceipt{Version: req.Version, Binding: req.Binding, OperationID: req.OperationID, PreviousRevision: req.PreviousRevision, Revision: req.Revision, State: wp.StopQuiescent}
+			write(f.stopped[req.OperationID])
+		case strings.HasPrefix(endpoint, "cancellations/"):
+			receipt, ok := f.stopped[strings.TrimPrefix(endpoint, "cancellations/")]
+			if !ok {
+				writeKubeNotFound(w, r)
+				return
+			}
+			write(receipt)
 		case strings.HasPrefix(endpoint, "bundle/"):
 			f.bundles++
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Length", stringInt(len(f.data)))
+			if f.truncateBundles > 0 {
+				// A download that drops after half the announced bytes.
+				f.truncateBundles--
+				_, _ = w.Write(f.data[:len(f.data)/2])
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler)
+			}
 			_, _ = w.Write(f.data)
 		default:
 			writeKubeNotFound(w, r)
@@ -228,6 +257,9 @@ func stringInt(n int) string { b, _ := json.Marshal(n); return string(b) }
 type controlledReleaseFixture struct {
 	coordinator *k3s.WorkerCoordinator
 	calls       int
+	// When set, a successful release also removes the claim, as a completed
+	// production release does.
+	completes *store.Store
 }
 
 func (*controlledReleaseFixture) Create(context.Context, ClaimRequest) (Claim, error) {
@@ -238,18 +270,24 @@ func (f *controlledReleaseFixture) Release(ctx context.Context, c Claim) error {
 		return err
 	}
 	f.calls++
+	if f.completes != nil {
+		if _, err := f.completes.BeginExecutionRelease(ctx, c.TaskID, c.AttemptID); err != nil {
+			return err
+		}
+		if err := f.completes.DeleteCapacityClaimIfState(ctx, c.TaskID, c.AttemptID, c.VMID, store.CapacityClaimed); err != nil {
+			return err
+		}
+		return f.completes.EndExecutionRelease(ctx, c.TaskID, c.AttemptID)
+	}
 	return nil
 }
 func TestR4InitialAdmissionAndColdCustodyAfterWorkerLoss(t *testing.T) {
-	for _, lost := range []bool{false, true} {
-		name := "normal-create"
-		if lost {
-			name = "lost-create-ack"
-		}
-		t.Run(name, func(t *testing.T) { runControlCustodyIntegration(t, lost) })
+	for _, mode := range []string{"normal-create", "lost-create-ack", "interrupted-bundle-download", "digest-matching-invalid-bundle"} {
+		t.Run(mode, func(t *testing.T) { runControlCustodyIntegration(t, mode) })
 	}
 }
-func runControlCustodyIntegration(t *testing.T, dropCreate bool) {
+func runControlCustodyIntegration(t *testing.T, mode string) {
+	dropCreate := mode == "lost-create-ack"
 	ctx := context.Background()
 	source := privateFixtureDir(t)
 	controlFixtureGit(t, source, "", "init", "--bare", "--template=", "-b", "main")
@@ -282,6 +320,10 @@ func runControlCustodyIntegration(t *testing.T, dropCreate bool) {
 	data, err := os.ReadFile(bundlePath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode == "digest-matching-invalid-bundle" {
+		// The worker seals these exact bytes, so they match the sealed digest.
+		data = append(data, []byte("trailing")...)
 	}
 	sum := sha256.Sum256(data)
 	signer, err := workercontrol.NewSigner("key-1", bytes.Repeat([]byte{17}, 32))
@@ -395,6 +437,87 @@ func runControlCustodyIntegration(t *testing.T, dropCreate bool) {
 	}
 	release := &controlledReleaseFixture{coordinator: control}
 	consumer := NewResultConsumer(db, executor, release)
+	switch mode {
+	case "interrupted-bundle-download":
+		// Audit finding 1: the dropped download leaves no verified bytes; the
+		// next pass of the unchanged Collect sequence transfers again into the
+		// same custody key instead of failing forever.
+		f.mu.Lock()
+		f.truncateBundles = 1
+		f.mu.Unlock()
+		if _, err := consumer.Complete(ctx, CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: branch, ValidationCommand: []string{"true"}}); err == nil {
+			t.Fatal("interrupted download completed")
+		}
+		f.mu.Lock()
+		f.bundles = 0
+		f.mu.Unlock()
+	case "digest-matching-invalid-bundle":
+		// Audit finding 4 and review item 2: the invalid result becomes a
+		// terminal attempt failure. The observation loop then stops observing
+		// it, the worker and its capacity are released exactly once through
+		// the maintenance path, and no download is repeated.
+		release.completes = db
+		maintenance, err := NewExecutionMaintenance(db, control, release)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loop := NewObservationLoop(db, consumer).WithMaintenance(maintenance)
+		// A custody read failure (not a verdict) leaves the attempt running.
+		if err := os.Chmod(custodyRoot, 0750); err != nil {
+			t.Fatal(err)
+		}
+		report, err := loop.RunOnce(ctx)
+		if err != nil || report.Inspected != 1 || report.Failed != 0 || len(report.Errors) != 1 || errors.Is(report.Errors[0], controllercustody.ErrResultInvalid) {
+			t.Fatalf("custody read failure: report=%+v err=%v", report, err)
+		}
+		if _, err := db.GetExecutionMaintenance(ctx, task.ID, attempt.ID); !errors.Is(err, store.ErrExecutionProtocolNotFound) {
+			t.Fatalf("read failure queued a terminal outcome: %v", err)
+		}
+		if a, err := db.GetAttempt(ctx, task.ID, attempt.ID); err != nil || a.State == domain.AttemptExecutionFailed {
+			t.Fatalf("read failure failed the attempt: %v %v", a.State, err)
+		}
+		if err := os.Chmod(custodyRoot, 0700); err != nil {
+			t.Fatal(err)
+		}
+		report, err = loop.RunOnce(ctx)
+		if err != nil || report.Inspected != 1 || report.Failed != 1 || len(report.Errors) != 1 || !errors.Is(report.Errors[0], controllercustody.ErrResultInvalid) {
+			t.Fatalf("invalid result pass: report=%+v err=%v", report, err)
+		}
+		for i := 0; i < 3; i++ {
+			if report, err = loop.RunOnce(ctx); err != nil || report.Inspected != 0 {
+				t.Fatalf("pass %d after the verdict: report=%+v err=%v", i, report, err)
+			}
+		}
+		a, err := db.GetAttempt(ctx, task.ID, attempt.ID)
+		if err != nil || a.State != domain.AttemptExecutionFailed {
+			t.Fatalf("attempt state %v %v", a.State, err)
+		}
+		tk, err := db.GetTask(ctx, task.ID)
+		if err != nil || tk.State != domain.TaskFailed {
+			t.Fatalf("task state %v %v", tk.State, err)
+		}
+		m, err := db.GetExecutionMaintenance(ctx, task.ID, attempt.ID)
+		if err != nil || m.RequestKey != store.ResultInvalidReason+"-"+f.sealed.SealID || m.State != "SETTLED" || m.CleanupState != "DONE" {
+			t.Fatalf("terminal record %+v %v", m, err)
+		}
+		entries, err := os.ReadDir(custodyRoot)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("custody keys %d %v", len(entries), err)
+		}
+		if _, err := os.Stat(filepath.Join(custodyRoot, entries[0].Name(), "invalid.json")); err != nil {
+			t.Fatalf("custody reservation not settled: %v", err)
+		}
+		f.mu.Lock()
+		if f.bundles != 1 || f.seals != 1 || f.stops != 1 || release.calls != 1 {
+			t.Errorf("effects: bundle=%d seal=%d stop=%d release=%d", f.bundles, f.seals, f.stops, release.calls)
+		}
+		f.mu.Unlock()
+		_, next, err := db.RetryTaskWithRoute(ctx, task.ID, store.AttemptRouteSnapshot{Mode: string(route.Mode), Generation: 1, Role: string(route.Role), Provider: route.Provider, Model: route.Model, WireAPI: string(route.WireAPI), ReasoningEffort: route.ReasoningEffort, BaseURL: route.BaseURL, SecretName: route.SecretName, SecretKey: route.SecretKey})
+		if err != nil || next.ID == attempt.ID {
+			t.Fatalf("retry did not create a fresh attempt: %v", err)
+		}
+		return
+	}
 	completed, err := consumer.Complete(ctx, CompletionInput{TaskID: task.ID, AttemptID: attempt.ID, Branch: branch, ValidationCommand: []string{"true"}})
 	if err != nil {
 		t.Fatal("complete", err)
