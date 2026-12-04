@@ -302,9 +302,13 @@ version.
   with the rowid clause) and `execution_maintenance_binding` (new). Net effect
   on the live database: one more trigger, one trigger text replaced, no row
   read or written.
-- Confirm the set from `<new-commit>` before the window:
-  `grep -o 'Version: [0-9]*' internal/store/sqlite.go` must end with `24`,
-  `25`. If the number was changed at integration, use that number below.
+- Confirm the set from `<new-commit>` before the window: version 24 is
+  registered as a literal and version 25 through a named constant, so check
+  both: `grep -o 'Version: 24' internal/store/sqlite.go` prints one line,
+  `grep -n 'Version: migration25Version' internal/store/sqlite.go` prints one
+  line, and `grep -n 'migration25Version = 25' internal/store/migration25.go`
+  prints one line. If the constant's value was changed at integration, use
+  that number below.
 
 Read-back before the stop (P5) and after the first start (L8, and on the
 rehearsal copy); the values before deployment are the live values of
@@ -371,7 +375,7 @@ effects are read from the platform's own records. Run before L4 (labelled
 
 ```sh
 # Proxmox host: node task log since <t8>; any task on a worker or Session VMID
-pvesh get /nodes/<pve-node>/tasks --since <t8> --limit 1000 --output-format json \
+pvesh get /nodes/<pve-node>/tasks --source all --since <t8> --limit 1000 --output-format json \
  | python3 -c 'import json,sys
 r=[t for t in json.load(sys.stdin) if str(t.get("id","")).isdigit() and (3000<=int(t["id"])<=3899 or 4000<=int(t["id"])<=4999)]
 print("tasks_in_worker_or_session_range", len(r)); [print(t["type"], t["status"] if "status" in t else "running") for t in r]'
@@ -383,6 +387,10 @@ pvesh get /cluster/resources --type vm --output-format json \
 pct exec <k3s-ctid> -- /usr/local/bin/k3s kubectl -n <worker-namespace> get jobs,pods -o name | sort > <host-private-dir>/k8s-objects-<label>.txt
 pct exec <k3s-ctid> -- /usr/local/bin/k3s kubectl get nodes -o name | sort > <host-private-dir>/k8s-nodes-<label>.txt
 ```
+
+`--source all` includes running tasks (the default `archive` lists only
+finished ones). A stop or start of a guest that already exists changes no
+guest listing; it shows only in this task list.
 
 Expected at every point before S3: `tasks_in_worker_or_session_range 0`, and
 the guest, object and node listings equal to `pre-stop`. These listings hold
@@ -441,8 +449,9 @@ and the rehearsal (section 6) is the evidence that decides.
 After S3 (settlement) and S4 (closure), K1-K5 change: the settled
 handles become RELEASED, the claims and LEGACY admissions disappear, the
 release rows become DONE/COMPLETED, and the 13 closed tasks' attempts become
-CANCELLED (no longer pending). K5's two bare PLANNED tasks have no legacy row,
-are not closable by the tool and stay PLANNED (Q8). Each S step re-runs P12 and the 5.1 predicates and records the new
+CANCELLED (no longer pending). K5's two bare PLANNED tasks have no legacy row
+and are not closable by the tool; S4b cancels them through the normal
+cancellation route, after which P12 returns no rows. Each S step re-runs P12 and the 5.1 predicates and records the new
 categories before the next step.
 
 ## 6. Rehearsal on a copy (L6b, before L7)
@@ -489,13 +498,13 @@ changed), while the old services are stopped. It uses no live credential.
    ```sh
    unshare --net sh -c '
      ip link set lo up
-     python3 <record-dir>/rehearsal/run/recorder.py & sleep 1
+     python3 <record-dir>/rehearsal/run/recorder.py & r=$!; sleep 1
      set -a; . <record-dir>/rehearsal/etc/controller.env; set +a
      timeout 180 <install-root>/<new-tree>/bin/codex-controller-v3 \
        --listen 127.0.0.1:18081 --database <record-dir>/rehearsal/db/controller.sqlite \
-       > <record-dir>/rehearsal/run/controller.log 2>&1 &
+       > <record-dir>/rehearsal/run/controller.log 2>&1 & c=$!
      sleep 20; sh <record-dir>/rehearsal/run/probes.sh > <record-dir>/rehearsal/run/probes.log 2>&1
-     wait'
+     wait "$c"; kill "$r"; wait "$r"'
    ```
 
 5. `probes.sh` (inside the namespace, tokens from the run script):
@@ -509,7 +518,9 @@ changed), while the old services are stopped. It uses no live credential.
    `503 {"error":"intake_paused"}`; the reader's `POST /v1/tasks` answers 403
    (authentication before the pause). The legacy task is chosen from the copy
    at run time and named only in the private log.
-6. Evaluation after `timeout` ends the run (180 s, about 36 passes):
+6. Evaluation, started only after the Controller (`timeout`, 180 s, about 36
+   passes) and then the recorder have exited, so `connections.log` is
+   complete:
    `snap <record-dir>/rehearsal/db/controller.sqlite rehearsal` against
    `pre-stop`: only the migrations (4.3); 4.2 read-backs on the copy;
    `connections.log` empty; `controller.log` shows the listen line, exactly
@@ -650,7 +661,7 @@ than the migrations (a `snap` difference outside 4.3's allowance), (b) a
 platform effect after `<t8>` shown by 4.4 (a Proxmox task on a worker or
 Session VMID, or a change in the guest, Job, Pod or Node listings), (c) the
 first settlement step (S3), (d) the first legacy task closure (S4), (e) the
-first accepted task (S9). With G10 passed, none of (a)-(b) is expected before S3.
+first S4b cancellation, (f) the first accepted task (S9). With G10 passed, none of (a)-(b) is expected before S3.
 Restoring the backup after that point would erase evidence of real effects;
 it is never done.
 
@@ -674,10 +685,11 @@ defence in depth. Each step keeps the per-step rule of section 8.
 | S2 | **OWNER**: provision `CODEX_TASK_RECOVERY_OPERATOR_TOKEN` in the Controller's live environment, then one Controller restart with the L12 read-back (`"intake":"paused"` again). Until then the recovery, settlement and closure routes answer 503 | owner credential |
 | S3 | Settle the 18 rows with the record-only tool, one owner-confirmed step per row, in the settlement sheet's order (three release rows, then the handles E10, E8, E9, E1-E5, E6/E7, then the capacity claims, C2 first), following the tool's runbook (`docs/runbooks/legacy-unknown-settlement.md`, S01-S18): fresh read-only evidence, intent, dry run, one submission with a single-use nonce, read-back by nonce; after each step P12, P13 and 4.4. Intake stays paused | owner per row |
 | S4 | After S18: `PRAGMA integrity_check`, `PRAGMA foreign_key_check`; zero `UNKNOWN` handles with empty `op_kind`, zero `UNKNOWN` capacity rows, zero `UNKNOWN` release rows; all other tables unchanged except the settled rows and their audit appends. Then the record-only legacy task closure (runbook section "Per-task closure after S18 (T01-T13)"), intake still paused: list the tasks through the read-only `GET /v1/recovery/legacy-unknown/tasks`; **all 13 legacy PLANNED tasks (E1-E7, R1, C1-C5) must be listed, each `closable: true`, with each attempt's fences naming its own sheet step's nonce, and nothing else listed**; any missing, extra or non-closable task stops the sequence for an owner decision. Then T01-T13 **one at a time** (sheet order R1, E1-E7, C2, C1, C3-C5): intent (task id, expected task SHA-256, nonce, fence nonces); dry-run (`POST /v1/recovery/legacy-unknown/closures` with `"dry_run": true`; changes: attempt and task to CANCELLED, ledger, event); owner confirmation of that task and the dry-run's `before_sha256`; one submission; read-back by nonce (`GET /v1/recovery/legacy-unknown/settlements/<nonce>`: kind `LEGACY_TASK_CLOSE`, outcome `closed_by_legacy_settlement`) and `GET /v1/tasks/{id}` = CANCELLED; 4.4 unchanged. A lost reply is settled by read-back by nonce, never by resubmission. After T13: the listing is empty, 13 more ledger rows and `task.legacy_closed` events, E8-E10 unchanged, no claim, admission or non-RELEASED handle for any of them. Board updated (D40 condition 3, `UNKNOWN` part) | owner per task |
+| S4b | After T13, before S5 and S8, one task at a time, for the two task-only legacy PLANNED tasks (K5: no handle, claim or release row). Intent: task id, attempt id, and the pre-check that the shape query shows 0 handle, claim, admission, release, `execution_inputs` and maintenance rows and attempt number 1. One `POST /v1/tasks/{id}/cancellations` with `expected_attempt_id` and a fresh `idempotency_key`, from a `task-cancel` principal named under G6 (the route stays open while paused). Read-back: HTTP 200; `cancellation.state` SETTLED, `terminal_recorded` true, `cleanup_state` DONE, `outcome` CANCELLED, `idempotency_key` equal to the one sent; `GET /v1/tasks/{id}` CANCELLED with its attempt CANCELLED and the `task.cancellation_requested` and `task.cancelled` events; 4.4 unchanged (no platform call). A lost reply is settled by `GET /v1/tasks/{id}` and its events, never by resubmitting. After both: P12 returns **no rows** and `SELECT count(*) FROM tasks WHERE state='PLANNED'` is 0; this is the hold's final read-back before S8. Unlike T01-T13, these two tasks stay retryable after S8 (no ledger retry guard). **This route is never used on any of the 13 legacy tasks:** it would create a maintenance row, after which the closure refuses `not_fenced`, and on the E- and C-shaped tasks before S3 it would also start maintenance work | **OWNER** per task |
 | S5 | Check and narrow the Controller's Proxmox token scope (D40 condition 2), before any platform mutation by the new build | **OWNER** (token operations are owner-only) |
 | S6 | Worker image and template (G4): activate the image built from `<new-commit>` by digest; read back the template | **OWNER** |
 | S7 | Cluster DNS (G9): P14 again, or the durable addon rollout | **OWNER**-informed |
-| S8 | Only after all 13 tasks are closed and S5-S7 are done: turn the pause off. Remove the `PAUSE` line from the Controller drop-in (saved copy first), `daemon-reload`, one Controller restart; read back `systemctl show -p Environment` without the key, exactly one `controller intake` journal line for this start, not saying `PAUSED`, `GET /v1/health` `"intake":"open"`, `GET /v1/status` `"intake_paused":false`, and an L12-style snapshot (no row change from the restart). The next submission is S9's | **OWNER** |
+| S8 | Only after all 13 tasks are closed, S4b is done and S5-S7 are done: turn the pause off. Remove the `PAUSE` line from the Controller drop-in (saved copy first), `daemon-reload`, one Controller restart; read back `systemctl show -p Environment` without the key, exactly one `controller intake` journal line for this start, not saying `PAUSED`, `GET /v1/health` `"intake":"open"`, `GET /v1/status` `"intake_paused":false`, and an L12-style snapshot (no row change from the restart). The next submission is S9's | **OWNER** |
 | S9 | One execution acceptance: the owner submits one small task through the gateway from the guest (tunnel still closed); observe worker creation, a **mandatory Controller restart while the run is in progress** with read-back of the durable task, attempt and operation state, completion, F6 release (`VERIFY_STOPPED` passes with the expected name), release DONE; 4.4 shows exactly the expected Proxmox tasks and Kubernetes objects. An acceptance cell that is not observed stays open | **OWNER** |
 | S10 | Re-run L9-L11 against the unpaused build | — |
 | S11 | Reopen the UI BFF (after checking that the unchanged UI's request bodies pass the stricter API parsing, and after the UI BFF branch of section 3 if its hash differs) and the MCP tunnel | **OWNER** |
@@ -689,7 +701,7 @@ G2 (migration 23 option), G4 (image and template), G5 (operator and window),
 G6 (on-guest credentials for verification, P8b), G8 (ingress, credential
 inventory, containment), G9 (DNS route); every live step L0-L12 (per-step
 confirmation); L1 and L2 (outward-facing); the off-guest backup copy (4.1);
-R2; S2 (credential), S3 (each of the 18 rows), S4 (each of the 13 closures and any non-closable task), S5,
+R2; S2 (credential), S3 (each of the 18 rows), S4 (each of the 13 closures and any non-closable task), S4b (each of the two cancellations), S5,
 S6, S7, S8, S9, S11, S12.
 
 ## 12. Open questions
@@ -709,8 +721,5 @@ S6, S7, S8, S9, S11, S12.
 - Q6: the unchanged UI sends request bodies that the stricter API parsing now
   checks (no unknown fields in messages); confirm before S11.
 - Q7: the rehearsal does not exercise Session bootstrap (section 6, limits).
-- Q8: two legacy PLANNED tasks (K5) have no execution handle, claim or
-  release row, so the settlement tool does not touch them and the closure
-  does not list them. No loop dispatches them; with the pause off they could
-  be dispatched only by an explicit API call. Whether to cancel them through
-  the normal cancellation route before S8 is an owner decision.
+- Q8: closed by the orchestrator's decision: the two task-only legacy
+  PLANNED tasks are cancelled in S4b.
